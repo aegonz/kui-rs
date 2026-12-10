@@ -1756,3 +1756,32 @@ fn key_events_allocate_nothing_once_warm() {
         "1,000 KeyRouteLoad frames allocated {measured}"
     );
 }
+
+/// A held node deadline costs the input path no allocation (1.3 P0): the
+/// `core/key_route_deadline` load's pointer moves and key presses and
+/// releases, every dispatch armed by a deadline an hour away, allocate
+/// nothing once warm, and the deadline is still held at the end.
+#[test]
+fn input_with_a_deadline_held_allocates_nothing_once_warm() {
+    let planted = allocations(|| {
+        std::hint::black_box(Box::new(0_u64));
+    });
+    assert_eq!(planted, 1, "positive control: counting allocator works");
+
+    let mut load = kui_core::ab::KeyRouteDeadlineLoad::new();
+    let held = load.held();
+    assert!(held.is_some(), "the leaf holds its deadline");
+    for k in 0..16 {
+        std::hint::black_box(load.frame(k));
+    }
+    let measured = allocations(|| {
+        for k in 16..1_016 {
+            std::hint::black_box(load.frame(k));
+        }
+    });
+    assert_eq!(
+        measured, 0,
+        "1,000 KeyRouteDeadlineLoad frames allocated {measured}"
+    );
+    assert_eq!(load.held(), held, "the deadline stays held: none fired");
+}
