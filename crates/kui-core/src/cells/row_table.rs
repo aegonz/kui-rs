@@ -37,13 +37,14 @@
 //! - **Storage grows in chunks** of 1,024 keys, each allocated and its
 //!   pages written outside the lock: the hint's chunks and a first spare
 //!   with the table, then a spare made ahead on a writer's thread, or the
-//!   chunks an [`RowTableTx::extend`] page needs before its lock (topped up
-//!   if another writer grew the table meanwhile). So a growth holds the
-//!   lock for an allocation or a page fault only when inserts cross chunks
-//!   faster than the spare is made again. The chunk list, reserved for
-//!   the table's `max` keys, the UI ends' copy buffers and the worker's
-//!   bit sets are written with the table too, and an extend writes the
-//!   pages of its caller's key buffer before its locks.
+//!   chunk an [`RowTableTx::extend`] page needs before that page's lock
+//!   (topped up if another writer grew the table meanwhile). So a growth
+//!   holds the lock for an allocation or a page fault only when inserts
+//!   cross chunks faster than the spare is made again. The chunk list,
+//!   reserved for the table's `max` keys, the UI ends' copy buffers and
+//!   the worker's bit sets are written with the table too, and an extend
+//!   writes the pages of its caller's key buffer a page at a time, before
+//!   each page's lock.
 //! - **A write marks whoever shows or mirrors its key, and nobody else.**
 //!   An equal write marks nothing. Otherwise the key is set dirty for the
 //!   worker (a bit set sized for `max`, waking the worker on the first
@@ -253,6 +254,10 @@ struct Table<R> {
     /// Rows an extend handed out after the close (tests read it).
     #[cfg(test)]
     handed_closed: u32,
+    /// The most chunks an extend held made at a page's lock (tests read
+    /// it).
+    #[cfg(test)]
+    most_fresh: usize,
     worker_waiting: bool,
     nudged: bool,
     /// Each slot's key, [`NO_ROW`] if none.
@@ -696,6 +701,8 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             grown_under_lock: 0,
             #[cfg(test)]
             handed_closed: 0,
+            #[cfg(test)]
+            most_fresh: 0,
             worker_waiting: false,
             nudged: false,
             slots: vec![NO_ROW; pool as usize].into_boxed_slice(),
@@ -809,12 +816,15 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     /// Add each of `rows` under a new key, pushed to `keys` in order, at
     /// most a page of 1,024 rows per lock (one lock a page, not a row, nor
     /// one for the whole call), fewer while a UI end waits for the lock,
-    /// and standing aside between pages while one does. The room for every row is reserved under the first
-    /// lock, so a concurrent writer cannot take it; the chunks it needs are
-    /// allocated, and their pages written, before the pages' locks (and
-    /// `keys`' pages for the new keys), and a page whose chunks another
-    /// writer's growth used meanwhile is topped up outside the lock first.
-    /// Other writers' keys may land between two pages.
+    /// and standing aside between pages while one does. The room for every
+    /// row is reserved under the first lock, so a concurrent writer cannot
+    /// take it. Storage is made a page at a time: before each page's lock,
+    /// the chunk the page grows into (at most one) is allocated and its
+    /// pages written, and so are the pages of `keys` the page's keys go to;
+    /// a page whose chunk another writer's growth used meanwhile is topped
+    /// up outside the lock first. So the first page lands after one chunk,
+    /// not the whole call's, and a close midway wastes at most one. Other
+    /// writers' keys may land between two pages.
     ///
     /// # Errors
     ///
@@ -826,9 +836,9 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         let Ok(count) = u32::try_from(rows.len()) else {
             return Err(RowError::Full);
         };
-        // Reserve the room, and read the chunks this call's rows need past
+        // Reserve the room, and read the chunks the first page needs past
         // the table's and its spare; each page checks again.
-        let need = {
+        let mut want = {
             let mut table = self.shared.lock();
             if table.closed {
                 return Err(RowError::Closed);
@@ -838,19 +848,22 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             }
             table.reserved += count;
             // This call's own rows: another extend makes its own chunks.
-            table.chunks_short(count, 0)
+            table.chunks_short(rows.len().min(PAGE) as u32, 0)
         };
         if rows.is_empty() {
             return Ok(());
         }
-        let mut fresh: Vec<Vec<Entry<R>>> = (0..need).map(|_| touched_chunk()).collect();
+        let mut fresh: Vec<Vec<Entry<R>>> = Vec::new();
+        // Address space only: each page writes its part's pages below.
         keys.reserve(rows.len());
-        touch(keys, rows.len());
         let mut left = count;
         let mut spare = false;
         let mut rest = rows;
         while !rest.is_empty() {
             let page = &rest[..rest.len().min(PAGE)];
+            // This page's chunk and keys' pages, outside the lock.
+            fresh.extend((0..want).map(|_| touched_chunk()));
+            touch(keys, page.len());
             let mut table = self.shared.lock();
             // Another writer may have grown the table since the chunks were
             // made: top this page's up outside the lock and look again (a
@@ -871,6 +884,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             #[cfg(test)]
             {
                 table.handed_closed += u32::from(table.closed) * page.len() as u32;
+                table.most_fresh = table.most_fresh.max(fresh.len());
             }
             let mut wake = false;
             let mut part = Part::default();
@@ -893,6 +907,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 table.spare = fresh.pop();
             }
             spare = table.wants_spare(self.shared.max);
+            want = table.chunks_short(rest.len().min(PAGE) as u32, fresh.len());
             drop(table);
             self.shared.after_write(false, wake);
         }
@@ -1042,6 +1057,12 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     #[cfg(test)]
     pub(crate) fn grown_under_lock(&self) -> u32 {
         self.shared.lock_now().grown_under_lock
+    }
+
+    /// The most chunks an extend held made at a page's lock.
+    #[cfg(all(test, not(loom)))]
+    fn most_fresh(&self) -> usize {
+        self.shared.lock_now().most_fresh
     }
 
     /// Rows an extend handed out after the close.
@@ -2878,6 +2899,35 @@ mod tests {
             .collect();
         tx.shared.lock_now().reserved -= PAGES * PAGE as u32;
         assert_eq!(made, [0, 1, 0], "chunks each one-row extend made");
+        assert_eq!(tx.grown_under_lock(), 0, "a chunk allocated under the lock");
+    }
+
+    /// A large extend makes its storage a page at a time, before each
+    /// page's lock: it never holds more than one made chunk at a page's
+    /// lock (a 1,024-row page grows into at most one new chunk), so its
+    /// first page lands after one chunk, not all of them, and none is made
+    /// under the lock. Its key buffer's pages are written a page at a time
+    /// too (the fault probe counts the extend's locks).
+    #[test]
+    fn an_extend_makes_its_storage_a_page_at_a_time() {
+        const PAGES: usize = 64;
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            worker: _worker,
+            ..
+        } = table(&changes, (PAGES * PAGE) as u32 + 1, 2);
+        let mut keys = Vec::new();
+        // From a key past a chunk's start, so the pages straddle chunks.
+        tx.extend(&[(0, 0); 100], &mut keys).unwrap();
+        let before = CHUNKS_MADE.with(std::cell::Cell::get);
+        tx.extend(&vec![(0, 1); PAGES * PAGE - 100], &mut keys)
+            .unwrap();
+        let made = CHUNKS_MADE.with(std::cell::Cell::get) - before;
+        assert_eq!(keys.len(), PAGES * PAGE);
+        assert_eq!(tx.most_fresh(), 1, "chunks held at a page's lock");
+        assert!(made <= PAGES + 1, "{made} chunks made");
         assert_eq!(tx.grown_under_lock(), 0, "a chunk allocated under the lock");
     }
 
