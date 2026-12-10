@@ -211,7 +211,7 @@ impl<Source: LabelSource, Dis: BoolSource> Body for HintBody<Source, Dis> {
         if ink == Token::Clear {
             return;
         }
-        let insets = recipe.layout.insets;
+        let insets = look.layout(rd, Part::HINT).insets;
         let center_x = insets.left + 0.5 * (size.width - insets.left - insets.right).max(0.0);
         let center_y = insets.top + 0.5 * (size.height - insets.top - insets.bottom).max(0.0);
         hint.source.paint_source(

@@ -326,6 +326,9 @@ fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_wa
 /// the gate does: warm, a feel or scheme switch and its frame, and the
 /// builder's re-run over 10,000 equal leaves, allocate nothing. Each frame
 /// asserts its own visits, so a run that completes did each frame's work.
+/// A declared part's paint, styled through its catalog's look or lent its
+/// fallback's row, costs at most 1.00 % more frame-thread instructions
+/// than the kernel key's in the same run.
 #[test]
 fn the_widgets_workloads_allocate_nothing_once_warm() {
     let exe = env!("CARGO_BIN_EXE_kui-render-bench");
@@ -365,6 +368,24 @@ fn the_widgets_workloads_allocate_nothing_once_warm() {
             (run.span_process_instructions, run.span_thread_instructions),
             (0, 0),
             "{run:?}"
+        );
+    }
+    // Equal frame counts (above), so the totals compare as per-frame costs.
+    let instructions = |name: &str| {
+        runs.iter()
+            .find(|run| run.workload == name)
+            .map(|run| run.thread_instructions)
+            .unwrap()
+    };
+    let key = instructions("widgets/declared_part_paint_1k");
+    for arm in [
+        "widgets/declared_part_paint_1k_styled",
+        "widgets/declared_part_paint_1k_lent",
+    ] {
+        let cost = instructions(arm);
+        assert!(
+            cost * 100 <= key * 101,
+            "{arm}: {cost} frame-thread instructions, more than 1.00 % over KEY's {key}"
         );
     }
 }

@@ -1111,13 +1111,16 @@ fn assert_fits(feel: &Feel) {
 /// # Panics
 ///
 /// When two different catalogs share an id (catalog 0's included): a
-/// part's cells would be another's.
+/// part's cells would be another's. Two of one name under one id are most
+/// likely one catalog declared as a `const`, whose every use is a copy at
+/// its own address; the message says so.
 fn register(catalogs: &[&'static Catalog]) -> Arc<[&'static Catalog]> {
     let mut list: Vec<&'static Catalog> = Vec::with_capacity(catalogs.len() + 1);
     list.push(&WIDGETS);
     for &catalog in catalogs {
         match list.iter().find(|have| have.id() == catalog.id()) {
             Some(have) if std::ptr::eq(*have, catalog) => {}
+            Some(have) if have.name() == catalog.name() => const_catalog(catalog),
             Some(have) => panic!(
                 "catalogs {:?} and {:?} share id 0x{:02X}: one owner per catalog id",
                 have.name(),
@@ -1130,6 +1133,19 @@ fn register(catalogs: &[&'static Catalog]) -> Arc<[&'static Catalog]> {
     list.into()
 }
 
+/// Stops on a catalog met at two addresses under one id and one name.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn const_catalog(catalog: &Catalog) -> ! {
+    panic!(
+        "catalog {:?} (0x{:02X}) is met at two addresses: declare the catalog as a `static`, not \
+         a `const` (a window tells catalogs apart by address)",
+        catalog.name(),
+        catalog.id().get()
+    )
+}
+
 /// Stops on a feel that lacks a required part of a registered catalog
 /// other than 0 (catalog 0's is [`Feel::fits`]'s), or holds a look whose
 /// catalog is not the registered catalog of that id.
@@ -1137,6 +1153,9 @@ fn assert_covers(feel: &Feel, catalogs: &[&'static Catalog]) {
     for look in feel.catalog_looks() {
         let theirs = look.catalog();
         if let Some(ours) = catalogs.iter().find(|c| c.id() == theirs.id()) {
+            if !std::ptr::eq(*ours, theirs) && ours.name() == theirs.name() {
+                const_catalog(theirs);
+            }
             assert!(
                 std::ptr::eq(*ours, theirs),
                 "the feel {:?} styles catalog {:?} (0x{:02X}), but the window registers catalog \

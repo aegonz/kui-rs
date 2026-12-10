@@ -768,7 +768,11 @@ pub struct Recipe {
     pub seam_w: f32,
     /// What each state draws, by [`State`].
     pub states: [StateLook; STATES],
-    /// Its room, shared by the part's finishes.
+    /// The room of the part whose row this recipe is, shared by its
+    /// finishes. A lent recipe is its fallback's, so it carries the
+    /// fallback's room, not the borrowing part's: widget bodies read a
+    /// part's room from the look ([`Look::layout`](crate::Look::layout),
+    /// [`Feel::layout`]) in every lane, never from `recipe.layout`.
     pub layout: &'static Layout,
     /// What a press does.
     pub press: Press,

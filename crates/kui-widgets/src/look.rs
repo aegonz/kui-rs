@@ -176,6 +176,16 @@ thread_local! {
     /// Tests: take the release branch of an unregistered read in a debug
     /// build.
     pub(crate) static RELEASE_UNREGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: this thread's count of [`unregistered_reads`], which other
+    /// tests' threads cannot move.
+    pub(crate) static UNREGISTERED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one unregistered or sealed stand-in read.
+fn count_unregistered() {
+    UNREGISTERED_READS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    UNREGISTERED_HERE.set(UNREGISTERED_HERE.get() + 1);
 }
 
 /// Whether an unregistered read stops (a debug build) or draws a stand-in.
@@ -199,7 +209,7 @@ fn unregistered(part: Part) {
          (or a registered catalog of another owner holds that id): add it with `App::catalog` \
          (or `Theme::install_with`)"
     );
-    UNREGISTERED_READS.fetch_add(1, Ordering::Relaxed);
+    count_unregistered();
     if !UNREGISTERED_LOGGED.swap(true, Ordering::Relaxed) {
         eprintln!(
             "kui-widgets: part {part:?} of catalog 0x{catalog:02X} is drawn, but its catalog is \
@@ -452,7 +462,7 @@ fn sealed_stand_in(feel: &'static Feel, part: Part) {
          Feel::with_catalog",
         feel.name
     );
-    UNREGISTERED_READS.fetch_add(1, Ordering::Relaxed);
+    count_unregistered();
     if !SEALED_LOGGED.swap(true, Ordering::Relaxed) {
         eprintln!(
             "kui-widgets: sealed feel {:?} has no row for required part {part:?}; it draws a \
