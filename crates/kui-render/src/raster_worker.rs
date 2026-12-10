@@ -14,7 +14,8 @@
 //! - **Two queues.** First uses (a window's slot assigned to a key with
 //!   no raster) come before prewarm ([`DeviceShared::prewarm_glyphs`]).
 //!   The worker takes up to [`CHUNK`] first uses a time, or, with none
-//!   queued, a few prewarm keys, so a first use waits for few rasters. A
+//!   queued, a few prewarm keys, so a first use waits for few rasters
+//!   (from trusted faces: a hostile colour face's are slow, F-783). A
 //!   first use no slot wants any more by the time the worker reaches it
 //!   goes behind prewarm, and no window waits on it.
 //! - **A raster** goes from the source into the worker's own scratch,
@@ -50,6 +51,17 @@ use crate::atlas::{GlyphRaster, GlyphUnplaced, GlyphWaiter};
 
 /// The most keys the worker rasters between two looks at its queues, and
 /// between two rounds of waker calls.
+///
+/// A stated limit (F-783): a chunk has no time budget, so it lasts as long
+/// as its keys take. A colour bitmap's PNG at kui-text's length cap takes
+/// about 150 ms to decode, at each size it is drawn at, so a hostile face
+/// (a label of 32 such glyphs) holds the worker about 4.8 s: a frame waits
+/// only its window's first-use wait (250 µs by default), so the windows
+/// owed a wake for the chunk show those glyphs blank until it ends, and
+/// every key queued behind it waits too. It clears itself, and the frame thread pays nothing. Faces KUI
+/// does not trust (`SystemFonts::All`, user-installed faces, a third-party
+/// colour font) wait on F-783's per-chunk time budget and per-face
+/// failure budget.
 pub const CHUNK: usize = 32;
 
 /// The bytes the worker keeps between glyphs in its raster scratch

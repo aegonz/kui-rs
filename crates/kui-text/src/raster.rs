@@ -183,11 +183,12 @@ fn box_of(placement: swash::zeno::Placement) -> Option<[i32; 4]> {
     })
 }
 
-/// A colour glyph KUI could not draw (an sbix record of a type it does not
-/// read, a `dupe` or `flip` past one level, a CBDT record or index
-/// subtable it does not read, a PNG that does not decode to its header's
-/// size, a raw bitmap shorter than its size): counted by the raster
-/// thread, drawn as nothing.
+/// A colour glyph KUI could not draw, as [`crate::RasterError::ColorFailed`]
+/// lists (an sbix record of a type it does not read, a `dupe` or `flip`
+/// past one level, a CBDT record or index subtable it does not read, a
+/// record past its table or shorter than its bitmap, a side past
+/// [`MAX_SIDE`](crate::color_glyph::MAX_SIDE), a PNG past its length cap or that does not decode to its
+/// header's size): counted by the raster thread, drawn as nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ColorFailed;
 
@@ -878,7 +879,10 @@ impl GlyphRasterizer {
         }
         let mut scaler = scaler_for(&mut self.context, font, &key);
         if class == ColorClass::Outline {
-            // The box only: drawn, not straightened.
+            // The box only: drawn, not straightened. The image drawn into
+            // keeps at most what `rasterize` keeps (a COLR glyph measured at
+            // a hero size would hold its RGBA for the engine's life).
+            give_back(&mut self.image.0.data);
             return if render(&mut scaler, &key, &mut self.image) {
                 box_of(self.image.0.placement)
             } else {

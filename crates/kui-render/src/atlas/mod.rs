@@ -105,7 +105,10 @@ const PREWARM_BATCH: usize = 256;
 
 /// The most prewarm keys the worker rasters between two looks at the
 /// first-use queue: a first use queued meanwhile waits for these at most
-/// (a few rasters, well inside a window's first-use wait).
+/// (a few rasters, well inside a window's first-use wait, from trusted
+/// faces). A stated limit (F-783): four PNGs at kui-text's length cap
+/// from a hostile colour face take about 600 ms, as
+/// [`crate::raster_worker::CHUNK`] says.
 const PREWARM_CHUNK: usize = 4;
 
 /// The most queued ids the worker looks at under one take of the atlas

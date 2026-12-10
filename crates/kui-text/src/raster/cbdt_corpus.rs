@@ -19,9 +19,11 @@
 //! (`a_face_with_no_long_metrics_draws`,
 //! `the_bitmap_advance_is_read_fonts`); vertical small metrics' own
 //! bearings (the differential); no give-back
-//! (`a_large_colour_glyph_s_buffers_are_given_back`). A ppem-0 strike
-//! held, the walk unbudgeted, and the source guard's two copies fail
-//! `cbdt_tests` and `tests/colour_bitmap_guard.rs`.
+//! (`a_large_colour_glyph_s_buffers_are_given_back`); a ppem-0 strike
+//! held (`a_cbdt_strike_of_ppem_0_holds_nothing`, since an outline case
+//! requires no strike, and `cbdt_tests`). The walk unbudgeted and the
+//! source guard's copies fail `cbdt_tests` and
+//! `tests/colour_bitmap_guard.rs`.
 
 use swash::FontRef;
 use swash::scale::StrikeWith;
@@ -869,8 +871,9 @@ fn bits(format: u16, [w, h]: [u8; 2], depth: u8) -> Vec<u8> {
 /// depths 1, 4 and 8), KUI's reader and decode give swash's size,
 /// placement and pixels exactly. (2-bit coverage, sizes of 0, and index
 /// formats 4 and 5 are hand-computed in the corpus instead: swash's
-/// 2-bit shifts are wrong, its 0-wide unpack panics, and its index format
-/// 4 search does not end.)
+/// 2-bit shifts are wrong, its 0-wide unpack panics, its index format 4
+/// search does not end, and it reads no format 5. Where index formats 1,
+/// 2, 3 and 5 put a record is read-fonts' oracle's, in `cbdt_tests`.)
 #[test]
 fn kui_decodes_cbdt_as_swash_does() {
     let png = rgba8(5, 3, tile);
@@ -1098,6 +1101,33 @@ fn a_large_colour_glyph_s_buffers_are_given_back() {
         out.0.data.capacity()
     );
     assert_eq!(out.size(), [4, 3]);
+}
+
+/// `ink_box` measures a colour outline (a COLR glyph) by drawing it into
+/// the rasterizer's own image, and gives that image back first, as
+/// `rasterize` does: measured at 1000 px, then at 20 px, the image keeps
+/// at most [`KEEP_IMAGE_BYTES`].
+#[test]
+fn a_colour_outline_s_box_gives_its_image_back() {
+    let (shaped, font) = shaped_face(super::color_tests::tuffy_with_colr());
+    let [tag, word, ..] = shaped.to_bits();
+    let key = |size: f32| {
+        let mut key = shaped.cache_key(font.0.id());
+        key.font_size_bits = size.to_bits();
+        crate::GlyphKey::of(tag, (word >> 16) as u16, &key)
+    };
+    let mut rasterizer = GlyphRasterizer::new();
+    assert!(rasterizer.ink_box(&font, key(1000.0)).is_some());
+    assert!(
+        rasterizer.image.0.data.capacity() > KEEP_IMAGE_BYTES,
+        "a hero size grows it"
+    );
+    assert!(rasterizer.ink_box(&font, key(20.0)).is_some());
+    assert!(
+        rasterizer.image.0.data.capacity() <= KEEP_IMAGE_BYTES,
+        "{}",
+        rasterizer.image.0.data.capacity()
+    );
 }
 
 /// `file`'s `A` shaped at 20 px in a library of the bundled faces and

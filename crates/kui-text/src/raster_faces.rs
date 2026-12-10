@@ -19,9 +19,13 @@ pub enum RasterError {
     /// The face is in the table but its font did not open (a font file
     /// gone or unreadable since the library was built).
     FaceFailed,
-    /// A colour glyph KUI cannot draw: an sbix record of a graphic type it
-    /// does not read, a `dupe` or `flip` past one level, or an image that
-    /// does not decode to its header's size.
+    /// A colour bitmap glyph KUI cannot draw, counted and drawn as
+    /// nothing: an sbix or CBDT record it does not read (an sbix graphic
+    /// type, a `dupe` or `flip` past one level, an index subtable or image
+    /// format KUI does not read, a raw 32-bit CBDT bitmap), a record that
+    /// runs past its table or holds fewer bytes than its bitmap, an image
+    /// whose side is past 1024 px, a PNG longer than its size allows (at
+    /// most 1 MiB), or a PNG that does not decode to its header's size.
     ColorFailed,
 }
 
@@ -119,7 +123,9 @@ impl RasterFaces {
     /// whole-pixel position ([`crate::GlyphRun::located`]) plus
     /// [`RasterImage::offset`].
     ///
-    /// A colour glyph comes out RGBA ([`RasterImage::is_color`]).
+    /// A colour glyph comes out RGBA ([`RasterImage::is_color`]), except
+    /// one from a CBDT strike of 1 to 8 bits a pixel, which comes out as
+    /// coverage, as an outline does.
     ///
     /// # Errors
     ///

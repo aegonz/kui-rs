@@ -518,8 +518,9 @@ pub(super) fn small_image(format: u16, w: u8, h: u8, data: &[u8]) -> Vec<u8> {
 /// rasterizer: an 8-bit strike's raw bitmap draws as coverage, as swash
 /// drew it before KUI's path, at its size and at half; a 32-bit strike's
 /// PNG draws in colour; a raw bitmap in a 32-bit strike and a PNG in an
-/// 8-bit one fail, counted, with no box. A PNG past [`MAX_SIDE`] fails
-/// after its decode even where its box would be drawable.
+/// 8-bit one fail, counted, with no box. A PNG past [`MAX_SIDE`] is
+/// refused at its header, before any decode, even where its box would be
+/// drawable.
 #[test]
 fn a_cbdt_face_draws_through_the_rasterizer() {
     let ramp: Vec<u8> = [0, 85, 170, 255].repeat(4);
