@@ -2719,13 +2719,10 @@ impl PaintCx<'_> {
         align: Align2,
         paint: Paint,
     ) -> bool {
-        if let Some(wt) = self.text.as_deref()
-            && wt.drawn_apart(style)
-        {
+        if let Some(numeric) = self.text.as_deref().and_then(|wt| wt.apart(style)) {
             // The pre-filter passes numeric and decorated styles; the
             // numeric bit tells them apart, so a decorated style that is
             // not numeric goes straight to its lines (F-738 R2).
-            let numeric = wt.maybe_numeric(style);
             if numeric {
                 match self.try_emit_numeric::<false>(
                     at,

@@ -327,10 +327,10 @@ fn every_text_of_a_many_text_node_is_struck() {
     assert_eq!(lines.len(), 5, "one strike a text");
 }
 
-/// Paint's pre-filter passes numeric and decorated styles; its second
-/// word, Measure's, passes numeric ones only, so a decorated style that is
-/// not numeric tries no numeric table: in the first word's 64 styles and
-/// past them.
+/// Paint's pre-filter passes numeric and decorated styles and carries the
+/// numeric bit; Measure's word passes numeric ones only, so a decorated
+/// style that is not numeric tries no numeric table: in the first word's
+/// 64 styles and past them, where one cold call reads both bits.
 #[test]
 fn the_numeric_word_leaves_decorated_styles_out() {
     let numeric = plex(14.0).max_lines(1).shaping(TextShaping::Numeric);
@@ -348,9 +348,16 @@ fn the_numeric_word_leaves_decorated_styles_out() {
         let (phases, ids) = window(&styles, 1.0);
         for (at, &(_, apart, numeric)) in cases.iter().enumerate() {
             let id = ids[filler + at];
-            assert_eq!(phases.style_drawn_apart(id), apart, "{filler} + {at}");
+            assert_eq!(
+                phases.style_apart(id),
+                apart.then_some(numeric),
+                "{filler} + {at}"
+            );
             assert_eq!(phases.style_maybe_numeric(id), numeric, "{filler} + {at}");
         }
+        // An id past every style is drawn apart and tried as numeric.
+        let unknown = StyleId::at(u16::try_from(filler + 200).unwrap());
+        assert_eq!(phases.style_apart(unknown), Some(true), "{filler}: unknown");
     }
 }
 

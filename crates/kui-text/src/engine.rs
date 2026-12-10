@@ -791,19 +791,21 @@ impl TextEngine {
     }
 
     /// Work out the geometry of every declared style that draws a
-    /// decoration ([`Self::prepared`]): start-up work, so their first
-    /// decorated paint reads a table (design note 1.13b §3.2 item 2). The
-    /// table is sized to the declared styles at the first decorated one: a
-    /// window with none keeps no table. Not counted as misses.
+    /// decoration, the table sized to the declared styles
+    /// ([`Self::prepared`]): start-up work, so their first decorated paint
+    /// reads a table (design note 1.13b §3.2 item 2), and the decoration
+    /// verb's first use in any declared style, decorated or not, fills a
+    /// slot and grows nothing in a frame (32 bytes a declared style). Not
+    /// counted as misses.
     pub(crate) fn prewarm_decorations(&mut self) {
         let declared = self.declared as usize;
+        if self.geometry.len() < declared {
+            self.geometry.resize(declared, None);
+        }
         for index in 0..declared {
             let style = self.styles[index].style;
             if style.decoration == TextDecoration::NONE {
                 continue;
-            }
-            if self.geometry.len() < declared {
-                self.geometry.resize(declared, None);
             }
             if self.geometry[index].is_none() {
                 self.geometry[index] =
