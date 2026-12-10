@@ -66,8 +66,9 @@ fn nothing_allocates() {
     );
 }
 
-/// §6.1's memory row: what each fixture's `Locale` keeps on the heap once
-/// made (the bytes it allocated less those it freed) is within 24 KB.
+/// §6.1's memory row: each fixture's `Locale` (its own bytes and what it
+/// keeps on the heap once made: the bytes it allocated less those it
+/// freed) is within 24 KB.
 #[test]
 fn a_locale_keeps_at_most_24_kb() {
     const BOUND: u64 = 24 * 1024;
@@ -77,7 +78,7 @@ fn a_locale_keeps_at_most_24_kb() {
         let start = Snapshot::now();
         let locale = std::hint::black_box(Locale::from_raw(&raw).0);
         let counts = Snapshot::now().since(start).region(0);
-        let kept = counts.alloc_bytes - counts.dealloc_bytes;
+        let kept = counts.alloc_bytes - counts.dealloc_bytes + size_of::<Locale>() as u64;
         drop(locale);
         println!("{id}: {kept} bytes kept");
         assert!(kept <= BOUND, "{id}: {kept} bytes past {BOUND}");
