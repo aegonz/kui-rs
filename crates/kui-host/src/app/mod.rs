@@ -31,6 +31,8 @@ mod host_worker;
 pub mod ime_overlay;
 pub mod ime_slot;
 mod job_queue;
+#[cfg(target_os = "macos")]
+pub mod locale_source;
 #[cfg(any(test, feature = "testing"))]
 mod memory_keychain;
 pub mod menu;

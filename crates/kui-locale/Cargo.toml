@@ -3,7 +3,7 @@ name = "kui-locale"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "KUI's numbers in the user's locale: the exact decimal every amount is held in, std only"
+description = "KUI's numbers in the user's locale: the exact decimal every amount is held in and the OS's locale facts, std only"
 license.workspace = true
 repository.workspace = true
 keywords = ["gui", "locale", "decimal", "kui"]
@@ -17,3 +17,13 @@ workspace = true
 # `tests/dependency_gate.rs` holds this crate to the leaf rule (`LEAVES`: no
 # KUI crate) and its direct dependencies to an empty list (`LEAF_DIRECT`).
 [dependencies]
+
+[features]
+# The captured fixtures (`testing`, `testing/*.facts`): eleven locales' raw
+# facts and the OS's output for the sample set, for other crates' tests and
+# kui-host's capture tool. Only dev-dependencies turn it on.
+testing = []
+
+[dev-dependencies]
+# This crate's own tests read the fixtures too.
+kui-locale = { path = ".", features = ["testing"] }
