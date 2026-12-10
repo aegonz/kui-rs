@@ -182,10 +182,15 @@ pub type RunWorker = Box<dyn Fn(HostJob) + Send + Sync>;
 /// executor's state is held while a job runs.
 ///
 /// **Re-entry.** A job may run a nested AppKit loop, in which the source's
-/// callback can run again. That nested pass only sets `again` and
-/// returns; it never signals (a signal would fire on every turn of the
-/// nested loop and hold the main thread busy). The outer pass runs again
-/// while `again` is set.
+/// callback can run again. That nested pass sets `again`, makes the
+/// worker's thread when a frame-path request owes it (F-749), and
+/// returns; it runs no job, delivers no app event and never signals (a
+/// signal would fire on every turn of the nested loop and hold the main
+/// thread busy). The outer pass runs again while `again` is set. If the
+/// OS refuses that thread, the worker jobs queued answer `Unsupported`
+/// there, inside the nested loop, running their reply sinks: a job that
+/// runs a nested loop must not hold a lock or a borrow that a reply sink
+/// takes.
 ///
 /// **No request hangs.** A job that panics, or whose window's owed calls
 /// panic before it runs, answers `Lost` (its drop) and is logged; the pass
@@ -207,7 +212,8 @@ pub struct ProcessExecutor {
     app_events: AppEvents,
     windows: RefCell<Vec<Rc<dyn MainWindow>>>,
     run: RunMain,
-    /// A pass is running (a callback inside it only sets `again`).
+    /// A pass is running (a callback inside it sets `again` and makes an
+    /// owed worker thread; see Re-entry).
     draining: Cell<bool>,
     /// A callback ran during the pass: run the pass again.
     again: Cell<bool>,
@@ -397,8 +403,9 @@ impl ProcessExecutor {
     /// app events waiting, to the owner's sink; all of it again while a
     /// nested callback asked. A nested callback (a job's nested AppKit
     /// loop: a menu, a modal) makes the worker's thread too when a
-    /// frame-path request owes it (one load when none does), so that
-    /// request does not wait out the nested loop (F-749). A queue whose
+    /// frame-path request owes it (one load once the thread exists, two
+    /// before; the queue's lock once if a cancel left the latch set), so
+    /// that request does not wait out the nested loop (F-749). A queue whose
     /// latch is clear costs one load. Allocates nothing (but the one time
     /// it makes the worker's thread).
     ///
@@ -413,8 +420,10 @@ impl ProcessExecutor {
         if self.draining.replace(true) {
             // A nested loop inside a job: never signal; the outer pass
             // loops. A frame-path worker request's thread is made now, not
-            // when the nested loop ends; it runs no job and sends no
-            // signal.
+            // when the nested loop ends; it runs no job, delivers no app
+            // event and sends no signal. (If the OS refuses the thread,
+            // the worker jobs queued answer `Unsupported` here, running
+            // their sinks.)
             self.again.set(true);
             self.seam.worker.make_owed_thread();
             return;
@@ -423,8 +432,8 @@ impl ProcessExecutor {
         loop {
             self.again.set(false);
             // A frame-path push's worker thread, made here, off every
-            // frame; in each round, as a nested callback may have taken
-            // its signal.
+            // frame, in each round (a nested callback makes it as well,
+            // F-749).
             self.seam.worker.make_owed_thread();
             let mut at = 0;
             while let Some(window) = self.window_at(at) {
