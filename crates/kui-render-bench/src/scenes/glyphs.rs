@@ -343,9 +343,12 @@ impl GlyphLabels {
     }
 }
 
+/// The glyph scenes' family: the labels, mixed labels and emoji labels.
+pub const FAMILY: &str = "glyphs";
+
 impl SceneGrid for GlyphLabels {
     fn family(&self) -> &'static str {
-        "glyphs"
+        FAMILY
     }
 
     fn size_name(&self) -> &'static str {
@@ -505,7 +508,7 @@ impl MixedLabels {
 
 impl SceneGrid for MixedLabels {
     fn family(&self) -> &'static str {
-        "glyphs"
+        FAMILY
     }
 
     fn size_name(&self) -> &'static str {
@@ -695,7 +698,7 @@ impl EmojiLabels {
 
 impl SceneGrid for EmojiLabels {
     fn family(&self) -> &'static str {
-        "glyphs"
+        FAMILY
     }
 
     fn size_name(&self) -> &'static str {

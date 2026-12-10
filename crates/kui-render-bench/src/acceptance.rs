@@ -19,10 +19,10 @@ use kui_render::{
 
 use crate::counters::Snapshot as AllocSnapshot;
 use crate::scenes::board::CellBoard;
-use crate::scenes::glyphs::{EmojiLabels, GlyphLabels, GlyphStyle, MixedLabels};
-use crate::scenes::keys::{KeyScene, KeyStep};
-use crate::scenes::lines::LineGrid;
-use crate::scenes::list::{FLUSH_FAMILY, ListRows, ListScene, ListSize, ListStyle};
+use crate::scenes::glyphs::{EmojiLabels, FAMILY as GLYPHS, GlyphLabels, GlyphStyle, MixedLabels};
+use crate::scenes::keys::{FAMILY as KEYS, KeyScene, KeyStep};
+use crate::scenes::lines::{FAMILY as LINES, LineGrid};
+use crate::scenes::list::{FAMILY as LIST, FLUSH_FAMILY, ListRows, ListScene, ListSize, ListStyle};
 use crate::scenes::quads::{self, GridSize, Phase, QuadGrid, QuadStyle};
 use crate::scenes::{MakeGrid, SceneGrid};
 
@@ -802,7 +802,7 @@ fn load_average() -> Option<f64> {
 }
 
 /// The binary's `acceptance` subcommand; returns its exit code, 2 without
-/// an adapter.
+/// an adapter, 1 for a `--family` no scene has (before it opens a device).
 ///
 /// It runs every scene and phase paced (sleeping, then spinning) and back
 /// to back, one line each on stdout. `--frames=N` sets the measured frames
@@ -826,6 +826,12 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
         } else if let Some(value) = arg.strip_prefix("--family=") {
             family = Some(value.to_owned());
         }
+    }
+    if let Some(name) = family.as_deref()
+        && !known_family(name)
+    {
+        eprintln!("kui-render-bench acceptance: no scene is of family {name:?}");
+        return 1;
     }
     let shared = match DeviceShared::new(&DeviceOptions::from_env()) {
         Ok(shared) => shared,
@@ -912,8 +918,16 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
     0
 }
 
+/// Whether `--family=NAME` names a family [`main`] runs: `damage`, or a
+/// family of [`scenes`].
+fn known_family(name: &str) -> bool {
+    name == DAMAGE || scenes().iter().any(|&(listed, _)| listed == name)
+}
+
 /// Each scene beside its family, so a filtered run builds only the scenes
-/// it measures (the key boards take a while to build).
+/// it measures (the key boards take a while to build). Each name is its
+/// scene's own `family()` (the test
+/// `each_listed_scene_is_of_its_listed_family`).
 fn scenes() -> [(&'static str, MakeGrid); 23] {
     let scenes: [(&'static str, MakeGrid); 23] = [
         (QuadStyle::Flat.name(), || {
@@ -962,16 +976,6 @@ fn scenes() -> [(&'static str, MakeGrid); 23] {
     ];
     scenes
 }
-
-/// The line grid's family.
-const LINES: &str = "lines";
-
-/// The glyph scenes' family.
-const GLYPHS: &str = "glyphs";
-
-/// The key board scenes' family (F-580): hovered, pressed, and the plain
-/// hover control, at 1,000 and 10,000 keys, drawn with `render`.
-const KEYS: &str = "keys";
 
 /// The glyph scenes' summary: per phase, the GPU p50 of the labels drawn
 /// as glyphs and as their quads, on the root row (the normal path) and on
@@ -1058,9 +1062,6 @@ fn flush_summary(reports: &[PhaseReport]) {
         }
     }
 }
-
-/// The list scene's family.
-const LIST: &str = "ui/list";
 
 /// The damage family's name (`--family=damage`).
 const DAMAGE: &str = "damage";
@@ -1420,4 +1421,47 @@ fn resident_kb() -> Option<u64> {
         .output()
         .ok()?;
     String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each entry of the scenes table is of the family it is listed under,
+    /// so a `--family` run, which filters on the table before it builds a
+    /// scene, runs every scene of that family (F-774). Builds each scene on
+    /// the CPU; no device.
+    #[test]
+    fn each_listed_scene_is_of_its_listed_family() {
+        for (name, grid) in scenes() {
+            let grid = grid();
+            assert_eq!(
+                grid.family(),
+                name,
+                "scene {} is listed under the wrong family",
+                grid.size_name()
+            );
+        }
+    }
+
+    /// `--family` takes every listed family and `damage`, and refuses a
+    /// name no scene has (the run would build nothing and exit 0).
+    #[test]
+    fn an_unlisted_family_is_refused() {
+        for name in [
+            QuadStyle::Flat.name(),
+            QuadStyle::Rounded.name(),
+            LINES,
+            GLYPHS,
+            LIST,
+            FLUSH_FAMILY,
+            KEYS,
+            DAMAGE,
+        ] {
+            assert!(known_family(name), "{name} is a family");
+        }
+        for name in ["", "line", "ui/lists", "list", "glyph"] {
+            assert!(!known_family(name), "{name:?} is no family");
+        }
+    }
 }

@@ -90,9 +90,12 @@ impl Default for FeelSwitch {
     }
 }
 
+/// The widget scenes' family.
+pub const FAMILY: &str = "widgets";
+
 impl SceneGrid for FeelSwitch {
     fn family(&self) -> &'static str {
-        "widgets"
+        FAMILY
     }
 
     fn size_name(&self) -> &'static str {
@@ -154,7 +157,7 @@ impl ScrollKeys {
 
 impl SceneGrid for ScrollKeys {
     fn family(&self) -> &'static str {
-        "widgets"
+        FAMILY
     }
 
     fn size_name(&self) -> &'static str {
