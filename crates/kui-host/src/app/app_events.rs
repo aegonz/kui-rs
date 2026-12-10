@@ -1124,6 +1124,145 @@ mod tests {
         assert!((1..=SENT).contains(&wakes.count()), "{}", wakes.count());
     }
 
+    /// What the route logs: each warning once, and never a URL. (macOS
+    /// only: the log capture is the macOS `ns_string` module's.)
+    #[cfg(target_os = "macos")]
+    mod logging {
+        use super::*;
+
+        /// A token no log line may carry: every URL in the logging tests holds
+        /// it, as a sign-in callback's `code` would.
+        const SENTINEL: &str = "SENTINEL-c0de-5ec7e7";
+
+        fn secret_url(n: usize) -> AppEvent {
+            AppEvent::OpenUrl(format!("kuiproof://signed-in?code={SENTINEL}&n={n}"))
+        }
+
+        /// `run` twice, on the sink's record it is given: its lines at WARN;
+        /// then its lines at every level, and what the sink received then.
+        ///
+        /// It runs once before, with nothing capturing. tracing caches each
+        /// log line's interest, and a line another test reaches first, with
+        /// no subscriber, while a capture's subscriber is being made can keep
+        /// "never" and be skipped. Once this thread has registered every
+        /// line `run` reaches, making the capture's subscriber recomputes
+        /// them all.
+        fn logged_twice(run: fn(&Seen)) -> (Vec<String>, Vec<String>, Vec<AppEvent>) {
+            use crate::ns_string::testing::logged;
+            run(&Seen::default());
+            let warned = logged(tracing::Level::WARN, || run(&Seen::default()));
+            let seen = Seen::default();
+            let all = logged(tracing::Level::TRACE, || run(&seen));
+            let seen = seen.borrow().clone();
+            (warned, all, seen)
+        }
+
+        /// Whether `lines` hold exactly the messages `expected`, in order.
+        fn messages(lines: &[String], expected: &[&str]) -> bool {
+            lines.len() == expected.len()
+                && lines
+                    .iter()
+                    .zip(expected)
+                    .all(|(line, message)| line.contains(message))
+        }
+
+        /// An owner with no handler: the bound warns once (5 dropped), the
+        /// over-limit URL once, `ready` once for the launch's events, the first
+        /// event refused after it once (the rest at debug), and the first after
+        /// the exit began once (the rest at debug): five warnings. No line, at
+        /// any level, carries a URL.
+        #[test]
+        fn the_route_warns_once_each_and_never_logs_a_url() {
+            let (warned, all, _) = logged_twice(|_| {
+                let (events, _) = route();
+                for n in 0..EVENT_BOUND + 5 {
+                    events.route().push(secret_url(n));
+                }
+                let over = format!("kuiproof://{SENTINEL}/{}", "a".repeat(MAX_URL_BYTES));
+                events.route().push(AppEvent::OpenUrl(over));
+                events.ready(None);
+                for n in 0..3 {
+                    events.route().push(secret_url(100 + n));
+                }
+                events.close();
+                for n in 0..3 {
+                    events.route().push(secret_url(200 + n));
+                }
+            });
+            assert!(
+                messages(
+                    &warned,
+                    &[
+                        "app events past the bound are dropped",
+                        "an app event's URL is over the limit",
+                        "the app takes no app events (no `on_app_event` handler by the end",
+                        "an app event dropped: the app takes no app events",
+                        "an app event arrived after the exit began",
+                    ]
+                ),
+                "{warned:#?}"
+            );
+            assert!(
+                warned[2].contains(&format!("held={EVENT_BOUND}")),
+                "{warned:#?}"
+            );
+            assert!(warned[2].contains("dropped=5"), "{warned:#?}");
+            assert_eq!(
+                all.len(),
+                warned.len() + 4,
+                "two debug lines each: {all:#?}"
+            );
+            assert!(all.iter().all(|line| !line.contains(SENTINEL)), "{all:#?}");
+        }
+
+        /// An owner with a handler: the bound warns once per run (a second
+        /// overflow after a pass is silent), the exit's waiting events once,
+        /// and the first event after the exit began once (the second at
+        /// debug): three warnings. The sink got the URLs whole, so the token
+        /// the logs lack was there to log.
+        #[test]
+        fn a_taking_owner_warns_once_each_and_never_logs_a_url() {
+            let (warned, all, seen) = logged_twice(|seen| {
+                let (events, _) = route();
+                events.ready(Some(sink(seen)));
+                for n in 0..EVENT_BOUND + 2 {
+                    events.route().push(secret_url(n));
+                }
+                events.pump();
+                for n in 0..EVENT_BOUND + 2 {
+                    events.route().push(secret_url(100 + n));
+                }
+                events.close();
+                for n in 0..2 {
+                    events.route().push(secret_url(200 + n));
+                }
+            });
+            assert!(
+                messages(
+                    &warned,
+                    &[
+                        "app events past the bound are dropped",
+                        "app events not yet delivered when the exit began",
+                        "an app event arrived after the exit began",
+                    ]
+                ),
+                "{warned:#?}"
+            );
+            assert!(
+                warned[1].contains(&format!("waiting={EVENT_BOUND}")),
+                "{warned:#?}"
+            );
+            assert_eq!(all.len(), warned.len() + 1, "one debug line: {all:#?}");
+            assert!(all.iter().all(|line| !line.contains(SENTINEL)), "{all:#?}");
+            assert_eq!(seen.len(), EVENT_BOUND);
+            assert!(
+                seen.iter()
+                    .all(|event| matches!(event, AppEvent::OpenUrl(url) if url.contains(SENTINEL))),
+                "the control: the URLs carried the token"
+            );
+        }
+    }
+
     /// The route is shared across threads; the events cross them.
     #[test]
     fn the_route_is_send_and_sync() {
