@@ -6,8 +6,9 @@
 //! by: the part's cap, its focus ring, its shape, which finishes it tones,
 //! its own room, and the catalog-0 part it falls back to when a feel gives
 //! it no row (none for a required part). Catalog 0's specs are
-//! [`WIDGET_PARTS`], declared from one list ([`declare_parts!`]) with their
-//! [`Part`] constants; the dashboard catalog's are in [`crate::dashboard`].
+//! [`WIDGET_PARTS`], declared from one list (this crate's `declare_parts!`)
+//! with their [`Part`] constants; the dashboard catalog's are in
+//! [`crate::dashboard`].
 //!
 //! A part's id names its catalog and its index in that catalog
 //! ([`PartId`]), as a node kind does ([`kui_core::node::NodeKind`]). An app
@@ -170,7 +171,7 @@ pub struct PartSpec {
 impl PartSpec {
     /// A required box part with cap `cap` and room `room`: no ring, rows,
     /// position, refusal, tone or fallback. Its id and name are set by its
-    /// catalog's list ([`declare_parts!`], [`Self::named`]).
+    /// catalog's list (this crate's `declare_parts!`, or [`Self::named`]).
     #[must_use]
     pub const fn new(cap: u8, room: &'static Layout) -> Self {
         Self {
