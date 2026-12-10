@@ -1,23 +1,41 @@
-//! The app's menu items a window enables and checks at run time: one bit
-//! per gated item and one per checkable item of the window's bar
+//! The app's menu items a window enables, checks and retitles at run time:
+//! one bit per gated item and one per checkable item of the window's bar
 //! ([`Config::menu_bar`](super::Config::menu_bar)), by the item's place in
-//! the bar's [`CommandIndex`](kui_types::CommandIndex).
+//! the bar's [`CommandIndex`](kui_types::CommandIndex), and a title per
+//! retitled item, with Undo's and Redo's action names and enabled bits
+//! (`titles`).
 //!
-//! The words are written wherever the window's state is: a handler or a
-//! setup through the [`Lease`], a `Props` body through its [`PropsCx`], an
-//! ingest's apply through its [`Marks`]. A write that changes a bit marks
-//! the words dirty, and the window hands them to its host at the end of the
-//! step that wrote them ([`Phases::take_command_words`]): a covered or
-//! hidden window too, which builds no frame. The host's menu reads them
-//! when it opens and when it matches a chord.
+//! The words and titles are written wherever the window's state is: a
+//! handler or a setup through the [`Lease`], a `Props` body through its
+//! [`PropsCx`], an ingest's apply through its [`Marks`]. A write that
+//! changes a bit marks the words dirty, and the window hands them to its
+//! host at the end of the step that wrote them
+//! ([`Phases::take_command_words`]): a covered or hidden window too, which
+//! builds no frame. The host's menu reads them when it opens and when it
+//! matches a chord. A title that changes is handed over the same way
+//! ([`Phases::take_menu_titles`]), and the menu reads it only as it opens.
 //!
-//! The bits are per window, and the menu shows the key window's: each
-//! window sets its own.
+//! The bits and titles are per window, and the menu shows the key
+//! window's: each window sets its own.
+//!
+//! The titles live in the window's app box (`WindowApp`), one allocation
+//! made at the first title write; a window that sets none has no box. A
+//! step reads one inline byte to know whether anything in it changed, and
+//! never the box when nothing did.
 
-use kui_types::{CheckedBar, CommandId};
+#[cfg(test)]
+mod tests;
+mod titles;
 
+use kui_types::{CheckedBar, CommandId, MenuText};
+
+use self::titles::WindowApp;
 use super::cx::{Marks, PropsCx};
 use super::{Lease, Phases};
+
+/// [`CommandBits::flags`]: a run-time title or the Edit pair's enabled
+/// bits changed since the window last took them.
+const TITLES: u8 = 1;
 
 /// A window's enabled and checked words.
 #[derive(Debug)]
@@ -28,19 +46,78 @@ pub(crate) struct CommandBits {
     enabled: u64,
     /// Bit `i`: the bar's checkable item `i` is checked. None at first.
     checked: u64,
+    /// The window's app state: its run-time menu titles. Made at the first
+    /// write that needs it, kept for the window's life.
+    app: Option<Box<WindowApp>>,
+    /// The window's input serial: the hub's group key (design 1.12 §3.3,
+    /// U1a), moved once per dispatched input. Kept here, in the words'
+    /// padding, so the size of `Phases` moves once, with the titles.
+    #[expect(dead_code, reason = "the undo hub (U1a) writes and reads it")]
+    input: u32,
     /// Changed since the window last took them. Set at first, so the
     /// window's first hand-over carries them whatever ran before it.
     dirty: bool,
+    /// What the app box holds that changed since the window last took it
+    /// ([`TITLES`]), read inline, so a step that changed nothing reads no
+    /// box.
+    flags: u8,
 }
 
 impl CommandBits {
-    /// `bar`'s words: every gated item enabled, no item checked.
+    /// `bar`'s words: every gated item enabled, no item checked, no title
+    /// set.
     pub(crate) const fn new(bar: &'static CheckedBar) -> Self {
         Self {
             bar,
             enabled: u64::MAX,
             checked: 0,
+            app: None,
+            input: 0,
             dirty: true,
+            flags: 0,
+        }
+    }
+
+    fn set_title(&mut self, id: CommandId, title: &str) {
+        let entry = self.bar.index().title_entry(id);
+        debug_assert!(
+            entry.is_some(),
+            "set_command_title: {id:?} is not a retitled item of the window's Config::menu_bar"
+        );
+        if let Some(entry) = entry {
+            self.write_title(entry, MenuText::new(title));
+        }
+    }
+
+    /// Entry `entry` of the run-time titles to `text`: no box made, and no
+    /// mark, when it holds `text` already (a window with no box holds every
+    /// entry empty).
+    fn write_title(&mut self, entry: usize, text: MenuText) {
+        let held = self
+            .app
+            .as_ref()
+            .map_or(MenuText::EMPTY, |app| app.titles.text(entry));
+        if held == text {
+            return;
+        }
+        let app = self.app.get_or_insert_default();
+        if app.titles.set(entry, text) {
+            self.flags |= TITLES;
+        }
+    }
+
+    /// The Edit menu's Undo and Redo, for the window's undo history (the
+    /// hub's, U1a): each enabled with its action's name (empty for a plain
+    /// "Undo"), or greyed for `None`. The menu shows them as it opens; while
+    /// it matches a typed chord they answer yes whatever these say.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the undo hub (U1a) calls it"))]
+    pub(crate) fn set_edit_titles(&mut self, undo: Option<MenuText>, redo: Option<MenuText>) {
+        if self.app.is_none() && undo.is_none() && redo.is_none() {
+            return;
+        }
+        let app = self.app.get_or_insert_default();
+        if app.titles.set_edit(undo, redo) {
+            self.flags |= TITLES;
         }
     }
 
@@ -116,6 +193,31 @@ impl Lease<'_> {
     pub fn set_command_checked(&mut self, id: CommandId, checked: bool) {
         self.phases.marks.commands.set_checked(id, checked);
     }
+
+    /// Set the title of the app's item `id` in this window's menu bar: an
+    /// item the bar declares [`retitled`](kui_types::Item::retitled), which
+    /// shows its declared title until this is called. An empty `title`
+    /// shows the declared one again; one longer than 63 bytes is cut on a
+    /// character boundary and ends with "…" ([`MenuText::new`]). A hint
+    /// the bar declares still follows it ("Title (B)"). A `Props` body
+    /// writes it with [`PropsCx::set_command_title`], an ingest's apply
+    /// with [`Marks::set_command_title`].
+    ///
+    /// The window hands a changed title to the host at the end of the step
+    /// that wrote it, covered or hidden too, and wakes nothing: the menu
+    /// takes it as it next opens, never while it matches a typed chord. A
+    /// title equal to the one set marks nothing. The window's first title
+    /// write allocates its titles' box (about 1.2 KB), once.
+    ///
+    /// The titles are per window, and the menu shows the key window's.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when `id` is not a retitled item of the window's
+    /// bar; a release build ignores the call.
+    pub fn set_command_title(&mut self, id: CommandId, title: &str) {
+        self.phases.marks.commands.set_title(id, title);
+    }
 }
 
 /// The app's menu items, from a `Props` body: a bridge that reads what an
@@ -138,6 +240,15 @@ impl PropsCx<'_> {
     pub fn set_command_checked(&mut self, id: CommandId, checked: bool) {
         self.commands.set_checked(id, checked);
     }
+
+    /// [`Lease::set_command_title`], from a `Props` body.
+    ///
+    /// # Panics
+    ///
+    /// As [`Lease::set_command_title`].
+    pub fn set_command_title(&mut self, id: CommandId, title: &str) {
+        self.commands.set_title(id, title);
+    }
 }
 
 /// The app's menu items, from an ingest's apply: a feed's event can
@@ -159,6 +270,15 @@ impl Marks {
     /// As [`Lease::set_command_checked`].
     pub fn set_command_checked(&mut self, id: CommandId, checked: bool) {
         self.commands.set_checked(id, checked);
+    }
+
+    /// [`Lease::set_command_title`], from an ingest's apply.
+    ///
+    /// # Panics
+    ///
+    /// As [`Lease::set_command_title`].
+    pub fn set_command_title(&mut self, id: CommandId, title: &str) {
+        self.commands.set_title(id, title);
     }
 }
 
@@ -186,5 +306,27 @@ impl Phases {
     pub const fn command_words(&self) -> (u64, u64) {
         let bits = &self.marks.commands;
         (bits.enabled, bits.checked)
+    }
+
+    /// The window's run-time menu titles that changed since the last take
+    /// ([`Lease::set_command_title`]), taken: the Edit pair's enabled bits
+    /// (bit 0 Undo, bit 1 Redo), and each changed entry
+    /// ([`CommandIndex::TITLES`](kui_types::CommandIndex::TITLES)) with its
+    /// text and stamp, in entry order. `None` when nothing changed, at the
+    /// cost of one compare of an inline byte: the titles' box is not read.
+    /// The window hands them to its host at the end of each step, with no
+    /// wake.
+    pub fn take_menu_titles(
+        &mut self,
+    ) -> Option<(u8, impl Iterator<Item = (usize, MenuText, u32)> + '_)> {
+        let bits = &mut self.marks.commands;
+        if bits.flags & TITLES == 0 {
+            return None;
+        }
+        bits.flags &= !TITLES;
+        let titles = &mut bits.app.as_mut()?.titles;
+        let (edit, mask) = titles.take();
+        let titles = &*titles;
+        Some((edit, titles.entries(mask)))
     }
 }

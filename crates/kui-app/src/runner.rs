@@ -135,6 +135,7 @@ use kui_host::app::host_seam::MainWindow;
 use kui_host::app::host_seam::ProcessExecutor;
 use kui_host::app::ime_slot::{ImeWake, ime_slot};
 use kui_host::app::menu::{CommandWords, MenuBar};
+use kui_host::app::menu_titles::MenuTitles;
 use kui_host::app::quit::{QuitKind, QuitRequests};
 use kui_host::app::signals::SignalQuit;
 use kui_host::app::translate::InputTranslator;
@@ -1294,6 +1295,10 @@ struct MainText {
 impl TextHost for MainText {
     fn commands(&self) -> &CommandWords {
         self.calls.commands()
+    }
+
+    fn titles(&self) -> &MenuTitles {
+        self.calls.titles()
     }
 
     fn make_calls(&self) -> u32 {

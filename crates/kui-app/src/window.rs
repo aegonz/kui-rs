@@ -1253,13 +1253,19 @@ impl CoreWindow {
     /// ([`Phases::command_words`]), so the host's menu shows the setup's
     /// before the window's first step (a runner attaches its cell after the
     /// app's setup and before the UI thread starts), then at the end of
-    /// each step that changed them, a covered window's too. The IME mode
+    /// each step that changed them, a covered window's too. Its run-time
+    /// menu titles ([`Lease::set_command_title`]) go to the cell's
+    /// [`HostCallCell::titles`] the same way: here those the setup set,
+    /// then each step's changes, with no wake. The IME mode
     /// (whether the focus takes text) is no host call: it rides in the text
     /// client's snapshot ([`Self::with_ime_slot`]).
     #[must_use]
     pub fn with_host_calls(mut self, calls: Arc<HostCallCell>) -> Self {
         let (enabled, checked) = self.phases.command_words();
         calls.commands().publish(enabled, checked);
+        if let Some((edit, changed)) = self.phases.take_menu_titles() {
+            calls.publish_titles(edit, changed);
+        }
         self.host_calls = Some(calls);
         self
     }
@@ -1794,12 +1800,20 @@ impl CoreWindow {
     /// The window's menu words to the host's menu when a write changed
     /// them ([`Phases::take_command_words`]): one compare, then two relaxed
     /// stores. No wake: the menu reads them as it opens and as it matches a
-    /// chord. Without a host-call cell they stay with the phases.
+    /// chord. Its run-time menu titles go the same way when a write
+    /// changed them ([`Phases::take_menu_titles`]: one compare of an inline
+    /// byte; a change takes one lock and copies the changed entries,
+    /// [`HostCallCell::publish_titles`]), and the menu reads them only as
+    /// it opens. Without a host-call cell both stay with the phases.
     fn publish_commands(&mut self) {
-        if let Some(cell) = &self.host_calls
-            && let Some((enabled, checked)) = self.phases.take_command_words()
-        {
+        let Some(cell) = &self.host_calls else {
+            return;
+        };
+        if let Some((enabled, checked)) = self.phases.take_command_words() {
             cell.commands().publish(enabled, checked);
+        }
+        if let Some((edit, changed)) = self.phases.take_menu_titles() {
+            cell.publish_titles(edit, changed);
         }
     }
 

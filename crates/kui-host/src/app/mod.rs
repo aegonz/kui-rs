@@ -38,6 +38,7 @@ mod memory_keychain;
 pub mod menu;
 pub mod menu_chords;
 pub mod menu_fire;
+pub mod menu_titles;
 pub mod pace_wait;
 pub mod quit;
 pub mod rest_drawables;

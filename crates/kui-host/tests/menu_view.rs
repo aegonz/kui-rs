@@ -156,6 +156,7 @@ mod mac {
     use kui_host::app::menu::{CommandWords, ItemTag, MenuBar};
     use kui_host::app::menu_chords::{self, Mode};
     use kui_host::app::menu_fire::{self, Fire};
+    use kui_host::app::menu_titles::MenuTitles;
     use kui_host::app::quit::QuitRequests;
     use kui_host::input::{KeyNotes, KeyTime, TextFrom, TextInputEvent};
     use kui_host::window::text_view::{TextHost, TextView, TextViewRef, menu_searches};
@@ -522,6 +523,16 @@ mod mac {
     /// The window's menu words, as its UI thread publishes them.
     static WORDS: CommandWords = CommandWords::new();
 
+    /// The window's run-time menu titles: none set, with something to
+    /// undo and to redo, so the menu's own search takes Undo's and Redo's
+    /// chords at rest as the view's offer does (`tests/menu_titles.rs`
+    /// checks the titles and the history bits).
+    static TITLES: std::sync::LazyLock<MenuTitles> = std::sync::LazyLock::new(|| {
+        let titles = MenuTitles::new();
+        titles.publish(0b11, []);
+        titles
+    });
+
     /// Item `id`'s bit in the enabled word, placed by the bar.
     const fn on(id: CommandId) -> u64 {
         match BAR.index().gated_bit(id) {
@@ -685,6 +696,10 @@ mod mac {
 
         fn commands(&self) -> &CommandWords {
             &WORDS
+        }
+
+        fn titles(&self) -> &MenuTitles {
+            &TITLES
         }
     }
 

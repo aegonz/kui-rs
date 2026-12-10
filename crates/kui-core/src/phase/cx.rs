@@ -48,7 +48,7 @@ pub struct Marks {
     srcs: Vec<u32>,
     /// Where the current run began: a repeat is dropped only within it
     /// (a `u32`, so it and the flags below share the word after `srcs`,
-    /// and `Marks` is 64 bytes with the menu words).
+    /// and `Marks` is 72 bytes with the menu words).
     run: u32,
     /// The next frame runs every node's `Props` once
     /// ([`Self::request_props_pass`]).

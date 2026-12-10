@@ -165,3 +165,11 @@ harness = false
 name = "menu_view"
 harness = false
 required-features = ["testing"]
+
+# The run-time menu titles as the text view shows them at a menu open, and
+# never on a chord's path (its counts, `menu_titles::counts`, are a testing
+# hook).
+[[test]]
+name = "menu_titles"
+harness = false
+required-features = ["testing"]

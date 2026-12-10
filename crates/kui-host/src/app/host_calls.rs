@@ -37,10 +37,11 @@
 //! before it is in the take. The lock orders the calls themselves; the `queued` flag only
 //! decides whether a wake is owed.
 //!
-//! The cell also holds the window's menu words ([`HostCallCell::commands`]):
-//! not a call, but the state the window's text view reads when AppKit
-//! validates an app's item. The window stores them when they change, with
-//! no lock and no wake.
+//! The cell also holds the window's menu words ([`HostCallCell::commands`])
+//! and its run-time menu titles ([`HostCallCell::titles`]): not calls, but
+//! the state the window's text view reads when AppKit validates an item.
+//! The window stores them when they change, the words with no lock, the
+//! titles with one, and neither with a wake.
 //!
 //! **Request jobs (host-seam note §3.2, B1b).** The window's hand-off
 //! ([`HostCallCell::hand_off`]) stamps each job its app code started with
@@ -71,6 +72,7 @@ use winit::window::{CursorGrabMode, CursorIcon, Window};
 
 use crate::app::clipboard::{ClipboardError, ClipboardService};
 use crate::app::menu::CommandWords;
+use crate::app::menu_titles::MenuTitles;
 use crate::window::WindowId;
 use kui_types::Color;
 
@@ -254,6 +256,8 @@ pub struct HostCallCell {
     clipboard_taken: AtomicU32,
     /// The window's menu words ([`Self::commands`]).
     commands: CommandWords,
+    /// The window's run-time menu titles ([`Self::titles`]).
+    titles: MenuTitles,
     sink: Arc<dyn HostCallSink>,
     /// The main jobs handed off and not taken yet ([`Self::hand_off`]),
     /// with a latch of their own, as `queued` is the calls'.
@@ -277,6 +281,7 @@ impl HostCallCell {
             queued: AtomicBool::new(false),
             clipboard_taken: AtomicU32::new(0),
             commands: CommandWords::new(),
+            titles: MenuTitles::new(),
             sink,
             jobs: JobQueue::default(),
             route: None,
@@ -368,6 +373,26 @@ impl HostCallCell {
     /// text view reads them as AppKit validates an app's item.
     pub const fn commands(&self) -> &CommandWords {
         &self.commands
+    }
+
+    /// The window's run-time menu titles: its text view reads them as
+    /// AppKit validates Undo, Redo and a retitled item at a menu open.
+    pub const fn titles(&self) -> &MenuTitles {
+        &self.titles
+    }
+
+    /// UI thread: publish the window's changed menu titles
+    /// (kui-core's `Phases::take_menu_titles`): the Edit pair's enabled
+    /// bits and each changed entry with its text and stamp
+    /// ([`MenuTitles::publish`]). Unlike [`Self::write`], it wakes
+    /// nothing: the menu reads the titles as it opens, so a title change
+    /// costs no frame and no main-thread turn.
+    pub fn publish_titles(
+        &self,
+        edit: u8,
+        changed: impl IntoIterator<Item = (usize, kui_types::MenuText, u32)>,
+    ) {
+        self.titles.publish(edit, changed);
     }
 
     /// UI thread: fold `calls` into the cell and, when the cell was clean,

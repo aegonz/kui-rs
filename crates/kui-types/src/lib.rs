@@ -42,8 +42,9 @@ pub use ime::{
 };
 pub use key::{KeyCode, NamedKey};
 pub use menu::{
-    CheckedBar, Command, CommandId, CommandIndex, Item, Menu, MenuError, MenuRule, Modifiers,
-    PASTE_CEILING, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar, check_bar,
+    CheckedBar, Command, CommandId, CommandIndex, Item, Menu, MenuError, MenuRule, MenuText,
+    Modifiers, PASTE_CEILING, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar,
+    check_bar,
 };
 pub use sound::{Clip, Sound, SoundBank, Source};
 pub use srgb8::srgb8_to_linear;

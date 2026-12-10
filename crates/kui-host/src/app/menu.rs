@@ -29,7 +29,10 @@
 //! ([`ItemTag`]), and shows its hint after its title, "Buy (B)"
 //! ([`shown_title`]). The view greys an item the window disabled and checks
 //! one the window checked, by the words the window publishes for it
-//! ([`CommandWords`]). An item no responder answers, or whose responder
+//! ([`CommandWords`]), and as the menu opens it retitles Undo, Redo and an
+//! item the bar declares retitled from the titles the window publishes
+//! ([`crate::app::menu_titles`]: the bar keeps those items' records on the
+//! main thread). An item no responder answers, or whose responder
 //! refuses it
 //! (`validateMenuItem:`), is greyed and sends nothing, and the menu does
 //! not take its typed chord, which goes on to the window as a key (as a
@@ -345,6 +348,7 @@ mod mac {
     use objc2_foundation_03::{NSBundle, NSObject, NSProcessInfo, NSString};
 
     use super::{ItemTag, QuitRequests, key_equivalent, shown_title};
+    use crate::app::menu_titles::{self, Records};
     use crate::app::{menu_chords, menu_fire};
     use crate::ns_string::utf8_of;
 
@@ -397,8 +401,9 @@ mod mac {
     /// The menus while the bar lives.
     pub(super) struct Built {
         mtm: MainThreadMarker,
-        /// The main menu; it holds the others.
-        _main: Retained<NSMenu>,
+        /// The main menu; it holds the others, and keys the bar's title
+        /// records.
+        main: Retained<NSMenu>,
         /// The app menu's Quit, whose target the drop clears.
         quit: Option<Retained<NSMenuItem>>,
         /// The app menu's Services item, whose submenu the drop takes back.
@@ -421,23 +426,28 @@ mod mac {
             let main: Retained<KuiMainMenu> = unsafe { msg_send![KuiMainMenu::alloc(mtm), init] };
             let main = Retained::into_super(main);
             let (mut quit, mut services) = (None, None);
+            let mut records = Records::new(mtm);
             for menu in bar {
                 let (title, submenu) = match *menu {
                     // Only the first: `check_bar` allows one, and a second
                     // would find the Services menu in the first.
                     Menu::App(items) if quit.is_none() => {
-                        let built = app_menu(mtm, &app, &name, (items, index), (target, action));
+                        let own = (items, index, &mut records);
+                        let built = app_menu(mtm, &app, &name, own, (target, action));
                         quit = Some(built.quit);
                         services = Some(built.services);
                         (name.as_str(), built.menu)
                     }
-                    Menu::Edit => ("Edit", edit_menu(mtm)),
+                    Menu::Edit => ("Edit", edit_menu(mtm, &mut records)),
                     Menu::Window => {
                         let submenu = window_menu(mtm);
                         app.setWindowsMenu(Some(&submenu));
                         ("Window", submenu)
                     }
-                    Menu::Own { title, items } => (title, own_menu(mtm, title, items, index)),
+                    Menu::Own { title, items } => {
+                        let own = (items, index, &mut records);
+                        (title, own_menu(mtm, title, own))
+                    }
                     _ => continue,
                 };
                 let opener = NSMenuItem::new(mtm);
@@ -447,9 +457,10 @@ mod mac {
             }
             app.setMainMenu(Some(&main));
             NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
+            menu_titles::install(&main, records);
             Self {
                 mtm,
-                _main: main,
+                main,
                 quit,
                 services,
             }
@@ -458,6 +469,7 @@ mod mac {
 
     impl Drop for Built {
         fn drop(&mut self) {
+            menu_titles::uninstall(&self.main);
             if let Some(quit) = &self.quit {
                 // SAFETY: nil is always a valid target and action: the item
                 // then sends nothing, and keeps no pointer to clear later.
@@ -570,9 +582,14 @@ mod mac {
         NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(title))
     }
 
+    /// The app's items of one menu, placed by the bar's index, and the
+    /// records its retitled items join.
+    type Own<'a> = (&'a [Item], &'a CommandIndex, &'a mut Records);
+
     /// Add the app's `items` to `menu`, each sending `kuiCommand:` with its
-    /// tag, placed by the bar's `index`, under its title and hint.
-    fn add_own(mtm: MainThreadMarker, menu: &NSMenu, items: &[Item], index: &CommandIndex) {
+    /// tag, placed by the bar's `index`, under its title and hint; a
+    /// retitled one joins the bar's `records` at its entry.
+    fn add_own(mtm: MainThreadMarker, menu: &NSMenu, (items, index, records): Own<'_>) {
         for own in items {
             let Some(id) = own.id() else {
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -582,6 +599,9 @@ mod mac {
             let added = item(mtm, &title, Some(sel!(kuiCommand:)), own.shortcut());
             added.setTag(ItemTag::of(id, index).tag());
             menu.addItem(&added);
+            if let Some(entry) = index.title_entry(id) {
+                records.app(entry, added, own);
+            }
         }
     }
 
@@ -595,13 +615,13 @@ mod mac {
     }
 
     /// The app menu, with the app's `items` after About (placed by the
-    /// bar's index), and its Quit item, which sends `quit`'s action to its
-    /// target.
+    /// bar's index, its retitled ones joining the records), and its Quit
+    /// item, which sends `quit`'s action to its target.
     fn app_menu(
         mtm: MainThreadMarker,
         app: &NSApplication,
         name: &str,
-        (items, index): (&[Item], &CommandIndex),
+        own: Own<'_>,
         quit: (&AnyObject, Sel),
     ) -> AppMenu {
         let [hide, hide_others, quit_chord] = Menu::APP_CHORDS;
@@ -614,8 +634,8 @@ mod mac {
             None,
         ));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        if !items.is_empty() {
-            add_own(mtm, &menu, items, index);
+        if !own.0.is_empty() {
+            add_own(mtm, &menu, own);
             menu.addItem(&NSMenuItem::separatorItem(mtm));
         }
         // AppKit keeps the Services menu it was first given. A menu that is
@@ -660,12 +680,15 @@ mod mac {
         }
     }
 
-    /// The Edit menu.
-    fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    /// The Edit menu; its Undo and Redo join the bar's `records`.
+    fn edit_menu(mtm: MainThreadMarker, records: &mut Records) -> Retained<NSMenu> {
         let [undo, redo, cut, copy, paste, select_all] = Menu::EDIT_CHORDS;
         let menu = titled(mtm, "Edit");
-        menu.addItem(&item(mtm, "Undo", Some(sel!(undo:)), Some(undo)));
-        menu.addItem(&item(mtm, "Redo", Some(sel!(redo:)), Some(redo)));
+        let undo = item(mtm, "Undo", Some(sel!(undo:)), Some(undo));
+        let redo = item(mtm, "Redo", Some(sel!(redo:)), Some(redo));
+        menu.addItem(&undo);
+        menu.addItem(&redo);
+        records.edit(undo, redo);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&item(mtm, "Cut", Some(sel!(cut:)), Some(cut)));
         menu.addItem(&item(mtm, "Copy", Some(sel!(copy:)), Some(copy)));
@@ -702,14 +725,9 @@ mod mac {
     }
 
     /// One of the app's menus.
-    fn own_menu(
-        mtm: MainThreadMarker,
-        title: &str,
-        items: &[Item],
-        index: &CommandIndex,
-    ) -> Retained<NSMenu> {
+    fn own_menu(mtm: MainThreadMarker, title: &str, own: Own<'_>) -> Retained<NSMenu> {
         let menu = titled(mtm, title);
-        add_own(mtm, &menu, items, index);
+        add_own(mtm, &menu, own);
         menu
     }
 }
