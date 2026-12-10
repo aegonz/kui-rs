@@ -1511,12 +1511,13 @@ fn a_write_wakes_the_waiting_worker() {
 
 /// An extend the close meets. The UI thread drops the table's drain while
 /// a writer extends the table by two pages (1,025 rows): the extend adds
-/// both pages, none (closed before it began), or the first page alone and
-/// returns `Closed`. Whatever it added is live with its keys in `keys`,
-/// and no other key is.
+/// both pages, none (closed before it began), or its first rows alone and
+/// returns `Closed`: the first page, or whole parts of 64 rows of it (the
+/// drop counts in, so the page in hand lets the lock go early). Whatever
+/// it added is live with its keys in `keys`, and no other key is.
 #[test]
 fn an_extend_the_close_meets_keeps_the_pages_it_added() {
-    // Positive control: some interleaving closes between the two pages.
+    // Positive control: some interleaving closes between two parts.
     let between = std::sync::Arc::new(AtomicUsize::new(0));
     let counter = std::sync::Arc::clone(&between);
     model_counted("row table extend close", move || {
@@ -1536,10 +1537,15 @@ fn an_extend_the_close_meets_keeps_the_pages_it_added() {
         let (result, keys, tx) = loader.join().expect("loader");
         match result {
             Ok(()) => assert_eq!(keys.len(), 1_025),
-            Err(RowError::Closed) if keys.len() == 1_024 => {
+            Err(RowError::Closed) if !keys.is_empty() => {
+                assert!(
+                    keys.len().is_multiple_of(64) && keys.len() <= 1_024,
+                    "{} keys",
+                    keys.len()
+                );
                 counter.fetch_add(1, Ordering::Relaxed);
             }
-            Err(RowError::Closed) => assert!(keys.is_empty(), "{} keys", keys.len()),
+            Err(RowError::Closed) => {}
             Err(other) => panic!("{other:?}"),
         }
         // Keys are dense from 0 in a new table: the keys handed back are the
