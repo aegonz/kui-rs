@@ -30,6 +30,8 @@ use objc2_foundation_03::{
     NSRelativeDateTimeFormatterUnitsStyle, NSString, NSTimeZone,
 };
 
+use crate::ns_string::utf8_of;
+
 /// `id`'s raw facts (`de_DE`), or the current locale's with the user's
 /// overrides when `id` is `None`. Blocking.
 #[must_use]
@@ -140,22 +142,22 @@ impl Reader {
         plain.setUsesGroupingSeparator(false);
         let names = self.dates();
         RawFacts {
-            id: self.locale.localeIdentifier().to_string(),
-            language: self.locale.languageCode().to_string(),
-            region: (self.locale.regionCode()).map_or_else(String::new, |r| r.to_string()),
-            calendar: self.locale.calendarIdentifier().to_string(),
-            decimal: decimal.decimalSeparator().to_string(),
-            grouping: decimal.groupingSeparator().to_string(),
-            currency_decimal: currency.currencyDecimalSeparator().to_string(),
-            currency_grouping: currency.currencyGroupingSeparator().to_string(),
+            id: text_of(&self.locale.localeIdentifier()),
+            language: text_of(&self.locale.languageCode()),
+            region: (self.locale.regionCode()).map_or_else(String::new, |r| text_of(&r)),
+            calendar: text_of(&self.locale.calendarIdentifier()),
+            decimal: text_of(&decimal.decimalSeparator()),
+            grouping: text_of(&decimal.groupingSeparator()),
+            currency_decimal: text_of(&currency.currencyDecimalSeparator()),
+            currency_grouping: text_of(&currency.currencyGroupingSeparator()),
             minimum_grouping_digits: small(decimal.minimumGroupingDigits().max(0).cast_unsigned()),
             digits: std::array::from_fn(|digit| {
                 let number = NSNumber::new_u64(digit as u64);
-                (plain.stringFromNumber(&number)).map_or_else(String::new, |s| s.to_string())
+                (plain.stringFromNumber(&number)).map_or_else(String::new, |s| text_of(&s))
             }),
-            minus: decimal.minusSign().to_string(),
-            plus: decimal.plusSign().to_string(),
-            percent: decimal.percentSymbol().to_string(),
+            minus: text_of(&decimal.minusSign()),
+            plus: text_of(&decimal.plusSign()),
+            percent: text_of(&decimal.percentSymbol()),
             styles: NumberStyle::ALL.map(|style| {
                 let f = self.numbers(style);
                 if matches!(style, NumberStyle::Currency | NumberStyle::Accounting) {
@@ -163,7 +165,7 @@ impl Reader {
                 }
                 style_facts(&f)
             }),
-            currency: (self.locale.currencyCode()).map_or_else(String::new, |c| c.to_string()),
+            currency: (self.locale.currencyCode()).map_or_else(String::new, |c| text_of(&c)),
             currencies: self.currencies(),
             patterns: self.patterns(),
             months: strings(&names.monthSymbols()),
@@ -177,8 +179,8 @@ impl Reader {
             weekdays_standalone: strings(&names.standaloneWeekdaySymbols()),
             weekdays_standalone_short: strings(&names.shortStandaloneWeekdaySymbols()),
             weekdays_standalone_narrow: strings(&names.veryShortStandaloneWeekdaySymbols()),
-            am: names.AMSymbol().to_string(),
-            pm: names.PMSymbol().to_string(),
+            am: text_of(&names.AMSymbol()),
+            pm: text_of(&names.PMSymbol()),
             eras: strings(&names.eraSymbols()),
             eras_long: strings(&names.longEraSymbols()),
             first_weekday: small(self.calendar.firstWeekday()),
@@ -200,7 +202,7 @@ impl Reader {
     /// Every currency the OS knows, sorted by code.
     fn currencies(&self) -> Vec<CurrencyFacts> {
         let common: BTreeSet<String> = (NSLocale::commonISOCurrencyCodes().iter())
-            .map(|code| code.to_string())
+            .map(|code| text_of(&code))
             .collect();
         let symbols = NSCharacterSet::symbolCharacterSet();
         let spaces = NSCharacterSet::whitespaceCharacterSet();
@@ -214,15 +216,15 @@ impl Reader {
         let mut out: Vec<CurrencyFacts> = (NSLocale::ISOCurrencyCodes().iter())
             .map(|code| {
                 f.setCurrencyCode(Some(&code));
-                let symbol = f.currencySymbol().to_string();
+                let symbol = text_of(&f.currencySymbol());
                 let name = self.locale.localizedStringForCurrencyCode(&code);
-                let code = code.to_string();
+                let code = text_of(&code);
                 CurrencyFacts {
                     digits: currency_digits(&code)
                         .unwrap_or_else(|| small(f.maximumFractionDigits())),
                     common: common.contains(&code),
                     symbol_edges: [edge(symbol.chars().next()), edge(symbol.chars().last())],
-                    name: name.map_or_else(String::new, |n| n.to_string()),
+                    name: name.map_or_else(String::new, |n| text_of(&n)),
                     symbol,
                     code,
                 }
@@ -240,12 +242,12 @@ impl Reader {
             let f = self.dates();
             f.setDateStyle(date_style(date));
             f.setTimeStyle(date_style(time));
-            (form.to_owned(), f.dateFormat().to_string())
+            (form.to_owned(), text_of(&f.dateFormat()))
         });
         let templates = samples::TEMPLATES.iter().map(|&template| {
             let f = self.dates();
             f.setLocalizedDateFormatFromTemplate(&NSString::from_str(template));
-            (format!("tpl.{template}"), f.dateFormat().to_string())
+            (format!("tpl.{template}"), text_of(&f.dateFormat()))
         });
         styles.chain(templates).collect()
     }
@@ -269,7 +271,7 @@ impl Reader {
                 components.setDay(n.into());
                 (
                     n,
-                    f.localizedStringFromDateComponents(&components).to_string(),
+                    text_of(&f.localizedStringFromDateComponents(&components)),
                 )
             })
             .collect()
@@ -282,7 +284,7 @@ impl Reader {
             .map(|&skeleton| {
                 f.setDateTemplate(Some(&NSString::from_str(skeleton)));
                 let outputs = (samples::RANGES.iter())
-                    .map(|&(a, b)| f.stringFromDate_toDate(&date(a), &date(b)).to_string())
+                    .map(|&(a, b)| text_of(&f.stringFromDate_toDate(&date(a), &date(b))))
                     .collect();
                 (skeleton.to_owned(), outputs)
             })
@@ -317,7 +319,7 @@ impl Reader {
         let own = self
             .locale
             .currencyCode()
-            .map_or_else(String::new, |c| c.to_string());
+            .map_or_else(String::new, |c| text_of(&c));
         let mut codes: Vec<&str> = samples::MONEY_CODES.to_vec();
         if !own.is_empty() && !codes.contains(&own.as_str()) {
             codes.push(&own);
@@ -358,7 +360,7 @@ impl Reader {
             for (i, &(a, b)) in samples::HELD_OUT_RANGES.iter().enumerate() {
                 out.push((
                     format!("range.{skeleton}.{i}"),
-                    f.stringFromDate_toDate(&date(a), &date(b)).to_string(),
+                    text_of(&f.stringFromDate_toDate(&date(a), &date(b))),
                 ));
             }
         }
@@ -396,7 +398,8 @@ impl Reader {
         ));
         let increments: Vec<String> = (NSLocale::ISOCurrencyCodes().iter())
             .filter_map(|code| {
-                let (_, increment) = currency_info(&code.to_string())?;
+                let code = text_of(&code);
+                let (_, increment) = currency_info(&code)?;
                 (increment != 0.0).then(|| format!("{code}:{increment}"))
             })
             .collect();
@@ -416,8 +419,7 @@ impl Reader {
             let from_double = decimal.stringFromNumber(&NSNumber::new_f64(double));
             let exact = NSDecimalNumber::decimalNumberWithString(Some(&NSString::from_str(text)));
             let from_decimal = decimal.stringFromNumber(&exact);
-            let shown =
-                |s: Option<Retained<NSString>>| s.map_or_else(String::new, |s| s.to_string());
+            let shown = |s: Option<Retained<NSString>>| s.map_or_else(String::new, |s| text_of(&s));
             out.push((format!("double.{text}"), shown(from_double)));
             out.push((format!("decimal_number.{text}"), shown(from_decimal)));
         }
@@ -427,7 +429,7 @@ impl Reader {
                 0,
                 Some(&self.locale),
             );
-            let pattern = pattern.map_or_else(String::new, |p| p.to_string());
+            let pattern = pattern.map_or_else(String::new, |p| text_of(&p));
             out.push((format!("template_api.{template}"), pattern));
         }
         let middle = self.relative(
@@ -446,12 +448,12 @@ impl Reader {
 /// has them now.
 fn style_facts(f: &NSNumberFormatter) -> StyleFacts {
     StyleFacts {
-        positive_prefix: f.positivePrefix().to_string(),
-        positive_suffix: f.positiveSuffix().to_string(),
-        negative_prefix: f.negativePrefix().to_string(),
-        negative_suffix: f.negativeSuffix().to_string(),
-        positive_format: f.positiveFormat().to_string(),
-        negative_format: f.negativeFormat().to_string(),
+        positive_prefix: text_of(&f.positivePrefix()),
+        positive_suffix: text_of(&f.positiveSuffix()),
+        negative_prefix: text_of(&f.negativePrefix()),
+        negative_suffix: text_of(&f.negativeSuffix()),
+        positive_format: text_of(&f.positiveFormat()),
+        negative_format: text_of(&f.negativeFormat()),
         grouping_size: small(f.groupingSize()),
         secondary_grouping_size: small(f.secondaryGroupingSize()),
     }
@@ -469,16 +471,13 @@ fn format_fixed(f: &NSNumberFormatter, value: Fixed, decimals: u8) -> String {
         reason = "the sample rule: at most 15 significant digits, exact in a double"
     )]
     let double = value.raw as f64 / 10_f64.powi(i32::from(value.scale));
-    (f.stringFromNumber(&NSNumber::new_f64(double))).map_or_else(String::new, |s| s.to_string())
+    (f.stringFromNumber(&NSNumber::new_f64(double))).map_or_else(String::new, |s| text_of(&s))
 }
 
 /// Each sample date shown by `f`, keyed `<form>.<i>`.
 fn push_dates(out: &mut Vec<(String, String)>, form: &str, f: &NSDateFormatter) {
     for (i, &at) in samples::DATES.iter().enumerate() {
-        out.push((
-            format!("{form}.{i}"),
-            f.stringFromDate(&date(at)).to_string(),
-        ));
+        out.push((format!("{form}.{i}"), text_of(&f.stringFromDate(&date(at)))));
     }
 }
 
@@ -532,8 +531,14 @@ fn small(n: usize) -> u8 {
     u8::try_from(n).unwrap_or(u8::MAX)
 }
 
+/// `string`'s text, read checked ([`utf8_of`], F-767): one with no UTF-8
+/// form (a lone surrogate) reads as empty, as an absent string does.
+fn text_of(string: &NSString) -> String {
+    utf8_of(string, str::to_owned).unwrap_or_default()
+}
+
 fn strings(list: &NSArray<NSString>) -> Vec<String> {
-    list.iter().map(|s| s.to_string()).collect()
+    list.iter().map(|s| text_of(&s)).collect()
 }
 
 #[cfg(test)]

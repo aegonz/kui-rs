@@ -40,6 +40,8 @@ use kui_types::host::{HostError, HostJob, HostReply, HostRequest, KeychainOp, Se
 use objc2_core_foundation_03::{CFBoolean, CFData, CFDictionary, CFRetained, CFString, CFType};
 use objc2_foundation_03::{NSBundle, NSProcessInfo, NSString};
 
+use crate::ns_string::utf8_of;
+
 /// Security's status codes (`SecBase.h`).
 type OsStatus = i32;
 /// `errSecSuccess`.
@@ -92,7 +94,9 @@ struct AppNames {
 }
 
 /// The app's names, read once: the bundle's id and name, or, with no
-/// bundle, `dev.kui.<binary name>` and the process's name.
+/// bundle, `dev.kui.<binary name>` and the process's name. Each is read
+/// checked ([`utf8_of`], F-767): a name with no UTF-8 form is passed over,
+/// as an empty one is.
 ///
 /// F-717: the app's identity (1.12's `identity()`, host-seam note §5) must
 /// name the same service; once it lands, this reads it instead of keeping
@@ -109,16 +113,19 @@ fn app() -> &'static AppNames {
             .unwrap_or_else(|| "app".to_owned());
         let service = bundle
             .bundleIdentifier()
-            .map(|id| id.to_string())
+            .and_then(|id| utf8_of(&id, str::to_owned))
             .filter(|id| !id.trim().is_empty())
             .unwrap_or_else(|| format!("dev.kui.{binary}"));
         let label = ["CFBundleDisplayName", "CFBundleName"]
             .into_iter()
             .filter_map(|key| bundle.objectForInfoDictionaryKey(&NSString::from_str(key)))
             .filter_map(|value| value.downcast::<NSString>().ok())
-            .map(|name| name.to_string())
+            .filter_map(|name| utf8_of(&name, str::to_owned))
             .find(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| NSProcessInfo::processInfo().processName().to_string());
+            .unwrap_or_else(|| {
+                utf8_of(&NSProcessInfo::processInfo().processName(), str::to_owned)
+                    .unwrap_or_default()
+            });
         AppNames { service, label }
     })
 }
