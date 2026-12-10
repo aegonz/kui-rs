@@ -859,7 +859,10 @@ fn each_store_backs_off_on_its_own() {
         [1, 2, 4, 8, 16, 32, 64, 128, 200, 200].map(ms),
         "a 200 ms ceiling, after another store's long backoff"
     );
-    save(&short, prefs("dusk", 2));
+    // A save, by this thread or by the save thread once the ceiling
+    // passes, gets the value and starts it over.
+    short.set(prefs("dusk", 2));
+    let _ = short.flush(TEN);
     assert_eq!(backoffs(&short, 2), [ms(1), ms(2)], "not started over");
 
     let zero_dir = TempDir::new("backoff-zero");
