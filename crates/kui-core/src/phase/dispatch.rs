@@ -169,7 +169,7 @@
 //! window wakes for none, and none fires there, input or no input: one
 //! that passed fires at the first dispatch after the window shows, and
 //! [`EventCx::covered_epoch`] tells a handler that the window was covered
-//! in between.
+//! since the arm, an arm made under the cover included.
 //!
 //! **The wheel's target** (F-289). A phased scroll
 //! ([`crate::input::WheelPhase`]) is a sequence, from its `Began` through
@@ -448,7 +448,9 @@ struct HeldKeys {
     /// or none when there was none to take ([`Phases::modal_opener`]).
     modal_opener: Option<NodeId>,
     /// The nodes' deadlines ([`EventCx::arm_deadline`]), one a node, in
-    /// arming order: the first `node_deadlines_len` are `Some`. An
+    /// the order each took its slot (a replace keeps it; a re-arm from
+    /// the firing handler takes a new one, the fired entry being freed
+    /// first): the first `node_deadlines_len` are `Some`. An
     /// unmounted node's entry is skipped by every reader and freed at an
     /// armed dispatch's end, or when an arm finds the table full.
     node_deadlines: [Option<(NodeId, Instant)>; NODE_DEADLINES],
@@ -1332,14 +1334,16 @@ impl<'a> EventCx<'a> {
     /// the node then holds none, and may ask again later or act at once (a
     /// tooltip shows without its delay). A node that holds one is never
     /// refused (its new ask takes its slot), nor is a cancel.
+    #[must_use = "a refused deadline never fires: act now or ask again"]
     pub fn arm_deadline(&mut self, at: Option<Instant>) -> bool {
         self.lease.phases.arm_node_deadline(self.node, at)
     }
 
-    /// How many times the window has been covered ([`Phases::covered_epoch`]):
+    /// The window's covers and shows, counted ([`Phases::covered_epoch`]):
     /// a node that keeps it when it arms a deadline can tell, when the
-    /// deadline fires, whether the window was covered in between (a toast
-    /// then lives afresh rather than vanish as the window shows).
+    /// deadline fires, whether the window was covered at any time since,
+    /// an arm made under the cover included (a toast then lives afresh
+    /// rather than vanish as the window shows).
     #[must_use]
     pub fn covered_epoch(&self) -> u32 {
         self.lease.phases.covered_epoch()
@@ -1711,8 +1715,10 @@ impl Phases {
         u64::from(self.input.keys.node_deadline_caps)
     }
 
-    /// How many times the window has been covered: each cover of a shown
-    /// window ([`Self::set_occluded`] with `true`) adds one, wrapping.
+    /// The window's covers and shows, counted: each cover of a shown
+    /// window and each show of a covered one ([`Self::set_occluded`])
+    /// adds one, wrapping. A deadline's handler that reads another value
+    /// than its arm did saw a cover in between, or was armed under one.
     /// [`EventCx::covered_epoch`] reads it.
     #[must_use]
     pub fn covered_epoch(&self) -> u32 {

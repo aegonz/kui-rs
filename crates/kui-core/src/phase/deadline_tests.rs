@@ -379,6 +379,44 @@ fn a_handler_rearms_from_its_deadline() {
     assert_eq!(phases.next_deadline(), Some(t0 + 400 * MS));
 }
 
+/// Deadlines due at one instant fire in the order their nodes took their
+/// slots, not their mount order: a replace keeps its node's slot, and a
+/// cancel or an unmount closes the gap without reordering the rest.
+#[test]
+fn deadlines_at_one_instant_fire_in_slot_order() {
+    let t0 = Instant::now();
+    let log = Log::default();
+    let mut phases = window();
+    let nodes: Vec<NodeId> = ["a", "b", "c", "d", "e", "f"]
+        .iter()
+        .map(|&name| mount(&mut phases, Timer::new(name, t0, &log)))
+        .collect();
+    let at = t0 + 100 * MS;
+    // Slots: c a f e b d.
+    for i in [2, 0, 5, 4, 1, 3] {
+        assert!(phases.lease().arm_deadline(nodes[i], Some(at)));
+    }
+    assert!(
+        phases.lease().arm_deadline(nodes[0], Some(at)),
+        "a replaces its own, in its slot"
+    );
+    assert!(phases.lease().arm_deadline(nodes[5], None), "f cancels");
+    phases.lease().unmount(nodes[4]).expect("e unmounts");
+    let mut pending = Pending::new();
+    phases.dispatch(&mut pending, t0 + 50 * MS);
+    assert!(taken(&log).is_empty(), "none due; e's slot freed");
+    phases.dispatch(&mut pending, at);
+    assert_eq!(
+        taken(&log),
+        [
+            "c:deadline@100 epoch 0",
+            "a:deadline@100 epoch 0",
+            "b:deadline@100 epoch 0",
+            "d:deadline@100 epoch 0",
+        ]
+    );
+}
+
 /// A node that keeps re-arming in the past cannot hold the thread: one
 /// call fires at most nine, and the next dispatch fires the rest.
 #[test]
@@ -404,10 +442,55 @@ fn a_node_rearming_in_the_past_is_bounded() {
     assert_eq!(phases.deadline_fires_capped(), 2, "under the bound");
 }
 
-/// The covered epoch counts each cover of a shown window, and a deadline
-/// that passed while covered fires at the next dispatch, seeing it.
+/// The bound holds before each input as at the dispatch's end: a node
+/// re-arming in the past fires nine, then the input comes, then nine more,
+/// and each call that stops at the bound counts once.
 #[test]
-fn the_covered_epoch_counts_covers() {
+fn a_node_rearming_in_the_past_yields_to_each_input() {
+    let t0 = Instant::now();
+    let log = Log::default();
+    let mut phases = window();
+    let mut timer = Timer::new("n", t0, &log);
+    timer.rearm = Some(Duration::ZERO);
+    let node = mount(&mut phases, timer);
+    phases.lease().focus(Some(node));
+    let mut pending = Pending::new();
+    phases.dispatch(&mut pending, t0 + 50 * MS);
+    assert_eq!(taken(&log), ["n:focus Program"]);
+    assert!(phases.lease().arm_deadline(node, Some(t0 + 100 * MS)));
+    key(&mut pending, true, t0 + 200 * MS);
+    key(&mut pending, false, t0 + 210 * MS);
+    phases.dispatch(&mut pending, t0 + 300 * MS);
+    let nine = || {
+        std::iter::repeat_n(
+            "n:deadline@100 epoch 0".to_owned(),
+            super::dispatch::FIRES_A_CALL,
+        )
+    };
+    let expected: Vec<String> = nine()
+        .chain(["n:key@200".to_owned()])
+        .chain(nine())
+        .chain(["n:up@210".to_owned()])
+        .chain(nine())
+        .collect();
+    assert_eq!(
+        taken(&log),
+        expected,
+        "nine, the key, nine, its release, nine"
+    );
+    assert_eq!(
+        phases.deadline_fires_capped(),
+        3,
+        "one a call: before each input and at the end"
+    );
+    assert_eq!(phases.next_deadline(), Some(t0 + 100 * MS), "still due");
+}
+
+/// The covered epoch counts each cover of a shown window and each show of
+/// a covered one, and a deadline that passed while covered fires at the
+/// next dispatch, seeing it.
+#[test]
+fn the_covered_epoch_counts_covers_and_shows() {
     let t0 = Instant::now();
     let log = Log::default();
     let mut phases = window();
@@ -418,8 +501,8 @@ fn the_covered_epoch_counts_covers() {
     phases.set_occluded(true);
     assert_eq!(phases.covered_epoch(), 1, "already covered");
     phases.set_occluded(false);
-    assert_eq!(phases.covered_epoch(), 1, "showing is no cover");
-    assert_eq!(phases.lease().covered_epoch(), 1);
+    assert_eq!(phases.covered_epoch(), 2, "the show counts too");
+    assert_eq!(phases.lease().covered_epoch(), 2);
 
     phases.lease().focus(Some(node));
     assert!(phases.lease().arm_deadline(node, Some(t0 + 100 * MS)));
@@ -439,8 +522,32 @@ fn the_covered_epoch_counts_covers() {
     phases.dispatch(&mut pending, t0 + 5000 * MS);
     assert_eq!(
         taken(&log),
-        ["n:deadline@100 epoch 2"],
+        ["n:deadline@100 epoch 4"],
         "fires once, late, at the first dispatch shown, and sees the cover"
+    );
+}
+
+/// A deadline armed while the window is already covered (by an app
+/// event's handler, or the cover's own cancel) sees the cover too: the
+/// show moves the epoch past the value its arm read.
+#[test]
+fn a_deadline_armed_while_covered_sees_the_cover() {
+    let t0 = Instant::now();
+    let log = Log::default();
+    let mut phases = window();
+    let node = mount(&mut phases, Timer::new("n", t0, &log));
+    phases.set_occluded(true);
+    assert_eq!(phases.lease().covered_epoch(), 1, "the value the arm reads");
+    assert!(phases.lease().arm_deadline(node, Some(t0 + 100 * MS)));
+    let mut pending = Pending::new();
+    phases.dispatch(&mut pending, t0 + 200 * MS);
+    assert!(taken(&log).is_empty(), "covered: it waits");
+    phases.set_occluded(false);
+    phases.dispatch(&mut pending, t0 + 300 * MS);
+    assert_eq!(
+        taken(&log),
+        ["n:deadline@100 epoch 2"],
+        "it fires once shown, and its handler reads another value"
     );
 }
 
