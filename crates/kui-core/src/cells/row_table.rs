@@ -34,13 +34,14 @@
 //!   its order dropped the key; only then is it handed out again. So a
 //!   selection by key never jumps to a new row, and a removed row shown in
 //!   a slot never flashes.
-//! - **Storage grows in chunks** of 1,024 keys, each allocated and its
-//!   pages written outside the lock: the hint's chunks and a first spare
-//!   with the table, then a spare made ahead on a writer's thread, or the
-//!   chunk an [`RowTableTx::extend`] page needs before that page's lock
-//!   (topped up if another writer grew the table meanwhile). So a growth
-//!   holds the lock for an allocation or a page fault only when inserts
-//!   cross chunks faster than the spare is made again. The chunk list,
+//! - **Storage grows in chunks** of 1,024 keys, each allocated (or taken
+//!   from the hint's, held cold until then) and its pages written outside
+//!   the lock: a first spare with the table, then a spare made ahead on a
+//!   writer's thread, or the chunk an [`RowTableTx::extend`] page needs
+//!   before that page's lock (topped up if another writer grew the table
+//!   meanwhile). So a growth holds the lock for a page fault (a cold
+//!   chunk's) or an allocation only when inserts cross chunks faster than
+//!   the spare is made again. The chunk list,
 //!   reserved for the table's `max` keys, the UI ends' copy buffers and
 //!   the worker's bit sets are written with the table too, and an extend
 //!   writes the pages of its caller's key buffer a page at a time, before
@@ -126,12 +127,12 @@ pub struct Capacity {
     /// per 1,000,000 keys: pass the real bound, not `u32::MAX - 1` (a
     /// gigabyte and tens of milliseconds).
     pub max: u32,
-    /// Keys whose storage is allocated with the table, its pages written
-    /// then (memory the table holds from the start), so no first write of
-    /// theirs faults a page under the lock. [`RowTable::new`] pays those
-    /// writes on its thread: up to about half a millisecond per 100,000
-    /// keys of 128-byte rows, so make a table with a large hint off the UI
-    /// thread.
+    /// Keys whose storage is allocated with the table: memory the table
+    /// holds from the start, so its writers allocate none for them. Held
+    /// cold: [`RowTable::new`] writes none of its pages (an allocation, not
+    /// half a millisecond per 100,000 keys of 128-byte rows), and the
+    /// writers that first use a chunk of it write its pages outside the
+    /// lock, as they do a chunk they allocate.
     pub hint: u32,
 }
 
@@ -244,13 +245,20 @@ struct Table<R> {
     /// Keys an [`RowTableTx::extend`] in progress made room for and has
     /// not handed out yet: other writers count them as taken.
     reserved: u32,
-    /// A chunk allocated outside the lock, for the next growth.
-    spare: Option<Vec<Entry<R>>>,
+    /// A chunk made outside the lock, for the next growth.
+    spare: Option<Touched<R>>,
+    /// The hint's chunks no growth took yet, their pages not written
+    /// (reserved for them: a chunk given back fits).
+    cold: Vec<Cold<R>>,
     /// The worker's dirty keys, its writers' half.
     worker: Bits,
     /// Chunks `hand_out` allocated under the lock (tests read it).
     #[cfg(test)]
     grown_under_lock: u32,
+    /// Cold chunks `hand_out` took under the lock, their pages unwritten
+    /// (tests read it).
+    #[cfg(test)]
+    cold_under_lock: u32,
     /// Rows an extend handed out after the close (tests read it).
     #[cfg(test)]
     handed_closed: u32,
@@ -294,8 +302,8 @@ impl<R: Copy> Table<R> {
     }
 
     /// A key for `row`: a free one, or the next. `fresh` holds chunks
-    /// allocated outside the lock.
-    fn hand_out(&mut self, row: R, max: u32, fresh: &mut Vec<Vec<Entry<R>>>) -> Option<u32> {
+    /// made outside the lock.
+    fn hand_out(&mut self, row: R, max: u32, fresh: &mut Vec<Touched<R>>) -> Option<u32> {
         let entry = Entry {
             row,
             slot: NO_ROW,
@@ -317,15 +325,29 @@ impl<R: Copy> Table<R> {
         let chunk = (key / CHUNK) as usize;
         if chunk == self.chunks.len() {
             // A cold path: `fresh`, else the spare, else (an insert that
-            // crosses a chunk before the spare is made again) an
-            // allocation under the lock.
-            let new = fresh.pop().or_else(|| self.spare.take());
-            #[cfg(test)]
-            {
-                self.grown_under_lock += u32::from(new.is_none());
-            }
-            self.chunks
-                .push(new.unwrap_or_else(|| Vec::with_capacity(CHUNK as usize)));
+            // crosses a chunk before the spare is made again) a cold chunk,
+            // whose pages then fault under the lock as the keys reach them
+            // (no allocation under it), else an allocation under the lock.
+            let new = match fresh.pop().or_else(|| self.spare.take()) {
+                Some(Touched(new)) => new,
+                None => match self.cold.pop() {
+                    Some(Cold(new)) => {
+                        #[cfg(test)]
+                        {
+                            self.cold_under_lock += 1;
+                        }
+                        new
+                    }
+                    None => {
+                        #[cfg(test)]
+                        {
+                            self.grown_under_lock += 1;
+                        }
+                        Vec::with_capacity(CHUNK as usize)
+                    }
+                },
+            };
+            self.chunks.push(new);
         }
         self.chunks[chunk].push(entry);
         self.next += 1;
@@ -340,6 +362,25 @@ impl<R: Copy> Table<R> {
         let end = (u64::from(self.next) + u64::from(past_free)).div_ceil(u64::from(CHUNK));
         let have = self.chunks.len() as u64 + u64::from(self.spare.is_some()) + held as u64;
         end.saturating_sub(have)
+    }
+
+    /// A cold chunk for a writer that needs `want` chunks, to write its
+    /// pages outside the lock (O(1) under it).
+    fn take_cold(&mut self, want: u64) -> Option<Cold<R>> {
+        if want == 0 { None } else { self.cold.pop() }
+    }
+
+    /// Give unused chunks back to `cold` while it has room (no allocation
+    /// under the lock): a writer that made more than it used keeps the
+    /// hint's memory held. The rest stay in `chunks`, for the caller to
+    /// drop past the lock.
+    fn give_back(&mut self, chunks: &mut Vec<Touched<R>>) {
+        while self.cold.len() < self.cold.capacity() {
+            let Some(Touched(chunk)) = chunks.pop() else {
+                break;
+            };
+            self.cold.push(Cold(chunk));
+        }
     }
 
     /// Whether the table could grow by another chunk with no spare made.
@@ -402,14 +443,31 @@ fn touch_zeroed(words: &mut [u64]) {
     }
 }
 
-/// A chunk for [`CHUNK`] keys whose pages are written here, outside the
-/// lock, so the growth that takes it faults no page under the lock.
-fn touched_chunk<R>() -> Vec<Entry<R>> {
-    let mut chunk = Vec::with_capacity(CHUNK as usize);
+/// An empty chunk for [`CHUNK`] keys whose pages are written: the only
+/// kind a writer's made chunks and the spare hold, so the growth that
+/// takes one faults no page under the lock.
+struct Touched<R>(Vec<Entry<R>>);
+
+/// An empty chunk for [`CHUNK`] keys of the hint's, whose pages may not be
+/// written yet: made a [`Touched`] only by [`made`], outside the lock.
+struct Cold<R>(Vec<Entry<R>>);
+
+/// A chunk ready for a growth, made outside the lock: `cold`'s pages
+/// written, or a new chunk's.
+fn made<R>(cold: Option<Cold<R>>) -> Touched<R> {
+    let mut chunk = cold.map_or_else(|| Vec::with_capacity(CHUNK as usize), |Cold(chunk)| chunk);
     touch(&mut chunk, CHUNK as usize);
     #[cfg(all(test, not(loom)))]
     tests::CHUNKS_MADE.with(|made| made.set(made.get() + 1));
-    chunk
+    Touched(chunk)
+}
+
+/// `want` chunks made outside the lock into `fresh`: `cold` first (taken
+/// under the lock before), then new ones.
+fn make_chunks<R>(fresh: &mut Vec<Touched<R>>, want: u64, mut cold: Option<Cold<R>>) {
+    for _ in 0..want {
+        fresh.push(made(cold.take()));
+    }
 }
 
 /// A vector for `len` items, its pages written.
@@ -685,12 +743,15 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             "a row table shows 1 to 65,536 slots"
         );
         let mut chunks = Vec::with_capacity(capacity.max.div_ceil(CHUNK) as usize);
-        for _ in 0..capacity.hint.div_ceil(CHUNK) {
-            chunks.push(touched_chunk());
-        }
         touch(&mut chunks, usize::MAX);
+        // The hint's chunks, allocated and left cold: their pages are
+        // written by the writers that first use them.
+        let cold = (0..capacity.hint.div_ceil(CHUNK))
+            .map(|_| Cold(Vec::with_capacity(CHUNK as usize)))
+            .collect();
         let mut table = Table {
             chunks,
+            cold,
             next: 0,
             free: NO_ROW,
             free_len: 0,
@@ -699,6 +760,8 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             worker: Bits::new(capacity.max),
             #[cfg(test)]
             grown_under_lock: 0,
+            #[cfg(test)]
+            cold_under_lock: 0,
             #[cfg(test)]
             handed_closed: 0,
             #[cfg(test)]
@@ -716,8 +779,10 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             marked: false,
         };
         touch_zeroed(&mut shown.dirty_bits);
+        // The first spare, a hinted chunk's if any: its pages written
+        // here, so the first growth faults none under the lock.
         if table.wants_spare(capacity.max) {
-            table.spare = Some(touched_chunk());
+            table.spare = Some(made(table.cold.pop()));
         }
         let mark = changes.register();
         let shared = Arc::new(Shared {
@@ -805,10 +870,11 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             .ok_or(RowError::Full)?;
         let wake = table.worker_dirty(key);
         let spare = table.wants_spare(self.shared.max);
+        let cold = table.take_cold(u64::from(spare));
         drop(table);
         self.shared.after_write(false, wake);
         if spare {
-            self.make_spare();
+            self.make_spare(cold);
         }
         Ok(key)
     }
@@ -837,8 +903,9 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             return Err(RowError::Full);
         };
         // Reserve the room, and read the chunks the first page needs past
-        // the table's and its spare; each page checks again.
-        let mut want = {
+        // the table's and its spare (a cold one taken first); each page
+        // checks again.
+        let (mut want, mut cold) = {
             let mut table = self.shared.lock();
             if table.closed {
                 return Err(RowError::Closed);
@@ -848,12 +915,13 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             }
             table.reserved += count;
             // This call's own rows: another extend makes its own chunks.
-            table.chunks_short(rows.len().min(PAGE) as u32, 0)
+            let want = table.chunks_short(rows.len().min(PAGE) as u32, 0);
+            (want, table.take_cold(want))
         };
         if rows.is_empty() {
             return Ok(());
         }
-        let mut fresh: Vec<Vec<Entry<R>>> = Vec::new();
+        let mut fresh: Vec<Touched<R>> = Vec::new();
         // Address space only: each page writes its part's pages below.
         keys.reserve(rows.len());
         let mut left = count;
@@ -862,7 +930,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         while !rest.is_empty() {
             let page = &rest[..rest.len().min(PAGE)];
             // This page's chunk and keys' pages, outside the lock.
-            fresh.extend((0..want).map(|_| touched_chunk()));
+            make_chunks(&mut fresh, want, cold.take());
             touch(keys, page.len());
             let mut table = self.shared.lock();
             // Another writer may have grown the table since the chunks were
@@ -871,14 +939,17 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             loop {
                 if table.closed {
                     table.reserved -= left;
+                    // The lock goes before `fresh`'s leftovers drop.
+                    table.give_back(&mut fresh);
                     return Err(RowError::Closed);
                 }
                 let short = table.chunks_short(page.len() as u32, fresh.len());
                 if short == 0 {
                     break;
                 }
+                let cold = table.take_cold(short);
                 drop(table);
-                fresh.extend((0..short).map(|_| touched_chunk()));
+                make_chunks(&mut fresh, short, cold);
                 table = self.shared.lock();
             }
             #[cfg(test)]
@@ -907,13 +978,21 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 table.spare = fresh.pop();
             }
             spare = table.wants_spare(self.shared.max);
-            want = table.chunks_short(rest.len().min(PAGE) as u32, fresh.len());
+            if rest.is_empty() {
+                // Made and not used (another writer's growth used the
+                // table's own meanwhile): back to the hint.
+                table.give_back(&mut fresh);
+                cold = table.take_cold(u64::from(spare));
+            } else {
+                want = table.chunks_short(rest.len().min(PAGE) as u32, fresh.len());
+                cold = table.take_cold(want);
+            }
             drop(table);
             self.shared.after_write(false, wake);
         }
         drop(fresh);
         if spare {
-            self.make_spare();
+            self.make_spare(cold);
         }
         Ok(())
     }
@@ -1105,14 +1184,21 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         (ui_first, wake)
     }
 
-    /// Make the next growth's chunk outside the lock, its pages written.
+    /// Make the next growth's chunk outside the lock, its pages written:
+    /// `cold` (taken under the caller's lock), else a new one. One another
+    /// writer's spare beat goes back to the hint, or is dropped past the
+    /// lock.
     #[cold]
-    fn make_spare(&self) {
-        let chunk = touched_chunk();
+    fn make_spare(&self, cold: Option<Cold<R>>) {
+        let mut chunk = vec![made(cold)];
         let mut table = self.shared.lock();
         if table.spare.is_none() {
-            table.spare = Some(chunk);
+            table.spare = chunk.pop();
+        } else {
+            table.give_back(&mut chunk);
         }
+        drop(table);
+        drop(chunk);
     }
 }
 
@@ -2208,9 +2294,10 @@ mod tests {
     /// list, the worker's bits and the keys' pages); the worker's take of
     /// them; an extend of `rows` more after it (the bit set the take
     /// swapped in); the UI ends' first assign of every slot, writes to them
-    /// and the first drain (their copy buffers, the dirty list); and
-    /// inserts one at a time
-    /// across three chunk boundaries into another table (the spare). The
+    /// and the first drain (their copy buffers, the dirty list); inserts
+    /// one at a time across three chunk boundaries into another table (the
+    /// spare); and an extend and inserts into tables hinted for them (the
+    /// hint's cold chunks, their pages written outside the lock). The
     /// tables are kept in `kept`, so a later table's pages are not ones
     /// these wrote. An extend's top-up (chunks made again when another
     /// writer grew the table between its pages) runs only beside a second
@@ -2221,7 +2308,7 @@ mod tests {
         rows: u32,
         pool: u32,
         kept: &mut Vec<Box<dyn std::any::Any>>,
-    ) -> [(&'static str, i64); 7] {
+    ) -> [(&'static str, i64); 9] {
         const MAX: u32 = 1 << 24;
         fn under(call: impl FnOnce()) -> i64 {
             let from = probe::UNDER.load(Ordering::Relaxed);
@@ -2260,12 +2347,33 @@ mod tests {
                 inserted.tx.insert([1; 8]).unwrap();
             }
         });
+        let hinted = RowTable::<Wide>::new(changes, Capacity::new(MAX, rows), 1);
+        let mut hinted_keys = vec![NO_ROW; rows as usize];
+        hinted_keys.clear();
+        let into_hint = under(|| hinted.tx.extend(&written, &mut hinted_keys).unwrap());
+        let hinted_inserted = RowTable::<Wide>::new(changes, Capacity::new(MAX, 4 * CHUNK), 1);
+        let inserts_into_hint = under(|| {
+            for _ in 0..=3 * CHUNK {
+                hinted_inserted.tx.insert([1; 8]).unwrap();
+            }
+        });
         kept.push(Box::new((
-            written, tx, feed, slots, worker, keys, more, pairs, inserted,
+            written,
+            tx,
+            feed,
+            slots,
+            worker,
+            keys,
+            more,
+            pairs,
+            inserted,
+            (hinted, hinted_keys, hinted_inserted),
         )));
         [
             ("an extend with no hint", extend),
             ("inserts across chunks", inserts),
+            ("an extend into its hint", into_hint),
+            ("inserts into their hint", inserts_into_hint),
             ("the worker's take", take),
             ("an extend after the take", after_take),
             ("the first assign", assign),
@@ -2865,7 +2973,7 @@ mod tests {
     }
 
     thread_local! {
-        /// Chunks `touched_chunk` made on this thread.
+        /// Chunks `made` made ready on this thread.
         pub(super) static CHUNKS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -2929,6 +3037,44 @@ mod tests {
         assert_eq!(tx.most_fresh(), 1, "chunks held at a page's lock");
         assert!(made <= PAGES + 1, "{made} chunks made");
         assert_eq!(tx.grown_under_lock(), 0, "a chunk allocated under the lock");
+    }
+
+    /// A growth that finds no chunk made (an insert that crosses a chunk
+    /// before the spare is made again) takes a cold chunk of the hint's
+    /// before it allocates under the lock, and the two are counted apart.
+    /// The hint's chunks: one became the first spare, one each spare after.
+    #[test]
+    fn a_growth_with_nothing_made_takes_a_cold_chunk_first() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            worker: _worker,
+            ..
+        } = RowTable::<Row>::new(&changes, Capacity::new(8 * CHUNK, 4 * CHUNK), 2);
+        let counts = || {
+            let table = tx.shared.lock_now();
+            (
+                table.cold_under_lock,
+                table.grown_under_lock,
+                table.cold.len(),
+            )
+        };
+        assert_eq!(counts(), (0, 0, 3), "cold under the lock, grown, cold");
+        for _ in 0..CHUNK {
+            tx.insert((0, 0)).unwrap();
+        }
+        assert_eq!(counts(), (0, 0, 2));
+        // No spare: the next crossing finds nothing made.
+        drop(tx.shared.lock_now().spare.take());
+        tx.insert((0, 0)).unwrap();
+        assert_eq!(counts(), (1, 0, 0));
+        for _ in 1..CHUNK {
+            tx.insert((0, 0)).unwrap();
+        }
+        drop(tx.shared.lock_now().spare.take());
+        tx.insert((0, 0)).unwrap();
+        assert_eq!(counts(), (1, 1, 0));
     }
 
     /// Hold the table's lock on another thread until a UI end counts itself
