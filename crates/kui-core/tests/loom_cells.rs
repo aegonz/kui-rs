@@ -1375,16 +1375,19 @@ fn the_carry_racing_a_writer_keeps_the_newest_and_its_wake() {
 }
 
 /// A row (its value, and whether a write of it yields) whose `==` yields
-/// to the scheduler when the new row says so. A writer compares rows under
-/// the table's lock, so loom runs another thread while that write holds
-/// the lock; with no loom operation inside the lock it never would, and a
-/// `try_lock` would never miss. Rows compare by value.
+/// to the scheduler when both rows say so. A write to a shown key compares
+/// its row with itself inside the shown slots' lock (a hook in the loom
+/// build), so loom runs another thread while that write holds the lock the
+/// drain tries; with no loom operation inside the lock it never would, and
+/// a `try_lock` would never miss. The writer's compare with the old row,
+/// under the table's lock, does not yield (only the new row says so), which
+/// keeps the model small. Rows compare by value.
 #[derive(Clone, Copy, Debug)]
 struct Yielding(u32, bool);
 
 impl PartialEq for Yielding {
     fn eq(&self, other: &Self) -> bool {
-        if self.1 || other.1 {
+        if self.1 && other.1 {
             thread::yield_now();
         }
         self.0 == other.0
@@ -1393,11 +1396,11 @@ impl PartialEq for Yielding {
 
 /// A drain that finds the lock held. A writer writes a shown row twice
 /// while the UI thread drains twice, each time the table is reported;
-/// a drain that meets the writer's lock applies nothing and marks the
-/// table again. Once the writer is done, the slot shows the last row or
-/// the table's bit is set, and a last drain ends on the last row. The
-/// second write yields inside its lock, so some interleaving's drain does
-/// find the lock held.
+/// a drain that meets the writer's hold of the shown slots' lock applies
+/// nothing and marks the table again. Once the writer is done, the slot
+/// shows the last row or the table's bit is set, and a last drain ends on
+/// the last row. The second write yields inside that hold, so some
+/// interleaving's drain does find the lock held.
 #[test]
 fn a_drain_that_finds_the_lock_held_keeps_its_wake() {
     // Positive control: some interleaving's drain does find the lock held
