@@ -90,6 +90,11 @@
 //!   ([`gpu_or_window`]), no async runtime ([`RUNTIME_CRATES`]) and no
 //!   `libc`. Only the session crate, the app and the facade depend on it
 //!   ([`PERSIST_DEPENDANTS`]), as any kind of dependency.
+//! - **The session** (`kui-session`, roadmap 1.12): window placement and
+//!   view state, kept in one kui-persist store. It depends on exactly
+//!   [`SESSION_DIRECT`] and reaches no KUI crate but kui-persist, no GPU,
+//!   window or objc2 crate, no async runtime and no `libc`: the app layer
+//!   reads the displays and applies what it resolves.
 //! - **The async edge** (k-design §6, R8, R10; ADR-049 lane K): `kui-tokio`
 //!   is the one crate that reaches tokio. The core, the host, the frame
 //!   clock, the app, the widgets, the dashboard, the looks, the leaves and
@@ -2029,6 +2034,50 @@ fn kui_persist_is_a_serde_leaf_only_the_session_app_and_facade_use() {
         ["kui-reference (dev)"],
         "a planted dev-dependency on kui-persist was not found"
     );
+}
+
+/// The session's direct normal dependencies: exactly these. It is one
+/// kui-persist store; its types and its entry-by-entry load use serde and
+/// serde_json (`crates/kui-session/Cargo.toml`).
+const SESSION_DIRECT: &[&str] = &["kui-persist", "serde", "serde_json"];
+
+/// What the session's line finds in `graph`: each KUI crate but
+/// kui-persist, each GPU, window or objc2 crate, each async runtime crate
+/// and `libc` that `kui-session` reaches.
+fn session_offences(graph: &Graph) -> Vec<String> {
+    reached(graph, "kui-session")
+        .into_iter()
+        .filter(|name| {
+            (graph.members.contains_key(name) && name != "kui-persist")
+                || gpu_or_window(name)
+                || RUNTIME_CRATES.contains(&name.as_str())
+                || name == "libc"
+        })
+        .collect()
+}
+
+/// kui-session is a kui-persist store and pure placement logic: no window,
+/// no runtime, no other KUI crate. The controls: planted edges to the core,
+/// a window crate, the runtime and libc are each found.
+#[test]
+fn kui_session_reaches_only_kui_persist_and_serde() {
+    let graph = graph();
+    let listed: BTreeSet<String> = SESSION_DIRECT.iter().map(|&n| n.to_owned()).collect();
+    assert_eq!(
+        direct(graph, "kui-session"),
+        listed,
+        "kui-session's normal dependencies changed: check the new one keeps it off every other \
+         KUI, GPU, window, runtime and libc crate, then update SESSION_DIRECT"
+    );
+    let offences = session_offences(graph);
+    assert!(offences.is_empty(), "kui-session reaches {offences:?}");
+    for planted in ["kui-core", "winit", "tokio", "libc"] {
+        assert!(
+            session_offences(&with_edge(graph, "kui-session", planted))
+                .contains(&planted.to_owned()),
+            "a planted kui-session -> {planted} edge was not found"
+        );
+    }
 }
 
 /// Patterns forbidden in the public reference app and examples once `Unrooted`
