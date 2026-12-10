@@ -18,7 +18,7 @@ use kui_core::phase::{
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::KindId;
-use kui_text::{DeclaredStyles, StyleId, TextShaping, TextStyle};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextShaping, TextStyle};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -398,10 +398,20 @@ fn allocation_floor_control() {
 }
 
 /// The allocations of `frames` frames of `core/layout_text_decorated_1k`'s
-/// window (`kui_core::ab::DecoratedTextLoad`) after its warm-up: each frame
-/// from `frame`.
+/// window (`kui_core::ab::DecoratedTextLoad`), or of its plain twin's
+/// (`core/layout_text_paint_1k`) with `make` its `plain`, after its
+/// warm-up: each frame from `frame`.
 fn decorated_text(frames: u64, frame: fn(&mut ab::DecoratedTextLoad, u64) -> u64) -> u64 {
-    let mut load = ab::DecoratedTextLoad::new(Arc::new(kui_text::testing::plex_sans()));
+    window_text(ab::DecoratedTextLoad::new, frames, frame)
+}
+
+/// [`decorated_text`] over the window `make` builds.
+fn window_text(
+    make: fn(Arc<FontLibrary>) -> ab::DecoratedTextLoad,
+    frames: u64,
+    frame: fn(&mut ab::DecoratedTextLoad, u64) -> u64,
+) -> u64 {
+    let mut load = make(Arc::new(kui_text::testing::plex_sans()));
     // Every price's shape and every name's cuts made.
     for k in 1..=u64::from(ALLOC_WARM_UP).max(64) {
         load.frame(k);
@@ -435,6 +445,31 @@ fn decorated_text_floor() {
 #[should_panic(expected = "allocation floor")]
 fn decorated_text_floor_control() {
     let allocs = decorated_text(120, ab::DecoratedTextLoad::frame_unseen);
+    assert_eq!(allocs, 0, "allocation floor: {allocs} allocations");
+}
+
+/// `core/layout_text_paint_1k`'s window: the same labels painting plain
+/// shaped text allocate nothing either.
+#[test]
+fn plain_painted_text_floor() {
+    let allocs = window_text(
+        ab::DecoratedTextLoad::plain,
+        120,
+        ab::DecoratedTextLoad::frame,
+    );
+    assert_eq!(allocs, 0, "allocation floor: {allocs} allocations");
+}
+
+/// Planted: the plain twin's unseen prices allocate, and its floor sees
+/// them.
+#[test]
+#[should_panic(expected = "allocation floor")]
+fn plain_painted_text_floor_control() {
+    let allocs = window_text(
+        ab::DecoratedTextLoad::plain,
+        120,
+        ab::DecoratedTextLoad::frame_unseen,
+    );
     assert_eq!(allocs, 0, "allocation floor: {allocs} allocations");
 }
 

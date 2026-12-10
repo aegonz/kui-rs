@@ -1211,12 +1211,35 @@ impl DecoratedTextLoad {
     /// Never: the table holds its nodes.
     #[must_use]
     pub fn new(fonts: Arc<FontLibrary>) -> Self {
+        Self::with_lines(fonts, true)
+    }
+
+    /// `core/layout_text_paint_1k`'s window (F-738): the same window with
+    /// its 200 labels' styles undecorated, so they paint plain shaped text,
+    /// the path every label's repaint takes: the same labels, their glyphs
+    /// alone.
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn plain(fonts: Arc<FontLibrary>) -> Self {
+        Self::with_lines(fonts, false)
+    }
+
+    fn with_lines(fonts: Arc<FontLibrary>, lines: bool) -> Self {
         let mut styles = DeclaredStyles::new();
         let base = TextStyle::default().font_size(13.0);
         let line = styles.declare(&base.max_lines(1));
         let wrap = styles.declare(&base);
-        let struck = styles.declare(&base.max_lines(1).strikethrough());
-        let underlined = styles.declare(&base.max_lines(1).underline());
+        let (struck, underlined) = if lines {
+            (
+                styles.declare(&base.max_lines(1).strikethrough()),
+                styles.declare(&base.max_lines(1).underline()),
+            )
+        } else {
+            (line, line)
+        };
         let config = Config {
             nodes: 2 + LABELS,
             ..Config::default()
@@ -4720,6 +4743,40 @@ mod tests {
     /// then their glyphs). Nothing is shaped, no cut is made, and the
     /// store does not grow: no page, no chunk moved, no paint past its
     /// reserve, no scratch growth.
+    /// `core/layout_text_paint_1k`'s window paints its 200 labels plain:
+    /// per frame the prices run Measure and Paint and are written, a glyph
+    /// run each and no line; the names paint again and equal what is
+    /// stored; warm, nothing is shaped.
+    #[test]
+    fn a_plain_tick_frame_paints_the_labels_with_no_line() {
+        let mut load = DecoratedTextLoad::plain(fonts());
+        for k in 1..=PRICES {
+            load.frame(k);
+        }
+        let prices = (LABELS / TICK_EVERY) as u64;
+        let shapes = load.shapes();
+        for k in 1..=6 {
+            let before = load.phases().visits();
+            let frame = load.frame_counted(k);
+            let visits = load.phases().visits().since(before);
+            assert_eq!(
+                (visits.lane(MEASURE), visits.lane(PLACE), visits.lane(PAINT)),
+                (prices, 0, 2 * prices),
+                "frame {k}: {visits:?}"
+            );
+            assert_eq!(
+                frame,
+                DecoratedFrame {
+                    segments: prices,
+                    runs: prices,
+                    lines: 0,
+                },
+                "frame {k}"
+            );
+        }
+        assert_eq!(load.shapes(), shapes, "warm: no shape");
+    }
+
     #[test]
     fn a_decorated_tick_frame_strikes_the_prices_and_keeps_the_underlines() {
         let mut load = DecoratedTextLoad::new(fonts());
