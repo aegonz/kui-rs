@@ -31,6 +31,13 @@ pub enum Error {
         value: String,
         why: &'static str,
     },
+    /// The package's version has no Info.plist form the tool can derive;
+    /// `why` says why and names the fix.
+    Version {
+        table: String,
+        version: String,
+        why: &'static str,
+    },
     /// A pass-through key names a key the template writes; `set_by` says
     /// what sets it.
     TemplateKey {
@@ -92,6 +99,11 @@ impl fmt::Display for Error {
                 value,
                 why,
             } => write!(f, "{table}: `{key}` = {value:?}: {why}"),
+            Self::Version {
+                table,
+                version,
+                why,
+            } => write!(f, "{table}: the package's version {version:?}: {why}"),
             Self::TemplateKey { table, key, set_by } => write!(
                 f,
                 "{table}: `{key}` is the template's ({set_by}); a pass-through key may not set it"

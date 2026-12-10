@@ -54,9 +54,15 @@ pub const TEMPLATE_KEYS: &[(&str, &str)] = &[
     ("CFBundleInfoDictionaryVersion", "always `6.0`"),
     ("CFBundleName", "from `name`"),
     ("CFBundlePackageType", "always `APPL`"),
-    ("CFBundleShortVersionString", "the package's version"),
+    (
+        "CFBundleShortVersionString",
+        "the package's version, as `major.minor.patch`",
+    ),
     ("CFBundleURLTypes", "from `url_schemes`"),
-    ("CFBundleVersion", "from `build`"),
+    (
+        "CFBundleVersion",
+        "from `build`, or derived from the package's version",
+    ),
     ("LSApplicationCategoryType", "from `category`"),
     (
         "LSMinimumSystemVersion",

@@ -32,7 +32,7 @@ const ID: &str = "dev.kui.bundle-probe";
 /// arguments and `PROBE_ENV`, and exits with the code `PROBE_EXIT` names;
 /// an example (whose own table names German as its language), an icon, a
 /// URL scheme, a document type, the Local Network text and two pass-through
-/// keys.
+/// keys. Its version is a pre-release with build metadata.
 fn probe_crate(dir: &Path) {
     if dir.exists() {
         fs::remove_dir_all(dir).expect("remove the old probe");
@@ -43,7 +43,7 @@ fn probe_crate(dir: &Path) {
         dir.join("Cargo.toml"),
         format!(
             "[workspace]\n\n\
-             [package]\nname = \"kui-bundle-probe\"\nversion = \"0.3.1\"\nedition = \"2024\"\n\
+             [package]\nname = \"kui-bundle-probe\"\nversion = \"0.3.1-rc.2+probe\"\nedition = \"2024\"\n\
              publish = false\n\n\
              [package.metadata.kui.bundle]\nid = \"{ID}\"\nname = \"{NAME}\"\nicon = \"icon.png\"\n\
              url_schemes = [\"kui-bundle-probe\"]\n\
@@ -291,7 +291,11 @@ fn a_headless_crate_bundles_signs_and_checks() {
     assert!(tool("/usr/bin/plutil", &["-lint"], &plist).status.success());
     assert_eq!(plist_value(&plist, "CFBundleIdentifier"), ID);
     assert_eq!(plist_value(&plist, "CFBundleName"), NAME);
+    // The version is a pre-release with build metadata, as `cargo metadata`
+    // gives it: Apple's forms are three integers, the build sorting above
+    // the release candidate before it.
     assert_eq!(plist_value(&plist, "CFBundleShortVersionString"), "0.3.1");
+    assert_eq!(plist_value(&plist, "CFBundleVersion"), "0.3.130002");
     assert_eq!(plist_value(&plist, "LSMinimumSystemVersion"), "14.0");
     assert_eq!(
         String::from_utf8_lossy(&checked.stdout),

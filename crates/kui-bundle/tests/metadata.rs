@@ -96,7 +96,10 @@ fn only_the_id_is_required() {
     )
     .expect("resolves");
     assert_eq!(facts.name, "ledger", "the name defaults to the target's");
-    assert_eq!(facts.build, "1.2.3", "the build defaults to the version");
+    assert_eq!(
+        facts.build, "1.2.390000",
+        "the build derives from the version: patch 3, then 9 for a release"
+    );
     assert_eq!(facts.version, "1.2.3");
     assert!(facts.icon.is_none() && facts.category.is_none());
     assert_eq!(
@@ -105,6 +108,164 @@ fn only_the_id_is_required() {
     );
     assert!(facts.url_schemes.is_empty() && facts.document_types.is_empty());
     assert!(facts.local_network_usage.is_none() && facts.plist.is_empty());
+}
+
+/// [`package`] at another version.
+fn package_at(version: &str, bundle: Value) -> Value {
+    let mut package = package(bundle);
+    package["version"] = json!(version);
+    package
+}
+
+/// A pre-release gives Apple's forms: the short version without the
+/// pre-release or the build metadata, and a build that sorts above the
+/// stage before it. A binary and an example derive the same build.
+#[test]
+fn a_pre_release_gives_apples_version_forms() {
+    for (version, short, build) in [
+        ("1.0.0-alpha.1", "1.0.0", "1.0.10001"),
+        ("1.0.0-beta.2", "1.0.0", "1.0.20002"),
+        ("1.0.0-rc.10+abc", "1.0.0", "1.0.30010"),
+        ("1.0.0", "1.0.0", "1.0.90000"),
+        ("0.32.1", "0.32.1", "0.32.190000"),
+    ] {
+        for (kind, target) in [(TargetKind::Bin, "ledger"), (TargetKind::Example, "probe")] {
+            let facts = resolve(
+                &package_at(version, json!({ "id": "dev.kui.ledger" })),
+                kind,
+                target,
+            )
+            .unwrap_or_else(|error| panic!("{version} {target}: {error}"));
+            assert_eq!(
+                (facts.version.as_str(), facts.build.as_str()),
+                (short, build),
+                "{version} {target}"
+            );
+        }
+    }
+}
+
+/// A `build` the table sets is the build, whatever the version; an
+/// example's own replaces the package's.
+#[test]
+fn an_explicit_build_wins_over_the_derived_one() {
+    let bundle = json!({
+        "id": "dev.kui.ledger",
+        "build": "7",
+        "examples": { "probe": { "build": "1.0.30010" } },
+    });
+    let app = resolve(
+        &package_at("1.0.0-alpha.1", bundle.clone()),
+        TargetKind::Bin,
+        "ledger",
+    )
+    .expect("resolves");
+    assert_eq!((app.version.as_str(), app.build.as_str()), ("1.0.0", "7"));
+    let probe = resolve(
+        &package_at("1.0.0-alpha.1", bundle.clone()),
+        TargetKind::Example,
+        "probe",
+    )
+    .expect("resolves");
+    assert_eq!(probe.build, "1.0.30010", "the example's own build");
+    let menu = resolve(
+        &package_at("1.0.0-alpha.1", bundle),
+        TargetKind::Example,
+        "menu_edit",
+    )
+    .expect("resolves");
+    assert_eq!(menu.build, "7", "an example keeps the package's build");
+}
+
+/// A pre-release the build cannot encode stops the tool, naming the table,
+/// the version and the fix; with a `build` set it bundles.
+#[test]
+fn a_pre_release_without_a_derived_build_needs_one_set() {
+    for (version, why) in [
+        ("1.0.0-dev", "alpha.N, beta.N or rc.N"),
+        ("1.0.0-alpha", "alpha.N, beta.N or rc.N"),
+        ("1.0.0-alpha.10000", "at most 9999"),
+    ] {
+        for (kind, target) in [(TargetKind::Bin, "ledger"), (TargetKind::Example, "probe")] {
+            let error = resolve(
+                &package_at(version, json!({ "id": "dev.kui.ledger" })),
+                kind,
+                target,
+            )
+            .expect_err(version)
+            .to_string();
+            assert!(
+                error.starts_with(TABLE)
+                    && error.contains(&format!("version {version:?}"))
+                    && error.contains(why)
+                    && error.contains("set `build`"),
+                "{version} {target}: {error}"
+            );
+        }
+        let facts = resolve(
+            &package_at(version, json!({ "id": "dev.kui.ledger", "build": "12" })),
+            TargetKind::Bin,
+            "ledger",
+        )
+        .unwrap_or_else(|error| panic!("{version} with a build: {error}"));
+        assert_eq!(
+            (facts.version.as_str(), facts.build.as_str()),
+            ("1.0.0", "12")
+        );
+    }
+}
+
+/// A version that is not SemVer (cargo never writes one) is refused even
+/// with a `build` set: the short version needs it too.
+#[test]
+fn a_version_that_is_not_semver_is_refused() {
+    let error = resolve(
+        &package_at("1.0", json!({ "id": "dev.kui.ledger", "build": "1" })),
+        TargetKind::Bin,
+        "ledger",
+    )
+    .expect_err("1.0")
+    .to_string();
+    assert!(
+        error.starts_with(TABLE) && error.contains("the package's version \"1.0\": is not SemVer"),
+        "{error}"
+    );
+}
+
+/// A `build` is Apple's form, as the derived one is: one to three integers
+/// joined by `.`.
+#[test]
+fn a_build_is_one_to_three_integers() {
+    for build in ["42", "007", "1.0.10001", "0.32.190000"] {
+        let facts = resolve(
+            &package(json!({ "id": "a.b", "build": build })),
+            TargetKind::Bin,
+            "ledger",
+        )
+        .unwrap_or_else(|error| panic!("{build}: {error}"));
+        assert_eq!(facts.build, build);
+    }
+    for build in [
+        "1.0.0-alpha.1",
+        "1.2.3.4",
+        "4a",
+        "1..2",
+        ".1",
+        "1.",
+        " 1",
+        "-1",
+    ] {
+        fails(
+            &json!({ "id": "a.b", "build": build }),
+            TABLE,
+            &format!("`build` = {build:?}: a build is one to three"),
+        );
+        fails(
+            &json!({ "id": "a.b", "examples": { "probe": { "build": build } } }),
+            "ledger: [package.metadata.kui.bundle.examples.probe]",
+            "a build is one to three",
+        );
+    }
 }
 
 /// `development_region` takes a language ID as Xcode writes one, with a

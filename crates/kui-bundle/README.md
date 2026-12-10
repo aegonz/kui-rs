@@ -77,7 +77,7 @@ An app declares them in its crate's `Cargo.toml`:
 id = "com.example.ledger"                   # required: CFBundleIdentifier
 name = "Ledger"                             # default: the target's name
 icon = "assets/icon.png"                    # a .png (converted) or .icns (copied)
-build = "42"                                # CFBundleVersion; default: the version
+build = "42"                                # CFBundleVersion; default: derived from the version
 category = "public.app-category.productivity"  # LSApplicationCategoryType
 development_region = "en"                   # CFBundleDevelopmentRegion; default: en
 url_schemes = ["ledger"]                    # CFBundleURLTypes
@@ -101,7 +101,30 @@ url_schemes = ["ledger-probe"]              # an example's own keys
 - **`icon`**: relative to the `Cargo.toml`. A `.png` (1024 by 1024 is best)
   becomes `AppIcon.icns` through the system's `sips` and `iconutil`. Without
   one the bundle has no icon.
-- **The version** is always the package's (CFBundleShortVersionString).
+- **The version** is always the package's, as `major.minor.patch`
+  (CFBundleShortVersionString): Apple reads it as up to three integers, so a
+  pre-release (`-alpha.1`) and build metadata (`+abc`) are left out.
+- **`build`**: CFBundleVersion, one to three integers joined by `.` (`42`,
+  `1.0.10001`). Without it the tool derives one from the package's version
+  that sorts as SemVer does, so a later pre-release always gets a greater
+  build: `major.minor.T`, where `T` reads as the patch, a stage digit (1
+  `alpha`, 2 `beta`, 3 `rc`, 9 a release), then the pre-release's number in
+  four digits.
+
+  | Version | CFBundleShortVersionString | CFBundleVersion |
+  |---|---|---|
+  | `1.0.0-alpha.1` | `1.0.0` | `1.0.10001` |
+  | `1.0.0-beta.2` | `1.0.0` | `1.0.20002` |
+  | `1.0.0-rc.10` | `1.0.0` | `1.0.30010` |
+  | `1.0.0` | `1.0.0` | `1.0.90000` |
+  | `0.32.1` | `0.32.1` | `0.32.190000` |
+
+  Plain `major.minor.patch` would give 1.0.0 and all its pre-releases one
+  build, so LaunchServices and an updater could not tell them apart; and
+  three integers leave no room below `1.0.0` for its pre-releases, so a
+  release takes the highest stage digit. Another pre-release (`-dev`,
+  `-alpha` with no number), a number over 9999, or a patch over 21473 has
+  no derived build: the tool stops and asks for `build`.
 - **`development_region`**: the language the app's own words are in, a
   language ID (`en`, `de`, `pt-BR`, `zh-Hans`); `en` when not set. macOS gives
   an app the user's region with a language the app has, so a German user of
@@ -156,7 +179,7 @@ Written by the tool's own XML writer in `plutil`'s exact form (keys sorted,
 | `CFBundleIdentifier`, `CFBundleName`, `CFBundleDisplayName` | from the facts |
 | `CFBundleInfoDictionaryVersion` | `6.0` |
 | `CFBundlePackageType` | `APPL` (and `Contents/PkgInfo` = `APPL????`) |
-| `CFBundleShortVersionString`, `CFBundleVersion` | the version, the build |
+| `CFBundleShortVersionString`, `CFBundleVersion` | the version as `major.minor.patch`; the build, set or derived (above) |
 | `LSMinimumSystemVersion` | the binary's own minimum, its `minos` (`LC_BUILD_VERSION`, which the linker writes from `MACOSX_DEPLOYMENT_TARGET`), so the plist never admits a macOS the loader refuses. Below KUI's floor, `14.0`, the tool refuses the binary and names the fix. KUI's workspace builds at the floor (`.cargo/config.toml`; a test holds the two equal); an app outside it may build higher, and its bundle says so, when the tool runs from the app's own repository (through KUI's alias the build inherits KUI's forced 14.0) |
 | `NSHighResolutionCapable` | true |
 | `NSPrincipalClass` | `NSApplication` |
