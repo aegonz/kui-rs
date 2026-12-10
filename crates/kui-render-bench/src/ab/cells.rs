@@ -97,6 +97,10 @@
 //!   search misses, the leaf takes the press on the route and its release
 //!   directly); `both` sends a press no node handles, through the early
 //!   pass, the route and the last stop.
+//! - `core/key_route_deadline`: `core/key_route`'s window with the leaf
+//!   holding a node deadline an hour away; per frame a pointer move over
+//!   the leaf, then the press and release, every dispatch armed and none
+//!   due (1.3 P0).
 //! - `core/reconcile_10k_{equal,one,move,move_down}`: a root that
 //!   reconciles 10,000 keyed children, each bound to a `u64` its Paint
 //!   reads. Per frame the root's Build re-runs and compares every child:
@@ -181,9 +185,9 @@ use std::sync::Arc;
 use kui_core::ab::{
     BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
     DecoratedTextLoad, FocusLoad, FocusTabsLoad, FreshKind, FreshPaintLoad, GridLoad,
-    HiddenOneshotLoad, HitLoad, KeyRouteHotkeysLoad, KeyRouteLoad, LayoutLoad, LayoutStep,
-    LoopOutsideKind, LoopOutsideLoad, NumFormatLoad, PaintKind, PaintLoad, PaintWakeKind,
-    PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
+    HiddenOneshotLoad, HitLoad, KeyRouteDeadlineLoad, KeyRouteHotkeysLoad, KeyRouteLoad,
+    LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, NumFormatLoad, PaintKind, PaintLoad,
+    PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
 
@@ -280,6 +284,7 @@ const FOCUS_TABS: &str = "core/focus_tabs_1k";
 const KEY_ROUTE: &str = "core/key_route";
 const KEY_ROUTE_TYPING: &str = "core/key_route_typing";
 const KEY_ROUTE_BOTH: &str = "core/key_route_both";
+const KEY_ROUTE_DEADLINE: &str = "core/key_route_deadline";
 
 /// The reconcile workloads: all children equal, one unequal, one moved
 /// up, one moved down.
@@ -390,6 +395,7 @@ pub const NAMES: &[&str] = &[
     KEY_ROUTE,
     KEY_ROUTE_TYPING,
     KEY_ROUTE_BOTH,
+    KEY_ROUTE_DEADLINE,
     RECONCILE[0],
     RECONCILE[1],
     RECONCILE[2],
@@ -556,11 +562,18 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     rows(name, advisory, cells, stored)
 }
 
-/// The key routing rows ([`KEY_ROUTE`], [`KEY_ROUTE_TYPING`] and
-/// [`KEY_ROUTE_BOTH`]); `None` for any other name.
+/// The key routing rows ([`KEY_ROUTE`], [`KEY_ROUTE_TYPING`],
+/// [`KEY_ROUTE_BOTH`] and [`KEY_ROUTE_DEADLINE`]); `None` for any other
+/// name.
 fn key_route(name: &str, advisory: bool) -> Option<WorkloadRun> {
     if name == KEY_ROUTE {
         let mut load = KeyRouteLoad::new();
+        return Some(measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        }));
+    }
+    if name == KEY_ROUTE_DEADLINE {
+        let mut load = KeyRouteDeadlineLoad::new();
         return Some(measure(name, advisory, |k| {
             black_box(load.frame(k));
         }));

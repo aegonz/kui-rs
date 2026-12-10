@@ -150,7 +150,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          fallback faces, which differ by machine; perfcheck holds its allocations)\n\
          core/pointer_1k\ncore/hit_100k\ncore/hit_100k_append\ncore/hit_10k_move\n\
          core/focus_1k\ncore/focus_tabs_1k\ncore/key_route\n\
-         core/key_route_typing\ncore/key_route_both\n\
+         core/key_route_typing\ncore/key_route_both\ncore/key_route_deadline\n\
          core/reconcile_10k_equal\ncore/reconcile_10k_one\ncore/reconcile_10k_move\n\
          core/reconcile_10k_move_down\n\
          core/paint_tick\ncore/paint_equal\ncore/paint_full\n\
@@ -247,7 +247,8 @@ fn the_hit_workloads_allocate_nothing_once_warm() {
             "core/focus_tabs_1k",
             "core/key_route",
             "core/key_route_typing",
-            "core/key_route_both"
+            "core/key_route_both",
+            "core/key_route_deadline"
         ]
     );
     for run in &runs {

@@ -63,6 +63,10 @@
 //!   (`kui_core::ab::KeyRouteLoad::new`, MT-D2 §6.1): a focused leaf nested
 //!   8 levels deep beneath alternating `KEYS` and plain ancestors dispatching
 //!   an unhandled key press and release per frame. Allocates nothing once warm.
+//! - `core/key_route_deadline`, the timing check's row of the same name
+//!   (`kui_core::ab::KeyRouteDeadlineLoad::new`, 1.3 P0): that window with
+//!   the leaf holding a node deadline an hour away, a pointer move over the
+//!   leaf before each press and release. Allocates nothing once warm.
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of
 //! frames after a warm-up (past the desk's growth; past the text window's
@@ -76,9 +80,9 @@ use std::time::Duration;
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use kui_core::ab::{
-    BoxedLoad, FocusTabsLoad, HiddenOneshotLoad, KeyRouteHotkeysLoad, KeyRouteLoad, LayoutLoad,
-    LayoutStep, LoopOutsideKind, LoopOutsideLoad, PaintKind, PaintLoad, PaintWakeKind,
-    PaintWakeLoad, TextLoad,
+    BoxedLoad, FocusTabsLoad, HiddenOneshotLoad, KeyRouteDeadlineLoad, KeyRouteHotkeysLoad,
+    KeyRouteLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, PaintKind, PaintLoad,
+    PaintWakeKind, PaintWakeLoad, TextLoad,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
@@ -244,20 +248,27 @@ fn core_alloc(c: &mut Criterion) {
             black_box(load.frame(*k))
         });
     });
-    key_route_row(&mut group);
+    key_route_rows(&mut group);
+    group.finish();
+}
+
+/// The key routing rows: `core/key_route`, its two hotkey arms and its
+/// held-deadline arm.
+fn key_route_rows(group: &mut BenchmarkGroup<'_, WallTime>) {
+    key_route_row(group);
     key_route_hotkeys_row(
-        &mut group,
+        group,
         "key_route_typing",
         "core/key_route_typing",
         KeyRouteHotkeysLoad::typing,
     );
     key_route_hotkeys_row(
-        &mut group,
+        group,
         "key_route_both",
         "core/key_route_both",
         KeyRouteHotkeysLoad::both,
     );
-    group.finish();
+    key_route_deadline_row(group);
 }
 
 /// MT-24 key-route arm (`core/key_route_typing` or `core/key_route_both`):
@@ -307,6 +318,33 @@ fn key_route_row(group: &mut BenchmarkGroup<'_, WallTime>) {
                 eprintln!(
                     "{}",
                     kui_perf_schema::format_alloc_totals_line("core/key_route", &totals)
+                );
+                empty.insert((load, WAKE_WARMUP + SAMPLE_FRAMES))
+            }
+        };
+        b.iter(|| {
+            *k += 1;
+            black_box(load.frame(*k))
+        });
+    });
+}
+
+/// The held-deadline row `core/key_route_deadline` (1.3 P0): its counts
+/// over [`SAMPLE_FRAMES`] frames after [`WAKE_WARMUP`], then one frame
+/// timed.
+fn key_route_deadline_row(group: &mut BenchmarkGroup<'_, WallTime>) {
+    let mut route: Option<(KeyRouteDeadlineLoad, u64)> = None;
+    group.bench_function("key_route_deadline", move |b| {
+        let (load, k) = match &mut route {
+            Some(load) => load,
+            empty => {
+                let mut load = KeyRouteDeadlineLoad::new();
+                let totals = sample(WAKE_WARMUP, |k| {
+                    black_box(load.frame(k));
+                });
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line("core/key_route_deadline", &totals)
                 );
                 empty.insert((load, WAKE_WARMUP + SAMPLE_FRAMES))
             }

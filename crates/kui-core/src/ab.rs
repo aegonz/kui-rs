@@ -2344,6 +2344,11 @@ impl KeyRouteLoad {
     /// Never: the tree has 8 nodes and capacity for 64.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_leaf().0
+    }
+
+    /// The window of [`Self::new`] and its focused leaf.
+    fn with_leaf() -> (Self, NodeId) {
         let config = Config {
             cells: 16,
             nodes: 64,
@@ -2395,12 +2400,13 @@ impl KeyRouteLoad {
         phases.lease().focus(Some(leaf));
         let mut pending = Pending::new();
         phases.dispatch(&mut pending, now);
-        Self {
+        let load = Self {
             phases,
             pending,
             root,
             now,
-        }
+        };
+        (load, leaf)
     }
 
     /// Frame `k`: dispatch one unhandled key press and release along the
@@ -2428,6 +2434,66 @@ impl KeyRouteLoad {
 }
 
 impl Default for KeyRouteLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `core/key_route_deadline`'s window and frame (1.3 P0, MT-D2 §3.5): what
+/// a held node deadline costs the input path.
+///
+/// [`KeyRouteLoad`]'s window, whose focused leaf holds a deadline an hour
+/// away ([`Lease::arm_deadline`]). Each frame dispatches a pointer move over
+/// the leaf (to one of two spots, so it moves every frame) and the same
+/// unhandled key press and release. A held deadline keeps the window armed,
+/// so every dispatch checks the deadline table before each input and at
+/// its end, and none is due: the deadline never fires.
+pub struct KeyRouteDeadlineLoad {
+    route: KeyRouteLoad,
+}
+
+impl KeyRouteDeadlineLoad {
+    /// How far ahead the leaf's deadline is: past any run of the load.
+    const AHEAD: std::time::Duration = std::time::Duration::from_hours(1);
+
+    /// `core/key_route_deadline`: [`KeyRouteLoad::new`]'s window with the
+    /// leaf's deadline held.
+    ///
+    /// # Panics
+    ///
+    /// Never: the table is empty, so the arm is taken.
+    #[must_use]
+    pub fn new() -> Self {
+        let (mut route, leaf) = KeyRouteLoad::with_leaf();
+        let held = route.now + Self::AHEAD;
+        assert!(
+            route.phases.lease().arm_deadline(leaf, Some(held)),
+            "an empty table takes the leaf's deadline"
+        );
+        route.phases.dispatch(&mut route.pending, route.now);
+        Self { route }
+    }
+
+    /// The deadline the leaf holds, while it holds it.
+    #[must_use]
+    pub fn held(&self) -> Option<Instant> {
+        self.route.phases.next_deadline()
+    }
+
+    /// Frame `k`: a pointer move over the leaf, then [`KeyRouteLoad::frame`]'s
+    /// key press and release, in one dispatch; returns the root's
+    /// cumulative key count.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        self.route.pending.push(Input::Move {
+            at: Point::new(2.0 + (k % 2) as f32 * 4.0, 5.0),
+            stamp: Stamp::at(self.route.now),
+        });
+        self.route.frame(k)
+    }
+}
+
+impl Default for KeyRouteDeadlineLoad {
     fn default() -> Self {
         Self::new()
     }
@@ -4598,14 +4664,15 @@ mod tests {
         BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
         DecoratedFrame, DecoratedTextLoad, EQUAL, FocusLoad, FocusTabsLoad, FreshKind,
         FreshPaintLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HIDDEN_ONESHOTS, HiddenOneshotLoad,
-        HitLoad, KeyRouteLoad, LABELS, LOOP_NODES, LayoutLoad, LayoutStep, LoopOutsideKind,
-        LoopOutsideLoad, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind,
-        PaintLoad, PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad,
-        RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED,
-        grid_lines, resize_width, strip_quads,
+        HitLoad, KeyRouteDeadlineLoad, KeyRouteLoad, LABELS, LOOP_NODES, LayoutLoad, LayoutStep,
+        LoopOutsideKind, LoopOutsideLoad, NOTE_EVERY, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS,
+        PRICES, PaintKind, PaintLoad, PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP,
+        ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_ONESHOTS,
+        WAKE_SCROLLED, grid_lines, resize_width, strip_quads,
     };
     use kui_records::KindId;
 
+    use crate::input::Point;
     use crate::node::NodeId;
     use crate::phase::{MEASURE, PAINT, PLACE, PROPS};
 
@@ -5445,6 +5512,32 @@ mod tests {
             "unhandled press reaches root; its unrecorded release goes to no node"
         );
         assert_eq!(load.frame(1), 2);
+    }
+
+    /// `core/key_route_deadline` (1.3 P0) moves the pointer over its leaf
+    /// and sends the key route's press and release, while the leaf's
+    /// deadline an hour away stays held through every dispatch and never
+    /// fires.
+    #[test]
+    fn the_key_route_deadline_load_holds_its_deadline_through_moves_and_keys() {
+        let mut load = KeyRouteDeadlineLoad::new();
+        let held = load.route.now + KeyRouteDeadlineLoad::AHEAD;
+        assert_eq!(load.held(), Some(held), "the leaf holds its deadline");
+        let leaf = load.route.phases.focused().expect("the leaf is focused");
+        for k in 0..64 {
+            assert_eq!(load.frame(k), k + 1, "the press reaches the root");
+            assert_eq!(
+                load.route.phases.pointer(),
+                Some(Point::new(2.0 + (k % 2) as f32 * 4.0, 5.0)),
+                "the pointer moves every frame"
+            );
+            assert_eq!(load.route.phases.hovered().last(), Some(leaf));
+        }
+        assert_eq!(
+            load.held(),
+            Some(held),
+            "the deadline stays held: none fired"
+        );
     }
 
     /// MT-24's key-route arms (`MT-D2 §6.1`):
