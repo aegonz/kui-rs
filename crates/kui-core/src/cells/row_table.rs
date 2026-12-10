@@ -18,11 +18,13 @@
 //! count rose, not for a page nor a whole bulk call. A single-row call
 //! (`insert`, `upsert`, `remove`, [`RowTableTx::get`]) that finds the lock
 //! held counts itself in a second count, which pages and batches stand
-//! aside for between two holds (for a few yields at most, so a single
-//! writer that is not running cannot stall them): while it is runnable, it
-//! waits for the page or batch in hand, plus one more from each bulk
-//! holder whose yields ran out before it got the lock, not a whole bulk
-//! call. Only a bulk call waits for whole bulk calls. These bounds count
+//! aside for between two holds until one counted call gets the lock (one
+//! hand-off a gap, so single writers that keep the count up cannot stall
+//! them), or for a bounded number of yields if none does (a single writer
+//! counted in and not running): while it is runnable, it waits for the
+//! page or batch in hand, plus one more from each bulk holder whose yields
+//! ran out before it got the lock or that let another counted call in
+//! first, not a whole bulk call. Only a bulk call waits for whole bulk calls. These bounds count
 //! rows, not time: a holder preempted or parked inside its hold adds its
 //! scheduling delay. The lock is `kui_sync::Lock`: on Apple targets an
 //! `os_unfair_lock`, whose word names its holder, so a UI end blocked on
@@ -113,12 +115,12 @@ const PAGE: usize = 1_024;
 const LOOK: usize = 64;
 
 /// The most times a writer's page or the worker's batch yields, between
-/// two holds, to a single-row write waiting for the lock
+/// two holds, waiting for a counted single-row write to get the lock
 /// ([`Shared::lock_bulk`]): then it takes the lock anyway, so a single
-/// writer counted in and not running (or two that keep the count up)
-/// cannot stall a bulk call or the worker.
+/// writer counted in and not running cannot stall a bulk call or the
+/// worker. A liveness bound only: an aside ends at the first hand-off.
 #[cfg(not(loom))]
-const SINGLE_ASIDE: u32 = 32;
+const SINGLE_ASIDE: u32 = 4_096;
 /// Two in the loom models: the cap's value changes no ordering, and each
 /// yield is a step loom explores.
 #[cfg(loom)]
@@ -803,13 +805,25 @@ struct Shared<R> {
     ui_waiting: AtomicU64,
     /// The single-row writes waiting for the lock ([`Shared::lock_single`]):
     /// writers' pages and the worker's batches stand aside between two
-    /// holds while it is not zero, for at most [`SINGLE_ASIDE`] yields. A
-    /// count and a hint, as `ui_waiting`.
+    /// holds while it is not zero, until `single_served` moves or for at
+    /// most [`SINGLE_ASIDE`] yields. A count and a hint, as `ui_waiting`.
     single_waiting: AtomicU64,
+    /// The counted single-row writes that got the lock: a bulk holder's
+    /// aside ends when it moves (one hand-off).
+    single_served: AtomicU64,
     /// How many times a page or batch stopped standing aside for a
     /// single-row write at [`SINGLE_ASIDE`] yields (the tests).
     #[cfg(test)]
     gave_up: std::sync::atomic::AtomicUsize,
+    /// How many times a page's or batch's aside ended at a hand-off (the
+    /// tests).
+    #[cfg(test)]
+    handed_off: std::sync::atomic::AtomicUsize,
+    /// The yields each aside that ended at a hand-off made, by powers of
+    /// two: 0, 1, 2-3, 4-7, and so on (the measurements set the cap from
+    /// its tail).
+    #[cfg(all(test, not(loom)))]
+    handoff_yields: [std::sync::atomic::AtomicUsize; 16],
     /// How many single-row calls found the lock held and counted in (the
     /// tests).
     #[cfg(test)]
@@ -947,19 +961,31 @@ impl<R> Shared<R> {
     /// keys ([`Part`]), and a UI end counts itself out once it has the lock,
     /// so the spin ends (it has no cap: nothing holds the lock while it
     /// spins, and nothing panics between a count's in and out). Then stand
-    /// aside while a single-row write waits ([`Self::lock_single`]), for at
-    /// most [`SINGLE_ASIDE`] yields: a page in hand ends first (no early
-    /// exit for a single write), so it waits for that page, plus one more
-    /// whenever the yields run out before it gets the lock (it was not
-    /// running, or another single write kept the count up).
+    /// aside while a single-row write waits ([`Self::lock_single`]), until
+    /// one counted write gets the lock (`single_served` moves: one
+    /// hand-off, then this hold takes its turn, so writers that keep the
+    /// count up cost a bulk call one write a gap), or for at most
+    /// [`SINGLE_ASIDE`] yields: a page in hand ends first (no early exit
+    /// for a single write), so it waits for that page, plus one more if the
+    /// yields run out before it gets the lock (it was not running) or
+    /// another counted write got it first.
     fn lock_bulk(&self) -> Locked<'_, R> {
-        let mut yields = 0;
+        let (mut yields, mut served) = (0_u32, None);
         loop {
             if self.ui_waiting.load(Ordering::Acquire) != 0 {
                 #[cfg(all(test, loom))]
                 self.aside_yields.fetch_add(1, Ordering::Relaxed);
                 yield_now();
             } else if self.single_waiting.load(Ordering::Acquire) == 0 {
+                break;
+            } else if *served.get_or_insert(self.single_served.load(Ordering::Acquire))
+                != self.single_served.load(Ordering::Acquire)
+            {
+                #[cfg(test)]
+                self.handed_off.fetch_add(1, Ordering::Relaxed);
+                #[cfg(all(test, not(loom)))]
+                self.handoff_yields[(u32::BITS - yields.leading_zeros()).min(15) as usize]
+                    .fetch_add(1, Ordering::Relaxed);
                 break;
             } else if yields == SINGLE_ASIDE {
                 #[cfg(test)]
@@ -986,8 +1012,9 @@ impl<R> Shared<R> {
     /// held count in while blocking on it, so the bulk holders stand aside
     /// between their holds: while it is runnable, it waits for the page or
     /// batch in hand (and one more from each that passed its check before
-    /// the count rose, or whose yields ran out before it got the lock), not
-    /// for a whole bulk call. Uncontended, it costs a `try_lock`.
+    /// the count rose, whose yields ran out before it got the lock, or that
+    /// let another counted call in first), not for a whole bulk call.
+    /// Uncontended, it costs a `try_lock`.
     fn lock_single(&self) -> Locked<'_, R> {
         while self.ui_waiting.load(Ordering::Acquire) != 0 {
             #[cfg(all(test, loom))]
@@ -998,7 +1025,7 @@ impl<R> Shared<R> {
         if self.singles_counted.load(Ordering::Relaxed) {
             let _waiting = Waiting::count_in(&self.single_waiting);
             self.counted_in.fetch_add(1, Ordering::Relaxed);
-            return self.lock_now();
+            return self.lock_served();
         }
         if let Some(table) = self.table.try_lock() {
             return held(table);
@@ -1006,7 +1033,16 @@ impl<R> Shared<R> {
         let _waiting = Waiting::count_in(&self.single_waiting);
         #[cfg(test)]
         self.counted_in.fetch_add(1, Ordering::Relaxed);
-        self.lock_now()
+        self.lock_served()
+    }
+
+    /// A counted single-row call's blocking lock: once it has the lock it
+    /// tells the bulk holders standing aside that their hand-off came,
+    /// still counted in (its count goes as its caller's guard drops).
+    fn lock_served(&self) -> Locked<'_, R> {
+        let table = self.lock_now();
+        self.single_served.fetch_add(1, Ordering::Release);
+        table
     }
 
     /// A UI end's blocking lock: counted in while it waits, so it waits
@@ -1148,8 +1184,13 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             shown,
             ui_waiting: AtomicU64::new(0),
             single_waiting: AtomicU64::new(0),
+            single_served: AtomicU64::new(0),
             #[cfg(test)]
             gave_up: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            handed_off: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, not(loom)))]
+            handoff_yields: Default::default(),
             #[cfg(test)]
             counted_in: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, loom))]
@@ -1515,7 +1556,8 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     /// `key`'s row, if it is live (a copy, under the lock). The read for
     /// writer threads: a single-row call, so while it is runnable it waits
     /// for the page or batch in hand (plus one more from each bulk holder
-    /// whose few yields ran out first), not a whole bulk call; a UI end
+    /// that let another counted call in first, or whose yields ran out),
+    /// not a whole bulk call; a UI end
     /// waits for 64 rows of one (on the UI thread, read through
     /// [`RowSlots::get`]). A stale key reads the row
     /// that reuses it (see [`Self`]).
@@ -1558,14 +1600,16 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         self.shared.singles_counted.store(true, Ordering::Relaxed);
     }
 
-    /// The single-row calls that counted in, the asides that gave up, and
-    /// the yields the lock paths made standing aside (the loom models).
+    /// The single-row calls that counted in, the asides that gave up, the
+    /// yields the lock paths made standing aside, and the asides that ended
+    /// at a hand-off (the loom models).
     #[cfg(all(test, loom))]
-    pub(crate) fn asides(&self) -> [usize; 3] {
+    pub(crate) fn asides(&self) -> [usize; 4] {
         [
             self.shared.counted_in.load(Ordering::Relaxed),
             self.shared.gave_up.load(Ordering::Relaxed),
             self.shared.aside_yields.load(Ordering::Relaxed),
+            self.shared.handed_off.load(Ordering::Relaxed),
         ]
     }
 
@@ -3861,11 +3905,77 @@ mod tests {
         }
     }
 
+    /// The yields of the asides that ended at a hand-off, by powers of two
+    /// (`[0]` none, `[1]` one, `[2]` 2-3, ...), printed with the last
+    /// bucket's top: the measurements set [`SINGLE_ASIDE`] from its tail.
+    #[cfg(not(loom))]
+    fn handoff_yields<R: Copy + PartialEq + Send + 'static>(tx: &RowTableTx<R>) -> String {
+        let counts: Vec<usize> = tx
+            .shared
+            .handoff_yields
+            .iter()
+            .map(|count| count.load(Ordering::Relaxed))
+            .collect();
+        let last = counts.iter().rposition(|&count| count > 0).unwrap_or(0);
+        format!(
+            "hand-offs by yields (0, 1, 2-3, 4-7, ...) {:?}, the most under {}",
+            &counts[..=last],
+            1_u64 << last
+        )
+    }
+
+    /// A page's or batch's aside for single-row writes ends at the first
+    /// hand-off: with the single-row count held up by hand and another
+    /// thread telling of served single writes back to back, an extend of
+    /// three pages and the worker's take of them end, and their asides end
+    /// at hand-offs.
+    #[test]
+    fn a_page_stands_aside_for_one_hand_off() {
+        const ROWS: u32 = 3 * PAGE as u32;
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut worker,
+            ..
+        } = table(&changes, ROWS, 2);
+        tx.shared.single_waiting.fetch_add(1, Ordering::Release);
+        let stop = Arc::new(AtomicBool::new(false));
+        let serving = {
+            let (tx, stop) = (tx.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    tx.shared.single_served.fetch_add(1, Ordering::Release);
+                    std::hint::spin_loop();
+                }
+            })
+        };
+        let (done, ended) = std::sync::mpsc::channel();
+        let loader = {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let rows: Vec<Row> = (0..ROWS).map(|k| (k, 1)).collect();
+                tx.extend(&rows, &mut Vec::new()).unwrap();
+                done.send(worker.take(|_, _| {})).unwrap();
+            })
+        };
+        let taken = ended
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the extend and the take did not end in 10 s");
+        stop.store(true, Ordering::Relaxed);
+        serving.join().unwrap();
+        tx.shared.single_waiting.fetch_sub(1, Ordering::Release);
+        loader.join().unwrap();
+        let handed_off = tx.shared.handed_off.load(Ordering::Relaxed);
+        assert_eq!(taken, ROWS as usize);
+        assert!(handed_off >= 1, "no aside ended at a hand-off");
+    }
+
     /// The cap on a page's or batch's aside for single-row writes: with the
     /// single-row count held up by hand (a write that waits and never gets
-    /// the lock), an extend of three pages and the worker's take of them
-    /// end, each page having given up its aside after [`SINGLE_ASIDE`]
-    /// yields.
+    /// the lock, so none is served), an extend of three pages and the
+    /// worker's take of them end, each page having given up its aside after
+    /// [`SINGLE_ASIDE`] yields.
     #[test]
     fn a_page_gives_up_its_aside_to_a_count_that_stays_up() {
         const ROWS: u32 = 3 * PAGE as u32;
@@ -3891,9 +4001,13 @@ mod tests {
             .expect("the extend and the take did not end in 10 s beside a count that stays up");
         tx.shared.single_waiting.fetch_sub(1, Ordering::Release);
         loader.join().unwrap();
-        let gave_up = tx.shared.gave_up.load(Ordering::Relaxed);
+        let (gave_up, handed_off) = (
+            tx.shared.gave_up.load(Ordering::Relaxed),
+            tx.shared.handed_off.load(Ordering::Relaxed),
+        );
         assert_eq!(taken, ROWS as usize);
         assert!(gave_up >= 3, "{gave_up} asides gave up");
+        assert_eq!(handed_off, 0, "a hand-off with none served");
     }
 
     /// Two single-row writers that write back to back, beside an extend of
@@ -3901,10 +4015,12 @@ mod tests {
     /// take end. One single writer blocked on the lock keeps the count up
     /// while the other takes the lock again and again, so a page or batch
     /// that stood aside for as long as the count stayed up would wait as
-    /// long as the writers write; it stands aside for [`SINGLE_ASIDE`]
-    /// yields at most, then takes its turn at the lock. Sampled, so it
-    /// prints its give-ups; [`a_page_gives_up_its_aside_to_a_count_that_stays_up`]
-    /// is the cap's arranged check.
+    /// long as the writers write; it stands aside until one counted write
+    /// gets the lock (or for [`SINGLE_ASIDE`] yields at most), then takes
+    /// its turn. Sampled, so it prints the time, its hand-offs and
+    /// give-ups; [`a_page_stands_aside_for_one_hand_off`] and
+    /// [`a_page_gives_up_its_aside_to_a_count_that_stays_up`] are the
+    /// arranged checks.
     #[test]
     fn two_single_writers_cannot_stall_a_load_or_the_worker() {
         const ROWS: u32 = 100_000;
@@ -3947,10 +4063,14 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let taken = loader.join().unwrap();
         let counts: Vec<u64> = writers.into_iter().map(|w| w.join().unwrap()).collect();
-        let gave_up = tx.shared.gave_up.load(Ordering::Relaxed);
+        let (gave_up, handed_off) = (
+            tx.shared.gave_up.load(Ordering::Relaxed),
+            tx.shared.handed_off.load(Ordering::Relaxed),
+        );
         eprintln!(
             "load and take beside two single writers: {took:?}, {counts:?} writes, \
-             {gave_up} gave up their aside"
+             {handed_off} asides ended at a hand-off, {gave_up} gave up; {}",
+            handoff_yields(&tx)
         );
         let took = took.expect("the load and take did not end in 20 s beside the single writers");
         assert!(taken >= ROWS as usize, "took {taken}");
@@ -4026,9 +4146,10 @@ mod tests {
             info[10], info[9], loads[0]
         );
         std::thread::sleep(std::time::Duration::from_millis(30));
-        let (counted_before, gave_up_before) = (
+        let (counted_before, gave_up_before, handed_off_before) = (
             tx.shared.counted_in.load(Ordering::Relaxed),
             tx.shared.gave_up.load(Ordering::Relaxed),
+            tx.shared.handed_off.load(Ordering::Relaxed),
         );
         let mut waits = Vec::with_capacity(20_000);
         for call in 0..20_000_u64 {
@@ -4039,18 +4160,21 @@ mod tests {
         }
         let counted_in = tx.shared.counted_in.load(Ordering::Relaxed) - counted_before;
         let gave_up = tx.shared.gave_up.load(Ordering::Relaxed) - gave_up_before;
+        let handed_off = tx.shared.handed_off.load(Ordering::Relaxed) - handed_off_before;
         stop.store(true, Ordering::Relaxed);
         bulk.join().unwrap();
         waits.sort_unstable();
         let at = |per_mille: usize| waits[(waits.len() * per_mille / 1_000).min(waits.len() - 1)];
         println!(
             "  upsert beside upsert_all over {ROWS} rows: p50 {:?}, p99 {:?}, p99.9 {:?}, max \
-             {:?} ({} calls); {counted_in} found the lock held, {gave_up} asides gave up",
+             {:?} ({} calls); {counted_in} found the lock held, {handed_off} asides ended at \
+             a hand-off, {gave_up} gave up; {}",
             at(500),
             at(990),
             at(999),
             waits[waits.len() - 1],
-            waits.len()
+            waits.len(),
+            handoff_yields(&tx)
         );
     }
 
