@@ -3,17 +3,16 @@
 use std::fmt;
 use std::io;
 use std::mem;
-use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::envelope::{self, Decoded};
 use crate::registry::{self, Lock, Registration};
-use crate::saver::{self, DIRTY_STORES, Debt, Due, Job, Mode, Outcome, Tick, Written};
+use crate::saver::{self, Closed, DIRTY_STORES, Debt, Due, Job, Mode, Outcome, Tick, Written};
 use crate::write::{self, Paths, Pending, Replaced};
-use crate::{Persisted, fs, load};
+use crate::{Persisted, caught, fs, load};
 
 /// How a store saves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,11 +78,15 @@ pub enum SaveError {
     /// does not match its `Deserialize`; a panic in either): nothing is
     /// written, and nothing is tried again until the value changes.
     WouldNotLoad,
-    /// A write to the value (an `update`, or the pull) panicked part way:
-    /// the half-made value is not saved, and nothing is until the next
-    /// write completes. (That write builds on the value as the panic left
-    /// it.)
+    /// A write to the value panicked part way, and the half-made value is
+    /// not saved: after an `update`, nothing is until a
+    /// [`set`](Store::set) replaces the whole value; after the pull, until
+    /// the pull next completes.
     Interrupted,
+    /// The folder's lock file was removed or replaced, and another instance
+    /// took the new one: the change is not saved, and is tried again as a
+    /// failed write is (that instance may quit).
+    LockLost,
 }
 
 impl fmt::Display for SaveError {
@@ -92,6 +95,7 @@ impl fmt::Display for SaveError {
             Self::Io(kind) => write!(f, "the save failed: {kind}"),
             Self::WouldNotLoad => f.write_str("the value would not load back, so it was not saved"),
             Self::Interrupted => f.write_str("a write to the value panicked, so it was not saved"),
+            Self::LockLost => f.write_str("another instance took the folder's lock"),
         }
     }
 }
@@ -164,7 +168,8 @@ pub enum OpenError {
     /// The folder could not be made, or its path read.
     Folder(io::Error),
     /// A store of this name is open in this folder already, in this
-    /// process.
+    /// process (or its last handle dropped and its final save is still
+    /// running past a short wait).
     AlreadyOpen,
     /// The type breaks a rule of [`Persisted`]: its `NAME`, its `VERSION`,
     /// or the number of its migrations.
@@ -212,8 +217,15 @@ impl std::error::Error for OpenError {
 /// [`StoreOptions::ceiling`] after the first change of a burst. The thread
 /// serializes the value under the store's lock into a buffer it reuses,
 /// skips the write when the bytes equal the file's, parses them back
-/// before they replace the file, and writes outside the lock. When the last
-/// handle drops with a change unsaved, the drop saves it on its own thread.
+/// before they replace the file, and writes outside the lock.
+///
+/// When the last handle drops with a change unsaved, the save thread saves
+/// it at once and then frees the store's name; the drop itself does no
+/// file work. A final save that fails is retried as any failed save is, and
+/// by every [`flush_all`](crate::flush_all), which reports it. A store of
+/// the same name opened meanwhile waits for that save, a short bound at
+/// most; if the save fails, the open gives the change up (the next
+/// `flush_all` reports the loss) and loads the last good file.
 pub struct Store<T: Persisted> {
     shared: Arc<Shared<T>>,
 }
@@ -239,7 +251,7 @@ impl<T: Persisted> Clone for Store<T> {
 impl<T: Persisted> Drop for Store<T> {
     fn drop(&mut self) {
         if self.shared.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.shared.close(true);
+            Shared::release(&self.shared);
         }
     }
 }
@@ -266,15 +278,28 @@ struct Shared<T> {
     /// The last save's error, if it failed.
     error: Mutex<Option<SaveError>>,
     handles: AtomicUsize,
+    /// The last handle dropped with a change unsaved: the save thread
+    /// saves it, then closes the store.
+    closing: AtomicBool,
+    /// Retired: nothing saves it again. Set with the io lock held.
     closed: AtomicBool,
-    /// Frees the name in the folder when the last handle drops.
+    /// Frees the name in the folder when the store closes.
     registration: Mutex<Option<Registration>>,
 }
 
 struct Held<T> {
     value: T,
     /// A write to the value panicked part way.
-    torn: bool,
+    torn: Option<Torn>,
+}
+
+/// Which write to the value panicked part way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Torn {
+    /// An `update`: only a `set` makes the value whole again.
+    Edit,
+    /// The pull: its next run re-derives what it writes.
+    Pull,
 }
 
 struct Io {
@@ -302,6 +327,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The lock, unless another thread holds it.
+fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// How long an open waits for a store of the same name whose last handle
+/// dropped to finish its final save.
+const CLOSE_WAIT: Duration = Duration::from_millis(500);
+
 impl<T: Persisted> Store<T> {
     /// Opens the store kept in `dir` (made with mode 0700 when missing) and
     /// loads its value on the calling thread, through the chain the crate
@@ -328,9 +366,16 @@ impl<T: Persisted> Store<T> {
     ) -> Result<(Self, Opened), OpenError> {
         check_schema::<T>()?;
         let dir = fs::make_folder(dir).map_err(OpenError::Folder)?;
-        let (registration, lock) =
-            registry::register(&dir, T::NAME).ok_or(OpenError::AlreadyOpen)?;
-        let paths = Paths::new(&dir, T::NAME);
+        let mut paths = Paths::new(&dir, T::NAME);
+        let (registration, lock) = registry::register(&dir, T::NAME)
+            .or_else(|| {
+                // A store of this name whose last handle dropped may still be
+                // making its final save: wait for it (it gives the change up
+                // if that save fails), then try once more.
+                saver::await_close(&paths.main, CLOSE_WAIT);
+                registry::register(&dir, T::NAME)
+            })
+            .ok_or(OpenError::AlreadyOpen)?;
         let loaded = load::load::<T>(&paths, lock != Lock::Taken)?;
         let access = match (lock, loaded.newer) {
             (Lock::Taken, _) => Access::ReadOnly(ReadOnly::OtherInstance),
@@ -339,6 +384,9 @@ impl<T: Persisted> Store<T> {
             (Lock::Failed(kind), None) => Access::Unlocked(kind),
         };
         let saves = !matches!(access, Access::ReadOnly(_));
+        if matches!(access, Access::Unlocked(_)) {
+            paths.own_temps();
+        }
         if saves {
             // Left by a run killed mid-save. Only a store that writes tidies;
             // a save removes them again, so a failure here costs nothing.
@@ -358,15 +406,18 @@ impl<T: Persisted> Store<T> {
         if saves && loaded.opened == Opened::Loaded {
             // The file holds this value: a save of an equal one writes
             // nothing. (Its bytes may differ from these; the value does not.)
-            io.last_data = envelope::encode(
-                &loaded.value,
-                T::NAME,
-                T::VERSION,
-                0,
-                options.pretty,
-                &mut io.last,
-            )
-            .ok();
+            // A `Serialize` that panics leaves no compare; the save says why.
+            io.last_data = caught(|| {
+                envelope::encode(
+                    &loaded.value,
+                    T::NAME,
+                    T::VERSION,
+                    0,
+                    options.pretty,
+                    &mut io.last,
+                )
+            })
+            .and_then(Result::ok);
         }
         let shared = Arc::new(Shared {
             paths,
@@ -374,7 +425,7 @@ impl<T: Persisted> Store<T> {
             access,
             value: Mutex::new(Held {
                 value: loaded.value,
-                torn: false,
+                torn: None,
             }),
             io: Mutex::new(io),
             pull,
@@ -385,6 +436,7 @@ impl<T: Persisted> Store<T> {
             flush_wanted: AtomicUsize::new(0),
             error: Mutex::new(None),
             handles: AtomicUsize::new(1),
+            closing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             registration: Mutex::new(Some(registration)),
         });
@@ -401,11 +453,11 @@ impl<T: Persisted> Store<T> {
     }
 
     /// Replaces the value. The replaced one drops after the lock is
-    /// released.
+    /// released. A whole new value: a store an `update` tore saves again.
     pub fn set(&self, value: T) {
         let (old, wake) = {
             let mut held = lock(&self.shared.value);
-            held.torn = false;
+            held.torn = None;
             let old = mem::replace(&mut held.value, value);
             (old, self.shared.changed())
         };
@@ -416,14 +468,16 @@ impl<T: Persisted> Store<T> {
     }
 
     /// Edits the value in place, under the store's lock. If `edit` panics,
-    /// the value as it left it is never saved on its own
-    /// ([`SaveError::Interrupted`]).
+    /// the value as it left it is never saved: the store saves nothing
+    /// until a [`set`](Self::set) ([`SaveError::Interrupted`]). A later
+    /// `update` builds on the half-made value, so it does not lift that.
     pub fn update(&self, edit: impl FnOnce(&mut T)) {
         let wake = {
             let mut held = lock(&self.shared.value);
-            held.torn = true;
+            // Marked torn while `edit` runs: a panic leaves the mark.
+            let before = held.torn.replace(Torn::Edit);
             edit(&mut held.value);
-            held.torn = false;
+            held.torn = before;
             self.shared.changed()
         };
         if wake {
@@ -503,12 +557,13 @@ impl<T: Persisted> Store<T> {
         if self.is_read_only() {
             return Ok(Saved::Nothing);
         }
-        match self.shared.save_once() {
-            Outcome::Clean | Outcome::Unchanged => Ok(Saved::Nothing),
+        match self.shared.save_once(true) {
+            Outcome::Clean | Outcome::Unchanged | Outcome::Busy => Ok(Saved::Nothing),
             Outcome::Saved(Written::Durable) => Ok(Saved::Durable),
             Outcome::Saved(Written::Ordered) => Ok(Saved::Ordered),
             Outcome::Saved(Written::FolderNotSynced(kind)) => Ok(Saved::FolderNotSynced(kind)),
             Outcome::Failed(SaveError::Io(kind)) => Err(kind.into()),
+            Outcome::Failed(SaveError::LockLost) => Err(io::ErrorKind::WouldBlock.into()),
             Outcome::Failed(_) => Err(io::ErrorKind::InvalidData.into()),
         }
     }
@@ -523,7 +578,7 @@ impl<T: Persisted> Store<T> {
     #[cfg(test)]
     pub(crate) fn abandon(self) {
         self.shared.handles.fetch_sub(1, Ordering::AcqRel);
-        self.shared.close(false);
+        self.shared.finish(&mut lock(&self.shared.io));
         mem::forget(self);
     }
 }
@@ -537,6 +592,9 @@ impl<T: Persisted> Shared<T> {
             return false;
         }
         let now = saver::now();
+        // Before the mark, so a save thread that sees the change sees its
+        // time too.
+        self.last_change.store(now, Ordering::Relaxed);
         let before = self
             .mark
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |m| {
@@ -546,7 +604,6 @@ impl<T: Persisted> Shared<T> {
         if before & DIRTY == 0 {
             DIRTY_STORES.fetch_add(1, Ordering::AcqRel);
         }
-        self.last_change.store(now, Ordering::Relaxed);
         self.first_change
             .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
@@ -577,9 +634,25 @@ impl<T: Persisted> Shared<T> {
         Outcome::Failed(error)
     }
 
+    /// A save of `seq` failed: tried again after 5 s, then 30 s (a new
+    /// change starts its own retries).
+    fn fail(&self, io: &mut Io, seq: u64, error: SaveError) -> Outcome {
+        io.failures = if io.failed_seq == seq && io.failures > 0 {
+            io.failures + 1
+        } else {
+            1
+        };
+        io.failed_seq = seq;
+        io.failed_at = saver::now();
+        self.set_error(Some(error));
+        Outcome::Failed(error)
+    }
+
     /// One save, on the calling thread: the snapshot under the value lock,
-    /// then the compare, the parse-back and the write outside it.
-    fn save_once(&self) -> Outcome {
+    /// then the compare, the parse-back and the write outside it. `wait`:
+    /// block for the value's lock; else [`Outcome::Busy`] while another
+    /// thread holds it.
+    fn save_once(&self, wait: bool) -> Outcome {
         let mut io = lock(&self.io);
         let io = &mut *io;
         // Closed while this save waited for the lock: its name may already
@@ -588,25 +661,33 @@ impl<T: Persisted> Shared<T> {
             return Outcome::Clean;
         }
         let (seq, data) = {
-            let mut held = lock(&self.value);
+            let mut held = if wait {
+                lock(&self.value)
+            } else {
+                match try_lock(&self.value) {
+                    Some(held) => held,
+                    None => return Outcome::Busy,
+                }
+            };
             let mark = self.mark.load(Ordering::Acquire);
             if mark & DIRTY == 0 {
                 return Outcome::Clean;
             }
             let seq = mark >> 1;
-            if held.torn {
+            // A change from here on starts the next burst and wakes the
+            // thread, a save refused below included.
+            self.first_change.store(0, Ordering::Relaxed);
+            if held.torn == Some(Torn::Edit) {
                 return self.block(io, seq, SaveError::Interrupted);
             }
             if let Some(pull) = &self.pull {
-                held.torn = true;
-                if panic::catch_unwind(AssertUnwindSafe(|| pull(&mut held.value))).is_err() {
+                held.torn = Some(Torn::Pull);
+                if caught(|| pull(&mut held.value)).is_none() {
                     return self.block(io, seq, SaveError::Interrupted);
                 }
-                held.torn = false;
+                held.torn = None;
             }
-            // A change from here on starts the next burst.
-            self.first_change.store(0, Ordering::Relaxed);
-            let encoded = panic::catch_unwind(AssertUnwindSafe(|| {
+            let encoded = caught(|| {
                 envelope::encode(
                     &held.value,
                     T::NAME,
@@ -615,9 +696,9 @@ impl<T: Persisted> Shared<T> {
                     self.options.pretty,
                     &mut io.next,
                 )
-            }));
+            });
             match encoded {
-                Ok(Ok(data)) => (seq, data),
+                Some(Ok(data)) => (seq, data),
                 _ => return self.block(io, seq, SaveError::WouldNotLoad),
             }
         };
@@ -633,14 +714,19 @@ impl<T: Persisted> Shared<T> {
         }
         // Verify before replacing: bytes that would not load never reach
         // the file, or the next save would make them the `.bak` too.
-        let loads = panic::catch_unwind(AssertUnwindSafe(|| {
+        let loads = caught(|| {
             matches!(
                 envelope::decode::<T>(&io.next, T::NAME, T::VERSION),
                 Ok(Decoded::Current(_))
             )
-        }));
-        if !matches!(loads, Ok(true)) {
+        });
+        if loads != Some(true) {
             return self.block(io, seq, SaveError::WouldNotLoad);
+        }
+        if self.access == Access::Writer
+            && let Err(error) = registry::check_lock(&self.paths.dir)
+        {
+            return self.fail(io, seq, error);
         }
         match write::save(
             &self.paths,
@@ -653,47 +739,49 @@ impl<T: Persisted> Shared<T> {
                 io.last_data = Some(data);
                 io.blocked = None;
                 io.failures = 0;
-                let (written, error) = match replaced {
-                    Replaced::Durable => (Written::Durable, None),
+                let written = match replaced {
+                    Replaced::Durable => Written::Durable,
                     Replaced::Ordered => {
                         saver::owe(&self.paths.dir, Some(&self.paths.main));
-                        (Written::Ordered, None)
+                        Written::Ordered
                     }
                     // The file is in place: the change is saved, and the
                     // folder's sync is owed to the next flush.
                     Replaced::FolderNotSynced(e) => {
                         saver::owe(&self.paths.dir, None);
-                        (Written::FolderNotSynced(e.kind()), None)
+                        Written::FolderNotSynced(e.kind())
                     }
                 };
-                self.set_error(error);
+                self.set_error(None);
                 self.settle(seq);
                 Outcome::Saved(written)
             }
-            Err(e) => {
-                // A new change starts its own retries.
-                io.failures = if io.failed_seq == seq && io.failures > 0 {
-                    io.failures + 1
-                } else {
-                    1
-                };
-                io.failed_seq = seq;
-                io.failed_at = saver::now();
-                let error = SaveError::Io(e.kind());
-                self.set_error(Some(error));
-                Outcome::Failed(error)
-            }
+            Err(e) => self.fail(io, seq, SaveError::Io(e.kind())),
         }
     }
 
-    /// The last handle dropped: save what is unsaved (unless `save` is
-    /// false), then retire the store and free its name.
-    fn close(&self, save: bool) {
-        if save && !matches!(self.access, Access::ReadOnly(_)) {
-            let _ = self.save_once();
+    /// The last handle dropped. A store with nothing unsaved closes here
+    /// and now (no file work); one with a change unsaved, or a save under
+    /// way, goes to the save thread, which saves it and then closes it.
+    fn release(this: &Arc<Self>) {
+        if matches!(this.access, Access::ReadOnly(_)) {
+            this.finish(&mut lock(&this.io));
+            return;
         }
+        if let Some(mut io) = try_lock(&this.io)
+            && this.mark.load(Ordering::Acquire) & DIRTY == 0
+        {
+            this.finish(&mut io);
+            return;
+        }
+        this.closing.store(true, Ordering::Release);
+        saver::close_later(Arc::clone(this) as Arc<dyn Job>);
+    }
+
+    /// Retires the store and frees its name; a change still unsaved is
+    /// given up. `_io`: the io lock, held, so no save is under way.
+    fn finish(&self, _io: &mut Io) {
         self.closed.store(true, Ordering::Release);
-        // A change the close could not save is given up.
         let mark = self.mark.fetch_and(!DIRTY, Ordering::AcqRel);
         if mark & DIRTY != 0 {
             DIRTY_STORES.fetch_sub(1, Ordering::AcqRel);
@@ -712,7 +800,9 @@ impl<T: Persisted> Job for Shared<T> {
             return Due::Idle;
         }
         let seq = mark >> 1;
-        let urgent = mode.flush_all || (mode.flushing && self.wants_flush());
+        // No handle is left to change a closing store: it saves at once.
+        let closing = self.closing.load(Ordering::Acquire);
+        let urgent = mode.flush_all || (mode.flushing && (closing || self.wants_flush()));
         let io = lock(&self.io);
         if io.blocked == Some(seq) {
             return Due::Idle;
@@ -731,7 +821,7 @@ impl<T: Persisted> Job for Shared<T> {
             return Due::at(io.failed_at.saturating_add(saver::ticks(wait)), now);
         }
         drop(io);
-        if urgent || mode.soon {
+        if urgent || closing || mode.soon {
             return Due::Now;
         }
         let last = self.last_change.load(Ordering::Relaxed);
@@ -746,12 +836,24 @@ impl<T: Persisted> Job for Shared<T> {
         Due::at(quiet.min(ceiling), now)
     }
 
-    fn save(&self) -> Outcome {
-        self.save_once()
+    fn save(&self, wait: bool) -> Outcome {
+        match caught(|| self.save_once(wait)) {
+            Some(outcome) => outcome,
+            // A bug (the app's own code runs under its own guard): backed
+            // off as a failed write is, so the thread does not spin on it.
+            None => {
+                let seq = self.mark.load(Ordering::Acquire) >> 1;
+                self.fail(&mut lock(&self.io), seq, SaveError::Interrupted)
+            }
+        }
     }
 
     fn dir(&self) -> &Path {
         &self.paths.dir
+    }
+
+    fn file(&self) -> &Path {
+        &self.paths.main
     }
 
     fn wants_flush(&self) -> bool {
@@ -762,6 +864,34 @@ impl<T: Persisted> Job for Shared<T> {
         if self.closed.load(Ordering::Acquire) || self.mark.load(Ordering::Acquire) & DIRTY == 0 {
             return None;
         }
+        *lock(&self.error)
+    }
+
+    fn try_close(&self, give_up: bool) -> Closed {
+        let mut io = lock(&self.io);
+        if self.closed.load(Ordering::Acquire) {
+            return Closed::Yes;
+        }
+        let mark = self.mark.load(Ordering::Acquire);
+        if mark & DIRTY == 0 {
+            self.finish(&mut io);
+            return Closed::Yes;
+        }
+        // Refused for good (no handle is left to change the value), or an
+        // open of the same name is waiting and this pass's save failed.
+        if give_up || io.blocked == Some(mark >> 1) {
+            let error = self
+                .last_error()
+                .unwrap_or(SaveError::Io(io::ErrorKind::Other));
+            self.finish(&mut io);
+            return Closed::Lost(error);
+        }
+        Closed::No
+    }
+}
+
+impl<T> Shared<T> {
+    fn last_error(&self) -> Option<SaveError> {
         *lock(&self.error)
     }
 }

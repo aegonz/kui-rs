@@ -30,12 +30,12 @@ fn the_copy_fallback_is_whole_or_absent() {
     plant(&dir, "layout.v1.json.tmp", b"the orig");
     let source = dir.file("layout.json");
     let target = dir.file("layout.v1.json");
-    copy_aside(&source, &target).expect("copy");
+    copy_aside(&source, &target, ".tmp").expect("copy");
     assert_eq!(bytes(&dir, "layout.v1.json"), b"the original");
     assert!(!dir.file("layout.v1.json.tmp").exists());
 
     plant(&dir, "layout.json", b"a later file");
-    let kept = copy_aside(&source, &target);
+    let kept = copy_aside(&source, &target, ".tmp");
     assert_eq!(
         kept.map_err(|e| e.kind()),
         Err(io::ErrorKind::AlreadyExists)
@@ -43,7 +43,11 @@ fn the_copy_fallback_is_whole_or_absent() {
     assert_eq!(bytes(&dir, "layout.v1.json"), b"the original");
     assert!(!dir.file("layout.v1.json.tmp").exists());
 
-    let gone = copy_aside(&dir.file("missing.json"), &dir.file("missing.v1.json"));
+    let gone = copy_aside(
+        &dir.file("missing.json"),
+        &dir.file("missing.v1.json"),
+        ".tmp",
+    );
     assert_eq!(gone.map_err(|e| e.kind()), Err(io::ErrorKind::NotFound));
     assert_eq!(dir.listing(), ["layout.json", "layout.v1.json"]);
 }

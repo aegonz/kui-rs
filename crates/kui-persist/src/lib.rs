@@ -70,17 +70,24 @@
 //! [`save_all_soon`] starts every pending save now; [`set_thread_hook`]
 //! gives the save thread a function to run first (KUI's app layer sets its
 //! scheduling class there). When the last handle of a store drops with a
-//! change unsaved, the drop saves it.
+//! change unsaved, the save thread saves it at once and then frees the
+//! store's name; the drop itself does no file work.
 //!
 //! # One writer
 //!
 //! The first store opened in a folder takes an exclusive lock on the
 //! folder's `.kui-persist.lock` for the rest of the process. Another
 //! process that finds the lock taken (two runs of one program) opens its
-//! stores read-only. A volume that cannot lock files at all gives the store
-//! its writer role anyway, unguarded ([`Access::Unlocked`]), so such users
-//! are not left read-only. Within one process a name opens once per folder
-//! at a time ([`OpenError::AlreadyOpen`]).
+//! stores read-only. Any other failure to take the lock (a volume that
+//! cannot lock files, or a lock file that cannot be made or opened) gives
+//! the store its writer role anyway, unguarded ([`Access::Unlocked`]), so
+//! such users are not left read-only; such a store writes its temporary
+//! files under names of its own process's, so a second unguarded writer
+//! never removes or renames a file it is still writing. Before each save a
+//! writer checks that the lock file is still the one it locked; one removed
+//! or replaced is locked again ([`SaveError::LockLost`] if another instance
+//! took it). Within one process a name opens once per folder at a time
+//! ([`OpenError::AlreadyOpen`]).
 //!
 //! The folder is made with mode 0700 when it does not exist, and every file
 //! a store writes has mode 0600 (a migrated original kept aside by a hard
@@ -115,6 +122,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 pub use saver::{flush_all, save_all_soon, set_thread_hook};
+
+/// Runs `f`, catching a panic. The panic's payload is forgotten, not
+/// dropped: a payload whose own `Drop` panicked would abort.
+pub(crate) fn caught<R>(f: impl FnOnce() -> R) -> Option<R> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .map_err(std::mem::forget)
+        .ok()
+}
 pub use store::{
     Access, Durability, Flushed, OpenError, Opened, Pull, ReadOnly, SaveError, Store, StoreOptions,
     Why,

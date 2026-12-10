@@ -182,6 +182,24 @@ pub(super) fn wrote<T: Persisted>(store: &Store<T>) -> bool {
 }
 
 /// Sets `value` and saves it, asserting that it wrote.
+/// Whether `done` comes true within 5 s, polled.
+pub(super) fn eventually(mut done: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < end {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    done()
+}
+
+/// The `font_size` the store's file holds, if it holds one.
+pub(super) fn saved_size(dir: &TempDir) -> Option<u64> {
+    let bytes = fs::read(dir.file("prefs.json")).ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok()?["data"]["font_size"].as_u64()
+}
+
 pub(super) fn save<T: Persisted>(store: &Store<T>, value: T) {
     store.set(value);
     assert!(wrote(store), "the save wrote nothing");

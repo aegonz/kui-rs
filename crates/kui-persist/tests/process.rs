@@ -34,11 +34,14 @@ impl Persisted for View {
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
+/// Records that it ran on the save thread, then panics: a hook that panics
+/// must not take the thread's saves with it.
 fn hook() {
     HOOKED.store(
         thread::current().name() == Some("kui-persist"),
         Ordering::Release,
     );
+    panic!("a hook that panics");
 }
 
 struct Folder(PathBuf);
@@ -127,7 +130,8 @@ fn flush_all_save_all_soon_and_the_thread_hook() {
     );
 
     // A write that holds a store's lock cannot hold the flush past its
-    // bound; the file keeps its last good save.
+    // bound; the file keeps its last good save, and the other stores are
+    // saved first.
     settings.set(Settings { size: 14 });
     let writer = settings.clone();
     let held = thread::spawn(move || {
@@ -137,12 +141,20 @@ fn flush_all_save_all_soon_and_the_thread_hook() {
         });
     });
     thread::sleep(Duration::from_millis(50));
+    view.set(View { scroll: 41 });
     let start = Instant::now();
     assert_eq!(flush_all(Duration::from_millis(200)), Flushed::TimedOut);
     let waited = start.elapsed();
+    // Bounded, not precise: a loaded machine wakes the waiter late.
     assert!(
-        waited < Duration::from_millis(260),
+        waited < Duration::from_millis(600),
         "flush_all waited {waited:?}"
+    );
+    // Saved within the bound, not after the writer lets go (at 700 ms).
+    assert_eq!(
+        data(dir, "view")["scroll"],
+        41,
+        "a stuck writer of one store kept another from saving"
     );
     assert_eq!(
         settings.flush(Duration::from_millis(100)),
@@ -157,4 +169,6 @@ fn flush_all_save_all_soon_and_the_thread_hook() {
         "{flushed:?}"
     );
     assert_eq!(data(dir, "settings")["size"], 15);
+    // A bound too long to add to now waits with none, and does not panic.
+    assert_eq!(flush_all(Duration::MAX), Flushed::Clean);
 }

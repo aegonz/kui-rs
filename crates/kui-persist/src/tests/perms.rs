@@ -79,7 +79,8 @@ fn a_folder_sync_failure_after_the_rename_is_still_a_save() {
 
 /// A migrated original that cannot be kept aside (the folder refuses new
 /// names) fails the save and stays owed, so the original is never replaced
-/// unkept; the next save that can, keeps it.
+/// unkept; the next save that can, keeps it. (The seam's test of the same
+/// name fails the aside alone.)
 #[test]
 fn a_failed_aside_stays_owed() {
     let dir = TempDir::new("aside-owed");
@@ -96,4 +97,25 @@ fn a_failed_aside_stays_owed() {
     assert!(!dir.file("layout.v1.json").exists());
     assert!(wrote(&store));
     assert_eq!(bytes(&dir, "layout.v1.json"), original);
+}
+
+/// A lock file this user may read but not write still locks the folder (a
+/// file lock needs no write access): the store is the writer, and a second
+/// open file description is refused. Skipped where modes are not enforced.
+#[test]
+fn a_read_only_lock_file_still_locks() {
+    let dir = TempDir::new("lock-read-only");
+    plant(&dir, ".kui-persist.lock", b"");
+    let lock = dir.file(".kui-persist.lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o400)).expect("chmod");
+    if fs::OpenOptions::new().write(true).open(&lock).is_ok() {
+        return;
+    }
+    let (store, _) = open::<Prefs>(&dir);
+    assert_eq!(store.access(), crate::Access::Writer);
+    let other = fs::File::open(&lock).expect("open the lock file");
+    assert!(
+        matches!(other.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "the read-only lock file was not locked"
+    );
 }

@@ -2,8 +2,11 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 
-use super::{Layout, Prefs, TempDir, open, plant, prefs, save, wrote};
-use crate::{Access, OpenError, Opened, ReadOnly, Store, StoreOptions, Why};
+use super::{Layout, Prefs, TempDir, bytes, open, plant, prefs, save, wrote};
+use crate::fs::Op;
+use crate::registry::{Lock, lock_outcome};
+use crate::shim::{Fault, Faults, Recorder};
+use crate::{Access, OpenError, Opened, ReadOnly, SaveError, Store, StoreOptions, Why};
 
 /// Holds the folder's lock the way another process would: its own open
 /// file description, locked (flock locks belong to the description, so a
@@ -97,10 +100,104 @@ fn lock_error_opens_writer() {
         store.access()
     );
     assert!(!store.is_read_only());
-    // It writes, so it tidies what a killed run left, as a writer does.
-    assert!(!dir.file("prefs.json.tmp").exists());
+    // It writes its temporary files under its own process's names: a file
+    // of the shared names may be a second unguarded writer's, mid-save, so
+    // it is left alone, open and save alike.
+    let recorder = Recorder::new(dir.path());
     save(&store, prefs("dark", 12));
-    assert!(dir.file("prefs.json").exists());
+    save(&store, prefs("dark", 13));
+    let pid = std::process::id();
+    let calls: Vec<String> = recorder.take().iter().map(|call| call.brief()).collect();
+    assert!(
+        calls.contains(&format!("WriteNew prefs.json.{pid}.tmp")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&format!("Link prefs.json -> prefs.json.bak.{pid}.tmp")),
+        "{calls:?}"
+    );
+    assert_eq!(bytes(&dir, "prefs.json.tmp"), b"half");
+    assert!(
+        !dir.listing()
+            .iter()
+            .any(|name| name.contains(&pid.to_string())),
+        "{:?}",
+        dir.listing()
+    );
+}
+
+/// How a `try_lock` answer is read: "would block" is another instance; any
+/// other error (a volume with no file locks: `ENOLCK`, `ENOTSUP`) leaves
+/// the folder written unguarded.
+#[test]
+fn lock_answers_by_kind() {
+    #[cfg(target_vendor = "apple")]
+    const ENOLCK: i32 = 77;
+    #[cfg(not(target_vendor = "apple"))]
+    const ENOLCK: i32 = 37;
+    assert_eq!(lock_outcome(Ok(())), Lock::Held);
+    assert_eq!(lock_outcome(Err(TryLockError::WouldBlock)), Lock::Taken);
+    for code in [ENOLCK, 45] {
+        let error = std::io::Error::from_raw_os_error(code);
+        let kind = error.kind();
+        assert_eq!(
+            lock_outcome(Err(TryLockError::Error(error))),
+            Lock::Failed(kind),
+            "errno {code}"
+        );
+    }
+}
+
+/// A lock file removed while a writer runs is made and locked again at its
+/// next save, so the folder stays guarded. One a second instance made and
+/// holds stops the writer's saves ([`SaveError::LockLost`]) without
+/// touching the file, and a store opened there then is read-only; once that
+/// instance lets go, the next save locks it and writes.
+#[test]
+fn a_replaced_lock_file_is_locked_again() {
+    let dir = TempDir::new("relock");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    save(&store, prefs("dark", 13));
+    let other = File::open(dir.file(".kui-persist.lock")).expect("the lock file made again");
+    assert!(
+        matches!(other.try_lock(), Err(TryLockError::WouldBlock)),
+        "the new lock file was not locked"
+    );
+    drop(other);
+
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    let held = hold_lock(&dir);
+    let before = bytes(&dir, "prefs.json");
+    store.set(prefs("dusk", 17));
+    assert!(store.save_now().is_err(), "saved beside another instance");
+    assert_eq!(store.last_error(), Some(SaveError::LockLost));
+    assert_eq!(bytes(&dir, "prefs.json"), before);
+    let (layout, _) = open::<Layout>(&dir);
+    assert_eq!(layout.access(), Access::ReadOnly(ReadOnly::OtherInstance));
+    drop(layout);
+    drop(held);
+    assert!(wrote(&store));
+    assert_eq!(store.last_error(), None);
+}
+
+/// The lock file's identity is read before each save that writes, and
+/// only then: an unchanged value reads nothing.
+#[test]
+fn the_lock_is_checked_before_each_write() {
+    let dir = TempDir::new("lock-check");
+    let (store, _) = open::<Prefs>(&dir);
+    let faults = Faults::new(dir.path());
+    faults.once(Op::LockId, 0, Fault::Error(13));
+    // An identity that cannot be read is no sign of a second instance: the
+    // save goes on.
+    save(&store, prefs("dark", 12));
+    faults.clear();
+    let recorder = Recorder::new(dir.path());
+    store.set(prefs("dark", 12));
+    assert!(!wrote(&store));
+    assert!(recorder.take().is_empty());
 }
 
 /// The same file under a name in capitals, as a case-blind volume sees it.
