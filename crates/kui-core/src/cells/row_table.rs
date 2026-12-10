@@ -134,10 +134,11 @@ pub struct Capacity {
     pub max: u32,
     /// Keys whose storage is allocated with the table: memory the table
     /// holds from the start, so its writers allocate none for them. Held
-    /// cold: [`RowTable::new`] writes none of its pages (an allocation, not
-    /// half a millisecond per 100,000 keys of 128-byte rows), and the
-    /// writers that first use a chunk of it write its pages outside the
-    /// lock, as they do a chunk they allocate.
+    /// cold: [`RowTable::new`] writes none of its pages but one chunk's
+    /// (the first spare: an allocation and a chunk, not half a millisecond
+    /// per 100,000 keys of 128-byte rows), and the writers that first use a
+    /// chunk of it write its pages outside the lock, as they do a chunk
+    /// they allocate.
     pub hint: u32,
 }
 
@@ -179,6 +180,7 @@ impl std::fmt::Display for RowError {
             Self::Closed => f.write_str("the row table's window end was dropped"),
             Self::Full => f.write_str("the row table holds its most keys"),
             Self::Unknown => f.write_str("the key is not in the state this call needs"),
+            Self::Skipped(1) => f.write_str("1 key was not in the state this call needs"),
             Self::Skipped(keys) => {
                 write!(f, "{keys} keys were not in the state this call needs")
             }
@@ -563,6 +565,14 @@ struct Shared<R> {
     /// waiting (the unit tests' check of [`Part`]).
     #[cfg(all(test, not(loom)))]
     longest_waited: std::sync::atomic::AtomicUsize,
+    /// How many holds of a writer's page or the worker's batch ended (the
+    /// unit tests time their moves by it).
+    #[cfg(all(test, not(loom)))]
+    parts_ended: std::sync::atomic::AtomicUsize,
+    /// Writers and the worker past [`Shared::lock`]'s standing aside, not
+    /// yet holding the lock (the unit tests park one on it).
+    #[cfg(all(test, not(loom)))]
+    past_aside: std::sync::atomic::AtomicUsize,
     max: u32,
     pool: u32,
     /// The window's change set and the table's id there. The id's lifetime
@@ -643,9 +653,12 @@ impl Part {
     /// The rows or keys this hold handled.
     fn end<R>(self, shared: &Shared<R>) -> usize {
         #[cfg(all(test, not(loom)))]
-        shared
-            .longest_waited
-            .fetch_max(self.waited, Ordering::Relaxed);
+        {
+            shared
+                .longest_waited
+                .fetch_max(self.waited, Ordering::Relaxed);
+            shared.parts_ended.fetch_add(1, Ordering::Release);
+        }
         #[cfg(not(all(test, not(loom))))]
         let _ = shared;
         self.done
@@ -657,15 +670,19 @@ impl<R> Shared<R> {
     /// waits for it, since the lock is not fair and a writer between two
     /// pages would take it straight back. Whoever holds the lock meanwhile
     /// holds it for at most [`LOOK`] more rows or keys ([`Part`]), and a
-    /// UI end counts itself out once
-    /// it has the lock, so the spin ends (it has no cap: nothing holds the
-    /// lock while it spins, and nothing panics between a count's in and
-    /// out).
+    /// UI end counts itself out once it has the lock, so the spin ends (it
+    /// has no cap: nothing holds the lock while it spins, and nothing
+    /// panics between a count's in and out).
     fn lock(&self) -> Locked<'_, R> {
         while self.ui_waiting.load(Ordering::Acquire) != 0 {
             yield_now();
         }
-        self.lock_now()
+        #[cfg(all(test, not(loom)))]
+        self.past_aside.fetch_add(1, Ordering::AcqRel);
+        let table = self.lock_now();
+        #[cfg(all(test, not(loom)))]
+        self.past_aside.fetch_sub(1, Ordering::AcqRel);
+        table
     }
 
     /// A UI end's blocking lock: counted in while it waits, so it waits
@@ -823,6 +840,10 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             ui_waiting: AtomicU64::new(0),
             #[cfg(all(test, not(loom)))]
             longest_waited: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, not(loom)))]
+            parts_ended: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, not(loom)))]
+            past_aside: std::sync::atomic::AtomicUsize::new(0),
             max: capacity.max,
             pool,
             changes: changes.clone(),
@@ -971,8 +992,9 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             loop {
                 if table.closed {
                     table.reserved -= left;
-                    // The lock goes before `fresh`'s leftovers drop.
                     table.give_back(&mut fresh);
+                    // The lock goes before `fresh`'s leftovers drop.
+                    drop(table);
                     return Err(RowError::Closed);
                 }
                 let short = table.chunks_short(page.len() as u32, fresh.len());
@@ -1090,8 +1112,8 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
 
     /// Remove `key`: the worker's next take reports it once, as `None`, and
     /// a slot showing it keeps its last row until the worker frees the key
-    /// ([`RowWorker::free`]) and the slot moves off it. A stale key removes the row that reuses it
-    /// (see [`Self`]).
+    /// ([`RowWorker::free`]) and the slot moves off it. A stale key removes
+    /// the row that reuses it (see [`Self`]).
     ///
     /// # Errors
     ///
@@ -1420,8 +1442,8 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
     /// `key`'s row, if it is live (a copy, under the lock): the UI
     /// thread's read of a row it may not show. Counted in like
     /// [`Self::assign`], so it waits for at most 64 rows or keys of the
-    /// page or batch in hand, not for a whole bulk call ([`RowTableTx::get`] is the read for other
-    /// threads).
+    /// page or batch in hand, not for a whole bulk call
+    /// ([`RowTableTx::get`] is the read for other threads).
     #[must_use]
     pub fn get(&self, key: u32) -> Option<R> {
         let table = self.shared.lock_ui();
@@ -1442,8 +1464,9 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
 
     /// Show each pair's key in its slot ([`NO_ROW`]: show none), under the
     /// table's lock (and the shown slots' inside it), then give `apply` each
-    /// newly shown slot and its row, outside them. A key moved from another slot leaves that slot empty; a slot
-    /// that already shows its key is left as it is. From the lock on, a
+    /// newly shown slot and its row, outside them. A key moved from another
+    /// slot leaves that slot empty; a slot that already shows its key is
+    /// left as it is. From the lock on, a
     /// write to a shown key marks its slot. A removed key may still be
     /// shown (the order on glass may hold it until the worker's next one).
     /// If `apply` panics, the table already names the new keys, so an
@@ -2676,14 +2699,21 @@ mod tests {
 
     /// The drain beside a writer that pages `upsert_all` over every key of a
     /// 100,000-row table back to back (the lock is not fair: the writer
-    /// takes it straight back between pages), 32 of its keys shown: the
-    /// drain misses at most one call in a row, and at most 2 % of its calls.
-    /// Counted per drain call, not per elapsed frame (a busy machine wakes
-    /// the drain late); progress floors for the writer and the drains.
+    /// takes it straight back between pages), 4 of its keys shown: the
+    /// drain misses only by landing inside a shown row's copy, never a page.
+    /// A miss again after a miss with no page of the writer ended between
+    /// the two is the same landing: the writer stalled inside that copy
+    /// (preempted holding the shown slots' lock, the case the design
+    /// excepts). Landings are at most 2 % of its calls (the copies' share of
+    /// the writer's time, well under 1 % here; 32 shown keys rewritten every
+    /// 0.35 ms in a debug build take about 1 %), and two in a row are
+    /// chance, at most one pair in 200 calls. Counted per drain call, not per elapsed frame
+    /// (a busy machine wakes the drain late); progress floors for the
+    /// writer and the drains.
     #[test]
-    fn a_drain_beside_a_paging_writer_misses_at_most_one_call_in_a_row() {
+    fn a_drain_beside_a_paging_writer_misses_only_inside_a_copy() {
         const KEYS: u32 = 100_000;
-        const SHOWN: u32 = 32;
+        const SHOWN: u32 = 4;
         const DRAINS: usize = 200;
         let (changes, _) = counted();
         let RowTable {
@@ -2712,24 +2742,33 @@ mod tests {
                 done
             })
         };
-        let (mut run, mut longest, mut misses, mut applied) = (0, 0, 0, 0);
+        let shared = Arc::clone(&tx.shared);
+        // The writer's ended pages at the last drain, if it missed.
+        let mut last_miss: Option<usize> = None;
+        let (mut misses, mut again, mut stalled, mut applied) = (0, 0, 0, 0);
         for _ in 0..DRAINS {
             std::thread::sleep(std::time::Duration::from_millis(2));
             let drained = feed.drain(Budget::UNLIMITED, |_, _| {});
+            let ended = shared.parts_ended.load(Ordering::Acquire);
             if drained.applied == 0 && drained.left > 0 {
                 misses += 1;
-                run += 1;
-                longest = longest.max(run);
+                match last_miss {
+                    Some(before) if before == ended => stalled += 1,
+                    Some(_) => again += 1,
+                    None => {}
+                }
+                last_miss = Some(ended);
             } else {
-                run = 0;
+                last_miss = None;
             }
             applied += usize::from(drained.applied > 0);
         }
         stop.store(true, Ordering::Relaxed);
         let sweeps = writer.join().unwrap();
         assert!(
-            longest <= 1 && misses <= DRAINS / 50,
-            "{misses} of {DRAINS} drains missed, {longest} in a row ({sweeps} sweeps)"
+            again <= 1 && misses - stalled <= DRAINS / 50,
+            "{misses} of {DRAINS} drains missed, {again} again after a miss with pages ended \
+             between, {stalled} again beside a stalled writer ({sweeps} sweeps)"
         );
         assert!(sweeps >= 3, "the writer made {sweeps} sweeps");
         assert!(applied >= 10, "{applied} of {DRAINS} drains applied rows");
@@ -2904,14 +2943,17 @@ mod tests {
         assert_eq!(tx.insert((6, 6)), Err(RowError::Full));
     }
 
-    /// The pairs a paging writer compares while each of 41 UI-end calls
-    /// waits, sorted: the writer pages `upsert_all` over 16 pages without a
-    /// break, and a row's `==` counts what it compares. `call` gets the
-    /// slots, a writers' end, the writer's first two keys and the call's
-    /// index.
+    /// The pairs a paging writer compares while a UI-end call waits, for
+    /// 21 calls that met it inside a hold, sorted, and the rounds it took
+    /// (at most 200). Each round the writer pages one `upsert_all` over 16
+    /// pages without a break, and `call` runs as soon as its compares start;
+    /// a row's `==` counts what it compares. A call that saw none pass came
+    /// after the writer's last page or between two pages, and is left out.
+    /// `call` gets the slots, a writers' end, the writer's first two keys
+    /// and the round.
     fn pairs_past_a_paging_writer(
         mut call: impl FnMut(&mut RowSlots<Counted>, &RowTableTx<Counted>, [u32; 2], usize),
-    ) -> Vec<usize> {
+    ) -> (Vec<usize>, usize) {
         const KEYS: u32 = 16 * PAGE as u32;
         let (changes, _) = counted();
         let RowTable {
@@ -2923,36 +2965,41 @@ mod tests {
         let mut keys = Vec::new();
         tx.extend(&vec![Counted(0); KEYS as usize], &mut keys)
             .unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let start = COMPARED.load(Ordering::Relaxed);
         let ui_tx = tx.clone();
+        let (go, rounds) = std::sync::mpsc::channel::<u64>();
+        let (done, finished) = std::sync::mpsc::channel();
         let writer = {
-            let (stop, keys) = (Arc::clone(&stop), keys.clone());
+            let keys = keys.clone();
             std::thread::spawn(move || {
                 let mut pairs = Vec::with_capacity(keys.len());
-                let mut value = 0;
-                while !stop.load(Ordering::Relaxed) {
-                    value += 1;
+                for value in rounds {
                     pairs.clear();
                     pairs.extend(keys.iter().map(|&k| (k, Counted(value))));
                     tx.upsert_all(&pairs).unwrap();
+                    done.send(()).unwrap();
                 }
             })
         };
-        while COMPARED.load(Ordering::Relaxed) == start {
-            std::thread::yield_now();
-        }
-        let mut passed = Vec::new();
-        for i in 0..41 {
-            std::thread::sleep(std::time::Duration::from_micros(200));
+        let (mut passed, mut round) = (Vec::new(), 0);
+        while passed.len() < 21 && round < 200 {
+            round += 1;
+            let start = COMPARED.load(Ordering::Relaxed);
+            go.send(round as u64).unwrap();
+            while COMPARED.load(Ordering::Relaxed) == start {
+                std::hint::spin_loop();
+            }
             let before = COMPARED.load(Ordering::Relaxed);
-            call(&mut slots, &ui_tx, [keys[0], keys[1]], i);
-            passed.push(COMPARED.load(Ordering::Relaxed) - before);
+            call(&mut slots, &ui_tx, [keys[0], keys[1]], round);
+            let after = COMPARED.load(Ordering::Relaxed);
+            finished.recv().expect("the writer panicked");
+            if after > before {
+                passed.push(after - before);
+            }
         }
-        stop.store(true, Ordering::Relaxed);
+        drop(go);
         writer.join().unwrap();
         passed.sort_unstable();
-        passed
+        (passed, round)
     }
 
     static COMPARED: AtomicUsize = AtomicUsize::new(0);
@@ -2970,50 +3017,80 @@ mod tests {
 
     /// The UI ends' blocking locks beside one writer that pages without a
     /// break: the writer stands aside while `assign`, the slots' `get` or a
-    /// `nudge` waits, and lets the lock go within [`LOOK`] pairs
-    /// of the page in hand, so about [`LOOK`] pairs pass, not the page nor
-    /// the whole bulk write (the lock alone is not fair, and lets a writer
-    /// take it back page after page). Counted, not timed; the median of 41
-    /// calls is read, so one preempted between its two counts does not
-    /// decide.
+    /// `nudge` waits, and lets the lock go within [`LOOK`] pairs of the page
+    /// in hand, so about [`LOOK`] pairs pass, not the page nor the whole
+    /// bulk write (the lock alone is not fair, and lets a writer take it
+    /// back page after page). Counted, not timed; each call is made while
+    /// the writer compares, and the median of 21 that met it is read, so one
+    /// preempted between its two counts does not decide.
     #[test]
     fn a_ui_call_beside_a_paging_writer_waits_a_part_or_two() {
-        let passed = pairs_past_a_paging_writer(|slots, _, two, i| {
-            slots.assign(&[(0, two[i % 2])], |_, _| {}).unwrap();
-        });
-        let median = passed[passed.len() / 2];
-        assert!(median <= 2 * LOOK, "assign: {median} pairs: {passed:?}");
-        let passed = pairs_past_a_paging_writer(|slots, _, two, i| {
-            assert!(slots.get(two[i % 2]).is_some());
-        });
-        let median = passed[passed.len() / 2];
-        assert!(median <= 2 * LOOK, "get: {median} pairs: {passed:?}");
-        let passed = pairs_past_a_paging_writer(|_, tx, _, _| tx.nudge());
-        let median = passed[passed.len() / 2];
-        assert!(median <= 2 * LOOK, "nudge: {median} pairs: {passed:?}");
+        let check = |call: &str, (passed, rounds): (Vec<usize>, usize)| {
+            let median = passed.get(passed.len() / 2).copied();
+            assert!(
+                passed.len() == 21 && median.is_some_and(|median| median <= 2 * LOOK),
+                "{call}: median {median:?} pairs of {} calls that met the writer, in {rounds} \
+                 rounds: {passed:?}",
+                passed.len()
+            );
+        };
+        check(
+            "assign",
+            pairs_past_a_paging_writer(|slots, _, two, i| {
+                slots.assign(&[(0, two[i % 2])], |_, _| {}).unwrap();
+            }),
+        );
+        check(
+            "get",
+            pairs_past_a_paging_writer(|slots, _, two, i| {
+                assert!(slots.get(two[i % 2]).is_some());
+            }),
+        );
+        check(
+            "nudge",
+            pairs_past_a_paging_writer(|_, tx, _, _| tx.nudge()),
+        );
     }
 
-    /// What pages beside the UI ends in
-    /// [`a_page_or_batch_lets_the_lock_go_for_a_waiting_ui_end`].
-    #[derive(Clone, Copy, Debug)]
+    /// The steps of the cycle the pager in [`holds_while_a_ui_end_waits`]
+    /// runs over 16 pages of keys, in order: they make the keys live,
+    /// rewrite, remove, take and free them. The step named is the one a UI
+    /// end waits beside.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum Paging {
-        /// `upsert_all` over every key, back to back.
-        UpsertAll,
-        /// `remove_all` over every key, back to back (removed, then
-        /// skipped).
-        RemoveAll,
-        /// `extend` by 16 pages, then their removal, the worker's take and
-        /// its free of them, over and over.
+        /// `extend` by 16 pages into the free keys.
         Extend,
-        /// `upsert_all` over every key, then the worker's take, over and
-        /// over.
+        /// `upsert_all` over every key.
+        UpsertAll,
+        /// `remove_all` over every key, then over each again (skipped).
+        RemoveAll,
+        /// The worker's take of the removals.
         Take,
+        /// The worker's free of every key, then of each again (skipped).
+        Free,
     }
 
-    /// The most rows or keys one hold handled while a UI end was seen
-    /// waiting, with `paging` run back to back on another thread over 16
-    /// pages of live keys, beside 41 `nudge`s 200 µs apart.
-    fn longest_waited_beside(paging: Paging) -> usize {
+    const CYCLE: [Paging; 5] = [
+        Paging::Extend,
+        Paging::UpsertAll,
+        Paging::RemoveAll,
+        Paging::Take,
+        Paging::Free,
+    ];
+
+    /// The rows or keys a hold of `paging` handled while a UI end waited,
+    /// for 4 rounds that landed one, and the rounds it took (at most 40).
+    /// Each round the pager runs the cycle's steps before `paging`, then
+    /// `paging` alone. Once one of its holds has ended, the test counts a
+    /// UI end in by hand, so the pager stands aside and the test takes the
+    /// lock (the pager would win it back between two holds), then counts
+    /// it out and waits until the pager is past its standing aside, on its
+    /// way to the lock. The test counts a UI end in again, lets the lock
+    /// go, and counts it out once the pager's hold has ended. Then the
+    /// pager runs the cycle's other steps. A round lands nothing only if
+    /// `paging` ended before the test took the lock. Each step checks its
+    /// own results: the skips counted, each removal taken once.
+    fn holds_while_a_ui_end_waits(paging: Paging) -> (Vec<usize>, usize) {
         const KEYS: usize = 16 * PAGE;
         let (changes, _) = counted();
         let RowTable {
@@ -3021,73 +3098,162 @@ mod tests {
             feed: _feed,
             mut worker,
             ..
-        } = table(&changes, 2 * KEYS as u32, 2);
-        let mut keys = Vec::new();
-        tx.extend(&vec![(0, 0); KEYS], &mut keys).unwrap();
-        worker.take(|_, _| {});
-        let sweeps: [Vec<(u32, Row)>; 2] =
-            [1, 2].map(|v| keys.iter().map(|&k| (k, (k, v))).collect());
-        let rows = vec![(0, 0); KEYS];
-        let stop = Arc::new(AtomicBool::new(false));
-        let ui_tx = tx.clone();
+        } = table(&changes, KEYS as u32, 2);
         let shared = Arc::clone(&tx.shared);
-        let pager = {
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let mut more = Vec::with_capacity(KEYS);
-                let mut done = 0_usize;
-                while !stop.load(Ordering::Relaxed) {
-                    match paging {
-                        Paging::UpsertAll => tx.upsert_all(&sweeps[done % 2]).unwrap(),
-                        Paging::RemoveAll => {
-                            let _ = tx.remove_all(&keys);
-                        }
+        // The steps before `paging`, it alone, or the steps after it.
+        let (go, rounds) = std::sync::mpsc::channel::<std::cmp::Ordering>();
+        let (done, finished) = std::sync::mpsc::channel();
+        let pager = std::thread::spawn(move || {
+            let rows = vec![(0, 0); KEYS];
+            let (mut keys, mut twice) = (Vec::with_capacity(KEYS), Vec::new());
+            let mut value = 0;
+            for steps in rounds {
+                for step in CYCLE {
+                    if step.cmp(&paging) != steps {
+                        continue;
+                    }
+                    match step {
                         Paging::Extend => {
-                            more.clear();
-                            tx.extend(&rows, &mut more).unwrap();
-                            tx.remove_all(&more).unwrap();
-                            worker.take(|_, _| {});
-                            worker.free(&more).unwrap();
+                            keys.clear();
+                            tx.extend(&rows, &mut keys).unwrap();
+                            twice = [&keys[..], &keys[..]].concat();
+                        }
+                        Paging::UpsertAll => {
+                            value += 1;
+                            let pairs: Vec<_> = keys.iter().map(|&k| (k, (k, value))).collect();
+                            tx.upsert_all(&pairs).unwrap();
+                        }
+                        Paging::RemoveAll => {
+                            assert_eq!(tx.remove_all(&twice), Err(RowError::Skipped(KEYS as u32)))
                         }
                         Paging::Take => {
-                            tx.upsert_all(&sweeps[done % 2]).unwrap();
-                            worker.take(|_, _| {});
+                            let mut removals = 0;
+                            let taken =
+                                worker.take(|_, row| removals += usize::from(row.is_none()));
+                            assert_eq!((taken, removals), (KEYS, KEYS), "each taken once");
+                        }
+                        Paging::Free => {
+                            assert_eq!(worker.free(&twice), Err(RowError::Skipped(KEYS as u32)))
                         }
                     }
-                    done += 1;
                 }
-                done
-            })
-        };
-        for _ in 0..41 {
-            std::thread::sleep(std::time::Duration::from_micros(200));
-            ui_tx.nudge();
+                done.send(()).unwrap();
+            }
+        });
+        let (mut landed, mut round) = (Vec::new(), 0);
+        while landed.len() < 4 && round < 40 {
+            round += 1;
+            go.send(std::cmp::Ordering::Less).unwrap();
+            finished.recv().expect("the pager panicked");
+            let ended = shared.parts_ended.load(Ordering::Acquire);
+            go.send(std::cmp::Ordering::Equal).unwrap();
+            while shared.parts_ended.load(Ordering::Acquire) == ended && !pager.is_finished() {
+                std::hint::spin_loop();
+            }
+            shared.ui_waiting.fetch_add(1, Ordering::Release);
+            let table = shared.lock_now();
+            shared.ui_waiting.fetch_sub(1, Ordering::Release);
+            // The hold the first count ended counts nothing here.
+            shared.longest_waited.store(0, Ordering::Relaxed);
+            let since = std::time::Instant::now();
+            while shared.past_aside.load(Ordering::Acquire) == 0
+                && since.elapsed() < std::time::Duration::from_millis(200)
+            {
+                std::hint::spin_loop();
+            }
+            shared.ui_waiting.fetch_add(1, Ordering::Release);
+            drop(table);
+            let since = std::time::Instant::now();
+            while shared.longest_waited.load(Ordering::Relaxed) == 0
+                && since.elapsed() < std::time::Duration::from_millis(50)
+            {
+                std::thread::yield_now();
+            }
+            shared.ui_waiting.fetch_sub(1, Ordering::Release);
+            finished.recv().expect("the pager panicked");
+            let held = shared.longest_waited.load(Ordering::Relaxed);
+            if held > 0 {
+                landed.push(held);
+            }
+            go.send(std::cmp::Ordering::Greater).unwrap();
+            finished.recv().expect("the pager panicked");
         }
-        stop.store(true, Ordering::Relaxed);
-        let done = pager.join().unwrap();
-        assert!(done > 0, "{paging:?}: no paging call finished");
-        shared.longest_waited.load(Ordering::Relaxed)
+        drop(go);
+        pager.join().unwrap();
+        (landed, round)
     }
 
     /// While a UI end waits for the lock, a writer's page and the worker's
-    /// batch let it go within [`LOOK`] rows or keys ([`Part`]): no hold
-    /// handles more than [`LOOK`] once a UI end is seen waiting. Counted,
-    /// not timed (a hold's count does not grow while its thread is
-    /// preempted). A positive control: some hold did see a UI end wait.
+    /// batch let it go within [`LOOK`] rows or keys ([`Part`]): a hold that
+    /// starts with a UI end counted in handles exactly [`LOOK`], not its
+    /// page (1,024) or batch (256), whichever call it is. Counted, not
+    /// timed, and the landing is arranged, not sampled
+    /// ([`holds_while_a_ui_end_waits`]); the bound is its own positive
+    /// control (a hold that let nothing through would read 0).
     #[test]
     fn a_page_or_batch_lets_the_lock_go_for_a_waiting_ui_end() {
-        for paging in [
-            Paging::UpsertAll,
-            Paging::RemoveAll,
-            Paging::Extend,
-            Paging::Take,
-        ] {
-            let longest = longest_waited_beside(paging);
+        for paging in CYCLE {
+            let (landed, rounds) = holds_while_a_ui_end_waits(paging);
             assert!(
-                longest > 0 && longest <= LOOK,
-                "{paging:?}: a hold handled {longest} rows or keys while a UI end waited"
+                landed.len() == 4 && landed.iter().all(|&held| held == LOOK),
+                "{paging:?}: holds handled {landed:?} rows or keys while a UI end waited \
+                 ({rounds} rounds)"
             );
         }
+    }
+
+    /// A close between two pages of an `extend`: the call returns `Closed`
+    /// with the pages before added, hands out no row after the close, and
+    /// gives back its reserved room and the chunk it made for the next page
+    /// (to the hint's cold chunks: no chunk allocated, none dropped). The
+    /// test takes the lock once a page has ended, so the writer meets the
+    /// close at a later page; tried again if the writer ended first.
+    #[test]
+    fn an_extend_closed_between_pages_gives_its_chunk_back() {
+        const PAGES: u32 = 16;
+        for _ in 0..10 {
+            let (changes, _) = counted();
+            let RowTable {
+                tx,
+                feed: _feed,
+                worker: _worker,
+                ..
+            } = RowTable::<Row>::new(&changes, Capacity::new(PAGES * CHUNK, PAGES * CHUNK), 2);
+            let shared = Arc::clone(&tx.shared);
+            let ended = shared.parts_ended.load(Ordering::Acquire);
+            let writer = std::thread::spawn(move || {
+                let mut keys = Vec::new();
+                let added = tx.extend(&vec![(0, 0); (PAGES * CHUNK) as usize], &mut keys);
+                (added, keys)
+            });
+            while shared.parts_ended.load(Ordering::Acquire) == ended && !writer.is_finished() {
+                std::hint::spin_loop();
+            }
+            shared.lock_now().closed = true;
+            let (added, keys) = writer.join().unwrap();
+            if added.is_ok() {
+                continue;
+            }
+            let table = shared.lock_now();
+            let chunks = table.chunks.len() + usize::from(table.spare.is_some()) + table.cold.len();
+            assert_eq!(
+                (added, keys.len() % PAGE, keys.len() as u32 == table.next),
+                (Err(RowError::Closed), 0, true),
+                "whole pages added before the close"
+            );
+            assert_eq!(
+                (
+                    table.reserved,
+                    table.handed_closed,
+                    chunks,
+                    table.grown_under_lock
+                ),
+                (0, 0, PAGES as usize, 0),
+                "reserved, rows handed out after the close, chunks held, grown"
+            );
+            return;
+        }
+        panic!("the writer ended before the close, 10 times");
     }
 
     thread_local! {

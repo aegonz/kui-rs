@@ -435,11 +435,13 @@ fn set_qos(class: u32) {
     assert_eq!(unsafe { pthread_set_qos_class_self_np(class, 0) }, 0);
 }
 
-/// `calls` waits of the UI thread's `assign`, sorted, 2 ms apart, beside a
+/// `calls` times of the UI thread's `assign`, sorted, 2 ms apart, beside a
 /// writer that pages `upsert_all` over all `rows` keys back to back, a page
-/// of 1,024 keys a call in a scattered order, at utility QoS.
+/// of 1,024 keys a call in a scattered order, at utility QoS; with no
+/// writer, the control (what the assign and the thread's own scheduling
+/// cost).
 #[cfg(target_os = "macos")]
-fn assign_waits(rows: u32, calls: usize) -> Vec<std::time::Duration> {
+fn assign_waits(rows: u32, calls: usize, writer: bool) -> Vec<std::time::Duration> {
     let changes = kui_core::cells::Changes::new(64, || {});
     let RowTable {
         tx,
@@ -458,7 +460,7 @@ fn assign_waits(rows: u32, calls: usize) -> Vec<std::time::Duration> {
         seed ^= seed << 17;
         order.swap(at, usize::try_from(seed % (at as u64 + 1)).unwrap());
     }
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(!writer));
     let writer = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
@@ -491,11 +493,11 @@ fn assign_waits(rows: u32, calls: usize) -> Vec<std::time::Duration> {
     waits
 }
 
-/// Measured, not a bound (the 1.5 design's I-3 row; W6a's gate reads it):
-/// how long the UI thread's `assign` waits beside a saturating writer
-/// ([`assign_waits`]), 500 calls at 100,000 and at 1,000,000 rows of 128
-/// bytes. Prints p50, p99 and the max; read them with the machine's load
-/// and the writer's QoS. Opt in, alone and in release:
+/// Measured, not a bound: how long the UI thread's `assign` takes beside a
+/// saturating writer and with none ([`assign_waits`]), 2,000 calls at
+/// 100,000 and at 1,000,000 rows of 128 bytes. Prints p50, p99, p99.9 and
+/// the max of each; read them with the machine's load and the writer's
+/// QoS, the control first. Opt in, alone and in release:
 /// `cargo test --release -p kui-core --test row_table -- --ignored
 /// --nocapture assign_wait`.
 #[cfg(target_os = "macos")]
@@ -503,12 +505,15 @@ fn assign_waits(rows: u32, calls: usize) -> Vec<std::time::Duration> {
 #[ignore = "a measurement: run alone, in release, with --ignored --nocapture"]
 fn assign_wait_beside_a_saturating_writer() {
     for rows in [100_000, 1_000_000] {
-        let waits = assign_waits(rows, 500);
-        println!(
-            "assign wait, {rows} rows of 128 B: p50 {:?}, p99 {:?}, max {:?}",
-            waits[waits.len() / 2],
-            waits[waits.len() * 99 / 100],
-            waits[waits.len() - 1]
-        );
+        for (arm, writer) in [("no writer", false), ("a writer", true)] {
+            let waits = assign_waits(rows, 2_000, writer);
+            println!(
+                "assign, {rows} rows of 128 B, {arm}: p50 {:?}, p99 {:?}, p99.9 {:?}, max {:?}",
+                waits[waits.len() / 2],
+                waits[waits.len() * 99 / 100],
+                waits[waits.len() * 999 / 1_000],
+                waits[waits.len() - 1]
+            );
+        }
     }
 }
