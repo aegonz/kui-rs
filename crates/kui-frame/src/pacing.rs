@@ -5307,22 +5307,10 @@ mod tests {
         let mut now = sim.now;
         let mut called = Vec::new();
         for id in [100, 101] {
-            loop {
-                match pacer.decide(now, WORK) {
-                    PaceDecision::Start(start) => {
-                        pacer.on_present_called(
-                            id,
-                            start.call_ns + 20 * US,
-                            start.call_ns + 20 * US,
-                        );
-                        now = start.call_ns + 20 * US;
-                        called.push(start);
-                        break;
-                    }
-                    PaceDecision::WaitUntil(at) => now = at,
-                    other => panic!("{other:?}"),
-                }
-            }
+            let start = by_hand(&mut pacer, now, None);
+            pacer.on_present_called(id, start.call_ns + 20 * US, start.call_ns + 20 * US);
+            now = start.call_ns + 20 * US;
+            called.push(start);
         }
         assert_eq!(pacer.unread.iter().flatten().count(), 2 + sim.unread());
         let first = pacer.on_reading(100, Some(called[0].target_ns + 2 * t));
@@ -7013,15 +7001,16 @@ mod tests {
     }
 
     /// Decide by hand from `now` until a frame starts (`now` is then its
-    /// start).
+    /// start). More than [`DECIDE_BUDGET`] decides fails the test.
     fn start_at_or_after(pacer: &mut Pacer, now: &mut u64) -> PaceStart {
-        loop {
+        for _ in 0..DECIDE_BUDGET {
             match pacer.decide(*now, WORK) {
                 PaceDecision::Start(start) => return start,
                 PaceDecision::WaitUntil(at) => *now = at,
                 other => panic!("{other:?}"),
             }
         }
+        panic!("no frame started in {DECIDE_BUDGET} decides, at {now}");
     }
 
     /// F-780 (d): a recheck's frame and the two after it are led deep (at
@@ -7934,13 +7923,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let start = loop {
-                match pacer.decide(now, WORK) {
-                    PaceDecision::Start(start) => break start,
-                    PaceDecision::WaitUntil(at) => now = at,
-                    other => panic!("frame {frame}: {other:?}"),
-                }
-            };
+            let start = by_hand(&mut pacer, now, None);
             let acquired = start.call_ns + late;
             let wait = if held {
                 HELD_DRAWABLE_WAIT_NS + 1
@@ -9457,7 +9440,14 @@ mod tests {
     fn an_abandoned_frame_keeps_the_glass_clock() {
         let mut sim = dell(600 * US);
         sim.run(200);
+        let mut decides = 0;
         let abandoned = loop {
+            decides += 1;
+            assert!(
+                decides <= DECIDE_BUDGET,
+                "no frame started in {DECIDE_BUDGET} decides, at {}",
+                sim.now
+            );
             match sim.pacer.decide(sim.now, WORK) {
                 PaceDecision::Start(start) => break start,
                 PaceDecision::WaitUntil(at) => sim.deliver(at),
@@ -10008,11 +9998,11 @@ mod tests {
                                 "{case}: an early wake"
                             );
                             (now, waits) = (wake, waits + 1);
+                            assert!(waits <= 1, "{case}: {waits} waits");
                         }
                         other => panic!("{other:?}"),
                     }
                 };
-                assert!(waits <= 1, "{case}: {waits} waits");
                 assert!(start.glass_ns >= at && start.glass_ns - at < t, "{case}");
                 assert_eq!(pacer.grid.provisional_ns, Some(start.target_ns), "{case}");
             }
