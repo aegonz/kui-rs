@@ -193,12 +193,14 @@
 //!    their decide can still make on their own targets, up to the
 //!    reserve's ceiling (never on a later target, which would cost a
 //!    refresh), and held; the descent itself is not held. The reserve
-//!    reads none of them ([`Landing::Off`]), nor does the rise check's
-//!    suspect: their lead is the pacer's measurement, as a rise check's
-//!    frame's is. This rests on the assumption the rise check (F-303)
-//!    rests on: a frame called at the ceiling lands no shallower than a
-//!    frame called with enough lead for the path, so its landing reads the
-//!    path's depth, not one only the ceiling's lead reaches. A recheck
+//!    reads none of them, nor does the rise check's suspect: their lead is
+//!    the pacer's measurement, as a rise check's frame's is. The pacer
+//!    judges their landing as it judges a rise check's frame (a cost or
+//!    GPU miss on one is ours, and joins no floor-rise run). This rests on
+//!    the assumption the rise check (F-303) rests on: a frame called at
+//!    the ceiling lands no shallower than a frame called with enough lead
+//!    for the path, so its landing reads the path's depth, not one only
+//!    the ceiling's lead reaches. A recheck
 //!    read, or dropped (a frame after idle, a path, plan, floor or display
 //!    change), leaves its frames still to plan led as any, and a plan held
 //!    deep is led again; one its frame's acquire spends (rule 7: the frame
@@ -740,7 +742,9 @@ pub struct PaceReading {
     /// How the reserve read it: [`Landing::Off`] for a frame it does not
     /// read: one queued behind a late one (planned before the skip that
     /// drains it), one presented after idle once the reserve has a phase,
-    /// and one planned on a path the window has since left.
+    /// and one planned on a path the window has since left. A rise check's
+    /// frame and a recheck's, which it does not read either, are judged by
+    /// the pacer as it would judge them.
     pub landing: Landing,
     /// Its G-time ([`Pacer::on_gpu_time`]), when it was known at the
     /// reading.
@@ -985,7 +989,8 @@ struct Lead {
     check: bool,
     /// One of a recheck's three frames, led deep (F-780 option (d),
     /// [`Pacer::recheck_led`]): the pacer's measurement too, which neither
-    /// the reserve nor the rise check's suspect reads.
+    /// the reserve nor the rise check's suspect reads; judged as a rise
+    /// check's frame is ([`Pacer::check_landing`]).
     recheck: bool,
     /// Planned with the lead and floor of a path the window has since left
     /// ([`Pacer::set_path`]): no floor reads it, nor the reserve.
@@ -2338,8 +2343,9 @@ impl Pacer {
         plan
     }
 
-    /// How the rise check's frame `frame`, read `late` against `floor`,
-    /// landed, judged by the pacer as the reserve judges its own frames:
+    /// How the rise check's frame `frame`, or a recheck's, read `late`
+    /// against `floor`, landed, judged by the pacer as the reserve judges
+    /// its own frames:
     /// on time, a cost miss (its call came back past the slack), a GPU miss
     /// on the GPU-end plan (its G-time unknown at its reading, or over the
     /// prediction by more than [`GPU_MISS_EXCESS`]), a stretch, or the
@@ -2995,15 +3001,16 @@ impl Pacer {
         // a probe has run there (rule 4).
         self.reserve
             .hold_descent(self.base.is_some_and(|base| floor > base) && !self.floor_probed);
-        // A recheck's frame is led deep for the pacer's verdict, not the
-        // reserve's lead (F-780 (d)): the reserve reads none of them.
-        let landing = if queued || idle || held || frame.lead.recheck {
+        let landing = if queued || idle || held {
             Landing::Off
-        } else if frame.lead.check {
+        } else if frame.lead.check || frame.lead.recheck {
             // A frame called at the ceiling for the rise's check says
             // nothing of m or E: the reserve does not read it (F-303). It
             // is judged against the floor its rise was read on, which its
-            // own reading may have moved.
+            // own reading may have moved. A recheck's frame is led deep
+            // for the pacer's verdict, not the reserve's lead (F-780 (d)):
+            // judged so too, against the floor, a cost or GPU miss on it
+            // stays ours.
             self.check_landing(&frame, late, check.map_or(floor, |check| check.floor))
         } else {
             // The judge of a GPU-end key reads its GPU end (ADR-050); a
@@ -7226,6 +7233,65 @@ mod tests {
                 .is_some_and(|check| check.planned && check.level == 4),
             "the rise check survives"
         );
+    }
+
+    /// F-780 (d), Opus R1-4: a recheck's frame is judged as a rise check's
+    /// frame is ([`Pacer::check_landing`]), and the reserve still reads
+    /// none of it. Its call back past the slack (a cost miss) or its G-time
+    /// spiking past the prediction (a GPU miss, the DELL path's plan being
+    /// the GPU-end one) lands it a refresh late, and the landing is ours:
+    /// it joins no floor-rise run, so even with two readings at its level
+    /// in the run before it, it raises no floor and starts no rise check
+    /// (read as the display's, it would raise the floor at once: a frame
+    /// called at the ceiling needs no check). The recheck is inconclusive,
+    /// and the reserve's entry is the same after the reading as before.
+    #[test]
+    fn a_miss_of_ours_on_a_rechecks_frame_starts_no_rise() {
+        for (name, want) in [("cost", Landing::CostMiss), ("GPU", Landing::GpuMiss)] {
+            let mut sim = a_deep_recheck_due(WORK);
+            let t = DELL.period_ns;
+            let id = sim.starts.len();
+            let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+            let gpu = sim.gpu_time(id).expect("a G-time");
+            match want {
+                Landing::CostMiss => sim.call_late = ceiling.unsigned_abs() + t / 4,
+                _ => sim.gpu = vec![(0, gpu), (id, t), (id + 1, gpu)],
+            }
+            sim.run(1);
+            sim.call_late = 0;
+            assert!(sim.starts[id].lead_held, "{name}: led deep");
+            assert_eq!(sim.starts[id].reserve_ns, ceiling, "{name}");
+            let due = sim
+                .queue
+                .iter()
+                .find(|&&(_, frame, _)| frame == id as u64)
+                .map(|&(due, ..)| due)
+                .expect("its reading to come");
+            let entry = dell_entry(&sim);
+            let counts = sim.pacer.counts();
+            sim.pacer.rise = Some((4, FLOOR_RISE_READINGS - 1));
+            sim.deliver(due);
+            let reading = *sim.readings.last().expect("its reading");
+            let after = sim.pacer.counts();
+            assert_eq!(
+                (after.floor_rises, after.rise_checks),
+                (counts.floor_rises, counts.rise_checks),
+                "{name}: {after:?}"
+            );
+            assert_eq!(
+                (sim.pacer.floor(), sim.pacer.rise),
+                (Some(3), None),
+                "{name}"
+            );
+            assert!(sim.pacer.check.is_none(), "{name}");
+            assert_eq!((reading.late, reading.landing), (4, want), "{name}");
+            assert_eq!(
+                sim.pacer.recheck,
+                Some(Recheck::Armed { tries: 1 }),
+                "{name}"
+            );
+            assert_eq!(dell_entry(&sim), entry, "{name}: the reserve read none");
+        }
     }
 
     /// F-780 (d) on heavy frames (work T/2): a recheck costs one repeat,
