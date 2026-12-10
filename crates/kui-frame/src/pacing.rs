@@ -7416,6 +7416,158 @@ mod tests {
         );
     }
 
+    /// F-780 (d): a recheck dropped while its frames are led deep, by a
+    /// display change ([`Pacer::follow`]) or by a reading that moves the
+    /// floor, leads no more frames deep: its count of frames still to lead
+    /// is cleared, and the frames after it are led as any (Fable R1-4e,
+    /// Opus R1-3). The floor's move is planted: the next reading, a frame
+    /// queued in front of the recheck's, ages a lower floor out.
+    #[test]
+    fn a_recheck_dropped_by_a_display_or_floor_change_leads_no_frame_deep() {
+        fn display(sim: &mut Sim) {
+            sim.pacer.follow(PaceDisplay { id: 7, ..DELL });
+        }
+        fn floor(sim: &mut Sim) {
+            let (due, _, glass) = *sim.queue.front().expect("a reading to come");
+            let glass = glass.expect("a glass");
+            sim.pacer.window.clear();
+            sim.pacer.window.push(glass - FLOOR_SPAN_NS - MS, 2);
+            sim.pacer.window.push(glass - 10 * MS, 3);
+            let changes = sim.pacer.counts().floor_changes;
+            sim.deliver(due);
+            assert_eq!(sim.pacer.counts().floor_changes, changes + 1);
+            assert_eq!(sim.pacer.floor(), Some(3));
+        }
+        let changes = [("display", display as fn(&mut Sim)), ("floor", floor)];
+        for (name, change) in changes {
+            let mut sim = a_deep_recheck_due(WORK);
+            sim.run(1);
+            assert!(
+                newest_lead(&sim).is_recheck(),
+                "{name}: the recheck's frame"
+            );
+            assert_eq!(sim.pacer.recheck_frames, 2, "{name}");
+            change(&mut sim);
+            assert_eq!(sim.pacer.recheck_frames, 0, "{name}");
+            for _ in 0..3 {
+                sim.run(1);
+                assert!(!newest_lead(&sim).is_recheck(), "{name}: led as any");
+            }
+        }
+    }
+
+    /// F-780 (d) on a late wake (Fable R1-4c, Opus R1-3): one of a
+    /// recheck's frames planned again from a wake past its start's
+    /// tolerance ([`Pacer::plain_replan`]) is led deep at once, with the
+    /// most lead the wake leaves on its own target, and starts then.
+    /// Planned again at its plain lead, it would wait for that start and be
+    /// led deep only there, with no room left: at its plain lead, under the
+    /// path's need.
+    #[test]
+    fn a_rechecks_frame_woken_late_is_led_deep_from_the_wake() {
+        let mut sim = a_deep_recheck_due(WORK);
+        sim.run(1);
+        assert_eq!(sim.pacer.recheck_frames, 2);
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        let (m, _) = sim.pacer.lead_of(false);
+        let PaceDecision::WaitUntil(at) = sim.pacer.decide(sim.now, WORK) else {
+            panic!("a wait for the second frame")
+        };
+        let held = sim.pacer.plan.expect("a held plan");
+        assert!(
+            held.lead.is_recheck() && held.reserve_ns == ceiling,
+            "{held:?}"
+        );
+        let replans = sim.pacer.counts().replans;
+        let tolerance = (WORK / 2).max(PACE_MAX_SPIN_NS);
+        let now = at + tolerance + 200 * US;
+        let PaceDecision::Start(start) = sim.pacer.decide(now, WORK) else {
+            panic!("the second frame starts at the wake")
+        };
+        assert_eq!(sim.pacer.counts().replans, replans + 1);
+        assert_eq!(start.target_ns, held.target_ns, "its own target");
+        assert_eq!(start.call_ns, now + WORK, "{start:?}");
+        let room = i64::try_from(start.target_ns - now - WORK).expect("a lead");
+        assert!(room > m + 1_000 * US as i64, "room {room} ns, m {m} ns");
+        assert_eq!(start.reserve_ns, room, "{start:?}");
+        assert!(start.lead_held);
+        assert_eq!(sim.pacer.recheck_frames, 1);
+    }
+
+    /// F-780 (d) under a present deadline (F-446; Fable R1-4b, Opus R1-3):
+    /// a recheck's three frames, each the frame a present deadline wants,
+    /// are led deep as a plain frame's are ([`Pacer::present_plan_of`]):
+    /// each starts at the ceiling, held, after waits that write nothing and
+    /// park on the start the pure solve gives (both checked by
+    /// [`Sim::run`]). At the false lowest of [`a_lowest_at_3`], the lead
+    /// descended under the path's need, they find the path as
+    /// [`a_recheck_led_deep_finds_the_path_under_a_descended_lead`]'s do.
+    #[test]
+    fn a_rechecks_frames_for_a_present_deadline_are_led_deep() {
+        let mut sim = a_lowest_at_3(WORK, true);
+        to_the_recheck(&mut sim);
+        let margin = sim.pacer.lead_of(false).1.margin_ns.expect("a margin");
+        assert!(margin < 250 * US as i64, "E {margin} ns: under the need");
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        let (counts, waits) = (sim.pacer.counts(), sim.present_waits);
+        for frame in 0..3 {
+            let at = sim.now;
+            let start = present_frame(&mut sim, at);
+            assert!(start.lead_held, "{frame}: {start:?}");
+            assert_eq!(start.reserve_ns, ceiling, "{frame}: {start:?}");
+        }
+        assert!(sim.present_waits >= waits + 3, "{}", sim.present_waits);
+        assert_eq!(sim.pacer.recheck_frames, 0);
+        assert!(
+            sim.run_until(100, |sim| sim.pacer.base == Some(2)),
+            "found by its recheck"
+        );
+        let after = sim.pacer.counts();
+        assert_eq!(after.rechecks, counts.rechecks, "{after:?}");
+        assert_eq!(
+            (
+                after.shallow_held - counts.shallow_held,
+                after.shallow_dropped - counts.shallow_dropped
+            ),
+            (1, 0),
+            "{after:?}"
+        );
+    }
+
+    /// F-780 (d) and the rise check's suspect (Fable R1-4d): a recheck's
+    /// frame says nothing of the lead under suspicion. Read off (queued
+    /// behind a late one, or held by the shallow guard), on time or late,
+    /// it is no pause and clears nothing; judged below the ceiling (heavy
+    /// work leaves its lead short of it), on time or a refresh late as the
+    /// display's, it neither counts the suspicion down nor proves it.
+    #[test]
+    fn a_rechecks_frame_neither_clears_counts_nor_proves_a_suspicion() {
+        let (mut sim, frame) = suspicion();
+        let left = sim.pacer.suspect.map(|suspect| suspect.left);
+        let proven = sim.pacer.counts().rise_checks_proven;
+        let recheck = Unread {
+            lead: Lead {
+                measure: Some(Measure::Recheck),
+                ..frame.lead
+            },
+            ..frame
+        };
+        for (excess, landing) in [
+            (0, Landing::Off),
+            (1, Landing::Off),
+            (0, Landing::Clean),
+            (1, Landing::CompositorMiss),
+        ] {
+            judge_by_hand(&mut sim, &recheck, excess, landing);
+            assert_eq!(
+                sim.pacer.suspect.map(|suspect| suspect.left),
+                left,
+                "{excess} late, {landing:?}"
+            );
+        }
+        assert_eq!(sim.pacer.counts().rise_checks_proven, proven);
+    }
+
     /// A reading the shallow guard holds runs no probe rule through
     /// `on_reading` too: a recheck due when a probe's drain lands below
     /// the lowest, three readings in a row, does not fire on the held
