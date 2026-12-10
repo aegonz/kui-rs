@@ -769,10 +769,12 @@ pub struct Recipe {
     /// What each state draws, by [`State`].
     pub states: [StateLook; STATES],
     /// The room of the part whose row this recipe is, shared by its
-    /// finishes. A lent recipe is its fallback's, so it carries the
-    /// fallback's room, not the borrowing part's: widget bodies read a
+    /// finishes. A lent recipe is its fallback's and a stand-in recipe its
+    /// stand-in's, so each carries another part's room: a body that draws
+    /// a part with a fallback, or a part outside catalog 0, reads the
     /// part's room from the look ([`Look::layout`](crate::Look::layout),
-    /// [`Feel::layout`]) in every lane, never from `recipe.layout`.
+    /// [`Feel::layout`]) in every lane, never from this field. A required
+    /// catalog-0 part's recipe is always its own row's, whose room this is.
     pub layout: &'static Layout,
     /// What a press does.
     pub press: Press,

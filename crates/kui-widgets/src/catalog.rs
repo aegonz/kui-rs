@@ -20,10 +20,10 @@
 //! row for it. When the feel has none, it draws its fallback's row in the
 //! same finish: the recipes are lent, the effects never are (a lent row
 //! carries no effect), and the room is always the part's own. A lent
-//! recipe still carries its fallback's room in `Recipe::layout`, so a
-//! widget body reads a part's room from the look (`Look::layout`) in every
-//! lane, Paint included, never from the recipe. A part with no chassis rows
-//! draws no motion. [`Catalog::new`] checks every fallback
+//! recipe still carries its fallback's room in `Recipe::layout` (and a
+//! stand-in recipe its stand-in's), so a widget body reads such a part's
+//! room from the look (`Look::layout`) in every lane, Paint included, never
+//! from the recipe. A part with no chassis rows draws no motion. [`Catalog::new`] checks every fallback
 //! in const: it is a catalog-0 part (an earlier one for a catalog-0 part),
 //! the part's cap covers the fallback's, the shapes match, a part is
 //! positioned exactly when its fallback is, a refusable part falls back to
@@ -672,10 +672,10 @@ pub static WIDGETS: Catalog = Catalog::checked(
 /// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
 ///
 /// const GAUGES: CatalogId = CatalogId::app(3);
-/// static PARTS: [PartSpec; 1] = [PartSpec::new(5, &room::COMPACT)
+/// static PARTS: [PartSpec; 1] = [PartSpec::new(5, &room::WELL)
 ///     .falls_back_to(Part::KEY.id())
 ///     .toned(&[Finish::Primary])
-///     .named("PIP", PartId::of(GAUGES, 0))];
+///     .named("DIAL", PartId::of(GAUGES, 0))];
 /// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
 /// assert_eq!(CATALOG.at(0).fallback(), Some(Part::KEY));
 /// ```

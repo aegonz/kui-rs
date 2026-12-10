@@ -1570,7 +1570,10 @@ impl<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt>
         L2: Line2Spec,
         Hnt: PadHints,
     {
-        let insets = recipe.layout.insets;
+        // The room comes from the look, as Measure reads it: a stand-in
+        // recipe (an unregistered catalog's, or a sealed feel's without the
+        // catalog's look) carries another part's room.
+        let insets = look.layout(rd, dashboard::ACTION_PAD).insets;
         let inner_w = (size.width - insets.left - insets.right).max(0.0);
         let inner_h = (size.height - insets.top - insets.bottom).max(0.0);
         let center_x = insets.left + 0.5 * inner_w;
