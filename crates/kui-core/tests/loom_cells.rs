@@ -1734,9 +1734,15 @@ fn a_write_wakes_the_waiting_worker() {
 /// it added is live with its keys in `keys`, and no other key is.
 #[test]
 fn an_extend_the_close_meets_keeps_the_pages_it_added() {
-    // Positive control: some interleaving closes between two parts.
+    // Positive controls: some interleaving closes between two parts, and
+    // some inside the first page (the page in hand let the lock go early
+    // for the drop: fewer than a page's keys), not only between pages.
     let between = std::sync::Arc::new(AtomicUsize::new(0));
-    let counter = std::sync::Arc::clone(&between);
+    let inside = std::sync::Arc::new(AtomicUsize::new(0));
+    let (counter, early) = (
+        std::sync::Arc::clone(&between),
+        std::sync::Arc::clone(&inside),
+    );
     model_counted("row table extend close", move || {
         let (changes, _) = counted_changes();
         let RowTable {
@@ -1761,6 +1767,9 @@ fn an_extend_the_close_meets_keeps_the_pages_it_added() {
                     keys.len()
                 );
                 counter.fetch_add(1, Ordering::Relaxed);
+                if keys.len() < 1_024 {
+                    early.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Err(RowError::Closed) => {}
             Err(other) => panic!("{other:?}"),
@@ -1776,6 +1785,10 @@ fn an_extend_the_close_meets_keeps_the_pages_it_added() {
     assert!(
         between.load(Ordering::Relaxed) > 0,
         "no interleaving closed between the pages"
+    );
+    assert!(
+        inside.load(Ordering::Relaxed) > 0,
+        "no interleaving closed inside the first page (a part's early exit)"
     );
 }
 
