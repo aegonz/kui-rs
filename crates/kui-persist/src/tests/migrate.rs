@@ -78,17 +78,133 @@ fn a_migrated_bak_is_kept_aside() {
     assert_eq!(bytes(&dir, "layout.v1.json"), v1_file());
 }
 
+fn refused(from: u32, message: &str) -> Why {
+    Why::Refused {
+        from,
+        error: MigrateError::new(message),
+    }
+}
+
 /// A migration that refuses the file makes it a bad file: renamed to
-/// `.bad`, and the `.bak` or the default loads.
+/// `.bad`, and the `.bak` or the default loads. The store says which step
+/// refused it and what the step said, of the main file and of a `.bak`.
 #[test]
 fn a_refused_migration_is_a_bad_file() {
     let dir = TempDir::new("refused");
     let file = envelope_bytes("layout", 1, &json!({"no_size": true}));
     plant(&dir, "layout.json", &file);
     let (store, opened) = open::<Layout>(&dir);
-    assert_eq!(opened, Opened::Defaulted(Why::Corrupt));
+    assert_eq!(opened, Opened::Defaulted(refused(1, "no size")));
     assert_eq!(store.read(Clone::clone), Layout::default());
     assert_eq!(bytes(&dir, "layout.json.bad"), file);
+
+    // The second step refuses a version 2 file; a good `.bak` loads.
+    let dir = TempDir::new("refused-second");
+    plant(
+        &dir,
+        "layout.json",
+        &envelope_bytes("layout", 2, &json!([1])),
+    );
+    plant(&dir, "layout.json.bak", &v1_file());
+    let (_store, opened) = open::<Layout>(&dir);
+    assert_eq!(
+        opened,
+        Opened::FromBackup(refused(2, "the value is not an object"))
+    );
+
+    // With no main file, the `.bak`'s own reason.
+    let dir = TempDir::new("refused-bak");
+    plant(&dir, "layout.json.bak", &file);
+    let (_store, opened) = open::<Layout>(&dir);
+    assert_eq!(opened, Opened::Defaulted(refused(1, "no size")));
+
+    // A version 1 file that the first step takes and the second refuses:
+    // `from` names the refusing step, not the file's version.
+    let dir = TempDir::new("refused-later");
+    plant(
+        &dir,
+        "picky.json",
+        &envelope_bytes("picky", 1, &json!({"size": 1})),
+    );
+    let (_store, opened) = open::<Picky>(&dir);
+    assert_eq!(opened, Opened::Defaulted(refused(2, "step two")));
+}
+
+/// A store whose second step refuses every file.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Picky {
+    size: u32,
+}
+
+impl Persisted for Picky {
+    const NAME: &'static str = "picky";
+    const VERSION: u32 = 3;
+
+    fn migrations() -> &'static [Migration] {
+        &[|_| Ok(()), |_| Err(MigrateError::new("step two"))]
+    }
+}
+
+/// A store holding a number past 64 bits, with one empty migration.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Wide {
+    id: u128,
+}
+
+impl Persisted for Wide {
+    const NAME: &'static str = "wide";
+    const VERSION: u32 = 2;
+
+    fn migrations() -> &'static [Migration] {
+        &[|_| Ok(())]
+    }
+}
+
+/// The limit `Persisted`'s docs state: a number past 64 bits loads from a
+/// file the store wrote (read straight into the type), but not through a
+/// `serde_json::Value`, which an older file and a file with `data` first
+/// are read through: there it is a float, and the file is bad.
+#[test]
+fn a_number_past_64_bits_loads_only_straight_into_the_type() {
+    let dir = TempDir::new("wide");
+    let wide = Wide { id: u128::MAX };
+    {
+        let (store, _) = open::<Wide>(&dir);
+        save(&store, Wide { id: u128::MAX });
+    }
+    let (store, opened) = open::<Wide>(&dir);
+    assert_eq!(opened, Opened::Loaded);
+    assert_eq!(store.read(|w| w.id), wide.id);
+    drop(store);
+
+    // The control: the same files with a small number load.
+    let data_first = |id: &str| {
+        format!(
+            "{{\"data\": {{\"id\": {id}}}, \"kui_persist\": 1, \"name\": \"wide\", \"version\": 2, \"written_unix\": 0}}"
+        )
+    };
+    let older = |id: &str| {
+        format!(
+            "{{\"kui_persist\": 1, \"name\": \"wide\", \"version\": 1, \"written_unix\": 0, \"data\": {{\"id\": {id}}}}}"
+        )
+    };
+    let max = u128::MAX.to_string();
+    let cases = [
+        ("data-first", data_first("7"), Opened::Loaded),
+        ("older", older("7"), Opened::Migrated { from: 1 }),
+        (
+            "data-first-max",
+            data_first(&max),
+            Opened::Defaulted(Why::Corrupt),
+        ),
+        ("older-max", older(&max), Opened::Defaulted(Why::Corrupt)),
+    ];
+    for (tag, file, expected) in cases {
+        let dir = TempDir::new(tag);
+        plant(&dir, "wide.json", file.as_bytes());
+        let (_store, opened) = open::<Wide>(&dir);
+        assert_eq!(opened, expected, "{tag}");
+    }
 }
 
 /// A store whose migration panics on the file it is given.
@@ -106,6 +222,9 @@ impl Persisted for Fragile {
     }
 }
 
+/// Panics on purpose, for the test below; a real migration returns
+/// [`MigrateError`] instead (under `panic = "abort"` this one would stop
+/// the app at every launch). Unwind-only: tests build with unwinding.
 fn fragile_v1_to_v2(value: &mut serde_json::Value) -> Result<(), MigrateError> {
     if !value.is_object() {
         return Err(MigrateError::new("not an object"));
@@ -193,4 +312,46 @@ fn schema_rules_are_checked_first() {
     assert!(schema_error::<Dotted>(&dir));
     assert!(!dir.path().exists());
     assert!(Store::<Fine>::open(dir.path(), StoreOptions::default()).is_ok());
+}
+
+/// A panic payload whose own drop panics.
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        panic!("the payload's drop");
+    }
+}
+
+/// A store whose migration panics with a [`Bomb`].
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Mined {
+    size: u32,
+}
+
+impl Persisted for Mined {
+    const NAME: &'static str = "mined";
+    const VERSION: u32 = 2;
+
+    fn migrations() -> &'static [Migration] {
+        // Unwind-only, as `fragile_v1_to_v2`.
+        &[|_| std::panic::panic_any(Bomb)]
+    }
+}
+
+/// A caught panic's payload is forgotten, not dropped: a payload whose
+/// drop panics would otherwise panic out of the open.
+#[test]
+fn a_caught_panic_payload_is_forgotten() {
+    let dir = TempDir::new("mined");
+    plant(
+        &dir,
+        "mined.json",
+        &envelope_bytes("mined", 1, &json!({"size": 1})),
+    );
+    let opened = std::panic::catch_unwind(|| open::<Mined>(&dir).1);
+    assert_eq!(
+        opened.expect("a panic left the open"),
+        Opened::Defaulted(Why::Corrupt)
+    );
 }

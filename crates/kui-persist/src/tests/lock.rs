@@ -1,6 +1,8 @@
 //! One writer per folder: the lock, its errors, and one name per folder.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 use super::{Layout, Prefs, TempDir, bytes, eventually, open, plant, prefs, save, wrote};
 use crate::fs::Op;
@@ -240,5 +242,69 @@ fn a_name_opens_once_per_folder() {
     drop(handle);
     let (again, opened) = open::<Prefs>(&dir);
     assert_eq!(opened, Opened::Defaulted(Why::Missing));
+    assert_eq!(again.access(), Access::Writer);
+}
+
+/// One folder reached by two canonical spellings (the macOS
+/// `/System/Volumes/Data` firmlink: `realpath` keeps both) is one folder:
+/// one lock and one set of names, so neither spelling's store is taken for
+/// another instance's. A store opened under the second spelling uses the
+/// registry's: its lock check finds the folder (a removed lock file is
+/// locked again), and its name is freed when it drops. Skipped where the
+/// temporary folder has no second spelling.
+#[test]
+fn a_folder_under_another_spelling_is_one_folder() {
+    let dir = TempDir::new("spelling");
+    let (first, _) = open::<Prefs>(&dir);
+    let canonical = fs::canonicalize(dir.path()).expect("the canonical folder");
+    let other = Path::new("/System/Volumes/Data")
+        .join(canonical.strip_prefix("/").expect("an absolute folder"));
+    let same_folder = |a: &Path, b: &Path| match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    };
+    let distinct = fs::canonicalize(&other).is_ok_and(|c| c != canonical);
+    if !(distinct && same_folder(&canonical, &other)) {
+        eprintln!(
+            "a_folder_under_another_spelling_is_one_folder: no second spelling here; skipped"
+        );
+        return;
+    }
+    let again = Store::<Prefs>::open(&other, StoreOptions::default());
+    assert!(
+        matches!(again, Err(OpenError::AlreadyOpen)),
+        "the name opened twice in one folder"
+    );
+    let (layout, _) = Store::<Layout>::open(&other, StoreOptions::default()).expect("open");
+    assert_eq!(layout.access(), Access::Writer);
+    assert_eq!(first.access(), Access::Writer);
+    save(
+        &layout,
+        Layout {
+            font_size: 15,
+            columns: vec![1],
+        },
+    );
+    assert!(dir.file("layout.json").exists());
+
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    save(
+        &layout,
+        Layout {
+            font_size: 16,
+            columns: vec![1],
+        },
+    );
+    let lock = File::open(dir.file(".kui-persist.lock")).expect("the lock file made again");
+    assert!(
+        matches!(lock.try_lock(), Err(TryLockError::WouldBlock)),
+        "the new lock file was not locked"
+    );
+    drop(lock);
+
+    drop(layout);
+    let (again, opened) = Store::<Layout>::open(dir.path(), StoreOptions::default())
+        .expect("the name freed under the other spelling");
+    assert_eq!(opened, Opened::Loaded);
     assert_eq!(again.access(), Access::Writer);
 }

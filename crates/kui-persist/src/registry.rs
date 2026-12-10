@@ -55,11 +55,21 @@ impl Drop for Registration {
 }
 
 /// Registers `name` in the canonical folder `folder`, taking the folder's
-/// lock on its first registration. `None` when the name is already open
-/// there.
-pub(crate) fn register(folder: &Path, name: &'static str) -> Option<(Registration, Lock)> {
+/// lock on its first registration, and answers with the folder's spelling
+/// to use: a folder this process already has under another canonical
+/// spelling (a macOS firmlink: the same folder again under
+/// `/System/Volumes/Data`) is that entry, with its lock and names. `Err`,
+/// with that spelling, when the name is already open there.
+pub(crate) fn register(
+    folder: &Path,
+    name: &'static str,
+) -> Result<(Registration, Lock, PathBuf), PathBuf> {
     let mut folders = folders();
-    let index = match folders.iter().position(|f| f.path == folder) {
+    let found = folders
+        .iter()
+        .position(|f| f.path == folder)
+        .or_else(|| same_folder(&folders, folder));
+    let index = match found {
         Some(index) => index,
         None => {
             let (lock, held) = take_lock(&folder.join(LOCK_FILE));
@@ -77,7 +87,7 @@ pub(crate) fn register(folder: &Path, name: &'static str) -> Option<(Registratio
     let entry = &mut folders[index];
     // Most Mac volumes ignore case: `Prefs` and `prefs` are one file.
     if entry.names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-        return None;
+        return Err(entry.path.clone());
     }
     // A later store in a folder whose lock file was replaced, and whose new
     // lock another instance took, opens as that instance's second would.
@@ -86,13 +96,26 @@ pub(crate) fn register(folder: &Path, name: &'static str) -> Option<(Registratio
         _ => entry.lock,
     };
     entry.names.push(name);
-    Some((
+    Ok((
         Registration {
-            folder: folder.to_path_buf(),
+            folder: entry.path.clone(),
             name,
         },
         lock,
+        entry.path.clone(),
     ))
+}
+
+/// The entry whose folder is `folder` under another spelling: the same
+/// directory by device and inode, asked of each entry's folder now. Only a
+/// first open under a spelling the registry does not hold asks, so the
+/// file-system calls here are rare; an identity that cannot be read
+/// matches nothing (the folder then gets an entry of its own, as before).
+fn same_folder(folders: &[Folder], folder: &Path) -> Option<usize> {
+    let id = fs::folder_id(folder)?;
+    folders
+        .iter()
+        .position(|f| fs::folder_id(&f.path) == Some(id))
 }
 
 /// Checks, before a save, that the folder's lock still guards it: that the

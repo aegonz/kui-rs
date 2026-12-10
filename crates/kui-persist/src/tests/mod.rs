@@ -41,6 +41,24 @@ impl TempDir {
         &self.0
     }
 
+    /// Whether this process is held to file modes here. Root is not, and a
+    /// test that forces an error with a mode then proves nothing: it says
+    /// so and is skipped. The probe leaves the folder made and empty.
+    #[cfg(unix)]
+    pub(super) fn modes_enforced(&self, test: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(&self.0).expect("make the folder");
+        let probe = self.0.join("mode-probe");
+        fs::write(&probe, b"x").expect("write the probe");
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).expect("chmod");
+        let enforced = fs::File::open(&probe).is_err();
+        fs::remove_file(&probe).expect("remove the probe");
+        if !enforced {
+            eprintln!("{test}: file modes are not enforced here (root?); skipped");
+        }
+        enforced
+    }
+
     pub(super) fn file(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }

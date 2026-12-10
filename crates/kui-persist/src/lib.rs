@@ -25,11 +25,13 @@
 //! - an older file goes through the type's [`Persisted::migrations`], in
 //!   order, and the original is kept aside as `<NAME>.v<old>.json` before
 //!   the first save replaces it, so a migration that gives wrong data can
-//!   be undone by hand;
+//!   be undone by hand (the first original kept for a version stays: a
+//!   later file of that version is migrated but not kept again);
 //! - a file that does not parse, or whose migration fails, is renamed to
 //!   `<NAME>.json.bad` (never copied), then the previous good file,
 //!   `<NAME>.json.bak`, is tried the same way (a bad one is renamed to
-//!   `<NAME>.json.bak.bad`), then the type's default;
+//!   `<NAME>.json.bak.bad`), then the type's default; a refusing migration's
+//!   reason reaches the app in [`Why::Refused`];
 //! - a file written by a newer build (a higher version, or a newer
 //!   envelope: any file that starts with a JSON object whose `kui_persist`
 //!   is a whole number above 1) opens the store **read-only**: it
@@ -37,7 +39,12 @@
 //!   nothing, and leaves the newer file where it is, so the newer build
 //!   later finds its data untouched;
 //! - a migration or a `Deserialize` that panics on a file makes it a bad
-//!   file, as above, in a build that unwinds.
+//!   file, as above, in a build that unwinds. A build that aborts on a
+//!   panic (KUI's release profile) stops instead, at every launch until the
+//!   file is removed: migrations return [`MigrateError`] and never panic.
+//!
+//! The `.bak` is one slot, rotated by each save, and it is read only when
+//! `<NAME>.json` cannot be used.
 //!
 //! Every schema change bumps `VERSION`, additions included, so a file at
 //! this build's version never holds a field this build does not know.
@@ -137,10 +144,20 @@ pub use store::{
 
 /// A type kept in a [`Store`]: its file's name, its schema's version, and
 /// the steps that bring an older file up to that version.
+///
+/// A stored type must survive a round trip through `serde_json::Value`: an
+/// older file, or one whose `data` comes before its `version`, is read
+/// through one. There a number past 64 bits (a large `u128` or `i128`)
+/// becomes a float and no longer fits, and objects are sorted maps, so key
+/// order inside `data` is not kept: keep ordered entries in a `Vec`, not
+/// in a map that keeps insertion order.
 pub trait Persisted: Serialize + DeserializeOwned + Default + Send + 'static {
     /// The file's stem: `"settings"` keeps the value in `settings.json`.
     /// 1 to 64 ASCII letters, digits, `-` and `_`. Names that differ only
-    /// in case are one name: most Mac volumes ignore case.
+    /// in case are one name: most Mac volumes ignore case. KUI keeps its
+    /// own stores (window placement and view state) in the `kui` subfolder
+    /// of the app's data folder, so an app's store may take any name; an
+    /// app opens no store of its own in that subfolder.
     const NAME: &'static str;
 
     /// The schema's version, from 1. Bump it on **every** schema change,
@@ -150,17 +167,23 @@ pub trait Persisted: Serialize + DeserializeOwned + Default + Send + 'static {
 
     /// The migrations, oldest first: entry `k` brings a file from version
     /// `k + 1` to `k + 2`, so there are exactly `VERSION - 1` of them. Each
-    /// edits the stored value (the envelope's `data`) in place.
+    /// edits the stored value (the envelope's `data`) in place, and returns
+    /// [`MigrateError`] for a file it cannot bring forward, never a panic.
     fn migrations() -> &'static [Migration] {
         &[]
     }
 }
 
 /// One schema step: edits a stored value from one version to the next.
+///
+/// It returns [`MigrateError`] for a file it cannot bring forward and never
+/// panics: under `panic = "abort"` a panicking step stops the app at every
+/// launch until the file is removed.
 pub type Migration = fn(&mut serde_json::Value) -> Result<(), MigrateError>;
 
 /// A migration's refusal: the file it was given cannot be brought forward.
-/// The store then treats the file as unreadable.
+/// The store treats the file as unreadable and says so with
+/// [`Why::Refused`], which carries this refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrateError {
     message: String,
