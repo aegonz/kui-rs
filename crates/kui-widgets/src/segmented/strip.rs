@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::marker::PhantomData;
 
 use kui_core::input::{CursorIcon, Event, Handled};
-use kui_core::layout::{Align2, Constraints, Size, device_px, snap};
+use kui_core::layout::{Align2, Constraints, EdgeInsets, Size, device_px, snap};
 use kui_core::node::{MountSpec, NodeFlags};
 use kui_core::phase::{Body, CursorCx, EventCx, MeasureCx, PaintCx, PropsCx, Rd, lane};
 use kui_text::StyleId;
@@ -364,11 +364,16 @@ pub struct StripPageKeyBody<St, Sel> {
 }
 
 impl<St, Sel> StripPageKeyBody<St, Sel> {
+    /// The glyph inside `insets`, the part's room's (from the look, as
+    /// Measure reads it: a lent `STRIP_KEY` draws `KEY`'s recipe in its own
+    /// room).
+    #[expect(clippy::too_many_arguments, reason = "one Paint helper's inputs")]
     fn paint_glyph(
         cx: &mut PaintCx<'_>,
         key: &StripPageKey<St, Sel>,
         look: crate::Look,
         recipe: &crate::feel::Recipe,
+        insets: EdgeInsets,
         state: State,
         size: Size,
         ink: Token,
@@ -376,7 +381,6 @@ impl<St, Sel> StripPageKeyBody<St, Sel> {
         if ink == Token::Clear {
             return;
         }
-        let insets = recipe.layout.insets;
         let inner_w = (size.width - insets.left - insets.right).max(0.0);
         let inner_h = (size.height - insets.top - insets.bottom).max(0.0);
         let center_x = insets.left + 0.5 * inner_w;
@@ -393,12 +397,14 @@ impl<St, Sel> StripPageKeyBody<St, Sel> {
 
     #[cold]
     #[inline(never)]
+    #[expect(clippy::too_many_arguments, reason = "one Paint helper's inputs")]
     fn paint_cold(
         &mut self,
         cx: &mut PaintCx<'_>,
         key: &StripPageKey<St, Sel>,
         look: crate::Look,
         recipe: &crate::feel::Recipe,
+        insets: EdgeInsets,
         state: State,
         size: Size,
     ) {
@@ -412,10 +418,10 @@ impl<St, Sel> StripPageKeyBody<St, Sel> {
         let ink = paint_part_styled(cx, look, part, chassis_row, fade_row, fade_mask, ring_fade);
         if let Some(row) = chassis_row {
             cx.group(row, |cx| {
-                Self::paint_glyph(cx, key, look, recipe, state, size, ink);
+                Self::paint_glyph(cx, key, look, recipe, insets, state, size, ink);
             });
         } else {
-            Self::paint_glyph(cx, key, look, recipe, state, size, ink);
+            Self::paint_glyph(cx, key, look, recipe, insets, state, size, ink);
         }
     }
 }
@@ -456,6 +462,7 @@ where
         let key = &themed.widget;
         let look = themed.look;
         let recipe = look.recipe(rd, Part::STRIP_KEY, Finish::Neutral);
+        let insets = look.layout(rd, Part::STRIP_KEY).insets;
         let win = key.store.read_strip_window(rd);
         let disabled = key.dir.is_disabled(win, key.group_enabled);
         if !cx.is_recheck() {
@@ -469,10 +476,10 @@ where
         if !self.motion.is_active() {
             let part = PartDraw::new(recipe, state, [0.0, 0.0, size.width, size.height]);
             let ink = paint_part(cx, look, part);
-            Self::paint_glyph(cx, key, look, recipe, state, size, ink);
+            Self::paint_glyph(cx, key, look, recipe, insets, state, size, ink);
             return;
         }
-        self.paint_cold(cx, key, look, recipe, state, size);
+        self.paint_cold(cx, key, look, recipe, insets, state, size);
     }
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {

@@ -24,10 +24,14 @@ use crate::feel::{
     CatalogLook, Corners, EMPTY, FINISHES, Feel, Finish, Kernel, Layout, Part, PartRow, Recipe,
 };
 use crate::fx::{Ambient, AmbientKind, Anchor, Blend, EffectSet, Emitter, Sprite, States};
-use crate::look::{Look, RELEASE_UNREGISTERED, Theme, WidgetProps, unregistered_reads};
+use crate::look::{
+    Look, RELEASE_UNREGISTERED, Theme, UNREGISTERED_HERE, WidgetProps, unregistered_reads,
+};
 use crate::probe;
 use crate::themes::Themes;
 use crate::{Component, Lay, Ui, Widget};
+
+mod lent_rooms;
 
 const APP_ID: CatalogId = CatalogId::app(0);
 const REQUIRED_ID: CatalogId = CatalogId::app(1);
@@ -177,8 +181,15 @@ static STYLING_LENT: Feel = probe::FEEL
 static TWIN_LOOK: CatalogLook = CatalogLook::new(&APP_TWIN, &APP_ROWS);
 static TWIN_STYLING: Feel = probe::FEEL.derive("twin").with_catalog(&TWIN_LOOK);
 
+/// The app catalog again, at another address: what each use of a catalog
+/// declared as a `const` is.
+static APP_AGAIN: Catalog = Catalog::new(APP_ID, "app", &[], &APP_SPECS);
+static AGAIN_LOOK: CatalogLook = CatalogLook::new(&APP_AGAIN, &APP_ROWS);
+static AGAIN_STYLING: Feel = probe::FEEL.derive("again").with_catalog(&AGAIN_LOOK);
+
 const _: () = assert!(STYLING.fits() && STYLING_2.fits() && AMBIENT.fits() && GLOW.fits());
 const _: () = assert!(COVERING.fits() && STYLING_LENT.fits() && TWIN_STYLING.fits());
+const _: () = assert!(AGAIN_STYLING.fits());
 
 /// What a reader was given in Paint: its part, the finish, the recipe and
 /// the layout.
@@ -451,7 +462,9 @@ fn lent_part_keeps_its_room() {
         vec![(LENT, room::COMPACT.min)],
         "LENT measures at its room"
     );
-    for (_, _, _, layout) in seen() {
+    let seen = seen();
+    assert_eq!(seen.len(), FINISHES);
+    for (_, _, _, layout) in seen {
         assert!(
             ptr::eq(layout, &raw const room::COMPACT),
             "LENT paints in its room"
@@ -546,8 +559,20 @@ fn a_covering_feel_installs() {
         &[&REQUIRED],
         Board::of(&[REQUIRED_BOX, REQUIRED_RING, REQUIRED_FLUSH]),
     );
-    for (part, finish, recipe, _) in seen() {
-        assert!(ptr::eq(recipe, COVERING.recipe(part, finish)));
+    let seen = seen();
+    assert_eq!(seen.len(), 3 * FINISHES);
+    for (part, finish, recipe, _) in seen {
+        let want = if part.is(REQUIRED_BOX) {
+            Part::RAISED
+        } else if part.is(REQUIRED_RING) {
+            Part::FOCUS_RING
+        } else {
+            Part::SEGMENT_RING
+        };
+        assert!(
+            ptr::eq(recipe, probe::FEEL.recipe(want, Finish::Neutral)),
+            "{part:?} {finish:?} draws its row, {want:?}'s Neutral recipe"
+        );
     }
 }
 
@@ -590,9 +615,20 @@ fn unregistered_catalog_debug_panics() {
 #[test]
 fn unregistered_catalog_release_draws_the_fallback() {
     RELEASE_UNREGISTERED.set(true);
-    let before = unregistered_reads();
+    let (before, here) = (unregistered_reads(), UNREGISTERED_HERE.get());
     let _w = Window::new(&STYLING, &[], Board::of(&[WELL, LENT, STYLED]));
     RELEASE_UNREGISTERED.set(false);
+    // Each reader: its layout in Measure and Paint, its recipe in five
+    // finishes.
+    assert_eq!(
+        UNREGISTERED_HERE.get() - here,
+        3 * (2 + 5),
+        "each read counts"
+    );
+    assert!(
+        unregistered_reads() >= before + 21,
+        "in the public count too"
+    );
     let seen = seen();
     assert_eq!(seen.len(), 3 * FINISHES);
     for (part, finish, recipe, layout) in seen {
@@ -603,7 +639,6 @@ fn unregistered_catalog_release_draws_the_fallback() {
         );
         assert!(ptr::eq(layout, part.room()), "{part:?} keeps its room");
     }
-    assert!(unregistered_reads() > before, "the reads are counted");
 }
 
 /// A release build draws a required part of an unregistered catalog as
@@ -612,12 +647,18 @@ fn unregistered_catalog_release_draws_the_fallback() {
 #[test]
 fn unregistered_required_part_draws_kernel() {
     RELEASE_UNREGISTERED.set(true);
+    let here = UNREGISTERED_HERE.get();
     let _w = Window::new(
         &probe::FEEL,
         &[],
         Board::of(&[REQUIRED_BOX, REQUIRED_RING, REQUIRED_FLUSH]),
     );
     RELEASE_UNREGISTERED.set(false);
+    assert_eq!(
+        UNREGISTERED_HERE.get() - here,
+        3 * (2 + 5),
+        "each read counts"
+    );
     let seen = seen();
     assert_eq!(seen.len(), 3 * FINISHES);
     for (part, finish, recipe, layout) in seen {
@@ -714,9 +755,15 @@ fn probe_kernel() -> Kernel {
 /// every other catalog-0 part lends its fallback's row. Its KEY drifts in
 /// Primary.
 fn bare() -> Feel {
-    let mut feel = Feel::new("bare", probe_kernel(), probe::SCROLL_METRICS);
+    bare_of(&probe_kernel())
+}
+
+/// [`bare`] over `kernel`: the probe's rows for catalog 0's other
+/// required parts.
+fn bare_of(kernel: &Kernel) -> Feel {
+    let mut feel = Feel::new("bare", *kernel, probe::SCROLL_METRICS);
     for &part in Part::ALL {
-        if part.required() {
+        if part.required() && !feel.styles(part) {
             feel = feel.row(part, probe_row(part));
         }
     }
@@ -797,7 +844,9 @@ fn catalog0_lent_row_follows_the_rule() {
         }
     }
     let mut w = Window::new(bare, &[], Board::of(&lent));
-    for (part, finish, recipe, layout) in seen() {
+    let seen_bare = seen();
+    assert_eq!(seen_bare.len(), lent.len() * FINISHES);
+    for (part, finish, recipe, layout) in seen_bare {
         assert!(
             ptr::eq(recipe, bare.recipe(part, finish)),
             "{part:?} {finish:?}'s cell"
@@ -807,7 +856,9 @@ fn catalog0_lent_row_follows_the_rule() {
     let visits = w.switch(moved);
     assert_eq!(visits.lane(PAINT), 2, "MICRO_KEY and STRIP_KEY repaint");
     assert_eq!(visits.lane(MEASURE), 0, "their rooms stay");
-    for (part, _, recipe, _) in seen() {
+    let seen_moved = seen();
+    assert_eq!(seen_moved.len(), 2 * FINISHES);
+    for (part, _, recipe, _) in seen_moved {
         assert!(part.is(Part::MICRO_KEY) || part.is(Part::STRIP_KEY));
         assert!(
             ptr::eq(recipe, &raw const STYLED_KEY),
@@ -822,7 +873,9 @@ fn catalog0_lent_row_follows_the_rule() {
             sealed: Some(Look::sealed(bare)),
         },
     );
-    for (part, finish, recipe, layout) in seen() {
+    let seen_sealed = seen();
+    assert_eq!(seen_sealed.len(), lent.len() * FINISHES);
+    for (part, finish, recipe, layout) in seen_sealed {
         assert!(
             ptr::eq(recipe, bare.recipe(part, finish)),
             "sealed {part:?} {finish:?}"
@@ -870,6 +923,102 @@ fn feel_switch_remeasures_declared_part() {
     assert_ne!(LENT.room().min, key, "control: its room differs");
 }
 
+/// A switch from a feel with the app catalog's look to one without lends
+/// each app part KEY's row in its room: LENT, whose own row had KEY's
+/// layout, measures again at its room; both repaint with the new feel's
+/// KEY recipes. The switch back restores the look's rows.
+#[test]
+fn switch_to_a_feel_without_the_look_lends_the_rows() {
+    let mut w = Window::new(&STYLING_LENT, &[&APP], Board::of(&[STYLED, LENT]));
+    assert_eq!(seen().len(), 2 * FINISHES);
+    MEASURED.with_borrow_mut(Vec::clear);
+    let key = probe::FEEL.layout(Part::KEY).min;
+    assert_ne!(LENT.room().min, key, "control: LENT's room differs");
+
+    let off = w.switch(&probe::FEEL);
+    assert_eq!(off.lane(PAINT), 2, "STYLED's recipes and LENT's room move");
+    assert!(
+        off.lane(MEASURE) > 0,
+        "LENT measures again (and its column)"
+    );
+    let measured = MEASURED.with_borrow_mut(std::mem::take);
+    assert_eq!(measured, [(LENT, room::COMPACT.min)], "at its room");
+    let seen_off = seen();
+    assert_eq!(seen_off.len(), 2 * FINISHES);
+    for (part, finish, recipe, layout) in seen_off {
+        assert!(
+            ptr::eq(recipe, probe::FEEL.recipe(Part::KEY, finish)),
+            "{part:?} {finish:?} draws KEY's recipe"
+        );
+        assert_eq!(*layout, *part.room(), "{part:?} paints in its room");
+    }
+
+    let back = w.switch(&STYLING_LENT);
+    assert_eq!(back.lane(PAINT), 2, "both take the look's rows again");
+    let measured = MEASURED.with_borrow_mut(std::mem::take);
+    assert_eq!(measured, [(LENT, key)], "at its own row's layout");
+    let seen_back = seen();
+    assert_eq!(seen_back.len(), 2 * FINISHES);
+    for (part, finish, recipe, _) in seen_back {
+        assert!(
+            ptr::eq(recipe, STYLING_LENT.recipe(part, finish)),
+            "{part:?} {finish:?} reads the look's row"
+        );
+    }
+    assert!(
+        ptr::eq(
+            STYLING_LENT.recipe(STYLED, Finish::Neutral),
+            &raw const STYLED_KEY
+        ),
+        "control: the look styles STYLED"
+    );
+}
+
+/// Between two feels without the app catalog's look, a new KEY row moves
+/// every app part that lends it, each in its room, and measures nothing.
+#[test]
+fn look_less_switch_moves_the_lent_rows() {
+    let moved: &'static Feel = Box::leak(Box::new(
+        probe::FEEL
+            .derive("moved key")
+            .row(Part::KEY, PartRow::all(&STYLED_KEY)),
+    ));
+    let mut w = Window::new(&probe::FEEL, &[&APP], Board::of(&[STYLED, LENT, WELL]));
+    assert_eq!(seen().len(), 3 * FINISHES);
+    let visits = w.switch(moved);
+    assert_eq!(
+        visits.lane(PAINT),
+        2,
+        "STYLED and LENT repaint; WELL lends SUNKEN"
+    );
+    assert_eq!(visits.lane(MEASURE), 0, "their rooms stay");
+    let seen = seen();
+    assert_eq!(seen.len(), 2 * FINISHES);
+    for (part, finish, recipe, layout) in seen {
+        assert!(part.is(STYLED) || part.is(LENT), "{part:?}");
+        assert!(
+            ptr::eq(recipe, &raw const STYLED_KEY),
+            "{part:?} {finish:?} reads KEY's new row"
+        );
+        assert_eq!(*layout, *part.room(), "{part:?} paints in its room");
+    }
+}
+
+/// One catalog met at two addresses, as a `const` catalog's uses are,
+/// stops the install and names the cause.
+#[test]
+#[should_panic(expected = "declare the catalog as a `static`, not a `const`")]
+fn a_catalog_at_two_addresses_panics() {
+    let _w = Window::new(&probe::FEEL, &[&APP, &APP_AGAIN], Board::of(&[]));
+}
+
+/// So does a feel's look of the catalog's other copy.
+#[test]
+#[should_panic(expected = "declare the catalog as a `static`, not a `const`")]
+fn a_look_of_the_catalog_at_another_address_panics() {
+    let _w = Window::new(&AGAIN_STYLING, &[&APP], Board::of(&[]));
+}
+
 /// A sealed feel that lacks a required part of a registered catalog stops
 /// a debug build when the part is drawn.
 #[cfg(debug_assertions)]
@@ -891,7 +1040,7 @@ fn sealed_required_part_debug_panics() {
 #[test]
 fn sealed_required_part_release_draws_kernel() {
     RELEASE_UNREGISTERED.set(true);
-    let before = unregistered_reads();
+    let (before, here) = (unregistered_reads(), UNREGISTERED_HERE.get());
     let _w = Window::new(
         &COVERING,
         &[&REQUIRED],
@@ -901,13 +1050,18 @@ fn sealed_required_part_release_draws_kernel() {
         },
     );
     RELEASE_UNREGISTERED.set(false);
+    // Its layout in Measure and Paint, its recipe in five finishes.
+    assert_eq!(UNREGISTERED_HERE.get() - here, 2 + 5, "each read counts");
+    assert!(
+        unregistered_reads() >= before + 7,
+        "in the public count too"
+    );
     let seen = seen();
     assert_eq!(seen.len(), FINISHES);
     for (part, finish, recipe, layout) in seen {
         assert!(ptr::eq(recipe, probe::FEEL.recipe(Part::BASE, finish)));
         assert!(ptr::eq(layout, part.room()));
     }
-    assert!(unregistered_reads() > before, "the reads are counted");
 }
 
 /// A feel that styles another catalog under a registered catalog's id

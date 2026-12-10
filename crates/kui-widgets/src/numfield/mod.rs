@@ -2455,10 +2455,12 @@ where
             PartDraw::new(bay_recipe, bay_state, [0.0, 0.0, size.width, size.height]).ring(ring);
         let _bay_ink = paint_part(cx, look, bay_part);
 
+        // The rooms come from the look, as Measure, Props and the events
+        // read them: a lent MICRO_KEY draws KEY's recipe in its own room.
         let layout = NumFieldLayout::compute(
             size,
-            bay_recipe.layout.insets,
-            micro_recipe.layout.min,
+            look.layout(rd, Part::SUNKEN).insets,
+            look.layout(rd, Part::MICRO_KEY).min,
             scale,
             field.stepper,
         );

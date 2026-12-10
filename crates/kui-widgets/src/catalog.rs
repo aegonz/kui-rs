@@ -19,8 +19,11 @@
 //! **The fallback rule** (ADR-055, decision 12). A part draws the feel's
 //! row for it. When the feel has none, it draws its fallback's row in the
 //! same finish: the recipes are lent, the effects never are (a lent row
-//! carries no effect), and the room is always the part's own. A part with
-//! no chassis rows draws no motion. [`Catalog::new`] checks every fallback
+//! carries no effect), and the room is always the part's own. A lent
+//! recipe still carries its fallback's room in `Recipe::layout`, so a
+//! widget body reads a part's room from the look (`Look::layout`) in every
+//! lane, Paint included, never from the recipe. A part with no chassis rows
+//! draws no motion. [`Catalog::new`] checks every fallback
 //! in const: it is a catalog-0 part (an earlier one for a catalog-0 part),
 //! the part's cap covers the fallback's, the shapes match, a part is
 //! positioned exactly when its fallback is, a refusable part falls back to
@@ -455,7 +458,7 @@ declare_parts! {
 
 /// Catalog 0: kui-widgets' parts and node kinds. Every window registers it
 /// first.
-pub static WIDGETS: Catalog = Catalog::new(
+pub static WIDGETS: Catalog = Catalog::checked(
     CatalogId::WIDGETS,
     "widgets",
     crate::kinds::NAMES,
@@ -576,6 +579,106 @@ pub static WIDGETS: Catalog = Catalog::new(
 /// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
 /// assert!(CATALOG.at(0).required());
 /// ```
+///
+/// Catalog 0 is kui-widgets' own ([`WIDGETS`]): a catalog under its id
+/// does not build (passing twin: the same catalog under an app id):
+///
+/// ```compile_fail
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::catalog::Catalog;
+///
+/// static CATALOG: Catalog = Catalog::new(CatalogId::WIDGETS, "mine", &[], &[]);
+/// ```
+///
+/// ```
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::catalog::Catalog;
+///
+/// static CATALOG: Catalog = Catalog::new(CatalogId::app(3), "mine", &[], &[]);
+/// assert!(CATALOG.parts().is_empty());
+/// ```
+///
+/// Nor does a spec at another index than its id's (passing twin: the
+/// `DIAL` example):
+///
+/// ```compile_fail
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::Part;
+/// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+///
+/// const GAUGES: CatalogId = CatalogId::app(3);
+/// static PARTS: [PartSpec; 1] = [PartSpec::new(3, &room::WELL)
+///     .falls_back_to(Part::SUNKEN.id())
+///     .named("DIAL", PartId::of(GAUGES, 1))];
+/// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+/// ```
+///
+/// Nor an interactive part whose ring is not a ring part (passing twin:
+/// the `KNOB` example, ringed by `FOCUS_RING`):
+///
+/// ```compile_fail
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::Part;
+/// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+///
+/// const GAUGES: CatalogId = CatalogId::app(3);
+/// static PARTS: [PartSpec; 1] = [PartSpec::new(5, &room::KEY)
+///     .interactive(Part::KEY.id())
+///     .falls_back_to(Part::KEY.id())
+///     .named("KNOB", PartId::of(GAUGES, 0))];
+/// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+/// ```
+///
+/// Nor a part that falls back to a part outside catalog 0 (passing twin:
+/// the `DIAL` example):
+///
+/// ```compile_fail
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::Part;
+/// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+///
+/// const GAUGES: CatalogId = CatalogId::app(3);
+/// static PARTS: [PartSpec; 2] = [
+///     PartSpec::new(3, &room::WELL)
+///         .falls_back_to(Part::SUNKEN.id())
+///         .named("DIAL", PartId::of(GAUGES, 0)),
+///     PartSpec::new(3, &room::WELL)
+///         .falls_back_to(PartId::of(GAUGES, 0))
+///         .named("GAUGE", PartId::of(GAUGES, 1)),
+/// ];
+/// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+/// ```
+///
+/// Nor a part that tones a finish its fallback does not (passing twin:
+/// the same finish toned on a part that falls back to `KEY`, which tones
+/// it):
+///
+/// ```compile_fail
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::{Finish, Part};
+/// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+///
+/// const GAUGES: CatalogId = CatalogId::app(3);
+/// static PARTS: [PartSpec; 1] = [PartSpec::new(5, &room::WELL)
+///     .falls_back_to(Part::SUNKEN.id())
+///     .toned(&[Finish::Primary])
+///     .named("DIAL", PartId::of(GAUGES, 0))];
+/// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+/// ```
+///
+/// ```
+/// use kui_core::node::CatalogId;
+/// use kui_widgets::{Finish, Part};
+/// use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
+///
+/// const GAUGES: CatalogId = CatalogId::app(3);
+/// static PARTS: [PartSpec; 1] = [PartSpec::new(5, &room::COMPACT)
+///     .falls_back_to(Part::KEY.id())
+///     .toned(&[Finish::Primary])
+///     .named("PIP", PartId::of(GAUGES, 0))];
+/// static CATALOG: Catalog = Catalog::new(GAUGES, "gauges", &[], &PARTS);
+/// assert_eq!(CATALOG.at(0).fallback(), Some(Part::KEY));
+/// ```
 #[derive(Debug)]
 pub struct Catalog {
     id: CatalogId,
@@ -591,10 +694,27 @@ impl Catalog {
     ///
     /// # Panics
     ///
-    /// At compile time in a `static`, when a part breaks a catalog rule
+    /// At compile time in a `static`, when `id` is catalog 0's
+    /// (kui-widgets' own, [`WIDGETS`]), when a part breaks a catalog rule
     /// (the message names it), or two kind names share a number.
     #[must_use]
     pub const fn new(
+        id: CatalogId,
+        name: &'static str,
+        kinds: &'static [(u8, &'static str)],
+        parts: &'static [PartSpec],
+    ) -> Self {
+        assert!(
+            id.get() != CatalogId::WIDGETS.get(),
+            "catalog 0 is kui-widgets' own (WIDGETS): an app's catalog takes an id of its own \
+             (CatalogId::app)"
+        );
+        Self::checked(id, name, kinds, parts)
+    }
+
+    /// [`Self::new`] under any id, catalog 0's included: how [`WIDGETS`]
+    /// is built.
+    const fn checked(
         id: CatalogId,
         name: &'static str,
         kinds: &'static [(u8, &'static str)],

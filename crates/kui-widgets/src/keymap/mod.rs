@@ -1084,7 +1084,7 @@ impl<L: KeymapLabelSource, St: KeymapStateSource, Mods: ModifiersSource> Body
                     entry.row.key.as_str()
                 };
                 if !key_str.is_empty() {
-                    let insets = hint_recipe.layout.insets;
+                    let insets = look.layout(rd, Part::HINT).insets;
                     let center_x = key_rect[0]
                         + insets.left
                         + 0.5 * (key_w - insets.left - insets.right).max(0.0);
