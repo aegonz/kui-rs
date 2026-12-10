@@ -1,7 +1,9 @@
 //! The row table's costs, measured, not bounded (opt-in, in release): a
-//! writer's write to a shown key, the drain's call at two pool sizes, the
-//! drain's lag behind a writer that pages over every key with every key
-//! shown, and a single-row write's wait beside a saturating bulk writer.
+//! writer's write to a shown key, the drain's call at two pool sizes, and
+//! the drain's lag behind a writer that pages over every key with every key
+//! shown. (A single-row write's wait beside a saturating bulk writer is the
+//! library's `a_single_write_beside_a_bulk_writer`, which counts the
+//! asides that gave up.)
 //! Run alone: `cargo test --release -p kui-core --test row_table_costs --
 //! --ignored --nocapture --test-threads=1`. Each prints the calling
 //! thread's base and current priority and the load, so a reading names
@@ -57,19 +59,6 @@ fn set_qos(class: u32) {
 /// Rows of 128 bytes.
 type Wide = [u64; 16];
 
-fn spread(waits: &mut [Duration]) -> String {
-    waits.sort_unstable();
-    let at = |per_mille: usize| waits[(waits.len() * per_mille / 1_000).min(waits.len() - 1)];
-    format!(
-        "p50 {:?}, p99 {:?}, p99.9 {:?}, max {:?} ({} calls)",
-        at(500),
-        at(990),
-        at(999),
-        waits[waits.len() - 1],
-        waits.len()
-    )
-}
-
 /// A writer's cost per write to a shown key: 10,000,000 upserts on one
 /// thread to 32 shown keys of 128-byte rows, ns a write; then the same
 /// beside a drain at 120 Hz on another thread.
@@ -90,9 +79,11 @@ fn a_shown_write_costs() {
         let pairs: Vec<(u32, u32)> = (0..32).map(|slot| (slot, keys[slot as usize])).collect();
         slots.assign(&pairs, |_, _| {}).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let drain = drained.then(|| {
+        // `feed` moves into the drain's thread only in that arm: dropped,
+        // it would close the table.
+        let drain = if drained {
             let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
+            Some(std::thread::spawn(move || {
                 let mut drains = 0_u64;
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_micros(8_333));
@@ -100,8 +91,10 @@ fn a_shown_write_costs() {
                     drains += 1;
                 }
                 drains
-            })
-        });
+            }))
+        } else {
+            None
+        };
         const WRITES: u64 = 10_000_000;
         let start = Instant::now();
         for write in 0..WRITES {
@@ -226,54 +219,5 @@ fn the_drain_beside_an_all_shown_writer() {
     println!(
         "  {behind} of {DRAINS} drains left a shown slot behind the last ended sweep, at most \
          {longest} in a row ({sweeps} sweeps)"
-    );
-}
-
-/// A single-row write's wait beside a writer that pages `upsert_all` over
-/// 1,000,000 rows of 128 bytes back to back (both at utility QoS): 20,000
-/// upserts of one key from a third thread, 2 ms apart.
-#[test]
-#[ignore = "a measurement: run alone, in release, with --ignored --nocapture"]
-fn a_single_write_beside_a_bulk_writer() {
-    const ROWS: u32 = 1_000_000;
-    let changes = Changes::new(64, || {});
-    let RowTable {
-        tx,
-        feed: _feed,
-        slots: _slots,
-        worker: _worker,
-    } = RowTable::<Wide>::new(&changes, Capacity::new(ROWS, ROWS), 4);
-    let mut keys = Vec::new();
-    tx.extend(&vec![[0; 16]; ROWS as usize], &mut keys).unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let bulk = {
-        let (stop, tx, keys) = (Arc::clone(&stop), tx.clone(), keys.clone());
-        std::thread::spawn(move || {
-            set_qos(0x11);
-            let mut pairs = Vec::with_capacity(keys.len());
-            let mut pass = 0_u64;
-            while !stop.load(Ordering::Relaxed) {
-                pass += 1;
-                pairs.clear();
-                pairs.extend(keys.iter().map(|&key| (key, [pass; 16])));
-                tx.upsert_all(&pairs).unwrap();
-            }
-        })
-    };
-    set_qos(0x11);
-    header("a single write beside a bulk writer (utility QoS)");
-    std::thread::sleep(Duration::from_millis(30));
-    let mut waits = Vec::with_capacity(20_000);
-    for call in 0..20_000_u64 {
-        std::thread::sleep(Duration::from_millis(2));
-        let start = Instant::now();
-        tx.upsert(keys[7], [call; 16]).unwrap();
-        waits.push(start.elapsed());
-    }
-    stop.store(true, Ordering::Relaxed);
-    bulk.join().unwrap();
-    println!(
-        "  upsert beside upsert_all over {ROWS} rows: {}",
-        spread(&mut waits)
     );
 }
