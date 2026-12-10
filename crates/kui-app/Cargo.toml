@@ -107,6 +107,12 @@ name = "parked_alloc"
 harness = false
 required-features = ["metrics"]
 
+# The run-time menu titles' publish row for `cargo perfcheck`
+# (`menu/titles_publish`).
+[[bench]]
+name = "menu_titles"
+harness = false
+
 # A self-driving window proof: it reads the window's counts.
 [[example]]
 name = "covered_feed"

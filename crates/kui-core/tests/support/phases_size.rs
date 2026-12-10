@@ -17,11 +17,14 @@
 //! arena's largest class takes 8 B with its padding, and the work lists'
 //! mount flag and unmount count fit padding (3616 -> 3632, 3632 -> 3648).
 //! The tree's cold pop-up and owned-state side, one boxed pointer, takes
-//! 8 B in both (3632 -> 3640, 3648 -> 3656).
+//! 8 B in both (3632 -> 3640, 3648 -> 3656). The menu words' app box takes
+//! 8 B of `Marks` in both, its flags byte and the input serial their padding
+//! (run-time menu titles, U0, the one move for the app box: 3640 -> 3648,
+//! 3656 -> 3664).
 
 /// `size_of::<Phases>()` with neither the `mutants` nor the `counters`
 /// feature.
-pub const PHASES_BYTES: usize = 3640;
+pub const PHASES_BYTES: usize = 3648;
 
 /// `size_of::<Phases>()` with the `mutants` feature alone.
-pub const PHASES_BYTES_MUTANTS: usize = 3656;
+pub const PHASES_BYTES_MUTANTS: usize = 3664;

@@ -318,6 +318,7 @@ use crate::app::ime_slot::{ImeSlot, ImeWake};
 use crate::app::menu::{CommandWords, ItemTag};
 use crate::app::menu_chords::{self, Chord, Gate, Gated, Pass};
 use crate::app::menu_fire::{self, Fire};
+use crate::app::menu_titles::{self, MenuTitles};
 use crate::input::{
     ImeReplace, KeyNote, KeyNotes, KeyText, KeyTime, Modifiers, TextFrom, TextInputEvent,
 };
@@ -390,6 +391,11 @@ pub trait TextHost {
     /// runs, so a click on a menu left open across a change obeys them
     /// (`crate::app::host_calls::HostCallCell::commands`).
     fn commands(&self) -> &CommandWords;
+    /// The window's run-time menu titles, which the window publishes and
+    /// the view reads as AppKit validates Undo, Redo and a retitled item:
+    /// their enabled bits always, their titles only as the menu opens
+    /// (`crate::app::host_calls::HostCallCell::titles`).
+    fn titles(&self) -> &MenuTitles;
 }
 
 /// The editing command AppKit's action `selector` stands for.
@@ -1155,6 +1161,7 @@ define_class!(
                             });
                         });
                     }
+                    self.retitle(action, item, set_states);
                     self.validate(action, app, text_chord, window)
                 })
             })
@@ -1706,6 +1713,40 @@ impl TextView {
         }
         self.ivars().search.set(Some(probe));
         valid
+    }
+
+    /// `validateMenuItem:` as the view's offer of `event` runs it, the
+    /// chord path (the offer's flag set around the one validation, then put
+    /// back), for tests that count and time it headless.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn validate_offering(&self, event: &NSEvent, item: &NSMenuItem) -> bool {
+        let held = self.offered().replace(Some(key_down(event)));
+        // SAFETY: the view's own `validateMenuItem:`, with its signature: an
+        // item in, a `BOOL` out.
+        let valid: bool = unsafe { msg_send![self, validateMenuItem: item] };
+        self.offered().set(held);
+        valid
+    }
+
+    /// Retitle `item` from the window's run-time titles as the menu opens
+    /// ([`menu_titles::retitle`]): Undo, Redo and an app's item, never
+    /// while the view offers a chord to the menu (its own search and the
+    /// item it fires itself, `menu_fire`), so a typed chord makes no title
+    /// call. The `setTitle:` is timed as the check marks' `setState:` are.
+    fn retitle(&self, action: MenuAction, item: &NSMenuItem, set_states: &SetStates) {
+        let retitles = matches!(
+            action,
+            MenuAction::Undo | MenuAction::Redo | MenuAction::App
+        );
+        if !retitles || self.offered().get().is_some() {
+            return;
+        }
+        if let Some(titles) = MenuView::titles(self) {
+            menu_titles::retitle(titles, item, |title| {
+                set_states.set(|| item.setTitle(title));
+            });
+        }
     }
 
     /// `performKeyEquivalent:`'s offer, with the view's window taken as
@@ -2287,12 +2328,17 @@ trait MenuView: ModeView {
     /// The window's menu words ([`TextHost::commands`]); none before the
     /// host is set.
     fn commands(&self) -> Option<&CommandWords>;
+    /// The window's run-time menu titles ([`TextHost::titles`]); none
+    /// before the host is set.
+    fn titles(&self) -> Option<&MenuTitles>;
 
     /// Whether the item that sends `action` is enabled
     /// ([`menu_actions::enabled`]): by the mode and the selection the view
-    /// holds, with no snapshot taken, and for an app's item `app`, by the
-    /// enabled bit the window published for it. `text_chord`: the item's
-    /// chord is one a text field types; `window`: the window's own answer.
+    /// holds, with no snapshot taken, for an app's item `app` by the
+    /// enabled bit the window published for it, and for Undo and Redo by
+    /// the window's history bits (one relaxed load; none before the host
+    /// is set). `text_chord`: the item's chord is one a text field types;
+    /// `window`: the window's own answer.
     fn validate(
         &self,
         action: MenuAction,
@@ -2311,6 +2357,12 @@ trait MenuView: ModeView {
                 .is_some_and(|prediction| !prediction.selected.is_empty());
         let app_enabled =
             app.is_none_or(|tag| self.commands().is_none_or(|words| words.enabled(tag)));
+        let history = match action {
+            MenuAction::Undo | MenuAction::Redo => self
+                .titles()
+                .is_some_and(|titles| titles.history(action == MenuAction::Undo)),
+            _ => false,
+        };
         let state = ItemState {
             mode,
             shut,
@@ -2319,6 +2371,7 @@ trait MenuView: ModeView {
             text_chord,
             window,
             app_enabled,
+            history,
         };
         menu_actions::enabled(action, state)
     }
@@ -2693,13 +2746,15 @@ struct SearchProbe {
     setting: f64,
 }
 
-/// A validation's stamp for its check mark's `setState:`
+/// A validation's stamp for its check mark's `setState:`, and its title's
+/// `setTitle:` as the menu opens ([`TextView::retitle`], never inside a
+/// stamped search, which offers a chord)
 /// ([`TextView::timed_validation`]): the calls made and their time in
 /// seconds, while a search is stamped; `None` otherwise (no clock read).
 struct SetStates(Cell<Option<(u32, f64)>>);
 
 impl SetStates {
-    /// Make the `setState:` call `set`, timed when stamped.
+    /// Make the AppKit call `set`, timed when stamped.
     fn set(&self, set: impl FnOnce()) {
         let Some((count, time)) = self.0.get() else {
             set();
@@ -3065,6 +3120,10 @@ impl MenuView for TextView {
 
     fn commands(&self) -> Option<&CommandWords> {
         self.ivars().host.get().map(|host| host.commands())
+    }
+
+    fn titles(&self) -> Option<&MenuTitles> {
+        self.ivars().host.get().map(|host| host.titles())
     }
 }
 
@@ -3926,6 +3985,8 @@ mod tests {
         sent: RefCell<Vec<(Command, u32, bool)>>,
         /// The window's menu words.
         words: CommandWords,
+        /// The window's run-time menu titles.
+        titles: MenuTitles,
     }
 
     impl FakeView {
@@ -3963,6 +4024,7 @@ mod tests {
                 taken: Cell::new(0),
                 sent: RefCell::new(Vec::new()),
                 words: CommandWords::new(),
+                titles: MenuTitles::new(),
             }
         }
 
@@ -4158,6 +4220,10 @@ mod tests {
 
         fn commands(&self) -> Option<&CommandWords> {
             Some(&self.words)
+        }
+
+        fn titles(&self) -> Option<&MenuTitles> {
+            Some(&self.titles)
         }
     }
 

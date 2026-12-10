@@ -6,10 +6,10 @@
 //! AppKit sends their actions along the responder chain to the key
 //! window's first responder, the text view ([`MenuAction`]). The view:
 //! - **validates** an item from what it already holds, with no snapshot
-//!   taken ([`enabled`]): the Edit items by the mode and the field's
-//!   selection, an app's item unless the window disabled it or its chord is
-//!   one a text field types while a field has the focus ([`types_in_text`]),
-//!   and the window's
+//!   taken ([`enabled`]): Undo and Redo by the window's undo history, Cut
+//!   and Copy by the mode and the field's selection, an app's item unless
+//!   the window disabled it or its chord is one a text field types while a
+//!   field has the focus ([`types_in_text`]), and the window's
 //!   items by the window's own answer. While it offers a key-down to the
 //!   menu itself, the items it can check again as they run answer yes, so
 //!   the menu takes their chords;
@@ -89,9 +89,10 @@ impl MenuAction {
 
     /// It edits the text around the selection, so a composition is
     /// committed before it: Cut, Paste and Select All. Copy and an app's
-    /// item change no text. Undo and Redo leave a composition alone while a
-    /// field keeps no history: they change nothing, and ending the
-    /// composition would only lose it.
+    /// item change no text. Undo and Redo leave a composition alone: a
+    /// composition is not in a field's history until it is committed, so a
+    /// field with marked text takes Undo and Redo and changes nothing, and
+    /// ending the composition here would only lose it.
     pub const fn commits(self) -> bool {
         matches!(self, Self::Cut | Self::Paste | Self::SelectAll)
     }
@@ -115,11 +116,20 @@ pub struct ItemState {
     /// The window has not disabled the app's item: its enabled bit, true
     /// for an item that is not gated.
     pub app_enabled: bool,
+    /// The window's undo history holds what the item asks: something to
+    /// undo for Undo, to redo for Redo (the enabled bits the window
+    /// publishes with its menu titles). Read for Undo and Redo only.
+    pub history: bool,
 }
 
 /// Whether the item that sends `action` is enabled in `state`.
 ///
-/// - Undo, Redo, Paste and Select All: always (Paste does not ask the
+/// - Undo and Redo: by the window's history, so the menu at rest shows
+///   exactly what can be undone; yes while the view offers a key-down,
+///   since the bits the view holds lag the UI thread's (a Cmd-Z typed
+///   right after an edit still reaches the window, whose thread beeps
+///   when nothing can be undone).
+/// - Paste and Select All: always (Paste does not ask the
 ///   pasteboard, which would cost a round trip at each menu open).
 /// - Cut and Copy: with no text focus, since a list still copies; in a
 ///   field while its selection is not empty; never in a password field.
@@ -139,7 +149,8 @@ pub const fn enabled(action: MenuAction, state: ItemState) -> bool {
     }
     let text = !matches!(state.mode, ImeMode::Disabled);
     match action {
-        MenuAction::Undo | MenuAction::Redo | MenuAction::Paste | MenuAction::SelectAll => true,
+        MenuAction::Undo | MenuAction::Redo => state.offering || state.history,
+        MenuAction::Paste | MenuAction::SelectAll => true,
         MenuAction::Cut | MenuAction::Copy => match state.mode {
             ImeMode::Disabled => true,
             ImeMode::Password => state.offering,
@@ -296,6 +307,7 @@ mod tests {
             text_chord: false,
             window: false,
             app_enabled: true,
+            history: true,
         }
     }
 
@@ -357,6 +369,45 @@ mod tests {
                 ..item(Password)
             };
             assert!(!enabled(action, password), "{action:?}: a password");
+        }
+    }
+
+    /// Undo and Redo follow the window's history at rest, and answer yes
+    /// while the view offers a key-down whatever it says (fail-open: the
+    /// bits lag the UI thread's); Paste and Select All read no history.
+    #[test]
+    fn undo_and_redo_follow_the_history() {
+        for mode in [Disabled, Text, Password] {
+            let none = ItemState {
+                history: false,
+                ..item(mode)
+            };
+            for action in [Undo, Redo] {
+                assert!(
+                    !enabled(action, none),
+                    "{action:?} {mode:?}: greyed at rest"
+                );
+                assert!(
+                    enabled(action, item(mode)),
+                    "{action:?} {mode:?}: a history"
+                );
+                let offered = ItemState {
+                    offering: true,
+                    ..none
+                };
+                assert!(enabled(action, offered), "{action:?} {mode:?}: fail-open");
+                let shut = ItemState {
+                    shut: true,
+                    ..offered
+                };
+                assert!(!enabled(action, shut), "{action:?} {mode:?}: shut");
+            }
+            for action in [Paste, SelectAll] {
+                assert!(
+                    enabled(action, none),
+                    "{action:?} {mode:?}: no history read"
+                );
+            }
         }
     }
 

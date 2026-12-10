@@ -127,6 +127,9 @@ objc2-foundation-03 = { package = "objc2-foundation", version = "0.3.2", default
     "NSNumberFormatter",
     "NSRelativeDateTimeFormatter",
     "NSTimeZone",
+    # The menu bar's Undo and Redo titles (kui-host `app/menu_titles.rs`):
+    # AppKit's localized prefix, from one undo manager's formatter.
+    "NSUndoManager",
 ] }
 objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-features = false, features = [
     "std",

@@ -221,6 +221,7 @@ pub struct Item {
     shortcut: Option<Shortcut>,
     gated: bool,
     checkable: bool,
+    retitled: bool,
     hint: Option<&'static str>,
 }
 
@@ -232,6 +233,7 @@ impl Item {
         shortcut: None,
         gated: false,
         checkable: false,
+        retitled: false,
         hint: None,
     };
 
@@ -243,6 +245,7 @@ impl Item {
             shortcut: None,
             gated: false,
             checkable: false,
+            retitled: false,
             hint: None,
         }
     }
@@ -298,6 +301,18 @@ impl Item {
         self
     }
 
+    /// The app may change its title at run time
+    /// (`kui_core::phase::Lease::set_command_title`); until it does, the
+    /// declared title shows. A bar retitles at most
+    /// [`CommandIndex::MAX_RETITLED`] items. The menu takes a new title as
+    /// it opens, never while it matches a chord, and a hint still follows
+    /// it ("Title (B)").
+    #[must_use]
+    pub const fn retitled(mut self) -> Self {
+        self.retitled = true;
+        self
+    }
+
     /// With `text` shown after its title in parentheses, "Bold (B)": the
     /// key a hotkey outside the menu answers, for display only. It is never
     /// the item's key equivalent, so it holds no chord and no rule compares
@@ -339,9 +354,123 @@ impl Item {
         self.checkable
     }
 
+    /// Whether the app may change its title ([`Self::retitled`]).
+    pub const fn is_retitled(&self) -> bool {
+        self.retitled
+    }
+
     /// The text shown after its title ([`Self::hint`]).
     pub const fn hint_text(&self) -> Option<&'static str> {
         self.hint
+    }
+}
+
+/// A menu title the app sets at run time.
+///
+/// An Undo or Redo action's name, or a retitled item's title
+/// ([`Item::retitled`]). Inline UTF-8 of at most [`Self::CAPACITY`] bytes
+/// and its length: `Copy`, 64 bytes, no heap.
+///
+/// [`Self::new`] keeps a longer text's start, cut on a character boundary,
+/// and ends it with "…". It first drops a zero-width joiner (U+200D) or a
+/// variation selector (U+FE0E, U+FE0F) the cut left last, so the cut never
+/// ends on half an emoji sequence's glue. A cut inside another grapheme (a
+/// base letter's combining mark, a flag's second half) is kept: this crate
+/// has no grapheme segmenter.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MenuText {
+    bytes: [u8; MenuText::CAPACITY],
+    len: u8,
+}
+
+impl MenuText {
+    /// The most bytes a title keeps.
+    pub const CAPACITY: usize = 63;
+
+    /// The empty text: a plain "Undo", or a retitled item's declared
+    /// title.
+    pub const EMPTY: Self = Self {
+        bytes: [0; Self::CAPACITY],
+        len: 0,
+    };
+
+    /// `text`, cut as [`Self::new`] cuts it, for a constant name.
+    pub const fn from_static(text: &'static str) -> Self {
+        Self::new(text)
+    }
+
+    /// `text`, or its start and "…" when it is longer than
+    /// [`Self::CAPACITY`] bytes (the type's doc).
+    pub const fn new(text: &str) -> Self {
+        /// "…", U+2026.
+        const ELLIPSIS: [u8; 3] = [0xE2, 0x80, 0xA6];
+        let bytes = text.as_bytes();
+        let mut out = Self::EMPTY;
+        if bytes.len() <= Self::CAPACITY {
+            out.copy(bytes, bytes.len());
+            return out;
+        }
+        // Room for the ellipsis, on a character boundary: a continuation
+        // byte (0b10xx_xxxx) never starts one.
+        let mut end = Self::CAPACITY - ELLIPSIS.len();
+        while end > 0 && bytes[end] & 0xC0 == 0x80 {
+            end -= 1;
+        }
+        // Drop the glue the cut left last: a joiner or a variation selector.
+        while end >= 3 && is_glue([bytes[end - 3], bytes[end - 2], bytes[end - 1]]) {
+            end -= 3;
+        }
+        out.copy(bytes, end);
+        let mut i = 0;
+        while i < ELLIPSIS.len() {
+            out.bytes[end + i] = ELLIPSIS[i];
+            i += 1;
+        }
+        out.len = (end + ELLIPSIS.len()) as u8;
+        out
+    }
+
+    /// The first `len` of `bytes`, at most [`Self::CAPACITY`].
+    const fn copy(&mut self, bytes: &[u8], len: usize) {
+        let mut i = 0;
+        while i < len {
+            self.bytes[i] = bytes[i];
+            i += 1;
+        }
+        self.len = len as u8;
+    }
+
+    /// The text.
+    pub const fn as_str(&self) -> &str {
+        // Always whole UTF-8: `new` copies a `str` up to a character
+        // boundary and adds a whole character.
+        match core::str::from_utf8(self.bytes.split_at(self.len as usize).0) {
+            Ok(text) => text,
+            Err(_) => "",
+        }
+    }
+
+    /// Whether it is empty.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Whether `bytes` are U+200D (the zero-width joiner), U+FE0E or U+FE0F
+/// (the text and emoji variation selectors), in UTF-8.
+const fn is_glue(bytes: [u8; 3]) -> bool {
+    matches!(bytes, [0xE2, 0x80, 0x8D] | [0xEF, 0xB8, 0x8E | 0x8F])
+}
+
+impl Default for MenuText {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl fmt::Debug for MenuText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
@@ -497,18 +626,25 @@ pub const RESERVED_CHORDS: &[Shortcut] = &[
 #[cfg(not(target_os = "macos"))]
 pub const RESERVED_CHORDS: &[Shortcut] = &[];
 
-/// The app's items it may disable and check at run time, each by its
-/// place: the bit a window keeps for it.
+/// The app's items it may disable, check and retitle at run time, each by
+/// its place: the bit a window keeps for it, or its run-time title's.
 ///
-/// The bits are per window, and the menu shows the key window's. With
-/// more than one window (W9), each window's own writer sets its bits from
-/// state every window reads.
+/// The bits and titles are per window, and the menu shows the key
+/// window's. With more than one window (W9), each window's own writer sets
+/// its bits from state every window reads.
+///
+/// A window's run-time titles sit in one set of [`Self::TITLES`] entries:
+/// Undo's action name at [`Self::UNDO_TITLE`], Redo's at
+/// [`Self::REDO_TITLE`], then each retitled item's title at its entry
+/// ([`Self::title_entry`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandIndex {
     gated: [CommandId; CommandIndex::MAX],
     gated_len: u8,
     checkable: [CommandId; CommandIndex::MAX],
     checkable_len: u8,
+    retitled: [CommandId; CommandIndex::MAX_RETITLED],
+    retitled_len: u8,
 }
 
 impl CommandIndex {
@@ -516,12 +652,28 @@ impl CommandIndex {
     /// one bit each in a 64-bit word.
     pub const MAX: usize = 64;
 
-    /// No gated or checkable items.
+    /// The most items a bar may retitle ([`Item::retitled`]): each window
+    /// keeps an inline title for each, with no heap.
+    pub const MAX_RETITLED: usize = 16;
+
+    /// Undo's entry among a window's run-time titles: its action name.
+    pub const UNDO_TITLE: usize = 0;
+
+    /// Redo's entry among a window's run-time titles: its action name.
+    pub const REDO_TITLE: usize = 1;
+
+    /// The entries in a window's run-time titles: Undo's, Redo's, then one
+    /// per retitled item.
+    pub const TITLES: usize = 2 + Self::MAX_RETITLED;
+
+    /// No gated, checkable or retitled items.
     pub const EMPTY: Self = Self {
         gated: [CommandId(0); Self::MAX],
         gated_len: 0,
         checkable: [CommandId(0); Self::MAX],
         checkable_len: 0,
+        retitled: [CommandId(0); Self::MAX_RETITLED],
+        retitled_len: 0,
     };
 
     /// The gated items' ids, in the bar's order.
@@ -532,6 +684,11 @@ impl CommandIndex {
     /// The checkable items' ids, in the bar's order.
     pub const fn checkable(&self) -> &[CommandId] {
         self.checkable.split_at(self.checkable_len as usize).0
+    }
+
+    /// The retitled items' ids, in the bar's order.
+    pub const fn retitled(&self) -> &[CommandId] {
+        self.retitled.split_at(self.retitled_len as usize).0
     }
 
     /// `id`'s bit among the gated items; `None` if it is not gated. A
@@ -545,6 +702,15 @@ impl CommandIndex {
     /// checkable.
     pub const fn checkable_bit(&self, id: CommandId) -> Option<u32> {
         Self::bit(self.checkable(), id)
+    }
+
+    /// `id`'s entry among a window's run-time titles
+    /// ([`Self::TITLES`]); `None` if it is not retitled.
+    pub const fn title_entry(&self, id: CommandId) -> Option<usize> {
+        match Self::bit(self.retitled(), id) {
+            Some(place) => Some(2 + place as usize),
+            None => None,
+        }
     }
 
     const fn bit(ids: &[CommandId], id: CommandId) -> Option<u32> {
@@ -583,7 +749,8 @@ pub enum MenuRule {
     /// built-in menu is in the bar: AppKit finds the built-in menus by
     /// their titles to add its own items.
     BuiltInTitle,
-    /// A separator has a shortcut, a gate, a check or a hint.
+    /// A separator has a shortcut, a gate, a check, a run-time title or a
+    /// hint.
     SeparatorHolds,
     /// An id another item already has.
     SameId,
@@ -608,6 +775,8 @@ pub enum MenuRule {
     TooManyGated,
     /// More than [`CommandIndex::MAX`] checkable items.
     TooManyCheckable,
+    /// More than [`CommandIndex::MAX_RETITLED`] retitled items.
+    TooManyRetitled,
 }
 
 /// Where a bar breaks a rule, and which.
@@ -633,7 +802,9 @@ impl MenuRule {
             Self::BuiltInTitle => {
                 "an app's menu may not take the title of a built-in menu the bar holds"
             }
-            Self::SeparatorHolds => "a separator takes no shortcut, gate, check or hint",
+            Self::SeparatorHolds => {
+                "a separator takes no shortcut, gate, check, run-time title or hint"
+            }
             Self::SameId => "another item already has this id",
             Self::NoPrimary => "a shortcut must hold the primary modifier",
             Self::UpperCase => {
@@ -652,6 +823,7 @@ impl MenuRule {
             Self::SameChord => "another item already holds this shortcut",
             Self::TooManyGated => "a bar may gate at most 64 items",
             Self::TooManyCheckable => "a bar may make at most 64 items checkable",
+            Self::TooManyRetitled => "a bar may retitle at most 16 items",
         }
     }
 }
@@ -747,7 +919,8 @@ pub const fn assert_bar(bar: &'static [Menu]) -> CheckedBar {
 /// to `z`, a function key or a named key but Enter and Backspace; no item
 /// takes one this platform keeps ([`RESERVED_CHORDS`]); no two items, the built-in ones of the
 /// menus present included, share a shortcut; at most [`CommandIndex::MAX`]
-/// items are gated and as many checkable. The error is the first menu or
+/// items are gated and as many checkable, and at most
+/// [`CommandIndex::MAX_RETITLED`] retitled. The error is the first menu or
 /// item, in the bar's order, that breaks a rule, with the first rule it
 /// breaks in this order.
 ///
@@ -804,10 +977,11 @@ pub const fn check_bar(bar: &[Menu]) -> Result<CommandIndex, MenuError> {
 }
 
 impl CommandIndex {
-    /// Index `item` if it is gated or checkable; the rule it breaks if
-    /// either list is full.
+    /// Index `item` if it is gated, checkable or retitled; the rule it
+    /// breaks if a list is full.
     const fn add(&mut self, item: &Item) -> Option<MenuRule> {
-        // A separator is never gated or checkable (refused before this).
+        // A separator is never gated, checkable or retitled (refused
+        // before this).
         let Some(id) = item.id else { return None };
         if item.gated {
             if self.gated_len as usize == Self::MAX {
@@ -822,6 +996,13 @@ impl CommandIndex {
             }
             self.checkable[self.checkable_len as usize] = id;
             self.checkable_len += 1;
+        }
+        if item.retitled {
+            if self.retitled_len as usize == Self::MAX_RETITLED {
+                return Some(MenuRule::TooManyRetitled);
+            }
+            self.retitled[self.retitled_len as usize] = id;
+            self.retitled_len += 1;
         }
         None
     }
@@ -979,7 +1160,11 @@ const fn listed(chords: &[Shortcut], chord: Shortcut) -> bool {
 /// The first rule `item`, the `i`th of `bar[m]`, breaks.
 const fn item_rule(bar: &[Menu], m: usize, i: usize, item: &Item) -> Option<MenuRule> {
     let Some(id) = item.id else {
-        let holds = item.shortcut.is_some() || item.gated || item.checkable || item.hint.is_some();
+        let holds = item.shortcut.is_some()
+            || item.gated
+            || item.checkable
+            || item.retitled
+            || item.hint.is_some();
         return if holds {
             Some(MenuRule::SeparatorHolds)
         } else {
@@ -1966,6 +2151,103 @@ mod tests {
             Some(64),
             MenuRule::TooManyCheckable,
         );
+    }
+
+    /// `N` retitled items with ids from 200, the first gated.
+    const fn retitled<const N: usize>() -> [Item; N] {
+        let mut items = [Item::SEPARATOR; N];
+        let (mut i, mut id) = (0, 200);
+        while i < N {
+            items[i] = Item::new("Item", CommandId(id)).retitled();
+            (i, id) = (i + 1, id + 1);
+        }
+        items[0] = items[0].gated();
+        items
+    }
+
+    /// A bar retitles at most 16 items, each with its own entry after
+    /// Undo's and Redo's, apart from its gated and checkable bits; a 17th
+    /// is refused, and so is a retitled separator.
+    #[test]
+    fn check_bar_retitled_rules() {
+        const FULL: [Item; CommandIndex::MAX_RETITLED] = retitled();
+        const OVER: [Item; CommandIndex::MAX_RETITLED + 1] = retitled();
+        let index = check_bar(&[Menu::app(&[]), Menu::new("Full", &FULL)]).expect("16 fit");
+        assert_eq!(index.retitled().len(), 16);
+        assert_eq!(index.title_entry(CommandId(200)), Some(2), "after Redo's");
+        assert_eq!(index.title_entry(CommandId(215)), Some(17), "the 16th");
+        assert_eq!(CommandIndex::TITLES, 18);
+        assert_eq!(index.gated(), [CommandId(200)], "its own list");
+        assert_eq!(index.title_entry(CommandId(1)), None, "not retitled");
+        refused(
+            &[Menu::app(&[]), Menu::new("Over", &OVER)],
+            1,
+            Some(16),
+            MenuRule::TooManyRetitled,
+        );
+        const SEPARATOR: Item = {
+            let mut separator = Item::SEPARATOR;
+            separator.retitled = true;
+            separator
+        };
+        refused(
+            &[Menu::app(&[]), Menu::new("Lines", &[SEPARATOR])],
+            1,
+            Some(0),
+            MenuRule::SeparatorHolds,
+        );
+        let plain = check_bar(&[Menu::app(&[]), Menu::new("Lines", &[Item::SEPARATOR])]);
+        assert!(plain.is_ok(), "the control: a plain separator");
+        assert!(Item::new("Item", CommandId(1)).retitled().is_retitled());
+        assert!(!Item::new("Item", CommandId(1)).is_retitled());
+    }
+
+    /// A long title keeps its start, cut on a character boundary, with
+    /// "…" last and no joiner or variation selector before it; a short one
+    /// is kept whole, in 64 bytes.
+    #[test]
+    fn menu_text_truncates() {
+        assert_eq!(size_of::<MenuText>(), 64);
+        let mixed = "Ünïcödé 文字 Ελληνικά עברית 😀👍🏽 русский ".repeat(4);
+        assert!(mixed.len() >= 200, "{}", mixed.len());
+        let text = MenuText::new(&mixed);
+        let shown = text.as_str();
+        assert!(shown.len() <= MenuText::CAPACITY, "{}", shown.len());
+        let kept = shown.strip_suffix('…').expect("an ellipsis last");
+        assert!(mixed.starts_with(kept), "{shown:?}");
+        assert!(
+            kept.len() >= MenuText::CAPACITY - 3 - 3,
+            "the cut keeps the room: {kept:?}"
+        );
+        // Every cut a long text can take, one byte apart: whole characters,
+        // no glue last.
+        let glued = "a\u{1F469}\u{200D}\u{1F4BB}\u{FE0F}".repeat(12);
+        // A pad of 0 to 14 bytes before the 15-byte repeat moves the cut to
+        // each byte of it: inside a character, after a joiner, after a
+        // variation selector.
+        let mut cut_glue = 0;
+        for pad in 0..15 {
+            let long = format!("{}{glued}", "x".repeat(pad));
+            let text = MenuText::new(&long);
+            let shown = text.as_str();
+            let kept = shown.strip_suffix('…').expect("cut");
+            assert!(long.starts_with(kept), "{pad}: {shown:?}");
+            assert!(
+                !kept.ends_with(['\u{200D}', '\u{FE0E}', '\u{FE0F}']),
+                "{pad}: {kept:?}"
+            );
+            let glue = ['\u{200D}', '\u{FE0F}'];
+            cut_glue += usize::from(long[kept.len()..].starts_with(glue));
+        }
+        assert!(cut_glue >= 2, "the pads cut before a joiner and a selector");
+        // The control: a text that fits is kept whole.
+        assert_eq!(MenuText::new("Undo Move").as_str(), "Undo Move");
+        let exact = "x".repeat(MenuText::CAPACITY);
+        assert_eq!(MenuText::new(&exact).as_str(), exact, "63 bytes fit");
+        const NAME: MenuText = MenuText::from_static("Categorize");
+        assert_eq!(NAME.as_str(), "Categorize");
+        assert!(MenuText::EMPTY.is_empty() && MenuText::default().is_empty());
+        assert_eq!(format!("{NAME:?}"), "\"Categorize\"");
     }
 
     #[test]
