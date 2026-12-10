@@ -3421,10 +3421,11 @@ mod tests {
         /// front of it (the frame before it on the glass by its own
         /// depth), lands a refresh shallower than the path with
         /// probability `.0` per mille, and a frame right after a shallow
-        /// one with probability `.1`: drawn from `rng`, a xorshift.
+        /// one with probability `.1`: drawn from [`shallow_coin`], a hash
+        /// of `seed`, the frame's refresh and `shallow_run`.
         shallow: Option<(u64, u64)>,
         shallow_run: bool,
-        rng: u64,
+        seed: u64,
         /// Frames planned for a target before this land a refresh
         /// shallower (an arrival's first frames on the DELL).
         shallow_until: u64,
@@ -3511,7 +3512,7 @@ mod tests {
                 missed: Vec::new(),
                 shallow: None,
                 shallow_run: false,
-                rng: 0x9E37_79B9_7F4A_7C15,
+                seed: 0x9E37_79B9_7F4A_7C15,
                 shallow_until: 0,
                 idle_frames: 0,
                 depth,
@@ -3671,10 +3672,10 @@ mod tests {
             } else {
                 0
             };
-            self.rng ^= self.rng << 13;
-            self.rng ^= self.rng >> 7;
-            self.rng ^= self.rng << 17;
-            self.shallow_run = self.rng % 1_000 < chance;
+            // The refresh's own coin (common random numbers): two builds
+            // that plan other frames see the same coin on the same refresh.
+            let refresh = (start.target_ns.saturating_sub(BASE) + t / 2) / t;
+            self.shallow_run = shallow_coin(self.seed, refresh, self.shallow_run) < chance;
             self.shallow_run
         }
 
@@ -3861,6 +3862,21 @@ mod tests {
     /// The DELL's path as session 8 read it: a frame lands a refresh after
     /// its target when its call is made 0.25 ms before the target or
     /// earlier.
+    /// The shallow coin of refresh `refresh` (its index from `BASE`), a draw
+    /// per mille: splitmix64's finalizer of `seed`, the refresh and whether
+    /// the frame before landed shallow (`run`). A refresh's coin is the same
+    /// whatever frames a build plans before it (common random numbers,
+    /// F-780's Opus E2), so two builds' replays differ by their pacing, not
+    /// by where a per-frame stream happens to stand.
+    fn shallow_coin(seed: u64, refresh: u64, run: bool) -> u64 {
+        let mut z = seed
+            ^ refresh.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ u64::from(run).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % 1_000
+    }
+
     fn dell(lag: u64) -> Sim {
         Sim::new(DELL, 1, 250 * US as i64, lag)
     }
@@ -8153,18 +8169,18 @@ mod tests {
     /// target with nothing queued in front lands a refresh shallower a
     /// quarter of the time, and the next frame does too `next` per mille of
     /// the time) and its arrival (the first 20 refreshes a refresh
-    /// shallower), each hold 32 times, from 5 s after the arrival, on a
-    /// path `depth` deep: summed over the 64 replays. With `next` `None`,
-    /// no shallow landing after the arrival.
-    fn dell_shallow_replays(depth: u64, next: Option<u64>) -> MissTotals {
+    /// shallower), each hold 32 times (seeds `32 block + 1` on), from 5 s
+    /// after the arrival, on a path `depth` deep: summed over the 64
+    /// replays. With `next` `None`, no shallow landing after the arrival.
+    fn dell_shallow_replays(depth: u64, next: Option<u64>, block: u64) -> MissTotals {
         let mut totals = MissTotals::default();
         for (_, refreshes, _, misses) in dell_holds() {
-            for seed in 1..=32_u64 {
+            for seed in 32 * block + 1..=32 * block + 32 {
                 let mut sim = dell_path();
                 sim.depth = depth;
                 sim.deadline = add_signed(depth * DELL.period_ns, 250 * US as i64);
                 sim.shallow = next.map(|next| (250, next));
-                sim.rng ^= seed.wrapping_mul(0xD1B5_4A32_D192_ED03);
+                sim.seed ^= seed.wrapping_mul(0xD1B5_4A32_D192_ED03);
                 sim.shallow_until = BASE + 20 * DELL.period_ns;
                 totals.add(&replay_misses(sim, 5_000 * MS, refreshes, &misses));
             }
@@ -8219,34 +8235,63 @@ mod tests {
         }
     }
 
-    /// F-691 (b) and F-758 on the DELL's misses and shallow landings, 64
-    /// replays an arm (printed with `--nocapture`): with the ladder making
-    /// the floor it found twice the path's lowest, rechecks of it, and a
-    /// landing below it waiting for three readings, no replay touches a
-    /// floor of 1 when the next frame lands early 45 % of the time and at
-    /// most 3 at 60 % (without the guard, 8 at 45 %), at most 2 probes a
-    /// replay (the one false rise to 3 each hold has costs one; rechecks
-    /// the rest), and target to glass is the no-shallow arm's within
-    /// 0.1 ms. The control: with no shallow landings, nothing reads a floor
-    /// of 1. Floor 3 (a path three deep) is not the fix: it costs every
-    /// frame a refresh (F-691 (b)'s arm (b)).
+    /// F-691 (b) and F-758 on the DELL's misses and shallow landings, over
+    /// eight seed blocks of 64 replays an arm (printed with `--nocapture`),
+    /// each coin its refresh's own (common random numbers,
+    /// [`shallow_coin`]): with the ladder making the floor it found twice
+    /// the path's lowest, one recheck of it led deep (F-780 (d)), and a
+    /// landing below it waiting for three readings, few replays touch a
+    /// floor of 1 when the next frame lands early 45 % or 60 % of the time,
+    /// at most 2 probes a replay, and target to glass is the no-shallow
+    /// arm's within 0.1 ms in every block. The control: with no shallow
+    /// landings, nothing reads a floor of 1. Floor 3 (a path three deep) is
+    /// not the fix: it costs every frame a refresh (F-691 (b)'s arm (b)).
+    ///
+    /// The bounds are the branch's base's (3bcdc5e1b, before the recheck
+    /// ran once and led deep) under this harness, with a margin of one
+    /// replay a block: there the replays at floor 1 were at most 2 a block
+    /// at 45 % and 4 at 60 % (7 and 19 over the eight blocks), and the
+    /// probes at most 122 a block (under 2 a replay). This branch reads at
+    /// most 2 and 3 a block (5 and 14). Without the guard, up to 9 and 7 a
+    /// block (35 and 39); with a recheck's frame below the lowest believed
+    /// on one reading (option (e)), up to 6 and 6 (20 and 33).
     #[test]
     fn the_dells_shallow_landings_keep_floor_2() {
-        let clean = dell_shallow_replays(2, None);
-        println!("no shallow landings: {clean:?}");
-        assert_eq!(clean.floor_1_readings, 0, "{clean:?}");
-        for next in [450, 600] {
-            let totals = dell_shallow_replays(2, Some(next));
-            println!("next {next}: {totals:?}");
-            let most = if next == 450 { 0 } else { 3 };
-            assert!(totals.replays_at_floor_1 <= most, "{totals:?}");
-            assert!(totals.probes <= 2 * totals.replays as u64, "{totals:?}");
+        const BLOCKS: u64 = 8;
+        // (next per mille, most a block, most over the blocks): the base's
+        // highest block and its total, one replay a block over each.
+        let bounds = [(450, 2 + 1, 7 + BLOCKS), (600, 4 + 1, 19 + BLOCKS)];
+        let mut at_floor_1 = [0; 2];
+        for block in 0..BLOCKS {
+            let clean = dell_shallow_replays(2, None, block);
+            println!("block {block}, no shallow landings: {clean:?}");
+            assert_eq!(clean.floor_1_readings, 0, "{clean:?}");
+            for (arm, &(next, most, _)) in bounds.iter().enumerate() {
+                let totals = dell_shallow_replays(2, Some(next), block);
+                println!("block {block}, next {next}: {totals:?}");
+                assert!(
+                    totals.replays_at_floor_1 as u64 <= most,
+                    "block {block}: {totals:?}"
+                );
+                assert!(
+                    totals.probes <= 2 * totals.replays as u64,
+                    "block {block}: {totals:?}"
+                );
+                assert!(
+                    totals.glass_ms_mean <= clean.glass_ms_mean + 0.1,
+                    "block {block}: {totals:?}"
+                );
+                at_floor_1[arm] += totals.replays_at_floor_1 as u64;
+            }
+        }
+        for (&(next, _, most), at_floor_1) in bounds.iter().zip(at_floor_1) {
             assert!(
-                totals.glass_ms_mean <= clean.glass_ms_mean + 0.1,
-                "{totals:?}"
+                at_floor_1 <= most,
+                "next {next}: {at_floor_1} replays at floor 1"
             );
         }
-        let deep = dell_shallow_replays(3, None);
+        let clean = dell_shallow_replays(2, None, 0);
+        let deep = dell_shallow_replays(3, None, 0);
         println!("floor 3: {deep:?}");
         assert!(deep.glass_ms_mean >= clean.glass_ms_mean + 6.0, "{deep:?}");
     }
