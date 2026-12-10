@@ -1282,10 +1282,9 @@ pub struct ReserveController {
     judge_rank: u8,
     /// Every step down held ([`Self::hold_descent`]).
     descent_held: bool,
-    /// The glass depth last learned on each key, in whole refreshes, and
-    /// when, as a count of learns ([`Self::learn_depth`]); apart from the
-    /// entries: a key's depth outlives its entry's kind.
-    depths: [Option<(ReserveKey, u8, u32)>; RESERVE_KEYS],
+    /// The glass depth last learned on each key ([`Self::learn_depth`]);
+    /// apart from the entries: a key's depth outlives its entry's kind.
+    depths: [Option<LearnedDepth>; RESERVE_KEYS],
     /// Learns so far: the newest depth's stamp.
     depths_learned: u32,
 }
@@ -1294,6 +1293,20 @@ impl Default for ReserveController {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A glass depth learned on a key ([`ReserveController::learn_depth`]).
+#[derive(Clone, Copy, Debug)]
+struct LearnedDepth {
+    key: ReserveKey,
+    /// The display's refresh period it was read at: a depth in refreshes
+    /// holds at that rate only.
+    period_ns: u64,
+    /// The depth, in whole refreshes.
+    refreshes: u8,
+    /// When, as a count of learns: the least recently learned is replaced
+    /// first.
+    stamp: u32,
 }
 
 impl ReserveController {
@@ -1311,39 +1324,47 @@ impl ReserveController {
         }
     }
 
-    /// The window leaves `key` with its glass `refreshes` deep, as the
-    /// pacer last read it (F-667): kept for when it comes back, in place of
-    /// the depth it had, or else of an empty slot's, or else of the key
-    /// learned least recently.
-    pub(crate) fn learn_depth(&mut self, key: ReserveKey, refreshes: u8) {
+    /// The window leaves `key`, at a refresh period of `period_ns`, with its
+    /// glass `refreshes` deep, as the pacer last read it (F-667): kept for
+    /// when it comes back, in place of the depth it had (at any period), or
+    /// else of an empty slot's, or else of the key learned least recently.
+    pub(crate) fn learn_depth(&mut self, key: ReserveKey, period_ns: u64, refreshes: u8) {
         self.depths_learned = self.depths_learned.wrapping_add(1);
         let stamp = self.depths_learned;
         let found = self
             .depths
             .iter()
-            .position(|slot| slot.is_some_and(|(kept, ..)| kept == key));
+            .position(|slot| slot.is_some_and(|learned| learned.key == key));
         let index = found
             .or_else(|| self.depths.iter().position(Option::is_none))
             .unwrap_or_else(|| {
                 // The least recently learned: the oldest stamp, counted
                 // back from the newest (a wrap keeps the order).
-                let age = |slot: &Option<(ReserveKey, u8, u32)>| {
-                    slot.map_or(0, |(.., learned)| stamp.wrapping_sub(learned))
+                let age = |slot: &Option<LearnedDepth>| {
+                    slot.map_or(0, |learned| stamp.wrapping_sub(learned.stamp))
                 };
                 (0..RESERVE_KEYS)
                     .max_by_key(|&index| age(&self.depths[index]))
                     .unwrap_or_default()
             });
-        self.depths[index] = Some((key, refreshes, stamp));
+        self.depths[index] = Some(LearnedDepth {
+            key,
+            period_ns,
+            refreshes,
+            stamp,
+        });
     }
 
-    /// The glass depth last learned on `key` ([`Self::learn_depth`]),
-    /// `None` on a key never learned or since replaced.
-    pub(crate) fn depth(&self, key: ReserveKey) -> Option<u8> {
-        self.depths
-            .iter()
-            .flatten()
-            .find_map(|&(kept, refreshes, _)| (kept == key).then_some(refreshes))
+    /// The glass depth last learned on `key` ([`Self::learn_depth`]) at a
+    /// refresh period of `period_ns`; `None` on a key never learned, since
+    /// replaced, or learned at another period. Periods within 1/1024 of the
+    /// learned one are the same rate, as the host's own hold counts them
+    /// (the link's interval against the screen's nominal one).
+    pub(crate) fn depth(&self, key: ReserveKey, period_ns: u64) -> Option<u8> {
+        self.depths.iter().flatten().find_map(|learned| {
+            let same_rate = learned.period_ns.abs_diff(period_ns) <= learned.period_ns / 1024;
+            (learned.key == key && same_rate).then_some(learned.refreshes)
+        })
     }
 
     /// Which least clean GPU end lead of the lead window an end-lead key's
@@ -4421,41 +4442,56 @@ mod tests {
     }
 
     /// A key keeps the glass depth last learned on it (F-667), apart from
-    /// its entry: learned again, the newer depth; a key never learned has
+    /// its entry, at the period it was learned at: learned again, the newer
+    /// depth and period; at another period, or on a key never learned,
     /// none; past [`RESERVE_KEYS`] keys the one learned least recently is
     /// the one forgotten.
     #[test]
     fn a_key_keeps_the_glass_depth_last_learned() {
         let mut controller = ReserveController::new();
         let key = |display| ReserveKey { display, ..PANEL };
-        assert_eq!(controller.depth(PANEL), None);
-        controller.learn_depth(PANEL, 2);
-        controller.learn_depth(key(2), 1);
-        controller.learn_depth(PANEL, 3);
+        let (t, t_60) = (8_333_333, 16_666_667);
+        assert_eq!(controller.depth(PANEL, t), None);
+        controller.learn_depth(PANEL, t, 2);
+        controller.learn_depth(key(2), t, 1);
+        controller.learn_depth(PANEL, t, 3);
         assert_eq!(
-            (controller.depth(PANEL), controller.depth(key(2))),
+            (controller.depth(PANEL, t), controller.depth(key(2), t)),
             (Some(3), Some(1))
         );
-        assert_eq!(controller.depth(key(3)), None);
-        controller.follow(PANEL, Duration::from_nanos(8_333_333), None);
-        assert_eq!(controller.depth(PANEL), Some(3), "kept by a follow");
+        assert_eq!(controller.depth(key(3), t), None);
+        // Learned at one period, it is not taken at another; within 1/1024
+        // of it, the same rate.
+        assert_eq!(controller.depth(PANEL, t_60), None);
+        assert_eq!(controller.depth(PANEL, t + t / 2048), Some(3));
+        assert_eq!(controller.depth(PANEL, t + t / 512), None);
+        controller.follow(PANEL, Duration::from_nanos(t), None);
+        assert_eq!(controller.depth(PANEL, t), Some(3), "kept by a follow");
         // Six more keys fill the table; a ninth replaces the one learned
         // least recently: the display-2 key (the panel was learned again).
         for display in 3..=8 {
-            controller.learn_depth(key(display), 1);
+            controller.learn_depth(key(display), t, 1);
         }
-        assert_eq!(controller.depth(PANEL), Some(3));
-        controller.learn_depth(key(9), 2);
+        assert_eq!(controller.depth(PANEL, t), Some(3));
+        controller.learn_depth(key(9), t, 2);
         assert_eq!(
             (
-                controller.depth(PANEL),
-                controller.depth(key(2)),
-                controller.depth(key(9))
+                controller.depth(PANEL, t),
+                controller.depth(key(2), t),
+                controller.depth(key(9), t)
             ),
             (Some(3), None, Some(2))
         );
-        // Then the panel's, now the oldest.
-        controller.learn_depth(key(10), 1);
-        assert_eq!(controller.depth(PANEL), None);
+        // Learned again at another period, the key's one slot holds that
+        // period's depth only (no new slot).
+        controller.learn_depth(PANEL, t_60, 1);
+        assert_eq!(
+            (controller.depth(PANEL, t), controller.depth(PANEL, t_60)),
+            (None, Some(1))
+        );
+        assert_eq!(controller.depth(key(3), t), Some(1), "no key forgotten");
+        // Then the oldest, the display-3 key, makes room for a tenth.
+        controller.learn_depth(key(10), t, 1);
+        assert_eq!(controller.depth(key(3), t), None);
     }
 }

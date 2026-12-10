@@ -20,7 +20,9 @@
 //!    starts at once, so a stalled host loses no frame and skips nothing.
 //!    One exception: a plan a path change moved back is taken as it was
 //!    before the move, if that is on time and no later than the clock's
-//!    plan ([`Pacer::leave_path`]; not counted as planned again).
+//!    plan ([`Pacer::leave_path`]; counted in `restores`, not as planned
+//!    again). A plan so taken back and woken late again is planned as a
+//!    first late wake.
 //! 2. **The presented grid** ([`PresentedGrid`]). T and the refreshes are
 //!    learned from presented times, never from link timestamps: a presented
 //!    time is when the frame reached the glass, the compositor's depth
@@ -384,13 +386,13 @@
 //!    8 frames, the sample clock running 7/8 to 9/8 as fast meanwhile), at
 //!    once after idle, where nothing was sampled for longer than any floor
 //!    change; it holds before a floor is read. [`Pacer::follow`] seeds it
-//!    on the new grid (F-667): the old floor's refreshes on a new rate, the
-//!    depth last learned on a display seen before, on another the lower of
-//!    the held offset and one refresh (a low offset errs late, which keeps
-//!    a present deadline's frame at or after it); onto the slots, which
-//!    sample at their targets, 0. A seed below the held offset leaves the
-//!    samples standing until the targets pass the last glass; one above it
-//!    moves them forward once. The estimate never goes back. The pacer's
+//!    on the new grid (F-667): the old floor's refreshes (no deeper than its
+//!    base) on a new rate, the depth last learned on a display seen before
+//!    at that rate, on another one refresh (a low offset errs late, which
+//!    keeps a present deadline's frame at or after it); onto the slots,
+//!    which sample at their targets, 0. A seed below the held offset leaves
+//!    the samples standing until the targets pass the last glass; one above
+//!    it moves them forward once. The estimate never goes back. The pacer's
 //!    judging never reads it (targets, calls, skips and readings stay on
 //!    the target); a present deadline picks its target by it
 //!    ([`Pacer::decide_for`]). Every deadline frame planned on a grid
@@ -509,9 +511,9 @@ pub const LADDER_PROBES: u32 = 2;
 /// The wait before a lowest's first recheck.
 ///
 /// The lowest is one the ladder set, or one a lower reading set after it
-/// (a re-arm). Every recheck after the first, read unchanged or
-/// inconclusive, doubles the wait for the next, up to
-/// [`RECHECK_MAX_GAP`]: 4, 8, 16, 32 and 64 s, then 64 s.
+/// (a re-arm). Each recheck, read unchanged or inconclusive, doubles the
+/// wait for the next, up to [`RECHECK_MAX_GAP`]: 4, 8, 16, 32 and 64 s,
+/// then 64 s.
 ///
 /// A lowest the ladder set is rechecked until two rechecks read it
 /// unchanged with no re-arm between (rule 4 in the module docs): a floor
@@ -838,8 +840,11 @@ pub struct PaceCounts {
     pub late_readings: u64,
     /// Plans given up because the gate or the wake came too late for them
     /// (a plan a path change moved back, taken as it was before the move,
-    /// is not one).
+    /// is not one: see `restores`).
     pub replans: u64,
+    /// Plans a path change moved back, taken as they were before the move
+    /// at a late wake (rule 1), in place of a replan.
+    pub restores: u64,
     /// Targets stepped over because a frame's drawable was held past its
     /// planned call (rule 7), less a skip already due that the move took
     /// (counted in `skipped_targets`).
@@ -1998,29 +2003,39 @@ impl Pacer {
 
     /// The glass offset for the grid `display` starts (F-667, rule 8), set
     /// before [`Self::follow`] clears the floor: a depth in whole refreshes
-    /// times its period, held until its floor is read. The display left
-    /// keeps its depth for its key ([`ReserveController::learn_depth`]):
-    /// its floor, no deeper than `base`, once the startup probes have
-    /// settled a base and the confirmation probe has checked it, and while
-    /// no path change waits for its first reading (before these, the floor
-    /// can be a queue's, or the old path's). On the same display (a new
-    /// rate or kind) the depth is the floor; on a display whose key was
-    /// learned, that depth; on one not seen, the lower of the held offset
-    /// and one refresh, or none where the floor is 0 (a display's depth in
-    /// refreshes is not known before its floor; one refresh is the least a
-    /// composited display shows a frame). Where no floor is read, the held offset in whole refreshes
-    /// (rounded down) stands for it. A low offset errs late, which keeps a
-    /// present deadline's frame at or after it ([`Self::present_target`];
-    /// once the new grid has a presented time, rule 8's exception before);
-    /// a held one taken onto a shallower display put it before. Onto the
-    /// slots, which sample at their targets, 0; after them the offset stays
-    /// 0 and slews up, where a learned depth would jump the samples ahead.
-    /// The floor window, `rise` and `base` are never seeded.
+    /// times its period, held until its floor is read. The depth read here
+    /// is the floor, no deeper than `base` once the startup probes have set
+    /// one (a floor above it can be a queue's, or a transient's); where no
+    /// floor is read, the held offset in whole refreshes (rounded down)
+    /// stands for it. The display left keeps that depth for its key at its
+    /// period ([`ReserveController::learn_depth`]) once it is settled: a
+    /// base set and checked by the confirmation probe, and no path change
+    /// waiting for its first reading (before these, the floor can be a
+    /// queue's, or the old path's). On the same display (a new rate or
+    /// kind) the seed is the depth on the new period; on a display whose
+    /// key was learned at the new period, that depth; on any other, one
+    /// refresh, or none where the depth is 0 (a display's depth in
+    /// refreshes is not known before its floor, nor at another rate than
+    /// it was read at; one refresh is the least a composited display shows
+    /// a frame). On the same display with no floor read since the last
+    /// change (a move told display first, then its rate), a depth learned
+    /// there at the new rate is taken over the held offset's (not after the
+    /// slots). A low offset errs late, which keeps a present deadline's
+    /// frame at or after it ([`Self::present_target`]; once the new grid
+    /// has a presented time, rule 8's exception before); a high one put it
+    /// before. Onto the slots, which sample at their targets, 0; after them
+    /// the offset stays 0 and slews up, where a learned depth would jump
+    /// the samples ahead. The floor window, `rise` and `base` are never
+    /// seeded.
     #[cold]
     #[inline(never)]
     fn seed_glass(&mut self, display: PaceDisplay) {
         let held_ns = self.glass.offset_ns;
-        let floor = self.window.floor().map(|floor| floor.max(0).unsigned_abs());
+        let base = self.base.map(|base| base.max(0).unsigned_abs());
+        let floor = self.window.floor().map(|floor| {
+            let floor = floor.max(0).unsigned_abs();
+            base.map_or(floor, |base| floor.min(base))
+        });
         let depth = floor.unwrap_or_else(|| {
             held_ns
                 .checked_div(self.grid.period_ns())
@@ -2029,22 +2044,29 @@ impl Pacer {
         // Settled: a base the startup probes set and the confirmation
         // probe has checked, and no path change waiting for its first
         // reading.
-        let settled = self.confirm_at.is_none() && !self.floor_left;
-        if let (Some(left), Some(floor), Some(base), true) =
-            (self.display, floor, self.base, settled)
-        {
-            let depth = floor.min(base.max(0).unsigned_abs());
-            let depth = u8::try_from(depth).unwrap_or(u8::MAX);
-            self.reserve.learn_depth(self.depth_key(left), depth);
+        let settled = base.is_some() && self.confirm_at.is_none() && !self.floor_left;
+        if let (Some(left), Some(floor), true) = (self.display, floor, settled) {
+            let floor = u8::try_from(floor).unwrap_or(u8::MAX);
+            self.reserve
+                .learn_depth(self.depth_key(left), left.period_ns, floor);
         }
         // Onto the slots, every depth is times a period of 0.
         let period_ns = display.period_ns;
         self.glass.offset_ns = match self.display {
             Some(left) if left.period_ns == 0 => held_ns,
-            Some(left) if left.id == display.id => depth.saturating_mul(period_ns),
-            _ => match self.reserve.depth(self.depth_key(display)) {
+            Some(left) if left.id == display.id => {
+                // No floor read since the last change: a depth learned at
+                // the new rate says more than the held offset (a move told
+                // display first, then its rate); not after the slots, where
+                // the offset stays 0 and slews up.
+                let learned = (floor.is_none() && held_ns > 0)
+                    .then(|| self.reserve.depth(self.depth_key(display), period_ns))
+                    .flatten();
+                learned.map_or(depth, u64::from).saturating_mul(period_ns)
+            }
+            _ => match self.reserve.depth(self.depth_key(display), period_ns) {
                 Some(learned) => u64::from(learned).saturating_mul(period_ns),
-                None => held_ns.min(depth.min(1).saturating_mul(period_ns)),
+                None => depth.min(1).saturating_mul(period_ns),
             },
         };
     }
@@ -2142,6 +2164,7 @@ impl Pacer {
                 && let Some(kept) = self.restored(plan, now_ns, work_ns, tolerance)
             {
                 plan = kept;
+                self.counts.restores += 1;
                 self.plan = Some(plan);
                 // One planned again before it starts at once (rule 1).
                 if !plan.replanned && now_ns < plan.start_ns {
@@ -10026,8 +10049,12 @@ mod tests {
             fresh.plan = None;
             let clock = by_hand(&mut fresh, at, None).target_ns;
             let mut woken = pacer.clone();
-            let replans = pacer.counts().replans;
+            let (replans, restores_before) = (pacer.counts().replans, pacer.counts().restores);
             let target = by_hand(&mut pacer, at, None).target_ns;
+            // A wake restores the plan or plans it again at most once.
+            let restored = pacer.counts().restores - restores_before;
+            let woke = restored + pacer.counts().replans - replans;
+            assert!(woke <= 1, "{case}: one restore or replan at most");
             if kept {
                 assert_eq!(target, held.target_ns, "{case}: kept");
                 continue;
@@ -10048,11 +10075,16 @@ mod tests {
             assert!(target <= clock, "{case}: never later than the clock's");
             if on_time && target == unmoved {
                 unmoved_won += 1;
+                assert_eq!(
+                    restored, 0,
+                    "{case}: the plan before the move is no restore"
+                );
             } else if target < clock {
                 // The late wake took the plan back as it was: no replan,
                 // and woken late again it is planned as a first late wake.
                 kept_won += 1;
                 assert_eq!(pacer.counts().replans, replans, "{case}: no replan");
+                assert_eq!(restored, 1, "{case}: counted as a restore");
                 if at < held.start_ns {
                     let PaceDecision::WaitUntil(start) = woken.decide(at, WORK) else {
                         panic!("{case}: the plan taken back waits for its start");
@@ -10071,6 +10103,8 @@ mod tests {
                     assert_eq!(start.target_ns, held.target_ns, "{case}: at once");
                 }
             } else {
+                // A plan taken back can be on the clock's own target, so
+                // either counts here.
                 clock_won += 1;
             }
             if at == sim.now + US && name.starts_with("startup") {
@@ -10698,15 +10732,14 @@ mod tests {
     /// [`Pacer::follow`] resets the floor and seeds the glass offset for
     /// the new grid (F-667); the target and the glass are kept, and the
     /// glass never goes back. From the panel (floor 2) onto the DELL, not
-    /// seen before, the lower of the held offset and one of the DELL's
-    /// refreshes: its depth. Back on the panel, the two it last read there;
-    /// on the DELL again, its one. A seed at the display's depth needs no
-    /// slew, and each frame a refresh deep reaches the glass at its
-    /// estimate. Onto the LG two deep, not seen, the seed (the DELL's
-    /// offset held, below one LG refresh) errs low and slews up once the
-    /// floor is read. A seed below the held offset leaves the first frames'
-    /// glass standing at the last one's (it never goes back) until their
-    /// targets pass it: at most the frames that cover the drop.
+    /// seen before, one of the DELL's refreshes: its depth. Back on the
+    /// panel, the two it last read there; on the DELL again, its one. A
+    /// seed at the display's depth needs no slew, and each frame a refresh
+    /// deep reaches the glass at its estimate. Onto the LG two deep, not
+    /// seen, the seed (one LG refresh) errs low and slews up once the floor
+    /// is read. A seed below the held offset leaves the first frames' glass
+    /// standing at the last one's (it never goes back) until their targets
+    /// pass it: at most the frames that cover the drop.
     #[test]
     fn a_new_display_seeds_the_glass_clock() {
         let mut sim = Sim::new(PANEL, 2, 250 * US as i64, MS);
@@ -10716,7 +10749,7 @@ mod tests {
             ("onto the DELL", DELL, 1, DELL.period_ns, true),
             ("back on the panel", PANEL, 2, 2 * PANEL.period_ns, true),
             ("on the DELL again", DELL, 1, DELL.period_ns, true),
-            ("onto the LG, two deep", LG, 2, DELL.period_ns, false),
+            ("onto the LG, two deep", LG, 2, LG.period_ns, false),
         ] {
             let clock = sim.pacer.glass;
             sim_onto(&mut sim, display, depth);
@@ -10785,16 +10818,17 @@ mod tests {
 
     /// Each seed [`Pacer::follow`] gives (F-667), from a window on the
     /// panel whose floor and base read 2: a new rate on the same display
-    /// takes that floor on its period, and with no floor read since, the
-    /// held offset's whole refreshes (rounded down); a display not seen
-    /// before takes the lower of the held offset and one of its refreshes;
-    /// one seen before, the depth it last read there. Onto the slots 0, and
-    /// after them 0, never a learned depth. A display is learned no deeper
-    /// than its base, and not at all before the startup probes settle a
-    /// base and the confirmation probe checks it, or while a path change
-    /// waits for its first reading. One move told in two follows (a rate,
-    /// then a display, or the other way) seeds at most a refresh either
-    /// way. No seed reads a floor.
+    /// takes that floor, no deeper than the base, on its period, and with no
+    /// floor read since, the held offset's whole refreshes (rounded down);
+    /// a display not seen before takes one of its refreshes, whatever is
+    /// held; one seen before, the depth it last read there, at the rate it
+    /// read it (at another, one refresh). Onto the slots 0, and after them
+    /// 0, never a learned depth. A display is learned no deeper than its
+    /// base, and not at all before the startup probes settle a base and the
+    /// confirmation probe checks it, or while a path change waits for its
+    /// first reading. One move told in two follows (a rate, then a display,
+    /// or the other way) seeds at most a refresh either way. No seed reads
+    /// a floor.
     #[test]
     fn follow_seeds_each_change_from_what_it_knows() {
         let t = PANEL.period_ns;
@@ -10821,8 +10855,8 @@ mod tests {
         // Mid-slew, the held offset rounds down to a refresh.
         sim.pacer.glass.offset_ns = 3 * t / 2;
         follow(&mut sim, hz_60);
-        // Not seen: one of the LG's refreshes below the held offset (two of
-        // the panel's); a held offset below one refresh.
+        // Not seen: one of the LG's refreshes, from a held offset above it
+        // (two of the panel's) or below it.
         follow(&mut fresh(), LG);
         let mut sim = fresh();
         sim.pacer.glass.offset_ns = MS;
@@ -10844,7 +10878,7 @@ mod tests {
         // Learned no deeper than the base; not learned with no base, with
         // the confirmation probe still due, or with a path change waiting
         // for its first reading (the panel back from the DELL then seeds
-        // the held 0).
+        // 0: no floor read, the held 0 is its depth).
         for (base, confirm, left) in [
             (Some(1), false, false),
             (None, false, false),
@@ -10887,7 +10921,7 @@ mod tests {
                 2 * t,
                 hz_60.period_ns,
                 LG.period_ns,
-                MS,
+                LG.period_ns,
                 dell,
                 2 * t,
                 0,
@@ -10904,6 +10938,91 @@ mod tests {
                 LG.period_ns,
                 LG.period_ns,
                 LG.period_ns,
+            ]
+        );
+    }
+
+    /// [`Pacer::follow`]'s seed (F-667) on the same display, by the base,
+    /// the rate and the slots, from a window on the panel whose floor and
+    /// base read 2: a move back onto a learned display told display first
+    /// takes its depth at the rate's follow; a floor read wins over a depth
+    /// learned at the new rate; after the slots no learned depth is taken;
+    /// a floor above the base counts as the base on a new rate; a depth
+    /// learned at one rate is not taken at another.
+    #[test]
+    fn follow_seeds_by_the_base_the_rate_and_the_slots() {
+        let t = PANEL.period_ns;
+        let hz_60 = PaceDisplay {
+            period_ns: 16_666_667,
+            ..PANEL
+        };
+        let slots = PaceDisplay {
+            id: 9,
+            period_ns: 0,
+            ..PANEL
+        };
+        let fresh = || {
+            let mut sim = Sim::new(PANEL, 2, 250 * US as i64, MS);
+            sim.run(300);
+            assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(2), Some(2)));
+            sim
+        };
+        let mut seeds = Vec::new();
+        let mut follow = |sim: &mut Sim, display: PaceDisplay| {
+            sim.pacer.follow(display);
+            assert_eq!(sim.pacer.floor(), None);
+            seeds.push(sim.pacer.glass.offset_ns);
+        };
+        // Back onto the learned panel, told display first (at the DELL's
+        // rate: not learned there, one refresh), then its rate: the two it
+        // learned at 120 Hz.
+        let mut sim = fresh();
+        follow(&mut sim, DELL);
+        follow(
+            &mut sim,
+            PaceDisplay {
+                period_ns: DELL.period_ns,
+                ..PANEL
+            },
+        );
+        follow(&mut sim, PANEL);
+        // A floor read wins over a depth learned at the new rate (an older
+        // slot, kept: nothing is learned before the confirmation probe).
+        let mut sim = fresh();
+        sim.pacer.confirm_at = Some(sim.now);
+        let key = sim.pacer.depth_key(hz_60);
+        sim.pacer.reserve.learn_depth(key, hz_60.period_ns, 1);
+        follow(&mut sim, hz_60);
+        // After the slots, the panel's learned depth is not taken on a rate
+        // change either: the offset stays 0.
+        let mut sim = fresh();
+        follow(&mut sim, slots);
+        follow(&mut sim, hz_60);
+        follow(&mut sim, PANEL);
+        // A floor above the base (a queue's, or a transient's) counts as
+        // the base on a new rate.
+        let mut sim = fresh();
+        sim.pacer.base = Some(1);
+        follow(&mut sim, hz_60);
+        // The panel learned at 120 Hz, back at 60 Hz: not taken (one
+        // refresh, from the DELL's held one), where its two would be.
+        let mut sim = fresh();
+        follow(&mut sim, DELL);
+        follow(&mut sim, hz_60);
+        let dell = DELL.period_ns;
+        assert_eq!(
+            seeds,
+            [
+                dell,
+                dell,
+                2 * t,
+                2 * hz_60.period_ns,
+                0,
+                0,
+                0,
+                hz_60.period_ns,
+                dell,
+                hz_60.period_ns,
             ]
         );
     }

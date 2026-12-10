@@ -1932,12 +1932,12 @@ fn fire_late(
 /// new display's floor: the glass offset is the one
 /// [`kui_frame::Pacer::follow`] seeded (F-667). On a new rate that is the
 /// old floor's refreshes, the display's depth, so the frame is on the
-/// glass at its sample. On the DELL, not seen before, it is the lower of
-/// the held offset and one DELL refresh, and here the held offset is still
-/// 0 (the floor was read on the panel's last frames, which the offset had
-/// not yet followed): the frame reaches the glass a whole number of
-/// refreshes after its sample, at most the display's depth (late, never
-/// early).
+/// glass at its sample. On the DELL, not seen before, it is one DELL
+/// refresh (the panel's floor of two, capped at one), and the harness
+/// keeps its glass two refreshes deep after the move: the frame reaches
+/// the glass one refresh after its sample (two while the seed was no
+/// higher than the held offset, which had not yet followed the panel's
+/// floor; late, never early).
 ///
 /// Before F-446 a second wake before the first on-grid frame woke at its
 /// old present less the lead and the pacer, with no plan in hand, replanned
@@ -2008,15 +2008,18 @@ fn a_one_hertz_clocks_second_tick_after_a_rate_change_lands_on_the_new_grid() {
             let phase = (second.sampled - grid).as_nanos() % to.as_nanos();
             // The frame's own glass reading, not only its sample (the
             // pacer's glass estimate, which agreeing with itself would prove
-            // nothing): on a new vsync, and at the sample on a new rate.
-            let exact = matches!(change, DisplayChange::Rate(_));
+            // nothing): on a new vsync, at its sample on a new rate, and a
+            // refresh after it on the DELL (the harness's glass stays two
+            // deep; the seed is one refresh).
+            let wanted = match change {
+                DisplayChange::Rate(_) => Duration::ZERO,
+                DisplayChange::Display(_) => to * (depth - 1),
+            };
             let glass = harness.last_glass().map(FrameInstant::from_input);
             let on_glass = glass.is_some_and(|glass| {
-                let behind = glass - second.sampled;
                 glass >= second.sampled
                     && (glass - grid).as_nanos().is_multiple_of(to.as_nanos())
-                    && behind.as_nanos().is_multiple_of(to.as_nanos())
-                    && behind <= if exact { Duration::ZERO } else { to * depth }
+                    && glass - second.sampled == wanted
             });
             println!(
                 "{label}: second tick {second:?}, {phase} ns past a new vsync, glass {glass:?}"
@@ -2113,16 +2116,17 @@ fn ticks_across_moves(
 /// before it moves. The second tick after each move is on the glass at or
 /// after its wake, and exactly at its sample where the seed is the new
 /// display's depth: onto the DELL, not seen before, from the LG one or two
-/// deep and from the panel two deep (the lower of the held offset and one
-/// DELL refresh); back onto the DELL from the LG, and back onto the panel
+/// deep and from the panel two deep (one DELL refresh, the old depth
+/// capped at one); back onto the DELL from the LG, and back onto the panel
 /// from the DELL, the depth each last read there. Onto the LG two deep,
-/// not seen before, the seed (the DELL's offset held) errs low: the frame
-/// lands a refresh and more after its sample, never before its wake. With the held offset kept across the move, as before
-/// F-667, the second ticks landed before their wake by up to 6.9 ms (LG ->
-/// DELL), 9.7 ms (panel -> DELL) and 20.3 ms (LG two deep -> DELL, and
-/// back onto the DELL from it); with the seed for an unseen display not
-/// capped at one refresh, up to 6.0 ms onto the DELL from a display two
-/// deep.
+/// not seen before, the seed (one LG refresh) errs low: the frame lands
+/// one LG refresh after its sample, never before its wake (with the seed
+/// no higher than the DELL's held offset, 20.6 ms after it). With the held
+/// offset kept across the move, as before F-667, the second ticks landed
+/// before their wake by up to 6.9 ms (LG -> DELL), 9.7 ms (panel -> DELL)
+/// and 20.3 ms (LG two deep -> DELL, and back onto the DELL from it); with
+/// the seed for an unseen display not capped at one refresh, up to 6.0 ms
+/// onto the DELL from a display two deep.
 ///
 /// Named residual: the first tick after a move is planned with no phase
 /// on the new grid (F-629's first plan: its target is the wake less the
@@ -2133,7 +2137,6 @@ fn ticks_across_moves(
 fn a_one_hertz_clocks_ticks_land_at_or_after_them_across_moves() {
     let lg_1 = PaceDisplay { id: 1, ..LG };
     let dell_1 = PaceDisplay { id: 1, ..DELL };
-    let t_dell = i128::from(DELL.period_ns);
     let t_lg = i128::from(LG.period_ns);
     let on = |display: PaceDisplay, depth| {
         Env::PANEL
@@ -2168,7 +2171,7 @@ fn a_one_hertz_clocks_ticks_land_at_or_after_them_across_moves() {
             "DELL -> LG two deep -> DELL",
             on(dell_1, 1),
             &[(LG, 2), (dell_1, 1)][..],
-            &[2 * t_lg - t_dell, 0][..],
+            &[t_lg, 0][..],
         ),
     ] {
         for k in 0..14_u32 {

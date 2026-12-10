@@ -1914,6 +1914,7 @@ impl FirstLight {
             "rise_checks_proven": counts.rise_checks_proven,
             "late_readings": counts.late_readings,
             "replans": counts.replans,
+            "restores": counts.restores,
             "acquire_moves": counts.acquire_moves,
             "acquire_kept": counts.acquire_kept,
             "acquire_overruns": counts.acquire_overruns,
