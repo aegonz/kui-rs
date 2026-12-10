@@ -5926,8 +5926,8 @@ impl Lease<'_> {
     }
 
     /// A new state, made by `make`, whose locals and memos get the
-    /// window's source ids. The read edges' columns are sized for those ids
-    /// here, so the frame that first reads one grows nothing.
+    /// window's source ids. The read edges' per-source columns are sized
+    /// for those ids here, so the frame that first reads one grows none.
     pub fn insert_state<S: Send + 'static>(
         &mut self,
         make: impl FnOnce(&mut StateCx<'_, S>) -> S,

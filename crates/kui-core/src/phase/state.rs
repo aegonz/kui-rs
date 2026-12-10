@@ -1050,7 +1050,8 @@ impl States {
         self.slab.get(id.handle)?.value.downcast_ref()
     }
 
-    /// One past the largest local or memo source id given so far.
+    /// One past the largest local or memo source id given so far (the
+    /// cells' end while none was given).
     pub(crate) const fn sources_end(&self) -> u32 {
         self.sources.next
     }
