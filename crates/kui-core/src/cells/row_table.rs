@@ -650,8 +650,8 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
 /// that unwinds (KUI's own release profile aborts), a panic inside
 /// [`Self::upsert_all`] after an earlier pair of its page changed a row
 /// can lose the window's mark and the worker's wake for good: the shown
-/// rows stop updating, and a waiting worker sleeps until a nudge or the
-/// close. A single [`Self::upsert`] compares before it changes anything.
+/// rows stop updating, and a waiting worker sleeps until the close (a
+/// nudge wakes only a worker whose wait no write has answered yet). A single [`Self::upsert`] compares before it changes anything.
 pub struct RowTableTx<R> {
     shared: Arc<Shared<R>>,
 }
@@ -1012,8 +1012,9 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
     ///   that gets the lock copies them first, read again then (so the
     ///   newest wins), and the table marks itself changed.
     ///
-    /// If `apply` panics, the slots not yet applied stay as they were until
-    /// their keys are written again.
+    /// If `apply` panics, the copied slots it did not reach stay as they
+    /// were until their keys are written again; slots still dirty or
+    /// carried stay owed, and the table stays marked.
     pub fn drain(&mut self, budget: Budget, mut apply: impl FnMut(u32, &R)) -> Drained {
         let Some(mut table) = self.shared.try_lock() else {
             self.mark.set();
@@ -1080,7 +1081,13 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
             // before that next drain may then send a needless mark.)
             table.marked = !table.dirty.is_empty() || !self.carry.is_empty();
             let still_dirty = table.dirty.len();
+            let owed = table.marked;
             drop(table);
+            // Sent before `apply` runs: a panicking `apply` leaves no table
+            // marked with no mark sent.
+            if owed {
+                self.mark.set();
+            }
             still_dirty
         };
         let mut applied = 0;
@@ -1098,12 +1105,12 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
             self.carry
                 .extend(self.staged[applied..].iter().map(|&(slot, _)| slot));
             self.carry.rotate_right(cut);
-        }
-        let left = self.carry.len() + still_dirty;
-        if left > 0 {
             self.mark.set();
         }
-        Drained { applied, left }
+        Drained {
+            applied,
+            left: self.carry.len() + still_dirty,
+        }
     }
 }
 
@@ -1938,6 +1945,7 @@ mod tests {
     }
 
     /// A row of 64 bytes, so a chunk (72 KiB) spans pages.
+    #[cfg(target_os = "macos")]
     type Wide = [u64; 8];
 
     /// Each growth path, the worker's take and the UI ends' first calls
@@ -1983,7 +1991,10 @@ mod tests {
     /// inserts one at a time
     /// across three chunk boundaries into another table (the spare). The
     /// tables are kept in `kept`, so a later table's pages are not ones
-    /// these wrote.
+    /// these wrote. An extend's top-up (chunks made again when another
+    /// writer grew the table between its pages) runs only beside a second
+    /// writer, so it is not counted here.
+    #[cfg(target_os = "macos")]
     fn faults_under_the_lock(
         changes: &Changes,
         rows: u32,
@@ -2122,6 +2133,90 @@ mod tests {
         let mut expected: Vec<(u32, Row)> = (16..SHOWN - 1).map(|k| (k, (k, 1))).collect();
         expected.extend([(SHOWN - 1, (SHOWN - 1, 2)), (0, (0, 2))]);
         assert_eq!(drain(&mut feed, Budget::UNLIMITED).0, expected);
+    }
+
+    /// A carried slot written again is copied once, from the carry: its
+    /// dirty entry goes, so the dirty list stays within the pool and
+    /// `left` counts each owed slot once. While a carry is left (a budget
+    /// of events smaller than it), the dirty list waits, so a slot both
+    /// carried and dirty is never copied twice.
+    #[test]
+    fn a_carried_slot_written_again_is_applied_once() {
+        const SHOWN: u32 = 20;
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            ..
+        } = table(&changes, 32, SHOWN);
+        for k in 0..SHOWN {
+            tx.insert((k, 0)).unwrap();
+        }
+        let pairs: Vec<(u32, u32)> = (0..SHOWN).map(|k| (k, k)).collect();
+        assign(&mut slots, &pairs);
+        let cut = |feed: &mut RowFeed<Row>| {
+            let past = std::time::Instant::now();
+            let (seen, drained) = drain(feed, Budget::until(past));
+            assert_eq!(seen.len(), Budget::CLOCK_EVERY);
+            drained
+        };
+        for k in 0..SHOWN {
+            tx.upsert(k, (k, 1)).unwrap();
+        }
+        // Carried: 16..20. Slot 0 dirty, slot 19 carried and dirty.
+        assert_eq!(cut(&mut feed).left, 4);
+        tx.upsert(0, (0, 2)).unwrap();
+        tx.upsert(19, (19, 2)).unwrap();
+        let (seen, drained) = drain(&mut feed, Budget::events(4));
+        assert_eq!(
+            seen,
+            [(16, (16, 1)), (17, (17, 1)), (18, (18, 1)), (19, (19, 2))]
+        );
+        assert_eq!(drained.left, 1, "slot 0 alone is owed");
+        assert_eq!(drain(&mut feed, Budget::UNLIMITED).0, [(0, (0, 2))]);
+        // Carried again: 16..20. Slot 17 shows nothing now; slot 18 is
+        // written again. A budget of two copies slot 16 (17 is skipped)
+        // and leaves 18 and 19 carried: slot 18's dirty entry waits.
+        for k in 0..SHOWN {
+            tx.upsert(k, (k, 3)).unwrap();
+        }
+        assert_eq!(cut(&mut feed).left, 4);
+        assign(&mut slots, &[(17, NO_ROW)]);
+        tx.upsert(18, (18, 4)).unwrap();
+        assert_eq!(drain(&mut feed, Budget::events(2)).0, [(16, (16, 3))]);
+        assert_eq!(
+            drain(&mut feed, Budget::UNLIMITED).0,
+            [(18, (18, 4)), (19, (19, 3))]
+        );
+        assert_eq!(drain(&mut feed, Budget::UNLIMITED).0, []);
+    }
+
+    /// An `apply` that panics leaves the slots its drain did not copy owed,
+    /// and the table marked: the next drain applies them.
+    #[test]
+    fn a_panicking_apply_leaves_the_rest_owed_and_marked() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            ..
+        } = table(&changes, 8, 8);
+        for k in 0..3 {
+            tx.insert((k, 0)).unwrap();
+        }
+        assign(&mut slots, &[(0, 0), (1, 1), (2, 2)]);
+        for k in 0..3 {
+            tx.upsert(k, (k, 1)).unwrap();
+        }
+        changes.take(|_| {});
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            feed.drain(Budget::events(2), |_, _| panic!("a planted panic"));
+        }));
+        assert!(panicked.is_err());
+        assert!(changes.take(|id| assert_eq!(id, feed.id())), "marked");
+        assert_eq!(drain(&mut feed, Budget::UNLIMITED).0, [(2, (2, 1))]);
     }
 
     /// A drain that misses the lock calls the feed waker as well as marking
