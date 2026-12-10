@@ -7,6 +7,13 @@
 //! pinned `size_of::<Phases>()`, and the pinned room a default window is made
 //! with).
 
+#[allow(
+    dead_code,
+    reason = "a feature set that compiles out a size bound leaves its constant unread"
+)]
+#[path = "support/phases_size.rs"]
+mod phases_size;
+
 use std::time::{Duration, Instant};
 
 use kui_core::anim::{Curve, MotionMode};
@@ -576,14 +583,16 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
     #[cfg(not(any(feature = "mutants", feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
-        3616,
-        "Phases size must stay pinned at 3616 B"
+        phases_size::PHASES_BYTES,
+        "Phases size must stay pinned at {} B",
+        phases_size::PHASES_BYTES
     );
     #[cfg(all(feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
-        3632,
-        "Phases size under mutants feature must stay pinned at 3632 B"
+        phases_size::PHASES_BYTES_MUTANTS,
+        "Phases size under mutants feature must stay pinned at {} B",
+        phases_size::PHASES_BYTES_MUTANTS
     );
 }
 
