@@ -7,6 +7,8 @@
 //!   (`($1,234.56)`).
 //! - `locale/format_money_en_in`: en_IN rupees in lakhs
 //!   (`₹12,34,567.00`).
+//! - `locale/format_money_rounded`: en_US dollars held at four decimals
+//!   and shown at two (`$1,234.5679`, `$1,234.57`): the rounding path.
 //!
 //! Each is one `Fmt::figure` from a locale derived from its fixture, the
 //! value changing each call. Each prints one `[alloc-totals]` record over a
@@ -89,7 +91,7 @@ const fn value(n: i64, base: i64) -> Fixed {
 
 fn locale(c: &mut Criterion) {
     let mut group = c.benchmark_group("locale");
-    let rows: [(&str, &str, Make); 4] = [
+    let rows: [(&str, &str, Make); 5] = [
         ("format_number", "en_US", |n| {
             Fmt::number(value(n, 123_456_789))
         }),
@@ -101,6 +103,10 @@ fn locale(c: &mut Criterion) {
         }),
         ("format_money_en_in", "en_IN", |n| {
             Fmt::money(value(n, 123_456_700), INR)
+        }),
+        ("format_money_rounded", "en_US", |n| {
+            let v = value(n, 12_345_679);
+            Fmt::money(Fixed::new(v.raw, 4), USD)
         }),
     ];
     for (name, id, make) in rows {

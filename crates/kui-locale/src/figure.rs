@@ -162,8 +162,10 @@ impl DigitSystem {
 ///
 /// `Copy`, `Eq` and `Hash`, 101 bytes, made with no allocation
 /// ([`Fmt::figure`](crate::Fmt::figure)). [`Display`](fmt::Display) and
-/// [`Self::write_utf8`] write it as the locale writes it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// [`Self::write_utf8`] write it as the locale writes it. Two figures are
+/// equal when they show the same: the bytes past each part's length are
+/// not compared.
+#[derive(Clone, Copy)]
 pub struct Figure {
     body: [u8; BODY_MAX],
     prefix: [u8; AFFIX_MAX],
@@ -271,6 +273,28 @@ impl Figure {
     /// The suffix's buffer and length, for the formatter to fill.
     pub(crate) const fn suffix_mut(&mut self) -> (&mut [u8; AFFIX_MAX], &mut u8) {
         (&mut self.suffix, &mut self.suffix_len)
+    }
+}
+
+impl PartialEq for Figure {
+    fn eq(&self, other: &Self) -> bool {
+        self.body() == other.body()
+            && self.prefix() == other.prefix()
+            && self.suffix() == other.suffix()
+            && self.digits == other.digits
+            && self.decimal == other.decimal
+    }
+}
+
+impl Eq for Figure {}
+
+impl std::hash::Hash for Figure {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.body().hash(state);
+        self.prefix().hash(state);
+        self.suffix().hash(state);
+        self.digits.hash(state);
+        self.decimal.hash(state);
     }
 }
 

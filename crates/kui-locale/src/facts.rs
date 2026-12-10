@@ -610,7 +610,9 @@ impl LocaleBuilder {
     }
 
     /// The compact suffixes for thousands to trillions (`K M B T`), or
-    /// none: the full grouped number. Unset, the region decides.
+    /// none: the full grouped number. Unset, the region decides. A suffix
+    /// longer than five bytes (the room a figure's suffix keeps past the
+    /// style's own text) turns compact numbers off.
     #[must_use]
     pub fn compact(mut self, suffixes: Option<[&str; 4]>) -> Self {
         self.compact = Compact::Set(suffixes.map(|s| s.map(str::to_owned)));
@@ -663,7 +665,17 @@ fn ascii_raw() -> RawFacts {
 /// The derivation: raw facts to a locale.
 fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallbacks) {
     let mut taken = Fallbacks::NONE;
-    let mut text = String::new();
+    // Sized for what is pushed below (the currencies' texts are most of
+    // it), then shrunk to fit: one text and one table a locale.
+    let mut text = String::with_capacity(
+        raw.id.len()
+            + raw.language.len()
+            + raw.region.len()
+            + (raw.currencies.iter())
+                .map(|c| c.symbol.len() + c.name.len())
+                .sum::<usize>()
+            + 6 * 4 * AFFIX_TEXT_MAX,
+    );
     let mut push = |s: &str| {
         let span = Span {
             start: text.len() as u32,
@@ -733,24 +745,30 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         };
     }
 
-    let mut currencies: Vec<Entry> = raw
-        .currencies
-        .iter()
-        .filter_map(|c| {
-            Some(Entry {
-                code: Currency::parse(&c.code)?,
-                digits: c.digits,
-                common: c.common,
-                edges: c.symbol_edges,
-                symbol: push(&c.symbol),
-                name: push(&c.name),
-            })
+    let mut currencies: Vec<Entry> = Vec::with_capacity(raw.currencies.len());
+    currencies.extend(raw.currencies.iter().filter_map(|c| {
+        Some(Entry {
+            code: Currency::parse(&c.code)?,
+            digits: c.digits,
+            common: c.common,
+            edges: c.symbol_edges,
+            symbol: push(&c.symbol),
+            name: push(&c.name),
         })
-        .collect();
+    }));
     currencies.sort_by_key(|e| e.code);
     currencies.dedup_by_key(|e| e.code);
+    currencies.shrink_to_fit();
 
     let compact = match compact {
+        // A suffix past the room beside the style's text: none.
+        Compact::Set(Some(suffixes))
+            if suffixes
+                .iter()
+                .any(|s| s.len() > AFFIX_MAX - AFFIX_TEXT_MAX) =>
+        {
+            None
+        }
         Compact::Set(Some(suffixes)) => Some(suffixes.each_ref().map(|s| push(s))),
         Compact::Set(None) => None,
         Compact::ByRegion => (raw.language == "en"
@@ -777,7 +795,10 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         currency: Currency::parse(&raw.currency).unwrap_or(Currency::NONE),
         currencies,
         compact,
-        text,
+        text: {
+            text.shrink_to_fit();
+            text
+        },
     };
     let locale = Locale {
         epoch: EPOCH.fetch_add(1, Ordering::Relaxed),
@@ -909,17 +930,28 @@ fn split_slot(text: &str) -> Option<(String, Option<usize>)> {
     }
 }
 
+/// The longest sign a fallback style takes from the raw facts; a longer one
+/// is the ASCII sign.
+const SIGN_MAX: usize = 8;
+
 /// A style's named fallback (§3.3 of the design note): accounting takes the
 /// currency style; currency the decimal style with the ISO code and U+00A0
-/// in front; percent the decimal style with the percent sign after; decimal
-/// a plain minus with primary grouping only.
+/// in front, after the sign; percent the decimal style with the percent
+/// sign after; decimal a plain minus with primary grouping only.
 fn fallback_style(
     style: NumberStyle,
     done: &[Style; 4],
     raw: &RawFacts,
     push: &mut impl FnMut(&str) -> Span,
 ) -> Style {
-    let or = |s: &'_ str, default: &'static str| if s.is_empty() { default } else { s }.to_owned();
+    let or = |s: &'_ str, default: &'static str| {
+        if s.is_empty() || s.len() > SIGN_MAX {
+            default
+        } else {
+            s
+        }
+        .to_owned()
+    };
     let (minus, plus) = (or(&raw.minus, "-"), or(&raw.plus, "+"));
     let (before, after, money) = match style {
         NumberStyle::Decimal => (String::new(), String::new(), false),
@@ -927,18 +959,22 @@ fn fallback_style(
         NumberStyle::Currency => ("\u{a0}".to_owned(), String::new(), true),
         NumberStyle::Accounting => return done[NumberStyle::Currency as usize],
     };
-    let slot = money.then_some(0);
+    // The currency's slot: after the sign, before the U+00A0.
+    let slot = |sign: &str| money.then_some(sign.len() as u8);
     let mut affix = |text: &str, slot: Option<u8>| Affix {
         text: push(text),
         slot,
     };
     Style {
-        positive: [affix(&before, slot), affix(&after, None)],
+        positive: [affix(&before, slot("")), affix(&after, None)],
         negative: [
-            affix(&format!("{before}{minus}"), slot),
+            affix(&format!("{minus}{before}"), slot(&minus)),
             affix(&after, None),
         ],
-        plus: [affix(&format!("{before}{plus}"), slot), affix(&after, None)],
+        plus: [
+            affix(&format!("{plus}{before}"), slot(&plus)),
+            affix(&after, None),
+        ],
         primary: raw.styles[NumberStyle::Decimal as usize].grouping_size,
         secondary: 0,
         iso: money,

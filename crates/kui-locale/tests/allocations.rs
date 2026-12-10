@@ -1,10 +1,11 @@
 //! Test 12, the numbers' part (design note §9): formatting allocates
 //! nothing. 100,000 figures (numbers, money, accounting, percentages,
 //! compact values, in seven locales, with every option) and their UTF-8,
-//! after the locales are made, count 0 allocations on this thread.
+//! after the locales are made, count 0 allocations on this thread. And
+//! §6.1's memory row: a locale's heap stays within 24 KB.
 
 use kui_counters::alloc::{Counting, Snapshot};
-use kui_locale::testing::fixture;
+use kui_locale::testing::{FIXTURE_IDS, fixture};
 use kui_locale::{Currency, Fixed, Fmt, Locale, Round, Sign, UTF8_MAX};
 
 #[global_allocator]
@@ -63,4 +64,24 @@ fn nothing_allocates() {
         (0, 0),
         "100,000 figures and their UTF-8"
     );
+}
+
+/// §6.1's memory row: what each fixture's `Locale` keeps on the heap once
+/// made (the bytes it allocated less those it freed) is within 24 KB.
+#[test]
+fn a_locale_keeps_at_most_24_kb() {
+    const BOUND: u64 = 24 * 1024;
+    let mut most = (0, "");
+    for id in FIXTURE_IDS {
+        let raw = fixture(id).raw;
+        let start = Snapshot::now();
+        let locale = std::hint::black_box(Locale::from_raw(&raw).0);
+        let counts = Snapshot::now().since(start).region(0);
+        let kept = counts.alloc_bytes - counts.dealloc_bytes;
+        drop(locale);
+        println!("{id}: {kept} bytes kept");
+        assert!(kept <= BOUND, "{id}: {kept} bytes past {BOUND}");
+        most = most.max((kept, id));
+    }
+    println!("most: {} ({} bytes)", most.1, most.0);
 }

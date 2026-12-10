@@ -78,9 +78,11 @@ fn goldens_match() {
             }
         }
     }
-    // 19 fixtures × (20 + 7 + 2 × 6 × 7) and the own currencies past the
-    // seven: KRW, RUB, SEK, THB, CAD, EGP.
-    assert_eq!(checked, 19 * (20 + 7 + 2 * 6 * 7) + 6 * 2 * 6);
+    // 19 fixtures × (numbers, percentages, two money styles in the seven
+    // codes) and the own currencies past the seven: KRW, RUB, SEK, THB,
+    // CAD, EGP.
+    let per = NUMBERS.len() + PERCENTS.len() + 2 * MONEY.len() * MONEY_CODES.len();
+    assert_eq!(checked, 19 * per + 6 * 2 * MONEY.len());
 }
 
 /// A small, fixed random source.
@@ -549,6 +551,16 @@ fn compact_values() {
         .build()
         .0;
     assert_eq!(compact(1_234_567, 0, &us), "1,234,567");
+    // A suffix past the room a figure keeps beside the style's text turns
+    // compact numbers off, rather than losing the letter.
+    let long = kui_locale::LocaleBuilder::from_raw(fixture("en_US").raw)
+        .compact(Some(["thous", "milli", "billio", "trill"]))
+        .build()
+        .0;
+    assert_eq!(long.compact_suffixes(), None);
+    assert_eq!(compact(1_234_567, 0, &long), "1,234,567");
+    // Below a thousand the number keeps its own decimals.
+    assert_eq!(compact(9_999_996, 4, &en), "999.9996");
 }
 
 /// Digit systems: ar_EG's Arabic-Indic digits and marks (in its goldens
@@ -589,7 +601,28 @@ fn digit_systems_and_fallbacks() {
     let (slotless, fallbacks) = Locale::from_raw(&raw);
     assert_eq!(fallbacks, Fallbacks::CURRENCY);
     let v = fx(-12_345, 1);
-    assert_eq!(text(Fmt::money(v, EUR), &slotless), "EUR\u{a0}-1,234.50");
+    // The sign first, as `ascii` and en_US write it.
+    assert_eq!(text(Fmt::money(v, EUR), &slotless), "-EUR\u{a0}1,234.50");
+    assert_eq!(
+        text(
+            Fmt::money(v, EUR).sign(Sign::Always).decimals(0, 0),
+            &slotless
+        ),
+        "-EUR\u{a0}1,234"
+    );
+    assert_eq!(
+        text(Fmt::money(fx(12_345, 1), EUR).sign(Sign::Always), &slotless),
+        "+EUR\u{a0}1,234.50"
+    );
+
+    // A sign too long for a fallback affix is the ASCII sign: a negative
+    // number never loses its minus.
+    let mut raw = fixture("en_US").raw;
+    raw.minus = "\u{2212}".repeat(9);
+    raw.styles[NumberStyle::Decimal as usize].negative_prefix = "\u{2212}".repeat(9);
+    let (long_minus, fallbacks) = Locale::from_raw(&raw);
+    assert!(fallbacks.contains(Fallbacks::DECIMAL), "{fallbacks:?}");
+    assert_eq!(text(Fmt::number(fx(-5, 0)), &long_minus), "-5");
     assert_eq!(
         text(Fmt::money(v, EUR).accounting(), &slotless),
         "(€1,234.50)"
@@ -653,6 +686,34 @@ fn locales_and_their_facts() {
         "Fr.-1\u{2019}234.50"
     );
     assert_eq!(swiss.currency(), CHF);
+
+    // A symbol too long for the affix: the ISO code in its place, spaced
+    // as letters are, and the figure equals the one `.code()` makes.
+    let long = Locale::builder()
+        .affixes(NumberStyle::Currency, ["¤", ""], ["-¤", ""])
+        .add_currency(CAD, &"$".repeat(23), 2, [false, false])
+        .build()
+        .0;
+    let by_symbol = Fmt::money(fx(1, 0), CAD).figure(&long);
+    assert_eq!(by_symbol.to_string(), "CAD\u{a0}1.00");
+    assert_eq!(by_symbol, Fmt::money(fx(1, 0), CAD).code().figure(&long));
+    let hash = |f: &Figure| {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(f)
+    };
+    assert_eq!(
+        hash(&by_symbol),
+        hash(&Fmt::money(fx(1, 0), CAD).code().figure(&long))
+    );
+
+    // The default decimals of a code a locale does not list: the common
+    // currencies' own, the same in every fixture.
+    for id in FIXTURE_IDS {
+        for c in fixture(id).raw.currencies.iter().filter(|c| c.common) {
+            let code = Currency::parse(&c.code).unwrap();
+            assert_eq!(code.default_digits(), c.digits, "{id}: {}", c.code);
+        }
+    }
 
     let en = locale("en_US");
     let info = en.currency_info(CAD).unwrap();

@@ -7,7 +7,7 @@ use std::fmt;
 pub const MAX_SCALE: u8 = 18;
 
 /// Powers of ten up to `10^MAX_SCALE`.
-const POW10: [u64; MAX_SCALE as usize + 1] = {
+pub(crate) const POW10: [u64; MAX_SCALE as usize + 1] = {
     let mut out = [1_u64; MAX_SCALE as usize + 1];
     let mut i = 1;
     while i < out.len() {
