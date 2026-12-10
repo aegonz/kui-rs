@@ -498,6 +498,13 @@ mod tests {
         let jpy = us.currencies.iter().find(|c| c.code == "JPY").expect("JPY");
         let kwd = us.currencies.iter().find(|c| c.code == "KWD").expect("KWD");
         assert_eq!((jpy.digits, kwd.digits), (0, 3));
+        // Whether each end of a symbol is a symbol or space: `CA$`, `€`, `CHF`.
+        let edges = |code: &str| {
+            let c = us.currencies.iter().find(|c| c.code == code);
+            c.expect(code).symbol_edges
+        };
+        assert_eq!(edges("CAD"), [false, true]);
+        assert_eq!((edges("EUR"), edges("CHF")), ([true, true], [false, false]));
         // The money styles' affixes are read with the symbol's slot.
         assert_eq!(us.styles[2].positive_prefix, "¤", "{:?}", us.styles[2]);
         assert_eq!(us.styles[3].negative_prefix, "(¤", "{:?}", us.styles[3]);
@@ -520,5 +527,33 @@ mod tests {
         // Dates are read in UTC: 2026-01-15 09:05:07 and 2026-03-09 00:00.
         assert_eq!(goldens["time.short.0"], "09:05");
         assert_eq!(goldens["date.short.2"], "09.03.26");
+    }
+
+    /// Each checked-in fixture is what this OS reads now, when this OS is
+    /// the one that captured it: a stale or hand-edited fixture fails. On
+    /// another OS version the fixture is history, and the test says so.
+    #[test]
+    fn the_fixtures_are_this_os_read_again() {
+        use kui_locale::testing::{FIXTURE_IDS, Fixture, fixture};
+        let os = os_version();
+        for id in FIXTURE_IDS {
+            let was = fixture(id);
+            if was.os != os {
+                eprintln!("{id}: captured on {}, not {os}: not compared", was.os);
+                continue;
+            }
+            let now = Fixture {
+                os: os.clone(),
+                raw: read_raw(Some(id)),
+                goldens: read_goldens(Some(id)).into_iter().collect(),
+                probes: read_probes(Some(id)).into_iter().collect(),
+            };
+            let (was, now) = (was.to_text(), now.to_text());
+            let first: Vec<_> = (was.lines().zip(now.lines()))
+                .filter(|(a, b)| a != b)
+                .take(3)
+                .collect();
+            assert!(was == now, "{id}: the fixture says, the OS says: {first:?}");
+        }
     }
 }
