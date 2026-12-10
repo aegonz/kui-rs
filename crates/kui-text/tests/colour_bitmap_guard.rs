@@ -19,6 +19,10 @@ const SWASH_BITMAP: &[&str] = &[
     "alpha_strikes",
     // Both bitmap sources take one, however `Source` is named.
     "StrikeWith",
+    // swash's public strike proxy, which `color_strikes` and
+    // `alpha_strikes` wrap: its strike count comes from the table.
+    "BitmapStrike",
+    "materialize_",
 ];
 
 /// cosmic-text's rasterizer, which no workspace crate's product source
@@ -27,11 +31,15 @@ const COSMIC_RASTER: &[&str] = &["SwashCache", "swash_image"];
 
 /// `source` with comments and the contents of string and char literals
 /// blanked to spaces (line breaks kept, so line numbers hold). Raw strings
-/// (`r"…"`, `r#"…"#`) are blanked whole; a lifetime (`'a`) is code.
+/// (`r"…"`, `r#"…"#`, and the byte and C forms `br"…"`, `cr"…"`) are
+/// blanked whole; a lifetime (`'a`) is code.
 fn blank(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
     let keep = |out: &mut String, byte: u8| out.push(if byte == b'\n' { '\n' } else { ' ' });
+    // Whether a token can start at `at`: no identifier character before it.
+    let starts =
+        |at: usize| at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
     let mut i = 0;
     while i < bytes.len() {
         let rest = &bytes[i..];
@@ -62,7 +70,7 @@ fn blank(source: &str) -> String {
         } else if rest[0] == b'r'
             && rest.len() > 1
             && (rest[1] == b'"' || rest[1] == b'#')
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && (starts(i) || (matches!(bytes[i - 1], b'b' | b'c') && starts(i - 1)))
         {
             let hashes = rest[1..].iter().take_while(|&&b| b == b'#').count();
             if rest.get(1 + hashes) == Some(&b'"') {
@@ -101,7 +109,11 @@ fn blank(source: &str) -> String {
             // A char literal is 'x', '\x..' or a multi-byte char; anything
             // else is a lifetime or a label.
             let literal = if rest.get(1) == Some(&b'\\') {
-                rest[2..].iter().position(|&b| b == b'\'').map(|at| at + 3)
+                // The closing quote comes after the escaped character, so
+                // '\'' is one literal.
+                rest.get(3..)
+                    .and_then(|tail| tail.iter().position(|&b| b == b'\''))
+                    .map(|at| at + 4)
             } else {
                 let width = std::str::from_utf8(&rest[1..rest.len().min(5)])
                     .ok()
@@ -273,7 +285,9 @@ fn offences(src: &Path, names: &[&str]) -> Vec<String> {
 
 /// The guard finds a name on a product line and nowhere else: not in a
 /// comment, a string, a char literal's neighbour, a `#[cfg(test)]` item
-/// or a test module's declaration.
+/// or a test module's declaration. A raw byte or C string ending in a
+/// backslash, and the char `'\''` before a char `'"'`, end where Rust
+/// ends them (misread, each opens a string that hides the line after).
 #[test]
 fn the_guard_reads_product_lines_only() {
     let source = r##"
@@ -283,6 +297,11 @@ use swash::scale::Source;
 const NOTE: &str = "Source::ColorBitmap in a string";
 const RAW: &str = r#"Source::ColorBitmap in a raw string"#;
 const BRACE: char = '{';
+const SEP: &[u8] = br"\";
+fn bytes() -> Source { Source::ColorBitmap }
+const PAIR: (char, char) = ('\'','"');
+fn chars() -> Source { Source::ColorBitmap }
+const C_SEP: &CStr = cr"\";
 fn product<'a>(s: &'a str) -> Source { let _ = s; Source::ColorBitmap }
 #[cfg(test)]
 mod tests {
@@ -301,8 +320,30 @@ fn after() -> SwashCache { todo!() }
         .filter(|(_, line)| line.contains("Source::ColorBitmap") || line.contains("SwashCache"))
         .map(|(number, _)| *number)
         .collect();
-    assert_eq!(hits, [8, 17], "{:?}", product.lines);
+    assert_eq!(hits, [9, 11, 13, 22], "{:?}", product.lines);
     assert_eq!(product.test_modules, ["corpus"]);
+}
+
+/// The scans can find a name (the positive control): swash's colour
+/// outline source, which kui-text's rasterizer and the vendored
+/// cosmic-text's both ask for, is found in each, on a product line.
+#[test]
+fn the_scans_find_a_name_in_product_source() {
+    let text = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let vendored = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/cosmic-text/src");
+    for (src, file) in [(text, "raster.rs"), (vendored, "swash.rs")] {
+        let found = offences(&src, &["Source::ColorOutline"]);
+        let at = format!("{}:", src.join(file).display());
+        assert!(
+            found.iter().any(|hit| hit.starts_with(&at)),
+            "{at} {found:?}"
+        );
+        // kui-text's colour tests name it too, in a test module's file.
+        assert!(
+            found.iter().all(|hit| !hit.contains("color_tests.rs")),
+            "{found:?}"
+        );
+    }
 }
 
 /// kui-text's product source names none of swash's bitmap entry points.
@@ -333,7 +374,7 @@ fn the_vendored_cosmic_text_asks_swash_for_no_colour_bitmap() {
 }
 
 /// No workspace crate's product source rasters through cosmic-text's
-/// `SwashCache`.
+/// `SwashCache`, or names swash's bitmap entry points.
 #[test]
 fn no_crate_rasters_through_cosmic_text() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -345,6 +386,9 @@ fn no_crate_rasters_through_cosmic_text() {
         let src = entry.expect("an entry").path().join("src");
         if src.is_dir() {
             found.extend(offences(&src, COSMIC_RASTER));
+            // No crate reaches swash's bitmap path either (only kui-text
+            // depends on swash today).
+            found.extend(offences(&src, SWASH_BITMAP));
             scanned += 1;
         }
     }

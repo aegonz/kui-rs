@@ -355,6 +355,157 @@ fn each_index_format_locates_its_slot() {
     assert_eq!(record.metrics, None, "format 1 has none");
 }
 
+/// A fixed-seed source of small numbers (xorshift) for [`random_strike`].
+struct Seed(u64);
+
+impl Seed {
+    /// The next number below `n`.
+    fn below(&mut self, n: u32) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % u64::from(n)) as u32
+    }
+}
+
+/// A strike `seed` makes: 32-bit with PNG records (formats 17-19) or
+/// 8-bit with raw ones (1, 2, 6, 7), ppem 1-200, and 1-4 index subtables
+/// of format 1, 2, 3 or 5 over sorted glyph ranges with gaps between
+/// them: offsets that mostly rise but repeat or fall, sizes of 0, sparse
+/// glyph arrays, and image data anywhere in the first 1000 bytes.
+fn random_strike(seed: &mut Seed) -> Strike {
+    let png = seed.below(2) == 0;
+    let mut subtables = Vec::new();
+    let mut first = 1 + seed.below(4) as u16;
+    for _ in 0..=seed.below(4) {
+        let last = first + seed.below(6) as u16;
+        let index = [1, 2, 3, 5][seed.below(4) as usize];
+        let image = if png {
+            17 + seed.below(3) as u16
+        } else {
+            [1, 2, 6, 7][seed.below(4) as usize]
+        };
+        let extent = [seed.below(20) as u8, seed.below(20) as u8];
+        let bearing = [seed.below(21) as i8 - 10, seed.below(21) as i8 - 10];
+        let metrics = big_metrics(extent, bearing);
+        let mut offsets = vec![seed.below(50)];
+        for _ in first..=last {
+            let before = offsets[offsets.len() - 1];
+            offsets.push(match seed.below(5) {
+                0 => before,
+                1 => before.saturating_sub(seed.below(20)),
+                _ => before + 1 + seed.below(40),
+            });
+        }
+        let size = if seed.below(5) == 0 {
+            0
+        } else {
+            1 + seed.below(40)
+        };
+        let body = match index {
+            1 => offsets32(&offsets),
+            3 => offsets16(&offsets.iter().map(|&at| at as u16).collect::<Vec<_>>()),
+            2 => one_size(size, metrics),
+            _ => {
+                let held: Vec<u16> = (first..=last).filter(|_| seed.below(2) == 0).collect();
+                sparse(size, metrics, &held)
+            }
+        };
+        subtables.push(subtable(
+            [first, last],
+            index,
+            image,
+            seed.below(1000),
+            body,
+        ));
+        first = last + 1 + seed.below(3) as u16;
+    }
+    Strike {
+        ppem: 1 + seed.below(200) as u8,
+        depth: if png { 32 } else { 8 },
+        flags: 1 + seed.below(2) as u8,
+        subtables,
+    }
+}
+
+/// Design r2's oracle (section 5): read-fonts 0.37 locates CBLC records
+/// apart from KUI's reader. Over 400 tables a fixed seed makes
+/// ([`random_strike`]), every glyph from 0 to past the last is asked of
+/// every strike: where read-fonts finds a record with bytes (index formats
+/// 1, 2, 3 and 5), KUI locates the same bytes in CBDT, the same image
+/// format and the same index metrics; where read-fonts finds none or an
+/// empty one, KUI holds nothing. Index format 4 is left out: read-fonts
+/// searches its end pair too (glyph 0 by custom), so the slot it finds
+/// there is not the spec's; the corpus checks format 4 by hand.
+#[test]
+fn the_cblc_reader_locates_as_read_fonts_does() {
+    use read_fonts::tables::cblc::Cblc as ReadFonts;
+    use read_fonts::types::GlyphId;
+    use read_fonts::{FontData, FontRead};
+    let mut seed = Seed(0x9e37_79b9_7f4a_7c15);
+    // Asked glyphs by the index format of the subtable over them (0 for
+    // none): records compared, and answers of nothing.
+    let mut compared = [0_usize; 6];
+    let mut empty = [0_usize; 6];
+    for table_number in 0..400 {
+        let strikes: Vec<Strike> = (0..=seed.below(3))
+            .map(|_| random_strike(&mut seed))
+            .collect();
+        let table = cblc(&strikes);
+        let ours = reader(&table, &[]);
+        let theirs = ReadFonts::read(FontData::new(&table)).expect("read-fonts reads it");
+        for (index, strike) in strikes.iter().enumerate() {
+            let size = &theirs.bitmap_sizes()[index];
+            let last = strike.subtables[strike.subtables.len() - 1].range[1];
+            for glyph in 0..=last + 2 {
+                let name = format!("table {table_number}, strike {index}, glyph {glyph}");
+                let held = locate(&ours, index, glyph);
+                let format = strike
+                    .subtables
+                    .iter()
+                    .find(|subtable| (subtable.range[0]..=subtable.range[1]).contains(&glyph))
+                    .map_or(0, |subtable| usize::from(subtable.index));
+                match size.location(theirs.offset_data(), GlyphId::new(u32::from(glyph))) {
+                    Ok(location) if !location.is_empty() => {
+                        let Some(CbdtImage::Png(record) | CbdtImage::Coverage(record)) = held
+                        else {
+                            panic!("{name}: KUI holds {held:?}");
+                        };
+                        let metrics = location.metrics.map(|metrics| BitmapMetrics {
+                            size: [u32::from(metrics.width), u32::from(metrics.height)],
+                            bearing: [
+                                i16::from(metrics.hori_bearing_x.get()),
+                                i16::from(metrics.hori_bearing_y.get()),
+                            ],
+                        });
+                        let start = location.data_offset;
+                        assert_eq!(
+                            (record.format, record.bytes, record.metrics),
+                            (
+                                location.format,
+                                [start, start + location.data_size],
+                                metrics
+                            ),
+                            "{name}"
+                        );
+                        compared[format] += 1;
+                    }
+                    _ => {
+                        assert_eq!(held, None, "{name}");
+                        empty[format] += 1;
+                    }
+                }
+            }
+        }
+    }
+    for format in [1, 2, 3, 5] {
+        assert!(
+            compared[format] > 200 && empty[format] > 20,
+            "index format {format}: {compared:?} compared, {empty:?} empty"
+        );
+    }
+}
+
 /// Index format 4 is searched in halves over its sorted pairs: every
 /// glyph of a long one is found (a search that steps `low` to `2 × i`
 /// instead of `i + 1` misses some, and swash's loops forever on a glyph

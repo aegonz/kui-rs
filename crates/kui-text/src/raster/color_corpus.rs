@@ -556,6 +556,10 @@ pub(super) struct Glyph {
     /// A coverage image's bytes (drawn, not colour).
     coverage: Vec<u8>,
     ink: Option<[i32; 4]>,
+    /// The bitmap strike it was drawn from, `None` for an outline: what
+    /// tells an outline from a CBDT coverage bitmap, which is also drawn,
+    /// not colour, and boxed by its ink.
+    strike: Option<u32>,
 }
 
 /// Draw `ask` from `file` at 20 px (or its own size) through
@@ -615,6 +619,7 @@ pub(super) fn run(file: Vec<u8>, ask: Ask) -> Ended<Glyph> {
                 out.0.data.clone()
             },
             ink,
+            strike: out.1,
         }
     })
 }
@@ -631,7 +636,8 @@ pub(super) enum Expect {
     /// Refused before anything is decoded: failed, counted, no box, at a
     /// refusal's peak.
     Refused,
-    /// No bitmap: its outline draws (coverage, with a box).
+    /// No bitmap: its outline draws (coverage, with a box, from no
+    /// strike).
     Outline,
     /// No bitmap and no outline: nothing draws, and it has no box.
     Nothing,
@@ -684,6 +690,7 @@ pub(super) fn check(wrong: &mut Vec<String>, name: &str, file: Vec<u8>, ask: Ask
         Expect::Outline => {
             value.answer == Ok(true)
                 && !value.colour
+                && value.strike.is_none()
                 && value.placed.is_some()
                 && value.ink == value.placed
         }
@@ -1272,8 +1279,10 @@ fn a_damaged_png_fails_at_its_decode() {
 
 /// A palette that is not whole RGB entries (png 0.18.1 checks only 3 to
 /// 768 bytes, then panics expanding it) fails at its decode, at 8 and 1
-/// bits and interlaced, as does a palette image with no palette; a whole
-/// palette of 256 entries draws.
+/// bits and interlaced, as does a palette image with no palette or with a
+/// second one (a critical chunk twice, which [`crate::color_png`]'s guard
+/// leans on); a whole palette of 256 entries draws, and a PLTE after the
+/// image data changes nothing (KUI stops reading at the chunk after it).
 #[test]
 fn a_palette_of_part_entries_fails_at_its_decode() {
     let plte = |len: usize| chunk(b"PLTE", &(0..len).map(|n| n as u8).collect::<Vec<_>>());
@@ -1294,22 +1303,41 @@ fn a_palette_of_part_entries_fails_at_its_decode() {
         fails("PLTE of 767 bytes, 8-bit", eight(767)),
         fails("PLTE of 4 bytes, 1-bit", one_bit(4)),
         fails("PLTE of 5 bytes, 1-bit", one_bit(5)),
+        fails("PLTE of 7 bytes, 1-bit", one_bit(7)),
+        fails("PLTE of 767 bytes, 1-bit", one_bit(767)),
         fails("PLTE of 4 bytes, interlaced", interlaced(4)),
         fails(
             "a palette image with no PLTE",
             png_of([2, 1], 8, 3, &[], &narrow(&[&[0, 1]])),
+        ),
+        fails(
+            "a second PLTE, both whole",
+            png_of([2, 1], 8, 3, &[plte(6), plte(6)], &narrow(&[&[0, 1]])),
         ),
         png_case(
             "a whole PLTE of 256 entries",
             png_of([2, 1], 8, 3, &[plte(768)], &narrow(&[&[0, 255]])),
             Expect::Draws(2, 1, vec![[0, 1, 2, 255], [253, 254, 255, 255]]),
         ),
+        png_case(
+            "a PLTE after the image data",
+            file(
+                ihdr([2, 1], 8, 3, 0),
+                &[
+                    plte(6),
+                    chunk(b"IDAT", &zlib_stored(&scanlines(&narrow(&[&[0, 1]])))),
+                    plte(5),
+                ],
+            ),
+            Expect::Draws(2, 1, vec![[0, 1, 2, 255], [3, 4, 5, 255]]),
+        ),
     ]);
 }
 
 /// png's error paths fail at the decode, counted, and never panic: a row
 /// filter past 4, a stored block whose length and its complement
-/// disagree, a chunk length past 2^31 - 1 (an IDAT's runs out of input),
+/// disagree, a chunk length of 0xFFFFFFFF (a tEXt's or an IDAT's runs
+/// out of input),
 /// an `IHDR` with a bad CRC, and an `eXIf` past png's limit. A PNG of
 /// 20 bytes is refused before its decode (its header needs 29). What png
 /// does not check is pinned: a bad `IEND` CRC draws (nothing after the
@@ -1328,8 +1356,9 @@ fn png_error_paths_fail_at_the_decode() {
     nlen[5] ^= 1;
     let len_nlen = file(header(), &[chunk(b"IDAT", &nlen)]);
     let idat = || chunk(b"IDAT", &zlib_stored(&[&[0_u8][..], &rows].concat()));
-    // png checks a chunk's length as it starts one other than IDAT; an
-    // IDAT of that length runs out of input.
+    // png checks a chunk's length only for IHDR, PLTE, IEND and fcTL. With
+    // text ignored, a tEXt takes its skip arm unchecked, and an IDAT is
+    // read as it comes: each of that length runs out of input.
     let huge = |tag: &[u8; 4], rest: Vec<Vec<u8>>| {
         let mut huge = u32::MAX.to_be_bytes().to_vec();
         huge.extend_from_slice(tag);
