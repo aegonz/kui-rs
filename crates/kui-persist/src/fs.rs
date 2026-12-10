@@ -268,9 +268,10 @@ pub(crate) fn file_id(file: &File) -> io::Result<Option<FileId>> {
     }
 }
 
-/// A folder's identity (device and inode) now; `None` where the platform
-/// gives none or it cannot be read. Not a step of a save: it goes around
-/// the test seam.
+/// A folder's identity (device and inode) now, following links (the
+/// folders asked are canonical); `None` where the platform gives none or it
+/// cannot be read. Not a step of a save, unlike [`file_id_at`]: it goes
+/// around the test seam, so a save's recorded calls stay as they are.
 pub(crate) fn folder_id(path: &Path) -> Option<FileId> {
     #[cfg(unix)]
     {

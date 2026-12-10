@@ -11,14 +11,17 @@ use crate::{OpenError, Opened};
 
 /// The probe the tests below skip on says modes are enforced for any user
 /// but root (a file this process makes is owned by its effective user), so
-/// those tests run, and it leaves the folder empty.
+/// those tests run, and it leaves the folder empty. Root may or may not be
+/// held to modes, so its answer is not checked.
 #[test]
 fn the_mode_probe_runs_the_tests_unless_root() {
     use std::os::unix::fs::MetadataExt;
     let dir = TempDir::new("mode-probe");
     let enforced = dir.modes_enforced("the_mode_probe_runs_the_tests_unless_root");
     let owner = fs::metadata(dir.path()).expect("the folder").uid();
-    assert_eq!(enforced, owner != 0, "the probe's answer for uid {owner}");
+    if owner != 0 {
+        assert!(enforced, "the probe skips the tests for uid {owner}");
+    }
     assert!(dir.listing().is_empty(), "the probe left a file");
 }
 

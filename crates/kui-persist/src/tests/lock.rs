@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{Layout, Prefs, TempDir, bytes, eventually, open, plant, prefs, save, wrote};
 use crate::fs::Op;
@@ -245,10 +245,36 @@ fn a_name_opens_once_per_folder() {
     assert_eq!(again.access(), Access::Writer);
 }
 
-/// One folder reached by two canonical spellings (the macOS
-/// `/System/Volumes/Data` firmlink: `realpath` keeps both) is one folder:
-/// one lock and one set of names, so neither spelling's store is taken for
-/// another instance's. A store opened under the second spelling uses the
+/// The temporary folder's second canonical spelling, under the macOS
+/// `/System/Volumes/Data` firmlink (`realpath` keeps both): the same
+/// directory by device and inode. `None` where there is none, which on
+/// macOS fails the test when the folder is on the data volume (there the
+/// firmlink always gives one), so the tests below cannot skip unnoticed
+/// where they are meant to run.
+fn second_spelling(dir: &TempDir) -> Option<PathBuf> {
+    let data = Path::new("/System/Volumes/Data");
+    fs::create_dir_all(dir.path()).expect("make the folder");
+    let canonical = fs::canonicalize(dir.path()).expect("the canonical folder");
+    let other = data.join(canonical.strip_prefix("/").expect("an absolute folder"));
+    let id = |path: &Path| fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    let distinct = fs::canonicalize(&other).is_ok_and(|c| c != canonical);
+    if distinct && id(&canonical).is_some() && id(&canonical) == id(&other) {
+        return Some(other);
+    }
+    let on_data = !canonical.starts_with(data)
+        && id(&canonical).map(|(dev, _)| dev) == id(data).map(|(dev, _)| dev);
+    assert!(
+        !(cfg!(target_os = "macos") && on_data),
+        "no second spelling of {} on the data volume",
+        canonical.display()
+    );
+    eprintln!("{}: no second spelling here; skipped", canonical.display());
+    None
+}
+
+/// One folder reached by two canonical spellings is one folder: one lock
+/// and one set of names, so neither spelling's store is taken for another
+/// instance's. A store opened under the second spelling uses the
 /// registry's: its lock check finds the folder (a removed lock file is
 /// locked again), and its name is freed when it drops. Skipped where the
 /// temporary folder has no second spelling.
@@ -256,20 +282,9 @@ fn a_name_opens_once_per_folder() {
 fn a_folder_under_another_spelling_is_one_folder() {
     let dir = TempDir::new("spelling");
     let (first, _) = open::<Prefs>(&dir);
-    let canonical = fs::canonicalize(dir.path()).expect("the canonical folder");
-    let other = Path::new("/System/Volumes/Data")
-        .join(canonical.strip_prefix("/").expect("an absolute folder"));
-    let same_folder = |a: &Path, b: &Path| match (fs::metadata(a), fs::metadata(b)) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
-        _ => false,
-    };
-    let distinct = fs::canonicalize(&other).is_ok_and(|c| c != canonical);
-    if !(distinct && same_folder(&canonical, &other)) {
-        eprintln!(
-            "a_folder_under_another_spelling_is_one_folder: no second spelling here; skipped"
-        );
+    let Some(other) = second_spelling(&dir) else {
         return;
-    }
+    };
     let again = Store::<Prefs>::open(&other, StoreOptions::default());
     assert!(
         matches!(again, Err(OpenError::AlreadyOpen)),
@@ -307,4 +322,29 @@ fn a_folder_under_another_spelling_is_one_folder() {
         .expect("the name freed under the other spelling");
     assert_eq!(opened, Opened::Loaded);
     assert_eq!(again.access(), Access::Writer);
+}
+
+/// A store dropped while its final save fails, opened again under the
+/// folder's second spelling: the open waits for that save under the
+/// registry's spelling, which gives the change up, and then opens with the
+/// last good file. Skipped where the temporary folder has no second
+/// spelling.
+#[test]
+fn a_reopen_under_another_spelling_waits_for_the_final_save() {
+    const ENOSPC: i32 = 28;
+    let dir = TempDir::new("spelling-reopen");
+    let (store, _) = open::<Prefs>(&dir);
+    let Some(other) = second_spelling(&dir) else {
+        return;
+    };
+    save(&store, prefs("dark", 13));
+    let faults = Faults::new(dir.path());
+    faults.always(Op::WriteNew, Fault::Error(ENOSPC));
+    store.set(prefs("dusk", 17));
+    drop(store);
+    let reopened = Store::<Prefs>::open(&other, StoreOptions::default());
+    faults.clear();
+    let (store, _) = reopened.expect("the name freed once its final save was given up");
+    assert_eq!(store.read(Clone::clone), prefs("dark", 13));
+    assert_eq!(store.access(), Access::Writer);
 }
