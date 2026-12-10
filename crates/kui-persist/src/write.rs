@@ -60,10 +60,21 @@ pub(crate) struct Pending {
     pub(crate) aside: Option<Aside>,
 }
 
+/// How far a save that replaced the file got.
+#[derive(Debug)]
+pub(crate) enum Replaced {
+    /// The new file and its rename are on the drive.
+    Durable,
+    /// The new file replaced the old one, but the folder's sync failed. The
+    /// save is made: running the protocol again would make the new file the
+    /// `.bak` and lose the previous one.
+    FolderNotSynced(io::Error),
+}
+
 /// Writes `bytes` as the store's file: first what the load left pending,
 /// then the protocol. On an error the previous file and `.bak` stay, what
 /// is still pending stays pending, and no partial temporary file remains.
-pub(crate) fn save(paths: &Paths, pending: &mut Pending, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn save(paths: &Paths, pending: &mut Pending, bytes: &[u8]) -> io::Result<Replaced> {
     if pending.main_is_bad {
         match fs::rename(&paths.main, &paths.bad) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -83,7 +94,7 @@ pub(crate) fn save(paths: &Paths, pending: &mut Pending, bytes: &[u8]) -> io::Re
 fn keep_aside(paths: &Paths, aside: &Aside) -> io::Result<()> {
     let target = paths.aside(aside.from);
     let kept = match fs::link(&aside.source, &target) {
-        Err(e) if no_links(&e) => fs::copy_new(&aside.source, &target),
+        Err(e) if no_links(&e) => copy_aside(&aside.source, &target),
         other => other,
     };
     match kept {
@@ -101,8 +112,42 @@ fn keep_aside(paths: &Paths, aside: &Aside) -> io::Result<()> {
     }
 }
 
-/// Whether `e` is a volume refusing hard links (exFAT, some network homes).
-fn no_links(e: &io::Error) -> bool {
+/// Copies `source` to `target` whole or not at all: into a temporary file
+/// first, synced, then renamed into place unless `target` exists (the
+/// first kept stays). So a full disk or a kill mid-copy never leaves a
+/// partial copy that a later save would take for the original.
+pub(crate) fn copy_aside(source: &Path, target: &Path) -> io::Result<()> {
+    let mut tmp = target.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::remove(&tmp)?;
+    let copied = fs::copy_new(source, &tmp).and_then(|()| {
+        // One writer holds the folder, so nothing can make `target` between
+        // this look and the rename.
+        if fs::exists(target)? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        fs::rename(&tmp, target)
+    });
+    if copied.is_err() {
+        let _ = fs::remove(&tmp);
+    }
+    copied
+}
+
+/// macOS's `ENOTSUP`, which FAT and exFAT give for a hard link. The
+/// toolchain's std reads it as an uncategorized error (it maps only
+/// `EOPNOTSUPP`, 102, to `Unsupported`), so it is matched by number.
+#[cfg(target_vendor = "apple")]
+const APPLE_ENOTSUP: i32 = 45;
+
+/// Whether `e` is a volume refusing hard links (FAT, exFAT, some network
+/// homes): unsupported, or not permitted.
+pub(crate) fn no_links(e: &io::Error) -> bool {
+    #[cfg(target_vendor = "apple")]
+    if e.raw_os_error() == Some(APPLE_ENOTSUP) {
+        return true;
+    }
     matches!(
         e.kind(),
         io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
@@ -117,8 +162,10 @@ fn no_links(e: &io::Error) -> bool {
 /// 4. sync the folder, so the renames are on the drive too.
 ///
 /// A process killed at any step leaves `<NAME>.json` holding the previous
-/// or the new value: the temporary file is complete before the rename.
-pub(crate) fn replace(paths: &Paths, bytes: &[u8]) -> io::Result<()> {
+/// or the new value: the temporary file is complete before the rename. A
+/// failed folder sync after the rename is reported, not undone: the file is
+/// replaced.
+pub(crate) fn replace(paths: &Paths, bytes: &[u8]) -> io::Result<Replaced> {
     // Left by a run killed mid-save: the link and the create need the names free.
     fs::remove(&paths.bak_tmp)?;
     fs::remove(&paths.tmp)?;
@@ -130,7 +177,7 @@ pub(crate) fn replace(paths: &Paths, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
-fn write_and_swap(paths: &Paths, bytes: &[u8]) -> io::Result<()> {
+fn write_and_swap(paths: &Paths, bytes: &[u8]) -> io::Result<Replaced> {
     let file = fs::write_new(&paths.tmp, bytes)?;
     fs::sync_full(&file)?;
     drop(file);
@@ -140,5 +187,8 @@ fn write_and_swap(paths: &Paths, bytes: &[u8]) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     fs::rename(&paths.tmp, &paths.main)?;
-    fs::sync_folder(&paths.dir)
+    Ok(match fs::sync_folder(&paths.dir) {
+        Ok(()) => Replaced::Durable,
+        Err(e) => Replaced::FolderNotSynced(e),
+    })
 }

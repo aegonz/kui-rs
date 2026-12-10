@@ -7,6 +7,9 @@ mod lock;
 mod migrate;
 #[cfg(unix)]
 mod modes;
+#[cfg(unix)]
+mod perms;
+mod write;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,6 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::store::Saved;
 use crate::{MigrateError, Migration, Persisted, Store, StoreOptions};
 
 /// A folder of its own for one test, removed on drop.
@@ -152,8 +156,26 @@ pub(super) fn open<T: Persisted>(dir: &TempDir) -> (Store<T>, crate::Opened) {
     Store::<T>::open(dir.path(), StoreOptions::default()).expect("open the store")
 }
 
+/// Saves `store`: whether it wrote, and made it durable (a save whose
+/// folder sync failed fails the test).
+pub(super) fn wrote<T: Persisted>(store: &Store<T>) -> bool {
+    match store.save_now().expect("save") {
+        Saved::Nothing => false,
+        Saved::Durable => true,
+        Saved::FolderNotSynced(kind) => panic!("the folder did not sync: {kind:?}"),
+    }
+}
+
 /// Sets `value` and saves it, asserting that it wrote.
 pub(super) fn save<T: Persisted>(store: &Store<T>, value: T) {
     store.set(value);
-    assert!(store.save_now().expect("save"), "the save wrote nothing");
+    assert!(wrote(store), "the save wrote nothing");
 }
+
+/// A store is a handle any thread may hold, cloned whatever `T` is.
+const _: () = {
+    const fn handle<S: Send + Sync + Clone>() {}
+    struct NotClone;
+    let _ = handle::<Store<Prefs>>;
+    let _ = handle::<Store<NotClone>>;
+};

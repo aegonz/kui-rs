@@ -11,7 +11,9 @@
 //!   "name": "settings",
 //!   "version": 3,
 //!   "written_unix": 1765310000,
-//!   "data": { "theme": "dark" }
+//!   "data": {
+//!     "theme": "dark"
+//!   }
 //! }
 //! ```
 //!
@@ -29,9 +31,12 @@
 //!   `<NAME>.json.bak`, is tried the same way (a bad one is renamed to
 //!   `<NAME>.json.bak.bad`), then the type's default;
 //! - a file written by a newer build (a higher version, or a newer
-//!   envelope) opens the store **read-only**: it loads a readable `.bak`
-//!   or the default, saves nothing, and leaves the newer file where it is,
-//!   so the newer build later finds its data untouched.
+//!   envelope, however it is laid out) opens the store **read-only**: it
+//!   loads a readable `.bak` or the default, saves, renames and removes
+//!   nothing, and leaves the newer file where it is, so the newer build
+//!   later finds its data untouched;
+//! - a migration or a `Deserialize` that panics on a file makes it a bad
+//!   file, as above, in a build that unwinds.
 //!
 //! Every schema change bumps `VERSION`, additions included, so a file at
 //! this build's version never holds a field this build does not know.
@@ -56,8 +61,9 @@
 //! at a time ([`OpenError::AlreadyOpen`]).
 //!
 //! The folder is made with mode 0700 when it does not exist, and every file
-//! a store writes has mode 0600. Secrets belong in the system keychain,
-//! never in a store.
+//! a store writes has mode 0600 (a migrated original kept aside by a hard
+//! link is the original file, with its own mode). Secrets belong in the
+//! system keychain, never in a store.
 //!
 //! The crate prints and logs nothing: [`Opened`] and [`Store::access`]
 //! carry what an app may want to report.

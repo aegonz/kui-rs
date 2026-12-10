@@ -4,7 +4,9 @@ use std::fs;
 
 use serde_json::json;
 
-use super::{Layout, Prefs, TempDir, bytes, envelope_bytes, envelope_of, open, plant, prefs, save};
+use super::{
+    Layout, Prefs, TempDir, bytes, envelope_bytes, envelope_of, open, plant, prefs, save, wrote,
+};
 use crate::write::{Paths, Pending, save as write_save};
 use crate::{Access, Opened, ReadOnly, Why};
 
@@ -15,7 +17,7 @@ fn two_saves(dir: &TempDir, first: &super::Prefs, second: &super::Prefs) {
     save(&store, second.clone());
 }
 
-/// Test 24: a truncated file falls back to the `.bak` and is renamed to
+/// A truncated file falls back to the `.bak` and is renamed to
 /// `.bad`, bytes intact; with both bad the store holds the default, and
 /// the bad `.bak` is kept as `.bak.bad`.
 #[test]
@@ -45,7 +47,7 @@ fn corrupt_falls_back() {
     assert_eq!(bytes(&dir, "prefs.json.bak.bad"), b"not json");
 }
 
-/// Test 63: the bad file is renamed, never linked or copied, so the next
+/// The bad file is renamed, never linked or copied, so the next
 /// save does not make it the `.bak`: after a corrupt file and a save, the
 /// `.bak` is still the last good file.
 #[test]
@@ -100,7 +102,7 @@ fn missing_file_loads_the_bak() {
     assert_eq!(store.read(Clone::clone), a);
 }
 
-/// Test 23: a version 9 file under a version 3 build opens the store
+/// A version 9 file under a version 3 build opens the store
 /// read-only on the defaults, or on a `.bak` this build reads; nothing is
 /// written, and after a run with changes the newer file is byte for byte
 /// what it was. The control: the same changes in a plain folder write.
@@ -110,8 +112,10 @@ fn newer_file_read_only() {
     let newer = envelope_bytes("layout", 9, &json!({"font_size": 12, "panes": 4}));
     plant(&dir, "layout.json", &newer);
     // The folder's lock file is not the store's data: present from the
-    // start, so the listings compare the store's files alone.
+    // start, so the listings compare the store's files alone. A temporary
+    // file a killed run left stays too: a read-only store tidies nothing.
     plant(&dir, ".kui-persist.lock", b"");
+    plant(&dir, "layout.json.tmp", b"half");
     let before = dir.listing();
     {
         let (store, opened) = open::<Layout>(&dir);
@@ -122,7 +126,7 @@ fn newer_file_read_only() {
         );
         assert!(store.is_read_only());
         store.update(|layout| layout.font_size = 20);
-        assert!(!store.save_now().expect("save"), "a read-only store wrote");
+        assert!(!wrote(&store), "a read-only store wrote");
     }
     assert_eq!(bytes(&dir, "layout.json"), newer);
     assert_eq!(dir.listing(), before);
@@ -142,7 +146,7 @@ fn newer_file_read_only() {
         assert_eq!(opened, Opened::FromBackup(Why::NewerFile { version: 9 }));
         assert_eq!(store.read(Clone::clone), older);
         store.update(|layout| layout.font_size = 20);
-        assert!(!store.save_now().expect("save"));
+        assert!(!wrote(&store));
     }
     assert_eq!(bytes(&dir, "layout.json"), newer);
     assert_eq!(dir.listing(), before);
@@ -151,7 +155,7 @@ fn newer_file_read_only() {
     let (store, _) = open::<Layout>(&control);
     assert_eq!(store.access(), Access::Writer);
     store.update(|layout| layout.font_size = 20);
-    assert!(store.save_now().expect("save"));
+    assert!(wrote(&store));
     assert_eq!(envelope_of(&control, "layout.json")["version"], 3);
 }
 
@@ -167,7 +171,7 @@ fn a_newer_bak_makes_the_store_read_only() {
     assert_eq!(opened, Opened::Defaulted(Why::NewerFile { version: 7 }));
     assert!(store.is_read_only());
     store.update(|layout| layout.font_size = 2);
-    assert!(!store.save_now().expect("save"));
+    assert!(!wrote(&store));
     assert_eq!(bytes(&dir, "layout.json.bak"), newer);
 }
 
@@ -189,4 +193,51 @@ fn stale_temporary_files_are_removed() {
         dir.listing(),
         [".kui-persist.lock", "prefs.json", "prefs.json.bak"]
     );
+}
+
+/// Behind a newer build's file the chain renames nothing, not even a bad
+/// `.bak`: the folder is exactly as it was.
+#[test]
+fn a_newer_file_renames_nothing() {
+    let dir = TempDir::new("newer-renames");
+    let newer = envelope_bytes("layout", 9, &json!({"x": 1}));
+    plant(&dir, ".kui-persist.lock", b"");
+    plant(&dir, "layout.json", &newer);
+    plant(&dir, "layout.json.bak", b"torn");
+    let before = dir.listing();
+    let (store, opened) = open::<Layout>(&dir);
+    assert_eq!(opened, Opened::Defaulted(Why::NewerFile { version: 9 }));
+    assert!(store.is_read_only());
+    assert_eq!(dir.listing(), before);
+    assert_eq!(bytes(&dir, "layout.json.bak"), b"torn");
+}
+
+/// A bad file the load could not rename (something already holds the
+/// `.bad` name) stays owed: the save fails rather than make it the `.bak`,
+/// and once the name is free the save renames it and goes on.
+#[test]
+fn a_bad_file_the_load_cannot_rename_is_renamed_by_the_save() {
+    let dir = TempDir::new("rename-owed");
+    let (a, b, c) = (prefs("light", 11), prefs("dark", 13), prefs("dim", 15));
+    two_saves(&dir, &a, &b);
+    let good_bak = bytes(&dir, "prefs.json.bak");
+    fs::write(dir.file("prefs.json"), b"{ torn").expect("tear the file");
+    fs::create_dir(dir.file("prefs.json.bad")).expect("block the .bad name");
+    fs::write(dir.file("prefs.json.bad").join("keep"), b"x").expect("fill it");
+    let (store, opened) = open::<Prefs>(&dir);
+    assert_eq!(opened, Opened::FromBackup(Why::Corrupt));
+    assert_eq!(bytes(&dir, "prefs.json"), b"{ torn");
+    store.set(c.clone());
+    assert!(
+        store.save_now().is_err(),
+        "saved with the bad file in place"
+    );
+    assert_eq!(bytes(&dir, "prefs.json.bak"), good_bak);
+    assert_eq!(bytes(&dir, "prefs.json"), b"{ torn");
+    fs::remove_dir_all(dir.file("prefs.json.bad")).expect("free the name");
+    assert!(wrote(&store));
+    assert_eq!(bytes(&dir, "prefs.json.bad"), b"{ torn");
+    assert_eq!(bytes(&dir, "prefs.json.bak"), good_bak);
+    drop(store);
+    assert_eq!(open::<Prefs>(&dir).0.read(Clone::clone), c);
 }

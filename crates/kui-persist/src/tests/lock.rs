@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 
-use super::{Layout, Prefs, TempDir, open, plant, prefs, save};
+use super::{Layout, Prefs, TempDir, open, plant, prefs, save, wrote};
 use crate::{Access, OpenError, Opened, ReadOnly, Store, StoreOptions, Why};
 
 /// Holds the folder's lock the way another process would: its own open
@@ -21,7 +21,7 @@ fn hold_lock(dir: &TempDir) -> File {
     file
 }
 
-/// Test 29: with another instance holding the folder, a store loads but
+/// With another instance holding the folder, a store loads but
 /// saves nothing, says so, and renames nothing (a bad file stays for the
 /// writer to handle). The control: the same open in a free folder writes.
 #[test]
@@ -53,10 +53,10 @@ fn second_instance_read_only() {
 
 fn save_refused(store: &Store<Prefs>) {
     store.set(prefs("dark", 12));
-    assert!(!store.save_now().expect("save"), "a read-only store wrote");
+    assert!(!wrote(store), "a read-only store wrote");
 }
 
-/// Test 62: a lock that fails for another reason than another instance (a
+/// A lock that fails for another reason than another instance (a
 /// folder where the lock file cannot be made, standing in for a volume
 /// with no file locks) leaves the store a writer, unguarded, and it says
 /// so.

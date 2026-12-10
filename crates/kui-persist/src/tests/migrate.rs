@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Layout, TempDir, bytes, envelope_bytes, envelope_of, open, plant, save};
+use super::{Layout, TempDir, bytes, envelope_bytes, envelope_of, open, plant, save, wrote};
 use crate::{MigrateError, Migration, OpenError, Opened, Persisted, Store, StoreOptions, Why};
 
 fn v1_file() -> Vec<u8> {
@@ -17,7 +17,7 @@ fn migrated() -> Layout {
     }
 }
 
-/// Test 22: a version 1 file loads as version 3 through both steps, and
+/// A version 1 file loads as version 3 through both steps, and
 /// the next save writes version 3, which then loads as it is.
 #[test]
 fn migration_chain() {
@@ -28,7 +28,7 @@ fn migration_chain() {
         assert_eq!(opened, Opened::Migrated { from: 1 });
         assert_eq!(store.read(Clone::clone), migrated());
         store.update(|layout| layout.font_size = 13);
-        assert!(store.save_now().expect("save"));
+        assert!(wrote(&store));
     }
     assert_eq!(envelope_of(&dir, "layout.json")["version"], 3);
     let (store, opened) = open::<Layout>(&dir);
@@ -36,7 +36,7 @@ fn migration_chain() {
     assert_eq!(store.read(|layout| layout.font_size), 13);
 }
 
-/// Test 59: after a migration and two saves (the second replaces the
+/// After a migration and two saves (the second replaces the
 /// `.bak` the first made of the original), `layout.v1.json` still holds
 /// the original's bytes. A later migration from the same version keeps the
 /// first original.
@@ -49,9 +49,9 @@ fn migration_keeps_original() {
         let (store, _) = open::<Layout>(&dir);
         assert!(!dir.file("layout.v1.json").exists(), "kept before any save");
         store.update(|layout| layout.font_size = 13);
-        assert!(store.save_now().expect("save"));
+        assert!(wrote(&store));
         store.update(|layout| layout.font_size = 14);
-        assert!(store.save_now().expect("save"));
+        assert!(wrote(&store));
     }
     assert_eq!(envelope_of(&dir, "layout.json.bak")["version"], 3);
     assert_eq!(bytes(&dir, "layout.v1.json"), original);
@@ -89,6 +89,56 @@ fn a_refused_migration_is_a_bad_file() {
     assert_eq!(opened, Opened::Defaulted(Why::Corrupt));
     assert_eq!(store.read(Clone::clone), Layout::default());
     assert_eq!(bytes(&dir, "layout.json.bad"), file);
+}
+
+/// A store whose migration panics on the file it is given.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Fragile {
+    size: u32,
+}
+
+impl Persisted for Fragile {
+    const NAME: &'static str = "fragile";
+    const VERSION: u32 = 2;
+
+    fn migrations() -> &'static [Migration] {
+        &[fragile_v1_to_v2]
+    }
+}
+
+fn fragile_v1_to_v2(value: &mut serde_json::Value) -> Result<(), MigrateError> {
+    if !value.is_object() {
+        return Err(MigrateError::new("not an object"));
+    }
+    let size = value["size"]
+        .as_u64()
+        .expect("a size, as every v1 file has");
+    value["size"] = json!(size * 2);
+    Ok(())
+}
+
+/// A migration that panics on a file (in a build that unwinds) makes it a
+/// bad file: moved aside, and the store opens on its default, rather than
+/// a panic out of every launch. The control: a file it can migrate loads.
+#[test]
+fn a_panicking_migration_is_a_bad_file() {
+    let dir = TempDir::new("panicking");
+    let file = envelope_bytes("fragile", 1, &json!({"width": 3}));
+    plant(&dir, "fragile.json", &file);
+    let (store, opened) = open::<Fragile>(&dir);
+    assert_eq!(opened, Opened::Defaulted(Why::Corrupt));
+    assert_eq!(store.read(|f| f.size), 0);
+    assert_eq!(bytes(&dir, "fragile.json.bad"), file);
+    drop(store);
+
+    plant(
+        &dir,
+        "fragile.json",
+        &envelope_bytes("fragile", 1, &json!({"size": 3})),
+    );
+    let (store, opened) = open::<Fragile>(&dir);
+    assert_eq!(opened, Opened::Migrated { from: 1 });
+    assert_eq!(store.read(|f| f.size), 6);
 }
 
 macro_rules! schema_type {
