@@ -665,17 +665,7 @@ fn ascii_raw() -> RawFacts {
 /// The derivation: raw facts to a locale.
 fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallbacks) {
     let mut taken = Fallbacks::NONE;
-    // Sized for what is pushed below (the currencies' texts are most of
-    // it), then shrunk to fit: one text and one table a locale.
-    let mut text = String::with_capacity(
-        raw.id.len()
-            + raw.language.len()
-            + raw.region.len()
-            + (raw.currencies.iter())
-                .map(|c| c.symbol.len() + c.name.len())
-                .sum::<usize>()
-            + 6 * 4 * AFFIX_TEXT_MAX,
-    );
+    let mut text = String::with_capacity(text_size(raw));
     let mut push = |s: &str| {
         let span = Span {
             start: text.len() as u32,
@@ -745,20 +735,7 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         };
     }
 
-    let mut currencies: Vec<Entry> = Vec::with_capacity(raw.currencies.len());
-    currencies.extend(raw.currencies.iter().filter_map(|c| {
-        Some(Entry {
-            code: Currency::parse(&c.code)?,
-            digits: c.digits,
-            common: c.common,
-            edges: c.symbol_edges,
-            symbol: push(&c.symbol),
-            name: push(&c.name),
-        })
-    }));
-    currencies.sort_by_key(|e| e.code);
-    currencies.dedup_by_key(|e| e.code);
-    currencies.shrink_to_fit();
+    let currencies = currency_table(raw, &mut push);
 
     let compact = match compact {
         // A suffix past the room beside the style's text: none.
@@ -805,6 +782,37 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         facts,
     };
     (locale, taken)
+}
+
+/// The text a derivation pushes, about: the currencies' texts are most of
+/// it. Sized up front and shrunk to fit after, the arena is allocated once.
+fn text_size(raw: &RawFacts) -> usize {
+    raw.id.len()
+        + raw.language.len()
+        + raw.region.len()
+        + (raw.currencies.iter())
+            .map(|c| c.symbol.len() + c.name.len())
+            .sum::<usize>()
+        + 6 * 4 * AFFIX_TEXT_MAX
+}
+
+/// The currency table: each code KUI reads, sorted, once, at its size.
+fn currency_table(raw: &RawFacts, push: &mut impl FnMut(&str) -> Span) -> Vec<Entry> {
+    let mut currencies: Vec<Entry> = Vec::with_capacity(raw.currencies.len());
+    currencies.extend(raw.currencies.iter().filter_map(|c| {
+        Some(Entry {
+            code: Currency::parse(&c.code)?,
+            digits: c.digits,
+            common: c.common,
+            edges: c.symbol_edges,
+            symbol: push(&c.symbol),
+            name: push(&c.name),
+        })
+    }));
+    currencies.sort_by_key(|e| e.code);
+    currencies.dedup_by_key(|e| e.code);
+    currencies.shrink_to_fit();
+    currencies
 }
 
 /// The digit system of ten formatted digits, if they are consecutive from
