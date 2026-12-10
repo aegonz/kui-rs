@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "KUI's numbers in the user's locale: the exact decimal every amount is held in and the OS's locale facts, std only"
-license.workspace = true
+# The code is the workspace's; the fixtures in `testing/` are Unicode CLDR
+# data (testing/CLDR-LICENSE.txt).
+license = "(MIT OR Apache-2.0) AND Unicode-3.0"
 repository.workspace = true
 keywords = ["gui", "locale", "decimal", "kui"]
 categories = ["gui", "internationalization"]
