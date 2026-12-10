@@ -46,12 +46,6 @@
 //!   advisory), or with each note bold in a family with no bold face, so
 //!   its glyphs are keyed at the weight the face draws, not the one asked
 //!   (`_bold_`; 240 frames after 60; advisory); then Build to Props.
-//! - `core/layout_text_tofu_resize_1k` and
-//!   `core/layout_text_tofu_basic_resize_1k` (F-741): the resize, over
-//!   IBM Plex Sans and the curated host fonts, each note holding U+27F3
-//!   (only Apple Symbols has it) and U+0378 (no face has it), its notes
-//!   shaped with Advanced or Basic shaping, so each note's shape walks the
-//!   fallback faces at each new width (240 frames after 60; advisory).
 //! - `core/layout_text_decorated_1k`: the tick window with its hundred
 //!   prices struck through and a hundred names underlined (with
 //!   descenders, so the underline is cut), those 200 labels drawing their
@@ -62,6 +56,12 @@
 //! - `core/layout_text_paint_1k` (F-738): the same window with those 200
 //!   labels' styles undecorated, so they paint plain shaped text: the path
 //!   every label's repaint takes, which no other gating row paints.
+//! - `core/layout_text_tofu_resize_1k` and
+//!   `core/layout_text_tofu_basic_resize_1k` (F-741): the resize, over
+//!   IBM Plex Sans and the curated host fonts, each note holding U+27F3
+//!   (only Apple Symbols has it) and U+0378 (no face has it), its notes
+//!   shaped with Advanced or Basic shaping, so each note's shape walks the
+//!   fallback faces at each new width (240 frames after 60; advisory).
 //! - `core/numeric_decorated_1k`, `core/numeric_decorated_2x_1k`: the tick
 //!   window at scale 1 and 2 with its hundred prices made amounts
 //!   past a thousand drawn from their numeric table, fifty struck through and
