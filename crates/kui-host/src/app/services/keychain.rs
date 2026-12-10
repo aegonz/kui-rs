@@ -94,9 +94,9 @@ struct AppNames {
 }
 
 /// The app's names, read once: the bundle's id and name, or, with no
-/// bundle, `dev.kui.<binary name>` and the process's name. Each is read
-/// checked ([`utf8_of`], F-767): a name with no UTF-8 form is passed over,
-/// as an empty one is.
+/// bundle, `dev.kui.<binary name>` and the process's name, else the
+/// binary's. Each is read checked ([`utf8_of`], F-767): a name with no UTF-8
+/// form is passed over, as an empty one is, so the label is never empty.
 ///
 /// F-717: the app's identity (1.12's `identity()`, host-seam note §5) must
 /// name the same service; once it lands, this reads it instead of keeping
@@ -113,7 +113,17 @@ fn app() -> &'static AppNames {
             .unwrap_or_else(|| "app".to_owned());
         let service = bundle
             .bundleIdentifier()
-            .and_then(|id| utf8_of(&id, str::to_owned))
+            .and_then(|id| {
+                let read = utf8_of(&id, str::to_owned);
+                if read.is_none() && id.length() > 0 {
+                    // Once (the names are read once): the service falls back
+                    // and differs from the bundle's. No value is logged.
+                    tracing::warn!(
+                        "bundle identifier has no UTF-8 form; Keychain service falls back"
+                    );
+                }
+                read
+            })
             .filter(|id| !id.trim().is_empty())
             .unwrap_or_else(|| format!("dev.kui.{binary}"));
         let label = ["CFBundleDisplayName", "CFBundleName"]
@@ -124,7 +134,8 @@ fn app() -> &'static AppNames {
             .find(|name| !name.trim().is_empty())
             .unwrap_or_else(|| {
                 utf8_of(&NSProcessInfo::processInfo().processName(), str::to_owned)
-                    .unwrap_or_default()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| binary.clone())
             });
         AppNames { service, label }
     })
