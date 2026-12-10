@@ -70,7 +70,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cells::Changes;
 use cells::latest::Latest;
-use cells::row_table::{Capacity, RowError, RowTable};
+use cells::row_table::{Capacity, NO_ROW, RowError, RowTable};
 use cells::shared::Shared;
 use inbox::{Budget, Closed, Inbox, Never, Tail, TryPushError};
 use kui_types::host::{
@@ -1250,9 +1250,8 @@ fn the_workers_wait_never_sleeps_through_a_write_or_the_close() {
 }
 
 /// A removal racing the worker's take. The worker took a key live; a
-/// writer writes it and removes it while the worker takes twice. The UI
-/// thread frees the key once the worker reported it, and the worker takes
-/// once more after. The removal reaches the worker exactly once, as
+/// writer writes it and removes it while the worker takes twice. The
+/// worker frees the key once it reported it, and takes once more after. The removal reaches the worker exactly once, as
 /// `None` (the batch's copy moves it on from removed), and a bit the
 /// removal left behind reports nothing, whether the key is dropped or
 /// already free.
@@ -1263,8 +1262,8 @@ fn a_removal_racing_the_workers_take_is_reported_once() {
         let RowTable {
             tx,
             feed: _feed,
-            mut slots,
             mut worker,
+            ..
         } = RowTable::<u32>::new(&changes, Capacity::new(1, 1), 1);
         let key = tx.insert(0).expect("room");
         worker.take(|_, _| {});
@@ -1280,22 +1279,52 @@ fn a_removal_racing_the_workers_take_is_reported_once() {
         let _tx = writer.join().expect("writer");
         let freed = nones == 1;
         if freed {
-            slots.free(&[key]).expect("taken");
+            worker.free(&[key]).expect("taken");
         }
         worker.take(|_, row| nones += usize::from(row.is_none()));
         assert_eq!(nones, 1, "the removal reached the worker {nones} times");
         if !freed {
-            slots.free(&[key]).expect("taken");
+            worker.free(&[key]).expect("taken");
         }
     });
 }
 
-/// The UI thread frees a taken removal and the key is handed out again
+/// The worker frees a taken removal, and a writer hands the key out again
 /// while the worker takes. The worker never sees the old removal again:
 /// it gets the key's new row, once, in this take or the next.
 #[test]
-fn a_free_racing_the_workers_take_reports_only_the_new_row() {
+fn a_reuse_racing_the_workers_take_reports_only_the_new_row() {
     model_counted("row table free", || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut worker,
+            ..
+        } = RowTable::<u32>::new(&changes, Capacity::new(1, 1), 1);
+        let key = tx.insert(0).expect("room");
+        tx.remove(key).expect("live");
+        worker.take(|_, row| assert!(row.is_none()));
+        worker.free(&[key]).expect("taken");
+        let writer = thread::spawn(move || {
+            assert_eq!(tx.insert(5), Ok(key), "the freed key again");
+            tx
+        });
+        let mut seen = Vec::new();
+        worker.take(|k, row| seen.push((k, row.copied())));
+        let _tx = writer.join().expect("writer");
+        worker.take(|k, row| seen.push((k, row.copied())));
+        assert_eq!(seen, [(key, Some(5))]);
+    });
+}
+
+/// The worker frees a removed key a slot shows while the UI thread moves
+/// the slot off it. In either order the key ends free once (one insert
+/// takes it, the next finds no room) and the slot shows nothing: freed by
+/// the worker once unshown, or by the move once freeing.
+#[test]
+fn a_worker_free_racing_the_slots_move_frees_once() {
+    model_counted("row table free and move", || {
         let (changes, _) = counted_changes();
         let RowTable {
             tx,
@@ -1304,18 +1333,18 @@ fn a_free_racing_the_workers_take_reports_only_the_new_row() {
             mut worker,
         } = RowTable::<u32>::new(&changes, Capacity::new(1, 1), 1);
         let key = tx.insert(0).expect("room");
+        slots.assign(&[(0, key)], |_, _| {}).expect("live");
         tx.remove(key).expect("live");
         worker.take(|_, row| assert!(row.is_none()));
         let ui = thread::spawn(move || {
-            slots.free(&[key]).expect("taken");
-            assert_eq!(tx.insert(5), Ok(key), "the freed key again");
-            (slots, tx)
+            slots.assign(&[(0, NO_ROW)], |_, _| {}).expect("none");
+            slots
         });
-        let mut seen = Vec::new();
-        worker.take(|k, row| seen.push((k, row.copied())));
-        let _ends = ui.join().expect("ui");
-        worker.take(|k, row| seen.push((k, row.copied())));
-        assert_eq!(seen, [(key, Some(5))]);
+        worker.free(&[key]).expect("taken");
+        let slots = ui.join().expect("ui");
+        assert_eq!(slots.key(0), None);
+        assert_eq!(tx.insert(5), Ok(key), "freed");
+        assert_eq!(tx.insert(6), Err(RowError::Full), "freed once");
     });
 }
 

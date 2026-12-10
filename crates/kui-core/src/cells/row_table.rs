@@ -9,8 +9,8 @@
 //! a page of 1,024 rows, the worker for a batch of 256 keys, and fewer while
 //! a UI end waits. The lock is not fair (a writer that lets it go takes it
 //! straight back), so the UI thread's blocking calls ([`RowSlots::assign`],
-//! [`RowSlots::get`], [`RowSlots::free`], [`RowTableTx::nudge`], the feed's
-//! drop) count themselves in before they lock; writers and the worker
+//! [`RowSlots::get`], [`RowTableTx::nudge`], the feed's drop) count
+//! themselves in before they lock; writers and the worker
 //! stand aside while any is counted, and a page or batch in hand looks
 //! every 64 rows or keys and lets the lock go if one is: the UI thread
 //! waits for at most 64 of the page or batch in hand, and at most 64 more
@@ -29,11 +29,13 @@
 //! leaves waits for a later drain with no second lock.
 //!
 //! - **Keys** are dense `u32`s handed out by [`RowTableTx::insert`]. A
-//!   removed key keeps its last value until the UI thread frees it
-//!   ([`RowSlots::free`]), after the worker took the removal (once) and
-//!   its order dropped the key; only then is it handed out again. So a
-//!   selection by key never jumps to a new row, and a removed row shown in
-//!   a slot never flashes.
+//!   removed key keeps its last value until the worker frees it
+//!   ([`RowWorker::free`]), after it took the removal (once) and the UI
+//!   thread released the key (it showed the order without it); a key a
+//!   slot still shows then is freed when [`RowSlots::assign`] moves the
+//!   slot off it. Only then is it handed out again. So a selection by key
+//!   never jumps to a new row, and a removed row shown in a slot never
+//!   flashes.
 //! - **Storage grows in chunks** of 1,024 keys, each allocated (or taken
 //!   from the hint's, held cold until then) and its pages written outside
 //!   the lock: a first spare with the table, then a spare made ahead on a
@@ -95,13 +97,16 @@ pub const NO_ROW: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Live,
-    /// Removed and not yet taken by the worker; its value kept until the UI
-    /// thread frees the key.
+    /// Removed and not yet taken by the worker; its value kept until the
+    /// worker frees the key.
     Removed,
     /// Removed and taken by the worker, once (a `None` from
-    /// [`RowWorker::take`]); its value kept until the UI thread frees the
-    /// key.
+    /// [`RowWorker::take`]); its value kept until the worker frees the key.
     Dropped,
+    /// Freed by the worker while a slot showed it: the slot keeps its last
+    /// row, and the key goes free when [`RowSlots::assign`] moves the slot
+    /// off it. No slot may be given it meanwhile.
+    Freeing,
     /// Free: `slot` links the next free key.
     Free,
 }
@@ -150,25 +155,43 @@ pub enum RowError {
     /// The UI thread's end ([`RowFeed`]) was dropped.
     Closed,
     /// The table has no room: [`Capacity::max`] keys are handed out
-    /// (a removed key counts until it is freed), or an
+    /// (a removed key counts until the worker frees it), or an
     /// [`RowTableTx::extend`] in progress reserved the rest; for `extend`,
     /// less room than its rows.
     Full,
     /// The key was never handed out, or is not in the state the call
-    /// needs (live to write or remove; taken by the worker to free). Keys
-    /// carry no generation: once a removed key is freed and handed out
-    /// again, a call with the old key meets the new row and gets no error
-    /// (see [`RowTableTx`]).
+    /// needs (live to write or remove; handed out and not freed or freeing
+    /// to show). Keys carry no generation: once a removed key is freed and
+    /// handed out again, a call with the old key meets the new row and gets
+    /// no error (see [`RowTableTx`]).
     Unknown,
+    /// A bulk call ([`RowTableTx::upsert_all`], [`RowTableTx::remove_all`],
+    /// [`RowWorker::free`]) skipped this many keys that were not in the
+    /// state it needs (a key named twice counts once for each time it was
+    /// not), and did the rest. Never 0; it saturates at [`u32::MAX`]. A
+    /// close partway returns [`Self::Closed`] instead, with no count.
+    Skipped(u32),
 }
 
 impl std::fmt::Display for RowError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Closed => "the row table's window end was dropped",
-            Self::Full => "the row table holds its most keys",
-            Self::Unknown => "the key is not in the state this call needs",
-        })
+        match self {
+            Self::Closed => f.write_str("the row table's window end was dropped"),
+            Self::Full => f.write_str("the row table holds its most keys"),
+            Self::Unknown => f.write_str("the key is not in the state this call needs"),
+            Self::Skipped(keys) => {
+                write!(f, "{keys} keys were not in the state this call needs")
+            }
+        }
+    }
+}
+
+/// A bulk call's result: `skipped` keys not in the state it needed.
+const fn skipped(skipped: u32) -> Result<(), RowError> {
+    if skipped == 0 {
+        Ok(())
+    } else {
+        Err(RowError::Skipped(skipped))
     }
 }
 
@@ -271,8 +294,6 @@ struct Table<R> {
     /// Each slot's key, [`NO_ROW`] if none.
     slots: Box<[u32]>,
     closed: bool,
-    /// The worker's end was dropped: a removed key is freed with no take.
-    worker_gone: bool,
 }
 
 impl<R: Copy> Table<R> {
@@ -392,6 +413,17 @@ impl<R: Copy> Table<R> {
     /// since it waited takes its waiting flag, so a burst notifies once.
     fn worker_dirty(&mut self, key: u32) -> bool {
         self.worker.set(key) && std::mem::take(&mut self.worker_waiting)
+    }
+
+    /// Put `key` on the free list: no slot shows it, and its storage is
+    /// there (`key` was handed out).
+    fn free_key(&mut self, key: u32) {
+        let head = self.free;
+        let entry = &mut self.chunks[(key / CHUNK) as usize][(key % CHUNK) as usize];
+        entry.slot = head;
+        entry.state = State::Free;
+        self.free = key;
+        self.free_len += 1;
     }
 
     /// Remove live `key`; `None` if it is not live, else whether to wake
@@ -770,7 +802,6 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             nudged: false,
             slots: vec![NO_ROW; pool as usize].into_boxed_slice(),
             closed: false,
-            worker_gone: false,
         };
         let mut shown = Shown {
             rows: vec![None; pool as usize].into_boxed_slice(),
@@ -832,19 +863,20 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
 /// A writer's end of a row table.
 ///
 /// Keys are bare `u32`s with no generation. A removed key is freed only by
-/// the UI thread, after the worker took the removal ([`RowSlots::free`]),
-/// and then the next insert may hand it out again. A writer still holding
-/// it from before (a stale key) then writes, removes or reads the new row,
-/// with no error. So a writer forgets a key it removed, or one another
-/// writer may remove, before the UI thread can free it: for example, the
-/// writer that removes a key tells the others, and they stop using it.
+/// the worker, after it took the removal ([`RowWorker::free`]), and then
+/// the next insert may hand it out again. A writer still holding it from
+/// before (a stale key) then writes, removes or reads the new row, with no
+/// error. So a writer forgets a key it removed, or one another writer may
+/// remove, before the worker can free it: for example, the writer that
+/// removes a key tells the others, and they stop using it.
 ///
 /// `R`'s `==` runs under the table's lock and must not panic. In a build
 /// that unwinds (KUI's own release profile aborts), a panic inside
 /// [`Self::upsert_all`] after an earlier pair of its page changed a row
 /// can lose the window's mark and the worker's wake for good: the shown
 /// rows stop updating, and a waiting worker sleeps until the close (a
-/// nudge wakes only a worker whose wait no write has answered yet). A single [`Self::upsert`] compares before it changes anything.
+/// nudge wakes only a worker whose wait no write has answered yet). A
+/// single [`Self::upsert`] compares before it changes anything.
 pub struct RowTableTx<R> {
     shared: Arc<Shared<R>>,
 }
@@ -1024,11 +1056,11 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     ///
     /// # Errors
     ///
-    /// [`RowError::Unknown`] once every page is written, if a key was not
-    /// live. [`RowError::Closed`] if the table is closed, or closes between
-    /// two pages: the pages before stay written.
+    /// [`RowError::Skipped`] once every page is written, with how many keys
+    /// were not live. [`RowError::Closed`] if the table is closed, or
+    /// closes between two pages: the pages before stay written.
     pub fn upsert_all(&self, pairs: &[(u32, R)]) -> Result<(), RowError> {
-        let mut skipped = false;
+        let mut skips = 0_u32;
         let mut rest = pairs;
         while !rest.is_empty() {
             let mut table = self.shared.lock();
@@ -1042,7 +1074,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                     break;
                 }
                 if !table.live(key) {
-                    skipped = true;
+                    skips = skips.saturating_add(1);
                     continue;
                 }
                 let (ui, worker) = Self::write(&self.shared, &mut table, key, row);
@@ -1053,16 +1085,12 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             drop(table);
             self.shared.after_write(ui_first, wake);
         }
-        if skipped {
-            Err(RowError::Unknown)
-        } else {
-            Ok(())
-        }
+        skipped(skips)
     }
 
     /// Remove `key`: the worker's next take reports it once, as `None`, and
-    /// a slot showing it keeps its last row until the UI thread frees the
-    /// key ([`RowSlots::free`]). A stale key removes the row that reuses it
+    /// a slot showing it keeps its last row until the worker frees the key
+    /// ([`RowWorker::free`]) and the slot moves off it. A stale key removes the row that reuses it
     /// (see [`Self`]).
     ///
     /// # Errors
@@ -1085,11 +1113,11 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     ///
     /// # Errors
     ///
-    /// [`RowError::Unknown`] once every page is removed, if a key was not
-    /// live. [`RowError::Closed`] if the table is closed, or closes between
-    /// two pages: the pages before stay removed.
+    /// [`RowError::Skipped`] once every page is removed, with how many keys
+    /// were not live. [`RowError::Closed`] if the table is closed, or
+    /// closes between two pages: the pages before stay removed.
     pub fn remove_all(&self, keys: &[u32]) -> Result<(), RowError> {
-        let mut skipped = false;
+        let mut skips = 0_u32;
         let mut rest = keys;
         while !rest.is_empty() {
             let mut table = self.shared.lock();
@@ -1104,18 +1132,14 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 }
                 match table.remove(key) {
                     Some(worker) => wake |= worker,
-                    None => skipped = true,
+                    None => skips = skips.saturating_add(1),
                 }
             }
             rest = &rest[part.end(&self.shared)..];
             drop(table);
             self.shared.after_write(false, wake);
         }
-        if skipped {
-            Err(RowError::Unknown)
-        } else {
-            Ok(())
-        }
+        skipped(skips)
     }
 
     /// `key`'s row, if it is live (a copy, under the lock). The read for
@@ -1158,8 +1182,10 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
 
     /// Wake the worker's [`RowWorker::wait`] with no rows changed: its
     /// query or sort changed, or it should stop. Counted in like a UI end's
-    /// call (it is made from UI handlers), so it waits for the page or
-    /// batch in hand, not for a whole bulk call.
+    /// call, so it waits for at most 64 rows or keys of the page or batch
+    /// in hand, not for a whole bulk call. For the UI thread's handlers:
+    /// writers and the worker stand aside while it is counted in, so a
+    /// caller on another thread nudging in a loop would hold them back.
     pub fn nudge(&self) {
         let mut table = self.shared.lock_ui();
         table.nudged = true;
@@ -1261,6 +1287,10 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
     /// If `apply` panics, the copied slots it did not reach stay as they
     /// were until their keys are written again; slots still dirty or
     /// carried stay owed, and the table stays marked.
+    ///
+    /// [`Drained::left`] counts the slots still dirty and the slots
+    /// carried, so a carried slot written again counts twice: at most that
+    /// many slots are owed (a miss reports at least one).
     pub fn drain(&mut self, budget: Budget, mut apply: impl FnMut(u32, &R)) -> Drained {
         let Some(mut shown) = self.shared.try_shown() else {
             self.mark.set();
@@ -1423,8 +1453,9 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
     ///
     /// # Errors
     ///
-    /// [`RowError::Unknown`] if a key was never handed out or is free:
-    /// then nothing changes.
+    /// [`RowError::Unknown`] if a key was never handed out, is free, or is
+    /// freeing (the worker freed it while a slot showed it): then nothing
+    /// changes.
     ///
     /// # Panics
     ///
@@ -1443,7 +1474,10 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
         {
             let mut table = self.shared.lock_ui();
             let known = |key: u32| {
-                key == NO_ROW || table.entry(key).is_some_and(|e| e.state != State::Free)
+                key == NO_ROW
+                    || table
+                        .entry(key)
+                        .is_some_and(|e| !matches!(e.state, State::Free | State::Freeing))
             };
             if !pairs.iter().all(|&(_, key)| known(key)) {
                 return Err(RowError::Unknown);
@@ -1458,6 +1492,11 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
                 }
                 if let Some(entry) = table.entry_mut(old).filter(|e| e.slot == slot) {
                     entry.slot = NO_ROW;
+                    // The worker freed it while this slot showed it: now
+                    // no slot does. (A pair cannot name it: refused above.)
+                    if entry.state == State::Freeing {
+                        table.free_key(old);
+                    }
                 }
                 table.slots[slot as usize] = key;
                 self.keys[slot as usize] = key;
@@ -1497,55 +1536,15 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
         }
         Ok(())
     }
-
-    /// Free each removed key the worker took (its `None` from
-    /// [`RowWorker::take`]), once the worker's order dropped it: a slot
-    /// showing it shows none, and [`RowTableTx::insert`] may hand the key
-    /// out again. With the worker's end dropped, a removed key is freed
-    /// with no take.
-    ///
-    /// Every key the worker reports as `None` must be freed once, or it
-    /// stays taken (it counts against [`Capacity::max`]) for good. A key
-    /// named twice in one call is freed once.
-    ///
-    /// # Errors
-    ///
-    /// [`RowError::Unknown`] if a key is live, free, or removed and not yet
-    /// taken by a worker that is still there: then nothing changes.
-    pub fn free(&mut self, keys: &[u32]) -> Result<(), RowError> {
-        let mut table = self.shared.lock_ui();
-        let gone = table.worker_gone;
-        let freeable =
-            |e: &Entry<R>| e.state == State::Dropped || (gone && e.state == State::Removed);
-        if !keys
-            .iter()
-            .all(|&key| table.entry(key).is_some_and(freeable))
-        {
-            return Err(RowError::Unknown);
-        }
-        let mut shown = self.shared.lock_shown();
-        for &key in keys {
-            let head = table.free;
-            let Some(entry) = table.entry_mut(key).filter(|e| freeable(e)) else {
-                // The same key twice: freed already.
-                continue;
-            };
-            let slot = std::mem::replace(&mut entry.slot, head);
-            entry.state = State::Free;
-            table.free = key;
-            table.free_len += 1;
-            if slot != NO_ROW {
-                table.slots[slot as usize] = NO_ROW;
-                self.keys[slot as usize] = NO_ROW;
-                shown.rows[slot as usize] = None;
-            }
-        }
-        Ok(())
-    }
 }
 
 /// The data worker's end of a row table: the keys written since its last
-/// take, with their rows.
+/// take, with their rows, and the frees of the keys it took as removed.
+///
+/// It may live on a writer's thread (a table with no worker thread calls
+/// [`Self::take`] and [`Self::free`] there). Dropped, the table's removed
+/// keys are never freed: each counts against [`Capacity::max`] for good.
+/// Its drop takes no lock.
 pub struct RowWorker<R> {
     shared: Arc<Shared<R>>,
     /// The keys the last swap took, cleared as they are copied.
@@ -1558,8 +1557,9 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
     /// Each key written since the last take, in key order, with its row,
     /// or `None` for a removed key: reported once, then left out of later
     /// takes until the key is freed and handed out again. A `None` means
-    /// "release this key": drop it from the order, and have the UI thread
-    /// free it ([`RowSlots::free`]) once the order without it is shown.
+    /// "release this key": drop it from the order, and free it
+    /// ([`Self::free`]) once the UI thread has released it (shown the order
+    /// without it).
     /// Returns how many. The dirty keys are swapped out under the lock,
     /// then copied in batches of 256 under short locks (fewer per lock
     /// while the UI thread waits for it), standing aside between them while
@@ -1584,8 +1584,8 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
             }
             // Each key is looked at once, under one of the batch's holds (a
             // waiting UI end ends a hold early): a removal is reported
-            // once, as `Removed` becomes `Dropped`, and a dropped or free
-            // key's leftover bit reports nothing.
+            // once, as `Removed` becomes `Dropped`, and a dropped, freeing
+            // or free key's leftover bit reports nothing.
             let (mut at, mut kept) = (0, 0);
             while at < self.batch.len() {
                 let mut table = self.shared.lock();
@@ -1604,7 +1604,7 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
                             entry.state = State::Dropped;
                             None
                         }
-                        State::Dropped | State::Free => continue,
+                        State::Dropped | State::Freeing | State::Free => continue,
                     };
                     self.batch[kept] = (key, row);
                     kept += 1;
@@ -1617,6 +1617,48 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
             }
             count += self.batch.len();
         }
+    }
+
+    /// Free each removed key this worker took (its `None` from
+    /// [`Self::take`]): [`RowTableTx::insert`] may hand it out again. Free
+    /// only keys the UI thread released (in a box it gave back), since a
+    /// key a slot still shows is freed only when [`RowSlots::assign`] moves
+    /// the slot off it (it is freeing until then; the slot keeps its last
+    /// row). At most 256 keys per lock, fewer while a UI end waits for it,
+    /// standing aside between them while one does, as [`Self::take`].
+    ///
+    /// Every key the worker reports as `None` must be freed once, or it
+    /// stays taken (it counts against [`Capacity::max`]) for good.
+    ///
+    /// # Errors
+    ///
+    /// [`RowError::Skipped`] with how many keys were not taken as removed
+    /// (live, removed and not yet taken, freeing, free, or named again
+    /// after being freed in this call): the rest are freed.
+    pub fn free(&mut self, keys: &[u32]) -> Result<(), RowError> {
+        let mut skips = 0_u32;
+        let mut rest = keys;
+        while !rest.is_empty() {
+            let mut table = self.shared.lock();
+            let mut part = Part::default();
+            for &key in &rest[..rest.len().min(BATCH)] {
+                if !part.more(&self.shared) {
+                    break;
+                }
+                match table.entry_mut(key) {
+                    Some(entry) if entry.state == State::Dropped => {
+                        if entry.slot == NO_ROW {
+                            table.free_key(key);
+                        } else {
+                            entry.state = State::Freeing;
+                        }
+                    }
+                    _ => skips = skips.saturating_add(1),
+                }
+            }
+            rest = &rest[part.end(&self.shared)..];
+        }
+        skipped(skips)
     }
 
     /// Block until a key is written, [`RowTableTx::nudge`] is called, or the
@@ -1640,14 +1682,6 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
             );
             table.worker_waiting = false;
         }
-    }
-}
-
-impl<R> Drop for RowWorker<R> {
-    /// With no worker to take removals, the UI thread frees removed keys
-    /// as they are.
-    fn drop(&mut self) {
-        self.shared.lock().worker_gone = true;
     }
 }
 
@@ -2019,8 +2053,10 @@ mod tests {
     }
 
     /// A removed row keeps its row in its slot, marks nothing for the
-    /// window, reaches the worker as removed, and is refused writes; freed,
-    /// its slot empties and its key is handed out again, newest first.
+    /// window, reaches the worker as removed, and is refused writes and
+    /// reads. The worker frees it: unshown, at once; shown, once the slot
+    /// moves off it (no slot may be given it meanwhile). Then its key is
+    /// handed out again, newest first. A free counts the keys it skips.
     #[test]
     fn a_removed_row_keeps_its_row_until_freed() {
         let (changes, wakes) = counted();
@@ -2041,62 +2077,146 @@ mod tests {
         assert_eq!(drain(&mut feed, Budget::UNLIMITED).0, []);
         assert_eq!(tx.upsert(1, (1, 2)), Err(RowError::Unknown));
         assert_eq!(tx.remove(1), Err(RowError::Unknown));
-        assert_eq!(tx.get(1), None);
+        assert_eq!((tx.get(1), slots.get(1)), (None, None), "not live");
         assert_eq!(take(&mut worker), [(1, None)]);
         // A slot may still be given a removed key, which the order on
-        // glass still holds; a free key is refused.
+        // glass still holds.
         assert_eq!(assign(&mut slots, &[(1, 1)]), [(1, (1, 1))]);
-        assert_eq!(slots.free(&[0]), Err(RowError::Unknown), "live");
-        slots.free(&[1, 1]).unwrap();
-        assert_eq!((slots.key(0), slots.key(1)), (None, None));
+        assert_eq!(slots.key(0), None, "moved");
+        // Freed while shown: the slot keeps it; a live key and the key
+        // named again are skipped.
+        assert_eq!(
+            worker.free(&[0, 1, 1]),
+            Err(RowError::Skipped(2)),
+            "live, then freeing"
+        );
+        assert_eq!(slots.key(1), Some(1), "still shown while freeing");
         assert_eq!(
             slots.assign(&[(0, 1)], |_, _| {}),
             Err(RowError::Unknown),
-            "free"
+            "freeing"
         );
+        assert_eq!(take(&mut worker), [], "nothing to report");
         tx.remove(2).unwrap();
         assert_eq!(take(&mut worker), [(2, None)]);
-        slots.free(&[2]).unwrap();
-        assert_eq!(tx.insert((8, 8)), Ok(2), "the last freed first");
-        assert_eq!(tx.insert((9, 9)), Ok(1));
+        worker.free(&[2]).unwrap();
+        assert_eq!(tx.insert((8, 8)), Ok(2), "the unshown key, freed at once");
         assert_eq!(tx.insert((7, 7)), Ok(3));
-        assert_eq!(tx.insert((6, 6)), Err(RowError::Full));
+        assert_eq!(tx.insert((6, 6)), Err(RowError::Full), "1 is freeing");
+        // The slot moves off it: freed.
+        assert_eq!(assign(&mut slots, &[(1, NO_ROW)]), []);
+        assert_eq!(tx.insert((9, 9)), Ok(1));
         assert_eq!(
             take(&mut worker),
             [(1, Some((9, 9))), (2, Some((8, 8))), (3, Some((7, 7)))]
         );
+        assert_eq!(
+            worker.free(&[1, 2, 3, 99]),
+            Err(RowError::Skipped(4)),
+            "live, and never handed out"
+        );
     }
 
-    /// A removal reaches the worker once, as `None`, whether or not the
-    /// worker saw the key live; later takes leave it out. While the worker
-    /// is there, a removed key it has not taken is not freed; once the
-    /// worker's end is dropped, it is.
+    /// The pairs of one `assign` cannot free a freeing key twice: with a
+    /// freeing key shown in slot 0, a pair that moves slot 0 off it and a
+    /// later pair naming it are refused together, before anything changes.
+    /// A pair that moves slot 0 off it alone frees it once.
     #[test]
-    fn a_removal_reaches_the_worker_once() {
+    fn an_assign_frees_a_freeing_key_once() {
         let (changes, _) = counted();
         let RowTable {
             tx,
             feed: _feed,
             mut slots,
             mut worker,
+        } = table(&changes, 3, 2);
+        for k in 0..3 {
+            tx.insert((k, 0)).unwrap();
+        }
+        assign(&mut slots, &[(0, 0)]);
+        tx.remove(0).unwrap();
+        take(&mut worker);
+        worker.free(&[0]).unwrap();
+        assert_eq!(
+            slots.assign(&[(0, 1), (1, 0)], |_, _| {}),
+            Err(RowError::Unknown)
+        );
+        assert_eq!((slots.key(0), slots.key(1)), (Some(0), None), "unchanged");
+        assert_eq!(
+            assign(&mut slots, &[(0, 1), (1, 2)]),
+            [(0, (1, 0)), (1, (2, 0))]
+        );
+        assert_eq!(tx.insert((5, 5)), Ok(0));
+        assert_eq!(tx.insert((6, 6)), Err(RowError::Full), "freed once");
+    }
+
+    /// A removal reaches the worker once, as `None`, whether or not the
+    /// worker saw the key live; later takes leave it out. A removed key the
+    /// worker has not taken is not freed, nor a key freed already.
+    #[test]
+    fn a_removal_reaches_the_worker_once() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut worker,
+            ..
         } = table(&changes, 8, 2);
         let seen = tx.insert((0, 0)).unwrap();
         take(&mut worker);
         let unseen = tx.insert((1, 0)).unwrap();
         tx.remove(seen).unwrap();
         tx.remove(unseen).unwrap();
-        assert_eq!(slots.free(&[seen]), Err(RowError::Unknown), "not yet taken");
+        assert_eq!(
+            worker.free(&[seen]),
+            Err(RowError::Skipped(1)),
+            "not yet taken"
+        );
         assert_eq!(take(&mut worker), [(seen, None), (unseen, None)]);
         assert_eq!(take(&mut worker), [], "reported once");
-        slots.free(&[seen, unseen]).unwrap();
-        assert_eq!(slots.free(&[seen]), Err(RowError::Unknown), "freed already");
+        worker.free(&[seen, unseen]).unwrap();
+        assert_eq!(
+            worker.free(&[seen]),
+            Err(RowError::Skipped(1)),
+            "freed already"
+        );
         // Reused, the key reaches the worker live again.
         assert_eq!(tx.insert((2, 2)), Ok(unseen));
         assert_eq!(take(&mut worker), [(unseen, Some((2, 2)))]);
-        // With no worker, a removal is freed as it is.
-        tx.remove(unseen).unwrap();
+    }
+
+    /// The worker's end drops with no lock: with the table's lock held on
+    /// another thread, the drop still returns. Its removed keys stay
+    /// taken.
+    #[test]
+    fn the_workers_drop_takes_no_lock() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            worker,
+            ..
+        } = table(&changes, 1, 2);
+        tx.insert((0, 0)).unwrap();
+        tx.remove(0).unwrap();
+        let (held, now_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let shared = Arc::clone(&tx.shared);
+        let holder = std::thread::spawn(move || {
+            let _table = shared.lock_now();
+            held.send(()).unwrap();
+            released
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_err()
+        });
+        now_held.recv().unwrap();
         drop(worker);
-        slots.free(&[unseen]).unwrap();
+        release.send(()).unwrap();
+        assert!(
+            !holder.join().unwrap(),
+            "the worker's drop waited for the lock"
+        );
+        assert_eq!(tx.insert((1, 1)), Err(RowError::Full), "never freed");
     }
 
     /// `upsert_all` writes every live key and refuses the rest after;
@@ -2116,10 +2236,14 @@ mod tests {
         take(&mut worker);
         assert_eq!(
             tx.upsert_all(&[(0, (0, 1)), (9, (9, 1)), (2, (2, 1))]),
-            Err(RowError::Unknown)
+            Err(RowError::Skipped(1))
         );
         assert_eq!((tx.get(0), tx.get(2)), (Some((0, 1)), Some((2, 1))));
-        assert_eq!(tx.remove_all(&[1, 9, 3, 1]), Err(RowError::Unknown));
+        assert_eq!(
+            tx.remove_all(&[1, 9, 3, 1]),
+            Err(RowError::Skipped(2)),
+            "never handed out, then removed already"
+        );
         assert_eq!((tx.get(1), tx.get(3)), (None, None));
         assert_eq!(
             take(&mut worker),
@@ -2147,11 +2271,11 @@ mod tests {
         tx.remove(5).unwrap();
         take(&mut worker);
         let pairs: Vec<(u32, Row)> = keys.iter().map(|&k| (k, (k, 1))).collect();
-        assert_eq!(tx.upsert_all(&pairs), Err(RowError::Unknown));
+        assert_eq!(tx.upsert_all(&pairs), Err(RowError::Skipped(1)));
         let mut live = keys.iter().filter(|&&k| k != 5);
         assert!(live.all(|&k| tx.get(k) == Some((k, 1))), "written");
         assert_eq!(take(&mut worker).len(), 2_048);
-        assert_eq!(tx.remove_all(&keys), Err(RowError::Unknown));
+        assert_eq!(tx.remove_all(&keys), Err(RowError::Skipped(1)));
         assert!(keys.iter().all(|&k| tx.get(k).is_none()), "removed");
         let removed = take(&mut worker);
         assert_eq!(removed.len(), 2_048);
@@ -2385,7 +2509,9 @@ mod tests {
     /// Run by `nothing_faults_a_page_under_the_lock`, alone in its process
     /// (a no-op otherwise): first a small run of every call, so their code's
     /// pages are in (a first run of code faults its pages, under the lock
-    /// or not), then the counted run: 300,000 rows, 4,096 slots.
+    /// or not), then the counted run: 300,000 rows, 65,536 slots (so the
+    /// dirty list is 256 KB, a fresh allocation whose pages fault unless
+    /// written with the table).
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "run alone in its own process by nothing_faults_a_page_under_the_lock"]
@@ -2410,7 +2536,7 @@ mod tests {
         let control = probe::UNDER.load(Ordering::Relaxed) - from;
         assert!(control >= 16, "a fresh megabyte faulted {control} pages");
         let warm = faults_under_the_lock(&changes, 3 * CHUNK, 64, &mut kept);
-        let found = faults_under_the_lock(&changes, 300_000, 4_096, &mut kept);
+        let found = faults_under_the_lock(&changes, 300_000, 65_536, &mut kept);
         println!("faults under the lock: {found:?} (warm-up {warm:?}, control {control})");
         for (call, faults) in found {
             assert_eq!(faults, 0, "{call}: {found:?}");
@@ -2760,15 +2886,15 @@ mod tests {
         let RowTable {
             tx,
             feed: _feed,
-            mut slots,
             mut worker,
+            ..
         } = table(&changes, 4, 2);
         for k in 0..4 {
             tx.insert((k, 0)).unwrap();
         }
         tx.remove_all(&[1, 2]).unwrap();
         take(&mut worker);
-        slots.free(&[1, 2]).unwrap();
+        worker.free(&[1, 2]).unwrap();
         assert_eq!(tx.insert((9, 9)), Ok(2), "the last freed first");
         let mut keys = Vec::new();
         assert_eq!(tx.extend(&[(7, 7), (8, 8)], &mut keys), Err(RowError::Full));
@@ -2782,9 +2908,9 @@ mod tests {
     /// waits, sorted: the writer pages `upsert_all` over 16 pages without a
     /// break, and a row's `==` counts what it compares. `call` gets the
     /// slots, a writers' end, the writer's first two keys and the call's
-    /// index; 41 keys past the writer's are removed and taken, for `free`.
+    /// index.
     fn pairs_past_a_paging_writer(
-        mut call: impl FnMut(&mut RowSlots<Counted>, &RowTableTx<Counted>, [u32; 2], &[u32], usize),
+        mut call: impl FnMut(&mut RowSlots<Counted>, &RowTableTx<Counted>, [u32; 2], usize),
     ) -> Vec<usize> {
         const KEYS: u32 = 16 * PAGE as u32;
         let (changes, _) = counted();
@@ -2792,14 +2918,11 @@ mod tests {
             tx,
             feed: _feed,
             mut slots,
-            mut worker,
-        } = RowTable::<Counted>::new(&changes, Capacity::new(KEYS + 41, KEYS + 41), 2);
+            worker: _worker,
+        } = RowTable::<Counted>::new(&changes, Capacity::new(KEYS, KEYS), 2);
         let mut keys = Vec::new();
-        tx.extend(&vec![Counted(0); KEYS as usize + 41], &mut keys)
+        tx.extend(&vec![Counted(0); KEYS as usize], &mut keys)
             .unwrap();
-        let removed = keys.split_off(KEYS as usize);
-        tx.remove_all(&removed).unwrap();
-        worker.take(|_, _| {});
         let stop = Arc::new(AtomicBool::new(false));
         let start = COMPARED.load(Ordering::Relaxed);
         let ui_tx = tx.clone();
@@ -2823,7 +2946,7 @@ mod tests {
         for i in 0..41 {
             std::thread::sleep(std::time::Duration::from_micros(200));
             let before = COMPARED.load(Ordering::Relaxed);
-            call(&mut slots, &ui_tx, [keys[0], keys[1]], &removed, i);
+            call(&mut slots, &ui_tx, [keys[0], keys[1]], i);
             passed.push(COMPARED.load(Ordering::Relaxed) - before);
         }
         stop.store(true, Ordering::Relaxed);
@@ -2846,8 +2969,8 @@ mod tests {
     }
 
     /// The UI ends' blocking locks beside one writer that pages without a
-    /// break: the writer stands aside while `assign`, `free`, the slots'
-    /// `get` or a `nudge` waits, and lets the lock go within [`LOOK`] pairs
+    /// break: the writer stands aside while `assign`, the slots' `get` or a
+    /// `nudge` waits, and lets the lock go within [`LOOK`] pairs
     /// of the page in hand, so about [`LOOK`] pairs pass, not the page nor
     /// the whole bulk write (the lock alone is not fair, and lets a writer
     /// take it back page after page). Counted, not timed; the median of 41
@@ -2855,22 +2978,17 @@ mod tests {
     /// decide.
     #[test]
     fn a_ui_call_beside_a_paging_writer_waits_a_part_or_two() {
-        let passed = pairs_past_a_paging_writer(|slots, _, two, _, i| {
+        let passed = pairs_past_a_paging_writer(|slots, _, two, i| {
             slots.assign(&[(0, two[i % 2])], |_, _| {}).unwrap();
         });
         let median = passed[passed.len() / 2];
         assert!(median <= 2 * LOOK, "assign: {median} pairs: {passed:?}");
-        let passed = pairs_past_a_paging_writer(|slots, _, _, removed, i| {
-            slots.free(&[removed[i]]).unwrap();
-        });
-        let median = passed[passed.len() / 2];
-        assert!(median <= 2 * LOOK, "free: {median} pairs: {passed:?}");
-        let passed = pairs_past_a_paging_writer(|slots, _, two, _, i| {
+        let passed = pairs_past_a_paging_writer(|slots, _, two, i| {
             assert!(slots.get(two[i % 2]).is_some());
         });
         let median = passed[passed.len() / 2];
         assert!(median <= 2 * LOOK, "get: {median} pairs: {passed:?}");
-        let passed = pairs_past_a_paging_writer(|_, tx, _, _, _| tx.nudge());
+        let passed = pairs_past_a_paging_writer(|_, tx, _, _| tx.nudge());
         let median = passed[passed.len() / 2];
         assert!(median <= 2 * LOOK, "nudge: {median} pairs: {passed:?}");
     }
@@ -2885,7 +3003,7 @@ mod tests {
         /// skipped).
         RemoveAll,
         /// `extend` by 16 pages, then their removal, the worker's take and
-        /// their free, over and over.
+        /// its free of them, over and over.
         Extend,
         /// `upsert_all` over every key, then the worker's take, over and
         /// over.
@@ -2901,8 +3019,8 @@ mod tests {
         let RowTable {
             tx,
             feed: _feed,
-            mut slots,
             mut worker,
+            ..
         } = table(&changes, 2 * KEYS as u32, 2);
         let mut keys = Vec::new();
         tx.extend(&vec![(0, 0); KEYS], &mut keys).unwrap();
@@ -2929,7 +3047,7 @@ mod tests {
                             tx.extend(&rows, &mut more).unwrap();
                             tx.remove_all(&more).unwrap();
                             worker.take(|_, _| {});
-                            slots.free(&more).unwrap();
+                            worker.free(&more).unwrap();
                         }
                         Paging::Take => {
                             tx.upsert_all(&sweeps[done % 2]).unwrap();
@@ -3100,10 +3218,11 @@ mod tests {
     }
 
     /// Each UI end's blocking call ([`RowSlots::assign`], [`RowSlots::get`],
-    /// [`RowSlots::free`], [`RowTableTx::nudge`], the feed's drop) counts
-    /// itself in before it waits for the lock, and the worker's batches
-    /// stand aside while one is counted in. Held, not timed: a holder sees the count rise; a
-    /// raised count keeps the worker's next batch out until it falls.
+    /// [`RowTableTx::nudge`], the feed's drop) counts itself in before it
+    /// waits for the lock, and the worker's batches and its free stand
+    /// aside while one is counted in. Held, not timed: a holder sees the
+    /// count rise; a raised count keeps the worker's next batch out until
+    /// it falls.
     #[test]
     fn the_ui_ends_count_in_and_the_worker_stands_aside() {
         let (changes, _) = counted();
@@ -3146,12 +3265,26 @@ mod tests {
         let holder = hold_until_a_ui_end_waits(&tx.shared);
         tx.nudge();
         assert!(holder.join().unwrap(), "nudge did not count in");
-        // free
+        // The worker's free stands aside too.
         tx.remove(500).unwrap();
         assert!(take(&mut worker).contains(&(500, None)));
-        let holder = hold_until_a_ui_end_waits(&tx.shared);
-        slots.free(&[500]).unwrap();
-        assert!(holder.join().unwrap(), "free did not count in");
+        tx.shared.ui_waiting.fetch_add(1, Ordering::Release);
+        let freed = Arc::new(AtomicBool::new(false));
+        let lowerer = {
+            let (shared, freed) = (Arc::clone(&tx.shared), Arc::clone(&freed));
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let early = freed.load(Ordering::Acquire);
+                shared.ui_waiting.fetch_sub(1, Ordering::Release);
+                early
+            })
+        };
+        worker.free(&[500]).unwrap();
+        freed.store(true, Ordering::Release);
+        assert!(
+            !lowerer.join().unwrap(),
+            "the worker's free did not stand aside"
+        );
         // The feed's drop.
         let holder = hold_until_a_ui_end_waits(&tx.shared);
         drop(feed);
