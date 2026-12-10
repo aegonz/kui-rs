@@ -4,11 +4,15 @@
 //! percentages, compact values and floats, in seven locales and `ascii`
 //! (every locale with every case), both signs, 1 to 19 digits, every sign,
 //! rounding and currency display, rounded zeros and compact values under a
-//! thousand. And §6.1's memory row: a locale's heap stays within 24 KB.
+//! thousand; so do 100,000 parses and partial checks. And §6.1's memory
+//! row: a locale's heap stays within 24 KB.
 
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_locale::testing::{FIXTURE_IDS, fixture};
-use kui_locale::{Currency, CurrencyDisplay, Fixed, Fmt, Locale, Round, Sign, UTF8_MAX};
+use kui_locale::{
+    Currency, CurrencyDisplay, Fixed, Fmt, Locale, NumberParse, Round, Sign, UTF8_MAX,
+    check_partial, parse_number,
+};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -100,6 +104,58 @@ fn nothing_allocates() {
         (counts.allocs(), counts.deallocs()),
         (0, 0),
         "100,000 figures and their UTF-8"
+    );
+}
+
+/// The parsers allocate nothing: typed and pasted numbers, money with and
+/// without a symbol, a wrong currency, every prefix while typing.
+#[test]
+fn parsing_allocates_nothing() {
+    let locales: Vec<Locale> = ["de_DE", "en_US", "en_IN", "ar_EG", "fr_FR"]
+        .map(|id| Locale::from_raw(&fixture(id).raw).0)
+        .into();
+    let eur = Currency::code(*b"EUR");
+    let texts: Vec<(String, usize)> = locales
+        .iter()
+        .enumerate()
+        .flat_map(|(i, loc)| {
+            [
+                Fmt::money(Fixed::new(-123_456, 2), loc.currency())
+                    .figure(loc)
+                    .to_string(),
+                Fmt::number(Fixed::new(123_456_789, 3))
+                    .figure(loc)
+                    .to_string(),
+                Fmt::percent(Fixed::new(125, 3)).figure(loc).to_string(),
+                "1,234.56 $".to_owned(),
+                "1.23,4 €".to_owned(),
+            ]
+            .map(|t| (t, i))
+        })
+        .collect();
+    let mut read = 0_u64;
+    let start = Snapshot::now();
+    for i in 0..100_000_usize {
+        let (text, l) = &texts[i % texts.len()];
+        let loc = &locales[*l];
+        let opts = match i % 3 {
+            0 => NumberParse::typed(),
+            1 => NumberParse::pasted().money(eur),
+            _ => NumberParse::typed().money(loc.currency()),
+        };
+        read += u64::from(std::hint::black_box(parse_number(text, loc, opts)).is_ok());
+        let end = text
+            .char_indices()
+            .nth(i % 7)
+            .map_or(text.len(), |(at, _)| at);
+        std::hint::black_box(check_partial(&text[..end], loc, opts));
+    }
+    let counts = Snapshot::now().since(start);
+    assert!(read > 10_000, "most texts read back: {read}");
+    assert_eq!(
+        (counts.allocs(), counts.deallocs()),
+        (0, 0),
+        "100,000 parses and partial checks"
     );
 }
 

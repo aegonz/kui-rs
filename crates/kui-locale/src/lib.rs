@@ -24,6 +24,22 @@
 //! a body of one-byte codes the numeric fast path draws, a prefix and a
 //! suffix, rounded exactly (half-even unless told otherwise) on integers.
 //!
+//! [`parse_number`] reads a typed or pasted number back into a [`Fixed`]
+//! (`1.234,56 €` under German facts is 1234.56 euros), [`check_partial`]
+//! answers mid-entry, and [`detect_marks`] picks an imported column's
+//! marks: plain functions, with no allocation.
+//!
+//! **Which locale an app gets.** The platform picks the current locale,
+//! and on macOS it depends on how the program runs. The OS gives an app
+//! the user's region with a language the app has: a KUI app's bundle
+//! declares English (kui-bundle writes `CFBundleDevelopmentRegion` `en`
+//! unless the app names its own language, F-784), so a German user gets
+//! `en_DE`, English words with German separators, date order and
+//! currency, as a native app shows them. A program run without a bundle
+//! (`cargo run`) declares no language and gets the user's own, `de_DE`:
+//! its numbers usually look the same, but month and day names are in the
+//! user's language, so bundle it to see what a user sees.
+//!
 //! **std only.** The crate depends on nothing, KUI's or another's, and has
 //! no platform code, so everything here runs and is tested on any platform.
 //! kui-core's dependency gate (`tests/dependency_gate.rs`) holds it to that.
@@ -32,6 +48,7 @@ mod facts;
 mod figure;
 mod fixed;
 mod fmt;
+mod parse;
 mod raw;
 pub mod samples;
 #[cfg(feature = "testing")]
@@ -41,4 +58,8 @@ pub use facts::{Currency, CurrencyInfo, Fallbacks, Locale, LocaleBuilder};
 pub use figure::{AFFIX_MAX, BODY_MAX, DigitSystem, Figure, UTF8_MAX, codes};
 pub use fixed::{Fixed, MAX_SCALE};
 pub use fmt::{CurrencyDisplay, Fmt, Round, Sign};
+pub use parse::{
+    FieldKind, Marks, NumberParse, Parse, ParseError, Parsed, Partial, check_partial, detect_marks,
+    is_number_key, parse_number,
+};
 pub use raw::{CurrencyFacts, NumberStyle, RawFacts, StyleFacts};

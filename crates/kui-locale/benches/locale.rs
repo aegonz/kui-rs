@@ -10,11 +10,18 @@
 //! - `locale/format_money_rounded`: en_US dollars held at four decimals
 //!   and shown at two (`$1,234.5679`, `$1,234.57`): the rounding path.
 //!
-//! Each is one `Fmt::figure` from a locale derived from its fixture, the
-//! value changing each call. Each prints one `[alloc-totals]` record over a
+//! - `locale/parse_de_money`: de_DE money typed back (`1.234,56 €`), its
+//!   digits changing each call.
+//! - `locale/check_partial_typing`: every prefix of a 12-character de_DE
+//!   number (`1.234.567,89`) checked as it is typed: one iteration is all
+//!   twelve.
+//!
+//! Each format row is one `Fmt::figure` from a locale derived from its
+//! fixture, the value changing each call. Each prints one `[alloc-totals]` record over a
 //! fixed sample after a warm-up, so its counts are exact; the gate holds
 //! them at none. Wall time is advisory (ADR-001), reviewed against the
-//! note's bars (40 ns and 60 ns).
+//! note's bars (40 ns and 60 ns; 150 ns for a parse, 1 µs for the twelve
+//! prefixes).
 
 use std::hint::black_box;
 use std::time::Duration;
@@ -22,7 +29,9 @@ use std::time::Duration;
 use criterion::{Criterion, criterion_group, criterion_main};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_locale::testing::fixture;
-use kui_locale::{Currency, Figure, Fixed, Fmt, Locale};
+use kui_locale::{
+    Currency, Figure, Fixed, Fmt, Locale, NumberParse, Partial, check_partial, parse_number,
+};
 use kui_perf_schema::AllocTotals;
 
 #[global_allocator]
@@ -128,12 +137,83 @@ fn locale(c: &mut Criterion) {
     group.finish();
 }
 
+/// The texts a parse row reads, one per call in turn.
+const DE_MONEY: [&str; 4] = ["1.234,56 €", "-9.876,54 €", "12,30 €", "€ 1.000.000,00"];
+const TYPING: &str = "1.234.567,89";
+
+/// The allocation record of `SAMPLE` calls of `f` after `WARMUP`.
+fn sample(name: &str, mut f: impl FnMut(usize)) {
+    for i in 0..WARMUP as usize {
+        f(i);
+    }
+    let start = Snapshot::now();
+    for i in 0..SAMPLE as usize {
+        f(i);
+    }
+    let counts = Snapshot::now().since(start).region(0);
+    let totals = AllocTotals {
+        iters: SAMPLE,
+        allocs: counts.allocs,
+        deallocs: counts.deallocs,
+        alloc_bytes: counts.alloc_bytes,
+        dealloc_bytes: counts.dealloc_bytes,
+    };
+    eprintln!(
+        "{}",
+        kui_perf_schema::format_alloc_totals_line(&format!("locale/{name}"), &totals)
+    );
+}
+
+fn parsing(c: &mut Criterion) {
+    let mut group = c.benchmark_group("locale");
+    let de = Locale::from_raw(&fixture("de_DE").raw).0;
+    let money = NumberParse::typed().money(EUR);
+    let parse = |i: usize| {
+        let text = DE_MONEY[i & 3];
+        black_box(parse_number(black_box(text), &de, money))
+    };
+    let ends: Vec<usize> = TYPING
+        .char_indices()
+        .map(|(at, c)| at + c.len_utf8())
+        .collect();
+    let typing = |_: usize| {
+        let mut incomplete = 0;
+        for &end in &ends {
+            let partial = check_partial(black_box(&TYPING[..end]), &de, NumberParse::typed());
+            incomplete += usize::from(partial == Partial::Incomplete);
+        }
+        black_box(incomplete)
+    };
+    let mut warm = [false; 2];
+    group.bench_function("parse_de_money", |b| {
+        if !std::mem::replace(&mut warm[0], true) {
+            sample("parse_de_money", |i| {
+                let _ = parse(i);
+            });
+        }
+        let mut i = 0;
+        b.iter(|| {
+            i += 1;
+            parse(i)
+        });
+    });
+    group.bench_function("check_partial_typing", |b| {
+        if !std::mem::replace(&mut warm[1], true) {
+            sample("check_partial_typing", |i| {
+                typing(i);
+            });
+        }
+        b.iter(|| typing(0));
+    });
+    group.finish();
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(3))
         .sample_size(20);
-    targets = locale
+    targets = locale, parsing
 );
 criterion_main!(benches);
