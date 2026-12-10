@@ -1,0 +1,24 @@
+[package]
+name = "kui-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Window placement and view state kept across runs for KUI apps: per display set, matched to the connected displays at launch"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "session", "window", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# kui-core's `tests/dependency_gate.rs` holds this list exact
+# (SESSION_DIRECT) and keeps every other KUI crate, and every GPU, window,
+# objc2, runtime and libc crate, out of its closure.
+[dependencies]
+# The session is one store.
+kui-persist = { path = "../kui-persist" }
+# The session's types, and the entry-by-entry load.
+serde.workspace = true
+serde_json.workspace = true
