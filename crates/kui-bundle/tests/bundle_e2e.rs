@@ -4,7 +4,9 @@
 //!
 //! - `a_headless_crate_bundles_signs_and_checks` runs by default on macOS:
 //!   one small cargo build, `codesign` and `plutil`, a few seconds; and one
-//!   `--run` of the probe in the test's own process tree (no LaunchServices).
+//!   `--run` of the probe in the test's own process tree (no LaunchServices
+//!   launch: the tool only registers the probe and asks which app opens
+//!   its scheme's links).
 //! - `the_minimum_macos_is_the_binarys_own` runs by default too: the probe
 //!   built at deployment targets 15.0 and 13.0, then 14.0 in the 13.0
 //!   build's folder (refused as reused, `cargo clean -p`, built again), in
@@ -61,15 +63,29 @@ fn probe_crate(dir: &Path) {
 /// Runs the tool on the probe crate in `dir` with `args`, as the workspace's
 /// alias does (no leading `kui-bundle`).
 fn kui_bundle(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cargo-kui-bundle"))
+    kui_bundle_in(dir, args, None)
+}
+
+/// [`kui_bundle`], with the tool's `TMPDIR` set to `temp` if given.
+fn kui_bundle_in(dir: &Path, args: &[&str], temp: Option<&Path>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-kui-bundle"));
+    command
         .arg("--manifest-path")
         .arg(dir.join("Cargo.toml"))
         .args(args)
         .env("CARGO_TARGET_DIR", dir.join("target"))
-        .current_dir(dir)
-        .output()
-        .expect("run kui-bundle")
+        .current_dir(dir);
+    if let Some(temp) = temp {
+        command.env("TMPDIR", temp);
+    }
+    command.output().expect("run kui-bundle")
 }
+
+/// What the tool's temporary-folder warning says.
+const TEMPORARY: &str = "is in a temporary folder, where macOS binds no URL scheme";
+
+/// The probe's URL scheme.
+const SCHEME: &str = "kui-bundle-probe";
 
 /// The bundle's path: the first line the tool prints on stdout (a `--run`
 /// app's own output follows it).
@@ -161,6 +177,46 @@ fn printed_cdhash(output: &Output, app: &Path) -> String {
     printed
 }
 
+/// The tool printed one line for the probe's scheme after registering it:
+/// "links open this bundle", or a warning naming the other app they open
+/// (a copy another checkout or test registered, which LaunchServices may
+/// prefer) or saying none does (a bundle in a temporary folder). Which one
+/// is LaunchServices' choice, and a run elsewhere may change it at any
+/// time, so the line is checked for its own sense: a named other app is
+/// not this bundle. The control: the tool's question, asked for `https`,
+/// names an app, so the asking works on this machine.
+fn which_app_opens_the_scheme(output: &Output, app: &Path) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("kui-bundle: ") && line.contains(&format!(" {SCHEME}: ")))
+        .collect();
+    assert_eq!(lines.len(), 1, "one line for the scheme: {stderr}");
+    let line = lines[0];
+    let other = format!("kui-bundle: warning: {SCHEME}: links open ");
+    if line != format!("kui-bundle: {SCHEME}: links open this bundle")
+        && line != format!("kui-bundle: warning: {SCHEME}: no app opens its links")
+    {
+        let named = line
+            .strip_prefix(&other)
+            .and_then(|rest| rest.split_once(", not this bundle"))
+            .map(|(named, _)| PathBuf::from(named))
+            .unwrap_or_else(|| panic!("not one of the three lines: {line}"));
+        assert_ne!(
+            fs::canonicalize(&named).unwrap_or(named),
+            fs::canonicalize(app).expect("the bundle"),
+            "a warning names another app: {line}"
+        );
+    }
+    let https = kui_bundle::bundle::apps_opening(&["https".to_owned()]).expect("asked");
+    assert!(
+        https[0]
+            .as_deref()
+            .is_some_and(|browser| browser.extension().is_some_and(|ext| ext == "app")),
+        "{https:?}"
+    );
+}
+
 fn tool(program: &str, args: &[&str], path: &Path) -> Output {
     Command::new(program)
         .args(args)
@@ -200,11 +256,22 @@ fn a_headless_crate_bundles_signs_and_checks() {
     );
     let stderr = String::from_utf8_lossy(&first.stderr);
     assert!(
-        stderr.contains("signed, checked and registered")
-            && !stderr.contains("kui-bundle: warning"),
-        "registered, outside a temporary folder: {stderr}"
+        stderr.contains("signed, checked and registered"),
+        "registered: {stderr}"
     );
+    // The temporary-folder warning comes exactly when the bundle is in
+    // one: a checkout or target folder under /tmp or $TMPDIR puts the probe
+    // there. With the tool's TMPDIR set to the probe's own folder it is,
+    // and the warning must come (the control).
+    let temporary = kui_bundle::bundle::in_temporary_folder(&app, &std::env::temp_dir());
+    assert_eq!(stderr.contains(TEMPORARY), temporary, "{stderr}");
     let first_cdhash = printed_cdhash(&first, &app);
+    let in_temp = kui_bundle_in(&dir, &[], Some(&dir));
+    assert_eq!(bundle_path(&in_temp), app);
+    assert!(kui_bundle::bundle::in_temporary_folder(&app, &dir));
+    let warned = String::from_utf8_lossy(&in_temp.stderr);
+    assert!(warned.contains(TEMPORARY), "{warned}");
+    which_app_opens_the_scheme(&first, &app);
 
     let contents = app.join("Contents");
     let plist = contents.join("Info.plist");
