@@ -179,7 +179,10 @@ pub struct FrameRecord {
     /// See `pace_late`.
     pub pace_floor: Option<i64>,
     /// The pacer's skipped targets, probes and acquire moves so far, after
-    /// the frame's reading: the repeats it chose.
+    /// the frame's reading: the targets it chose to step over, not exactly
+    /// the repeats on the glass (kui-frame's `PaceCounts::probes`): the
+    /// refreshes a frame's own target left empty count as skipped, and a
+    /// skip dropped after idle can still have moved its frame.
     pub pace_skipped_targets: Option<u64>,
     /// See `pace_skipped_targets`.
     pub pace_probes: Option<u64>,
@@ -192,9 +195,13 @@ pub struct FrameRecord {
     /// The GPU time the pacer predicted for the frame when it planned it
     /// (g_hat), ns; `None` while fewer than eight G-times were known.
     pub pace_gpu_predicted_ns: Option<u64>,
-    /// Whether the frame's call lead was not E + g_hat: held at a bound,
-    /// planned cold (after idle, or with no prediction), or on a key whose
-    /// phase is not yet learned.
+    /// Whether the pacer held the frame's call lead, so its landing moves
+    /// nothing (kui-frame's `PaceStart::lead_held`): at a bound, planned
+    /// cold (after idle, or with no prediction), on a key whose phase is
+    /// not yet learned, or for a rise check or recheck. Not "the lead was
+    /// not E + g_hat": a frame after idle with a prediction is led at the
+    /// start or E + g_hat, whichever is longer, and held (F-508 council
+    /// C-2).
     pub pace_lead_held: Option<bool>,
     /// How the reserve read the frame (`clean`, `reserve`, `compositor`,
     /// `cost`, `stretch`, `gpu`, `off`): misses by kind.

@@ -664,12 +664,18 @@ pub struct PaceStart {
     pub margin_ns: Option<i64>,
     /// The GPU time predicted for it when it was planned
     /// ([`GpuTimes::predict_ns`]), on every plan; `None` while fewer than
-    /// [`crate::GPU_KNOWN_MIN`] were known. A held lead did not use it.
+    /// [`crate::GPU_KNOWN_MIN`] were known. On the GPU-end plan a lead held
+    /// at the ceiling (the phase not yet learned) did not use it; a cold
+    /// frame's did when its warm lead E + g_hat was the longer (F-508
+    /// council C-2).
     pub gpu_predicted_ns: Option<u64>,
-    /// The GPU-end plan held its lead at a bound, at the start (a cold
-    /// frame) or at the ceiling (the phase not yet learned): its landing
-    /// moves nothing, except that a reserve miss of a lead held at the call
-    /// minimum steps E up ([`crate::Scheduled::held_at_minimum`]).
+    /// The GPU-end plan held its lead, so its landing moves nothing: at a
+    /// call bound, at the ceiling (the phase not yet learned), or cold (a
+    /// frame after idle, or one with no prediction) at the start, or, with
+    /// a prediction, at its warm lead E + g_hat when that is longer (F-508
+    /// council C-2). A rise check's frame and a recheck's are held too.
+    /// The exception: a reserve miss of a lead held at the call minimum
+    /// steps E up ([`crate::Scheduled::held_at_minimum`]).
     pub lead_held: bool,
 }
 
@@ -718,7 +724,13 @@ pub struct PaceCounts {
     pub skipped_targets: u64,
     /// Probes decided: one-target skips that test whether the floor is a
     /// queue (rule 4), the one that confirms the startup's floor included.
-    /// Repeats the pacer chose are `skipped_targets + probes`.
+    /// `skipped_targets + probes` less `dropped_after_idle` is not the
+    /// repeats the pacer chose: a skip or probe is counted whole when it is
+    /// decided, and the refreshes a frame's own target already leaves empty
+    /// count among its targets (the skip moves the frame by the rest only,
+    /// rule 4), so a gapped stream reads more; and a skip dropped after
+    /// idle can still have moved its frame (`dropped_after_idle`), which
+    /// reads fewer.
     pub probes: u64,
     /// Of the probes, those of a new grid's or a new path's startup queue
     /// (rule 4).
@@ -763,11 +775,12 @@ pub struct PaceCounts {
     pub given_up: u64,
     /// Skips and probes dropped because the frame they were due on came
     /// after idle, and probes dropped because the window's path changed
-    /// while one was due (rule 4): the repeats the pacer chose are
-    /// `skipped_targets + probes` less these targets. A present deadline's
-    /// frame that the skip itself moved past the after-idle edge counts
-    /// here too (F-446): its start cannot tell that wait from a deadline
-    /// that far.
+    /// while one was due (rule 4), their targets counted whole. A frame
+    /// the skip itself moved past the after-idle edge counts here too, a
+    /// plain frame (F-508) as a present deadline's (F-446): led there as
+    /// after idle, its start cannot tell that move from a frame planned
+    /// that far, so the refreshes the skip moved it by, repeated on the
+    /// glass, are counted as dropped (see `probes`).
     pub dropped_after_idle: u64,
     /// Readings of frames presented after idle that the reserve did not
     /// read (rule 5).
