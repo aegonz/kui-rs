@@ -8718,8 +8718,9 @@ mod tests {
     /// (the pins hold while the harness, its seeds and its coin stay as
     /// they are; a change to them records the base again). There the
     /// replays at floor 1 were 3, 1, 0, 0, 0, 2, 1, 2 at 45 % and 2, 2, 2,
-    /// 0, 0, 4, 5, 4 at 60 % (9 and 19 in all), and the probes at most 135
-    /// a block (under 2 a replay). The margins: one replay a block, two
+    /// 0, 0, 4, 5, 4 at 60 % (9 and 19 in all), and the probes 84 to 135 a
+    /// block (135, in one block at 60 %, is over the 2 a replay this branch
+    /// keeps to; its most is 108). The margins: one replay a block, two
     /// over the eight blocks (R1: the base's total plus eight let a
     /// regression triple this branch's count), and 5 us of mean call lead a
     /// block, about five frames a replay called 2.5 ms earlier than the
