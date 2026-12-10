@@ -674,6 +674,16 @@ pub(crate) struct ShapeCache {
     /// is making a cut list, which allocates anyway: a warm frame, which
     /// makes none, never grows it.
     cuts: Vec<Option<KeptCuts>>,
+    /// Each slot's pin count, the holders keeping its shape from being
+    /// dropped ([`Self::pin`]): empty until the first pin, then one `u16`
+    /// a slot (20 KB at the engine's 10,000). Off the hot fields' lines:
+    /// only [`Self::victim`] and the pin calls read it.
+    pins: Vec<u16>,
+    /// The slots whose count is not zero, each once: the distinct pinned
+    /// slots, at most [`Self::pin_cap`].
+    pinned: Vec<u16>,
+    /// Pins refused: past [`Self::pin_cap`] distinct slots, or a full count.
+    pins_refused: u64,
     /// Shapes the cache dropped to make room ([`crate::TextEngine::evictions`]).
     evictions: u64,
     /// Frames whose texts outnumbered the cache ([`Self::crowded_frames`]).
@@ -689,6 +699,10 @@ pub(crate) struct ShapeCache {
     /// Test-only counter of 8-byte word steps taken by victim scans.
     #[cfg(test)]
     scan_word_steps: std::cell::Cell<u64>,
+    /// Test-only counts of [`Self::victim_past_pins`]'s rescues and the
+    /// pinned slots they marked hit.
+    #[cfg(test)]
+    rescues: (u64, u64),
 }
 
 impl ShapeCache {
@@ -739,6 +753,9 @@ impl ShapeCache {
             stale_ins: 0,
             stale_hit: 0,
             cuts: Vec::new(),
+            pins: Vec::new(),
+            pinned: Vec::new(),
+            pins_refused: 0,
             evictions: 0,
             crowded_frames: 0,
             #[cfg(any(test, feature = "counters"))]
@@ -747,6 +764,8 @@ impl ShapeCache {
             table_probes: std::cell::Cell::new(0),
             #[cfg(test)]
             scan_word_steps: std::cell::Cell::new(0),
+            #[cfg(test)]
+            rescues: (0, 0),
         }
     }
 
@@ -1229,7 +1248,138 @@ impl ShapeCache {
         };
     }
 
-    /// The slot a full cache drops:
+    /// The slot a full cache drops: [`Self::unpinned_victim`]'s pick, never
+    /// a pinned slot. With no pin this is one branch more on an eviction.
+    #[inline]
+    fn victim(&mut self) -> u32 {
+        let slot = self.unpinned_victim();
+        if self.pinned.is_empty() || !self.is_pinned(slot) {
+            return slot;
+        }
+        self.victim_past_pins()
+    }
+
+    /// [`Self::victim`] once its pick was pinned. Pinned words are the old
+    /// stale hits (held off screen), so the tiers offer them first: rescue
+    /// every pinned slot at once, marking each hit this frame (exact
+    /// counters, as a hit does), so no scan of this frame meets one again,
+    /// then pick again. At most [`Self::pin_cap`] marks, once a frame, and
+    /// only when eviction reaches the pinned slots. The tiers then never
+    /// offer a pinned slot (none is stale or from the previous frame); the
+    /// crowded tier's last fallback may, and moves its hand on, which ends:
+    /// fifteen sixteenths of the slots or more are never pinned.
+    #[cold]
+    #[inline(never)]
+    fn victim_past_pins(&mut self) -> u32 {
+        let hit = self.frame | 1;
+        #[cfg(test)]
+        {
+            self.rescues.0 += 1;
+        }
+        for at in 0..self.pinned.len() {
+            let slot = u32::from(self.pinned[at]);
+            if self.used[slot as usize] != hit {
+                self.mark_hit(slot);
+                #[cfg(test)]
+                {
+                    self.rescues.1 += 1;
+                }
+            }
+        }
+        loop {
+            let slot = self.unpinned_victim();
+            if !self.is_pinned(slot) {
+                return slot;
+            }
+            // Only the crowded tier's last fallback gets here (every pinned
+            // slot is hit this frame), and it moved its hand on. Marking is
+            // a no-op then; it keeps the loop ending whatever offered it.
+            if self.used[slot as usize] != hit {
+                self.mark_hit(slot);
+            }
+        }
+    }
+
+    /// Whether `slot`'s shape is pinned.
+    #[inline]
+    fn is_pinned(&self, slot: u32) -> bool {
+        self.pins.get(slot as usize).is_some_and(|&count| count > 0)
+    }
+
+    /// The most distinct slots pins may hold: a sixteenth of the cache (625
+    /// at the engine's 10,000; none in a cache under 16), so a full cache
+    /// always has slots to drop and one eviction rescues a bounded number.
+    pub(crate) const fn pin_cap(&self) -> usize {
+        self.capacity / 16
+    }
+
+    /// Keep `slot`'s shape from being dropped until as many
+    /// [`Self::unpin`]s: one count more. `false`, counted in
+    /// [`Self::pins_refused`], when it would make more than
+    /// [`Self::pin_cap`] distinct pinned slots or its count is full; the
+    /// shape stays cached as any other. The first pin allocates the counts.
+    #[cold]
+    pub(crate) fn pin(&mut self, slot: Slot) -> bool {
+        let at = slot.0 as usize;
+        let count = self.pins.get(at).copied().unwrap_or(0);
+        if (count == 0 && self.pinned.len() >= self.pin_cap()) || count == u16::MAX {
+            self.pins_refused += 1;
+            return false;
+        }
+        if self.pins.is_empty() {
+            self.pins = vec![0; self.capacity];
+        }
+        if count == 0 {
+            self.pinned.push(slot.0 as u16);
+        }
+        self.pins[at] = count + 1;
+        true
+    }
+
+    /// Release one count of `slot`'s pin ([`Self::pin`]): at zero its
+    /// shape is dropped as any other again. Releasing a slot with no count
+    /// is a caller's bug: a debug assert, and nothing in release.
+    #[cold]
+    pub(crate) fn unpin(&mut self, slot: Slot) {
+        let Some(count) = self
+            .pins
+            .get_mut(slot.0 as usize)
+            .filter(|count| **count > 0)
+        else {
+            debug_assert!(false, "{slot:?} released with no pin");
+            return;
+        };
+        *count -= 1;
+        if *count == 0
+            && let Some(at) = self
+                .pinned
+                .iter()
+                .position(|&held| u32::from(held) == slot.0)
+        {
+            self.pinned.swap_remove(at);
+        }
+    }
+
+    /// The distinct slots pinned now.
+    pub(crate) fn pinned(&self) -> usize {
+        self.pinned.len()
+    }
+
+    /// Pins refused since the cache was made ([`Self::pin`]).
+    pub(crate) const fn pins_refused(&self) -> u64 {
+        self.pins_refused
+    }
+
+    /// The slot a live `handle` of this cache names, `None` for another
+    /// cache's handle or a slot past the entries; `live` also asks that
+    /// its generation still holds the slot's shape.
+    pub(crate) fn slot_of_live_handle(&self, handle: ShapeHandle, live: bool) -> Option<Slot> {
+        let entry = self.entries.get(usize::from(handle.slot))?;
+        (handle.engine_tag == self.engine_tag && (!live || entry.generation == handle.generation))
+            .then_some(Slot(u32::from(handle.slot)))
+    }
+
+    /// The slot a full cache drops, pinned or not:
     /// 1. Stale insert-only (`stale_ins > 0`): even stamps older than
     ///    `prev_frame` (including [`Self::OLD_INS`]).
     /// 2. Stale hit (`stale_hit > 0`): oldest odd stamp older than
@@ -1241,7 +1391,7 @@ impl ShapeCache {
     /// 5. Crowded (every slot was hit or inserted this frame): counts the
     ///    crowded frame once, then drops in O(1) without scanning — taking
     ///    `hand` if not hit, else `last_inserted` if not hit, else `hand`.
-    fn victim(&mut self) -> u32 {
+    fn unpinned_victim(&mut self) -> u32 {
         let cap = self.capacity as u32;
         if self.stale_ins > 0 {
             let slot = self
@@ -3568,6 +3718,401 @@ mod tests {
                     "single-bit flip at pos={pos} of len={len}"
                 );
             }
+        }
+    }
+
+    /// A cache of `room` slots holding `t0..` each `Arc` of one shape, and
+    /// the keys of `t{index}`.
+    fn pin_cache(room: u16) -> (ShapeCache, TextStyle, Arc<ShapedText>) {
+        let library = tuffy();
+        let style = TextStyle::default();
+        let shaped = Arc::new(fresh(&library, "any", &style, 1.0, None));
+        (
+            ShapeCache::new(NonZeroU16::new(room).expect("nonzero")),
+            style,
+            shaped,
+        )
+    }
+
+    fn pin_key(style: &TextStyle, text: &str) -> TextKey {
+        TextKey::scaled_px(text, style, None, 1.0)
+    }
+
+    /// Look `text` up, inserting it on a miss: its slot.
+    fn ask(
+        cache: &mut ShapeCache,
+        style: &TextStyle,
+        shaped: &Arc<ShapedText>,
+        text: &str,
+    ) -> Slot {
+        let key = pin_key(style, text);
+        if let Some(slot) = cache.find(key, text, style) {
+            cache.touch(slot);
+            slot
+        } else {
+            cache.insert(key, text, style, Arc::clone(shaped))
+        }
+    }
+
+    /// A pinned shape outlives a cache filled twice over by other texts
+    /// across many frames: same slot, same generation (its handle still
+    /// matches), while one inserted beside it and never asked again is
+    /// dropped. Released, it is dropped as any hit shape is.
+    #[test]
+    fn a_pinned_shape_outlives_a_cache_filled_twice_over() {
+        let (mut cache, style, shaped) = pin_cache(32);
+        let kept = ask(&mut cache, &style, &shaped, "kept");
+        let gone = ask(&mut cache, &style, &shaped, "gone");
+        let (handle, _) = cache.handle_and_shaped(kept);
+        assert!(cache.pin(kept));
+        assert_eq!(cache.pinned(), 1);
+        for frame in 0..40 {
+            cache.begin_frame();
+            for at in 0..2 {
+                ask(&mut cache, &style, &shaped, &format!("t{frame}-{at}"));
+            }
+            let _ = cache.keys();
+        }
+        assert!(cache.evictions > 32, "anchor: the cache churned");
+        assert_eq!(cache.slot_of(pin_key(&style, "kept")), Some(kept.0));
+        let prefix = StyleKeyPrefix::for_style(&style, 1.0);
+        assert!(cache.matches_handle(handle, &prefix, WidthKey::Unbounded, "kept", &style));
+        assert_eq!(
+            cache.slot_of(pin_key(&style, "gone")),
+            None,
+            "{gone:?} dropped"
+        );
+        cache.unpin(kept);
+        assert_eq!(cache.pinned(), 0);
+        // Texts hit again the frame after they came, so no stale insert is
+        // left to go first (the clock keeps a hit shape while one is).
+        for frame in 0..40 {
+            cache.begin_frame();
+            for at in 0..2 {
+                ask(&mut cache, &style, &shaped, &format!("u{frame}-{at}"));
+                if frame > 0 {
+                    ask(&mut cache, &style, &shaped, &format!("u{}-{at}", frame - 1));
+                }
+            }
+        }
+        assert_eq!(
+            cache.slot_of(pin_key(&style, "kept")),
+            None,
+            "released: dropped"
+        );
+    }
+
+    /// Pins hold at most a sixteenth of the slots: the next distinct slot
+    /// is refused and counted, and its shape is still served; a second pin
+    /// of a held slot is a count, not a slot. A cache under sixteen slots
+    /// refuses every pin and allocates no counts.
+    #[test]
+    fn the_pin_cap_counts_distinct_slots() {
+        let (mut cache, style, shaped) = pin_cache(32);
+        assert_eq!(cache.pin_cap(), 2);
+        let slots: Vec<Slot> = (0..3)
+            .map(|at| ask(&mut cache, &style, &shaped, &format!("p{at}")))
+            .collect();
+        assert!(cache.pin(slots[0]) && cache.pin(slots[0]) && cache.pin(slots[1]));
+        assert_eq!((cache.pinned(), cache.pins_refused()), (2, 0));
+        assert!(!cache.pin(slots[2]), "a third distinct slot");
+        assert_eq!((cache.pinned(), cache.pins_refused()), (2, 1));
+        assert_eq!(
+            cache.find(pin_key(&style, "p2"), "p2", &style),
+            Some(slots[2])
+        );
+        cache.unpin(slots[0]);
+        assert_eq!(cache.pinned(), 2, "slot 0 still holds one count");
+        cache.unpin(slots[0]);
+        assert!(cache.pin(slots[2]), "room again");
+
+        let (mut small, style, shaped) = pin_cache(15);
+        let slot = ask(&mut small, &style, &shaped, "x");
+        assert!(!small.pin(slot));
+        assert_eq!(small.pins_refused(), 1);
+        assert!(small.pins.is_empty(), "no counts allocated");
+    }
+
+    /// The pinned slot is the oldest stale hit, alone in its class (the
+    /// floor's): the insert rescues it and drops a slot of the previous
+    /// frame, with every counter exact.
+    #[test]
+    fn a_pinned_oldest_stale_hit_is_stepped_past() {
+        let (mut cache, style, shaped) = pin_cache(16);
+        let texts: Vec<String> = (0..16).map(|at| format!("s{at}")).collect();
+        for text in &texts {
+            ask(&mut cache, &style, &shaped, text);
+        }
+        cache.begin_frame();
+        let pinned = ask(&mut cache, &style, &shaped, &texts[0]);
+        assert!(cache.pin(pinned));
+        cache.begin_frame();
+        for text in &texts[1..] {
+            ask(&mut cache, &style, &shaped, text);
+        }
+        cache.begin_frame();
+        assert_eq!(cache.stale_hit, 1, "anchor: the pinned slot alone is stale");
+        let slot = ask(&mut cache, &style, &shaped, "new");
+        assert_ne!(slot, pinned);
+        assert_eq!(cache.slot_of(pin_key(&style, &texts[0])), Some(pinned.0));
+        assert!(cache.visited(pinned.0), "rescued: hit this frame");
+        let _ = cache.keys();
+    }
+
+    /// A crowded frame (every slot hit) whose last insert was pinned: the
+    /// O(1) fallbacks step past it, and past a pinned hand.
+    #[test]
+    fn a_crowded_frame_steps_past_a_pinned_last_insert_and_hand() {
+        let (mut cache, style, shaped) = pin_cache(16);
+        for at in 0..16 {
+            ask(&mut cache, &style, &shaped, &format!("c{at}"));
+        }
+        cache.begin_frame();
+        let last = ask(&mut cache, &style, &shaped, "c-last");
+        assert!(cache.pin(last));
+        for at in 0..16 {
+            if let Some(slot) = cache.find(
+                pin_key(&style, &format!("c{at}")),
+                &format!("c{at}"),
+                &style,
+            ) {
+                cache.touch(slot);
+            }
+        }
+        cache.hand = last.0;
+        let slot = ask(&mut cache, &style, &shaped, "c-more");
+        assert_ne!(slot, last);
+        assert!(cache.crowded, "anchor: crowded");
+        assert_eq!(cache.slot_of(pin_key(&style, "c-last")), Some(last.0));
+        let _ = cache.keys();
+    }
+
+    /// One rescue marks every pinned slot, not only the one offered: two
+    /// pinned stale hits, and the first eviction rescues both at once.
+    #[test]
+    fn a_rescue_marks_every_pinned_slot_at_once() {
+        let (mut cache, style, shaped) = pin_cache(32);
+        let texts: Vec<String> = (0..32).map(|at| format!("s{at}")).collect();
+        for text in &texts {
+            ask(&mut cache, &style, &shaped, text);
+        }
+        cache.begin_frame();
+        for text in &texts[..2] {
+            let slot = ask(&mut cache, &style, &shaped, text);
+            assert!(cache.pin(slot));
+        }
+        cache.begin_frame();
+        for text in &texts[2..] {
+            ask(&mut cache, &style, &shaped, text);
+        }
+        cache.begin_frame();
+        assert_eq!(
+            cache.stale_hit, 2,
+            "anchor: the two pinned slots alone are stale"
+        );
+        ask(&mut cache, &style, &shaped, "new");
+        assert_eq!(cache.rescues, (1, 2), "one rescue, both marked");
+        let _ = cache.keys();
+    }
+
+    /// Two pinned slots side by side at a crowded frame's hand (every slot
+    /// hit): the hand's fallback offers the first, the rescue marks nothing
+    /// new, and the pick after it, the second, is stepped past too.
+    #[test]
+    fn two_pinned_slots_at_a_crowded_hand_are_both_stepped_past() {
+        let (mut cache, style, shaped) = pin_cache(32);
+        let slots: Vec<Slot> = (0..32)
+            .map(|at| ask(&mut cache, &style, &shaped, &format!("c{at}")))
+            .collect();
+        assert_eq!(slots[1].0, slots[0].0 + 1, "anchor: side by side");
+        cache.begin_frame();
+        for at in 0..32 {
+            ask(&mut cache, &style, &shaped, &format!("c{at}"));
+        }
+        assert!(cache.pin(slots[0]) && cache.pin(slots[1]));
+        cache.hand = slots[0].0;
+        let slot = ask(&mut cache, &style, &shaped, "c-more");
+        assert!(cache.crowded, "anchor: crowded");
+        assert!(slot != slots[0] && slot != slots[1], "{slot:?}");
+        for (at, slot) in slots.iter().enumerate().take(2) {
+            assert_eq!(
+                cache.slot_of(pin_key(&style, &format!("c{at}"))),
+                Some(slot.0)
+            );
+        }
+        let _ = cache.keys();
+    }
+
+    /// Random asks, pins and releases over several hundred frames (past the
+    /// clock's wrap) in rooms of 16, 33 and 130: no pinned slot is ever
+    /// dropped, every counter stays exact, and every insert ends.
+    #[test]
+    fn pins_never_drop_and_keep_the_counters_exact() {
+        for room in [16_u16, 33, 130] {
+            let (mut cache, style, shaped) = pin_cache(room);
+            let mut held: Vec<(String, Slot)> = Vec::new();
+            let mut seed = 0x9e37_79b9_u32;
+            let mut next = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                seed >> 8
+            };
+            for frame in 0..400 {
+                cache.begin_frame();
+                for _ in 0..=(next() % (u32::from(room) / 2)) {
+                    let text = format!("r{}", next() % (u32::from(room) * 3));
+                    let slot = ask(&mut cache, &style, &shaped, &text);
+                    match next() % 8 {
+                        0 if !held.iter().any(|(t, _)| *t == text) => {
+                            if cache.pin(slot) {
+                                held.push((text, slot));
+                            }
+                        }
+                        1 if !held.is_empty() => {
+                            let (_, slot) = held.swap_remove(next() as usize % held.len());
+                            cache.unpin(slot);
+                        }
+                        _ => {}
+                    }
+                    for (text, slot) in &held {
+                        assert_eq!(
+                            cache.slot_of(pin_key(&style, text)),
+                            Some(slot.0),
+                            "room {room} frame {frame}: {text} pinned"
+                        );
+                    }
+                }
+                let _ = cache.keys();
+                assert_eq!(cache.pinned(), held.len());
+                assert!(cache.pinned() <= cache.pin_cap());
+            }
+            assert!(cache.evictions > 400, "anchor: room {room} churned");
+        }
+    }
+
+    /// A slot rewritten in place by its own key keeps its pins; the old
+    /// handle's slot releases them.
+    #[test]
+    fn a_rewritten_slot_keeps_its_pin() {
+        let (mut cache, style, shaped) = pin_cache(32);
+        let slot = ask(&mut cache, &style, &shaped, "w");
+        let (old, _) = cache.handle_and_shaped(slot);
+        assert!(cache.pin(slot));
+        let again = cache.insert(pin_key(&style, "w"), "w", &style, Arc::clone(&shaped));
+        assert_eq!(again, slot, "anchor: rewritten in place");
+        assert!(
+            cache.slot_of_live_handle(old, true).is_none(),
+            "anchor: a new generation"
+        );
+        assert_eq!(cache.pinned(), 1);
+        let held = cache.slot_of_live_handle(old, false).expect("the slot");
+        cache.unpin(held);
+        assert_eq!(cache.pinned(), 0);
+    }
+
+    /// The engine pins by a live handle of its own: another engine's pins
+    /// nothing; its own pins and releases one count.
+    #[test]
+    fn the_engine_pins_by_its_own_live_handle() {
+        let library = tuffy();
+        let mut a = TextEngine::new(&library);
+        let mut b = TextEngine::new(&library);
+        let (id_a, id_b) = (
+            a.style(&TextStyle::default()),
+            b.style(&TextStyle::default()),
+        );
+        let ha = a
+            .shape_with_handle("x", id_a, None, 1.0, None)
+            .map(|(h, _)| h)
+            .unwrap();
+        let hb = b
+            .shape_with_handle("x", id_b, None, 1.0, None)
+            .map(|(h, _)| h)
+            .unwrap();
+        assert!(!a.pin(hb), "another engine's handle");
+        assert!(a.pin(ha));
+        assert_eq!((a.pinned(), b.pinned()), (1, 0));
+        a.unpin(ha);
+        assert_eq!(a.pinned(), 0);
+    }
+
+    /// The engine's cache, its cap pinned with the oldest stale hits, and
+    /// a resize-like churn of 10 new shapes a frame for 3,000 frames (past
+    /// the clock's wraps): a rescue runs at most once a frame and marks at
+    /// most the cap, and the pinned shapes all stay.
+    #[test]
+    fn a_rescue_runs_at_most_once_a_frame_and_marks_at_most_the_cap() {
+        let (mut cache, style, shaped) = pin_cache(SHAPE_CACHE_CAPACITY.get());
+        let cap = cache.pin_cap();
+        let mut pinned = Vec::new();
+        for at in 0..cap {
+            let text = format!("pin{at}");
+            let slot = ask(&mut cache, &style, &shaped, &text);
+            assert!(cache.pin(slot));
+            pinned.push((text, slot));
+        }
+        let mut last = cache.rescues;
+        let mut rescued_frames = 0;
+        for frame in 0..3_000 {
+            cache.begin_frame();
+            for at in 0..10 {
+                ask(&mut cache, &style, &shaped, &format!("f{frame}-{at}"));
+            }
+            let (runs, marks) = (cache.rescues.0 - last.0, cache.rescues.1 - last.1);
+            assert!(
+                runs <= 1 && marks <= cap as u64,
+                "frame {frame}: {runs} runs, {marks} marks"
+            );
+            rescued_frames += usize::from(runs == 1);
+            last = cache.rescues;
+        }
+        assert!(cache.evictions > 20_000, "anchor: churned");
+        assert!(
+            rescued_frames > 0,
+            "anchor: eviction reached the pinned slots"
+        );
+        for (text, slot) in &pinned {
+            assert_eq!(cache.slot_of(pin_key(&style, text)), Some(slot.0));
+        }
+        let _ = cache.keys();
+    }
+
+    /// Release-build timing of the worst insert with the cap pinned (run
+    /// with `cargo test --release -p kui-text -- --ignored rescue_timing
+    /// --nocapture`): prints the slowest insert, the rescue's, against the
+    /// slowest with no pin.
+    #[test]
+    #[ignore = "a timing read, run by hand in release"]
+    fn rescue_timing() {
+        for pins in [false, true] {
+            let (mut cache, style, shaped) = pin_cache(SHAPE_CACHE_CAPACITY.get());
+            if pins {
+                for at in 0..cache.pin_cap() {
+                    let slot = ask(&mut cache, &style, &shaped, &format!("pin{at}"));
+                    assert!(cache.pin(slot));
+                }
+            }
+            let texts: Vec<Vec<String>> = (0..3_000)
+                .map(|frame| (0..10).map(|at| format!("f{frame}-{at}")).collect())
+                .collect();
+            let mut worst = std::time::Duration::ZERO;
+            let mut total = std::time::Duration::ZERO;
+            for frame in &texts {
+                cache.begin_frame();
+                for text in frame {
+                    let key = pin_key(&style, text);
+                    let shape = Arc::clone(&shaped);
+                    let started = std::time::Instant::now();
+                    let _ = cache.insert(key, text, &style, shape);
+                    let took = started.elapsed();
+                    worst = worst.max(took);
+                    total += took;
+                }
+            }
+            println!(
+                "pins {pins}: worst insert {worst:?}, mean {:?}, rescues {:?}",
+                total / 30_000,
+                cache.rescues
+            );
         }
     }
 }

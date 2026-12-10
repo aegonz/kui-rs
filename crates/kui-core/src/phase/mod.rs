@@ -136,7 +136,7 @@ use kui_types::{CheckedBar, ImeSnapshotLocal};
 #[cfg(feature = "mutants")]
 pub use crate::paint::PaintMutant;
 pub use action::{Action, ActionCx, Reducer};
-pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PlaceCx, PropsCx, Rd, SemanticsCx};
+pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PinSet, PlaceCx, PropsCx, Rd, SemanticsCx};
 pub use dispatch::{CursorCx, EventCx, TextInputCx};
 #[cfg(feature = "mutants")]
 pub use edges::EdgeMutant;
