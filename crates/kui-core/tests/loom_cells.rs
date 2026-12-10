@@ -1251,10 +1251,10 @@ fn the_workers_wait_never_sleeps_through_a_write_or_the_close() {
 
 /// A removal racing the worker's take. The worker took a key live; a
 /// writer writes it and removes it while the worker takes twice. The
-/// worker frees the key once it reported it, and takes once more after. The removal reaches the worker exactly once, as
-/// `None` (the batch's copy moves it on from removed), and a bit the
-/// removal left behind reports nothing, whether the key is dropped or
-/// already free.
+/// worker frees the key once it reported it, and takes once more after.
+/// The removal reaches the worker exactly once, as `None` (the batch's
+/// copy moves it on from removed), and a bit the removal left behind
+/// reports nothing, whether the key is dropped or already free.
 #[test]
 fn a_removal_racing_the_workers_take_is_reported_once() {
     model_counted("row table removal", || {
