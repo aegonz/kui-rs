@@ -562,9 +562,7 @@ impl<T: Persisted> Store<T> {
             let old = mem::replace(&mut held.value, value);
             (old, self.shared.changed())
         };
-        if wake {
-            saver::wake();
-        }
+        self.wake_if(wake);
         drop(old);
     }
 
@@ -581,9 +579,7 @@ impl<T: Persisted> Store<T> {
             held.torn = before;
             self.shared.changed()
         };
-        if wake {
-            saver::wake();
-        }
+        self.wake_if(wake);
     }
 
     /// Marks the value changed without writing it: what the pull reads
@@ -593,9 +589,7 @@ impl<T: Persisted> Store<T> {
             let _held = lock(&self.shared.value);
             self.shared.changed()
         };
-        if wake {
-            saver::wake();
-        }
+        self.wake_if(wake);
     }
 
     /// Saves the latest change now and waits for it, at most `within`
@@ -730,6 +724,15 @@ impl<T: Persisted> Store<T> {
         flushed
     }
 
+    /// Wakes the save thread for a change that made the store unsaved.
+    fn wake_if(&self, wake: bool) {
+        if wake {
+            #[cfg(test)]
+            self.shared.wakes.fetch_add(1, Ordering::Relaxed);
+            saver::wake();
+        }
+    }
+
     /// How many of its changes woke the save thread.
     #[cfg(test)]
     pub(crate) fn wakes(&self) -> u64 {
@@ -770,13 +773,9 @@ impl<T: Persisted> Shared<T> {
         if before & DIRTY == 0 {
             DIRTY_STORES.fetch_add(1, Ordering::AcqRel);
         }
-        let first = self
-            .first_change
+        self.first_change
             .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok();
-        #[cfg(test)]
-        self.wakes.fetch_add(u64::from(first), Ordering::Relaxed);
-        first
+            .is_ok()
     }
 
     /// Clears the unsaved bit if no change came since the change count
