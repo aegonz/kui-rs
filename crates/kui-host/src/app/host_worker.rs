@@ -176,10 +176,10 @@ impl HostWorker {
     }
 
     /// The main executor's pass (and an off-frame push): make the thread
-    /// when a request waits and none was made. Two loads when a thread
-    /// exists or the latch is clear; the queue's lock when the latch is set
-    /// with no thread, as a cancel may have taken out the request that set
-    /// it ([`JobQueue::holds_request`], which then clears it).
+    /// when a request waits and none was made. One load when a thread
+    /// exists, two when the latch is clear; the queue's lock when the latch
+    /// is set with no thread, as a cancel may have taken out the request
+    /// that set it ([`JobQueue::holds_request`], which then clears it).
     pub(crate) fn make_owed_thread(&self) {
         if self.thread.get().is_some()
             || !self.shared.queue.is_queued()

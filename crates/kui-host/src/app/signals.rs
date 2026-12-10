@@ -174,8 +174,10 @@ mod mac {
     struct Shared {
         seen: AtomicUsize,
         /// Stored with `Release` by `arm`, read with `Acquire` by each
-        /// event: a formal order on a cold path (the signal's own system
-        /// calls order it in practice).
+        /// event. The pair publishes nothing here (`arm` writes only this
+        /// flag, and an event reads nothing written before `arm`): an event
+        /// after `arm` sees it through the signal path's own ordering (its
+        /// system calls), under which `Relaxed` would read it too.
         armed: AtomicBool,
         on_signal: Box<dyn Fn() + Send + Sync>,
     }
