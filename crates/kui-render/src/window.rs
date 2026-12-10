@@ -812,6 +812,16 @@ pub struct FrameReport {
     /// after a cut with a changed container entry (the container chain's
     /// walk).
     pub groups_visited: u32,
+    /// Container groups' entries a structural frame carried from the last
+    /// (their offsets kept, a seed only if their footprint or profile
+    /// changed): the work a frame that rebuilt its groups did not redo.
+    pub entries_carried: u32,
+    /// The layering's fallbacks to layering whole: the frame layered every
+    /// group whole (a reset, or more footprints vacated than it checks one
+    /// by one), layered without the store's list of reshaped runs, or
+    /// layered a group of more than 64 entries whole. 0 on a frame whose
+    /// changes were few.
+    pub layer_fallbacks: u32,
     /// Nanoseconds preparing the draws: the painter list brought up to
     /// date (a re-sort and a walk after a structural change), the layers
     /// and the draw lists. Only with the `metrics` feature; 0 without.
@@ -2459,6 +2469,8 @@ impl WindowRenderer {
         report.layer_writes = prepared.layers.layers;
         report.entries_walked = prepared.layers.walked;
         report.groups_visited = prepared.layers.groups;
+        report.entries_carried = prepared.layers.carried;
+        report.layer_fallbacks = prepared.layers.fallbacks;
         report.ordered_instances = self.encoder.ordered_instances();
         report.spare_slots = self.encoder.spare_slots();
         self.choose_outcome(picture, how, wanted, report);
