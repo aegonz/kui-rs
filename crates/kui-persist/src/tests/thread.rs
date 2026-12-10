@@ -1,13 +1,15 @@
 //! The save thread itself, in real time: when it saves, and its flush.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{Prefs, TempDir, envelope_of, eventually, open, prefs, save, saved_size};
 use crate::fs::Op;
+use crate::saver::Outcome;
 use crate::shim::{Call, Recorder};
-use crate::{Flushed, Store, StoreOptions};
+use crate::{Flushed, SaveError, Store, StoreOptions};
 
 /// The times the store's file was replaced, from the recorder.
 fn replaced(calls: &[Call]) -> Vec<Instant> {
@@ -123,6 +125,47 @@ fn a_stuck_writer_holds_up_no_other_store() {
     );
     assert_eq!(flushing.join().expect("the flusher"), Flushed::Saved);
     assert_eq!(saved_size(&dir), Some(2));
+}
+
+/// A save that is not the thread's own (here `save_now`) also ends the
+/// busy mark the thread left. Here it is refused (a torn edit), so no
+/// flush pass tries the store again: the flush answers the refusal at
+/// once, never asking again until its bound.
+#[test]
+fn any_ended_attempt_clears_the_busy_mark() {
+    let dir = TempDir::new("busy-mark");
+    let (store, _) = open::<Prefs>(&dir);
+    store.set(prefs("dark", 1));
+    let writer = store.clone();
+    let (entered, entered_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let held = thread::spawn(move || {
+        writer.update(|p| {
+            entered.send(()).expect("signal");
+            release_rx.recv().expect("the release");
+            p.font_size = 2;
+        });
+    });
+    entered_rx.recv().expect("the writer started");
+    assert_eq!(store.job().save(), Outcome::Busy);
+    release.send(()).expect("release the writer");
+    held.join().expect("the writer");
+    let torn = panic::catch_unwind(AssertUnwindSafe(|| {
+        store.update(|p| {
+            p.font_size = 9;
+            panic!("an edit that fails part way");
+        });
+    }));
+    assert!(torn.is_err());
+    assert!(store.save_now().is_err(), "a torn value was saved");
+    let start = Instant::now();
+    let answer = store.flush(Duration::from_secs(5));
+    let waited = start.elapsed();
+    assert_eq!(answer, Flushed::Failed(SaveError::Interrupted));
+    assert!(
+        waited < Duration::from_secs(3),
+        "the flush asked again until its bound ({waited:?})"
+    );
 }
 
 /// A flush saves the change now and says so; a flush with nothing to save
