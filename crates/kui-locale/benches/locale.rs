@@ -10,8 +10,9 @@
 //! - `locale/format_money_rounded`: en_US dollars held at four decimals
 //!   and shown at two (`$1,234.5679`, `$1,234.57`): the rounding path.
 //!
-//! - `locale/parse_de_money`: de_DE money typed back (`1.234,56 €`), its
-//!   digits changing each call.
+//! - `locale/parse_de_money`: de_DE money typed back, four texts read in
+//!   turn (`1.234,56 €`, a negative, a short one and one with the symbol
+//!   first).
 //! - `locale/check_partial_typing`: every prefix of a 12-character de_DE
 //!   number (`1.234.567,89`) checked as it is typed: one iteration is all
 //!   twelve.

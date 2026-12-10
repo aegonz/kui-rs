@@ -33,7 +33,7 @@
 //! and on macOS it depends on how the program runs. The OS gives an app
 //! the user's region with a language the app has: a KUI app's bundle
 //! declares English (kui-bundle writes `CFBundleDevelopmentRegion` `en`
-//! unless the app names its own language, F-784), so a German user gets
+//! unless the app names its own language), so a German user gets
 //! `en_DE`, English words with German separators, date order and
 //! currency, as a native app shows them. A program run without a bundle
 //! (`cargo run`) declares no language and gets the user's own, `de_DE`:

@@ -879,20 +879,20 @@ fn text_size(raw: &RawFacts) -> usize {
 
 /// The minus, plus and percent signs as the locale writes them on their
 /// own (the plain sign when the OS gave none), and each one's first
-/// character that is no bidi mark.
+/// character that is no bidi mark (the plain sign's for a sign of bidi
+/// marks only).
 fn own_signs(raw: &RawFacts, push: &mut impl FnMut(&str) -> Span) -> ([Span; 3], [char; 3]) {
-    let signs = [(&raw.minus, "-"), (&raw.plus, "+"), (&raw.percent, "%")].map(|(sign, plain)| {
+    let own = [(&raw.minus, '-'), (&raw.plus, '+'), (&raw.percent, '%')];
+    let bidi = |c: &char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}');
+    let sign_chars = own.map(|(sign, plain)| sign.chars().find(|c| !bidi(c)).unwrap_or(plain));
+    let signs = own.map(|(sign, plain)| {
         if sign.is_empty() {
-            plain
+            push(plain.encode_utf8(&mut [0; 4]))
         } else {
-            sign.as_str()
+            push(sign)
         }
     });
-    let sign_chars = signs.map(|sign| {
-        let bidi = |c: &char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}');
-        sign.chars().find(|c| !bidi(c)).unwrap_or('\0')
-    });
-    (signs.map(push), sign_chars)
+    (signs, sign_chars)
 }
 
 /// The locale's own currency's index in the sorted table; `u16::MAX` when

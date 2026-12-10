@@ -5,7 +5,8 @@
 //! scale it was written with; [`check_partial`] answers mid-entry whether a
 //! field's text is a number, may become one, or cannot; [`is_number_key`]
 //! filters a field's keys; [`detect_marks`] picks an imported column's
-//! marks. Positions are byte offsets into the input.
+//! marks. Positions are byte offsets into the input (65,535 for any past
+//! it).
 //!
 //! One pass reads the text around the number (signs, parentheses, a
 //! currency, a percent sign, spaces) and finds the body, the run of digits
@@ -106,7 +107,8 @@ pub struct Parsed {
     pub percent: bool,
 }
 
-/// Why a text is not a number. Positions are byte offsets into the input.
+/// Why a text is not a number. Positions are byte offsets into the input,
+/// 65,535 for any past it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ParseError {
     /// No digit.
@@ -190,9 +192,10 @@ pub fn check_partial(input: &str, locale: &Locale, opts: NumberParse) -> Partial
 
 /// Whether a key that types `text` belongs in a field of `kind`.
 ///
-/// Digits (ASCII, fullwidth and the locale's), the locale's marks and the
-/// signs belong in every field; for money also the currency's symbol and
-/// code and spaces, for a percentage the percent sign.
+/// Digits (ASCII, fullwidth and the locale's), the locale's marks, the
+/// signs and parentheses (a minus) belong in every field; for money also
+/// the currency's symbol and code and spaces, for a percentage the percent
+/// sign and spaces.
 #[must_use]
 pub fn is_number_key(text: &str, locale: &Locale, kind: FieldKind) -> bool {
     let signs = Signs::of(locale);
@@ -209,16 +212,17 @@ pub fn is_number_key(text: &str, locale: &Locale, kind: FieldKind) -> bool {
                 || is_bidi(c)
                 || signs.minus(c)
                 || signs.plus(c)
+                || matches!(c, '(' | ')')
                 || mark_kind(c).is_some_and(|k| kinds.iter().flatten().any(|&m| m == k))
                 || match kind {
                     FieldKind::Number => false,
                     FieldKind::Money => {
                         is_space(c)
-                            || symbol.contains(c)
+                            || symbol.chars().any(|s| s.eq_ignore_ascii_case(&c))
                             || (currency != Currency::NONE
                                 && code.iter().any(|&b| char::from(b).eq_ignore_ascii_case(&c)))
                     }
-                    FieldKind::Percent => signs.percent(c),
+                    FieldKind::Percent => is_space(c) || signs.percent(c),
                 }
         })
 }
@@ -369,6 +373,17 @@ fn next_is_digit(input: &str, mut at: usize, zero: char) -> bool {
     false
 }
 
+/// The first byte from `from` that is no bidi mark.
+fn past_bidi(input: &str, mut from: usize) -> usize {
+    while let Some((c, len)) = char_at(input, from) {
+        if !is_bidi(c) {
+            break;
+        }
+        from += len;
+    }
+    from
+}
+
 /// Whether only spaces and bidi marks follow `from`.
 fn rest_blank(input: &str, from: usize) -> bool {
     input
@@ -505,17 +520,26 @@ struct Tokens<'a> {
 
 impl Tokens<'_> {
     /// The longest token at `at`, or whether the input ends inside one.
+    /// A symbol that begins its own code (`F` and `FRF`) is the symbol
+    /// when the input ends after it, and a prefix of the code when more
+    /// of the code follows.
     fn at(&self, input: &str, at: usize) -> Match {
         if self.code.is_empty() {
             return Match::No;
         }
+        let mut whole: Option<usize> = None;
         let mut prefix = false;
         for token in [self.symbol, self.code] {
             match match_at(input, at, token) {
-                Match::Whole(end) => return Match::Whole(end),
+                Match::Whole(end) => whole = Some(whole.map_or(end, |w| w.max(end))),
                 Match::Prefix => prefix = true,
                 Match::No => {}
             }
+        }
+        match whole {
+            Some(end) if prefix && past_bidi(input, end) < input.len() => return Match::Prefix,
+            Some(end) => return Match::Whole(end),
+            None => {}
         }
         for bare in BARE {
             let mut buf = [0; 4];
@@ -695,11 +719,20 @@ fn scan(input: &str, locale: &Locale, asked: Currency, out: &mut Scan) -> Result
             }
             if let Some(kind) = mark_kind(c) {
                 // A mark with no digit after it yet, last: the body's, so
-                // the roles still decide (`1,2,` is two decimal marks).
-                if !(body && at == out.body.1 && rest_blank(input, at + len))
-                    || out.count == MARKS_MAX
-                {
+                // the roles still decide (`1,2,` is two decimal marks), or
+                // the start of one (`.` before `.5`), which only a mark
+                // that may be a decimal mark can be.
+                let ends_body = if body {
+                    at == past_bidi(input, out.body.1)
+                } else {
+                    decimal_capable(kind)
+                };
+                if !(ends_body && rest_blank(input, at + len)) || out.count == MARKS_MAX {
                     return Err(fail);
+                }
+                if !body {
+                    body = true;
+                    out.body.0 = at;
                 }
                 out.marks[out.count] = Mark {
                     kind,
@@ -889,8 +922,10 @@ fn pasted_roles(marks: &[Mark], decimal: u8, grouping_kind: u8) -> (Option<u8>, 
     let count = |kind: u8| marks.iter().filter(|m| m.kind == kind).count();
     let other = marks.iter().map(|m| m.kind).find(|&k| k != last);
     match other {
-        // Two different marks: the last is the decimal mark.
-        Some(other) => (Some(last), Some(other)),
+        // Two different marks: the last is the decimal mark, when it may
+        // be one (`1,234 567` is no number, not 1234.567).
+        Some(other) if decimal_capable(last) => (Some(last), Some(other)),
+        Some(_) => (None, Some(last)),
         // One kind, twice or more, or one that only groups: grouping.
         None if count(last) > 1 || !decimal_capable(last) => (None, Some(last)),
         // One mark once: the locale's role, else a decimal mark.
