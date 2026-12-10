@@ -13,8 +13,9 @@
 //! between writes, an insert between two pages of an extend, an extend
 //! the close meets, two extends at once, an extend whose chunks another
 //! extend's growth used, the close meeting its top-up, an assign beside a
-//! paging writer, and single-row writes beside a bulk writer and a UI
-//! end), a later window's subscription to a cell made
+//! paging writer, single-row writes beside a bulk writer, a single-row
+//! write beside a UI end, and a bulk writer's aside for a single-row
+//! count that stays up), a later window's subscription to a cell made
 //! for several (the pairing per cell shape, and the slots' reuse across a
 //! writer, a last drop and a drain), and a window's host outbox
 //! (`src/host/outbox.rs`) as the producer of the hand-off's take: a cancel
@@ -604,6 +605,34 @@ fn a_push_racing_the_inbox_drop_frees_the_id_once() {
         drop(tx);
         assert_eq!(freed(&changes), 1, "and not again when it lets go");
     });
+}
+
+/// A model run with its bounds written here, not read from the
+/// environment: `preemptions` (`None`: no bound) and `branches`, the most
+/// branch points one execution may take (loom's default is 1,000). Prints
+/// the interleavings it explored and the time it took, as
+/// [`model_counted`] does.
+fn model_bounded(
+    name: &'static str,
+    preemptions: Option<usize>,
+    branches: usize,
+    model: impl Fn() + Sync + Send + 'static,
+) {
+    let runs = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&runs);
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = preemptions;
+    builder.max_branches = branches;
+    let start = std::time::Instant::now();
+    builder.check(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+        model();
+    });
+    eprintln!(
+        "{name}: {} interleavings in {:?} (preemptions {preemptions:?}, branches {branches})",
+        runs.load(Ordering::Relaxed),
+        start.elapsed()
+    );
 }
 
 /// `loom::model`, printing how many interleavings it explored (run with
@@ -1221,55 +1250,198 @@ fn two_writers_leave_the_slot_and_the_worker_on_one_row() {
     });
 }
 
-/// Single-row writes beside a bulk writer and a UI end. Two writers each
-/// upsert one key while a third pages `upsert_all` over two pages of other
-/// keys and the UI thread nudges: none deadlocks (loom fails a model in
-/// which every thread blocks, and a bulk holder that stood aside for a
-/// waiting single write past its cap would spin with no end), both
-/// waiting counts end at zero, and each key ends on its own write.
+/// The asides a single-row model's runs took, summed over its runs: the
+/// single-row calls that counted in, the asides that gave up, and the most
+/// yields one run made standing aside.
+#[derive(Default)]
+struct Asides {
+    counted_in: AtomicUsize,
+    gave_up: AtomicUsize,
+    most_yields: AtomicUsize,
+}
+
+impl Asides {
+    fn add(&self, [counted_in, gave_up, yields]: [usize; 3]) {
+        self.counted_in.fetch_add(counted_in, Ordering::Relaxed);
+        self.gave_up.fetch_add(gave_up, Ordering::Relaxed);
+        self.most_yields.fetch_max(yields, Ordering::Relaxed);
+    }
+
+    fn print(&self, name: &str) -> [usize; 3] {
+        let read = [
+            self.counted_in.load(Ordering::Relaxed),
+            self.gave_up.load(Ordering::Relaxed),
+            self.most_yields.load(Ordering::Relaxed),
+        ];
+        eprintln!(
+            "{name}: {} single-row calls counted in, {} asides gave up, at most {} yields a run",
+            read[0], read[1], read[2]
+        );
+        read
+    }
+}
+
+/// The single-row models' bulk write: two pages of keys (1,024 and one).
+/// The models read back the first and each page's last (a read a key
+/// would cost loom branches past its bound).
+const BULK: usize = 1_025;
+
+/// The single-row models' bounds, written here: the gate's preemption
+/// bound, and loom's default branch bound (1,000 a run), which their
+/// longest runs fit; an aside that never ended would pass it and fail the
+/// model.
+const SINGLE_BRANCHES: usize = 1_000;
+
+/// A table of [`BULK`] keys for the bulk write, and `singles` keys for
+/// single-row writes, all of row 0.
+fn single_row_table(changes: &Changes, singles: usize) -> (RowTable<u32>, Vec<u32>, Vec<u32>) {
+    let table = RowTable::<u32>::new(changes, Capacity::new(BULK as u32 + 2, BULK as u32 + 2), 1);
+    let single: Vec<u32> = (0..singles)
+        .map(|_| table.tx.insert(0).expect("room"))
+        .collect();
+    let mut keys = Vec::new();
+    table.tx.extend(&[0; BULK], &mut keys).expect("room");
+    (table, single, keys)
+}
+
+/// Single-row writes beside a bulk writer. Two writers each upsert one key
+/// while a third pages `upsert_all` over two pages of other keys, every
+/// single-row call taking the counted path (loom's `try_lock` does not
+/// fail where a real one would): none deadlocks (loom fails a model in
+/// which every thread blocks), a bulk holder's aside for a waiting single
+/// write ends (one that never did would pass the branch bound), the
+/// waiting count ends at zero, and each key ends on its own write.
+/// Positive control: some run's bulk holder stood aside for a waiting
+/// single write.
 #[test]
-fn single_writers_beside_a_bulk_writer_and_a_ui_end() {
-    const BULK: usize = 1_025;
-    model_counted("row table single writers", || {
-        let (changes, _) = counted_changes();
-        let RowTable {
-            tx,
-            feed: _feed,
-            worker: _worker,
-            ..
-        } = RowTable::<u32>::new(&changes, Capacity::new(1_027, 1_027), 1);
-        let singles = [tx.insert(0).expect("room"), tx.insert(0).expect("room")];
-        let mut keys = Vec::new();
-        tx.extend(&[0; BULK], &mut keys).expect("room");
-        let writers: Vec<_> = singles
-            .iter()
-            .enumerate()
-            .map(|(at, &key)| {
+fn two_single_writers_beside_a_bulk_writer() {
+    let asides = std::sync::Arc::new(Asides::default());
+    let seen = std::sync::Arc::clone(&asides);
+    model_bounded(
+        "row table two single writers",
+        Some(3),
+        SINGLE_BRANCHES,
+        move || {
+            let (changes, _) = counted_changes();
+            let (table, singles, keys) = single_row_table(&changes, 2);
+            let RowTable {
+                tx,
+                feed: _feed,
+                worker: _worker,
+                ..
+            } = table;
+            tx.count_every_single();
+            let writers: Vec<_> = singles
+                .iter()
+                .enumerate()
+                .map(|(at, &key)| {
+                    let tx = tx.clone();
+                    thread::spawn(move || tx.upsert(key, 10 + at as u32).expect("open"))
+                })
+                .collect();
+            let bulk = {
+                let (tx, keys) = (tx.clone(), keys.clone());
+                thread::spawn(move || {
+                    let pairs: Vec<(u32, u32)> = keys.iter().map(|&key| (key, 7)).collect();
+                    tx.upsert_all(&pairs).expect("open");
+                })
+            };
+            for writer in writers {
+                writer.join().expect("single writer");
+            }
+            bulk.join().expect("bulk writer");
+            assert_eq!(tx.waiting(), (0, 0));
+            assert_eq!(tx.get(singles[0]), Some(10));
+            assert_eq!(tx.get(singles[1]), Some(11));
+            for key in [keys[0], keys[1_023], keys[BULK - 1]] {
+                assert_eq!(tx.get(key), Some(7));
+            }
+            seen.add(tx.asides());
+        },
+    );
+    let [_, _, yields] = asides.print("row table two single writers");
+    assert!(
+        yields > 0,
+        "no run's bulk holder stood aside for a single write"
+    );
+}
+
+/// A single-row write beside a UI end: one writer upserts a key while the
+/// UI thread nudges, so the write stands aside while the UI end waits (the
+/// UI end's count has no cap). Neither deadlocks, both waiting counts end
+/// at zero, and the key ends on its write. Positive control: some run's
+/// single write stood aside for the UI end. With a bulk writer paging
+/// beside the two, loom's search extends the single write's aside by one
+/// yield each run without end (4,535 yields in one run after 20 s, the
+/// page's holder still runnable): each pair is modelled here instead, the
+/// bulk writer beside a UI end in
+/// `an_assign_beside_a_paging_writer_finishes_and_shows_its_row`.
+#[test]
+fn a_single_writer_beside_a_ui_end() {
+    let asides = std::sync::Arc::new(Asides::default());
+    let seen = std::sync::Arc::clone(&asides);
+    model_bounded(
+        "row table a single writer and a UI end",
+        Some(3),
+        SINGLE_BRANCHES,
+        move || {
+            let (changes, _) = counted_changes();
+            let RowTable {
+                tx,
+                feed: _feed,
+                worker: _worker,
+                ..
+            } = RowTable::<u32>::new(&changes, Capacity::new(2, 2), 1);
+            let key = tx.insert(0).expect("room");
+            let writer = {
                 let tx = tx.clone();
-                thread::spawn(move || tx.upsert(key, 10 + at as u32).expect("open"))
-            })
-            .collect();
-        let bulk = {
-            let (tx, keys) = (tx.clone(), keys.clone());
-            thread::spawn(move || {
-                let pairs: Vec<(u32, u32)> = keys.iter().map(|&key| (key, 7)).collect();
-                tx.upsert_all(&pairs).expect("open");
-            })
-        };
-        tx.nudge();
-        for writer in writers {
+                thread::spawn(move || tx.upsert(key, 10).expect("open"))
+            };
+            tx.nudge();
             writer.join().expect("single writer");
-        }
-        bulk.join().expect("bulk writer");
-        assert_eq!(tx.waiting(), (0, 0));
-        assert_eq!(tx.get(singles[0]), Some(10));
-        assert_eq!(tx.get(singles[1]), Some(11));
-        // The bulk call's first key and each page's last (a read a key
-        // would cost loom a branch each, past its bound).
-        for key in [keys[0], keys[1_023], keys[BULK - 1]] {
-            assert_eq!(tx.get(key), Some(7));
-        }
-    });
+            assert_eq!(tx.waiting(), (0, 0));
+            assert_eq!(tx.get(key), Some(10));
+            seen.add(tx.asides());
+        },
+    );
+    let [_, _, yields] = asides.print("row table a single writer and a UI end");
+    assert!(
+        yields > 0,
+        "no run's single write stood aside for the UI end"
+    );
+}
+
+/// A bulk writer's aside for single-row writes is capped: with the count
+/// held up by hand (a write that waits and never gets the lock), a
+/// two-page `upsert_all` ends, each page having given up its aside after
+/// its few yields. One thread, so one run: with no cap, its yields would
+/// pass the branch bound.
+#[test]
+fn a_bulk_writer_gives_up_its_aside_to_a_count_that_stays_up() {
+    model_bounded(
+        "row table an aside that gives up",
+        Some(3),
+        SINGLE_BRANCHES,
+        || {
+            let (changes, _) = counted_changes();
+            let (table, _, keys) = single_row_table(&changes, 0);
+            let RowTable {
+                tx,
+                feed: _feed,
+                worker: _worker,
+                ..
+            } = table;
+            tx.count_single(true);
+            let pairs: Vec<(u32, u32)> = keys.iter().map(|&key| (key, 7)).collect();
+            tx.upsert_all(&pairs).expect("open");
+            tx.count_single(false);
+            let [_, gave_up, _] = tx.asides();
+            assert_eq!(gave_up, 2, "one give-up a page");
+            for key in [keys[0], keys[1_023], keys[BULK - 1]] {
+                assert_eq!(tx.get(key), Some(7));
+            }
+        },
+    );
 }
 
 /// The worker's wait across threads. The worker waits and takes until the
@@ -1482,8 +1654,9 @@ impl PartialEq for Yielding {
 /// the slot shows the last row or the table's bit is set (no wake lost),
 /// and a last drain ends on the last row. Positive controls: some
 /// interleaving's drain applies the first row between the two writes, and
-/// some drain finds the slot's bit with no fresh row (an earlier drain took
-/// the row the bit was set for, and a newer one).
+/// some drain takes the slot's bit with no fresh row (an earlier drain took
+/// the row the bit was set for, and a newer one), counted where the drain
+/// finds it.
 #[test]
 fn a_drain_beside_a_writer_never_loses_the_newest_row() {
     let between = std::sync::Arc::new(AtomicUsize::new(0));
@@ -1516,14 +1689,6 @@ fn a_drain_beside_a_writer_never_loses_the_newest_row() {
                 if drained.applied == 1 && shown == 1 {
                     between_seen.fetch_add(1, Ordering::Relaxed);
                 }
-                if drained
-                    == (inbox::Drained {
-                        applied: 0,
-                        left: 0,
-                    })
-                {
-                    stale_seen.fetch_add(1, Ordering::Relaxed);
-                }
             }
         }
         let _tx = writer.join().expect("writer");
@@ -1533,6 +1698,7 @@ fn a_drain_beside_a_writer_never_loses_the_newest_row() {
         );
         feed.drain(Budget::UNLIMITED, |_, row| shown = row.0);
         assert_eq!(shown, 2);
+        stale_seen.fetch_add(feed.stale_bits(), Ordering::Relaxed);
     });
     assert!(
         between.load(Ordering::Relaxed) > 0,
@@ -1549,10 +1715,12 @@ fn a_drain_beside_a_writer_never_loses_the_newest_row() {
 /// back to the writer and is written again (it takes four publishes and
 /// two takes). loom reports a write that overlaps a read with no
 /// happens-before edge, which is what the swaps' orderings give; the rows
-/// the drain takes only grow, and it ends on the last.
+/// the drain takes only grow, and it ends on the last. No preemption bound:
+/// a cell the drain read comes back to the writer only after several
+/// switches.
 #[test]
 fn the_shown_cells_pass_between_writer_and_drain_with_one_owner() {
-    loom::model(|| {
+    model_bounded("row table shown cells", None, 1_000, || {
         let (mut writer, mut reader) = cells::row_table::shown_ends(1);
         let publisher = thread::spawn(move || {
             for row in 1..=4 {
