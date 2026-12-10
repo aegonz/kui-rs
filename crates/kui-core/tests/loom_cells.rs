@@ -1252,31 +1252,36 @@ fn two_writers_leave_the_slot_and_the_worker_on_one_row() {
 }
 
 /// The asides a single-row model's runs took, summed over its runs: the
-/// single-row calls that counted in, the asides that gave up, and the most
-/// yields one run made standing aside.
+/// single-row calls that counted in, the asides that gave up, the most
+/// yields one run made standing aside, and the asides that ended at a
+/// hand-off.
 #[derive(Default)]
 struct Asides {
     counted_in: AtomicUsize,
     gave_up: AtomicUsize,
     most_yields: AtomicUsize,
+    handed_off: AtomicUsize,
 }
 
 impl Asides {
-    fn add(&self, [counted_in, gave_up, yields]: [usize; 3]) {
+    fn add(&self, [counted_in, gave_up, yields, handed_off]: [usize; 4]) {
         self.counted_in.fetch_add(counted_in, Ordering::Relaxed);
         self.gave_up.fetch_add(gave_up, Ordering::Relaxed);
         self.most_yields.fetch_max(yields, Ordering::Relaxed);
+        self.handed_off.fetch_add(handed_off, Ordering::Relaxed);
     }
 
-    fn print(&self, name: &str) -> [usize; 3] {
+    fn print(&self, name: &str) -> [usize; 4] {
         let read = [
             self.counted_in.load(Ordering::Relaxed),
             self.gave_up.load(Ordering::Relaxed),
             self.most_yields.load(Ordering::Relaxed),
+            self.handed_off.load(Ordering::Relaxed),
         ];
         eprintln!(
-            "{name}: {} single-row calls counted in, {} asides gave up, at most {} yields a run",
-            read[0], read[1], read[2]
+            "{name}: {} single-row calls counted in, {} asides gave up, at most {} yields a \
+             run, {} asides ended at a hand-off",
+            read[0], read[1], read[2], read[3]
         );
         read
     }
@@ -1313,8 +1318,9 @@ fn single_row_table(changes: &Changes, singles: usize) -> (RowTable<u32>, Vec<u3
 /// which every thread blocks), a bulk holder's aside for a waiting single
 /// write ends (one that never did would pass the branch bound), the
 /// waiting count ends at zero, and each key ends on its own write.
-/// Positive control: some run's bulk holder stood aside for a waiting
-/// single write.
+/// Positive controls: some run's bulk holder stood aside for a waiting
+/// single write, and some run's aside ended at a hand-off (a counted write
+/// got the lock).
 #[test]
 fn two_single_writers_beside_a_bulk_writer() {
     let asides = std::sync::Arc::new(Asides::default());
@@ -1363,11 +1369,12 @@ fn two_single_writers_beside_a_bulk_writer() {
             seen.add(asides);
         },
     );
-    let [_, _, yields] = asides.print("row table two single writers");
+    let [_, _, yields, handed_off] = asides.print("row table two single writers");
     assert!(
         yields > 0,
         "no run's bulk holder stood aside for a single write"
     );
+    assert!(handed_off > 0, "no run's aside ended at a hand-off");
 }
 
 /// A single-row write beside a UI end: one writer upserts a key while the
@@ -1410,7 +1417,7 @@ fn a_single_writer_beside_a_ui_end() {
             seen.add(tx.asides());
         },
     );
-    let [counted_in, _, yields] = asides.print("row table a single writer and a UI end");
+    let [counted_in, _, yields, _] = asides.print("row table a single writer and a UI end");
     assert!(
         yields > 0,
         "no run's single write stood aside for the UI end"
@@ -1421,8 +1428,8 @@ fn a_single_writer_beside_a_ui_end() {
 /// A bulk writer's aside for single-row writes is capped: with the count
 /// held up by hand (a write that waits and never gets the lock), a
 /// two-page `upsert_all` ends, each page having given up its aside after
-/// its few yields. One thread, so one run: with no cap, its yields would
-/// pass the branch bound.
+/// its few yields (none ends at a hand-off: none is served). One thread,
+/// so one run: with no cap, its yields would pass the branch bound.
 #[test]
 fn a_bulk_writer_gives_up_its_aside_to_a_count_that_stays_up() {
     model_bounded(
@@ -1442,8 +1449,8 @@ fn a_bulk_writer_gives_up_its_aside_to_a_count_that_stays_up() {
             let pairs: Vec<(u32, u32)> = keys.iter().map(|&key| (key, 7)).collect();
             tx.upsert_all(&pairs).expect("open");
             tx.count_single(false);
-            let [_, gave_up, _] = tx.asides();
-            assert_eq!(gave_up, 2, "one give-up a page");
+            let [_, gave_up, _, handed_off] = tx.asides();
+            assert_eq!((gave_up, handed_off), (2, 0), "one give-up a page");
             for key in [keys[0], keys[1_023], keys[BULK - 1]] {
                 assert_eq!(tx.get(key), Some(7));
             }
