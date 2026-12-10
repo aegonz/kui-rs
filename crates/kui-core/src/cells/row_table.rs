@@ -1466,9 +1466,9 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
     /// table's lock (and the shown slots' inside it), then give `apply` each
     /// newly shown slot and its row, outside them. A key moved from another
     /// slot leaves that slot empty; a slot that already shows its key is
-    /// left as it is. From the lock on, a
-    /// write to a shown key marks its slot. A removed key may still be
-    /// shown (the order on glass may hold it until the worker's next one).
+    /// left as it is. From the lock on, a write to a shown key marks its
+    /// slot. A removed key may still be shown (the order on glass may hold
+    /// it until the worker's next one).
     /// If `apply` panics, the table already names the new keys, so an
     /// `assign` of the same pairs applies nothing: assign those slots
     /// [`NO_ROW`], then their keys again (or their rows come with their
@@ -2707,9 +2707,9 @@ mod tests {
     /// excepts). Landings are at most 2 % of its calls (the copies' share of
     /// the writer's time, well under 1 % here; 32 shown keys rewritten every
     /// 0.35 ms in a debug build take about 1 %), and two in a row are
-    /// chance, at most one pair in 200 calls. Counted per drain call, not per elapsed frame
-    /// (a busy machine wakes the drain late); progress floors for the
-    /// writer and the drains.
+    /// chance, at most one pair in 200 calls. Counted per drain call, not
+    /// per elapsed frame (a busy machine wakes the drain late); progress
+    /// floors for the writer and the drains.
     #[test]
     fn a_drain_beside_a_paging_writer_misses_only_inside_a_copy() {
         const KEYS: u32 = 100_000;
