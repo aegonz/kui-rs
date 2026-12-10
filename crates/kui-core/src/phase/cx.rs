@@ -580,6 +580,19 @@ impl Queue {
         }
     }
 
+    /// Room in the order for `asks` entries, at the end of a frame that
+    /// mounted (F-746): a window with more nodes than it declared grows it
+    /// in the frame that mounts them, not in its first resize.
+    pub(crate) fn fit(&mut self, asks: usize) {
+        self.order.reserve(asks.saturating_sub(self.order.len()));
+    }
+
+    /// The order's length and capacity (F-746's growth test).
+    #[cfg(test)]
+    pub(crate) fn room(&self) -> (usize, usize) {
+        (self.order.len(), self.order.capacity())
+    }
+
     pub(crate) fn push<S, F>(&mut self, id: StateId<S>, write: F)
     where
         S: Send + 'static,
