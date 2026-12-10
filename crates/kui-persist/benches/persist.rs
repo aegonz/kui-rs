@@ -129,9 +129,15 @@ layout_store!(HeldLayout, "layout_held");
 struct Folder(PathBuf);
 
 impl Folder {
+    /// The row's folder: under `/tmp`, not the environment's temporary
+    /// folder, and with the process id at a fixed width, so its path (and
+    /// so the bytes `load_64k` allocates for it) is the same length in
+    /// every run, whoever runs it.
     fn new(row: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("kui-persist-bench-{row}-{}", std::process::id()));
+        let path = Path::new("/tmp").join(format!(
+            "kui-persist-bench-{row}-{:010}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("make the row's folder");
         Self(path)
