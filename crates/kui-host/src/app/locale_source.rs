@@ -1,0 +1,524 @@
+//! A locale's facts read from macOS (roadmap 1.9): [`read_raw`] fills
+//! kui-locale's [`RawFacts`] from Foundation's formatters with nothing
+//! derived, [`read_goldens`] has the OS format kui-locale's sample set, and
+//! [`read_probes`] asks the OS the questions the capture answers once
+//! (whether the affix getters return the currency's `¤` slot, the sign of a
+//! rounded zero, whether a decimal number formats exactly).
+//!
+//! Each call is blocking and makes its formatters on the calling thread,
+//! inside an autorelease pool, and uses them there only: a reader thread or
+//! a tool calls it, never the main thread or a frame. Dates are read in the
+//! Gregorian calendar in UTC, so a sample's civil date is what the OS
+//! formats. kui-host's `locale_capture` example writes kui-locale's
+//! fixtures from these; its `locale_probe` example prints what the current
+//! locale's notifications change.
+
+use std::collections::BTreeSet;
+
+use kui_locale::samples::{self, Civil, Style};
+use kui_locale::{CurrencyFacts, Fixed, NumberStyle, RawFacts, StyleFacts};
+use objc2_06::rc::{Retained, autoreleasepool};
+use objc2_core_foundation_03::{CFNumberFormatter, CFString};
+use objc2_foundation_03::{
+    NSArray, NSCalendar, NSCalendarIdentifierGregorian, NSCharacterSet, NSDate, NSDateComponents,
+    NSDateFormatter, NSDateFormatterBehavior, NSDateFormatterStyle, NSDateIntervalFormatter,
+    NSDecimalNumber, NSFormattingContext, NSLocale, NSNumber, NSNumberFormatter,
+    NSNumberFormatterBehavior, NSNumberFormatterRoundingMode, NSNumberFormatterStyle,
+    NSProcessInfo, NSRelativeDateTimeFormatter, NSRelativeDateTimeFormatterStyle,
+    NSRelativeDateTimeFormatterUnitsStyle, NSString, NSTimeZone,
+};
+
+/// `id`'s raw facts (`de_DE`), or the current locale's with the user's
+/// overrides when `id` is `None`. Blocking.
+#[must_use]
+pub fn read_raw(id: Option<&str>) -> RawFacts {
+    autoreleasepool(|_| Reader::new(id).raw())
+}
+
+/// The OS's output for kui-locale's sample set in `id`'s locale (the
+/// current one when `None`), by golden key (`decimal.3`, see
+/// `kui_locale::samples`). Blocking.
+#[must_use]
+pub fn read_goldens(id: Option<&str>) -> Vec<(String, String)> {
+    autoreleasepool(|_| Reader::new(id).goldens())
+}
+
+/// The OS's answers to the capture's questions in `id`'s locale (the
+/// current one when `None`), by name. Blocking.
+///
+/// - `currency_default.*`, `accounting_default.*`: the money styles'
+///   affixes read with the locale's own symbol, beside the raw facts' `¤`
+///   reads: whether the getters return the symbol's slot.
+/// - `rounded_zero.decimal`, `rounded_zero.currency`: -0.001 at two
+///   decimals (the currency's own): the OS's sign on a rounded zero.
+/// - `rounding_mode`: the number formatter's default rounding mode.
+/// - `double.<v>`, `decimal_number.<v>`: 2.675 and 1.115 at two decimals
+///   from a double and from a decimal number: whether a decimal number
+///   formats exactly.
+/// - `template_api.<t>`: `dateFormatFromTemplate:options:locale:`'s pattern
+///   for each template, beside the raw facts' formatter-chosen ones.
+/// - `relative.middle.<n>`: the named relative days in the middle of a
+///   sentence, beside the raw facts' sentence starts.
+#[must_use]
+pub fn read_probes(id: Option<&str>) -> Vec<(String, String)> {
+    autoreleasepool(|_| Reader::new(id).probes())
+}
+
+/// The OS's name and version (`macOS Version 26.1 (Build 25B78)`).
+#[must_use]
+pub fn os_version() -> String {
+    let version = NSProcessInfo::processInfo().operatingSystemVersionString();
+    format!("macOS {version}")
+}
+
+/// One locale's formatters' common parts: the locale, the Gregorian
+/// calendar in it and UTC.
+struct Reader {
+    locale: Retained<NSLocale>,
+    calendar: Retained<NSCalendar>,
+    utc: Retained<NSTimeZone>,
+}
+
+impl Reader {
+    fn new(id: Option<&str>) -> Self {
+        let locale = id.map_or_else(NSLocale::currentLocale, |id| {
+            NSLocale::localeWithLocaleIdentifier(&NSString::from_str(id))
+        });
+        let utc = NSTimeZone::timeZoneForSecondsFromGMT(0);
+        // SAFETY: `NSCalendarIdentifierGregorian` is an immutable Foundation
+        // static.
+        let gregorian = unsafe { NSCalendarIdentifierGregorian };
+        let calendar = NSCalendar::calendarWithIdentifier(gregorian)
+            .expect("Foundation has the Gregorian calendar");
+        calendar.setLocale(Some(&locale));
+        calendar.setTimeZone(&utc);
+        Self {
+            locale,
+            calendar,
+            utc,
+        }
+    }
+
+    /// A number formatter in the locale and `style`.
+    fn numbers(&self, style: NumberStyle) -> Retained<NSNumberFormatter> {
+        let f = NSNumberFormatter::new();
+        f.setFormatterBehavior(NSNumberFormatterBehavior::Behavior10_4);
+        f.setLocale(Some(&self.locale));
+        f.setNumberStyle(match style {
+            NumberStyle::Decimal => NSNumberFormatterStyle::DecimalStyle,
+            NumberStyle::Percent => NSNumberFormatterStyle::PercentStyle,
+            NumberStyle::Currency => NSNumberFormatterStyle::CurrencyStyle,
+            NumberStyle::Accounting => NSNumberFormatterStyle::CurrencyAccountingStyle,
+        });
+        f
+    }
+
+    /// A date formatter in the locale, the Gregorian calendar and UTC.
+    fn dates(&self) -> Retained<NSDateFormatter> {
+        let f = NSDateFormatter::new();
+        f.setFormatterBehavior(NSDateFormatterBehavior::Behavior10_4);
+        f.setLocale(Some(&self.locale));
+        f.setCalendar(Some(&self.calendar));
+        f.setTimeZone(Some(&self.utc));
+        f
+    }
+
+    fn raw(&self) -> RawFacts {
+        let decimal = self.numbers(NumberStyle::Decimal);
+        let currency = self.numbers(NumberStyle::Currency);
+        let plain = self.numbers(NumberStyle::Decimal);
+        plain.setUsesGroupingSeparator(false);
+        let names = self.dates();
+        RawFacts {
+            id: self.locale.localeIdentifier().to_string(),
+            language: self.locale.languageCode().to_string(),
+            region: (self.locale.regionCode()).map_or_else(String::new, |r| r.to_string()),
+            calendar: self.locale.calendarIdentifier().to_string(),
+            decimal: decimal.decimalSeparator().to_string(),
+            grouping: decimal.groupingSeparator().to_string(),
+            currency_decimal: currency.currencyDecimalSeparator().to_string(),
+            currency_grouping: currency.currencyGroupingSeparator().to_string(),
+            grouping_size: small(decimal.groupingSize()),
+            secondary_grouping_size: small(decimal.secondaryGroupingSize()),
+            minimum_grouping_digits: small(decimal.minimumGroupingDigits().max(0).cast_unsigned()),
+            digits: std::array::from_fn(|digit| {
+                let number = NSNumber::new_u64(digit as u64);
+                (plain.stringFromNumber(&number)).map_or_else(String::new, |s| s.to_string())
+            }),
+            minus: decimal.minusSign().to_string(),
+            plus: decimal.plusSign().to_string(),
+            percent: decimal.percentSymbol().to_string(),
+            styles: NumberStyle::ALL.map(|style| {
+                let f = self.numbers(style);
+                if matches!(style, NumberStyle::Currency | NumberStyle::Accounting) {
+                    f.setCurrencySymbol(Some(&NSString::from_str("¤")));
+                }
+                style_facts(&f)
+            }),
+            currency: (self.locale.currencyCode()).map_or_else(String::new, |c| c.to_string()),
+            currencies: self.currencies(),
+            patterns: self.patterns(),
+            months: strings(&names.monthSymbols()),
+            months_short: strings(&names.shortMonthSymbols()),
+            months_standalone: strings(&names.standaloneMonthSymbols()),
+            months_standalone_short: strings(&names.shortStandaloneMonthSymbols()),
+            months_standalone_narrow: strings(&names.veryShortStandaloneMonthSymbols()),
+            weekdays: strings(&names.weekdaySymbols()),
+            weekdays_short: strings(&names.shortWeekdaySymbols()),
+            weekdays_narrow: strings(&names.veryShortWeekdaySymbols()),
+            weekdays_standalone: strings(&names.standaloneWeekdaySymbols()),
+            weekdays_standalone_short: strings(&names.shortStandaloneWeekdaySymbols()),
+            weekdays_standalone_narrow: strings(&names.veryShortStandaloneWeekdaySymbols()),
+            am: names.AMSymbol().to_string(),
+            pm: names.PMSymbol().to_string(),
+            eras: strings(&names.eraSymbols()),
+            eras_long: strings(&names.longEraSymbols()),
+            first_weekday: small(self.calendar.firstWeekday()),
+            min_days_in_first_week: small(self.calendar.minimumDaysInFirstWeek()),
+            relative_named: self.relative(
+                NSRelativeDateTimeFormatterStyle::Named,
+                NSFormattingContext::BeginningOfSentence,
+                &samples::RELATIVE_NAMED,
+            ),
+            relative_numeric: self.relative(
+                NSRelativeDateTimeFormatterStyle::Numeric,
+                NSFormattingContext::BeginningOfSentence,
+                &samples::RELATIVE_DAYS,
+            ),
+            ranges: self.ranges(),
+        }
+    }
+
+    /// Every currency the OS knows, sorted by code.
+    fn currencies(&self) -> Vec<CurrencyFacts> {
+        let common: BTreeSet<String> = (NSLocale::commonISOCurrencyCodes().iter())
+            .map(|code| code.to_string())
+            .collect();
+        let symbols = NSCharacterSet::symbolCharacterSet();
+        let spaces = NSCharacterSet::whitespaceCharacterSet();
+        let edge = |c: Option<char>| {
+            c.is_some_and(|c| {
+                symbols.longCharacterIsMember(u32::from(c))
+                    || spaces.longCharacterIsMember(u32::from(c))
+            })
+        };
+        let f = self.numbers(NumberStyle::Currency);
+        let mut out: Vec<CurrencyFacts> = (NSLocale::ISOCurrencyCodes().iter())
+            .map(|code| {
+                f.setCurrencyCode(Some(&code));
+                let symbol = f.currencySymbol().to_string();
+                let name = self.locale.localizedStringForCurrencyCode(&code);
+                let code = code.to_string();
+                CurrencyFacts {
+                    digits: currency_digits(&code)
+                        .unwrap_or_else(|| small(f.maximumFractionDigits())),
+                    common: common.contains(&code),
+                    symbol_edges: [edge(symbol.chars().next()), edge(symbol.chars().last())],
+                    name: name.map_or_else(String::new, |n| n.to_string()),
+                    symbol,
+                    code,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.code.cmp(&b.code));
+        out.dedup_by(|a, b| a.code == b.code);
+        out
+    }
+
+    /// The sample set's date and time patterns, styles then templates, as
+    /// the formatter chooses them in the locale and the Gregorian calendar.
+    fn patterns(&self) -> Vec<(String, String)> {
+        let styles = samples::DATE_STYLES.iter().map(|&(form, date, time)| {
+            let f = self.dates();
+            f.setDateStyle(date_style(date));
+            f.setTimeStyle(date_style(time));
+            (form.to_owned(), f.dateFormat().to_string())
+        });
+        let templates = samples::TEMPLATES.iter().map(|&template| {
+            let f = self.dates();
+            f.setLocalizedDateFormatFromTemplate(&NSString::from_str(template));
+            (format!("tpl.{template}"), f.dateFormat().to_string())
+        });
+        styles.chain(templates).collect()
+    }
+
+    /// Days from today as words, in `style` and `context`.
+    fn relative(
+        &self,
+        style: NSRelativeDateTimeFormatterStyle,
+        context: NSFormattingContext,
+        days: &[i8],
+    ) -> Vec<(i8, String)> {
+        let f = NSRelativeDateTimeFormatter::new();
+        f.setLocale(Some(&self.locale));
+        f.setCalendar(Some(&self.calendar));
+        f.setDateTimeStyle(style);
+        f.setUnitsStyle(NSRelativeDateTimeFormatterUnitsStyle::Full);
+        f.setFormattingContext(context);
+        (days.iter())
+            .map(|&n| {
+                let components = NSDateComponents::new();
+                components.setDay(n.into());
+                (
+                    n,
+                    f.localizedStringFromDateComponents(&components).to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// The OS's output for each range sample, by skeleton.
+    fn ranges(&self) -> Vec<(String, Vec<String>)> {
+        let f = NSDateIntervalFormatter::new();
+        f.setLocale(Some(&self.locale));
+        f.setCalendar(Some(&self.calendar));
+        f.setTimeZone(Some(&self.utc));
+        (samples::RANGE_SKELETONS.iter())
+            .map(|&skeleton| {
+                f.setDateTemplate(Some(&NSString::from_str(skeleton)));
+                let outputs = (samples::RANGES.iter())
+                    .map(|&(a, b)| f.stringFromDate_toDate(&date(a), &date(b)).to_string())
+                    .collect();
+                (skeleton.to_owned(), outputs)
+            })
+            .collect()
+    }
+
+    fn goldens(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (style, list) in [
+            (NumberStyle::Decimal, &samples::NUMBERS[..]),
+            (NumberStyle::Percent, &samples::PERCENTS[..]),
+        ] {
+            let f = self.numbers(style);
+            for (i, s) in list.iter().enumerate() {
+                out.push((
+                    format!("{}.{i}", style.key()),
+                    format_fixed(&f, s.value, s.decimals),
+                ));
+            }
+        }
+        let own = self
+            .locale
+            .currencyCode()
+            .map_or_else(String::new, |c| c.to_string());
+        let mut codes: Vec<&str> = samples::MONEY_CODES.to_vec();
+        if !own.is_empty() && !codes.contains(&own.as_str()) {
+            codes.push(&own);
+        }
+        for code in codes {
+            let f = self.numbers(NumberStyle::Currency);
+            f.setCurrencyCode(Some(&NSString::from_str(code)));
+            let digits = currency_digits(code).unwrap_or_else(|| small(f.maximumFractionDigits()));
+            for (i, &value) in samples::MONEY.iter().enumerate() {
+                out.push((format!("money.{code}.{i}"), format_fixed(&f, value, digits)));
+            }
+        }
+        let f = self.numbers(NumberStyle::Accounting);
+        f.setCurrencyCode(Some(&NSString::from_str(&own)));
+        let digits = currency_digits(&own).unwrap_or_else(|| small(f.maximumFractionDigits()));
+        for (i, &value) in samples::MONEY.iter().enumerate() {
+            out.push((format!("accounting.{i}"), format_fixed(&f, value, digits)));
+        }
+        for &(form, date_form, time_form) in &samples::DATE_STYLES {
+            let f = self.dates();
+            f.setDateStyle(date_style(date_form));
+            f.setTimeStyle(date_style(time_form));
+            push_dates(&mut out, form, &f);
+        }
+        for template in samples::TEMPLATES {
+            let f = self.dates();
+            f.setLocalizedDateFormatFromTemplate(&NSString::from_str(template));
+            push_dates(&mut out, &format!("tpl.{template}"), &f);
+        }
+        out
+    }
+
+    fn probes(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for style in [NumberStyle::Currency, NumberStyle::Accounting] {
+            let facts = style_facts(&self.numbers(style));
+            for (field, value) in [
+                ("positive_prefix", facts.positive_prefix),
+                ("positive_suffix", facts.positive_suffix),
+                ("negative_prefix", facts.negative_prefix),
+                ("negative_suffix", facts.negative_suffix),
+            ] {
+                out.push((format!("{}_default.{field}", style.key()), value));
+            }
+        }
+        let rounded_zero = Fixed::new(-1, 3);
+        let decimal = self.numbers(NumberStyle::Decimal);
+        out.push((
+            "rounded_zero.decimal".to_owned(),
+            format_fixed(&decimal, rounded_zero, 2),
+        ));
+        let currency = self.numbers(NumberStyle::Currency);
+        out.push((
+            "rounded_zero.currency".to_owned(),
+            format_fixed(&currency, rounded_zero, 2),
+        ));
+        let fresh = self.numbers(NumberStyle::Decimal);
+        out.push((
+            "rounding_mode".to_owned(),
+            fresh.roundingMode().0.to_string(),
+        ));
+        for text in ["2.675", "1.115"] {
+            decimal.setMinimumFractionDigits(2);
+            decimal.setMaximumFractionDigits(2);
+            decimal.setRoundingMode(NSNumberFormatterRoundingMode::RoundHalfEven);
+            let double: f64 = text.parse().expect("a sample number");
+            let from_double = decimal.stringFromNumber(&NSNumber::new_f64(double));
+            let exact = NSDecimalNumber::decimalNumberWithString(Some(&NSString::from_str(text)));
+            let from_decimal = decimal.stringFromNumber(&exact);
+            let shown =
+                |s: Option<Retained<NSString>>| s.map_or_else(String::new, |s| s.to_string());
+            out.push((format!("double.{text}"), shown(from_double)));
+            out.push((format!("decimal_number.{text}"), shown(from_decimal)));
+        }
+        for template in samples::TEMPLATES {
+            let pattern = NSDateFormatter::dateFormatFromTemplate_options_locale(
+                &NSString::from_str(template),
+                0,
+                Some(&self.locale),
+            );
+            let pattern = pattern.map_or_else(String::new, |p| p.to_string());
+            out.push((format!("template_api.{template}"), pattern));
+        }
+        let middle = self.relative(
+            NSRelativeDateTimeFormatterStyle::Named,
+            NSFormattingContext::MiddleOfSentence,
+            &samples::RELATIVE_NAMED,
+        );
+        for (days, words) in middle {
+            out.push((format!("relative.middle.{days}"), words));
+        }
+        out
+    }
+}
+
+/// A number style's affixes and patterns as the formatter has them now.
+fn style_facts(f: &NSNumberFormatter) -> StyleFacts {
+    StyleFacts {
+        positive_prefix: f.positivePrefix().to_string(),
+        positive_suffix: f.positiveSuffix().to_string(),
+        negative_prefix: f.negativePrefix().to_string(),
+        negative_suffix: f.negativeSuffix().to_string(),
+        positive_format: f.positiveFormat().to_string(),
+        negative_format: f.negativeFormat().to_string(),
+    }
+}
+
+/// `value` shown with exactly `decimals` decimals, half-even, through a
+/// double: under kui-locale's sample rule the nearest double gives the
+/// exact digits.
+fn format_fixed(f: &NSNumberFormatter, value: Fixed, decimals: u8) -> String {
+    f.setMinimumFractionDigits(decimals.into());
+    f.setMaximumFractionDigits(decimals.into());
+    f.setRoundingMode(NSNumberFormatterRoundingMode::RoundHalfEven);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the sample rule: at most 15 significant digits, exact in a double"
+    )]
+    let double = value.raw as f64 / 10_f64.powi(i32::from(value.scale));
+    (f.stringFromNumber(&NSNumber::new_f64(double))).map_or_else(String::new, |s| s.to_string())
+}
+
+/// Each sample date shown by `f`, keyed `<form>.<i>`.
+fn push_dates(out: &mut Vec<(String, String)>, form: &str, f: &NSDateFormatter) {
+    for (i, &at) in samples::DATES.iter().enumerate() {
+        out.push((
+            format!("{form}.{i}"),
+            f.stringFromDate(&date(at)).to_string(),
+        ));
+    }
+}
+
+/// The instant of a civil date and time in UTC.
+fn date(at: Civil) -> Retained<NSDate> {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "sample instants are whole seconds far inside a double's exact range"
+    )]
+    let seconds = at.unix_seconds() as f64;
+    NSDate::dateWithTimeIntervalSince1970(seconds)
+}
+
+const fn date_style(style: Style) -> NSDateFormatterStyle {
+    match style {
+        Style::None => NSDateFormatterStyle::NoStyle,
+        Style::Short => NSDateFormatterStyle::ShortStyle,
+        Style::Medium => NSDateFormatterStyle::MediumStyle,
+        Style::Long => NSDateFormatterStyle::LongStyle,
+        Style::Full => NSDateFormatterStyle::FullStyle,
+    }
+}
+
+/// A currency's default decimals by the OS's (CLDR's) data, `None` for a
+/// code it does not know.
+fn currency_digits(code: &str) -> Option<u8> {
+    let code = CFString::from_str(code);
+    let mut digits = 0_i32;
+    let mut increment = 0.0_f64;
+    // SAFETY: both out-pointers are live locals the call writes once, and
+    // `code` is a live string.
+    let known = unsafe {
+        CFNumberFormatter::decimal_info_for_currency_code(
+            Some(&code),
+            &raw mut digits,
+            &raw mut increment,
+        )
+    };
+    known.then(|| u8::try_from(digits).unwrap_or(0))
+}
+
+/// A count the OS gives as a word, held in a byte (they are below 10).
+fn small(n: usize) -> u8 {
+    u8::try_from(n).unwrap_or(u8::MAX)
+}
+
+fn strings(list: &NSArray<NSString>) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A spot check of the read on known locales: the marks, the grouping
+    /// sizes, the currency and its digits, a name, a pattern, the first
+    /// weekday and a golden. The full comparison is the fixtures'.
+    #[test]
+    fn known_locales_read_their_facts() {
+        let us = read_raw(Some("en_US"));
+        assert_eq!((us.decimal.as_str(), us.grouping.as_str()), (".", ","));
+        assert_eq!((us.grouping_size, us.currency.as_str()), (3, "USD"));
+        assert_eq!(us.months[0], "January");
+        assert_eq!(us.first_weekday, 1, "Sunday");
+        let jpy = us.currencies.iter().find(|c| c.code == "JPY").expect("JPY");
+        let kwd = us.currencies.iter().find(|c| c.code == "KWD").expect("KWD");
+        assert_eq!((jpy.digits, kwd.digits), (0, 3));
+        // The money styles' affixes are read with the symbol's slot.
+        assert_eq!(us.styles[2].positive_prefix, "¤", "{:?}", us.styles[2]);
+        assert_eq!(us.styles[3].negative_prefix, "(¤", "{:?}", us.styles[3]);
+
+        let de = read_raw(Some("de_DE"));
+        assert_eq!((de.decimal.as_str(), de.grouping.as_str()), (",", "."));
+        assert_eq!((de.currency.as_str(), de.first_weekday), ("EUR", 2));
+        let india = read_raw(Some("en_IN"));
+        assert_eq!((india.grouping_size, india.secondary_grouping_size), (3, 2));
+
+        let goldens: std::collections::BTreeMap<_, _> =
+            read_goldens(Some("de_DE")).into_iter().collect();
+        assert_eq!(goldens["decimal.5"], "1.234.567");
+        assert_eq!(goldens["decimal.9"], "2,12", "half-even");
+        assert!(
+            goldens["money.EUR.1"].contains("1.234,50"),
+            "{}",
+            goldens["money.EUR.1"]
+        );
+        // Dates are read in UTC: 2026-01-15 09:05:07 and 2026-03-09 00:00.
+        assert_eq!(goldens["time.short.0"], "09:05");
+        assert_eq!(goldens["date.short.2"], "09.03.26");
+    }
+}

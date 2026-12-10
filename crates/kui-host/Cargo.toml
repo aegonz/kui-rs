@@ -59,6 +59,9 @@ testing = ["kui-frame/testing"]
 [dependencies]
 arboard.workspace = true
 kui-frame.workspace = true
+# The locale's raw facts the host reads from the OS (`app/locale_source.rs`):
+# std only.
+kui-locale.workspace = true
 kui-types.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
@@ -80,6 +83,8 @@ objc2-quartz-core-03.workspace = true
 [dev-dependencies]
 # The window loop's tests run on kui-frame's manual clock.
 kui-frame = { workspace = true, features = ["testing"] }
+# The `locale_capture` example writes kui-locale's fixtures.
+kui-locale = { workspace = true, features = ["testing"] }
 pollster.workspace = true
 serde_json.workspace = true
 

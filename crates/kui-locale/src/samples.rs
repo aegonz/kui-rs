@@ -1,0 +1,265 @@
+//! The sample set: the values the OS formats for a fixture's goldens, so
+//! the formats derived from [`RawFacts`](crate::RawFacts) can be checked
+//! against the OS's own output on any platform.
+//!
+//! **The sample rule.** The OS formats doubles, KUI exact decimals. Every
+//! number here has at most 15 significant digits, and every rounding tie in
+//! it is exact in binary (x.5, x.25, x.125), so the OS's double arithmetic
+//! and exact arithmetic give the same digits. No number rounds to zero
+//! (KUI's sign rule for a rounded zero is its own).
+//!
+//! **Golden keys.** A fixture names the OS's output for each sample by a
+//! key: `golden.decimal.<i>` ([`NUMBERS`]), `golden.percent.<i>`
+//! ([`PERCENTS`]), `golden.money.<code>.<i>` ([`MONEY`] in each of
+//! [`MONEY_CODES`] and the locale's own currency, at the currency's own
+//! decimals), `golden.accounting.<i>` ([`MONEY`] in the locale's own
+//! currency), and `golden.<form>.<i>` ([`DATES`] in each form of
+//! [`DATE_STYLES`] and `tpl.<template>` of [`TEMPLATES`]), `<i>` counting
+//! from 0.
+
+use crate::Fixed;
+
+/// A number and the decimals it is shown with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NumberSample {
+    /// The number.
+    pub value: Fixed,
+    /// The decimals shown, fewest and most alike.
+    pub decimals: u8,
+}
+
+const fn n(raw: i64, scale: u8, decimals: u8) -> NumberSample {
+    NumberSample {
+        value: Fixed::new(raw, scale),
+        decimals,
+    }
+}
+
+/// The decimal style's samples: zero, signs, the grouping cases (four
+/// digits, where a minimum grouping of two leaves them ungrouped, five,
+/// seven), half-even ties both ways and 15 significant digits.
+pub const NUMBERS: [NumberSample; 15] = [
+    n(0, 0, 0),
+    n(7, 0, 0),
+    n(-7, 0, 0),
+    n(1_234, 0, 0),
+    n(12_345, 0, 0),
+    n(1_234_567, 0, 0),
+    n(-123_456_789, 2, 2),
+    n(5, 1, 2),
+    n(12_345, 1, 1),
+    n(2_125, 3, 2),
+    n(-2_375, 3, 2),
+    n(125, 1, 0),
+    n(135, 1, 0),
+    n(123_456_789_012_345, 3, 3),
+    n(999_999_999_999_999, 0, 0),
+];
+
+/// The percent style's samples, as ratios (0.125 shows as 12.5 %), with
+/// the decimals of the percentage shown. No ties: the OS multiplies a
+/// double by 100 first.
+pub const PERCENTS: [NumberSample; 6] = [
+    n(0, 0, 0),
+    n(125, 3, 1),
+    n(-5, 1, 0),
+    n(1, 0, 0),
+    n(12_345, 3, 1),
+    n(525, 4, 2),
+];
+
+/// The money styles' samples, each shown at its currency's own decimals:
+/// 1234.5 is a tie at none (the yen).
+pub const MONEY: [Fixed; 5] = [
+    Fixed::new(0, 0),
+    Fixed::new(12_345, 1),
+    Fixed::new(-12_345, 1),
+    Fixed::new(1_000_000, 0),
+    Fixed::new(-75, 2),
+];
+
+/// The currencies the money samples are shown in, besides the locale's
+/// own: two decimals, none (JPY) and three (KWD), a symbol of letters
+/// (CHF) and the Indian grouping's own (INR).
+pub const MONEY_CODES: [&str; 7] = ["USD", "EUR", "GBP", "JPY", "CHF", "INR", "KWD"];
+
+/// A proleptic Gregorian date and time of day, read in UTC.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Civil {
+    /// The year.
+    pub year: i32,
+    /// The month, 1 to 12.
+    pub month: u8,
+    /// The day of the month, from 1.
+    pub day: u8,
+    /// The hour, 0 to 23.
+    pub hour: u8,
+    /// The minute.
+    pub minute: u8,
+    /// The second.
+    pub second: u8,
+}
+
+impl Civil {
+    /// Seconds since 1970-01-01 00:00:00 UTC.
+    #[must_use]
+    pub const fn unix_seconds(self) -> i64 {
+        // Days from civil (H. Hinnant): years from March, so a leap day
+        // ends its year.
+        let year = self.year as i64 - (self.month <= 2) as i64;
+        let era = year.div_euclid(400);
+        let year_of_era = year - era * 400;
+        let month = self.month as i64;
+        let day_of_year =
+            (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + self.day as i64 - 1;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+        let days = era * 146_097 + day_of_era - 719_468;
+        days * 86_400 + self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64
+    }
+}
+
+const fn at(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Civil {
+    Civil {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+    }
+}
+
+/// The dates every date and time form is sampled at: every month, every
+/// weekday, one- and two-digit days and months, mornings and evenings.
+pub const DATES: [Civil; 12] = [
+    at(2026, 1, 15, 9, 5, 7),
+    at(2026, 2, 1, 21, 45, 30),
+    at(2026, 3, 9, 0, 0, 0),
+    at(2026, 4, 21, 12, 0, 59),
+    at(2026, 5, 6, 23, 59, 1),
+    at(2026, 6, 19, 1, 2, 3),
+    at(2026, 7, 4, 13, 14, 15),
+    at(2026, 8, 31, 11, 59, 59),
+    at(2026, 9, 10, 18, 30, 0),
+    at(2026, 10, 3, 6, 7, 8),
+    at(2026, 11, 24, 15, 16, 17),
+    at(2026, 12, 27, 10, 20, 40),
+];
+
+/// A date or time style of the OS's formatters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Style {
+    /// Not shown.
+    None,
+    /// The short style.
+    Short,
+    /// The medium style.
+    Medium,
+    /// The long style.
+    Long,
+    /// The full style.
+    Full,
+}
+
+/// The date and time styles sampled, by form name: the date in each style
+/// with no time, and the time in two with no date.
+pub const DATE_STYLES: [(&str, Style, Style); 6] = [
+    ("date.short", Style::Short, Style::None),
+    ("date.medium", Style::Medium, Style::None),
+    ("date.long", Style::Long, Style::None),
+    ("date.full", Style::Full, Style::None),
+    ("time.short", Style::None, Style::Short),
+    ("time.medium", Style::None, Style::Medium),
+];
+
+/// The templates whose patterns the OS chooses for the locale (`j` is the
+/// locale's own hour, 12- or 24-hour). Their form name is `tpl.<template>`.
+pub const TEMPLATES: [&str; 10] = [
+    "yMd", "yMMMd", "MMMd", "MMMMd", "yMMM", "yMMMM", "EEEMMMd", "EEEE", "jm", "jms",
+];
+
+/// The days from today read as named words where the locale has a name.
+pub const RELATIVE_NAMED: [i8; 5] = [-2, -1, 0, 1, 2];
+
+/// The days from today read as numeric words: 1 to 30 back and forward.
+pub const RELATIVE_DAYS: [i8; 60] = {
+    let mut out = [0_i8; 60];
+    let mut i = 0;
+    while i < 30 {
+        out[i] = -(i as i8) - 1;
+        out[30 + i] = i as i8 + 1;
+        i += 1;
+    }
+    out
+};
+
+/// The interval skeletons whose OS output is read for [`RANGES`].
+pub const RANGE_SKELETONS: [&str; 3] = ["yMMMd", "yMd", "MMMd"];
+
+/// The date ranges read: within one month, one year, and across years.
+pub const RANGES: [(Civil, Civil); 3] = [
+    (at(2026, 1, 15, 12, 0, 0), at(2026, 1, 20, 12, 0, 0)),
+    (at(2026, 1, 15, 12, 0, 0), at(2026, 3, 9, 12, 0, 0)),
+    (at(2025, 12, 27, 12, 0, 0), at(2026, 1, 15, 12, 0, 0)),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sample rule: at most 15 significant digits, and a tie only
+    /// where it is exact in binary.
+    #[test]
+    fn numbers_keep_the_sample_rule() {
+        for s in NUMBERS.iter().chain(&PERCENTS) {
+            let digits = s.value.raw.unsigned_abs().to_string().len();
+            assert!(digits <= 15, "{s:?}");
+        }
+        let money = MONEY
+            .iter()
+            .map(|&value| NumberSample { value, decimals: 0 });
+        for s in NUMBERS.iter().copied().chain(money) {
+            let dropped = s.value.scale.saturating_sub(s.decimals);
+            if dropped == 0 {
+                continue;
+            }
+            let unit = 10_u64.pow(u32::from(dropped));
+            let rest = s.value.raw.unsigned_abs() % unit;
+            if rest * 2 == unit {
+                // A tie: the number itself is exact in binary, a whole
+                // number over a power of two, when 5^scale divides it.
+                let five = 5_u64.pow(u32::from(s.value.scale));
+                assert_eq!(s.value.raw.unsigned_abs() % five, 0, "{s:?}");
+            }
+            assert!(
+                s.value.raw.unsigned_abs() * 2 > unit || s.value.raw == 0,
+                "{s:?} rounds to zero"
+            );
+        }
+    }
+
+    #[test]
+    fn unix_seconds_match_known_days() {
+        assert_eq!(at(1970, 1, 1, 0, 0, 0).unix_seconds(), 0);
+        assert_eq!(at(2000, 3, 1, 0, 0, 0).unix_seconds(), 951_868_800);
+        assert_eq!(at(2026, 1, 15, 0, 0, 0).unix_seconds(), 1_768_435_200);
+        assert_eq!(at(1969, 12, 31, 23, 59, 59).unix_seconds(), -1);
+        assert_eq!(at(2024, 2, 29, 0, 0, 1).unix_seconds(), 1_709_164_801);
+        // The dates cover every weekday (1970-01-01 was a Thursday).
+        let mut weekdays: Vec<i64> = DATES
+            .iter()
+            .map(|d| (d.unix_seconds().div_euclid(86_400) + 4).rem_euclid(7))
+            .collect();
+        weekdays.sort_unstable();
+        weekdays.dedup();
+        assert_eq!(weekdays, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn relative_days_run_one_to_thirty_both_ways() {
+        assert_eq!(RELATIVE_DAYS[0], -1);
+        assert_eq!(RELATIVE_DAYS[29], -30);
+        assert_eq!(RELATIVE_DAYS[30], 1);
+        assert_eq!(RELATIVE_DAYS[59], 30);
+    }
+}

@@ -189,6 +189,7 @@ const HOST_DIRECT: &[&str] = &[
     "arboard",
     "block2",
     "kui-frame",
+    "kui-locale",
     "kui-types",
     "objc2",
     "objc2-app-kit",

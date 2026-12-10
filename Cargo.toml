@@ -110,6 +110,21 @@ objc2-foundation-03 = { package = "objc2-foundation", version = "0.3.2", default
     # `app/services/open_url.rs`): the parsed URL and the open's error.
     "NSError",
     "NSURL",
+    # The locale's raw facts (kui-host `app/locale_source.rs`, roadmap
+    # 1.9): the locale, its number, date, relative-day and interval
+    # formatters, the Gregorian calendar, UTC, the character sets currency
+    # spacing reads, and a decimal number for the capture's exactness probe.
+    # Features only: no new package (NSCalendar's bitflags is in already).
+    "NSCalendar",
+    "NSCharacterSet",
+    "NSDateFormatter",
+    "NSDateIntervalFormatter",
+    "NSDecimalNumber",
+    "NSFormatter",
+    "NSLocale",
+    "NSNumberFormatter",
+    "NSRelativeDateTimeFormatter",
+    "NSTimeZone",
 ] }
 objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-features = false, features = [
     "std",
@@ -196,6 +211,9 @@ objc2-core-foundation-03 = { package = "objc2-core-foundation", version = "0.3.2
     "CFDictionary",
     "CFNumber",
     "CFString",
+    # A currency's default decimals by the OS's data (kui-host
+    # `app/locale_source.rs`).
+    "CFNumberFormatter",
 ] }
 # K7a (S-05): `CGDisplayIsBuiltin`, a safe binding in this version. The
 # package is already in Cargo.lock (wgpu-hal, arboard); the `libc` feature
