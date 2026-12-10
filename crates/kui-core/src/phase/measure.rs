@@ -1439,11 +1439,33 @@ mod growth_tests {
         }
     }
 
+    /// A [`Tile`] whose Measure reads one cell when wide and another when
+    /// narrow, so a crossing moves every tile's read to a source no tile
+    /// read before.
+    struct Switch(StateId<Cells>);
+
+    impl Body for Switch {
+        fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+            let _ = cx.constraints();
+        }
+
+        fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let c = cx.constraints();
+            let narrow = usize::from(c.max.width < 700.0);
+            let extra = *rd.local(&rd.state(self.0).reads[narrow]);
+            c.constrain(Size::new(c.max.width, 4.0 + extra as f32))
+        }
+
+        fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+            cx.request_props();
+        }
+    }
+
     /// The length and capacity of each list kui-core reserves for a
     /// frame's growth (F-519's, F-742's and F-746's), after a frame and its
     /// re-test: Layout's seven, the refit list, the Props asks, the lanes'
-    /// eight work lists (from [`WORK`]), the painter's three and the phase
-    /// queue's order.
+    /// eight work lists (from [`WORK`]), the painter's three, the phase
+    /// queue's order and the read edges' two arenas (from [`ARENAS`]).
     fn lists(phases: &Phases) -> Lists {
         let layout = &phases.layout;
         let asks = &phases.tree.paint.scratch.props_asks;
@@ -1461,6 +1483,7 @@ mod growth_tests {
         lists.extend(phases.tree.work.room());
         lists.extend(phases.tree.paint.room());
         lists.push(phases.queue.room());
+        lists.extend(phases.edges.arena_room());
         lists
     }
 
@@ -1470,6 +1493,11 @@ mod growth_tests {
     /// Where the lanes' work lists start in [`lists`].
     const WORK: usize = 9;
 
+    /// Where the read edges' arenas start in [`lists`]: they hold reads,
+    /// not nodes, so they grow as the tiles first read and are not
+    /// reserved with the window.
+    const ARENAS: usize = WORK + 12;
+
     /// The lists that hold at most one entry a node a frame: room for every
     /// slot is room enough (the deferred lists, their tails, the refit list
     /// and the Props asks are capped or sized otherwise).
@@ -1477,10 +1505,16 @@ mod growth_tests {
         list < 4 || (WORK..WORK + 11).contains(&list)
     }
 
-    /// A column of 64 tiles mounted one a frame, in a window that declares
-    /// `nodes` nodes: the lists when made, after the mounts, and after
-    /// each of four rounds of a resize, a crossing and a resize back.
-    fn gradual(nodes: usize) -> (Phases, Lists, Lists, Vec<Vec<Lists>>) {
+    /// A column of 64 tiles (`tile` makes each) mounted one a frame, in a
+    /// window that declares `nodes` nodes: the lists when made, after the
+    /// mounts, and after each of four rounds of a resize, a crossing and a
+    /// resize back. Every list keeps its capacity from the mounts on, and
+    /// its length round to round; an arena's length from the second round,
+    /// as the first crossing may take room in it once.
+    fn gradual<B: Body>(
+        nodes: usize,
+        tile: impl Fn(StateId<Cells>) -> B,
+    ) -> (Phases, Lists, Lists, Vec<Vec<Lists>>) {
         let config = Config {
             nodes,
             ..Config::default()
@@ -1502,7 +1536,7 @@ mod growth_tests {
                 let mut lease = phases.lease();
                 let root = lease.root();
                 lease
-                    .mount(Some(root), At::End, spec, Tile(cells))
+                    .mount(Some(root), At::End, spec, tile(cells))
                     .expect("a tile");
             }
             phases.frame(false, &mut delta);
@@ -1530,9 +1564,16 @@ mod growth_tests {
                 for (list, (&(len, capacity), &(_, held))) in lists.iter().zip(&grown).enumerate() {
                     assert_eq!(capacity, held, "round {round}, step {step}, list {list}");
                     assert!(len <= capacity);
+                    let arena = list >= ARENAS;
+                    if round > 0 || !arena {
+                        let first = rounds[usize::from(arena)][step][list].0;
+                        assert_eq!(
+                            len, first,
+                            "round {round}, step {step}, list {list}'s length"
+                        );
+                    }
                 }
             }
-            assert_eq!(steps, &rounds[0], "round {round}'s lengths");
         }
         // The first resize listed every tile.
         assert_eq!(rounds[0][0][0].0, 65, "touched: the tiles and the column");
@@ -1547,13 +1588,14 @@ mod growth_tests {
     /// allocation count could not see. No pointer is in the window. The
     /// lanes' work lists are among them (F-746): before, such a window grew
     /// them on its first resize, a node at a time having listed only a few.
+    /// So are the read edges' arenas, which the adds grew.
     #[test]
     fn the_frame_lists_are_reserved_and_hold_steady() {
-        let (_, reserved, grown, _) = gradual(256);
+        let (_, reserved, grown, _) = gradual(256, Tile);
         for (list, (_, capacity)) in reserved.iter().enumerate() {
             let room = match list {
                 5 => 4 * 256,
-                7 => continue,
+                7 | ARENAS.. => continue,
                 8 => crate::paint::props_asks(256),
                 _ => 256,
             };
@@ -1564,7 +1606,7 @@ mod growth_tests {
         // room that follows the leaves instead fails.
         assert_eq!(grown[7].1, 128, "refits: {:?}", grown[7]);
         for (list, (&(_, capacity), &(_, held))) in reserved.iter().zip(&grown).enumerate() {
-            if list != 7 {
+            if list != 7 && list < ARENAS {
                 assert_eq!(
                     capacity, held,
                     "list {list}: the adds grew no reserved list"
@@ -1580,7 +1622,7 @@ mod growth_tests {
     /// list that holds a node a frame past the declared count.
     #[test]
     fn a_window_past_its_declared_nodes_fits_its_lists_as_it_mounts() {
-        let (phases, reserved, grown, _) = gradual(16);
+        let (phases, reserved, grown, _) = gradual(16, Tile);
         let slots = phases.tree.table.slots() as usize;
         assert!(slots > 64, "{slots} slots");
         for (list, (&(_, made), &(_, capacity))) in reserved.iter().zip(&grown).enumerate() {
@@ -1601,6 +1643,24 @@ mod growth_tests {
             grown[WORK + 11].1 >= crate::paint::props_asks(slots),
             "order: {:?}",
             grown[WORK + 11]
+        );
+    }
+
+    /// A crossing that moves every tile's read to a source no tile read
+    /// before grows the new source's reverse span through its classes while
+    /// the old source's span is still held, so it needs a span of a class
+    /// the free lists lack. The room each mount frame leaves the arenas
+    /// takes it, and neither arena grows (F-746). Before, that first
+    /// crossing grew the reverse arena.
+    #[test]
+    fn a_crossing_that_moves_every_read_grows_no_edge_arena() {
+        let (_, _, grown, rounds) = gradual(256, Switch);
+        let rev = ARENAS + 1;
+        let (held, room) = grown[rev];
+        let crossed = rounds[0][1][rev].0;
+        assert!(
+            crossed > held,
+            "the crossing took new spans: {held} -> {crossed} entries in {room}"
         );
     }
 }

@@ -29,9 +29,16 @@
 //! the free heads through their first lane, so giving a span or a head
 //! back, or taking a free one, never allocates: an arena takes room only
 //! where it grows, and the heads only where a head is made.
+//! A frame that mounts allocates anyway, and at its end the arenas get
+//! room for as many entries again as they hold, and the heads room for
+//! every node ([`Edges::fit`], F-746): a later frame whose reads change (a
+//! crossing that reads a source no reader read before, whose list grows a
+//! new span while its old readers still hold theirs) takes that room and
+//! allocates nothing, unless it needs more than the arena already holds.
 //! The per-source columns are sized for a state's ids when the state is
 //! inserted ([`Edges::reserve`]), in a lease, and for the cells' ids from
-//! the start, so a frame's first read of a source grows no column.
+//! the start, so a frame's first read of a source grows no column; so is
+//! the push-down's work list, for its memos.
 //!
 //! **Commit.** A reader's call compares each read with its previous list
 //! at a cursor ([`super::Rd`]); the commit keeps the matched prefix,
@@ -46,7 +53,9 @@
 //! pruning entries whose reader is unmounted (the safety net), and
 //! rewrites its summary: the lanes that read it, with an overlay node's
 //! Paint and Props in bits of their own. A summary may hold a stale lane
-//! until the next walk rewrites it; it never lacks one.
+//! until the next walk rewrites it; it never lacks one. A source whose
+//! last reader leaves has none: its span goes back and its summary is
+//! cleared at once, so a change to it wakes no lane.
 //!
 //! **Freed sources.** A removed state's locals' and memos' ids are freed
 //! with their edges ([`Edges::free_source`], F-370): the reverse list goes,
@@ -357,7 +366,8 @@ pub(crate) struct Edges {
     memos: Vec<MemoSpan>,
     /// Each source's memo slot index, or `NONE`.
     memo_of: Vec<u32>,
-    /// The push-down's work list.
+    /// The push-down's work list: memos whose summaries gained bits, each
+    /// listed once a push-down unless two paths bring it different bits.
     push: Vec<(u32, u8)>,
     #[cfg(feature = "mutants")]
     mutant: Option<EdgeMutant>,
@@ -519,12 +529,17 @@ impl Edges {
             let span = self.memos[at].fwd;
             for n in 0..span.len {
                 let input = self.fwd.items[(span.start + n) as usize].src;
+                let memo = self.is_memo(input);
                 let summary = &mut self.summary[input as usize];
                 let gained = bits & !*summary;
                 if gained != 0 {
                     *summary |= gained;
                     written += 1;
-                    stack.push((input, gained));
+                    // Only a memo has reads to push down: a plain source
+                    // ends here, so the list holds memos only.
+                    if memo {
+                        stack.push((input, gained));
+                    }
                 }
             }
         }
@@ -561,7 +576,8 @@ impl Edges {
     /// Swap-remove `src`'s reverse entry at `at`. The moved entry's back
     /// pointer is fixed when its reader is there and names `src` there; an
     /// entry whose reader is gone is removed too. A span left empty goes
-    /// back to its free list, for the next source's first reader.
+    /// back to its free list, for the next source's first reader, and the
+    /// source's summary is cleared: no lane reads it.
     fn take_rev(&mut self, table: &NodeTable, src: u32, at: u32) {
         let mut span = self.revs[src as usize];
         let mut moved = self.rev.swap_remove(&mut span, at);
@@ -584,6 +600,7 @@ impl Edges {
         }
         if span.len == 0 {
             self.rev.release(&mut span);
+            self.summary[src as usize] = 0;
         }
         self.revs[src as usize] = span;
     }
@@ -603,9 +620,11 @@ impl Edges {
     }
 
     /// Size the per-source columns for every source id below `sources`,
-    /// and the memo spans for every memo slot below `memo_slots`: a
-    /// state's insert calls it, in a lease, so a frame that reads one of
-    /// the state's ids first grows no column.
+    /// and the memo spans and the push-down's work list for every memo
+    /// slot below `memo_slots`: a state's insert calls it, in a lease, so a
+    /// frame that reads one of the state's ids first grows no column, and
+    /// a frame whose reader first reads a memo with more memo inputs than
+    /// any before grows no work list.
     pub(crate) fn reserve(&mut self, sources: u32, memo_slots: u32) {
         if self.revs.len() < sources as usize {
             self.grow_sources(sources as usize);
@@ -613,6 +632,34 @@ impl Edges {
         if self.memos.len() < memo_slots as usize {
             self.grow_memos(memo_slots as usize);
         }
+        let memos = memo_slots as usize;
+        self.push.reserve(memos.saturating_sub(self.push.len()));
+    }
+
+    /// The end of a frame that mounted (F-746): room in each arena for as
+    /// many entries again as it holds, and heads for `slots` nodes. A frame
+    /// whose reads change moves a list to a span of its new class before
+    /// its old readers give theirs back, so it may need new spans while
+    /// the free lists hold none of that class; this room takes them. A
+    /// reserve that grows an arena doubles it.
+    pub(crate) fn fit(&mut self, slots: usize) {
+        let fwd = self.fwd.items.len();
+        self.fwd.items.reserve(fwd);
+        let rev = self.rev.items.len();
+        self.rev.items.reserve(rev);
+        self.heads.reserve(slots.saturating_sub(self.heads.len()));
+        self.head_of
+            .reserve(slots.saturating_sub(self.head_of.len()));
+    }
+
+    /// Each arena's length and capacity, forward then reverse (F-746's
+    /// growth test).
+    #[cfg(test)]
+    pub(crate) fn arena_room(&self) -> [(usize, usize); 2] {
+        [
+            (self.fwd.items.len(), self.fwd.items.capacity()),
+            (self.rev.items.len(), self.rev.items.capacity()),
+        ]
     }
 
     fn ensure_source(&mut self, src: u32) {

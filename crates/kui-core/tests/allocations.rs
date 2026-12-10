@@ -853,7 +853,9 @@ fn scrolled_list(fixed: bool) -> u64 {
 /// jumping. The read edges' arenas take the room the rows that left gave
 /// back, so the edges add no allocation to a scroll. What both lists
 /// still allocate is the rows' mounts (each row's body box), which is
-/// not the edges'.
+/// not the edges': exactly one a row mounted, so any other growth shows.
+/// The test guards the edges' arenas, through the allocations they make;
+/// the edges' own tests read the arenas' lengths.
 #[test]
 fn a_scrolled_lists_new_reads_allocate_no_more_than_one_value_read() {
     let per_row = scrolled_list(false);
@@ -862,6 +864,9 @@ fn a_scrolled_lists_new_reads_allocate_no_more_than_one_value_read() {
         per_row, fixed,
         "a scroll over rows reading new values allocates as one over a fixed value"
     );
+    // Four passes of 24 steps of 4 rows and two jumps of a list's rows.
+    let mounted = 4 * (24 * 4 + 2 * LIST_ROWS);
+    assert_eq!(per_row, mounted, "one body box a row mounted");
 }
 
 /// The control: after the same warm-up, rows of another shape (each also
