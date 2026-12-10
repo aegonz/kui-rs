@@ -129,6 +129,9 @@ fn slice_minimum(file: &mut (impl Read + Seek), offset: u64) -> Result<MacosVers
     let commands = read_at(file, offset + HEADER_64, size as usize)?;
     let mut at = 0usize;
     let mut old_form = None;
+    // Another platform's LC_BUILD_VERSION (a zippered binary may list more
+    // than one): kept walking past, named only when no macOS one follows.
+    let mut other_platform = None;
     for _ in 0..count {
         let (Some(cmd), Some(cmd_size)) = (
             commands
@@ -147,15 +150,12 @@ fn slice_minimum(file: &mut (impl Read + Seek), offset: u64) -> Result<MacosVers
         match cmd {
             LC_BUILD_VERSION if body.len() >= 16 => {
                 let platform = u32::from_le_bytes(word(body, 8));
-                if platform != PLATFORM_MACOS {
-                    return Err(format!(
-                        "built for platform {platform} in LC_BUILD_VERSION, not macOS \
-                         ({PLATFORM_MACOS})"
-                    ));
+                if platform == PLATFORM_MACOS {
+                    return Ok(MacosVersion::from_packed(u32::from_le_bytes(word(
+                        body, 12,
+                    ))));
                 }
-                return Ok(MacosVersion::from_packed(u32::from_le_bytes(word(
-                    body, 12,
-                ))));
+                other_platform.get_or_insert(platform);
             }
             LC_VERSION_MIN_MACOSX if body.len() >= 12 => {
                 old_form = Some(MacosVersion::from_packed(u32::from_le_bytes(word(body, 8))));
@@ -163,6 +163,11 @@ fn slice_minimum(file: &mut (impl Read + Seek), offset: u64) -> Result<MacosVers
             _ => {}
         }
         at += cmd_size;
+    }
+    if let Some(platform) = other_platform {
+        return Err(format!(
+            "built for platform {platform} in LC_BUILD_VERSION, not macOS ({PLATFORM_MACOS})"
+        ));
     }
     old_form.ok_or_else(|| {
         "no LC_BUILD_VERSION or LC_VERSION_MIN_MACOSX load command: no minimum macOS".to_owned()
@@ -274,6 +279,15 @@ mod tests {
         assert_eq!(
             read(&image(&[
                 version_min(0x000a_0d00),
+                build_version(1, 0x000f_0000)
+            ])),
+            Ok(V15)
+        );
+        // Another platform's LC_BUILD_VERSION ahead of macOS's (a
+        // zippered binary's order may vary): the macOS one is read.
+        assert_eq!(
+            read(&image(&[
+                build_version(6, 0x0011_0000),
                 build_version(1, 0x000f_0000)
             ])),
             Ok(V15)

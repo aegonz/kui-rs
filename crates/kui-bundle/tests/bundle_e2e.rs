@@ -6,9 +6,10 @@
 //!   one small cargo build, `codesign` and `plutil`, a few seconds; and one
 //!   `--run` of the probe in the test's own process tree (no LaunchServices).
 //! - `the_minimum_macos_is_the_binarys_own` runs by default too: the probe
-//!   built at deployment targets 15.0 and 13.0, in a folder outside KUI's
-//!   tree (the workspace's `.cargo/config.toml` forces 14.0 on any build
-//!   run from inside it).
+//!   built at deployment targets 15.0 and 13.0, then 14.0 in the 13.0
+//!   build's folder (refused as reused, `cargo clean -p`, built again), in
+//!   a folder outside KUI's tree (the workspace's `.cargo/config.toml`
+//!   forces 14.0 on any build run from inside it).
 //! - `the_launch_modes_work_for_a_headless_probe` is ignored: it launches a
 //!   process through LaunchServices (no window: the probe never starts
 //!   AppKit) and holds a display assertion with `caffeinate -d`, which no
@@ -80,25 +81,62 @@ fn bundle_path(output: &Output) -> PathBuf {
     PathBuf::from(stdout.lines().next().expect("a path on stdout"))
 }
 
+/// The bundles in `dir`'s target folders: `target`, and each
+/// `target-<name>` a test builds into, every profile's.
+fn bundles_in(dir: &Path) -> Vec<PathBuf> {
+    let mut apps = Vec::new();
+    let Ok(folders) = fs::read_dir(dir) else {
+        return apps;
+    };
+    for folder in folders.flatten() {
+        if !folder.file_name().to_string_lossy().starts_with("target") {
+            continue;
+        }
+        for profile in ["debug", "release"] {
+            let Ok(entries) = fs::read_dir(folder.path().join(profile).join("bundle")) else {
+                continue;
+            };
+            apps.extend(entries.flatten().map(|app| app.path()));
+        }
+    }
+    apps.sort();
+    apps
+}
+
+fn unregister(app: &Path) -> std::io::Result<Output> {
+    Command::new(kui_bundle::bundle::LSREGISTER)
+        .arg("-u")
+        .arg(app)
+        .output()
+}
+
 /// Takes the bundles the tool registered with LaunchServices (each run
 /// registers its bundle, `lsregister -f`) out of its database again, so the
 /// probe's scheme is not left claimed; then removes the probe crate.
 fn clean_up(dir: &Path) {
-    for profile in ["debug", "release"] {
-        let folder = dir.join("target").join(profile).join("bundle");
-        let Ok(entries) = fs::read_dir(&folder) else {
-            continue;
-        };
-        for app in entries.flatten() {
-            let unregistered = Command::new(kui_bundle::bundle::LSREGISTER)
-                .arg("-u")
-                .arg(app.path())
-                .output()
-                .expect("run lsregister");
-            assert!(unregistered.status.success(), "{unregistered:?}");
-        }
+    for app in bundles_in(dir) {
+        let unregistered = unregister(&app).expect("run lsregister");
+        assert!(unregistered.status.success(), "{unregistered:?}");
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// A probe crate's folder, cleaned up ([`clean_up`]) when dropped, also
+/// when a test fails part way (then without asserting: a second panic
+/// would abort the test binary).
+struct ProbeDir(PathBuf);
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for app in bundles_in(&self.0) {
+                let _ = unregister(&app);
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        } else {
+            clean_up(&self.0);
+        }
+    }
 }
 
 /// The CDHash the tool printed after signing, checked against the one
@@ -284,28 +322,35 @@ fn a_headless_crate_bundles_signs_and_checks() {
 /// floor, it is refused with the fix. The probe lives outside KUI's tree
 /// and the tool runs there: inside it, the workspace's config would force
 /// 14.0. Each target gets its own target folder, so the second build is
-/// not the first one's output.
+/// not the first one's output. Then 14.0 in the 13.0 build's folder: cargo
+/// reuses that build (nothing in the probe's graph reads the variable), so
+/// the refusal names `cargo clean -p`, after which the build is at 14.0.
+/// The folder's bundles, `target-15.0`'s too, leave LaunchServices at the
+/// end, or when the test fails part way ([`ProbeDir`]).
 #[test]
 fn the_minimum_macos_is_the_binarys_own() {
-    let dir = std::env::temp_dir().join(format!("kui-bundle-minos-{}", std::process::id()));
+    let probe =
+        ProbeDir(std::env::temp_dir().join(format!("kui-bundle-minos-{}", std::process::id())));
+    let dir = &probe.0;
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let workspace = fs::canonicalize(workspace).unwrap();
-    probe_crate(&dir);
+    probe_crate(dir);
     assert!(
-        !fs::canonicalize(&dir).unwrap().starts_with(&workspace),
+        !fs::canonicalize(dir).unwrap().starts_with(&workspace),
         "{} is inside KUI's tree",
         dir.display()
     );
-    let at = |target: &str| {
+    let in_folder = |target: &str, folder: &str| {
         Command::new(env!("CARGO_BIN_EXE_cargo-kui-bundle"))
             .arg("--manifest-path")
             .arg(dir.join("Cargo.toml"))
-            .env("CARGO_TARGET_DIR", dir.join(format!("target-{target}")))
+            .env("CARGO_TARGET_DIR", dir.join(folder))
             .env("MACOSX_DEPLOYMENT_TARGET", target)
-            .current_dir(&dir)
+            .current_dir(dir)
             .output()
             .expect("run kui-bundle")
     };
+    let at = |target: &str| in_folder(target, &format!("target-{target}"));
     let app = bundle_path(&at("15.0"));
     assert_eq!(
         plist_value(&app.join("Contents/Info.plist"), "LSMinimumSystemVersion"),
@@ -329,14 +374,56 @@ fn the_minimum_macos_is_the_binarys_own() {
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
         stderr.contains("is built to run on macOS 13.0 and later, below KUI's floor, 14.0")
-            && stderr.contains("MACOSX_DEPLOYMENT_TARGET=14.0 or higher"),
+            && stderr.contains("MACOSX_DEPLOYMENT_TARGET=14.0 or higher")
+            && !stderr.contains("cargo reused"),
         "{stderr}"
     );
     assert!(
         !dir.join("target-13.0/debug/bundle").exists(),
         "a refused bundle was laid out"
     );
-    fs::remove_dir_all(&dir).unwrap();
+
+    let again = in_folder("14.0", "target-13.0");
+    // rustc 1.96 tracks MACOSX_DEPLOYMENT_TARGET only for crates that read
+    // it (objc2), so cargo reuses the probe's 13.0 build. Should a later
+    // toolchain relink it, the run passes at 14.0 and the reuse case cannot
+    // be shown here.
+    let floor = if again.status.success() {
+        bundle_path(&again)
+    } else {
+        let stderr = String::from_utf8_lossy(&again.stderr);
+        assert!(
+            stderr.contains("is built to run on macOS 13.0 and later, below KUI's floor")
+                && stderr.contains("cargo reused an earlier build of it")
+                && stderr.contains("`cargo clean -p kui-bundle-probe`"),
+            "{stderr}"
+        );
+        let cleaned = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args(["clean", "-p", "kui-bundle-probe", "--manifest-path"])
+            .arg(dir.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", dir.join("target-13.0"))
+            .current_dir(dir)
+            .output()
+            .expect("run cargo clean");
+        assert!(cleaned.status.success(), "{cleaned:?}");
+        bundle_path(&in_folder("14.0", "target-13.0"))
+    };
+    assert_eq!(
+        plist_value(&floor.join("Contents/Info.plist"), "LSMinimumSystemVersion"),
+        "14.0"
+    );
+    // Both registered bundles are found for the clean-up, the one outside
+    // `target` too.
+    let apps = bundles_in(dir);
+    for folder in ["target-15.0", "target-13.0"] {
+        let bundle = Path::new(folder)
+            .join("debug/bundle")
+            .join(format!("{NAME}.app"));
+        assert!(
+            apps.iter().any(|app| app.ends_with(&bundle)),
+            "{bundle:?} not in {apps:?}"
+        );
+    }
 }
 
 /// `--run` runs the inner executable here, its output on the tool's stdout

@@ -51,7 +51,8 @@ pub fn run(args: &[String]) -> Result<(), Error> {
         eprintln!(
             "kui-bundle: {} ({}): the Info.plist its metadata resolves to; nothing built \
              (LSMinimumSystemVersion is KUI's floor here: a build writes its binary's own \
-             minimum when that is higher)",
+             minimum when that is higher, and refuses a binary built below the floor: set \
+             MACOSX_DEPLOYMENT_TARGET)",
             facts.name, facts.id
         );
         print!("{}", template::info_plist(&facts));

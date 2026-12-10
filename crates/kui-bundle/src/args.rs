@@ -26,7 +26,9 @@ Options:
       --sign <identity>      codesign identity (default: -, ad hoc)
       --check                print the Info.plist the metadata resolves to and
                              build nothing (LSMinimumSystemVersion: KUI's floor;
-                             a build writes its binary's own when higher)
+                             a build writes its binary's own when higher, and
+                             refuses one built below the floor: set
+                             MACOSX_DEPLOYMENT_TARGET)
   -h, --help                 print this text
 
 Launching (optional, after the bundle is signed, checked and registered):
