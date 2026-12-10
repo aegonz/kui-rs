@@ -230,11 +230,13 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
     }
 
     /// Navigation keys consumed while this table holds keyboard focus.
-    /// With any, a pointer press on the table takes the focus
-    /// ([`NodeFlags::CLICK_FOCUS`]), from a focused entry field too. The
-    /// default [`NavKeys::NONE`] is not focusable: a click never focuses
-    /// it, and clears a focused entry field's focus as a click on empty
-    /// space does ([`NodeFlags::BLUR_OUTSIDE`]).
+    /// With any, a pointer press of any button on the table takes the
+    /// focus ([`NodeFlags::CLICK_FOCUS`]), from a focused entry field too
+    /// (a secondary click on plain space keeps the field's focus; one on
+    /// the table does not). The default [`NavKeys::NONE`] is not
+    /// focusable: a click never focuses it, and a primary click clears a
+    /// focused entry field's focus as one on empty space does
+    /// ([`NodeFlags::BLUR_OUTSIDE`]).
     #[must_use]
     pub const fn keys(mut self, keys: NavKeys) -> Self {
         self.keys = keys;
@@ -890,7 +892,7 @@ impl<S: State> Body for TableHeadBody<S> {
             look.paint(role_token(Role::HeadBg)),
         );
 
-        // TableHead part's scrolled shadow strip, read & drawn only while
+        // TABLE_HEAD part's scrolled shadow strip, read & drawn only while
         // vertically scrolled (`at_start[1] == false`).
         let at_start = *rd.local(&rd.field(head.table).scroll_ref().at_start()[1]);
         if !at_start {
@@ -2110,7 +2112,7 @@ where
             }
         }
 
-        // Stale row leading edge mark: read RowMark(Warning) only while Stale
+        // Stale row leading edge mark: read ROW_MARK(Warning) only while Stale
         // so live/plain rows read zero recipes (MT-D3 §3.8, §3.11).
         if row_ink.level == Level::Stale {
             let recipe = look.recipe(rd, Part::ROW_MARK, Finish::Warning);
@@ -2160,7 +2162,7 @@ where
             );
         }
 
-        // Flat ink-only action labels on live non-blank rows (zero MicroKey
+        // Flat ink-only action labels on live non-blank rows (zero MICRO_KEY
         // recipes or shadows on non-hovered ticking slots; Hover draws the
         // recipes beneath these labels on the hovered row).
         if row_ink.level != Level::Blank && !tracks.actions_slice().is_empty() {

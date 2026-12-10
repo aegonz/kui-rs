@@ -967,7 +967,7 @@ fn figure_overflow_draws_mark_never_ellipsis_and_text_ellipsizes() {
     );
 }
 
-/// MT-12 test 6: the header never paints on ticks, and paints `TableHead`'s
+/// MT-12 test 6: the header never paints on ticks, and paints `TABLE_HEAD`'s
 /// shadow strictly once per crossing of scroll offset 0.
 #[test]
 fn header_does_not_paint_on_tick_and_paints_only_on_at_start_crossing() {
@@ -981,7 +981,7 @@ fn header_does_not_paint_on_tick_and_paints_only_on_at_start_crossing() {
     );
     let head = nodes_of::<TableHeadBody<Shelf>>(&phases)[0];
 
-    // At offset 0: Head draws only its flat HeadBg quad (1 quad, no TableHead shadow).
+    // At offset 0: Head draws only its flat HeadBg quad (1 quad, no TABLE_HEAD shadow).
     delta.reset();
     phases.replay(&mut delta);
     assert_eq!(segment_quads(&delta, head).len(), 1);
@@ -1029,7 +1029,7 @@ fn header_does_not_paint_on_tick_and_paints_only_on_at_start_crossing() {
         (v.lane(PAINT), head_painted)
     };
 
-    // Scroll down leaving 0 (0 -> 40): Head paints ONCE to show TableHead shadow (2 quads).
+    // Scroll down leaving 0 (0 -> 40): Head paints ONCE to show TABLE_HEAD shadow (2 quads).
     let (paints, head_painted) = wheel(&mut phases, -40.0, &mut delta);
     assert_eq!((paints, head_painted), (1, true));
     delta.reset();
@@ -1037,7 +1037,7 @@ fn header_does_not_paint_on_tick_and_paints_only_on_at_start_crossing() {
     assert_eq!(
         segment_quads(&delta, head).len(),
         2,
-        "scrolled Head must draw HeadBg + TableHead shadow"
+        "scrolled Head must draw HeadBg + TABLE_HEAD shadow"
     );
 
     // Scroll further down (40 -> 80 -> 120): 0 Paint on Head and 0 Paint overall!
@@ -1046,7 +1046,7 @@ fn header_does_not_paint_on_tick_and_paints_only_on_at_start_crossing() {
         assert_eq!((paints, head_painted), (0, false));
     }
 
-    // Scroll back to 0 (120 -> 0): Head paints ONCE and drops TableHead shadow (1 quad).
+    // Scroll back to 0 (120 -> 0): Head paints ONCE and drops TABLE_HEAD shadow (1 quad).
     let (paints, head_painted) = wheel(&mut phases, 200.0, &mut delta);
     assert_eq!((paints, head_painted), (1, true));
     delta.reset();
@@ -1054,7 +1054,7 @@ fn header_does_not_paint_on_tick_and_paints_only_on_at_start_crossing() {
     assert_eq!(
         segment_quads(&delta, head).len(),
         1,
-        "at-start Head must drop TableHead shadow"
+        "at-start Head must drop TABLE_HEAD shadow"
     );
 }
 
@@ -1346,7 +1346,7 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
             "blank row must keep Accent head cell and draw MutedDim dashes for row columns"
         );
 
-        // Stale row's RowMark(Finish::Warning) quad matches probe recipe byte-exact!
+        // Stale row's ROW_MARK(Finish::Warning) quad matches probe recipe byte-exact!
         let stale_quads = segment_quads(&delta, slots[3]);
         assert_eq!(stale_quads.len(), 1);
         let stale_y = phases.rect(slots[3]).expect("slot 3 rect")[1];
@@ -1365,7 +1365,7 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
         assert_eq!(
             stale_quads.iter().map(quad_fields).collect::<Vec<_>>(),
             want_stale.iter().map(quad_fields).collect::<Vec<_>>(),
-            "stale RowMark must match probe recipe exact"
+            "stale ROW_MARK must match probe recipe exact"
         );
 
         // Head at offset 0: flat StickyBg only.
@@ -1418,21 +1418,21 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
     let (stale_b, head_scrolled_b) =
         run_probe(Theme::new(SCHEME_B, kui_widgets::probe::PALETTE, &FEEL_B));
 
-    // Positive control: probe_a and probe_b must genuinely differ in RowMark width/paint
-    // and in TableHead shadow paint (so any hardcoded literal fails).
+    // Positive control: probe_a and probe_b must genuinely differ in ROW_MARK width/paint
+    // and in TABLE_HEAD shadow paint (so any hardcoded literal fails).
     assert_ne!(
         stale_a[0].rect[2], stale_b[0].rect[2],
-        "probe_a vs probe_b RowMark width must differ"
+        "probe_a vs probe_b ROW_MARK width must differ"
     );
     assert_ne!(
         stale_a[0].fill(),
         stale_b[0].fill(),
-        "probe_a vs probe_b RowMark fill must differ"
+        "probe_a vs probe_b ROW_MARK fill must differ"
     );
     assert_ne!(
         head_scrolled_a[1].fill(),
         head_scrolled_b[1].fill(),
-        "probe_a vs probe_b TableHead shadow fill must differ"
+        "probe_a vs probe_b TABLE_HEAD shadow fill must differ"
     );
 }
 
