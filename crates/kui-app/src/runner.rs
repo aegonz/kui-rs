@@ -1119,6 +1119,13 @@ const OUTBOX_MAX: usize = 1024;
 /// system's composition and the field apart. While any waits, every event
 /// sent queues behind it, so none overtakes it; past [`OUTBOX_MAX`] waiting,
 /// pointer moves are dropped.
+///
+/// Once the window's loop has ended (the exit, its UI thread's death, or a
+/// thread that never started) its channel is closed, and the app events it
+/// can no longer take are counted and warned of ([`Self::lose`]): one sent
+/// then, those waiting here when a flush finds it closed, and those still
+/// waiting when the outbox drops. (Those still in the channel when its
+/// receiver dropped are counted there: kui-host's `create_window_channel`.)
 struct Outbox {
     events: WindowEventTx,
     /// The events waiting, oldest first. The first to wait was not a pointer
@@ -1130,6 +1137,8 @@ struct Outbox {
     /// More than [`OUTBOX_MAX`] events waited since the outbox was last
     /// empty: the warning for it is logged.
     over: Cell<bool>,
+    /// App events lost to the closed channel ([`Self::lose`]).
+    lost_apps: Cell<u64>,
 }
 
 impl Outbox {
@@ -1139,6 +1148,7 @@ impl Outbox {
             waiting: RefCell::new(VecDeque::new()),
             refusing: Cell::new(false),
             over: Cell::new(false),
+            lost_apps: Cell::new(0),
         }
     }
 
@@ -1174,7 +1184,10 @@ impl Outbox {
                 }
                 kept
             }
-            Err(TrySendError::Closed(_)) => false,
+            Err(TrySendError::Closed(event)) => {
+                self.lose([&event]);
+                false
+            }
         }
     }
 
@@ -1190,7 +1203,10 @@ impl Outbox {
                     waiting.push_front(event);
                     return true;
                 }
-                Err(TrySendError::Closed(_)) => waiting.clear(),
+                Err(TrySendError::Closed(event)) => {
+                    self.lose(std::iter::once(&event).chain(waiting.iter()));
+                    waiting.clear();
+                }
             }
         }
         if waiting.capacity() > OUTBOX_MAX {
@@ -1213,6 +1229,42 @@ impl Outbox {
                  dropped, until the UI thread drains it"
             );
         }
+    }
+
+    /// Count the app events among `events`, which the closed channel will
+    /// never take (a link or files the app does not handle): the outbox's
+    /// first such loss is warned of, later ones logged at debug.
+    fn lose<'a>(&self, events: impl IntoIterator<Item = &'a HostEvent>) {
+        let lost = events
+            .into_iter()
+            .filter(|event| matches!(event, HostEvent::App(_)))
+            .count() as u64;
+        if lost == 0 {
+            return;
+        }
+        let before = self.lost_apps.replace(self.lost_apps.get() + lost);
+        if before == 0 {
+            tracing::warn!(
+                lost,
+                "app events dropped: the window's loop has ended (the exit, or its UI thread \
+                 died or never started); later ones are logged at debug"
+            );
+        } else {
+            tracing::debug!(
+                lost,
+                total = before + lost,
+                "app events dropped: the window's loop has ended"
+            );
+        }
+    }
+}
+
+impl Drop for Outbox {
+    /// The events still waiting go with the outbox: its app events are
+    /// lost ([`Self::lose`]).
+    fn drop(&mut self) {
+        let waiting = std::mem::take(self.waiting.get_mut());
+        self.lose(&waiting);
     }
 }
 
@@ -1587,6 +1639,8 @@ impl App {
         // before its first frame; later ones at the process executor's
         // passes (a full channel keeps them in the outbox). With no handler
         // they are dropped.
+        // A send the closed channel refuses (the loop has ended) is counted
+        // and warned of by the outbox.
         let sink = takes_app_events.then(|| {
             let outbox = Rc::clone(&outbox);
             Box::new(move |event| {
@@ -2696,6 +2750,98 @@ mod tests {
             "the room given back"
         );
         assert!(!outbox.over.get(), "the warning rearmed");
+    }
+
+    fn app_event(n: u32) -> HostEvent {
+        HostEvent::App(kui_host::app::app_events::AppEvent::OpenUrl(format!(
+            "kuiproof://lost/{n}"
+        )))
+    }
+
+    /// The `lost` field of each warning `run` logs on this thread (0 for a
+    /// warning with none).
+    fn lost_warnings(run: impl FnOnce()) -> Vec<u64> {
+        use std::sync::Mutex;
+
+        struct Lost(Arc<Mutex<Vec<u64>>>);
+
+        struct Field(u64);
+
+        impl tracing::field::Visit for Field {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "lost" {
+                    self.0 = value;
+                }
+            }
+
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+
+        impl tracing::Subscriber for Lost {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                *metadata.level() <= tracing::Level::WARN
+            }
+
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut lost = Field(0);
+                event.record(&mut lost);
+                self.0.lock().expect("no panic held it").push(lost.0);
+            }
+
+            fn enter(&self, _: &tracing::span::Id) {}
+
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(Lost(Arc::clone(&warnings)), run);
+        std::mem::take(&mut *warnings.lock().expect("no panic held it"))
+    }
+
+    /// F-753 (1): once the window's loop has ended its channel is closed,
+    /// and every app event it can no longer take is counted, with input
+    /// lost beside it not: one sent then (the sink's send returns false),
+    /// those waiting when a flush finds the channel closed, and those still
+    /// waiting when the outbox drops. The outbox's first loss warns, with
+    /// its count; later ones log at debug.
+    #[test]
+    fn app_events_the_closed_channel_refuses_are_counted() {
+        let (events, rx) = create_window_channel(WakeSlot::new() as Arc<dyn QueueWaker>);
+        let outbox = Outbox::new(events);
+        drop(rx);
+        let warned = lost_warnings(|| {
+            assert!(!outbox.send(app_event(1)), "refused: the loop has ended");
+            assert!(!outbox.send(text(1)));
+            assert!(!outbox.send(app_event(2)));
+        });
+        assert_eq!(outbox.lost_apps.get(), 2, "the app events, not the text");
+        assert_eq!(warned, [1], "the first loss warns, with its count");
+
+        let (events, rx, _) = full_channel();
+        let outbox = Outbox::new(events);
+        for event in [app_event(3), text(2), app_event(4)] {
+            assert!(outbox.send(event), "waits for room");
+        }
+        drop(rx);
+        let warned = lost_warnings(|| assert!(!outbox.flush(), "closed"));
+        assert_eq!(outbox.lost_apps.get(), 2, "both waiting");
+        assert_eq!(warned, [2]);
+
+        let (events, _rx, _) = full_channel();
+        let outbox = Outbox::new(events);
+        for event in [app_event(5), app_event(6), text(3), app_event(7)] {
+            assert!(outbox.send(event), "waits for room");
+        }
+        let warned = lost_warnings(|| drop(outbox));
+        assert_eq!(warned, [3], "still waiting at the outbox's drop");
     }
 
     /// D4: a UI thread that ended in time has dropped its reference, so

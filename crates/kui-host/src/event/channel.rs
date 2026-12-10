@@ -161,6 +161,9 @@ struct BoundedQueueInner<T> {
     /// Woken on every admitted send and on the last sender's drop (the
     /// window channel's `WakeSlot`).
     waker: Option<Arc<dyn QueueWaker>>,
+    /// Shown what the queue still holds as its receiver drops, before it
+    /// drops (the window channel's counts the app events lost).
+    left: fn(&VecDeque<T>),
 }
 
 impl<T> BoundedQueueInner<T> {
@@ -168,6 +171,7 @@ impl<T> BoundedQueueInner<T> {
         capacity: usize,
         coalesce_key: fn(&T) -> Option<QueueCoalesceKey>,
         waker: Option<Arc<dyn QueueWaker>>,
+        left: fn(&VecDeque<T>),
     ) -> Self {
         assert!(capacity > 0, "bounded queue capacity must be non-zero");
         Self {
@@ -177,6 +181,7 @@ impl<T> BoundedQueueInner<T> {
             capacity,
             coalesce_key,
             waker,
+            left,
         }
     }
 }
@@ -306,7 +311,9 @@ impl<T> Drop for BoundedEventReceiver<T> {
     /// command's reply sender, whose caller would then wait for a reply
     /// that never comes. The events are dropped after the lock is released:
     /// an event's drop runs code this queue does not control, such as
-    /// waking the caller that awaits its reply.
+    /// waking the caller that awaits its reply. The queue's `left` sees
+    /// them first. Every event a send admitted is among them or was
+    /// received; every later send is refused as closed.
     fn drop(&mut self) {
         let queued = {
             let mut queue = self
@@ -317,6 +324,7 @@ impl<T> Drop for BoundedEventReceiver<T> {
             self.inner.receiver_alive.store(false, Ordering::Release);
             std::mem::take(&mut *queue)
         };
+        (self.inner.left)(&queued);
         drop(queued);
     }
 }
@@ -360,13 +368,14 @@ impl<T> BoundedEventReceiver<T> {
 }
 
 /// A bounded queue whose admitted sends and last-sender drop also call
-/// `waker`.
+/// `waker`, and whose receiver's drop shows `left` what it still holds.
 fn waking_channel<T>(
     capacity: usize,
     coalesce_key: fn(&T) -> Option<QueueCoalesceKey>,
     waker: Option<Arc<dyn QueueWaker>>,
+    left: fn(&VecDeque<T>),
 ) -> (BoundedEventSender<T>, BoundedEventReceiver<T>) {
-    let inner = Arc::new(BoundedQueueInner::new(capacity, coalesce_key, waker));
+    let inner = Arc::new(BoundedQueueInner::new(capacity, coalesce_key, waker, left));
     (
         BoundedEventSender {
             inner: inner.clone(),
@@ -621,12 +630,36 @@ pub type WindowEventRx = BoundedEventReceiver<WindowEvent>;
 /// Creates a bounded per-window event channel whose admitted sends, and the
 /// drop of its last sender, wake `waker` (the window's `WakeSlot`, which
 /// signals `EVENT`).
+///
+/// The app events still in it when its receiver drops are counted, with a
+/// warning.
 pub fn create_window_channel(waker: Arc<dyn QueueWaker>) -> (WindowEventTx, WindowEventRx) {
     waking_channel(
         WINDOW_EVENT_CHANNEL_CAPACITY,
         window_event_coalesce_key,
         Some(waker),
+        window_events_left,
     )
+}
+
+/// What a window's channel still held as its receiver dropped: the window's
+/// loop ended (its close or the app's quit, its UI thread's death, or a
+/// loop dropped unrun when its thread could not start). The app events
+/// among them were never handled (a link, files to open), so they are
+/// counted, with a warning; the rest mean nothing once the loop has ended.
+/// An app event sent after this is refused as closed, and the sender counts
+/// it (kui-app's runner).
+fn window_events_left(queued: &VecDeque<WindowEvent>) {
+    let lost = queued
+        .iter()
+        .filter(|event| matches!(event, WindowEvent::App(_)))
+        .count();
+    if lost > 0 {
+        tracing::warn!(
+            lost,
+            "app events still in the window's channel when its loop ended: dropped, unhandled"
+        );
+    }
 }
 
 fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
@@ -710,8 +743,11 @@ mod tests {
         capacity: usize,
         coalesce_key: fn(&T) -> Option<QueueCoalesceKey>,
     ) -> (BoundedEventSender<T>, BoundedEventReceiver<T>) {
-        waking_channel(capacity, coalesce_key, None)
+        waking_channel(capacity, coalesce_key, None, left_alone)
     }
+
+    /// A queue's `left` that looks at nothing.
+    fn left_alone<T>(_: &VecDeque<T>) {}
 
     fn no_coalescing<T>(_event: &T) -> Option<QueueCoalesceKey> {
         None
@@ -1016,6 +1052,7 @@ mod tests {
             2,
             window_event_coalesce_key,
             Some(Arc::clone(&waker) as Arc<dyn QueueWaker>),
+            left_alone,
         );
         let woken = || waker.0.load(Ordering::SeqCst);
         tx.send(WindowEvent::RedrawRequested).expect("admitted");
@@ -1035,6 +1072,7 @@ mod tests {
             1,
             no_coalescing,
             Some(Arc::clone(&waker) as Arc<dyn QueueWaker>),
+            left_alone,
         );
         let woken = || waker.0.load(Ordering::SeqCst);
         tx.send(WindowEvent::RedrawRequested).expect("admitted");
@@ -1050,5 +1088,48 @@ mod tests {
             Err(TrySendError::Closed(_))
         ));
         assert_eq!(woken(), 1, "a closed queue's refusal wakes nobody");
+    }
+
+    /// The app events a window's channel still holds as its receiver drops
+    /// (the loop ended: SHUTDOWN, the UI thread's death, a loop that never
+    /// ran) are counted in one warning; input left with them is not, and a
+    /// channel that held none warns of nothing. A send after the drop is
+    /// refused as closed: its sender counts it. (macOS only: the log
+    /// capture is the macOS `ns_string` module's.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_window_channel_counts_the_app_events_left_at_its_receivers_drop() {
+        use crate::ns_string::testing::logged;
+
+        fn app_event(n: u32) -> WindowEvent {
+            WindowEvent::App(crate::app::app_events::AppEvent::OpenUrl(format!(
+                "kuiproof://left/{n}"
+            )))
+        }
+
+        let (tx, mut rx) = create_window_channel(Arc::new(CountingWaker::default()));
+        for event in [app_event(1), key_press('a'), app_event(2), app_event(3)] {
+            tx.send(event).expect("admitted");
+        }
+        assert!(
+            matches!(rx.try_recv(), Ok(WindowEvent::App(_))),
+            "one handled"
+        );
+        let lines = logged(tracing::Level::WARN, || drop(rx));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("lost=2") && lines[0].contains("app events still in the window's"),
+            "{lines:?}"
+        );
+        assert!(matches!(
+            tx.send(app_event(4)),
+            Err(TrySendError::Closed(_))
+        ));
+
+        let (tx, rx) = create_window_channel(Arc::new(CountingWaker::default()));
+        tx.send(key_press('b')).expect("admitted");
+        tx.send(WindowEvent::RedrawRequested).expect("admitted");
+        let lines = logged(tracing::Level::WARN, || drop(rx));
+        assert!(lines.is_empty(), "no app event left: {lines:?}");
     }
 }
