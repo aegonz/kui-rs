@@ -1625,8 +1625,33 @@ fn the_planted_edge_bugs_fail_the_edge_check() {
     assert!(w.phases.check_edges().is_err(), "StaleBack");
 }
 
-/// A full work list drops the entries of nodes unmounted while listed,
-/// and only those, and pops what stays in its lane's order: Build and
+/// A local whose last reader unmounted asks for no lane: its summary went
+/// with its span, so setting it leaves the window idle, while a local
+/// still read asks for its reader's lane.
+#[test]
+fn a_local_no_node_reads_asks_for_no_lane() {
+    let mut w = Window::new(config(), 2, 0);
+    let st = w.st;
+    let gone = w.probe(Probe::reading(st, BUILD, &[Src::L(0)]));
+    w.probe(Probe::reading(st, PAINT, &[Src::L(1)]));
+    w.set(0, 1);
+    assert_eq!(w.phases.pending_class(), DemandClass::Structural);
+    w.frame();
+    w.phases.lease().unmount(gone).expect("a mounted probe");
+    w.frame();
+    assert_eq!(w.phases.pending_class(), DemandClass::None, "nothing waits");
+    w.set(0, 2);
+    assert_eq!(
+        w.phases.pending_class(),
+        DemandClass::None,
+        "no node reads local 0"
+    );
+    w.set(1, 2);
+    assert_eq!(w.phases.pending_class(), DemandClass::Paint);
+}
+
+/// A work list at its drop mark drops the entries of nodes unmounted while
+/// listed, and only those, and pops what stays in its lane's order: Build and
 /// Place by depth then id, Measure the reverse, the flat lanes last
 /// pushed first (F-185).
 #[test]

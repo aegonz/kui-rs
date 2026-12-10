@@ -975,30 +975,35 @@ impl Painter {
     }
 
     /// Room for `slots` nodes in the lists a frame fills at most once a
-    /// node (the segments and keys to write, the origin rows) and for their
-    /// `Props` asks ([`props_asks`]), at the end of a frame that mounted
-    /// (F-746): a window with more nodes than it declared grows them in the
-    /// frame that mounts them, not in its first resize or crossing. A
-    /// reserve that grows a list doubles it.
+    /// node (the segments and keys to write, the origin rows, the segments
+    /// to remove: a slot's node is published once between two publishes)
+    /// and for their `Props` asks ([`props_asks`]), at the end of a frame
+    /// that mounted (F-746): a window with more nodes than it declared
+    /// grows them in the frame that mounts them, not in a later resize,
+    /// crossing or unmount. The freed rows get room for a row a slot, as
+    /// [`Self::new`] gives them for the declared nodes. A reserve that
+    /// grows a list doubles it.
     pub(crate) fn fit(&mut self, slots: usize) {
-        fn room<T>(list: &mut Vec<T>, want: usize) {
-            list.reserve(want.saturating_sub(list.len()));
-        }
-        room(&mut self.queue, slots);
-        room(&mut self.keys, slots);
-        room(&mut self.origins, slots);
-        room(&mut self.scratch.props_asks, props_asks(slots));
+        use crate::phase::reserve_to;
+        reserve_to(&mut self.queue, slots);
+        reserve_to(&mut self.keys, slots);
+        reserve_to(&mut self.origins, slots);
+        reserve_to(&mut self.removed, slots);
+        reserve_to(&mut self.removed_rows, slots);
+        reserve_to(&mut self.scratch.props_asks, props_asks(slots));
     }
 
-    /// The length and capacity of each list [`Self::fit`] gives room
-    /// (F-746's growth test): the segments and keys to write, the origin
-    /// rows.
+    /// The length and capacity of each list [`Self::fit`] gives a node's
+    /// room (F-746's growth test): the segments and keys to write, the
+    /// origin rows, the segments and rows to remove.
     #[cfg(test)]
-    pub(crate) fn room(&self) -> [(usize, usize); 3] {
+    pub(crate) fn room(&self) -> [(usize, usize); 5] {
         [
             (self.queue.len(), self.queue.capacity()),
             (self.keys.len(), self.keys.capacity()),
             (self.origins.len(), self.origins.capacity()),
+            (self.removed.len(), self.removed.capacity()),
+            (self.removed_rows.len(), self.removed_rows.capacity()),
         ]
     }
 

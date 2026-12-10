@@ -584,7 +584,7 @@ impl Queue {
     /// mounted (F-746): a window with more nodes than it declared grows it
     /// in the frame that mounts them, not in its first resize.
     pub(crate) fn fit(&mut self, asks: usize) {
-        self.order.reserve(asks.saturating_sub(self.order.len()));
+        super::reserve_to(&mut self.order, asks);
     }
 
     /// The order's length and capacity (F-746's growth test).

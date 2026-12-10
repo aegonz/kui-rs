@@ -466,17 +466,19 @@ pub struct Frame {
 /// its parent too, a check-dirty one once a memo it read changes.
 ///
 /// A node unmounted while listed leaves a stale entry, which a pop skips.
-/// A full list drops its stale entries before it grows, if a node was
-/// unmounted since its last drop, so its length is bounded by its room
-/// and twice the nodes listed in it, not by the mounts and unmounts
-/// between two frames (F-185).
+/// A list that reaches its drop mark drops its stale entries, if a node
+/// was unmounted since its last drop, and the mark rises only while more
+/// than half of the list is still listed ([`Work::make_room`]). So a list
+/// holds under four times the most nodes listed in it at once (and at
+/// least [`MIN_MARK`]), however much room it has, not the mounts and
+/// unmounts between two frames (F-185).
 ///
-/// Every list has room for a node of each slot the node table has, and for
-/// the window's declared nodes (`Config::nodes`) from the start: a node is
-/// in a lane's list at most once, so a frame that lists every node (a
-/// resize, a crossing) grows none, however the window was built. A frame
-/// that mounted gives them room for the table's new slots at its end
-/// ([`Self::fit`]), since it allocates anyway (F-746).
+/// Every list has room for the window's declared nodes (`Config::nodes`)
+/// from the start, and for a node of each slot the node table has from the
+/// end of the frame that follows a mount (a lease's or its own): a node is
+/// in a lane's list at most once, so a later frame that lists every node
+/// (a resize, a crossing) grows none, however the window was built. The
+/// frame that mounts may grow them, as it allocates anyway (F-746).
 #[derive(Debug, Default)]
 struct Work {
     build: BinaryHeap<Reverse<(u16, NodeId)>>,
@@ -498,11 +500,23 @@ struct Work {
     /// A node was mounted since the last frame's end: that frame fits the
     /// lists' room to the table ([`Phases::fit_room`]).
     mounted: bool,
+    /// Each list's drop mark, by lane: a push that reaches it makes room
+    /// ([`Self::make_room`]). Never above the list's capacity, so a push
+    /// below it never reallocates.
+    marks: [u32; 6],
+}
+
+/// The least drop mark a work list starts from.
+const MIN_MARK: usize = 16;
+
+/// Room in `list` for `len` entries: a reserve that grows it doubles it.
+pub(crate) fn reserve_to<T>(list: &mut Vec<T>, len: usize) {
+    list.reserve(len.saturating_sub(list.len()));
 }
 
 impl Work {
     /// List `node` in `lane`, whose bit `table` has just set on it; a
-    /// full list first makes room ([`Self::make_room`]). Always inline:
+    /// list at its drop mark first makes room ([`Self::make_room`]). Always inline:
     /// [`mark`] and [`check_mark`] both list through it, and an
     /// out-of-line call costs a mark more than its work.
     #[allow(clippy::inline_always)]
@@ -510,26 +524,25 @@ impl Work {
     fn push(&mut self, table: &NodeTable, lane: u8, depth: u16, node: NodeId) {
         match lane {
             BUILD => {
-                if self.build.len() == self.build.capacity() {
+                if self.build.len() >= self.marks[BUILD as usize] as usize {
                     self.make_room(table, lane);
                 }
                 self.build.push(Reverse((depth, node)));
             }
             MEASURE => {
-                if self.measure.len() == self.measure.capacity() {
+                if self.measure.len() >= self.marks[MEASURE as usize] as usize {
                     self.make_room(table, lane);
                 }
                 self.measure.push((depth, node));
             }
             PLACE => {
-                if self.place.len() == self.place.capacity() {
+                if self.place.len() >= self.marks[PLACE as usize] as usize {
                     self.make_room(table, lane);
                 }
                 self.place.push(Reverse((depth, node)));
             }
             _ => {
-                let list = &mut self.flat[(lane - PAINT) as usize];
-                if list.len() == list.capacity() {
+                if self.flat[(lane - PAINT) as usize].len() >= self.marks[lane as usize] as usize {
                     self.make_room(table, lane);
                 }
                 self.flat[(lane - PAINT) as usize].push(node);
@@ -565,29 +578,31 @@ impl Work {
     /// frame that mounted (F-746). A reserve that grows a list doubles it,
     /// so a window built one node a frame grows a list only as its slots
     /// double, and in a frame that mounts. The check flags and rule 2's
-    /// walks are by node too.
+    /// walks are by node too. The drop marks stay: room is not a reason
+    /// to keep stale entries.
     fn fit(&mut self, slots: usize) {
-        fn room<T>(list: &mut Vec<T>, slots: usize) {
-            list.reserve(slots.saturating_sub(list.len()));
-        }
         self.build.reserve(slots.saturating_sub(self.build.len()));
         self.measure
             .reserve(slots.saturating_sub(self.measure.len()));
         self.place.reserve(slots.saturating_sub(self.place.len()));
         for list in &mut self.flat {
-            room(list, slots);
+            reserve_to(list, slots);
         }
-        room(&mut self.check, slots);
-        room(&mut self.dry_walks, slots);
+        reserve_to(&mut self.check, slots);
+        reserve_to(&mut self.dry_walks, slots);
     }
 
-    /// `lane`'s list is full. If a node was unmounted since its last drop,
-    /// drop the entries of nodes no longer listed there; then grow it only
-    /// when more than half of it is still listed, so the drops cost O(1) a
-    /// push, amortized. A heap pops in its keys' order, and the keys are
+    /// `lane`'s list reached its drop mark. If a node was unmounted since
+    /// its last drop, drop the entries of nodes no longer listed there.
+    /// Then, when more than half of it is still listed, raise the mark:
+    /// double it within the list's room, or, when the mark is the room,
+    /// grow the room, doubling, as a full list did before marks. So the
+    /// drops cost O(1) a push, amortized, and the list's length follows
+    /// the nodes listed in it, not the room reserved ahead (F-185 with
+    /// F-746's room). A heap pops in its keys' order, and the keys are
     /// distinct, so its order is unchanged; a flat list keeps the order of
-    /// what stays. Cold and out of line: a list is full only when it would
-    /// grow.
+    /// what stays. Cold and out of line: a list reaches its mark only as
+    /// its listed nodes double or after unmounts.
     #[cold]
     #[inline(never)]
     fn make_room(&mut self, table: &NodeTable, lane: u8) {
@@ -626,13 +641,32 @@ impl Work {
                 (list.len(), list.capacity())
             }
         };
-        if len > capacity / 2 {
+        let at = self.marks[lane as usize] as usize;
+        if at != 0 && len <= at / 2 {
+            return;
+        }
+        let mark = if at >= capacity {
+            let more = capacity.max(MIN_MARK);
             match lane {
-                BUILD => self.build.reserve(capacity),
-                MEASURE => self.measure.reserve(capacity),
-                PLACE => self.place.reserve(capacity),
-                _ => self.flat[(lane - PAINT) as usize].reserve(capacity),
+                BUILD => self.build.reserve(more),
+                MEASURE => self.measure.reserve(more),
+                PLACE => self.place.reserve(more),
+                _ => self.flat[(lane - PAINT) as usize].reserve(more),
             }
+            self.capacity(lane)
+        } else {
+            (2 * at).max(MIN_MARK).min(capacity)
+        };
+        self.marks[lane as usize] = u32::try_from(mark).unwrap_or(u32::MAX);
+    }
+
+    /// `lane`'s list's capacity.
+    fn capacity(&self, lane: u8) -> usize {
+        match lane {
+            BUILD => self.build.capacity(),
+            MEASURE => self.measure.capacity(),
+            PLACE => self.place.capacity(),
+            _ => self.flat[(lane - PAINT) as usize].capacity(),
         }
     }
 
@@ -3504,9 +3538,11 @@ impl Phases {
     /// The end of a frame that mounted (in it or since the last frame): the
     /// frame lists get room for every slot of the node table, so no later
     /// frame that lists them all grows one, however the window was built
-    /// (F-746). A frame that mounts allocates anyway; one that does not
-    /// tests one flag. With room for the slots already, it compares
-    /// capacities and allocates nothing.
+    /// (F-746), and the read edges get room past what they hold
+    /// ([`edges::Edges::fit`]); a later frame whose reads need more than
+    /// that still grows an arena. A frame that mounts allocates anyway; one
+    /// that does not tests one flag. With room for the slots already, it
+    /// compares capacities and allocates nothing.
     #[cold]
     #[inline(never)]
     fn fit_room(&mut self) {
@@ -3516,6 +3552,7 @@ impl Phases {
         self.layout.fit(slots);
         self.tree.paint.fit(slots);
         self.queue.fit(crate::paint::props_asks(slots));
+        reserve_to(&mut self.walk, slots);
         self.edges.fit(slots);
     }
 

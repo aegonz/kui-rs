@@ -240,8 +240,7 @@ fn a_list_stepped_in_reconcile_order_grows_no_edge_storage_once_warm() {
 /// A list whose rows all read one source, stepped and jumped, plain and
 /// in a reconcile's order, grows nothing once warm: the source's span
 /// shrinks and grows within its room on a step, and a jump, whose leaving
-/// rows empty it, gives it back before the new rows take it again
-/// (K-edges' owed shared-source jump).
+/// rows empty it, gives it back before the new rows take it again.
 #[test]
 fn a_list_reading_one_source_steps_and_jumps_in_its_room() {
     const SRC: u32 = 7;
@@ -270,8 +269,8 @@ fn a_list_reading_one_source_steps_and_jumps_in_its_room() {
 }
 
 /// A source whose last reader leaves gives its span back and clears its
-/// summary there and then, with no walk: a change to it wakes no lane
-/// (K-edges' F5). A source that keeps a reader keeps its lanes.
+/// summary there and then, with no walk: a change to it wakes no lane. A
+/// source that keeps a reader keeps its lanes.
 #[test]
 fn a_source_whose_readers_left_has_no_summary() {
     let mut list = List::new(2);
