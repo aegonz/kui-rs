@@ -984,17 +984,38 @@ struct Lead {
     /// Held at the call minimum on the key it was planned on
     /// ([`Scheduled::held_at_minimum`]); cleared when that key is left.
     held_at_minimum: bool,
-    /// The floor-rise check's frame, called at the ceiling ([`RiseCheck`]):
-    /// the pacer's measurement, which the reserve does not read.
-    check: bool,
-    /// One of a recheck's three frames, led deep (F-780 option (d),
-    /// [`Pacer::recheck_led`]): the pacer's measurement too, which neither
-    /// the reserve nor the rise check's suspect reads; judged as a rise
-    /// check's frame is ([`Pacer::check_landing`]).
-    recheck: bool,
+    /// What the frame was called at the ceiling for, if anything: the
+    /// pacer's measurement, which the reserve does not read.
+    measure: Option<Measure>,
     /// Planned with the lead and floor of a path the window has since left
     /// ([`Pacer::set_path`]): no floor reads it, nor the reserve.
     left_path: bool,
+}
+
+impl Lead {
+    /// Whether it is the floor-rise check's frame.
+    const fn is_check(&self) -> bool {
+        matches!(self.measure, Some(Measure::Check))
+    }
+
+    /// Whether it is one of a recheck's frames.
+    const fn is_recheck(&self) -> bool {
+        matches!(self.measure, Some(Measure::Recheck))
+    }
+}
+
+/// What a frame was called at the ceiling for ([`Lead::measure`]): the
+/// pacer's measurement, which the reserve does not read, and whose landing
+/// the pacer judges ([`Pacer::check_landing`]). One field, so a steady
+/// frame's plan and reading test one byte for both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Measure {
+    /// The floor-rise check's frame ([`RiseCheck`]).
+    Check,
+    /// One of a recheck's three frames, led deep (F-780 option (d),
+    /// [`Pacer::recheck_led`]): the rise check's suspect does not read it
+    /// either.
+    Recheck,
 }
 
 /// The next frame's plan.
@@ -2000,7 +2021,7 @@ impl Pacer {
         self.plan = None;
         self.take_due(&plan);
         self.last_target_ns = Some(plan.target_ns);
-        if plan.lead.check
+        if plan.lead.is_check()
             && let Some(check) = self.check.as_mut()
         {
             check.planned = true;
@@ -2074,12 +2095,7 @@ impl Pacer {
             None => self.plan_at(now_ns, work_ns),
         };
         let checking = self.check.is_some_and(|check| !check.planned);
-        if self.skip_due > 0
-            || checking
-            || plan.lead.check
-            || self.recheck_frames > 0
-            || plan.lead.recheck
-        {
+        if self.skip_due > 0 || checking || plan.lead.measure.is_some() || self.recheck_frames > 0 {
             return self.plain_moved(plan, now_ns, work_ns, checking);
         }
         plan
@@ -2142,7 +2158,7 @@ impl Pacer {
         // would move the frame past the edge, where the move would cost a
         // refresh and drop the check: the frame keeps its own target and
         // lead, and its start leaves the check to the next frame, once.
-        if checking && !plan.after_idle && !plan.lead.check {
+        if checking && !plan.after_idle && !plan.lead.is_check() {
             let checked = self.at_ceiling(plan, now_ns, work_ns);
             if self.after_idle(checked.target_ns) {
                 plan.leaves_check = true;
@@ -2155,7 +2171,7 @@ impl Pacer {
                     ..checked
                 };
             }
-        } else if !checking && plan.lead.check {
+        } else if !checking && plan.lead.is_check() {
             // Its check was dropped while it waited (a floor change, a new
             // plan or path): led again, on its target.
             plan = self.off_ceiling(plan, work_ns);
@@ -2167,10 +2183,10 @@ impl Pacer {
         // One the recheck no longer wants (its verdict came, or it was
         // dropped while the plan waited) is led again, on its target.
         if self.rechecking(&plan) {
-            if !plan.lead.recheck && !plan.lead.check {
+            if plan.lead.measure.is_none() {
                 plan = self.recheck_led(plan, now_ns, work_ns);
             }
-        } else if plan.lead.recheck {
+        } else if plan.lead.is_recheck() {
             plan = self.off_ceiling(plan, work_ns);
         }
         plan
@@ -2298,8 +2314,7 @@ impl Pacer {
         plan.reserve_ns = ceiling;
         plan.lead.held = true;
         plan.lead.held_at_minimum = false;
-        plan.lead.check = true;
-        plan.lead.recheck = false;
+        plan.lead.measure = Some(Measure::Check);
         plan
     }
 
@@ -2328,7 +2343,7 @@ impl Pacer {
         plan.reserve_ns = lead;
         plan.lead.held = true;
         plan.lead.held_at_minimum = false;
-        plan.lead.recheck = true;
+        plan.lead.measure = Some(Measure::Recheck);
         plan
     }
 
@@ -2587,7 +2602,7 @@ impl Pacer {
         }
         // A recheck's frames are led deep, as a plain frame's
         // ([`Self::plain_moved`]).
-        if self.rechecking(&plan) && !plan.lead.check {
+        if self.rechecking(&plan) && !plan.lead.is_check() {
             plan = self.recheck_led(plan, now_ns, work_ns);
         }
         (plan, waited)
@@ -2740,8 +2755,7 @@ impl Pacer {
             gpu_predicted_ns: predicted,
             held,
             held_at_minimum,
-            check: false,
-            recheck: false,
+            measure: None,
             left_path: false,
         };
         if self.plan_kind != PacePlan::OneSided {
@@ -2889,7 +2903,7 @@ impl Pacer {
         if let Some(given_up) = self.unread[self.unread_next].replace(unread) {
             self.counts.given_up += 1;
             // A check planned on a path the window left went with that path.
-            if given_up.lead.check && !given_up.lead.left_path {
+            if given_up.lead.is_check() && !given_up.lead.left_path {
                 self.check.take_if(|check| check.planned);
             }
         }
@@ -2928,7 +2942,7 @@ impl Pacer {
     /// window): the gate opens. Its target is not planned again.
     pub fn abandon(&mut self) {
         if let Some(pending) = self.pending.filter(|pending| !pending.called) {
-            if pending.lead.check {
+            if pending.lead.is_check() {
                 self.check = None;
             }
             self.pending = None;
@@ -2946,7 +2960,7 @@ impl Pacer {
         let frame = self.unread[slot].take()?;
         // The rise check's frame settles it, or, unread or queued, drops it.
         // A check planned on a path the window left went with that path.
-        let check = if frame.lead.check && !frame.lead.left_path {
+        let check = if frame.lead.is_check() && !frame.lead.left_path {
             self.check.take_if(|check| check.planned)
         } else {
             None
@@ -3003,7 +3017,7 @@ impl Pacer {
             .hold_descent(self.base.is_some_and(|base| floor > base) && !self.floor_probed);
         let landing = if queued || idle || held {
             Landing::Off
-        } else if frame.lead.check || frame.lead.recheck {
+        } else if frame.lead.measure.is_some() {
             // A frame called at the ceiling for the rise's check says
             // nothing of m or E: the reserve does not read it (F-303). It
             // is judged against the floor its rise was read on, which its
@@ -3204,15 +3218,14 @@ impl Pacer {
                 self.counts.rise_checks_kept += 1;
             }
         } else if self.suspect.is_some()
-            && (frame.after_idle || (landing == Landing::Off && !frame.lead.recheck))
+            && (frame.after_idle || (landing == Landing::Off && !frame.lead.is_recheck()))
         {
             // The stream paused: what lands late in the next burst is not
             // the stall's cue, nor the lead's. A recheck's frame, read by
             // neither, is no pause (F-780 (d)).
             self.suspect = None;
         } else if let Some(suspect) = self.suspect
-            && !frame.lead.check
-            && !frame.lead.recheck
+            && frame.lead.measure.is_none()
             && frame.reserve_ns < self.reserve.ceiling_ns().unwrap_or(i64::MAX)
         {
             if late == floor + 1 && landing == Landing::CompositorMiss {
@@ -4625,7 +4638,7 @@ mod tests {
         let PaceDecision::WaitUntil(at) = sim.pacer.decide(sim.now, WORK) else {
             panic!("a wait for the check's frame");
         };
-        assert!(sim.pacer.plan.is_some_and(|plan| plan.lead.check));
+        assert!(sim.pacer.plan.is_some_and(|plan| plan.lead.is_check()));
         // Woken 100 ms late, at a target's warm start: its call at the
         // ceiling is past, so only the after-idle rule keeps the frame on
         // the first target the wake can reach (F-508 council T-F2).
@@ -4638,7 +4651,7 @@ mod tests {
         let start = start_by_hand(&mut sim);
         assert_eq!(start.target_ns, target, "the first target the wake reaches");
         assert!(sim.pacer.check.is_none());
-        assert!(!sim.pacer.pending.expect("started").lead.check);
+        assert!(!sim.pacer.pending.expect("started").lead.is_check());
         assert!(start.reserve_ns < ceiling, "{start:?}");
     }
 
@@ -4892,7 +4905,7 @@ mod tests {
             .iter()
             .flatten()
             .copied()
-            .find(|frame| !frame.lead.check && frame.reserve_ns < ceiling)
+            .find(|frame| !frame.lead.is_check() && frame.reserve_ns < ceiling)
             .expect("a frame in flight below the ceiling");
         (sim, frame)
     }
@@ -4980,7 +4993,7 @@ mod tests {
             ..frame
         };
         let mut checks = frame;
-        checks.lead.check = true;
+        checks.lead.measure = Some(Measure::Check);
         for frame in [at_ceiling, checks] {
             judge_by_hand(&mut sim, &frame, 1, Landing::CompositorMiss);
             judge_by_hand(&mut sim, &frame, 0, Landing::Clean);
@@ -5034,7 +5047,7 @@ mod tests {
             .copied()
             .next()
             .expect("a frame in flight");
-        old.lead.check = true;
+        old.lead.measure = Some(Measure::Check);
         let next = sim.pacer.unread_next;
         sim.pacer.unread[next] = Some(old);
         sim.pacer.pending = Some(Pending {
@@ -5065,14 +5078,14 @@ mod tests {
             panic!("the check's frame waits for its start");
         };
         let plan = sim.pacer.plan.expect("a plan");
-        assert!(plan.lead.check && plan.reserve_ns == ceiling);
+        assert!(plan.lead.is_check() && plan.reserve_ns == ceiling);
         sim.pacer.check = None;
         let PaceDecision::WaitUntil(_) = sim.pacer.decide(sim.now, WORK) else {
             panic!("the frame still waits for its start");
         };
         let again = sim.pacer.plan.expect("a plan");
         assert_eq!(again.target_ns, plan.target_ns);
-        assert!(!again.lead.check);
+        assert!(!again.lead.is_check());
         assert!(again.reserve_ns < ceiling, "{again:?}");
         assert!(again.start_ns > plan.start_ns);
     }
@@ -5089,7 +5102,7 @@ mod tests {
             .iter()
             .flatten()
             .copied()
-            .find(|frame| !frame.lead.check)
+            .find(|frame| !frame.lead.is_check())
             .expect("a frame planned before the check's");
         let floor = sim.pacer.floor();
         sim.pacer.on_reading(frame.id, Some(frame.target_ns));
@@ -5139,7 +5152,7 @@ mod tests {
             lead: Lead {
                 gpu_predicted_ns: Some(300 * US),
                 held: true,
-                check: true,
+                measure: Some(Measure::Check),
                 ..Lead::default()
             },
             submitted_ns: target_ns - 4_100 * US,
@@ -6545,7 +6558,7 @@ mod tests {
                 .iter()
                 .flatten()
                 .copied()
-                .find(|frame| !frame.lead.check)
+                .find(|frame| !frame.lead.is_check())
                 .expect("a frame in flight");
             sim.pacer.probe_at = None;
             sim.pacer.probe_gap_ns = LADDER_DONE_GAP_NS;
@@ -7353,13 +7366,13 @@ mod tests {
         };
         let mut sim = a_deep_recheck_due(WORK);
         sim.run(1);
-        assert!(newest_lead(&sim).recheck, "the recheck's frame");
+        assert!(newest_lead(&sim).is_recheck(), "the recheck's frame");
         assert!(matches!(
             sim.pacer.decide(sim.now, WORK),
             PaceDecision::WaitUntil(_)
         ));
         assert!(
-            sim.pacer.plan.is_some_and(|plan| plan.lead.recheck),
+            sim.pacer.plan.is_some_and(|plan| plan.lead.is_recheck()),
             "the next one held deep"
         );
         sim.pacer.set_path(full);
@@ -7369,12 +7382,12 @@ mod tests {
             PaceDecision::WaitUntil(_)
         ));
         assert!(
-            sim.pacer.plan.is_some_and(|plan| !plan.lead.recheck),
+            sim.pacer.plan.is_some_and(|plan| !plan.lead.is_recheck()),
             "led again"
         );
         for _ in 0..3 {
             sim.run(1);
-            assert!(!newest_lead(&sim).recheck, "after a path change");
+            assert!(!newest_lead(&sim).is_recheck(), "after a path change");
         }
         let mut sim = a_deep_recheck_due(WORK);
         sim.run(1);
@@ -7387,7 +7400,7 @@ mod tests {
         assert!(
             sim.pacer
                 .pending
-                .is_some_and(|pending| pending.after_idle && !pending.lead.recheck),
+                .is_some_and(|pending| pending.after_idle && !pending.lead.is_recheck()),
             "after idle"
         );
         assert_eq!(sim.pacer.recheck_frames, 0);
@@ -7398,7 +7411,7 @@ mod tests {
         assert!(
             sim.pacer
                 .pending
-                .is_some_and(|pending| !pending.after_idle && !pending.lead.recheck),
+                .is_some_and(|pending| !pending.after_idle && !pending.lead.is_recheck()),
             "the frame after"
         );
     }
@@ -10703,7 +10716,10 @@ mod tests {
             );
             assert!(start.glass_ns >= at, "slew {slew}");
             let pending = sim.pacer.pending.expect("started");
-            assert!(!pending.after_idle && !pending.lead.check, "slew {slew}");
+            assert!(
+                !pending.after_idle && !pending.lead.is_check(),
+                "slew {slew}"
+            );
             the_left_check_runs_or_goes(&format!("slew {slew}"), &sim.pacer, start);
         }
     }
@@ -11001,7 +11017,7 @@ mod tests {
             "{name}: its own target and lead"
         );
         let pending = sim.pacer.pending.expect("started");
-        assert!(!pending.after_idle && !pending.lead.check, "{name}");
+        assert!(!pending.after_idle && !pending.lead.is_check(), "{name}");
         the_left_check_runs_or_goes(name, &sim.pacer, start);
     }
 
@@ -11056,7 +11072,7 @@ mod tests {
                 "{name}: crossing again, its own target and lead"
             );
             let pending = again.pending.expect("started");
-            assert!(!pending.after_idle && !pending.lead.check, "{name}");
+            assert!(!pending.after_idle && !pending.lead.is_check(), "{name}");
             assert!(again.check.is_none(), "{name}: crossing again, dropped");
         }
     }
@@ -11101,7 +11117,7 @@ mod tests {
                 assert_eq!(start.target_ns, target, "{case}");
                 let pending = pacer.pending.expect("started");
                 assert_eq!(
-                    (pending.after_idle, pending.lead.check),
+                    (pending.after_idle, pending.lead.is_check()),
                     (idle, false),
                     "{case}"
                 );
@@ -11147,7 +11163,7 @@ mod tests {
         assert_eq!((start.target_ns, start.reserve_ns), (edge, ceiling));
         assert!(start.lead_held);
         let pending = sim.pacer.pending.expect("started");
-        assert!(!pending.after_idle && pending.lead.check);
+        assert!(!pending.after_idle && pending.lead.is_check());
         assert!(sim.pacer.check.is_some_and(|check| check.planned));
     }
 
@@ -11190,7 +11206,7 @@ mod tests {
                 assert_eq!(start.reserve_ns == ceiling, !idle, "{case}: {start:?}");
                 let pending = pacer.pending.expect("started");
                 assert_eq!(
-                    (pending.after_idle, pending.lead.check),
+                    (pending.after_idle, pending.lead.is_check()),
                     (idle, !idle),
                     "{case}"
                 );
@@ -11244,18 +11260,22 @@ mod tests {
         };
         let held = sim.pacer.plan.expect("held");
         assert_eq!((held.target_ns, held.reserve_ns), (edge, m), "its own");
-        assert!(!held.lead.check);
+        assert!(!held.lead.is_check());
         let PaceDecision::WaitUntil(at) = sim.pacer.decide(now, short) else {
             panic!("the check's frame waits for its start");
         };
         let checked = sim.pacer.plan.expect("held");
         assert_eq!((checked.target_ns, checked.reserve_ns), (edge, ceiling));
-        assert!(checked.lead.check);
+        assert!(checked.lead.is_check());
         let PaceDecision::Start(start) = sim.pacer.decide(at, short) else {
             panic!("the check's frame starts");
         };
         assert_eq!((start.target_ns, start.reserve_ns), (edge, ceiling));
-        assert!(sim.pacer.pending.is_some_and(|pending| pending.lead.check));
+        assert!(
+            sim.pacer
+                .pending
+                .is_some_and(|pending| pending.lead.is_check())
+        );
         assert!(
             sim.pacer.check.is_some_and(|check| check.planned),
             "left {left}: the check is kept"
@@ -11294,7 +11314,7 @@ mod tests {
         };
         let held = sim.pacer.plan.expect("held");
         assert_eq!(held.target_ns, edge + t);
-        assert!(held.after_idle && !held.lead.check);
+        assert!(held.after_idle && !held.lead.is_check());
         assert_eq!(held.reserve_ns, m);
         // The oldest frame in flight, read in the wait a refresh deeper as
         // the window's readings at the floor age out: the floor rises, and
@@ -11329,7 +11349,7 @@ mod tests {
             "its own target and lead, not the ceiling"
         );
         let pending = sim.pacer.pending.expect("started");
-        assert!(!pending.lead.check);
+        assert!(!pending.lead.is_check());
         assert!(sim.pacer.check.is_none(), "the check is dropped");
     }
 
@@ -11499,7 +11519,7 @@ mod tests {
             panic!("the check's plan waits for its start");
         };
         let held = sim.pacer.plan.expect("held");
-        assert!(held.lead.check, "at the ceiling");
+        assert!(held.lead.is_check(), "at the ceiling");
         let floor = sim.pacer.floor();
         let newest = sim.pacer.last_target_ns.expect("a frame");
         let edge = newest + sim.pacer.queue_ns(floor);
@@ -11526,7 +11546,7 @@ mod tests {
             "its own target and lead"
         );
         let pending = sim.pacer.pending.expect("started");
-        assert!(!pending.after_idle && !pending.lead.check);
+        assert!(!pending.after_idle && !pending.lead.is_check());
         the_left_check_runs_or_goes("late replan", &sim.pacer, start);
     }
 
