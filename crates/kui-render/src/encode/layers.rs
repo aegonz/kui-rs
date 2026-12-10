@@ -2012,6 +2012,11 @@ impl Layering {
         self.max_layer.push(0);
         for (p, entry) in painter.iter().enumerate() {
             if entry.slot == BARRIER {
+                // A barrier's layer is 0: a structural frame can put it in
+                // a place a run held, whose layer it would otherwise keep
+                // (F-782).
+                changed |= self.layer[p] != 0;
+                self.layer[p] = 0;
                 self.max_layer.push(0);
                 continue;
             }
@@ -2684,5 +2689,79 @@ mod tests {
         assert_eq!(moved.footprints, 1);
         assert!(!moved.changed);
         assert_eq!(layering.layer[1], 0);
+    }
+
+    /// A structural frame that puts a barrier where a run of layer 1 was
+    /// leaves the barrier's layer 0, as a layering from nothing does
+    /// (F-782: the run's layer stayed).
+    #[test]
+    fn a_barrier_in_a_run_s_old_place_has_layer_0() {
+        use kui_records::KindId;
+
+        const N: usize = 4;
+        let run = |kind| RunInfo {
+            kind,
+            row: 0,
+            bounds: [0.0, 0.0, 20.0, 20.0],
+            pad: 1.0,
+            flags: 0,
+            count: 1,
+            foot: EMPTY,
+            layer: 0,
+            group: 0,
+            container: u32::MAX,
+            stale: true,
+            exact: false,
+        };
+        let entry = |seg, run, slot| PRun {
+            seg,
+            run,
+            slot,
+            first: 0,
+            count: 1,
+            slim: true,
+        };
+        let structural = |reset| LayerInput {
+            changes: PainterChanges {
+                structure: true,
+                addresses: false,
+                reset,
+            },
+            geometry: true,
+            painter: &[],
+            runs: &mut [],
+            vacated: None,
+            reshaped: None,
+        };
+        let mut rows = Rows::new(N as u32);
+        rows.resolve();
+        // A quad, then a line over it (layer 1), then a quad.
+        let mut runs = [run(KindId::Quad), run(KindId::Line), run(KindId::Quad)];
+        let painter = [entry(0, 0, 0), entry(1, 1, 1), entry(2, 2, 0)];
+        let mut layering = Layering::default();
+        layering.update(
+            LayerInput {
+                painter: &painter,
+                runs: &mut runs,
+                ..structural(true)
+            },
+            &rows,
+            N,
+        );
+        assert_eq!(layering.layer, [0, 1, 2], "anchor: the line is above");
+        // The line's segment re-sorted away, an effect's in its place.
+        runs[1] = run(KindId::Effect);
+        let painter = [entry(0, 0, 0), entry(3, 1, BARRIER), entry(2, 2, 0)];
+        layering.update(
+            LayerInput {
+                painter: &painter,
+                runs: &mut runs,
+                ..structural(false)
+            },
+            &rows,
+            N,
+        );
+        assert_eq!(layering.epochs(), 2, "anchor: the barrier splits");
+        assert_eq!(layering.layer, [0, 0, 0]);
     }
 }
