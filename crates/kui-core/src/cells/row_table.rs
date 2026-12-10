@@ -19,9 +19,10 @@
 //! (`insert`, `upsert`, `remove`, [`RowTableTx::get`]) that finds the lock
 //! held counts itself in a second count, which pages and batches stand
 //! aside for between two holds (for a few yields at most, so a single
-//! writer that is not running cannot stall them): it waits for the page or
-//! batch in hand, not a whole bulk call. Only a bulk call waits for whole
-//! bulk calls. These bounds count rows, not time: a holder preempted or
+//! writer that is not running cannot stall them): while it is runnable, it
+//! waits for the page or batch in hand, plus one more from each bulk
+//! holder whose yields ran out before it got the lock, not a whole bulk
+//! call. Only a bulk call waits for whole bulk calls. These bounds count rows, not time: a holder preempted or
 //! parked inside its hold adds its scheduling delay (a UI end blocked on
 //! the lock lends the holder its priority; `tests/row_table.rs` measures
 //! the wait at the window's priority beside a loaded machine).
@@ -34,7 +35,10 @@
 //! write to a shown key that returned before a drain began is applied by
 //! it (within its budget), and a writer paused inside its copy delays only
 //! its own write. What a budget leaves is carried to a later drain, first
-//! in line.
+//! in line. The window's wake is not lock-free: the first shown write since
+//! a drain sends it once its page or call lets the lock go, so a writer
+//! paused inside a page delays the wake for that page's shown rows and for
+//! the shown rows others write meanwhile (they find the table marked).
 //!
 //! - **Keys** are dense `u32`s handed out by [`RowTableTx::insert`]. A
 //!   removed key keeps its last value until the worker frees it
@@ -650,7 +654,9 @@ impl<R: Copy + PartialEq> Shown<R> {
     }
 
     /// Hand `row` to `slot`'s drain: write it to the slot's back cell, then
-    /// swap that cell in as the middle, fresh. Sets no dirty bit.
+    /// swap that cell in as the middle, fresh. Sets no dirty bit. `backs`
+    /// must be the one [`Shown::new`] made with `self`: another table's
+    /// would let a writer write a cell the drain reads.
     fn publish(&self, backs: &mut Backs, slot: u32, row: Option<R>) {
         let back = &mut backs.0[slot as usize];
         debug_assert!(*back < 3);
@@ -674,7 +680,8 @@ impl<R: Copy + PartialEq> Shown<R> {
     }
 
     /// Take `slot`'s newest publication as the drain's front cell, if one
-    /// is fresh: whether one was.
+    /// is fresh: whether one was. `fronts` must be the one [`Shown::new`]
+    /// made with `self`, as for [`Self::front`].
     fn consume(&self, fronts: &mut Fronts, slot: u32) -> bool {
         let state = &self.state[slot as usize];
         // Relaxed: a publication the drain must see happened before the
@@ -690,6 +697,8 @@ impl<R: Copy + PartialEq> Shown<R> {
     }
 
     /// The row in `slot`'s front cell: the newest the drain consumed.
+    /// `fronts` must be the one [`Shown::new`] made with `self`: another
+    /// table's could name a cell a writer is writing.
     fn front(&self, fronts: &Fronts, slot: u32) -> Option<R> {
         let read = self.cells[slot as usize * 3 + usize::from(fronts.0[slot as usize])].get();
         // SAFETY: the front cell is the drain's side's (see `Shown`), and
@@ -775,9 +784,27 @@ struct Shared<R> {
     /// count and a hint, as `ui_waiting`.
     single_waiting: AtomicU64,
     /// How many times a page or batch stopped standing aside for a
-    /// single-row write at [`SINGLE_ASIDE`] yields (the unit tests).
-    #[cfg(all(test, not(loom)))]
+    /// single-row write at [`SINGLE_ASIDE`] yields (the tests).
+    #[cfg(test)]
     gave_up: std::sync::atomic::AtomicUsize,
+    /// How many single-row calls found the lock held and counted in (the
+    /// tests).
+    #[cfg(test)]
+    counted_in: std::sync::atomic::AtomicUsize,
+    /// The yields the lock paths made standing aside (the loom models: a
+    /// model's most in one run shows the asides end).
+    #[cfg(all(test, loom))]
+    aside_yields: std::sync::atomic::AtomicUsize,
+    /// Taken dirty bits whose slot had no fresh row (a loom model's
+    /// positive control).
+    #[cfg(all(test, loom))]
+    stale_bits: std::sync::atomic::AtomicUsize,
+    /// Send every single-row call down the counted path, as a `try_lock`
+    /// that found the lock held would (the loom models: loom blocks a
+    /// thread whose next step is a locked mutex's, so its `try_lock` does
+    /// not fail where a model needs it to).
+    #[cfg(all(test, loom))]
+    singles_counted: std::sync::atomic::AtomicBool,
     /// The most rows or keys one hold handled while a UI end was seen
     /// waiting (the unit tests' check of [`Part`]).
     #[cfg(all(test, not(loom)))]
@@ -786,7 +813,7 @@ struct Shared<R> {
     /// unit tests time their moves by it).
     #[cfg(all(test, not(loom)))]
     parts_ended: std::sync::atomic::AtomicUsize,
-    /// Writers and the worker past [`Shared::lock`]'s standing aside, not
+    /// Writers and the worker past [`Shared::lock_bulk`]'s standing aside, not
     /// yet holding the lock (the unit tests park one on it).
     #[cfg(all(test, not(loom)))]
     past_aside: std::sync::atomic::AtomicUsize,
@@ -836,7 +863,7 @@ fn unheld<T>(guard: Probed<'_, T>) -> MutexGuard<'_, T> {
 /// or keys (a hint, read relaxed), so a UI end waits for at most about
 /// [`LOOK`] of them, not a page. At least [`LOOK`] pass per hold, so the
 /// call goes on; the caller takes the lock again through
-/// [`Shared::lock`], which stands aside. Nothing promised a page was one
+/// [`Shared::lock_bulk`], which stands aside. Nothing promised a page was one
 /// write to readers: the drain, the worker and `get` could already see
 /// another writer between two pages.
 #[derive(Default)]
@@ -906,21 +933,26 @@ impl<R> Shared<R> {
     /// spins, and nothing panics between a count's in and out). Then stand
     /// aside while a single-row write waits ([`Self::lock_single`]), for at
     /// most [`SINGLE_ASIDE`] yields: a page in hand ends first (no early
-    /// exit for a single write), so it waits for at most that page, while
-    /// it runs.
+    /// exit for a single write), so it waits for that page, plus one more
+    /// whenever the yields run out before it gets the lock (it was not
+    /// running, or another single write kept the count up).
     fn lock_bulk(&self) -> Locked<'_, R> {
         let mut yields = 0;
         loop {
             if self.ui_waiting.load(Ordering::Acquire) != 0 {
+                #[cfg(all(test, loom))]
+                self.aside_yields.fetch_add(1, Ordering::Relaxed);
                 yield_now();
             } else if self.single_waiting.load(Ordering::Acquire) == 0 {
                 break;
             } else if yields == SINGLE_ASIDE {
-                #[cfg(all(test, not(loom)))]
+                #[cfg(test)]
                 self.gave_up.fetch_add(1, Ordering::Relaxed);
                 break;
             } else {
                 yields += 1;
+                #[cfg(all(test, loom))]
+                self.aside_yields.fetch_add(1, Ordering::Relaxed);
                 yield_now();
             }
         }
@@ -936,18 +968,29 @@ impl<R> Shared<R> {
     /// and `get`, and a spare's): first stand aside while a UI end waits,
     /// as [`Self::lock_bulk`] does; then try the lock, and only if it is
     /// held count in while blocking on it, so the bulk holders stand aside
-    /// between their holds: it waits for the page or batch in hand (and one
-    /// more from each that passed its check before the count rose), not
+    /// between their holds: while it is runnable, it waits for the page or
+    /// batch in hand (and one more from each that passed its check before
+    /// the count rose, or whose yields ran out before it got the lock), not
     /// for a whole bulk call. Uncontended, it costs a `try_lock`.
     fn lock_single(&self) -> Locked<'_, R> {
         while self.ui_waiting.load(Ordering::Acquire) != 0 {
+            #[cfg(all(test, loom))]
+            self.aside_yields.fetch_add(1, Ordering::Relaxed);
             yield_now();
+        }
+        #[cfg(all(test, loom))]
+        if self.singles_counted.load(Ordering::Relaxed) {
+            let _waiting = Waiting::count_in(&self.single_waiting);
+            self.counted_in.fetch_add(1, Ordering::Relaxed);
+            return self.lock_now();
         }
         match self.table.try_lock() {
             Ok(table) => held(table),
             Err(std::sync::TryLockError::Poisoned(table)) => held(table.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => {
                 let _waiting = Waiting::count_in(&self.single_waiting);
+                #[cfg(test)]
+                self.counted_in.fetch_add(1, Ordering::Relaxed);
                 self.lock_now()
             }
         }
@@ -985,7 +1028,11 @@ impl<R> Shared<R> {
 
     /// Past the lock: the first dirty slot since a drain marks the table's
     /// bit and tells the feed waker; the first dirty key since the worker's
-    /// take wakes a waiting worker.
+    /// take wakes a waiting worker. The mark follows the page's or call's
+    /// lock, and later shown writes send none until the next drain (they
+    /// find the flag set), so a writer paused inside a page, or between its
+    /// unlock and this call, delays the window's wake for every shown row
+    /// written meanwhile; their rows are in their cells already.
     fn after_write(&self, ui_first: bool, wake_worker: bool) {
         if ui_first {
             // Past the lock, the UI end may have closed the table and
@@ -1080,8 +1127,16 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             wake: Condvar::new(),
             ui_waiting: AtomicU64::new(0),
             single_waiting: AtomicU64::new(0),
-            #[cfg(all(test, not(loom)))]
+            #[cfg(test)]
             gave_up: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            counted_in: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, loom))]
+            aside_yields: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, loom))]
+            stale_bits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, loom))]
+            singles_counted: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(test, not(loom)))]
             longest_waited: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, not(loom)))]
@@ -1420,9 +1475,11 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     }
 
     /// `key`'s row, if it is live (a copy, under the lock). The read for
-    /// writer threads: a single-row call, so it waits for the page or batch
-    /// in hand at most, not the 64 rows a UI end waits for (on the UI
-    /// thread, read through [`RowSlots::get`]). A stale key reads the row
+    /// writer threads: a single-row call, so while it is runnable it waits
+    /// for the page or batch in hand (plus one more from each bulk holder
+    /// whose few yields ran out first), not a whole bulk call; a UI end
+    /// waits for 64 rows of one (on the UI thread, read through
+    /// [`RowSlots::get`]). A stale key reads the row
     /// that reuses it (see [`Self`]).
     #[must_use]
     pub fn get(&self, key: u32) -> Option<R> {
@@ -1443,6 +1500,35 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     #[cfg(all(test, not(loom)))]
     fn most_fresh(&self) -> usize {
         self.shared.lock_now().most_fresh
+    }
+
+    /// Count a single-row call in (`true`) or out by hand, as one that
+    /// waits for the lock and never gets it would (the loom models).
+    #[cfg(all(test, loom))]
+    pub(crate) fn count_single(&self, into: bool) {
+        if into {
+            self.shared.single_waiting.fetch_add(1, Ordering::Release);
+        } else {
+            self.shared.single_waiting.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// Send every single-row call down the counted path from now on, as if
+    /// its `try_lock` found the lock held (the loom models).
+    #[cfg(all(test, loom))]
+    pub(crate) fn count_every_single(&self) {
+        self.shared.singles_counted.store(true, Ordering::Relaxed);
+    }
+
+    /// The single-row calls that counted in, the asides that gave up, and
+    /// the yields the lock paths made standing aside (the loom models).
+    #[cfg(all(test, loom))]
+    pub(crate) fn asides(&self) -> [usize; 3] {
+        [
+            self.shared.counted_in.load(Ordering::Relaxed),
+            self.shared.gave_up.load(Ordering::Relaxed),
+            self.shared.aside_yields.load(Ordering::Relaxed),
+        ]
     }
 
     /// Rows an extend handed out after the close.
@@ -1554,6 +1640,12 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
         self.mark.id()
     }
 
+    /// Taken dirty bits whose slot had no fresh row (the loom models).
+    #[cfg(all(test, loom))]
+    pub(crate) fn stale_bits(&self) -> usize {
+        self.shared.stale_bits.load(Ordering::Relaxed)
+    }
+
     /// Whether its bit is in `changes`.
     #[cfg(not(all(test, loom)))]
     pub(crate) fn is_in(&self, changes: &Changes) -> bool {
@@ -1570,7 +1662,7 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
     /// began is applied by it, whatever the writers do meanwhile (a writer
     /// paused inside its copy delays only its own write), unless the budget
     /// leaves the slot owed:
-    /// - A budget of events reads no more slots than it allows (none, if it
+    /// - A budget of events stages no more rows than it allows (none, if it
     ///   is spent): the rest are carried, first in line, and the table
     ///   marks itself changed.
     /// - A timed budget that runs out while the drain applies carries the
@@ -1591,7 +1683,9 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
         // The flag first, then the bits: a write between the two sends a
         // mark this drain may answer already (a needless frame at most);
         // the other order could leave a bit with the flag set and no mark
-        // to come. Both are read-modify-writes (see `Shown`).
+        // to come. Both are read-modify-writes (see `Shown`): a plain
+        // store would do in the memory model, but loom 0.7 can let a swap
+        // read past it, as `Changes` notes for its own flag.
         shown.marked.swap(false, Ordering::AcqRel);
         for (taken, word) in self.taken.iter_mut().zip(&shown.dirty) {
             *taken = word.swap(0, Ordering::AcqRel);
@@ -1622,9 +1716,14 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
                 bits &= bits - 1;
                 if !self.carry.is_empty() || self.staged.len() >= cap {
                     self.carry.push(slot);
-                } else if shown.consume(&mut self.fronts, slot)
-                    && let Some(row) = shown.front(&self.fronts, slot)
-                {
+                    continue;
+                }
+                let fresh = shown.consume(&mut self.fronts, slot);
+                #[cfg(all(test, loom))]
+                if !fresh {
+                    self.shared.stale_bits.fetch_add(1, Ordering::Relaxed);
+                }
+                if fresh && let Some(row) = shown.front(&self.fronts, slot) {
                     self.staged.push((slot, row));
                 }
             }
@@ -2280,8 +2379,8 @@ mod tests {
         assert_eq!(take(&mut worker), []);
     }
 
-    /// The drain visits the dirty slots only, in first-write order, each
-    /// with its key's latest row; a burst marks the table once.
+    /// The drain visits the dirty slots only, lowest slot first, each with
+    /// its key's latest row; a burst marks the table once.
     #[test]
     fn the_drain_applies_each_dirty_slot_once_with_its_latest_row() {
         let (changes, wakes) = counted();
@@ -3400,8 +3499,14 @@ mod tests {
     /// and the round.
     fn pairs_past_a_paging_writer(
         mut call: impl FnMut(&mut RowSlots<Counted>, &RowTableTx<Counted>, [u32; 2], usize),
-    ) -> (Vec<usize>, usize) {
+    ) -> (Vec<usize>, usize, usize) {
         const KEYS: u32 = 16 * PAGE as u32;
+        /// One paging writer at a time: [`COMPARED`] counts every
+        /// writer's compares, and libtest runs the tests on threads.
+        static PAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _alone = PAGING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (changes, _) = counted();
         let RowTable {
             tx,
@@ -3446,7 +3551,7 @@ mod tests {
         drop(go);
         writer.join().unwrap();
         passed.sort_unstable();
-        (passed, round)
+        (passed, round, ui_tx.shared.gave_up.load(Ordering::Relaxed))
     }
 
     static COMPARED: AtomicUsize = AtomicUsize::new(0);
@@ -3472,7 +3577,7 @@ mod tests {
     /// preempted between its two counts does not decide.
     #[test]
     fn a_ui_call_beside_a_paging_writer_waits_a_part_or_two() {
-        let check = |call: &str, (passed, rounds): (Vec<usize>, usize)| {
+        let check = |call: &str, (passed, rounds, _): (Vec<usize>, usize, usize)| {
             let median = passed.get(passed.len() / 2).copied();
             assert!(
                 passed.len() == 21 && median.is_some_and(|median| median <= 2 * LOOK),
@@ -3505,19 +3610,63 @@ mod tests {
     /// more, from a writer past its check as the count rose), not the
     /// whole bulk write. Counted, not timed, as
     /// [`a_ui_call_beside_a_paging_writer_waits_a_part_or_two`]: the
-    /// median of 21 calls that met the writer.
+    /// median of 21 calls that met the writer is within two pages, and the
+    /// third quartile within three (one more where the writer's yields ran
+    /// out before the write ran: the give-ups are printed).
     #[test]
     fn a_single_write_waits_for_a_page_at_most() {
-        let (passed, rounds) = pairs_past_a_paging_writer(|_, tx, two, i| {
+        let (passed, rounds, gave_up) = pairs_past_a_paging_writer(|_, tx, two, i| {
             tx.upsert(two[i % 2], Counted(u64::MAX)).unwrap();
         });
+        eprintln!(
+            "single writes past a paging writer, in {rounds} rounds, {gave_up} asides gave up: \
+             {passed:?} pairs"
+        );
         let median = passed.get(passed.len() / 2).copied();
+        let third = passed.get(passed.len() * 3 / 4).copied();
         assert!(
-            passed.len() == 21 && median.is_some_and(|median| median <= 2 * PAGE),
-            "median {median:?} pairs of {} single writes that met the writer, in {rounds} \
-             rounds: {passed:?}",
+            passed.len() == 21
+                && median.is_some_and(|median| median <= 2 * PAGE)
+                && third.is_some_and(|third| third <= 3 * PAGE),
+            "median {median:?}, third quartile {third:?} pairs of {} single writes that met the \
+             writer, in {rounds} rounds: {passed:?}",
             passed.len()
         );
+    }
+
+    /// The cap on a page's or batch's aside for single-row writes: with the
+    /// single-row count held up by hand (a write that waits and never gets
+    /// the lock), an extend of three pages and the worker's take of them
+    /// end, each page having given up its aside after [`SINGLE_ASIDE`]
+    /// yields.
+    #[test]
+    fn a_page_gives_up_its_aside_to_a_count_that_stays_up() {
+        const ROWS: u32 = 3 * PAGE as u32;
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut worker,
+            ..
+        } = table(&changes, ROWS, 2);
+        tx.shared.single_waiting.fetch_add(1, Ordering::Release);
+        let (done, ended) = std::sync::mpsc::channel();
+        let loader = {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let rows: Vec<Row> = (0..ROWS).map(|k| (k, 1)).collect();
+                tx.extend(&rows, &mut Vec::new()).unwrap();
+                done.send(worker.take(|_, _| {})).unwrap();
+            })
+        };
+        let taken = ended
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the extend and the take did not end in 10 s beside a count that stays up");
+        tx.shared.single_waiting.fetch_sub(1, Ordering::Release);
+        loader.join().unwrap();
+        let gave_up = tx.shared.gave_up.load(Ordering::Relaxed);
+        assert_eq!(taken, ROWS as usize);
+        assert!(gave_up >= 3, "{gave_up} asides gave up");
     }
 
     /// Two single-row writers that write back to back, beside an extend of
@@ -3526,7 +3675,9 @@ mod tests {
     /// while the other takes the lock again and again, so a page or batch
     /// that stood aside for as long as the count stayed up would wait as
     /// long as the writers write; it stands aside for [`SINGLE_ASIDE`]
-    /// yields at most, then takes its turn at the lock.
+    /// yields at most, then takes its turn at the lock. Sampled, so it
+    /// prints its give-ups; [`a_page_gives_up_its_aside_to_a_count_that_stays_up`]
+    /// is the cap's arranged check.
     #[test]
     fn two_single_writers_cannot_stall_a_load_or_the_worker() {
         const ROWS: u32 = 100_000;
@@ -3578,6 +3729,102 @@ mod tests {
         assert!(taken >= ROWS as usize, "took {taken}");
         assert!(counts.iter().all(|&count| count > 0), "{counts:?}");
         assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    }
+
+    /// A single-row write's wait beside a writer that pages `upsert_all`
+    /// over 1,000,000 rows of 128 bytes back to back (both at utility QoS):
+    /// 20,000 upserts of one key from a third thread, 2 ms apart, with how
+    /// many found the lock held and how many asides gave up. Measured, not
+    /// bounded (opt-in, in release): `cargo test --release -p kui-core
+    /// --lib -- --ignored --nocapture --exact
+    /// cells::row_table::tests::a_single_write_beside_a_bulk_writer`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "a measurement: run alone, in release, with --ignored --nocapture"]
+    fn a_single_write_beside_a_bulk_writer() {
+        // SAFETY: the C library's and the kernel's calls, which every
+        // process links.
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+            fn mach_thread_self() -> u32;
+            fn thread_info(port: u32, flavor: u32, info: *mut i32, count: *mut u32) -> i32;
+            fn getloadavg(loads: *mut f64, count: i32) -> i32;
+        }
+        /// `QOS_CLASS_UTILITY`.
+        const UTILITY: u32 = 0x11;
+        const ROWS: u32 = 1_000_000;
+        let debug = std::hint::black_box(cfg!(debug_assertions));
+        assert!(!debug, "a measurement: run the release build");
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            slots: _slots,
+            worker: _worker,
+        } = RowTable::<[u64; 16]>::new(&changes, Capacity::new(ROWS, ROWS), 4);
+        let mut keys = Vec::new();
+        tx.extend(&vec![[0; 16]; ROWS as usize], &mut keys).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let bulk = {
+            let (stop, tx, keys) = (Arc::clone(&stop), tx.clone(), keys.clone());
+            std::thread::spawn(move || {
+                // SAFETY: sets the calling thread's own QoS class.
+                assert_eq!(unsafe { pthread_set_qos_class_self_np(UTILITY, 0) }, 0);
+                let mut pairs = Vec::with_capacity(keys.len());
+                let mut pass = 0_u64;
+                while !stop.load(Ordering::Relaxed) {
+                    pass += 1;
+                    pairs.clear();
+                    pairs.extend(keys.iter().map(|&key| (key, [pass; 16])));
+                    tx.upsert_all(&pairs).unwrap();
+                }
+            })
+        };
+        // SAFETY: sets the calling thread's own QoS class.
+        assert_eq!(unsafe { pthread_set_qos_class_self_np(UTILITY, 0) }, 0);
+        let (mut info, mut count, mut loads) = ([0_i32; 28], 28_u32, [0.0_f64; 3]);
+        // SAFETY: the calling thread's port (`THREAD_EXTENDED_INFO`, 28
+        // words: base priority at 10, current at 9); `loads` has room for
+        // 3 samples.
+        unsafe {
+            assert_eq!(
+                thread_info(mach_thread_self(), 5, info.as_mut_ptr(), &raw mut count),
+                0
+            );
+            assert_eq!(getloadavg(loads.as_mut_ptr(), 3), 3);
+        }
+        println!(
+            "a single write beside a bulk writer (utility QoS): base/current priority {}/{}, \
+             load {:.1}",
+            info[10], info[9], loads[0]
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let (counted_before, gave_up_before) = (
+            tx.shared.counted_in.load(Ordering::Relaxed),
+            tx.shared.gave_up.load(Ordering::Relaxed),
+        );
+        let mut waits = Vec::with_capacity(20_000);
+        for call in 0..20_000_u64 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let start = std::time::Instant::now();
+            tx.upsert(keys[7], [call; 16]).unwrap();
+            waits.push(start.elapsed());
+        }
+        let counted_in = tx.shared.counted_in.load(Ordering::Relaxed) - counted_before;
+        let gave_up = tx.shared.gave_up.load(Ordering::Relaxed) - gave_up_before;
+        stop.store(true, Ordering::Relaxed);
+        bulk.join().unwrap();
+        waits.sort_unstable();
+        let at = |per_mille: usize| waits[(waits.len() * per_mille / 1_000).min(waits.len() - 1)];
+        println!(
+            "  upsert beside upsert_all over {ROWS} rows: p50 {:?}, p99 {:?}, p99.9 {:?}, max \
+             {:?} ({} calls); {counted_in} found the lock held, {gave_up} asides gave up",
+            at(500),
+            at(990),
+            at(999),
+            waits[waits.len() - 1],
+            waits.len()
+        );
     }
 
     /// The steps of the cycle the pager in [`holds_while_a_ui_end_waits`]
@@ -3941,8 +4188,8 @@ mod tests {
     /// A large extend makes its storage a page at a time, before each
     /// page's lock: it never holds more than one made chunk at a page's
     /// lock (a 1,024-row page grows into at most one new chunk), so its
-    /// first page lands after one chunk, not all of them, and none is made
-    /// under the lock. Its key buffer's pages are written a page at a time
+    /// first page lands after two chunks at most (its own and the next
+    /// page's first), not all of them, and none is made under the lock. Its key buffer's pages are written a page at a time
     /// too (the fault probe counts the extend's locks).
     #[test]
     fn an_extend_makes_its_storage_a_page_at_a_time() {
