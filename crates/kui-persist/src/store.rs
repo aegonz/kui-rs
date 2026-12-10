@@ -3,26 +3,104 @@
 use std::fmt;
 use std::io;
 use std::mem;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::envelope::{self, Decoded};
 use crate::registry::{self, Lock, Registration};
+use crate::saver::{self, DIRTY_STORES, Debt, Due, Job, Mode, Outcome, Tick, Written};
 use crate::write::{self, Paths, Pending, Replaced};
-use crate::{Persisted, envelope, fs, load};
+use crate::{Persisted, fs, load};
 
-/// How a store writes its file.
+/// How a store saves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreOptions {
+    /// How long the value must stay unchanged before it is saved: a lone
+    /// change saves this long after it. 200 ms by default.
+    pub quiet: Duration,
+    /// The longest a change waits while changes keep coming: a continuous
+    /// drag saves once per ceiling. 1 s by default.
+    pub ceiling: Duration,
+    /// How far each save reaches. [`Durability::Full`] by default.
+    pub durability: Durability,
     /// Indented JSON a person can read and diff (the default), or one line.
     pub pretty: bool,
 }
 
 impl Default for StoreOptions {
     fn default() -> Self {
-        Self { pretty: true }
+        Self {
+            quiet: Duration::from_millis(200),
+            ceiling: Duration::from_secs(1),
+            durability: Durability::Full,
+            pretty: true,
+        }
     }
 }
+
+/// How far a save reaches before it counts as made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    /// To the drive itself (`F_FULLFSYNC` on Apple targets), its rename
+    /// included: a power loss keeps the new file. For an app's own stores.
+    Full,
+    /// In order only (`F_BARRIERFSYNC` on Apple targets, `fsync` elsewhere),
+    /// with no flush of the drive's cache: a power loss keeps the previous
+    /// or the new file. A flush makes every such save durable with one full
+    /// sync. For view state that changes often.
+    Barrier,
+}
+
+/// What a flush did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flushed {
+    /// The changes are in their files, made durable.
+    Saved,
+    /// There was nothing to save.
+    Clean,
+    /// The wait passed its bound; each file holds its last good save.
+    TimedOut,
+    /// A save failed or was refused; the file holds its last good save.
+    Failed(SaveError),
+}
+
+/// Why a store's latest change is not in its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveError {
+    /// The file system refused a step (a full disk, a read-only volume).
+    /// The save is tried again after 5 s and after 30 s, then at the next
+    /// change or flush.
+    Io(io::ErrorKind),
+    /// The value's bytes would not load back as the same value (a NaN or
+    /// infinite float, which JSON writes as `null`; a `Serialize` that
+    /// does not match its `Deserialize`; a panic in either): nothing is
+    /// written, and nothing is tried again until the value changes.
+    WouldNotLoad,
+    /// A write to the value (an `update`, or the pull) panicked part way:
+    /// the half-made value is not saved, and nothing is until the next
+    /// write completes. (That write builds on the value as the panic left
+    /// it.)
+    Interrupted,
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(kind) => write!(f, "the save failed: {kind}"),
+            Self::WouldNotLoad => f.write_str("the value would not load back, so it was not saved"),
+            Self::Interrupted => f.write_str("a write to the value panicked, so it was not saved"),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {}
+
+/// A store's pull: run on the save thread, under the store's lock, just
+/// before each save, to bring in state kept elsewhere (a hand-off slot).
+pub type Pull<T> = Box<dyn Fn(&mut T) + Send + Sync>;
 
 /// What [`Store::open`] loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +172,8 @@ pub enum OpenError {
     /// A file exists but could not be read (a permission or I/O error, not
     /// a parse failure). It is left as it is.
     Read { path: PathBuf, error: io::Error },
+    /// The process's save thread could not be made.
+    Thread(io::Error),
 }
 
 impl fmt::Display for OpenError {
@@ -105,6 +185,7 @@ impl fmt::Display for OpenError {
             Self::Read { path, error } => {
                 write!(f, "{} could not be read: {error}", path.display())
             }
+            Self::Thread(e) => write!(f, "the save thread could not be made: {e}"),
         }
     }
 }
@@ -112,7 +193,7 @@ impl fmt::Display for OpenError {
 impl std::error::Error for OpenError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Folder(e) | Self::Read { error: e, .. } => Some(e),
+            Self::Folder(e) | Self::Read { error: e, .. } | Self::Thread(e) => Some(e),
             Self::AlreadyOpen | Self::Schema(_) => None,
         }
     }
@@ -125,11 +206,19 @@ impl std::error::Error for OpenError {
 /// ([`read`](Self::read)) take the store's lock for as long as they run:
 /// keep their closures short, and never call the same store from inside
 /// one (the lock is not re-entrant, so that deadlocks).
-pub struct Store<T> {
+///
+/// A change is saved on the process's save thread (`kui-persist`) once the
+/// value has been quiet for [`StoreOptions::quiet`], or at the latest
+/// [`StoreOptions::ceiling`] after the first change of a burst. The thread
+/// serializes the value under the store's lock into a buffer it reuses,
+/// skips the write when the bytes equal the file's, parses them back
+/// before they replace the file, and writes outside the lock. When the last
+/// handle drops with a change unsaved, the drop saves it on its own thread.
+pub struct Store<T: Persisted> {
     shared: Arc<Shared<T>>,
 }
 
-impl<T> fmt::Debug for Store<T> {
+impl<T: Persisted> fmt::Debug for Store<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Store")
             .field("file", &self.shared.paths.main)
@@ -138,10 +227,19 @@ impl<T> fmt::Debug for Store<T> {
     }
 }
 
-impl<T> Clone for Store<T> {
+impl<T: Persisted> Clone for Store<T> {
     fn clone(&self) -> Self {
+        self.shared.handles.fetch_add(1, Ordering::Relaxed);
         Self {
             shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<T: Persisted> Drop for Store<T> {
+    fn drop(&mut self) {
+        if self.shared.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.shared.close(true);
         }
     }
 }
@@ -150,18 +248,58 @@ struct Shared<T> {
     paths: Paths,
     options: StoreOptions,
     access: Access,
-    state: Mutex<State<T>>,
+    value: Mutex<Held<T>>,
+    /// The save's own state; only a save takes it, never a write or read.
+    io: Mutex<Io>,
+    pull: Option<Pull<T>>,
+    /// The change count, shifted left one, with bit 0 set while a change
+    /// is unsaved. Written under the value lock; a save clears the bit
+    /// with a compare-and-swap, which fails if a change came meanwhile.
+    mark: AtomicU64,
+    /// The first and the last change since the last save began (0: none).
+    first_change: AtomicU64,
+    last_change: AtomicU64,
+    /// The newest change count whose value the file holds.
+    saved: AtomicU64,
+    /// Flushes of this store waiting.
+    flush_wanted: AtomicUsize,
+    /// The last save's error, if it failed.
+    error: Mutex<Option<SaveError>>,
+    handles: AtomicUsize,
+    closed: AtomicBool,
     /// Frees the name in the folder when the last handle drops.
-    _registration: Registration,
+    registration: Mutex<Option<Registration>>,
 }
 
-struct State<T> {
+struct Held<T> {
     value: T,
-    /// Changed since the last save.
-    dirty: bool,
-    /// The file's bytes, reused from save to save.
-    buffer: Vec<u8>,
+    /// A write to the value panicked part way.
+    torn: bool,
+}
+
+struct Io {
+    /// The next file's bytes, and the bytes last written (or found at
+    /// open), with where its `data` starts; the two swap after a write.
+    next: Vec<u8>,
+    last: Vec<u8>,
+    last_data: Option<usize>,
     pending: Pending,
+    /// A change count no save is tried for until the value changes: its
+    /// bytes would not load back, or the value was torn.
+    blocked: Option<u64>,
+    /// Failed saves in a row for the change count `failed_seq`, the last
+    /// at `failed_at`.
+    failures: u32,
+    failed_seq: u64,
+    failed_at: Tick,
+}
+
+const DIRTY: u64 = 1;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A thread that panicked holding a lock leaves its data as far as it
+    // got; the store keeps working with it (a torn value is flagged).
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl<T: Persisted> Store<T> {
@@ -169,6 +307,25 @@ impl<T: Persisted> Store<T> {
     /// loads its value on the calling thread, through the chain the crate
     /// docs describe.
     pub fn open(dir: &Path, options: StoreOptions) -> Result<(Self, Opened), OpenError> {
+        Self::open_inner(dir, options, None)
+    }
+
+    /// As [`open`](Self::open), with a pull: the save thread runs `pull`
+    /// on the value, under the store's lock, just before each save. Call
+    /// [`touch`](Self::touch) when what it pulls from changes.
+    pub fn open_with_pull(
+        dir: &Path,
+        options: StoreOptions,
+        pull: Pull<T>,
+    ) -> Result<(Self, Opened), OpenError> {
+        Self::open_inner(dir, options, Some(pull))
+    }
+
+    fn open_inner(
+        dir: &Path,
+        options: StoreOptions,
+        pull: Option<Pull<T>>,
+    ) -> Result<(Self, Opened), OpenError> {
         check_schema::<T>()?;
         let dir = fs::make_folder(dir).map_err(OpenError::Folder)?;
         let (registration, lock) =
@@ -181,50 +338,145 @@ impl<T: Persisted> Store<T> {
             (Lock::Held, None) => Access::Writer,
             (Lock::Failed(kind), None) => Access::Unlocked(kind),
         };
-        if !matches!(access, Access::ReadOnly(_)) {
+        let saves = !matches!(access, Access::ReadOnly(_));
+        if saves {
             // Left by a run killed mid-save. Only a store that writes tidies;
             // a save removes them again, so a failure here costs nothing.
             let _ = fs::remove(&paths.tmp);
             let _ = fs::remove(&paths.bak_tmp);
         }
-        let store = Self {
-            shared: Arc::new(Shared {
-                paths,
-                options,
-                access,
-                state: Mutex::new(State {
-                    value: loaded.value,
-                    dirty: false,
-                    buffer: Vec::new(),
-                    pending: loaded.pending,
-                }),
-                _registration: registration,
-            }),
+        let mut io = Io {
+            next: Vec::new(),
+            last: Vec::new(),
+            last_data: None,
+            pending: loaded.pending,
+            blocked: None,
+            failures: 0,
+            failed_seq: 0,
+            failed_at: 0,
         };
-        Ok((store, loaded.opened))
+        if saves && loaded.opened == Opened::Loaded {
+            // The file holds this value: a save of an equal one writes
+            // nothing. (Its bytes may differ from these; the value does not.)
+            io.last_data = envelope::encode(
+                &loaded.value,
+                T::NAME,
+                T::VERSION,
+                0,
+                options.pretty,
+                &mut io.last,
+            )
+            .ok();
+        }
+        let shared = Arc::new(Shared {
+            paths,
+            options,
+            access,
+            value: Mutex::new(Held {
+                value: loaded.value,
+                torn: false,
+            }),
+            io: Mutex::new(io),
+            pull,
+            mark: AtomicU64::new(0),
+            first_change: AtomicU64::new(0),
+            last_change: AtomicU64::new(0),
+            saved: AtomicU64::new(0),
+            flush_wanted: AtomicUsize::new(0),
+            error: Mutex::new(None),
+            handles: AtomicUsize::new(1),
+            closed: AtomicBool::new(false),
+            registration: Mutex::new(Some(registration)),
+        });
+        if saves {
+            let job: Weak<dyn Job> = Arc::downgrade(&shared) as Weak<dyn Job>;
+            saver::register(job).map_err(OpenError::Thread)?;
+        }
+        Ok((Self { shared }, loaded.opened))
     }
 
     /// Calls `f` with the value, under the store's lock.
     pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
-        f(&self.lock().value)
+        f(&lock(&self.shared.value).value)
     }
 
     /// Replaces the value. The replaced one drops after the lock is
     /// released.
     pub fn set(&self, value: T) {
-        let old = {
-            let mut state = self.lock();
-            state.dirty = true;
-            mem::replace(&mut state.value, value)
+        let (old, wake) = {
+            let mut held = lock(&self.shared.value);
+            held.torn = false;
+            let old = mem::replace(&mut held.value, value);
+            (old, self.shared.changed())
         };
+        if wake {
+            saver::wake();
+        }
         drop(old);
     }
 
-    /// Edits the value in place, under the store's lock.
+    /// Edits the value in place, under the store's lock. If `edit` panics,
+    /// the value as it left it is never saved on its own
+    /// ([`SaveError::Interrupted`]).
     pub fn update(&self, edit: impl FnOnce(&mut T)) {
-        let mut state = self.lock();
-        state.dirty = true;
-        edit(&mut state.value);
+        let wake = {
+            let mut held = lock(&self.shared.value);
+            held.torn = true;
+            edit(&mut held.value);
+            held.torn = false;
+            self.shared.changed()
+        };
+        if wake {
+            saver::wake();
+        }
+    }
+
+    /// Marks the value changed without writing it: what the pull reads
+    /// from changed, so the next save runs it.
+    pub fn touch(&self) {
+        let wake = {
+            let _held = lock(&self.shared.value);
+            self.shared.changed()
+        };
+        if wake {
+            saver::wake();
+        }
+    }
+
+    /// Saves the latest change now and waits for it, at most `within`
+    /// (an ordering-only save is made durable too). [`Flushed::Saved`] when
+    /// the file holds the value as it was at the call; [`Flushed::Clean`]
+    /// when nothing was unsaved. Takes no lock the value's writers take.
+    pub fn flush(&self, within: Duration) -> Flushed {
+        let shared = &self.shared;
+        if self.is_read_only() {
+            return Flushed::Clean;
+        }
+        let mark = shared.mark.load(Ordering::Acquire);
+        if mark & DIRTY == 0 && saver::owed(&shared.paths.dir) == Debt::None {
+            return Flushed::Clean;
+        }
+        shared.flush_wanted.fetch_add(1, Ordering::AcqRel);
+        let passed = saver::flush(within, false);
+        shared.flush_wanted.fetch_sub(1, Ordering::AcqRel);
+        if passed.is_none() {
+            return Flushed::TimedOut;
+        }
+        let saved = mark & DIRTY == 0 || shared.saved.load(Ordering::Acquire) >= mark >> 1;
+        if !saved {
+            return self.last_error().map_or(Flushed::TimedOut, Flushed::Failed);
+        }
+        match saver::owed(&shared.paths.dir) {
+            // Owed again only by a save after this flush's pass.
+            Debt::None | Debt::Owed => Flushed::Saved,
+            // Its folder's sync failed: the file is in place, not durable.
+            Debt::Failed(kind) => Flushed::Failed(SaveError::Io(kind)),
+        }
+    }
+
+    /// Why the latest save failed or was refused, until a save succeeds.
+    pub fn last_error(&self) -> Option<SaveError> {
+        *lock(&self.shared.error)
     }
 
     /// Whether, and how, the store saves.
@@ -238,11 +490,11 @@ impl<T: Persisted> Store<T> {
         matches!(self.shared.access, Access::ReadOnly(_))
     }
 
-    /// Writes the value if it changed since the last save, on the calling
-    /// thread, under the store's lock. A read-only or unchanged store
-    /// writes nothing. On an error the value stays unsaved and the previous
-    /// file stays in place; once the new file has replaced it, the save
-    /// counts as made even if the folder's sync then failed.
+    /// Saves the latest change now, on the calling thread. A read-only or
+    /// unchanged store writes nothing. On an error the value stays unsaved
+    /// and the previous file stays in place; once the new file has
+    /// replaced it, the save counts as made even if the folder's sync then
+    /// failed.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the tests are its only caller in this build")
@@ -251,50 +503,278 @@ impl<T: Persisted> Store<T> {
         if self.is_read_only() {
             return Ok(Saved::Nothing);
         }
-        let mut state = self.lock();
-        if !state.dirty {
-            return Ok(Saved::Nothing);
+        match self.shared.save_once() {
+            Outcome::Clean | Outcome::Unchanged => Ok(Saved::Nothing),
+            Outcome::Saved(Written::Durable) => Ok(Saved::Durable),
+            Outcome::Saved(Written::Ordered) => Ok(Saved::Ordered),
+            Outcome::Saved(Written::FolderNotSynced(kind)) => Ok(Saved::FolderNotSynced(kind)),
+            Outcome::Failed(SaveError::Io(kind)) => Err(kind.into()),
+            Outcome::Failed(_) => Err(io::ErrorKind::InvalidData.into()),
         }
-        let State {
-            value,
-            buffer,
-            pending,
-            ..
-        } = &mut *state;
-        envelope::encode(
-            value,
-            T::NAME,
-            T::VERSION,
-            unix_now(),
-            self.shared.options.pretty,
-            buffer,
-        )
-        .map_err(io::Error::other)?;
-        let replaced = write::save(&self.shared.paths, pending, buffer)?;
-        state.dirty = false;
-        Ok(match replaced {
-            Replaced::Durable => Saved::Durable,
-            Replaced::FolderNotSynced(e) => Saved::FolderNotSynced(e.kind()),
-        })
     }
 
-    fn lock(&self) -> MutexGuard<'_, State<T>> {
-        // A writer that panicked leaves the value as far as it got; the
-        // store keeps working with it.
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// The store as the save thread sees it.
+    #[cfg(test)]
+    pub(crate) fn job(&self) -> &dyn Job {
+        &*self.shared
+    }
+
+    /// Forgets the store as a killed process would: no save, the name freed.
+    #[cfg(test)]
+    pub(crate) fn abandon(self) {
+        self.shared.handles.fetch_sub(1, Ordering::AcqRel);
+        self.shared.close(false);
+        mem::forget(self);
     }
 }
 
-/// What a save did.
+impl<T: Persisted> Shared<T> {
+    /// Notes a change, under the value lock: the count goes up and the
+    /// store is unsaved. `true` when this is the first change since the
+    /// last save began, which wakes the save thread (once per burst).
+    fn changed(&self) -> bool {
+        if matches!(self.access, Access::ReadOnly(_)) {
+            return false;
+        }
+        let now = saver::now();
+        let before = self
+            .mark
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |m| {
+                Some(m.wrapping_add(2) | DIRTY)
+            })
+            .unwrap_or_else(|m| m);
+        if before & DIRTY == 0 {
+            DIRTY_STORES.fetch_add(1, Ordering::AcqRel);
+        }
+        self.last_change.store(now, Ordering::Relaxed);
+        self.first_change
+            .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    /// Clears the unsaved bit if no change came since the change count
+    /// `seq` (whose value the file now holds).
+    fn settle(&self, seq: u64) {
+        self.saved.fetch_max(seq, Ordering::AcqRel);
+        let marked = (seq << 1) | DIRTY;
+        if self
+            .mark
+            .compare_exchange(marked, seq << 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            DIRTY_STORES.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn set_error(&self, error: Option<SaveError>) {
+        *lock(&self.error) = error;
+    }
+
+    /// No save is tried for `seq` until the value changes.
+    fn block(&self, io: &mut Io, seq: u64, error: SaveError) -> Outcome {
+        io.blocked = Some(seq);
+        self.set_error(Some(error));
+        Outcome::Failed(error)
+    }
+
+    /// One save, on the calling thread: the snapshot under the value lock,
+    /// then the compare, the parse-back and the write outside it.
+    fn save_once(&self) -> Outcome {
+        let mut io = lock(&self.io);
+        let io = &mut *io;
+        // Closed while this save waited for the lock: its name may already
+        // belong to a new store.
+        if self.closed.load(Ordering::Acquire) {
+            return Outcome::Clean;
+        }
+        let (seq, data) = {
+            let mut held = lock(&self.value);
+            let mark = self.mark.load(Ordering::Acquire);
+            if mark & DIRTY == 0 {
+                return Outcome::Clean;
+            }
+            let seq = mark >> 1;
+            if held.torn {
+                return self.block(io, seq, SaveError::Interrupted);
+            }
+            if let Some(pull) = &self.pull {
+                held.torn = true;
+                if panic::catch_unwind(AssertUnwindSafe(|| pull(&mut held.value))).is_err() {
+                    return self.block(io, seq, SaveError::Interrupted);
+                }
+                held.torn = false;
+            }
+            // A change from here on starts the next burst.
+            self.first_change.store(0, Ordering::Relaxed);
+            let encoded = panic::catch_unwind(AssertUnwindSafe(|| {
+                envelope::encode(
+                    &held.value,
+                    T::NAME,
+                    T::VERSION,
+                    unix_now(),
+                    self.options.pretty,
+                    &mut io.next,
+                )
+            }));
+            match encoded {
+                Ok(Ok(data)) => (seq, data),
+                _ => return self.block(io, seq, SaveError::WouldNotLoad),
+            }
+        };
+        // The file's `written_unix` is no change: only `data` is compared.
+        if io
+            .last_data
+            .is_some_and(|last| io.next[data..] == io.last[last..])
+        {
+            io.blocked = None;
+            self.set_error(None);
+            self.settle(seq);
+            return Outcome::Unchanged;
+        }
+        // Verify before replacing: bytes that would not load never reach
+        // the file, or the next save would make them the `.bak` too.
+        let loads = panic::catch_unwind(AssertUnwindSafe(|| {
+            matches!(
+                envelope::decode::<T>(&io.next, T::NAME, T::VERSION),
+                Ok(Decoded::Current(_))
+            )
+        }));
+        if !matches!(loads, Ok(true)) {
+            return self.block(io, seq, SaveError::WouldNotLoad);
+        }
+        match write::save(
+            &self.paths,
+            &mut io.pending,
+            &io.next,
+            self.options.durability,
+        ) {
+            Ok(replaced) => {
+                mem::swap(&mut io.next, &mut io.last);
+                io.last_data = Some(data);
+                io.blocked = None;
+                io.failures = 0;
+                let (written, error) = match replaced {
+                    Replaced::Durable => (Written::Durable, None),
+                    Replaced::Ordered => {
+                        saver::owe(&self.paths.dir, Some(&self.paths.main));
+                        (Written::Ordered, None)
+                    }
+                    // The file is in place: the change is saved, and the
+                    // folder's sync is owed to the next flush.
+                    Replaced::FolderNotSynced(e) => {
+                        saver::owe(&self.paths.dir, None);
+                        (Written::FolderNotSynced(e.kind()), None)
+                    }
+                };
+                self.set_error(error);
+                self.settle(seq);
+                Outcome::Saved(written)
+            }
+            Err(e) => {
+                // A new change starts its own retries.
+                io.failures = if io.failed_seq == seq && io.failures > 0 {
+                    io.failures + 1
+                } else {
+                    1
+                };
+                io.failed_seq = seq;
+                io.failed_at = saver::now();
+                let error = SaveError::Io(e.kind());
+                self.set_error(Some(error));
+                Outcome::Failed(error)
+            }
+        }
+    }
+
+    /// The last handle dropped: save what is unsaved (unless `save` is
+    /// false), then retire the store and free its name.
+    fn close(&self, save: bool) {
+        if save && !matches!(self.access, Access::ReadOnly(_)) {
+            let _ = self.save_once();
+        }
+        self.closed.store(true, Ordering::Release);
+        // A change the close could not save is given up.
+        let mark = self.mark.fetch_and(!DIRTY, Ordering::AcqRel);
+        if mark & DIRTY != 0 {
+            DIRTY_STORES.fetch_sub(1, Ordering::AcqRel);
+        }
+        drop(lock(&self.registration).take());
+    }
+}
+
+impl<T: Persisted> Job for Shared<T> {
+    fn due(&self, now: Tick, mode: Mode) -> Due {
+        if self.closed.load(Ordering::Acquire) {
+            return Due::Idle;
+        }
+        let mark = self.mark.load(Ordering::Acquire);
+        if mark & DIRTY == 0 {
+            return Due::Idle;
+        }
+        let seq = mark >> 1;
+        let urgent = mode.flush_all || (mode.flushing && self.wants_flush());
+        let io = lock(&self.io);
+        if io.blocked == Some(seq) {
+            return Due::Idle;
+        }
+        if io.failures > 0 && io.failed_seq == seq {
+            if urgent {
+                return Due::Now;
+            }
+            // Retried after 5 s, then 30 s; then only a change or a flush
+            // tries again, so a full disk does not wake an idle app.
+            let wait = match io.failures {
+                1 => Duration::from_secs(5),
+                2 => Duration::from_secs(30),
+                _ => return Due::Idle,
+            };
+            return Due::at(io.failed_at.saturating_add(saver::ticks(wait)), now);
+        }
+        drop(io);
+        if urgent || mode.soon {
+            return Due::Now;
+        }
+        let last = self.last_change.load(Ordering::Relaxed);
+        // No first change since a save began (one is running, or ended
+        // without settling): time it from the last change.
+        let first = match self.first_change.load(Ordering::Relaxed) {
+            0 => last,
+            first => first,
+        };
+        let quiet = last.saturating_add(saver::ticks(self.options.quiet));
+        let ceiling = first.saturating_add(saver::ticks(self.options.ceiling));
+        Due::at(quiet.min(ceiling), now)
+    }
+
+    fn save(&self) -> Outcome {
+        self.save_once()
+    }
+
+    fn dir(&self) -> &Path {
+        &self.paths.dir
+    }
+
+    fn wants_flush(&self) -> bool {
+        self.flush_wanted.load(Ordering::Acquire) > 0
+    }
+
+    fn unsaved(&self) -> Option<SaveError> {
+        if self.closed.load(Ordering::Acquire) || self.mark.load(Ordering::Acquire) & DIRTY == 0 {
+            return None;
+        }
+        *lock(&self.error)
+    }
+}
+
+/// What a save on the calling thread did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Saved {
     /// Nothing to write: unchanged, or read-only.
     Nothing,
     /// The new file replaced the old one and is on the drive.
     Durable,
+    /// The new file replaced the old one in order; a flush makes it durable.
+    Ordered,
     /// The new file replaced the old one, but the folder's sync failed: a
     /// power loss could still undo the rename.
     FolderNotSynced(io::ErrorKind),

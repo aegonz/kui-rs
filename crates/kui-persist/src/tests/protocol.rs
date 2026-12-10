@@ -1,0 +1,542 @@
+//! The save protocol through the tests' seam: the order of its calls, its
+//! failures and crashes at each step, the fallbacks, and what a save skips.
+
+use std::io;
+use std::panic::{self, AssertUnwindSafe};
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::{
+    Layout, Prefs, TempDir, bytes, envelope_bytes, manual, open, plant, prefs, save, wrote,
+};
+use crate::fs::Op;
+use crate::saver::{self, Due, Mode};
+use crate::shim::{CrashPoint, Fault, Faults, Recorder};
+use crate::store::Saved;
+use crate::{Access, Durability, Opened, Persisted, ReadOnly, SaveError, Store, StoreOptions, Why};
+
+const ENOSPC: i32 = 28;
+/// `EPERM`: how a volume without hard links may refuse one, on every Unix.
+const EPERM: i32 = 1;
+#[cfg(target_vendor = "apple")]
+const ENOTSUP: i32 = 45;
+const EIO: i32 = 5;
+#[cfg(target_vendor = "apple")]
+const EWOULDBLOCK: i32 = 35;
+#[cfg(not(target_vendor = "apple"))]
+const EWOULDBLOCK: i32 = 11;
+
+fn briefs(recorder: &Recorder) -> Vec<String> {
+    recorder.take().iter().map(|call| call.brief()).collect()
+}
+
+/// The files `two_saves` leaves: `prefs.json` holds `b`, its `.bak` `a`.
+fn two_saves(dir: &TempDir) -> (Store<Prefs>, Vec<u8>, Vec<u8>) {
+    let (store, _) = open::<Prefs>(dir);
+    save(&store, prefs("light", 11));
+    save(&store, prefs("dark", 13));
+    let main = bytes(dir, "prefs.json");
+    let bak = bytes(dir, "prefs.json.bak");
+    (store, main, bak)
+}
+
+/// The calls a save makes, in order: for `Full`, write, full sync, link,
+/// rename, rename, folder sync; for `Barrier`, write, barrier, link,
+/// rename, rename, and a flush then makes it durable with one full sync
+/// and the folder's sync.
+#[test]
+fn sync_order() {
+    let dir = TempDir::new("sync-order");
+    let (store, _, _) = two_saves(&dir);
+    let recorder = Recorder::new(dir.path());
+    save(&store, prefs("dim", 15));
+    assert_eq!(
+        briefs(&recorder),
+        [
+            "Remove prefs.json.bak.tmp",
+            "Remove prefs.json.tmp",
+            "WriteNew prefs.json.tmp",
+            "SyncFull prefs.json.tmp",
+            "Link prefs.json -> prefs.json.bak.tmp",
+            "Rename prefs.json.bak.tmp -> prefs.json.bak",
+            "Rename prefs.json.tmp -> prefs.json",
+            "SyncFolder .",
+        ]
+    );
+    drop(store);
+
+    let options = StoreOptions {
+        durability: Durability::Barrier,
+        ..manual()
+    };
+    let (store, _) = Store::<Prefs>::open(dir.path(), options).expect("open");
+    recorder.take();
+    store.set(prefs("dusk", 17));
+    assert_eq!(store.save_now().expect("save"), Saved::Ordered);
+    assert_eq!(
+        briefs(&recorder),
+        [
+            "Remove prefs.json.bak.tmp",
+            "Remove prefs.json.tmp",
+            "WriteNew prefs.json.tmp",
+            "SyncBarrier prefs.json.tmp",
+            "Link prefs.json -> prefs.json.bak.tmp",
+            "Rename prefs.json.bak.tmp -> prefs.json.bak",
+            "Rename prefs.json.tmp -> prefs.json",
+        ]
+    );
+    let flushed = store.flush(std::time::Duration::from_secs(10));
+    // Another test's flush may have made it durable first.
+    assert!(
+        matches!(flushed, crate::Flushed::Saved | crate::Flushed::Clean),
+        "{flushed:?}"
+    );
+    assert_eq!(
+        briefs(&recorder),
+        ["SyncFull prefs.json", "SyncFolder ."],
+        "one full sync, then the folder's"
+    );
+}
+
+/// A set of a value equal to the file's makes no file-system call at all,
+/// both after a save and after an open that loaded the file.
+#[test]
+fn equal_bytes_skip() {
+    let dir = TempDir::new("equal-bytes");
+    let (store, _, _) = two_saves(&dir);
+    let recorder = Recorder::new(dir.path());
+    store.set(prefs("dark", 13));
+    assert!(!wrote(&store), "an equal value was written");
+    assert!(briefs(&recorder).is_empty());
+    assert!(store.job().due(saver::now(), Mode::default()) == Due::Idle);
+    drop(store);
+
+    let (store, opened) = open::<Prefs>(&dir);
+    assert_eq!(opened, Opened::Loaded);
+    recorder.take();
+    store.set(prefs("dark", 13));
+    assert!(!wrote(&store));
+    assert!(briefs(&recorder).is_empty());
+    // The control: a different value writes.
+    store.set(prefs("dark", 14));
+    assert!(wrote(&store));
+}
+
+/// A floating-point value that cannot be written as JSON.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Gauge {
+    level: f64,
+}
+
+impl Persisted for Gauge {
+    const NAME: &'static str = "gauge";
+    const VERSION: u32 = 1;
+}
+
+/// A value whose bytes would not load back (a NaN, written as `null`) is
+/// never written: the file and its `.bak` stay, the error says why, and the
+/// save is not tried again until the value changes.
+#[test]
+fn verify_before_replace() {
+    let dir = TempDir::new("verify");
+    let (store, _) = open::<Gauge>(&dir);
+    save(&store, Gauge { level: 1.0 });
+    save(&store, Gauge { level: 2.0 });
+    let (main, bak) = (bytes(&dir, "gauge.json"), bytes(&dir, "gauge.json.bak"));
+    store.set(Gauge { level: f64::NAN });
+    let refused = store.save_now();
+    assert_eq!(
+        refused.map_err(|e| e.kind()),
+        Err(io::ErrorKind::InvalidData)
+    );
+    assert_eq!(store.last_error(), Some(SaveError::WouldNotLoad));
+    assert_eq!(bytes(&dir, "gauge.json"), main);
+    assert_eq!(bytes(&dir, "gauge.json.bak"), bak);
+    assert_eq!(
+        dir.listing(),
+        [".kui-persist.lock", "gauge.json", "gauge.json.bak"]
+    );
+    let flush = Mode {
+        flushing: true,
+        flush_all: true,
+        soon: true,
+    };
+    assert_eq!(store.job().due(saver::now(), flush), Due::Idle, "retried");
+    assert_eq!(store.job().unsaved(), Some(SaveError::WouldNotLoad));
+    store.set(Gauge { level: 3.0 });
+    assert!(wrote(&store));
+    assert_eq!(store.last_error(), None);
+}
+
+/// Each step of the protocol failing with "no space" in turn: the previous
+/// file and `.bak` stay, no temporary file is left, the error says so, and
+/// the next save goes through.
+#[test]
+fn save_failure_keeps_previous() {
+    // The last step fails after the `.bak` became the current file: the
+    // `.bak` then holds that file (the generation before it is the one
+    // given up), and the file stays.
+    let steps = [
+        (Op::Remove, 0, false),
+        (Op::WriteNew, 0, false),
+        (Op::SyncFull, 0, false),
+        (Op::Link, 0, false),
+        (Op::Rename, 0, false),
+        (Op::Rename, 1, true),
+    ];
+    for (op, skip, bak_is_main) in steps {
+        let dir = TempDir::new("no-space");
+        let (store, main, bak) = two_saves(&dir);
+        let faults = Faults::new(dir.path());
+        faults.once(op, skip, Fault::Error(ENOSPC));
+        store.set(prefs("dim", 15));
+        assert!(store.save_now().is_err(), "{op:?} {skip}: saved");
+        assert_eq!(
+            store.last_error(),
+            Some(SaveError::Io(io::ErrorKind::StorageFull)),
+            "{op:?} {skip}"
+        );
+        assert_eq!(bytes(&dir, "prefs.json"), main, "{op:?} {skip}");
+        let expected_bak = if bak_is_main { &main } else { &bak };
+        assert_eq!(
+            &bytes(&dir, "prefs.json.bak"),
+            expected_bak,
+            "{op:?} {skip}"
+        );
+        assert_eq!(
+            dir.listing(),
+            [".kui-persist.lock", "prefs.json", "prefs.json.bak"],
+            "{op:?} {skip}"
+        );
+        faults.clear();
+        assert!(wrote(&store), "{op:?} {skip}: no save after");
+        assert_eq!(bytes(&dir, "prefs.json.bak"), main, "{op:?} {skip}");
+        assert_eq!(store.last_error(), None);
+    }
+}
+
+/// A failed save is tried again 5 s after it, then 30 s after the second
+/// failure, then not until a change or a flush; a change starts over.
+#[test]
+fn retries_after_5_and_30_seconds() {
+    let dir = TempDir::new("retries");
+    let (store, _, _) = two_saves(&dir);
+    let faults = Faults::new(dir.path());
+    faults.always(Op::WriteNew, Fault::Error(ENOSPC));
+    store.set(prefs("dim", 15));
+    let second = saver::ticks(std::time::Duration::from_secs(1));
+    let job = store.job();
+    let flush = Mode {
+        flushing: true,
+        flush_all: true,
+        soon: false,
+    };
+    let mut waits = Vec::new();
+    for _ in 0..3 {
+        let before = saver::now();
+        assert!(store.save_now().is_err());
+        let after = saver::now();
+        match job.due(after, Mode::default()) {
+            Due::At(when) => {
+                waits.push((when - before + second / 2) / second);
+                assert_eq!(job.due(when, Mode::default()), Due::Now);
+            }
+            Due::Idle => waits.push(0),
+            Due::Now => panic!("retried at once"),
+        }
+        assert_eq!(job.due(after, flush), Due::Now, "a flush retries");
+    }
+    assert_eq!(waits, [5, 30, 0]);
+    let soon = Mode {
+        soon: true,
+        ..Mode::default()
+    };
+    assert_eq!(
+        job.due(saver::now(), soon),
+        Due::Idle,
+        "save_all_soon retried"
+    );
+    store.set(prefs("dim", 16));
+    assert!(matches!(job.due(saver::now(), Mode::default()), Due::At(_)));
+    assert!(store.save_now().is_err());
+    assert!(matches!(job.due(saver::now(), Mode::default()), Due::At(_)));
+    faults.clear();
+    assert!(wrote(&store));
+}
+
+/// A crash at each step of the protocol (the call never made, nothing
+/// tidied after) leaves a file that loads as the previous or the new
+/// value; a save then runs again and succeeds.
+#[test]
+fn crash_points() {
+    let steps = [
+        (Op::Remove, 0, false),
+        (Op::Remove, 1, false),
+        (Op::WriteNew, 0, false),
+        (Op::SyncFull, 0, false),
+        (Op::Link, 0, false),
+        (Op::Rename, 0, false),
+        (Op::Rename, 1, false),
+        (Op::SyncFolder, 0, true),
+    ];
+    for (op, skip, replaced) in steps {
+        let dir = TempDir::new("crash");
+        let (store, main, _) = two_saves(&dir);
+        let faults = Faults::new(dir.path());
+        faults.once(op, skip, Fault::Crash);
+        store.set(prefs("dim", 15));
+        let crashed = panic::catch_unwind(AssertUnwindSafe(|| store.save_now()));
+        let payload = crashed.expect_err("no crash");
+        assert!(payload.is::<CrashPoint>(), "{op:?} {skip}");
+        store.abandon();
+        faults.clear();
+
+        let (store, opened) = open::<Prefs>(&dir);
+        assert_eq!(opened, Opened::Loaded, "{op:?} {skip}");
+        let expected = if replaced {
+            prefs("dim", 15)
+        } else {
+            prefs("dark", 13)
+        };
+        assert_eq!(store.read(Clone::clone), expected, "{op:?} {skip}");
+        if !replaced {
+            assert_eq!(bytes(&dir, "prefs.json"), main, "{op:?} {skip}");
+        }
+        save(&store, prefs("dusk", 17));
+        drop(store);
+        assert_eq!(
+            open::<Prefs>(&dir).0.read(Clone::clone),
+            prefs("dusk", 17),
+            "{op:?} {skip}"
+        );
+    }
+}
+
+/// A stale `.bak.tmp` does not stop a save; a volume that refuses hard
+/// links still saves, its previous file renamed to the `.bak`, and a crash
+/// between that rename and the next leaves the `.bak` for the load.
+#[test]
+fn stale_bak_tmp_and_no_link() {
+    let dir = TempDir::new("no-link");
+    let (store, main, _) = two_saves(&dir);
+    plant(&dir, "prefs.json.bak.tmp", b"stale");
+    save(&store, prefs("dim", 15));
+    assert_eq!(bytes(&dir, "prefs.json.bak"), main);
+    let main = bytes(&dir, "prefs.json");
+
+    let faults = Faults::new(dir.path());
+    faults.always(Op::Link, Fault::Error(EPERM));
+    let recorder = Recorder::new(dir.path());
+    save(&store, prefs("dusk", 17));
+    assert!(
+        briefs(&recorder).contains(&"Rename prefs.json -> prefs.json.bak".to_owned()),
+        "no rename fallback"
+    );
+    assert_eq!(bytes(&dir, "prefs.json.bak"), main);
+    let main = bytes(&dir, "prefs.json");
+
+    faults.once(Op::Rename, 1, Fault::Crash);
+    store.set(prefs("dawn", 19));
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| store.save_now()));
+    assert!(crashed.expect_err("no crash").is::<CrashPoint>());
+    store.abandon();
+    faults.clear();
+    assert!(!dir.file("prefs.json").exists());
+    let (store, opened) = open::<Prefs>(&dir);
+    assert_eq!(opened, Opened::FromBackup(Why::Missing));
+    assert_eq!(store.read(Clone::clone), prefs("dusk", 17));
+    assert_eq!(bytes(&dir, "prefs.json.bak"), main);
+}
+
+/// On a volume without hard links a migrated original is kept aside as a
+/// copy, made whole in a temporary file first.
+#[test]
+fn the_aside_is_copied_where_links_are_refused() {
+    let dir = TempDir::new("aside-copy");
+    let original = envelope_bytes("layout", 1, &json!({"size": 12}));
+    plant(&dir, "layout.json", &original);
+    let (store, opened) = open::<Layout>(&dir);
+    assert_eq!(opened, Opened::Migrated { from: 1 });
+    let faults = Faults::new(dir.path());
+    faults.always(Op::Link, Fault::Error(EPERM));
+    let recorder = Recorder::new(dir.path());
+    store.update(|layout| layout.font_size = 13);
+    assert!(wrote(&store));
+    let calls = briefs(&recorder);
+    assert!(
+        calls.contains(&"WriteNew layout.v1.json.tmp".to_owned()),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&"Rename layout.v1.json.tmp -> layout.v1.json".to_owned()),
+        "{calls:?}"
+    );
+    assert_eq!(bytes(&dir, "layout.v1.json"), original);
+    assert_eq!(bytes(&dir, "layout.json.bak"), original);
+}
+
+/// A full sync the volume refuses falls back to a plain `fsync`, and so
+/// does a refused barrier; a sync that fails for another reason fails the
+/// save.
+#[cfg(target_vendor = "apple")]
+#[test]
+fn a_refused_sync_falls_back_to_fsync() {
+    let dir = TempDir::new("sync-refused");
+    let (store, _, _) = two_saves(&dir);
+    let faults = Faults::new(dir.path());
+    faults.once(Op::SyncFull, 0, Fault::Error(ENOTSUP));
+    let recorder = Recorder::new(dir.path());
+    save(&store, prefs("dim", 15));
+    let calls = briefs(&recorder);
+    assert!(
+        calls.contains(&"SyncPlain prefs.json.tmp".to_owned()),
+        "{calls:?}"
+    );
+    faults.once(Op::SyncFull, 0, Fault::Error(EIO));
+    store.set(prefs("dusk", 17));
+    assert!(
+        store.save_now().is_err(),
+        "an I/O error was taken for a refusal"
+    );
+    faults.clear();
+    drop(store);
+
+    let options = StoreOptions {
+        durability: Durability::Barrier,
+        ..manual()
+    };
+    let (store, _) = Store::<Prefs>::open(dir.path(), options).expect("open");
+    faults.once(Op::SyncBarrier, 0, Fault::Error(ENOTSUP));
+    store.set(prefs("dawn", 19));
+    assert_eq!(store.save_now().expect("save"), Saved::Ordered);
+    let calls = briefs(&recorder);
+    assert!(
+        calls.contains(&"SyncPlain prefs.json.tmp".to_owned()),
+        "{calls:?}"
+    );
+}
+
+/// A folder lock that fails for another reason than another instance
+/// leaves the store a writer, unguarded; one another holder has makes it
+/// read-only.
+#[test]
+fn lock_failures_by_kind() {
+    let dir = TempDir::new("lock-kinds-a");
+    let faults = Faults::new(dir.path());
+    faults.once(Op::Lock, 0, Fault::Error(EIO));
+    let (store, _) = open::<Prefs>(&dir);
+    assert!(
+        matches!(store.access(), Access::Unlocked(_)),
+        "{:?}",
+        store.access()
+    );
+
+    let dir = TempDir::new("lock-kinds-b");
+    let faults = Faults::new(dir.path());
+    faults.once(Op::Lock, 0, Fault::Error(EWOULDBLOCK));
+    let (store, _) = open::<Prefs>(&dir);
+    assert_eq!(store.access(), Access::ReadOnly(ReadOnly::OtherInstance));
+}
+
+/// An `update` that panics part way leaves a value that is not saved on its
+/// own; the next write that completes is.
+#[test]
+fn a_torn_update_is_not_saved() {
+    let dir = TempDir::new("torn");
+    let (store, main, _) = two_saves(&dir);
+    let torn = panic::catch_unwind(AssertUnwindSafe(|| {
+        store.update(|p| {
+            p.font_size = 99;
+            panic!("an edit that fails part way");
+        });
+    }));
+    assert!(torn.is_err());
+    store.set(prefs("dark", 14));
+    store.update(|p| p.theme = "half".to_owned());
+    // The control first: a completed write after a set saves.
+    assert!(wrote(&store));
+    let saved = bytes(&dir, "prefs.json");
+
+    let torn = panic::catch_unwind(AssertUnwindSafe(|| {
+        store.update(|p| {
+            p.font_size = 99;
+            panic!("an edit that fails part way");
+        });
+    }));
+    assert!(torn.is_err());
+    // The panic left no completed change, but the store was dirty from one
+    // before it: still the half-made value is not saved.
+    store.touch();
+    let refused = store.save_now();
+    assert_eq!(
+        refused.map_err(|e| e.kind()),
+        Err(io::ErrorKind::InvalidData)
+    );
+    assert_eq!(store.last_error(), Some(SaveError::Interrupted));
+    assert_eq!(bytes(&dir, "prefs.json"), saved);
+    assert_ne!(saved, main);
+    store.set(prefs("dusk", 17));
+    assert!(wrote(&store));
+}
+
+/// A pull runs just before each save, under the store's lock, and `touch`
+/// makes a save run it; a pull that panics leaves the value unsaved.
+#[test]
+fn the_pull_runs_before_each_save() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SOURCE: AtomicU32 = AtomicU32::new(7);
+    let dir = TempDir::new("pull");
+    let pull: crate::Pull<Prefs> = Box::new(|p| {
+        let size = SOURCE.load(Ordering::Relaxed);
+        assert!(size != 0, "the source failed");
+        p.font_size = size;
+    });
+    let (store, _) = Store::<Prefs>::open_with_pull(dir.path(), manual(), pull).expect("open");
+    assert!(!wrote(&store), "saved with no change");
+    store.touch();
+    assert!(wrote(&store));
+    assert_eq!(
+        super::envelope_of(&dir, "prefs.json")["data"]["font_size"],
+        7
+    );
+    SOURCE.store(0, Ordering::Relaxed);
+    store.touch();
+    assert!(store.save_now().is_err());
+    assert_eq!(store.last_error(), Some(SaveError::Interrupted));
+    SOURCE.store(9, Ordering::Relaxed);
+    store.set(prefs("dark", 1));
+    assert!(wrote(&store));
+    assert_eq!(
+        super::envelope_of(&dir, "prefs.json")["data"]["font_size"],
+        9
+    );
+}
+
+/// The last handle dropping saves a change not yet saved; a store dropped
+/// clean writes nothing, and abandoning one (as a kill would) saves nothing
+/// but frees its name.
+#[test]
+fn the_last_handle_saves_what_is_unsaved() {
+    let dir = TempDir::new("drop-saves");
+    let (store, _) = open::<Prefs>(&dir);
+    let other = store.clone();
+    store.set(prefs("dark", 13));
+    drop(store);
+    assert!(
+        !dir.file("prefs.json").exists(),
+        "a clone was left and it saved"
+    );
+    drop(other);
+    assert_eq!(open::<Prefs>(&dir).0.read(Clone::clone), prefs("dark", 13));
+
+    let (store, _) = open::<Prefs>(&dir);
+    let recorder = Recorder::new(dir.path());
+    drop(store);
+    assert!(briefs(&recorder).is_empty());
+
+    let (store, _) = open::<Prefs>(&dir);
+    store.set(prefs("dusk", 17));
+    store.abandon();
+    assert_eq!(open::<Prefs>(&dir).0.read(Clone::clone), prefs("dark", 13));
+}
