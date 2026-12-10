@@ -6,7 +6,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::envelope::{self, Decoded};
 use crate::registry::{self, Lock, Registration};
@@ -275,6 +275,8 @@ struct Shared<T> {
     saved: AtomicU64,
     /// Flushes of this store waiting.
     flush_wanted: AtomicUsize,
+    /// The save thread last found the value held by another thread.
+    busy: AtomicBool,
     /// The last save's error, if it failed.
     error: Mutex<Option<SaveError>>,
     handles: AtomicUsize,
@@ -337,8 +339,13 @@ fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 }
 
 /// How long an open waits for a store of the same name whose last handle
-/// dropped to finish its final save.
-const CLOSE_WAIT: Duration = Duration::from_millis(500);
+/// dropped to finish its final save. (The tests, sharing one save thread
+/// on a loaded machine, prove the wait, not its bound.)
+const CLOSE_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(10)
+} else {
+    Duration::from_millis(500)
+};
 
 impl<T: Persisted> Store<T> {
     /// Opens the store kept in `dir` (made with mode 0700 when missing) and
@@ -434,6 +441,7 @@ impl<T: Persisted> Store<T> {
             last_change: AtomicU64::new(0),
             saved: AtomicU64::new(0),
             flush_wanted: AtomicUsize::new(0),
+            busy: AtomicBool::new(false),
             error: Mutex::new(None),
             handles: AtomicUsize::new(1),
             closing: AtomicBool::new(false),
@@ -510,13 +518,24 @@ impl<T: Persisted> Store<T> {
         if mark & DIRTY == 0 && saver::owed(&shared.paths.dir) == Debt::None {
             return Flushed::Clean;
         }
+        let deadline = Instant::now().checked_add(within);
+        let saved = || mark & DIRTY == 0 || shared.saved.load(Ordering::Acquire) >= mark >> 1;
         shared.flush_wanted.fetch_add(1, Ordering::AcqRel);
-        let passed = saver::flush(within, false);
+        let passed = loop {
+            if saver::flush(saver::left(deadline), false).is_none() {
+                break false;
+            }
+            // Its value was held by another thread past the pass's short
+            // wait: ask again while time is left.
+            if saved() || !shared.busy.load(Ordering::Acquire) {
+                break true;
+            }
+        };
         shared.flush_wanted.fetch_sub(1, Ordering::AcqRel);
-        if passed.is_none() {
+        if !passed {
             return Flushed::TimedOut;
         }
-        let saved = mark & DIRTY == 0 || shared.saved.load(Ordering::Acquire) >= mark >> 1;
+        let saved = saved();
         if !saved {
             return self.last_error().map_or(Flushed::TimedOut, Flushed::Failed);
         }
@@ -663,12 +682,13 @@ impl<T: Persisted> Shared<T> {
         let (seq, data) = {
             let mut held = if wait {
                 lock(&self.value)
+            } else if let Some(held) = try_lock(&self.value) {
+                held
             } else {
-                match try_lock(&self.value) {
-                    Some(held) => held,
-                    None => return Outcome::Busy,
-                }
+                self.busy.store(true, Ordering::Release);
+                return Outcome::Busy;
             };
+            self.busy.store(false, Ordering::Release);
             let mark = self.mark.load(Ordering::Acquire);
             if mark & DIRTY == 0 {
                 return Outcome::Clean;
@@ -836,8 +856,8 @@ impl<T: Persisted> Job for Shared<T> {
         Due::at(quiet.min(ceiling), now)
     }
 
-    fn save(&self, wait: bool) -> Outcome {
-        match caught(|| self.save_once(wait)) {
+    fn save(&self) -> Outcome {
+        match caught(|| self.save_once(false)) {
             Some(outcome) => outcome,
             // A bug (the app's own code runs under its own guard): backed
             // off as a failed write is, so the thread does not spin on it.

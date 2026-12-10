@@ -606,13 +606,45 @@ fn a_panicking_save_backs_off() {
     faults.always(Op::WriteNew, Fault::Crash);
     store.set(prefs("dim", 15));
     let job = store.job();
-    assert_eq!(job.save(true), Outcome::Failed(SaveError::Interrupted));
-    assert!(
-        matches!(job.due(saver::now(), Mode::default()), Due::At(_)),
-        "retried at once"
-    );
+    assert_eq!(job.save(), Outcome::Failed(SaveError::Interrupted));
+    assert_eq!(store.last_error(), Some(SaveError::Interrupted));
+    let now = saver::now();
+    match job.due(now, Mode::default()) {
+        // The 5 s retry, not the store's hour-long quiet period.
+        Due::At(when) => assert!(
+            when - now < saver::ticks(std::time::Duration::from_secs(6)),
+            "not the retry's wait"
+        ),
+        other => panic!("{other:?}"),
+    }
     faults.clear();
     assert!(wrote(&store));
+}
+
+/// A save that dies part way, after it began the next burst (here at a
+/// crash point), leaves the store timed from its last change: its ceiling
+/// counts from that change, never from the clock's start.
+#[test]
+fn a_save_that_dies_part_way_is_timed_from_the_last_change() {
+    let hour = std::time::Duration::from_hours(1);
+    let options = StoreOptions {
+        quiet: 2 * hour,
+        ceiling: hour,
+        ..manual()
+    };
+    let dir = TempDir::new("died-part-way");
+    let (store, _) = Store::<Prefs>::open(dir.path(), options).expect("open");
+    let faults = Faults::new(dir.path());
+    faults.always(Op::WriteNew, Fault::Crash);
+    store.set(prefs("dim", 15));
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| store.save_now()));
+    assert!(crashed.expect_err("no crash").is::<CrashPoint>());
+    faults.clear();
+    match store.job().due(saver::now(), Mode::default()) {
+        Due::At(when) => assert!(when > saver::ticks(hour), "timed from the clock's start"),
+        other => panic!("{other:?}"),
+    }
+    store.abandon();
 }
 
 /// A folder sync the volume refuses falls back to a plain `fsync`, and one
