@@ -1,8 +1,8 @@
 # Depending on KUI from an Outside Workspace (F-214)
 
-Until KUI publishes `1.0` crates on crates.io, all workspace crates in this
-repository are `publish = false` at `0.32.1`, and KUI carries two patched
-third-party crates under `vendor/`:
+Until KUI publishes its crates on crates.io, every workspace crate in this
+repository is `publish = false`, and KUI carries two patched third-party
+crates under `vendor/`:
 
 - **`vendor/wgpu-core` (`31.0.1`)** — KUI's Metal frame-end capture (`F-249`,
   `wgpu::wgc::kui`), the present's skipped submit (`gfx-rs/wgpu` PR 11101,
@@ -70,26 +70,62 @@ and differs from the configuration KUI's frame budgets and benchmarks measure.
 
 ### Using a Git Dependency Instead of a Sibling Path
 
-> **Note:** This recipe has been used in practice: a private app workspace that
-> pins KUI by git revision (at `2242dbcf8`, 2026-11-28) built cleanly, and its
-> `Cargo.lock` resolved `wgpu-core` 30.0.2 (KUI vendors 31.0.1 since) and
-> `cosmic-text` 0.19.0 from the KUI git source, with no registry entries for
-> either. KUI's automated tests still check only the sibling path recipe
-> (offline, in `crates/kui-render/tests/vendored_wgpu_core.rs`), so check
-> your resolved `Cargo.lock` after you adopt it.
+> **Note:** The revision recipe below has been used in practice: a private app
+> workspace that pins KUI by git revision (at `2242dbcf8`, 2026-11-28) built
+> cleanly, and its `Cargo.lock` resolved `wgpu-core` 30.0.2 (KUI vendors
+> 31.0.1 since) and `cosmic-text` 0.19.0 from the KUI git source, with no
+> registry entries for either. KUI's automated tests still check only the
+> sibling path recipe (offline, in
+> `crates/kui-render/tests/vendored_wgpu_core.rs`), so check your resolved
+> `Cargo.lock` after you adopt either git recipe.
 
-A standalone workspace can also pin KUI by git revision before `1.0` crates.io
-publication, pointing both `[dependencies]` and `[patch.crates-io]` at the
-**same** repository revision (Cargo searches the git source for `wgpu-core` and
-`cosmic-text` under `vendor/`):
+A standalone workspace can also depend on KUI through git, by release tag or
+by revision. Point both `[dependencies]` and `[patch.crates-io]` at the
+**same** tag or revision (Cargo searches the git source for `wgpu-core` and
+`cosmic-text` under `vendor/`).
+
+#### By Release Tag
+
+Each KUI release is a git tag, `v` followed by its version, listed on the
+repository's Releases page. The tag is the pin:
 
 ```toml
 [dependencies]
-kui = { git = "https://github.com/aegonz/kui-rs", rev = "<kui-v2-sha>" }
+kui = { git = "https://github.com/aegonz/kui-rs", tag = "v1.0.0-alpha.1" }
 
 [patch.crates-io]
-wgpu-core = { git = "https://github.com/aegonz/kui-rs", rev = "<kui-v2-sha>" }
-cosmic-text = { git = "https://github.com/aegonz/kui-rs", rev = "<kui-v2-sha>" }
+wgpu-core = { git = "https://github.com/aegonz/kui-rs", tag = "v1.0.0-alpha.1" }
+cosmic-text = { git = "https://github.com/aegonz/kui-rs", tag = "v1.0.0-alpha.1" }
+```
+
+- **No `version` key.** The tag already picks the code. Cargo's version
+  requirements skip pre-releases unless the requirement itself names one, so
+  a plain `version` next to a pre-release tag makes Cargo refuse the
+  dependency.
+- **One line per KUI crate, each with the same tag.** Cargo has no single
+  line for a whole workspace. Most apps name only `kui` (rule 1 below), but a
+  `[dev-dependencies]` entry that turns on `testing`, or any other KUI crate
+  you name, needs its own line with the same `git` and `tag`.
+- **Copy the patch block and the profiles.** A git dependency does not bring
+  KUI's `[patch.crates-io]` entries or `[profile.*]` tables with it: Cargo
+  reads both only from your own root manifest. Copy the `[patch.crates-io]`
+  block above, at the same tag, and the `[profile.release]` and
+  `[profile.dev]` blocks from the copy-paste manifest above.
+- **Pre-releases may change APIs.** A tag with `-alpha`, `-beta` or `-rc` is
+  a pre-release, and an API may change from one alpha to the next. Read the
+  release notes before you move the tag.
+
+#### By Revision
+
+To pin a commit that is not a release:
+
+```toml
+[dependencies]
+kui = { git = "https://github.com/aegonz/kui-rs", rev = "<commit-sha>" }
+
+[patch.crates-io]
+wgpu-core = { git = "https://github.com/aegonz/kui-rs", rev = "<commit-sha>" }
+cosmic-text = { git = "https://github.com/aegonz/kui-rs", rev = "<commit-sha>" }
 ```
 
 Include the same `[profile.release]` and `[profile.dev]` blocks in your root
@@ -105,13 +141,13 @@ credentials, by adding this to the workspace's `.cargo/config.toml`:
 git-fetch-with-cli = true
 ```
 
-**Moving to a newer KUI revision.** Change all three `rev`s together, in one
-commit. A change under `vendor/wgpu-core` bumps `KUI_WGPU_CORE_PATCH`. For
-example, F-448's present fix took it from 2 to 3, the move to
-`wgpu-core` 31.0.1 took it to 4, and the one-buffer submit's lists
-(change 4) to 5. If the `wgpu-core` patch
-entry stays at the older revision while `kui` moves, the compile-time guard
-below fails the build. Bumping the three together keeps them in step.
+**Moving to a newer KUI release or revision.** Change all three `tag`s (or
+`rev`s) together, in one commit. A change under `vendor/wgpu-core` bumps
+`KUI_WGPU_CORE_PATCH`. For example, F-448's present fix took it from 2 to 3,
+the move to `wgpu-core` 31.0.1 took it to 4, and the one-buffer submit's
+lists (change 4) to 5. If the `wgpu-core` patch entry stays at the older tag
+or revision while `kui` moves, the compile-time guard below fails the build.
+Bumping the three together keeps them in step.
 
 ## Compile-Time Guards (Fail-Closed)
 
@@ -144,16 +180,17 @@ KUI's integration tests cover these invariants as follows:
   `cosmic-text` `Cargo.lock` entry and `vendor/cosmic-text/KUI-PATCH.md`
   version match.
 
-## Rules for Standalone KUI Workspaces Before `1.0`
+## Rules for Standalone KUI Workspaces
 
 1. **Depend only on the `kui` facade crate.** Import `use kui::prelude::*;` in
    app code and `use kui::body::*;` when authoring custom widgets. Never write
    `use kui::*;` (`kui::core` shadows Rust's `core` crate).
 2. **Match KUI's Rust toolchain (`1.96.0`, edition `2024`, `resolver = "3"`)
    and root `[profile.*]` tables.**
-3. **Keep `[patch.crates-io]` pinned to the exact KUI checkout or `rev`** used
-   by your `kui` dependency so Cargo never silently skips a mismatched patch
-   version or compiles against a stale `vendor/wgpu-core` revision.
+3. **Keep `[patch.crates-io]` pinned to the exact KUI checkout, `tag` or
+   `rev`** used by your `kui` dependency so Cargo never silently skips a
+   mismatched patch version or compiles against a stale `vendor/wgpu-core`
+   revision.
 4. **Register your own look in your workspace.** `kui-widgets` carries generic
    tokens and interpreters only — register app-specific schemes, palettes, and
    feels through `Themes` (or depend on a separate `kui-theme-*` crate), and
