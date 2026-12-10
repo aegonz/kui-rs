@@ -404,7 +404,7 @@ fn deadlines_at_one_instant_fire_in_slot_order() {
     phases.lease().unmount(nodes[4]).expect("e unmounts");
     let mut pending = Pending::new();
     phases.dispatch(&mut pending, t0 + 50 * MS);
-    assert!(taken(&log).is_empty(), "none due; e's slot freed");
+    assert!(taken(&log).is_empty(), "none due");
     phases.dispatch(&mut pending, at);
     assert_eq!(
         taken(&log),
@@ -413,6 +413,35 @@ fn deadlines_at_one_instant_fire_in_slot_order() {
             "a:deadline@100 epoch 0",
             "b:deadline@100 epoch 0",
             "d:deadline@100 epoch 0",
+        ]
+    );
+}
+
+/// A re-arm from the firing handler takes a new slot, behind a peer due
+/// at the same instant: the peer fires second, not after the re-armer's
+/// whole run.
+#[test]
+fn a_rearm_from_its_handler_goes_behind_its_peers() {
+    let t0 = Instant::now();
+    let log = Log::default();
+    let mut phases = window();
+    let mut first = Timer::new("x", t0, &log);
+    first.rearm = Some(Duration::ZERO);
+    let first = mount(&mut phases, first);
+    let peer = mount(&mut phases, Timer::new("y", t0, &log));
+    let at = t0 + 100 * MS;
+    assert!(phases.lease().arm_deadline(first, Some(at)));
+    assert!(phases.lease().arm_deadline(peer, Some(at)));
+    let mut pending = Pending::new();
+    phases.dispatch(&mut pending, at);
+    let log = taken(&log);
+    assert_eq!(log.len(), super::dispatch::FIRES_A_CALL);
+    assert_eq!(
+        log[..3],
+        [
+            "x:deadline@100 epoch 0",
+            "y:deadline@100 epoch 0",
+            "x:deadline@100 epoch 0",
         ]
     );
 }
@@ -444,7 +473,9 @@ fn a_node_rearming_in_the_past_is_bounded() {
 
 /// The bound holds before each input as at the dispatch's end: a node
 /// re-arming in the past fires nine, then the input comes, then nine more,
-/// and each call that stops at the bound counts once.
+/// and each call that stops at the bound counts once. (A per-input call
+/// that loops until none is due hangs here instead of failing: the bound
+/// is gone.)
 #[test]
 fn a_node_rearming_in_the_past_yields_to_each_input() {
     let t0 = Instant::now();
