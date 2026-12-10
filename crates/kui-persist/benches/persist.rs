@@ -1,0 +1,520 @@
+//! The stores' rows for `cargo perfcheck` (design 1.12 §6):
+//!
+//! - `persist/set_burst`: a `set` on a store that is already unsaved: the
+//!   value's lock, the change count, no wake of the save thread (a test in
+//!   the crate holds the wake count). Bar: 200 ns plus the app's value.
+//! - `persist/set_first`: the `set` that makes a saved store unsaved, which
+//!   wakes the save thread once. Between two timed sets an untimed flush
+//!   finds the same bytes in the file and writes nothing. Bar: 5 µs.
+//! - `persist/lock_hold_64k`: the longest hold of a store's lock: one
+//!   serialization of a 64 KB value into a kept buffer, the work the save
+//!   thread does with the value locked. Bar: 150 µs, recorded.
+//! - `persist/save_64k_full`: one save of a 64 KB value with
+//!   [`Durability::Full`], through `flush`: serialize, parse back, write,
+//!   `F_FULLFSYNC`, link, rename, folder sync. Bar: p99 50 ms, recorded on
+//!   the owner's machine (bench profile).
+//! - `persist/save_64k_barrier`: the same with [`Durability::Barrier`]:
+//!   `F_BARRIERFSYNC` and no folder sync. A flush would add the full sync
+//!   that settles ordering-only saves, so the save runs on its own (no
+//!   quiet period) and the row times the `set` until the file's identity
+//!   changes, which the rename, the save's last step, does. Bar: p99 5 ms,
+//!   recorded.
+//! - `persist/load_64k`: an open of a 64 KB file on the calling thread:
+//!   read, parse and deserialize, with the open's folder and lock checks.
+//!   Bar: 3 ms.
+//!
+//! The set rows, the lock hold and the load print one `[alloc-totals]`
+//! record each over a fixed sample after a warm-up, counted on the calling
+//! thread, so their counts are exact. The two saves are wall-only: their
+//! work runs on the save thread. Wall time is advisory (ADR-001).
+
+use std::fs;
+use std::hint::black_box;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use criterion::{Criterion, SamplingMode, criterion_group, criterion_main};
+use kui_counters::alloc::{Counting, Snapshot};
+use kui_perf_schema::AllocTotals;
+use kui_persist::{Durability, Flushed, Persisted, Store, StoreOptions};
+use serde::{Deserialize, Serialize};
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
+/// Calls before an allocation sample.
+const WARMUP: u64 = 256;
+/// Calls in the set rows' allocation samples.
+const SAMPLE: u64 = 4_096;
+/// Calls in the 64 KB rows' allocation samples.
+const SAMPLE_64K: u64 = 64;
+/// How long a flush or a save may take before the row fails.
+const BOUND: Duration = Duration::from_secs(10);
+
+/// A small value, as a settings store holds: no heap.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Small {
+    size: u32,
+    columns: [u16; 8],
+}
+
+impl Persisted for Small {
+    const NAME: &'static str = "small";
+    const VERSION: u32 = 1;
+}
+
+impl Small {
+    fn new(size: u32) -> Self {
+        Self {
+            size,
+            columns: [120; 8],
+        }
+    }
+}
+
+/// One column of a table's layout.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Column {
+    key: String,
+    width: u32,
+    visible: bool,
+}
+
+/// About 64 KB as a store writes it (indented): a table layout.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Layout {
+    stamp: u64,
+    columns: Vec<Column>,
+}
+
+/// Columns in [`Layout::new`]'s value.
+const COLUMNS: u32 = 780;
+
+impl Layout {
+    fn new(stamp: u64) -> Self {
+        Self {
+            stamp,
+            columns: (0..COLUMNS)
+                .map(|i| Column {
+                    key: format!("column-{i:04}"),
+                    width: 80 + i % 120,
+                    visible: i % 3 != 0,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The 64 KB rows' type, once per row: a name opens once per folder, and
+/// each row has its own folder.
+macro_rules! layout_store {
+    ($ty:ident, $name:literal) => {
+        #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+        struct $ty(Layout);
+
+        impl Persisted for $ty {
+            const NAME: &'static str = $name;
+            const VERSION: u32 = 1;
+        }
+    };
+}
+
+layout_store!(FullLayout, "layout_full");
+layout_store!(BarrierLayout, "layout_barrier");
+layout_store!(LoadLayout, "layout_load");
+layout_store!(HeldLayout, "layout_held");
+
+/// A row's own folder, removed when the row's state drops.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(row: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("kui-persist-bench-{row}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("make the row's folder");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Options whose quiet period and ceiling never pass while a row runs:
+/// only its own flushes save.
+fn manual() -> StoreOptions {
+    StoreOptions {
+        quiet: Duration::from_hours(1),
+        ceiling: Duration::from_hours(1),
+        ..StoreOptions::default()
+    }
+}
+
+/// The counts between two snapshots, as an `[alloc-totals]` record over
+/// `iters` calls.
+fn totals(iters: u64, counts: kui_counters::alloc::Counts) -> AllocTotals {
+    AllocTotals {
+        iters,
+        allocs: counts.allocs,
+        deallocs: counts.deallocs,
+        alloc_bytes: counts.alloc_bytes,
+        dealloc_bytes: counts.dealloc_bytes,
+    }
+}
+
+fn print(id: &str, totals: &AllocTotals) {
+    eprintln!("{}", kui_perf_schema::format_alloc_totals_line(id, totals));
+}
+
+/// Flushes `store`, which must not fail or time out.
+fn flush<T: Persisted>(store: &Store<T>) {
+    let flushed = store.flush(BOUND);
+    assert!(
+        matches!(flushed, Flushed::Saved | Flushed::Clean),
+        "a flush in a row: {flushed:?}"
+    );
+}
+
+/// `persist/set_burst`'s store, unsaved and staying so.
+struct Burst {
+    store: Store<Small>,
+    _folder: Folder,
+    n: u32,
+}
+
+impl Burst {
+    fn new() -> Self {
+        let folder = Folder::new("set-burst");
+        let (store, _) = Store::<Small>::open(folder.path(), manual()).expect("open");
+        // Unsaved from here on: no quiet period passes and nothing flushes.
+        store.set(Small::new(1));
+        Self {
+            store,
+            _folder: folder,
+            n: 1,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self) {
+        self.n = self.n.wrapping_add(1);
+        self.store.set(black_box(Small::new(self.n)));
+    }
+
+    fn sample(&mut self) -> AllocTotals {
+        for _ in 0..WARMUP {
+            self.set();
+        }
+        let start = Snapshot::now();
+        for _ in 0..SAMPLE {
+            self.set();
+        }
+        totals(SAMPLE, Snapshot::now().since(start).region(0))
+    }
+}
+
+/// `persist/set_first`'s store: saved before each timed set.
+struct First {
+    store: Store<Small>,
+    _folder: Folder,
+}
+
+impl First {
+    fn new() -> Self {
+        let folder = Folder::new("set-first");
+        let (store, _) = Store::<Small>::open(folder.path(), manual()).expect("open");
+        store.set(Small::new(7));
+        flush(&store);
+        Self {
+            store,
+            _folder: folder,
+        }
+    }
+
+    /// One timed set from saved to unsaved; the flush after it finds the
+    /// same bytes and writes nothing.
+    #[inline]
+    fn set(&self) -> Duration {
+        let start = Instant::now();
+        self.store.set(black_box(Small::new(7)));
+        let took = start.elapsed();
+        flush(&self.store);
+        took
+    }
+
+    /// The sets' counts only, not the flushes'.
+    fn sample(&self) -> AllocTotals {
+        for _ in 0..WARMUP {
+            self.set();
+        }
+        let mut counts = kui_counters::alloc::Counts::default();
+        for _ in 0..SAMPLE {
+            let start = Snapshot::now();
+            self.store.set(black_box(Small::new(7)));
+            let one = Snapshot::now().since(start).region(0);
+            flush(&self.store);
+            counts.allocs += one.allocs;
+            counts.deallocs += one.deallocs;
+            counts.alloc_bytes += one.alloc_bytes;
+            counts.dealloc_bytes += one.dealloc_bytes;
+        }
+        totals(SAMPLE, counts)
+    }
+}
+
+/// `persist/lock_hold_64k`'s store and the kept buffer a save serializes
+/// into.
+struct Held {
+    store: Store<HeldLayout>,
+    _folder: Folder,
+    out: Vec<u8>,
+}
+
+impl Held {
+    fn new() -> Self {
+        let folder = Folder::new("lock-hold");
+        let (store, _) = Store::<HeldLayout>::open(folder.path(), manual()).expect("open");
+        store.set(HeldLayout(Layout::new(1)));
+        let mut held = Self {
+            store,
+            _folder: folder,
+            out: Vec::new(),
+        };
+        let size = held.hold();
+        assert!(
+            (60_000..70_000).contains(&size),
+            "the 64 KB value serializes to {size} bytes"
+        );
+        held
+    }
+
+    /// One serialization with the value locked, as the save makes it:
+    /// indented, into a buffer kept from the last one.
+    #[inline]
+    fn hold(&mut self) -> usize {
+        let out = &mut self.out;
+        self.store.read(|value| {
+            out.clear();
+            serde_json::to_writer_pretty(&mut *out, value).expect("serialize");
+        });
+        black_box(&self.out).len()
+    }
+
+    fn sample(&mut self) -> AllocTotals {
+        for _ in 0..WARMUP / 16 {
+            black_box(self.hold());
+        }
+        let start = Snapshot::now();
+        for _ in 0..SAMPLE_64K {
+            black_box(self.hold());
+        }
+        totals(SAMPLE_64K, Snapshot::now().since(start).region(0))
+    }
+}
+
+/// A 64 KB save row's store, with two values whose bytes differ, so every
+/// save writes.
+struct Save<T: Persisted + Clone> {
+    store: Store<T>,
+    folder: Folder,
+    values: [T; 2],
+    next: usize,
+}
+
+impl<T: Persisted + Clone> Save<T> {
+    fn new(row: &str, durability: Durability, quiet: Duration, values: [T; 2]) -> Self {
+        let folder = Folder::new(row);
+        let options = StoreOptions {
+            quiet,
+            ceiling: quiet,
+            durability,
+            ..StoreOptions::default()
+        };
+        let (store, _) = Store::<T>::open(folder.path(), options).expect("open");
+        Self {
+            store,
+            folder,
+            values,
+            next: 0,
+        }
+    }
+
+    /// The next value to set, cloned outside the timed part.
+    fn value(&mut self) -> T {
+        self.next ^= 1;
+        self.values[self.next].clone()
+    }
+
+    /// The file's identity: each save renames a new file into place.
+    fn file_id(&self) -> Option<(u64, u64)> {
+        let path = self.folder.path().join(format!("{}.json", T::NAME));
+        fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+
+    /// One flushed save: the set and the flush that saves it.
+    fn flushed(&mut self) -> Duration {
+        let value = self.value();
+        let start = Instant::now();
+        self.store.set(value);
+        flush(&self.store);
+        start.elapsed()
+    }
+
+    /// One save on its own: the set, until the file is replaced.
+    fn landed(&mut self) -> Duration {
+        let value = self.value();
+        let before = self.file_id();
+        let start = Instant::now();
+        self.store.set(value);
+        while self.file_id() == before {
+            assert!(start.elapsed() < BOUND, "the save never landed");
+            std::thread::yield_now();
+        }
+        start.elapsed()
+    }
+}
+
+/// `persist/load_64k`'s folder, holding a 64 KB file.
+struct Load {
+    folder: Folder,
+}
+
+impl Load {
+    fn new() -> Self {
+        let folder = Folder::new("load");
+        {
+            let (store, _) = Store::<LoadLayout>::open(folder.path(), manual()).expect("open");
+            store.set(LoadLayout(Layout::new(1)));
+            flush(&store);
+        }
+        let load = Self { folder };
+        assert_eq!(load.open(), COLUMNS as usize);
+        load
+    }
+
+    /// One open, which loads the file, and the loaded value's length; the
+    /// store, saved, closes on the calling thread.
+    #[inline]
+    fn open(&self) -> usize {
+        let (store, opened) =
+            Store::<LoadLayout>::open(self.folder.path(), manual()).expect("open");
+        assert_eq!(opened, kui_persist::Opened::Loaded);
+        store.read(|value| value.0.columns.len())
+    }
+
+    fn sample(&self) -> AllocTotals {
+        for _ in 0..WARMUP / 16 {
+            black_box(self.open());
+        }
+        let start = Snapshot::now();
+        for _ in 0..SAMPLE_64K {
+            black_box(self.open());
+        }
+        totals(SAMPLE_64K, Snapshot::now().since(start).region(0))
+    }
+}
+
+fn fast(c: &mut Criterion) {
+    let mut group = c.benchmark_group("persist");
+    // Each row's state is made on its first call: listing the rows makes
+    // nothing.
+    let mut burst: Option<Burst> = None;
+    group.bench_function("set_burst", move |b| {
+        let burst = burst.get_or_insert_with(|| {
+            let mut burst = Burst::new();
+            print("persist/set_burst", &burst.sample());
+            burst
+        });
+        b.iter(|| burst.set());
+    });
+    let mut held: Option<Held> = None;
+    group.bench_function("lock_hold_64k", move |b| {
+        let held = held.get_or_insert_with(|| {
+            let mut held = Held::new();
+            print("persist/lock_hold_64k", &held.sample());
+            held
+        });
+        b.iter(|| held.hold());
+    });
+    let mut load: Option<Load> = None;
+    group.bench_function("load_64k", move |b| {
+        let load = load.get_or_insert_with(|| {
+            let load = Load::new();
+            print("persist/load_64k", &load.sample());
+            load
+        });
+        b.iter(|| load.open());
+    });
+    group.finish();
+
+    // Each timed set pays an untimed flush (a wake of the save thread and a
+    // serialization) about ten times its own cost: a short measurement
+    // keeps the row's run to seconds.
+    let mut group = c.benchmark_group("persist");
+    group
+        .warm_up_time(Duration::from_millis(50))
+        .measurement_time(Duration::from_millis(100));
+    let mut first: Option<First> = None;
+    group.bench_function("set_first", move |b| {
+        let first = first.get_or_insert_with(|| {
+            let first = First::new();
+            print("persist/set_first", &first.sample());
+            first
+        });
+        b.iter_custom(|iters| (0..iters).map(|_| first.set()).sum());
+    });
+    group.finish();
+}
+
+fn saves(c: &mut Criterion) {
+    let mut group = c.benchmark_group("persist");
+    group.sampling_mode(SamplingMode::Flat);
+    let mut full: Option<Save<FullLayout>> = None;
+    group.bench_function("save_64k_full", move |b| {
+        let full = full.get_or_insert_with(|| {
+            let values = [FullLayout(Layout::new(1)), FullLayout(Layout::new(2))];
+            Save::new(
+                "save-full",
+                Durability::Full,
+                Duration::from_hours(1),
+                values,
+            )
+        });
+        b.iter_custom(|iters| (0..iters).map(|_| full.flushed()).sum());
+    });
+    let mut barrier: Option<Save<BarrierLayout>> = None;
+    group.bench_function("save_64k_barrier", move |b| {
+        let barrier = barrier.get_or_insert_with(|| {
+            let values = [BarrierLayout(Layout::new(1)), BarrierLayout(Layout::new(2))];
+            Save::new("save-barrier", Durability::Barrier, Duration::ZERO, values)
+        });
+        b.iter_custom(|iters| (0..iters).map(|_| barrier.landed()).sum());
+    });
+    group.finish();
+}
+
+criterion_group!(
+    name = rows;
+    config = Criterion::default()
+        .warm_up_time(Duration::from_millis(500))
+        .measurement_time(Duration::from_secs(2))
+        .sample_size(20);
+    targets = fast
+);
+criterion_group!(
+    name = disk;
+    config = Criterion::default()
+        .warm_up_time(Duration::from_millis(500))
+        .measurement_time(Duration::from_secs(3))
+        .sample_size(10);
+    targets = saves
+);
+criterion_main!(rows, disk);
