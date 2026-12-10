@@ -253,7 +253,7 @@ pub struct Drained {
     /// Events the budget left for the next drain: taken and not applied,
     /// or still in the producers' buffer when the budget was spent before
     /// the drain took it (a latest map's dirty keys; a row table's owed
-    /// slots, at most, as `RowFeed::drain` says).
+    /// slots, as `RowFeed::drain` says).
     pub left: usize,
 }
 
