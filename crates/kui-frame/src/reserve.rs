@@ -1282,6 +1282,12 @@ pub struct ReserveController {
     judge_rank: u8,
     /// Every step down held ([`Self::hold_descent`]).
     descent_held: bool,
+    /// The glass depth last learned on each key, in whole refreshes, and
+    /// when, as a count of learns ([`Self::learn_depth`]); apart from the
+    /// entries: a key's depth outlives its entry's kind.
+    depths: [Option<(ReserveKey, u8, u32)>; RESERVE_KEYS],
+    /// Learns so far: the newest depth's stamp.
+    depths_learned: u32,
 }
 
 impl Default for ReserveController {
@@ -1300,7 +1306,44 @@ impl ReserveController {
             next: 0,
             judge_rank: 1,
             descent_held: false,
+            depths: [None; RESERVE_KEYS],
+            depths_learned: 0,
         }
+    }
+
+    /// The window leaves `key` with its glass `refreshes` deep, as the
+    /// pacer last read it (F-667): kept for when it comes back, in place of
+    /// the depth it had, or else of an empty slot's, or else of the key
+    /// learned least recently.
+    pub(crate) fn learn_depth(&mut self, key: ReserveKey, refreshes: u8) {
+        self.depths_learned = self.depths_learned.wrapping_add(1);
+        let stamp = self.depths_learned;
+        let found = self
+            .depths
+            .iter()
+            .position(|slot| slot.is_some_and(|(kept, ..)| kept == key));
+        let index = found
+            .or_else(|| self.depths.iter().position(Option::is_none))
+            .unwrap_or_else(|| {
+                // The least recently learned: the oldest stamp, counted
+                // back from the newest (a wrap keeps the order).
+                let age = |slot: &Option<(ReserveKey, u8, u32)>| {
+                    slot.map_or(0, |(.., learned)| stamp.wrapping_sub(learned))
+                };
+                (0..RESERVE_KEYS)
+                    .max_by_key(|&index| age(&self.depths[index]))
+                    .unwrap_or_default()
+            });
+        self.depths[index] = Some((key, refreshes, stamp));
+    }
+
+    /// The glass depth last learned on `key` ([`Self::learn_depth`]),
+    /// `None` on a key never learned or since replaced.
+    pub(crate) fn depth(&self, key: ReserveKey) -> Option<u8> {
+        self.depths
+            .iter()
+            .flatten()
+            .find_map(|&(kept, refreshes, _)| (kept == key).then_some(refreshes))
     }
 
     /// Which least clean GPU end lead of the lead window an end-lead key's
@@ -4375,5 +4418,44 @@ mod tests {
         controller.hold_descent(false);
         clean(&mut controller, 1);
         assert_eq!(counts_steps_down(&controller), 1, "the 120th clean frame");
+    }
+
+    /// A key keeps the glass depth last learned on it (F-667), apart from
+    /// its entry: learned again, the newer depth; a key never learned has
+    /// none; past [`RESERVE_KEYS`] keys the one learned least recently is
+    /// the one forgotten.
+    #[test]
+    fn a_key_keeps_the_glass_depth_last_learned() {
+        let mut controller = ReserveController::new();
+        let key = |display| ReserveKey { display, ..PANEL };
+        assert_eq!(controller.depth(PANEL), None);
+        controller.learn_depth(PANEL, 2);
+        controller.learn_depth(key(2), 1);
+        controller.learn_depth(PANEL, 3);
+        assert_eq!(
+            (controller.depth(PANEL), controller.depth(key(2))),
+            (Some(3), Some(1))
+        );
+        assert_eq!(controller.depth(key(3)), None);
+        controller.follow(PANEL, Duration::from_nanos(8_333_333), None);
+        assert_eq!(controller.depth(PANEL), Some(3), "kept by a follow");
+        // Six more keys fill the table; a ninth replaces the one learned
+        // least recently: the display-2 key (the panel was learned again).
+        for display in 3..=8 {
+            controller.learn_depth(key(display), 1);
+        }
+        assert_eq!(controller.depth(PANEL), Some(3));
+        controller.learn_depth(key(9), 2);
+        assert_eq!(
+            (
+                controller.depth(PANEL),
+                controller.depth(key(2)),
+                controller.depth(key(9))
+            ),
+            (Some(3), None, Some(2))
+        );
+        // Then the panel's, now the oldest.
+        controller.learn_depth(key(10), 1);
+        assert_eq!(controller.depth(PANEL), None);
     }
 }
