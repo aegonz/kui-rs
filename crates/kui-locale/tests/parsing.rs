@@ -5,7 +5,7 @@
 use kui_locale::testing::{FIXTURE_IDS, fixture};
 use kui_locale::{
     Currency, FieldKind, Fixed, Fmt, Locale, Marks, NumberParse, ParseError, Parsed, Partial,
-    check_partial, detect_marks, is_number_key, parse_number,
+    UTF8_MAX, check_partial, detect_marks, is_number_key, parse_number,
 };
 
 const EUR: Currency = Currency::code(*b"EUR");
@@ -103,30 +103,48 @@ fn styles(value: Fixed, loc: &Locale, i: usize) -> [(Fmt, NumberParse, Fixed); 4
 
 /// Test 2, the parse half: every fixture's own output for each number
 /// style reads back to the value it was made from, at the scale shown,
-/// ar_EG's digits, marks and bidi marks included.
+/// ar_EG's digits, marks and bidi marks included: 100,000 values per
+/// fixture and style, 1 to 19 digits within `i64`, both signs, scales 0 to
+/// 4 (a percentage's ratio at 2 to 4, so its hundreds stay within `i64`).
 #[test]
 fn format_parse_round_trip() {
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut read = 0;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (mut read, mut long) = (0, 0);
+    let mut out = [0_u8; UTF8_MAX];
     for id in FIXTURE_IDS {
         let loc = locale(id);
-        for i in 0..20_000_usize {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let magnitude = (seed >> 8) as i64 % 10_i64.pow(1 + (seed % 13) as u32);
-            let raw = if seed & 1 == 0 { magnitude } else { -magnitude };
-            let value = Fixed::new(raw, (seed >> 4) as u8 % 5);
+        for i in 0..100_000_usize {
+            let digits = 1 + (next() % 19) as u32;
+            let low = 10_u64.pow(digits - 1);
+            let magnitude = (low + next() % (9 * low)).min(i64::MAX as u64) as i64;
+            let raw = if next() & 1 == 0 {
+                magnitude
+            } else {
+                -magnitude
+            };
+            let value = Fixed::new(raw, (next() % 5) as u8);
+            long += usize::from(digits >= 16);
             for (fmt, opts, want) in styles(value, &loc, i) {
-                let text = fmt.figure(&loc).to_string();
-                let parsed = parse_number(&text, &loc, opts)
-                    .unwrap_or_else(|e| panic!("{id}: {text:?} ({fmt:?}): {e:?}"));
-                assert_eq!(parsed.value, want, "{id}: {text:?}");
-                read += 1;
+                let text = fmt.figure(&loc).write_utf8(&mut out);
+                match parse_number(text, &loc, opts) {
+                    Ok(parsed) if parsed.value == want => read += 1,
+                    // Built only when a check fails.
+                    other => panic!("{id}: {text:?} ({fmt:?}) read {other:?}, want {want:?}"),
+                }
             }
         }
     }
-    assert_eq!(read, FIXTURE_IDS.len() * 20_000 * 4);
+    assert_eq!(read, FIXTURE_IDS.len() * 100_000 * 4);
+    assert!(
+        long > FIXTURE_IDS.len() * 10_000,
+        "{long} values of 16 to 19 digits"
+    );
 }
 
 /// Test 3: every prefix of every fixture's output for each style (the
