@@ -544,11 +544,13 @@ pub(crate) struct AtlasState {
     /// The first-use queue's turn: it moves on each time a chunk leaves
     /// first uses to the backlog. Never [`NO_TURN`] or [`TAKEN`].
     turn: u32,
-    /// The worker's time budget cut its last chunk and handed first uses
-    /// back ([`Self::give_back`]): the next chunk that takes first uses
-    /// that came since takes only them, so their windows are woken before
-    /// the rest of the cut chunk is rastered (F-783).
-    cut: bool,
+    /// The worker's time budget cut a chunk and handed first uses back
+    /// ([`Self::give_back`]): the backlog's length with them on it. The
+    /// first uses that came since (on the first-use queue, or deferred
+    /// above this mark) are chunks of their own, however many chunks they
+    /// take, so their windows are woken before the rest of the cut chunk
+    /// is rastered (F-783). `None` once they are taken, or with none.
+    cut: Option<usize>,
     /// Entries prewarm queued, for the worker after every first use.
     prewarm: VecDeque<u32>,
     /// The windows that wait on rasters, by wait index (`wait`).
@@ -605,7 +607,7 @@ impl AtlasState {
             first_use: VecDeque::with_capacity(ROOM),
             backlog: Vec::with_capacity(ROOM),
             turn: 1,
-            cut: false,
+            cut: None,
             prewarm: VecDeque::with_capacity(ROOM),
             windows: Vec::new(),
             worker: None,
@@ -1374,8 +1376,8 @@ impl AtlasState {
     }
 
     /// [`Self::next_chunk`]'s first uses, up to `most` into `out`: those
-    /// that came since the last chunk first, then the backlog, but not
-    /// after a cut ([`Self::cut`]) with any taken. Each id looked at counts
+    /// that came since the last chunk first, then the backlog, but not past
+    /// a cut's mark ([`Self::cut`]) with any taken. Each id looked at counts
     /// in `looked`; true when it stopped at [`SWEEP`].
     fn next_first_uses(
         &mut self,
@@ -1383,20 +1385,48 @@ impl AtlasState {
         most: usize,
         looked: &mut usize,
     ) -> bool {
-        // After a cut, the first uses that came since are a chunk of their
-        // own (when one of them is still wanted).
-        let fresh_only = std::mem::take(&mut self.cut) && !self.first_use.is_empty();
+        let swept = self.take_first_uses(out, most, looked);
+        // The first uses since a cut are all taken: the next chunk is an
+        // ordinary one.
+        if let Some(mark) = self.cut
+            && self.first_use.is_empty()
+            && self.backlog.len() <= mark
+        {
+            self.cut = None;
+        }
+        swept
+    }
+
+    /// [`Self::next_first_uses`]'s loop.
+    fn take_first_uses(
+        &mut self,
+        out: &mut Vec<GlyphKeyBits>,
+        most: usize,
+        looked: &mut usize,
+    ) -> bool {
         while out.len() < most {
             if *looked == SWEEP {
                 return true;
             }
             let id = match self.first_use.pop_front() {
                 Some(id) => id,
-                None if fresh_only && !out.is_empty() => break,
-                None => match self.backlog.pop() {
-                    Some(id) => id,
-                    None => break,
-                },
+                None => {
+                    if let Some(mark) = self.cut
+                        && self.backlog.len() <= mark
+                    {
+                        // After a cut, the first uses that came since are
+                        // chunks of their own; with none of them wanted,
+                        // this is an ordinary chunk.
+                        if !out.is_empty() {
+                            break;
+                        }
+                        self.cut = None;
+                    }
+                    match self.backlog.pop() {
+                        Some(id) => id,
+                        None => break,
+                    }
+                }
             };
             *looked += 1;
             let entry = &mut self.entries[id as usize];
@@ -1489,7 +1519,7 @@ impl AtlasState {
             if entry.turn == TAKEN {
                 entry.turn = past;
                 self.backlog.push(id);
-                self.cut = true;
+                self.cut = Some(self.backlog.len());
             } else {
                 self.prewarm.push_front(id);
             }
@@ -1508,7 +1538,7 @@ impl AtlasState {
         }
         self.worker = None;
         self.stop = false;
-        self.cut = false;
+        self.cut = None;
         self.first_use.clear();
         self.backlog.clear();
         for entry in &mut self.entries {
@@ -2566,6 +2596,35 @@ mod tests {
         assert!(state.first_use.is_empty() && state.backlog.is_empty());
     }
 
+    /// More first uses since a cut than a chunk takes are chunks of their
+    /// own until all are taken, the rest of the cut chunk after them.
+    #[test]
+    fn first_uses_since_a_cut_past_a_chunk_stay_ahead_of_its_rest() {
+        let mut state = state(1 << 20);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        let [s0, s1, s2, n0, n1, n2] = [0, 1, 2, 3, 4, 5].map(|n| key([101, n, 0, 0]));
+        for k in [s0, s1, s2] {
+            want(&mut state, k, window);
+        }
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        state.give_back(&chunk[1..]);
+        for k in [n0, n1, n2] {
+            want(&mut state, k, window);
+        }
+        chunk.clear();
+        state.next_chunk(&mut chunk, 2);
+        assert_eq!(chunk, [n0, n1], "a full chunk of first uses since");
+        assert!(state.cut.is_some(), "one of them is left");
+        chunk.clear();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [n2], "the last of them, alone");
+        assert_eq!(state.cut, None);
+        chunk.clear();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [s1, s2], "then the cut chunk's rest");
+    }
+
     /// With no first use since a cut, the next chunk takes the rest.
     #[test]
     fn a_cut_chunk_s_rest_is_the_next_chunk_when_nothing_came_since() {
@@ -2581,7 +2640,7 @@ mod tests {
         chunk.clear();
         state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
         assert_eq!(chunk, keys[1..]);
-        assert!(!state.cut, "taken: the next chunk is an ordinary one");
+        assert_eq!(state.cut, None, "taken: the next chunk is an ordinary one");
     }
 
     /// A given-back first use whose slots were all reassigned since is
@@ -2626,7 +2685,7 @@ mod tests {
         state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
         state.give_back(&chunk[2..]);
         state.detach(0);
-        assert!(!state.cut);
+        assert_eq!(state.cut, None);
         assert_eq!(
             (state.first_use.len(), state.backlog.len()),
             (4, 0),
