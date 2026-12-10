@@ -29,6 +29,9 @@ pub(crate) struct Slot(u32);
 /// falling back seamlessly to full lookup/shaping when the slot was evicted,
 /// came from another engine, or any input changed.
 ///
+/// Its order (`Ord`) means nothing about the shapes: it exists so a set
+/// of handles can be sorted and its duplicates dropped (a pin set's close).
+///
 /// Its fields are private; `Option<ShapeHandle>` stays 8 bytes via the
 /// generation's non-zero niche:
 ///

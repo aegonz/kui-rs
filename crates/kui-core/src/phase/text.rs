@@ -398,7 +398,11 @@ impl WindowText {
     /// Open a pin set ([`MeasureCx::pin_set`], a commit run).
     pub(super) fn open_pin_set(&mut self) {
         debug_assert!(self.pin_open.is_empty(), "one pin set open at a time");
-        self.pin_open.clear();
+        // Left only by a set that was never closed (`mem::forget`): its
+        // pins are released, not lost.
+        for handle in self.pin_open.drain(..) {
+            self.engine.unpin(handle);
+        }
         self.pin_released = false;
     }
 
