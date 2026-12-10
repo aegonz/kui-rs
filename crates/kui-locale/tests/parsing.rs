@@ -218,6 +218,42 @@ fn partial_entries() {
         check_partial("($1,234", &en, NumberParse::typed()),
         Partial::Incomplete
     );
+    // A decimal mark typed first starts the number (`.` before `.5`), and
+    // a mark may follow a bidi mark after the digits.
+    let typed = NumberParse::typed();
+    for (text, opts) in [
+        (".", typed),
+        ("-.", typed),
+        ("(.", typed),
+        ("$.", typed.money(USD)),
+        ("1\u{200e}.", typed),
+    ] {
+        assert_eq!(
+            check_partial(text, &en, opts),
+            Partial::Incomplete,
+            "{text:?}"
+        );
+    }
+    assert!(matches!(
+        check_partial("1\u{200e}.5", &en, typed),
+        Partial::Valid(_)
+    ));
+    assert_eq!(check_partial(",", &de, typed), Partial::Incomplete);
+    // A grouping mark cannot start one.
+    assert_eq!(check_partial(".", &de, typed), Partial::Invalid { at: 0 });
+    assert_eq!(check_partial(" ", &de, typed), Partial::Incomplete);
+    for id in FIXTURE_IDS {
+        let loc = locale(id);
+        let mark = loc.decimal();
+        let half = format!("{mark}5");
+        if matches!(check_partial(&half, &loc, typed), Partial::Valid(_)) {
+            assert_eq!(
+                check_partial(&half[..mark.len_utf8()], &loc, typed),
+                Partial::Incomplete,
+                "{id}: {mark:?}"
+            );
+        }
+    }
     assert!(matches!(
         check_partial("1.234,5", &de, money),
         Partial::Valid(_)
@@ -259,6 +295,16 @@ fn marks_and_ambiguity() {
         Err(ParseError::Grouping { .. })
     ));
     assert_eq!(value("1,234.56", &de, pasted), Ok(Fixed::new(123_456, 2)));
+    // Pasted, the last of two marks is the decimal mark only when it may
+    // be one: a space or an apostrophe last is no number.
+    for text in ["1,234 567", "1.234'567", "1.234 567"] {
+        for loc in [&en, &de] {
+            assert!(
+                matches!(value(text, loc, pasted), Err(ParseError::Grouping { .. })),
+                "{text:?}"
+            );
+        }
+    }
     // A repeated mark groups, whatever the locale says of it.
     assert_eq!(
         value("1.234.567", &en, pasted),
@@ -345,6 +391,29 @@ fn marks_and_ambiguity() {
     );
 }
 
+/// A currency's symbol that begins its own code (fr_FR's FRF is `F`): the
+/// code is read whole, the symbol alone too, and the code typed in part
+/// may become either.
+#[test]
+fn a_symbol_that_begins_its_code() {
+    let fr = locale("fr_FR");
+    let frf = Currency::code(*b"FRF");
+    let money = NumberParse::typed().money(frf);
+    for text in ["F 100", "FRF 100", "100 FRF", "100\u{a0}F", "100 frf"] {
+        assert_eq!(
+            parse_number(text, &fr, money).map(|p| (p.value, p.currency)),
+            Ok((Fixed::new(100, 0), Some(frf))),
+            "{text:?}"
+        );
+    }
+    assert_eq!(check_partial("100 FR", &fr, money), Partial::Incomplete);
+    assert_eq!(check_partial("FR", &fr, money), Partial::Incomplete);
+    assert!(matches!(
+        check_partial("100 F", &fr, money),
+        Partial::Valid(_)
+    ));
+}
+
 /// Test 5, the parse half: the ends of `i64` read back; one past them is
 /// `Overflow`; 19 decimals are too many.
 #[test]
@@ -358,6 +427,10 @@ fn limits() {
     );
     assert_eq!(
         value("-9,223,372,036,854,775,808"),
+        Ok(Fixed::new(i64::MIN, 0))
+    );
+    assert_eq!(
+        value("(9,223,372,036,854,775,808)"),
         Ok(Fixed::new(i64::MIN, 0))
     );
     assert_eq!(value("9223372036854775808"), Err(ParseError::Overflow));
@@ -379,6 +452,9 @@ fn limits() {
         let text = Fmt::number(Fixed::new(v, 3)).figure(&en).to_string();
         assert_eq!(value(&text), Ok(Fixed::new(v, 3)), "{text}");
     }
+    // A position past 65,535 bytes is 65,535.
+    let long = format!("{}x", " ".repeat(70_000));
+    assert_eq!(value(&long), Err(ParseError::Character { at: u16::MAX }));
 }
 
 #[test]
@@ -395,10 +471,61 @@ fn keys_a_field_takes() {
     }
     assert!(!is_number_key("$", &de, FieldKind::Money));
     assert!(is_number_key("%", &de, FieldKind::Percent));
+    // Parentheses are a minus in every field; a percentage takes spaces
+    // (`12,5 %`); a symbol's letters in either case.
+    for kind in [FieldKind::Number, FieldKind::Money, FieldKind::Percent] {
+        assert!(is_number_key("(", &de, kind) && is_number_key(")", &de, kind));
+    }
+    assert!(is_number_key(" ", &de, FieldKind::Percent));
+    assert!(is_number_key("\u{a0}", &de, FieldKind::Percent));
+    let pln = Currency::code(*b"PLN");
+    let pl = kui_locale::LocaleBuilder::from_raw(fixture("de_DE").raw)
+        .currency(pln)
+        .add_currency(pln, "zł", 2, [false, false])
+        .build()
+        .0;
+    assert!(is_number_key("Z", &pl, FieldKind::Money));
+    assert!(!is_number_key("Z", &pl, FieldKind::Number));
     assert!(!is_number_key("'", &de, FieldKind::Number));
     let ar = locale("ar_EG");
     assert!(is_number_key("٣", &ar, FieldKind::Number));
     assert!(is_number_key("\u{66b}", &ar, FieldKind::Number));
+}
+
+/// A sign of bidi marks only reads as the plain sign; another currency's
+/// table symbol is `WrongCurrency`; an own currency the table lacks is
+/// read by its code.
+#[test]
+fn signs_and_currencies_at_the_edges() {
+    let de = locale("de_DE");
+    let bidi_minus = kui_locale::LocaleBuilder::from_raw(fixture("de_DE").raw)
+        .signs("\u{200e}", "+")
+        .build()
+        .0;
+    let typed = NumberParse::typed();
+    assert_eq!(
+        parse_number("\u{0}5", &bidi_minus, typed),
+        Err(ParseError::Character { at: 0 })
+    );
+    assert!(!is_number_key("\u{0}", &bidi_minus, FieldKind::Number));
+    assert_eq!(
+        parse_number("-5", &bidi_minus, typed).map(|p| p.value),
+        Ok(Fixed::new(-5, 0))
+    );
+    assert_eq!(
+        parse_number("1.234,56 ₹", &de, typed.money(EUR)),
+        Err(ParseError::WrongCurrency { at: 9 })
+    );
+    let zzz = Currency::code(*b"ZZZ");
+    let unlisted = kui_locale::LocaleBuilder::from_raw(fixture("de_DE").raw)
+        .currency(zzz)
+        .build()
+        .0;
+    assert_eq!(unlisted.currency_info(zzz), None);
+    assert_eq!(
+        parse_number("12,5 ZZZ", &unlisted, typed.money(zzz)).map(|p| (p.value, p.currency)),
+        Ok((Fixed::new(125, 1), Some(zzz)))
+    );
 }
 
 /// The locale's own signs are kept (ar_EG's carry U+061C) and read.
