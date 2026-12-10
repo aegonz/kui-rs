@@ -554,13 +554,15 @@ mod tests {
         let de = read_raw(Some("de_DE"));
         assert_eq!((de.decimal.as_str(), de.grouping.as_str()), (",", "."));
         assert_eq!((de.currency.as_str(), de.first_weekday), ("EUR", 2));
-        // Grouping sizes are each style's own: en_IN's money is in lakhs.
+        // Grouping sizes are each style's own: en_IN's money is in lakhs,
+        // its accounting in thousands.
         let india = read_raw(Some("en_IN"));
         let sizes = |s: &StyleFacts| (s.grouping_size, s.secondary_grouping_size);
         assert_eq!(
             (sizes(&india.styles[0]), sizes(&india.styles[2])),
             ((3, 2), (3, 2))
         );
+        assert_eq!(sizes(&india.styles[3]), (3, 0));
         // A calendar that is not Gregorian is named, and not used.
         let thai = read_raw(Some("th_TH"));
         assert_eq!(thai.calendar, "buddhist");

@@ -19,7 +19,7 @@ workspace = true
 [dependencies]
 
 [features]
-# The captured fixtures (`testing`, `testing/*.facts`): eleven locales' raw
+# The captured fixtures (`testing`, `testing/*.facts`): each locale's raw
 # facts and the OS's output for the sample set, for other crates' tests and
 # kui-host's capture tool. Only dev-dependencies turn it on.
 testing = []

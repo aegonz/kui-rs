@@ -1,7 +1,7 @@
 //! Captured fixtures (feature `testing`), checked in as text so that the
 //! formats derived from raw facts are checked against the OS anywhere.
 //!
-//! Each of the eleven holds a locale's raw facts, the OS's own output for
+//! Each holds a locale's raw facts, the OS's own output for
 //! the sample set (the goldens) and its answers to the capture's questions
 //! (the probes). kui-host's `locale_capture` example writes them on macOS with
 //! [`Fixture::to_text`]; [`fixture`] reads one back.
@@ -20,11 +20,13 @@ use std::fmt::{self, Write as _};
 
 use crate::raw::{CurrencyFacts, NumberStyle, RawFacts, StyleFacts};
 
-/// The identifiers of the checked-in fixtures: the design's eleven, then
-/// a minimum grouping of two (es_ES), a money decimal mark unlike the
-/// number's (fr_CH), a minus after the symbol (nl_NL), a day period before
-/// the time (ko_KR), a time with a dot and U+2212 (fi_FI, sv_SE), a letter
-/// inside a time (fr_CA) and a calendar that is not Gregorian (th_TH).
+/// The identifiers of the checked-in fixtures.
+///
+/// The design's eleven, then a minimum grouping of two (es_ES), French with
+/// Swiss marks (fr_CH: `.` and `'`), a minus after the symbol (nl_NL), a
+/// day period before the time (ko_KR), a time with a dot and U+2212 (fi_FI,
+/// sv_SE), the time the design cites as `HH 'h' mm` (fr_CA; macOS 27.2
+/// writes `HH:mm`) and a calendar that is not Gregorian (th_TH).
 pub const FIXTURE_IDS: [&str; 19] = [
     "en_US", "en_DE", "en_GB", "de_DE", "de_AT", "de_CH", "fr_FR", "en_IN", "ja_JP", "ar_EG",
     "ru_RU", "es_ES", "fr_CH", "nl_NL", "ko_KR", "fi_FI", "fr_CA", "sv_SE", "th_TH",
@@ -758,7 +760,10 @@ mod tests {
             let dates = samples::DATE_STYLES.len() + samples::TEMPLATES.len();
             // Money and accounting in each code and the locale's own.
             let codes = samples::MONEY_CODES.len()
-                + usize::from(!samples::MONEY_CODES.contains(&raw.currency.as_str()));
+                + usize::from(
+                    !raw.currency.is_empty()
+                        && !samples::MONEY_CODES.contains(&raw.currency.as_str()),
+                );
             let want = samples::NUMBERS.len()
                 + samples::PERCENTS.len()
                 + 2 * codes * samples::MONEY.len()

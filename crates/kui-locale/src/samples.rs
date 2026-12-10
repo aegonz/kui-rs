@@ -37,11 +37,12 @@ const fn n(raw: i64, scale: u8, decimals: u8) -> NumberSample {
     }
 }
 
-/// The decimal style's samples: zero, signs, the grouping cases (four
-/// digits, where a minimum grouping of two leaves them ungrouped, five,
-/// seven), half-even ties both ways, 15 significant digits, then rounding
-/// off a tie (2.1251, 2.126 and 2.124 at two decimals) and a carry into a
-/// new group (999.5 and -99.5 at none).
+/// The decimal style's samples.
+///
+/// Zero, signs, the grouping cases (four digits, where a minimum grouping
+/// of two leaves them ungrouped, five, seven), half-even ties both ways, 15
+/// significant digits, then rounding off a tie (2.1251, 2.126 and 2.124 at
+/// two decimals) and a carry into a new group (999.5 and -99.5 at none).
 pub const NUMBERS: [NumberSample; 20] = [
     n(0, 0, 0),
     n(7, 0, 0),
@@ -172,9 +173,11 @@ pub enum Style {
     Full,
 }
 
-/// The date and time styles sampled, by form name: the date in each style
-/// with no time, the time in two with no date, and a date and a time
-/// together in two, whose join (`{1}, {0}`, `{1} 'um' {0}`) is the locale's.
+/// The date and time styles sampled, by form name.
+///
+/// The date in each style with no time, the time in two with no date, and a
+/// date and a time together in two, whose join (`{1}, {0}`,
+/// `{1} 'um' {0}`) is the locale's.
 pub const DATE_STYLES: [(&str, Style, Style); 8] = [
     ("date.short", Style::Short, Style::None),
     ("date.medium", Style::Medium, Style::None),

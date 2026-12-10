@@ -43,6 +43,7 @@ impl NumberStyle {
 }
 
 /// One number style's affixes, grouping and patterns, as the OS gives them.
+///
 /// The money styles' are read with the currency symbol set to `¤`, so one
 /// read serves every currency: the symbol's place is that `¤`. The grouping
 /// sizes are the style's own: en_IN groups money in lakhs (`₹10,00,000.00`)
