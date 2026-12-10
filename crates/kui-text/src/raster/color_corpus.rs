@@ -548,18 +548,18 @@ pub(super) enum Ask {
 /// What one glyph gives through both entry points.
 #[derive(Debug, PartialEq)]
 pub(super) struct Glyph {
-    answer: Result<bool, ColorFailed>,
-    colour: bool,
+    pub(super) answer: Result<bool, ColorFailed>,
+    pub(super) colour: bool,
     /// Its image's box, as [`box_of`] gives it.
-    placed: Option<[i32; 4]>,
-    texels: Vec<[u8; 4]>,
+    pub(super) placed: Option<[i32; 4]>,
+    pub(super) texels: Vec<[u8; 4]>,
     /// A coverage image's bytes (drawn, not colour).
-    coverage: Vec<u8>,
-    ink: Option<[i32; 4]>,
+    pub(super) coverage: Vec<u8>,
+    pub(super) ink: Option<[i32; 4]>,
     /// The bitmap strike it was drawn from, `None` for an outline: what
     /// tells an outline from a CBDT coverage bitmap, which is also drawn,
     /// not colour, and boxed by its ink.
-    strike: Option<u32>,
+    pub(super) strike: Option<u32>,
 }
 
 /// Draw `ask` from `file` at 20 px (or its own size) through

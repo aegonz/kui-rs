@@ -1426,4 +1426,6 @@ mod cbdt_corpus;
 #[cfg(test)]
 mod color_corpus;
 #[cfg(test)]
+mod color_fuzz;
+#[cfg(test)]
 pub(crate) mod color_tests;
