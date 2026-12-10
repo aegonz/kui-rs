@@ -8477,6 +8477,8 @@ mod tests {
         rises_to_3: usize,
         rises_to_3_after_probe: usize,
         lead_end_us: i64,
+        /// The mean call lead of the frames started in the replay, in us.
+        lead_us: f64,
     }
 
     /// `sim` warmed for `warm`, then the hold `misses` describe (refreshes
@@ -8539,6 +8541,11 @@ mod tests {
         let mut glass_sum = 0;
         let mut glass_n = 0;
         let mut last: Option<(u64, u64)> = None;
+        let leads: i64 = sim.starts[f0..f1]
+            .iter()
+            .map(|start| start.reserve_ns)
+            .sum();
+        shape.lead_us = leads as f64 / (f1 - f0).max(1) as f64 / 1_000.0;
         for id in f0..f1 {
             let Some(glass) = sim.frame_glass.get(id).copied().flatten() else {
                 continue;
@@ -8614,18 +8621,20 @@ mod tests {
     /// target with nothing queued in front lands a refresh shallower a
     /// quarter of the time, and the next frame does too `next` per mille of
     /// the time) and its arrival (the first 20 refreshes a refresh
-    /// shallower), each hold 32 times (seeds `32 block + 1` on), from 5 s
+    /// shallower), each hold 32 times (seeds `32 block + 1` on, each mixed
+    /// with the hold's index, so no two replays share a coin), from 5 s
     /// after the arrival, on a path `depth` deep: summed over the 64
     /// replays. With `next` `None`, no shallow landing after the arrival.
     fn dell_shallow_replays(depth: u64, next: Option<u64>, block: u64) -> MissTotals {
         let mut totals = MissTotals::default();
-        for (_, refreshes, _, misses) in dell_holds() {
+        for (hold, (_, refreshes, _, misses)) in (1_u64..).zip(dell_holds()) {
             for seed in 32 * block + 1..=32 * block + 32 {
                 let mut sim = dell_path();
                 sim.depth = depth;
                 sim.deadline = add_signed(depth * DELL.period_ns, 250 * US as i64);
                 sim.shallow = next.map(|next| (250, next));
-                sim.seed ^= seed.wrapping_mul(0xD1B5_4A32_D192_ED03);
+                sim.seed ^= seed.wrapping_mul(0xD1B5_4A32_D192_ED03)
+                    ^ hold.wrapping_mul(0xA24B_AED4_963E_E407);
                 sim.shallow_until = BASE + 20 * DELL.period_ns;
                 totals.add(&replay_misses(sim, 5_000 * MS, refreshes, &misses));
             }
@@ -8653,6 +8662,9 @@ mod tests {
         rises_to_3: usize,
         rises_to_3_after_probe: usize,
         lead_end_us_mean: f64,
+        /// The replays' mean call leads ([`MissShape`]'s `lead_us`), their
+        /// mean.
+        lead_us_mean: f64,
     }
 
     impl MissTotals {
@@ -8677,59 +8689,94 @@ mod tests {
             self.rises_to_3_after_probe += shape.rises_to_3_after_probe;
             self.lead_end_us_mean =
                 (self.lead_end_us_mean * n + shape.lead_end_us as f64) / (n + 1.0);
+            self.lead_us_mean = (self.lead_us_mean * n + shape.lead_us) / (n + 1.0);
         }
     }
 
     /// F-691 (b) and F-758 on the DELL's misses and shallow landings, over
     /// eight seed blocks of 64 replays an arm (printed with `--nocapture`),
     /// each coin its refresh's own (common random numbers,
-    /// [`shallow_coin`]): with the ladder making the floor it found twice
-    /// the path's lowest, one recheck of it led deep (F-780 (d)), and a
-    /// landing below it waiting for three readings, few replays touch a
-    /// floor of 1 when the next frame lands early 45 % or 60 % of the time,
-    /// at most 2 probes a replay, and target to glass is the no-shallow
-    /// arm's within 0.1 ms in every block. The control: with no shallow
-    /// landings, nothing reads a floor of 1. Floor 3 (a path three deep) is
-    /// not the fix: it costs every frame a refresh (F-691 (b)'s arm (b)).
+    /// [`shallow_coin`]) and every replay's seed its own: with the ladder
+    /// making the floor it found twice the path's lowest, one recheck of it
+    /// led deep (F-780 (d)), and a landing below it waiting for three
+    /// readings, few replays touch a floor of 1 when the next frame lands
+    /// early 45 % or 60 % of the time, at most 2 probes a replay, target to
+    /// glass is the no-shallow arm's within 0.1 ms, and the mean call lead
+    /// is the base's within 5 us, in every block. The control: with no
+    /// shallow landings, nothing reads a floor of 1. Floor 3 (a path three
+    /// deep) is not the fix: it costs every frame a refresh (F-691 (b)'s
+    /// arm (b)).
     ///
     /// The bounds are the branch's base's (3bcdc5e1b, before the recheck
-    /// ran once and led deep) under this harness, with a margin of one
-    /// replay a block: there the replays at floor 1 were at most 2 a block
-    /// at 45 % and 4 at 60 % (7 and 19 over the eight blocks), and the
-    /// probes at most 122 a block (under 2 a replay). This branch reads at
-    /// most 2 and 3 a block (5 and 14). Without the guard, up to 9 and 7 a
-    /// block (35 and 39); with a recheck's frame below the lowest believed
-    /// on one reading (option (e)), up to 6 and 6 (20 and 33).
+    /// ran once and led deep, given this harness), recorded block by block:
+    /// on the same coins, so each block is compared with the base's own
+    /// (the pins hold while the harness, its seeds and its coin stay as
+    /// they are; a change to them records the base again). There the
+    /// replays at floor 1 were 3, 1, 0, 0, 0, 2, 1, 2 at 45 % and 2, 2, 2,
+    /// 0, 0, 4, 5, 4 at 60 % (9 and 19 in all), and the probes at most 135
+    /// a block (under 2 a replay). The margins: one replay a block, two
+    /// over the eight blocks (R1: the base's total plus eight let a
+    /// regression triple this branch's count), and 5 us of mean call lead a
+    /// block, about five frames a replay called 2.5 ms earlier than the
+    /// base's (a recheck's three deep frames each are), which the glass
+    /// mean cannot see. This branch reads no more replays at floor 1 than
+    /// the base in any block (7 and 16 in all), its lead within 2 us of the
+    /// base's. Without the guard, up to 7 and 6 more a block (38 and 45),
+    /// its lead 48 to 145 us over; with a recheck's frame below the lowest
+    /// believed on one reading (option (e)), up to 5 and 3 more (25 and 29),
+    /// its lead up to 30 us over.
     #[test]
     fn the_dells_shallow_landings_keep_floor_2() {
-        const BLOCKS: u64 = 8;
-        // (next per mille, most a block, most over the blocks): the base's
-        // highest block and its total, one replay a block over each.
-        let bounds = [(450, 2 + 1, 7 + BLOCKS), (600, 4 + 1, 19 + BLOCKS)];
+        // The base's numbers a block: (next per mille, replays at floor 1,
+        // mean call lead in us).
+        const BASE: [(u64, [usize; 8], [f64; 8]); 2] = [
+            (
+                450,
+                [3, 1, 0, 0, 0, 2, 1, 2],
+                [
+                    1_931.79, 1_962.89, 1_894.01, 1_911.48, 1_915.11, 1_929.93, 1_931.12, 1_927.80,
+                ],
+            ),
+            (
+                600,
+                [2, 2, 2, 0, 0, 4, 5, 4],
+                [
+                    1_937.22, 1_901.38, 1_914.14, 1_928.96, 1_932.01, 1_996.61, 1_924.80, 1_937.55,
+                ],
+            ),
+        ];
+        const LEAD_MARGIN_US: f64 = 5.0;
         let mut at_floor_1 = [0; 2];
-        for block in 0..BLOCKS {
+        for (block, index) in (0_u64..).zip(0..8) {
             let clean = dell_shallow_replays(2, None, block);
             println!("block {block}, no shallow landings: {clean:?}");
             assert_eq!(clean.floor_1_readings, 0, "{clean:?}");
-            for (arm, &(next, most, _)) in bounds.iter().enumerate() {
-                let totals = dell_shallow_replays(2, Some(next), block);
+            for (arm, (next, floor_1, lead)) in BASE.iter().enumerate() {
+                let totals = dell_shallow_replays(2, Some(*next), block);
                 println!("block {block}, next {next}: {totals:?}");
+                // What a frame costs first: target to glass, then the call
+                // lead the glass cannot see; then the counts.
                 assert!(
-                    totals.replays_at_floor_1 as u64 <= most,
+                    totals.glass_ms_mean <= clean.glass_ms_mean + 0.1,
+                    "block {block}: {totals:?}"
+                );
+                assert!(
+                    totals.lead_us_mean <= lead[index] + LEAD_MARGIN_US,
+                    "block {block}: {totals:?}"
+                );
+                assert!(
+                    totals.replays_at_floor_1 <= floor_1[index] + 1,
                     "block {block}: {totals:?}"
                 );
                 assert!(
                     totals.probes <= 2 * totals.replays as u64,
                     "block {block}: {totals:?}"
                 );
-                assert!(
-                    totals.glass_ms_mean <= clean.glass_ms_mean + 0.1,
-                    "block {block}: {totals:?}"
-                );
-                at_floor_1[arm] += totals.replays_at_floor_1 as u64;
+                at_floor_1[arm] += totals.replays_at_floor_1;
             }
         }
-        for (&(next, _, most), at_floor_1) in bounds.iter().zip(at_floor_1) {
+        for ((next, floor_1, _), at_floor_1) in BASE.iter().zip(at_floor_1) {
+            let most = floor_1.iter().sum::<usize>() + 2;
             assert!(
                 at_floor_1 <= most,
                 "next {next}: {at_floor_1} replays at floor 1"
