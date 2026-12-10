@@ -735,7 +735,7 @@ mod engine_tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::library::tests::{PLEX, TUFFY, bundled};
+    use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled};
     use crate::{FontLibrary, GlyphRun, StyleId, TextEngine, TextOverflow, TextStyle};
 
     fn library() -> FontLibrary {
@@ -1244,9 +1244,9 @@ mod engine_tests {
     }
 
     /// A window that declares an underlined numeric style has room for
-    /// its figures' underline extents before its first paint, so that
-    /// paint does not allocate it; a window that declares none keeps no
-    /// room.
+    /// its figures' underline extents, and for the shared band extents
+    /// they are measured into, before its first paint, so that paint
+    /// allocates neither; a window that declares none keeps no room.
     #[test]
     fn a_declared_underlined_figure_has_room_for_its_extents() {
         let library = library();
@@ -1255,40 +1255,56 @@ mod engine_tests {
             for style in styles {
                 declared.declare(style);
             }
-            TextEngine::prepared(&library, &declared)
-                .0
-                .numeric_cuts_room()
+            let engine = TextEngine::prepared(&library, &declared).0;
+            (engine.numeric_cuts_room(), engine.band_extents_room() > 0)
         };
         let figure = plex(13.0).numeric().max_lines(1);
-        assert_eq!(room(&[figure.underline()]), 64, "reserved at prewarm");
-        assert_eq!(room(&[figure.strikethrough(), plex(13.0).underline()]), 0);
-        assert_eq!(room(&[figure]), 0);
+        assert_eq!(
+            room(&[figure.underline()]),
+            (64, true),
+            "reserved at prewarm"
+        );
+        let others = [figure.strikethrough(), plex(13.0).underline()];
+        assert_eq!(room(&others), (0, false));
+        assert_eq!(room(&[figure]), (0, false));
     }
 
     /// A figure drawn from its numeric table cuts its underline where the
     /// same text shaped does, to the bit: the same glyphs at the same
     /// positions, and the same extents. The comma and the brackets cut;
     /// the digits do not; commas close together cut once. Held with the
-    /// style, a figure's extents are not measured again, even after the
-    /// shared boxes and extents start again. A list too short for every
-    /// cut keeps the first ones; a style with no table, or one unknown,
-    /// cuts nothing.
+    /// style, size, scale and line (one key a style apart from another at
+    /// the same size, scale and line), a figure's extents are not measured
+    /// again, even after the shared boxes and extents start again, while
+    /// its key is among the 64 the list holds; past them the list starts
+    /// again, and a figure cut after that, its key held before or never,
+    /// cuts where its shape does. A list too short for every cut keeps the
+    /// first ones; a style with no table, or one unknown, cuts nothing.
     #[test]
     fn a_numeric_figure_cuts_where_its_shape_does() {
-        let library = library();
+        let library = bundled()
+            .font_data(PLEX)
+            .font_data(PLEX_ITALIC)
+            .font_data(TUFFY)
+            .default_family("IBM Plex Sans")
+            .build();
         let mut engine = TextEngine::new(&library);
         let styles: Vec<TextStyle> = [9.0, 13.0, 14.0, 20.0, 40.0]
             .map(|size| plex(size).numeric().max_lines(1).underline())
             .to_vec();
-        let specs: Vec<crate::FontSpec> = styles.iter().map(crate::FontSpec::of).collect();
+        let italic = plex(13.0).italic().numeric().max_lines(1).underline();
+        let specs: Vec<crate::FontSpec> = (styles.iter().chain([&italic]))
+            .map(crate::FontSpec::of)
+            .collect();
         engine.prewarm(&specs);
         let ids: Vec<crate::StyleId> = styles.iter().map(|style| engine.style(style)).collect();
+        let italic_id = engine.style(&italic);
         // The load-proof wait (F-419, F-510): no wall-clock bound.
         crate::numeric::table::wait_for_worker(
             &library,
             || {
                 engine.drain_numeric();
-                ids.iter()
+                (ids.iter().chain([&italic_id]))
                     .all(|&id| engine.numeric(id).is_some())
                     .then_some(())
             },
@@ -1345,6 +1361,20 @@ mod engine_tests {
         // apart too.
         engine.numeric_underline_cuts(id, text, &placed, size * 1.5, 3.0, line_y, &mut out);
         assert_eq!(engine.numeric_cuts_held(), held + 2, "another scale");
+        // Another style at the same size, scale and line: the italic, whose
+        // line is the regular's. Held apart, and cut by its own glyphs.
+        let slanted_table = *engine.numeric(italic_id).expect("a landed table");
+        let size = italic.font_size * 2.0;
+        let line_height = size * italic.shape.line_height;
+        assert_eq!(
+            slanted_table.baseline(size, line_height).to_bits(),
+            table.baseline(size, line_height).to_bits(),
+            "anchor: the same line"
+        );
+        let slanted = numeric_cuts(&mut engine, "(1,234.56)", italic_id, &italic, 2.0, 48);
+        assert_eq!(engine.numeric_cuts_held(), held + 3, "another style");
+        assert_eq!(slanted, cuts(&mut engine, "(1,234.56)", &italic, 2.0)[0]);
+        assert_ne!(slanted, first, "anchor: the italic cuts elsewhere");
         // Short of room: the first glyphs' cuts, sorted.
         let short = numeric_cuts(&mut engine, "(1,234.56)", id, style, 2.0, 1);
         assert_eq!(short.len(), 1);
@@ -1369,6 +1399,16 @@ mod engine_tests {
             numeric_cuts(&mut engine, "1,2", id, style, scale, 4);
         }
         assert!(engine.numeric_cuts_held() <= 64);
+        // After it, a figure held before the restart and one never held cut
+        // where their shapes do: each starts from extents of its own.
+        for (style, &id, scale) in [(&styles[4], &ids[4], 3.0), (&styles[2], &ids[2], 1.75)] {
+            for text in ["(9,876.50)", "1,234.56"] {
+                let numeric = numeric_cuts(&mut engine, text, id, style, scale, 48);
+                let shaped = cuts(&mut engine, text, style, scale);
+                let at = format!("{text:?} at {} pt, {scale}x", style.font_size);
+                assert_eq!(numeric, shaped[0], "after the restart: {at}");
+            }
+        }
     }
 
     /// A colour glyph cuts nothing: an underlined "a😀gy" cuts as "agy"
