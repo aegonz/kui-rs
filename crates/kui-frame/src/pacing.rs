@@ -1312,6 +1312,13 @@ impl GlassClock {
     }
 }
 
+/// Whether a target `target_ns` comes after idle, `edge` being the
+/// after-idle edge after the previous target (`None` before one: no
+/// target does).
+fn past_edge(edge: Option<u64>, target_ns: u64) -> bool {
+    edge.is_some_and(|edge| target_ns > edge)
+}
+
 /// `at` moved by a signed `by`, saturating.
 fn add_signed(at: u64, by: i64) -> u64 {
     at.saturating_add_signed(by)
@@ -2120,7 +2127,7 @@ impl Pacer {
         Plan {
             replanned: plan.replanned,
             skip_moved: plan.skip_moved,
-            ..self.plan_led(plan.target_ns, work_ns)
+            ..self.plan_led(plan.target_ns, work_ns, true)
         }
     }
 
@@ -2360,7 +2367,13 @@ impl Pacer {
         if cold.after_idle {
             cold
         } else {
-            self.plan_on(warm.target_ns, work_ns, cold.reserve_ns, cold.lead)
+            self.plan_on(
+                warm.target_ns,
+                work_ns,
+                cold.reserve_ns,
+                cold.lead,
+                warm.after_idle,
+            )
         }
     }
 
@@ -2370,24 +2383,32 @@ impl Pacer {
         let (m, lead) = self.lead(cold);
         let need = self.need(now_ns, work_ns, m);
         let target_ns = self.grid.at_or_after(need);
-        self.plan_on(target_ns, work_ns, m, lead)
+        self.plan_on(target_ns, work_ns, m, lead, self.after_idle(target_ns))
     }
 
     /// [`Self::plan_at`] with no write: what it would plan at `now_ns`.
+    #[cfg(test)]
     fn plan_at_of(&self, now_ns: u64, work_ns: u64) -> Plan {
-        let plan = self.plan_of(now_ns, work_ns, false);
+        self.plan_at_past(now_ns, work_ns, self.idle_edge())
+    }
+
+    /// [`Self::plan_at`] with no write, `edge` being the after-idle edge
+    /// ([`Self::idle_edge`]) the solve that asks found once.
+    fn plan_at_past(&self, now_ns: u64, work_ns: u64, edge: Option<u64>) -> Plan {
+        let plan = self.plan_of(now_ns, work_ns, false, edge);
         if plan.after_idle && self.plan_kind != PacePlan::Call {
-            let cold = self.plan_of(now_ns, work_ns, true);
+            let cold = self.plan_of(now_ns, work_ns, true, edge);
             return self.cold_after_idle(plan, cold, work_ns);
         }
         plan
     }
 
-    /// [`Self::plan_with`] with no write.
-    fn plan_of(&self, now_ns: u64, work_ns: u64, cold: bool) -> Plan {
+    /// [`Self::plan_with`] with no write, against the after-idle edge
+    /// `edge`.
+    fn plan_of(&self, now_ns: u64, work_ns: u64, cold: bool, edge: Option<u64>) -> Plan {
         let (m, lead) = self.lead_of(cold);
         let target_ns = self.grid.target_for(self.need(now_ns, work_ns, m));
-        self.plan_on(target_ns, work_ns, m, lead)
+        self.plan_on(target_ns, work_ns, m, lead, past_edge(edge, target_ns))
     }
 
     /// When a frame deciding at `now_ns` with a lead of `m` can reach the
@@ -2407,8 +2428,10 @@ impl Pacer {
     }
 
     /// The plan of a frame aimed at `target_ns` and called `m` (planned as
-    /// `lead`) before it.
-    fn plan_on(&self, target_ns: u64, work_ns: u64, m: i64, lead: Lead) -> Plan {
+    /// `lead`) before it, `after_idle` whether that target comes after idle
+    /// ([`Self::after_idle`]; a solve that found the edge once passes its
+    /// answer).
+    fn plan_on(&self, target_ns: u64, work_ns: u64, m: i64, lead: Lead, after_idle: bool) -> Plan {
         let call_ns = add_signed(target_ns, -m);
         Plan {
             target_ns,
@@ -2416,7 +2439,7 @@ impl Pacer {
             call_ns,
             reserve_ns: m,
             on_grid: self.grid.anchor_ns().is_some(),
-            after_idle: self.after_idle(target_ns),
+            after_idle,
             lead,
             replanned: false,
             leaves_check: false,
@@ -2455,35 +2478,41 @@ impl Pacer {
     ///
     /// O(1): at most drawables + floor targets up to the after-idle edge,
     /// then the candidate from the offset wanted and a step either way.
+    /// The edge is found once a solve, and every target is classed against
+    /// it; each lead the reserve gives, warm and cold, is asked once a
+    /// solve at most (the reserve's cold ask still plans the warm lead
+    /// inside it, F-508 council C-2).
     fn present_plan_of(&self, now_ns: u64, work_ns: u64, present_ns: u64) -> (Plan, u64) {
         let tolerance = (work_ns / 2).max(PACE_MAX_SPIN_NS);
-        let first = self.plan_at_of(now_ns.saturating_sub(tolerance), work_ns);
+        let edge = self.idle_edge();
+        let first = self.plan_at_past(now_ns.saturating_sub(tolerance), work_ns, edge);
         let period = self.grid.period_ns().max(1);
         let next = self.last_target_ns.map_or(first.target_ns, |last| {
             self.grid.target_for(last + period / 2 + 1)
         });
-        let mut target_ns = self.present_target(first.target_ns, present_ns);
-        if self.skip_due > 0 && !self.after_idle(target_ns) {
+        let mut target_ns = self.present_target(first.target_ns, present_ns, edge);
+        if self.skip_due > 0 && !past_edge(edge, target_ns) {
             let drained = next.saturating_add(self.skip_due.saturating_mul(period));
             if drained > target_ns {
-                target_ns = self.present_target(drained, present_ns);
+                target_ns = self.present_target(drained, present_ns, edge);
             }
         }
         let waited = target_ns.saturating_sub(next) / period;
+        let after_idle = past_edge(edge, target_ns);
+        let cold = |after_idle: bool| after_idle && self.plan_kind != PacePlan::Call;
         let mut plan = if target_ns == first.target_ns {
             first
-        } else if first.after_idle {
-            // Past the edge the lead does not hang on the target: a later
-            // target is after idle too, and `first` carries the lead
-            // `plan_led` would ask the reserve for again (cold, or the call
-            // plan's warm one). One lead a parked solve (F-508 council).
-            self.plan_on(target_ns, work_ns, first.reserve_ns, first.lead)
+        } else if cold(after_idle) == cold(first.after_idle) {
+            // The lead hangs not on the target, only on whether the frame
+            // is led cold: led as `first` was, it takes the lead `first`
+            // carries, which `plan_led` would ask the reserve for again.
+            self.plan_on(target_ns, work_ns, first.reserve_ns, first.lead, after_idle)
         } else {
-            self.plan_led(target_ns, work_ns)
+            self.plan_led(target_ns, work_ns, after_idle)
         };
         if !plan.after_idle && self.check.is_some_and(|check| !check.planned) {
             let checked = self.at_ceiling(plan, now_ns, work_ns);
-            if self.after_idle(checked.target_ns) {
+            if past_edge(edge, checked.target_ns) {
                 plan.leaves_check = true;
             } else {
                 plan = checked;
@@ -2498,11 +2527,12 @@ impl Pacer {
     }
 
     /// The plan of a frame on `target_ns`, led as [`Self::plan_at`] leads
-    /// one there (cold after idle), with no write.
-    fn plan_led(&self, target_ns: u64, work_ns: u64) -> Plan {
-        let cold = self.after_idle(target_ns) && self.plan_kind != PacePlan::Call;
+    /// one there (cold `after_idle`, whether the target comes after idle),
+    /// with no write.
+    fn plan_led(&self, target_ns: u64, work_ns: u64, after_idle: bool) -> Plan {
+        let cold = after_idle && self.plan_kind != PacePlan::Call;
         let (m, lead) = self.lead_of(cold);
-        self.plan_on(target_ns, work_ns, m, lead)
+        self.plan_on(target_ns, work_ns, m, lead, after_idle)
     }
 
     /// [`Self::present_plan_of`] for a frame that starts: the writes
@@ -2535,16 +2565,15 @@ impl Pacer {
     /// passes, so the target a wait parks on is the one it wakes to. A
     /// deadline whose own target is behind `first_ns` takes `first_ns`
     /// itself: nothing is left to wait for.
-    fn present_target(&self, first_ns: u64, present_ns: u64) -> u64 {
+    ///
+    /// `edge` is the after-idle edge the solve found ([`Self::idle_edge`]):
+    /// each target's glass asks whether it comes after idle, as `glass_on`
+    /// does, against it.
+    fn present_target(&self, first_ns: u64, present_ns: u64, edge: Option<u64>) -> u64 {
         let floor = self.window.floor();
         let period = self.grid.period_ns().max(1);
-        // The edge once a walk, not once a target tried: each target's
-        // glass asks whether it comes after idle, as `glass_on` does.
-        let edge = self
-            .last_target_ns
-            .map(|last| self.idle_edge_ns(last, floor));
         let reaches = |target_ns: u64| {
-            let after_idle = edge.is_some_and(|edge| target_ns > edge);
+            let after_idle = past_edge(edge, target_ns);
             self.glass
                 .solve(target_ns, after_idle, floor, self.grid.period_ns())
                 .glass_ns
@@ -2667,6 +2696,16 @@ impl Pacer {
     /// tolerance, so every frame before it has reached the glass (rule 4).
     fn after_idle(&self, target_ns: u64) -> bool {
         self.after_idle_on(target_ns, self.window.floor())
+    }
+
+    /// The after-idle edge after the newest started frame's target, on the
+    /// floor as it stands ([`Self::idle_edge_ns`]): a target past it comes
+    /// after idle ([`Self::after_idle`]). `None` before a frame started on
+    /// the grid: none does.
+    fn idle_edge(&self) -> Option<u64> {
+        let floor = self.window.floor();
+        self.last_target_ns
+            .map(|last| self.idle_edge_ns(last, floor))
     }
 
     /// [`Self::after_idle`] on the floor `floor`.
@@ -9638,7 +9677,7 @@ mod tests {
                 let far = from + 10_000 * t + 13;
                 for at in glass.iter().copied().chain(between).chain([far]) {
                     assert_eq!(
-                        pacer.present_target(first, at),
+                        pacer.present_target(first, at, pacer.idle_edge()),
                         scanned(pacer, first, at),
                         "state {state}: first {k}, at {at}"
                     );
