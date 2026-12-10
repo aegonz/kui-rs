@@ -49,10 +49,10 @@ pub(crate) struct CommandBits {
     /// The window's app state: its run-time menu titles. Made at the first
     /// write that needs it, kept for the window's life.
     app: Option<Box<WindowApp>>,
-    /// The window's input serial: the hub's group key (design 1.12 §3.3,
-    /// U1a), moved once per dispatched input. Kept here, in the words'
-    /// padding, so the size of `Phases` moves once, with the titles.
-    #[expect(dead_code, reason = "the undo hub (U1a) writes and reads it")]
+    /// The window's input serial: the app undo hub's group key, moved once
+    /// per dispatched input. Kept here, in the words' padding, so the size
+    /// of `Phases` moves once, with the titles.
+    #[expect(dead_code, reason = "the app undo hub writes and reads it")]
     input: u32,
     /// Changed since the window last took them. Set at first, so the
     /// window's first hand-over carries them whatever ran before it.
@@ -93,24 +93,21 @@ impl CommandBits {
     /// mark, when it holds `text` already (a window with no box holds every
     /// entry empty).
     fn write_title(&mut self, entry: usize, text: MenuText) {
-        let held = self
-            .app
-            .as_ref()
-            .map_or(MenuText::EMPTY, |app| app.titles.text(entry));
-        if held == text {
-            return;
-        }
-        let app = self.app.get_or_insert_default();
+        let app = match &mut self.app {
+            Some(app) => app,
+            None if text.is_empty() => return,
+            None => self.app.insert(Box::default()),
+        };
         if app.titles.set(entry, text) {
             self.flags |= TITLES;
         }
     }
 
     /// The Edit menu's Undo and Redo, for the window's undo history (the
-    /// hub's, U1a): each enabled with its action's name (empty for a plain
-    /// "Undo"), or greyed for `None`. The menu shows them as it opens; while
-    /// it matches a typed chord they answer yes whatever these say.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the undo hub (U1a) calls it"))]
+    /// app undo hub's): each enabled with its action's name (empty for a
+    /// plain "Undo"), or greyed for `None`. The menu shows them as it opens;
+    /// while it matches a typed chord they answer yes whatever these say.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the app undo hub calls it"))]
     pub(crate) fn set_edit_titles(&mut self, undo: Option<MenuText>, redo: Option<MenuText>) {
         if self.app.is_none() && undo.is_none() && redo.is_none() {
             return;

@@ -52,11 +52,6 @@ pub(crate) const UNDO_ON: u8 = 1;
 pub(crate) const REDO_ON: u8 = 1 << 1;
 
 impl TitleSet {
-    /// Entry `entry`'s text.
-    pub(super) fn text(&self, entry: usize) -> MenuText {
-        self.entries[entry].text
-    }
-
     /// Set entry `entry` to `text`: the next stamp and a mark, unless it
     /// holds `text` already. Whether it changed.
     pub(super) fn set(&mut self, entry: usize, text: MenuText) -> bool {
@@ -100,5 +95,26 @@ impl TitleSet {
             .enumerate()
             .filter(move |&(entry, _)| mask >> entry & 1 == 1)
             .map(|(entry, title)| (entry, title.text, title.stamp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kui_types::{CommandIndex, MenuText};
+
+    use super::TitleSet;
+
+    /// The stamps skip 0, an entry's "never written", as they wrap.
+    #[test]
+    fn stamps_skip_zero_as_they_wrap() {
+        let mut set = TitleSet {
+            stamp: u32::MAX,
+            ..TitleSet::default()
+        };
+        let moved = MenuText::from_static("Move");
+        assert!(set.set(CommandIndex::UNDO_TITLE, moved));
+        let (_, mask) = set.take();
+        let taken: Vec<_> = set.entries(mask).collect();
+        assert_eq!(taken, [(CommandIndex::UNDO_TITLE, moved, 1)]);
     }
 }

@@ -1730,16 +1730,19 @@ impl TextView {
     }
 
     /// Retitle `item` from the window's run-time titles as the menu opens
-    /// ([`menu_titles::retitle`]): Undo, Redo and an app's item, never
-    /// while the view offers a chord to the menu (its own search and the
-    /// item it fires itself, `menu_fire`), so a typed chord makes no title
-    /// call. The `setTitle:` is timed as the check marks' `setState:` are.
+    /// ([`menu_titles::retitle`]): Undo, Redo and an app's item, never on a
+    /// typed chord's path: not while the view offers a chord to the menu
+    /// (its own search and the item it fires itself, `menu_fire`), nor
+    /// inside AppKit's own key search of the main menu after the view
+    /// declined ([`menu_chords::searching`]), so a typed chord makes no
+    /// title call. The `setTitle:` is timed as the check marks' `setState:`
+    /// are.
     fn retitle(&self, action: MenuAction, item: &NSMenuItem, set_states: &SetStates) {
         let retitles = matches!(
             action,
             MenuAction::Undo | MenuAction::Redo | MenuAction::App
         );
-        if !retitles || self.offered().get().is_some() {
+        if !retitles || self.offered().get().is_some() || menu_chords::searching() {
             return;
         }
         if let Some(titles) = MenuView::titles(self) {
@@ -2335,10 +2338,11 @@ trait MenuView: ModeView {
     /// Whether the item that sends `action` is enabled
     /// ([`menu_actions::enabled`]): by the mode and the selection the view
     /// holds, with no snapshot taken, for an app's item `app` by the
-    /// enabled bit the window published for it, and for Undo and Redo by
-    /// the window's history bits (one relaxed load; none before the host
-    /// is set). `text_chord`: the item's chord is one a text field types;
-    /// `window`: the window's own answer.
+    /// enabled bit the window published for it, and for Undo and Redo at
+    /// rest by the window's history bits (one relaxed load; none while the
+    /// view offers a chord, and none before the host is set).
+    /// `text_chord`: the item's chord is one a text field types; `window`:
+    /// the window's own answer.
     fn validate(
         &self,
         action: MenuAction,
@@ -2357,17 +2361,19 @@ trait MenuView: ModeView {
                 .is_some_and(|prediction| !prediction.selected.is_empty());
         let app_enabled =
             app.is_none_or(|tag| self.commands().is_none_or(|words| words.enabled(tag)));
-        let history = match action {
-            MenuAction::Undo | MenuAction::Redo => self
+        // Offered, Undo and Redo answer yes whatever the history says: the
+        // chord's path reads no history bit.
+        let offering = self.offered().get().is_some();
+        let history = !offering
+            && matches!(action, MenuAction::Undo | MenuAction::Redo)
+            && self
                 .titles()
-                .is_some_and(|titles| titles.history(action == MenuAction::Undo)),
-            _ => false,
-        };
+                .is_some_and(|titles| titles.history(action == MenuAction::Undo));
         let state = ItemState {
             mode,
             shut,
             selection,
-            offering: self.offered().get().is_some(),
+            offering,
             text_chord,
             window,
             app_enabled,

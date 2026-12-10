@@ -6,8 +6,9 @@
 //!   (`Phases::take_menu_titles`, one compare of that byte, and
 //!   `HostCallCell::publish_titles`: one lock for the one changed entry's
 //!   copy, one relaxed store, one release bump), run as a covered window's
-//!   `CoreWindow::next_wake` runs it after the step that wrote it. Design
-//!   1.12 §6: at most 300 ns, 0 allocations, 0 wakes, no frame.
+//!   `CoreWindow::next_wake` runs it after the step that wrote it. The
+//!   pre-registered bar: at most 300 ns, 0 allocations, 0 wakes, no
+//!   frame.
 //!
 //! The row prints one `[alloc-totals]` record over a fixed sample of
 //! changes after a warm-up, so its counts are exact: perfcheck gates its

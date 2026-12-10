@@ -2242,6 +2242,12 @@ mod tests {
         assert!(cut_glue >= 2, "the pads cut before a joiner and a selector");
         // The control: a text that fits is kept whole.
         assert_eq!(MenuText::new("Undo Move").as_str(), "Undo Move");
+        let glue = "\u{200D}".repeat(30);
+        assert_eq!(
+            MenuText::new(&glue).as_str(),
+            "…",
+            "glue alone: the ellipsis"
+        );
         let exact = "x".repeat(MenuText::CAPACITY);
         assert_eq!(MenuText::new(&exact).as_str(), exact, "63 bytes fit");
         const NAME: MenuText = MenuText::from_static("Categorize");
