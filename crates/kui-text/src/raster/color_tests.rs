@@ -403,9 +403,9 @@ fn an_sbix_face_draws_through_the_rasterizer() {
     assert_eq!(ink, box_of(out.0.placement));
 }
 
-/// Tuffy with one 20 ppem sbix strike: `A` a PNG that draws, `B` a PNG
-/// that does not decode (its header only), `C` a record KUI does not draw
-/// (`jpg `); every other glyph has none and draws its outline.
+/// Tuffy with one 20 ppem sbix strike: `A` a PNG that draws, `B`, `D`
+/// and `E` PNGs that do not decode (a header only), `C` a `jpg ` record,
+/// refused before any decode.
 fn struck_library() -> FontLibrary {
     let file = font_file(&{
         let mut tables = tables_of(TUFFY);
@@ -415,6 +415,8 @@ fn struck_library() -> FontLibrary {
                 ('A', record([0, 0], b"png ", &red_blue(4, 4))),
                 ('B', record([0, 0], b"png ", &png_header(4, 4, 8))),
                 ('C', record([0, 0], b"jpg ", &[0xff, 0xd8, 0xff])),
+                ('D', record([0, 0], b"png ", &png_header(4, 4, 8))),
+                ('E', record([0, 0], b"png ", &png_header(4, 4, 8))),
             ]),
         ));
         tables
@@ -422,17 +424,18 @@ fn struck_library() -> FontLibrary {
     bundled().font_data(file).default_family("Tuffy").build()
 }
 
-/// `ch` at 20 px drawn by `rasterizer` from `engine`'s face, which stays
-/// loaded across draws (a face's strikes are by its loaded key).
+/// `ch` at `size` px drawn by `rasterizer` from `engine`'s face, which
+/// stays loaded across draws (a face's strikes are by its loaded key).
 fn draw_with(
     engine: &mut TextEngine,
     rasterizer: &mut GlyphRasterizer,
     ch: char,
+    size: f32,
 ) -> Result<bool, ColorFailed> {
     let shaped = engine
         .shape_style(
             &ch.to_string(),
-            &TextStyle::default().font_size(20.0),
+            &TextStyle::default().font_size(size),
             None,
             1.0,
         )
@@ -442,35 +445,65 @@ fn draw_with(
     rasterizer.rasterize_key(&font, key, &mut RasterImage::new())
 }
 
-/// A face whose colour bitmaps keep failing is spent after three strikes
-/// (F-783), one a record it cannot draw, two images that do not decode:
-/// its colour glyphs then fail with nothing decoded, its outline glyphs
-/// still draw, and a new rasterizer draws it afresh.
+/// A face three of whose images do not decode is spent (F-783): its
+/// colour glyphs then fail with nothing decoded, its outline glyphs still
+/// draw, and a new rasterizer draws it afresh. An image that did not
+/// decode fails at once when asked again, at any size, with no new
+/// strike; a record refused before any decode is no strike.
 #[test]
-fn a_face_whose_colour_bitmaps_keep_failing_is_spent() {
+fn a_face_three_of_whose_images_do_not_decode_is_spent() {
     let library = struck_library();
     let mut engine = TextEngine::new(&library);
     let mut rasterizer = GlyphRasterizer::new();
-    let mut draw = |rasterizer: &mut GlyphRasterizer, ch| draw_with(&mut engine, rasterizer, ch);
-    assert_eq!(draw(&mut rasterizer, 'A'), Ok(true));
-    assert_eq!(draw(&mut rasterizer, 'B'), Err(ColorFailed), "strike 1");
-    assert_eq!(draw(&mut rasterizer, 'C'), Err(ColorFailed), "strike 2");
+    let mut draw =
+        |rasterizer: &mut GlyphRasterizer, ch, size| draw_with(&mut engine, rasterizer, ch, size);
+    assert_eq!(draw(&mut rasterizer, 'A', 20.0), Ok(true));
     assert_eq!(
-        rasterizer.color.decodes, 2,
-        "`C` is refused before a decode"
+        draw(&mut rasterizer, 'B', 20.0),
+        Err(ColorFailed),
+        "strike 1"
     );
-    assert_eq!(draw(&mut rasterizer, 'A'), Ok(true), "two strikes: drawn");
-    assert_eq!(draw(&mut rasterizer, 'B'), Err(ColorFailed), "strike 3");
+    for size in [13.0, 20.0, 40.0] {
+        assert_eq!(draw(&mut rasterizer, 'B', size), Err(ColorFailed));
+    }
+    for _ in 0..4 {
+        assert_eq!(draw(&mut rasterizer, 'C', 20.0), Err(ColorFailed));
+    }
+    assert_eq!(
+        (rasterizer.color.decodes, rasterizer.color.struck.len()),
+        (2, 1),
+        "`B` decoded once, `C` never: one strike"
+    );
+    assert_eq!(
+        draw(&mut rasterizer, 'D', 20.0),
+        Err(ColorFailed),
+        "strike 2"
+    );
+    assert_eq!(
+        draw(&mut rasterizer, 'A', 13.0),
+        Ok(true),
+        "two strikes: drawn"
+    );
+    assert_eq!(
+        draw(&mut rasterizer, 'E', 20.0),
+        Err(ColorFailed),
+        "strike 3"
+    );
     let decodes = rasterizer.color.decodes;
-    assert_eq!(draw(&mut rasterizer, 'A'), Err(ColorFailed), "spent");
+    assert_eq!(draw(&mut rasterizer, 'A', 20.0), Err(ColorFailed), "spent");
     assert_eq!(rasterizer.color.decodes, decodes, "nothing decoded");
-    assert_eq!(draw(&mut rasterizer, 'H'), Ok(true), "its outline glyph");
+    assert_eq!(
+        draw(&mut rasterizer, 'H', 20.0),
+        Ok(true),
+        "its outline glyph"
+    );
     let mut fresh = GlyphRasterizer::new();
-    assert_eq!(draw(&mut fresh, 'A'), Ok(true), "a new rasterizer");
+    assert_eq!(draw(&mut fresh, 'A', 20.0), Ok(true), "a new rasterizer");
 }
 
-/// A slow decode strikes its face though it draws: three, and the face is
-/// spent (the threshold set to 0, so every decode is slow).
+/// A slow decode strikes its face though it draws, each one: three, and
+/// the face is spent (the threshold set to 0, so every decode is timed
+/// and slow).
 #[test]
 fn slow_decodes_spend_a_face() {
     let library = struck_library();
@@ -479,16 +512,52 @@ fn slow_decodes_spend_a_face() {
     rasterizer.color.slow_decode = Some(Duration::ZERO);
     for strike in 1..=3 {
         assert_eq!(
-            draw_with(&mut engine, &mut rasterizer, 'A'),
+            draw_with(&mut engine, &mut rasterizer, 'A', 20.0),
             Ok(true),
             "slow {strike}, drawn"
         );
     }
     assert_eq!(
-        draw_with(&mut engine, &mut rasterizer, 'A'),
+        draw_with(&mut engine, &mut rasterizer, 'A', 20.0),
         Err(ColorFailed)
     );
     assert_eq!(rasterizer.color.decodes, 3);
+}
+
+/// At the real thresholds: a 160 × 160 PNG (under [`TIMED_TEXELS`])
+/// padded to 200 KB with empty deflate blocks decodes, slowly, in tens of
+/// milliseconds of CPU (about 150 ms a MiB): it is timed by its bytes, and
+/// three such decodes spend its face.
+#[test]
+fn a_long_png_s_slow_decodes_spend_its_face_at_the_real_threshold() {
+    let png = super::color_corpus::empty_blocks_png([160; 2], 16, 200_000);
+    assert!(
+        png.len() >= TIMED_BYTES && 160 * 160 < TIMED_TEXELS,
+        "anchor"
+    );
+    let file = font_file(&{
+        let mut tables = tables_of(TUFFY);
+        tables.push((
+            *b"sbix",
+            tuffy_sbix(&[('A', record([0, 0], b"png ", &png))]),
+        ));
+        tables
+    });
+    let library = bundled().font_data(file).default_family("Tuffy").build();
+    let mut engine = TextEngine::new(&library);
+    let mut rasterizer = GlyphRasterizer::new();
+    for strike in 1..=3 {
+        assert_eq!(
+            draw_with(&mut engine, &mut rasterizer, 'A', 20.0),
+            Ok(true),
+            "slow {strike}, drawn"
+        );
+    }
+    assert_eq!(
+        draw_with(&mut engine, &mut rasterizer, 'A', 20.0),
+        Err(ColorFailed),
+        "spent"
+    );
 }
 
 /// A face whose colour bitmaps draw, fast, never strikes: 300 glyphs at
@@ -499,10 +568,56 @@ fn a_face_that_draws_fast_never_strikes() {
     let mut engine = TextEngine::new(&library);
     let mut rasterizer = GlyphRasterizer::new();
     for _ in 0..300 {
-        assert_eq!(draw_with(&mut engine, &mut rasterizer, 'A'), Ok(true));
+        assert_eq!(draw_with(&mut engine, &mut rasterizer, 'A', 20.0), Ok(true));
     }
     assert!(rasterizer.color.struck.is_empty());
     assert_eq!(rasterizer.color.decodes, 300);
+}
+
+/// A spent face's glyph with no image (a raw CBDT bitmap with a side of
+/// 0) still draws nothing, not a failure.
+#[test]
+fn a_spent_face_s_glyph_with_no_image_draws_nothing() {
+    let failing = || small_image(17, 4, 4, &png_header(4, 4, 8));
+    let (cblc, cbdt) = cbdt_tables(&[
+        (20, 8, 'A', 1, small_image(1, 0, 4, &[])),
+        (20, 32, 'B', 17, failing()),
+        (20, 32, 'D', 17, failing()),
+        (20, 32, 'E', 17, failing()),
+    ]);
+    let mut tables = tables_of(TUFFY);
+    tables.push((*b"CBLC", cblc));
+    tables.push((*b"CBDT", cbdt));
+    let library = bundled()
+        .font_data(font_file(&tables))
+        .default_family("Tuffy")
+        .build();
+    let mut engine = TextEngine::new(&library);
+    let mut rasterizer = GlyphRasterizer::new();
+    let mut draw = |ch| draw_with(&mut engine, &mut rasterizer, ch, 20.0);
+    assert_eq!(draw('A'), Ok(false), "anchor: no image, nothing drawn");
+    for ch in ['B', 'D', 'E'] {
+        assert_eq!(draw(ch), Err(ColorFailed));
+    }
+    assert_eq!(draw('B'), Err(ColorFailed));
+    assert_eq!(draw('A'), Ok(false), "spent, and still nothing drawn");
+    assert_eq!(rasterizer.color.struck.len(), 3, "anchor: spent");
+}
+
+/// The thread CPU clock counts this thread's work, not its waits.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_thread_cpu_clock_counts_work_not_waits() {
+    let then = thread_cpu().expect("macOS gives it");
+    std::thread::sleep(Duration::from_millis(50));
+    let slept = thread_cpu().expect("macOS gives it").saturating_sub(then);
+    assert!(slept < Duration::from_millis(10), "{slept:?} while asleep");
+    let (then, wall) = (thread_cpu().expect("macOS gives it"), Instant::now());
+    let mut spin = 0_u64;
+    while thread_cpu().expect("macOS gives it").saturating_sub(then) < Duration::from_millis(20) {
+        spin = std::hint::black_box(spin.wrapping_add(1));
+        assert!(wall.elapsed() < Duration::from_secs(10), "it never moved");
+    }
 }
 
 /// One rasterizer handed faces of two libraries keeps their facts apart:

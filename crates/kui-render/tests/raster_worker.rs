@@ -560,8 +560,16 @@ fn a_slow_chunk_stops_at_its_budget_and_a_first_use_since_goes_next() {
     eventually("the worker holds the first slow key", || {
         rig.gate.held() == 1
     });
+    // Another window asks for a legal glyph meanwhile; its waker notes how
+    // many rasters the worker had begun when it was called.
+    let mut other = rig.window(Duration::ZERO);
+    let woke_at = Arc::new(Mutex::new(Vec::new()));
+    let (log, notes) = (Arc::clone(&rig.log), Arc::clone(&woke_at));
+    assert!(other.set_glyph_waker(move || {
+        notes.lock().unwrap().push(log.lock().unwrap().len());
+    }));
     let legal = key(COVERAGE, 50);
-    window.apply(&draw(&[(8, legal, [4.0, 40.0])], false));
+    other.apply(&draw(&[(0, legal, [4.0, 40.0])], true));
     rig.gate.set(true);
     eventually("every raster is done", || {
         rig.shared.glyph_atlas_stats().resident == 9
@@ -572,6 +580,11 @@ fn a_slow_chunk_stops_at_its_budget_and_a_first_use_since_goes_next() {
     assert_eq!(
         log, want,
         "the legal first use right after the raster in progress"
+    );
+    assert_eq!(
+        *woke_at.lock().unwrap(),
+        [2],
+        "its window woken once, before the next slow raster began"
     );
     let stats = rig.shared.glyph_atlas_stats();
     // Each slow raster runs past the budget with keys left after it, but

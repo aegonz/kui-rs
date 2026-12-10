@@ -457,24 +457,6 @@ impl Meter {
     }
 }
 
-/// This thread's CPU time, where the platform gives it: on macOS, the
-/// one platform kui-text depends on libc for.
-#[cfg(target_os = "macos")]
-fn thread_cpu() -> Option<Duration> {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `now` is a valid, writable timespec for the call.
-    let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
-    (read == 0).then(|| Duration::new(now.tv_sec as u64, now.tv_nsec as u32))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn thread_cpu() -> Option<Duration> {
-    None
-}
-
 /// How a bounded run ended.
 #[derive(Debug)]
 pub(super) enum Ended<T> {
@@ -1087,7 +1069,7 @@ fn clear_png(size: [u32; 2], depth: u8, blocks: usize) -> Vec<u8> {
 }
 
 /// [`clear_png`] with as many empty blocks as fit in `length` bytes.
-fn empty_blocks_png(size: [u32; 2], depth: u8, length: usize) -> Vec<u8> {
+pub(super) fn empty_blocks_png(size: [u32; 2], depth: u8, length: usize) -> Vec<u8> {
     clear_png(size, depth, (length - clear_png(size, depth, 0).len()) / 12)
 }
 
