@@ -1,5 +1,6 @@
 //! The load chain: `<NAME>.json`, then its `.bak`, then the default.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
 use serde_json::Value;
@@ -19,28 +20,29 @@ pub(crate) struct Loaded<T> {
     pub(crate) pending: Pending,
 }
 
-/// One file, as read.
-enum Read<T> {
+/// A file the store cannot use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unusable {
     Missing,
-    /// A value; `from` is the version it was migrated from, if older.
-    Value {
-        value: T,
-        from: Option<u32>,
-    },
     /// It does not parse, does not fit `T`, or a migration refused it.
     Bad,
-    /// A newer build's file.
+    /// A newer build's file, at this version.
     Newer(u32),
 }
 
+/// A usable file's value, and the version it was migrated from if older.
+type Usable<T> = (T, Option<u32>);
+
 /// Loads the store's value through the chain. `writable` is false for a
-/// second instance: then the chain renames nothing. An error is a file that
-/// exists but could not be read (a permission or I/O error), never a file
-/// that does not parse.
+/// second instance. Both files are read and judged before anything is
+/// renamed, and only a store that will write renames: a second instance,
+/// or a store that found a newer build's file, changes nothing. An error is
+/// a file that exists but could not be read (a permission or I/O error),
+/// never a file that does not parse.
 pub(crate) fn load<T: Persisted>(paths: &Paths, writable: bool) -> Result<Loaded<T>, OpenError> {
     let mut pending = Pending::default();
-    let why = match read_one::<T>(&paths.main)? {
-        Read::Value { value, from } => {
+    let main = match read_one::<T>(&paths.main)? {
+        Ok((value, from)) => {
             pending.aside = from.map(|from| Aside {
                 source: paths.main.clone(),
                 from,
@@ -53,49 +55,43 @@ pub(crate) fn load<T: Persisted>(paths: &Paths, writable: bool) -> Result<Loaded
                 pending,
             });
         }
-        Read::Newer(version) => Why::NewerFile { version },
-        Read::Bad => {
-            // Renamed, never linked or copied: a bad file left at `<NAME>.json`
-            // would become the `.bak` at the next save, over the good one.
-            pending.main_is_bad = !(writable && fs::rename(&paths.main, &paths.bad).is_ok());
-            Why::Corrupt
-        }
-        Read::Missing => Why::Missing,
+        Err(unusable) => unusable,
     };
-    let main_newer = match why {
-        Why::NewerFile { version } => Some(version),
+    let bak = read_one::<T>(&paths.bak)?;
+    let newer = match (main, bak.as_ref().err().copied()) {
+        (Unusable::Newer(version), _) | (_, Some(Unusable::Newer(version))) => Some(version),
         _ => None,
     };
-    // Past a newer build's file the store writes nothing at all.
-    let writable = writable && main_newer.is_none();
-    let loaded = match read_one::<T>(&paths.bak)? {
-        Read::Value { value, from } => {
+    let acts = writable && newer.is_none();
+    let why = match main {
+        Unusable::Missing => Why::Missing,
+        Unusable::Bad => {
+            // Renamed, never linked or copied: a bad file left at
+            // `<NAME>.json` would become the `.bak` at the next save, over
+            // the good one. If it stays, the save renames it first.
+            pending.main_is_bad = !(acts && fs::rename(&paths.main, &paths.bad).is_ok());
+            Why::Corrupt
+        }
+        Unusable::Newer(version) => Why::NewerFile { version },
+    };
+    let (value, opened) = match bak {
+        Ok((value, from)) => {
             pending.aside = from.map(|from| Aside {
                 source: paths.bak.clone(),
                 from,
             });
-            Loaded {
-                value,
-                opened: Opened::FromBackup(why),
-                newer: main_newer,
-                pending,
-            }
+            (value, Opened::FromBackup(why))
         }
-        Read::Newer(version) => {
-            let why = if main_newer.is_some() {
+        Err(Unusable::Newer(version)) => {
+            let why = if matches!(why, Why::NewerFile { .. }) {
                 why
             } else {
                 Why::NewerFile { version }
             };
-            Loaded {
-                value: T::default(),
-                opened: Opened::Defaulted(why),
-                newer: Some(main_newer.unwrap_or(version)),
-                pending,
-            }
+            (T::default(), Opened::Defaulted(why))
         }
-        Read::Bad => {
-            if writable {
+        Err(Unusable::Bad) => {
+            if acts {
                 // Kept for a person to look at; nothing reads it, so a
                 // failed rename is harmless.
                 let _ = fs::rename(&paths.bak, &paths.bak_bad);
@@ -105,43 +101,40 @@ pub(crate) fn load<T: Persisted>(paths: &Paths, writable: bool) -> Result<Loaded
             } else {
                 why
             };
-            Loaded {
-                value: T::default(),
-                opened: Opened::Defaulted(why),
-                newer: main_newer,
-                pending,
-            }
+            (T::default(), Opened::Defaulted(why))
         }
-        Read::Missing => Loaded {
-            value: T::default(),
-            opened: Opened::Defaulted(why),
-            newer: main_newer,
-            pending,
-        },
+        Err(Unusable::Missing) => (T::default(), Opened::Defaulted(why)),
     };
-    Ok(loaded)
+    Ok(Loaded {
+        value,
+        opened,
+        newer,
+        pending,
+    })
 }
 
-fn read_one<T: Persisted>(path: &Path) -> Result<Read<T>, OpenError> {
+fn read_one<T: Persisted>(path: &Path) -> Result<Result<Usable<T>, Unusable>, OpenError> {
     let bytes = fs::read(path).map_err(|error| OpenError::Read {
         path: path.to_path_buf(),
         error,
     })?;
     let Some(bytes) = bytes else {
-        return Ok(Read::Missing);
+        return Ok(Err(Unusable::Missing));
     };
-    Ok(match envelope::decode::<T>(&bytes, T::NAME, T::VERSION) {
-        Ok(Decoded::Current(value)) => Read::Value { value, from: None },
-        Ok(Decoded::Older { from, data }) => match migrate::<T>(from, data) {
-            Some(value) => Read::Value {
-                value,
-                from: Some(from),
-            },
-            None => Read::Bad,
-        },
-        Ok(Decoded::Newer { version }) => Read::Newer(version),
-        Err(_) => Read::Bad,
-    })
+    // A migration or a `Deserialize` that panics on this file makes it a
+    // bad file (moved aside), not a panic at every launch. The panic hook
+    // has already reported it.
+    let judged = panic::catch_unwind(AssertUnwindSafe(|| {
+        match envelope::decode::<T>(&bytes, T::NAME, T::VERSION) {
+            Ok(Decoded::Current(value)) => Ok((value, None)),
+            Ok(Decoded::Older { from, data }) => {
+                migrate::<T>(from, data).map_or(Err(Unusable::Bad), |value| Ok((value, Some(from))))
+            }
+            Ok(Decoded::Newer { version }) => Err(Unusable::Newer(version)),
+            Err(_) => Err(Unusable::Bad),
+        }
+    }));
+    Ok(judged.unwrap_or(Err(Unusable::Bad)))
 }
 
 /// Runs the migrations from version `from` up to `T::VERSION` on `data`,

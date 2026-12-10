@@ -1,6 +1,6 @@
 //! The file-system calls a store makes, each one std call, in one place.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -61,7 +61,8 @@ pub(crate) fn sync_full(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Syncs the folder `dir`, so a rename inside it is on the drive.
+/// Syncs the folder `dir`, so a rename inside it is on the drive. (Unix
+/// opens a folder as a file; Windows does not, and needs its own call.)
 pub(crate) fn sync_folder(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -76,11 +77,22 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+/// Whether `path` names anything.
+pub(crate) fn exists(path: &Path) -> io::Result<bool> {
+    fs::exists(path)
+}
+
 /// Copies the file at `from` to the new file `to` (mode 0600), synced.
 pub(crate) fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
     let bytes = fs::read(from)?;
     let file = write_new(to, &bytes)?;
     sync_full(&file)
+}
+
+/// Takes `file`'s exclusive lock without waiting (`flock`, held by this
+/// open file description until it closes).
+pub(crate) fn try_lock(file: &File) -> Result<(), TryLockError> {
+    file.try_lock()
 }
 
 /// Opens (creating it, mode 0600) the lock file at `path`.

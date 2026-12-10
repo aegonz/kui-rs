@@ -104,7 +104,23 @@ impl From<serde_json::Error> for DecodeError {
 /// Reads `bytes` as the envelope of the store named `name` at `version`.
 /// A file at `version` deserializes its `data` straight into `T`, with no
 /// `Value` in between; any other keeps the `data` as a `Value`.
+///
+/// A file this build's rules refuse is looked at once more, loosely: if it
+/// says it is a newer build's (a newer envelope, laid out however it likes,
+/// or a version above `version`), it is newer, not bad, so it is never moved
+/// aside or written over.
 pub(crate) fn decode<T: DeserializeOwned>(
+    bytes: &[u8],
+    name: &str,
+    version: u32,
+) -> Result<Decoded<T>, DecodeError> {
+    strict(bytes, name, version).or_else(|e| match newer_version(bytes, version) {
+        Some(newer) => Ok(Decoded::Newer { version: newer }),
+        None => Err(e),
+    })
+}
+
+fn strict<T: DeserializeOwned>(
     bytes: &[u8],
     name: &str,
     version: u32,
@@ -118,6 +134,26 @@ pub(crate) fn decode<T: DeserializeOwned>(
     .deserialize(&mut de)?;
     de.end()?;
     decoded
+}
+
+/// The version a newer build's file gives, read loosely from the first JSON
+/// value in `bytes` (anything after it is ignored): `Some` when its
+/// `kui_persist` is above [`FORMAT`] (its `version` if that is a number,
+/// else 0), or when it is [`FORMAT`] and its `version` is above `build`.
+fn newer_version(bytes: &[u8], build: u32) -> Option<u32> {
+    let value = serde_json::Deserializer::from_slice(bytes)
+        .into_iter::<Value>()
+        .next()?
+        .ok()?;
+    let format = value.get("kui_persist")?.as_u64()?;
+    let version = value
+        .get("version")
+        .and_then(Value::as_u64)
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+    if format > u64::from(FORMAT) {
+        return Some(version.unwrap_or(0));
+    }
+    version.filter(|&v| format == u64::from(FORMAT) && v > build)
 }
 
 #[derive(Deserialize)]
@@ -203,7 +239,8 @@ impl<'de, T: DeserializeOwned> Visitor<'de> for EnvelopeSeed<'_, T> {
             }
         }
         // A newer envelope may lay itself out differently: past its format
-        // number nothing else is required of it.
+        // number nothing else is required of it here (and `decode` reads a
+        // newer file this pass refuses loosely).
         let format = format.ok_or_else(|| de::Error::missing_field("kui_persist"))?;
         if format > FORMAT {
             return Ok(Ok(Decoded::Newer {
@@ -213,13 +250,15 @@ impl<'de, T: DeserializeOwned> Visitor<'de> for EnvelopeSeed<'_, T> {
         if format == 0 {
             return Ok(Err(DecodeError("the envelope's format is 0".to_owned())));
         }
-        let name = name.ok_or_else(|| de::Error::missing_field("name"))?;
         let version = version.ok_or_else(|| de::Error::missing_field("version"))?;
         if version > self.version {
             return Ok(Ok(Decoded::Newer { version }));
         }
+        let name = name.ok_or_else(|| de::Error::missing_field("name"))?;
         let data = data.ok_or_else(|| de::Error::missing_field("data"))?;
-        if name != self.name {
+        // Most Mac volumes ignore case, so a NAME whose case changed finds
+        // the same file.
+        if !name.eq_ignore_ascii_case(self.name) {
             return Ok(Err(DecodeError(format!(
                 "the file is named {name:?}, the store {:?}",
                 self.name

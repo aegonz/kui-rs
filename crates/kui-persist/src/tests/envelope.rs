@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use super::{Layout, Prefs, TempDir, envelope_of, open, prefs, save};
+use super::{Layout, Prefs, TempDir, envelope_of, open, prefs, save, wrote};
 use crate::envelope::{Decoded, decode, encode};
 use crate::{Opened, Persisted};
 
@@ -39,7 +39,7 @@ fn layout_is_readable_and_data_starts_where_encode_says() {
     }
 }
 
-/// Test 21: a saved value reopens equal, from an envelope that names the
+/// A saved value reopens equal, from an envelope that names the
 /// store, its version and the envelope's format. A second save with no
 /// change writes nothing.
 #[test]
@@ -50,7 +50,7 @@ fn persist_roundtrip_and_version() {
         let (store, opened) = open::<Prefs>(&dir);
         assert_eq!(opened, Opened::Defaulted(crate::Why::Missing));
         save(&store, value.clone());
-        assert!(!store.save_now().expect("save"), "an unchanged store wrote");
+        assert!(!wrote(&store), "an unchanged store wrote");
     }
     let envelope = envelope_of(&dir, "prefs.json");
     assert_eq!(envelope["kui_persist"], 1);
@@ -130,7 +130,10 @@ fn malformed_envelopes_are_refused() {
 }
 
 /// A newer build's file reads as newer whatever its data: a higher
-/// version, or a newer envelope laid out in a way this build cannot know.
+/// version, or a newer envelope laid out in a way this build cannot know
+/// (fields of other types, a field twice, bytes after it, no name). The
+/// control: the same faults in a file of this build's format and version
+/// are refused.
 #[test]
 fn newer_files_are_known_by_version_or_format() {
     let higher = br#"{"kui_persist":1,"name":"prefs","version":9,"data":{"anything":[1,2]}}"#;
@@ -143,5 +146,48 @@ fn newer_files_are_known_by_version_or_format() {
     assert!(matches!(
         decode::<Prefs>(format, "prefs", 1),
         Ok(Decoded::Newer { version: 1 })
+    ));
+    let newer: [&[u8]; 6] = [
+        br#"{"kui_persist":2,"name":{"id":"prefs"},"version":3,"data":{}}"#,
+        br#"{"name":"prefs","version":"3.1","kui_persist":2}"#,
+        br#"{"kui_persist":2,"kui_persist":2,"version":3}"#,
+        b"{\"kui_persist\":2,\"version\":3}\nchecksum 1f2e",
+        br#"{"kui_persist":1,"version":9}"#,
+        br#"{"kui_persist":1,"name":["x"],"version":9,"data":1}"#,
+    ];
+    for bytes in newer {
+        assert!(
+            matches!(
+                decode::<Prefs>(bytes, "prefs", 1),
+                Ok(Decoded::Newer { .. })
+            ),
+            "not newer: {}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+    let refused: [&[u8]; 4] = [
+        br#"{"kui_persist":1,"name":{"id":"prefs"},"version":1,"data":{}}"#,
+        br#"{"kui_persist":1,"kui_persist":1,"name":"prefs","version":1,"data":{}}"#,
+        br#"{"kui_persist":1,"name":"prefs","version":"1","data":{}}"#,
+        b"{\"kui_persist\":1,\"name\":\"prefs\",\"version\":1}\nchecksum 1f2e",
+    ];
+    for bytes in refused {
+        assert!(
+            decode::<Prefs>(bytes, "prefs", 1).is_err(),
+            "accepted: {}",
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
+/// A store's name is matched without regard to case, as the file is found
+/// on a case-blind volume.
+#[test]
+fn the_name_ignores_case() {
+    let file = br#"{"kui_persist":1,"name":"PREFS","version":1,
+                    "data":{"theme":"a","font_size":1,"recent":[]}}"#;
+    assert!(matches!(
+        decode::<Prefs>(file, "prefs", 1),
+        Ok(Decoded::Current(_))
     ));
 }
