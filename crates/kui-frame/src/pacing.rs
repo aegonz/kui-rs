@@ -18,6 +18,9 @@
 //!    more, plans the frame again for the next refresh it can make; a frame
 //!    planned again and woken late again is planned from the wake and
 //!    starts at once, so a stalled host loses no frame and skips nothing.
+//!    One exception: a plan a path change moved back is taken as it was
+//!    before the move, if that is on time and no later than the clock's
+//!    plan ([`Pacer::leave_path`]; not counted as planned again).
 //! 2. **The presented grid** ([`PresentedGrid`]). T and the refreshes are
 //!    learned from presented times, never from link timestamps: a presented
 //!    time is when the frame reached the glass, the compositor's depth
@@ -816,7 +819,9 @@ pub struct PaceCounts {
     pub rise_checks_proven: u64,
     /// Readings above the floor.
     pub late_readings: u64,
-    /// Plans given up because the gate or the wake came too late for them.
+    /// Plans given up because the gate or the wake came too late for them
+    /// (a plan a path change moved back, taken as it was before the move,
+    /// is not one).
     pub replans: u64,
     /// Targets stepped over because a frame's drawable was held past its
     /// planned call (rule 7), less a skip already due that the move took
@@ -1066,6 +1071,14 @@ struct Plan {
     /// probe's) moves it back, so it does not aim past refreshes for
     /// nothing (F-508 council F2, round 2).
     skip_moved: u8,
+    /// The refreshes a path change moved it back by ([`Pacer::leave_path`]):
+    /// woken past the moved-back start, the late wake takes the plan as it
+    /// was before the move while that start is on time
+    /// ([`Pacer::restored`]). A plan led at the ceiling for a check, deep
+    /// for a recheck or after idle, or built afresh, has none; one led off
+    /// the ceiling again keeps it (its target, start and call move
+    /// together, so it is taken back at the lead it was given).
+    moved_back: u8,
 }
 
 /// A floor rise waiting on its check (rule 4): the third judged reading at
@@ -1704,7 +1717,10 @@ impl Pacer {
     /// recheck) is dropped, counted with those dropped after idle: it
     /// tested that path; a plan held past targets for its skip moves back
     /// by them ([`Plan::skip_moved`]), and a wake that finds the moved-back
-    /// start passed counts in `counts.replans` like any late wake. `path`
+    /// start passed takes the plan as it was before the move while that
+    /// start is on time and its target no later than the clock's plan (no
+    /// replan is counted), else plans again from the clock, counted in
+    /// `counts.replans` like any late wake. `path`
     /// takes back the lowest floor it kept, or with none starts with
     /// startup probes. Rare, and out of line: the loop's steady code stays
     /// as it was.
@@ -1738,11 +1754,13 @@ impl Pacer {
         // passed, aims where it did before the probe, at the old path's
         // lead (as F-708 keeps any held plan, unless it was at the ceiling
         // for a check: led again on the new path); passed, the late wake
-        // plans again from the clock, led on the new path: in the wait's
-        // last 3/4 T - m that lands a refresh after the plan kept as it
-        // was would (F-508 council round 3, a follow-up). The move back
-        // uses the period learned now, the move the period then: a few
-        // nanoseconds a refresh, so the target is near, not exact. One the
+        // takes the plan as it was before the move while that start is on
+        // time and its target no later than the clock's plan, else plans
+        // again from the clock, led on the new path ([`Self::restored`];
+        // F-508 council round 3: from the clock alone, the wait's last
+        // 3/4 T - m lands a refresh after the plan kept as it was). The
+        // move back uses the period learned now, the move the period then:
+        // a few nanoseconds a refresh, so the target is near, not exact. One the
         // skip led after idle goes: moved back it would keep a cold lead on
         // a target no longer after idle (a skip of one reaches the floor-0
         // edge on an anchor half a refresh off, see `need`). One held
@@ -1758,6 +1776,7 @@ impl Pacer {
                     plan.target_ns = plan.target_ns.saturating_sub(back);
                     plan.start_ns = plan.start_ns.saturating_sub(back);
                     plan.call_ns = plan.call_ns.saturating_sub(back);
+                    plan.moved_back = plan.skip_moved;
                     plan.skip_moved = 0;
                 }
             }
@@ -2038,19 +2057,32 @@ impl Pacer {
             // no more than the ceiling (3/4 T) longer, so its start is not
             // past. Were it reached, it is solved again and starts at once.
             debug_assert!(present_ns.is_none(), "a present deadline's late wake");
-            let again = plan.replanned;
-            plan = match present_ns {
-                Some(present_ns) => {
-                    self.counts.replans += 1;
-                    self.present_plan(now_ns, work_ns, present_ns).0
+            // A plan a path change moved back is taken as it was before the
+            // move while that start is on time: not a replan.
+            if plan.moved_back > 0
+                && let Some(kept) = self.restored(plan, now_ns, work_ns, tolerance)
+            {
+                plan = kept;
+                self.plan = Some(plan);
+                // One planned again before it starts at once (rule 1).
+                if !plan.replanned && now_ns < plan.start_ns {
+                    return PaceDecision::WaitUntil(plan.start_ns);
                 }
-                None => self.plain_replan(now_ns, work_ns),
-            };
-            plan.replanned = true;
-            self.plan = Some(plan);
-            // A present deadline's holds no plan: it starts at once.
-            if !again && present_ns.is_none() && now_ns < plan.start_ns {
-                return PaceDecision::WaitUntil(plan.start_ns);
+            } else {
+                let again = plan.replanned;
+                plan = match present_ns {
+                    Some(present_ns) => {
+                        self.counts.replans += 1;
+                        self.present_plan(now_ns, work_ns, present_ns).0
+                    }
+                    None => self.plain_replan(now_ns, work_ns),
+                };
+                plan.replanned = true;
+                self.plan = Some(plan);
+                // A present deadline's holds no plan: it starts at once.
+                if !again && present_ns.is_none() && now_ns < plan.start_ns {
+                    return PaceDecision::WaitUntil(plan.start_ns);
+                }
             }
         }
         self.plan = None;
@@ -2136,6 +2168,54 @@ impl Pacer {
             return self.plain_moved(plan, now_ns, work_ns, checking);
         }
         plan
+    }
+
+    /// `plan`, which a path change moved back by [`Plan::moved_back`]
+    /// refreshes and whose moved-back start the wake has passed, as it was
+    /// before the move, if its start is still on time (`tolerance`) and its
+    /// target is no later than the clock's plan ([`Self::plan_at`]): the
+    /// target the plan kept as it was would take, at the path left's lead
+    /// (F-508 council round 3). Planned from the clock alone, at the new
+    /// path's ceiling, the frame would land a refresh later in the wait's
+    /// last 3/4 T - m; while the moved-back start was on time the frame
+    /// took it, a refresh sooner. So the frame aims at the earliest of the
+    /// three. The clock bound holds it where the plan moved more than once
+    /// (a held plan's skip can move it a refresh more after a half-refresh
+    /// re-anchor) or the grid moved since; a target within an eighth of a
+    /// refresh of the clock's is the same refresh, off by grid jitter, and
+    /// stays the plan taken back: the same glass, started later at its own
+    /// lead, so its input is fresher. Not on a target past the after-idle
+    /// edge as the floor stands at the wake (the path left's, until a frame
+    /// on the new path is read). Defensive, and not
+    /// reached today (readings of frames on the path left change nothing,
+    /// and no plan is held while an acquire move spends a skip): not with
+    /// a skip or a rise check due, nor after a skip moved the plan again,
+    /// which the clock solves. The move back used the period learned then,
+    /// this the period now: a few nanoseconds a refresh. Rare (a path
+    /// change in a probe's wait, woken late), and out of line: the late
+    /// wake's code stays as it was.
+    #[cold]
+    #[inline(never)]
+    fn restored(&self, plan: Plan, now_ns: u64, work_ns: u64, tolerance: u64) -> Option<Plan> {
+        if self.skip_due > 0
+            || self.check.is_some_and(|check| !check.planned)
+            || plan.skip_moved > 0
+        {
+            return None;
+        }
+        let ahead = u64::from(plan.moved_back).saturating_mul(self.grid.period_ns());
+        let kept = Plan {
+            target_ns: plan.target_ns.saturating_add(ahead),
+            start_ns: plan.start_ns.saturating_add(ahead),
+            call_ns: plan.call_ns.saturating_add(ahead),
+            moved_back: 0,
+            ..plan
+        };
+        let on_time = now_ns <= kept.start_ns.saturating_add(tolerance);
+        // The clock's target, and a tie's slack: one refresh, off by jitter.
+        let clock = self.plan_at_past(now_ns, work_ns, self.idle_edge());
+        let bound_ns = clock.target_ns + self.grid.period_ns() / 8;
+        (on_time && kept.target_ns <= bound_ns && !self.after_idle(kept.target_ns)).then_some(kept)
     }
 
     /// A plain frame woken past its start's tolerance, planned again from
@@ -2354,6 +2434,7 @@ impl Pacer {
         plan.lead.held = true;
         plan.lead.held_at_minimum = false;
         plan.lead.measure = Some(Measure::Check);
+        plan.moved_back = 0;
         plan
     }
 
@@ -2383,6 +2464,7 @@ impl Pacer {
         plan.lead.held = true;
         plan.lead.held_at_minimum = false;
         plan.lead.measure = Some(Measure::Recheck);
+        plan.moved_back = 0;
         plan
     }
 
@@ -2567,6 +2649,7 @@ impl Pacer {
             replanned: false,
             leaves_check: false,
             skip_moved: 0,
+            moved_back: 0,
         }
     }
 
@@ -9729,8 +9812,17 @@ mod tests {
                 },
             ),
         ];
-        for (name, setup, due) in cases {
-            let mut sim = dell(600 * US);
+        for ((name, setup, due), gpu_end) in cases
+            .into_iter()
+            .flat_map(|case| [(case, false), (case, true)])
+        {
+            let mut sim = if gpu_end {
+                Sim::gpu_end(DELL, 1, 250 * US as i64, 600 * US, 800 * US)
+            } else {
+                dell(600 * US)
+            };
+            let name = &format!("{name}{}", if gpu_end { ", GPU-end" } else { "" });
+            assert_eq!(sim.pacer.plan_kind == PacePlan::GpuEnd, gpu_end, "{name}");
             setup(&mut sim);
             sim.stop = Some(due);
             sim.run(20_000);
@@ -9785,16 +9877,24 @@ mod tests {
     /// `a_probe_due_at_a_path_change_is_dropped`'s case `name` (`kept`: a
     /// reading's skip, not a probe's) while the plan its skip moved waits
     /// (F-509), decided twice (the second solves the held plan again), with
-    /// a change to `path` at four points of the wait: at once, at the start
+    /// a change to `path` at four points of the wait (at once, at the start
     /// the plan had before the probe, mid-wait and a millisecond before its
-    /// start (F-508 council F2, round 2). A
-    /// kept skip keeps its plan. A dropped probe's plan moves back by the
-    /// refreshes its skip moved it: the frame aims at the target it had
-    /// before the probe while that start is on time, at the old path's
-    /// lead, and where a plan from the clock does once it passed; never
-    /// later than the clock's plan, led on the new path. A startup probe's
-    /// frame changed at once is on the next refresh. A recheck's path
-    /// keeps its lowest floor, as rechecked.
+    /// start; F-508 council F2, round 2) and every 250 us across it and a
+    /// refresh past it (F-508 council round 3). A kept skip keeps its
+    /// plan. A
+    /// dropped probe's plan moves back by the refreshes its skip moved it,
+    /// and the frame aims at the earliest of: the target it had before the
+    /// probe while that start is on time, the plan as it was (the old
+    /// path's lead) while its start is on time, and a plan from the clock,
+    /// led on the new path. The plan as it was is taken back by the late
+    /// wake, with no replan counted, and starts at once if it was planned
+    /// again before (rule 1); from the clock alone, the wait's last
+    /// 3/4 T - m lands a refresh later. A plan moved twice (by hand: a
+    /// held plan's skip can move it a refresh more after a half-refresh
+    /// re-anchor) is taken back only where it is no later than the
+    /// clock's; one off the grid by microseconds (a re-anchor's jitter) is
+    /// taken back on a tie with the clock's, the same refresh. A startup
+    /// probe's frame changed at once is on the next refresh. A recheck's path keeps its lowest floor, as rechecked.
     fn a_path_change_in_the_skips_wait(name: &str, sim: &Sim, path: PacePath, kept: bool) {
         let mut waiting = sim.pacer.clone();
         let t = waiting.grid().period_ns();
@@ -9814,9 +9914,22 @@ mod tests {
             unmoved_start.max(sim.now + US),
             (sim.now + held.start_ns) / 2,
             held.start_ns - MS,
-        ];
+        ]
+        .into_iter()
+        .chain((sim.now + US..held.start_ns).step_by(250 * US as usize))
+        // A kept plan woken past its start plans again; one taken back is
+        // taken only while its start is on time.
+        .chain(
+            (held.start_ns..held.start_ns + t)
+                .step_by(250 * US as usize)
+                .filter(|_| !kept),
+        );
+        // Where each of the three wins; the plan moved twice; jitter ties.
+        let (mut unmoved_won, mut kept_won, mut clock_won) = (0, 0, 0);
+        let (mut twice_kept, mut twice_bounded, mut ties) = (0, 0, 0);
         for at in points {
-            let case = format!("{name}, {} us before its start", (held.start_ns - at) / US);
+            let before_us = (i128::from(held.start_ns) - i128::from(at)) / i128::from(US);
+            let case = format!("{name}, {before_us} us before its start");
             let mut pacer = waiting.clone();
             pacer.set_path(path);
             if name.starts_with("recheck") {
@@ -9833,6 +9946,8 @@ mod tests {
             let mut fresh = pacer.clone();
             fresh.plan = None;
             let clock = by_hand(&mut fresh, at, None).target_ns;
+            let mut woken = pacer.clone();
+            let replans = pacer.counts().replans;
             let target = by_hand(&mut pacer, at, None).target_ns;
             if kept {
                 assert_eq!(target, held.target_ns, "{case}: kept");
@@ -9840,16 +9955,139 @@ mod tests {
             }
             assert_eq!(held.skip_moved, 1, "{case}");
             let on_time = at <= unmoved_start + tolerance;
-            assert_eq!(
-                target,
-                if on_time { unmoved } else { clock },
-                "{case}: moved back"
-            );
+            let kept_on_time = at <= held.start_ns + tolerance;
+            let earliest = [
+                on_time.then_some(unmoved),
+                kept_on_time.then_some(held.target_ns),
+                Some(clock),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("the clock's");
+            assert_eq!(target, earliest, "{case}: the earliest of the three");
             assert!(target <= clock, "{case}: never later than the clock's");
+            if on_time && target == unmoved {
+                unmoved_won += 1;
+            } else if target < clock {
+                // The late wake took the plan back as it was: no replan,
+                // and woken late again it is planned as a first late wake.
+                kept_won += 1;
+                assert_eq!(pacer.counts().replans, replans, "{case}: no replan");
+                if at < held.start_ns {
+                    let PaceDecision::WaitUntil(start) = woken.decide(at, WORK) else {
+                        panic!("{case}: the plan taken back waits for its start");
+                    };
+                    let back = woken.plan.expect("held again");
+                    assert_eq!(
+                        (start, back.target_ns, back.replanned, back.moved_back),
+                        (held.start_ns, held.target_ns, false, 0),
+                        "{case}: taken back"
+                    );
+                    // Planned again before the move, it starts at once.
+                    let mut again = pacer_at(&waiting, path, |plan| plan.replanned = true);
+                    let PaceDecision::Start(start) = again.decide(at, WORK) else {
+                        panic!("{case}: planned again, it starts at once");
+                    };
+                    assert_eq!(start.target_ns, held.target_ns, "{case}: at once");
+                }
+            } else {
+                clock_won += 1;
+            }
             if at == sim.now + US && name.starts_with("startup") {
                 assert_eq!(target, newest + t, "{case}: the next refresh");
             }
+            if !kept {
+                let (taken, bounded, tie) = moved_on_both(&case, &waiting, path, at);
+                twice_kept += usize::from(taken);
+                twice_bounded += usize::from(bounded);
+                ties += usize::from(tie);
+            }
         }
+        if !kept {
+            eprintln!(
+                "{name}: unmoved {unmoved_won}, kept {kept_won}, clock {clock_won}; \
+                 moved twice: kept {twice_kept}, bounded {twice_bounded}; ties taken {ties}"
+            );
+            assert!(kept_won > 0, "{name}: the late wake took a plan back");
+            assert!(
+                twice_bounded > 0,
+                "{name}: the clock bounded a plan moved twice"
+            );
+            assert!(ties > 0, "{name}: a tie by jitter was taken back");
+        }
+    }
+
+    /// [`moved_on`] twice: the waiting plan moved a refresh more (a held
+    /// plan's skip can move it again after a half-refresh re-anchor),
+    /// whether it was taken back or bounded by the clock's; and moved by
+    /// 20 us (a re-anchor by microseconds leaves its target off the grid),
+    /// whether it was taken back on a tie.
+    fn moved_on_both(case: &str, waiting: &Pacer, path: PacePath, at: u64) -> (bool, bool, bool) {
+        let t = waiting.grid().period_ns();
+        let (taken, bounded, _) = moved_on(case, waiting, path, at, |plan| {
+            plan.target_ns += t;
+            plan.start_ns += t;
+            plan.call_ns += t;
+            plan.skip_moved += 1;
+        });
+        let (.., tie) = moved_on(case, waiting, path, at, |plan| {
+            plan.target_ns += 20 * US;
+            plan.start_ns += 20 * US;
+            plan.call_ns += 20 * US;
+        });
+        (taken, bounded, tie)
+    }
+
+    /// [`a_path_change_in_the_skips_wait`]'s waiting plan with `edit`
+    /// applied, changed to `path` at `at`: the frame takes the moved-back
+    /// plan while its start is on time; else the plan as it was while its
+    /// start is on time and its target is no later than the clock's plan's
+    /// with an eighth of a refresh of slack (one refresh, off by grid
+    /// jitter); else the clock's plan. Returns whether the plan as it was
+    /// was taken back, whether the clock's bounded it, and whether it was
+    /// taken back on a tie (later than the clock's by less than the slack).
+    fn moved_on(
+        case: &str,
+        waiting: &Pacer,
+        path: PacePath,
+        at: u64,
+        edit: impl FnOnce(&mut Plan),
+    ) -> (bool, bool, bool) {
+        let t = waiting.grid().period_ns();
+        let mut moved = waiting.clone();
+        edit(moved.plan.as_mut().expect("held"));
+        let held = moved.plan.expect("held");
+        let back = u64::from(held.skip_moved) * t;
+        let tolerance = PACE_MAX_SPIN_NS.max(WORK / 2);
+        let mut pacer = pacer_at(&moved, path, |_| {});
+        let mut fresh = pacer.clone();
+        fresh.plan = None;
+        let clock = by_hand(&mut fresh, at, None).target_ns;
+        let target = by_hand(&mut pacer, at, None).target_ns;
+        let on_time = at <= held.start_ns - back + tolerance;
+        let as_was = at <= held.start_ns + tolerance && held.target_ns <= clock + t / 8;
+        let want = if on_time {
+            held.target_ns - back
+        } else if as_was {
+            held.target_ns
+        } else {
+            clock
+        };
+        assert_eq!(target, want, "{case}, the plan moved on");
+        assert!(target <= clock + t / 8, "{case}: no later than the clock's");
+        let taken = !on_time && as_was;
+        let bounded = !on_time && at <= held.start_ns + tolerance && !as_was;
+        (taken, bounded, taken && held.target_ns > clock)
+    }
+
+    /// `waiting`'s pacer, `edit` applied to its held plan, changed to
+    /// `path`.
+    fn pacer_at(waiting: &Pacer, path: PacePath, edit: impl FnOnce(&mut Plan)) -> Pacer {
+        let mut pacer = waiting.clone();
+        edit(pacer.plan.as_mut().expect("held"));
+        pacer.set_path(path);
+        pacer
     }
 
     /// F-508 on F-710 (council round 3): on the panel at floor 0 (the
