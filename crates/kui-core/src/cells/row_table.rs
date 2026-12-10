@@ -22,8 +22,9 @@
 //! writer that is not running cannot stall them): while it is runnable, it
 //! waits for the page or batch in hand, plus one more from each bulk
 //! holder whose yields ran out before it got the lock, not a whole bulk
-//! call. Only a bulk call waits for whole bulk calls. These bounds count rows, not time: a holder preempted or
-//! parked inside its hold adds its scheduling delay (a UI end blocked on
+//! call. Only a bulk call waits for whole bulk calls. These bounds count
+//! rows, not time: a holder preempted or parked inside its hold adds its
+//! scheduling delay (a UI end blocked on
 //! the lock lends the holder its priority; `tests/row_table.rs` measures
 //! the wait at the window's priority beside a loaded machine).
 //!
@@ -801,9 +802,10 @@ struct Shared<R> {
     #[cfg(all(test, loom))]
     stale_bits: std::sync::atomic::AtomicUsize,
     /// Send every single-row call down the counted path, as a `try_lock`
-    /// that found the lock held would (the loom models: loom blocks a
-    /// thread whose next step is a locked mutex's, so its `try_lock` does
-    /// not fail where a model needs it to).
+    /// that found the lock held would (the loom models: where a model's
+    /// holds give loom's search no point at which a `try_lock` meets a
+    /// held lock, the counted path goes untried; two single writers beside
+    /// a bulk writer counted in 0 times in 1,841 runs without it).
     #[cfg(all(test, loom))]
     singles_counted: std::sync::atomic::AtomicBool,
     /// The most rows or keys one hold handled while a UI end was seen
@@ -1685,8 +1687,9 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
         // mark this drain may answer already (a needless frame at most);
         // in the other order, a write to a slot this drain does not take
         // could set its bit after the swap and find the flag still set,
-        // sending no mark, before the clear: no mark to come. Both are read-modify-writes (see `Shown`): a plain
-        // store would do in the memory model, but loom 0.7 can let a swap
+        // sending no mark, before the clear: no mark to come. Both are
+        // read-modify-writes (see `Shown`): a plain store would do in the
+        // memory model, but loom 0.7 can let a swap
         // read past it, as `Changes` notes for its own flag.
         shown.marked.swap(false, Ordering::AcqRel);
         for (taken, word) in self.taken.iter_mut().zip(&shown.dirty) {
@@ -2236,6 +2239,17 @@ mod tests {
                 self.at.lock().unwrap().1 = true;
                 self.moved.notify_all();
             }
+
+            /// Let the writer go on once `open` did or `wait` passed,
+            /// whichever is first (a watchdog: a test that would wait for
+            /// the writer for good fails instead).
+            pub(in super::super) fn open_within(&self, wait: std::time::Duration) {
+                let at = self.at.lock().unwrap();
+                let (mut at, _) = self.moved.wait_timeout_while(at, wait, |at| !at.1).unwrap();
+                at.1 = true;
+                drop(at);
+                self.moved.notify_all();
+            }
         }
 
         thread_local! {
@@ -2764,6 +2778,13 @@ mod tests {
             })
         };
         gate.wait_inside();
+        // A drain that waits for the lock would wait for good: the gate
+        // opens itself after 2 s, so such a drain fails the checks below
+        // (it applies the paused write too, late) instead of hanging.
+        let watchdog = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || gate.open_within(std::time::Duration::from_secs(2)))
+        };
         changes.take(|_| {});
         let start = std::time::Instant::now();
         let (seen, drained) = drain(&mut feed, Budget::UNLIMITED);
@@ -2773,6 +2794,7 @@ mod tests {
         // through the feed's drop, which takes the table's lock.
         gate.open();
         writer.join().unwrap();
+        watchdog.join().unwrap();
         assert_eq!(
             (seen, drained),
             (
@@ -4194,8 +4216,9 @@ mod tests {
     /// page's lock: it never holds more than one made chunk at a page's
     /// lock (a 1,024-row page grows into at most one new chunk), so its
     /// first page lands after two chunks at most (its own and the next
-    /// page's first), not all of them, and none is made under the lock. Its key buffer's pages are written a page at a time
-    /// too (the fault probe counts the extend's locks).
+    /// page's first), not all of them, and none is made under the lock.
+    /// Its key buffer's pages are written a page at a time too (the fault
+    /// probe counts the extend's locks).
     #[test]
     fn an_extend_makes_its_storage_a_page_at_a_time() {
         const PAGES: usize = 64;

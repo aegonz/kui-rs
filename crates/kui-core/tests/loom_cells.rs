@@ -1307,8 +1307,9 @@ fn single_row_table(changes: &Changes, singles: usize) -> (RowTable<u32>, Vec<u3
 
 /// Single-row writes beside a bulk writer. Two writers each upsert one key
 /// while a third pages `upsert_all` over two pages of other keys, every
-/// single-row call taking the counted path (loom's `try_lock` does not
-/// fail where a real one would): none deadlocks (loom fails a model in
+/// single-row call taking the counted path (without that, this model's
+/// holds gave loom's search no point at which a `try_lock` met a held
+/// lock: 0 count-ins in 1,841 runs): none deadlocks (loom fails a model in
 /// which every thread blocks), a bulk holder's aside for a waiting single
 /// write ends (one that never did would pass the branch bound), the
 /// waiting count ends at zero, and each key ends on its own write.
@@ -1351,13 +1352,15 @@ fn two_single_writers_beside_a_bulk_writer() {
                 writer.join().expect("single writer");
             }
             bulk.join().expect("bulk writer");
+            // Read before the gets below, which count in too.
+            let asides = tx.asides();
             assert_eq!(tx.waiting(), (0, 0));
             assert_eq!(tx.get(singles[0]), Some(10));
             assert_eq!(tx.get(singles[1]), Some(11));
             for key in [keys[0], keys[1_023], keys[BULK - 1]] {
                 assert_eq!(tx.get(key), Some(7));
             }
-            seen.add(tx.asides());
+            seen.add(asides);
         },
     );
     let [_, _, yields] = asides.print("row table two single writers");
@@ -1370,8 +1373,10 @@ fn two_single_writers_beside_a_bulk_writer() {
 /// A single-row write beside a UI end: one writer upserts a key while the
 /// UI thread nudges, so the write stands aside while the UI end waits (the
 /// UI end's count has no cap). Neither deadlocks, both waiting counts end
-/// at zero, and the key ends on its write. Positive control: some run's
-/// single write stood aside for the UI end. With a bulk writer paging
+/// at zero, and the key ends on its write. Positive controls: some run's
+/// single write stood aside for the UI end, and some run's `try_lock`
+/// met the held lock and counted in (the path the other single-row
+/// models force). With a bulk writer paging
 /// beside the two, loom's search extends the single write's aside by one
 /// yield each run without end (4,535 yields in one run after 20 s, the
 /// page's holder still runnable): each pair is modelled here instead, the
@@ -1405,11 +1410,12 @@ fn a_single_writer_beside_a_ui_end() {
             seen.add(tx.asides());
         },
     );
-    let [_, _, yields] = asides.print("row table a single writer and a UI end");
+    let [counted_in, _, yields] = asides.print("row table a single writer and a UI end");
     assert!(
         yields > 0,
         "no run's single write stood aside for the UI end"
     );
+    assert!(counted_in > 0, "no run's single write counted in");
 }
 
 /// A bulk writer's aside for single-row writes is capped: with the count
@@ -1755,12 +1761,13 @@ fn a_drain_beside_writes_to_two_slots_loses_no_wake() {
         });
         for _ in 0..2 {
             if changes.take(|_| {}) {
+                let stale = feed.stale_bits();
                 let drained =
                     feed.drain(Budget::UNLIMITED, |slot, row| shown[slot as usize] = row.0);
                 if shown == [1, 0] {
                     alone_seen.fetch_add(1, Ordering::Relaxed);
                 }
-                if drained.applied == 0 {
+                if drained.applied == 0 && feed.stale_bits() == stale {
                     nothing_seen.fetch_add(1, Ordering::Relaxed);
                 }
             }
