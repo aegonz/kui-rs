@@ -140,29 +140,31 @@
 //!    path can come back shallower later; either leaves every frame a
 //!    refresh deep, and a miss's skip drains only the miss's own refresh.
 //!    So a lowest floor the ladder set is rechecked, until two rechecks
-//!    in a row read it unchanged: one probe [`RECHECK_FIRST_GAP`] after
-//!    the first steady reading at it once the confirmation has run, its
-//!    drain guarded as below. The wait runs on while the floor stands
-//!    above the lowest (the DELL's false rises come about every 15 s and
-//!    would put off every longer wait), and a recheck due then runs on the
-//!    first steady reading back at the lowest. A frame
+//!    read it unchanged with no re-arm between: one probe
+//!    [`RECHECK_FIRST_GAP`] after the first steady reading at it once the
+//!    confirmation has run, its drain guarded as below. The wait runs on
+//!    while the floor stands above the lowest (the DELL's false rises come
+//!    about every 15 s and would put off every longer wait), and a recheck
+//!    due then runs on the first steady reading back at the lowest. A frame
 //!    after idle starts the wait again: nothing is queued in front of it,
 //!    so it reads the path as a recheck would. The first frame judged after
 //!    the recheck's skip gives its verdict. Read at the lowest, the path is
-//!    unchanged: the first time, the recheck runs once more, its wait
-//!    doubled; the second time in a row, the rechecks stop until something
+//!    unchanged: the first time, the recheck runs once more; the second
+//!    time with no re-arm between, the rechecks stop until something
 //!    re-arms them: each repeats a refresh, and one a minute for as long as
 //!    frames run is a cost with no gain (the owner's ruling, 2026-12-09,
-//!    which ended them at the first; lane P's amendment, after the council's
-//!    R1 read, at the second, for the blind verdict below). Read late, or
-//!    after idle, or below the lowest and then dropped by the guard (a
-//!    miss inside its run and a lone early landing read alike), it is
-//!    inconclusive, and due again after the next steady reading at the
-//!    lowest: each inconclusive recheck in a row doubles the wait for the
-//!    next, from [`RECHECK_FIRST_GAP`] up to [`RECHECK_MAX_GAP`], so a
-//!    display whose first frame after an empty target lands early most of
-//!    the time is rechecked about once a minute, not every 4 s; a re-arm
-//!    starts the wait from [`RECHECK_FIRST_GAP`] again. Read late is a
+//!    which ended them at the first; lane P's amendment after the council's
+//!    R1 read, kept at the 2026-12-10 ruling, at the second, for the blind
+//!    verdict below). Read late, or after idle, or below the lowest and
+//!    then dropped by the guard (a miss inside its run and a lone early
+//!    landing read alike), it is inconclusive, and due again after the
+//!    next steady reading at the lowest. Each recheck after a lowest's
+//!    first, after an unchanged one or an inconclusive one, waits twice
+//!    the wait before it, from [`RECHECK_FIRST_GAP`] up to
+//!    [`RECHECK_MAX_GAP`], so a display whose first frame after an empty
+//!    target lands early most of the time is rechecked once a minute, not
+//!    every 4 s, for as long as frames run (a chosen cap); a re-arm starts
+//!    the wait from [`RECHECK_FIRST_GAP`] again. Read late is a
 //!    miss on a path unchanged, or a hold of two refreshes or more on one
 //!    that came back: a miss or hold of one refresh on the recheck's
 //!    frame, with the path back a refresh shallower, lands it at the
@@ -486,38 +488,44 @@ pub const PROBE_FIRST_GAP: Duration = Duration::from_millis(250);
 /// probe already due when the floor got there runs at it and is the first.
 pub const LADDER_PROBES: u32 = 2;
 
-/// The wait before the recheck of a lowest floor the ladder set, and
-/// before it runs again after one inconclusive recheck (doubled for each
-/// more in a row, up to [`RECHECK_MAX_GAP`]).
+/// The wait before a lowest's first recheck.
 ///
-/// A lowest the ladder set is rechecked until two rechecks in a row read
-/// it unchanged (rule 4 in the module docs): a floor the ladder kept
-/// because a miss hid both its probes' drains, or a path that came back
-/// shallower in the meantime, costs a refresh a frame until the recheck,
-/// not until idle. The first that reads the path unchanged runs once more,
-/// its wait doubled; the second ends the rechecks until something re-arms
-/// them. An inconclusive one (a late landing, or a run below the lowest the
-/// shallow guard drops) runs again after the next steady reading at the
-/// lowest, this long after it at first, then twice the wait before for
-/// each one in a row. A miss or hold of one refresh on the recheck's own
-/// frame, with the path back a refresh shallower, lands that frame at the
+/// The lowest is one the ladder set, or one a lower reading set after it
+/// (a re-arm). Every recheck after the first, read unchanged or
+/// inconclusive, doubles the wait for the next, up to
+/// [`RECHECK_MAX_GAP`]: 4, 8, 16, 32 and 64 s, then 64 s.
+///
+/// A lowest the ladder set is rechecked until two rechecks read it
+/// unchanged with no re-arm between (rule 4 in the module docs): a floor
+/// the ladder kept because a miss hid both its probes' drains, or a path
+/// that came back shallower in the meantime, costs a refresh a frame until
+/// the recheck, not until idle. The first that reads the path unchanged
+/// runs once more; the second ends the rechecks until something re-arms
+/// them. An inconclusive one (a late landing, or a run below the lowest
+/// the shallow guard drops) is no verdict: it keeps an unchanged one
+/// before it, and the recheck runs again after the next steady reading at
+/// the lowest. A miss or hold of one refresh on the recheck's own frame,
+/// with the path back a refresh shallower, lands that frame at the
 /// lowest: it reads unchanged, and only the next recheck can find the
 /// path.
 pub const RECHECK_FIRST_GAP: Duration = Duration::from_secs(4);
 
 /// The longest wait before a recheck runs again (rule 4 in the module
-/// docs): each inconclusive recheck in a row doubles the wait for the next,
-/// from [`RECHECK_FIRST_GAP`], up to this.
+/// docs): every recheck, read unchanged or inconclusive, doubles the wait
+/// for the next, from [`RECHECK_FIRST_GAP`], up to this.
 ///
 /// An inconclusive recheck is a repeat with no verdict, and nothing else
 /// bounds how often one comes: a display whose first frame after an empty
 /// target lands early most of the time (the DELL's quirk, stronger) would
 /// drop every recheck's run and repeat a refresh every
 /// [`RECHECK_FIRST_GAP`] for as long as frames run. Doubled, it repeats
-/// about once a minute. A recheck read unchanged doubles the wait for the
-/// next too (the one that confirms it); every re-arm (a lower reading, a
-/// lowest the ladder sets again, a new grid or pacer) starts the wait from
-/// [`RECHECK_FIRST_GAP`] again.
+/// one every 64 s, and it goes on doing so for as long as frames run: this
+/// is a chosen cap, not an end (kept at the 2026-12-10 ruling over stopping
+/// after some number at the cap). It costs only while frames run, so an
+/// idle app still renders nothing. A recheck read unchanged doubles the
+/// wait for the next too (the one that confirms it); every re-arm (a lower
+/// reading, a lowest the ladder sets again, a new grid or pacer) starts the
+/// wait from [`RECHECK_FIRST_GAP`] again.
 pub const RECHECK_MAX_GAP: Duration = Duration::from_secs(64);
 
 /// Presented gaps the grid learns its period from (the newest ones).
@@ -1133,9 +1141,10 @@ enum Recheck {
     /// verdict, or its run below the lowest, held by the guard, does.
     /// `tries` and `once` as it was armed with.
     Running { tries: u8, once: bool },
-    /// Two rechecks in a row read the path unchanged: no more until
-    /// something re-arms it (a reading lower than the lowest, a lowest the
-    /// ladder sets again, a new grid or pacer).
+    /// Two rechecks read the path unchanged with no re-arm between (an
+    /// inconclusive one between keeps the first): no more until something
+    /// re-arms it (a reading lower than the lowest, a lowest the ladder
+    /// sets again, a new grid or pacer).
     Done,
 }
 
@@ -1508,10 +1517,11 @@ pub struct Pacer {
     recheck_at: Option<u64>,
     /// Where the recheck of the path's lowest floor stands (rule 4): `None`
     /// when the ladder did not set that lowest. Armed when it does, the
-    /// recheck runs; read unchanged twice in a row it is done, and the
-    /// rechecks stop until a reading lowers that lowest, the ladder sets
-    /// one again, or a display, mode or rate change starts the grid again
-    /// (as a new pacer does). A path change keeps it with the path left.
+    /// recheck runs; read unchanged twice with no re-arm between it is
+    /// done, and the rechecks stop until a reading lowers that lowest, the
+    /// ladder sets one again, or a display, mode or rate change starts the
+    /// grid again (as a new pacer does). A path change keeps it with the
+    /// path left.
     recheck: Option<Recheck>,
     /// The frames after an applied recheck's own still to be led deep
     /// (F-780 option (d)): 2 as its skip is applied, one fewer as each
@@ -3370,8 +3380,8 @@ impl Pacer {
         };
         if self.base.is_some_and(|kept| base < kept) {
             // Read lower. A recheck drains one target, and the level under
-            // it can be one more: a rechecked lowest is rechecked again,
-            // once, done or not, its wait from the first again.
+            // it can be one more: a rechecked lowest is rechecked again in
+            // its turn, done or not, its wait from the first again.
             self.recheck_at = None;
             self.recheck = self.recheck.map(|_| Recheck::ARMED);
         }
@@ -3427,12 +3437,13 @@ impl Pacer {
     }
 
     /// A recheck's verdict (rule 4): `unchanged`, it is done until
-    /// something re-arms it if the recheck before it read so too, else it
-    /// runs once more; else inconclusive (a late landing, a run the shallow
-    /// guard dropped, or a frame after idle may have hidden its drain), and
-    /// it runs again, keeping an unchanged reading before it. Armed again,
-    /// it is due after the next steady reading at the lowest, its wait
-    /// doubled ([`RECHECK_MAX_GAP`] at most). Out of line: once a recheck.
+    /// something re-arms it if one since it was armed afresh read so too,
+    /// else it runs once more; else inconclusive (a late landing, a run the
+    /// shallow guard dropped, or a frame after idle may have hidden its
+    /// drain), and it runs again, keeping an unchanged reading before it.
+    /// Armed again, it is due after the next steady reading at the lowest,
+    /// its wait doubled ([`RECHECK_MAX_GAP`] at most). Out of line: once a
+    /// recheck.
     #[cold]
     #[inline(never)]
     const fn recheck_read(&mut self, unchanged: bool) {
@@ -6308,7 +6319,7 @@ mod tests {
     /// first: the path still deep, both rechecks read it unchanged, and no
     /// other probe runs in about 200 s of frames (the owner's ruling,
     /// 2026-12-09: each recheck repeats a refresh; ended at the second
-    /// unchanged one in a row, not the first).
+    /// unchanged one, not the first).
     #[test]
     fn a_raised_floor_is_probed_twice_then_rechecked_twice() {
         let mut sim = dell(600 * US);
@@ -6716,7 +6727,7 @@ mod tests {
     /// path that comes back shallower is found. Left after one recheck read
     /// the path unchanged, it is kept so: back on its path the next runs
     /// twice that wait after the first steady reading there, and finds the
-    /// path. Left after two in a row did, it is kept done: back on its path
+    /// path. Left after two did, it is kept done: back on its path
     /// nothing rechecks it, and a path that comes back shallower stays a
     /// refresh deep (until idle or a re-arm event; the owner's ruling,
     /// 2026-12-09).
@@ -7057,17 +7068,18 @@ mod tests {
         *sim.glasses.last().expect("a reading")
     }
 
-    /// Two rechecks in a row that read the path unchanged end the rechecks
-    /// (lane P's amendment of the owner's ruling, 2026-12-09, after the
-    /// council's R1: one unchanged reading can be a hold of one refresh on
-    /// the recheck's frame, [`a_one_refresh_hold_on_a_rechecks_frame_reads_it_unchanged`]).
+    /// Two rechecks that read the path unchanged with no re-arm between end
+    /// the rechecks (lane P's amendment of the owner's ruling, 2026-12-09,
+    /// after the council's R1, kept at the 2026-12-10 ruling: one unchanged
+    /// reading can be a hold of one refresh on the recheck's frame,
+    /// [`a_one_refresh_hold_on_a_rechecks_frame_reads_it_unchanged`]).
     /// The first read unchanged arms the next, its wait doubled; the second
     /// is the last: no probe in two minutes of frames after it. An
     /// inconclusive recheck between them (its frame held two refreshes,
     /// read late) is no verdict: it keeps the first unchanged reading, and
     /// the next read unchanged ends them.
     #[test]
-    fn two_unchanged_rechecks_in_a_row_end_them() {
+    fn two_unchanged_rechecks_end_them() {
         let mut sim = a_recheck_due(false);
         to_the_verdict(&mut sim);
         let read = *sim.glasses.last().expect("a reading");
