@@ -155,9 +155,12 @@ fn key_quads(rect: [f32; 4], out: &mut Vec<QuadRec>) {
     }
 }
 
+/// The neumorphic keys' family.
+pub const FAMILY: &str = "neumorphic_keys";
+
 impl SceneGrid for NeumorphicKeys {
     fn family(&self) -> &'static str {
-        "neumorphic_keys"
+        FAMILY
     }
 
     fn size_name(&self) -> &'static str {

@@ -33,9 +33,12 @@ impl Default for EmptyScene {
     }
 }
 
+/// The empty scene's family.
+pub const FAMILY: &str = "empty";
+
 impl SceneGrid for EmptyScene {
     fn family(&self) -> &'static str {
-        "empty"
+        FAMILY
     }
 
     fn size_name(&self) -> &'static str {

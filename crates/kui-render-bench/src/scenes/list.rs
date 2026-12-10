@@ -600,7 +600,7 @@ impl ListScene {
 impl SceneGrid for ListScene {
     fn family(&self) -> &'static str {
         if self.style == ListStyle::LIST {
-            "ui/list"
+            FAMILY
         } else {
             FLUSH_FAMILY
         }
@@ -673,6 +673,9 @@ impl SceneGrid for ListScene {
         ]
     }
 }
+
+/// The family of the list rows ([`ListStyle::LIST`]).
+pub const FAMILY: &str = "ui/list";
 
 /// The family of the flush rows and their reference ([`ListStyle::FLUSH`]).
 pub const FLUSH_FAMILY: &str = "ui/list_flush";

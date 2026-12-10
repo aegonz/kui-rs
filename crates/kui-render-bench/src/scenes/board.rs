@@ -116,9 +116,12 @@ fn header(index: usize) -> SegmentHeader {
     }
 }
 
+/// The cell board's family.
+pub const FAMILY: &str = "ui/board";
+
 impl SceneGrid for CellBoard {
     fn family(&self) -> &'static str {
-        "ui/board"
+        FAMILY
     }
 
     fn size_name(&self) -> &'static str {

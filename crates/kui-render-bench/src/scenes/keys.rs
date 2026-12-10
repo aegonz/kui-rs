@@ -461,9 +461,13 @@ impl KeyScene {
     }
 }
 
+/// The key board scenes' family (F-580): hovered, pressed, and the plain
+/// hover control, at 1,000 and 10,000 keys.
+pub const FAMILY: &str = "keys";
+
 impl SceneGrid for KeyScene {
     fn family(&self) -> &'static str {
-        "keys"
+        FAMILY
     }
 
     fn size_name(&self) -> &'static str {

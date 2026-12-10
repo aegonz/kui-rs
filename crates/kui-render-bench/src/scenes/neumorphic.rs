@@ -166,9 +166,12 @@ fn palette() -> [PaletteEntry; 10] {
     .map(PaletteEntry::from_color)
 }
 
+/// The neumorphic grid's family.
+pub const FAMILY: &str = "neumorphic";
+
 impl SceneGrid for NeumorphicGrid {
     fn family(&self) -> &'static str {
-        "neumorphic"
+        FAMILY
     }
 
     fn size_name(&self) -> &'static str {

@@ -82,9 +82,12 @@ impl LineGrid {
     }
 }
 
+/// The line grid's family.
+pub const FAMILY: &str = "lines";
+
 impl SceneGrid for LineGrid {
     fn family(&self) -> &'static str {
-        "lines"
+        FAMILY
     }
 
     fn size_name(&self) -> &'static str {

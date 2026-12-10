@@ -342,9 +342,12 @@ impl RowsScene {
     }
 }
 
+/// The rows scene's family.
+pub const FAMILY: &str = "rows";
+
 impl SceneGrid for RowsScene {
     fn family(&self) -> &'static str {
-        "rows"
+        FAMILY
     }
 
     fn size_name(&self) -> &'static str {
