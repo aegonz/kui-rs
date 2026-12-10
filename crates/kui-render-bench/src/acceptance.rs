@@ -214,6 +214,15 @@ pub struct PhaseReport {
     pub layer_writes: u64,
     /// Layering entries visited: what a frame's layering cost follows.
     pub entries_walked: u64,
+    /// The most layer offsets any measured frame computed (F-764 A1's
+    /// tail, read in work).
+    pub max_layer_writes: u32,
+    /// The layering's fallbacks to layering whole
+    /// ([`FrameReport::layer_fallbacks`]) and the child groups' entries its
+    /// cuts carried ([`FrameReport::entries_carried`]), over the measured
+    /// frames.
+    pub layer_fallbacks: u64,
+    pub entries_carried: u64,
     /// The store's live and high-water bytes after the phase.
     pub live_bytes: u64,
     pub high_water_bytes: u64,
@@ -296,7 +305,7 @@ impl PhaseReport {
              lists_built={} lists_patched={} \
              order_relayouts={} order_patch_fallbacks={} ring_grows={} order_bytes={} \
              order_mismatches={} footprint_writes={} layer_writes={} entries_walked={} \
-             live_bytes={} high_water_bytes={} peak_held_bytes={} render={} partial_frames={} \
+             max_layer_writes={} layer_fallbacks={} entries_carried={} live_bytes={} high_water_bytes={} peak_held_bytes={} render={} partial_frames={} \
              identical_frames={} full_frames={} overflow_frames={} large_frames={} \
              damage_px_per_partial={} color_draws={}",
             self.family,
@@ -338,6 +347,9 @@ impl PhaseReport {
             self.footprint_writes,
             self.layer_writes,
             self.entries_walked,
+            self.max_layer_writes,
+            self.layer_fallbacks,
+            self.entries_carried,
             self.live_bytes,
             self.high_water_bytes,
             self.peak_held_bytes,
@@ -601,6 +613,9 @@ impl SceneRun {
             footprint_writes: 0,
             layer_writes: 0,
             entries_walked: 0,
+            max_layer_writes: 0,
+            layer_fallbacks: 0,
+            entries_carried: 0,
             live_bytes: 0,
             high_water_bytes: 0,
             peak_held_bytes: 0,
@@ -691,6 +706,9 @@ impl SceneRun {
             report.footprint_writes += u64::from(drawn.footprint_writes);
             report.layer_writes += u64::from(drawn.layer_writes);
             report.entries_walked += u64::from(drawn.entries_walked);
+            report.max_layer_writes = report.max_layer_writes.max(drawn.layer_writes);
+            report.layer_fallbacks += u64::from(drawn.layer_fallbacks);
+            report.entries_carried += u64::from(drawn.entries_carried);
             times[0].push(micros(frame.apply));
             times[1].push(micros(frame.cpu));
             times[2].push(micros(frame.poll));

@@ -859,7 +859,10 @@ fn reshapes_past_the_stores_list_layer_every_entry() {
 /// content row itself, a face on its own row, a label on its chassis and,
 /// for some, a rim on its own row after the label. Hairs on a row under the
 /// root sit between keys in painter's order (after keys 40, 55, 70 and 85),
-/// so the content's container holds several groups.
+/// so the content's container holds several groups. A key's row may be an
+/// opacity row instead (`flat`: its runs then sit in the content's group
+/// and its chassis is a group there), and its rim may go on its chassis
+/// row (`low`: the same runs, one on another row).
 struct Board {
     keys: usize,
     /// Per key: its origin, its chassis offset, its face's size, whether it
@@ -871,6 +874,8 @@ struct Board {
     order: Vec<u64>,
     generations: Vec<u32>,
     live: Vec<bool>,
+    flat: Vec<bool>,
+    low: Vec<bool>,
     /// The content's scroll, its viewport's right edge, and the hairs'
     /// row's offset across.
     scroll: f32,
@@ -894,6 +899,8 @@ impl Board {
             order: (0..keys).map(|index| 2 * index as u64 + 1).collect(),
             generations: vec![0; keys],
             live: vec![true; keys],
+            flat: vec![false; keys],
+            low: vec![false; keys],
             scroll: 0.0,
             view: 156.0,
             hairs: 0.0,
@@ -980,9 +987,9 @@ impl Board {
             chassis,
         )]);
         if self.rim[index] {
-            segment.push(&[
-                QuadRec::new([0.0, 0.0, w, h], fill(160), key).with_border(fill(250), 1.0)
-            ]);
+            let on = if self.low[index] { chassis } else { key };
+            segment
+                .push(&[QuadRec::new([0.0, 0.0, w, h], fill(160), on).with_border(fill(250), 1.0)]);
         }
         segment.finish();
     }
@@ -1022,10 +1029,15 @@ impl Board {
     fn write_key_rows(&self, delta: &mut FrameDelta, index: usize) {
         let [x, y] = self.at[index];
         let [cx, cy] = self.chassis[index];
+        let kind = if self.flat[index] {
+            RowKind::Opacity
+        } else {
+            RowKind::Affine
+        };
         Self::write_row(
             delta,
             Self::key_row(index),
-            RowLocal::new(row(1), RowKind::Affine).with_translation(x, y),
+            RowLocal::new(row(1), kind).with_translation(x, y),
         );
         Self::write_row(
             delta,
@@ -1064,7 +1076,10 @@ impl Board {
     /// reshaped in place, the content scrolled or its viewport resized,
     /// the hairs' row moved (the last two change the entry of a container
     /// with several groups); now and then a structural change (a rim added
-    /// or dropped, a key removed or back, a new order key, a reset).
+    /// or dropped, a key removed or back at a new generation of its
+    /// segment index, a new order key, a reset, a key's row made an
+    /// opacity row or a transform again, a rim moved onto the chassis row or
+    /// back).
     fn edit(&mut self, rng: &mut Rng, delta: &mut FrameDelta) {
         delta.reset();
         let index = rng.below(self.keys as u64) as usize;
@@ -1131,18 +1146,33 @@ impl Board {
                 self.write_key(delta, index);
             }
             88 => *delta = self.full(),
+            89..92 => {
+                // Its runs into the content's group or out of it, through
+                // the rows alone.
+                self.flat[index] = !self.flat[index];
+                self.write_key_rows(delta, index);
+            }
+            92..95 if self.live[index] && self.rim[index] => {
+                // Its rim onto the chassis row or back: a run on another row.
+                self.low[index] = !self.low[index];
+                self.write_key(delta, index);
+            }
             _ => {}
         }
     }
 }
 
-/// On a board of the key rows' shape, a window layering from the changes
-/// and one layering everything again every frame, fed the same frames (an
-/// eighth of them two deltas before one render): the same layers every
-/// frame and the same pixels every [`CHECK_EVERY`] frames. The changes
+/// On a board of the key rows' shape, a window layering from the changes,
+/// one layering everything again every frame, and one layering from the
+/// changes and drawing only what changed (`render`), fed the same frames
+/// (an eighth of them two deltas before one render): the same layers every
+/// frame and the same pixels every [`CHECK_EVERY`] frames (the third
+/// window's damaged draws read the carried groups' trees). The changes
 /// alone must drive half the frames that layer at least, each visiting
 /// under a tenth of the groups (the positive control that the work lists,
-/// not a walk over every group, drive them; 358 of 509 when written).
+/// not a walk over every group, drive them; 358 of 509 when written), and
+/// nine in ten cuts that the layering takes stepwise carry child groups'
+/// entries (F-764 A1's positive control).
 #[test]
 fn stepwise_layers_of_a_key_board_equal_layers_from_scratch() {
     let shared = common::shared();
@@ -1150,47 +1180,80 @@ fn stepwise_layers_of_a_key_board_equal_layers_from_scratch() {
     let mut board = Board::scattered(300, &mut rng);
     let mut stepwise = WindowRenderer::new(&shared, board.config());
     let mut scratch = WindowRenderer::new(&shared, board.config());
-    let (target_a, target_b) = (
+    let mut damaged = WindowRenderer::new(&shared, board.config());
+    let (target_a, target_b, target_c) = (
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
         RetainedTarget::new(&shared, WIDTH, HEIGHT),
         RetainedTarget::new(&shared, WIDTH, HEIGHT),
     );
     let full = board.full();
-    stepwise.apply(&full);
-    scratch.apply(&full);
+    for window in [&mut stepwise, &mut scratch, &mut damaged] {
+        window.apply(&full);
+    }
     stepwise.render_full(&target_a);
     scratch.render_full(&target_b);
+    damaged.render(&target_c);
     let mut delta = FrameDelta::new();
     let (mut light, mut layered) = (0u32, 0u32);
+    let (mut carrying, mut cuts) = (0u32, 0u32);
     for frame in 1..=600 {
         if rng.below(8) == 0 {
             board.edit(&mut rng, &mut delta);
-            stepwise.apply(&delta);
-            scratch.apply(&delta);
+            for window in [&mut stepwise, &mut scratch, &mut damaged] {
+                window.apply(&delta);
+            }
         }
         board.edit(&mut rng, &mut delta);
-        stepwise.apply(&delta);
-        scratch.apply(&delta);
+        for window in [&mut stepwise, &mut scratch, &mut damaged] {
+            window.apply(&delta);
+        }
         scratch.set_encode_mode(EncodeMode::PerRun);
         scratch.set_encode_mode(EncodeMode::Layered);
         let report = stepwise.render_full(&target_a);
         let whole = scratch.render_full(&target_b);
+        damaged.render(&target_c);
         assert_eq!(
             stepwise.layers(),
             scratch.layers(),
             "frame {frame}: the layers differ"
         );
+        assert_eq!(
+            damaged.layers(),
+            scratch.layers(),
+            "frame {frame}: the damaged window's layers differ"
+        );
         if report.footprint_writes + report.layer_writes > 0 {
             layered += 1;
             light += u32::from(report.groups_visited * 10 < whole.groups_visited);
         }
+        // A cut visits every group twice, as a fresh build does; one that
+        // is not stepwise (a reset) carries nothing by design.
+        if report.groups_visited == whole.groups_visited && report.layer_fallbacks == 0 {
+            cuts += 1;
+            carrying += u32::from(report.entries_carried > 0);
+        }
         if frame % CHECK_EVERY == 0 {
-            let (a, b) = (target_a.read_pixels(&shared), target_b.read_pixels(&shared));
+            let (a, b, c) = (
+                target_a.read_pixels(&shared),
+                target_b.read_pixels(&shared),
+                target_c.read_pixels(&shared),
+            );
             assert!(a.chunks(4).any(|p| p != [0; 4]), "the board draws");
             assert_eq!(differing(&a, &b), 0, "frame {frame}: the pixels differ");
+            assert_eq!(
+                differing(&c, &b),
+                0,
+                "frame {frame}: the damaged window's pixels differ"
+            );
         }
     }
     eprintln!("{light} of {layered} layering frames visited under a tenth of the groups");
+    eprintln!("{carrying} of {cuts} stepwise cuts carried child groups' entries");
     assert!(light * 2 > layered, "{light} of {layered}");
+    assert!(
+        cuts >= 30 && carrying * 10 >= cuts * 9,
+        "{carrying} of {cuts}"
+    );
 }
 
 /// The frames of key edits [`board_work`] reads first: 12 of each kind.
@@ -1320,4 +1383,389 @@ fn a_key_edit_visits_the_same_groups_on_a_board_ten_times_larger() {
             .all(|&(_, _, walked, visits)| walked >= 2 && visits >= 2),
         "{containers:?}"
     );
+}
+
+/// One segment of a [`Carry`] scene: its id, its place in painter's order
+/// and its records.
+#[derive(Clone)]
+struct Piece {
+    id: u32,
+    order: u64,
+    stretches: Vec<Stretch>,
+}
+
+/// A scene for the cut's carry (F-764 A1, F-789): rows, and segments by id.
+/// Row 1, a transform under the root, is the parent `P`; the cases put a
+/// child group in it among its runs.
+#[derive(Clone)]
+struct Carry {
+    rows: Vec<RowLocal>,
+    pieces: Vec<Piece>,
+}
+
+/// The pieces every [`Carry`] scene holds: `F`, a quad on row 1 left of
+/// the child's place; `R`, a line on row 1 over the child's place, after
+/// it (another kind than the child's quads: its layer is the child's plus
+/// one where they meet); and 70 small quads on row 1 below, apart from
+/// everything, so `P` holds more than 64 entries (a pass over it whole
+/// counts as a fallback) and a change or two stay under a quarter of them.
+fn carry_pieces() -> Vec<Piece> {
+    let on = |index: u32| RowIndex::new(index).expect("small");
+    let fill = |shade: u8| Paint::Literal(Color::rgba(shade, 90, 255 - shade, 170));
+    let mut pieces = vec![
+        Piece {
+            id: 0,
+            order: 0,
+            stretches: vec![Stretch::Quads(vec![QuadRec::new(
+                [0.0, 0.0, 20.0, 20.0],
+                fill(40),
+                on(1),
+            )])],
+        },
+        Piece {
+            id: 2,
+            order: 20,
+            stretches: vec![Stretch::Lines(vec![LineRec::new(
+                [35.0, 10.0],
+                [45.0, 10.0],
+                2.0,
+                fill(220),
+                on(1),
+            )])],
+        },
+    ];
+    for at in 0..70u32 {
+        let (x, y) = ((at % 10) as f32 * 14.0, 60.0 + (at / 10) as f32 * 7.0);
+        pieces.push(Piece {
+            id: 20 + at,
+            order: 100 + u64::from(at),
+            stretches: vec![Stretch::Quads(vec![QuadRec::new(
+                [x, y, x + 10.0, y + 4.0],
+                fill(60 + at as u8),
+                on(1),
+            )])],
+        });
+    }
+    pieces
+}
+
+impl Carry {
+    fn header(piece: &Piece) -> SegmentHeader {
+        SegmentHeader {
+            id: SegmentId::new(piece.id, 0).expect("small"),
+            layer: Layer::Base,
+            root_row: RowIndex::ZERO,
+            order_key: piece.order,
+            clip_group: 0,
+        }
+    }
+
+    fn write(delta: &mut FrameDelta, piece: &Piece) {
+        let mut segment = delta.begin_segment(Self::header(piece));
+        for stretch in &piece.stretches {
+            match stretch {
+                Stretch::Quads(quads) => segment.push(quads),
+                Stretch::Lines(lines) => segment.push(lines),
+            }
+        }
+        segment.finish();
+    }
+
+    fn full(&self) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        delta.flags.insert(DeltaFlags::FULL);
+        for (index, local) in self.rows.iter().enumerate() {
+            delta.write_row(PropId::new(index as u32, 0).expect("small"), *local);
+        }
+        for piece in &self.pieces {
+            Self::write(&mut delta, piece);
+        }
+        delta
+            .write_palette(0, &[PaletteEntry::from_color(Color::rgb(9, 9, 9))])
+            .expect("fits");
+        delta
+    }
+
+    /// The delta from `self` to `next`: the rows that differ, the pieces
+    /// gone, and the pieces new or of a new order (moved). A piece is never
+    /// changed in place under its id.
+    fn to(&self, next: &Self) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        for (index, local) in next.rows.iter().enumerate() {
+            if self.rows.get(index) != Some(local) {
+                delta.write_row(PropId::new(index as u32, 0).expect("small"), *local);
+            }
+        }
+        for piece in &self.pieces {
+            if !next.pieces.iter().any(|other| other.id == piece.id) {
+                delta.remove_segment(Self::header(piece).id);
+            }
+        }
+        for piece in &next.pieces {
+            if !self
+                .pieces
+                .iter()
+                .any(|old| old.id == piece.id && old.order == piece.order)
+            {
+                Self::write(&mut delta, piece);
+            }
+        }
+        delta
+    }
+}
+
+/// A stretch of one quad on row `on` of a [`Carry`] scene.
+fn carry_quad(rect: [f32; 4], shade: u8, on: u32) -> Stretch {
+    let fill = Paint::Literal(Color::rgba(shade, 90, 255 - shade, 170));
+    Stretch::Quads(vec![QuadRec::new(
+        rect,
+        fill,
+        RowIndex::new(on).expect("small"),
+    )])
+}
+
+/// A transform under `parent`, `y` down.
+fn carry_affine(parent: u32, y: f32) -> RowLocal {
+    RowLocal::new(row(parent), RowKind::Affine).with_translation(0.0, y)
+}
+
+impl Carry {
+    /// Row 0 the root, row 1 `P` and then `more`; [`carry_pieces`] and
+    /// then `more`.
+    fn of(more_rows: &[RowLocal], more: Vec<Piece>) -> Self {
+        let mut rows = vec![
+            common::root_row(1.0, 0.0, 0.0),
+            RowLocal::new(row(0), RowKind::Affine).with_translation(10.0, 10.0),
+        ];
+        rows.extend_from_slice(more_rows);
+        let mut pieces = carry_pieces();
+        pieces.extend(more);
+        Self { rows, pieces }
+    }
+
+    /// Without the piece `id`.
+    fn without(&self, id: u32) -> Self {
+        let mut scene = self.clone();
+        scene.pieces.retain(|piece| piece.id != id);
+        scene
+    }
+}
+
+/// The cases of [`carry_case`]: a name, the scene before, the scene after,
+/// and whether the child (or a child of it) is carried across the cut.
+fn carry_cases() -> Vec<(&'static str, Carry, Carry, bool)> {
+    let piece = |id: u32, order: u64, stretches: Vec<Stretch>| Piece {
+        id,
+        order,
+        stretches,
+    };
+    // The child `H`: one quad on row 2, a transform in `P`, under `R`.
+    let base = || {
+        Carry::of(
+            &[carry_affine(1, 0.0)],
+            vec![piece(
+                1,
+                10,
+                vec![carry_quad([30.0, 0.0, 50.0, 20.0], 120, 2)],
+            )],
+        )
+    };
+    let mut cases = Vec::new();
+    // It leaves: `R` owes it nothing.
+    cases.push(("a child leaves", base(), base().without(1), false));
+    // It shrinks off `R`: its opening run stays, a later segment of it goes.
+    let shrinking = Carry::of(
+        &[carry_affine(1, 0.0)],
+        vec![
+            piece(1, 10, vec![carry_quad([0.0, 30.0, 4.0, 34.0], 120, 2)]),
+            piece(12, 11, vec![carry_quad([30.0, 0.0, 50.0, 20.0], 140, 2)]),
+        ],
+    );
+    cases.push((
+        "a child shrinks",
+        shrinking.clone(),
+        shrinking.without(12),
+        true,
+    ));
+    // Its row moves off `R` in the frame a segment is added.
+    let mut moved = base();
+    moved.rows[2] = carry_affine(1, 30.0);
+    moved.pieces.push(piece(
+        13,
+        200,
+        vec![carry_quad([140.0, 60.0, 148.0, 64.0], 50, 1)],
+    ));
+    cases.push(("a child's entry moves", base(), moved, true));
+    // Its row goes from one transform in `P` to another, at the same depth.
+    let parented = |under: u32| {
+        Carry::of(
+            &[
+                carry_affine(1, 0.0),
+                carry_affine(1, 30.0),
+                carry_affine(under, 0.0),
+            ],
+            vec![piece(
+                1,
+                10,
+                vec![carry_quad([30.0, 0.0, 50.0, 20.0], 120, 4)],
+            )],
+        )
+    };
+    cases.push(("a child is reparented", parented(2), parented(3), false));
+    // It goes after `R` in painter's order.
+    let mut reordered = base();
+    reordered.pieces[2 + 70].order = 25;
+    cases.push(("a child moves past R", base(), reordered, false));
+    // Its profile rises inside its footprint: a line over its quad, a quad
+    // over the line, both inside it.
+    let mut risen = base();
+    let fill = Paint::Literal(Color::rgba(180, 90, 75, 170));
+    risen.pieces.push(piece(
+        14,
+        11,
+        vec![Stretch::Lines(vec![LineRec::new(
+            [33.0, 5.0],
+            [47.0, 15.0],
+            2.0,
+            fill,
+            RowIndex::new(2).expect("small"),
+        )])],
+    ));
+    risen.pieces.push(piece(
+        15,
+        12,
+        vec![carry_quad([34.0, 4.0, 46.0, 16.0], 90, 2)],
+    ));
+    cases.push(("a child's profile rises", base(), risen, true));
+    // A run of `P` (an opacity row in it) goes into a transform in `P` off
+    // `R` through the rows alone.
+    let flat = |parent: u32| {
+        let mut faded = RowLocal::new(row(parent), RowKind::Opacity);
+        faded.opacity = 0.8;
+        Carry::of(
+            &[carry_affine(1, 30.0), faded],
+            vec![piece(
+                1,
+                10,
+                vec![carry_quad([30.0, 0.0, 50.0, 20.0], 120, 3)],
+            )],
+        )
+    };
+    cases.push(("a run's container changes", flat(1), flat(2), false));
+    // Nested as a key and its chassis: the chassis shrinks off `R`.
+    let nested = Carry::of(
+        &[carry_affine(1, 0.0), carry_affine(2, 0.0)],
+        vec![
+            piece(
+                1,
+                10,
+                vec![
+                    carry_quad([0.0, 30.0, 4.0, 34.0], 120, 2),
+                    carry_quad([0.0, 40.0, 4.0, 44.0], 130, 3),
+                ],
+            ),
+            piece(12, 11, vec![carry_quad([30.0, 0.0, 50.0, 20.0], 140, 3)]),
+        ],
+    );
+    cases.push((
+        "a nested child shrinks",
+        nested.clone(),
+        nested.without(12),
+        true,
+    ));
+    cases
+}
+
+/// A cut that changes a child group in a parent of runs (F-764 A1, F-789),
+/// the case [`carry_cases`] names `what`: it leaves a fresh build's layers
+/// and pixels, through the marked pass in the parent (no fallback: the
+/// parent holds more than 64 entries, and a fresh build's pass over it
+/// whole counts one), and a case that keeps the child carries it.
+fn carry_case(what: &str) {
+    let (what, before, after, carried) = carry_cases()
+        .into_iter()
+        .find(|case| case.0 == what)
+        .expect("a case");
+    let shared = common::shared();
+    let mut stepwise = WindowRenderer::new(&shared, config());
+    let mut scratch = WindowRenderer::new(&shared, config());
+    let targets = [
+        &RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        &RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    ];
+    step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &before.full(),
+        &format!("{what}: the full frame"),
+    );
+    let [report, whole] = step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &before.to(&after),
+        what,
+    );
+    // A cut visits every group twice, as a fresh build does.
+    assert_eq!(
+        report.groups_visited,
+        whole.groups_visited,
+        "{what}: not a cut: {:?} against {:?}",
+        work(&report),
+        work(&whole)
+    );
+    assert!(
+        report.layer_fallbacks == 0 && whole.layer_fallbacks > 0,
+        "{what}: the parent was layered whole ({} fallbacks; fresh {})",
+        report.layer_fallbacks,
+        whole.layer_fallbacks
+    );
+    // Every cut carries `P`'s entry and its parent's (the root row is
+    // a transform too); a case that keeps the child carries more.
+    assert!(
+        report.entries_carried >= 2 && (report.entries_carried > 2) == carried,
+        "{what}: {} entries carried",
+        report.entries_carried
+    );
+}
+
+#[test]
+fn a_child_group_that_leaves_on_a_cut_layers_as_from_scratch() {
+    carry_case("a child leaves");
+}
+
+#[test]
+fn a_child_group_that_shrinks_on_a_cut_layers_as_from_scratch() {
+    carry_case("a child shrinks");
+}
+
+#[test]
+fn a_child_group_whose_entry_moves_on_a_cut_layers_as_from_scratch() {
+    carry_case("a child's entry moves");
+}
+
+#[test]
+fn a_child_group_reparented_on_a_cut_layers_as_from_scratch() {
+    carry_case("a child is reparented");
+}
+
+#[test]
+fn a_child_group_moved_past_a_run_layers_as_from_scratch() {
+    carry_case("a child moves past R");
+}
+
+#[test]
+fn a_child_group_whose_profile_rises_on_a_cut_layers_as_from_scratch() {
+    carry_case("a child's profile rises");
+}
+
+#[test]
+fn a_run_whose_container_changes_through_the_rows_layers_as_from_scratch() {
+    carry_case("a run's container changes");
+}
+
+#[test]
+fn a_nested_child_group_that_shrinks_on_a_cut_layers_as_from_scratch() {
+    carry_case("a nested child shrinks");
 }

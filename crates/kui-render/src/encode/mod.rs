@@ -166,6 +166,10 @@ pub struct EncodeStats {
     pub footprint_writes: u64,
     /// Layer offsets computed, of runs and of container groups.
     pub layer_writes: u64,
+    /// Container groups' entries carried across structural frames.
+    pub entries_carried: u64,
+    /// The layering's fallbacks to layering whole ([`FrameReport::layer_fallbacks`](crate::FrameReport::layer_fallbacks)).
+    pub layer_fallbacks: u64,
     /// Bytes written to the order ring.
     pub order_bytes: u64,
     /// Order-list writes staged: a whole list because the GPU was still
@@ -453,6 +457,8 @@ impl Encoder {
         store.layered();
         self.stats.footprint_writes += u64::from(prepared.layers.footprints);
         self.stats.layer_writes += u64::from(prepared.layers.layers);
+        self.stats.entries_carried += u64::from(prepared.layers.carried);
+        self.stats.layer_fallbacks += u64::from(prepared.layers.fallbacks);
         if !(changes.structure || changes.addresses || prepared.layers.changed || self.stale) {
             return prepared;
         }
