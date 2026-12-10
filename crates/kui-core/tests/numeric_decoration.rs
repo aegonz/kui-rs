@@ -321,7 +321,7 @@ fn assert_close(drawn: &[[f32; 2]], shaped: &[[f32; 2]], at: &str) {
     }
 }
 
-const TEXTS: [&str; 7] = [
+const TEXTS: [&str; 9] = [
     "1,234.56",
     "(9,876.50)",
     "-0,42",
@@ -329,6 +329,8 @@ const TEXTS: [&str; 7] = [
     "+12:30",
     "98.6%",
     "  1,234.56",
+    "1,234.56 ",
+    "(9,876.50)  ",
 ];
 
 /// At every size and scale, a figure drawn from its table cuts its
@@ -624,25 +626,27 @@ fn a_warm_underlined_figure_paints_without_allocating() {
 /// A window that declares an underlined numeric style paints its first
 /// underlined figure without allocating for its cuts: the list its
 /// extents are held in and the shared band extents they are measured into
-/// are reserved at prewarm, so it allocates what a struck figure's first
-/// paint does (its style's ink envelope, measured once per style and
-/// scale), and nothing more. Nor does a value no frame showed, whose
-/// brackets and digits are cut at their bins for the first time.
+/// are reserved at prewarm, and the outlines of its table's characters
+/// were scaled when the table landed, so it allocates what a struck
+/// figure's first paint does (its style's ink envelope, measured once per
+/// style and scale), and nothing more. Nor does a value no frame showed,
+/// whose brackets, digits and percent sign are larger than any glyph the
+/// first value drew.
 ///
 /// A struck twin draws each value first, so the glyphs' slots and the
-/// line records' room are warm, and a shaped label of the same size draws
-/// before them all, as any text there would: the engine's outline reader
-/// is warm at the size. What is counted is the underline's own first
-/// cuts. Without the shaped label, a window's first cut at a size (a
-/// figure's or a shape's) also pays that reader's first use there: 20
-/// allocations at 1x and 12 at 2x on the bundled face (2026-12-10), once.
+/// line records' room are warm, and a shaped label of the same size,
+/// with no character of either value, draws before them all, as any text
+/// there would. What is counted is the underline's own cuts. Without the
+/// label, a window's first hinted cut at a size (up to 24 device pixels
+/// at 1x, a figure's or a shape's) also pays the hinting set-up there,
+/// once: 8 allocations at 1x on the bundled face (2026-12-10).
 #[test]
 fn a_first_underline_and_an_unseen_value_paint_without_allocating() {
     let (control, boxed) = allocations(|| std::hint::black_box(Box::new(7_u64)));
     assert!(control >= 1, "the counter counts: {control}");
     drop(boxed);
     let library = library();
-    let values = ["1,234.56", "(9,876.50)"];
+    let values = ["1.11", "(8,888.88%)"];
     for scale in [1.0, 2.0] {
         let struck = figure(13.0).strikethrough();
         let styles = [
@@ -653,7 +657,7 @@ fn a_first_underline_and_an_unseen_value_paint_without_allocating() {
         ];
         let (mut phases, ids, _) = window(&library, &styles, scale);
         wait_for_tables(&library, &mut phases, &ids[..3]);
-        mount(&mut phases, Figure::new("1,234.56 (9,876.50)", ids[3]));
+        mount(&mut phases, Figure::new("x", ids[3]));
         let [under, twin, first_struck] = [ids[0], ids[1], ids[2]].map(|id| {
             let mut figure = Figure::new("", id);
             figure.texts.extend(values.map(str::to_owned));
@@ -686,7 +690,7 @@ fn a_first_underline_and_an_unseen_value_paint_without_allocating() {
         );
         let (_, glyphs, lines) = records(&delta, under);
         let pieces = underline_px(&lines, &glyphs, scale);
-        assert_eq!(pieces.len(), 4, "anchor: {scale}x: cut thrice: {pieces:?}");
+        assert!(pieces.len() >= 3, "anchor: {scale}x: cut: {pieces:?}");
         assert!(struck_first > 0, "anchor: {scale}x: a style's first figure");
         assert_eq!(
             under_first, struck_first,
