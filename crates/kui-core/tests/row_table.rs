@@ -666,9 +666,12 @@ struct TableRun {
 /// through a pool of 64 slots, 48 of them showing keys (a window's list),
 /// beside a writer and a worker at utility QoS. Blocks of `per_block`
 /// calls, 2 ms apart, alternate no writer and `load` (ABBA, so each pair
-/// of arms runs at one load); each call drains, then assigns one slot,
-/// then 16 (8 of them to other keys each call), as a frame that realizes a
-/// window does. The worker waits and takes throughout.
+/// of arms runs at one load); each call drains, then assigns one slot and
+/// 16 (8 of them to other keys each call), as a frame that realizes a
+/// window does, the 16 first in every other pair of calls: the second
+/// assign of a call seldom waits (the writer has just stood aside for the
+/// first), so each order gives the other assign its contended calls. The
+/// worker waits and takes throughout.
 #[cfg(target_os = "macos")]
 fn table_run(rows: u32, load: Load, blocks: usize, per_block: usize) -> TableRun {
     use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -748,13 +751,20 @@ fn table_run(rows: u32, load: Load, blocks: usize, per_block: usize) -> TableRun
             let start = Instant::now();
             feed.drain(Budget::UNLIMITED, |_, _| {});
             let drained = Instant::now();
-            slots.assign(&[(63, single[call % 2])], |_, _| {}).unwrap();
-            let assigned = Instant::now();
-            slots.assign(&moved[call % 2], |_, _| {}).unwrap();
-            let moved_at = Instant::now();
+            let (one, window) = if (call / 2).is_multiple_of(2) {
+                slots.assign(&[(63, single[call % 2])], |_, _| {}).unwrap();
+                let assigned = Instant::now();
+                slots.assign(&moved[call % 2], |_, _| {}).unwrap();
+                (assigned - drained, assigned.elapsed())
+            } else {
+                slots.assign(&moved[call % 2], |_, _| {}).unwrap();
+                let moved_at = Instant::now();
+                slots.assign(&[(63, single[call % 2])], |_, _| {}).unwrap();
+                (moved_at.elapsed(), moved_at - drained)
+            };
             arm.drains.push(drained - start);
-            arm.singles.push(assigned - drained);
-            arm.windows.push(moved_at - assigned);
+            arm.singles.push(one);
+            arm.windows.push(window);
         }
     }
     let at_end = ports.map(kernel::priority);
