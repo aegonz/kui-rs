@@ -383,11 +383,17 @@
 //!    [`GLASS_SLEW_DIV`]⌉ a frame (a floor change of a refresh is taken in
 //!    8 frames, the sample clock running 7/8 to 9/8 as fast meanwhile), at
 //!    once after idle, where nothing was sampled for longer than any floor
-//!    change; it holds before a floor is read, and is kept across
-//!    [`Pacer::follow`] (onto the slots, which sample at their targets,
-//!    the offset goes to 0). The estimate never goes back. Nothing the pacer
-//!    judges reads it: targets, calls, skips and readings stay on the
-//!    target.
+//!    change; it holds before a floor is read. [`Pacer::follow`] seeds it
+//!    on the new grid (F-667): the old floor's refreshes on a new rate, the
+//!    depth last learned on a display seen before, on another the lower of
+//!    the held offset and one refresh (a low offset errs late, which keeps
+//!    a present deadline's frame at or after it); onto the slots, which
+//!    sample at their targets, 0. A seed below the held offset leaves the
+//!    samples standing until the targets pass the last glass; one above it
+//!    moves them forward once. The estimate never goes back. The pacer's
+//!    judging never reads it (targets, calls, skips and readings stay on
+//!    the target); a present deadline picks its target by it
+//!    ([`Pacer::decide_for`]).
 //!
 //! # The wait the host must use
 //! Waiting is the host's. It waits for the instants the pacer gives
@@ -591,7 +597,8 @@ const HELD_DRAWABLE_WAIT_NS: u64 = HELD_DRAWABLE_WAIT.as_nanos() as u64;
 ///
 /// So while the offset moves, the frames' sample time advances by 7/8 to
 /// 9/8 of their targets' advance: a running ease changes speed by at most
-/// 12.5 %, no drawn value jumps, and a floor change of one refresh is taken
+/// 12.5 %, no drawn value jumps (except at a display or rate change, where
+/// [`Pacer::follow`] seeds the offset), and a floor change of one refresh is taken
 /// in 8 frames (67 ms at 120 Hz). Rounded up, a refresh's change takes 8
 /// frames, not 9 (`8_333_333 / 8 · 8` is short of the period).
 pub const GLASS_SLEW_DIV: u64 = 8;
@@ -705,11 +712,12 @@ pub struct PaceStart {
     /// `floor · T`. A floor change moves the offset by at most
     /// ⌈advance / [`GLASS_SLEW_DIV`]⌉ a frame, `advance` being the target's
     /// over the previous started frame's, and a frame after idle takes the
-    /// floor's at once; before a floor is read (a new window, or a new grid
-    /// after [`Pacer::follow`]) the offset is the one it had, 0 on a new
-    /// window and after the slots. It never goes back (a guard: a target
-    /// before the newest started frame's, which the pacer does not plan,
-    /// would leave it standing until the targets pass it).
+    /// floor's at once; before a floor is read the offset holds: 0 on a new
+    /// window, and on a new grid the one [`Pacer::follow`] seeds (0 on the
+    /// slots). It never goes back: a seed below the offset held before the
+    /// change leaves it standing until the targets pass it (a guard does
+    /// the same for a target before the newest started frame's, which the
+    /// pacer does not plan).
     /// A rule-7 move ([`Pacer::on_acquired`]) moves it with the target.
     pub glass_ns: u64,
     /// When its present call goes: target − m. Hold the call until then.
@@ -1469,8 +1477,8 @@ pub struct Pacer {
     last_target_ns: Option<u64>,
     /// The glass clock (F-449, [`PaceStart::glass_ns`]): the newest started
     /// frame's offset of its glass after its target, that target, and that
-    /// glass. [`Pacer::follow`] keeps them: a new grid resets only the floor
-    /// the offset follows (onto the slots, the offset goes to 0).
+    /// glass. [`Pacer::follow`] keeps the target and the glass and seeds the
+    /// offset for the new grid ([`Pacer::seed_glass`]).
     glass: GlassClock,
     /// Targets to skip, due until a frame's start takes them
     /// ([`Pacer::take_due`]), a frame moved on its acquire spends them
@@ -1930,19 +1938,16 @@ impl Pacer {
     }
 
     /// The window is on `display`. A new display, or a new rate or kind on
-    /// the same one, resets the grid, the floor, the skip state, the unread
-    /// frames and the G-times, sets the GPU-end judge's rank for it
+    /// the same one, seeds the glass offset ([`Self::seed_glass`]), resets
+    /// the grid, the floor, the skip state, the unread frames and the
+    /// G-times, sets the GPU-end judge's rank for it
     /// ([`PaceDisplay::judge_rank`], unless an arm holds it), and follows
     /// the display's reserve key (its lead is kept per display). Returns
     /// the drawables the host gives the layer.
     pub fn follow(&mut self, display: PaceDisplay) -> u32 {
         if self.display != Some(display) {
+            self.seed_glass(display);
             self.display = Some(display);
-            if display.period_ns == 0 {
-                // The slots sample at their targets (rule 8): a paced
-                // display after them slews up from offset 0.
-                self.glass.offset_ns = 0;
-            }
             self.grid = PresentedGrid::new(display.period_ns);
             self.unread = [None; UNREAD_SLOTS];
             self.unread_next = 0;
@@ -1980,6 +1985,69 @@ impl Pacer {
             self.follow_key();
         }
         display.drawables()
+    }
+
+    /// The glass offset for the grid `display` starts (F-667, rule 8), set
+    /// before [`Self::follow`] clears the floor: a depth in whole refreshes
+    /// times its period, held until its floor is read. The display left
+    /// keeps its depth for its key ([`ReserveController::learn_depth`]):
+    /// its floor, no deeper than `base`, once the startup probes have
+    /// settled a base and the confirmation probe has checked it, and while
+    /// no path change waits for its first reading (before these, the floor
+    /// can be a queue's, or the old path's). On the same display (a new rate or kind) the depth is the
+    /// floor; on a display whose key was learned, that depth; on one not
+    /// seen, the lower of the held offset and one refresh, or none where
+    /// the floor is 0 (a display's depth in refreshes is not known before
+    /// its floor; one refresh is the least a composited display shows a
+    /// frame). Where no floor is read, the held offset in whole refreshes
+    /// (rounded down) stands for it. A low offset errs late, which keeps a
+    /// present deadline's frame at or after it ([`Self::present_target`]);
+    /// a held one taken onto a shallower display put it before. Onto the
+    /// slots, which sample at their targets, 0; after them the offset stays
+    /// 0 and slews up, where a learned depth would jump the samples ahead.
+    /// The floor window, `rise` and `base` are never seeded.
+    #[cold]
+    #[inline(never)]
+    fn seed_glass(&mut self, display: PaceDisplay) {
+        let held_ns = self.glass.offset_ns;
+        let floor = self.window.floor().map(|floor| floor.max(0).unsigned_abs());
+        let depth = floor.unwrap_or_else(|| {
+            held_ns
+                .checked_div(self.grid.period_ns())
+                .unwrap_or_default()
+        });
+        // Settled: a base the startup probes set and the confirmation
+        // probe has checked, and no path change waiting for its first
+        // reading.
+        let settled = self.confirm_at.is_none() && !self.floor_left;
+        if let (Some(left), Some(floor), Some(base), true) =
+            (self.display, floor, self.base, settled)
+        {
+            let depth = floor.min(base.max(0).unsigned_abs());
+            let depth = u8::try_from(depth).unwrap_or(u8::MAX);
+            self.reserve.learn_depth(self.depth_key(left), depth);
+        }
+        // Onto the slots, every depth is times a period of 0.
+        let period_ns = display.period_ns;
+        self.glass.offset_ns = match self.display {
+            Some(left) if left.period_ns == 0 => held_ns,
+            Some(left) if left.id == display.id => depth.saturating_mul(period_ns),
+            _ => match self.reserve.depth(self.depth_key(display)) {
+                Some(learned) => u64::from(learned).saturating_mul(period_ns),
+                None => held_ns.min(depth.min(1).saturating_mul(period_ns)),
+            },
+        };
+    }
+
+    /// The key a glass depth is learned on ([`Self::seed_glass`]): the
+    /// display, its drawables and the window's path, as the GPU-end plan's
+    /// reserve key.
+    const fn depth_key(&self, display: PaceDisplay) -> ReserveKey {
+        ReserveKey {
+            display: display.id,
+            frame_latency: display.drawables() - 1,
+            path: self.path,
+        }
     }
 
     /// What to do at `now_ns`, for a frame whose work from its start to
@@ -10605,51 +10673,228 @@ mod tests {
         assert_slewed(&sim.starts, from);
     }
 
-    /// [`Pacer::follow`] resets the floor, not the glass clock: a new grid's
-    /// frames sample on from the last glass, with the offset it had until
-    /// the new grid reads a floor, then slew onto the new display's. From
-    /// the panel (floor 2) onto the DELL (floor 1, another period) the held
-    /// offset is two of the panel's refreshes, then one of the DELL's. The
-    /// glass never goes back.
-    #[test]
-    fn a_new_display_keeps_the_glass_clock() {
-        let mut sim = Sim::new(PANEL, 2, 250 * US as i64, MS);
-        sim.run(300);
-        let clock = sim.pacer.glass;
-        assert_eq!(clock.offset_ns, 2 * PANEL.period_ns);
-        sim.pacer.follow(DELL);
-        assert_eq!(sim.pacer.glass, clock);
-        assert_eq!(sim.pacer.floor(), None);
-        // The Sim on the DELL's grid, its frames a refresh deep.
-        sim.period = DELL.period_ns;
-        sim.depth = 1;
-        sim.deadline = add_signed(DELL.period_ns, 250 * US as i64);
+    /// The Sim on `display`'s grid after [`Pacer::follow`], its frames
+    /// `depth` refreshes deep.
+    fn sim_onto(sim: &mut Sim, display: PaceDisplay, depth: u64) {
+        sim.pacer.follow(display);
+        sim.period = display.period_ns;
+        sim.depth = depth;
+        sim.deadline = add_signed(depth * display.period_ns, 250 * US as i64);
         sim.last_glass = None;
         sim.queue.clear();
-        let from = sim.starts.len();
+    }
+
+    /// [`Pacer::follow`] resets the floor and seeds the glass offset for
+    /// the new grid (F-667); the target and the glass are kept, and the
+    /// glass never goes back. From the panel (floor 2) onto the DELL, not
+    /// seen before, the lower of the held offset and one of the DELL's
+    /// refreshes: its depth. Back on the panel, the two it last read there;
+    /// on the DELL again, its one. A seed at the display's depth needs no
+    /// slew, and each frame a refresh deep reaches the glass at its
+    /// estimate. Onto the LG two deep, not seen, the seed (the DELL's
+    /// offset held, below one LG refresh) errs low and slews up once the
+    /// floor is read. A seed below the held offset leaves the first frames'
+    /// glass standing at the last one's (it never goes back) until their
+    /// targets pass it: at most the frames that cover the drop.
+    #[test]
+    fn a_new_display_seeds_the_glass_clock() {
+        let mut sim = Sim::new(PANEL, 2, 250 * US as i64, MS);
         sim.run(300);
-        let first = sim.starts[from];
-        assert!(first.target_ns > clock.target_ns.expect("a frame"));
-        assert_eq!(first.glass_ns, first.target_ns + clock.offset_ns, "held");
-        assert_slewed(&sim.starts, from);
-        assert_eq!(sim.pacer.floor(), Some(1));
-        let offsets = offsets(&sim.starts[from..]);
-        let reached = offsets
-            .iter()
-            .position(|&offset| offset == DELL.period_ns)
-            .expect("the DELL's offset");
-        assert!(
-            offsets[reached..]
+        assert_eq!(sim.pacer.glass.offset_ns, 2 * PANEL.period_ns);
+        for (name, display, depth, seed, exact) in [
+            ("onto the DELL", DELL, 1, DELL.period_ns, true),
+            ("back on the panel", PANEL, 2, 2 * PANEL.period_ns, true),
+            ("on the DELL again", DELL, 1, DELL.period_ns, true),
+            ("onto the LG, two deep", LG, 2, DELL.period_ns, false),
+        ] {
+            let clock = sim.pacer.glass;
+            sim_onto(&mut sim, display, depth);
+            assert_eq!(sim.pacer.glass.offset_ns, seed, "{name}: seeded");
+            assert_eq!(
+                (sim.pacer.glass.target_ns, sim.pacer.glass.glass_ns),
+                (clock.target_ns, clock.glass_ns),
+                "{name}: kept"
+            );
+            assert_eq!(sim.pacer.floor(), None, "{name}");
+            let from = sim.starts.len();
+            sim.run(300);
+            let first = sim.starts[from];
+            assert!(first.target_ns > clock.target_ns.expect("a frame"));
+            assert_eq!(
+                first.glass_ns,
+                (first.target_ns + seed).max(clock.glass_ns),
+                "{name}: held"
+            );
+            // Standing at the last glass while the seed is below it: at
+            // most the refreshes that cover the drop; then slewed.
+            let stood = sim.starts[from..]
                 .iter()
-                .all(|&offset| offset == DELL.period_ns),
-            "{offsets:?}"
-        );
-        let depths = sim.depths(from);
-        for (id, start) in sim.starts.iter().enumerate().skip(from + reached) {
-            if depths[id - from] == 1 {
-                assert_eq!(Some(start.glass_ns), sim.frame_glass[id], "frame {id}");
+                .take_while(|start| start.glass_ns == clock.glass_ns)
+                .count();
+            let drop = clock.offset_ns.saturating_sub(seed);
+            let most = drop.div_ceil(display.period_ns);
+            assert!(stood as u64 <= most, "{name}: stood {stood} frames");
+            assert_slewed(&sim.starts, from + stood);
+            assert_eq!(sim.pacer.floor(), Some(depth as i64), "{name}");
+            let floor_ns = depth * display.period_ns;
+            let offsets = offsets(&sim.starts[from..]);
+            let reached = offsets
+                .iter()
+                .position(|&offset| offset == floor_ns)
+                .expect("the floor's offset");
+            assert!(
+                offsets[reached..].iter().all(|&offset| offset == floor_ns),
+                "{name}: {offsets:?}"
+            );
+            // From a seed at the depth every frame is on its floor's glass,
+            // or stands at the last one's.
+            let unslewed = sim.starts[from - 1..].windows(2).all(|pair| {
+                pair[1].glass_ns == (pair[1].target_ns + floor_ns).max(pair[0].glass_ns)
+            });
+            assert_eq!(unslewed, exact, "{name}: no slew from a seed at the depth");
+            // Once the grid has its phase (a floor read), each frame a
+            // refresh deep reaches the glass at its estimate.
+            let read = sim.floors[from..]
+                .iter()
+                .position(Option::is_some)
+                .expect("a floor read");
+            let depths = sim.depths(from);
+            let checked = from + reached.max(read);
+            for (id, start) in sim.starts.iter().enumerate().skip(checked) {
+                if depths[id - from] == depth {
+                    assert_eq!(
+                        Some(start.glass_ns),
+                        sim.frame_glass[id],
+                        "{name}: frame {id}"
+                    );
+                }
             }
         }
+    }
+
+    /// Each seed [`Pacer::follow`] gives (F-667), from a window on the
+    /// panel whose floor and base read 2: a new rate on the same display
+    /// takes that floor on its period, and with no floor read since, the
+    /// held offset's whole refreshes (rounded down); a display not seen
+    /// before takes the lower of the held offset and one of its refreshes;
+    /// one seen before, the depth it last read there. Onto the slots 0, and
+    /// after them 0, never a learned depth. A display is learned no deeper
+    /// than its base, and not at all before the startup probes settle a
+    /// base and the confirmation probe checks it, or while a path change
+    /// waits for its first reading. One move told in two follows (a rate,
+    /// then a display, or the other way) seeds at most a refresh either
+    /// way. No seed reads a floor.
+    #[test]
+    fn follow_seeds_each_change_from_what_it_knows() {
+        let t = PANEL.period_ns;
+        let hz_60 = PaceDisplay {
+            period_ns: 16_666_667,
+            ..PANEL
+        };
+        let fresh = || {
+            let mut sim = Sim::new(PANEL, 2, 250 * US as i64, MS);
+            sim.run(300);
+            assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(2), Some(2)));
+            sim
+        };
+        let mut seeds = Vec::new();
+        let mut follow = |sim: &mut Sim, display: PaceDisplay| {
+            sim.pacer.follow(display);
+            assert_eq!(sim.pacer.floor(), None);
+            seeds.push(sim.pacer.glass.offset_ns);
+        };
+        // The floor on 60 Hz; then, no floor read, the held two of them.
+        let mut sim = fresh();
+        follow(&mut sim, hz_60);
+        follow(&mut sim, PANEL);
+        // Mid-slew, the held offset rounds down to a refresh.
+        sim.pacer.glass.offset_ns = 3 * t / 2;
+        follow(&mut sim, hz_60);
+        // Not seen: one of the LG's refreshes below the held offset (two of
+        // the panel's); a held offset below one refresh.
+        follow(&mut fresh(), LG);
+        let mut sim = fresh();
+        sim.pacer.glass.offset_ns = MS;
+        follow(&mut sim, LG);
+        // The panel, left with its floor of 2: learned, whatever is held.
+        let mut sim = fresh();
+        follow(&mut sim, DELL);
+        sim.pacer.glass.offset_ns = 0;
+        follow(&mut sim, PANEL);
+        // Onto the slots (another display): 0, and back on the panel still
+        // 0, its learned two not taken.
+        let slots = PaceDisplay {
+            id: 9,
+            period_ns: 0,
+            ..PANEL
+        };
+        follow(&mut sim, slots);
+        follow(&mut sim, PANEL);
+        // Learned no deeper than the base; not learned with no base, with
+        // the confirmation probe still due, or with a path change waiting
+        // for its first reading (the panel back from the DELL then seeds
+        // the held 0).
+        for (base, confirm, left) in [
+            (Some(1), false, false),
+            (None, false, false),
+            (Some(2), true, false),
+            (Some(2), false, true),
+        ] {
+            let mut sim = fresh();
+            sim.pacer.base = base;
+            sim.pacer.confirm_at = confirm.then_some(sim.now);
+            sim.pacer.floor_left = left;
+            follow(&mut sim, DELL);
+            sim.pacer.glass.offset_ns = 0;
+            follow(&mut sim, PANEL);
+        }
+        // One move told in two follows, either order: the rate first (the
+        // floor on the LG's period, then onto the LG not seen: capped at a
+        // refresh), or the display first (capped at once, then its held
+        // refresh on the same display).
+        let lg_rate = PaceDisplay {
+            period_ns: LG.period_ns,
+            ..PANEL
+        };
+        let mut sim = fresh();
+        follow(&mut sim, lg_rate);
+        follow(&mut sim, LG);
+        let mut sim = fresh();
+        follow(
+            &mut sim,
+            PaceDisplay {
+                kind: PANEL.kind,
+                ..LG
+            },
+        );
+        follow(&mut sim, LG);
+        let dell = DELL.period_ns;
+        assert_eq!(
+            seeds,
+            [
+                2 * hz_60.period_ns,
+                2 * t,
+                hz_60.period_ns,
+                LG.period_ns,
+                MS,
+                dell,
+                2 * t,
+                0,
+                0,
+                dell,
+                t,
+                dell,
+                0,
+                dell,
+                0,
+                dell,
+                0,
+                2 * LG.period_ns,
+                LG.period_ns,
+                LG.period_ns,
+                LG.period_ns,
+            ]
+        );
     }
 
     /// The glass follows the floor as of each frame's start, not as of its

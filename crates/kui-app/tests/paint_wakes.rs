@@ -555,22 +555,26 @@ fn a_paced_wake_across_a_refresh_change_fires_once_at_or_after_it() {
 /// that shows the wake starts its glass offset and its lead before it) is
 /// solved again at once: the change's own wake builds the wake's frame
 /// where the new display's first plan starts it by then, else re-arms ahead
-/// of now. Either way one build, at or after the wake, under a new period
-/// late; where the new lead reaches the wake, its frame samples the wake
-/// itself (glass error 0), at some `ahead` on each rate (on the rise at
-/// every one). Before F-629 the window stayed parked to its old deadline
-/// and fired a new lead past it; before the present deadline took the
-/// first target the work can make (F-446), a wake the new lead could not
-/// reach waited a whole new period, for the lattice through its own glass
-/// (its frame landed a period late).
+/// of now. Either way one build, sampling at or after the wake. The frame's
+/// own glass reading: under two new periods after the wake, and within a
+/// new period of its sample (the first frame on the new grid has no phase
+/// yet, so it can land before its sample, and before its wake by up to its
+/// call lead, at most 3/4 of the new refresh: on the rise at 5 ms, 0.8 ms;
+/// F-667's named residual). Its glass offset is the one
+/// [`kui_frame::Pacer::follow`] seeded (F-667: two of the new refreshes).
+/// Before F-667 the offset held across the change was the panel's two
+/// refreshes (16.7 ms): the frame sampled 0 to 7.7 ms after its wake while
+/// it reached the glass 28.3 to 36.7 ms after it on the drop (the display
+/// two 75 Hz refreshes deep), and sampled at its wake while it reached the
+/// glass 11.3 to 13.6 ms after it on the rise. Before F-629
+/// the window stayed parked to its old deadline and fired a new lead past
+/// it; before the present deadline took the first target the work can make
+/// (F-446), a wake the new lead could not reach waited a whole new period,
+/// for the lattice through its own glass (its frame landed a period late).
 #[test]
 fn a_paced_wake_inside_the_new_lead_is_solved_again_at_the_change() {
     let env = Env::PANEL.paced(RefreshKind::Adaptive, GPU, 2);
-    for (name, to, all_exact) in [
-        ("120 -> 75 Hz", HZ_75, false),
-        ("120 -> 165 Hz", HZ_165, true),
-    ] {
-        let mut exact = 0;
+    for (name, to) in [("120 -> 75 Hz", HZ_75), ("120 -> 165 Hz", HZ_165)] {
         for ahead in [MS, 3 * MS, 5 * MS] {
             let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
             let node = nodes[0];
@@ -606,15 +610,22 @@ fn a_paced_wake_inside_the_new_lead_is_solved_again_at_the_change() {
             assert_eq!(harness.core().builds(), builds + 1, "{name}: one build");
             let fired = *samples(&harness, node).last().expect("a Paint");
             assert!(fired >= at, "{name}, {ahead:?}: at or after its wake");
+            let glass = harness
+                .last_glass()
+                .map(FrameInstant::from_input)
+                .expect("its glass");
+            let (after_wake, after_sample) = (signed(glass, at), signed(glass, fired));
+            println!("{name}, {ahead:?}: glass - wake {after_wake}, glass - sample {after_sample}");
+            let t = i128::try_from(to.as_nanos()).expect("in range");
+            let lead = 3 * t / 4;
             assert!(
-                fired - at < to,
-                "{name}, {ahead:?}: under a new period late"
+                fired - at < 2 * to,
+                "{name}, {ahead:?}: under two new periods late"
             );
-            exact += usize::from(fired == at);
-        }
-        assert!(exact > 0, "{name}: no frame sampled its wake itself");
-        if all_exact {
-            assert_eq!(exact, 3, "{name}: every frame samples its wake");
+            assert!(
+                after_wake > -lead && after_wake < 2 * t && after_sample.abs() < t,
+                "{name}, {ahead:?}: glass - wake {after_wake}, glass - sample {after_sample}"
+            );
         }
     }
 }
@@ -1917,9 +1928,16 @@ fn fire_late(
 /// on the new grid is at or after it: under one new refresh late, on the
 /// new display's vsyncs; the same when every timer fires 300 us late
 /// (under the start's tolerance: a late wake keeps its frame). The frame's
-/// own glass reading is on a new vsync too, a whole number of new
-/// refreshes after its sample, at most the display's depth: the pacer has
-/// not yet learned the new display's floor from its readings (F-449).
+/// own glass reading is on a new vsync too. The pacer has not yet read the
+/// new display's floor: the glass offset is the one
+/// [`kui_frame::Pacer::follow`] seeded (F-667). On a new rate that is the
+/// old floor's refreshes, the display's depth, so the frame is on the
+/// glass at its sample. On the DELL, not seen before, it is the lower of
+/// the held offset and one DELL refresh, and here the held offset is still
+/// 0 (the floor was read on the panel's last frames, which the offset had
+/// not yet followed): the frame reaches the glass a whole number of
+/// refreshes after its sample, at most the display's depth (late, never
+/// early).
 ///
 /// Before F-446 a second wake before the first on-grid frame woke at its
 /// old present less the lead and the pacer, with no plan in hand, replanned
@@ -1990,16 +2008,15 @@ fn a_one_hertz_clocks_second_tick_after_a_rate_change_lands_on_the_new_grid() {
             let phase = (second.sampled - grid).as_nanos() % to.as_nanos();
             // The frame's own glass reading, not only its sample (the
             // pacer's glass estimate, which agreeing with itself would prove
-            // nothing): on a new vsync, and a whole number of new refreshes
-            // after the sample, at most the display's depth (the pacer has
-            // not yet learned the new display's floor from its readings).
+            // nothing): on a new vsync, and at the sample on a new rate.
+            let exact = matches!(change, DisplayChange::Rate(_));
             let glass = harness.last_glass().map(FrameInstant::from_input);
             let on_glass = glass.is_some_and(|glass| {
                 let behind = glass - second.sampled;
                 glass >= second.sampled
                     && (glass - grid).as_nanos().is_multiple_of(to.as_nanos())
                     && behind.as_nanos().is_multiple_of(to.as_nanos())
-                    && behind <= to * depth
+                    && behind <= if exact { Duration::ZERO } else { to * depth }
             });
             println!(
                 "{label}: second tick {second:?}, {phase} ns past a new vsync, glass {glass:?}"
@@ -2016,4 +2033,158 @@ fn a_one_hertz_clocks_second_tick_after_a_rate_change_lands_on_the_new_grid() {
         }
         assert!(failures.is_empty(), "{name}: {failures:#?}");
     }
+}
+
+/// `a` less `b`, signed, in ns.
+fn signed(a: FrameInstant, b: FrameInstant) -> i128 {
+    let ns = |by: Duration| i128::try_from(by.as_nanos()).expect("in range");
+    if a >= b { ns(a - b) } else { -ns(b - a) }
+}
+
+/// The LG: 75 Hz, fixed rate, a third display.
+const LG: PaceDisplay = PaceDisplay {
+    id: 3,
+    period_ns: 13_338_291,
+    kind: RefreshKind::Fixed,
+};
+
+/// What one tick of a 1 Hz clock measured: its frame's glass less its
+/// wake, and less its sample (signed ns).
+#[derive(Clone, Copy, Debug)]
+struct Tick {
+    after_wake: i128,
+    after_sample: i128,
+}
+
+/// A window on `env` moving through `moves` (each a display and the
+/// refreshes deep it lands frames, from the move on). On each display it
+/// first paints every refresh for a second, so the pacer reads the
+/// display's floor and its glass offset reaches it; then a 1 Hz clock (a
+/// wake `by` after a Paint's sample, then a second after each) parks on
+/// its next tick, and the window moves. Returns the two ticks after each
+/// move.
+fn ticks_across_moves(
+    label: &str,
+    env: Env,
+    by: Duration,
+    moves: &[(PaceDisplay, u32)],
+) -> Vec<[Tick; 2]> {
+    let (mut harness, nodes) = wakers(env, &[Ask::Nothing]);
+    let node = nodes[0];
+    let mut period = env.period;
+    let mut ticks = Vec::new();
+    for &(display, depth) in moves {
+        set_ask(&mut harness, node, Ask::NextFrame, true);
+        let refreshes = S.as_nanos() / period.as_nanos();
+        harness.steps(u32::try_from(refreshes).expect("refreshes"));
+        set_ask(&mut harness, node, Ask::AfterThenEvery(by, S), true);
+        harness.step();
+        let mut at = *samples(&harness, node).last().expect("the asking Paint") + by;
+        harness.steps(12);
+        assert!(
+            !harness.link_running() && harness.armed().is_some(),
+            "{label}: parked on a tick"
+        );
+        let max = harness.env().max_drawable_px;
+        harness.change_display(display, max);
+        harness.set_glass_depth(depth);
+        period = Duration::from_nanos(display.period_ns);
+        let mut tick = || {
+            let fired = fire(label, &mut harness, node, at, 2 * S, true);
+            let glass = harness
+                .last_glass()
+                .map(FrameInstant::from_input)
+                .expect("the tick's glass");
+            let tick = Tick {
+                after_wake: signed(glass, at),
+                after_sample: signed(glass, fired.sampled),
+            };
+            at = fired.sampled + S;
+            harness.steps(12);
+            tick
+        };
+        ticks.push([tick(), tick()]);
+    }
+    ticks
+}
+
+/// F-667: a 1 Hz clock's ticks across display moves, each a present
+/// deadline, at 14 phases 1 ms apart, the window settled on each display
+/// before it moves. The second tick after each move is on the glass at or
+/// after its wake, and exactly at its sample where the seed is the new
+/// display's depth: onto the DELL, not seen before, from the LG one or two
+/// deep and from the panel two deep (the lower of the held offset and one
+/// DELL refresh); back onto the DELL from the LG, and back onto the panel
+/// from the DELL, the depth each last read there. Onto the LG two deep,
+/// not seen before, the seed (the DELL's offset held) errs low: the frame
+/// lands a refresh and more after its sample, never before its wake. With the held offset kept across the move, as before
+/// F-667, the second ticks landed before their wake by up to 6.9 ms (LG ->
+/// DELL), 9.7 ms (panel -> DELL) and 20.3 ms (LG two deep -> DELL, and
+/// back onto the DELL from it); with the seed for an unseen display not
+/// capped at one refresh, up to 6.0 ms onto the DELL from a display two
+/// deep.
+///
+/// Named residual: the first tick after a move is planned with no phase
+/// on the new grid (F-629's first plan: its target is the wake less the
+/// offset), so it can land before its wake, by up to its call lead (at
+/// most 3/4 of the new refresh, pacing rule 5), whatever the seed: 6.1 ms
+/// at worst here, back onto the panel.
+#[test]
+fn a_one_hertz_clocks_ticks_land_at_or_after_them_across_moves() {
+    let lg_1 = PaceDisplay { id: 1, ..LG };
+    let dell_1 = PaceDisplay { id: 1, ..DELL };
+    let t_dell = i128::from(DELL.period_ns);
+    let t_lg = i128::from(LG.period_ns);
+    let on = |display: PaceDisplay, depth| {
+        Env::PANEL
+            .with_period(Duration::from_nanos(display.period_ns))
+            .paced(display.kind, GPU, depth)
+    };
+    let panel = Env::PANEL.paced(RefreshKind::Adaptive, GPU, 2);
+    let panel_1 = PaceDisplay {
+        id: 1,
+        period_ns: 8_333_333,
+        kind: RefreshKind::Adaptive,
+    };
+    // Each move's second tick: its glass less its sample, as the seed puts
+    // it.
+    let mut failures = Vec::new();
+    for (name, env, moves, behind) in [
+        ("LG -> DELL", on(lg_1, 1), &[(DELL, 1)][..], &[0][..]),
+        (
+            "LG two deep -> DELL",
+            on(lg_1, 2),
+            &[(DELL, 1)][..],
+            &[0][..],
+        ),
+        ("panel -> DELL", panel, &[(DELL, 1)][..], &[0][..]),
+        (
+            "panel -> DELL -> panel",
+            panel,
+            &[(DELL, 1), (panel_1, 2)][..],
+            &[0, 0][..],
+        ),
+        (
+            "DELL -> LG two deep -> DELL",
+            on(dell_1, 1),
+            &[(LG, 2), (dell_1, 1)][..],
+            &[2 * t_lg - t_dell, 0][..],
+        ),
+    ] {
+        for k in 0..14_u32 {
+            let label = format!("{name}, +{k} ms");
+            let ticks = ticks_across_moves(&label, env, S + k * MS, moves);
+            println!("{label}: {ticks:?}");
+            for (((display, _), [first, second]), behind) in moves.iter().zip(&ticks).zip(behind) {
+                let lead = 3 * i128::from(display.period_ns) / 4;
+                if first.after_wake <= -lead
+                    || second.after_wake < 0
+                    || second.after_sample != *behind
+                {
+                    failures.push(format!("{label}: onto {display:?}: {first:?}, {second:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
