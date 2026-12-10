@@ -40,7 +40,8 @@
 //! The session loads entry by entry: a window, a display set, a role in
 //! the order or a remembered value that does not parse is skipped, never
 //! the whole file. Fields this build does not know are kept and written
-//! back.
+//! back, at every level but a rectangle's or a size's; a window state this
+//! build does not know reads as normal.
 //!
 //! # A launch that dies while restoring
 //!
@@ -49,7 +50,9 @@
 //! presented with its restored state. A launch that finds the marker
 //! still there knows the last one died while restoring: it sets that
 //! session aside and starts from the defaults, so a saved state that
-//! crashes the app costs one launch, not every launch.
+//! crashes the app costs one launch, not every launch. The app layer also
+//! finishes the marker on an exit before that frame, or the next launch
+//! starts from the defaults.
 //!
 //! The crate touches no window and runs no thread of its own: the app
 //! layer reads the displays, applies the placement, and hands changes to

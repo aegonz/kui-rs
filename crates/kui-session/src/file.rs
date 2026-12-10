@@ -28,6 +28,7 @@ impl Persisted for SessionFile {
 }
 
 impl SessionFile {
+    /// The role's window, if the session has one.
     pub fn window(&self, role: &str) -> Option<&WindowSession> {
         self.windows.get(role)
     }
@@ -71,6 +72,7 @@ impl<'de> Deserialize<'de> for SessionFile {
 /// One window role's session.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct WindowSession {
+    /// Where the window was, per display set.
     pub placements: Placements,
     /// The app's version of what its remembered keys mean: values saved
     /// under another epoch are dropped at launch.

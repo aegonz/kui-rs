@@ -133,6 +133,38 @@ fn resolve_display_chain() {
     // Nothing alike: the main display, wherever it is listed.
     let now = [dell(), laptop()];
     assert_eq!(matched(&placements, &now), (1, Matched::Main));
+    // None flagged main: the first listed.
+    assert_eq!(
+        matched(&placements, &[dell(), twin("A", 0.0)]),
+        (0, Matched::Main)
+    );
+
+    // Two monitors that report one serial for every unit: the serial names
+    // neither, and neither does their model or name.
+    let same = |x: f64| screen("", (4268, 41_000, 1), "DELL", rect(x, 0.0, 2560.0, 1415.0));
+    let placements = saved_on(same(3432.0));
+    assert_eq!(
+        matched(&placements, &[laptop(), same(1512.0), same(4072.0)]),
+        (0, Matched::Main)
+    );
+    // A display that reports no vendor and model is not found by them, and
+    // one with no name is not found by its name.
+    let anonymous = |name: &str| screen("", (0, 0, 0), name, dell().visible);
+    let placements = saved_on(anonymous("Generic"));
+    assert_eq!(
+        matched(&placements, &[laptop(), anonymous("Other")]),
+        (0, Matched::Main)
+    );
+    let placements = saved_on(anonymous(""));
+    let unnamed = screen("", (5, 5, 0), "", dell().visible);
+    assert_eq!(
+        matched(&placements, &[laptop(), unnamed]),
+        (0, Matched::Main)
+    );
+
+    // No display, or no placement: nothing to resolve.
+    assert!(resolve(&placements, &[], NO_MIN).is_none());
+    assert!(resolve(&Placements::default(), &[laptop()], NO_MIN).is_none());
 }
 
 /// A frame saved on a 5K display that is gone opens inside the main
@@ -237,6 +269,26 @@ fn relative_to_visible_frame() {
     );
     let resolved = resolve(&off, &screens, NO_MIN).expect("a placement");
     assert_eq!(resolved.frame, rect(1512.0 + 2520.0, 25.0, 1180.0, 788.0));
+    // Off the left side and below the bottom: 40 points of its title bar
+    // stay on the display, and the title bar stays above the bottom.
+    let low = placed(
+        &screens,
+        1,
+        rect(1512.0 - 1170.0, 25.0 + 1415.0, 1180.0, 788.0),
+    );
+    let resolved = resolve(&low, &screens, NO_MIN).expect("a placement");
+    assert_eq!(
+        resolved.frame,
+        rect(1512.0 + 40.0 - 1180.0, 25.0 + 1415.0 - 28.0, 1180.0, 788.0)
+    );
+    // A minimum size larger than the frame saved: grown, in place.
+    let small = placed(&screens, 1, rect(1612.0, 125.0, 800.0, 600.0));
+    let min = Size {
+        w: 1000.0,
+        h: 700.0,
+    };
+    let resolved = resolve(&small, &screens, min).expect("a placement");
+    assert_eq!(resolved.frame, rect(1612.0, 125.0, 1000.0, 700.0));
 }
 
 /// Undocked (the laptop alone) the window opens on the laptop; moved there,
@@ -318,6 +370,72 @@ fn a_frame_too_large_is_clamped() {
     placements.sets.get_mut(&key).expect("saved").frame = rect(1e30, 5.0, 1e30, 600.0);
     let resolved = resolve(&placements, &screens, NO_MIN).expect("a placement");
     assert_eq!(resolved.frame, rect(1512.0, 30.0, 2560.0, 600.0));
+}
+
+/// A `last` that names a set the load skipped falls back to the newest
+/// placement; a `used` an edited file left at its largest renumbers the
+/// sets instead of overflowing; a placement whose numbers could not be read
+/// back is not recorded, and a scale that is not a number is saved as 1.
+#[test]
+fn placements_from_an_edited_file() {
+    let docked = [laptop(), dell()];
+    let undocked = [laptop()];
+    let mut placements = placed(&docked, 1, rect(1612.0, 125.0, 1180.0, 788.0));
+    let on_the_go = rect(40.0, 70.0, 900.0, 600.0);
+    placements.record(
+        DisplaySetKey::of(&undocked),
+        SavedPlacement::capture(&undocked[0], on_the_go, on_the_go, WindowState::Normal),
+    );
+    placements.last = Some(DisplaySetKey::from("gone".to_owned()));
+    let elsewhere = [dell()];
+    let resolved = resolve(&placements, &elsewhere, NO_MIN).expect("the newest");
+    assert_eq!(resolved.matched, Matched::Main);
+    assert_eq!(
+        resolved.frame,
+        rect(1512.0 + 40.0, 25.0 + 32.0, 900.0, 600.0)
+    );
+
+    let docked_key = DisplaySetKey::of(&docked);
+    placements.sets.get_mut(&docked_key).expect("saved").used = u64::MAX;
+    let frame = rect(1612.0, 125.0, 1180.0, 788.0);
+    placements.record(
+        DisplaySetKey::of(&elsewhere),
+        SavedPlacement::capture(&elsewhere[0], frame, frame, WindowState::Normal),
+    );
+    let used: Vec<(String, u64)> = placements
+        .sets
+        .iter()
+        .map(|(key, p)| (key.as_str().to_owned(), p.used))
+        .collect();
+    let mut by_use = used.clone();
+    by_use.sort_by_key(|(_, used)| *used);
+    assert_eq!(
+        by_use
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>(),
+        [
+            DisplaySetKey::of(&undocked).as_str(),
+            docked_key.as_str(),
+            DisplaySetKey::of(&elsewhere).as_str()
+        ],
+        "{used:?}"
+    );
+    assert_eq!(by_use.last().map(|(_, used)| *used), Some(3));
+
+    let before = placements.clone();
+    let nan = rect(f64::NAN, 0.0, 800.0, 600.0);
+    placements.record(
+        DisplaySetKey::of(&undocked),
+        SavedPlacement::capture(&undocked[0], nan, on_the_go, WindowState::Normal),
+    );
+    assert_eq!(placements, before, "not recorded");
+    let odd = ScreenFacts {
+        scale: f64::NAN,
+        ..laptop()
+    };
+    let captured = SavedPlacement::capture(&odd, on_the_go, on_the_go, WindowState::Normal);
+    assert!((captured.display.scale - 1.0).abs() < f64::EPSILON);
 }
 
 /// The session file as a store's file holds it.
@@ -422,15 +540,43 @@ fn entries_load_one_by_one_and_unknown_fields_stay() {
     assert_eq!(file.order, ["main", "inspector"]);
 
     let written = serde_json::to_value(&file).expect("serializes");
-    for path in [
+    let kept = [
         "/spaces",
         "/windows/main/tabs",
         "/windows/main/placements/pinned",
         &format!("/windows/main/placements/sets/{key}/tiled"),
         &format!("/windows/main/placements/sets/{key}/display/hdr"),
-    ] {
+    ];
+    for path in &kept {
         assert_eq!(written.pointer(path), data.pointer(path), "{path}");
     }
+
+    // The window moves on the same display: its set's placement is
+    // recorded again, and keeps what this build does not know.
+    let mut file = file;
+    let screens = [laptop(), dell()];
+    let moved = rect(1700.0, 200.0, 1180.0, 788.0);
+    let main = file.window_mut("main");
+    main.placements.record(
+        DisplaySetKey::of(&screens),
+        SavedPlacement::capture(&screens[1], moved, moved, WindowState::Normal),
+    );
+    let written = serde_json::to_value(&file).expect("serializes");
+    for path in &kept {
+        assert_eq!(written.pointer(path), data.pointer(path), "{path}");
+    }
+    assert_eq!(file.order, ["main", "inspector"], "a known role added once");
+    file.window_mut("palette");
+    file.window_mut("palette");
+    assert_eq!(file.order, ["main", "inspector", "palette"]);
+
+    // A state this build does not know keeps the set, as a normal window.
+    let mut data = a_session();
+    data["windows"]["main"]["placements"]["sets"][&key]["state"] = json!("tiled_left");
+    let file: SessionFile = serde_json::from_value(data).expect("loads");
+    let main = file.window("main").expect("main");
+    let placement = main.placements.sets.values().next().expect("kept");
+    assert_eq!(placement.state, WindowState::Normal);
 }
 
 /// A launch that finds the last launch's marker sets that session aside
@@ -455,7 +601,16 @@ fn a_launch_that_died_while_restoring_starts_from_defaults() {
     assert_eq!(session.store.read(Clone::clone), SessionFile::default());
     assert!(file("session.json.bad").exists() && file("session.json.bak.bad").exists());
     let marker = session.marker.expect("this launch's marker");
-    assert!(file(MARKER).exists());
+    assert_eq!(fs::read(file(MARKER)).expect("marker"), b"defaults\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(file(MARKER))
+            .expect("marker")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     session.store.update(|f| f.window_mut("main").epoch = 4);
     assert_eq!(session.store.flush(Duration::from_secs(10)), Flushed::Saved);
@@ -470,6 +625,63 @@ fn a_launch_that_died_while_restoring_starts_from_defaults() {
         session.store.read(|f| f.window("main").map(|w| w.epoch)),
         Some(4)
     );
+    assert_eq!(fs::read(file(MARKER)).expect("marker"), b"restoring\n");
+    session.marker.expect("a marker").finish().expect("finish");
+}
+
+/// Two launches that die while restoring, one after the other: the session
+/// the first set aside stays set aside, since the second started from the
+/// defaults and its own state is removed, not set aside over it.
+#[test]
+fn two_launches_that_died_keep_the_session_set_aside() {
+    let dir = TempDir::new("twice");
+    fs::create_dir_all(dir.path()).expect("the folder");
+    let file = |name: &str| dir.path().join(name);
+    let original = session_json(&a_session());
+    fs::write(file("session.json"), &original).expect("plant");
+    fs::write(file(MARKER), b"restoring\n").expect("the last launch's marker");
+
+    let session = open(dir.path(), options()).expect("open");
+    assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
+    session.store.update(|f| f.window_mut("main").epoch = 9);
+    assert_eq!(session.store.flush(Duration::from_secs(10)), Flushed::Saved);
+    // This launch dies too: its marker stays.
+    drop(session);
+    assert!(file(MARKER).exists());
+
+    let session = open(dir.path(), options()).expect("open after two");
+    assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
+    assert_eq!(session.store.read(Clone::clone), SessionFile::default());
+    assert_eq!(fs::read(file("session.json.bad")).expect("kept"), original);
+    assert!(!file("session.json").exists());
+    session.marker.expect("a marker").finish().expect("finish");
+}
+
+/// A session that cannot be set aside is loaded and not used; a backup
+/// alone is set aside too.
+#[test]
+fn a_session_that_cannot_be_set_aside_is_not_used() {
+    let dir = TempDir::new("stuck");
+    fs::create_dir_all(dir.path().join("session.json.bad/in")).expect("a folder in the way");
+    let file = |name: &str| dir.path().join(name);
+    fs::write(file("session.json"), session_json(&a_session())).expect("plant");
+    fs::write(file(MARKER), b"").expect("the last launch's marker");
+    let session = open(dir.path(), options()).expect("open");
+    assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
+    assert_eq!(session.store.read(Clone::clone), SessionFile::default());
+    assert!(file("session.json").exists(), "the rename was refused");
+    session.marker.expect("a marker").finish().expect("finish");
+    drop(session.store);
+
+    let dir = TempDir::new("backup");
+    fs::create_dir_all(dir.path()).expect("the folder");
+    let file = |name: &str| dir.path().join(name);
+    fs::write(file("session.json.bak"), session_json(&a_session())).expect("plant");
+    fs::write(file(MARKER), b"").expect("the last launch's marker");
+    let session = open(dir.path(), options()).expect("open");
+    assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
+    assert_eq!(session.store.read(Clone::clone), SessionFile::default());
+    assert!(file("session.json.bak.bad").exists() && !file("session.json.bak").exists());
     session.marker.expect("a marker").finish().expect("finish");
 }
 

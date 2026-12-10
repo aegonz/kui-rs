@@ -8,7 +8,8 @@ use serde_json::{Map, Value};
 
 use crate::file::entries;
 
-/// A rectangle in points, y down.
+/// A rectangle in points, y down. Fields this build does not know are not
+/// kept at this level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f64,
@@ -18,6 +19,7 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// Its width and height.
     pub const fn size(self) -> Size {
         Size {
             w: self.w,
@@ -38,7 +40,8 @@ impl Rect {
     }
 }
 
-/// A size in points.
+/// A size in points. Fields this build does not know are not kept at this
+/// level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Size {
     pub w: f64,
@@ -51,8 +54,9 @@ pub struct Size {
 pub struct ScreenFacts {
     /// The display's UUID, when the system gives one.
     pub uuid: Option<String>,
-    /// The vendor and model numbers the display reports (0 when unknown).
+    /// The vendor number the display reports (0 when unknown).
     pub vendor: u32,
+    /// The model number the display reports (0 when unknown).
     pub model: u32,
     /// The serial number the display reports; 0 when it reports none.
     pub serial: u32,
@@ -69,12 +73,15 @@ pub struct ScreenFacts {
 
 impl ScreenFacts {
     /// What names the display in a set's key: its UUID, else its vendor,
-    /// model and serial, else its vendor, model and name.
+    /// model and serial, else its vendor, model and name, each form with
+    /// its own prefix so no two forms read alike.
     fn id(&self) -> String {
         match &self.uuid {
             Some(uuid) => format!("uuid:{uuid}"),
-            None if self.serial != 0 => format!("{}:{}:{}", self.vendor, self.model, self.serial),
-            None => format!("{}:{}:{}", self.vendor, self.model, self.name),
+            None if self.serial != 0 => {
+                format!("serial:{}:{}:{}", self.vendor, self.model, self.serial)
+            }
+            None => format!("name:{}:{}:{}", self.vendor, self.model, self.name),
         }
     }
 }
@@ -86,12 +93,14 @@ impl ScreenFacts {
 pub struct DisplaySetKey(String);
 
 impl DisplaySetKey {
+    /// The key of the displays `screens`, in any order.
     pub fn of(screens: &[ScreenFacts]) -> Self {
         let mut ids: Vec<String> = screens.iter().map(ScreenFacts::id).collect();
         ids.sort_unstable();
         Self(ids.join(" + "))
     }
 
+    /// The key as written in the session file.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -125,29 +134,61 @@ pub struct SavedDisplay {
 }
 
 impl From<&ScreenFacts> for SavedDisplay {
+    /// A scale that is not a finite positive number is saved as 1.
     fn from(screen: &ScreenFacts) -> Self {
+        let scale = if screen.scale.is_finite() && screen.scale > 0.0 {
+            screen.scale
+        } else {
+            1.0
+        };
         Self {
             uuid: screen.uuid.clone(),
             vendor: screen.vendor,
             model: screen.model,
             serial: screen.serial,
             name: screen.name.clone(),
-            scale: screen.scale,
+            scale,
             visible: screen.visible.size(),
             extra: Map::new(),
         }
     }
 }
 
+impl SavedDisplay {
+    /// Whether `other` names the same display.
+    fn same_display(&self, other: &Self) -> bool {
+        (&self.uuid, self.vendor, self.model, self.serial, &self.name)
+            == (
+                &other.uuid,
+                other.vendor,
+                other.model,
+                other.serial,
+                &other.name,
+            )
+    }
+}
+
 /// How a window was shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum WindowState {
+    /// At its frame.
     #[default]
     Normal,
+    /// Zoomed to fill its display, its frame kept to restore.
     Zoomed,
+    /// In its own full-screen Space.
     FullScreen,
+    /// Minimized to the Dock.
     Minimized,
+}
+
+/// A state this build does not know reads as [`WindowState::Normal`], so
+/// the placement keeps its frame.
+fn state_or_normal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WindowState, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 /// One window's placement on one display set.
@@ -161,7 +202,7 @@ pub struct SavedPlacement {
     /// The normal frame behind a zoom or full screen (the frame itself in
     /// the normal state), relative in the same way.
     pub restore: Rect,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "state_or_normal")]
     pub state: WindowState,
     /// Grows with each placement recorded for the window: the display set
     /// whose placement is oldest is the first dropped.
@@ -174,6 +215,8 @@ pub struct SavedPlacement {
 
 impl SavedPlacement {
     /// A window on `screen` with the global frames `frame` and `restore`.
+    /// [`Placements::record`] skips it if a frame or the visible frame is
+    /// not finite.
     pub fn capture(screen: &ScreenFacts, frame: Rect, restore: Rect, state: WindowState) -> Self {
         let (dx, dy) = (-screen.visible.x, -screen.visible.y);
         Self {
@@ -183,6 +226,30 @@ impl SavedPlacement {
             state,
             used: 0,
             extra: Map::new(),
+        }
+    }
+
+    /// Whether every number in it can be written and read back as one.
+    fn is_finite(&self) -> bool {
+        let visible = self.display.visible;
+        self.frame.is_finite()
+            && self.restore.is_finite()
+            && visible.w.is_finite()
+            && visible.h.is_finite()
+            && self.display.scale.is_finite()
+    }
+
+    /// Keeps the fields this build does not know from `old`, the placement
+    /// it replaces: all of the placement's, and its display's when it is
+    /// the same display.
+    fn keep_unknown(&mut self, old: Self) {
+        if self.display.same_display(&old.display) {
+            for (field, value) in old.display.extra {
+                self.display.extra.entry(field).or_insert(value);
+            }
+        }
+        for (field, value) in old.extra {
+            self.extra.entry(field).or_insert(value);
         }
     }
 }
@@ -205,14 +272,18 @@ impl Placements {
 
     /// Records `placement` for the display set `key` as the newest; past
     /// [`Self::MAX_SETS`] sets, the one whose placement is oldest is
-    /// dropped.
+    /// dropped. The fields this build does not know of the placement it
+    /// replaces are kept. A placement with a number that is not finite is
+    /// not recorded: it could not be read back.
     pub fn record(&mut self, key: DisplaySetKey, mut placement: SavedPlacement) {
-        placement.used = self
-            .sets
-            .values()
-            .map(|p| p.used)
-            .max()
-            .map_or(1, |u| u + 1);
+        if !placement.is_finite() {
+            return;
+        }
+        let newest = self.sets.values().map(|p| p.used).max().unwrap_or(0);
+        placement.used = newest.checked_add(1).unwrap_or_else(|| self.renumber() + 1);
+        if let Some(old) = self.sets.remove(&key) {
+            placement.keep_unknown(old);
+        }
         self.sets.insert(key.clone(), placement);
         while self.sets.len() > Self::MAX_SETS {
             let oldest = self
@@ -229,8 +300,19 @@ impl Placements {
         self.last = Some(key);
     }
 
+    /// Numbers the placements 1 to n, oldest first (an edited file can
+    /// leave no room above the newest); returns n.
+    fn renumber(&mut self) -> u64 {
+        let mut placements: Vec<&mut SavedPlacement> = self.sets.values_mut().collect();
+        placements.sort_by_key(|p| p.used);
+        for (used, placement) in (1..).zip(placements) {
+            placement.used = used;
+        }
+        self.sets.len() as u64
+    }
+
     /// The placement for the display set `key`: the one saved for it, else
-    /// the newest.
+    /// the one [`Self::last`] names, else the newest.
     pub fn for_set(&self, key: &DisplaySetKey) -> Option<&SavedPlacement> {
         self.sets
             .get(key)
@@ -260,26 +342,34 @@ impl<'de> Deserialize<'de> for Placements {
 
 /// How the saved display was found among the connected ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Matched {
     /// The same UUID.
     Uuid,
-    /// The same vendor, model and non-zero serial.
+    /// The one connected display of the same vendor, model and non-zero
+    /// serial.
     Serial,
     /// The one connected display of the same vendor and model.
     Model,
     /// The one connected display of the same name.
     Name,
-    /// None matched: the main display.
+    /// None matched: the main display (the first listed when none is
+    /// flagged main).
     Main,
 }
 
 /// Where a window opens: on `screens[screen]`, at global frames.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Resolved {
+    /// The index in the `screens` given to [`resolve`].
     pub screen: usize,
+    /// The outer frame, in global points.
     pub frame: Rect,
+    /// The normal frame behind a zoom or full screen, in global points.
     pub restore: Rect,
+    /// The state the window was in.
     pub state: WindowState,
+    /// How its display was found.
     pub matched: Matched,
 }
 
@@ -293,15 +383,19 @@ const REACH: f64 = 40.0;
 /// Where a window of the role opens on `screens`, from its placement for
 /// that display set (else its newest), or `None` when it has none.
 ///
-/// Its display is the connected one with the same UUID; else the same
-/// vendor, model and non-zero serial; else the one display of the same
-/// vendor and model, or of the same name; else the main display. Never an
-/// index, and never the system's display number. On a display matched by
-/// one of the first three rules whose visible frame kept its size, the
-/// frame is restored as saved, only moved to keep its title bar reachable
-/// (a window parked partly off an edge stays there). Otherwise it is
-/// clamped inside the visible frame and shrunk to fit, never below
-/// `min_size`. A changed scale keeps the frame in points.
+/// Its display is the connected one with the same UUID; else the one
+/// display of the same vendor, model and non-zero serial; else the one of
+/// the same vendor and model, or of the same name; else the main display.
+/// Never an index, and never the system's display number. On a display
+/// matched by one of the first three rules whose visible frame kept its
+/// size, a frame that fits that visible frame is restored as saved, only
+/// grown to `min_size` and moved to keep its title bar reachable: on the
+/// display, below the visible frame's top and at least 40 points of it
+/// across (a window parked partly off a side or the bottom stays there).
+/// Otherwise, and for a frame larger than the visible frame (one that
+/// spanned two displays, or an edited file's), it is clamped inside the
+/// visible frame and shrunk to fit, never below `min_size`. A changed
+/// scale keeps the frame in points.
 pub fn resolve(
     placements: &Placements,
     screens: &[ScreenFacts],
@@ -317,7 +411,7 @@ pub fn resolve(
         && saved.display.visible == visible.size();
     let place = |frame: Rect| {
         let frame = if exact && fits(frame, visible.size()) {
-            constrain(frame, visible.size())
+            constrain(frame, visible.size(), min_size)
         } else {
             clamp(frame, visible.size(), min_size)
         };
@@ -333,7 +427,6 @@ pub fn resolve(
 }
 
 fn match_display(saved: &SavedDisplay, screens: &[ScreenFacts]) -> (usize, Matched) {
-    let found = |rule: &dyn Fn(&ScreenFacts) -> bool| screens.iter().position(rule);
     let unique = |rule: &dyn Fn(&ScreenFacts) -> bool| {
         let mut matching = screens.iter().enumerate().filter(|(_, s)| rule(s));
         match (matching.next(), matching.next()) {
@@ -342,13 +435,13 @@ fn match_display(saved: &SavedDisplay, screens: &[ScreenFacts]) -> (usize, Match
         }
     };
     if let Some(uuid) = &saved.uuid
-        && let Some(i) = found(&|s| s.uuid.as_ref() == Some(uuid))
+        && let Some(i) = unique(&|s| s.uuid.as_ref() == Some(uuid))
     {
         return (i, Matched::Uuid);
     }
     if saved.serial != 0
         && let Some(i) =
-            found(&|s| (s.vendor, s.model, s.serial) == (saved.vendor, saved.model, saved.serial))
+            unique(&|s| (s.vendor, s.model, s.serial) == (saved.vendor, saved.model, saved.serial))
     {
         return (i, Matched::Serial);
     }
@@ -372,12 +465,14 @@ fn fits(frame: Rect, area: Size) -> bool {
     frame.is_finite() && frame.w > 0.0 && frame.h > 0.0 && frame.w <= area.w && frame.h <= area.h
 }
 
-/// `frame`, moved only as far as keeps its title bar reachable on `area`.
-fn constrain(frame: Rect, area: Size) -> Rect {
-    let left = REACH - frame.w;
+/// `frame`, grown to `min`, then moved only as far as keeps its title bar
+/// reachable on `area`.
+fn constrain(frame: Rect, area: Size, min: Size) -> Rect {
+    let (w, h) = (frame.w.max(min.w), frame.h.max(min.h));
+    let left = REACH - w;
     let x = frame.x.clamp(left, (area.w - REACH).max(left));
     let y = frame.y.clamp(0.0, (area.h - TITLE_BAR).max(0.0));
-    Rect { x, y, ..frame }
+    Rect { x, y, w, h }
 }
 
 /// `frame` inside `area`: shrunk to fit, never below `min`, then moved in.
