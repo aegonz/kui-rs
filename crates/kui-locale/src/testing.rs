@@ -1,18 +1,19 @@
-//! Captured fixtures (feature `testing`): eleven locales' raw facts, the
-//! OS's own output for the sample set (the goldens) and its answers to the
-//! capture's questions (the probes), checked in as text so the formats
-//! derived from raw facts are checked against the OS on any platform.
+//! Captured fixtures (feature `testing`), checked in as text so that the
+//! formats derived from raw facts are checked against the OS anywhere.
 //!
-//! kui-host's `locale_capture` example writes them on macOS with
+//! Each of the eleven holds a locale's raw facts, the OS's own output for
+//! the sample set (the goldens) and its answers to the capture's questions
+//! (the probes). kui-host's `locale_capture` example writes them on macOS with
 //! [`Fixture::to_text`]; [`fixture`] reads one back.
 //!
 //! **The text format.** `key = value` lines (`key =` for an empty value),
-//! `#` comment lines, one key once. A list's items are joined by `|`. Escaped as `\u{hex}`, in every
-//! value: a backslash, a `|`, a control character, every space but U+0020,
-//! the invisible format characters (bidi marks, joiners, the soft hyphen)
-//! and a U+0020 at either end of an item, so what a value holds is what the
-//! line shows. An empty list and a list of one empty item are both an empty
-//! value, read as an empty list: no list of the OS's is either.
+//! `#` comment lines, one key once. A list's items are joined by `|`.
+//! Escaped as `\u{hex}`, in every value: a backslash, a `|`, a control
+//! character, every space but U+0020, the invisible format characters (bidi
+//! marks, joiners, the soft hyphen) and a U+0020 at either end of an item,
+//! so what a value holds is what the line shows. An empty list and a list
+//! of one empty item are both an empty value, read as an empty list: no
+//! list of the OS's is either.
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
@@ -640,11 +641,12 @@ mod tests {
 
     /// Every checked-in fixture reads, names its own identifier, and holds
     /// what every later reader of it needs: each style, the currencies, every
-    /// pattern of the sample set, the name lists and each golden.
+    /// pattern of the sample set, the name lists and each golden. Its text is
+    /// the writer's own, byte for byte: a change to the format is a recapture.
     #[test]
     fn the_checked_in_fixtures_read_whole() {
         use crate::samples;
-        for id in FIXTURE_IDS {
+        for (id, text) in FIXTURE_IDS.into_iter().zip(TEXTS) {
             let f = fixture(id);
             let raw = &f.raw;
             assert_eq!(raw.id, id);
@@ -693,8 +695,7 @@ mod tests {
                 + dates * samples::DATES.len();
             assert_eq!(f.goldens.len(), want, "{id}");
             assert!(f.goldens.values().all(|v| !v.is_empty()), "{id}");
-            // Written by `to_text`: it reads back to the same text.
-            assert_eq!(Fixture::parse(&f.to_text()).as_ref(), Ok(&f), "{id}");
+            assert!(f.to_text() == text, "{id}: not the writer's text");
         }
     }
 }
