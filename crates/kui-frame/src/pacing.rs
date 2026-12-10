@@ -2081,11 +2081,13 @@ impl Pacer {
 
     /// The plan of a plain frame (no present deadline) deciding at
     /// `now_ns`: the one held, or one made now, with a skip or rise check
-    /// due solved in as [`Self::present_plan_of`] solves them
-    /// ([`Self::plain_moved`], F-508). No write but `plan_at`'s, and the
-    /// reserve's warm schedule when a held plan whose check went is led
-    /// again ([`Self::off_ceiling`]): a skip's, probe's and check's are
-    /// taken when the frame starts
+    /// due, and a recheck's deep lead (F-780 (d)), solved in as
+    /// [`Self::present_plan_of`] solves them ([`Self::plain_moved`],
+    /// F-508). No write but `plan_at`'s, and the reserve's warm schedule
+    /// when a held plan whose check went, or one led deep whose recheck
+    /// went (its verdict came, or it was dropped), is led again
+    /// ([`Self::off_ceiling`]): a skip's, probe's and check's are taken,
+    /// and a recheck's frame counted, when the frame starts
     /// ([`Self::take_due`]), so a plan a present deadline drops, or a late
     /// wake plans again, leaves them due (F-509).
     #[inline]
@@ -2102,7 +2104,8 @@ impl Pacer {
     }
 
     /// A plain frame woken past its start's tolerance, planned again from
-    /// the wake (rule 1), with a skip or check due solved in.
+    /// the wake (rule 1), with a skip or check due, and a recheck's deep
+    /// lead, solved in.
     #[inline]
     fn plain_replan(&mut self, now_ns: u64, work_ns: u64) -> Plan {
         self.counts.replans += 1;
@@ -2348,7 +2351,9 @@ impl Pacer {
     }
 
     /// `plan`, made at the ceiling for a check that was dropped before it
-    /// started, led again as [`Self::plan_at`] leads a frame, on its target.
+    /// started, or led deep for a recheck whose verdict came or that was
+    /// dropped before it started (F-780 (d)), led again as
+    /// [`Self::plan_at`] leads a frame, on its target.
     fn off_ceiling(&mut self, mut plan: Plan, work_ns: u64) -> Plan {
         let (m, lead) = self.lead(plan.after_idle && self.plan_kind != PacePlan::Call);
         plan.call_ns = add_signed(plan.target_ns, -m);
