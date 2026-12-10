@@ -80,6 +80,10 @@
 //! change unsaved, the save thread saves it at once and then frees the
 //! store's name; the drop itself does no file work.
 //!
+//! A process calls [`flush_all`] before it exits (KUI's app layer does, at
+//! every end of a run): the save thread is never joined, so a change still
+//! unsaved when `main` returns, a dropped store's included, is lost.
+//!
 //! # One writer
 //!
 //! The first store opened in a folder takes an exclusive lock on the
@@ -92,8 +96,12 @@
 //! files under names of its own process's, so a second unguarded writer
 //! never removes or renames a file it is still writing. Before each save a
 //! writer checks that the lock file is still the one it locked; one removed
-//! or replaced is locked again ([`SaveError::LockLost`] if another instance
-//! took it). Within one process a name opens once per folder at a time
+//! or replaced is locked again. If another instance took it, the folder is
+//! that instance's for the rest of the run: no store writes there again
+//! ([`SaveError::LockLost`]), and later opens there are read-only. A
+//! read-only store's changes are never saved, and its flush, and every
+//! [`flush_all`], says so ([`SaveError::ReadOnly`]) once it was changed.
+//! Within one process a name opens once per folder at a time
 //! ([`OpenError::AlreadyOpen`]).
 //!
 //! The folder is made with mode 0700 when it does not exist, and every file
@@ -102,7 +110,8 @@
 //! system keychain, never in a store.
 //!
 //! The crate prints and logs nothing: [`Opened`], [`Store::access`] and
-//! [`Store::last_error`] carry what an app may want to report. Its one
+//! [`Store::last_error`] carry what an app may want to report (KUI's app
+//! layer warns of a read-only store, from [`Store::access`], at open). Its one
 //! direct system call is the ordering sync, and a plain `fsync` where a
 //! volume refuses `F_FULLFSYNC` (Apple targets only).
 
@@ -128,6 +137,8 @@ use std::fmt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+#[doc(hidden)]
+pub use saver::save_thread_passes;
 pub use saver::{flush_all, save_all_soon, set_thread_hook};
 
 /// Runs `f`, catching a panic. The panic's payload is forgotten, not

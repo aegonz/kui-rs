@@ -3,6 +3,7 @@
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::SaveError;
@@ -16,7 +17,8 @@ pub(crate) const LOCK_FILE: &str = ".kui-persist.lock";
 pub(crate) enum Lock {
     /// This process holds the lock.
     Held,
-    /// Another holder has it: a second instance of the program.
+    /// Another holder has it: a second instance of the program (also once
+    /// this process lost the lock to one, for the rest of the run).
     Taken,
     /// The lock could not be taken for another reason (a volume with no
     /// file locks): the folder is written unguarded.
@@ -30,6 +32,9 @@ struct Folder {
     file: Option<Arc<File>>,
     /// The lock file's identity when this process took its lock.
     id: Option<FileId>,
+    /// Set, for good, when another instance took a replaced lock file:
+    /// every store of the folder reads it before a save.
+    lost: Arc<AtomicBool>,
     names: Vec<&'static str>,
 }
 
@@ -43,6 +48,15 @@ fn folders() -> MutexGuard<'static, Vec<Folder>> {
 pub(crate) struct Registration {
     folder: PathBuf,
     name: &'static str,
+    lost: Arc<AtomicBool>,
+}
+
+impl Registration {
+    /// The folder's "lock lost" flag, which a save reads without the
+    /// registry's lock.
+    pub(crate) fn lock_lost(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.lost)
+    }
 }
 
 impl Drop for Registration {
@@ -75,6 +89,7 @@ pub(crate) fn register(
                 lock,
                 file,
                 id,
+                lost: Arc::new(AtomicBool::new(false)),
                 names: Vec::new(),
             });
             folders.len() - 1
@@ -96,6 +111,7 @@ pub(crate) fn register(
         Registration {
             folder: entry.path.clone(),
             name,
+            lost: Arc::clone(&entry.lost),
         },
         lock,
         entry.path.clone(),
@@ -152,9 +168,10 @@ fn find(
 /// Checks, before a save, that the folder's lock still guards it: that the
 /// file at the lock file's name is the one this process locked. A lock file
 /// removed or replaced (a cleaner, or the folder made anew) is locked again;
-/// if another instance holds the new one, [`SaveError::LockLost`]. The file
-/// system is asked outside the registry's lock, which opens and closes on
-/// other threads take.
+/// if another instance holds the new one, [`SaveError::LockLost`], for the
+/// rest of the run (that instance may write the folder's files, and none
+/// is read again). The file system is asked outside the registry's lock,
+/// which opens and closes on other threads take.
 pub(crate) fn check_lock(folder: &Path) -> Result<(), SaveError> {
     let (path, held, file) = {
         let folders = folders();
@@ -162,6 +179,7 @@ pub(crate) fn check_lock(folder: &Path) -> Result<(), SaveError> {
             Some(entry) if entry.lock == Lock::Held => {
                 (entry.path.join(LOCK_FILE), entry.id, entry.file.clone())
             }
+            Some(entry) if entry.lost.load(Ordering::Acquire) => return Err(SaveError::LockLost),
             _ => return Ok(()),
         }
     };
@@ -172,6 +190,8 @@ pub(crate) fn check_lock(folder: &Path) -> Result<(), SaveError> {
     // this process's own fresh lock as another instance's.
     let mut folders = folders();
     match folders.iter_mut().find(|f| f.path == folder) {
+        // Lost meanwhile (an open found it so): never locked again.
+        Some(entry) if entry.lost.load(Ordering::Acquire) => Err(SaveError::LockLost),
         Some(entry) if entry.id == held => {
             let taken = take_lock(&path);
             install(entry, taken)
@@ -217,7 +237,8 @@ fn still_ours(path: &Path, held: Option<FileId>, file: Option<&File>) -> bool {
     }
 }
 
-/// Puts a lock taken again in the folder's place.
+/// Puts a lock taken again in the folder's place. One another instance
+/// holds is lost for good: the folder is that instance's from now on.
 fn install(
     entry: &mut Folder,
     taken: (Lock, Option<(File, Option<FileId>)>),
@@ -228,7 +249,11 @@ fn install(
             entry.id = id;
             Ok(())
         }
-        (Lock::Taken, _) => Err(SaveError::LockLost),
+        (Lock::Taken, _) => {
+            entry.lock = Lock::Taken;
+            entry.lost.store(true, Ordering::Release);
+            Err(SaveError::LockLost)
+        }
         (Lock::Failed(kind), _) => Err(SaveError::Io(kind)),
         // `take_lock` gives `Held` only with its file.
         (Lock::Held, None) => Err(SaveError::Io(io::ErrorKind::Other)),

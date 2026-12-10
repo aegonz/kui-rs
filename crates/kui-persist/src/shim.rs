@@ -6,9 +6,9 @@
 use std::io;
 use std::panic;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::fs::Op;
 
@@ -44,6 +44,73 @@ pub(crate) enum Fault {
     /// The process "dies" here: a panic carrying [`CrashPoint`], before
     /// the call, with no clean-up after it.
     Crash,
+    /// The call waits at the gate until the test opens it, then is made.
+    Hold(&'static Gate),
+}
+
+/// Where a [`Fault::Hold`] call waits: the test sees it arrive, then lets
+/// it go. One use.
+#[derive(Debug)]
+pub(crate) struct Gate {
+    /// Whether a call arrived, and whether the gate is open.
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: Mutex::new((false, false)),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, (bool, bool)> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hold(&self) {
+        let mut state = self.state();
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Whether a call arrived within `limit`.
+    pub(crate) fn arrived(&self, limit: Duration) -> bool {
+        let state = self.state();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, limit, |state| !state.0)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.0
+    }
+
+    /// Lets the held call go, and any later one.
+    pub(crate) fn open(&self) {
+        self.state().1 = true;
+        self.changed.notify_all();
+    }
+
+    /// Opens the gate when dropped, so a test that fails part way never
+    /// leaves the save thread held for the tests after it.
+    pub(crate) fn opened_on_drop(&'static self) -> Opens {
+        Opens(self)
+    }
+}
+
+/// Opens its gate when dropped.
+pub(crate) struct Opens(&'static Gate);
+
+impl Drop for Opens {
+    fn drop(&mut self) {
+        self.0.open();
+    }
 }
 
 /// The payload of a crash point's panic.
@@ -135,6 +202,10 @@ pub(crate) fn enter(op: Op, path: &Path, to: Option<&Path>) -> io::Result<bool> 
     match fault {
         Some(Fault::Error(code)) => Err(io::Error::from_raw_os_error(code)),
         Some(Fault::Crash) => panic::panic_any(CrashPoint),
+        Some(Fault::Hold(gate)) => {
+            gate.hold();
+            Ok(skip_sync)
+        }
         None => Ok(skip_sync),
     }
 }

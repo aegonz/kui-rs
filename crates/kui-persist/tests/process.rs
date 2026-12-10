@@ -1,14 +1,19 @@
 //! The process-wide calls, in a process of their own: the save thread's
-//! hook, `flush_all` (its bound included) and `save_all_soon`. One test,
-//! in steps, since every step sees every store in the process.
+//! hook, `flush_all` (its bound and its failures included),
+//! `save_all_soon`, the thread's backoff and its idle cost. One test, in
+//! steps, since every step sees every store in the process.
 
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kui_persist::{
-    Durability, Flushed, Persisted, Store, StoreOptions, flush_all, save_all_soon, set_thread_hook,
+    Access, Durability, Flushed, Persisted, Pull, ReadOnly, SaveError, Store, StoreOptions,
+    flush_all, save_all_soon, save_thread_passes, set_thread_hook,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +37,30 @@ impl Persisted for View {
     const VERSION: u32 = 1;
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Pulled {
+    pulls: u32,
+}
+
+impl Persisted for Pulled {
+    const NAME: &'static str = "pulled";
+    const VERSION: u32 = 1;
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Ratio {
+    value: f64,
+}
+
+impl Persisted for Ratio {
+    const NAME: &'static str = "ratio";
+    const VERSION: u32 = 1;
+}
+
 static HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// What the pull's nested flushes answered, and how long they took.
+static NESTED: Mutex<Option<(Flushed, Flushed, Duration)>> = Mutex::new(None);
 
 /// Records that it ran on the save thread, then panics: a hook that panics
 /// must not take the thread's saves with it.
@@ -55,6 +83,21 @@ impl Drop for Folder {
 fn data(dir: &Path, name: &str) -> serde_json::Value {
     let bytes = std::fs::read(dir.join(format!("{name}.json"))).expect("the file");
     serde_json::from_slice::<serde_json::Value>(&bytes).expect("JSON")["data"].clone()
+}
+
+fn set_mode(dir: &Path, mode: u32) {
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("set the mode");
+}
+
+/// Whether a folder's mode stops this process writing in it (not as root).
+fn modes_enforced(dir: &Path) -> bool {
+    let probe = dir.join("mode-probe");
+    std::fs::create_dir_all(&probe).expect("make the probe");
+    set_mode(&probe, 0o500);
+    let refused = File::create(probe.join("file")).is_err();
+    set_mode(&probe, 0o700);
+    let _ = std::fs::remove_dir_all(&probe);
+    refused
 }
 
 fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -172,4 +215,186 @@ fn flush_all_save_all_soon_and_the_thread_hook() {
     assert_eq!(data(dir, "settings")["size"], 15);
     // A bound too long to add to now waits with none, and does not panic.
     assert_eq!(flush_all(Duration::MAX), Flushed::Clean);
+
+    soon_reaches_only_the_held_store(dir, &settings, &view);
+    a_flush_on_the_save_thread_returns_at_once(dir, &view, manual);
+    flush_all_reports_failures(dir, settings, manual);
+    idle_costs_nothing();
+    a_changed_read_only_store_is_never_clean(dir, manual);
+}
+
+fn soon_reaches_only_the_held_store(dir: &Path, settings: &Store<Settings>, view: &Store<View>) {
+    // save_all_soon reaches a store whose value another thread holds once
+    // it lets go, and only that store: another store's next change keeps
+    // its quiet period. Meanwhile the thread backs off up to the held
+    // store's ceiling (here an hour), not every few milliseconds.
+    settings.set(Settings { size: 19 });
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let writer = settings.clone();
+    let held = thread::spawn(move || {
+        writer.update(|s| {
+            s.size = 20;
+            entered_tx.send(()).expect("say the value is held");
+            release_rx.recv().expect("the release");
+        });
+    });
+    entered.recv().expect("the writer holds the value");
+    view.set(View { scroll: 50 });
+    save_all_soon();
+    assert!(
+        wait_until(Duration::from_secs(3), || data(dir, "view")["scroll"] == 50),
+        "save_all_soon did not save the free store"
+    );
+    view.set(View { scroll: 51 });
+    let before = save_thread_passes();
+    thread::sleep(Duration::from_millis(1500));
+    let passes = save_thread_passes() - before;
+    assert_eq!(
+        data(dir, "view")["scroll"],
+        50,
+        "save_all_soon, carried for a held store, saved another store's next change at once"
+    );
+    assert!(
+        passes <= 16,
+        "{passes} passes in 1.5 s while one store's value was held"
+    );
+    release.send(()).expect("release the writer");
+    held.join().expect("the writer");
+    assert!(
+        wait_until(Duration::from_secs(5), || data(dir, "settings")["size"]
+            == 20),
+        "save_all_soon never reached the store that was held"
+    );
+}
+
+fn a_flush_on_the_save_thread_returns_at_once(
+    dir: &Path,
+    view: &Store<View>,
+    manual: StoreOptions,
+) {
+    // A flush called on the save thread (here from a pull) returns at once:
+    // the thread cannot wait for its own pass.
+    view.set(View { scroll: 52 });
+    let other = view.clone();
+    let pull: Pull<Pulled> = Box::new(move |p| {
+        let start = Instant::now();
+        let all = flush_all(Duration::from_secs(3));
+        let one = other.flush(Duration::from_secs(3));
+        *NESTED.lock().expect("the record") = Some((all, one, start.elapsed()));
+        p.pulls += 1;
+    });
+    let (pulled, _) = Store::<Pulled>::open_with_pull(dir, manual, pull).expect("open pulled");
+    pulled.touch();
+    assert_eq!(flush_all(Duration::from_secs(20)), Flushed::Saved);
+    let (all, one, took) = NESTED
+        .lock()
+        .expect("the record")
+        .take()
+        .expect("the pull ran");
+    assert_eq!(all, Flushed::TimedOut);
+    assert_eq!(one, Flushed::TimedOut);
+    assert!(
+        took < Duration::from_secs(1),
+        "a flush on the save thread waited {took:?}"
+    );
+    drop(pulled);
+}
+
+fn flush_all_reports_failures(dir: &Path, settings: Store<Settings>, manual: StoreOptions) {
+    // flush_all's failures: a value that would not load back is refused,
+    // and stays refused (no save is tried for it again), so every flush_all
+    // until it changes says so; then a save the folder refuses; then a
+    // change given up when its dropped store's name is opened again
+    // (reported once).
+    let (ratio, _) = Store::<Ratio>::open(dir, manual).expect("open ratio");
+    ratio.set(Ratio { value: f64::NAN });
+    let refused = Flushed::Failed(SaveError::WouldNotLoad);
+    assert_eq!(flush_all(Duration::from_secs(10)), refused);
+    assert_eq!(
+        flush_all(Duration::from_secs(10)),
+        refused,
+        "the refusal was forgotten"
+    );
+    ratio.set(Ratio { value: 0.5 });
+    assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Saved);
+    drop(ratio);
+    if modes_enforced(dir) {
+        set_mode(dir, 0o500);
+        settings.set(Settings { size: 21 });
+        let refused = flush_all(Duration::from_secs(10));
+        set_mode(dir, 0o700);
+        assert_eq!(
+            refused,
+            Flushed::Failed(SaveError::Io(std::io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Saved);
+        assert_eq!(data(dir, "settings")["size"], 21);
+
+        set_mode(dir, 0o500);
+        settings.set(Settings { size: 22 });
+        drop(settings);
+        let (settings, _) = Store::<Settings>::open(dir, manual).expect("open settings again");
+        let lost = flush_all(Duration::from_secs(10));
+        set_mode(dir, 0o700);
+        assert_eq!(settings.read(Clone::clone), Settings { size: 21 });
+        assert_eq!(
+            lost,
+            Flushed::Failed(SaveError::Io(std::io::ErrorKind::PermissionDenied)),
+            "the change given up was not reported"
+        );
+        assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Clean);
+        assert_eq!(data(dir, "settings")["size"], 21);
+    } else {
+        eprintln!("skipped flush_all's failures: folder modes are not enforced here (root?)");
+    }
+}
+
+fn idle_costs_nothing() {
+    // Idle costs nothing: with every store saved, the thread is parked with
+    // no timeout.
+    let flushed = flush_all(Duration::from_secs(10));
+    assert!(
+        matches!(flushed, Flushed::Saved | Flushed::Clean),
+        "{flushed:?}"
+    );
+    thread::sleep(Duration::from_millis(200));
+    let before = save_thread_passes();
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        save_thread_passes() - before,
+        0,
+        "the save thread woke while every store was idle"
+    );
+}
+
+fn a_changed_read_only_store_is_never_clean(dir: &Path, manual: StoreOptions) {
+    // A read-only store (another instance holds its folder) never has its
+    // changes called saved: once one is changed, its flush and every
+    // flush_all say so, for the rest of the run. Last, since it stays.
+    let second = Folder(dir.join("second"));
+    std::fs::create_dir_all(&second.0).expect("make the folder");
+    let other_instance = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(second.0.join(".kui-persist.lock"))
+        .expect("the lock file");
+    other_instance
+        .try_lock()
+        .expect("take the lock as another instance");
+    let (read_only, _) = Store::<Settings>::open(&second.0, manual).expect("open read-only");
+    assert_eq!(
+        read_only.access(),
+        Access::ReadOnly(ReadOnly::OtherInstance)
+    );
+    assert_eq!(flush_all(Duration::from_secs(1)), Flushed::Clean);
+    read_only.set(Settings { size: 30 });
+    let unsaved = Flushed::Failed(SaveError::ReadOnly(ReadOnly::OtherInstance));
+    assert_eq!(read_only.flush(Duration::from_secs(1)), unsaved);
+    assert_eq!(flush_all(Duration::from_secs(1)), unsaved);
+    drop(read_only);
+    assert_eq!(flush_all(Duration::from_secs(1)), unsaved, "forgotten");
+    drop(other_instance);
 }

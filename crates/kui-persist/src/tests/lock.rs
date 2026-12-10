@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 use std::thread;
 
-use super::{Layout, Prefs, TempDir, bytes, eventually, open, plant, prefs, save, wrote};
+use super::{Layout, Prefs, TempDir, bytes, open, plant, prefs, save, wrote};
 use crate::fs::Op;
 use crate::registry::{Lock, lock_outcome};
 use crate::shim::{Fault, Faults, Recorder};
-use crate::{Access, OpenError, Opened, ReadOnly, SaveError, Store, StoreOptions, Why};
+use crate::{Access, Flushed, OpenError, Opened, ReadOnly, SaveError, Store, StoreOptions, Why};
 
 /// Holds the folder's lock the way another process would: its own open
 /// file description, locked (flock locks belong to the description, so a
@@ -55,7 +55,9 @@ fn a_writer_keeps_the_folder_lock() {
 
 /// With another instance holding the folder, a store loads but
 /// saves nothing, says so, and renames nothing (a bad file stays for the
-/// writer to handle). The control: the same open in a free folder writes.
+/// writer to handle). Its flush answers Clean until it is changed, and
+/// then, for good, that its changes are not saved. The control: the same
+/// open in a free folder writes.
 #[test]
 fn second_instance_read_only() {
     let dir = TempDir::new("second");
@@ -65,11 +67,25 @@ fn second_instance_read_only() {
     assert_eq!(opened, Opened::Defaulted(Why::Missing));
     assert_eq!(store.access(), Access::ReadOnly(ReadOnly::OtherInstance));
     assert!(store.is_read_only());
+    let second = std::time::Duration::from_secs(1);
+    assert_eq!(store.flush(second), Flushed::Clean);
     save_refused(&store);
     assert!(!dir.file("prefs.json").exists());
+    let unsaved = Flushed::Failed(SaveError::ReadOnly(ReadOnly::OtherInstance));
+    assert_eq!(
+        store.flush(second),
+        unsaved,
+        "a read-only store's change was called saved"
+    );
+    assert_eq!(store.flush(second), unsaved);
     let (layout, opened) = open::<Layout>(&dir);
     assert_eq!(opened, Opened::Defaulted(Why::Corrupt));
     assert!(layout.is_read_only());
+    assert_eq!(
+        layout.flush(second),
+        Flushed::Clean,
+        "another read-only store, unchanged"
+    );
     assert!(
         dir.file("layout.json").exists(),
         "a second instance renamed a file"
@@ -154,14 +170,22 @@ fn lock_answers_by_kind() {
 
 /// A lock file removed while a writer runs is made and locked again at its
 /// next save, so the folder stays guarded. One a second instance made and
-/// holds stops the writer's saves ([`SaveError::LockLost`]) without
-/// touching the file, and a store opened there then is read-only; once that
-/// instance lets go, the next save locks it and writes.
+/// holds stops every save in the folder for the rest of the run
+/// ([`SaveError::LockLost`]): the store that found it, and another whose
+/// value equals its file's, touch no file; a store opened there then is
+/// read-only; and after that instance lets go, nothing is written still
+/// (it may have written the folder's files meanwhile), and a flush says so.
 #[test]
 fn a_replaced_lock_file_is_locked_again() {
     let dir = TempDir::new("relock");
     let (store, _) = open::<Prefs>(&dir);
     save(&store, prefs("dark", 12));
+    let (layout, _) = open::<Layout>(&dir);
+    let sized = Layout {
+        font_size: 13,
+        columns: vec![120],
+    };
+    save(&layout, sized.clone());
     fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
     save(&store, prefs("dark", 13));
     let other = File::open(dir.file(".kui-persist.lock")).expect("the lock file made again");
@@ -178,19 +202,29 @@ fn a_replaced_lock_file_is_locked_again() {
     assert!(store.save_now().is_err(), "saved beside another instance");
     assert_eq!(store.last_error(), Some(SaveError::LockLost));
     assert_eq!(bytes(&dir, "prefs.json"), before);
-    let (layout, _) = open::<Layout>(&dir);
-    assert_eq!(layout.access(), Access::ReadOnly(ReadOnly::OtherInstance));
-    drop(layout);
-    drop(held);
-    // A child process this test binary forks meanwhile (the kill test's)
-    // shares the released lock's file description until it starts, so
-    // the lock may outlive the drop by a moment.
+    // Equal to its file, so a save would write nothing: still refused, not
+    // called saved.
+    layout.set(sized);
     assert!(
-        eventually(|| store.save_now().is_ok()),
-        "the lock was not taken again once let go"
+        layout.save_now().is_err(),
+        "a store saved after the lock was lost"
     );
-    assert_eq!(store.last_error(), None);
-    assert_eq!(super::saved_size(&dir), Some(17));
+    assert_eq!(layout.last_error(), Some(SaveError::LockLost));
+    let (later, _) = open::<super::NotClone>(&dir);
+    assert_eq!(later.access(), Access::ReadOnly(ReadOnly::OtherInstance));
+    drop(later);
+    drop(held);
+    store.set(prefs("dusk", 18));
+    assert!(
+        store.save_now().is_err(),
+        "saved once the other instance let go"
+    );
+    assert_eq!(store.last_error(), Some(SaveError::LockLost));
+    assert_eq!(
+        store.flush(std::time::Duration::from_secs(1)),
+        Flushed::Failed(SaveError::LockLost)
+    );
+    assert_eq!(bytes(&dir, "prefs.json"), before);
 }
 
 /// The lock file's identity is read before each save that writes, and

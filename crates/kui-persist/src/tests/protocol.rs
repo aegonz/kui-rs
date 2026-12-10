@@ -12,10 +12,12 @@ use super::{
     wrote,
 };
 use crate::fs::Op;
-use crate::saver::{self, Due, Mode, Outcome};
-use crate::shim::{self, CrashPoint, Fault, Faults, Recorder};
+use crate::saver::{self, Debt, Due, Mode, Outcome};
+use crate::shim::{self, CrashPoint, Fault, Faults, Gate, Recorder};
 use crate::store::Saved;
-use crate::{Access, Durability, Opened, Persisted, ReadOnly, SaveError, Store, StoreOptions, Why};
+use crate::{
+    Access, Durability, Flushed, Opened, Persisted, ReadOnly, SaveError, Store, StoreOptions, Why,
+};
 
 const ENOSPC: i32 = 28;
 const ENOENT: i32 = 2;
@@ -721,4 +723,195 @@ fn a_failed_aside_stays_owed() {
     );
     assert!(wrote(&store));
     assert_eq!(bytes(&dir, "layout.v1.json"), original);
+}
+
+const TEN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A barrier store with one ordered save made, owing its folder's syncs.
+fn owing(dir: &TempDir) -> Store<Prefs> {
+    let options = StoreOptions {
+        durability: Durability::Barrier,
+        ..manual()
+    };
+    let (store, _) = Store::<Prefs>::open(dir.path(), options).expect("open");
+    store.set(prefs("dusk", 17));
+    assert_eq!(store.save_now().expect("save"), Saved::Ordered);
+    store
+}
+
+/// A flush whose owed full sync fails says so, and the debt stays; once
+/// the sync can be made, the next flush makes it and answers Saved, and the
+/// one after answers Clean.
+#[test]
+fn a_failed_owed_sync_stays_owed() {
+    let dir = TempDir::new("owed-fails");
+    let store = owing(&dir);
+    let folder = shim::canonical(dir.path());
+    let faults = Faults::new(dir.path());
+    // Every try: a pass that began before the flush's own may try it too.
+    faults.always(Op::SyncFull, Fault::Error(EIO));
+    let eio = io::Error::from_raw_os_error(EIO).kind();
+    assert_eq!(store.flush(TEN), Flushed::Failed(SaveError::Io(eio)));
+    assert_eq!(
+        saver::owed(&folder),
+        Debt::Failed(eio),
+        "the debt was dropped"
+    );
+    faults.clear();
+    assert_eq!(store.flush(TEN), Flushed::Saved);
+    assert_eq!(saver::owed(&folder), Debt::None);
+    assert_eq!(store.flush(TEN), Flushed::Clean);
+}
+
+static SYNC_GATE: Gate = Gate::new();
+
+/// A flush that starts while another flush is making the folder's owed
+/// sync never answers Clean before that sync is made: the debt stays listed
+/// while it is synced.
+#[test]
+fn a_flush_during_an_owed_sync_is_not_clean() {
+    let dir = TempDir::new("owed-syncing");
+    let store = owing(&dir);
+    let faults = Faults::new(dir.path());
+    faults.once(Op::SyncFull, 0, Fault::Hold(&SYNC_GATE));
+    let opens = SYNC_GATE.opened_on_drop();
+    let first = store.clone();
+    let flushing = std::thread::spawn(move || first.flush(TEN));
+    assert!(SYNC_GATE.arrived(TEN), "the owed sync was never made");
+    let during = store.flush(std::time::Duration::from_millis(50));
+    drop(opens);
+    assert_eq!(flushing.join().expect("the first flush"), Flushed::Saved);
+    assert_eq!(during, Flushed::TimedOut, "answered while the sync ran");
+    assert_eq!(store.flush(TEN), Flushed::Clean);
+}
+
+/// A flush whose value was saved by a pass that settles nothing (a timed
+/// pass, while the flush's own pass found the value held) makes one more
+/// flush pass: the owed sync is made before it answers Saved.
+#[test]
+fn a_flush_makes_a_sync_owed_since_its_pass() {
+    let dir = TempDir::new("owed-since");
+    let store = owing(&dir);
+    let recorder = Recorder::new(dir.path());
+    assert_eq!(store.flush_after_saved(), Flushed::Saved);
+    assert_eq!(
+        saver::owed(&shim::canonical(dir.path())),
+        Debt::None,
+        "answered Saved with the sync still owed"
+    );
+    assert_eq!(briefs(&recorder), ["SyncFull prefs.json", "SyncFolder ."]);
+}
+
+/// A store whose change spent its retries (a disk that was full) is saved
+/// at once when its last handle drops, once the disk has room: the drop
+/// asks for a pass, as a flush does, and waits for no flush.
+#[test]
+fn a_dropped_store_with_spent_retries_saves_at_once() {
+    let dir = TempDir::new("drop-spent");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 13));
+    let faults = Faults::new(dir.path());
+    faults.always(Op::WriteNew, Fault::Error(ENOSPC));
+    store.set(prefs("dusk", 17));
+    for _ in 0..3 {
+        assert!(matches!(
+            store.job().save(),
+            Outcome::Failed(SaveError::Io(_))
+        ));
+    }
+    assert_eq!(
+        store.job().due(saver::now(), Mode::default()),
+        Due::Idle,
+        "retries were left"
+    );
+    faults.clear();
+    drop(store);
+    assert!(
+        eventually(|| super::saved_size(&dir) == Some(17)),
+        "the dropped change waited for a flush"
+    );
+}
+
+static CLOSE_GATE: Gate = Gate::new();
+
+/// An open that stops waiting for a closing store's final save takes its
+/// file back before the pass decides: the save that fails then is kept for
+/// a later try, never given up for an open that is gone.
+#[test]
+fn an_open_that_stops_waiting_keeps_the_change() {
+    let dir = TempDir::new("open-gone");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 13));
+    let faults = Faults::new(dir.path());
+    faults.always(Op::WriteNew, Fault::Error(ENOSPC));
+    store.set(prefs("dusk", 17));
+    drop(store);
+    // The drop's own pass has tried the save, and failed.
+    assert!(saver::flush(TEN, false).is_some());
+    faults.once(Op::LockId, 0, Fault::Hold(&CLOSE_GATE));
+    let opens = CLOSE_GATE.opened_on_drop();
+    let file = shim::canonical(dir.path()).join("prefs.json");
+    assert!(
+        saver::ask_close(&file).is_some(),
+        "the store is not closing"
+    );
+    assert!(CLOSE_GATE.arrived(TEN), "no pass tried the final save");
+    // The open stops waiting while that pass saves.
+    assert!(
+        saver::withdraw(&file),
+        "a pass took the file up before its save"
+    );
+    drop(opens);
+    assert!(saver::flush(TEN, false).is_some());
+    assert_eq!(
+        saver::lost(&file),
+        None,
+        "the change was given up for an open that stopped waiting"
+    );
+    faults.clear();
+    assert!(saver::flush(TEN, false).is_some());
+    assert_eq!(
+        super::saved_size(&dir),
+        Some(17),
+        "the kept change was not saved"
+    );
+}
+
+/// A stored value whose `Drop` panics once its fuse is lit.
+#[derive(Default, Serialize, Deserialize)]
+struct Bomb {
+    size: u32,
+    #[serde(skip)]
+    fuse: bool,
+}
+
+impl Persisted for Bomb {
+    const NAME: &'static str = "bomb";
+    const VERSION: u32 = 1;
+}
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        assert!(!self.fuse, "a value whose Drop panics");
+    }
+}
+
+/// The app's `Drop` code that runs on the save thread (a closed store's
+/// last handle freed there, its value with it) is guarded: a panic in it
+/// does not end the thread, and every other store still saves.
+#[cfg(panic = "unwind")]
+#[test]
+fn a_panicking_drop_on_the_save_thread_spares_it() {
+    let dir = TempDir::new("drop-panics");
+    let (store, _) = open::<Bomb>(&dir);
+    store.set(Bomb {
+        size: 3,
+        fuse: true,
+    });
+    drop(store);
+    assert!(saver::flush(TEN, false).is_some(), "the thread ended");
+    let other = TempDir::new("drop-panics-other");
+    let (store, _) = open::<Prefs>(&other);
+    store.set(prefs("dark", 12));
+    assert_eq!(store.flush(TEN), Flushed::Saved, "the thread ended");
 }
