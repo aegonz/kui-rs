@@ -165,6 +165,30 @@
 //!    done, a path that comes back shallower is read by a frame after
 //!    idle, or by a skip's drain (guarded as below).
 //!
+//!    A recheck's frames are led deep (F-780, option (d)). At a lowest
+//!    read too deep (a false rise the ladder kept), every frame lands with
+//!    a refresh of slack, so the reserve reads every lead clean and steps
+//!    it down, under what the path needs once it comes back: a recheck
+//!    called at that lead lands at the old depth, and reads the path
+//!    unchanged however often it runs. So the frame a recheck's skip is
+//!    applied to, and the two after it that confirm its landing to the
+//!    guard below ([`FLOOR_DROP_READINGS`]), are called with the most lead
+//!    their decide can still make on their own targets, up to the
+//!    reserve's ceiling (never on a later target, which would cost a
+//!    refresh), and held; the descent itself is not held. The reserve
+//!    reads none of them ([`Landing::Off`]), nor does the rise check's
+//!    suspect: their lead is the pacer's measurement, as a rise check's
+//!    frame's is. This rests on the assumption the rise check (F-303)
+//!    rests on: a frame called at the ceiling lands no shallower than a
+//!    frame called with enough lead for the path, so its landing reads the
+//!    path's depth, not one only the ceiling's lead reaches. A recheck
+//!    read, or dropped (a frame after idle, a path, plan, floor or display
+//!    change), leaves its frames still to plan led as any, and a plan held
+//!    deep is led again; one its frame's acquire spends (rule 7: the frame
+//!    started before the recheck came due) is not led deep, and is
+//!    inconclusive. The cost, once a recheck: its three frames are called
+//!    up to the ceiling less their lead earlier.
+//!
 //!    The shallow landing (F-691 (b)). The DELL shows the first frame
 //!    planned after an empty target, with nothing queued in front, a
 //!    refresh early about a quarter of the time, and the next one too about
@@ -911,6 +935,10 @@ struct Lead {
     /// The floor-rise check's frame, called at the ceiling ([`RiseCheck`]):
     /// the pacer's measurement, which the reserve does not read.
     check: bool,
+    /// One of a recheck's three frames, led deep (F-780 option (d),
+    /// [`Pacer::recheck_led`]): the pacer's measurement too, which neither
+    /// the reserve nor the rise check's suspect reads.
+    recheck: bool,
     /// Planned with the lead and floor of a path the window has since left
     /// ([`Pacer::set_path`]): no floor reads it, nor the reserve.
     left_path: bool,
@@ -1355,6 +1383,11 @@ pub struct Pacer {
     /// display, mode or rate change starts the grid again (as a new pacer
     /// does). A path change keeps it with the path left.
     recheck: Option<Recheck>,
+    /// The frames after an applied recheck's own still to be led deep
+    /// (F-780 option (d)): 2 as its skip is applied, one fewer as each
+    /// starts; 0 once its verdict is in or it is dropped (a frame after
+    /// idle, a path, plan, floor or display change).
+    recheck_frames: u8,
     /// The presented time from which one more probe confirms the floor the
     /// startup probes left (rule 4); `None` before they end and once it is
     /// applied.
@@ -1444,6 +1477,7 @@ impl Pacer {
             probe_gap_ns: PROBE_FIRST_GAP_NS,
             recheck_at: None,
             recheck: None,
+            recheck_frames: 0,
             confirm_at: None,
             probe_due: None,
             check: None,
@@ -1654,10 +1688,13 @@ impl Pacer {
         }
         // A rise read on the key being left, and a lead suspected there,
         // are not the next key's. A frame called at the ceiling for a check
-        // keeps its mark: the reserve does not read it.
+        // keeps its mark: the reserve does not read it. So does a recheck's
+        // frame, and the recheck's frames still to plan are led as any
+        // (F-780 (d)): a held plan led deep is led again.
         self.check = None;
         self.suspect = None;
         self.rise = None;
+        self.recheck_frames = 0;
     }
 
     /// One frame's G-time: from its submit's return to its GPU end (by
@@ -1769,6 +1806,7 @@ impl Pacer {
             self.probe_gap_ns = PROBE_FIRST_GAP_NS;
             self.recheck_at = None;
             self.recheck = None;
+            self.recheck_frames = 0;
             self.confirm_at = None;
             self.probe_due = None;
             self.check = None;
@@ -1952,7 +1990,12 @@ impl Pacer {
             None => self.plan_at(now_ns, work_ns),
         };
         let checking = self.check.is_some_and(|check| !check.planned);
-        if self.skip_due > 0 || checking || plan.lead.check {
+        if self.skip_due > 0
+            || checking
+            || plan.lead.check
+            || self.recheck_frames > 0
+            || plan.lead.recheck
+        {
             return self.plain_moved(plan, now_ns, work_ns, checking);
         }
         plan
@@ -1965,15 +2008,16 @@ impl Pacer {
         self.counts.replans += 1;
         let replan = self.plan_at(now_ns, work_ns);
         let checking = self.check.is_some_and(|check| !check.planned);
-        if self.skip_due > 0 || checking {
+        if self.skip_due > 0 || checking || self.recheck_frames > 0 {
             return self.plain_moved(replan, now_ns, work_ns, checking);
         }
         replan
     }
 
     /// [`Self::plain_plan`]'s skip and ceiling, for `plan` (`checking`: a
-    /// rise check is due), solved as [`Self::present_plan_of`] solves them
-    /// (F-508). Solved again at every decide, it gives a held plan the same
+    /// rise check is due), and a recheck's deep lead
+    /// ([`Self::recheck_led`]), solved as [`Self::present_plan_of`] solves
+    /// them (F-508). Solved again at every decide, it gives a held plan the same
     /// answer while the grid's phase moves less than half a refresh between
     /// decides, so the plan moves once: the count rounds at T/2, so after a
     /// half-refresh re-anchor a held plan can take one refresh more or less
@@ -2032,7 +2076,28 @@ impl Pacer {
             // plan or path): led again, on its target.
             plan = self.off_ceiling(plan, work_ns);
         }
+        // A recheck's frames are led deep (F-780 (d)): its skip's, and the
+        // two after it. Once, as the check's: a plan already led so waits
+        // for its start. Not a check's frame, called at the ceiling anyway
+        // and read for its check; nor after idle, which drops the recheck.
+        // One the recheck no longer wants (its verdict came, or it was
+        // dropped while the plan waited) is led again, on its target.
+        if self.rechecking(&plan) {
+            if !plan.lead.recheck && !plan.lead.check {
+                plan = self.recheck_led(plan, now_ns, work_ns);
+            }
+        } else if plan.lead.recheck {
+            plan = self.off_ceiling(plan, work_ns);
+        }
         plan
+    }
+
+    /// Whether `plan` is one of a recheck's frames (F-780 (d)): its skip's,
+    /// due, or one of the two after it; never after idle.
+    fn rechecking(&self, plan: &Plan) -> bool {
+        !plan.after_idle
+            && (self.recheck_frames > 0
+                || (self.skip_due > 0 && self.probe_due == Some(ProbeKind::Recheck)))
     }
 
     /// `plan`, moved past the after-idle edge by its skip, led there as
@@ -2060,7 +2125,7 @@ impl Pacer {
     /// does.
     #[inline]
     fn take_due(&mut self, plan: &Plan) {
-        if self.skip_due > 0 || self.check.is_some() {
+        if self.skip_due > 0 || self.check.is_some() || self.recheck_frames > 0 {
             self.take_due_now(plan);
         }
     }
@@ -2068,8 +2133,17 @@ impl Pacer {
     /// [`Self::take_due`]'s writes. Out of line: a steady frame has none.
     #[inline(never)]
     fn take_due_now(&mut self, plan: &Plan) {
+        // One of a recheck's frames starts; after idle, none is left: the
+        // recheck is dropped (F-780 (d)).
+        if self.recheck_frames > 0 {
+            self.recheck_frames = if plan.after_idle {
+                0
+            } else {
+                self.recheck_frames - 1
+            };
+        }
         if self.skip_due > 0 {
-            self.spend_skip(plan.target_ns, plan.after_idle);
+            self.spend_skip(plan.target_ns, plan.after_idle, false);
         }
         if let Some(check) = self.check.filter(|check| !check.planned) {
             if plan.after_idle || (plan.leaves_check && check.left) {
@@ -2088,11 +2162,14 @@ impl Pacer {
     /// readings are judged again from that frame on. Applied, a probe does
     /// its part ([`ProbeKind`]): a ladder probe doubles the ladder's gap and
     /// marks the floor probed, the confirming probe is done, a recheck runs
-    /// (its verdict is the readings'). Dropped on a frame `after_idle`, the skip is counted
-    /// with those dropped after idle and a probe tests nothing, but a ladder
-    /// probe still marks the floor probed (no queue stood in front of that
-    /// frame, rule 4).
-    fn spend_skip(&mut self, target_ns: u64, after_idle: bool) {
+    /// (its verdict is the readings'), its frame and the two after it led
+    /// deep (F-780 (d)). Dropped on a frame `after_idle`, the skip is
+    /// counted with those dropped after idle and a probe tests nothing, but
+    /// a ladder probe still marks the floor probed (no queue stood in front
+    /// of that frame, rule 4). Spent by a frame its acquire `moved` (rule
+    /// 7), started before the recheck came due and not led deep, a recheck
+    /// is inconclusive: armed again.
+    fn spend_skip(&mut self, target_ns: u64, after_idle: bool, moved: bool) {
         let probe = self.probe_due.take();
         if after_idle {
             self.counts.dropped_after_idle += self.skip_due;
@@ -2104,8 +2181,10 @@ impl Pacer {
                     self.floor_probed = true;
                 }
                 Some(ProbeKind::Confirm) => self.confirm_at = None,
+                Some(ProbeKind::Recheck) if moved => self.recheck_read(false),
                 Some(ProbeKind::Recheck) => {
                     self.recheck = self.recheck.map(|_| Recheck::Running);
+                    self.recheck_frames = 2;
                 }
                 Some(ProbeKind::Startup) | None => {}
             }
@@ -2134,6 +2213,36 @@ impl Pacer {
         plan.lead.held = true;
         plan.lead.held_at_minimum = false;
         plan.lead.check = true;
+        plan.lead.recheck = false;
+        plan
+    }
+
+    /// `plan` as one of a recheck's frames (F-780 option (d)): called with
+    /// the most lead its decide at `now_ns` can still make on its own
+    /// target, up to the reserve's ceiling, and held. Never on a later
+    /// target: one whose ceiling start has passed (heavy work, a late
+    /// decide) keeps its target, called `work_ns` after the decide, where
+    /// [`Self::at_ceiling`] would move it a refresh on and cost a repeat;
+    /// one that cannot make even its own lead keeps it. Solved again at
+    /// each decide of a present deadline's frame, it gives the same start
+    /// as the wait passes: the lead shrinks with the room only once the
+    /// room is under the ceiling, when the start is now.
+    fn recheck_led(&self, mut plan: Plan, now_ns: u64, work_ns: u64) -> Plan {
+        let Some(ceiling) = self.reserve.ceiling_ns() else {
+            return plan;
+        };
+        let room = plan
+            .target_ns
+            .saturating_sub(now_ns.saturating_add(work_ns));
+        let lead = ceiling
+            .min(i64::try_from(room).unwrap_or(i64::MAX))
+            .max(plan.reserve_ns);
+        plan.call_ns = add_signed(plan.target_ns, -lead);
+        plan.start_ns = plan.call_ns.saturating_sub(work_ns);
+        plan.reserve_ns = lead;
+        plan.lead.held = true;
+        plan.lead.held_at_minimum = false;
+        plan.lead.recheck = true;
         plan
     }
 
@@ -2311,7 +2420,8 @@ impl Pacer {
     /// past the next target after the newest started frame's (the
     /// refreshes its own target leaves empty count as skipped), and a
     /// rise check due calls it at the ceiling (on the next target when
-    /// that call is no longer on time). Both are taken here, so the frame
+    /// that call is no longer on time), and a recheck's frame is led deep
+    /// ([`Self::recheck_led`]). All are taken here, so the frame
     /// is led as the target it lands on: one a skip moves past the
     /// after-idle edge is led as after idle, which drops the skip (rule 4);
     /// a ceiling that would move it past the edge is not taken, and the
@@ -2365,6 +2475,11 @@ impl Pacer {
             } else {
                 plan = checked;
             }
+        }
+        // A recheck's frames are led deep, as a plain frame's
+        // ([`Self::plain_moved`]).
+        if self.rechecking(&plan) && !plan.lead.check {
+            plan = self.recheck_led(plan, now_ns, work_ns);
         }
         (plan, waited)
     }
@@ -2517,6 +2632,7 @@ impl Pacer {
             held,
             held_at_minimum,
             check: false,
+            recheck: false,
             left_path: false,
         };
         if self.plan_kind != PacePlan::OneSided {
@@ -2624,7 +2740,7 @@ impl Pacer {
         let pending = *pending;
         self.last_target_ns = Some(pending.target_ns);
         if due > 0 {
-            self.spend_skip(pending.target_ns, false);
+            self.spend_skip(pending.target_ns, false, true);
         }
         self.counts.acquire_moves += targets - due;
         self.moved = Some((pending.target_ns, targets));
@@ -2766,7 +2882,9 @@ impl Pacer {
         // a probe has run there (rule 4).
         self.reserve
             .hold_descent(self.base.is_some_and(|base| floor > base) && !self.floor_probed);
-        let landing = if queued || idle || held {
+        // A recheck's frame is led deep for the pacer's verdict, not the
+        // reserve's lead (F-780 (d)): the reserve reads none of them.
+        let landing = if queued || idle || held || frame.lead.recheck {
             Landing::Off
         } else if frame.lead.check {
             // A frame called at the ceiling for the rise's check says
@@ -2816,6 +2934,7 @@ impl Pacer {
             // there, go with it.
             self.check.take_if(|check| Some(check.floor) != after);
             self.suspect = None;
+            self.recheck_frames = 0;
         }
         Some(PaceReading {
             late,
@@ -2963,12 +3082,16 @@ impl Pacer {
                 });
                 self.counts.rise_checks_kept += 1;
             }
-        } else if self.suspect.is_some() && (frame.after_idle || landing == Landing::Off) {
+        } else if self.suspect.is_some()
+            && (frame.after_idle || (landing == Landing::Off && !frame.lead.recheck))
+        {
             // The stream paused: what lands late in the next burst is not
-            // the stall's cue, nor the lead's.
+            // the stall's cue, nor the lead's. A recheck's frame, read by
+            // neither, is no pause (F-780 (d)).
             self.suspect = None;
         } else if let Some(suspect) = self.suspect
             && !frame.lead.check
+            && !frame.lead.recheck
             && frame.reserve_ns < self.reserve.ceiling_ns().unwrap_or(i64::MAX)
         {
             if late == floor + 1 && landing == Landing::CompositorMiss {
@@ -3149,6 +3272,7 @@ impl Pacer {
             Recheck::Armed
         });
         self.recheck_at = None;
+        self.recheck_frames = 0;
     }
 
     /// A probe of the startup queue.
@@ -3322,6 +3446,9 @@ mod tests {
         /// Frames whose build overruns, and by how much: frame `.0`'s build
         /// takes `.1` longer than its half of the work.
         overruns: Vec<(usize, u64)>,
+        /// Each frame's work from its start to its present call (half its
+        /// build, half its encode), as its decides are told.
+        work: u64,
         /// The GPU model ([`Sim::gpu_end`]): from frame `.0` on, each
         /// frame's G-time is `.1` (none: the frames land by their call).
         /// A frame's GPU ends its G-time after its submit, and it lands by
@@ -3395,6 +3522,7 @@ mod tests {
                 calls: Vec::new(),
                 moved: Vec::new(),
                 overruns: Vec::new(),
+                work: WORK,
                 gpu: Vec::new(),
                 gpu_queue: VecDeque::new(),
                 gpu_ends: Vec::new(),
@@ -3569,7 +3697,7 @@ mod tests {
                     pacer.plan = None;
                     pacer
                 });
-                match self.pacer.decide_for(self.now, WORK, self.present) {
+                match self.pacer.decide_for(self.now, self.work, self.present) {
                     PaceDecision::Start(start) => {
                         decides = 0;
                         self.present_before = before;
@@ -3584,7 +3712,7 @@ mod tests {
                             .iter()
                             .find(|&&(frame, _)| frame == id as usize)
                             .map_or(0, |&(_, extra)| extra);
-                        let built = self.now + WORK / 2 + overrun;
+                        let built = self.now + self.work / 2 + overrun;
                         let acquired = self.drawable_free(id).map_or(built, |free| free.max(built));
                         self.deliver(acquired);
                         let start = match self.pacer.on_acquired(built, acquired) {
@@ -3597,10 +3725,10 @@ mod tests {
                         };
                         // Its encode, then its present call, held to its
                         // instant.
-                        let call = start.call_ns.max(acquired + WORK / 2)
+                        let call = start.call_ns.max(acquired + self.work / 2)
                             + self.call_late
                             + self.call_late_of.map_or(0, |late| late(id));
-                        let submitted = (acquired + WORK / 2).min(call);
+                        let submitted = (acquired + self.work / 2).min(call);
                         self.deliver(call);
                         self.calls.push(call);
                         let returned = call + 20 * US;
@@ -3637,7 +3765,10 @@ mod tests {
                                 format!("{before:?}"),
                                 "a present deadline's wait writes nothing"
                             );
-                            assert_eq!(self.pacer.present_start(self.now, WORK, present), Some(at));
+                            assert_eq!(
+                                self.pacer.present_start(self.now, self.work, present),
+                                Some(at)
+                            );
                             self.present_waits += 1;
                         }
                         self.deliver(at);
@@ -6705,6 +6836,278 @@ mod tests {
         assert!(sim.last_late(20).iter().all(|&late| late == 1));
     }
 
+    /// F-780's scenario on the DELL's GPU-end path, two deep, each frame's
+    /// work `work`: the path made three deep at 1 s until the ladder takes
+    /// 3 as its lowest (its recheck armed); with `back`, two deep again a
+    /// second later (the lowest now a refresh too deep), and returned as it
+    /// comes back. The DELL's misses are left out: their proven misses step
+    /// E back up, and the case is E stepped under the need.
+    fn a_lowest_at_3(work: u64, back: bool) -> Sim {
+        let t = DELL.period_ns;
+        let mut sim = dell_path();
+        sim.work = work;
+        while sim.now < BASE + 1_000 * MS {
+            sim.run(1);
+        }
+        sim.depth = 3;
+        sim.deadline += t;
+        assert!(sim.run_until(20_000, |sim| {
+            sim.pacer.base == Some(3) && sim.pacer.recheck == Some(Recheck::Armed)
+        }));
+        if back {
+            let rebased = sim.now;
+            while sim.now < rebased + 1_000 * MS {
+                sim.run(1);
+            }
+            sim.depth = 2;
+            sim.deadline -= t;
+        }
+        sim
+    }
+
+    /// Run `sim` to the reading that makes a recheck due.
+    fn to_the_recheck(sim: &mut Sim) {
+        sim.stop = Some(|pacer| pacer.probe_due == Some(ProbeKind::Recheck));
+        sim.run(20_000);
+        assert!(sim.stopped, "a recheck due");
+        sim.stop = None;
+        sim.stopped = false;
+    }
+
+    /// F-780 (Fable r2-1 on F-691 (b)), option (d): at a false lowest of 3
+    /// with the path back at 2 ([`a_lowest_at_3`]), every frame lands
+    /// with a refresh of slack and the reserve steps E under the path's
+    /// need: at the recheck it is under it, and a recheck called there
+    /// would land at the old depth and read no change. Led deep, the
+    /// recheck's frame and the two after it land two deep: the guard holds
+    /// the first and lowers the floor on the third, and drops nothing. One
+    /// recheck finds the path.
+    #[test]
+    fn a_recheck_led_deep_finds_the_path_under_a_descended_lead() {
+        let mut sim = a_lowest_at_3(WORK, true);
+        to_the_recheck(&mut sim);
+        let margin = sim.pacer.lead_of(false).1.margin_ns.expect("a margin");
+        assert!(margin < 250 * US as i64, "E {margin} ns: under the need");
+        let counts = sim.pacer.counts();
+        assert_eq!(counts.rechecks, 1, "{counts:?}");
+        assert!(
+            sim.run_until(100, |sim| sim.pacer.base == Some(2)),
+            "found by its recheck"
+        );
+        let after = sim.pacer.counts();
+        assert_eq!(after.rechecks, 1, "{after:?}");
+        assert_eq!(
+            (
+                after.shallow_held - counts.shallow_held,
+                after.shallow_dropped - counts.shallow_dropped
+            ),
+            (1, 0),
+            "{after:?}"
+        );
+    }
+
+    /// F-780 (d): a hold of two refreshes on the recheck's frame, at the
+    /// false lowest of [`a_lowest_at_3`], lands it late and hides its
+    /// drain: the recheck is inconclusive and armed again, and the second
+    /// finds the path.
+    #[test]
+    fn a_recheck_a_hold_hides_runs_again_and_finds_the_path() {
+        let mut sim = a_lowest_at_3(WORK, true);
+        to_the_recheck(&mut sim);
+        sim.probe_holds.push_back((sim.pacer.counts().probes, 2));
+        to_the_verdict(&mut sim);
+        assert_eq!(sim.pacer.recheck, Some(Recheck::Armed), "inconclusive");
+        assert_eq!(sim.pacer.base, Some(3));
+        assert!(
+            sim.run_until(2_000, |sim| sim.pacer.base == Some(2)),
+            "found by the second recheck"
+        );
+        assert_eq!(sim.pacer.counts().rechecks, 2);
+    }
+
+    /// [`a_lowest_at_3`] with the path still three deep, at the reading
+    /// that makes its recheck due.
+    fn a_deep_recheck_due(work: u64) -> Sim {
+        let mut sim = a_lowest_at_3(work, false);
+        to_the_recheck(&mut sim);
+        sim
+    }
+
+    /// The lead of `sim`'s newest frame, its reading still to come.
+    fn newest_lead(sim: &Sim) -> Lead {
+        sim.pacer
+            .unread
+            .iter()
+            .flatten()
+            .find(|frame| frame.id == sim.frames - 1)
+            .expect("the newest frame unread")
+            .lead
+    }
+
+    /// Decide by hand from `now` until a frame starts (`now` is then its
+    /// start).
+    fn start_at_or_after(pacer: &mut Pacer, now: &mut u64) -> PaceStart {
+        loop {
+            match pacer.decide(*now, WORK) {
+                PaceDecision::Start(start) => return start,
+                PaceDecision::WaitUntil(at) => *now = at,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// F-780 (d): a recheck's frame and the two after it are led deep (at
+    /// the ceiling, with room for it) and held, and the reserve reads none
+    /// of them: its entry is the same after their readings as before (the
+    /// frames queued in front of them are not read either). A rise check
+    /// planned while they are read survives them.
+    #[test]
+    fn the_reserve_reads_none_of_a_rechecks_frames() {
+        let mut sim = a_deep_recheck_due(WORK);
+        let from = sim.starts.len();
+        sim.run(3);
+        assert_eq!(sim.pacer.recheck_frames, 0);
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        for start in &sim.starts[from..] {
+            assert!(start.lead_held, "{start:?}");
+            assert_eq!(start.reserve_ns, ceiling, "{start:?}");
+        }
+        let due = |id: usize| {
+            sim.queue
+                .iter()
+                .find(|&&(_, frame, _)| frame == id as u64)
+                .map(|&(due, ..)| due)
+        };
+        assert!(due(from).is_some(), "the first one's reading to come");
+        let last = due(from + 2).expect("the third one's reading to come");
+        let entry = dell_entry(&sim);
+        sim.pacer.check = Some(RiseCheck {
+            level: 4,
+            step_from_ns: None,
+            floor: 3,
+            planned: true,
+            left: false,
+        });
+        sim.deliver(last);
+        assert_eq!(sim.pacer.recheck, Some(Recheck::Done));
+        assert_eq!(dell_entry(&sim), entry, "the reserve read none of them");
+        assert!(
+            sim.pacer
+                .check
+                .is_some_and(|check| check.planned && check.level == 4),
+            "the rise check survives"
+        );
+    }
+
+    /// F-780 (d) on heavy frames (work T/2): a recheck costs one repeat,
+    /// its skip's own. The two frames after its skip's are led with the most
+    /// lead their decide can still make on their own targets: decided by
+    /// hand past the ceiling start's tolerance, the second keeps its target,
+    /// called the work after the decide, where the rise check's ceiling
+    /// would move it a refresh on (a second repeat).
+    #[test]
+    fn a_recheck_on_heavy_frames_costs_one_repeat() {
+        let t = DELL.period_ns;
+        let mut sim = a_deep_recheck_due(t / 2);
+        let from = sim.starts.len();
+        sim.run(40);
+        assert_eq!(sim.pacer.counts().rechecks, 1);
+        assert_eq!(sim.pacer.recheck, Some(Recheck::Done));
+        assert_eq!(
+            sim.glass_repeats(from - 1),
+            1,
+            "{:?}",
+            sim.target_gaps(from - 1)
+        );
+        let mut sim = a_deep_recheck_due(WORK);
+        sim.run(1);
+        assert_eq!(sim.pacer.recheck_frames, 2);
+        let target = sim.starts.last().expect("the recheck's frame").target_ns + t;
+        let ceiling = sim
+            .pacer
+            .reserve()
+            .ceiling_ns()
+            .expect("a ceiling")
+            .unsigned_abs();
+        let tolerance = (WORK / 2).max(PACE_MAX_SPIN_NS);
+        let now = target - ceiling - WORK + tolerance + 1;
+        let PaceDecision::Start(start) = sim.pacer.decide(now, WORK) else {
+            panic!("the second frame starts")
+        };
+        assert!(start.target_ns.abs_diff(target) < t / 2, "{start:?}");
+        assert_eq!(start.call_ns, now + WORK, "{start:?}");
+        assert_eq!(
+            start.reserve_ns,
+            i64::try_from(start.target_ns - now - WORK).expect("a lead"),
+            "{start:?}"
+        );
+        assert!(start.lead_held);
+        assert_eq!(sim.pacer.recheck_frames, 1);
+    }
+
+    /// F-780 (d): a recheck dropped while its frames are led deep leaves no
+    /// frame deep. Its skip's frame started and the next plan held deep: at
+    /// a path change that plan is led again, and every frame after it is
+    /// led as any; the next frame after idle (decided by hand, before the
+    /// skip's frame's reading came), and the one after it, are led as any.
+    #[test]
+    fn a_dropped_recheck_leads_no_frame_deep() {
+        let full = PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        };
+        let mut sim = a_deep_recheck_due(WORK);
+        sim.run(1);
+        assert!(newest_lead(&sim).recheck, "the recheck's frame");
+        assert!(matches!(
+            sim.pacer.decide(sim.now, WORK),
+            PaceDecision::WaitUntil(_)
+        ));
+        assert!(
+            sim.pacer.plan.is_some_and(|plan| plan.lead.recheck),
+            "the next one held deep"
+        );
+        sim.pacer.set_path(full);
+        assert_eq!(sim.pacer.recheck_frames, 0);
+        assert!(matches!(
+            sim.pacer.decide(sim.now, WORK),
+            PaceDecision::WaitUntil(_)
+        ));
+        assert!(
+            sim.pacer.plan.is_some_and(|plan| !plan.lead.recheck),
+            "led again"
+        );
+        for _ in 0..3 {
+            sim.run(1);
+            assert!(!newest_lead(&sim).recheck, "after a path change");
+        }
+        let mut sim = a_deep_recheck_due(WORK);
+        sim.run(1);
+        assert!(matches!(
+            sim.pacer.decide(sim.now, WORK),
+            PaceDecision::WaitUntil(_)
+        ));
+        let mut now = sim.now + 1_000 * MS;
+        let idle = start_at_or_after(&mut sim.pacer, &mut now);
+        assert!(
+            sim.pacer
+                .pending
+                .is_some_and(|pending| pending.after_idle && !pending.lead.recheck),
+            "after idle"
+        );
+        assert_eq!(sim.pacer.recheck_frames, 0);
+        sim.pacer
+            .on_present_called(1 << 20, idle.call_ns, idle.call_ns + 20 * US);
+        now = idle.call_ns + 20 * US;
+        let _ = start_at_or_after(&mut sim.pacer, &mut now);
+        assert!(
+            sim.pacer
+                .pending
+                .is_some_and(|pending| !pending.after_idle && !pending.lead.recheck),
+            "the frame after"
+        );
+    }
+
     /// A reading the shallow guard holds runs no probe rule through
     /// `on_reading` too: a recheck due when a probe's drain lands below
     /// the lowest, three readings in a row, does not fire on the held
@@ -7313,7 +7716,8 @@ mod tests {
     }
 
     /// F-691 (b): a probe due when its frame's drawable comes late is spent
-    /// by the move, as `decide` spends it: a recheck runs, a
+    /// by the move, as `decide` spends it: a recheck, its frame not led
+    /// deep (F-780 (d)), is inconclusive and armed again, a
     /// ladder probe's gap doubles and marks the floor probed, a
     /// confirmation's time clears. Its skip goes with it, and the other
     /// probes' state stays.
@@ -7356,15 +7760,10 @@ mod tests {
                 (kind != "confirm").then_some(BASE),
                 "{kind}"
             );
-            assert_eq!(
-                pacer.recheck,
-                Some(if kind == "recheck" {
-                    Recheck::Running
-                } else {
-                    Recheck::Armed
-                }),
-                "{kind}"
-            );
+            // A recheck its frame's acquire spends is not led deep (F-780
+            // (d)): inconclusive, armed again.
+            assert_eq!(pacer.recheck, Some(Recheck::Armed), "{kind}");
+            assert_eq!(pacer.recheck_frames, 0, "{kind}");
         }
     }
 
