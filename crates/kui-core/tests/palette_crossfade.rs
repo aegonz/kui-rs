@@ -569,17 +569,7 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
     assert_eq!(*lease.state(st).unwrap().fired.get(&lease), 3);
 
     // M10: pin exact `size_of::<Phases>()` (no silent struct growth). The
-    // overflow counter's count and last offender are test-only. The
-    // window's menu words take 32 B of `Marks`, and its bar 8 B of `Config`.
-    // The Paint wakes take 8 B of `Tree`: the boxed table, which holds
-    // each node's slot. F-621's two hide/show bits on `Layout` and the
-    // hidden-check counter fit padding in the default build and take 8 B
-    // under the mutants feature (3432 -> 3440). The window's host outbox
-    // handle takes 8 B in both (host-seam note B1a: 3416 -> 3424, 3440 ->
-    // 3448). The read edges' two arenas each keep 32 classes' first free
-    // span inline (their free lists link through the free spans, so a
-    // release or a first read never allocates), and the free heads' list
-    // becomes one index (3424 -> 3616, 3448 -> 3632).
+    // sizes, and what each re-pin added, are in `support/phases_size.rs`.
     #[cfg(not(any(feature = "mutants", feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),

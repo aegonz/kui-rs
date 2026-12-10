@@ -22,13 +22,13 @@
 //! rows that left gave back in the same class: once each class holds room
 //! for its most spans live at once, a step or a jump grows neither arena.
 //! Rows of another shape (a row that reads three per-row sources where the
-//! warm rows read five) start a class of their own and grow its arena
+//! warm rows read five) find few spans in their class and grow its arena
 //! until that class's peak, so a zero-allocation check warms on every row
-//! shape the list shows. The free lists are linked through the free spans themselves
-//! (a free span's first entry holds the next one's start), and the free
-//! heads through their first lane, so giving a span or a head back, or
-//! taking a free one, never allocates: an arena takes room only where it
-//! grows, and the heads only where a head is made.
+//! shape the list shows. The free lists are linked through the free spans
+//! themselves (a free span's first entry holds the next one's start), and
+//! the free heads through their first lane, so giving a span or a head
+//! back, or taking a free one, never allocates: an arena takes room only
+//! where it grows, and the heads only where a head is made.
 //! The per-source columns are sized for a state's ids when the state is
 //! inserted ([`Edges::reserve`]), in a lease, and for the cells' ids from
 //! the start, so a frame's first read of a source grows no column.
