@@ -101,18 +101,32 @@ use crate::cells::sync::{
 use crate::cells::{CellId, Changes, Feed, Mark};
 use crate::inbox::{Budget, Drained};
 
-/// Keys per chunk of storage.
-const CHUNK: u32 = 1_024;
+// The loom models scale [`CHUNK`], [`PAGE`] and [`LOOK`] down (8, 8 and
+// 2), keeping a page within a chunk, so a model of a few pages and three
+// threads finishes: each row a page holds is a step loom explores, and
+// the sizes change no ordering.
+
+/// Keys per chunk of storage (a page spans at most two chunks).
+#[cfg(not(loom))]
+pub(crate) const CHUNK: u32 = 1_024;
+#[cfg(loom)]
+pub(crate) const CHUNK: u32 = 8;
 
 /// Keys the worker copies per lock, at most.
 const BATCH: usize = 256;
 
 /// Rows a writer hands out, writes or removes per lock, at most.
-const PAGE: usize = 1_024;
+#[cfg(not(loom))]
+pub(crate) const PAGE: usize = 1_024;
+#[cfg(loom)]
+pub(crate) const PAGE: usize = 8;
 
 /// The rows or keys a writer's page or the worker's batch handles between
 /// two looks at a waiting UI end ([`Part`]).
-const LOOK: usize = 64;
+#[cfg(not(loom))]
+pub(crate) const LOOK: usize = 64;
+#[cfg(loom)]
+pub(crate) const LOOK: usize = 2;
 
 /// The most times a writer's page or the worker's batch yields, between
 /// two holds, waiting for a counted single-row write to get the lock
@@ -843,6 +857,15 @@ struct Shared<R> {
     /// a bulk writer counted in 0 times in 1,841 runs without it).
     #[cfg(all(test, loom))]
     singles_counted: std::sync::atomic::AtomicBool,
+    /// End a writer's aside for a waiting UI end after [`SINGLE_ASIDE`]
+    /// yields, as if the count had gone (the loom model of all three ends:
+    /// with two writers standing aside for one UI end, loom's search hands
+    /// the yields back and forth between the two without end, the UI end
+    /// runnable and never run, since a switch away from a yielding thread
+    /// spends no preemption. The yields only read the count, so the capped
+    /// aside allows every ordering the uncapped one does, and more).
+    #[cfg(all(test, loom))]
+    ui_aside_capped: std::sync::atomic::AtomicBool,
     /// The most rows or keys one hold handled while a UI end was seen
     /// waiting (the unit tests' check of [`Part`]).
     #[cfg(all(test, not(loom)))]
@@ -971,8 +994,13 @@ impl<R> Shared<R> {
     /// another counted write got it first.
     fn lock_bulk(&self) -> Locked<'_, R> {
         let (mut yields, mut served) = (0_u32, None);
+        #[cfg(all(test, loom))]
+        let mut ui_yields = 0;
         loop {
-            if self.ui_waiting.load(Ordering::Acquire) != 0 {
+            let ui = self.ui_waiting.load(Ordering::Acquire) != 0;
+            #[cfg(all(test, loom))]
+            let ui = ui && !self.ui_aside_spent(&mut ui_yields);
+            if ui {
                 #[cfg(all(test, loom))]
                 self.aside_yields.fetch_add(1, Ordering::Relaxed);
                 yield_now();
@@ -1016,7 +1044,13 @@ impl<R> Shared<R> {
     /// let another counted call in first), not for a whole bulk call.
     /// Uncontended, it costs a `try_lock`.
     fn lock_single(&self) -> Locked<'_, R> {
+        #[cfg(all(test, loom))]
+        let mut ui_yields = 0;
         while self.ui_waiting.load(Ordering::Acquire) != 0 {
+            #[cfg(all(test, loom))]
+            if self.ui_aside_spent(&mut ui_yields) {
+                break;
+            }
             #[cfg(all(test, loom))]
             self.aside_yields.fetch_add(1, Ordering::Relaxed);
             yield_now();
@@ -1034,6 +1068,17 @@ impl<R> Shared<R> {
         #[cfg(test)]
         self.counted_in.fetch_add(1, Ordering::Relaxed);
         self.lock_served()
+    }
+
+    /// Whether a loom model's capped aside for a UI end has spent its
+    /// yields (`ui_aside_capped`), counting this look.
+    #[cfg(all(test, loom))]
+    fn ui_aside_spent(&self, yields: &mut u32) -> bool {
+        if !self.ui_aside_capped.load(Ordering::Relaxed) {
+            return false;
+        }
+        *yields += 1;
+        *yields > SINGLE_ASIDE
     }
 
     /// A counted single-row call's blocking lock: once it has the lock it
@@ -1199,6 +1244,8 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             stale_bits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, loom))]
             singles_counted: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(test, loom))]
+            ui_aside_capped: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(test, not(loom)))]
             longest_waited: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, not(loom)))]
@@ -1598,6 +1645,13 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     #[cfg(all(test, loom))]
     pub(crate) fn count_every_single(&self) {
         self.shared.singles_counted.store(true, Ordering::Relaxed);
+    }
+
+    /// Cap the writers' asides for a waiting UI end at [`SINGLE_ASIDE`]
+    /// yields from now on (the loom model of all three ends).
+    #[cfg(all(test, loom))]
+    pub(crate) fn cap_ui_aside(&self) {
+        self.shared.ui_aside_capped.store(true, Ordering::Relaxed);
     }
 
     /// The single-row calls that counted in, the asides that gave up, the
