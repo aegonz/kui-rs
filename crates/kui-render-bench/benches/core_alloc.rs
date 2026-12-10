@@ -125,8 +125,9 @@ fn sample(warmup: u64, frame: impl FnMut(u64)) -> AllocTotals {
     sample_for(warmup, SAMPLE_FRAMES, frame)
 }
 
-fn core_alloc(c: &mut Criterion) {
-    let mut group = c.benchmark_group("core");
+/// The paint row `core/paint_tick`: its counts over [`SAMPLE_FRAMES`]
+/// frames after [`PAINT_WARMUP`], then one frame timed.
+fn paint_tick_row(group: &mut BenchmarkGroup<'_, WallTime>) {
     // Made on the first call: listing the row builds nothing.
     let mut load: Option<(PaintLoad, u64)> = None;
     group.bench_function("paint_tick", move |b| {
@@ -149,6 +150,11 @@ fn core_alloc(c: &mut Criterion) {
             black_box(load.frame(*k))
         });
     });
+}
+
+fn core_alloc(c: &mut Criterion) {
+    let mut group = c.benchmark_group("core");
+    paint_tick_row(&mut group);
     text_row(
         &mut group,
         "layout_text_resize_cut_1k",
