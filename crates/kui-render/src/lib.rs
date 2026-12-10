@@ -67,7 +67,8 @@ pub use encode::{DIRECT_MIN, DamageStats, EncodeMode, EncodeStats, SLIM_MIN};
 #[cfg(feature = "testing")]
 pub use raster_worker::pad_raster;
 pub use raster_worker::{
-    CHUNK as RASTER_CHUNK, Raster, RasterOut, RasterSource, RasterStop, RasterWorker,
+    CHUNK as RASTER_CHUNK, CHUNK_BUDGET as RASTER_CHUNK_BUDGET, Raster, RasterOut, RasterSource,
+    RasterStop, RasterWorker,
 };
 pub use store::StoreStats;
 pub use upload::{TextureWrite, UploadRoute, UploadStats};

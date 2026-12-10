@@ -3,7 +3,8 @@
 //! window is woken by its last raster; what the wait leaves lands one
 //! frame late, the window's waker called once; prewarm runs behind first
 //! uses, and a first use no slot wants any more behind the wanted ones;
-//! terminal failures draw nothing and are counted by reason, and the
+//! a chunk of slow rasters stops at the worker's time budget, so a first
+//! use queued meanwhile is the next raster (F-783); terminal failures draw nothing and are counted by reason, and the
 //! worker outlives a source that panics; every raster gains an empty texel
 //! on each side, four bytes wide for an RGBA raster, which is placed,
 //! shown and drawn in its own colour; a stop ends a window's wait, a stopped
@@ -39,6 +40,12 @@ const HUGE: u32 = 6;
 const FLING_TILE: u32 = 7;
 const RGBA: u32 = 8;
 const RGBA_MALFORMED: u32 = 9;
+/// A coverage raster that takes [`SLOW_RASTER`], as a hostile colour
+/// face's PNG at kui-text's caps does (about 150 ms).
+const SLOW: u32 = 10;
+
+/// How long a [`SLOW`] raster takes: five of the worker's budgets.
+const SLOW_RASTER: Duration = Duration::from_millis(20);
 
 /// The fake source's coverage raster: 4 × 5 texels of 255, its top-left
 /// 5 pixels above the glyph's whole pixel.
@@ -92,6 +99,14 @@ impl RasterSource for Fake {
         };
         match key.words()[0] {
             COVERAGE => {
+                coverage(out, SIZE);
+                Raster::Coverage {
+                    size: SIZE,
+                    bearing: BEARING,
+                }
+            }
+            SLOW => {
+                std::thread::sleep(SLOW_RASTER);
                 coverage(out, SIZE);
                 Raster::Coverage {
                     size: SIZE,
@@ -524,6 +539,48 @@ fn prewarm_runs_behind_first_uses_and_a_wanted_key_jumps_it() {
         (40, 1, 41, 0),
         "{stats:?}"
     );
+}
+
+/// A hostile face cannot hold a legal glyph behind a chunk of its slow
+/// rasters (F-783): the worker, held in the first of eight slow first
+/// uses it took as one chunk, stops the chunk once it has run its time
+/// budget; the first use a frame asked for meanwhile is the next raster,
+/// and the slow ones follow in their order, each its own cut chunk. So
+/// the legal glyph waits for the raster in progress, not for seven more.
+#[test]
+fn a_slow_chunk_stops_at_its_budget_and_a_first_use_since_goes_next() {
+    assert!(SLOW_RASTER >= kui_render::RASTER_CHUNK_BUDGET * 5);
+    let rig = Rig::new(&DeviceOptions::default(), false);
+    let mut window = rig.window(Duration::ZERO);
+    let slow: Vec<GlyphKeyBits> = (0..8).map(|n| key(SLOW, n)).collect();
+    let row: Vec<_> = (0..8u32)
+        .map(|n| (n, slow[n as usize], [4.0 + 10.0 * n as f32, 20.0]))
+        .collect();
+    window.apply(&draw(&row, true));
+    eventually("the worker holds the first slow key", || {
+        rig.gate.held() == 1
+    });
+    let legal = key(COVERAGE, 50);
+    window.apply(&draw(&[(8, legal, [4.0, 40.0])], false));
+    rig.gate.set(true);
+    eventually("every raster is done", || {
+        rig.shared.glyph_atlas_stats().resident == 9
+    });
+    let log = rig.log.lock().unwrap().clone();
+    let mut want = vec![slow[0], legal];
+    want.extend_from_slice(&slow[1..]);
+    assert_eq!(
+        log, want,
+        "the legal first use right after the raster in progress"
+    );
+    let stats = rig.shared.glyph_atlas_stats();
+    // Each slow raster runs past the budget with keys left after it, but
+    // the last: seven cuts (eight if the legal raster ran past it too).
+    assert!(
+        (7..=8).contains(&stats.budget_cuts),
+        "every slow raster but the last cut its chunk: {stats:?}"
+    );
+    assert_eq!((stats.rastered, stats.queued), (9, 0), "{stats:?}");
 }
 
 /// Slot 0's glyph drawn white at generation `generation`, and slots 0..

@@ -403,6 +403,108 @@ fn an_sbix_face_draws_through_the_rasterizer() {
     assert_eq!(ink, box_of(out.0.placement));
 }
 
+/// Tuffy with one 20 ppem sbix strike: `A` a PNG that draws, `B` a PNG
+/// that does not decode (its header only), `C` a record KUI does not draw
+/// (`jpg `); every other glyph has none and draws its outline.
+fn struck_library() -> FontLibrary {
+    let file = font_file(&{
+        let mut tables = tables_of(TUFFY);
+        tables.push((
+            *b"sbix",
+            tuffy_sbix(&[
+                ('A', record([0, 0], b"png ", &red_blue(4, 4))),
+                ('B', record([0, 0], b"png ", &png_header(4, 4, 8))),
+                ('C', record([0, 0], b"jpg ", &[0xff, 0xd8, 0xff])),
+            ]),
+        ));
+        tables
+    });
+    bundled().font_data(file).default_family("Tuffy").build()
+}
+
+/// `ch` at 20 px drawn by `rasterizer` from `engine`'s face, which stays
+/// loaded across draws (a face's strikes are by its loaded key).
+fn draw_with(
+    engine: &mut TextEngine,
+    rasterizer: &mut GlyphRasterizer,
+    ch: char,
+) -> Result<bool, ColorFailed> {
+    let shaped = engine
+        .shape_style(
+            &ch.to_string(),
+            &TextStyle::default().font_size(20.0),
+            None,
+            1.0,
+        )
+        .clone();
+    let (key, _) = shaped.glyph_runs()[0].located().next().expect("a glyph");
+    let font = engine.font_of(key).expect("the face").clone();
+    rasterizer.rasterize_key(&font, key, &mut RasterImage::new())
+}
+
+/// A face whose colour bitmaps keep failing is spent after three strikes
+/// (F-783), one a record it cannot draw, two images that do not decode:
+/// its colour glyphs then fail with nothing decoded, its outline glyphs
+/// still draw, and a new rasterizer draws it afresh.
+#[test]
+fn a_face_whose_colour_bitmaps_keep_failing_is_spent() {
+    let library = struck_library();
+    let mut engine = TextEngine::new(&library);
+    let mut rasterizer = GlyphRasterizer::new();
+    let mut draw = |rasterizer: &mut GlyphRasterizer, ch| draw_with(&mut engine, rasterizer, ch);
+    assert_eq!(draw(&mut rasterizer, 'A'), Ok(true));
+    assert_eq!(draw(&mut rasterizer, 'B'), Err(ColorFailed), "strike 1");
+    assert_eq!(draw(&mut rasterizer, 'C'), Err(ColorFailed), "strike 2");
+    assert_eq!(
+        rasterizer.color.decodes, 2,
+        "`C` is refused before a decode"
+    );
+    assert_eq!(draw(&mut rasterizer, 'A'), Ok(true), "two strikes: drawn");
+    assert_eq!(draw(&mut rasterizer, 'B'), Err(ColorFailed), "strike 3");
+    let decodes = rasterizer.color.decodes;
+    assert_eq!(draw(&mut rasterizer, 'A'), Err(ColorFailed), "spent");
+    assert_eq!(rasterizer.color.decodes, decodes, "nothing decoded");
+    assert_eq!(draw(&mut rasterizer, 'H'), Ok(true), "its outline glyph");
+    let mut fresh = GlyphRasterizer::new();
+    assert_eq!(draw(&mut fresh, 'A'), Ok(true), "a new rasterizer");
+}
+
+/// A slow decode strikes its face though it draws: three, and the face is
+/// spent (the threshold set to 0, so every decode is slow).
+#[test]
+fn slow_decodes_spend_a_face() {
+    let library = struck_library();
+    let mut engine = TextEngine::new(&library);
+    let mut rasterizer = GlyphRasterizer::new();
+    rasterizer.color.slow_decode = Some(Duration::ZERO);
+    for strike in 1..=3 {
+        assert_eq!(
+            draw_with(&mut engine, &mut rasterizer, 'A'),
+            Ok(true),
+            "slow {strike}, drawn"
+        );
+    }
+    assert_eq!(
+        draw_with(&mut engine, &mut rasterizer, 'A'),
+        Err(ColorFailed)
+    );
+    assert_eq!(rasterizer.color.decodes, 3);
+}
+
+/// A face whose colour bitmaps draw, fast, never strikes: 300 glyphs at
+/// the real threshold leave nothing struck.
+#[test]
+fn a_face_that_draws_fast_never_strikes() {
+    let library = struck_library();
+    let mut engine = TextEngine::new(&library);
+    let mut rasterizer = GlyphRasterizer::new();
+    for _ in 0..300 {
+        assert_eq!(draw_with(&mut engine, &mut rasterizer, 'A'), Ok(true));
+    }
+    assert!(rasterizer.color.struck.is_empty());
+    assert_eq!(rasterizer.color.decodes, 300);
+}
+
 /// One rasterizer handed faces of two libraries keeps their facts apart:
 /// the two faces share a fontdb id (each the first in its own database),
 /// so facts keyed by it would draw the sbix face's `A` as the plain one's
