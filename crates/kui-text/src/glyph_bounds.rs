@@ -308,6 +308,16 @@ impl GlyphBounds {
         measured
     }
 
+    /// Scale `key`'s outline once, unhinted, as an extent's miss does, and
+    /// keep nothing: the rasterizer's outline buffers grow to it now, not
+    /// at a later miss. A glyph whose face is not in `faces` scales
+    /// nothing.
+    pub(crate) fn warm_outline(&mut self, key: GlyphKey, faces: &[(u16, RasterFont)]) {
+        if let Ok(at) = faces.binary_search_by_key(&key.face_index(), |(face, _)| *face) {
+            let _ = (self.rasterizer).band_extent(&faces[at].1, key, 0.0, 0.0);
+        }
+    }
+
     /// The keys held.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
