@@ -9,12 +9,28 @@ use super::{Layout, Prefs, TempDir, bytes, envelope_bytes, open, plant, prefs, s
 use crate::store::Saved;
 use crate::{OpenError, Opened};
 
+/// The probe the tests below skip on says modes are enforced for any user
+/// but root (a file this process makes is owned by its effective user), so
+/// those tests run, and it leaves the folder empty.
+#[test]
+fn the_mode_probe_runs_the_tests_unless_root() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = TempDir::new("mode-probe");
+    let enforced = dir.modes_enforced("the_mode_probe_runs_the_tests_unless_root");
+    let owner = fs::metadata(dir.path()).expect("the folder").uid();
+    assert_eq!(enforced, owner != 0, "the probe's answer for uid {owner}");
+    assert!(dir.listing().is_empty(), "the probe left a file");
+}
+
 /// A file that exists but cannot be read (no permission, or a folder in
 /// its place) fails the open and is left as it is: it may be good, so it is
 /// neither moved aside nor defaulted over. The name is free again after.
 #[test]
 fn an_unreadable_file_fails_the_open_and_is_left() {
     let dir = TempDir::new("unreadable");
+    if !dir.modes_enforced("an_unreadable_file_fails_the_open_and_is_left") {
+        return;
+    }
     let good = envelope_bytes(
         "prefs",
         1,
@@ -51,6 +67,9 @@ fn an_unreadable_file_fails_the_open_and_is_left() {
 #[test]
 fn a_folder_sync_failure_after_the_rename_is_still_a_save() {
     let dir = TempDir::new("sync-after-rename");
+    if !dir.modes_enforced("a_folder_sync_failure_after_the_rename_is_still_a_save") {
+        return;
+    }
     let (a, b) = (prefs("light", 11), prefs("dark", 13));
     let (store, _) = open::<Prefs>(&dir);
     save(&store, a.clone());
@@ -84,6 +103,9 @@ fn a_folder_sync_failure_after_the_rename_is_still_a_save() {
 #[test]
 fn a_failed_aside_stays_owed() {
     let dir = TempDir::new("aside-owed");
+    if !dir.modes_enforced("a_failed_aside_stays_owed") {
+        return;
+    }
     let original = envelope_bytes("layout", 1, &json!({"size": 12}));
     plant(&dir, "layout.json", &original);
     let (store, opened) = open::<Layout>(&dir);

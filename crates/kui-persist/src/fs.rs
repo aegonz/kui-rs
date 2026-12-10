@@ -268,6 +268,22 @@ pub(crate) fn file_id(file: &File) -> io::Result<Option<FileId>> {
     }
 }
 
+/// A folder's identity (device and inode) now; `None` where the platform
+/// gives none or it cannot be read. Not a step of a save: it goes around
+/// the test seam.
+pub(crate) fn folder_id(path: &Path) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// The identity of the file at `path` now; `None` where the platform gives
 /// none.
 pub(crate) fn file_id_at(path: &Path) -> io::Result<Option<FileId>> {

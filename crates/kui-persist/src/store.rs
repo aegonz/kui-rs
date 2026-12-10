@@ -12,7 +12,7 @@ use crate::envelope::{self, Decoded};
 use crate::registry::{self, Lock, Registration};
 use crate::saver::{self, Closed, DIRTY_STORES, Debt, Due, Job, Mode, Outcome, Tick, Written};
 use crate::write::{self, Paths, Pending, Replaced};
-use crate::{Persisted, caught, fs, load};
+use crate::{MigrateError, Persisted, caught, fs, load};
 
 /// How a store saves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,12 +107,13 @@ impl std::error::Error for SaveError {}
 pub type Pull<T> = Box<dyn Fn(&mut T) + Send + Sync>;
 
 /// What [`Store::open`] loaded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opened {
     /// `<NAME>.json`, at this build's version.
     Loaded,
     /// `<NAME>.json` at the older version `from`, migrated. Its original
-    /// is kept as `<NAME>.v<from>.json` before the first save.
+    /// is kept as `<NAME>.v<from>.json` before the first save, unless one
+    /// is kept for that version already (the first one kept stays).
     Migrated { from: u32 },
     /// `<NAME>.json` could not be used, for the reason given; its `.bak`
     /// was loaded instead (migrated if it was older).
@@ -123,15 +124,20 @@ pub enum Opened {
 }
 
 /// Why the store did not load `<NAME>.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Why {
     /// There was no file: a first run, or the file was removed.
     Missing,
-    /// The file did not parse, did not fit the type, or a migration
-    /// refused it. A store that writes its folder renames it to
-    /// `<NAME>.json.bad` (a bad `.bak` to `<NAME>.json.bak.bad`); a
-    /// read-only one leaves it.
+    /// The file did not parse, or did not fit the type (after its
+    /// migrations, if it was older), or reading it panicked. A store that
+    /// writes its folder renames it to `<NAME>.json.bad` (a bad `.bak` to
+    /// `<NAME>.json.bak.bad`); a read-only one leaves it.
     Corrupt,
+    /// A migration refused the file, which is then treated as
+    /// [`Corrupt`](Self::Corrupt) is: `from` is the version that step
+    /// brings forward, `error` what it said.
+    Refused { from: u32, error: MigrateError },
     /// A newer build wrote the file: the store is read-only and leaves the
     /// file as it is. `version` is the file's version when it gives one as
     /// a number; a newer envelope may not, and then it is 0.
@@ -374,16 +380,18 @@ impl<T: Persisted> Store<T> {
     ) -> Result<(Self, Opened), OpenError> {
         check_schema::<T>()?;
         let dir = fs::make_folder(dir).map_err(OpenError::Folder)?;
-        let mut paths = Paths::new(&dir, T::NAME);
-        let (registration, lock) = registry::register(&dir, T::NAME)
-            .or_else(|| {
+        let (registration, lock, dir) = registry::register(&dir, T::NAME)
+            .or_else(|held| {
                 // A store of this name whose last handle dropped may still be
                 // making its final save: wait for it (it gives the change up
                 // if that save fails), then try once more.
-                saver::await_close(&paths.main, CLOSE_WAIT);
-                registry::register(&dir, T::NAME)
+                saver::await_close(&Paths::new(&held, T::NAME).main, CLOSE_WAIT);
+                registry::register(&held, T::NAME)
             })
-            .ok_or(OpenError::AlreadyOpen)?;
+            .map_err(|_| OpenError::AlreadyOpen)?;
+        // The registry's spelling of the folder, which another spelling of
+        // the same folder shares.
+        let mut paths = Paths::new(&dir, T::NAME);
         let loaded = load::load::<T>(&paths, lock != Lock::Taken)?;
         let access = match (lock, loaded.newer) {
             (Lock::Taken, _) => Access::ReadOnly(ReadOnly::OtherInstance),
