@@ -1099,12 +1099,12 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
 
     static FEEL_A: Feel = kui_widgets::probe::FEEL
         .derive("table-probe-a")
-        .part(Part::RowMark, &MARK_WARN_A)
-        .part(Part::TableHead, &HEAD_A);
+        .part(Part::ROW_MARK, &MARK_WARN_A)
+        .part(Part::TABLE_HEAD, &HEAD_A);
     static FEEL_B: Feel = kui_widgets::probe::FEEL
         .derive("table-probe-b")
-        .part(Part::RowMark, &MARK_WARN_B)
-        .part(Part::TableHead, &HEAD_B);
+        .part(Part::ROW_MARK, &MARK_WARN_B)
+        .part(Part::TABLE_HEAD, &HEAD_B);
 
     const SCHEME_A: Scheme = kui_widgets::probe::SCHEME;
     const SCHEME_B: Scheme = {
@@ -1352,13 +1352,13 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
         let stale_y = phases.rect(slots[3]).expect("slot 3 rect")[1];
         let mark_w = theme
             .feel()
-            .recipe(Part::RowMark, Finish::Warning)
+            .recipe(Part::ROW_MARK, Finish::Warning)
             .layout
             .min
             .width;
         let want_stale = expected_recipe_quads(
             theme,
-            Part::RowMark,
+            Part::ROW_MARK,
             Finish::Warning,
             [0.0, stale_y, mark_w, stale_y + 20.0],
         );
@@ -1397,7 +1397,7 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
         assert_eq!(head_scrolled_quads.len(), 2);
         let want_head = expected_recipe_quads(
             theme,
-            Part::TableHead,
+            Part::TABLE_HEAD,
             Finish::Neutral,
             [0.0, 0.0, 500.0, 20.0],
         );

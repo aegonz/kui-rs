@@ -1750,8 +1750,8 @@ fn alert_until_without_alerts_flag_panics_in_debug() {
     phases.frame(false, &mut delta);
 }
 
-/// MT-13 test 10: `HoverBody` (`Part::Row` Hover/Pressed, `Part::MicroKey`,
-/// `Part::SegmentGroupInRow`, and positioned `Part::GroupSegment`) under two
+/// MT-13 test 10: `HoverBody` (`Part::ROW` Hover/Pressed, `Part::MICRO_KEY`,
+/// `Part::SEGMENT_GROUP_IN_ROW`, and positioned `Part::GROUP_SEGMENT`) under two
 /// distinct probe feels draws byte-exact recipe records with non-inverted
 /// `[x0, y0, x1, y1]` rects.
 #[test]
@@ -1873,14 +1873,14 @@ fn hover_pressed_and_row_actions_match_both_probe_feels_byte_exact() {
 
     static FEEL_A: Feel = kui_widgets::probe::FEEL
         .derive("mt13-probe-a")
-        .part(Part::Row, &ROW_HOV_A)
-        .part(Part::MicroKey, &MICRO_A)
-        .part(Part::SegmentGroupInRow, &CUSHION_A);
+        .part(Part::ROW, &ROW_HOV_A)
+        .part(Part::MICRO_KEY, &MICRO_A)
+        .part(Part::SEGMENT_GROUP_IN_ROW, &CUSHION_A);
     static FEEL_B: Feel = kui_widgets::probe::FEEL
         .derive("mt13-probe-b")
-        .part(Part::Row, &ROW_HOV_B)
-        .part(Part::MicroKey, &MICRO_B)
-        .part(Part::SegmentGroupInRow, &CUSHION_B);
+        .part(Part::ROW, &ROW_HOV_B)
+        .part(Part::MICRO_KEY, &MICRO_B)
+        .part(Part::SEGMENT_GROUP_IN_ROW, &CUSHION_B);
 
     const SCHEME_A: Scheme = kui_widgets::probe::SCHEME;
     const SCHEME_B: Scheme = {
@@ -1918,32 +1918,32 @@ fn hover_pressed_and_row_actions_match_both_probe_feels_byte_exact() {
                 fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
                     let s = rd.widget::<Swatch>();
                     let look = s.look;
-                    let row_r = look.recipe(rd, Part::Row, Finish::Neutral);
+                    let row_r = look.recipe(rd, Part::ROW, Finish::Neutral);
                     let _ = paint_part(
                         cx,
                         look,
                         PartDraw::new(row_r, s.0, [0.0, 20.0, 400.0, 40.0]),
                     );
-                    let key_r = look.recipe(rd, Part::MicroKey, Finish::Negative);
+                    let key_r = look.recipe(rd, Part::MICRO_KEY, Finish::Negative);
                     let _ = paint_part(
                         cx,
                         look,
                         PartDraw::new(key_r, s.1, [300.0, 21.0, 336.0, 39.0]),
                     );
-                    let cush_r = look.recipe(rd, Part::SegmentGroupInRow, Finish::Neutral);
+                    let cush_r = look.recipe(rd, Part::SEGMENT_GROUP_IN_ROW, Finish::Neutral);
                     let _ = paint_part(
                         cx,
                         look,
                         PartDraw::new(cush_r, WidgetState::Idle, [340.0, 21.0, 388.0, 39.0]),
                     );
-                    let seg0 = look.recipe(rd, Part::GroupSegment, Finish::Positive);
+                    let seg0 = look.recipe(rd, Part::GROUP_SEGMENT, Finish::Positive);
                     let _ = paint_part(
                         cx,
                         look,
                         PartDraw::new(seg0, WidgetState::Idle, [340.0, 21.0, 364.0, 39.0])
                             .run(Position::First, Axis::Row),
                     );
-                    let seg1 = look.recipe(rd, Part::GroupSegment, Finish::Warning);
+                    let seg1 = look.recipe(rd, Part::GROUP_SEGMENT, Finish::Warning);
                     let _ = paint_part(
                         cx,
                         look,
