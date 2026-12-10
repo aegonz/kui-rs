@@ -150,9 +150,9 @@ pub(crate) struct ActionTrack {
     pub(crate) x1: f32,
     /// Static label text drawn centered inside `[x0, x1]`.
     pub(crate) label: &'static str,
-    /// Recipe finish column for `Part::MicroKey` / `Part::GroupSegment`.
+    /// Recipe finish column for `Part::MICRO_KEY` / `Part::GROUP_SEGMENT`.
     pub(crate) finish: Finish,
-    /// Optional contiguous group id (`Part::SegmentGroupInRow`).
+    /// Optional contiguous group id (`Part::SEGMENT_GROUP_IN_ROW`).
     pub(crate) group: Option<u8>,
 }
 

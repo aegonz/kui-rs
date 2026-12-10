@@ -164,7 +164,7 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
         self
     }
 
-    /// Trailing in-row action keys (`Part::MicroKey` / `Part::SegmentGroupInRow`).
+    /// Trailing in-row action keys (`Part::MICRO_KEY` / `Part::SEGMENT_GROUP_IN_ROW`).
     ///
     /// Every live row draws its keys' labels as flat ink; the key recipes
     /// (fill, rim, pressed look) are drawn on the hovered row only, never on
@@ -813,7 +813,7 @@ impl<S: State> Widget for TableHeadNode<S> {
         MountSpec {
             flags: NodeFlags::NONE,
             reserve: RecordReserve::NONE
-                .records(KindId::Quad, 1 + Part::TableHead.cap())
+                .records(KindId::Quad, 1 + Part::TABLE_HEAD.cap())
                 .glyph_run(title_bytes + ellipsis_glyphs),
             ..MountSpec::new(kinds::HEAD).segment(SegmentSpec {
                 overlay: false,
@@ -833,7 +833,7 @@ impl<S: State> Widget for TableHeadNode<S> {
 /// Sticky table header body.
 ///
 /// Paints a flat header background fill (`Token::StickyBg` via the role map)
-/// and active column titles, and draws [`Part::TableHead`]'s shadow recipe only
+/// and active column titles, and draws [`Part::TABLE_HEAD`]'s shadow recipe only
 /// while vertically scrolled (`!ScrollState::at_start()[1]`). Never reads any
 /// row or `count`, so data ticks and reorders skip it completely. A hidden
 /// (zero-height) header draws nothing and reads no scroll state.
@@ -889,7 +889,7 @@ impl<S: State> Body for TableHeadBody<S> {
         // vertically scrolled (`at_start[1] == false`).
         let at_start = *rd.local(&rd.field(head.table).scroll_ref().at_start()[1]);
         if !at_start {
-            let recipe = look.recipe(rd, Part::TableHead, Finish::Neutral);
+            let recipe = look.recipe(rd, Part::TABLE_HEAD, Finish::Neutral);
             let _ = paint_part(
                 cx,
                 look,
@@ -1317,7 +1317,7 @@ impl<S: State> Widget for SelectionNode<S> {
     fn spec(&self) -> MountSpec {
         MountSpec {
             flags: NodeFlags::NONE,
-            reserve: RecordReserve::NONE.records(KindId::Quad, Part::Row.cap()),
+            reserve: RecordReserve::NONE.records(KindId::Quad, Part::ROW.cap()),
             ..MountSpec::new(kinds::SELECTION).segment(SegmentSpec {
                 overlay: false,
                 root: false,
@@ -1332,7 +1332,7 @@ impl<S: State> Widget for SelectionNode<S> {
 
 /// Table-owned selection node body.
 ///
-/// Draws `Part::Row` (`WidgetState::Selected`) over `TableState.sel_rect`
+/// Draws `Part::ROW` (`WidgetState::Selected`) over `TableState.sel_rect`
 /// independent of keyboard focus, with zero chassis rows and one reserve per
 /// table: the one selected slot's record is reserved at mount, so a selection
 /// never grows the delta (the contract's MT-14 test 11 holds by
@@ -1363,7 +1363,7 @@ impl<S: State> Body for SelectionBody<S> {
             return;
         }
         let look = props.look;
-        let recipe = look.recipe(rd, Part::Row, Finish::Neutral);
+        let recipe = look.recipe(rd, Part::ROW, Finish::Neutral);
         let _ = paint_part(
             cx,
             look,
@@ -1415,7 +1415,7 @@ const fn hover_action_quads(actions: &[RowAction]) -> u32 {
     let mut idx = 0;
     while idx < actions.len() {
         if let Some(g) = actions[idx].group {
-            quads += Part::SegmentGroupInRow.cap();
+            quads += Part::SEGMENT_GROUP_IN_ROW.cap();
             while idx < actions.len() {
                 let same = match actions[idx].group {
                     Some(og) => og == g,
@@ -1424,11 +1424,11 @@ const fn hover_action_quads(actions: &[RowAction]) -> u32 {
                 if !same {
                     break;
                 }
-                quads += Part::GroupSegment.cap();
+                quads += Part::GROUP_SEGMENT.cap();
                 idx += 1;
             }
         } else {
-            quads += Part::MicroKey.cap();
+            quads += Part::MICRO_KEY.cap();
             idx += 1;
         }
     }
@@ -1439,7 +1439,7 @@ impl<S: State, R: Send + 'static> Widget for HoverNode<S, R> {
     type Body = HoverBody<S, R>;
 
     fn spec(&self) -> MountSpec {
-        let quads = Part::Row.cap() + hover_action_quads(self.actions);
+        let quads = Part::ROW.cap() + hover_action_quads(self.actions);
         MountSpec {
             flags: NodeFlags::NONE,
             reserve: RecordReserve::NONE.records(KindId::Quad, quads),
@@ -1460,8 +1460,8 @@ impl<S: State, R: Send + 'static> Widget for HoverNode<S, R> {
 
 /// Table-owned hover node body (public only so tests can find the node).
 ///
-/// Draws `Part::Row` (`Hover` / `Pressed`) over `TableState.hover_rect` plus
-/// `Part::MicroKey` and `Part::SegmentGroupInRow` / `Part::GroupSegment`
+/// Draws `Part::ROW` (`Hover` / `Pressed`) over `TableState.hover_rect` plus
+/// `Part::MICRO_KEY` and `Part::SEGMENT_GROUP_IN_ROW` / `Part::GROUP_SEGMENT`
 /// recipes for the hovered row's actions, with zero chassis rows. Moving the
 /// pointer across slots or action keys repaints this node alone and zero
 /// `SlotRow`s. A table with row actions also reads the hovered row's ink, to
@@ -1518,7 +1518,7 @@ impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
         } else {
             WidgetState::Hover
         };
-        let row_recipe = look.recipe(rd, Part::Row, Finish::Neutral);
+        let row_recipe = look.recipe(rd, Part::ROW, Finish::Neutral);
         let _ = paint_part(
             cx,
             look,
@@ -1559,7 +1559,7 @@ impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
                 let gx0 = actions[start].x0;
                 let gx1 = actions[end - 1].x1;
                 if gx1 > gx0 {
-                    let cushion = look.recipe(rd, Part::SegmentGroupInRow, Finish::Neutral);
+                    let cushion = look.recipe(rd, Part::SEGMENT_GROUP_IN_ROW, Finish::Neutral);
                     let _ = paint_part(
                         cx,
                         look,
@@ -1589,7 +1589,7 @@ impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
                     } else {
                         WidgetState::Idle
                     };
-                    let seg_recipe = look.recipe(rd, Part::GroupSegment, act.finish);
+                    let seg_recipe = look.recipe(rd, Part::GROUP_SEGMENT, act.finish);
                     let _ = paint_part(
                         cx,
                         look,
@@ -1609,7 +1609,7 @@ impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
                     } else {
                         WidgetState::Idle
                     };
-                    let key_recipe = look.recipe(rd, Part::MicroKey, act.finish);
+                    let key_recipe = look.recipe(rd, Part::MICRO_KEY, act.finish);
                     let _ = paint_part(
                         cx,
                         look,
@@ -1688,7 +1688,7 @@ where
         // Reserve for 3 marks (tint, stale edge, pivot edge) plus optional
         // alert fill and every column's figures/text + action labels, constant
         // across states (MT-D3 §3.11).
-        let quads = 3 * Part::RowMark.cap() + u32::from(self.alerts);
+        let quads = 3 * Part::ROW_MARK.cap() + u32::from(self.alerts);
         let max_word: u32 = self
             .words
             .iter()
@@ -2108,7 +2108,7 @@ where
         // Stale row leading edge mark: read RowMark(Warning) only while Stale
         // so live/plain rows read zero recipes (MT-D3 §3.8, §3.11).
         if row_ink.level == Level::Stale {
-            let recipe = look.recipe(rd, Part::RowMark, Finish::Warning);
+            let recipe = look.recipe(rd, Part::ROW_MARK, Finish::Warning);
             let mark_w = recipe.layout.min.width;
             if mark_w > 0.0 {
                 let _ = paint_part(

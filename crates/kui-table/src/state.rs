@@ -277,10 +277,10 @@ pub struct Picked {
 /// Descriptor for one trailing in-row action key mounted via
 /// [`crate::Table::row_actions`].
 ///
-/// Standalone actions (`group: None`) draw [`kui_widgets::Part::MicroKey`] on
+/// Standalone actions (`group: None`) draw [`kui_widgets::Part::MICRO_KEY`] on
 /// the hovered row; contiguous actions sharing `group: Some(g)` draw inside a
-/// [`kui_widgets::Part::SegmentGroupInRow`] cushion with positioned
-/// [`kui_widgets::Part::GroupSegment`] keys. Non-hovered rows draw only the
+/// [`kui_widgets::Part::SEGMENT_GROUP_IN_ROW`] cushion with positioned
+/// [`kui_widgets::Part::GROUP_SEGMENT`] keys. Non-hovered rows draw only the
 /// static label ink (zero shadows/recipes on ticks).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowAction {
@@ -292,7 +292,7 @@ pub struct RowAction {
     pub width: f32,
     /// Part finish column for the key's recipe.
     pub finish: Finish,
-    /// Optional contiguous group id for [`kui_widgets::Part::SegmentGroupInRow`].
+    /// Optional contiguous group id for [`kui_widgets::Part::SEGMENT_GROUP_IN_ROW`].
     pub group: Option<u8>,
 }
 
@@ -324,7 +324,7 @@ impl RowAction {
     }
 
     /// Group this action with contiguous actions sharing the same `group` id
-    /// inside a [`kui_widgets::Part::SegmentGroupInRow`] cushion.
+    /// inside a [`kui_widgets::Part::SEGMENT_GROUP_IN_ROW`] cushion.
     #[must_use]
     pub const fn group(mut self, group: u8) -> Self {
         self.group = Some(group);
@@ -516,7 +516,7 @@ pub enum Level {
     Live,
     /// Dimmed non-live tier (`Token::Muted`).
     Muted,
-    /// Stale link (`Token::MutedDim` plus `Part::RowMark` in `Finish::Warning`).
+    /// Stale link (`Token::MutedDim` plus `Part::ROW_MARK` in `Finish::Warning`).
     Stale,
     /// Row is not at the source's generation: `"—"` in every row-sourced column
     /// (head kept), and [`CellFn`] is never called. A blank row draws no

@@ -2315,7 +2315,7 @@ fn lease_forms_produce_identical_marks_and_results_as_writers() {
     }
 }
 
-/// MT-14 tests 8 & 12: `SelectionBody` draws `Part::Row(WidgetState::Selected)`
+/// MT-14 tests 8 & 12: `SelectionBody` draws `Part::ROW(WidgetState::Selected)`
 /// byte-exact under two distinct probe feels (strict `[x0, y0, x1, y1]` rect),
 /// and the selection highlight persists unchanged when the table is blurred.
 #[test]
@@ -2413,10 +2413,10 @@ fn selected_look_matches_both_probe_feels_byte_exact_and_persists_on_blur() {
     };
     static FEEL_A: Feel = kui_widgets::probe::FEEL
         .derive("mt14-sel-a")
-        .part(Part::Row, &ROW_A);
+        .part(Part::ROW, &ROW_A);
     static FEEL_B: Feel = kui_widgets::probe::FEEL
         .derive("mt14-sel-b")
-        .part(Part::Row, &ROW_B);
+        .part(Part::ROW, &ROW_B);
 
     const SCHEME_A: Scheme = kui_widgets::probe::SCHEME;
     const SCHEME_B: Scheme = {
@@ -2457,7 +2457,7 @@ fn selected_look_matches_both_probe_feels_byte_exact_and_persists_on_blur() {
             }
             fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
                 let s = rd.widget::<Swatch>();
-                let recipe = s.look.recipe(rd, Part::Row, Finish::Neutral);
+                let recipe = s.look.recipe(rd, Part::ROW, Finish::Neutral);
                 let _ = paint_part(
                     cx,
                     s.look,
@@ -2525,7 +2525,7 @@ fn selected_look_matches_both_probe_feels_byte_exact_and_persists_on_blur() {
         assert_eq!(
             focused_quads.iter().map(quad_fields).collect::<Vec<_>>(),
             want.iter().map(quad_fields).collect::<Vec<_>>(),
-            "SelectionBody quads must match Part::Row(Selected) byte-exact"
+            "SelectionBody quads must match Part::ROW(Selected) byte-exact"
         );
 
         // MT-14 test 8: blur table -> selection highlight stays byte-identical!
