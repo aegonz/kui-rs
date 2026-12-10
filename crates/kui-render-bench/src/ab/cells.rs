@@ -59,6 +59,9 @@
 //!   written, its glyph run and one line record) and the names paint again
 //!   at the same text (their underline pieces from their shape's cached
 //!   cuts; nothing written); then Build to Props.
+//! - `core/layout_text_paint_1k` (F-738): the same window with those 200
+//!   labels' styles undecorated, so they paint plain shaped text: the path
+//!   every label's repaint takes, which no other gating row paints.
 //! - `core/pointer_1k`: a window of 1,000 tiles that take the pointer, in
 //!   rows of 32 under one root, which keeps a hit index over them. Per
 //!   frame, one pointer move into another tile, its dispatch (the hit
@@ -269,6 +272,8 @@ const TEXT_MADE: &[(&str, MakeText, Fonts)] = &[
 /// The tick with its prices struck through and a hundred names
 /// underlined.
 const TEXT_DECORATED: &str = "core/layout_text_decorated_1k";
+/// Its undecorated twin: the same 200 labels painting plain shaped text.
+const TEXT_PAINT: &str = "core/layout_text_paint_1k";
 
 /// The hit-test workloads.
 const HITS: &[&str] = &[
@@ -384,6 +389,7 @@ pub const NAMES: &[&str] = &[
     TEXT_MADE[1].0,
     TEXT_MADE[2].0,
     TEXT_DECORATED,
+    TEXT_PAINT,
     TEXT_MADE[3].0,
     TEXT_MADE[4].0,
     HITS[0],
@@ -428,6 +434,20 @@ pub const NAMES: &[&str] = &[
     LOOPS[3].0,
 ];
 
+/// `core/layout_text_decorated_1k`'s window, or its undecorated twin
+/// `core/layout_text_paint_1k`.
+fn decorated(name: &str, advisory: bool) -> WorkloadRun {
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let mut load = if name == TEXT_DECORATED {
+        DecoratedTextLoad::new(fonts)
+    } else {
+        DecoratedTextLoad::plain(fonts)
+    };
+    measure(name, advisory, |k| {
+        black_box(load.frame(k));
+    })
+}
+
 /// Run the workload `name` (one of [`NAMES`]).
 ///
 /// # Panics
@@ -459,11 +479,8 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     if let Some(&(_, make, fonts)) = TEXT_MADE.iter().find(|workload| workload.0 == name) {
         return text_made(name, advisory, make, fonts);
     }
-    if name == TEXT_DECORATED {
-        let mut load = DecoratedTextLoad::new(Arc::new(kui_text::testing::plex_sans()));
-        return measure(name, advisory, |k| {
-            black_box(load.frame(k));
-        });
+    if name == TEXT_DECORATED || name == TEXT_PAINT {
+        return decorated(name, advisory);
     }
     if HITS.contains(&name) {
         return hits(name, advisory);
@@ -749,7 +766,7 @@ mod tests {
 
     use super::{
         CHAINS, FRESH, HITS, LAYOUT, LOOPS, NAMES, PAINTS, RECONCILE, ROWS, TEXT, TEXT_BOLD,
-        TEXT_CUT, TEXT_CUT_JUMP, TEXT_DECORATED, TEXT_MADE, WAKES,
+        TEXT_CUT, TEXT_CUT_JUMP, TEXT_DECORATED, TEXT_MADE, TEXT_PAINT, WAKES,
     };
 
     /// Every row of every workload table is listed in [`NAMES`] exactly
@@ -760,7 +777,7 @@ mod tests {
             .chain(LAYOUT.iter().map(|row| row.0))
             .chain(TEXT.iter().map(|row| row.0))
             .chain(TEXT_MADE.iter().map(|row| row.0))
-            .chain([TEXT_DECORATED])
+            .chain([TEXT_DECORATED, TEXT_PAINT])
             .chain(HITS.iter().copied())
             .chain(RECONCILE.iter().copied())
             .chain(PAINTS.iter().map(|row| row.0))

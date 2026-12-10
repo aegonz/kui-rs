@@ -647,6 +647,7 @@ mod tests {
         "core/layout_text_resize_cut_jump_1k",
         "core/layout_text_resize_bold_1k",
         "core/layout_text_decorated_1k",
+        "core/layout_text_paint_1k",
         "core/layout_text_tofu_resize_1k",
         "core/layout_text_tofu_basic_resize_1k",
         "core/pointer_1k",
