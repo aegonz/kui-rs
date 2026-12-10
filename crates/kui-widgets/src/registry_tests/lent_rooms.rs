@@ -11,14 +11,17 @@
 //! a row of its own, the lent recipes in the part's own room: the fallback
 //! rule applied by hand. Measure, Props and the events read the same room
 //! under both, so one frame means the lent part paints where it measures,
-//! clips and hits.
+//! clips and hits. A third feel owns the very lent recipes, in the
+//! fallbacks' rooms: its frame differs, so the part is drawn and its room
+//! shows; and a switch from it to the lending feel repaints to the lending
+//! feel's fresh frame.
 
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
 use kui_core::layout::{EdgeInsets, Size, SizedBox};
 use kui_core::numeric::Fixed;
-use kui_core::phase::{Config, Phases, StateId, TextConfig};
+use kui_core::phase::{Config, PAINT, Phases, StateId, TextConfig};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 
@@ -26,7 +29,8 @@ use super::{bare_of, probe_kernel};
 use crate::feel::{Feel, Finish, Kernel, Layout, Part, PartRow, Recipe};
 use crate::{
     ActionBay, ActionBayState, ActionPad, Component, Hint, Keymap, KeymapRow, NumField,
-    NumFieldState, Seg, Segmented, SegmentedState, Text, Theme, Ui, Variant, dashboard, probe,
+    NumFieldState, Seg, Segmented, SegmentedState, Text, Theme, Themes, Ui, Variant, dashboard,
+    probe,
 };
 
 /// KEY's room, skewed: no side and no least size equals COMPACT's, the
@@ -180,6 +184,25 @@ fn owning(lending: &'static Feel) -> &'static Feel {
     Box::leak(Box::new(feel))
 }
 
+/// The fallback-room feel: `lending` with every catalog-0 part it lends
+/// given the very recipes it lends as its own row, so its room is the
+/// fallback's. Leaked.
+fn in_fallback_room(lending: &'static Feel) -> &'static Feel {
+    let mut feel = lending.derive("fallback rooms");
+    for &part in Part::ALL {
+        if !lending.styles(part) {
+            feel = feel.row(
+                part,
+                PartRow::of(std::array::from_fn(|f| {
+                    lending.recipe(part, Finish::ALL[f])
+                })),
+            );
+        }
+    }
+    assert!(feel.fits(), "the fallback-room feel fits");
+    Box::leak(Box::new(feel))
+}
+
 /// Whether `a` and `b` differ on every side and in both least sizes.
 fn apart(a: &Layout, b: &Layout) -> bool {
     let ne = |x: f32, y: f32| (x - y).abs() >= 1.0;
@@ -197,8 +220,8 @@ fn library() -> Arc<FontLibrary> {
     Arc::clone(LIB.get_or_init(|| Arc::new(kui_text::testing::plex_sans())))
 }
 
-/// Every segment's bytes of `kind`'s first frame under `feel`.
-fn frame_of(feel: &'static Feel, kind: Kind) -> Vec<(u32, Vec<u8>)> {
+/// `kind` mounted under `feel`, past its first frame.
+fn mount(feel: &'static Feel, kind: Kind) -> (Phases, Themes) {
     let mut declared = DeclaredStyles::new();
     let numeric = declared.declare(
         &TextStyle::default()
@@ -234,6 +257,14 @@ fn frame_of(feel: &'static Feel, kind: Kind) -> Vec<(u32, Vec<u8>)> {
     let mut delta = FrameDelta::with_capacity(CAP);
     let frame = phases.frame(true, &mut delta);
     assert_eq!(frame.deferred, 0, "no deferred lane marks");
+    (phases, themes)
+}
+
+/// Every recorded segment's bytes, through a full replay.
+fn replay(phases: &mut Phases) -> Vec<(u32, Vec<u8>)> {
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let frame = phases.frame(true, &mut delta);
+    assert_eq!(frame.deferred, 0, "no deferred lane marks");
     delta
         .segments()
         .iter()
@@ -246,6 +277,16 @@ fn frame_of(feel: &'static Feel, kind: Kind) -> Vec<(u32, Vec<u8>)> {
             (s.id.index(), bytes)
         })
         .collect()
+}
+
+/// Every segment's bytes of `kind` under `feel`.
+fn frame_of(feel: &'static Feel, kind: Kind) -> Vec<(u32, Vec<u8>)> {
+    replay(&mut mount(feel, kind).0)
+}
+
+/// Whether two frames are one, segment by segment.
+fn same(a: &[(u32, Vec<u8>)], b: &[(u32, Vec<u8>)]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y)
 }
 
 /// `kind` paints the same frame under the lending feel as under the
@@ -280,6 +321,10 @@ fn assert_paints_in_its_room(kind: Kind, part: Part) {
             "{kind:?}: segment {id} paints {part:?} outside its room under the lending feel"
         );
     }
+    assert!(
+        !same(&frame_of(in_fallback_room(lending), kind), &owned),
+        "control: {kind:?} draws {part:?}, and its room shows in the frame"
+    );
 }
 
 /// A number field's steppers, `MICRO_KEY`s lent KEY's row.
@@ -310,4 +355,33 @@ fn keymap_keycap_paints_in_its_room() {
 #[test]
 fn strip_page_keys_paint_in_their_room() {
     assert_paints_in_its_room(Kind::StripKey, Part::STRIP_KEY);
+}
+
+/// A switch from the fallback-room feel to the lending one keeps every
+/// recipe and moves the lent parts' rooms alone: each widget measures and
+/// repaints to the lending feel's fresh frame.
+#[test]
+fn a_room_switch_repaints_to_the_fresh_frame() {
+    let lending = lending();
+    let from = in_fallback_room(lending);
+    for kind in [
+        Kind::NumField,
+        Kind::Hint,
+        Kind::PadHint,
+        Kind::Keymap,
+        Kind::StripKey,
+    ] {
+        let (mut phases, themes) = mount(from, kind);
+        let id = themes.add_feel(&mut phases.lease(), lending);
+        assert!(themes.set_feel(&mut phases.lease(), id));
+        let mut delta = FrameDelta::with_capacity(CAP);
+        let before = phases.visits();
+        phases.frame(false, &mut delta);
+        let visits = phases.visits().since(before);
+        assert!(visits.lane(PAINT) > 0, "{kind:?} repaints");
+        assert!(
+            same(&replay(&mut phases), &frame_of(lending, kind)),
+            "{kind:?}: the switched frame is the fresh one"
+        );
+    }
 }

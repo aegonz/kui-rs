@@ -1113,7 +1113,7 @@ fn assert_fits(feel: &Feel) {
 /// When two different catalogs share an id (catalog 0's included): a
 /// part's cells would be another's. Two of one name under one id are most
 /// likely one catalog declared as a `const`, whose every use is a copy at
-/// its own address; the message says so.
+/// its own address; the message names that cause first.
 fn register(catalogs: &[&'static Catalog]) -> Arc<[&'static Catalog]> {
     let mut list: Vec<&'static Catalog> = Vec::with_capacity(catalogs.len() + 1);
     list.push(&WIDGETS);
@@ -1140,7 +1140,8 @@ fn register(catalogs: &[&'static Catalog]) -> Arc<[&'static Catalog]> {
 fn const_catalog(catalog: &Catalog) -> ! {
     panic!(
         "catalog {:?} (0x{:02X}) is met at two addresses: declare the catalog as a `static`, not \
-         a `const` (a window tells catalogs apart by address)",
+         a `const`, whose every use is a copy (a window tells catalogs apart by address); if \
+         these are two catalogs, give each an id of its own: one owner per catalog id",
         catalog.name(),
         catalog.id().get()
     )

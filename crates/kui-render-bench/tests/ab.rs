@@ -328,7 +328,8 @@ fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_wa
 /// asserts its own visits, so a run that completes did each frame's work.
 /// A declared part's paint, styled through its catalog's look or lent its
 /// fallback's row, costs at most 1.00 % more frame-thread instructions
-/// than the kernel key's in the same run.
+/// than the kernel key's in the same run (in the test's build profile;
+/// the gate's release rows bound the arms again).
 #[test]
 fn the_widgets_workloads_allocate_nothing_once_warm() {
     let exe = env!("CARGO_BIN_EXE_kui-render-bench");
