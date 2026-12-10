@@ -1,10 +1,11 @@
 //! Layering driven by what changed: frames of row moves and in-place
 //! reshapes, layered from the changes alone, leave the layers that a window
 //! layering every frame from scratch computes, and draw its pixels, on a
-//! mixed scene (reparented rows among them; an effect reshaped in place,
-//! then its row moved) and on a board of the key rows' shape (a group per
-//! key); and a move or a reshape walks no more of a scene ten times larger,
-//! nor visits more of its groups. Needs the Metal adapter; never skipped.
+//! mixed scene (effects reshaped in place and reparented rows among
+//! them; an effect reshaped in place, then its row moved) and on a board
+//! of the key rows' shape (a group per key); and a move or a reshape walks
+//! no more of a scene ten times larger, nor visits more of its groups.
+//! Needs the Metal adapter; never skipped.
 
 mod common;
 
@@ -37,11 +38,13 @@ fn config() -> WindowConfig {
     }
 }
 
-/// A stretch of one segment's records of one kind, on one row.
+/// A stretch of one segment's records of one kind, on one row. An effect
+/// is a barrier: in no group, it starts a new epoch of the layering.
 #[derive(Clone)]
 enum Stretch {
     Quads(Vec<QuadRec>),
     Lines(Vec<LineRec>),
+    Effect(EffectRec),
 }
 
 /// Row 0 the root; 1 a scroll with a viewport; 2 a panel transform; 3 a
@@ -92,6 +95,11 @@ fn quad(rng: &mut Rng, on: u32) -> QuadRec {
     )
 }
 
+/// An effect over a random rect on row `on`.
+fn effect(rng: &mut Rng, on: u32) -> EffectRec {
+    EffectRec::new(rect(rng), 0, 0, RowIndex::new(on).expect("small"))
+}
+
 /// Row `local` again under `parent` as a `kind` row, with its own affine,
 /// opacity, clip and parameters.
 fn reparented(local: RowLocal, parent: u32, kind: RowKind) -> RowLocal {
@@ -140,17 +148,22 @@ impl Scene {
         scene
     }
 
-    /// New content on random rows: a structural change.
+    /// New content on random rows: a structural change. One stretch in
+    /// twelve is an effect, on the scroll (row 1) or a transform inside it
+    /// (3 and 7).
     fn refill(&mut self, rng: &mut Rng, index: usize) {
         let stretches = 1 + rng.below(3) as usize;
         self.segments[index] = (0..stretches)
             .map(|_| {
                 let on = rng.below(self.rows.len() as u64) as u32;
                 let count = 1 + rng.below(3) as usize;
-                if rng.below(3) == 0 {
-                    Stretch::Lines((0..count).map(|_| line(rng, on)).collect())
-                } else {
-                    Stretch::Quads((0..count).map(|_| quad(rng, on)).collect())
+                match rng.below(12) {
+                    0 => {
+                        let on = [1, 3, 7][rng.below(3) as usize];
+                        Stretch::Effect(effect(rng, on))
+                    }
+                    1..=4 => Stretch::Lines((0..count).map(|_| line(rng, on)).collect()),
+                    _ => Stretch::Quads((0..count).map(|_| quad(rng, on)).collect()),
                 }
             })
             .collect();
@@ -159,7 +172,7 @@ impl Scene {
     }
 
     /// New boxes for the same kinds, counts and rows: the runs change shape
-    /// in place.
+    /// in place, an effect's rect with them (a barrier reshaped in place).
     fn reshape(&mut self, rng: &mut Rng, index: usize) {
         for stretch in &mut self.segments[index] {
             match stretch {
@@ -173,6 +186,7 @@ impl Scene {
                         *l = line(rng, l.row());
                     }
                 }
+                Stretch::Effect(e) => *e = effect(rng, e.row()),
             }
         }
     }
@@ -209,6 +223,7 @@ impl Scene {
             match stretch {
                 Stretch::Quads(quads) => segment.push(quads),
                 Stretch::Lines(lines) => segment.push(lines),
+                Stretch::Effect(e) => segment.push(std::slice::from_ref(e)),
             }
         }
         segment.finish();
@@ -326,9 +341,12 @@ impl Scene {
 /// A window layering from the changes, and a window layering everything
 /// again every frame, fed the same frames (an eighth of them two deltas
 /// before one render): the same layers every frame, and the same pixels
-/// every [`CHECK_EVERY`] frames, with rows reparented among the edits. The
-/// changes alone must drive a third of the frames that layer at least (the
-/// positive control that the stepwise path runs).
+/// every [`CHECK_EVERY`] frames, with effects (barriers) reshaped in place
+/// and rows reparented among the edits. The changes alone must drive a
+/// third of the frames that layer at least (the positive control that the
+/// stepwise path runs), and the frames that can move a barrier in the
+/// painter list must be many: 300 structural frames holding effects (725
+/// with this seed) and 10 frames whose effects came or went (14).
 #[test]
 fn stepwise_layers_equal_layers_from_scratch() {
     let shared = common::shared();
@@ -347,6 +365,9 @@ fn stepwise_layers_equal_layers_from_scratch() {
     scratch.render_full(&target_b);
     let mut delta = FrameDelta::new();
     let (mut light, mut layered) = (0u32, 0u32);
+    // Structural frames holding effects, and frames whose effects came or
+    // went: the frames that move a barrier in the painter list.
+    let (mut structural, mut changed, mut effects) = (0u32, 0u32, 0u32);
     for frame in 1..=FRAMES {
         if rng.below(8) == 0 {
             // Two deltas before one render.
@@ -371,18 +392,28 @@ fn stepwise_layers_equal_layers_from_scratch() {
             layered += 1;
             light += u32::from(report.entries_walked < whole.entries_walked / 4);
         }
+        structural += u32::from(report.lists_built && report.effect_barriers > 0);
+        changed += u32::from(report.effect_barriers != effects);
+        effects = report.effect_barriers;
         if frame % CHECK_EVERY == 0 {
             let (a, b) = (target_a.read_pixels(&shared), target_b.read_pixels(&shared));
             assert!(a.chunks(4).any(|p| p != [0; 4]), "the scene draws");
             assert_eq!(differing(&a, &b), 0, "frame {frame}: the pixels differ");
         }
     }
-    eprintln!("{light} of {layered} layering frames walked under a quarter of the entries");
+    eprintln!(
+        "{light} of {layered} layering frames walked under a quarter of the entries; \
+         {structural} structural frames held effects, {changed} changed their count"
+    );
     assert!(light * 3 > layered, "{light} of {layered}");
     assert!(
         scene.reparented.iter().all(|&edits| edits > 0),
         "rows 5, 6 and 7 reparented {:?} times",
         scene.reparented
+    );
+    assert!(
+        structural >= 300 && changed >= 10,
+        "{structural} structural frames held effects, {changed} changed their count"
     );
 }
 
