@@ -3,6 +3,8 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
+use std::thread;
 
 use super::{Layout, Prefs, TempDir, bytes, eventually, open, plant, prefs, save, wrote};
 use crate::fs::Op;
@@ -250,7 +252,9 @@ fn a_name_opens_once_per_folder() {
 /// directory by device and inode. `None` where there is none, which on
 /// macOS fails the test when the folder is on the data volume (there the
 /// firmlink always gives one), so the tests below cannot skip unnoticed
-/// where they are meant to run.
+/// where they are meant to run. The volume is told by its device number,
+/// which the read-only system volume shares with the data volume (one
+/// group): no temporary folder lives on the system volume.
 fn second_spelling(dir: &TempDir) -> Option<PathBuf> {
     let data = Path::new("/System/Volumes/Data");
     fs::create_dir_all(dir.path()).expect("make the folder");
@@ -347,4 +351,52 @@ fn a_reopen_under_another_spelling_waits_for_the_final_save() {
     let (store, _) = reopened.expect("the name freed once its final save was given up");
     assert_eq!(store.read(Clone::clone), prefs("dark", 13));
     assert_eq!(store.access(), Access::Writer);
+}
+
+/// Two threads opening one new folder at once, each under its own
+/// spelling, share one entry: an open that read identities with the
+/// registry unlocked compares the entry the other pushed meanwhile. Both
+/// stores write; two entries would make the later one another instance's
+/// (read-only). Many folders, so the two opens overlap in most of them.
+/// Skipped where the temporary folder has no second spelling.
+#[test]
+fn opens_racing_under_two_spellings_share_one_folder() {
+    let dirs: Vec<TempDir> = (0..48)
+        .map(|i| TempDir::new(&format!("race-{i}")))
+        .collect();
+    let mut spellings = Vec::new();
+    for dir in &dirs {
+        let Some(other) = second_spelling(dir) else {
+            return;
+        };
+        let canonical = fs::canonicalize(dir.path()).expect("the canonical folder");
+        spellings.push((canonical, other));
+    }
+    for (canonical, other) in &spellings {
+        let start = Barrier::new(2);
+        let (first, second) = thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                start.wait();
+                let (store, _) = Store::<Prefs>::open(canonical, StoreOptions::default())
+                    .expect("open under the first spelling");
+                store.access()
+            });
+            let second = scope.spawn(|| {
+                start.wait();
+                let (store, _) = Store::<Layout>::open(other, StoreOptions::default())
+                    .expect("open under the second spelling");
+                store.access()
+            });
+            (
+                first.join().expect("the first open"),
+                second.join().expect("the second open"),
+            )
+        });
+        assert_eq!(
+            (first, second),
+            (Access::Writer, Access::Writer),
+            "{}",
+            other.display()
+        );
+    }
 }

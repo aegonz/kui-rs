@@ -104,8 +104,10 @@ pub(crate) fn register(
 
 /// The entry for `folder`: its own spelling, or another spelling of the
 /// same directory by device and inode. The identities are read with the
-/// registry unlocked, so a drop on another thread never waits on the file
-/// system (a stale entry's folder may sit on a volume that went away), and
+/// registry unlocked, so a drop on another thread never waits on these
+/// reads (a stale entry's folder may sit on a volume that went away; a new
+/// folder's lock file is still opened under the lock, at its first
+/// registration), and
 /// each is read now, never kept: a removed folder whose inode a new one
 /// reuses no longer reads as the old entry's. Only an open whose spelling
 /// the registry does not hold reads them (the first open in any folder, or
