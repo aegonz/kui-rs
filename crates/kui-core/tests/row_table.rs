@@ -293,17 +293,26 @@ fn the_ingest_budget_holds_and_the_rest_comes_next_frame() {
     assert_eq!(fresh(&w.seen()), 16, "the first frame's 16");
     assert_eq!(cut, 0, "the cut frame allocated");
     assert!(w.phases.changes().is_changed(), "the carry is owed");
-    // A slot written after the cut goes behind the carry: the next frame
-    // applies 16 carried rows, not it.
+    // Slot 0, applied, and slot 39, carried, written after the cut: the
+    // next frame applies 16 carried rows and neither; the one after, the
+    // rest of the carry (slot 39 in its place, with its newest row), then
+    // slot 0.
+    w.tx.upsert(0, (0, 6)).unwrap();
     w.tx.upsert(SHOWN - 1, (SHOWN - 1, 6)).unwrap();
     w.frame();
     let seen = w.seen();
     assert_eq!(fresh(&seen), 32, "16 more carried rows");
-    assert_eq!(seen[SHOWN as usize - 1], (SHOWN - 1, 0), "the write waits");
+    assert_eq!(seen[0], (0, 5), "the applied slot's write waits");
+    assert_eq!(
+        seen[SHOWN as usize - 1],
+        (SHOWN - 1, 0),
+        "the carried waits"
+    );
     w.frame();
     let seen = w.seen();
-    assert_eq!(fresh(&seen), 39, "the rest of the carry");
-    assert_eq!(seen[SHOWN as usize - 1], (SHOWN - 1, 6), "then the write");
+    assert_eq!(fresh(&seen), 38, "the rest of the carry");
+    assert_eq!(seen[SHOWN as usize - 1], (SHOWN - 1, 6), "the newest");
+    assert_eq!(seen[0], (0, 6), "then the applied slot's write");
 }
 
 /// Removing the state that owns the drain closes the table.
