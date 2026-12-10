@@ -78,8 +78,10 @@ const X_BINS: usize = kui_types::SUBPIXEL_BINS as usize;
 /// gives its glyph, face, weight and offsets, the size and scale its
 /// raster size, hinting and band, and the line its row. So each character's
 /// extent at each bin is asked of the shaped cut pass once
-/// ([`GlyphBounds::cut_extent`]) and kept here, where no other text can
-/// clear it.
+/// ([`GlyphBounds::cut_extent`]) and kept here, out of reach of the shared
+/// maps' clears. The list itself holds [`NUMERIC_CUTS_CAPACITY`] keys and
+/// starts again when a new key finds it full, so a window that draws more
+/// keys than that measures each again when it comes back.
 struct NumericCuts {
     style: StyleId,
     /// The size's, scale's and line's bits.
@@ -862,8 +864,9 @@ impl TextEngine {
     /// verb's first use in any declared style, decorated or not, fills a
     /// slot and grows nothing in a frame (32 bytes a declared style), and,
     /// when a numeric style is underlined, the list its figures' underline
-    /// extents are kept in ([`Self::numeric_underline_cuts`]). Not counted
-    /// as misses.
+    /// extents are kept in ([`Self::numeric_underline_cuts`]) and the
+    /// shared band extents they are measured into, so its first underlined
+    /// figure allocates neither. Not counted as misses.
     pub(crate) fn prewarm_decorations(&mut self) {
         let declared = self.declared as usize;
         if self.geometry.len() < declared {
@@ -880,6 +883,7 @@ impl TextEngine {
                 let numeric = self.styles[index].numeric.is_some();
                 if numeric && style.decoration.underline && self.numeric_cuts.capacity() == 0 {
                     self.numeric_cuts.reserve_exact(NUMERIC_CUTS_CAPACITY);
+                    self.bounds.hold_band_extents();
                 }
             }
         }
@@ -1043,10 +1047,13 @@ impl TextEngine {
     /// shaped would, to the bit), asked once per style, size, scale and
     /// line, at the first underlined figure that draws it, and kept with
     /// the style: a warm figure costs an array read a glyph, no hash
-    /// lookup and no allocation, and no other text can make it measure
-    /// again. A style with no landed table, no underline geometry or an
-    /// unknown id cuts nothing. The table's face is open: a table lands
-    /// for a style prewarm declared, which shaped its sample in that face.
+    /// lookup and no allocation, and a clear of the shared boxes and
+    /// extents does not make it measure again. The engine keeps 64 such
+    /// keys: a new key when all 64 are held starts the list again, so with
+    /// more keys drawn than that, a key measures again after each restart.
+    /// A style with no landed table, no underline geometry or an unknown id
+    /// cuts nothing. The table's face is open: a table lands for a style
+    /// prewarm declared, which shaped its sample in that face.
     #[expect(
         clippy::too_many_arguments,
         reason = "the figure as its paint placed it: its characters, glyphs, size and line"
@@ -1127,6 +1134,12 @@ impl TextEngine {
     #[cfg(test)]
     pub(crate) fn numeric_cuts_room(&self) -> usize {
         self.numeric_cuts.capacity()
+    }
+
+    /// The room for the shared underline band extents (tests).
+    #[cfg(test)]
+    pub(crate) fn band_extents_room(&self) -> usize {
+        self.bounds.bands_room()
     }
 
     /// Start the glyph boxes and band extents again, as a full map does

@@ -101,7 +101,8 @@ impl GlyphBounds {
     /// Empty maps of `capacity` keys and `band_capacity` extents at most,
     /// so that no miss pays for their growth: the keys' allocated whole
     /// now, the extents' at the first cut pass, a shape's or a numeric
-    /// figure's ([`Self::hold_band_extents`]).
+    /// figure's, or at prewarm for a declared underlined numeric style
+    /// ([`Self::hold_band_extents`]).
     pub(crate) fn with_capacities(capacity: usize, band_capacity: usize) -> Self {
         let (capacity, band_capacity) = (capacity.max(1), band_capacity.max(1));
         Self {
@@ -221,8 +222,10 @@ impl GlyphBounds {
         cuts
     }
 
-    /// Allocate the extents' map whole, on the first cut pass: an engine
-    /// that never underlines pays nothing for it.
+    /// Allocate the extents' map whole, on the first cut pass, or at
+    /// prewarm for a declared underlined numeric style
+    /// (`TextEngine::prewarm_decorations`): an engine that never
+    /// underlines pays nothing for it.
     pub(crate) fn hold_band_extents(&mut self) {
         if self.bands.capacity() == 0 {
             self.bands.reserve(self.band_capacity);
@@ -309,6 +312,12 @@ impl GlyphBounds {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.boxes.len()
+    }
+
+    /// The band extents' room.
+    #[cfg(test)]
+    pub(crate) fn bands_room(&self) -> usize {
+        self.bands.capacity()
     }
 }
 
