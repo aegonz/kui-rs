@@ -5,7 +5,9 @@
 //!   the crate holds the wake count). Bar: 200 ns plus the app's value.
 //! - `persist/set_first`: the `set` that makes a saved store unsaved, which
 //!   wakes the save thread once. Between two timed sets an untimed flush
-//!   finds the same bytes in the file and writes nothing. Bar: 5 µs.
+//!   finds the same bytes in the file and writes nothing. The thread may
+//!   still be ending that flush's pass when the next set wakes it, so a
+//!   wake is an unpark of a running or a parked thread. Bar: 5 µs.
 //! - `persist/lock_hold_64k`: the longest hold of a store's lock: one
 //!   serialization of a 64 KB value into a kept buffer, the work the save
 //!   thread does with the value locked. Bar: 150 µs, recorded.
@@ -20,13 +22,16 @@
 //!   changes, which the rename, the save's last step, does. Bar: p99 5 ms,
 //!   recorded.
 //! - `persist/load_64k`: an open of a 64 KB file on the calling thread:
-//!   read, parse and deserialize, with the open's folder and lock checks.
-//!   Bar: 3 ms.
+//!   read, parse and deserialize, the serialization of the loaded value an
+//!   open keeps (a later save that writes the same bytes is skipped), the
+//!   open's folder and lock checks, and the clean store's close. Bar: 3 ms.
 //!
 //! The set rows, the lock hold and the load print one `[alloc-totals]`
 //! record each over a fixed sample after a warm-up, counted on the calling
 //! thread, so their counts are exact. The two saves are wall-only: their
-//! work runs on the save thread. Wall time is advisory (ADR-001).
+//! work runs on the save thread; each prints its own p50, p99 and largest
+//! time at the end, since a bar names a p99. Wall time is advisory
+//! (ADR-001). Every row leaves its store saved, so no save runs after it.
 
 use std::fs;
 use std::hint::black_box;
@@ -43,7 +48,9 @@ use serde::{Deserialize, Serialize};
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
 
-/// Calls before an allocation sample.
+/// Calls before an allocation sample. For the load, enough opens that the
+/// save thread's list of stores (one entry per open, dropped only by a
+/// pass) has grown past what the sample adds.
 const WARMUP: u64 = 256;
 /// Calls in the set rows' allocation samples.
 const SAMPLE: u64 = 4_096;
@@ -125,14 +132,16 @@ layout_store!(BarrierLayout, "layout_barrier");
 layout_store!(LoadLayout, "layout_load");
 layout_store!(HeldLayout, "layout_held");
 
-/// A row's own folder, removed when the row's state drops.
+/// A row's own folder, removed when the row's state drops (each row's
+/// store is saved by then, so no save runs into the removal).
 struct Folder(PathBuf);
 
 impl Folder {
     /// The row's folder: under `/tmp`, not the environment's temporary
     /// folder, and with the process id at a fixed width, so its path (and
     /// so the bytes `load_64k` allocates for it) is the same length in
-    /// every run, whoever runs it.
+    /// every run, whoever runs it (on one host: macOS resolves `/tmp` to
+    /// `/private/tmp`).
     fn new(row: &str) -> Self {
         let path = Path::new("/tmp").join(format!(
             "kui-persist-bench-{row}-{:010}",
@@ -189,7 +198,7 @@ fn flush<T: Persisted>(store: &Store<T>) {
     );
 }
 
-/// `persist/set_burst`'s store, unsaved and staying so.
+/// `persist/set_burst`'s store, unsaved and staying so while the row runs.
 struct Burst {
     store: Store<Small>,
     _folder: Folder,
@@ -224,6 +233,12 @@ impl Burst {
             self.set();
         }
         totals(SAMPLE, Snapshot::now().since(start).region(0))
+    }
+}
+
+impl Drop for Burst {
+    fn drop(&mut self) {
+        flush(&self.store);
     }
 }
 
@@ -289,6 +304,7 @@ impl Held {
         let folder = Folder::new("lock-hold");
         let (store, _) = Store::<HeldLayout>::open(folder.path(), manual()).expect("open");
         store.set(HeldLayout(Layout::new(1)));
+        flush(&store);
         let mut held = Self {
             store,
             _folder: folder,
@@ -327,16 +343,24 @@ impl Held {
 }
 
 /// A 64 KB save row's store, with two values whose bytes differ, so every
-/// save writes.
+/// save writes; and its times, for the row's percentiles.
 struct Save<T: Persisted + Clone> {
+    id: &'static str,
     store: Store<T>,
     folder: Folder,
     values: [T; 2],
     next: usize,
+    times: Vec<Duration>,
 }
 
 impl<T: Persisted + Clone> Save<T> {
-    fn new(row: &str, durability: Durability, quiet: Duration, values: [T; 2]) -> Self {
+    fn new(
+        id: &'static str,
+        row: &str,
+        durability: Durability,
+        quiet: Duration,
+        values: [T; 2],
+    ) -> Self {
         let folder = Folder::new(row);
         let options = StoreOptions {
             quiet,
@@ -346,10 +370,12 @@ impl<T: Persisted + Clone> Save<T> {
         };
         let (store, _) = Store::<T>::open(folder.path(), options).expect("open");
         Self {
+            id,
             store,
             folder,
             values,
             next: 0,
+            times: Vec::with_capacity(4_096),
         }
     }
 
@@ -371,7 +397,9 @@ impl<T: Persisted + Clone> Save<T> {
         let start = Instant::now();
         self.store.set(value);
         flush(&self.store);
-        start.elapsed()
+        let took = start.elapsed();
+        self.times.push(took);
+        took
     }
 
     /// One save on its own: the set, until the file is replaced.
@@ -384,7 +412,31 @@ impl<T: Persisted + Clone> Save<T> {
             assert!(start.elapsed() < BOUND, "the save never landed");
             std::thread::yield_now();
         }
-        start.elapsed()
+        let took = start.elapsed();
+        self.times.push(took);
+        took
+    }
+}
+
+impl<T: Persisted + Clone> Drop for Save<T> {
+    /// Saves what is left, then prints the row's percentiles (warm-up
+    /// included).
+    fn drop(&mut self) {
+        flush(&self.store);
+        let times = &mut self.times;
+        if times.is_empty() {
+            return;
+        }
+        times.sort_unstable();
+        let at = |q: usize| times[(times.len() - 1) * q / 100];
+        eprintln!(
+            "[save-times] {}: n={} p50={:?} p99={:?} max={:?}",
+            self.id,
+            times.len(),
+            at(50),
+            at(99),
+            times[times.len() - 1]
+        );
     }
 }
 
@@ -403,6 +455,10 @@ impl Load {
         }
         let load = Self { folder };
         assert_eq!(load.open(), COLUMNS as usize);
+        // A pass the flush's wake may still owe runs now, not in the
+        // sample: a pass shortens the save thread's list of stores, which
+        // would change where the sample's opens grow it.
+        std::thread::sleep(Duration::from_millis(200));
         load
     }
 
@@ -417,7 +473,7 @@ impl Load {
     }
 
     fn sample(&self) -> AllocTotals {
-        for _ in 0..WARMUP / 16 {
+        for _ in 0..WARMUP {
             black_box(self.open());
         }
         let start = Snapshot::now();
@@ -488,6 +544,7 @@ fn saves(c: &mut Criterion) {
         let full = full.get_or_insert_with(|| {
             let values = [FullLayout(Layout::new(1)), FullLayout(Layout::new(2))];
             Save::new(
+                "persist/save_64k_full",
                 "save-full",
                 Durability::Full,
                 Duration::from_hours(1),
@@ -500,7 +557,13 @@ fn saves(c: &mut Criterion) {
     group.bench_function("save_64k_barrier", move |b| {
         let barrier = barrier.get_or_insert_with(|| {
             let values = [BarrierLayout(Layout::new(1)), BarrierLayout(Layout::new(2))];
-            Save::new("save-barrier", Durability::Barrier, Duration::ZERO, values)
+            Save::new(
+                "persist/save_64k_barrier",
+                "save-barrier",
+                Durability::Barrier,
+                Duration::ZERO,
+                values,
+            )
         });
         b.iter_custom(|iters| (0..iters).map(|_| barrier.landed()).sum());
     });
