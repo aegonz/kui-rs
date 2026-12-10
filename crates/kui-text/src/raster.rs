@@ -352,12 +352,13 @@ struct ColorBitmaps {
     /// The colour class of the face last asked ([`Self::class`]), by
     /// swash's key for it (as [`BitmapFace::key`]).
     class: Option<(swash::CacheKey, ColorClass)>,
-    /// The faces whose colour bitmaps struck (F-783), by swash's key, and
-    /// how many times: a face at [`STRIKES`] is spent. Empty unless a face
-    /// struck, so a trusted face's glyphs look at nothing more.
-    struck: Vec<(swash::CacheKey, u8)>,
+    /// The strikes against faces' colour bitmaps (F-783): a face with
+    /// [`STRIKES`] is spent. Empty unless a face struck, so a trusted
+    /// face's glyphs look at nothing more; a face holds [`STRIKES`] at
+    /// most (spent, it decodes nothing more).
+    struck: Vec<Strike>,
     /// The decode time that strikes, when a test sets one other than
-    /// [`SLOW_DECODE`]; set, every image is timed.
+    /// [`SLOW_DECODE`]; set, every decode is timed.
     #[cfg(test)]
     slow_decode: Option<Duration>,
     /// Images decoded (or tried), for tests.
@@ -366,27 +367,51 @@ struct ColorBitmaps {
 }
 
 /// The strikes after which a face's colour bitmaps are no longer drawn
-/// (F-783): a strike is a colour bitmap glyph whose own record or image
-/// is undrawable (a record KUI does not draw, an image that does not
-/// decode), or whose large image's decode takes [`SLOW_DECODE`] or longer. A spent
-/// face's colour bitmap glyphs fail at once ([`ColorFailed`]), nothing
-/// decoded; its other glyphs draw as before. The box's bound and the
-/// resample do not strike: they follow the size drawn at, not the face.
-/// So a hostile face costs a raster worker at most this many slow decodes
-/// in its rasterizer's life (about 150 ms each at [`color_png`]'s caps).
-const STRIKES: u8 = 3;
+/// (F-783).
+///
+/// A strike is what a decode cost for nothing or too much: an image that
+/// does not decode (once an image: asked again, at another size, it fails
+/// at once, with no decode and no strike), or a timed decode that takes
+/// [`SLOW_DECODE`] or more ([`TIMED_BYTES`]; each such decode). A record
+/// refused before any decode (a `jpg `, an image past the sides KUI
+/// draws) is no strike, nor a box past the bound or a resample: they cost
+/// no decode, or follow the size drawn at, not the face. A spent face's
+/// colour bitmap glyphs fail at once ([`ColorFailed`]), nothing decoded;
+/// a glyph with no image still draws nothing, and its other glyphs draw
+/// as before. So a hostile face costs a raster worker at most this many
+/// slow or failed decodes in its rasterizer's life (about 150 ms each at
+/// [`color_png`]'s caps), and decodes under the threshold (a face can keep
+/// each one just under it, on every glyph: the worker's chunk budget
+/// bounds what that costs a first use).
+const STRIKES: usize = 3;
 
-/// A colour bitmap decode of [`TIMED_TEXELS`] or more that takes this much
-/// of its thread's CPU time strikes its face ([`STRIKES`]). A PNG at
-/// [`color_png`]'s caps (1024 px a side) decodes in about 150 ms.
+/// A strike against a face's colour bitmaps ([`STRIKES`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Strike {
+    face: swash::CacheKey,
+    /// The image that did not decode, by its strike and glyph, `None` for
+    /// a slow decode (which drew).
+    failed: Option<(u32, u16)>,
+}
+
+/// A timed colour bitmap decode that takes this much of its thread's CPU
+/// time strikes its face ([`STRIKES`]). A PNG at [`color_png`]'s caps
+/// (1 MiB) decodes in about 150 ms.
 const SLOW_DECODE: Duration = Duration::from_millis(16);
 
-/// The texels from which a decode is timed ([`SLOW_DECODE`]), 256 × 256.
-/// A smaller image's PNG is too short to decode slowly ([`color_png`]'s
-/// length cap follows the image's size), so it strikes only by failing:
-/// a thread descheduled mid-decode cannot spend a face. Apple Color Emoji's
-/// images are at most 160 × 160, and its whole raster (find, decode,
-/// resample) takes 6 to 20 µs a glyph at 13 to 52 px.
+/// The PNG bytes from which a decode is timed ([`SLOW_DECODE`]), 32 KiB;
+/// an image of [`TIMED_TEXELS`] or more is timed too. A decode under both
+/// cannot take [`SLOW_DECODE`]: inflating costs about 150 ms a MiB of
+/// input at worst ([`color_png`]: empty blocks), about 5 ms for 32 KiB,
+/// and the image it fills is small. So a thread descheduled mid-decode
+/// cannot spend a face on the wall clock, and most glyphs read no clock:
+/// Apple Color Emoji's PNGs pass 32 KiB at its largest strike only (53 KB
+/// at most, 160 × 160), and its whole raster (find, decode, resample)
+/// takes 6 to 20 µs a glyph at 13 to 52 px.
+const TIMED_BYTES: usize = 32 << 10;
+
+/// The texels from which a decode is timed ([`TIMED_BYTES`]), 256 × 256:
+/// a large image's unfiltering and unpacking cost with its size.
 const TIMED_TEXELS: u64 = 256 * 256;
 
 /// This thread's CPU time, where the platform gives it (macOS): a timed
@@ -427,29 +452,38 @@ fn give_back(bytes: &mut Vec<u8>) {
 }
 
 impl ColorBitmaps {
-    /// Whether `face`'s colour bitmaps are spent ([`STRIKES`]).
-    fn spent(&self, face: swash::CacheKey) -> bool {
-        !self.struck.is_empty()
-            && self
-                .struck
-                .iter()
-                .any(|&(key, strikes)| key == face && strikes >= STRIKES)
+    /// Whether `face`'s image `image` (its strike and glyph) is not to be
+    /// decoded: the face is spent ([`STRIKES`]), or the image did not
+    /// decode before.
+    fn refused(&self, face: swash::CacheKey, image: (u32, u16)) -> bool {
+        if self.struck.is_empty() {
+            return false;
+        }
+        let mut strikes = 0;
+        for struck in self.struck.iter().filter(|struck| struck.face == face) {
+            if struck.failed == Some(image) {
+                return true;
+            }
+            strikes += 1;
+        }
+        strikes >= STRIKES
     }
 
-    /// A strike against `face`'s colour bitmaps ([`STRIKES`]).
+    /// A strike against `face`'s colour bitmaps ([`STRIKES`]): `failed`,
+    /// the image that did not decode, or `None` for a slow decode.
     #[cold]
-    fn strike(&mut self, face: swash::CacheKey) {
-        let strikes = if let Some(entry) = self.struck.iter_mut().find(|(key, _)| *key == face) {
-            entry.1 = entry.1.saturating_add(1);
-            entry.1
-        } else {
-            self.struck.push((face, 1));
-            1
-        };
+    fn strike(&mut self, face: swash::CacheKey, failed: Option<(u32, u16)>) {
+        self.struck.push(Strike { face, failed });
+        let strikes = self
+            .struck
+            .iter()
+            .filter(|struck| struck.face == face)
+            .count();
         if strikes == STRIKES {
             tracing::warn!(
-                "a colour bitmap face is spent: its colour glyphs failed or decoded slowly \
-                 {STRIKES} times, and its colour bitmaps draw nothing from now on (F-783)"
+                face = face.value(),
+                "a colour bitmap face is spent: {STRIKES} of its images did not decode or \
+                 decoded slowly, and its colour bitmaps draw nothing from now on (F-783)"
             );
         }
     }
@@ -788,9 +822,10 @@ impl GlyphRasterizer {
     /// image of the resampler's kept size: a larger one, the last glyph's
     /// result, is given back before this glyph is drawn.
     ///
-    /// A face whose colour bitmaps failed or decoded slowly [`STRIKES`]
-    /// times is spent for this rasterizer: its colour bitmap glyphs fail
-    /// with nothing decoded (F-783).
+    /// A face [`STRIKES`] of whose images did not decode or decoded slowly
+    /// is spent for this rasterizer: its colour bitmap glyphs fail with
+    /// nothing decoded (F-783), and an image that did not decode fails at
+    /// once when asked again.
     ///
     /// # Errors
     ///
@@ -847,14 +882,10 @@ impl GlyphRasterizer {
         let face = self.color.face(font);
         let swash = font.as_swash();
         let size = f32::from_bits(key.font_size_bits);
+        // A record refused here costs no decode: no strike.
         let found = match self.color.find(face, &swash, key.glyph_id, size)? {
-            Ok(found) if !self.color.spent(face.key) => found,
-            // A spent face's image is not decoded.
-            Ok(_) => return Some(Err(ColorFailed)),
-            Err(failed) => {
-                self.color.strike(face.key);
-                return Some(Err(failed));
-            }
+            Ok(found) => found,
+            Err(failed) => return Some(Err(failed)),
         };
         // A box past the bound fails before anything is decoded.
         let (bounds, to) = match found.placed(&swash, key.glyph_id, size) {
@@ -862,47 +893,52 @@ impl GlyphRasterizer {
             Ok(None) => return Some(Ok(false)),
             Err(failed) => return Some(Err(failed)),
         };
+        // A spent face's image is not decoded, nor one that did not decode
+        // before.
+        let id = (found.strike, key.glyph_id);
+        if self.color.refused(face.key, id) {
+            return Some(Err(ColorFailed));
+        }
         let image = found.image.size();
         #[cfg(test)]
         {
             self.color.decodes += 1;
         }
-        let timed = u64::from(image[0]) * u64::from(image[1]) >= TIMED_TEXELS;
+        // The bytes its reader located: a PNG, or a raw bitmap's bits.
+        let (bytes, raw) = match found.image {
+            FoundImage::Sbix(record) => (Sbix::of(&swash).and_then(|sbix| sbix.png(&record)), None),
+            FoundImage::Cbdt(bitmap) => (
+                Cblc::of(&swash).and_then(|cblc| cblc.data(&bitmap)),
+                bitmap.raw,
+            ),
+        };
+        let timed = bytes.is_some_and(|bytes| bytes.len() >= TIMED_BYTES)
+            || u64::from(image[0]) * u64::from(image[1]) >= TIMED_TEXELS;
         #[cfg(test)]
         let timed = timed || self.color.slow_decode.is_some();
-        let start = timed.then(|| (thread_cpu(), Instant::now()));
+        // The thread's CPU time, or the wall clock where there is none.
+        let start = timed.then(|| thread_cpu().ok_or_else(Instant::now));
         let decoded = &mut self.color.decoded;
         // KUI's own decode of the bytes its reader located: a PNG to the
         // size its header gave, a raw bitmap unpacked to its metrics' size.
-        let decoded_ok = match found.image {
-            FoundImage::Sbix(record) => {
-                Sbix::of(&swash)
-                    .and_then(|sbix| sbix.png(&record))
-                    .and_then(|png| color_png::decode(png, decoded))
-                    == Some(image)
-            }
-            FoundImage::Cbdt(bitmap) => {
-                let bytes = Cblc::of(&swash).and_then(|cblc| cblc.data(&bitmap));
-                match (bytes, bitmap.raw) {
-                    (Some(png), None) => color_png::decode(png, decoded) == Some(image),
-                    (Some(bits), Some(raw)) => unpack(bits, image, raw, decoded),
-                    (None, _) => false,
-                }
-            }
+        let decoded_ok = match (bytes, raw) {
+            (Some(png), None) => color_png::decode(png, decoded) == Some(image),
+            (Some(bits), Some(raw)) => unpack(bits, image, raw, decoded),
+            (None, _) => false,
         };
-        let took = start.map(|(cpu, wall)| match (cpu, thread_cpu()) {
-            (Some(then), Some(now)) => now.saturating_sub(then),
-            _ => wall.elapsed(),
+        let took = start.map(|start| match start {
+            Ok(then) => thread_cpu().map_or(Duration::ZERO, |now| now.saturating_sub(then)),
+            Err(wall) => wall.elapsed(),
         });
         if !decoded_ok {
             // A failure holds nothing to draw.
             decoded.clear();
-            self.color.strike(face.key);
+            self.color.strike(face.key, Some(id));
             return Some(Err(ColorFailed));
         }
         if took.is_some_and(|took| self.color.slow(took)) {
             // Drawn, and a strike all the same.
-            self.color.strike(face.key);
+            self.color.strike(face.key, None);
         }
         let ColorBitmaps {
             decoded,

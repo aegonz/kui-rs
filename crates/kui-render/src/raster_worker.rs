@@ -62,12 +62,15 @@ pub const CHUNK: usize = 32;
 /// Past it, the keys the chunk has not reached go back to their queue
 /// (first uses to the backlog's top, prewarm keys to prewarm's front), the
 /// windows owed a wake for its rasters are woken, and the next chunk takes
-/// the first uses that came since first. So a first use waits for the
-/// raster in progress and the rest of one budget, never for a chunk of
-/// slow rasters: a colour bitmap's PNG at kui-text's caps takes about
-/// 150 ms to decode, and 32 of them held the worker about 4.8 s. kui-text's
-/// rasterizer stops decoding a face's colour bitmaps after a few that fail
-/// or are slow, which bounds what one hostile face costs in all.
+/// the first uses that came since, alone, so their windows are woken
+/// before the rest is rastered. So a first use asked for after a chunk
+/// was taken waits for the raster in progress and the rest of one budget,
+/// never for a chunk of slow rasters: a colour bitmap's PNG at kui-text's
+/// caps takes about 150 ms to decode, and 32 of them held the worker about
+/// 4.8 s. One asked for in the same frame as slow ones, behind them, still
+/// waits for each of them in turn. kui-text's rasterizer stops decoding a
+/// face's colour bitmaps after a few slow or failed decodes, which bounds
+/// what one hostile face costs a worker in all.
 ///
 /// 4 ms: a chunk of trusted rasters (32 of about 2-20 µs) never reaches
 /// it, and a frame at 120 Hz is 8.3 ms. A cut costs a take of the atlas

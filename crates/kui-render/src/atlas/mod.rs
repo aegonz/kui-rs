@@ -544,6 +544,11 @@ pub(crate) struct AtlasState {
     /// The first-use queue's turn: it moves on each time a chunk leaves
     /// first uses to the backlog. Never [`NO_TURN`] or [`TAKEN`].
     turn: u32,
+    /// The worker's time budget cut its last chunk and handed first uses
+    /// back ([`Self::give_back`]): the next chunk that takes first uses
+    /// that came since takes only them, so their windows are woken before
+    /// the rest of the cut chunk is rastered (F-783).
+    cut: bool,
     /// Entries prewarm queued, for the worker after every first use.
     prewarm: VecDeque<u32>,
     /// The windows that wait on rasters, by wait index (`wait`).
@@ -600,6 +605,7 @@ impl AtlasState {
             first_use: VecDeque::with_capacity(ROOM),
             backlog: Vec::with_capacity(ROOM),
             turn: 1,
+            cut: false,
             prewarm: VecDeque::with_capacity(ROOM),
             windows: Vec::new(),
             worker: None,
@@ -1368,20 +1374,29 @@ impl AtlasState {
     }
 
     /// [`Self::next_chunk`]'s first uses, up to `most` into `out`: those
-    /// that came since the last chunk first, then the backlog. Each id
-    /// looked at counts in `looked`; true when it stopped at [`SWEEP`].
+    /// that came since the last chunk first, then the backlog, but not
+    /// after a cut ([`Self::cut`]) with any taken. Each id looked at counts
+    /// in `looked`; true when it stopped at [`SWEEP`].
     fn next_first_uses(
         &mut self,
         out: &mut Vec<GlyphKeyBits>,
         most: usize,
         looked: &mut usize,
     ) -> bool {
+        // After a cut, the first uses that came since are a chunk of their
+        // own (when one of them is still wanted).
+        let fresh_only = std::mem::take(&mut self.cut) && !self.first_use.is_empty();
         while out.len() < most {
             if *looked == SWEEP {
                 return true;
             }
-            let Some(id) = self.first_use.pop_front().or_else(|| self.backlog.pop()) else {
-                break;
+            let id = match self.first_use.pop_front() {
+                Some(id) => id,
+                None if fresh_only && !out.is_empty() => break,
+                None => match self.backlog.pop() {
+                    Some(id) => id,
+                    None => break,
+                },
             };
             *looked += 1;
             let entry = &mut self.entries[id as usize];
@@ -1452,9 +1467,10 @@ impl AtlasState {
     /// The keys a chunk took and did not raster, `rest` in its order,
     /// handed back by a worker its time budget stopped (F-783): a first
     /// use goes to the backlog's top, to pop in its order behind the first
-    /// uses that came since, with a past turn (a window that asks for it
-    /// again moves it to the first-use queue); a prewarm key goes back to
-    /// prewarm's front. A key no longer queued is left.
+    /// uses that came since (a chunk of its own, [`Self::cut`]), with a
+    /// past turn (a window that asks for it again moves it to the
+    /// first-use queue); a prewarm key goes back to prewarm's front. A key
+    /// no longer queued is left.
     fn give_back(&mut self, rest: &[GlyphKeyBits]) {
         let past = if self.turn == 1 {
             TAKEN - 1
@@ -1473,6 +1489,7 @@ impl AtlasState {
             if entry.turn == TAKEN {
                 entry.turn = past;
                 self.backlog.push(id);
+                self.cut = true;
             } else {
                 self.prewarm.push_front(id);
             }
@@ -1491,6 +1508,7 @@ impl AtlasState {
         }
         self.worker = None;
         self.stop = false;
+        self.cut = false;
         self.first_use.clear();
         self.backlog.clear();
         for entry in &mut self.entries {
@@ -2533,11 +2551,94 @@ mod tests {
         state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
         assert_eq!(
             chunk,
-            [n0, n1, s2, s1, s3],
-            "the first uses since first, `s2` with them, then the rest in order"
+            [n0, n1, s2],
+            "the first uses since, `s2` with them, a chunk of their own"
         );
+        assert_eq!(
+            state.entries[id(&state, s2) as usize].queued_copies,
+            1,
+            "its given-back copy, still on the backlog"
+        );
+        chunk.clear();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [s1, s3], "then the rest, in order");
         assert_eq!(state.entries[id(&state, s2) as usize].queued_copies, 0);
         assert!(state.first_use.is_empty() && state.backlog.is_empty());
+    }
+
+    /// With no first use since a cut, the next chunk takes the rest.
+    #[test]
+    fn a_cut_chunk_s_rest_is_the_next_chunk_when_nothing_came_since() {
+        let mut state = state(1 << 20);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        let keys = [0, 1, 2].map(|n| key([98, n, 0, 0]));
+        for k in keys {
+            want(&mut state, k, window);
+        }
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        state.give_back(&chunk[1..]);
+        chunk.clear();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, keys[1..]);
+        assert!(!state.cut, "taken: the next chunk is an ordinary one");
+    }
+
+    /// A given-back first use whose slots were all reassigned since is
+    /// abandoned when the worker reaches it, and its window forgets it.
+    #[test]
+    fn a_given_back_first_use_no_slot_wants_is_abandoned() {
+        let mut state = state(1 << 20);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        let [s0, s1] = [0, 1].map(|n| key([99, n, 0, 0]));
+        for k in [s0, s1] {
+            want(&mut state, k, window);
+        }
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        state.give_back(&chunk[1..]);
+        state.release(id(&state, s1));
+        let outstanding = state.windows[window as usize].outstanding;
+        chunk.clear();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [s1], "behind prewarm, which has nothing else");
+        assert_eq!(state.stats.abandoned, 1);
+        assert_eq!(
+            state.windows[window as usize].outstanding,
+            outstanding - 1,
+            "forgotten"
+        );
+        assert_eq!(state.entries[id(&state, s1) as usize].queued_copies, 0);
+    }
+
+    /// A worker gone after a cut leaves the next one every key it took
+    /// and did not place, once each, the given-back ones with them.
+    #[test]
+    fn a_worker_gone_after_a_cut_leaves_its_rest_to_the_next_once() {
+        let mut state = state(1 << 20);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        state.worker = Some(0);
+        let keys = [0, 1, 2, 3].map(|n| key([100, n, 0, 0]));
+        for k in keys {
+            want(&mut state, k, window);
+        }
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        state.give_back(&chunk[2..]);
+        state.detach(0);
+        assert!(!state.cut);
+        assert_eq!(
+            (state.first_use.len(), state.backlog.len()),
+            (4, 0),
+            "every first use once, on the first-use queue"
+        );
+        assert!(
+            keys.iter()
+                .all(|k| state.entries[id(&state, *k) as usize].queued_copies == 1)
+        );
+        chunk.clear();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, keys, "in id order");
     }
 
     /// A prewarm chunk's rest goes back to prewarm's front, in order, and
