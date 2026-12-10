@@ -684,6 +684,25 @@ impl Layout {
         }
     }
 
+    /// Room for `slots` nodes in the frame lists [`Self::new`] reserves for
+    /// the window's declared nodes, at the end of a frame that mounted
+    /// (F-746): a window with more nodes than it declared grows them in
+    /// the frame that mounts them, not in its first resize or crossing. A
+    /// reserve that grows a list doubles it.
+    pub(crate) fn fit(&mut self, slots: usize) {
+        fn room<T>(list: &mut Vec<T>, want: usize) {
+            list.reserve(want.saturating_sub(list.len()));
+        }
+        room(&mut self.touched, slots);
+        room(&mut self.resized, slots);
+        room(&mut self.moved, slots);
+        room(&mut self.paint_moved, slots);
+        let deferred = deferred(slots);
+        room(&mut self.commits, deferred);
+        room(&mut self.tails, deferred * DEFERRED_READS);
+        room(&mut self.requests, deferred);
+    }
+
     /// Whether `mutant` is planted.
     #[cfg(feature = "mutants")]
     pub(crate) fn planted(&self, mutant: LayoutMutant) -> bool {
@@ -1372,7 +1391,7 @@ fn unmeasure_unvisited(nest: &mut Nest<'_>, queue: &mut Queue, parent: NodeId) {
 
 #[cfg(test)]
 mod growth_tests {
-    //! The frame lists' room (F-742).
+    //! The frame lists' room (F-742, F-746).
 
     use std::time::Instant;
 
@@ -1421,11 +1440,14 @@ mod growth_tests {
     }
 
     /// The length and capacity of each list kui-core reserves for a
-    /// frame's growth (F-519's and F-742's), after a frame and its re-test.
-    fn lists(phases: &Phases) -> [(usize, usize); 9] {
+    /// frame's growth (F-519's, F-742's and F-746's), after a frame and its
+    /// re-test: Layout's seven, the refit list, the Props asks, the lanes'
+    /// eight work lists (from [`WORK`]), the painter's three and the phase
+    /// queue's order.
+    fn lists(phases: &Phases) -> Lists {
         let layout = &phases.layout;
         let asks = &phases.tree.paint.scratch.props_asks;
-        [
+        let mut lists = vec![
             (layout.touched.len(), layout.touched.capacity()),
             (layout.resized.len(), layout.resized.capacity()),
             (layout.moved.len(), layout.moved.capacity()),
@@ -1435,31 +1457,36 @@ mod growth_tests {
             (layout.requests.len(), layout.requests.capacity()),
             phases.refit_room(),
             (asks.len(), asks.capacity()),
-        ]
+        ];
+        lists.extend(phases.tree.work.room());
+        lists.extend(phases.tree.paint.room());
+        lists.push(phases.queue.room());
+        lists
     }
 
-    /// A window reserves its frame lists with it, and a window whose 64
-    /// tiles came one a frame, so no list held them all before, keeps each
-    /// list's capacity through its first resize and crossing and rounds
-    /// after, and each list's length the same every round: no list grows a
-    /// little every frame in room reserved ahead, which a warm round's
-    /// allocation count could not see. No pointer is in the window. Such a
-    /// window still grows two other things on its first resize and
-    /// crossing, outside these lists: the lanes' work lists, which keep
-    /// F-185's rule, and the edge arena, sized by reads, when a crossing
-    /// adds reads the window never had (a follow-up item).
-    #[test]
-    fn the_frame_lists_are_reserved_and_hold_steady() {
+    /// Each list's length and capacity, in [`lists`]' order.
+    type Lists = Vec<(usize, usize)>;
+
+    /// Where the lanes' work lists start in [`lists`].
+    const WORK: usize = 9;
+
+    /// The lists that hold at most one entry a node a frame: room for every
+    /// slot is room enough (the deferred lists, their tails, the refit list
+    /// and the Props asks are capped or sized otherwise).
+    fn per_node(list: usize) -> bool {
+        list < 4 || (WORK..WORK + 11).contains(&list)
+    }
+
+    /// A column of 64 tiles mounted one a frame, in a window that declares
+    /// `nodes` nodes: the lists when made, after the mounts, and after
+    /// each of four rounds of a resize, a crossing and a resize back.
+    fn gradual(nodes: usize) -> (Phases, Lists, Lists, Vec<Vec<Lists>>) {
         let config = Config {
-            nodes: 256,
+            nodes,
             ..Config::default()
         };
         let mut phases = Phases::new(config, || {}, Flex::column());
         let reserved = lists(&phases);
-        for (list, (_, capacity)) in reserved.iter().enumerate().take(7) {
-            let room = if list == 5 { 4 * 256 } else { 256 };
-            assert!(*capacity >= room, "list {list}: {capacity}");
-        }
         phases.set_viewport(800, 600, 1.0);
         let now = Instant::now();
         let cells = phases.lease().insert_state(|cx| Cells {
@@ -1509,6 +1536,29 @@ mod growth_tests {
         }
         // The first resize listed every tile.
         assert_eq!(rounds[0][0][0].0, 65, "touched: the tiles and the column");
+        (phases, reserved, grown, rounds)
+    }
+
+    /// A window reserves its frame lists with it, and a window whose 64
+    /// tiles came one a frame, so no list held them all before, keeps each
+    /// list's capacity through its first resize and crossing and rounds
+    /// after, and each list's length the same every round: no list grows a
+    /// little every frame in room reserved ahead, which a warm round's
+    /// allocation count could not see. No pointer is in the window. The
+    /// lanes' work lists are among them (F-746): before, such a window grew
+    /// them on its first resize, a node at a time having listed only a few.
+    #[test]
+    fn the_frame_lists_are_reserved_and_hold_steady() {
+        let (_, reserved, grown, _) = gradual(256);
+        for (list, (_, capacity)) in reserved.iter().enumerate() {
+            let room = match list {
+                5 => 4 * 256,
+                7 => continue,
+                8 => crate::paint::props_asks(256),
+                _ => 256,
+            };
+            assert!(*capacity >= room, "list {list}: {capacity}");
+        }
         // The adds' re-test reserved the refit list: two a leaf of the
         // index's capacity, 64 (the index is built at 33 tiles), exactly, so
         // room that follows the leaves instead fails.
@@ -1521,5 +1571,36 @@ mod growth_tests {
                 );
             }
         }
+    }
+
+    /// A window that declares fewer nodes than it mounts gives its frame
+    /// lists room for the node table's slots at the end of each frame that
+    /// mounts, so it too keeps every list's capacity through its first
+    /// resize and crossing (F-746). Before, its first resize grew every
+    /// list that holds a node a frame past the declared count.
+    #[test]
+    fn a_window_past_its_declared_nodes_fits_its_lists_as_it_mounts() {
+        let (phases, reserved, grown, _) = gradual(16);
+        let slots = phases.tree.table.slots() as usize;
+        assert!(slots > 64, "{slots} slots");
+        for (list, (&(_, made), &(_, capacity))) in reserved.iter().zip(&grown).enumerate() {
+            if per_node(list) {
+                assert!(made < slots, "list {list}: made with {made}");
+                assert!(
+                    capacity >= slots,
+                    "list {list}: {capacity} for {slots} slots"
+                );
+            }
+        }
+        assert!(
+            grown[8].1 >= crate::paint::props_asks(slots),
+            "asks: {:?}",
+            grown[8]
+        );
+        assert!(
+            grown[WORK + 11].1 >= crate::paint::props_asks(slots),
+            "order: {:?}",
+            grown[WORK + 11]
+        );
     }
 }

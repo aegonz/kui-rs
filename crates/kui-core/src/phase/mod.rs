@@ -467,9 +467,16 @@ pub struct Frame {
 ///
 /// A node unmounted while listed leaves a stale entry, which a pop skips.
 /// A full list drops its stale entries before it grows, if a node was
-/// unmounted since its last drop, so its length is bounded by the nodes
-/// listed in it, not by the mounts and unmounts between two frames
-/// (F-185).
+/// unmounted since its last drop, so its length is bounded by its room
+/// and twice the nodes listed in it, not by the mounts and unmounts
+/// between two frames (F-185).
+///
+/// Every list has room for a node of each slot the node table has, and for
+/// the window's declared nodes (`Config::nodes`) from the start: a node is
+/// in a lane's list at most once, so a frame that lists every node (a
+/// resize, a crossing) grows none, however the window was built. A frame
+/// that mounted gives them room for the table's new slots at its end
+/// ([`Self::fit`]), since it allocates anyway (F-746).
 #[derive(Debug, Default)]
 struct Work {
     build: BinaryHeap<Reverse<(u16, NodeId)>>,
@@ -488,6 +495,9 @@ struct Work {
     /// The lanes whose lists may hold stale entries, a bit per lane: an
     /// unmount sets them all, a list's drop clears its own.
     stale: u8,
+    /// A node was mounted since the last frame's end: that frame fits the
+    /// lists' room to the table ([`Phases::fit_room`]).
+    mounted: bool,
 }
 
 impl Work {
@@ -527,9 +537,48 @@ impl Work {
         }
     }
 
+    /// The length and capacity of each list [`Self::fit`] gives room, in
+    /// order: Build, Measure, Place, the three flat lanes, the check flags
+    /// and rule 2's walks (F-746's growth test).
+    #[cfg(test)]
+    fn room(&self) -> [(usize, usize); 8] {
+        let [a, b, c] = &self.flat;
+        [
+            (self.build.len(), self.build.capacity()),
+            (self.measure.len(), self.measure.capacity()),
+            (self.place.len(), self.place.capacity()),
+            (a.len(), a.capacity()),
+            (b.len(), b.capacity()),
+            (c.len(), c.capacity()),
+            (self.check.len(), self.check.capacity()),
+            (self.dry_walks.len(), self.dry_walks.capacity()),
+        ]
+    }
+
     /// A node unmounted: every list may hold its entries.
     const fn unmounted(&mut self) {
         self.stale = u8::MAX;
+    }
+
+    /// Room in every list for `slots` nodes, each listed once: the window's
+    /// declared nodes when it is made, the table's slots at the end of a
+    /// frame that mounted (F-746). A reserve that grows a list doubles it,
+    /// so a window built one node a frame grows a list only as its slots
+    /// double, and in a frame that mounts. The check flags and rule 2's
+    /// walks are by node too.
+    fn fit(&mut self, slots: usize) {
+        fn room<T>(list: &mut Vec<T>, slots: usize) {
+            list.reserve(slots.saturating_sub(list.len()));
+        }
+        self.build.reserve(slots.saturating_sub(self.build.len()));
+        self.measure
+            .reserve(slots.saturating_sub(self.measure.len()));
+        self.place.reserve(slots.saturating_sub(self.place.len()));
+        for list in &mut self.flat {
+            room(list, slots);
+        }
+        room(&mut self.check, slots);
+        room(&mut self.dry_walks, slots);
     }
 
     /// `lane`'s list is full. If a node was unmounted since its last drop,
@@ -1200,6 +1249,7 @@ impl Tree {
     ) -> Result<NodeId, NodeError> {
         let node = self.table.mount(parent, at, spec)?;
         self.paint.mount(node, &self.table);
+        self.work.mounted = true;
         let index = node.index() as usize;
         if self.bodies.len() <= index {
             self.bodies.resize_with(index + 1, || None);
@@ -2272,9 +2322,13 @@ impl Phases {
             cursor_rebound: false,
             anim_state: 0,
             wakes: Box::new(wake::Wakes::new(config.nodes)),
-            work: Work {
-                dry_used: Vec::with_capacity(config.nodes),
-                ..Work::default()
+            work: {
+                let mut work = Work {
+                    dry_used: Vec::with_capacity(config.nodes),
+                    ..Work::default()
+                };
+                work.fit(config.nodes);
+                work
             },
             anim: Box::new(AnimState::new(config.nodes)),
             hits: hit::Hits::new(config.hit_index),
@@ -3401,6 +3455,9 @@ impl Phases {
         }
         self.tree.semantics_stale = !self.tree.semantics;
         self.text_after_frame();
+        if self.tree.work.mounted {
+            self.fit_room();
+        }
         Frame {
             shown,
             deferred: self.deferred.len(),
@@ -3442,6 +3499,23 @@ impl Phases {
         self.tree.set_sampled_frame(false);
         self.tree.anim.table.set_current_sample_time(None);
         frame
+    }
+
+    /// The end of a frame that mounted (in it or since the last frame): the
+    /// frame lists get room for every slot of the node table, so no later
+    /// frame that lists them all grows one, however the window was built
+    /// (F-746). A frame that mounts allocates anyway; one that does not
+    /// tests one flag. With room for the slots already, it compares
+    /// capacities and allocates nothing.
+    #[cold]
+    #[inline(never)]
+    fn fit_room(&mut self) {
+        self.tree.work.mounted = false;
+        let slots = self.tree.table.slots() as usize;
+        self.tree.work.fit(slots);
+        self.layout.fit(slots);
+        self.tree.paint.fit(slots);
+        self.queue.fit(crate::paint::props_asks(slots));
     }
 
     /// The Place→Paint boundary's wake work, in a window with a wake

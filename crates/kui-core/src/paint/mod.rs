@@ -974,6 +974,34 @@ impl Painter {
         self.mutant = Some(mutant);
     }
 
+    /// Room for `slots` nodes in the lists a frame fills at most once a
+    /// node (the segments and keys to write, the origin rows) and for their
+    /// `Props` asks ([`props_asks`]), at the end of a frame that mounted
+    /// (F-746): a window with more nodes than it declared grows them in the
+    /// frame that mounts them, not in its first resize or crossing. A
+    /// reserve that grows a list doubles it.
+    pub(crate) fn fit(&mut self, slots: usize) {
+        fn room<T>(list: &mut Vec<T>, want: usize) {
+            list.reserve(want.saturating_sub(list.len()));
+        }
+        room(&mut self.queue, slots);
+        room(&mut self.keys, slots);
+        room(&mut self.origins, slots);
+        room(&mut self.scratch.props_asks, props_asks(slots));
+    }
+
+    /// The length and capacity of each list [`Self::fit`] gives room
+    /// (F-746's growth test): the segments and keys to write, the origin
+    /// rows.
+    #[cfg(test)]
+    pub(crate) fn room(&self) -> [(usize, usize); 3] {
+        [
+            (self.queue.len(), self.queue.capacity()),
+            (self.keys.len(), self.keys.capacity()),
+            (self.origins.len(), self.origins.capacity()),
+        ]
+    }
+
     pub(crate) fn stats(&self) -> PaintStats {
         PaintStats {
             scratch_grows: self.scratch.grows,
