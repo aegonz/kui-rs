@@ -876,6 +876,7 @@ fn setup(cx: &mut SetupCx<'_>, scope: &Arc<Scope>, arm: Arm, feed_stop: Arc<Atom
         before: Box::new(|_, _, _, _, _| {}),
         after: Box::new(|_, _, _| {}),
         presented: None,
+        paced: None,
         timings: Some(Box::new(move |timings: &FrameTimings| {
             probe_grid
                 .lock()
