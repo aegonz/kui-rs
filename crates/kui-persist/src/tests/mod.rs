@@ -1,0 +1,159 @@
+//! The crate's tests: each makes its own folder under the system's
+//! temporary folder and removes it when done.
+
+mod envelope;
+mod load;
+mod lock;
+mod migrate;
+#[cfg(unix)]
+mod modes;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{MigrateError, Migration, Persisted, Store, StoreOptions};
+
+/// A folder of its own for one test, removed on drop.
+pub(super) struct TempDir(PathBuf);
+
+impl TempDir {
+    pub(super) fn new(test: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("kui-persist-{test}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        Self(path)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(super) fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// The folder's file names, sorted.
+    pub(super) fn listing(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.0)
+            .expect("read the test folder")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A plain store at version 1.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Prefs {
+    pub(super) theme: String,
+    pub(super) font_size: u32,
+    pub(super) recent: Vec<String>,
+}
+
+impl Persisted for Prefs {
+    const NAME: &'static str = "prefs";
+    const VERSION: u32 = 1;
+}
+
+pub(super) fn prefs(theme: &str, font_size: u32) -> Prefs {
+    Prefs {
+        theme: theme.to_owned(),
+        font_size,
+        recent: vec!["notes.txt".to_owned(), "plan.md".to_owned()],
+    }
+}
+
+/// A store at version 3 with two migrations: v1 named the size `size`;
+/// v2 renamed it `font_size`; v3 added `columns`.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Layout {
+    pub(super) font_size: u32,
+    pub(super) columns: Vec<u32>,
+}
+
+impl Persisted for Layout {
+    const NAME: &'static str = "layout";
+    const VERSION: u32 = 3;
+
+    fn migrations() -> &'static [Migration] {
+        &[layout_v1_to_v2, layout_v2_to_v3]
+    }
+}
+
+fn object(value: &mut Value) -> Result<&mut serde_json::Map<String, Value>, MigrateError> {
+    value
+        .as_object_mut()
+        .ok_or_else(|| MigrateError::new("the value is not an object"))
+}
+
+fn layout_v1_to_v2(value: &mut Value) -> Result<(), MigrateError> {
+    let fields = object(value)?;
+    let size = fields
+        .remove("size")
+        .ok_or_else(|| MigrateError::new("no size"))?;
+    fields.insert("font_size".to_owned(), size);
+    Ok(())
+}
+
+fn layout_v2_to_v3(value: &mut Value) -> Result<(), MigrateError> {
+    object(value)?.insert("columns".to_owned(), json!([120, 80]));
+    Ok(())
+}
+
+/// An envelope as a file holds it, with the given fields.
+pub(super) fn envelope_bytes(name: &str, version: u32, data: &Value) -> Vec<u8> {
+    serde_json::to_vec_pretty(&json!({
+        "kui_persist": 1,
+        "name": name,
+        "version": version,
+        "written_unix": 1_700_000_000_u64,
+        "data": data,
+    }))
+    .expect("serialize a test envelope")
+}
+
+/// Writes a file into `dir` (made if missing).
+pub(super) fn plant(dir: &TempDir, name: &str, bytes: &[u8]) {
+    fs::create_dir_all(dir.path()).expect("make the test folder");
+    fs::write(dir.file(name), bytes).expect("plant a file");
+}
+
+/// The file's bytes; panics when it is missing.
+pub(super) fn bytes(dir: &TempDir, name: &str) -> Vec<u8> {
+    fs::read(dir.file(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+}
+
+/// The file's envelope, parsed.
+pub(super) fn envelope_of(dir: &TempDir, name: &str) -> Value {
+    serde_json::from_slice(&bytes(dir, name)).expect("the file is JSON")
+}
+
+/// Opens `T`'s store in `dir` with the default options.
+pub(super) fn open<T: Persisted>(dir: &TempDir) -> (Store<T>, crate::Opened) {
+    Store::<T>::open(dir.path(), StoreOptions::default()).expect("open the store")
+}
+
+/// Sets `value` and saves it, asserting that it wrote.
+pub(super) fn save<T: Persisted>(store: &Store<T>, value: T) {
+    store.set(value);
+    assert!(store.save_now().expect("save"), "the save wrote nothing");
+}

@@ -1,0 +1,23 @@
+[package]
+name = "kui-persist"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Versioned JSON stores for a KUI app's state: atomic replacement with a .bak, migrations, and a newer build's file left untouched"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "persistence", "settings", "kui"]
+categories = ["gui", "filesystem"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# std, serde and serde_json only: kui-core's `tests/dependency_gate.rs` holds
+# this list exact and keeps every KUI, GPU, window, objc2, runtime and libc
+# crate out of its closure.
+[dependencies]
+# The stored types' traits, and the envelope's field names.
+serde.workspace = true
+# The file format, and the `Value` a migration edits.
+serde_json.workspace = true

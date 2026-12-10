@@ -84,6 +84,12 @@
 //!   depends on exactly [`BUNDLE_DIRECT`], reaches no KUI crate and no GPU,
 //!   window or objc2 crate ([`gpu_or_window`]), and no workspace crate
 //!   depends on it, as a normal, dev or build dependency.
+//! - **The stores** (`kui-persist`, roadmap 1.12): an app's state kept as
+//!   versioned JSON files. It depends on exactly [`PERSIST_DIRECT`] and
+//!   reaches no KUI crate, no GPU, window or objc2 crate
+//!   ([`gpu_or_window`]), no async runtime ([`RUNTIME_CRATES`]) and no
+//!   `libc`. Only the session crate, the app and the facade depend on it
+//!   ([`PERSIST_DEPENDANTS`]), as any kind of dependency.
 //! - **The async edge** (k-design §6, R8, R10; ADR-049 lane K): `kui-tokio`
 //!   is the one crate that reaches tokio. The core, the host, the frame
 //!   clock, the app, the widgets, the dashboard, the looks, the leaves and
@@ -1927,6 +1933,101 @@ fn kui_bundle_is_a_tool_that_no_crate_depends_on() {
         bundle_dependants(&planted, graph),
         ["kui-reference (dev)"],
         "a planted dev-dependency on kui-bundle was not found"
+    );
+}
+
+/// The stores' direct normal dependencies: exactly these. A stored type's
+/// traits come from serde, the file format from serde_json; everything
+/// else is std (`crates/kui-persist/Cargo.toml`).
+const PERSIST_DIRECT: &[&str] = &["serde", "serde_json"];
+
+/// The workspace crates that may depend on `kui-persist`, as any kind of
+/// dependency: the session (a kui-persist store), the app (which wires the
+/// exit flush and the data folder) and the facade.
+const PERSIST_DEPENDANTS: &[&str] = &["kui", "kui-app", "kui-session"];
+
+/// What the stores' line finds in `graph`: each KUI crate, each GPU, window
+/// or objc2 crate, each async runtime crate and `libc` that `kui-persist`
+/// reaches.
+fn persist_offences(graph: &Graph) -> Vec<String> {
+    reached(graph, "kui-persist")
+        .into_iter()
+        .filter(|name| {
+            graph.members.contains_key(name)
+                || gpu_or_window(name)
+                || RUNTIME_CRATES.contains(&name.as_str())
+                || name == "libc"
+        })
+        .collect()
+}
+
+/// Each workspace member of `metadata` that names `kui-persist` as a
+/// dependency of any kind and is not in [`PERSIST_DEPENDANTS`]:
+/// `package (kind)`.
+fn persist_dependants_outside(metadata: &Value, graph: &Graph) -> Vec<String> {
+    let mut found = Vec::new();
+    for package in metadata["packages"].as_array().expect("packages") {
+        let name = package["name"].as_str().expect("name");
+        let id = package["id"].as_str().expect("id");
+        if graph.members.get(name).map(String::as_str) != Some(id)
+            || PERSIST_DEPENDANTS.contains(&name)
+        {
+            continue;
+        }
+        for dep in package["dependencies"].as_array().expect("dependencies") {
+            if dep["name"].as_str() == Some("kui-persist") {
+                let kind = dep["kind"].as_str().unwrap_or("normal");
+                found.push(format!("{name} ({kind})"));
+            }
+        }
+    }
+    found
+}
+
+/// kui-persist stays a std-and-serde leaf that only the session, the app and
+/// the facade use. The controls: planted edges to a KUI crate, a window
+/// crate, the runtime and libc are each found, and so is a planted
+/// dependency on it from a crate outside its list.
+#[test]
+fn kui_persist_is_a_serde_leaf_only_the_session_app_and_facade_use() {
+    let graph = graph();
+    let listed: BTreeSet<String> = PERSIST_DIRECT.iter().map(|&n| n.to_owned()).collect();
+    assert_eq!(
+        direct(graph, "kui-persist"),
+        listed,
+        "kui-persist's normal dependencies changed: check the new one keeps it off every KUI, \
+         GPU, window, runtime and libc crate, then update PERSIST_DIRECT"
+    );
+    let offences = persist_offences(graph);
+    assert!(offences.is_empty(), "kui-persist reaches {offences:?}");
+    for planted in ["kui-types", "winit", "tokio", "libc"] {
+        assert!(
+            persist_offences(&with_edge(graph, "kui-persist", planted))
+                .contains(&planted.to_owned()),
+            "a planted kui-persist -> {planted} edge was not found"
+        );
+    }
+
+    let outside = persist_dependants_outside(metadata(), graph);
+    assert!(
+        outside.is_empty(),
+        "only {PERSIST_DEPENDANTS:?} may depend on kui-persist: {outside:?}"
+    );
+    let mut planted = metadata().clone();
+    let reference = planted["packages"]
+        .as_array_mut()
+        .expect("packages")
+        .iter_mut()
+        .find(|p| p["name"] == "kui-reference")
+        .expect("kui-reference in metadata");
+    reference["dependencies"]
+        .as_array_mut()
+        .expect("dependencies")
+        .push(serde_json::json!({ "name": "kui-persist", "kind": "dev" }));
+    assert_eq!(
+        persist_dependants_outside(&planted, graph),
+        ["kui-reference (dev)"],
+        "a planted dev-dependency on kui-persist was not found"
     );
 }
 
