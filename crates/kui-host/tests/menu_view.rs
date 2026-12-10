@@ -529,7 +529,7 @@ mod mac {
     /// checks the titles and the history bits).
     static TITLES: std::sync::LazyLock<MenuTitles> = std::sync::LazyLock::new(|| {
         let titles = MenuTitles::new();
-        titles.publish(0b11, []);
+        titles.publish_between(0b11, [], || {});
         titles
     });
 

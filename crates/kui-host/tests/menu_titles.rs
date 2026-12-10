@@ -31,12 +31,16 @@
 //!   after it, and its declared title again for an empty one;
 //! - `chord_never_retitles`: a chord offered after a title change, under
 //!   each arm, loads no generation, takes no lock and calls no
-//!   `setTitle:`; the next open retitles;
+//!   `setTitle:`, nor does AppKit's own search of the main menu; the next
+//!   open retitles;
 //! - `foreign_retitle_restored`: an item another responder retitled shows
 //!   KUI's title again at the next open, with no lock and no title
 //!   composed;
 //! - `per_entry_titles`: a change to one retitled item retitles that item
-//!   only, composing one title.
+//!   only, composing one title;
+//! - `key_window_change`: two windows' titles, with equal stamps, each show
+//!   as its window becomes key (an entry the other never set shows its
+//!   declared title), with one lock per change of window.
 //!
 //! The cost rows `menu/chord_no_retitle`, `menu/open_unchanged` and
 //! `menu/open_changed` are the counts asserted above, and their timings
@@ -59,6 +63,7 @@ fn main() {
 mod mac {
     use std::cell::RefCell;
     use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
     use kui_host::app::ime_slot::ime_slot;
@@ -107,6 +112,12 @@ mod mac {
     /// The window's titles, as its UI thread publishes them.
     static TITLES: LazyLock<MenuTitles> = LazyLock::new(MenuTitles::new);
 
+    /// A second window's ([`SECOND`]).
+    static TITLES_B: LazyLock<MenuTitles> = LazyLock::new(MenuTitles::new);
+
+    /// The second window is key: the view reads its titles.
+    static SECOND: AtomicBool = AtomicBool::new(false);
+
     /// The window's menu words: every item enabled.
     static WORDS: CommandWords = CommandWords::new();
 
@@ -154,13 +165,18 @@ mod mac {
         }
 
         fn titles(&self) -> &MenuTitles {
-            &TITLES
+            if SECOND.load(Ordering::Relaxed) {
+                &TITLES_B
+            } else {
+                &TITLES
+            }
         }
     }
 
     /// The bar's menus and items the checks read, the view, and the stamps
     /// the window gives its writes.
     struct Fixture {
+        main: Retained<NSMenu>,
         edit: Retained<NSMenu>,
         view_menu: Retained<NSMenu>,
         undo: Retained<NSMenuItem>,
@@ -181,7 +197,7 @@ mod mac {
         /// Publish the Edit pair's bits and `changed`, each entry with the
         /// window's next stamp, as the window's step does.
         fn publish(&mut self, edit: u8, changed: &[(usize, &str)]) {
-            TITLES.publish(edit, self.stamped(changed));
+            TITLES.publish_between(edit, self.stamped(changed), || {});
         }
 
         fn stamped(&mut self, changed: &[(usize, &str)]) -> Vec<(usize, MenuText, u32)> {
@@ -366,6 +382,19 @@ mod mac {
             assert_eq!(title(&t.undo), before, "{fire:?}: not retitled");
         }
         menu_fire::set_fire(arm);
+        let before_search = menu_titles::counts();
+        let cmd_z = typed(t.z, CGEventFlags::MaskCommand);
+        assert!(
+            t.main.performKeyEquivalent(&cmd_z),
+            "AppKit's search: Cmd-Z"
+        );
+        assert_eq!(sent(), [Command::Undo], "AppKit's own search");
+        assert_eq!(
+            menu_titles::counts() - before_search,
+            NONE,
+            "AppKit's own search"
+        );
+        assert_eq!(title(&t.undo), before, "not retitled by AppKit's search");
         let counts = t.open();
         assert_eq!(title(&t.undo), t.undo_title("Rename"), "the next open");
         assert_eq!(counts.set_titles, 1);
@@ -417,6 +446,32 @@ mod mac {
         );
     }
 
+    /// Each window's titles show as it becomes key, its stamps read as its
+    /// own: the second window's equal stamp is a different title.
+    fn key_window_change(t: &mut Fixture) {
+        let stamp = t.stamp + 1;
+        t.stamp += 2;
+        let moved = [
+            (UNDO, MenuText::new("Move"), stamp),
+            (entry(SYNC), MenuText::new("Sync Now"), stamp + 1),
+        ];
+        TITLES.publish_between(0b01, moved, || {});
+        TITLES_B.publish_between(0b01, [(UNDO, MenuText::new("Paint"), stamp)], || {});
+        t.open();
+        assert_eq!(title(&t.undo), t.undo_title("Move"), "the first window's");
+        assert_eq!(title(&t.sync), "Sync Now");
+        SECOND.store(true, Ordering::Relaxed);
+        let counts = t.open();
+        assert_eq!(title(&t.undo), t.undo_title("Paint"), "the second window's");
+        assert_eq!(title(&t.sync), "Sync", "never set there: declared");
+        assert_eq!(counts.locks, 1, "one lock for the change of window");
+        SECOND.store(false, Ordering::Relaxed);
+        let counts = t.open();
+        assert_eq!(title(&t.undo), t.undo_title("Move"), "the first again");
+        assert_eq!(title(&t.sync), "Sync Now");
+        assert_eq!(counts.locks, 1, "one lock back");
+    }
+
     /// The cost rows' advisory timings (a debug build's: the counts above
     /// are the gates).
     fn advisory_timings(t: &mut Fixture) {
@@ -458,7 +513,7 @@ mod mac {
             flip = !flip;
             stamp += 1;
             let name = MenuText::from_static(if flip { "Left" } else { "Right" });
-            TITLES.publish(0b01, [(UNDO, name, stamp)]);
+            TITLES.publish_between(0b01, [(UNDO, name, stamp)], || {});
             assert!(validate(&t.undo));
         });
         t.stamp = stamp;
@@ -468,7 +523,7 @@ mod mac {
     /// A check, by its name.
     type Check = (&'static str, fn(&mut Fixture));
 
-    const CHECKS: [Check; 9] = [
+    const CHECKS: [Check; 10] = [
         ("retitle_on_change_only", retitle_on_change_only),
         ("retitle_follows_newest", retitle_follows_newest),
         ("undo_enabled_follows_history", undo_enabled_follows_history),
@@ -477,6 +532,7 @@ mod mac {
         ("chord_never_retitles", chord_never_retitles),
         ("foreign_retitle_restored", foreign_retitle_restored),
         ("per_entry_titles", per_entry_titles),
+        ("key_window_change", key_window_change),
         ("advisory_timings", advisory_timings),
     ];
 
@@ -519,6 +575,7 @@ mod mac {
             }
         }
         let mut t = Fixture {
+            main,
             edit,
             view_menu,
             undo,

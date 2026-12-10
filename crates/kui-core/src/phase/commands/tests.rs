@@ -209,6 +209,17 @@ fn props_and_an_ingest_write_titles() {
     );
 }
 
+/// A release build ignores a title for an id the bar does not retitle:
+/// no box, nothing to take.
+#[test]
+#[cfg(not(debug_assertions))]
+fn retitled_app_item_ignores_others_in_release() {
+    let mut phases = phases(());
+    phases.lease().set_command_title(BOLD, "Bolder");
+    assert!(!has_box(&phases));
+    assert_eq!(taken(&mut phases), None);
+}
+
 /// An id the bar does not retitle is refused, not ignored, in a debug
 /// build: a gated item too.
 #[test]

@@ -733,7 +733,9 @@ mod switch {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{clear, clear_stale, gate, is_open, main_menu_search, pass, skipped, skips, walked};
+pub use mac::{
+    clear, clear_stale, gate, is_open, main_menu_search, pass, searching, skipped, skips, walked,
+};
 #[cfg(all(target_os = "macos", feature = "testing"))]
 pub use mac::{main_searches, marked, state, wild};
 
@@ -806,6 +808,12 @@ mod mac {
     thread_local! {
         /// The main menu's own searches so far ([`main_searches`]).
         static MAIN_SEARCHES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    thread_local! {
+        /// The main menu's key searches running on this thread
+        /// ([`searching`]).
+        static SEARCHING: Cell<u32> = const { Cell::new(0) };
     }
 
     /// A menu changed off the main thread (AppKit forbids it, but it is
@@ -986,11 +994,31 @@ mod mac {
         counted(search)
     }
 
-    /// Run the main menu's own search, counted for tests.
+    /// Run the main menu's own search, counted for tests, marked as
+    /// running ([`searching`]) until it returns or unwinds.
     fn counted(search: impl FnOnce() -> bool) -> bool {
+        /// Ends the mark as the search ends.
+        struct Searching;
+        impl Drop for Searching {
+            fn drop(&mut self) {
+                SEARCHING.with(|running| running.set(running.get() - 1));
+            }
+        }
         #[cfg(feature = "testing")]
         MAIN_SEARCHES.with(|count| count.set(count.get().wrapping_add(1)));
+        SEARCHING.with(|running| running.set(running.get() + 1));
+        let _searching = Searching;
         search()
+    }
+
+    /// Whether a key search of the main menu is running on this thread.
+    ///
+    /// The view's own (which runs through the main menu's override) or
+    /// AppKit's after the view declined. A validation inside it is on a
+    /// typed chord's path, so it makes no title call (the menu's
+    /// run-time titles, `crate::app::menu_titles`). One thread-local read.
+    pub fn searching() -> bool {
+        SEARCHING.with(|running| running.get() > 0)
     }
 
     /// Warn, in shadow mode, that the main menu's search took `event`, a

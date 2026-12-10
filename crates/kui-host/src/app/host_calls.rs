@@ -383,10 +383,12 @@ impl HostCallCell {
 
     /// UI thread: publish the window's changed menu titles
     /// (kui-core's `Phases::take_menu_titles`): the Edit pair's enabled
-    /// bits and each changed entry with its text and stamp
-    /// ([`MenuTitles::publish`]). Unlike [`Self::write`], it wakes
-    /// nothing: the menu reads the titles as it opens, so a title change
-    /// costs no frame and no main-thread turn.
+    /// bits (bit 0 Undo, bit 1 Redo) and each changed entry with its text
+    /// and stamp. One lock held for the changed entries' copies (none when
+    /// only the bits changed), one relaxed store, one release store, no
+    /// allocation. Unlike [`Self::write`], it wakes nothing: the menu reads
+    /// the titles as it opens, so a title change costs no frame and no
+    /// main-thread turn. The only way a window publishes its titles.
     pub fn publish_titles(
         &self,
         edit: u8,

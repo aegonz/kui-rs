@@ -25,7 +25,7 @@
 //!   the shared item).
 //!
 //! The records keep the (window, stamp) each item shows, so a second
-//! window's titles (W9) show when it becomes key, with no change of
+//! window's titles show when it becomes key, with no change of
 //! format. Undo's and Redo's prefix is AppKit's localized one, from one
 //! `NSUndoManager` the bar keeps (`undoMenuTitleForUndoActionName:`); off
 //! macOS it is English, "Undo Move" ([`english_edit_title`]).
@@ -88,16 +88,19 @@ impl MenuTitles {
 
     /// UI thread: publish the Edit pair's enabled bits (bit 0 Undo, bit 1
     /// Redo) and the `changed` entries, each with its text and stamp
-    /// (kui-core's `Phases::take_menu_titles`). One lock held for the
-    /// copies, one relaxed store, one release store; with no entry
-    /// changed, the store of the bits alone. No wake, no allocation.
-    pub fn publish(&self, edit: u8, changed: impl IntoIterator<Item = (usize, MenuText, u32)>) {
+    /// (`HostCallCell::publish_titles`, the window's door).
+    pub(crate) fn publish(
+        &self,
+        edit: u8,
+        changed: impl IntoIterator<Item = (usize, MenuText, u32)>,
+    ) {
         self.publish_then(edit, changed, || {});
     }
 
-    /// [`Self::publish`], running `between` after the slot's write and
-    /// before the generation's bump (`testing`): a test's reader runs
-    /// there, as a main thread that opens the menu mid-publish does.
+    /// A publish for tests (`testing`), running `between` after the slot's
+    /// write and before the generation's bump: a reader run there sees a
+    /// publish half done, as a main thread that opens the menu mid-publish
+    /// does; `|| {}` for a plain one.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn publish_between(
@@ -195,9 +198,10 @@ pub fn english_edit_title(undo: bool, name: &str) -> String {
     }
 }
 
-/// The counts of the menu side's work on this thread: the headless menu
-/// tests' bars (`menu/chord_no_retitle`, `menu/open_unchanged`,
-/// `menu/open_changed`). Counted only with `testing` (`counts`).
+/// The counts of the menu side's work on this thread (`testing`): the
+/// headless menu tests' bars (`menu/chord_no_retitle`,
+/// `menu/open_unchanged`, `menu/open_changed`).
+#[cfg(feature = "testing")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TitleCounts {
     /// Generation loads (one per retitled item validated at a menu open).
@@ -210,6 +214,7 @@ pub struct TitleCounts {
     pub set_titles: u32,
 }
 
+#[cfg(feature = "testing")]
 impl std::ops::Sub for TitleCounts {
     type Output = Self;
 
@@ -236,20 +241,18 @@ pub fn counts() -> TitleCounts {
     COUNTS.get()
 }
 
-/// Count one of the menu side's steps (`testing`; nothing otherwise).
-#[cfg(feature = "testing")]
-fn count(step: impl FnOnce(&mut TitleCounts)) {
-    COUNTS.with(|counts| {
-        let mut now = counts.get();
-        step(&mut now);
-        counts.set(now);
-    });
+/// Count one of the menu side's steps, by its field of [`TitleCounts`]
+/// (`testing`; nothing otherwise).
+macro_rules! count {
+    ($step:ident) => {
+        #[cfg(feature = "testing")]
+        $crate::app::menu_titles::COUNTS.with(|counts| {
+            let mut now = counts.get();
+            now.$step += 1;
+            counts.set(now);
+        });
+    };
 }
-
-/// Count one of the menu side's steps: nothing without `testing`.
-#[cfg(not(feature = "testing"))]
-#[inline(always)]
-fn count(_step: impl FnOnce(&mut TitleCounts)) {}
 
 #[cfg(target_os = "macos")]
 pub(crate) use mac::{Records, install, retitle, uninstall};
@@ -265,7 +268,8 @@ mod mac {
     use objc2_app_kit_03::{NSMenu, NSMenuItem};
     use objc2_foundation_03::{NSString, NSUndoManager};
 
-    use super::{MenuTitles, count};
+    use super::MenuTitles;
+    use crate::ns_string::utf8_of;
 
     /// What an item shows when the window set no title: Undo's or Redo's
     /// prefix alone, or a retitled item's declared title and hint.
@@ -348,13 +352,13 @@ mod mac {
         /// for its window, when its generation moved since the last copy:
         /// one acquire load, and the lock only then.
         fn refresh(&mut self, titles: &MenuTitles) {
-            count(|c| c.loads += 1);
+            count!(loads);
             let generation = titles.generation.load(Ordering::Acquire);
             let id = titles.id;
             if self.seen == (id, generation) {
                 return;
             }
-            count(|c| c.locks += 1);
+            count!(locks);
             let slot = titles.slot.lock();
             // A generation is bumped after its slot's write: the slot is at
             // least as new as the generation that sent the menu here.
@@ -392,7 +396,7 @@ mod mac {
             let record = self.records[entry].as_mut()?;
             let current = item.title();
             if record.wanted != record.shown {
-                count(|c| c.composed += 1);
+                count!(composed);
                 let composed = compose(
                     record.declared,
                     record.text.as_str(),
@@ -432,8 +436,9 @@ mod mac {
                     return title;
                 }
                 // The formatter keeps the space before an empty name
-                // ("Undo "): the prefix alone is the trimmed title.
-                NSString::from_str(title.to_string().trim())
+                // ("Undo "): the prefix alone is the trimmed title, read
+                // checked.
+                utf8_of(&title, |text| NSString::from_str(text.trim())).unwrap_or(title)
             }
             Declared::App { title, hint } => {
                 let title = if text.is_empty() { title } else { text };
@@ -489,7 +494,7 @@ mod mac {
             records.as_mut()?.1.title_for(titles, item)
         });
         if let Some(title) = title {
-            count(|c| c.set_titles += 1);
+            count!(set_titles);
             set(&title);
         }
     }
