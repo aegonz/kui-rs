@@ -22,6 +22,9 @@ pub(crate) struct Paths {
     /// `<NAME>.json.bak.bad`: a `.bak` that did not load.
     pub(crate) bak_bad: PathBuf,
     name: &'static str,
+    /// What ends a temporary file's name: `.tmp`, or `.<pid>.tmp` for a
+    /// store that writes without the folder's lock.
+    temp: String,
 }
 
 impl Paths {
@@ -36,7 +39,21 @@ impl Paths {
             bad: file(".bad"),
             bak_bad: file(".bak.bad"),
             name,
+            temp: ".tmp".to_owned(),
         }
+    }
+
+    /// Gives the temporary files this process's own names
+    /// (`<NAME>.json.<pid>.tmp`, `<NAME>.json.bak.<pid>.tmp`), for a store
+    /// that writes without the folder's lock: a second such writer then
+    /// never removes or renames a file this one is still writing. (A run
+    /// killed mid-save leaves its two names behind; nothing else removes
+    /// them.)
+    pub(crate) fn own_temps(&mut self) {
+        self.temp = format!(".{}.tmp", std::process::id());
+        let file = |suffix: &str| self.dir.join(format!("{}.json{suffix}", self.name));
+        self.tmp = file(&self.temp);
+        self.bak_tmp = file(&format!(".bak{}", self.temp));
     }
 
     /// `<NAME>.v<version>.json`: a migrated file's original.
@@ -104,7 +121,7 @@ pub(crate) fn save(
 fn keep_aside(paths: &Paths, aside: &Aside) -> io::Result<()> {
     let target = paths.aside(aside.from);
     let kept = match fs::link(&aside.source, &target) {
-        Err(e) if no_links(&e) => copy_aside(&aside.source, &target),
+        Err(e) if no_links(&e) => copy_aside(&aside.source, &target, &paths.temp),
         other => other,
     };
     match kept {
@@ -126,13 +143,14 @@ fn keep_aside(paths: &Paths, aside: &Aside) -> io::Result<()> {
 /// first, synced, then renamed into place unless `target` exists (the
 /// first kept stays). So a full disk or a kill mid-copy never leaves a
 /// partial copy that a later save would take for the original.
-pub(crate) fn copy_aside(source: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn copy_aside(source: &Path, target: &Path, ending: &str) -> io::Result<()> {
     let mut tmp = target.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(ending);
     let tmp = PathBuf::from(tmp);
     fs::remove(&tmp)?;
     // One writer holds the folder, so nothing can make `target` between
-    // this look and the rename.
+    // this look and the rename. (Without the lock a second writer may, and
+    // its copy is of the same original.)
     if fs::exists(target)? {
         return Err(io::ErrorKind::AlreadyExists.into());
     }

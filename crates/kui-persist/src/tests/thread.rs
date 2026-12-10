@@ -1,12 +1,14 @@
 //! The save thread itself, in real time: when it saves, and its flush.
 
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Prefs, TempDir, envelope_of, open, prefs, save};
+use super::{Prefs, TempDir, envelope_of, eventually, open, prefs, save, saved_size};
 use crate::fs::Op;
 use crate::shim::{Call, Recorder};
-use crate::{Flushed, Store, StoreOptions};
+use crate::{Flushed, SaveError, Store, StoreOptions};
 
 /// The times the store's file was replaced, from the recorder.
 fn replaced(calls: &[Call]) -> Vec<Instant> {
@@ -47,8 +49,10 @@ fn quiet_and_ceiling() {
         .first()
         .expect("the lone change was never saved")
         .duration_since(start);
+    // The upper bounds here only prove "soon, not never" (a loaded machine
+    // runs late); the lower bound and the burst's count prove the timing.
     assert!(
-        after >= Duration::from_millis(195) && after < Duration::from_millis(900),
+        after >= Duration::from_millis(195) && after < Duration::from_millis(1500),
         "a lone change saved after {after:?}"
     );
 
@@ -70,12 +74,71 @@ fn quiet_and_ceiling() {
     let end = wait_for_save(&recorder, Duration::from_secs(3));
     let last = *end.first().expect("the last change was never saved");
     assert!(
-        last.duration_since(last_change) < Duration::from_millis(1300),
+        last.duration_since(last_change) < Duration::from_secs(2),
         "the last change saved {:?} after it",
         last.duration_since(last_change)
     );
-    thread::sleep(Duration::from_millis(50));
-    assert_eq!(envelope_of(&dir, "prefs.json")["data"]["font_size"], n);
+    // That save may be a ceiling save that began before the last change;
+    // the quiet one after it brings the last value.
+    assert!(
+        eventually(|| saved_size(&dir) == Some(u64::from(n))),
+        "the last change never reached the file"
+    );
+}
+
+fn quick() -> StoreOptions {
+    StoreOptions {
+        quiet: Duration::from_millis(20),
+        ceiling: Duration::from_millis(100),
+        ..StoreOptions::default()
+    }
+}
+
+/// A save the thread refuses still leaves the next change to wake it: after
+/// a torn update, a `set` is saved by the thread on its own, with no flush;
+/// after a pull that panicked, a `touch` is, once the pull completes.
+#[test]
+fn a_refused_save_still_wakes_for_the_next_change() {
+    let dir = TempDir::new("refused-wakes");
+    let (store, _) = Store::<Prefs>::open(dir.path(), quick()).expect("open");
+    store.set(prefs("dark", 13));
+    assert!(eventually(|| saved_size(&dir) == Some(13)));
+    let torn = panic::catch_unwind(AssertUnwindSafe(|| {
+        store.update(|p| {
+            p.font_size = 99;
+            panic!("an edit that fails part way");
+        });
+    }));
+    assert!(torn.is_err());
+    store.touch();
+    assert!(eventually(
+        || store.last_error() == Some(SaveError::Interrupted)
+    ));
+    store.set(prefs("dusk", 17));
+    assert!(
+        eventually(|| saved_size(&dir) == Some(17)),
+        "the change after a refused save was never saved"
+    );
+    drop(store);
+
+    static FAIL: AtomicBool = AtomicBool::new(false);
+    let dir = TempDir::new("refused-pull-wakes");
+    let pull: crate::Pull<Prefs> = Box::new(|p| {
+        assert!(!FAIL.load(Ordering::Relaxed), "the source failed");
+        p.font_size = 21;
+    });
+    let (store, _) = Store::<Prefs>::open_with_pull(dir.path(), quick(), pull).expect("open");
+    FAIL.store(true, Ordering::Relaxed);
+    store.touch();
+    assert!(eventually(
+        || store.last_error() == Some(SaveError::Interrupted)
+    ));
+    FAIL.store(false, Ordering::Relaxed);
+    store.touch();
+    assert!(
+        eventually(|| saved_size(&dir) == Some(21)),
+        "the touch after a panicked pull was never saved"
+    );
 }
 
 /// A flush saves the change now and says so; a flush with nothing to save

@@ -24,9 +24,10 @@ unsafe extern "C" {
 pub(crate) fn barrier(file: &File) -> io::Result<()> {
     retry(|| {
         // SAFETY: the descriptor belongs to `file`, which stays open for the
-        // call; F_BARRIERFSYNC takes no third argument and reads or writes
+        // call; F_BARRIERFSYNC reads its third argument as an int it ignores
+        // (passed as 0, so the variadic read is defined) and reads or writes
         // no memory of this process.
-        unsafe { fcntl(file.as_raw_fd(), F_BARRIERFSYNC) }
+        unsafe { fcntl(file.as_raw_fd(), F_BARRIERFSYNC, 0 as c_int) }
     })
 }
 

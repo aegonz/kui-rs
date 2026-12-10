@@ -35,6 +35,8 @@ pub(crate) enum Op {
     Exists,
     OpenLock,
     Lock,
+    /// Reads the lock file's identity, before each save.
+    LockId,
 }
 
 /// The seam: in tests it may record the call, fail it, crash at it, or
@@ -153,18 +155,19 @@ fn sync_plain(file: &File, path: &Path) -> io::Result<()> {
 }
 
 /// Whether a sync was refused by the volume (not supported there), rather
-/// than failed: `ENOTSUP`, `EOPNOTSUPP`, `ENOTTY` or `EINVAL` on Apple. A
-/// write error (`EIO`, `ENOSPC`) is no refusal, and is reported.
+/// than failed: `ENOTSUP`, `EOPNOTSUPP`, `ENOTTY` or `EINVAL` (how Linux
+/// answers a folder it cannot sync). A write error (`EIO`, `ENOSPC`) is no
+/// refusal, and is reported.
 fn refused(e: &io::Error) -> bool {
+    /// Apple's `ENOTSUP`, which std leaves uncategorized.
     #[cfg(target_vendor = "apple")]
-    {
-        matches!(e.raw_os_error(), Some(45 | 102 | 25 | 22))
-    }
+    const ENOTSUP: i32 = 45;
     #[cfg(not(target_vendor = "apple"))]
-    {
-        let _ = e;
-        false
-    }
+    const ENOTSUP: i32 = -1;
+    const ENOTTY: i32 = 25;
+    const EINVAL: i32 = 22;
+    e.kind() == io::ErrorKind::Unsupported
+        || (cfg!(unix) && matches!(e.raw_os_error(), Some(ENOTSUP | ENOTTY | EINVAL)))
 }
 
 /// Syncs the file at `path` to the drive itself (the exit's one full sync
@@ -173,13 +176,26 @@ pub(crate) fn sync_full_at(path: &Path) -> io::Result<()> {
     sync_full(&File::open(path)?, path)
 }
 
-/// Syncs the folder `dir`, so a rename inside it is on the drive. (Unix
-/// opens a folder as a file; Windows does not, and needs its own call.)
+/// Syncs the folder `dir`, so a rename inside it is on the drive: to the
+/// drive itself, or with a plain `fsync` where the volume refuses that. A
+/// folder the volume cannot sync at all counts as synced: nothing more can
+/// be done there, and a debt it could never settle would fail every flush.
+/// (Unix opens a folder as a file; Windows does not, and syncs nothing
+/// here until it has its own call.)
 pub(crate) fn sync_folder(dir: &Path) -> io::Result<()> {
-    if enter(Op::SyncFolder, dir, None)? {
-        return Ok(());
+    let synced = match enter(Op::SyncFolder, dir, None) {
+        Ok(true) => return Ok(()),
+        Ok(false) if cfg!(windows) => return Ok(()),
+        Ok(false) => File::open(dir)?.sync_all(),
+        Err(e) => Err(e),
+    };
+    match synced {
+        Err(e) if refused(&e) => match sync_plain(&File::open(dir)?, dir) {
+            Err(e) if refused(&e) => Ok(()),
+            other => other,
+        },
+        other => other,
     }
-    File::open(dir)?.sync_all()
 }
 
 /// A second name for the file at `from`, at `to` (which must not exist).
@@ -220,12 +236,51 @@ pub(crate) fn try_lock(file: &File, path: &Path) -> Result<(), TryLockError> {
     file.try_lock()
 }
 
-/// Opens (creating it, mode 0600) the lock file at `path`.
+/// Opens (creating it, mode 0600) the lock file at `path`. One this user
+/// may read but not write is opened to read: a file lock needs no more.
 pub(crate) fn open_lock_file(path: &Path) -> io::Result<File> {
     enter(Op::OpenLock, path, None)?;
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     options.mode(FILE_MODE);
-    options.open(path)
+    match options.open(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => File::open(path),
+        other => other,
+    }
+}
+
+/// A file's identity: its device and inode.
+pub(crate) type FileId = (u64, u64);
+
+/// The identity of the open `file`; `None` where the platform gives none.
+pub(crate) fn file_id(file: &File) -> io::Result<Option<FileId>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok(Some((meta.dev(), meta.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(None)
+    }
+}
+
+/// The identity of the file at `path` now; `None` where the platform gives
+/// none.
+pub(crate) fn file_id_at(path: &Path) -> io::Result<Option<FileId>> {
+    enter(Op::LockId, path, None)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path)?;
+        Ok(Some((meta.dev(), meta.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(None)
+    }
 }

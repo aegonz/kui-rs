@@ -3,9 +3,10 @@
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crate::fs;
+use crate::SaveError;
+use crate::fs::{self, FileId};
 
 /// The lock file each folder's first store takes.
 pub(crate) const LOCK_FILE: &str = ".kui-persist.lock";
@@ -26,11 +27,17 @@ struct Folder {
     path: PathBuf,
     lock: Lock,
     /// Held while the process runs: closing it would drop the lock.
-    _file: Option<File>,
+    file: Option<File>,
+    /// The lock file's identity when this process took its lock.
+    id: Option<FileId>,
     names: Vec<&'static str>,
 }
 
 static FOLDERS: Mutex<Vec<Folder>> = Mutex::new(Vec::new());
+
+fn folders() -> MutexGuard<'static, Vec<Folder>> {
+    FOLDERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A name registered in a folder; dropping it frees the name.
 pub(crate) struct Registration {
@@ -40,7 +47,7 @@ pub(crate) struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let mut folders = FOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut folders = folders();
         if let Some(folder) = folders.iter_mut().find(|f| f.path == self.folder) {
             folder.names.retain(|&n| n != self.name);
         }
@@ -51,15 +58,17 @@ impl Drop for Registration {
 /// lock on its first registration. `None` when the name is already open
 /// there.
 pub(crate) fn register(folder: &Path, name: &'static str) -> Option<(Registration, Lock)> {
-    let mut folders = FOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut folders = folders();
     let index = match folders.iter().position(|f| f.path == folder) {
         Some(index) => index,
         None => {
-            let (lock, file) = take_lock(&folder.join(LOCK_FILE));
+            let (lock, held) = take_lock(&folder.join(LOCK_FILE));
+            let (file, id) = held.map_or((None, None), |(file, id)| (Some(file), id));
             folders.push(Folder {
                 path: folder.to_path_buf(),
                 lock,
-                _file: file,
+                file,
+                id,
                 names: Vec::new(),
             });
             folders.len() - 1
@@ -70,26 +79,84 @@ pub(crate) fn register(folder: &Path, name: &'static str) -> Option<(Registratio
     if entry.names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
         return None;
     }
+    // A later store in a folder whose lock file was replaced, and whose new
+    // lock another instance took, opens as that instance's second would.
+    let lock = match verify(entry) {
+        Err(SaveError::LockLost) => Lock::Taken,
+        _ => entry.lock,
+    };
     entry.names.push(name);
     Some((
         Registration {
             folder: folder.to_path_buf(),
             name,
         },
-        entry.lock,
+        lock,
     ))
+}
+
+/// Checks, before a save, that the folder's lock still guards it: that the
+/// file at the lock file's name is the one this process locked. A lock file
+/// removed or replaced (a cleaner, or the folder made anew) is locked again;
+/// if another instance holds the new one, [`SaveError::LockLost`].
+pub(crate) fn check_lock(folder: &Path) -> Result<(), SaveError> {
+    let mut folders = folders();
+    match folders.iter_mut().find(|f| f.path == folder) {
+        Some(entry) => verify(entry),
+        None => Ok(()),
+    }
+}
+
+fn verify(entry: &mut Folder) -> Result<(), SaveError> {
+    if entry.lock != Lock::Held {
+        return Ok(());
+    }
+    let path = entry.path.join(LOCK_FILE);
+    match (fs::file_id_at(&path), entry.id) {
+        (Ok(Some(now)), Some(held)) if now == held => return Ok(()),
+        // No identities here (not Unix): nothing to compare.
+        (Ok(None), _) | (_, None) => return Ok(()),
+        // Unreadable is no sign of another instance, and locking the same
+        // file again would collide with this process's own lock.
+        (Err(e), _) if e.kind() != io::ErrorKind::NotFound => return Ok(()),
+        // Removed, or another file in its place.
+        _ => {}
+    }
+    match take_lock(&path) {
+        (Lock::Held, Some((file, id))) => {
+            entry.file = Some(file);
+            entry.id = id;
+            Ok(())
+        }
+        (Lock::Taken, _) => Err(SaveError::LockLost),
+        (Lock::Failed(kind), _) => Err(SaveError::Io(kind)),
+        // `take_lock` gives `Held` only with its file.
+        (Lock::Held, None) => Err(SaveError::Io(io::ErrorKind::Other)),
+    }
 }
 
 /// Opens the lock file at `path` and takes its exclusive lock without
 /// waiting. The file is kept open while the lock is held.
-fn take_lock(path: &Path) -> (Lock, Option<File>) {
+fn take_lock(path: &Path) -> (Lock, Option<(File, Option<FileId>)>) {
     let file = match fs::open_lock_file(path) {
         Ok(file) => file,
         Err(e) => return (Lock::Failed(e.kind()), None),
     };
-    match fs::try_lock(&file, path) {
-        Ok(()) => (Lock::Held, Some(file)),
-        Err(TryLockError::WouldBlock) => (Lock::Taken, None),
-        Err(TryLockError::Error(e)) => (Lock::Failed(e.kind()), None),
+    match lock_outcome(fs::try_lock(&file, path)) {
+        Lock::Held => {
+            let id = fs::file_id(&file).ok().flatten();
+            (Lock::Held, Some((file, id)))
+        }
+        other => (other, None),
+    }
+}
+
+/// What a `try_lock` answer means: another holder ("would block"), or any
+/// other error, which a volume with no file locks gives.
+pub(crate) fn lock_outcome(locked: Result<(), TryLockError>) -> Lock {
+    match locked {
+        Ok(()) => Lock::Held,
+        Err(TryLockError::WouldBlock) => Lock::Taken,
+        Err(TryLockError::Error(e)) => Lock::Failed(e.kind()),
     }
 }

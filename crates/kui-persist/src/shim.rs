@@ -7,6 +7,7 @@ use std::io;
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 use crate::fs::Op;
@@ -21,6 +22,8 @@ pub(crate) struct Call {
     /// A rename's or a link's target name.
     pub(crate) to: Option<String>,
     pub(crate) at: Instant,
+    /// The thread that made it.
+    pub(crate) thread: ThreadId,
 }
 
 impl Call {
@@ -105,6 +108,7 @@ pub(crate) fn enter(op: Op, path: &Path, to: Option<&Path>) -> io::Result<bool> 
                 name: name_in(dir, path),
                 to: to.map(|to| name_in(dir, to)),
                 at: Instant::now(),
+                thread: thread::current().id(),
             });
         }
     }
