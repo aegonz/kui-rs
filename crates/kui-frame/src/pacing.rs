@@ -153,8 +153,14 @@
 //!    cost with no gain (the owner's ruling, 2026-12-09). Read late, or
 //!    after idle, or below the lowest and then dropped by the guard (a
 //!    miss inside its run and a lone early landing read alike), it is
-//!    inconclusive: a miss may have hidden its drain, so it is due again
-//!    [`RECHECK_FIRST_GAP`] after the next steady reading at the lowest.
+//!    inconclusive, and due again [`RECHECK_FIRST_GAP`] after the next
+//!    steady reading at the lowest. Read late is a miss on a path
+//!    unchanged, or a hold of two refreshes or more on one that came back:
+//!    a miss or hold of one refresh on the recheck's frame, with the path
+//!    back a refresh shallower, lands it at the lowest, and the frames
+//!    behind it queue at that depth, so the recheck reads the path
+//!    unchanged and is done, blind (on the DELL, whose misses meet about
+//!    6 % of frames, about that share of the rechecks at a false lowest).
 //!    Read lower (the guard lowers the floor), or lowered by any later
 //!    reading, the new lowest is rechecked once in its turn: a recheck
 //!    drains one target, and the level under it can be one more; so is a
@@ -162,8 +168,14 @@
 //!    ([`Pacer::follow`]) starts the grid and every lowest again, as a new
 //!    pacer does. A path change re-arms nothing: a path keeps where its
 //!    lowest's recheck stood, done or not (below). Once the recheck is
-//!    done, a path that comes back shallower is read by a frame after
-//!    idle, or by a skip's drain (guarded as below).
+//!    done, a path that comes back shallower, or came back behind such a
+//!    miss, is read only by a frame after idle (nothing queued in front of
+//!    it; its reading is not guarded and lowers the lowest, which re-arms
+//!    the recheck), or found again by the startup probes after a display,
+//!    mode or rate change. A skip's drain does not read it: once the
+//!    reserve has stepped the lead under the path's need (below), the
+//!    drain's frames land at the old depth, and a miss's skip drains only
+//!    its own refresh. Until then every frame lands a refresh deep.
 //!
 //!    A recheck's frames are led deep (F-780, option (d)). At a lowest
 //!    read too deep (a false rise the ladder kept), every frame lands with
@@ -465,8 +477,11 @@ pub const LADDER_PROBES: u32 = 2;
 /// path that came back shallower in the meantime, costs a refresh a frame
 /// until the recheck, not until idle. One that reads the path unchanged
 /// ends the rechecks until something re-arms them; an inconclusive one (a
-/// late landing or a miss among its frames) runs again this long after the
-/// next steady reading at the lowest.
+/// late landing, or a run below the lowest the shallow guard drops) runs
+/// again this long after the next steady reading at the lowest. A miss or
+/// hold of one refresh on the recheck's own frame, with the path back a
+/// refresh shallower, lands that frame at the lowest: it reads unchanged,
+/// and is not run again.
 pub const RECHECK_FIRST_GAP: Duration = Duration::from_secs(4);
 
 /// Unused by the pacer: kept for the crate's public re-export only.
@@ -3081,9 +3096,10 @@ impl Pacer {
             }
             self.judge_from = None;
             // The first frame judged after a recheck's skip gives its
-            // verdict: at the lowest, unchanged; late, or after idle, it
-            // may hide the drain. One the guard holds below the lowest
-            // leaves it to the guard's run.
+            // verdict: at the lowest, unchanged (a path back behind a miss
+            // of one refresh on this frame reads so too); late, or after
+            // idle, it may hide the drain. One the guard holds below the
+            // lowest leaves it to the guard's run.
             if self.recheck == Some(Recheck::Running) && !held {
                 self.recheck_read(!frame.after_idle && self.base.is_some_and(|base| late <= base));
             }
@@ -3311,8 +3327,9 @@ impl Pacer {
     }
 
     /// A recheck's verdict (rule 4): `unchanged`, it is done until
-    /// something re-arms it; else inconclusive (a late landing, a miss or a
-    /// frame after idle may have hidden its drain), armed again, due
+    /// something re-arms it; else inconclusive (a late landing, a run the
+    /// shallow guard dropped, or a frame after idle may have hidden its
+    /// drain), armed again, due
     /// [`RECHECK_FIRST_GAP`] after the next steady reading at the lowest.
     /// Out of line: once a recheck.
     #[cold]
@@ -6963,9 +6980,11 @@ mod tests {
     }
 
     /// F-780 (d): a hold of two refreshes on the recheck's frame, at the
-    /// false lowest of [`a_lowest_at_3`], lands it late and hides its
-    /// drain: the recheck is inconclusive and armed again, and the second
-    /// finds the path.
+    /// false lowest of [`a_lowest_at_3`], lands it late (a refresh past the
+    /// lowest) and hides its drain: the recheck is inconclusive and armed
+    /// again, and the second finds the path. A hold of one refresh lands it
+    /// at the lowest instead
+    /// ([`a_one_refresh_hold_on_a_rechecks_frame_reads_it_unchanged`]).
     #[test]
     fn a_recheck_a_hold_hides_runs_again_and_finds_the_path() {
         let mut sim = a_lowest_at_3(WORK, true);
@@ -6979,6 +6998,33 @@ mod tests {
             "found by the second recheck"
         );
         assert_eq!(sim.pacer.counts().rechecks, 2);
+    }
+
+    /// F-780 (d), the cost of "rechecked once" (Fable R1-1, Opus R1-1 b): a
+    /// hold of one refresh on the recheck's frame (the DELL's ordinary
+    /// miss), at the false lowest of [`a_lowest_at_3`] with the path back
+    /// at 2, lands it at the lowest, and the two frames behind it queue at
+    /// that depth: the recheck reads the path unchanged and is done. Every
+    /// frame then stays a refresh deep while frames run: no probe runs at
+    /// the lowest, and the lead the reserve stepped under the path's need
+    /// lands every frame at the old depth.
+    #[test]
+    fn a_one_refresh_hold_on_a_rechecks_frame_reads_it_unchanged() {
+        let mut sim = a_lowest_at_3(WORK, true);
+        to_the_recheck(&mut sim);
+        sim.probe_holds.push_back((sim.pacer.counts().probes, 1));
+        to_the_verdict(&mut sim);
+        assert_eq!(sim.last_late(1), [3], "at the lowest");
+        assert_eq!(
+            (sim.pacer.recheck, sim.pacer.base),
+            (Some(Recheck::Done), Some(3))
+        );
+        let counts = sim.pacer.counts();
+        sim.run(20_000);
+        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(3), Some(3)));
+        assert!(sim.last_late(20).iter().all(|&late| late == 3));
+        let after = sim.pacer.counts();
+        assert_eq!((after.probes, after.rechecks), (counts.probes, 1));
     }
 
     /// [`a_lowest_at_3`] with the path still three deep, at the reading
