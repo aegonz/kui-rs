@@ -64,11 +64,7 @@ pub(crate) fn register(
     folder: &Path,
     name: &'static str,
 ) -> Result<(Registration, Lock, PathBuf), PathBuf> {
-    let mut folders = folders();
-    let found = folders
-        .iter()
-        .position(|f| f.path == folder)
-        .or_else(|| same_folder(&folders, folder));
+    let (mut folders, found) = find(folders(), folder);
     let index = match found {
         Some(index) => index,
         None => {
@@ -106,16 +102,49 @@ pub(crate) fn register(
     ))
 }
 
-/// The entry whose folder is `folder` under another spelling: the same
-/// directory by device and inode, asked of each entry's folder now. Only a
-/// first open under a spelling the registry does not hold asks, so the
-/// file-system calls here are rare; an identity that cannot be read
-/// matches nothing (the folder then gets an entry of its own, as before).
-fn same_folder(folders: &[Folder], folder: &Path) -> Option<usize> {
-    let id = fs::folder_id(folder)?;
-    folders
-        .iter()
-        .position(|f| fs::folder_id(&f.path) == Some(id))
+/// The entry for `folder`: its own spelling, or another spelling of the
+/// same directory by device and inode. The identities are read with the
+/// registry unlocked, so a drop on another thread never waits on the file
+/// system (a stale entry's folder may sit on a volume that went away), and
+/// each is read now, never kept: a removed folder whose inode a new one
+/// reuses no longer reads as the old entry's. Only an open whose spelling
+/// the registry does not hold reads them (the first open in any folder, or
+/// a second spelling): its own folder's once, and each entry's once.
+/// Entries are only ever pushed, so an index stays good across the
+/// unlocked reads, and an entry pushed meanwhile is compared too. An
+/// identity that cannot be read matches nothing (the folder then gets an
+/// entry of its own). Answers with the registry locked.
+fn find(
+    mut folders: MutexGuard<'static, Vec<Folder>>,
+    folder: &Path,
+) -> (MutexGuard<'static, Vec<Folder>>, Option<usize>) {
+    let mut id = None;
+    let mut compared = 0;
+    loop {
+        if let Some(index) = folders.iter().position(|f| f.path == folder) {
+            return (folders, Some(index));
+        }
+        if compared == folders.len() {
+            return (folders, None);
+        }
+        let start = compared;
+        let fresh: Vec<PathBuf> = folders[start..].iter().map(|f| f.path.clone()).collect();
+        compared = folders.len();
+        drop(folders);
+        let Some(own) = *id.get_or_insert_with(|| fs::folder_id(folder)) else {
+            // Nothing to match by: only the spelling itself can be found.
+            folders = self::folders();
+            let index = folders.iter().position(|f| f.path == folder);
+            return (folders, index);
+        };
+        let matched = fresh
+            .iter()
+            .position(|path| fs::folder_id(path) == Some(own));
+        folders = self::folders();
+        if let Some(k) = matched {
+            return (folders, Some(start + k));
+        }
+    }
 }
 
 /// Checks, before a save, that the folder's lock still guards it: that the

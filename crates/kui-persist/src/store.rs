@@ -118,8 +118,9 @@ pub enum Opened {
     /// `<NAME>.json` could not be used, for the reason given; its `.bak`
     /// was loaded instead (migrated if it was older).
     FromBackup(Why),
-    /// Neither file could be used, for the reason given: the type's
-    /// default.
+    /// Neither file could be used: the type's default. The reason is the
+    /// main file's, or the `.bak`'s when there was no main file;
+    /// [`Why::NewerFile`] when either is a newer build's.
     Defaulted(Why),
 }
 

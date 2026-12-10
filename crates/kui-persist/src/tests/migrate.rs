@@ -118,6 +118,18 @@ fn a_refused_migration_is_a_bad_file() {
     let (_store, opened) = open::<Layout>(&dir);
     assert_eq!(opened, Opened::Defaulted(refused(1, "no size")));
 
+    // With both files bad, the main file's reason, whichever it is.
+    let dir = TempDir::new("refused-main-torn-bak");
+    plant(&dir, "layout.json", &file);
+    plant(&dir, "layout.json.bak", b"{\"kui_persist\": 1, \"na");
+    let (_store, opened) = open::<Layout>(&dir);
+    assert_eq!(opened, Opened::Defaulted(refused(1, "no size")));
+    let dir = TempDir::new("torn-main-refused-bak");
+    plant(&dir, "layout.json", b"{\"kui_persist\": 1, \"na");
+    plant(&dir, "layout.json.bak", &file);
+    let (_store, opened) = open::<Layout>(&dir);
+    assert_eq!(opened, Opened::Defaulted(Why::Corrupt));
+
     // A version 1 file that the first step takes and the second refuses:
     // `from` names the refusing step, not the file's version.
     let dir = TempDir::new("refused-later");
@@ -149,6 +161,7 @@ impl Persisted for Picky {
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Wide {
     id: u128,
+    low: i128,
 }
 
 impl Persisted for Wide {
@@ -160,44 +173,47 @@ impl Persisted for Wide {
     }
 }
 
-/// The limit `Persisted`'s docs state: a number past 64 bits loads from a
-/// file the store wrote (read straight into the type), but not through a
-/// `serde_json::Value`, which an older file and a file with `data` first
-/// are read through: there it is a float, and the file is bad.
+/// The limit `Persisted`'s docs state: a number past 64 bits (a large
+/// `u128`, a low `i128`) loads from a file the store wrote (read straight
+/// into the type), but not through a `serde_json::Value`, which an older
+/// file and a file with `data` first are read through: there it is a
+/// float, and the file is bad.
 #[test]
 fn a_number_past_64_bits_loads_only_straight_into_the_type() {
     let dir = TempDir::new("wide");
-    let wide = Wide { id: u128::MAX };
+    let wide = || Wide {
+        id: u128::MAX,
+        low: i128::MIN,
+    };
     {
         let (store, _) = open::<Wide>(&dir);
-        save(&store, Wide { id: u128::MAX });
+        save(&store, wide());
     }
     let (store, opened) = open::<Wide>(&dir);
     assert_eq!(opened, Opened::Loaded);
-    assert_eq!(store.read(|w| w.id), wide.id);
+    assert_eq!(store.read(|w| (w.id, w.low)), (wide().id, wide().low));
     drop(store);
 
-    // The control: the same files with a small number load.
-    let data_first = |id: &str| {
+    // The control: the same files with small numbers load.
+    let data_first = |id: &str, low: &str| {
         format!(
-            "{{\"data\": {{\"id\": {id}}}, \"kui_persist\": 1, \"name\": \"wide\", \"version\": 2, \"written_unix\": 0}}"
+            "{{\"data\": {{\"id\": {id}, \"low\": {low}}}, \"kui_persist\": 1, \"name\": \"wide\", \"version\": 2, \"written_unix\": 0}}"
         )
     };
-    let older = |id: &str| {
+    let older = |id: &str, low: &str| {
         format!(
-            "{{\"kui_persist\": 1, \"name\": \"wide\", \"version\": 1, \"written_unix\": 0, \"data\": {{\"id\": {id}}}}}"
+            "{{\"kui_persist\": 1, \"name\": \"wide\", \"version\": 1, \"written_unix\": 0, \"data\": {{\"id\": {id}, \"low\": {low}}}}}"
         )
     };
-    let max = u128::MAX.to_string();
+    let (max, min) = (u128::MAX.to_string(), i128::MIN.to_string());
+    let corrupt = Opened::Defaulted(Why::Corrupt);
     let cases = [
-        ("data-first", data_first("7"), Opened::Loaded),
-        ("older", older("7"), Opened::Migrated { from: 1 }),
-        (
-            "data-first-max",
-            data_first(&max),
-            Opened::Defaulted(Why::Corrupt),
-        ),
-        ("older-max", older(&max), Opened::Defaulted(Why::Corrupt)),
+        ("data-first", data_first("7", "-7"), Opened::Loaded),
+        ("older", older("7", "-7"), Opened::Migrated { from: 1 }),
+        ("data-first-max", data_first(&max, "-7"), corrupt.clone()),
+        ("data-first-min", data_first("7", &min), corrupt.clone()),
+        ("older-max", older(&max, "-7"), corrupt.clone()),
+        ("older-min", older("7", &min), corrupt),
     ];
     for (tag, file, expected) in cases {
         let dir = TempDir::new(tag);
