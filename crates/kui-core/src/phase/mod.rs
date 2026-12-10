@@ -469,9 +469,9 @@ pub struct Frame {
 /// A list that reaches its drop mark drops its stale entries, if a node
 /// was unmounted since its last drop, and the mark rises only while more
 /// than half of the list is still listed ([`Work::make_room`]). So a list
-/// holds under four times the most nodes listed in it at once (and at
-/// least [`MIN_MARK`]), however much room it has, not the mounts and
-/// unmounts between two frames (F-185).
+/// holds under four times the most nodes listed in it at once, or under
+/// twice [`MIN_MARK`] when that is more, however much room it has, not
+/// the mounts and unmounts between two frames (F-185).
 ///
 /// Every list has room for the window's declared nodes (`Config::nodes`)
 /// from the start, and for a node of each slot the node table has from the
@@ -516,9 +516,9 @@ pub(crate) fn reserve_to<T>(list: &mut Vec<T>, len: usize) {
 
 impl Work {
     /// List `node` in `lane`, whose bit `table` has just set on it; a
-    /// list at its drop mark first makes room ([`Self::make_room`]). Always inline:
-    /// [`mark`] and [`check_mark`] both list through it, and an
-    /// out-of-line call costs a mark more than its work.
+    /// list at its drop mark first makes room ([`Self::make_room`]).
+    /// Always inline: [`mark`] and [`check_mark`] both list through it,
+    /// and an out-of-line call costs a mark more than its work.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn push(&mut self, table: &NodeTable, lane: u8, depth: u16, node: NodeId) {

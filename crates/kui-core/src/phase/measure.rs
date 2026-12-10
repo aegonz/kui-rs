@@ -1721,11 +1721,15 @@ mod growth_tests {
         }
         let room = phases.tree.work.room();
         assert!(room[0].0 > 16, "the churn listed its leaves: {:?}", room[0]);
+        let marks = phases.tree.work.marks;
         for (list, &(len, capacity)) in room[..6].iter().enumerate() {
             assert!(
                 len <= 128,
                 "list {list}: {len} entries, 65 nodes listed at most"
             );
+            // The mark rose only while more than half of the list was
+            // listed: twice 65, rounded to its doublings from 16.
+            assert!(marks[list] <= 128, "list {list}'s mark: {}", marks[list]);
             assert!(capacity >= nodes, "list {list} keeps its room: {capacity}");
         }
         phases.frame(false, &mut delta);
