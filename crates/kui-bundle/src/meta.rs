@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use crate::Error;
 use crate::plist;
 use crate::template::{DEVELOPMENT_REGION, MINIMUM_MACOS, template_key};
+use crate::version::{SemVer, is_bundle_version};
 
 /// The keys of the package's table.
 pub const PACKAGE_KEYS: &[&str] = &[
@@ -150,9 +151,11 @@ pub struct Facts {
     pub name: String,
     /// The cargo target's name: the executable's file name.
     pub executable: String,
-    /// `CFBundleShortVersionString`: the package's version.
+    /// `CFBundleShortVersionString`: the package's version as
+    /// `major.minor.patch` ([`crate::version`]).
     pub version: String,
-    /// `CFBundleVersion`.
+    /// `CFBundleVersion`: the table's `build`, else one derived from the
+    /// package's version that sorts as SemVer does ([`SemVer::build`]).
     pub build: String,
     /// The icon file (absolute), `.png` or `.icns`.
     pub icon: Option<PathBuf>,
@@ -199,7 +202,7 @@ struct Table {
 /// on any run.
 pub fn resolve(package: &Value, kind: TargetKind, target: &str) -> Result<Facts, Error> {
     let package_name = package_text(package, "name")?;
-    let version = package_text(package, "version")?;
+    let version_text = package_text(package, "version")?;
     let manifest = Path::new(package_text(package, "manifest_path")?);
     let dir = manifest.parent().unwrap_or_else(|| Path::new("."));
     let label = format!("{package_name}: [package.metadata.kui.bundle]");
@@ -227,13 +230,28 @@ pub fn resolve(package: &Value, kind: TargetKind, target: &str) -> Result<Facts,
             key: "id",
         });
     };
+    let version_error = |why| Error::Version {
+        table: label.clone(),
+        version: version_text.to_owned(),
+        why,
+    };
+    // Cargo writes only SemVer versions, so this refusal is for a
+    // hand-made metadata entry.
+    let version = SemVer::parse(version_text)
+        .ok_or_else(|| version_error("is not SemVer (`major.minor.patch`, no leading zero)"))?;
+    // Derived only when no table sets `build`: a version the build cannot
+    // encode still bundles with one set.
+    let build = |set: Option<String>| match set {
+        Some(build) => Ok(build),
+        None => version.build().map_err(version_error),
+    };
     let facts = match kind {
         TargetKind::Bin => Facts {
             id,
             name: base.name.unwrap_or_else(|| target.to_owned()),
             executable: target.to_owned(),
-            version: version.to_owned(),
-            build: base.build.unwrap_or_else(|| version.to_owned()),
+            version: version.short(),
+            build: build(base.build)?,
             icon: base.icon,
             category: base.category,
             development_region: base
@@ -262,11 +280,8 @@ pub fn resolve(package: &Value, kind: TargetKind, target: &str) -> Result<Facts,
                 id,
                 name: own.name.unwrap_or_else(|| target.to_owned()),
                 executable: target.to_owned(),
-                version: version.to_owned(),
-                build: own
-                    .build
-                    .or(base.build)
-                    .unwrap_or_else(|| version.to_owned()),
+                version: version.short(),
+                build: build(own.build.or(base.build))?,
                 icon: own.icon.or(base.icon),
                 category: own.category.or(base.category),
                 // The example's words are the app's, in the app's language.
@@ -393,10 +408,19 @@ impl Table {
             None => None,
         };
         let build = string(label, map, "build")?;
-        if let Some(build) = &build
-            && build.is_empty()
-        {
-            return Err(bad(label, "build", build, "must not be empty"));
+        if let Some(build) = &build {
+            if build.is_empty() {
+                return Err(bad(label, "build", build, "must not be empty"));
+            }
+            if !is_bundle_version(build) {
+                return Err(bad(
+                    label,
+                    "build",
+                    build,
+                    "a build is one to three integers joined by `.` (Apple's CFBundleVersion \
+                     form), e.g. `42` or `1.0.10001`",
+                ));
+            }
         }
         let category = string(label, map, "category")?;
         if let Some(category) = &category {

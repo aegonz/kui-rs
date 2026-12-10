@@ -15,6 +15,8 @@
 //!   `minos`), which the bundle's `LSMinimumSystemVersion` is taken from.
 //! - [`signature`] reads a signature's CDHash (printed after signing, and
 //!   in the proof record).
+//! - [`version`] maps the package's SemVer version to the Info.plist's two
+//!   version keys, which Apple reads as up to three integers.
 //!
 //! Release signing, notarization and updates stay with the app (ruling 4,
 //! 2026-12-07); the hardened runtime and entitlements come in roadmap 2.15.
@@ -30,6 +32,7 @@ pub mod meta;
 pub mod plist;
 pub mod signature;
 pub mod template;
+pub mod version;
 
 pub use error::Error;
 
