@@ -293,9 +293,19 @@ struct Facts {
     marks: [[u8; 2]; 2],
     minimum_grouping: u8,
     digits: DigitSystem,
+    /// The minus, plus and percent signs as the locale writes them on
+    /// their own (bidi marks included): what a parser takes besides the
+    /// common forms.
+    signs: [Span; 3],
+    /// Each sign's first character that is no bidi mark: the one a parser
+    /// reads.
+    sign_chars: [char; 3],
     styles: [Style; 4],
     currency: Currency,
     currencies: Vec<Entry>,
+    /// The locale's own currency's index in `currencies`; `u16::MAX` when
+    /// the table does not list it.
+    own: u16,
     compact: Option<[Span; 4]>,
     text: String,
 }
@@ -394,6 +404,26 @@ impl Locale {
         self.facts.digits
     }
 
+    /// The minus sign as the locale writes it on its own (`-`; `\u{2212}`
+    /// in fi; ar_EG's carries U+061C), `-` when the OS gave none.
+    #[must_use]
+    pub fn minus(&self) -> &str {
+        self.text(self.facts.signs[0])
+    }
+
+    /// The plus sign, as [`Self::minus`].
+    #[must_use]
+    pub fn plus(&self) -> &str {
+        self.text(self.facts.signs[1])
+    }
+
+    /// The percent sign, as [`Self::minus`] (`%`; ar_EG's `٪` with
+    /// U+061C).
+    #[must_use]
+    pub fn percent(&self) -> &str {
+        self.text(self.facts.signs[2])
+    }
+
     /// The compact suffixes (`K`, `M`, `B`, `T`) for thousands to
     /// trillions, when the locale writes compact numbers.
     #[must_use]
@@ -438,6 +468,10 @@ impl Locale {
 
     pub(crate) fn entry(&self, code: Currency) -> Option<&Entry> {
         let table = &self.facts.currencies;
+        // The locale's own currency, most asked for, without a search.
+        if code == self.facts.currency {
+            return table.get(usize::from(self.facts.own));
+        }
         table
             .binary_search_by_key(&code, |e| e.code)
             .ok()
@@ -459,6 +493,12 @@ impl Locale {
     /// The decimal and grouping codes: money's or the numbers'.
     pub(crate) const fn marks(&self, money: bool) -> [u8; 2] {
         self.facts.marks[money as usize]
+    }
+
+    /// The minus, plus and percent signs' first characters that are no
+    /// bidi mark.
+    pub(crate) const fn sign_chars(&self) -> [char; 3] {
+        self.facts.sign_chars
     }
 
     pub(crate) const fn minimum_grouping(&self) -> u8 {
@@ -696,6 +736,18 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
     let id = push(&raw.id);
     let language = push(&raw.language);
     let region = push(&raw.region);
+    let signs = [(&raw.minus, "-"), (&raw.plus, "+"), (&raw.percent, "%")].map(|(sign, plain)| {
+        if sign.is_empty() {
+            plain
+        } else {
+            sign.as_str()
+        }
+    });
+    let sign_chars = signs.map(|sign| {
+        let bidi = |c: &char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}');
+        sign.chars().find(|c| !bidi(c)).unwrap_or('\0')
+    });
+    let signs = signs.map(&mut push);
 
     // Digits: ten consecutive code points from a zero KUI writes.
     let mut digits = digit_system(&raw.digits).unwrap_or_else(|| {
@@ -768,6 +820,7 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
     }
 
     let currencies = currency_table(raw, &mut push);
+    let currency = Currency::parse(&raw.currency).unwrap_or(Currency::NONE);
 
     let compact = match compact {
         // A suffix past the room beside the style's text: none.
@@ -800,8 +853,13 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         marks,
         minimum_grouping: raw.minimum_grouping_digits.max(1),
         digits,
+        signs,
+        sign_chars,
         styles,
-        currency: Currency::parse(&raw.currency).unwrap_or(Currency::NONE),
+        currency,
+        own: currencies
+            .binary_search_by_key(&currency, |e| e.code)
+            .map_or(u16::MAX, |i| i as u16),
         currencies,
         compact,
         text: {
@@ -822,6 +880,10 @@ fn text_size(raw: &RawFacts) -> usize {
     raw.id.len()
         + raw.language.len()
         + raw.region.len()
+        + raw.minus.len()
+        + raw.plus.len()
+        + raw.percent.len()
+        + 3
         + (raw.currencies.iter())
             .map(|c| c.symbol.len() + c.name.len())
             .sum::<usize>()

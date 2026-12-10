@@ -1,0 +1,401 @@
+//! Numbers read back (design note §3.8 and §9, tests 1-5): the German case
+//! exactly, every fixture's own output read back to the value, every prefix
+//! of it while typing, the marks' roles typed and pasted, and the limits.
+
+use kui_locale::testing::{FIXTURE_IDS, fixture};
+use kui_locale::{
+    Currency, FieldKind, Fixed, Fmt, Locale, Marks, NumberParse, ParseError, Parsed, Partial,
+    check_partial, detect_marks, is_number_key, parse_number,
+};
+
+const EUR: Currency = Currency::code(*b"EUR");
+const USD: Currency = Currency::code(*b"USD");
+
+fn locale(id: &str) -> Locale {
+    Locale::from_raw(&fixture(id).raw).0
+}
+
+fn money(raw: i64, scale: u8, currency: Currency) -> Parsed {
+    Parsed {
+        value: Fixed::new(raw, scale),
+        currency: Some(currency),
+        percent: false,
+    }
+}
+
+/// Test 1: `1.234,56 €` under de_DE and en_DE, with U+0020, U+00A0 or no
+/// space before the symbol, and negative.
+#[test]
+fn german_money_parses_exactly() {
+    for id in ["de_DE", "en_DE"] {
+        let loc = locale(id);
+        let typed = NumberParse::typed().money(EUR);
+        for text in ["1.234,56 €", "1.234,56\u{a0}€", "1.234,56€", "€ 1.234,56"] {
+            assert_eq!(
+                parse_number(text, &loc, typed),
+                Ok(money(123_456, 2, EUR)),
+                "{id}: {text:?}"
+            );
+            // A plain number field takes the locale's currency too.
+            assert_eq!(
+                parse_number(text, &loc, NumberParse::typed()),
+                Ok(money(123_456, 2, EUR)),
+                "{id}: {text:?} as a number"
+            );
+        }
+        assert_eq!(
+            parse_number("-1.234,56 €", &loc, typed),
+            Ok(money(-123_456, 2, EUR))
+        );
+        assert_eq!(
+            parse_number("1.234,56", &loc, typed),
+            Ok(Parsed {
+                value: Fixed::new(123_456, 2),
+                currency: None,
+                percent: false,
+            }),
+            "no symbol written"
+        );
+        assert_eq!(
+            parse_number("1.23,4 €", &loc, typed),
+            Err(ParseError::Grouping { at: 4 })
+        );
+        assert_eq!(
+            parse_number("1,234.56 €", &loc, typed),
+            Err(ParseError::Grouping { at: 5 }),
+            "English marks typed under German facts"
+        );
+        assert_eq!(
+            parse_number("1,234.56 €", &loc, NumberParse::pasted().money(EUR)),
+            Ok(money(123_456, 2, EUR)),
+            "pasted: the last mark is the decimal mark"
+        );
+        assert_eq!(
+            parse_number("1.234,56 $", &loc, typed),
+            Err(ParseError::WrongCurrency { at: 9 })
+        );
+        assert_eq!(
+            parse_number("1.234,56 USD", &loc, typed),
+            Err(ParseError::WrongCurrency { at: 9 })
+        );
+    }
+}
+
+/// Every number style's output in `loc` for `value`, with the parse that
+/// reads it back and the value it must give.
+fn styles(value: Fixed, loc: &Locale, i: usize) -> [(Fmt, NumberParse, Fixed); 4] {
+    let code = loc.currency();
+    let digits = loc.currency_digits(code).min(4);
+    let amount = Fixed::new(value.raw, digits);
+    let ratio = Fixed::new(value.raw, 2 + (i % 3) as u8);
+    let typed = NumberParse::typed();
+    [
+        (Fmt::number(value), typed, value),
+        (Fmt::money(amount, code), typed.money(code), amount),
+        (
+            Fmt::money(amount, code).accounting(),
+            typed.money(code),
+            amount,
+        ),
+        (Fmt::percent(ratio), typed, ratio),
+    ]
+}
+
+/// Test 2, the parse half: every fixture's own output for each number
+/// style reads back to the value it was made from, at the scale shown,
+/// ar_EG's digits, marks and bidi marks included.
+#[test]
+fn format_parse_round_trip() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut read = 0;
+    for id in FIXTURE_IDS {
+        let loc = locale(id);
+        for i in 0..20_000_usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let magnitude = (seed >> 8) as i64 % 10_i64.pow(1 + (seed % 13) as u32);
+            let raw = if seed & 1 == 0 { magnitude } else { -magnitude };
+            let value = Fixed::new(raw, (seed >> 4) as u8 % 5);
+            for (fmt, opts, want) in styles(value, &loc, i) {
+                let text = fmt.figure(&loc).to_string();
+                let parsed = parse_number(&text, &loc, opts)
+                    .unwrap_or_else(|e| panic!("{id}: {text:?} ({fmt:?}): {e:?}"));
+                assert_eq!(parsed.value, want, "{id}: {text:?}");
+                read += 1;
+            }
+        }
+    }
+    assert_eq!(read, FIXTURE_IDS.len() * 20_000 * 4);
+}
+
+/// Test 3: every prefix of every fixture's output for each style (the
+/// OS's own goldens included) is a number or may become one.
+#[test]
+fn typing_prefixes_never_invalid() {
+    let mut checked = 0;
+    for id in FIXTURE_IDS {
+        let fx = fixture(id);
+        let loc = locale(id);
+        let mut texts: Vec<(String, NumberParse)> = fx
+            .goldens
+            .iter()
+            .filter(|(key, _)| {
+                ["decimal.", "percent.", "currency.", "accounting."]
+                    .iter()
+                    .any(|p| key.starts_with(p))
+            })
+            .map(|(key, text)| {
+                // Money's keys name their currency: `currency.CHF.1`.
+                let currency = key.split('.').nth(1).and_then(Currency::parse);
+                let opts = match currency {
+                    Some(c) if key.split('.').count() == 3 => NumberParse::typed().money(c),
+                    _ => NumberParse::typed(),
+                };
+                (text.clone(), opts)
+            })
+            .collect();
+        for (i, raw) in [123_456_789_i64, -98_765, 5, -1_234_567_891_234]
+            .iter()
+            .enumerate()
+        {
+            for (fmt, opts, _) in styles(Fixed::new(*raw, 2), &loc, i) {
+                texts.push((fmt.figure(&loc).to_string(), opts));
+            }
+        }
+        assert!(texts.len() > 20, "{id}: the goldens hold the styles");
+        for (text, opts) in &texts {
+            for (end, _) in text.char_indices().skip(1).chain([(text.len(), ' ')]) {
+                let prefix = &text[..end];
+                let partial = check_partial(prefix, &loc, *opts);
+                assert!(
+                    !matches!(partial, Partial::Invalid { .. }),
+                    "{id}: {prefix:?} of {text:?} is {partial:?}"
+                );
+                checked += 1;
+            }
+            assert!(
+                matches!(check_partial(text, &loc, *opts), Partial::Valid(_)),
+                "{id}: {text:?} whole"
+            );
+        }
+    }
+    assert!(checked > 10_000, "{checked} prefixes");
+}
+
+/// The prefixes the design names, and what typing past a number makes.
+#[test]
+fn partial_entries() {
+    let de = locale("de_DE");
+    let en = locale("en_US");
+    let money = NumberParse::typed().money(EUR);
+    for text in ["", "-", "(", "€ ", "1.", "1.234,", "1.2", "1 E", "1 EU"] {
+        assert_eq!(
+            check_partial(text, &de, money),
+            Partial::Incomplete,
+            "{text:?}"
+        );
+    }
+    assert_eq!(
+        check_partial("($1,234", &en, NumberParse::typed()),
+        Partial::Incomplete
+    );
+    assert!(matches!(
+        check_partial("1.234,5", &de, money),
+        Partial::Valid(_)
+    ));
+    for (text, at) in [
+        ("1,2,", 3),
+        ("1.2345", 6),
+        ("x", 0),
+        ("1,2,3", 3),
+        ("1€€", 4),
+    ] {
+        assert_eq!(
+            check_partial(text, &de, money),
+            Partial::Invalid { at },
+            "{text:?}"
+        );
+    }
+}
+
+/// Test 4: the marks' roles, typed and pasted, money's own marks, given
+/// marks, a column's marks, and a percentage as its ratio.
+#[test]
+fn marks_and_ambiguity() {
+    let de = locale("de_DE");
+    let en = locale("en_US");
+    let typed = NumberParse::typed();
+    let pasted = NumberParse::pasted();
+    let value = |text: &str, loc: &Locale, opts: NumberParse| {
+        parse_number(text, loc, opts).map(|p| p.value)
+    };
+    // A single ambiguous mark takes the locale's role.
+    assert_eq!(value("1.234", &de, typed), Ok(Fixed::new(1234, 0)));
+    assert_eq!(value("1.234", &en, typed), Ok(Fixed::new(1234, 3)));
+    assert_eq!(value("1.234", &de, pasted), Ok(Fixed::new(1234, 0)));
+    assert_eq!(value("1.234", &en, pasted), Ok(Fixed::new(1234, 3)));
+    // Typed under German facts, English marks are wrong; pasted, read.
+    assert!(matches!(
+        value("1,234.56", &de, typed),
+        Err(ParseError::Grouping { .. })
+    ));
+    assert_eq!(value("1,234.56", &de, pasted), Ok(Fixed::new(123_456, 2)));
+    // A repeated mark groups, whatever the locale says of it.
+    assert_eq!(
+        value("1.234.567", &en, pasted),
+        Ok(Fixed::new(1_234_567, 0))
+    );
+    assert!(matches!(
+        value("1.234.567", &en, typed),
+        Err(ParseError::TwoDecimals { at: 5 })
+    ));
+    // Groups of three pasted under Indian grouping.
+    let en_in = locale("en_IN");
+    assert_eq!(
+        value("1,234,567.89", &en_in, pasted),
+        Ok(Fixed::new(123_456_789, 2))
+    );
+    assert!(value("1,234,567.89", &en_in, typed).is_err());
+    assert_eq!(
+        value("12,34,567.89", &en_in, typed),
+        Ok(Fixed::new(123_456_789, 2))
+    );
+    // de_AT: money groups with `.`, numbers with U+00A0.
+    let de_at = locale("de_AT");
+    assert_eq!(
+        value("€ 1.234,56", &de_at, typed.money(EUR)),
+        Ok(Fixed::new(123_456, 2))
+    );
+    assert_eq!(
+        value("1\u{a0}234,56", &de_at, typed),
+        Ok(Fixed::new(123_456, 2))
+    );
+    assert_eq!(value("1 234,56", &de_at, typed), Ok(Fixed::new(123_456, 2)));
+    // fr_FR groups with U+202F: a typed U+0020 does too.
+    let fr = locale("fr_FR");
+    assert_eq!(value("1 234,5", &fr, typed), Ok(Fixed::new(12_345, 1)));
+    // fr_CH writes money with a `.` decimal mark.
+    let fr_ch = locale("fr_CH");
+    let chf = Currency::code(*b"CHF");
+    assert_eq!(
+        value("CHF 1'234.50", &fr_ch, typed.money(chf)),
+        Ok(Fixed::new(123_450, 2))
+    );
+    // Given marks: a bank's CSV under German facts.
+    let csv = pasted.marks(Marks {
+        decimal: '.',
+        grouping: None,
+    });
+    assert_eq!(value("1234.56", &de, csv), Ok(Fixed::new(123_456, 2)));
+    assert!(value("1.234,56", &de, csv).is_err());
+    assert_eq!(
+        detect_marks(&["1234.56", "12.5", "7"]),
+        Some(Marks {
+            decimal: '.',
+            grouping: None
+        })
+    );
+    // A percentage is its ratio.
+    assert_eq!(
+        parse_number("12,5 %", &de, typed),
+        Ok(Parsed {
+            value: Fixed::new(125, 3),
+            currency: None,
+            percent: true,
+        })
+    );
+    assert_eq!(value("%12.5", &en, typed), Ok(Fixed::new(125, 3)));
+    // Signs: after the number, in parentheses, fullwidth digits, U+2212.
+    assert_eq!(value("1.234,56-", &de, typed), Ok(Fixed::new(-123_456, 2)));
+    assert_eq!(
+        value("($1,234.00)", &en, typed.money(USD)),
+        Ok(Fixed::new(-123_400, 2))
+    );
+    assert_eq!(value("１２３", &en, typed), Ok(Fixed::new(123, 0)));
+    assert_eq!(value("\u{2212}5", &en, typed), Ok(Fixed::new(-5, 0)));
+    assert_eq!(value("+5", &en, typed), Ok(Fixed::new(5, 0)));
+    assert_eq!(value(".5", &en, typed), Ok(Fixed::new(5, 1)));
+    assert_eq!(value("", &en, typed), Err(ParseError::Empty));
+    assert_eq!(
+        value("--5", &en, typed),
+        Err(ParseError::Character { at: 1 })
+    );
+    assert_eq!(
+        value("5a", &en, typed),
+        Err(ParseError::Character { at: 1 })
+    );
+}
+
+/// Test 5, the parse half: the ends of `i64` read back; one past them is
+/// `Overflow`; 19 decimals are too many.
+#[test]
+fn limits() {
+    let en = locale("en_US");
+    let typed = NumberParse::typed();
+    let value = |text: &str| parse_number(text, &en, typed).map(|p| p.value);
+    assert_eq!(
+        value("9,223,372,036,854,775,807"),
+        Ok(Fixed::new(i64::MAX, 0))
+    );
+    assert_eq!(
+        value("-9,223,372,036,854,775,808"),
+        Ok(Fixed::new(i64::MIN, 0))
+    );
+    assert_eq!(value("9223372036854775808"), Err(ParseError::Overflow));
+    assert_eq!(value("-9223372036854775809"), Err(ParseError::Overflow));
+    assert_eq!(
+        value("0.922337203685477580"),
+        Ok(Fixed::new(922_337_203_685_477_580, 18))
+    );
+    assert_eq!(
+        value("0.1234567890123456789"),
+        Err(ParseError::TooManyDecimals)
+    );
+    assert_eq!(
+        parse_number("1.23456789012345678 %", &en, typed),
+        Err(ParseError::TooManyDecimals),
+        "a percentage's ratio has two more decimals"
+    );
+    for v in [i64::MAX, i64::MIN, 0, -1] {
+        let text = Fmt::number(Fixed::new(v, 3)).figure(&en).to_string();
+        assert_eq!(value(&text), Ok(Fixed::new(v, 3)), "{text}");
+    }
+}
+
+#[test]
+fn keys_a_field_takes() {
+    let de = locale("de_DE");
+    for key in ["1", "５", ",", ".", "-", "+", "12,5"] {
+        assert!(is_number_key(key, &de, FieldKind::Number), "{key:?}");
+    }
+    for key in ["a", "%", "€", " ", "", "e", "٣"] {
+        assert!(!is_number_key(key, &de, FieldKind::Number), "{key:?}");
+    }
+    for key in ["€", " ", "\u{a0}", "E", "u", "1"] {
+        assert!(is_number_key(key, &de, FieldKind::Money), "{key:?}");
+    }
+    assert!(!is_number_key("$", &de, FieldKind::Money));
+    assert!(is_number_key("%", &de, FieldKind::Percent));
+    assert!(!is_number_key("'", &de, FieldKind::Number));
+    let ar = locale("ar_EG");
+    assert!(is_number_key("٣", &ar, FieldKind::Number));
+    assert!(is_number_key("\u{66b}", &ar, FieldKind::Number));
+}
+
+/// The locale's own signs are kept (ar_EG's carry U+061C) and read.
+#[test]
+fn arabic_signs_and_digits_read_back() {
+    let ar = locale("ar_EG");
+    assert_eq!(ar.minus(), "\u{61c}-");
+    assert_eq!(ar.percent(), "٪\u{61c}");
+    let text = "\u{61c}-١٬٢٣٤٫٥";
+    assert_eq!(
+        parse_number(text, &ar, NumberParse::typed()).map(|p| p.value),
+        Ok(Fixed::new(-12_345, 1))
+    );
+    assert_eq!(
+        parse_number("١٢٫٥٪\u{61c}", &ar, NumberParse::typed()).map(|p| p.value),
+        Ok(Fixed::new(125, 3))
+    );
+}
