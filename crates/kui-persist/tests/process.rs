@@ -2,6 +2,9 @@
 //! hook, `flush_all` (its bound and its failures included),
 //! `save_all_soon`, the thread's backoff and its idle cost. One test, in
 //! steps, since every step sees every store in the process.
+//!
+//! The library is built here without its tests' settings: an open waits
+//! half a second for a closing store of its name, as in an app.
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
@@ -87,6 +90,39 @@ fn data(dir: &Path, name: &str) -> serde_json::Value {
 
 fn set_mode(dir: &Path, mode: u32) {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("set the mode");
+}
+
+/// Makes a folder read-only (0500) until dropped, so a failed assert
+/// leaves no folder the cleanup cannot remove.
+struct ReadOnlyMode<'a>(&'a Path);
+
+impl<'a> ReadOnlyMode<'a> {
+    fn set(dir: &'a Path) -> Self {
+        set_mode(dir, 0o500);
+        Self(dir)
+    }
+}
+
+impl Drop for ReadOnlyMode<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Opens `T`'s store, trying again while the name's closing store still
+/// holds it: on a loaded machine the pass that closes it can run later
+/// than an open waits.
+fn open_again<T: Persisted>(dir: &Path, options: StoreOptions) -> Store<T> {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        match Store::<T>::open(dir, options) {
+            Ok((store, _)) => return store,
+            Err(e) if Instant::now() < end => {
+                assert!(matches!(e, kui_persist::OpenError::AlreadyOpen), "{e:?}");
+            }
+            Err(e) => panic!("open {}: {e:?}", T::NAME),
+        }
+    }
 }
 
 /// Whether a folder's mode stops this process writing in it (not as root).
@@ -220,7 +256,8 @@ fn flush_all_save_all_soon_and_the_thread_hook() {
     a_flush_on_the_save_thread_returns_at_once(dir, &view, manual);
     flush_all_reports_failures(dir, settings, manual);
     idle_costs_nothing();
-    a_changed_read_only_store_is_never_clean(dir, manual);
+    let ratio = flush_all_reports_a_lost_lock(dir, manual);
+    a_changed_read_only_store_is_never_clean(dir, manual, &ratio);
 }
 
 fn soon_reaches_only_the_held_store(dir: &Path, settings: &Store<Settings>, view: &Store<View>) {
@@ -320,10 +357,10 @@ fn flush_all_reports_failures(dir: &Path, settings: Store<Settings>, manual: Sto
     assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Saved);
     drop(ratio);
     if modes_enforced(dir) {
-        set_mode(dir, 0o500);
+        let read_only = ReadOnlyMode::set(dir);
         settings.set(Settings { size: 21 });
         let refused = flush_all(Duration::from_secs(10));
-        set_mode(dir, 0o700);
+        drop(read_only);
         assert_eq!(
             refused,
             Flushed::Failed(SaveError::Io(std::io::ErrorKind::PermissionDenied))
@@ -331,12 +368,12 @@ fn flush_all_reports_failures(dir: &Path, settings: Store<Settings>, manual: Sto
         assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Saved);
         assert_eq!(data(dir, "settings")["size"], 21);
 
-        set_mode(dir, 0o500);
+        let read_only = ReadOnlyMode::set(dir);
         settings.set(Settings { size: 22 });
         drop(settings);
-        let (settings, _) = Store::<Settings>::open(dir, manual).expect("open settings again");
+        let settings = open_again::<Settings>(dir, manual);
         let lost = flush_all(Duration::from_secs(10));
-        set_mode(dir, 0o700);
+        drop(read_only);
         assert_eq!(settings.read(Clone::clone), Settings { size: 21 });
         assert_eq!(
             lost,
@@ -368,22 +405,72 @@ fn idle_costs_nothing() {
     );
 }
 
-fn a_changed_read_only_store_is_never_clean(dir: &Path, manual: StoreOptions) {
+/// Takes a folder's lock as another instance would: the lock file at
+/// `dir`, made new, and held while the file lives.
+fn lock_as_another_instance(dir: &Path) -> File {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".kui-persist.lock"))
+        .expect("the lock file");
+    file.try_lock().expect("take the lock as another instance");
+    file
+}
+
+fn flush_all_reports_a_lost_lock(dir: &Path, manual: StoreOptions) -> Store<Ratio> {
+    // A folder whose lock file was replaced and is held by another
+    // instance: its store's change is refused for good, and every flush_all
+    // says so while the store is open; dropped, the change given up is
+    // reported once, and kept for the next call while another failure is
+    // the answer.
+    let third = Folder(dir.join("third"));
+    std::fs::create_dir_all(&third.0).expect("make the folder");
+    let (lost, _) = Store::<Settings>::open(&third.0, manual).expect("open in the folder");
+    lost.set(Settings { size: 40 });
+    assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Saved);
+    std::fs::remove_file(third.0.join(".kui-persist.lock")).expect("remove the lock file");
+    let other_instance = lock_as_another_instance(&third.0);
+    lost.set(Settings { size: 41 });
+    let lock_lost = Flushed::Failed(SaveError::LockLost);
+    assert_eq!(flush_all(Duration::from_secs(10)), lock_lost);
+    assert_eq!(flush_all(Duration::from_secs(10)), lock_lost, "forgotten");
+    assert_eq!(data(&third.0, "settings")["size"], 40);
+
+    // The dropped store's change is given up in the next flushing pass,
+    // here the ratio store's flush.
+    let (ratio, _) = Store::<Ratio>::open(dir, manual).expect("open ratio");
+    drop(lost);
+    ratio.set(Ratio { value: 0.75 });
+    assert_eq!(ratio.flush(Duration::from_secs(10)), Flushed::Saved);
+    ratio.set(Ratio { value: f64::NAN });
+    assert_eq!(
+        flush_all(Duration::from_secs(10)),
+        Flushed::Failed(SaveError::WouldNotLoad)
+    );
+    ratio.set(Ratio { value: 0.25 });
+    assert_eq!(
+        flush_all(Duration::from_secs(10)),
+        lock_lost,
+        "the change given up was dropped while another failure was the answer"
+    );
+    assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Clean);
+    drop(other_instance);
+    ratio
+}
+
+fn a_changed_read_only_store_is_never_clean(
+    dir: &Path,
+    manual: StoreOptions,
+    ratio: &Store<Ratio>,
+) {
     // A read-only store (another instance holds its folder) never has its
     // changes called saved: once one is changed, its flush and every
     // flush_all say so, for the rest of the run. Last, since it stays.
     let second = Folder(dir.join("second"));
     std::fs::create_dir_all(&second.0).expect("make the folder");
-    let other_instance = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(second.0.join(".kui-persist.lock"))
-        .expect("the lock file");
-    other_instance
-        .try_lock()
-        .expect("take the lock as another instance");
+    let other_instance = lock_as_another_instance(&second.0);
     let (read_only, _) = Store::<Settings>::open(&second.0, manual).expect("open read-only");
     assert_eq!(
         read_only.access(),
@@ -394,6 +481,14 @@ fn a_changed_read_only_store_is_never_clean(dir: &Path, manual: StoreOptions) {
     let unsaved = Flushed::Failed(SaveError::ReadOnly(ReadOnly::OtherInstance));
     assert_eq!(read_only.flush(Duration::from_secs(1)), unsaved);
     assert_eq!(flush_all(Duration::from_secs(1)), unsaved);
+    // A failure to save comes first.
+    ratio.set(Ratio { value: f64::NAN });
+    assert_eq!(
+        flush_all(Duration::from_secs(10)),
+        Flushed::Failed(SaveError::WouldNotLoad)
+    );
+    ratio.set(Ratio { value: 0.5 });
+    assert_eq!(flush_all(Duration::from_secs(10)), unsaved);
     drop(read_only);
     assert_eq!(flush_all(Duration::from_secs(1)), unsaved, "forgotten");
     drop(other_instance);

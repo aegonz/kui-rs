@@ -220,8 +220,9 @@ fn a_replaced_lock_file_is_locked_again() {
         "saved once the other instance let go"
     );
     assert_eq!(store.last_error(), Some(SaveError::LockLost));
+    // The flush needs a pass of the save thread every lib test shares.
     assert_eq!(
-        store.flush(std::time::Duration::from_secs(1)),
+        store.flush(std::time::Duration::from_secs(10)),
         Flushed::Failed(SaveError::LockLost)
     );
     assert_eq!(bytes(&dir, "prefs.json"), before);

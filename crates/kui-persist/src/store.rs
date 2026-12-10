@@ -4,7 +4,7 @@ use std::fmt;
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -68,6 +68,7 @@ pub enum Flushed {
 
 /// Why a store's latest change is not in its file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SaveError {
     /// The file system refused a step (a full disk, a read-only volume).
     /// The save is tried again after 5 s and after 30 s, then at the next
@@ -193,7 +194,8 @@ pub enum OpenError {
     Folder(io::Error),
     /// A store of this name is open in this folder already, in this
     /// process (or its last handle dropped and its final save is still
-    /// running past a short wait).
+    /// running past the open's wait: half a second, twice at most when a
+    /// save the wait gave up on was already under way).
     AlreadyOpen,
     /// The type breaks a rule of [`Persisted`]: its `NAME`, its `VERSION`,
     /// or the number of its migrations.
@@ -247,9 +249,10 @@ impl std::error::Error for OpenError {
 /// it at once and then frees the store's name; the drop itself does no
 /// file work. A final save that fails is retried as any failed save is, and
 /// by every [`flush_all`](crate::flush_all), which reports it. A store of
-/// the same name opened meanwhile waits for that save, a short bound at
-/// most; if the save fails, the open gives the change up (the next
-/// `flush_all` reports the loss) and loads the last good file.
+/// the same name opened meanwhile waits for that save, half a second (a
+/// second if the save is under way when that runs out); if the save fails,
+/// the open gives the change up (the next `flush_all` reports the loss)
+/// and loads the last good file.
 pub struct Store<T: Persisted> {
     shared: Arc<Shared<T>>,
 }
@@ -305,6 +308,8 @@ struct Shared<T> {
     /// `save_all_soon` reached the store while its value was held: the
     /// next attempt that gets the value clears it.
     soon: AtomicBool,
+    /// Passes in a row that found the value held: the retry's backoff.
+    busy_misses: AtomicU32,
     /// A read-only store was changed: its flush never answers Clean.
     changed_read_only: AtomicBool,
     /// The folder's lock was lost to another instance: no save writes.
@@ -477,6 +482,7 @@ impl<T: Persisted> Store<T> {
             flush_wanted: AtomicUsize::new(0),
             busy: AtomicBool::new(false),
             soon: AtomicBool::new(false),
+            busy_misses: AtomicU32::new(0),
             changed_read_only: AtomicBool::new(false),
             lock_lost: registration.lock_lost(),
             error: Mutex::new(None),
@@ -779,6 +785,7 @@ impl<T: Persisted> Shared<T> {
             };
             _ends = AttemptEnds(&self.busy);
             self.soon.store(false, Ordering::Relaxed);
+            self.busy_misses.store(0, Ordering::Relaxed);
             let mark = self.mark.load(Ordering::Acquire);
             if mark & DIRTY == 0 {
                 return Outcome::Clean;
@@ -993,8 +1000,12 @@ impl<T: Persisted> Job for Shared<T> {
         self.soon.store(true, Ordering::Relaxed);
     }
 
-    fn ceiling(&self) -> Duration {
-        self.options.ceiling
+    fn backoff(&self) -> Duration {
+        let misses = self.busy_misses.fetch_add(1, Ordering::Relaxed);
+        let longest = self.options.ceiling.max(saver::BUSY_FLOOR);
+        saver::BUSY_FIRST
+            .saturating_mul(1_u32.checked_shl(misses).unwrap_or(u32::MAX))
+            .min(longest)
     }
 
     fn unsaved(&self) -> Option<SaveError> {
