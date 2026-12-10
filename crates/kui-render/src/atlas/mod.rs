@@ -105,10 +105,9 @@ const PREWARM_BATCH: usize = 256;
 
 /// The most prewarm keys the worker rasters between two looks at the
 /// first-use queue: a first use queued meanwhile waits for these at most
-/// (a few rasters, well inside a window's first-use wait, from trusted
-/// faces). A stated limit (F-783): four PNGs at kui-text's length cap
-/// from a hostile colour face take about 600 ms, as
-/// [`crate::raster_worker::CHUNK`] says.
+/// (a few rasters, well inside a window's first-use wait), or, past the
+/// worker's time budget, for the one in progress
+/// ([`crate::raster_worker::CHUNK_BUDGET`]).
 const PREWARM_CHUNK: usize = 4;
 
 /// The most queued ids the worker looks at under one take of the atlas
@@ -260,6 +259,10 @@ pub struct AtlasStats {
     pub rastered: u64,
     /// Nanoseconds the worker spent rastering and writing, in all.
     pub raster_ns: u64,
+    /// Chunks the worker's time budget ended early
+    /// ([`crate::RASTER_CHUNK_BUDGET`]): the keys they had not reached went
+    /// back to their queue.
+    pub budget_cuts: u64,
     /// Rasters written into the heap.
     pub rasters: u64,
     /// Their bytes (one a coverage texel, four an RGBA texel).
@@ -1446,6 +1449,36 @@ impl AtlasState {
         self.turn = self.turn % (TAKEN - 1) + 1;
     }
 
+    /// The keys a chunk took and did not raster, `rest` in its order,
+    /// handed back by a worker its time budget stopped (F-783): a first
+    /// use goes to the backlog's top, to pop in its order behind the first
+    /// uses that came since, with a past turn (a window that asks for it
+    /// again moves it to the first-use queue); a prewarm key goes back to
+    /// prewarm's front. A key no longer queued is left.
+    fn give_back(&mut self, rest: &[GlyphKeyBits]) {
+        let past = if self.turn == 1 {
+            TAKEN - 1
+        } else {
+            self.turn - 1
+        };
+        for &key in rest.iter().rev() {
+            let Some(&id) = self.map.get(&MapKey(key)) else {
+                continue;
+            };
+            let entry = &mut self.entries[id as usize];
+            if entry.state != State::Queued {
+                continue;
+            }
+            entry.queued_copies = entry.queued_copies.saturating_add(1);
+            if entry.turn == TAKEN {
+                entry.turn = past;
+                self.backlog.push(id);
+            } else {
+                self.prewarm.push_front(id);
+            }
+        }
+    }
+
     /// Worker `id` went without a stop: it is detached, and windows stop
     /// waiting for first uses. The first uses it took and did not place go
     /// back on the first-use queue with the backlog (in id order, once
@@ -1816,11 +1849,23 @@ impl GlyphAtlas {
     }
 
     /// The worker asked its source for `rastered` rasters and placed them
-    /// in `ns`: counted, the room a frame's new keys take restored, and
-    /// the waker of every window owed one called, outside the lock
-    /// (`scratch` holds the windows between the two).
-    pub(crate) fn chunk_done(&self, rastered: u64, ns: u64, scratch: &mut Vec<Arc<GlyphWaiter>>) {
+    /// in `ns`, and its time budget left `rest` of the chunk's keys, in
+    /// order (none when it ran the chunk out): counted, `rest` handed back
+    /// to its queue, the room a frame's new keys take restored, and the
+    /// waker of every window owed one called, outside the lock (`scratch`
+    /// holds the windows between the two).
+    pub(crate) fn chunk_done(
+        &self,
+        rastered: u64,
+        ns: u64,
+        rest: &[GlyphKeyBits],
+        scratch: &mut Vec<Arc<GlyphWaiter>>,
+    ) {
         let mut state = self.lock(&mut LockWaits::default());
+        if !rest.is_empty() {
+            state.stats.budget_cuts += 1;
+            state.give_back(rest);
+        }
         state.stats.rastered += rastered;
         state.stats.raster_ns = state.stats.raster_ns.saturating_add(ns);
         state.keep_room();
@@ -2456,6 +2501,67 @@ mod tests {
         assert_eq!(state.turn, turn + 2);
         let popped: Vec<u32> = std::iter::from_fn(|| state.backlog.pop()).collect();
         assert_eq!(popped, [5, 1, 2, 3, 4, 9]);
+    }
+
+    /// The keys a chunk did not reach, handed back (F-783), pop after the
+    /// first uses that came since, in their order, each queued once; one a
+    /// window asks for again moves to the first-use queue, and its backlog
+    /// copy is skipped.
+    #[test]
+    fn a_cut_chunk_s_rest_goes_behind_the_first_uses_that_came_since() {
+        let mut state = state(1 << 20);
+        let window = state.join(Arc::new(GlyphWaiter::new()));
+        let [s0, s1, s2, s3, n0, n1] = [0, 1, 2, 3, 4, 5].map(|n| key([96, n, 0, 0]));
+        for k in [s0, s1, s2, s3] {
+            want(&mut state, k, window);
+        }
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [s0, s1, s2, s3]);
+        // The worker rastered `s0` and its budget ran out.
+        state.give_back(&chunk[1..]);
+        assert_eq!(
+            [s1, s2, s3].map(|k| state.entries[id(&state, k) as usize].queued_copies),
+            [1, 1, 1],
+            "each queued once"
+        );
+        // Meanwhile a frame asks for `n0` and `n1`, and again for `s2`.
+        want(&mut state, n0, window);
+        want(&mut state, n1, window);
+        want(&mut state, s2, window);
+        chunk.clear();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(
+            chunk,
+            [n0, n1, s2, s1, s3],
+            "the first uses since first, `s2` with them, then the rest in order"
+        );
+        assert_eq!(state.entries[id(&state, s2) as usize].queued_copies, 0);
+        assert!(state.first_use.is_empty() && state.backlog.is_empty());
+    }
+
+    /// A prewarm chunk's rest goes back to prewarm's front, in order, and
+    /// a key no longer queued is left.
+    #[test]
+    fn a_cut_prewarm_chunk_s_rest_goes_back_to_prewarm_s_front() {
+        let mut state = state(1 << 20);
+        let [p0, p1, p2, p3, p4] = [0, 1, 2, 3, 4].map(|n| key([97, n, 0, 0]));
+        for k in [p0, p1, p2, p3, p4] {
+            assert!(state.prewarm(k));
+        }
+        let mut chunk = Vec::new();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [p0, p1, p2, p3]);
+        state.fail(p2, GlyphUnplaced::ColorFailed);
+        state.give_back(&chunk[1..]);
+        assert_eq!(
+            state.prewarm,
+            [p1, p3, p4].map(|k| id(&state, k)),
+            "`p2` failed meanwhile: left"
+        );
+        chunk.clear();
+        state.next_chunk(&mut chunk, crate::RASTER_CHUNK);
+        assert_eq!(chunk, [p1, p3, p4]);
     }
 
     #[test]

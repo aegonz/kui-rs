@@ -14,8 +14,11 @@
 //! - **Two queues.** First uses (a window's slot assigned to a key with
 //!   no raster) come before prewarm ([`DeviceShared::prewarm_glyphs`]).
 //!   The worker takes up to [`CHUNK`] first uses a time, or, with none
-//!   queued, a few prewarm keys, so a first use waits for few rasters
-//!   (from trusted faces: a hostile colour face's are slow, F-783). A
+//!   queued, a few prewarm keys, so a first use waits for few rasters. A
+//!   chunk that runs past [`CHUNK_BUDGET`] (slow rasters: a hostile
+//!   colour face's, F-783) hands the keys it has not reached back to
+//!   their queue, so a first use queued meanwhile waits for the raster in
+//!   progress, not the chunk. A
 //!   first use no slot wants any more by the time the worker reaches it
 //!   goes behind prewarm, and no window waits on it.
 //! - **A raster** goes from the source into the worker's own scratch,
@@ -37,12 +40,12 @@
 //!   first use, once, bounded by the window's
 //!   [`WindowConfig::first_use_wait`](crate::WindowConfig::first_use_wait).
 //!   The worker allocates (the source's rasterizer, the scratch's growth,
-//!   the key map's room), and reads the clock twice a chunk (its start and
-//!   its length).
+//!   the key map's room), and reads the clock once a key, and at a chunk's
+//!   start.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kui_records::{GlyphKeyBits, SlotFormat};
 
@@ -50,19 +53,26 @@ use crate::DeviceShared;
 use crate::atlas::{GlyphRaster, GlyphUnplaced, GlyphWaiter};
 
 /// The most keys the worker rasters between two looks at its queues, and
-/// between two rounds of waker calls.
-///
-/// A stated limit (F-783): a chunk has no time budget, so it lasts as long
-/// as its keys take. A colour bitmap's PNG at kui-text's length cap takes
-/// about 150 ms to decode, at each size it is drawn at, so a hostile face
-/// (a label of 32 such glyphs) holds the worker about 4.8 s: a frame waits
-/// only its window's first-use wait (250 µs by default), so the windows
-/// owed a wake for the chunk show those glyphs blank until it ends, and
-/// every key queued behind it waits too. It clears itself, and the frame thread pays nothing. Faces KUI
-/// does not trust (`SystemFonts::All`, user-installed faces, a third-party
-/// colour font) wait on F-783's per-chunk time budget and per-face
-/// failure budget.
+/// between two rounds of waker calls, within [`CHUNK_BUDGET`].
 pub const CHUNK: usize = 32;
+
+/// How long the worker rasters a chunk's keys before it looks at its
+/// queues again (F-783).
+///
+/// Past it, the keys the chunk has not reached go back to their queue
+/// (first uses to the backlog's top, prewarm keys to prewarm's front), the
+/// windows owed a wake for its rasters are woken, and the next chunk takes
+/// the first uses that came since first. So a first use waits for the
+/// raster in progress and the rest of one budget, never for a chunk of
+/// slow rasters: a colour bitmap's PNG at kui-text's caps takes about
+/// 150 ms to decode, and 32 of them held the worker about 4.8 s. kui-text's
+/// rasterizer stops decoding a face's colour bitmaps after a few that fail
+/// or are slow, which bounds what one hostile face costs in all.
+///
+/// 4 ms: a chunk of trusted rasters (32 of about 2-20 µs) never reaches
+/// it, and a frame at 120 Hz is 8.3 ms. A cut costs a take of the atlas
+/// lock and the waker calls a chunk's end makes anyway.
+pub const CHUNK_BUDGET: Duration = Duration::from_millis(4);
 
 /// The bytes the worker keeps between glyphs in its raster scratch
 /// ([`RasterOut::pixels`]): a 256 × 256 RGBA raster, past Apple Color
@@ -221,13 +231,16 @@ impl RasterWorker {
         let mut owed: Vec<Arc<GlyphWaiter>> = Vec::new();
         while atlas.next_chunk(&mut chunk, CHUNK) {
             let start = Instant::now();
-            let rastered = chunk.len() as u64;
-            for &key in &chunk {
-                self.place(&mut source, key, &mut out, &mut padded);
+            let mut reached = 0;
+            let mut spent = Duration::ZERO;
+            while reached < chunk.len() && spent < CHUNK_BUDGET {
+                self.place(&mut source, chunk[reached], &mut out, &mut padded);
+                reached += 1;
+                spent = start.elapsed();
             }
+            let ns = u64::try_from(spent.as_nanos()).unwrap_or(u64::MAX);
+            atlas.chunk_done(reached as u64, ns, &chunk[reached..], &mut owed);
             chunk.clear();
-            let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            atlas.chunk_done(rastered, ns, &mut owed);
         }
         self.stopped = true;
     }
