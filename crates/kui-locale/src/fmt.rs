@@ -2,13 +2,17 @@
 //! [`Figure`] with no allocation, no float and no lock.
 //!
 //! The steps (§3.5 of the design note): choose the decimals shown; round
-//! exactly, on `i128`, half-even unless told otherwise; write the body right
+//! exactly, on `i64` (`i128` for a compact value's thousands), half-even
+//! unless told otherwise; write the body right
 //! to left with the style's grouping; pick the affixes, putting the
 //! currency in the `¤` slot with U+00A0 between a letter edge and a digit.
 //! A value that rounds to zero shows no minus.
 
+use std::cmp::Ordering;
+
 use crate::facts::{Affix, Currency, Entry, Locale, Style};
 use crate::figure::{AFFIX_MAX, BODY_MAX, Figure};
+use crate::fixed::POW10;
 use crate::raw::NumberStyle;
 use crate::{Fixed, MAX_SCALE};
 
@@ -121,15 +125,19 @@ impl Fmt {
     /// An axis value: `1.2K`, `12K`, `3.4M` where the locale writes compact
     /// numbers (two significant digits, every whole digit kept, trailing
     /// zeros dropped, unless [`Self::decimals`] says), else the full
-    /// grouped number at its own decimals.
+    /// grouped number at its own decimals. Below a thousand the number
+    /// keeps its own decimals too (`999.9996`): an axis sets
+    /// [`Self::decimals`].
     #[must_use]
     pub const fn compact(value: Fixed) -> Self {
         Self::new(value, Kind::Compact)
     }
 
-    /// A number from a float, for charts only: `x` rounded once, half-even,
-    /// to `decimals` (at most [`MAX_SCALE`]); `--` when it is not finite or
-    /// passes `i64`.
+    /// A number from a float, for charts only: `x × 10^decimals` as the
+    /// float multiply gives it, rounded half-even to a whole number, at
+    /// `decimals` (at most [`MAX_SCALE`]); `--` when it is not finite or
+    /// passes `i64`. The multiply rounds first, so a value just under a tie
+    /// may round up (1.115 shows `1.12`): exact values take [`Fixed`].
     #[must_use]
     pub fn from_f64(x: f64, decimals: u8) -> Self {
         /// 2^63, the first magnitude past `i64`.
@@ -210,15 +218,18 @@ impl Fmt {
             Kind::Money(_) if self.accounting => NumberStyle::Accounting,
             Kind::Money(_) => NumberStyle::Currency,
         };
-        let mut raw = i128::from(value.raw);
+        let mut raw = value.raw;
         let mut scale = value.scale;
         if self.kind == Kind::Percent {
             // Hundredths: the scale less two, or the digits times 10^(2 −
-            // scale).
+            // scale), which only pads: past `i64` there, past it shown.
             if scale >= 2 {
                 scale -= 2;
             } else {
-                raw *= 10_i128.pow(u32::from(2 - scale));
+                let Some(padded) = raw.checked_mul(POW10[usize::from(2 - scale)] as i64) else {
+                    return Figure::PLACEHOLDER;
+                };
+                raw = padded;
                 scale = 0;
             }
         }
@@ -244,7 +255,7 @@ impl Fmt {
             own.clamp(min, max)
         };
         let (signed, decimals, letter) = match compact {
-            Some(suffixes) => match compact_digits(raw, scale, self.decimals, self.round) {
+            Some(suffixes) => match compact_digits(raw.into(), scale, self.decimals, self.round) {
                 Some((signed, decimals, 0)) => (signed, decimals, None),
                 Some((signed, decimals, k)) => (signed, decimals, Some(suffixes[k - 1])),
                 None => return Figure::PLACEHOLDER,
@@ -297,22 +308,51 @@ impl Fmt {
     }
 }
 
-/// `raw × 10^-scale` at `shown` decimals, rounded: the signed digits, or
-/// `None` past `i64`.
-fn rounded(raw: i128, scale: u8, shown: u8, round: Round) -> Option<i64> {
+/// Whether a quotient cut to its shown decimals moves one away from zero:
+/// `half` is how the dropped part compares with half a unit, `odd` the
+/// quotient's last digit, `exact` that nothing was dropped.
+const fn away(round: Round, half: Ordering, odd: bool, exact: bool) -> bool {
+    match round {
+        Round::HalfEven => {
+            matches!(half, Ordering::Greater) || (matches!(half, Ordering::Equal) && odd)
+        }
+        Round::HalfUp => !matches!(half, Ordering::Less),
+        Round::Down => false,
+        Round::Up => !exact,
+    }
+}
+
+/// `raw × 10^-scale` at `shown` decimals (both at most [`MAX_SCALE`]),
+/// rounded: the signed digits, or `None` past `i64`.
+fn rounded(raw: i64, scale: u8, shown: u8, round: Round) -> Option<i64> {
+    if shown >= scale {
+        let pad = i64::try_from(*POW10.get(usize::from(shown - scale))?).ok()?;
+        return raw.checked_mul(pad);
+    }
+    let unit = *POW10.get(usize::from(scale - shown))?;
+    let magnitude = raw.unsigned_abs();
+    let (q, r) = (magnitude / unit, magnitude % unit);
+    // `unit` is at most 10^18, so twice the rest fits a `u64`.
+    let q = q + u64::from(away(round, (2 * r).cmp(&unit), q % 2 != 0, r == 0));
+    // At least a tenth of `i64::MIN`'s magnitude: it fits.
+    let q = i64::try_from(q).ok()?;
+    Some(if raw < 0 { -q } else { q })
+}
+
+/// [`rounded`] for a compact value, whose unit reaches past `u64`: a
+/// thousand to the fourth times 10^18.
+fn rounded_wide(raw: i128, scale: u8, shown: u8, round: Round) -> Option<i64> {
     let q = if shown >= scale {
         raw.checked_mul(10_i128.checked_pow(u32::from(shown - scale))?)?
     } else {
         let unit = 10_i128.checked_pow(u32::from(scale - shown))?;
         let (q, r) = (raw / unit, raw % unit);
-        let (twice, sign) = (2 * r.abs(), raw.signum());
-        let away = match round {
-            Round::HalfEven => twice > unit || (twice == unit && q % 2 != 0),
-            Round::HalfUp => twice >= unit,
-            Round::Down => false,
-            Round::Up => r != 0,
-        };
-        if away { q + sign } else { q }
+        let half = (2 * r.abs()).cmp(&unit);
+        if away(round, half, q % 2 != 0, r == 0) {
+            q + raw.signum()
+        } else {
+            q
+        }
     };
     i64::try_from(q).ok()
 }
@@ -342,7 +382,7 @@ fn compact_digits(
         } else {
             own.clamp(min, max)
         };
-        let mut signed = rounded(raw, own, shown, round)?;
+        let mut signed = rounded_wide(raw, own, shown, round)?;
         // A carry into the next thousand (999.95K is 1M).
         if k > 0
             && k < 4
@@ -373,7 +413,7 @@ fn write_body(
     (primary, secondary, minimum): (u8, u8, u8),
     out: &mut [u8; BODY_MAX],
 ) -> (usize, usize) {
-    let unit = 10_u64.pow(u32::from(decimals));
+    let unit = POW10[usize::from(decimals)];
     let (mut whole, mut fraction) = (magnitude / unit, magnitude % unit);
     let mut at = out.len();
     let mut decimal_at = out.len();
@@ -446,27 +486,29 @@ fn put_affixes(
             figure.suffix_mut()
         };
         let mut w = Writer { buf, len: 0 };
-        if !prefix && let Some(letter) = letter {
-            w.put(letter);
-        }
-        let written = match (affix.slot, shown) {
-            (Some(slot), Some(symbol)) => {
-                let mark = w.len;
-                let fits = slotted(&mut w, text, usize::from(slot), symbol, prefix);
-                // A symbol too long for the affix: the ISO code.
-                fits || {
-                    w.len = mark;
-                    slotted(
-                        &mut w,
-                        text,
-                        usize::from(slot),
-                        (code, [false, false]),
-                        prefix,
-                    )
+        // Derivation keeps a compact letter within the room past the
+        // style's text, and the style's text within room for an ISO code.
+        let lettered = prefix || letter.is_none_or(|letter| w.put(letter));
+        let written = lettered
+            && match (affix.slot, shown) {
+                (Some(slot), Some(symbol)) => {
+                    let mark = w.len;
+                    let fits = slotted(&mut w, text, usize::from(slot), symbol, prefix);
+                    // A symbol too long for the affix: the ISO code.
+                    fits || {
+                        w.len = mark;
+                        slotted(
+                            &mut w,
+                            text,
+                            usize::from(slot),
+                            (code, [false, false]),
+                            prefix,
+                        )
+                    }
                 }
-            }
-            _ => w.put(text),
-        };
+                _ => w.put(text),
+            };
+        debug_assert!(written, "an affix past its room: {text:?}");
         *len = if written { w.len as u8 } else { 0 };
     }
 }
@@ -521,7 +563,12 @@ mod tests {
 
     #[test]
     fn rounding_modes_at_ties_and_off_them() {
-        let r = |raw, scale, shown, round| rounded(i128::from(raw), scale, shown, round);
+        let r = |raw, scale, shown, round| {
+            let narrow = rounded(raw, scale, shown, round);
+            // The compact path's wide rounding agrees.
+            assert_eq!(rounded_wide(i128::from(raw), scale, shown, round), narrow);
+            narrow
+        };
         // Half-even: ties to the even digit, both signs.
         assert_eq!(r(2_125, 3, 2, Round::HalfEven), Some(212));
         assert_eq!(r(2_135, 3, 2, Round::HalfEven), Some(214));
@@ -543,6 +590,10 @@ mod tests {
         assert_eq!(r(7, 0, 3, Round::HalfEven), Some(7_000));
         assert_eq!(r(i64::MAX, 0, 1, Round::HalfEven), None);
         assert_eq!(r(i64::MIN, 0, 0, Round::HalfEven), Some(i64::MIN));
+        assert_eq!(r(i64::MIN, 18, 0, Round::HalfEven), Some(-9));
+        assert_eq!(r(i64::MAX, 1, 0, Round::Up), Some(i64::MAX / 10 + 1));
+        assert_eq!(r(-5, 18, 17, Round::HalfEven), Some(0));
+        assert_eq!(r(-15, 18, 17, Round::HalfEven), Some(-2));
     }
 
     #[test]
