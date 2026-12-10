@@ -672,6 +672,7 @@ impl<R: Copy + PartialEq> Shown<R> {
         // yield in `==`), so a model runs the drain while a writer is
         // paused inside its copy.
         #[cfg(all(test, loom))]
+        #[expect(clippy::eq_op, reason = "the compare is the loom operation")]
         std::hint::black_box(row.map(|row| row == row));
         #[cfg(all(test, not(loom)))]
         tests::pause::at_publish();
@@ -1682,8 +1683,9 @@ impl<R: Copy + PartialEq + Send> RowFeed<R> {
         let shown = &self.shared.shown;
         // The flag first, then the bits: a write between the two sends a
         // mark this drain may answer already (a needless frame at most);
-        // the other order could leave a bit with the flag set and no mark
-        // to come. Both are read-modify-writes (see `Shown`): a plain
+        // in the other order, a write to a slot this drain does not take
+        // could set its bit after the swap and find the flag still set,
+        // sending no mark, before the clear: no mark to come. Both are read-modify-writes (see `Shown`): a plain
         // store would do in the memory model, but loom 0.7 can let a swap
         // read past it, as `Changes` notes for its own flag.
         shown.marked.swap(false, Ordering::AcqRel);
@@ -2766,6 +2768,11 @@ mod tests {
         let start = std::time::Instant::now();
         let (seen, drained) = drain(&mut feed, Budget::UNLIMITED);
         let took = start.elapsed();
+        let marked_early = changes.is_changed();
+        // The writer goes on before any check: a failed check unwinds
+        // through the feed's drop, which takes the table's lock.
+        gate.open();
+        writer.join().unwrap();
         assert_eq!(
             (seen, drained),
             (
@@ -2778,9 +2785,7 @@ mod tests {
             "the other slot's row, not the paused one"
         );
         assert!(took < std::time::Duration::from_secs(1), "waited {took:?}");
-        assert!(!changes.is_changed(), "the paused write sent no mark yet");
-        gate.open();
-        writer.join().unwrap();
+        assert!(!marked_early, "the paused write sent no mark yet");
         assert!(
             changes.take(|id| assert_eq!(id, feed.id())),
             "the writer's own mark"
