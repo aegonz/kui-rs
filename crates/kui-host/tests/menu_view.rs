@@ -1085,11 +1085,13 @@ mod mac {
         } else {
             &[Fire::Menu, menu_fire::ROUTE]
         };
-        let mut winit_read = 0;
         let mut passed = 0;
         for (pass, &arm) in arms.iter().enumerate() {
             let last = pass + 1 == arms.len();
             assert!(menu_fire::set_fire(arm), "a testing build's switch");
+            // Counted per arm: one arm's keys must not stand in for the
+            // other's.
+            let mut winit_read = 0;
             for (name, check) in CHECKS {
                 if !last && name == SHUTS_THE_VIEW {
                     continue;
@@ -1112,11 +1114,12 @@ mod mac {
                 println!("test menu_view::{name} ({}) ... ok", arm.name());
                 passed += 1;
             }
+            assert!(
+                winit_read > 10,
+                "anchor ({}): the checks forwarded keys to winit",
+                arm.name()
+            );
         }
-        assert!(
-            winit_read > 10,
-            "anchor: the checks forwarded keys to winit"
-        );
         drop(t);
         drop(root);
         println!(
