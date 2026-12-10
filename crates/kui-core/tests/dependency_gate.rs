@@ -8,7 +8,8 @@
 //!   gate half): `kui-core` reaches no window, GPU or AppKit crate,
 //!   `kui-host` reaches no core crate, and neither reaches `kui-app`, the
 //!   crate that joins them. Among KUI crates the core reaches only the
-//!   plain data and the text engine ([`CORE_ALLOWED`]). The host's direct
+//!   plain data, the exact decimal (`kui-locale`) and the text engine
+//!   ([`CORE_ALLOWED`]). The host's direct
 //!   dependencies are held to an exact list ([`HOST_DIRECT`], host-seam
 //!   note §6), so a new OS binding (a Security, notifications or type
 //!   identifier crate) is a reviewed change. Only a
@@ -53,7 +54,11 @@
 //!   every crate above them once the widgets do. No other crate, in the
 //!   workspace or not, names a crate of Jiff's but kui-time and Jiff's own
 //!   ([`jiff_namers`]). A planted
-//!   widgets-to-clock edge proves that row live. The ban names crates, so
+//!   widgets-to-clock edge proves that row live. `kui-locale` (the exact
+//!   decimal, roadmap 1.9) is std only: no dependency at all, KUI's or
+//!   another's; the core reaches it, and through the core every crate
+//!   above. A planted `kui-locale -> kui-types` edge proves its rows live.
+//!   The ban names crates, so
 //!   each leaf's direct dependencies are also held to an exact list
 //!   ([`LEAF_DIRECT`]): a new one fails until it is reviewed against this
 //!   rule and listed.
@@ -151,10 +156,11 @@ fn is_jiff(name: &str) -> bool {
     name == "jiff" || name.starts_with("jiff-")
 }
 
-/// The KUI crates `kui-core`'s closure may reach: the plain data and the
-/// text engine, each window's (`Config::text`), itself a leaf. A new one
-/// is a review of the core line.
-const CORE_ALLOWED: &[&str] = &["kui-records", "kui-text", "kui-types"];
+/// The KUI crates `kui-core`'s closure may reach: the plain data, the
+/// exact decimal (`kui-locale`, re-exported from `numeric`) and the text
+/// engine, each window's (`Config::text`), each a leaf. A new one is a
+/// review of the core line.
+const CORE_ALLOWED: &[&str] = &["kui-locale", "kui-records", "kui-text", "kui-types"];
 
 /// Crates the host must never reach: the core and the crates above it (and
 /// [`is_clock`]'s, asserted beside this list).
@@ -217,6 +223,7 @@ const NO_RUNTIME: &[&str] = &[
     "kui-text",
     "kui-time",
     "kui-types",
+    "kui-locale",
     "kui-records",
     "kui-render",
     "kui-frame",
@@ -235,12 +242,19 @@ const NO_FUTURES: &[&str] = &[
     "kui-text",
     "kui-time",
     "kui-types",
+    "kui-locale",
     "kui-records",
 ];
 
 /// The KUI crates `kui-tokio`'s closure may reach: the core and the crates
 /// the core may reach.
-const TOKIO_ALLOWED: &[&str] = &["kui-core", "kui-records", "kui-text", "kui-types"];
+const TOKIO_ALLOWED: &[&str] = &[
+    "kui-core",
+    "kui-locale",
+    "kui-records",
+    "kui-text",
+    "kui-types",
+];
 
 /// `kui-tokio`'s direct normal dependencies: exactly these (libc on macOS,
 /// for the workers' QoS; tracing for the panic log; futures-core for the
@@ -307,6 +321,7 @@ const FACADE_DIRECT_NO_DEFAULT: &[&str] = &[
 /// the core may reach, and the clock's crate (for the clock widget).
 const WIDGETS_ALLOWED: &[&str] = &[
     "kui-core",
+    "kui-locale",
     "kui-records",
     "kui-text",
     "kui-time",
@@ -341,6 +356,7 @@ const LEAVES: &[(&str, &[&str])] = &[
     ("kui-records", &["kui-types"]),
     ("kui-text", &["kui-types"]),
     ("kui-time", &[]),
+    ("kui-locale", &[]),
 ];
 
 /// Each leaf crate's direct normal dependencies: exactly these. A change
@@ -367,6 +383,8 @@ const LEAF_DIRECT: &[(&str, &[&str])] = &[
     ),
     // Jiff: zone rules, the bundled tzdb and the system zone (MT-8).
     ("kui-time", &["jiff"]),
+    // std only.
+    ("kui-locale", &[]),
 ];
 
 /// Each renderer crate and the KUI crates its closure may reach.
@@ -379,6 +397,8 @@ const RENDERERS: &[(&str, &[&str])] = &[
             "kui-counters",
             "kui-frame",
             "kui-host",
+            // Through the core: the exact decimal.
+            "kui-locale",
             "kui-perf-schema",
             "kui-records",
             "kui-render",
@@ -1444,14 +1464,7 @@ fn leaf_crates_reach_only_the_kui_crates_below_them_and_no_gpu_or_window_crate()
         text.contains("roxmltree"),
         "kui-text does not reach roxmltree through fontdb; the walk stops short: {text:?}"
     );
-    let mut offenders = Vec::new();
-    for (leaf, allowed) in LEAVES {
-        let names = reached(graph, leaf);
-        let gpu = names.iter().filter(|name| gpu_or_window(name)).cloned();
-        for name in kui_outside(graph, &names, allowed).into_iter().chain(gpu) {
-            offenders.push(format!("{leaf} -> {name}"));
-        }
-    }
+    let offenders = leaf_offences(graph);
     assert!(
         offenders.is_empty(),
         "leaf crates reach crates they must never depend on (normal dependencies, \
@@ -1460,9 +1473,23 @@ fn leaf_crates_reach_only_the_kui_crates_below_them_and_no_gpu_or_window_crate()
     );
 }
 
-#[test]
-fn leaf_crates_depend_on_exactly_their_lists() {
-    let graph = graph();
+/// What the leaves' reach line finds in `graph`: each KUI crate outside a
+/// leaf's [`LEAVES`] row, and each GPU or window crate, that it reaches.
+fn leaf_offences(graph: &Graph) -> Vec<String> {
+    let mut offenders = Vec::new();
+    for (leaf, allowed) in LEAVES {
+        let names = reached(graph, leaf);
+        let gpu = names.iter().filter(|name| gpu_or_window(name)).cloned();
+        for name in kui_outside(graph, &names, allowed).into_iter().chain(gpu) {
+            offenders.push(format!("{leaf} -> {name}"));
+        }
+    }
+    offenders
+}
+
+/// What the leaves' direct line finds in `graph`: each leaf whose direct
+/// normal dependencies differ from its [`LEAF_DIRECT`] row.
+fn leaf_direct_changes(graph: &Graph) -> Vec<String> {
     let mut changed = Vec::new();
     for (leaf, listed) in LEAF_DIRECT {
         let direct = direct(graph, leaf);
@@ -1473,6 +1500,42 @@ fn leaf_crates_depend_on_exactly_their_lists() {
             changed.push(format!("{leaf}: added {added:?}, dropped {dropped:?}"));
         }
     }
+    changed
+}
+
+/// `kui-locale` is a leaf that depends on nothing, and the core reaches it.
+/// The controls: the core names it, and planted edges from it fail its
+/// rows: one to `kui-types` both lines (its reach and its direct list),
+/// one to `smallvec`, no KUI crate, the direct list alone.
+#[test]
+fn kui_locale_is_a_leaf_that_depends_on_nothing() {
+    let graph = graph();
+    assert!(
+        direct(graph, "kui-core").contains("kui-locale"),
+        "control: the core names kui-locale"
+    );
+    assert_eq!(direct(graph, "kui-locale"), BTreeSet::new());
+    assert_eq!(leaf_offences(graph), Vec::<String>::new());
+    assert_eq!(leaf_direct_changes(graph), Vec::<String>::new());
+
+    let kui = with_edge(graph, "kui-locale", "kui-types");
+    assert_eq!(leaf_offences(&kui), ["kui-locale -> kui-types"]);
+    assert_eq!(
+        leaf_direct_changes(&kui),
+        [r#"kui-locale: added ["kui-types"], dropped []"#]
+    );
+    let other = with_edge(graph, "kui-locale", "smallvec");
+    assert_eq!(leaf_offences(&other), Vec::<String>::new());
+    assert_eq!(
+        leaf_direct_changes(&other),
+        [r#"kui-locale: added ["smallvec"], dropped []"#]
+    );
+}
+
+#[test]
+fn leaf_crates_depend_on_exactly_their_lists() {
+    let graph = graph();
+    let changed = leaf_direct_changes(graph);
     assert!(
         changed.is_empty(),
         "leaf crates' normal dependencies changed. Check each added crate against the \
