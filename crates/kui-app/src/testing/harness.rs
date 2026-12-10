@@ -15,6 +15,7 @@ use kui_core::visits::Visits;
 use kui_counters::alloc::Snapshot;
 use kui_frame::link_thread::LinkControl;
 use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, PaceDisplay, RefreshKind, SlotOutcome};
+use kui_host::app::app_events::AppEvent;
 use kui_host::app::headless::HeadlessLoop;
 use kui_host::app::host_calls::{HostCallCell, HostCalls, JobRoute};
 use kui_host::app::host_seam::FakeHost;
@@ -537,7 +538,7 @@ impl Harness {
         root: impl Body,
         attach: impl FnOnce(CoreWindow) -> CoreWindow,
     ) -> Self {
-        Self::make_attached(env, config, move |_| root, None, attach)
+        Self::make_attached(env, config, move |_| root, None, attach, Vec::new())
     }
 
     /// [`Self::with_config`], building the root body through `root` with a
@@ -557,6 +558,36 @@ impl Harness {
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
     ) -> Self {
         Self::make(env, config, root, None)
+    }
+
+    /// [`Self::with_root`], opened as a link or files launched the app
+    /// (host-seam note §3.4): `events` wait for the window's setup, as the
+    /// app event route's launch buffer holds them, and then go down its
+    /// channel before its first frame, in order, as the runner sends them,
+    /// so its `on_app_event` handlers ([`SetupCx::on_app_event`]) run before
+    /// the first frame and it shows what they wrote. With no handler by the
+    /// end of setup they are dropped, as the route drops them. The route's
+    /// own limits (its bound, the URL and file caps) are kui-host's and are
+    /// not applied here.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`], or when the window's channel refuses an event
+    /// (more than its 1024).
+    pub fn with_launch_events<B: Body>(
+        env: Env,
+        config: Config,
+        events: impl IntoIterator<Item = AppEvent>,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
+    ) -> Self {
+        Self::make_attached(
+            env,
+            config,
+            root,
+            None,
+            |core| core,
+            events.into_iter().collect(),
+        )
     }
 
     /// [`Self::with_config`], with `tap` called with every frame's delta
@@ -634,15 +665,18 @@ impl Harness {
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
         tap: Option<Box<Tap>>,
     ) -> Self {
-        Self::make_attached(env, config, root, tap, |core| core)
+        Self::make_attached(env, config, root, tap, |core| core, Vec::new())
     }
 
+    /// The window, its `launch` events sent after its setup and before its
+    /// first frame ([`Self::with_launch_events`]).
     fn make_attached<B: Body>(
         env: Env,
         config: Config,
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
         tap: Option<Box<Tap>>,
         attach: impl FnOnce(CoreWindow) -> CoreWindow,
+        launch: Vec<AppEvent>,
     ) -> Self {
         let drawing = env.pixels.then(|| {
             let mut renderer = crate::renderer_config(&config, super::window_config());
@@ -729,6 +763,13 @@ impl Harness {
             .phases_mut()
             .set_wall_source(Box::new(wall.clone()));
         let host_outbox = Arc::clone(driver.core().phases().host_outbox());
+        // As the runner hands the route's launch buffer over once setup has
+        // run, before the UI thread starts: to a window that takes them.
+        if driver.core().takes_app_events() {
+            for event in launch {
+                driver.send(WindowEvent::App(event));
+            }
+        }
         let mut harness = Self {
             driver,
             env,
@@ -1451,6 +1492,16 @@ impl Harness {
         self.send(WindowEvent::ThemeChanged { scheme });
     }
 
+    /// The OS sends the app `event` (a link with one of its URL schemes,
+    /// files to open), as the runner hands it to the owner window after
+    /// the host executor's pass; the next step runs the window's
+    /// `on_app_event` handlers ([`SetupCx::on_app_event`]) with it, in
+    /// order with the input sent before and after it. A window whose setup
+    /// registered none runs nothing.
+    pub fn app_event(&self, event: AppEvent) {
+        self.send(WindowEvent::App(event));
+    }
+
     /// The OS Reduce Motion and Low Power Mode settings change, as the main
     /// thread reports them (`F-219`); the next step delivers them.
     pub fn system_preferences(&self, reduce_motion: bool, low_power: bool) {
@@ -2099,6 +2150,15 @@ impl CompositeHarness {
             self.events.send(event).is_ok(),
             "the window's channel refused an event"
         );
+    }
+
+    /// The OS sends the app `event`, as [`Harness::app_event`] does.
+    ///
+    /// # Panics
+    ///
+    /// When the window's channel refuses it.
+    pub fn app_event(&self, event: AppEvent) {
+        self.send(WindowEvent::App(event));
     }
 
     /// Send a pointer move to (`x`, `y`), stamped with the clock's reading.

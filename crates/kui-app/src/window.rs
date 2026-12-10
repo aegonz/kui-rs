@@ -981,7 +981,10 @@ impl<'w> SetupCx<'w> {
     /// [`EVENT_BOUND`](kui_host::app::app_events::EVENT_BOUND) events wait
     /// in the route at once, in the launch buffer and then for the host
     /// executor's pass (after that pass they queue with the window's
-    /// input), a URL over
+    /// input, where an app event is never dropped while the window runs and
+    /// nothing caps how many wait while the UI thread is behind; those not
+    /// yet handled when it ends are dropped, counted, with a warning), a URL
+    /// over
     /// [`MAX_URL_BYTES`](kui_host::app::app_events::MAX_URL_BYTES) is
     /// dropped, and a file list keeps its first
     /// [`MAX_FILES`](kui_host::app::app_events::MAX_FILES) paths.
