@@ -98,6 +98,18 @@ const PAGE: usize = 1_024;
 /// two looks at a waiting UI end ([`Part`]).
 const LOOK: usize = 64;
 
+/// The most times a writer's page or the worker's batch yields, between
+/// two holds, to a single-row write waiting for the lock
+/// ([`Shared::lock_bulk`]): then it takes the lock anyway, so a single
+/// writer counted in and not running (or two that keep the count up)
+/// cannot stall a bulk call or the worker.
+#[cfg(not(loom))]
+const SINGLE_ASIDE: u32 = 32;
+/// Two in the loom models: the cap's value changes no ordering, and each
+/// yield is a step loom explores.
+#[cfg(loom)]
+const SINGLE_ASIDE: u32 = 2;
+
 /// No key, or no slot.
 pub const NO_ROW: u32 = u32::MAX;
 
@@ -739,6 +751,15 @@ struct Shared<R> {
     /// two UI ends on two threads cannot clear each other's wait; a hint
     /// only (the lock orders the data): a stale read lets one more page in.
     ui_waiting: AtomicU64,
+    /// The single-row writes waiting for the lock ([`Shared::lock_single`]):
+    /// writers' pages and the worker's batches stand aside between two
+    /// holds while it is not zero, for at most [`SINGLE_ASIDE`] yields. A
+    /// count and a hint, as `ui_waiting`.
+    single_waiting: AtomicU64,
+    /// How many times a page or batch stopped standing aside for a
+    /// single-row write at [`SINGLE_ASIDE`] yields (the unit tests).
+    #[cfg(all(test, not(loom)))]
+    gave_up: std::sync::atomic::AtomicUsize,
     /// The most rows or keys one hold handled while a UI end was seen
     /// waiting (the unit tests' check of [`Part`]).
     #[cfg(all(test, not(loom)))]
@@ -840,17 +861,50 @@ impl Part {
     }
 }
 
+/// A call counted in a waiting count while it waits for the lock, and out
+/// again as it drops, a panic included.
+struct Waiting<'a>(&'a AtomicU64);
+
+impl<'a> Waiting<'a> {
+    fn count_in(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::Release);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl<R> Shared<R> {
-    /// A writer's or the worker's lock: first stand aside while a UI end
-    /// waits for it, since the lock is not fair and a writer between two
-    /// pages would take it straight back. Whoever holds the lock meanwhile
-    /// holds it for at most [`LOOK`] more rows or keys ([`Part`]), and a
-    /// UI end counts itself out once it has the lock, so the spin ends (it
-    /// has no cap: nothing holds the lock while it spins, and nothing
-    /// panics between a count's in and out).
-    fn lock(&self) -> Locked<'_, R> {
-        while self.ui_waiting.load(Ordering::Acquire) != 0 {
-            yield_now();
+    /// A bulk holder's lock (a writer's page, the worker's batch): first
+    /// stand aside while a UI end waits for it, since the lock is not fair
+    /// and a writer between two pages would take it straight back. Whoever
+    /// holds the lock meanwhile holds it for at most [`LOOK`] more rows or
+    /// keys ([`Part`]), and a UI end counts itself out once it has the lock,
+    /// so the spin ends (it has no cap: nothing holds the lock while it
+    /// spins, and nothing panics between a count's in and out). Then stand
+    /// aside while a single-row write waits ([`Self::lock_single`]), for at
+    /// most [`SINGLE_ASIDE`] yields: a page in hand ends first (no early
+    /// exit for a single write), so it waits for at most that page, while
+    /// it runs.
+    fn lock_bulk(&self) -> Locked<'_, R> {
+        let mut yields = 0;
+        loop {
+            if self.ui_waiting.load(Ordering::Acquire) != 0 {
+                yield_now();
+            } else if self.single_waiting.load(Ordering::Acquire) == 0 {
+                break;
+            } else if yields == SINGLE_ASIDE {
+                #[cfg(all(test, not(loom)))]
+                self.gave_up.fetch_add(1, Ordering::Relaxed);
+                break;
+            } else {
+                yields += 1;
+                yield_now();
+            }
         }
         #[cfg(all(test, not(loom)))]
         self.past_aside.fetch_add(1, Ordering::AcqRel);
@@ -860,15 +914,34 @@ impl<R> Shared<R> {
         table
     }
 
+    /// A single-row call's lock ([`RowTableTx::insert`], `upsert`, `remove`
+    /// and `get`, and a spare's): first stand aside while a UI end waits,
+    /// as [`Self::lock_bulk`] does; then try the lock, and only if it is
+    /// held count in while blocking on it, so the bulk holders stand aside
+    /// between their holds: it waits for the page or batch in hand (and one
+    /// more from each that passed its check before the count rose), not
+    /// for a whole bulk call. Uncontended, it costs a `try_lock`.
+    fn lock_single(&self) -> Locked<'_, R> {
+        while self.ui_waiting.load(Ordering::Acquire) != 0 {
+            yield_now();
+        }
+        match self.table.try_lock() {
+            Ok(table) => held(table),
+            Err(std::sync::TryLockError::Poisoned(table)) => held(table.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _waiting = Waiting::count_in(&self.single_waiting);
+                self.lock_now()
+            }
+        }
+    }
+
     /// A UI end's blocking lock: counted in while it waits, so it waits
     /// for at most [`LOOK`] rows or keys of the page or batch in hand (and
     /// as many of each writer's that passed its check before the count
     /// rose), not for a page nor a whole bulk call.
     fn lock_ui(&self) -> Locked<'_, R> {
-        self.ui_waiting.fetch_add(1, Ordering::Release);
-        let table = self.lock_now();
-        self.ui_waiting.fetch_sub(1, Ordering::Release);
-        table
+        let _waiting = Waiting::count_in(&self.ui_waiting);
+        self.lock_now()
     }
 
     fn lock_now(&self) -> Locked<'_, R> {
@@ -982,6 +1055,9 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             shown,
             wake: Condvar::new(),
             ui_waiting: AtomicU64::new(0),
+            single_waiting: AtomicU64::new(0),
+            #[cfg(all(test, not(loom)))]
+            gave_up: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, not(loom)))]
             longest_waited: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, not(loom)))]
@@ -1058,7 +1134,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     /// keys.
     pub fn insert(&self, row: R) -> Result<u32, RowError> {
         let mut none = Vec::new();
-        let mut table = self.shared.lock();
+        let mut table = self.shared.lock_single();
         if table.closed {
             return Err(RowError::Closed);
         }
@@ -1106,7 +1182,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         // the table's and its spare (a cold one taken first); each page
         // checks again.
         let (mut want, mut cold) = {
-            let mut table = self.shared.lock();
+            let mut table = self.shared.lock_bulk();
             if table.closed {
                 return Err(RowError::Closed);
             }
@@ -1132,7 +1208,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             // This page's chunk and keys' pages, outside the lock.
             make_chunks(&mut fresh, want, cold.take());
             touch(keys, page.len());
-            let mut table = self.shared.lock();
+            let mut table = self.shared.lock_bulk();
             // Another writer may have grown the table since the chunks were
             // made: top this page's up outside the lock and look again (a
             // page spans at most two chunks), so no page allocates under it.
@@ -1151,7 +1227,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 let cold = table.take_cold(short);
                 drop(table);
                 make_chunks(&mut fresh, short, cold);
-                table = self.shared.lock();
+                table = self.shared.lock_bulk();
             }
             #[cfg(test)]
             {
@@ -1206,7 +1282,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     ///
     /// [`RowError::Closed`], or [`RowError::Unknown`] if `key` is not live.
     pub fn upsert(&self, key: u32, row: R) -> Result<(), RowError> {
-        let mut table = self.shared.lock();
+        let mut table = self.shared.lock_single();
         if table.closed {
             return Err(RowError::Closed);
         }
@@ -1232,7 +1308,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         let mut skips = 0_u32;
         let mut rest = pairs;
         while !rest.is_empty() {
-            let mut table = self.shared.lock();
+            let mut table = self.shared.lock_bulk();
             if table.closed {
                 return Err(RowError::Closed);
             }
@@ -1266,7 +1342,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     ///
     /// [`RowError::Closed`], or [`RowError::Unknown`] if `key` is not live.
     pub fn remove(&self, key: u32) -> Result<(), RowError> {
-        let mut table = self.shared.lock();
+        let mut table = self.shared.lock_single();
         if table.closed {
             return Err(RowError::Closed);
         }
@@ -1289,7 +1365,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         let mut skips = 0_u32;
         let mut rest = keys;
         while !rest.is_empty() {
-            let mut table = self.shared.lock();
+            let mut table = self.shared.lock_bulk();
             if table.closed {
                 return Err(RowError::Closed);
             }
@@ -1318,7 +1394,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     /// [`Self`]).
     #[must_use]
     pub fn get(&self, key: u32) -> Option<R> {
-        let table = self.shared.lock();
+        let table = self.shared.lock_single();
         table
             .entry(key)
             .filter(|e| e.state == State::Live)
@@ -1363,6 +1439,16 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         self.shared.after_write(false, wake);
     }
 
+    /// The UI ends and the single-row writes counted in as waiting for the
+    /// lock (the loom models check both end at zero).
+    #[cfg(all(test, loom))]
+    pub(crate) fn waiting(&self) -> (u64, u64) {
+        (
+            self.shared.ui_waiting.load(Ordering::Acquire),
+            self.shared.single_waiting.load(Ordering::Acquire),
+        )
+    }
+
     /// Store `row` at live `key`, and copy it to the slot showing the key;
     /// what to tell past the lock.
     fn write(shared: &Shared<R>, table: &mut Table<R>, key: u32, row: R) -> (bool, bool) {
@@ -1386,7 +1472,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     #[cold]
     fn make_spare(&self, cold: Option<Cold<R>>) {
         let mut chunk = vec![made(cold)];
-        let mut table = self.shared.lock();
+        let mut table = self.shared.lock_single();
         if table.spare.is_none() {
             table.spare = chunk.pop();
         } else {
@@ -1735,7 +1821,7 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
     /// removals are taken and not reported again, so their keys are never
     /// freed.
     pub fn take(&mut self, mut each: impl FnMut(u32, Option<&R>)) -> usize {
-        std::mem::swap(&mut self.shared.lock().worker, &mut self.taken);
+        std::mem::swap(&mut self.shared.lock_bulk().worker, &mut self.taken);
         let mut count = 0;
         loop {
             self.batch.clear();
@@ -1754,7 +1840,7 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
             // or free key's leftover bit reports nothing.
             let (mut at, mut kept) = (0, 0);
             while at < self.batch.len() {
-                let mut table = self.shared.lock();
+                let mut table = self.shared.lock_bulk();
                 let mut part = Part::default();
                 while let Some(&(key, _)) = self.batch.get(at) {
                     if !part.more(&self.shared) {
@@ -1805,7 +1891,7 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
         let mut skips = 0_u32;
         let mut rest = keys;
         while !rest.is_empty() {
-            let mut table = self.shared.lock();
+            let mut table = self.shared.lock_bulk();
             let mut part = Part::default();
             for &key in &rest[..rest.len().min(BATCH)] {
                 if !part.more(&self.shared) {
@@ -1831,7 +1917,7 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
     /// table closes; `false` once it is closed. Returns at once if any
     /// happened since the last take or wait.
     pub fn wait(&mut self) -> bool {
-        let mut table = self.shared.lock();
+        let mut table = self.shared.lock_bulk();
         loop {
             if table.closed {
                 return false;
@@ -3297,6 +3383,87 @@ mod tests {
             "nudge",
             pairs_past_a_paging_writer(|_, tx, _, _| tx.nudge()),
         );
+    }
+
+    /// A single-row write beside one writer that pages without a break:
+    /// the writer stands aside between two pages while the write waits for
+    /// the lock, so the write waits for the page in hand (and at most one
+    /// more, from a writer past its check as the count rose), not the
+    /// whole bulk write. Counted, not timed, as
+    /// [`a_ui_call_beside_a_paging_writer_waits_a_part_or_two`]: the
+    /// median of 21 calls that met the writer.
+    #[test]
+    fn a_single_write_waits_for_a_page_at_most() {
+        let (passed, rounds) = pairs_past_a_paging_writer(|_, tx, two, i| {
+            tx.upsert(two[i % 2], Counted(u64::MAX)).unwrap();
+        });
+        let median = passed.get(passed.len() / 2).copied();
+        assert!(
+            passed.len() == 21 && median.is_some_and(|median| median <= 2 * PAGE),
+            "median {median:?} pairs of {} single writes that met the writer, in {rounds} \
+             rounds: {passed:?}",
+            passed.len()
+        );
+    }
+
+    /// Two single-row writers that write back to back, beside an extend of
+    /// 100,000 rows and then the worker's take of them: the extend and the
+    /// take end. One single writer blocked on the lock keeps the count up
+    /// while the other takes the lock again and again, so a page or batch
+    /// that stood aside for as long as the count stayed up would wait as
+    /// long as the writers write; it stands aside for [`SINGLE_ASIDE`]
+    /// yields at most, then takes its turn at the lock.
+    #[test]
+    fn two_single_writers_cannot_stall_a_load_or_the_worker() {
+        const ROWS: u32 = 100_000;
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut worker,
+            ..
+        } = table(&changes, ROWS + 2, 2);
+        let singles = [tx.insert((0, 0)).unwrap(), tx.insert((1, 0)).unwrap()];
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = singles
+            .iter()
+            .map(|&key| {
+                let (tx, stop) = (tx.clone(), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let mut value = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        value += 1;
+                        tx.upsert(key, (key, value)).unwrap();
+                    }
+                    value
+                })
+            })
+            .collect();
+        let (done, ended) = std::sync::mpsc::channel();
+        let loader = {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let start = std::time::Instant::now();
+                let rows: Vec<Row> = (0..ROWS).map(|k| (k, 1)).collect();
+                tx.extend(&rows, &mut Vec::new()).unwrap();
+                let taken = worker.take(|_, _| {});
+                done.send(start.elapsed()).unwrap();
+                taken
+            })
+        };
+        let took = ended.recv_timeout(std::time::Duration::from_secs(20));
+        stop.store(true, Ordering::Relaxed);
+        let taken = loader.join().unwrap();
+        let writes: Vec<u64> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        let gave_up = tx.shared.gave_up.load(Ordering::Relaxed);
+        eprintln!(
+            "load and take beside two single writers: {took:?}, {writes:?} writes, \
+             {gave_up} gave up their aside"
+        );
+        let took = took.expect("the load and take did not end in 20 s beside the single writers");
+        assert!(taken >= ROWS as usize, "took {taken}");
+        assert!(writes.iter().all(|&w| w > 0), "{writes:?}");
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
     }
 
     /// The steps of the cycle the pager in [`holds_while_a_ui_end_waits`]
