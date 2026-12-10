@@ -1,9 +1,12 @@
 //! Numeric figures' decorations (F-689): an underlined figure drawn from
 //! its numeric table skips ink as the same text shaped does, its pieces
-//! within a device pixel of the shape's, so nothing moves when its table
-//! lands or when an ellipsizing figure falls back to its shape; its strike
-//! is drawn whole, after its underline and before its glyphs; and a warm
-//! paint allocates nothing.
+//! the shape's (each glyph's cut within a device pixel of the shape's
+//! where 1x places the digits on whole pixels), and both its lines end
+//! where the shape's do, at its glyphs' unrounded right edge, so nothing
+//! moves when its table lands or when an ellipsizing figure falls back to
+//! its shape; its strike is drawn whole, after its underline and before
+//! its glyphs; and a paint allocates nothing, warm or at a window's first
+//! underlined figure or a value no frame showed.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, OnceLock};
@@ -48,13 +51,14 @@ fn figure(size: f32) -> TextStyle {
         .shaping(TextShaping::Numeric)
 }
 
-/// One figure, `texts[shown]`, drawn `at` from the node's origin; within
-/// `width` points when it has one.
+/// One figure, `texts[shown]`, drawn `at` from the node's origin by
+/// `align`; within `width` points when it has one.
 struct Figure {
     texts: Vec<String>,
     shown: usize,
     style: StyleId,
     at: [f32; 2],
+    align: Align2,
     width: Option<f32>,
 }
 
@@ -65,6 +69,7 @@ impl Figure {
             shown: 0,
             style,
             at: [0.0, 0.0],
+            align: Align2::LEFT_TOP,
             width: None,
         }
     }
@@ -81,7 +86,7 @@ impl Body for Figure {
 
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let text = &self.texts[self.shown];
-        let (at, align, paint) = (self.at, Align2::LEFT_TOP, Paint::slot(3));
+        let (at, align, paint) = (self.at, self.align, Paint::slot(3));
         match self.width {
             Some(width) => cx.text_str_within(at, text, self.style, width, align, paint),
             None => cx.text_str(at, text, self.style, align, paint),
@@ -189,13 +194,15 @@ fn shaped_pieces(
 }
 
 /// An underline as drawn: its glyphs' pen positions and its pieces, in
-/// device pixels from one origin, and where it hangs (its pieces' y ends
-/// and width, in points; `None` for one drawn from no records).
+/// device pixels from one origin, where it hangs (its pieces' y ends and
+/// width, in points), and the strike's record's ends (points; `None` for
+/// one drawn from no records, or with no strike).
 #[derive(Debug)]
 struct Drawn {
     xs: Vec<f32>,
     pieces: Vec<[f32; 2]>,
     hangs: Option<[f32; 3]>,
+    strike: Option<[f32; 4]>,
 }
 
 impl Drawn {
@@ -212,10 +219,14 @@ impl Drawn {
                 .all(|line| Some([line.ab[1], line.ab[3], line.width]) == hangs),
             "one row: {lines:?}"
         );
+        let mut struck = lines.iter().filter(|line| line.ab[1] < baseline);
+        let strike = struck.next().map(|line| line.ab);
+        assert!(struck.next().is_none(), "one strike: {lines:?}");
         Self {
             xs: glyphs.iter().map(|glyph| glyph.origin[0] * scale).collect(),
             pieces: underline_px(lines, glyphs, scale),
             hangs,
+            strike,
         }
     }
 
@@ -243,7 +254,9 @@ impl Drawn {
 }
 
 /// `text` shaped in `style` at `scale` within `max_px`, from the text's
-/// left.
+/// left: its pieces as a line record drawn from a whole-pixel origin of 0
+/// carries them, in points, and [`Drawn::of`] reads them back, so a
+/// figure drawn there equals them to the bit.
 fn shaped(
     phases: &mut Phases,
     text: &str,
@@ -255,10 +268,12 @@ fn shaped(
     let lines = engine.decorated(text, style, max_px, scale, None).unwrap();
     let run = &lines.shaped.displayed_runs()[0];
     let pieces = lines.underline.unwrap().runs().next().unwrap();
+    let as_drawn = |px: f32| px / scale * scale;
     Drawn {
         xs: run.located().map(|(_, [x, _])| x as f32).collect(),
-        pieces: pieces.to_vec(),
+        pieces: pieces.iter().map(|piece| piece.map(as_drawn)).collect(),
         hangs: None,
+        strike: None,
     }
 }
 
@@ -306,22 +321,25 @@ fn assert_close(drawn: &[[f32; 2]], shaped: &[[f32; 2]], at: &str) {
     }
 }
 
-const TEXTS: [&str; 6] = [
+const TEXTS: [&str; 7] = [
     "1,234.56",
     "(9,876.50)",
     "-0,42",
     "1,000,000.00",
     "+12:30",
     "98.6%",
+    "  1,234.56",
 ];
 
 /// At every size and scale, a figure drawn from its table cuts its
-/// underline where its text shaped cuts it: each piece within a device
-/// pixel of the shape's where the figure's glyphs are the shape's, and
-/// where 1x places the digits on whole pixels (and the shape does not
-/// quite), each glyph's cut within a device pixel of the shape's from the
-/// glyph. The comma and the brackets cut, the digits do not. No shape is
-/// made to draw them.
+/// underline where its text shaped cuts it: its pieces the shape's, to
+/// the bit, where the figure's glyphs are the shape's, ending at the
+/// glyphs' unrounded right edge as the shape's do, not at the box's edge
+/// past it; and where 1x places the digits on whole pixels (and the shape
+/// does not quite), each glyph's cut within a device pixel of the shape's
+/// from the glyph, and the last piece at the box's right edge, which is
+/// whole there. The comma and the brackets cut, the digits and the spaces
+/// do not. No shape is made to draw them.
 #[test]
 fn a_figure_s_underline_pieces_match_its_shape_s() {
     let library = library();
@@ -356,10 +374,9 @@ fn a_figure_s_underline_pieces_match_its_shape_s() {
             assert_same_cuts(&drawn, &shape, text, &at);
             if !snaps(size, scale) {
                 assert_eq!(drawn.xs, shape.xs, "anchor: {at}: the shape's glyphs");
-                assert_close(&drawn.pieces, &shape.pieces, &at);
-            }
-            if !text.ends_with(')') {
-                // To the figure's right, where 1x places the digits too.
+                assert_eq!(drawn.pieces, shape.pieces, "{at}");
+            } else if !text.ends_with(')') {
+                // To the figure's right, where 1x places the digits.
                 let right = phases.rect(node).unwrap()[2] * scale;
                 let end = drawn.pieces.last().unwrap()[1];
                 assert!((end - right).abs() < 1e-3, "{at}: {end} against {right}");
@@ -371,20 +388,31 @@ fn a_figure_s_underline_pieces_match_its_shape_s() {
 
 /// A figure drawn while its table is pending is shaped, and cuts its
 /// underline; once the table lands it is drawn from the table and cuts
-/// it in the same places, within a device pixel, so the underline does
-/// not switch to solid. (At 1x the table places the digits on whole
-/// pixels, so the glyphs themselves move, and their cuts with them.)
+/// it in the same places, so the underline does not switch to solid: at
+/// 2x its pieces and its strike are the shape's to the bit, right ends
+/// included (the glyphs' edge, not the box's, which is a device pixel
+/// past it for these), padded with spaces or anchored at its right. (At
+/// 1x the table places the digits on whole pixels, so the glyphs
+/// themselves move, and their cuts with them, each within a device pixel
+/// from its glyph.)
 #[test]
 fn an_underlined_figure_keeps_its_pieces_when_its_table_lands() {
     for scale in [1.0, 2.0] {
         let library = Arc::new(kui_text::testing::plex_sans());
         let barrier = Arc::new(Barrier::new(2));
         kui_text::testing::hold_numeric_proof(&library, Some(Arc::clone(&barrier)));
-        let (mut phases, ids, wakes) = window(&library, &[figure(14.0).underline()], scale);
-        let texts = ["1,234.56", "(1,234.56)"];
-        let nodes: Vec<NodeId> = texts
-            .into_iter()
-            .map(|text| mount(&mut phases, Figure::new(text, ids[0])))
+        let style = figure(14.0).underline().strikethrough();
+        let (mut phases, ids, wakes) = window(&library, &[style], scale);
+        let texts = ["1,234.56", "(1,234.56)", "  1,234.56", "1,234.56"];
+        let nodes: Vec<NodeId> = (texts.into_iter().enumerate())
+            .map(|(k, text)| {
+                let mut figure = Figure::new(text, ids[0]);
+                if k == 3 {
+                    figure.at = [300.0, 0.0];
+                    figure.align = Align2::RIGHT_TOP;
+                }
+                mount(&mut phases, figure)
+            })
             .collect();
         let mut delta = FrameDelta::with_capacity(CAP);
         phases.frame(true, &mut delta);
@@ -422,12 +450,17 @@ fn an_underlined_figure_keeps_its_pieces_when_its_table_lands() {
             let (_, glyphs, lines) = records(&delta, node);
             let landed = Drawn::of(&lines, &glyphs, scale);
             assert!(landed.pieces.len() >= 2, "anchor: cut: {landed:?}");
-            let at = format!("landing at {scale}x");
+            let at = format!("{text:?} landing at {scale}x");
             assert_same_cuts(&landed, before, text, &at);
             if !snaps(14.0, scale) {
-                assert_close(&landed.pieces, &before.pieces, &at);
+                assert_eq!(landed.xs, before.xs, "anchor: {at}: the shape's glyphs");
+                assert_eq!(landed.pieces, before.pieces, "{at}");
+                assert_eq!(landed.strike, before.strike, "{at}: the strike");
             }
             assert_eq!(landed.hangs, before.hangs, "{at}: where it hangs");
+            let rows = |drawn: &Drawn| drawn.strike.map(|ab| [ab[1], ab[3]]);
+            assert!(rows(&landed).is_some(), "anchor: {at}: struck");
+            assert_eq!(rows(&landed), rows(before), "{at}: where the strike hangs");
         }
         assert_eq!(phases.recheck_paint(), []);
     }
@@ -435,7 +468,8 @@ fn an_underlined_figure_keeps_its_pieces_when_its_table_lands() {
 
 /// An ellipsizing figure drawn from its table while it fits, then cut
 /// off and shaped once its box is too narrow: the comma cuts the same
-/// place in both (and the shaped one's pieces are its shape's).
+/// place in both (and the shaped one's pieces are its shape's). The frame
+/// shapes the narrow figure alone, so the wide one is the table's.
 #[test]
 fn an_ellipsizing_figure_cuts_at_the_same_place_when_it_falls_back() {
     let library = library();
@@ -450,7 +484,13 @@ fn an_ellipsizing_figure_cuts_at_the_same_place_when_it_falls_back() {
         narrow.width = Some(40.0);
         let (wide, narrow) = (mount(&mut phases, wide), mount(&mut phases, narrow));
         let mut delta = FrameDelta::with_capacity(CAP);
+        let before = phases.text().unwrap().shape_invocations();
         phases.frame(true, &mut delta);
+        assert_eq!(
+            phases.text().unwrap().shape_invocations(),
+            before + 1,
+            "{scale}x: the narrow figure's shape alone"
+        );
         let (_, glyphs, lines) = records(&delta, wide);
         let whole = underline_px(&lines, &glyphs, scale);
         let (_, glyphs, lines) = records(&delta, narrow);
@@ -474,50 +514,63 @@ fn an_ellipsizing_figure_cuts_at_the_same_place_when_it_falls_back() {
     }
 }
 
-/// Underlined and struck, drawn 5 points in: the underline's pieces, cut
-/// at the comma, from the figure's left, then the strike whole from the
-/// same left, both before the glyphs, in the figure's row and paint.
+/// Underlined and struck, drawn 5 points in, at 1x and 2x: the
+/// underline's pieces, cut at the comma, from the figure's left, then the
+/// strike whole from the same left to exactly where the underline ends,
+/// both before the glyphs, in the figure's row and paint.
 #[test]
 fn a_struck_figure_draws_its_strike_whole_after_its_underline() {
     let library = library();
-    let (mut phases, ids, _) = window(&library, &[figure(14.0).underline().strikethrough()], 1.0);
-    wait_for_tables(&library, &mut phases, &ids);
-    let mut struck = Figure::new("1,234.56", ids[0]);
-    struck.at = [5.0, 0.0];
-    let node = mount(&mut phases, struck);
-    let mut delta = FrameDelta::with_capacity(CAP);
-    phases.frame(true, &mut delta);
-    let (kinds, glyphs, lines) = records(&delta, node);
-    assert_eq!(kinds, [KindId::Line, KindId::Glyph], "the lines first");
-    assert_eq!(glyphs[0].origin[0], 5.0, "anchor: 5 points in");
-    let baseline = glyphs[0].origin[1];
-    let pieces = lines
-        .iter()
-        .take_while(|line| line.ab[1] > baseline)
-        .count();
-    assert!(pieces >= 2, "the comma cuts: {lines:?}");
-    assert_eq!(lines.len(), pieces + 1, "then one strike: {lines:?}");
-    let strike = lines[pieces];
-    assert!(strike.ab[1] < baseline, "{strike:?}");
-    assert_eq!(strike.ab[0], glyphs[0].origin[0].floor(), "from the left");
-    assert_eq!(strike.ab[0], lines[0].ab[0], "where the underline starts");
-    assert!(
-        strike.ab[2] >= lines[pieces - 1].ab[2],
-        "to where it ends: {lines:?}"
-    );
-    for line in &lines {
-        assert_eq!(line.cap(), Some(LineCap::Butt));
-        assert_eq!(line.dash(), 0, "solid");
-        assert_eq!(line.row(), glyphs[0].row());
-        assert_eq!(line.color_paint(), Some(Paint::slot(3)));
-        assert_eq!(line.flags() & flags::SNAP, flags::SNAP);
+    for scale in [1.0, 2.0] {
+        let style = figure(14.0).underline().strikethrough();
+        let (mut phases, ids, _) = window(&library, &[style], scale);
+        wait_for_tables(&library, &mut phases, &ids);
+        let mut struck = Figure::new("1,234.56", ids[0]);
+        struck.at = [5.0, 0.0];
+        let node = mount(&mut phases, struck);
+        let mut delta = FrameDelta::with_capacity(CAP);
+        phases.frame(true, &mut delta);
+        let (kinds, glyphs, lines) = records(&delta, node);
         assert_eq!(
-            line.flags() & flags::LINE_SNAP_ON_SCALE,
-            flags::LINE_SNAP_ON_SCALE
+            kinds,
+            [KindId::Line, KindId::Glyph],
+            "{scale}x: the lines first"
         );
-        assert_eq!(line.ab[1], line.ab[3], "horizontal");
+        assert_eq!(glyphs[0].origin[0], 5.0, "anchor: {scale}x: 5 points in");
+        let baseline = glyphs[0].origin[1];
+        let pieces = lines
+            .iter()
+            .take_while(|line| line.ab[1] > baseline)
+            .count();
+        assert!(pieces >= 2, "{scale}x: the comma cuts: {lines:?}");
+        assert_eq!(
+            lines.len(),
+            pieces + 1,
+            "{scale}x: then one strike: {lines:?}"
+        );
+        let strike = lines[pieces];
+        assert!(strike.ab[1] < baseline, "{scale}x: {strike:?}");
+        assert_eq!(strike.ab[0], glyphs[0].origin[0].floor(), "from the left");
+        assert_eq!(strike.ab[0], lines[0].ab[0], "where the underline starts");
+        assert_eq!(
+            strike.ab[2],
+            lines[pieces - 1].ab[2],
+            "{scale}x: to where it ends: {lines:?}"
+        );
+        for line in &lines {
+            assert_eq!(line.cap(), Some(LineCap::Butt));
+            assert_eq!(line.dash(), 0, "solid");
+            assert_eq!(line.row(), glyphs[0].row());
+            assert_eq!(line.color_paint(), Some(Paint::slot(3)));
+            assert_eq!(line.flags() & flags::SNAP, flags::SNAP);
+            assert_eq!(
+                line.flags() & flags::LINE_SNAP_ON_SCALE,
+                flags::LINE_SNAP_ON_SCALE
+            );
+            assert_eq!(line.ab[1], line.ab[3], "horizontal");
+        }
+        assert_eq!(phases.recheck_paint(), [], "{scale}x");
     }
-    assert_eq!(phases.recheck_paint(), []);
 }
 
 /// Ticking through 64 underlined, struck amounts, each drawn from the
@@ -565,6 +618,84 @@ fn a_warm_underlined_figure_paints_without_allocating() {
         });
         assert_eq!(allocs, 0, "{scale}x: warm frames allocate nothing");
         assert_eq!(phases.text().unwrap().shape_invocations(), shapes);
+    }
+}
+
+/// A window that declares an underlined numeric style paints its first
+/// underlined figure without allocating for its cuts: the list its
+/// extents are held in and the shared band extents they are measured into
+/// are reserved at prewarm, so it allocates what a struck figure's first
+/// paint does (its style's ink envelope, measured once per style and
+/// scale), and nothing more. Nor does a value no frame showed, whose
+/// brackets and digits are cut at their bins for the first time.
+///
+/// A struck twin draws each value first, so the glyphs' slots and the
+/// line records' room are warm, and a shaped label of the same size draws
+/// before them all, as any text there would: the engine's outline reader
+/// is warm at the size. What is counted is the underline's own first
+/// cuts. Without the shaped label, a window's first cut at a size (a
+/// figure's or a shape's) also pays that reader's first use there: 20
+/// allocations at 1x and 12 at 2x on the bundled face (2026-12-10), once.
+#[test]
+fn a_first_underline_and_an_unseen_value_paint_without_allocating() {
+    let (control, boxed) = allocations(|| std::hint::black_box(Box::new(7_u64)));
+    assert!(control >= 1, "the counter counts: {control}");
+    drop(boxed);
+    let library = library();
+    let values = ["1,234.56", "(9,876.50)"];
+    for scale in [1.0, 2.0] {
+        let struck = figure(13.0).strikethrough();
+        let styles = [
+            figure(13.0).underline(),
+            struck,
+            struck.color(kui_types::Color::BLACK),
+            TextStyle::default().font_size(13.0).max_lines(1),
+        ];
+        let (mut phases, ids, _) = window(&library, &styles, scale);
+        wait_for_tables(&library, &mut phases, &ids[..3]);
+        mount(&mut phases, Figure::new("1,234.56 (9,876.50)", ids[3]));
+        let [under, twin, first_struck] = [ids[0], ids[1], ids[2]].map(|id| {
+            let mut figure = Figure::new("", id);
+            figure.texts.extend(values.map(str::to_owned));
+            mount(&mut phases, figure)
+        });
+        let mut delta = FrameDelta::with_capacity(CAP);
+        phases.frame(true, &mut delta);
+        let show = |phases: &mut Phases, delta: &mut FrameDelta, node: NodeId, shown: usize| {
+            {
+                let mut lease = phases.lease();
+                lease.body_mut::<Figure>(node).unwrap().shown = shown;
+                lease.dirty(node, LaneBits::from_bits((1 << MEASURE) | (1 << PAINT)));
+            }
+            delta.reset();
+            phases.frame(false, delta);
+        };
+        // Each style's first figure: the struck one's paint is the
+        // control.
+        show(&mut phases, &mut delta, twin, 1);
+        let (struck_first, ()) = allocations(|| show(&mut phases, &mut delta, first_struck, 1));
+        let (under_first, ()) = allocations(|| show(&mut phases, &mut delta, under, 1));
+        // A value no frame showed.
+        show(&mut phases, &mut delta, twin, 2);
+        let shapes = phases.text().unwrap().shape_invocations();
+        let (unseen, ()) = allocations(|| show(&mut phases, &mut delta, under, 2));
+        assert_eq!(
+            phases.text().unwrap().shape_invocations(),
+            shapes,
+            "anchor: {scale}x: from the table"
+        );
+        let (_, glyphs, lines) = records(&delta, under);
+        let pieces = underline_px(&lines, &glyphs, scale);
+        assert_eq!(pieces.len(), 4, "anchor: {scale}x: cut thrice: {pieces:?}");
+        assert!(struck_first > 0, "anchor: {scale}x: a style's first figure");
+        assert_eq!(
+            under_first, struck_first,
+            "{scale}x: the window's first underlined figure allocates what a struck one's does"
+        );
+        assert_eq!(
+            unseen, 0,
+            "{scale}x: an unseen value's first cuts allocate nothing"
+        );
     }
 }
 
