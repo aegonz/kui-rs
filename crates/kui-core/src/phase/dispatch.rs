@@ -1718,8 +1718,8 @@ impl Phases {
     /// The window's covers and shows, counted: each cover of a shown
     /// window and each show of a covered one ([`Self::set_occluded`])
     /// adds one, wrapping. A deadline's handler that reads another value
-    /// than its arm did saw a cover in between, or was armed under one.
-    /// [`EventCx::covered_epoch`] reads it.
+    /// than its arm did saw a cover in between, or was armed under one:
+    /// compare it for equality only. [`EventCx::covered_epoch`] reads it.
     #[must_use]
     pub fn covered_epoch(&self) -> u32 {
         self.tree.anim.table.covered_epoch()

@@ -3,8 +3,8 @@
 //! fire allocates; a cancel before it costs no wake and no frame at the
 //! old time; one that passed while the window was covered woke nothing and
 //! fires at the first dispatch after the window shows, where its handler
-//! sees the cover counted; a cover that ends before it leaves it waiting
-//! as if none came.
+//! sees the cover counted; a cover that ends before it leaves the loop
+//! waiting on it, and its handler still sees the cover.
 
 use std::time::{Duration, Instant};
 
