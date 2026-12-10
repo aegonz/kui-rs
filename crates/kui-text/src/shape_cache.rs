@@ -575,7 +575,7 @@ pub(crate) struct CutsFor {
     pub(crate) pad: f32,
 }
 
-/// A slot's kept underline cuts: the generation of the shape and the
+/// A slot's kept underline pieces: the generation of the shape and the
 /// stroke they were made for, and the list.
 type KeptCuts = (NonZeroU32, CutsFor, Box<[[f32; 2]]>);
 const _: () = assert!(
@@ -667,15 +667,16 @@ pub(crate) struct ShapeCache {
     prev_hit: u32,
     stale_ins: u32,
     stale_hit: u32,
-    /// Each slot's underline cuts ([`crate::UnderlineCuts`]), with the
-    /// generation of the shape and the stroke ([`CutsFor`]) they were made
-    /// for, from the slot's first underlined paint, and cleared with the
-    /// slot's shape. Empty until the cache's first underlined paint, then
-    /// filled up to the last slot that has had one (32 bytes a slot, at
-    /// most 320 KB at the engine's 10,000). Its room doubles as a `Vec`'s
-    /// does but never past the cache's slots, and grows only in a call that
-    /// is making a cut list, which allocates anyway: a warm frame, which
-    /// makes none, never grows it.
+    /// Each slot's underline pieces ([`crate::UnderlinePieces`]: its runs'
+    /// extents less their ink cuts), with the generation of the shape and
+    /// the stroke ([`CutsFor`]) they were made for, from the slot's first
+    /// underlined paint, and cleared with the slot's shape. Empty until
+    /// the cache's first underlined paint, then filled up to the last slot
+    /// that has had one (32 bytes a slot, at most 320 KB at the engine's
+    /// 10,000). Its room doubles as a `Vec`'s does but never past the
+    /// cache's slots, and grows only in a call that is making a cut list,
+    /// which allocates anyway: a warm frame, which makes none, never grows
+    /// it.
     cuts: Vec<Option<KeptCuts>>,
     /// Each slot's pin count, the holders keeping its shape from being
     /// dropped ([`Self::pin`]): empty until the first pin, then one `u16`
@@ -962,29 +963,42 @@ impl ShapeCache {
         self.visit(slot.0);
     }
 
-    /// The slot a live `handle` (just validated by [`Self::matches_handle`])
-    /// names.
+    /// Whether underline pieces are kept for the shape in `slot` and the
+    /// stroke `made`: not before its first underlined paint, nor when the
+    /// pieces kept were made for another stroke.
     #[inline]
-    pub(crate) fn slot_of_handle(handle: ShapeHandle) -> Slot {
-        Slot(u32::from(handle.slot))
+    pub(crate) fn has_cuts(&self, slot: Slot, made: CutsFor) -> bool {
+        let at = slot.0 as usize;
+        matches!(
+            self.cuts.get(at),
+            Some(Some((generation, kept, _)))
+                if *generation == self.entries[at].generation && *kept == made
+        )
     }
 
-    /// The underline cuts kept for the shape in `slot` and the stroke
-    /// `made`: `None` before its first underlined paint, and when the cuts
-    /// kept were made for another stroke.
-    pub(crate) fn cuts(&self, slot: Slot, made: CutsFor) -> Option<&[[f32; 2]]> {
-        let at = slot.0 as usize;
-        match self.cuts.get(at) {
-            Some(Some((generation, kept, list)))
-                if *generation == self.entries[at].generation && *kept == made =>
-            {
-                Some(list)
-            }
-            _ => None,
+    /// The underline pieces kept for the shape in `slot`, which
+    /// [`Self::has_cuts`] or [`Self::set_cuts`] has just vouched for (no
+    /// generation or stroke check; empty where none are kept).
+    #[inline]
+    pub(crate) fn kept_cuts(&self, slot: Slot) -> &[[f32; 2]] {
+        match self.cuts.get(slot.0 as usize) {
+            Some(Some((_, _, list))) => list,
+            _ => &[],
         }
     }
 
-    /// Keep `list` as the underline cuts of the shape in `slot` for the
+    /// The live slot `handle` names, by its engine tag, slot and
+    /// generation alone: no key, style or text compare. For a handle the
+    /// cache has just returned for the shape the caller asked for.
+    #[inline]
+    pub(crate) fn live_slot(&self, handle: ShapeHandle) -> Option<Slot> {
+        let at = usize::from(handle.slot);
+        (handle.engine_tag == self.engine_tag
+            && self.entries.get(at)?.generation == handle.generation)
+            .then_some(Slot(u32::from(handle.slot)))
+    }
+
+    /// Keep `list` as the underline pieces of the shape in `slot` for the
     /// stroke `made`, until the slot takes another shape or another stroke
     /// asks.
     pub(crate) fn set_cuts(&mut self, slot: Slot, made: CutsFor, list: Box<[[f32; 2]]>) {
@@ -1005,7 +1019,7 @@ impl ShapeCache {
         self.cuts.capacity()
     }
 
-    /// Drop the cuts of the shape `slot` held, which another replaces.
+    /// Drop the pieces of the shape `slot` held, which another replaces.
     #[inline]
     fn drop_cuts(&mut self, slot: u32) {
         if let Some(held) = self.cuts.get_mut(slot as usize) {

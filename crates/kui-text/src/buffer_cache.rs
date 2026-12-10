@@ -218,7 +218,7 @@ impl GlyphRun {
     /// one's plus its advance, letter spacing included, by the least and
     /// greatest so right-to-left runs give it too. What a decoration line
     /// spans. `None` for a run of no glyph. Worked out from the glyphs on
-    /// each call: only a decorated paint asks.
+    /// each call; a shape keeps its first run's ([`ShapedText::extents`]).
     #[must_use]
     pub fn extent(&self) -> Option<[f32; 2]> {
         self.glyphs.iter().fold(None, |span, glyph| {
@@ -288,6 +288,9 @@ pub struct ShapedText {
     pub(crate) color_faces: bool,
     /// What an engine's shape cache needs to share this shape across widths.
     pub(crate) fit: FitInfo,
+    /// The first run's [`GlyphRun::extent`], worked out when the shape was
+    /// made ([`Self::extents`]).
+    pub(crate) first_extent: Option<[f32; 2]>,
 }
 
 /// Facts about one shape that decide whether it is the shape another
@@ -384,6 +387,7 @@ impl ShapedText {
             cap => cap.min(fit.line_count),
         };
         Self {
+            first_extent: glyph_runs.first().and_then(GlyphRun::extent),
             glyph_runs,
             size: buffer.size(),
             first_baseline: buffer.first_baseline(),
@@ -478,6 +482,17 @@ impl ShapedText {
     #[must_use]
     pub fn displayed_runs(&self) -> &[GlyphRun] {
         &self.glyph_runs[..self.displayed as usize]
+    }
+
+    /// Each displayed run's [`GlyphRun::extent`], in the order of
+    /// [`Self::displayed_runs`]: the first's kept since the shape was made
+    /// (one line, the common case, walks nothing), the others walked.
+    pub fn extents(&self) -> impl Iterator<Item = Option<[f32; 2]>> + '_ {
+        let runs = self.displayed_runs();
+        let first = runs.first().map(|_| self.first_extent);
+        first
+            .into_iter()
+            .chain(runs.iter().skip(1).map(GlyphRun::extent))
     }
 
     /// The box the displayed glyphs' pixels lie in, as `[left, top, right,
@@ -972,6 +987,7 @@ mod tests {
             ink: None,
             color_faces: false,
             fit: FitInfo::default(),
+            first_extent: None,
         };
         assert!(empty.is_empty());
 
@@ -988,6 +1004,7 @@ mod tests {
             ink: None,
             color_faces: false,
             fit: FitInfo::default(),
+            first_extent: None,
         };
         assert!(empty_runs.is_empty());
 
@@ -1014,6 +1031,7 @@ mod tests {
             ink: None,
             color_faces: false,
             fit: FitInfo::default(),
+            first_extent: None,
         };
         assert!(!non_empty.is_empty());
     }

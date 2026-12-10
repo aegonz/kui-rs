@@ -25,7 +25,7 @@ use kui_core::slots::At;
 use kui_records::{Paint, RowIndex, RowKind, RowLocal};
 use kui_text::{
     DeclaredStyles, DecorationKind, DecorationLine, FontLibrary, FontWeight, Stroke, SystemFonts,
-    TextEngine, TextOverflow, TextShaping, TextStyle, underline_pieces,
+    TextEngine, TextOverflow, TextShaping, TextStyle,
 };
 use kui_types::{Color, Size};
 use serde_json::Value as Json;
@@ -461,8 +461,11 @@ fn every_gated_decorated_row_draws_the_native_strokes() {
                     (engine.decorated(text, style_id, None, scale, None)).expect("decorated");
                 let run = &lines.shaped.displayed_runs()[0];
                 let extent = run.extent().expect("glyphs");
-                let cuts = lines.cuts.and_then(|c| c.runs().next()).expect("cuts");
-                (extent, underline_pieces(extent, cuts).collect::<Vec<_>>())
+                let pieces = lines
+                    .underline
+                    .and_then(|p| p.runs().next())
+                    .expect("pieces");
+                (extent, pieces.to_vec())
             };
             for kind in [DecorationKind::Underline, DecorationKind::Strikethrough] {
                 let (name, stroke) = match kind {

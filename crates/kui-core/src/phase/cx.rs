@@ -2719,26 +2719,37 @@ impl PaintCx<'_> {
         align: Align2,
         paint: Paint,
     ) -> bool {
-        if self
-            .text
-            .as_deref()
-            .is_some_and(|wt| wt.maybe_numeric(style))
+        if let Some(wt) = self.text.as_deref()
+            && wt.drawn_apart(style)
         {
-            match self.try_emit_numeric::<false>(at, text.as_bytes(), style, bound, align, paint) {
-                text::NumericOutcome::Handled(drawn) => return drawn,
-                text::NumericOutcome::UnknownStyle => {
-                    debug_assert!(
-                        false,
-                        "{:?} drew text in {style:?}, which the window's engine does not know",
-                        self.node
-                    );
-                    return true;
+            // The pre-filter passes numeric and decorated styles; the
+            // numeric bit tells them apart, so a decorated style that is
+            // not numeric goes straight to its lines (F-738 R2).
+            let numeric = wt.maybe_numeric(style);
+            if numeric {
+                match self.try_emit_numeric::<false>(
+                    at,
+                    text.as_bytes(),
+                    style,
+                    bound,
+                    align,
+                    paint,
+                ) {
+                    text::NumericOutcome::Handled(drawn) => return drawn,
+                    text::NumericOutcome::UnknownStyle => {
+                        debug_assert!(
+                            false,
+                            "{:?} drew text in {style:?}, which the window's engine does not know",
+                            self.node
+                        );
+                        return true;
+                    }
+                    text::NumericOutcome::Fallback => {}
                 }
-                text::NumericOutcome::Fallback => {}
             }
-            // The pre-filter passes decorated styles too: their lines go
-            // around their shape.
-            if self.decorated(style) {
+            // A numeric style the table did not draw may be decorated too:
+            // its lines go around its shape.
+            if !numeric || self.decorated(style) {
                 self.text_decorated(at, text, style, bound, align, paint);
                 return true;
             }
@@ -2801,8 +2812,8 @@ impl PaintCx<'_> {
         true
     }
 
-    /// Whether `style` draws a decoration: asked only when the pre-filter
-    /// passed a style the numeric table did not draw.
+    /// Whether `style` draws a decoration: asked only when the numeric
+    /// table did not draw a numeric style.
     #[cold]
     #[inline(never)]
     fn decorated(&self, style: StyleId) -> bool {
@@ -2854,8 +2865,9 @@ impl PaintCx<'_> {
         } else {
             text::HandlePolicy::Commit
         };
-        let ordinal = self.text_call;
-        let Some(shaped) = text::shape_for_node(
+        // The shape with the handle the cache just vouched for, so the
+        // engine checks no text again (F-738 R1).
+        let Some((handle, shaped)) = text::shape_for_node_handle(
             engine,
             node_shapes,
             node.index() as usize,
@@ -2877,14 +2889,6 @@ impl PaintCx<'_> {
         };
         let size = shaped.size();
         let origin_px = anchor_origin_px(base, at, [size.width, size.height], align, scale);
-        // The handle the call just used, when the node keeps one: the
-        // engine checks it and looks the shape up again when it does not
-        // serve.
-        let handle = node_shapes
-            .get(node.index() as usize)
-            .and_then(|entry| entry.handles.get(usize::from(ordinal)))
-            .copied()
-            .flatten();
         let place = GlyphPush {
             origin_px,
             ink,
@@ -2893,11 +2897,12 @@ impl PaintCx<'_> {
             row,
             recheck,
         };
-        let Some(lines) = engine.decorated(text, style, max_px, scale, handle) else {
+        let Some(lines) = engine.decorated_shape(handle, style, scale) else {
             // Never for a style found decorated whose text just shaped; if
             // it were, the glyphs still draw, with no lines.
             debug_assert!(false, "{node:?}: {style:?} drew no decoration");
-            if let Some((_, shaped)) = engine.shape_with_handle(text, style, max_px, scale, handle)
+            if let Some((_, shaped)) =
+                engine.shape_with_handle(text, style, max_px, scale, Some(handle))
             {
                 place.push(self.scratch, slots, shaped);
             }
@@ -2907,13 +2912,10 @@ impl PaintCx<'_> {
         let x = |px: f32| local(origin_px[0] as f32 + px);
         // The glyphs' own baseline, in the units their origins take.
         let baseline = |run: &kui_text::GlyphRun| local((origin_px[1] + run.baseline()) as f32);
-        let runs = lines.shaped.displayed_runs().iter().zip(lines.extents);
-        if let Some(cuts) = lines.cuts {
-            for ((run, extent), cuts) in runs.clone().zip(cuts.runs()) {
-                let Some(extent) = *extent else {
-                    continue;
-                };
-                for [x0, x1] in kui_text::underline_pieces(extent, cuts) {
+        let runs = lines.shaped.displayed_runs();
+        if let Some(pieces) = lines.underline {
+            for (run, pieces) in runs.iter().zip(pieces.runs()) {
+                for &[x0, x1] in pieces {
                     *self.scratch.slot() = decoration_record(
                         lines.geometry.underline,
                         [x(x0), x(x1)],
@@ -2925,8 +2927,8 @@ impl PaintCx<'_> {
             }
         }
         if lines.decoration.strikethrough {
-            for (run, extent) in runs {
-                let Some([x0, x1]) = *extent else {
+            for (run, extent) in runs.iter().zip(lines.shaped.extents()) {
+                let Some([x0, x1]) = extent else {
                     continue;
                 };
                 *self.scratch.slot() = decoration_record(
