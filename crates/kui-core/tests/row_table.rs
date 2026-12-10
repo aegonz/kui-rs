@@ -516,14 +516,25 @@ impl PartialEq for Wide {
 
 /// The calls one arm timed: the UI thread's drain, its one-slot `assign`
 /// and its window-sized `assign` (16 pairs, 8 of them changing), each
-/// call's time.
+/// call's time. The two assigns take turns going first after the drain,
+/// two calls each: `[FIRST]` holds the calls that went first, `[SECOND]`
+/// those that followed the other assign (the line and the floor count
+/// only the first: a second call can wait behind the first's write).
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct Arm {
     drains: Vec<std::time::Duration>,
-    singles: Vec<std::time::Duration>,
-    windows: Vec<std::time::Duration>,
+    singles: [Vec<std::time::Duration>; 2],
+    windows: [Vec<std::time::Duration>; 2],
 }
+
+/// An assign that went first after the drain ([`Arm`]).
+#[cfg(target_os = "macos")]
+const FIRST: usize = 0;
+
+/// An assign that followed the other ([`Arm`]).
+#[cfg(target_os = "macos")]
+const SECOND: usize = 1;
 
 /// A wait is contended past 10 µs.
 #[cfg(target_os = "macos")]
@@ -553,10 +564,14 @@ fn under_the_line(waits: &mut [std::time::Duration]) -> bool {
 
 #[cfg(target_os = "macos")]
 fn print_arm(name: &str, arm: &mut Arm) {
+    let [singles_first, singles_second] = &mut arm.singles;
+    let [windows_first, windows_second] = &mut arm.windows;
     for (call, waits) in [
         ("drain", &mut arm.drains),
-        ("assign 1 slot", &mut arm.singles),
-        ("assign 16 slots", &mut arm.windows),
+        ("assign 1 slot, first", singles_first),
+        ("assign 1 slot, second", singles_second),
+        ("assign 16 slots, first", windows_first),
+        ("assign 16 slots, second", windows_second),
     ] {
         let [p50, p99, p999, max] = spread(waits);
         println!(
@@ -680,8 +695,8 @@ struct TableRun {
 /// 16 (8 of them to other keys each call), as a frame that realizes a
 /// window does, the 16 first in every other pair of calls: the second
 /// assign of a call seldom waits (the writer has just stood aside for the
-/// first), so each order gives the other assign its contended calls. The
-/// worker waits and takes throughout.
+/// first), so each order gives the other assign its contended calls, kept
+/// apart by position ([`Arm`]). The worker waits and takes throughout.
 #[cfg(target_os = "macos")]
 fn table_run(rows: u32, load: Load, blocks: usize, per_block: usize) -> TableRun {
     use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -745,8 +760,9 @@ fn table_run(rows: u32, load: Load, blocks: usize, per_block: usize) -> TableRun
     let at_start = ports.map(kernel::priority);
     let (mut quiet, mut loaded) = (Arm::default(), Arm::default());
     for arm in [&mut quiet, &mut loaded] {
-        for calls in [&mut arm.drains, &mut arm.singles, &mut arm.windows] {
-            calls.reserve(blocks / 2 * per_block);
+        arm.drains.reserve(blocks / 2 * per_block);
+        for calls in arm.singles.iter_mut().chain(&mut arm.windows) {
+            calls.reserve(blocks / 4 * per_block);
         }
     }
     let mut call = 0_usize;
@@ -761,7 +777,8 @@ fn table_run(rows: u32, load: Load, blocks: usize, per_block: usize) -> TableRun
             let start = Instant::now();
             feed.drain(Budget::UNLIMITED, |_, _| {});
             let drained = Instant::now();
-            let (one, window) = if (call / 2).is_multiple_of(2) {
+            let single_first = (call / 2).is_multiple_of(2);
+            let (one, window) = if single_first {
                 slots.assign(&[(63, single[call % 2])], |_, _| {}).unwrap();
                 let assigned = Instant::now();
                 slots.assign(&moved[call % 2], |_, _| {}).unwrap();
@@ -772,9 +789,14 @@ fn table_run(rows: u32, load: Load, blocks: usize, per_block: usize) -> TableRun
                 slots.assign(&[(63, single[call % 2])], |_, _| {}).unwrap();
                 (moved_at.elapsed(), moved_at - drained)
             };
+            let (single_at, window_at) = if single_first {
+                (FIRST, SECOND)
+            } else {
+                (SECOND, FIRST)
+            };
             arm.drains.push(drained - start);
-            arm.singles.push(one);
-            arm.windows.push(window);
+            arm.singles[single_at].push(one);
+            arm.windows[window_at].push(window);
         }
     }
     let at_end = ports.map(kernel::priority);
@@ -836,10 +858,10 @@ fn spinner_priorities(ports: &[u32]) -> Vec<(i32, i32)> {
     ports.iter().map(|&port| kernel::priority(port)).collect()
 }
 
-/// A writer arm's verdict against the pass line: INCONCLUSIVE unless it
-/// has 200 more contended calls than its no-writer arm (a starved writer,
-/// or slow calls with no writer, cannot vouch for a PASS), else PASS or
-/// FAIL. An INCONCLUSIVE one says whether it was over the line too.
+/// A writer arm's verdict against the pass line: FAIL if over it, whatever
+/// its contended calls; under it, INCONCLUSIVE unless it has 200 more
+/// contended calls than its no-writer arm (a starved writer, or slow calls
+/// with no writer, cannot vouch for a PASS), else PASS.
 #[cfg(target_os = "macos")]
 fn writer_verdict(
     waits: &mut [std::time::Duration],
@@ -847,17 +869,15 @@ fn writer_verdict(
     line: impl Fn(&mut [std::time::Duration]) -> bool,
 ) -> String {
     let (loaded_count, quiet_count) = (contended(waits), contended(quiet));
-    let under = line(waits);
-    if loaded_count < quiet_count + 200 {
+    if !line(waits) {
+        format!("FAIL ({loaded_count} contended against {quiet_count} with no writer)")
+    } else if loaded_count < quiet_count + 200 {
         format!(
             "INCONCLUSIVE ({loaded_count} contended calls against {quiet_count} with no \
-             writer, fewer than 200 more; {} the line)",
-            if under { "under" } else { "over" }
+             writer, fewer than 200 more; under the line)"
         )
-    } else if under {
-        format!("PASS ({loaded_count} contended against {quiet_count} with no writer)")
     } else {
-        format!("FAIL ({loaded_count} contended against {quiet_count} with no writer)")
+        format!("PASS ({loaded_count} contended against {quiet_count} with no writer)")
     }
 }
 
@@ -888,9 +908,12 @@ const SPINNERS: usize = 12;
 /// Valid only under `at-owner-priority.sh` (the process's role `UI_FOCAL`):
 /// the UI thread's base priority 47, the writer's and the worker's below
 /// 31, every spinner's 31, each the same at the end; a debug build
-/// refuses. A writer arm with fewer than 200 more contended calls (over
-/// 10 µs) than its no-writer arm is INCONCLUSIVE. A no-writer arm over the
-/// line voids its table's run, which runs again, twice at most. Prints
+/// refuses. A writer arm over the line FAILS; one under it with fewer
+/// than 200 more contended calls (over 10 µs) than its no-writer arm is
+/// INCONCLUSIVE. A no-writer arm over the line voids its table's run,
+/// which runs again, twice at most. The line, the floor and the void count
+/// only the assigns that went first after the drain ([`Arm`]); the second
+/// ones are printed beside them. Prints
 /// PASS, FAIL, INCONCLUSIVE or INVALID, and fails on anything but PASS. A
 /// PASS holds only beside [`assign_wait_donation_control`]'s BROKE in the
 /// same quiet window (run the control first). Run the release test binary
@@ -944,18 +967,22 @@ fn assign_wait_at_the_owners_priority() {
             check(name.clone(), &run, &mut invalid);
             print_arm(&format!("{name}, no writer"), &mut run.quiet);
             print_arm(&format!("{name}, a writer"), &mut run.loaded);
-            let quiet_over =
-                !under_the_line(&mut run.quiet.singles) || !under_the_line(&mut run.quiet.windows);
+            let quiet_over = !under_the_line(&mut run.quiet.singles[FIRST])
+                || !under_the_line(&mut run.quiet.windows[FIRST]);
             if quiet_over && attempt < 2 {
                 println!("  {name}: the no-writer arm is over the line; its run is void, rerun");
                 continue;
             }
             for (call, waits, quiet) in [
-                ("assign 1 slot", &mut run.loaded.singles, &run.quiet.singles),
+                (
+                    "assign 1 slot",
+                    &mut run.loaded.singles[FIRST],
+                    &run.quiet.singles[FIRST],
+                ),
                 (
                     "assign 16 slots",
-                    &mut run.loaded.windows,
-                    &run.quiet.windows,
+                    &mut run.loaded.windows[FIRST],
+                    &run.quiet.windows[FIRST],
                 ),
             ] {
                 let verdict = if quiet_over {
@@ -986,18 +1013,22 @@ fn assign_wait_at_the_owners_priority() {
              {p999:?}, max {max:?}",
             run.holds.len()
         );
-        let quiet_over =
-            !under_half_a_ms(&mut run.quiet.singles) || !under_half_a_ms(&mut run.quiet.windows);
+        let quiet_over = !under_half_a_ms(&mut run.quiet.singles[FIRST])
+            || !under_half_a_ms(&mut run.quiet.windows[FIRST]);
         if quiet_over && attempt < 2 {
             println!("  {name}: the no-writer arm is over the line; its run is void, rerun");
             continue;
         }
         for (call, waits, quiet) in [
-            ("assign 1 slot", &mut run.loaded.singles, &run.quiet.singles),
+            (
+                "assign 1 slot",
+                &mut run.loaded.singles[FIRST],
+                &run.quiet.singles[FIRST],
+            ),
             (
                 "assign 16 slots",
-                &mut run.loaded.windows,
-                &run.quiet.windows,
+                &mut run.loaded.windows[FIRST],
+                &run.quiet.windows[FIRST],
             ),
         ] {
             let verdict = if quiet_over {
@@ -1105,7 +1136,7 @@ fn assign_wait_donation_control() {
             .iter()
             .chain(&spinners_end)
             .all(|spinner| spinner.0 == 31);
-    let [.., max] = spread(&mut run.loaded.singles);
+    let [.., max] = spread(&mut run.loaded.singles[FIRST]);
     let verdict = if !valid {
         "INVALID (not every thread at 31)"
     } else if max > std::time::Duration::from_micros(500) {
