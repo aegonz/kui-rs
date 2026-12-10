@@ -993,7 +993,7 @@ fn press_key(phases: &mut Phases, pending: &mut Pending, key: NamedKey, at: Inst
     for (pressed, t) in [(true, at), (false, at + Duration::from_millis(4))] {
         pending.push(Input::Key {
             key: Key::Named(key),
-            scancode: None,
+            code: None,
             pressed,
             repeat: false,
             modifiers: Modifiers::NONE,

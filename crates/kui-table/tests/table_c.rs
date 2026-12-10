@@ -382,7 +382,7 @@ fn send_key(
     let mut pending = Pending::new();
     pending.push(Input::Key {
         key,
-        scancode: None,
+        code: None,
         pressed,
         repeat,
         modifiers,
