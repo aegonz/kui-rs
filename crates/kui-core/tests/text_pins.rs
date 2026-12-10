@@ -1,8 +1,11 @@
 //! Pinned texts (`MeasureCx::pin_set`, F-779): a node pins the shapes it
 //! draws ahead, once a shape, skips pinning while its set is current,
-//! releases its previous set after pinning a new one, pins nothing in a
-//! dry run, and releases its pins when unmounted; refused pins make the
-//! next Measure pin again; pin calls leave the node's inline handles alone.
+//! releases its previous set after pinning a new one (at once, when a pin
+//! of the new one is refused), pins nothing in a dry run, and releases its
+//! pins when unmounted; refused pins and unfinished sets make the next
+//! Measure pin again; pin calls leave the node's inline handles alone, in
+//! a dry run too; a pinned word measures as `text_within` does; a numeric
+//! table's landing pins again, and its figures pin nothing.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -12,12 +15,15 @@ use kui_core::layout::{Constraints, Size};
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     Body, Config, MEASURE, MeasureCx, PAINT, PaintCx, Phases, PlaceCx, Rd, StateId, TextConfig,
-    lane,
+    TextSize, lane,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta, Paint};
-use kui_text::{DeclaredStyles, FontLibrary, StyleId, SystemFonts, TextOverflow, TextStyle};
+use kui_text::{
+    DeclaredStyles, FontLibrary, FontSpec, StyleId, SystemFonts, TextEngine, TextOverflow,
+    TextShaping, TextStyle,
+};
 use kui_types::Align2;
 
 #[global_allocator]
@@ -75,6 +81,8 @@ struct Pinner {
     style: StyleId,
     before: Option<&'static str>,
     after: Option<&'static str>,
+    /// Drop the set unfinished after its first word.
+    drop_early: bool,
 }
 
 impl Pinner {
@@ -86,6 +94,7 @@ impl Pinner {
             style,
             before: None,
             after: None,
+            drop_early: false,
         }
     }
 }
@@ -99,6 +108,9 @@ impl Body for Pinner {
             for &width in &self.widths {
                 for word in &self.words {
                     set.text_within(word, self.style, width);
+                    if self.drop_early {
+                        return Size::new(100.0, 20.0);
+                    }
                 }
             }
             let _ = set.finish();
@@ -504,4 +516,246 @@ fn pinned_words_drawn_after_the_cache_churned_shape_nothing() {
             assert!(allocs > 0, "control: allocated");
         }
     }
+}
+
+/// A set that replaces a large one under a new scale (every shape keyed
+/// anew, no slot shared) fits as long as one set does: at its first
+/// refused pin the old set is released and the pin tried again.
+#[test]
+fn a_scale_change_of_a_large_set_pins_every_shape() {
+    let (mut phases, style) = window();
+    let words: Vec<String> = (0..400).map(|at| format!("w{at}")).collect();
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let node = mount(&mut phases, Pinner::new(&refs, &[200.0], 1, style));
+    frame(&mut phases);
+    assert_eq!((phases.node_pins(node), pinned(&phases)), (400, (400, 0)));
+    phases.set_viewport(400, 300, 2.0);
+    remeasure(&mut phases, node, |_| ());
+    frame(&mut phases);
+    let (held, refused) = pinned(&phases);
+    assert!(refused >= 1, "anchor: the new set met the cap");
+    assert_eq!(
+        (phases.node_pins(node), held),
+        (400, 400),
+        "every shape of the new set pinned, none of the old"
+    );
+    let before = probes(&phases);
+    remeasure(&mut phases, node, |_| ());
+    frame(&mut phases);
+    assert_eq!(probes(&phases), before, "stored: current");
+}
+
+/// A set dropped unfinished keeps what it pinned but stores no
+/// signature: the next Measure under it pins again.
+#[test]
+fn an_unfinished_set_is_pinned_again() {
+    let (mut phases, style) = window();
+    let node = mount(
+        &mut phases,
+        Pinner::new(&["one", "two"], &[200.0], 1, style),
+    );
+    frame(&mut phases);
+    assert_eq!(phases.node_pins(node), 2);
+    remeasure(&mut phases, node, |pinner| {
+        pinner.drop_early = true;
+        pinner.sig = 7;
+    });
+    frame(&mut phases);
+    assert_eq!(phases.node_pins(node), 1, "the word pinned before the drop");
+    remeasure(&mut phases, node, |pinner| pinner.drop_early = false);
+    frame(&mut phases);
+    assert_eq!(phases.node_pins(node), 2, "not current: pinned again");
+}
+
+/// A pinned word measures as `text_within` does: a word that fits, one
+/// cut by its width, a space alone (no glyph), and figures.
+struct Compare {
+    style: StyleId,
+    widths: Vec<f32>,
+    words: Vec<&'static str>,
+    sizes: std::sync::Mutex<Vec<(TextSize, TextSize)>>,
+}
+
+impl Body for Compare {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let mut plain = Vec::new();
+        for &width in &self.widths {
+            for word in &self.words {
+                plain.push(cx.text_within(word, self.style, width));
+            }
+        }
+        let mut set = cx.pin_set(1).expect("a new set");
+        let mut sizes = self.sizes.lock().unwrap();
+        sizes.clear();
+        let mut at = 0;
+        for &width in &self.widths {
+            for word in &self.words {
+                sizes.push((plain[at], set.text_within(word, self.style, width)));
+                at += 1;
+            }
+        }
+        assert!(set.finish());
+        Size::new(100.0, 20.0)
+    }
+}
+
+#[test]
+fn a_pinned_word_measures_as_text_within_does() {
+    let (mut phases, _) = window();
+    // Ellipsis: a word past its width is cut.
+    let style = phases.text_mut().expect("an engine").style(
+        &TextStyle::default()
+            .font_family("IBM Plex Sans")
+            .font_size(13.0)
+            .max_lines(1),
+    );
+    let node = mount(
+        &mut phases,
+        Compare {
+            style,
+            widths: vec![300.0, 40.0, 8.0],
+            words: vec!["fits", "a much longer phrase", " ", "1,234.56"],
+            sizes: std::sync::Mutex::new(Vec::new()),
+        },
+    );
+    frame(&mut phases);
+    let compare = phases.body::<Compare>(node).expect("the body");
+    let sizes = compare.sizes.lock().unwrap();
+    assert_eq!(sizes.len(), 12);
+    for (plain, pinned) in sizes.iter() {
+        assert_eq!(plain, pinned);
+    }
+    assert!(
+        sizes[5].0.size.width < sizes[1].0.size.width,
+        "anchor: the long phrase is narrower at 40 than at 300: {:?}",
+        (sizes[5].0.size, sizes[1].0.size)
+    );
+}
+
+/// Wait until the library's numeric proof of `style` has landed, on a
+/// probe engine (the window under test drains it at its next frame).
+fn wait_until_proved(library: &Arc<FontLibrary>, style: &TextStyle) {
+    let mut probe = TextEngine::new(library);
+    let id = probe.style(style);
+    probe.prewarm(&[FontSpec::of(style)]);
+    kui_text::testing::wait_for_numeric_worker(
+        library,
+        || {
+            probe.drain_numeric();
+            probe.numeric(id).map(|_| ())
+        },
+        "numeric proof did not finish",
+    );
+}
+
+/// Figures shaped before their numeric table lands are pinned; the
+/// landing changes the set's signature, so the next Measure pins again,
+/// and figures drawn from the table pin nothing.
+#[test]
+fn a_numeric_landing_pins_again_and_its_figures_pin_nothing() {
+    let library = Arc::new(kui_text::testing::plex_sans());
+    let numeric = TextStyle::default()
+        .font_size(13.0)
+        .max_lines(1)
+        .shaping(TextShaping::Numeric);
+    let mut phases = Phases::new(
+        Config {
+            nodes: 64,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(Arc::clone(&library), DeclaredStyles::new())),
+        || {},
+        (),
+    );
+    phases.set_viewport(400, 300, 1.0);
+    let style = phases.text_mut().expect("an engine").style(&numeric);
+    let node = mount(
+        &mut phases,
+        Pinner::new(&["1,234.56", "789"], &[200.0], 1, style),
+    );
+    frame(&mut phases);
+    assert!(
+        phases.text().unwrap().numeric(style).is_none(),
+        "anchor: not landed"
+    );
+    assert_eq!(phases.node_pins(node), 2, "shaped, pinned");
+    phases
+        .text_mut()
+        .unwrap()
+        .prewarm(&[FontSpec::of(&numeric)]);
+    wait_until_proved(&library, &numeric);
+    remeasure(&mut phases, node, |_| ());
+    frame(&mut phases);
+    assert!(
+        phases.text().unwrap().numeric(style).is_some(),
+        "anchor: landed"
+    );
+    assert_eq!(
+        (phases.node_pins(node), pinned(&phases).0),
+        (0, 0),
+        "drawn from the table: nothing pinned, the shaped set released"
+    );
+}
+
+/// A child that pins two words at its width (when `pins`), then measures
+/// a label of its own.
+struct LabelPinner {
+    style: StyleId,
+    pins: bool,
+}
+
+impl Body for LabelPinner {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let width = cx.constraints().max.width;
+        if self.pins
+            && let Some(mut set) = cx.pin_set(u64::from(width.to_bits()))
+        {
+            set.text_within("a long word", self.style, width);
+            set.text_within("short", self.style, width);
+            assert!(set.finish());
+        }
+        cx.text("label", self.style);
+        Size::new(width.min(100.0), 20.0)
+    }
+}
+
+/// A child under a parent that dry-queries it narrow, then commits it.
+fn asked_child(phases: &mut Phases, pins: bool, style: StyleId) -> NodeId {
+    let mut lease = phases.lease();
+    let root = lease.root();
+    let st = lease.insert_state(|cx| AskState {
+        narrow: cx.local(true),
+    });
+    let parent = lease
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec::new(NodeKind::new(1)),
+            Asker { st },
+        )
+        .expect("a mount");
+    lease
+        .mount(
+            Some(parent),
+            At::End,
+            MountSpec::new(NodeKind::new(2)),
+            LabelPinner { style, pins },
+        )
+        .expect("a mount")
+}
+
+/// A dry query of a pinning node (a new signature at the query's width)
+/// takes no text-call ordinal and seeds no inline handle: its handles end
+/// as a plain node's.
+#[test]
+fn a_dry_run_leaves_the_node_s_inline_handles_alone() {
+    let (mut phases, style) = window();
+    let pinning = asked_child(&mut phases, true, style);
+    let plain = asked_child(&mut phases, false, style);
+    frame(&mut phases);
+    assert_eq!(phases.node_pins(pinning), 2, "anchor: pinned at commit");
+    assert_eq!(
+        phases.node_shape_handles(pinning),
+        phases.node_shape_handles(plain)
+    );
 }

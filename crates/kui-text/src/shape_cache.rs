@@ -54,7 +54,7 @@ pub(crate) struct Slot(u32);
 ///     handle.generation
 /// }
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ShapeHandle {
     /// Non-zero generation of the slot when this handle was issued; bumped on
     /// every write/eviction overwrite (wrapping safely past 0).
@@ -676,12 +676,17 @@ pub(crate) struct ShapeCache {
     cuts: Vec<Option<KeptCuts>>,
     /// Each slot's pin count, the holders keeping its shape from being
     /// dropped ([`Self::pin`]): empty until the first pin, then one `u16`
-    /// a slot (20 KB at the engine's 10,000). Off the hot fields' lines:
-    /// only [`Self::victim`] and the pin calls read it.
+    /// a slot (20 KB at the engine's 10,000). Only [`Self::victim`] and
+    /// the pin calls read it.
     pins: Vec<u16>,
     /// The slots whose count is not zero, each once: the distinct pinned
     /// slots, at most [`Self::pin_cap`].
     pinned: Vec<u16>,
+    /// Each pinned slot's place in [`Self::pinned`] (allocated with
+    /// [`Self::pins`]), so a release to zero takes it out in O(1).
+    pin_at: Vec<u16>,
+    /// A rescue ran this frame ([`Self::victim_past_pins`]).
+    rescued: bool,
     /// Pins refused: past [`Self::pin_cap`] distinct slots, or a full count.
     pins_refused: u64,
     /// Shapes the cache dropped to make room ([`crate::TextEngine::evictions`]).
@@ -755,6 +760,8 @@ impl ShapeCache {
             cuts: Vec::new(),
             pins: Vec::new(),
             pinned: Vec::new(),
+            pin_at: Vec::new(),
+            rescued: false,
             pins_refused: 0,
             evictions: 0,
             crowded_frames: 0,
@@ -801,6 +808,7 @@ impl ShapeCache {
     /// remap to [`Self::OLD_INS`] or [`Self::OLD_HIT`].
     pub(crate) fn begin_frame(&mut self) {
         self.crowded = false;
+        self.rescued = false;
         if !self.touched {
             return;
         }
@@ -1260,29 +1268,34 @@ impl ShapeCache {
     }
 
     /// [`Self::victim`] once its pick was pinned. Pinned words are the old
-    /// stale hits (held off screen), so the tiers offer them first: rescue
-    /// every pinned slot at once, marking each hit this frame (exact
-    /// counters, as a hit does), so no scan of this frame meets one again,
-    /// then pick again. At most [`Self::pin_cap`] marks, once a frame, and
-    /// only when eviction reaches the pinned slots. The tiers then never
-    /// offer a pinned slot (none is stale or from the previous frame); the
-    /// crowded tier's last fallback may, and moves its hand on, which ends:
-    /// fifteen sixteenths of the slots or more are never pinned.
+    /// stale hits (held off screen), so the tiers offer them first: the
+    /// frame's first such pick rescues every pinned slot at once, marking
+    /// each hit this frame (exact counters, as a hit does), so no scan of
+    /// this frame meets one again, then picks again. One rescue a frame,
+    /// at most [`Self::pin_cap`] marks, and only when eviction reaches the
+    /// pinned slots. The tiers then never offer a pinned slot (none is
+    /// stale or from the previous frame); the crowded tier may (one pinned
+    /// since the rescue, inserted and not hit, or the hand's on a hit one),
+    /// and the loop marks it and picks again, which ends: the tier moves
+    /// its hand on, and fifteen sixteenths of the slots or more are never
+    /// pinned.
     #[cold]
     #[inline(never)]
     fn victim_past_pins(&mut self) -> u32 {
         let hit = self.frame | 1;
-        #[cfg(test)]
-        {
-            self.rescues.0 += 1;
-        }
-        for at in 0..self.pinned.len() {
-            let slot = u32::from(self.pinned[at]);
-            if self.used[slot as usize] != hit {
-                self.mark_hit(slot);
-                #[cfg(test)]
-                {
-                    self.rescues.1 += 1;
+        if !std::mem::replace(&mut self.rescued, true) {
+            #[cfg(test)]
+            {
+                self.rescues.0 += 1;
+            }
+            for at in 0..self.pinned.len() {
+                let slot = u32::from(self.pinned[at]);
+                if self.used[slot as usize] != hit {
+                    self.mark_hit(slot);
+                    #[cfg(test)]
+                    {
+                        self.rescues.1 += 1;
+                    }
                 }
             }
         }
@@ -1291,9 +1304,9 @@ impl ShapeCache {
             if !self.is_pinned(slot) {
                 return slot;
             }
-            // Only the crowded tier's last fallback gets here (every pinned
-            // slot is hit this frame), and it moved its hand on. Marking is
-            // a no-op then; it keeps the loop ending whatever offered it.
+            // Only the crowded tier gets here (every slot pinned at the
+            // rescue is hit this frame), and it moved its hand on. Marking
+            // a slot pinned since keeps it from being offered again.
             if self.used[slot as usize] != hit {
                 self.mark_hit(slot);
             }
@@ -1328,8 +1341,11 @@ impl ShapeCache {
         }
         if self.pins.is_empty() {
             self.pins = vec![0; self.capacity];
+            self.pin_at = vec![0; self.capacity];
         }
         if count == 0 {
+            // Below the cap, a sixteenth of at most 65,535 slots.
+            self.pin_at[at] = self.pinned.len() as u16;
             self.pinned.push(slot.0 as u16);
         }
         self.pins[at] = count + 1;
@@ -1341,22 +1357,18 @@ impl ShapeCache {
     /// is a caller's bug: a debug assert, and nothing in release.
     #[cold]
     pub(crate) fn unpin(&mut self, slot: Slot) {
-        let Some(count) = self
-            .pins
-            .get_mut(slot.0 as usize)
-            .filter(|count| **count > 0)
-        else {
+        let at = slot.0 as usize;
+        let Some(count) = self.pins.get_mut(at).filter(|count| **count > 0) else {
             debug_assert!(false, "{slot:?} released with no pin");
             return;
         };
         *count -= 1;
-        if *count == 0
-            && let Some(at) = self
-                .pinned
-                .iter()
-                .position(|&held| u32::from(held) == slot.0)
-        {
-            self.pinned.swap_remove(at);
+        if *count == 0 {
+            let place = usize::from(self.pin_at[at]);
+            self.pinned.swap_remove(place);
+            if let Some(&moved) = self.pinned.get(place) {
+                self.pin_at[usize::from(moved)] = place as u16;
+            }
         }
     }
 
@@ -3951,6 +3963,7 @@ mod tests {
         for room in [16_u16, 33, 130] {
             let (mut cache, style, shaped) = pin_cache(room);
             let mut held: Vec<(String, Slot)> = Vec::new();
+            let mut rescues = 0;
             let mut seed = 0x9e37_79b9_u32;
             let mut next = || {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -3984,9 +3997,71 @@ mod tests {
                 let _ = cache.keys();
                 assert_eq!(cache.pinned(), held.len());
                 assert!(cache.pinned() <= cache.pin_cap());
+                for (place, &slot) in cache.pinned.iter().enumerate() {
+                    assert_eq!(usize::from(cache.pin_at[usize::from(slot)]), place);
+                }
+                assert!(
+                    cache.rescues.0 - rescues <= 1,
+                    "room {room} frame {frame}: one rescue a frame"
+                );
+                rescues = cache.rescues.0;
             }
             assert!(cache.evictions > 400, "anchor: room {room} churned");
         }
+    }
+
+    /// A crowded frame whose hand stops on pinned slots again and again
+    /// after its rescue: one rescue, and the pinned shapes stay.
+    #[test]
+    fn a_crowded_frame_rescues_once() {
+        let (mut cache, style, shaped) = pin_cache(32);
+        let slots: Vec<Slot> = (0..32)
+            .map(|at| ask(&mut cache, &style, &shaped, &format!("c{at}")))
+            .collect();
+        assert!(cache.pin(slots[5]) && cache.pin(slots[20]));
+        cache.begin_frame();
+        for at in 0..32 {
+            ask(&mut cache, &style, &shaped, &format!("c{at}"));
+        }
+        let before = cache.rescues;
+        for at in 0..64 {
+            let text = format!("n{at}");
+            ask(&mut cache, &style, &shaped, &text);
+            ask(&mut cache, &style, &shaped, &text);
+        }
+        assert!(cache.crowded, "anchor: crowded");
+        assert!(cache.evictions >= 64, "anchor: the hand went round");
+        assert_eq!(cache.rescues.0 - before.0, 1, "one rescue");
+        assert!(cache.slot_of(pin_key(&style, "c5")).is_some());
+        assert!(cache.slot_of(pin_key(&style, "c20")).is_some());
+        let _ = cache.keys();
+    }
+
+    /// The crowded tier's `last_inserted` branch offers a pinned slot not
+    /// hit (the hand on a hit slot elsewhere): stepped past, kept.
+    #[test]
+    fn a_pinned_last_insert_offered_by_its_own_branch_is_kept() {
+        let (mut cache, style, shaped) = pin_cache(16);
+        for at in 0..16 {
+            ask(&mut cache, &style, &shaped, &format!("s{at}"));
+        }
+        cache.begin_frame();
+        let x = ask(&mut cache, &style, &shaped, "x");
+        assert!(cache.pin(x));
+        for at in 0..16 {
+            let text = format!("s{at}");
+            if let Some(slot) = cache.find(pin_key(&style, &text), &text, &style) {
+                cache.touch(slot);
+            }
+        }
+        assert_ne!(cache.hand, x.0, "anchor: hand elsewhere");
+        assert_eq!(cache.last_inserted, x.0, "anchor: x last inserted");
+        assert!(!cache.visited(x.0), "anchor: x not hit");
+        let slot = ask(&mut cache, &style, &shaped, "y");
+        assert_ne!(slot, x);
+        assert!(cache.crowded, "anchor: crowded");
+        assert_eq!(cache.slot_of(pin_key(&style, "x")), Some(x.0));
+        let _ = cache.keys();
     }
 
     /// A slot rewritten in place by its own key keeps its pins; the old
