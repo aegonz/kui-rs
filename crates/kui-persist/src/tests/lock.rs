@@ -1,6 +1,6 @@
 //! One writer per folder: the lock, its errors, and one name per folder.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 
 use super::{Layout, Prefs, TempDir, open, plant, prefs, save, wrote};
 use crate::{Access, OpenError, Opened, ReadOnly, Store, StoreOptions, Why};
@@ -19,6 +19,31 @@ fn hold_lock(dir: &TempDir) -> File {
         .expect("open the lock file");
     file.try_lock().expect("take the lock");
     file
+}
+
+/// A writer keeps the folder's lock for as long as the process runs: a
+/// second open file description of the lock file, as another instance
+/// would make, is refused while the store lives, after it saves, and after
+/// it drops. A writer that let go of the lock file's handle would release
+/// the lock and let a second instance write beside it.
+#[test]
+fn a_writer_keeps_the_folder_lock() {
+    let dir = TempDir::new("keeps-lock");
+    let (store, _) = open::<Prefs>(&dir);
+    assert_eq!(store.access(), Access::Writer);
+    let other = File::open(dir.file(".kui-persist.lock")).expect("open the lock file");
+    let refused = |when: &str| {
+        let got = other.try_lock();
+        assert!(
+            matches!(got, Err(TryLockError::WouldBlock)),
+            "{when}: another instance took the lock: {got:?}"
+        );
+    };
+    refused("open");
+    save(&store, prefs("dark", 12));
+    refused("after a save");
+    drop(store);
+    refused("after the last handle dropped");
 }
 
 /// With another instance holding the folder, a store loads but
