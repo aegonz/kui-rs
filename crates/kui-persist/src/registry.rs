@@ -3,7 +3,7 @@
 use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::SaveError;
 use crate::fs::{self, FileId};
@@ -27,7 +27,7 @@ struct Folder {
     path: PathBuf,
     lock: Lock,
     /// Held while the process runs: closing it would drop the lock.
-    file: Option<File>,
+    file: Option<Arc<File>>,
     /// The lock file's identity when this process took its lock.
     id: Option<FileId>,
     names: Vec<&'static str>,
@@ -63,7 +63,7 @@ pub(crate) fn register(folder: &Path, name: &'static str) -> Option<(Registratio
         Some(index) => index,
         None => {
             let (lock, held) = take_lock(&folder.join(LOCK_FILE));
-            let (file, id) = held.map_or((None, None), |(file, id)| (Some(file), id));
+            let (file, id) = held.map_or((None, None), |(file, id)| (Some(Arc::new(file)), id));
             folders.push(Folder {
                 path: folder.to_path_buf(),
                 lock,
@@ -98,33 +98,73 @@ pub(crate) fn register(folder: &Path, name: &'static str) -> Option<(Registratio
 /// Checks, before a save, that the folder's lock still guards it: that the
 /// file at the lock file's name is the one this process locked. A lock file
 /// removed or replaced (a cleaner, or the folder made anew) is locked again;
-/// if another instance holds the new one, [`SaveError::LockLost`].
+/// if another instance holds the new one, [`SaveError::LockLost`]. The file
+/// system is asked outside the registry's lock, which opens and closes on
+/// other threads take.
 pub(crate) fn check_lock(folder: &Path) -> Result<(), SaveError> {
+    let (path, held, file) = {
+        let folders = folders();
+        match folders.iter().find(|f| f.path == folder) {
+            Some(entry) if entry.lock == Lock::Held => {
+                (entry.path.join(LOCK_FILE), entry.id, entry.file.clone())
+            }
+            _ => return Ok(()),
+        }
+    };
+    if still_ours(&path, held, file.as_deref()) {
+        return Ok(());
+    }
+    let taken = take_lock(&path);
     let mut folders = folders();
     match folders.iter_mut().find(|f| f.path == folder) {
-        Some(entry) => verify(entry),
-        None => Ok(()),
+        // Locked again by another save meanwhile: its answer stands.
+        Some(entry) if entry.id == held => install(entry, taken),
+        _ => Ok(()),
     }
 }
 
+/// [`check_lock`] for an open, under the registry's lock.
 fn verify(entry: &mut Folder) -> Result<(), SaveError> {
     if entry.lock != Lock::Held {
         return Ok(());
     }
     let path = entry.path.join(LOCK_FILE);
-    match (fs::file_id_at(&path), entry.id) {
-        (Ok(Some(now)), Some(held)) if now == held => return Ok(()),
-        // No identities here (not Unix): nothing to compare.
-        (Ok(None), _) | (_, None) => return Ok(()),
+    if still_ours(&path, entry.id, entry.file.as_deref()) {
+        return Ok(());
+    }
+    let taken = take_lock(&path);
+    install(entry, taken)
+}
+
+/// Whether the file at the lock file's name `path` is the one this process
+/// locked (`held`, its identity then; `file`, the file itself).
+fn still_ours(path: &Path, held: Option<FileId>, file: Option<&File>) -> bool {
+    // No identities here (not Unix): nothing to compare.
+    let Some(held) = held else {
+        return true;
+    };
+    match fs::file_id_at(path) {
+        Ok(Some(now)) if now == held => true,
+        Ok(None) => true,
+        // Removed.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         // Unreadable is no sign of another instance, and locking the same
         // file again would collide with this process's own lock.
-        (Err(e), _) if e.kind() != io::ErrorKind::NotFound => return Ok(()),
-        // Removed, or another file in its place.
-        _ => {}
+        Err(_) => true,
+        // Another number: asked of the held file itself again before the
+        // answer is no, for a volume whose numbers are not stable.
+        Ok(Some(now)) => file.and_then(|f| fs::file_id(f).ok().flatten()) == Some(now),
     }
-    match take_lock(&path) {
+}
+
+/// Puts a lock taken again in the folder's place.
+fn install(
+    entry: &mut Folder,
+    taken: (Lock, Option<(File, Option<FileId>)>),
+) -> Result<(), SaveError> {
+    match taken {
         (Lock::Held, Some((file, id))) => {
-            entry.file = Some(file);
+            entry.file = Some(Arc::new(file));
             entry.id = id;
             Ok(())
         }

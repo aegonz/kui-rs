@@ -1,14 +1,13 @@
 //! The save thread itself, in real time: when it saves, and its flush.
 
-use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{Prefs, TempDir, envelope_of, eventually, open, prefs, save, saved_size};
 use crate::fs::Op;
 use crate::shim::{Call, Recorder};
-use crate::{Flushed, SaveError, Store, StoreOptions};
+use crate::{Flushed, Store, StoreOptions};
 
 /// The times the store's file was replaced, from the recorder.
 fn replaced(calls: &[Call]) -> Vec<Instant> {
@@ -94,51 +93,41 @@ fn quick() -> StoreOptions {
     }
 }
 
-/// A save the thread refuses still leaves the next change to wake it: after
-/// a torn update, a `set` is saved by the thread on its own, with no flush;
-/// after a pull that panicked, a `touch` is, once the pull completes.
+/// A writer stuck inside one store's `update` holds up neither the thread
+/// nor another store's flush: the thread never waits on a value's lock, so
+/// the other flush saves at once; the held store is saved once it is free.
 #[test]
-fn a_refused_save_still_wakes_for_the_next_change() {
-    let dir = TempDir::new("refused-wakes");
-    let (store, _) = Store::<Prefs>::open(dir.path(), quick()).expect("open");
-    store.set(prefs("dark", 13));
-    assert!(eventually(|| saved_size(&dir) == Some(13)));
-    let torn = panic::catch_unwind(AssertUnwindSafe(|| {
-        store.update(|p| {
-            p.font_size = 99;
-            panic!("an edit that fails part way");
+fn a_stuck_writer_holds_up_no_other_store() {
+    let dir = TempDir::new("stuck-writer");
+    let (stuck, _) = Store::<Prefs>::open(dir.path(), quick()).expect("open");
+    let other_dir = TempDir::new("stuck-writer-other");
+    let (other, _) = open::<Prefs>(&other_dir);
+    stuck.set(prefs("dark", 1));
+    let writer = stuck.clone();
+    let (entered, entered_rx) = mpsc::channel();
+    let held = thread::spawn(move || {
+        writer.update(|p| {
+            entered.send(()).expect("signal");
+            thread::sleep(Duration::from_millis(700));
+            p.font_size = 2;
         });
-    }));
-    assert!(torn.is_err());
-    store.touch();
-    assert!(eventually(
-        || store.last_error() == Some(SaveError::Interrupted)
-    ));
-    store.set(prefs("dusk", 17));
-    assert!(
-        eventually(|| saved_size(&dir) == Some(17)),
-        "the change after a refused save was never saved"
-    );
-    drop(store);
-
-    static FAIL: AtomicBool = AtomicBool::new(false);
-    let dir = TempDir::new("refused-pull-wakes");
-    let pull: crate::Pull<Prefs> = Box::new(|p| {
-        assert!(!FAIL.load(Ordering::Relaxed), "the source failed");
-        p.font_size = 21;
     });
-    let (store, _) = Store::<Prefs>::open_with_pull(dir.path(), quick(), pull).expect("open");
-    FAIL.store(true, Ordering::Relaxed);
-    store.touch();
-    assert!(eventually(
-        || store.last_error() == Some(SaveError::Interrupted)
-    ));
-    FAIL.store(false, Ordering::Relaxed);
-    store.touch();
+    entered_rx.recv().expect("the writer started");
+    // The held store's flush keeps the thread meeting its held lock.
+    let flusher = stuck.clone();
+    let flushing = thread::spawn(move || flusher.flush(Duration::from_secs(10)));
+    thread::sleep(Duration::from_millis(100));
+    other.set(prefs("dusk", 17));
+    let start = Instant::now();
+    assert_eq!(other.flush(Duration::from_secs(10)), Flushed::Saved);
+    let waited = start.elapsed();
     assert!(
-        eventually(|| saved_size(&dir) == Some(21)),
-        "the touch after a panicked pull was never saved"
+        waited < Duration::from_millis(400),
+        "another store's flush waited {waited:?} on a stuck writer"
     );
+    held.join().expect("the writer");
+    assert_eq!(flushing.join().expect("the flusher"), Flushed::Saved);
+    assert_eq!(saved_size(&dir), Some(2));
 }
 
 /// A flush saves the change now and says so; a flush with nothing to save
