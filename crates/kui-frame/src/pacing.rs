@@ -7576,6 +7576,61 @@ mod tests {
         }
     }
 
+    /// F-780 (d), Fable M4: a recheck's frame late by the display's miss
+    /// (its call and its GPU end in time, the compositor holding it a
+    /// refresh) is the display's, as a rise check's frame's is: it joins a
+    /// floor-rise run. With two readings at its level in the run before
+    /// it, it is the third, and called at the ceiling it needs no check:
+    /// the floor rises at once. The recheck is inconclusive, and the
+    /// reserve counts none of it.
+    #[test]
+    fn a_display_miss_on_a_rechecks_frame_joins_a_rise() {
+        let mut sim = a_deep_recheck_due(WORK);
+        let id = sim.starts.len();
+        let ceiling = sim.pacer.reserve().ceiling_ns().expect("a ceiling");
+        sim.probe_holds.push_back((sim.pacer.counts().probes, 1));
+        // The frame, and the next one, whose submit finds its G-time.
+        sim.run(2);
+        assert!(sim.starts[id].lead_held, "led deep");
+        assert_eq!(sim.starts[id].reserve_ns, ceiling);
+        let due = sim
+            .queue
+            .iter()
+            .find(|&&(_, frame, _)| frame == id as u64)
+            .map(|&(due, ..)| due)
+            .expect("its reading to come");
+        let entry = dell_entry(&sim);
+        let counts = sim.pacer.counts();
+        sim.pacer.rise = Some((4, FLOOR_RISE_READINGS - 1));
+        sim.deliver(due);
+        let reading = *sim.readings.last().expect("its reading");
+        assert_eq!(
+            (reading.late, reading.landing),
+            (4, Landing::CompositorMiss)
+        );
+        let after = sim.pacer.counts();
+        assert_eq!(
+            (after.floor_rises, after.rise_checks),
+            (counts.floor_rises + 1, counts.rise_checks),
+            "{after:?}"
+        );
+        assert_eq!(sim.pacer.floor(), Some(4));
+        assert_eq!(
+            sim.pacer.recheck,
+            Some(Recheck::Armed {
+                tries: 1,
+                once: false
+            })
+        );
+        // The floor moved, so the reserve forgot its phase and leads; it
+        // counted nothing of the frame.
+        assert_eq!(
+            dell_entry(&sim).counts(),
+            entry.counts(),
+            "the reserve read none"
+        );
+    }
+
     /// F-780 (d) on heavy frames (work T/2): a recheck costs one repeat,
     /// its skip's own. The two frames after its skip's are led with the most
     /// lead their decide can still make on their own targets: decided by
