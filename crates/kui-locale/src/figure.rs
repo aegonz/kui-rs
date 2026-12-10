@@ -23,8 +23,8 @@ pub const UTF8_MAX: usize = 2 * AFFIX_MAX + 3 * BODY_MAX;
 
 /// The body's codes for the marks that are not ASCII.
 ///
-/// An ASCII mark (`.`, `,`, `'`, a space) is its own byte. L5 gives
-/// kui-text's numeric table the same four codes for its alphabet, and a
+/// An ASCII mark (`.`, `,`, `'`, a space) is its own byte. kui-text's
+/// numeric table is to take the same four codes for its alphabet, and a
 /// kui-core test (`mark_codes_agree`) will hold the two lists equal.
 pub mod codes {
     /// U+00A0 NO-BREAK SPACE (grouping in fi, ru, sv; de_AT's numbers).

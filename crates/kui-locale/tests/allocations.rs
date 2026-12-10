@@ -33,7 +33,7 @@ fn nothing_allocates() {
     .map(Currency::code);
     let mut out = [0_u8; UTF8_MAX];
     let mut written = 0;
-    let (mut negatives, mut rounded_zeros, mut small_compacts) = (0, 0, 0);
+    let (mut negatives, mut rounded_zeros, mut small_compacts, mut floats) = (0, 0, 0, 0);
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
 
     let start = Snapshot::now();
@@ -71,7 +71,13 @@ fn nothing_allocates() {
                 .currency_display(display),
             3 => Fmt::percent(value).decimals(0, 0).round(Round::Up),
             4 => Fmt::compact(value),
-            _ if i % 2 == 0 => Fmt::from_f64(raw as f64 / 1e4, (i / 6 % 5) as u8),
+            // Half the sixth case's blocks of 48 (one bit the locale and the
+            // case do not use) are floats; the other half money with every
+            // currency display.
+            _ if (i / 48) % 2 == 0 => {
+                floats += 1;
+                Fmt::from_f64(raw as f64 / 1e4, (i / 6 % 5) as u8)
+            }
             _ => Fmt::money(value, currency)
                 .currency_display(display)
                 .grouping(false),
@@ -86,8 +92,9 @@ fn nothing_allocates() {
     let counts = Snapshot::now().since(start);
     assert!(written > 100_000, "every figure was written");
     assert!(
-        negatives > 1000 && rounded_zeros > 100 && small_compacts > 100,
-        "{negatives} negatives, {rounded_zeros} rounded zeros, {small_compacts} compacts under 1,000"
+        negatives > 1000 && rounded_zeros > 100 && small_compacts > 100 && floats > 1000,
+        "{negatives} negatives, {rounded_zeros} rounded zeros, {small_compacts} compacts under \
+         1,000, {floats} floats"
     );
     assert_eq!(
         (counts.allocs(), counts.deallocs()),

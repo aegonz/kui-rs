@@ -600,6 +600,7 @@ fn compact_values() {
     );
     assert_eq!(text(Fmt::compact(fx(1_000, 0)).decimals(0, 0), &en), "1K");
     assert_eq!(text(Fmt::compact(fx(9_994, 1)).decimals(0, 0), &en), "999");
+    assert_eq!(text(Fmt::compact(fx(-9_996, 1)).decimals(0, 0), &en), "-1K");
     for id in ["en_CA", "en_AU"] {
         let raw = RawFacts {
             region: id[3..].to_owned(),
@@ -790,6 +791,18 @@ fn mark_pairs_and_style_fallbacks() {
         text(Fmt::money(fx(-12_345, 1), EUR), &ar_money),
         text(Fmt::money(fx(-12_345, 1), EUR), &locale("ar_EG"))
     );
+    // A literal `.` and `,` beside an Arabic pair would be swapped too: that
+    // pair takes the Arabic pair's marks.
+    let mut raw = fixture("ar_EG").raw;
+    raw.currency_decimal = ".".to_owned();
+    raw.currency_grouping = ",".to_owned();
+    let (ar_ascii, fallbacks) = Locale::from_raw(&raw);
+    assert_eq!(fallbacks, Fallbacks::MARKS);
+    assert!(ar_ascii.digits().arabic_marks());
+    assert_eq!(
+        text(Fmt::money(fx(-1_234_567, 1), EUR), &ar_ascii),
+        text(Fmt::money(fx(-1_234_567, 1), EUR), &locale("ar_EG"))
+    );
     // The currency and percent fallbacks keep the decimal style's grouping.
     let (forced, taken) = Locale::from_raw_with(&fixture("en_IN").raw, Fallbacks::CURRENCY);
     assert_eq!(taken, Fallbacks::CURRENCY);
@@ -799,6 +812,17 @@ fn mark_pairs_and_style_fallbacks() {
     );
     let (forced, _) = Locale::from_raw_with(&fixture("en_IN").raw, Fallbacks::PERCENT);
     assert_eq!(text(Fmt::percent(fx(1_234_567, 2)), &forced), "12,34,567%");
+    // When the decimal style fell back too, money groups as numbers do.
+    let (forced, taken) = Locale::from_raw_with(
+        &fixture("en_IN").raw,
+        Fallbacks::DECIMAL | Fallbacks::CURRENCY,
+    );
+    assert_eq!(taken, Fallbacks::DECIMAL | Fallbacks::CURRENCY);
+    assert_eq!(text(Fmt::number(fx(1_234_567, 0)), &forced), "1,234,567");
+    assert_eq!(
+        text(Fmt::money(fx(123_456_700, 2), INR), &forced),
+        "INR\u{a0}1,234,567.00"
+    );
     // Negative affixes that are the positive ones: the fallback's minus.
     let (bare, taken) = Locale::from_raw(&RawFacts::default());
     assert!(
@@ -828,6 +852,26 @@ fn builder_signs_marks_and_decimals() {
         text(Fmt::money(fx(12_345, 1), EUR).sign(Sign::Always), &de),
         "+1.234,50\u{a0}€"
     );
+    // A minus of two characters (ar_EG's U+061C and `-`) is replaced whole;
+    // the percent suffix's lone U+061C stays.
+    let ar = locale("ar_EG");
+    let ar_signs = kui_locale::LocaleBuilder::from_raw(fixture("ar_EG").raw)
+        .signs("\u{2212}", "+")
+        .build()
+        .0;
+    for fmt in [
+        Fmt::number(fx(-5, 0)),
+        Fmt::money(fx(-12_345, 1), EUR),
+        Fmt::percent(fx(-125, 3)),
+    ] {
+        let own = text(fmt, &ar);
+        assert!(own.contains("\u{61c}-"), "{own:?}");
+        assert_eq!(
+            text(fmt, &ar_signs),
+            own.replacen("\u{61c}-", "\u{2212}", 1)
+        );
+    }
+    assert!(text(Fmt::percent(fx(-125, 3)), &ar_signs).ends_with("\u{61c}"));
     // U+0000, as `grouping` reports it, groups nothing.
     let (plain, fallbacks) = Locale::builder().marks(',', '\0').build();
     assert_eq!(fallbacks, Fallbacks::NONE);

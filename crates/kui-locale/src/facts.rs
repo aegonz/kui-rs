@@ -567,7 +567,9 @@ impl LocaleBuilder {
     }
 
     /// The minus and plus signs: the old minus in each style's negative
-    /// affixes becomes `minus` (the plus forms follow from them).
+    /// affixes becomes `minus` (the plus forms follow from them). Affixes
+    /// set afterwards are taken as given, and a style whose negative
+    /// affixes hold no minus (accounting's parentheses) is unchanged.
     #[must_use]
     pub fn signs(mut self, minus: &str, plus: &str) -> Self {
         let old = std::mem::replace(&mut self.raw.minus, minus.to_owned());

@@ -242,8 +242,9 @@ impl Fmt {
         let shown = |own: u8| {
             let (min, max) = self.decimals.unwrap_or(match (self.kind, currency) {
                 (_, Some((code, entry))) => {
+                    // The table clamps its decimals to MAX_SCALE; KUI's own
+                    // defaults are at most 3.
                     let digits = entry.map_or_else(|| code.default_digits(), |e| e.digits);
-                    let digits = digits.min(MAX_SCALE);
                     (digits, digits)
                 }
                 (Kind::Percent, _) => (0, 2),
