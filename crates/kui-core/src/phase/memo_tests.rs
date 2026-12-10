@@ -693,6 +693,18 @@ fn removing_a_state_frees_its_memos() {
     assert_eq!(w.saw(reader, PAINT), [1]);
 }
 
+/// A frame whose memo first reads its state's last local finds that
+/// local's column sized at the state's insert: the read grows none.
+#[test]
+fn a_frames_first_read_of_a_states_last_local_grows_no_column() {
+    let mut w = Window::new(config(), 300, 0, &[local_over::<299, 1>]);
+    let columns = w.phases.edges.columns();
+    let reader = w.reader(Reader::new(w.st).reading(PAINT, &[Src::M(0)]));
+    assert_eq!(w.saw(reader, PAINT), [0], "the memo ran and was read");
+    assert_eq!(w.phases.edges.columns(), columns);
+    w.phases.check_edges().unwrap();
+}
+
 /// A reader left mounted on a removed state's memo loses that edge with
 /// the removal (F-370): a later state's locals that take the memo's and
 /// its input's ids wake it no more, so it does not run to read the

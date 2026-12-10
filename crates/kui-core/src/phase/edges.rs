@@ -13,13 +13,18 @@
 //! with a free list per size, so a span that grows moves and rewrites
 //! nothing: a `back` is relative to its span's start. A node's six forward
 //! spans sit behind one index ([`Edges::head_of`]), made on its first read.
-//! A span is given back to its free list when its reader unmounts (the
-//! forward ones) or when a removal empties it (a reverse one), so a list
-//! that shows new rows, each reading a source no reader read before, takes
-//! the room the rows that left gave back and grows neither arena once
-//! warm. The per-source columns are sized for a state's ids when the state
-//! is inserted ([`Edges::reserve`]), in a lease, so a frame's first read of
-//! a source grows none of them either.
+//! A span goes back to its free list when it moves to a larger class,
+//! when its reader unmounts or its memo is removed (the forward ones),
+//! and when a removal empties it or its source is freed (a reverse one).
+//! So a list that shows new rows, each reading a source no reader read
+//! before, takes the room the rows that left gave back: once the arenas
+//! hold room for the most spans live at once, a step or a jump grows
+//! neither. Room is taken from the allocator only when an arena grows,
+//! and the free list of the class it grows for, and the free heads, gain
+//! room for the new span then, so giving a span back never allocates.
+//! The per-source columns are sized for a state's ids when the state is
+//! inserted ([`Edges::reserve`]), in a lease, and for the cells' ids from
+//! the start, so a frame's first read of a source grows no column.
 //!
 //! **Commit.** A reader's call compares each read with its previous list
 //! at a cursor ([`super::Rd`]); the commit keeps the matched prefix,
@@ -161,7 +166,10 @@ impl Span {
 #[derive(Debug)]
 struct Arena<T> {
     items: Vec<T>,
-    free: Vec<Vec<u32>>,
+    /// Each class's free spans' starts, and how many spans of the class
+    /// the arena holds: the list keeps room for all of them, so a release
+    /// never allocates.
+    free: Vec<(Vec<u32>, u32)>,
 }
 
 impl<T: Copy> Arena<T> {
@@ -189,14 +197,13 @@ impl<T: Copy> Arena<T> {
             } else {
                 span.class + 1
             };
-            let start = match self.free.get_mut(class as usize).and_then(Vec::pop) {
+            let start = match self
+                .free
+                .get_mut(class as usize)
+                .and_then(|(free, _)| free.pop())
+            {
                 Some(start) => start,
-                None => {
-                    let start = u32::try_from(self.items.len()).expect("fewer than 2^32 edges");
-                    self.items
-                        .resize(self.items.len() + (1_usize << class), item);
-                    start
-                }
+                None => self.grow(class, item),
             };
             let old = span.start as usize;
             self.items
@@ -222,13 +229,30 @@ impl<T: Copy> Arena<T> {
         })
     }
 
+    /// A new span of `class`, at the arena's end: the one place the arena
+    /// and its free lists take room from the allocator.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, class: u8, item: T) -> u32 {
+        let start = u32::try_from(self.items.len()).expect("fewer than 2^32 edges");
+        self.items
+            .resize(self.items.len() + (1_usize << class), item);
+        let class = class as usize;
+        if self.free.len() <= class {
+            self.free.resize_with(class + 1, || (Vec::new(), 0));
+        }
+        let (free, spans) = &mut self.free[class];
+        *spans += 1;
+        let room = *spans as usize - free.len();
+        free.reserve(room);
+        start
+    }
+
     fn release(&mut self, span: &mut Span) {
         if span.class != NO_CLASS {
-            let class = span.class as usize;
-            if self.free.len() <= class {
-                self.free.resize_with(class + 1, Vec::new);
-            }
-            self.free[class].push(span.start);
+            let (free, spans) = &mut self.free[span.class as usize];
+            debug_assert!(free.len() < *spans as usize, "a span released twice");
+            free.push(span.start);
         }
         *span = Span::EMPTY;
     }
@@ -486,10 +510,27 @@ impl Edges {
         self.revs[src as usize] = span;
     }
 
+    /// A reader's new head, past the last: the free heads gain room for it
+    /// here, so an unmount that gives it back never allocates.
+    #[cold]
+    #[inline(never)]
+    fn new_head(&mut self) -> u32 {
+        self.heads.push([Span::EMPTY; LANES]);
+        let room = self.heads.len() - self.free_heads.len();
+        self.free_heads.reserve(room);
+        (self.heads.len() - 1) as u32
+    }
+
+    /// How many sources have their columns.
+    #[cfg(test)]
+    pub(crate) const fn columns(&self) -> usize {
+        self.revs.len()
+    }
+
     /// Size the per-source columns for every source id below `sources`,
     /// and the memo spans for every memo slot below `memo_slots`: a
     /// state's insert calls it, in a lease, so a frame that reads one of
-    /// the state's ids first grows nothing.
+    /// the state's ids first grows no column.
     pub(crate) fn reserve(&mut self, sources: u32, memo_slots: u32) {
         if self.revs.len() < sources as usize {
             self.grow_sources(sources as usize);
@@ -508,8 +549,8 @@ impl Edges {
 
     /// Grow the per-source columns to `end` sources: a cell's id is in
     /// them from the start and a local's or a memo's from its state's
-    /// insert ([`Self::reserve`]), so a frame comes here only for a source
-    /// made some other way.
+    /// insert ([`Self::reserve`]). A guard: no source the tree makes
+    /// reaches it in a frame.
     #[cold]
     #[inline(never)]
     fn grow_sources(&mut self, end: usize) {
@@ -549,10 +590,10 @@ impl Edges {
             Some(head) => head,
             None if tail.is_empty() => return,
             None => {
-                let head = self.free_heads.pop().unwrap_or_else(|| {
-                    self.heads.push([Span::EMPTY; LANES]);
-                    (self.heads.len() - 1) as u32
-                });
+                let head = match self.free_heads.pop() {
+                    Some(head) => head,
+                    None => self.new_head(),
+                };
                 if self.head_of.len() <= index {
                     self.head_of.resize(index + 1, NONE);
                 }
@@ -710,6 +751,8 @@ impl Edges {
             }
             visits.edge_write();
         }
+        // The loop rewrote items and back pointers, never a span.
+        debug_assert_eq!(self.revs[src as usize], span, "a freed source's list moved");
         self.rev.release(&mut self.revs[src as usize]);
         self.summary[src as usize] = 0;
     }
@@ -901,6 +944,9 @@ impl Edges {
             }
         }
         for (src, &span) in self.revs.iter().enumerate() {
+            if span.len == 0 && span.class != NO_CLASS {
+                return Err(format!("source {src} keeps room with no reader {span:?}"));
+            }
             for (at, rev) in self.rev.slice(span).iter().enumerate() {
                 if !self.live(table, *rev) {
                     return Err(format!("source {src} keeps a reader gone {rev:?}"));
