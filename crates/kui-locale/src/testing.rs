@@ -5,6 +5,9 @@
 //! the sample set (the goldens) and its answers to the capture's questions
 //! (the probes). kui-host's `locale_capture` example writes them on macOS with
 //! [`Fixture::to_text`]; [`fixture`] reads one back.
+//! The data is Unicode CLDR's as the OS ships it, under the Unicode
+//! License v3, whose text is `testing/CLDR-LICENSE.txt` beside the
+//! fixtures; each fixture's header says so.
 //!
 //! **The text format.** `key = value` lines (`key =` for an empty value),
 //! `#` comment lines, one key once. A list's items are joined by `|`.
@@ -120,6 +123,9 @@ const HEADER: &str = "\
 # the capture's questions (probe.*). Written by kui-host's locale_capture
 # example; capture again rather than edit. `\\u{hex}` is an escaped
 # character, `|` joins a list's items.
+# The data is Unicode CLDR's, as the OS ships it: Copyright © 1991-2025
+# Unicode, Inc., under the Unicode License v3 (CLDR-LICENSE.txt beside
+# this file; https://www.unicode.org/license.txt).
 ";
 
 impl Fixture {
@@ -767,10 +773,27 @@ mod tests {
             let want = samples::NUMBERS.len()
                 + samples::PERCENTS.len()
                 + 2 * codes * samples::MONEY.len()
-                + dates * samples::DATES.len();
+                + dates * samples::DATES.len()
+                + samples::RANGE_SKELETONS.len() * samples::HELD_OUT_RANGES.len();
             assert_eq!(f.goldens.len(), want, "{id}");
             assert!(f.goldens.values().all(|v| !v.is_empty()), "{id}");
             assert!(f.to_text() == text, "{id}: not the writer's text");
         }
+    }
+
+    /// The fixtures are Unicode CLDR's data as the OS ships it: each names
+    /// its source and license in its header, and the license's text sits
+    /// beside them.
+    #[test]
+    fn the_fixtures_name_their_source() {
+        assert!(HEADER.contains("Unicode CLDR"), "{HEADER}");
+        assert!(HEADER.contains("Unicode License v3"), "{HEADER}");
+        assert!(HEADER.contains("CLDR-LICENSE.txt"), "{HEADER}");
+        for (id, text) in FIXTURE_IDS.into_iter().zip(TEXTS) {
+            assert!(text.starts_with(HEADER), "{id}");
+        }
+        let license = include_str!("../testing/CLDR-LICENSE.txt");
+        assert!(license.starts_with("UNICODE LICENSE V3"));
+        assert!(license.contains("Copyright © 1991-2025 Unicode, Inc."));
     }
 }
