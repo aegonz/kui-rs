@@ -680,12 +680,16 @@ impl<T: Persisted> Shared<T> {
         if self.closed.load(Ordering::Acquire) {
             return Outcome::Clean;
         }
+        // Every attempt that gets the value clears the busy mark when it
+        // ends (also by a panic), so "not busy" means tried and done.
+        let ends = AttemptEnds(&self.busy);
         let (seq, data) = {
             let mut held = if wait {
                 lock(&self.value)
             } else if let Some(held) = try_lock(&self.value) {
                 held
             } else {
+                drop(ends);
                 self.busy.store(true, Ordering::Release);
                 return Outcome::Busy;
             };
@@ -810,6 +814,16 @@ impl<T: Persisted> Shared<T> {
     }
 }
 
+/// Clears a store's busy mark when dropped: the attempt that got the value
+/// has ended.
+struct AttemptEnds<'a>(&'a AtomicBool);
+
+impl Drop for AttemptEnds<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl<T: Persisted> Job for Shared<T> {
     fn due(&self, now: Tick, mode: Mode) -> Due {
         if self.closed.load(Ordering::Acquire) {
@@ -857,12 +871,7 @@ impl<T: Persisted> Job for Shared<T> {
     }
 
     fn save(&self) -> Outcome {
-        let outcome = caught(|| self.save_once(false));
-        // Cleared when an attempt ends, so "not busy" means tried and done.
-        if outcome != Some(Outcome::Busy) {
-            self.busy.store(false, Ordering::Release);
-        }
-        match outcome {
+        match caught(|| self.save_once(false)) {
             Some(outcome) => outcome,
             // A bug (the app's own code runs under its own guard): backed
             // off as a failed write is, so the thread does not spin on it.
