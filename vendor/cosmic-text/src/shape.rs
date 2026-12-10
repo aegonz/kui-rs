@@ -3,6 +3,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::fallback::FontFallbackIter;
+// KUI patch (F-740): the advance Basic shaping gives a glyph.
+#[cfg(feature = "swash")]
+use crate::font::Width;
 use crate::{
     math, Align, Attrs, AttrsList, CacheKeyFlags, Color, DecorationMetrics, DecorationSpan,
     Ellipsize, EllipsizeHeightLimit, Font, FontSystem, GlyphDecorationData, Hinting, LayoutGlyph,
@@ -33,7 +36,9 @@ pub enum Shaping {
     /// a character the run's face lacks is looked up down the same fallback
     /// list [`Shaping::Advanced`] walks. A cluster of several characters (an
     /// emoji sequence, a skin tone, a flag, a keycap, a variation selector)
-    /// still draws one glyph per character.
+    /// still draws one glyph per character. F-740: advances are read at the
+    /// face's instance, and a space character or U+2011 the face lacks takes
+    /// harfrust's stand-in, as under [`Shaping::Advanced`].
     ///
     /// You should use this strategy when you have complete control of the text
     /// and the font you are displaying in your application.
@@ -516,8 +521,9 @@ fn shape_skip(
     // still missing. Upstream tried one more face only, the generic sans-serif or monospace
     // family's, and only for a named family. The scripts are found as `shape_run` finds them.
     // A tab and a hidden character start no walk, as under Advanced shaping: a tab is mapped as a
-    // space (`shape_skip_glyphs`), and one of harfrust's default-ignorables (a subset of Unicode's)
-    // the face lacks is hidden.
+    // space (`basic_glyph`), and one of harfrust's default-ignorables (a subset of Unicode's)
+    // the face lacks is hidden. Nor does a space character or U+2011 the face lacks (F-740): it
+    // takes harfrust's stand-in (`font::stand_in`).
     let mut scripts = {
         let mut scripts = mem::take(&mut font_system.shape_buffer.scripts);
         scripts.clear();
@@ -577,26 +583,30 @@ fn shape_skip(
         let Some(fb_font) = font_iter.next() else {
             break;
         };
-        let fb_swash = fb_font.as_swash();
-        let fb_charmap = fb_swash.charmap();
-        let fb_metrics = fb_swash.metrics(&[]);
-        let fb_glyph_metrics = fb_swash.glyph_metrics(&[]).scale(1.0);
+        let fb_charmap = fb_font.as_swash().charmap();
+        // KUI patch (F-740): advances and metrics at the instance the face was opened at, and
+        // harfrust's stand-ins, as for the run's face (`shape_skip_glyphs`). The advances are
+        // read on the face's first hit: most faces the walk tries have none.
+        let fb_metrics = fb_font.metrics();
         let fb_scale = f32::from(fb_metrics.units_per_em);
+        let mut fb_advances = None;
 
         for glyph in glyphs[glyph_start..].iter_mut() {
             if glyph.glyph_id != 0 {
                 continue;
             }
             let codepoint = line[glyph.start..glyph.end].chars().next().unwrap_or('\0');
-            let glyph_id = fb_charmap.map(codepoint);
-            if glyph_id != 0 {
+            if let Some((glyph_id, width)) =
+                basic_glyph(codepoint, &fb_charmap, fb_metrics.units_per_em)
+            {
+                let fb_advances = fb_advances.get_or_insert_with(|| fb_font.advances());
                 let span_attrs = attrs_list.get_span(glyph.start);
                 glyph.glyph_id = glyph_id;
                 glyph.font_id = fb_font.id();
                 glyph.font_monospace_em_width = fb_font.monospace_em_width();
                 glyph.ascent = fb_metrics.ascent / fb_scale;
-                glyph.descent = fb_metrics.descent / fb_scale;
-                glyph.x_advance = fb_glyph_metrics.advance_width(glyph_id)
+                glyph.descent = -fb_metrics.descent / fb_scale;
+                glyph.x_advance = fb_advances.ems(fb_advances.width(width))
                     + span_attrs
                         .letter_spacing_opt
                         .map_or(0.0, |spacing| spacing.0);
@@ -646,23 +656,24 @@ fn shape_skip_glyphs(
 ) {
     let font_id = font.id();
     let font_monospace_em_width = font.monospace_em_width();
-    let swash_font = font.as_swash();
-
-    let charmap = swash_font.charmap();
-    let metrics = swash_font.metrics(&[]);
-    let glyph_metrics = swash_font.glyph_metrics(&[]).scale(1.0);
-
-    let ascent = metrics.ascent / f32::from(metrics.units_per_em);
-    let descent = metrics.descent / f32::from(metrics.units_per_em);
+    let charmap = font.as_swash().charmap();
+    // KUI patch (F-740): the advances, ascent and descent of the instance the face was opened at
+    // (its `wght` clamped to the axis), read as Advanced shaping reads them, not the default
+    // instance's: a bold label in a variable face drew 700 outlines on 400 advances.
+    let advances = font.advances();
+    let metrics = font.metrics();
+    let upem = metrics.units_per_em;
+    let font_scale = f32::from(upem);
+    let ascent = metrics.ascent / font_scale;
+    let descent = -metrics.descent / font_scale;
 
     glyphs.extend(
         line[start_run..end_run]
             .char_indices()
             .map(|(chr_idx, codepoint)| {
-                // KUI patch (F-713): a tab is a space, as Advanced shaping shapes it
-                // (`shape_fallback`) and the tab stops in `ShapeLine::build` assume.
-                let glyph_id = charmap.map(if codepoint == '\t' { ' ' } else { codepoint });
-                let x_advance = glyph_metrics.advance_width(glyph_id)
+                let (glyph_id, width) =
+                    basic_glyph(codepoint, &charmap, upem).unwrap_or((0, Width::Of(0)));
+                let x_advance = advances.ems(advances.width(width))
                     + attrs_list
                         .get_span(start_run + chr_idx)
                         .letter_spacing_opt
@@ -689,6 +700,20 @@ fn shape_skip_glyphs(
                 }
             }),
     );
+}
+
+/// KUI patch (`vendor/cosmic-text/KUI-PATCH.md`, F-713, F-740): the glyph Basic shaping draws for
+/// `c` in a face (its `charmap`, `upem` units per em) and its advance, as harfrust's normalizer
+/// maps it: the face's own glyph, else harfrust's stand-in (`font::stand_in`: a space character's
+/// fallback, U+2011's U+2010). `None` walks to the next face. A tab maps as a space, as Advanced
+/// shaping shapes it (`shape_fallback`) and the tab stops in `ShapeLine::build` assume.
+#[cfg(feature = "swash")]
+fn basic_glyph(c: char, charmap: &swash::Charmap<'_>, upem: u16) -> Option<(u16, Width)> {
+    let c = if c == '\t' { ' ' } else { c };
+    match charmap.map(c) {
+        0 => crate::font::stand_in(c, charmap, upem),
+        glyph => Some((glyph, Width::Of(glyph))),
+    }
 }
 
 fn override_fake_italic(
