@@ -275,7 +275,8 @@ struct Shared<T> {
     saved: AtomicU64,
     /// Flushes of this store waiting.
     flush_wanted: AtomicUsize,
-    /// The save thread last found the value held by another thread.
+    /// The save thread's last attempt found the value held by another
+    /// thread; cleared when an attempt ends.
     busy: AtomicBool,
     /// The last save's error, if it failed.
     error: Mutex<Option<SaveError>>,
@@ -688,7 +689,6 @@ impl<T: Persisted> Shared<T> {
                 self.busy.store(true, Ordering::Release);
                 return Outcome::Busy;
             };
-            self.busy.store(false, Ordering::Release);
             let mark = self.mark.load(Ordering::Acquire);
             if mark & DIRTY == 0 {
                 return Outcome::Clean;
@@ -857,7 +857,12 @@ impl<T: Persisted> Job for Shared<T> {
     }
 
     fn save(&self) -> Outcome {
-        match caught(|| self.save_once(false)) {
+        let outcome = caught(|| self.save_once(false));
+        // Cleared when an attempt ends, so "not busy" means tried and done.
+        if outcome != Some(Outcome::Busy) {
+            self.busy.store(false, Ordering::Release);
+        }
+        match outcome {
             Some(outcome) => outcome,
             // A bug (the app's own code runs under its own guard): backed
             // off as a failed write is, so the thread does not spin on it.

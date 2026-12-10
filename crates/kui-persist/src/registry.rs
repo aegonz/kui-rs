@@ -114,11 +114,15 @@ pub(crate) fn check_lock(folder: &Path) -> Result<(), SaveError> {
     if still_ours(&path, held, file.as_deref()) {
         return Ok(());
     }
-    let taken = take_lock(&path);
+    // The rare relock runs under the lock, so an open meanwhile never meets
+    // this process's own fresh lock as another instance's.
     let mut folders = folders();
     match folders.iter_mut().find(|f| f.path == folder) {
+        Some(entry) if entry.id == held => {
+            let taken = take_lock(&path);
+            install(entry, taken)
+        }
         // Locked again by another save meanwhile: its answer stands.
-        Some(entry) if entry.id == held => install(entry, taken),
         _ => Ok(()),
     }
 }
@@ -152,7 +156,9 @@ fn still_ours(path: &Path, held: Option<FileId>, file: Option<&File>) -> bool {
         // file again would collide with this process's own lock.
         Err(_) => true,
         // Another number: asked of the held file itself again before the
-        // answer is no, for a volume whose numbers are not stable.
+        // answer is no, for a volume whose numbers are not stable. (One that
+        // gives the held file its old number and the name a new one still
+        // reads as replaced; identities cannot settle that.)
         Ok(Some(now)) => file.and_then(|f| fs::file_id(f).ok().flatten()) == Some(now),
     }
 }

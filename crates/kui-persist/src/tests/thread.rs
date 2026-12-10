@@ -85,47 +85,42 @@ fn quiet_and_ceiling() {
     );
 }
 
-fn quick() -> StoreOptions {
-    StoreOptions {
-        quiet: Duration::from_millis(20),
-        ceiling: Duration::from_millis(100),
-        ..StoreOptions::default()
-    }
-}
-
 /// A writer stuck inside one store's `update` holds up neither the thread
 /// nor another store's flush: the thread never waits on a value's lock, so
-/// the other flush saves at once; the held store is saved once it is free.
+/// the other store's flush saves while the writer still holds its store;
+/// the held store's own flush saves once it is free. No clock: the writer
+/// is released only after the other flush has answered.
 #[test]
 fn a_stuck_writer_holds_up_no_other_store() {
     let dir = TempDir::new("stuck-writer");
-    let (stuck, _) = Store::<Prefs>::open(dir.path(), quick()).expect("open");
+    let (stuck, _) = open::<Prefs>(&dir);
     let other_dir = TempDir::new("stuck-writer-other");
     let (other, _) = open::<Prefs>(&other_dir);
     stuck.set(prefs("dark", 1));
     let writer = stuck.clone();
     let (entered, entered_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
     let held = thread::spawn(move || {
         writer.update(|p| {
             entered.send(()).expect("signal");
-            thread::sleep(Duration::from_millis(700));
+            release_rx.recv().expect("the release");
             p.font_size = 2;
         });
     });
     entered_rx.recv().expect("the writer started");
-    // The held store's flush keeps the thread meeting its held lock.
+    // The held store's own flush makes the thread meet its held lock.
     let flusher = stuck.clone();
-    let flushing = thread::spawn(move || flusher.flush(Duration::from_secs(10)));
-    thread::sleep(Duration::from_millis(100));
+    let flushing = thread::spawn(move || flusher.flush(Duration::from_secs(30)));
+    thread::sleep(Duration::from_millis(50));
     other.set(prefs("dusk", 17));
-    let start = Instant::now();
-    assert_eq!(other.flush(Duration::from_secs(10)), Flushed::Saved);
-    let waited = start.elapsed();
-    assert!(
-        waited < Duration::from_millis(400),
-        "another store's flush waited {waited:?} on a stuck writer"
-    );
+    let answered = other.flush(Duration::from_secs(5));
+    release.send(()).expect("release the writer");
     held.join().expect("the writer");
+    assert_eq!(
+        answered,
+        Flushed::Saved,
+        "another store's flush was held up by a stuck writer"
+    );
     assert_eq!(flushing.join().expect("the flusher"), Flushed::Saved);
     assert_eq!(saved_size(&dir), Some(2));
 }

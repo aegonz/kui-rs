@@ -161,8 +161,9 @@ fn flush_all_save_all_soon_and_the_thread_hook() {
         Flushed::TimedOut
     );
     held.join().expect("the writer");
-    // The pass the flush started finishes once the lock is free, so this
-    // flush may find it all saved already.
+    // The thread tries the store again once the lock is free (and the
+    // timed-out flush's later passes may have saved it), so this flush may
+    // find it all saved already.
     let flushed = flush_all(Duration::from_secs(10));
     assert!(
         matches!(flushed, Flushed::Saved | Flushed::Clean),

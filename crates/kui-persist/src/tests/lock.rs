@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 
-use super::{Layout, Prefs, TempDir, bytes, open, plant, prefs, save, wrote};
+use super::{Layout, Prefs, TempDir, bytes, eventually, open, plant, prefs, save, wrote};
 use crate::fs::Op;
 use crate::registry::{Lock, lock_outcome};
 use crate::shim::{Fault, Faults, Recorder};
@@ -178,8 +178,15 @@ fn a_replaced_lock_file_is_locked_again() {
     assert_eq!(layout.access(), Access::ReadOnly(ReadOnly::OtherInstance));
     drop(layout);
     drop(held);
-    assert!(wrote(&store));
+    // A child process this test binary forks meanwhile (the kill test's)
+    // shares the released lock's file description until it starts, so
+    // the lock may outlive the drop by a moment.
+    assert!(
+        eventually(|| store.save_now().is_ok()),
+        "the lock was not taken again once let go"
+    );
     assert_eq!(store.last_error(), None);
+    assert_eq!(super::saved_size(&dir), Some(17));
 }
 
 /// The lock file's identity is read before each save that writes, and
