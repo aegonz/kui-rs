@@ -12,9 +12,9 @@
 //! affixes and patterns as text, names, words), before anything is derived
 //! from them: the seam each platform fills (kui-host on macOS). The
 //! [`samples`] are the values the OS formats for a capture's goldens; the
-//! `testing` feature's [`testing`] module holds eleven captured fixtures,
-//! so what is derived from raw facts is checked against the OS's own
-//! output on any platform.
+//! `testing` feature's `testing` module holds the captured fixtures, so
+//! what is derived from raw facts is checked against the OS's own output
+//! on any platform.
 //!
 //! **std only.** The crate depends on nothing, KUI's or another's, and has
 //! no platform code, so everything here runs and is tested on any platform.

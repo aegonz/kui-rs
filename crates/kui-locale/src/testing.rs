@@ -20,14 +20,18 @@ use std::fmt::{self, Write as _};
 
 use crate::raw::{CurrencyFacts, NumberStyle, RawFacts, StyleFacts};
 
-/// The identifiers of the checked-in fixtures.
-pub const FIXTURE_IDS: [&str; 11] = [
+/// The identifiers of the checked-in fixtures: the design's eleven, then
+/// a minimum grouping of two (es_ES), a money decimal mark unlike the
+/// number's (fr_CH), a minus after the symbol (nl_NL), a day period before
+/// the time (ko_KR), a time with a dot and U+2212 (fi_FI, sv_SE), a letter
+/// inside a time (fr_CA) and a calendar that is not Gregorian (th_TH).
+pub const FIXTURE_IDS: [&str; 19] = [
     "en_US", "en_DE", "en_GB", "de_DE", "de_AT", "de_CH", "fr_FR", "en_IN", "ja_JP", "ar_EG",
-    "ru_RU",
+    "ru_RU", "es_ES", "fr_CH", "nl_NL", "ko_KR", "fi_FI", "fr_CA", "sv_SE", "th_TH",
 ];
 
 /// The checked-in fixtures' text, in [`FIXTURE_IDS`]' order.
-const TEXTS: [&str; 11] = [
+const TEXTS: [&str; 19] = [
     include_str!("../testing/en_US.facts"),
     include_str!("../testing/en_DE.facts"),
     include_str!("../testing/en_GB.facts"),
@@ -39,6 +43,14 @@ const TEXTS: [&str; 11] = [
     include_str!("../testing/ja_JP.facts"),
     include_str!("../testing/ar_EG.facts"),
     include_str!("../testing/ru_RU.facts"),
+    include_str!("../testing/es_ES.facts"),
+    include_str!("../testing/fr_CH.facts"),
+    include_str!("../testing/nl_NL.facts"),
+    include_str!("../testing/ko_KR.facts"),
+    include_str!("../testing/fi_FI.facts"),
+    include_str!("../testing/fr_CA.facts"),
+    include_str!("../testing/sv_SE.facts"),
+    include_str!("../testing/th_TH.facts"),
 ];
 
 /// The checked-in fixture of `id`, one of [`FIXTURE_IDS`].
@@ -59,7 +71,7 @@ pub fn fixture(id: &str) -> Fixture {
 /// One locale's capture.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Fixture {
-    /// The OS it was captured on (`macOS 26.1 (25B78)`).
+    /// The OS it was captured on (`macOS 27.2.0`).
     pub os: String,
     /// The locale's raw facts.
     pub raw: RawFacts,
@@ -115,6 +127,12 @@ impl Fixture {
         let mut out = String::from(HEADER);
         // An empty value is `key =`: no line ends in a space.
         let mut line = |key: &str, value: &str| {
+            // Keys are never escaped: they come from fixed names, codes and
+            // sample keys, and this keeps them so.
+            assert!(
+                (key.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+                "a fixture key of letters, digits, `.`, `_` and `-`: {key:?}"
+            );
             let _ = if value.is_empty() {
                 writeln!(out, "{key} =")
             } else {
@@ -133,6 +151,12 @@ impl Fixture {
         for (style, facts) in NumberStyle::ALL.iter().zip(&raw.styles) {
             for (field, value) in style_fields(facts) {
                 line(&format!("style.{}.{field}", style.key()), &escape(value));
+            }
+            for (field, value) in style_numbers(facts) {
+                line(
+                    &format!("style.{}.{field}", style.key()),
+                    &value.to_string(),
+                );
             }
         }
         for c in &raw.currencies {
@@ -197,9 +221,7 @@ impl Fixture {
             *value = unescape(key, &take(key)?)?;
         }
         for (key, value) in numbers_mut(raw) {
-            *value = take(key)?
-                .parse()
-                .map_err(|_| FixtureError::Value(key.to_owned()))?;
+            *value = number(key, &take(key)?)?;
         }
         let digits = unlist("digits", &take("digits")?)?;
         raw.digits = digits
@@ -209,6 +231,10 @@ impl Fixture {
             for (field, value) in style_fields_mut(facts) {
                 let key = format!("style.{}.{field}", style.key());
                 *value = unescape(&key, &take(&key)?)?;
+            }
+            for (field, value) in style_numbers_mut(facts) {
+                let key = format!("style.{}.{field}", style.key());
+                *value = number(&key, &take(&key)?)?;
             }
         }
         for (key, names) in name_lists_mut(raw) {
@@ -242,10 +268,11 @@ impl Fixture {
         }
         raw.relative_named.sort_unstable_by_key(|&(days, _)| days);
         raw.relative_numeric.sort_unstable_by_key(|&(days, _)| days);
+        // An unknown form or skeleton sorts last, by name.
         raw.patterns
-            .sort_unstable_by_key(|(form, _)| form_rank(form));
+            .sort_by(|a, b| (form_rank(&a.0), &a.0).cmp(&(form_rank(&b.0), &b.0)));
         raw.ranges
-            .sort_unstable_by_key(|(skeleton, _)| skeleton_rank(skeleton));
+            .sort_by(|a, b| (skeleton_rank(&a.0), &a.0).cmp(&(skeleton_rank(&b.0), &b.0)));
         fixture.goldens = goldens;
         fixture.probes = probes;
         Ok(fixture)
@@ -272,8 +299,21 @@ fn skeleton_rank(skeleton: &str) -> usize {
 }
 
 fn days_of(key: &str, days: &str) -> Result<i8, FixtureError> {
+    let digits = days.strip_prefix('-').unwrap_or(days);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(FixtureError::Value(key.to_owned()));
+    }
     days.parse()
         .map_err(|_| FixtureError::Value(key.to_owned()))
+}
+
+/// A small count, in ASCII digits only (no sign).
+fn number(key: &str, text: &str) -> Result<u8, FixtureError> {
+    let bad = || FixtureError::Value(key.to_owned());
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    text.parse().map_err(|_| bad())
 }
 
 fn currency(key: &str, code: &str, value: &str) -> Result<CurrencyFacts, FixtureError> {
@@ -290,7 +330,7 @@ fn currency(key: &str, code: &str, value: &str) -> Result<CurrencyFacts, Fixture
         code: code.to_owned(),
         symbol: unescape(key, symbol)?,
         name: unescape(key, name)?,
-        digits: digits.parse().map_err(|_| bad())?,
+        digits: number(key, digits)?,
         common: match common {
             "common" => true,
             "rare" => false,
@@ -354,20 +394,16 @@ fn scalars_mut(raw: &mut RawFacts) -> [(&'static str, &mut String); 14] {
 }
 
 /// The facts held as one small number each, by key.
-fn numbers(raw: &RawFacts) -> [(&'static str, u8); 5] {
+fn numbers(raw: &RawFacts) -> [(&'static str, u8); 3] {
     [
-        ("grouping_size", raw.grouping_size),
-        ("secondary_grouping_size", raw.secondary_grouping_size),
         ("minimum_grouping_digits", raw.minimum_grouping_digits),
         ("first_weekday", raw.first_weekday),
         ("min_days_in_first_week", raw.min_days_in_first_week),
     ]
 }
 
-fn numbers_mut(raw: &mut RawFacts) -> [(&'static str, &mut u8); 5] {
+fn numbers_mut(raw: &mut RawFacts) -> [(&'static str, &mut u8); 3] {
     [
-        ("grouping_size", &mut raw.grouping_size),
-        ("secondary_grouping_size", &mut raw.secondary_grouping_size),
         ("minimum_grouping_digits", &mut raw.minimum_grouping_digits),
         ("first_weekday", &mut raw.first_weekday),
         ("min_days_in_first_week", &mut raw.min_days_in_first_week),
@@ -393,6 +429,20 @@ fn style_fields_mut(s: &mut StyleFacts) -> [(&'static str, &mut String); 6] {
         ("negative_suffix", &mut s.negative_suffix),
         ("positive_format", &mut s.positive_format),
         ("negative_format", &mut s.negative_format),
+    ]
+}
+
+fn style_numbers(s: &StyleFacts) -> [(&'static str, u8); 2] {
+    [
+        ("grouping_size", s.grouping_size),
+        ("secondary_grouping_size", s.secondary_grouping_size),
+    ]
+}
+
+fn style_numbers_mut(s: &mut StyleFacts) -> [(&'static str, &mut u8); 2] {
+    [
+        ("grouping_size", &mut s.grouping_size),
+        ("secondary_grouping_size", &mut s.secondary_grouping_size),
     ]
 }
 
@@ -454,13 +504,20 @@ fn always_escaped(c: char) -> bool {
         || matches!(
             c,
             '\u{ad}'
+                | '\u{34f}'
+                | '\u{600}'..='\u{605}'
                 | '\u{61c}'
-                | '\u{180e}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{202a}'..='\u{202e}'
                 | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{206f}'
+                | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
         )
 }
 
@@ -504,7 +561,11 @@ fn unescape(key: &str, value: &str) -> Result<String, FixtureError> {
         out.push_str(&rest[..at]);
         let tail = rest[at..].strip_prefix("\\u{").ok_or_else(bad)?;
         let end = tail.find('}').ok_or_else(bad)?;
-        let code = u32::from_str_radix(&tail[..end], 16).map_err(|_| bad())?;
+        let hex = &tail[..end];
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad());
+        }
+        let code = u32::from_str_radix(hex, 16).map_err(|_| bad())?;
         out.push(char::from_u32(code).ok_or_else(bad)?);
         rest = &tail[end + 1..];
     }
@@ -526,8 +587,6 @@ mod tests {
             grouping: "\u{202f}".to_owned(),
             currency_decimal: ",".to_owned(),
             currency_grouping: ".".to_owned(),
-            grouping_size: 3,
-            secondary_grouping_size: 2,
             minimum_grouping_digits: 2,
             digits: std::array::from_fn(|i| char::from_u32(0x660 + i as u32).unwrap().to_string()),
             minus: "\u{200e}-".to_owned(),
@@ -547,6 +606,8 @@ mod tests {
             negative_suffix: "\u{a0}¤ ".to_owned(),
             positive_format: "#,##0.00\u{a0}¤".to_owned(),
             negative_format: "back\\slash|pipe = eq".to_owned(),
+            grouping_size: 3,
+            secondary_grouping_size: 2,
         };
         raw.currencies = vec![
             CurrencyFacts {
@@ -604,6 +665,7 @@ mod tests {
         assert!(text.contains("weekdays.standalone.narrow = S|\\u{20}\n"));
         assert!(text.contains("eras.long = Before\\u{7c}Christ|\\u{5c}\n"));
         assert!(text.contains("style.currency.positive_prefix =\n"));
+        assert!(text.contains("style.currency.secondary_grouping_size = 2\n"));
         assert!(
             text.lines().all(|l| !l.ends_with(' ')),
             "no line ends in a space"
@@ -636,6 +698,15 @@ mod tests {
         assert_eq!(
             Fixture::parse(&text.replace("|common|oo", "|often|oo")),
             Err(FixtureError::Value("currency.CHF".to_owned()))
+        );
+        // Strict where `str::parse` is not: no sign in a hex escape or a count.
+        assert_eq!(
+            Fixture::parse(&text.replace("minus = \\u{200e}-", "minus = \\u{+200e}-")),
+            Err(FixtureError::Value("minus".to_owned()))
+        );
+        assert_eq!(
+            Fixture::parse(&text.replace("first_weekday = 2", "first_weekday = +2")),
+            Err(FixtureError::Value("first_weekday".to_owned()))
         );
     }
 
@@ -685,13 +756,12 @@ mod tests {
                 assert!(!style.positive_format.is_empty(), "{id}");
             }
             let dates = samples::DATE_STYLES.len() + samples::TEMPLATES.len();
-            let money = (samples::MONEY_CODES.len()
-                + usize::from(!samples::MONEY_CODES.contains(&raw.currency.as_str())))
-                * samples::MONEY.len();
+            // Money and accounting in each code and the locale's own.
+            let codes = samples::MONEY_CODES.len()
+                + usize::from(!samples::MONEY_CODES.contains(&raw.currency.as_str()));
             let want = samples::NUMBERS.len()
                 + samples::PERCENTS.len()
-                + money
-                + samples::MONEY.len()
+                + 2 * codes * samples::MONEY.len()
                 + dates * samples::DATES.len();
             assert_eq!(f.goldens.len(), want, "{id}");
             assert!(f.goldens.values().all(|v| !v.is_empty()), "{id}");

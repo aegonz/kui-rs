@@ -1,9 +1,11 @@
-//! A locale's facts read from macOS (roadmap 1.9): [`read_raw`] fills
-//! kui-locale's [`RawFacts`] from Foundation's formatters with nothing
-//! derived, [`read_goldens`] has the OS format kui-locale's sample set, and
-//! [`read_probes`] asks the OS the questions the capture answers once
-//! (whether the affix getters return the currency's `¤` slot, the sign of a
-//! rounded zero, whether a decimal number formats exactly).
+//! A locale's facts read from macOS's formatters (roadmap 1.9).
+//!
+//! [`read_raw`] fills kui-locale's [`RawFacts`] from Foundation's
+//! formatters with nothing derived, [`read_goldens`] has the OS format
+//! kui-locale's sample set, and [`read_probes`] asks the OS the questions
+//! the capture answers once (whether the affix getters return the
+//! currency's `¤` slot, the sign of a rounded zero, whether a decimal
+//! number formats exactly).
 //!
 //! Each call is blocking and makes its formatters on the calling thread,
 //! inside an autorelease pool, and uses them there only: a reader thread or
@@ -50,13 +52,15 @@ pub fn read_goldens(id: Option<&str>) -> Vec<(String, String)> {
 ///   affixes read with the locale's own symbol, beside the raw facts' `¤`
 ///   reads: whether the getters return the symbol's slot.
 /// - `rounded_zero.decimal`, `rounded_zero.currency`: -0.001 at two
-///   decimals (the currency's own): the OS's sign on a rounded zero.
+///   decimals: the OS's sign on a rounded zero.
 /// - `rounding_mode`: the number formatter's default rounding mode.
-/// - `double.<v>`, `decimal_number.<v>`: 2.675, 2.665, 1.115 and
-///   12345678901234567.89 at two decimals, half-even, from a double and from
-///   a decimal number: whether the OS rounds a double's shortest decimal
-///   form or its binary value (2.675 and 2.665 tell them apart), and whether
-///   a decimal number formats exactly past a double's 17 digits.
+/// - `rounding_increments`: the currencies the OS gives a rounding
+///   increment (`CHF:0.05`), space-separated; KUI keeps none.
+/// - `double.<v>`, `decimal_number.<v>`: values at two decimals, half-even,
+///   from a double and from a decimal number: whether the OS rounds a
+///   double's decimal form or its binary value (2.675 and 2.665 tell them
+///   apart), and whether a decimal number keeps and rounds digits past a
+///   double's 17 (a tie at 19 digits, and a value a hair above a tie).
 /// - `template_api.<t>`: `dateFormatFromTemplate:options:locale:`'s pattern
 ///   for each template, beside the raw facts' formatter-chosen ones.
 /// - `relative.middle.<n>`: the named relative days in the middle of a
@@ -66,11 +70,15 @@ pub fn read_probes(id: Option<&str>) -> Vec<(String, String)> {
     autoreleasepool(|_| Reader::new(id).probes())
 }
 
-/// The OS's name and version (`macOS Version 26.1 (Build 25B78)`).
+/// The OS's name and version, from its numbers (`macOS 27.2.0`), never
+/// from the localized version string.
 #[must_use]
 pub fn os_version() -> String {
-    let version = NSProcessInfo::processInfo().operatingSystemVersionString();
-    format!("macOS {version}")
+    let v = NSProcessInfo::processInfo().operatingSystemVersion();
+    format!(
+        "macOS {}.{}.{}",
+        v.majorVersion, v.minorVersion, v.patchVersion
+    )
 }
 
 /// One locale's formatters' common parts: the locale, the Gregorian
@@ -140,8 +148,6 @@ impl Reader {
             grouping: decimal.groupingSeparator().to_string(),
             currency_decimal: currency.currencyDecimalSeparator().to_string(),
             currency_grouping: currency.currencyGroupingSeparator().to_string(),
-            grouping_size: small(decimal.groupingSize()),
-            secondary_grouping_size: small(decimal.secondaryGroupingSize()),
             minimum_grouping_digits: small(decimal.minimumGroupingDigits().max(0).cast_unsigned()),
             digits: std::array::from_fn(|digit| {
                 let number = NSNumber::new_u64(digit as u64);
@@ -300,6 +306,8 @@ impl Reader {
                 ));
             }
         }
+        // A locale with no region has no currency of its own: the listed
+        // codes only.
         let own = self
             .locale
             .currencyCode()
@@ -308,19 +316,24 @@ impl Reader {
         if !own.is_empty() && !codes.contains(&own.as_str()) {
             codes.push(&own);
         }
-        for code in codes {
-            let f = self.numbers(NumberStyle::Currency);
-            f.setCurrencyCode(Some(&NSString::from_str(code)));
-            let digits = currency_digits(code).unwrap_or_else(|| small(f.maximumFractionDigits()));
-            for (i, &value) in samples::MONEY.iter().enumerate() {
-                out.push((format!("money.{code}.{i}"), format_fixed(&f, value, digits)));
+        for style in [NumberStyle::Currency, NumberStyle::Accounting] {
+            let name = if style == NumberStyle::Currency {
+                "money"
+            } else {
+                "accounting"
+            };
+            for code in &codes {
+                let f = self.numbers(style);
+                f.setCurrencyCode(Some(&NSString::from_str(code)));
+                let digits =
+                    currency_digits(code).unwrap_or_else(|| small(f.maximumFractionDigits()));
+                for (i, &value) in samples::MONEY.iter().enumerate() {
+                    out.push((
+                        format!("{name}.{code}.{i}"),
+                        format_fixed(&f, value, digits),
+                    ));
+                }
             }
-        }
-        let f = self.numbers(NumberStyle::Accounting);
-        f.setCurrencyCode(Some(&NSString::from_str(&own)));
-        let digits = currency_digits(&own).unwrap_or_else(|| small(f.maximumFractionDigits()));
-        for (i, &value) in samples::MONEY.iter().enumerate() {
-            out.push((format!("accounting.{i}"), format_fixed(&f, value, digits)));
         }
         for &(form, date_form, time_form) in &samples::DATE_STYLES {
             let f = self.dates();
@@ -365,7 +378,21 @@ impl Reader {
             "rounding_mode".to_owned(),
             fresh.roundingMode().0.to_string(),
         ));
-        for text in ["2.675", "2.665", "1.115", "12345678901234567.89"] {
+        let increments: Vec<String> = (NSLocale::ISOCurrencyCodes().iter())
+            .filter_map(|code| {
+                let (_, increment) = currency_info(&code.to_string())?;
+                (increment != 0.0).then(|| format!("{code}:{increment}"))
+            })
+            .collect();
+        out.push(("rounding_increments".to_owned(), increments.join(" ")));
+        for text in [
+            "2.675",
+            "2.665",
+            "1.115",
+            "12345678901234567.89",
+            "1234567890123456789.125",
+            "0.12500000000000000001",
+        ] {
             decimal.setMinimumFractionDigits(2);
             decimal.setMaximumFractionDigits(2);
             decimal.setRoundingMode(NSNumberFormatterRoundingMode::RoundHalfEven);
@@ -399,7 +426,8 @@ impl Reader {
     }
 }
 
-/// A number style's affixes and patterns as the formatter has them now.
+/// A number style's affixes, grouping sizes and patterns as the formatter
+/// has them now.
 fn style_facts(f: &NSNumberFormatter) -> StyleFacts {
     StyleFacts {
         positive_prefix: f.positivePrefix().to_string(),
@@ -408,6 +436,8 @@ fn style_facts(f: &NSNumberFormatter) -> StyleFacts {
         negative_suffix: f.negativeSuffix().to_string(),
         positive_format: f.positiveFormat().to_string(),
         negative_format: f.negativeFormat().to_string(),
+        grouping_size: small(f.groupingSize()),
+        secondary_grouping_size: small(f.secondaryGroupingSize()),
     }
 }
 
@@ -459,6 +489,13 @@ const fn date_style(style: Style) -> NSDateFormatterStyle {
 /// A currency's default decimals by the OS's (CLDR's) data, `None` for a
 /// code it does not know.
 fn currency_digits(code: &str) -> Option<u8> {
+    currency_info(code).map(|(digits, _)| digits)
+}
+
+/// A currency's default decimals and rounding increment by the OS's data.
+/// The increment is 0 for every code on macOS 27.2; the capture's
+/// `rounding_increments` probe lists any that is not.
+fn currency_info(code: &str) -> Option<(u8, f64)> {
     let code = CFString::from_str(code);
     let mut digits = 0_i32;
     let mut increment = 0.0_f64;
@@ -471,7 +508,7 @@ fn currency_digits(code: &str) -> Option<u8> {
             &raw mut increment,
         )
     };
-    known.then(|| u8::try_from(digits).unwrap_or(0))
+    known.then(|| (u8::try_from(digits).unwrap_or(0), increment))
 }
 
 /// A count the OS gives as a word, held in a byte (they are below 10).
@@ -494,7 +531,10 @@ mod tests {
     fn known_locales_read_their_facts() {
         let us = read_raw(Some("en_US"));
         assert_eq!((us.decimal.as_str(), us.grouping.as_str()), (".", ","));
-        assert_eq!((us.grouping_size, us.currency.as_str()), (3, "USD"));
+        assert_eq!(
+            (us.styles[0].grouping_size, us.currency.as_str()),
+            (3, "USD")
+        );
         assert_eq!(us.months[0], "January");
         assert_eq!(us.first_weekday, 1, "Sunday");
         let jpy = us.currencies.iter().find(|c| c.code == "JPY").expect("JPY");
@@ -514,8 +554,23 @@ mod tests {
         let de = read_raw(Some("de_DE"));
         assert_eq!((de.decimal.as_str(), de.grouping.as_str()), (",", "."));
         assert_eq!((de.currency.as_str(), de.first_weekday), ("EUR", 2));
+        // Grouping sizes are each style's own: en_IN's money is in lakhs.
         let india = read_raw(Some("en_IN"));
-        assert_eq!((india.grouping_size, india.secondary_grouping_size), (3, 2));
+        let sizes = |s: &StyleFacts| (s.grouping_size, s.secondary_grouping_size);
+        assert_eq!(
+            (sizes(&india.styles[0]), sizes(&india.styles[2])),
+            ((3, 2), (3, 2))
+        );
+        // A calendar that is not Gregorian is named, and not used.
+        let thai = read_raw(Some("th_TH"));
+        assert_eq!(thai.calendar, "buddhist");
+        let thai_dates: std::collections::BTreeMap<_, _> =
+            read_goldens(Some("th_TH")).into_iter().collect();
+        assert!(
+            thai_dates["tpl.y.0"].contains("2026"),
+            "{}",
+            thai_dates["tpl.y.0"]
+        );
 
         let goldens: std::collections::BTreeMap<_, _> =
             read_goldens(Some("de_DE")).into_iter().collect();
@@ -531,31 +586,34 @@ mod tests {
         assert_eq!(goldens["date.short.2"], "09.03.26");
     }
 
-    /// Each checked-in fixture is what this OS reads now, when this OS is
-    /// the one that captured it: a stale or hand-edited fixture fails. On
-    /// another OS version the fixture is history, and the test says so.
+    /// Each checked-in fixture against what this OS reads now. On the OS
+    /// version that captured it, any difference fails: a stale or
+    /// hand-edited fixture. On another version the differences are drift,
+    /// printed by fixture (`cargo test -- --nocapture` shows them; the
+    /// `locale_capture` example and a diff are the full report).
     #[test]
     fn the_fixtures_are_this_os_read_again() {
         use kui_locale::testing::{FIXTURE_IDS, Fixture, fixture};
         let os = os_version();
         for id in FIXTURE_IDS {
             let was = fixture(id);
-            if was.os != os {
-                eprintln!("{id}: captured on {}, not {os}: not compared", was.os);
-                continue;
-            }
+            let same_os = was.os == os;
             let now = Fixture {
-                os: os.clone(),
+                os: was.os.clone(),
                 raw: read_raw(Some(id)),
                 goldens: read_goldens(Some(id)).into_iter().collect(),
                 probes: read_probes(Some(id)).into_iter().collect(),
             };
             let (was, now) = (was.to_text(), now.to_text());
-            let first: Vec<_> = (was.lines().zip(now.lines()))
+            let differ: Vec<_> = (was.lines().zip(now.lines()))
                 .filter(|(a, b)| a != b)
-                .take(3)
                 .collect();
-            assert!(was == now, "{id}: the fixture says, the OS says: {first:?}");
+            if same_os {
+                let first = &differ[..differ.len().min(3)];
+                assert!(was == now, "{id}: the fixture says, the OS says: {first:?}");
+            } else if was != now {
+                println!("{id}: {} lines drift on {os}", differ.len().max(1));
+            }
         }
     }
 }

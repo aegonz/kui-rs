@@ -42,9 +42,11 @@ impl NumberStyle {
     }
 }
 
-/// One number style's affixes and patterns, as the OS gives them. The
-/// money styles' are read with the currency symbol set to `¤`, so one read
-/// serves every currency: the symbol's place is that `¤`.
+/// One number style's affixes, grouping and patterns, as the OS gives them.
+/// The money styles' are read with the currency symbol set to `¤`, so one
+/// read serves every currency: the symbol's place is that `¤`. The grouping
+/// sizes are the style's own: en_IN groups money in lakhs (`₹10,00,000.00`)
+/// and accounting in thousands (`₹1,000,000.00`).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct StyleFacts {
     /// Before a positive number.
@@ -59,6 +61,11 @@ pub struct StyleFacts {
     pub positive_format: String,
     /// The negative pattern.
     pub negative_format: String,
+    /// Digits in the group next to the decimal mark (3).
+    pub grouping_size: u8,
+    /// Digits in each further group (2 in Indian grouping), 0 for the same
+    /// as the first.
+    pub secondary_grouping_size: u8,
 }
 
 /// One currency, as a locale names and writes it.
@@ -102,13 +109,9 @@ pub struct RawFacts {
     pub currency_decimal: String,
     /// The money styles' grouping mark.
     pub currency_grouping: String,
-    /// Digits in the group next to the decimal mark (3).
-    pub grouping_size: u8,
-    /// Digits in each further group (2 in Indian grouping), 0 for the same
-    /// as the first.
-    pub secondary_grouping_size: u8,
     /// The fewest digits in front of the first group for grouping to apply
-    /// (2 writes 1234 ungrouped and 12,345 grouped).
+    /// (2 writes 1234 ungrouped and 12,345 grouped); 0 when the OS gives
+    /// none, which groups like 1.
     pub minimum_grouping_digits: u8,
     /// The digits 0 to 9 as the locale writes them, one formatted number
     /// each.
@@ -119,7 +122,8 @@ pub struct RawFacts {
     pub plus: String,
     /// The percent sign.
     pub percent: String,
-    /// Each style's affixes, in [`NumberStyle::ALL`]'s order.
+    /// Each style's affixes, grouping sizes and patterns, in
+    /// [`NumberStyle::ALL`]'s order.
     pub styles: [StyleFacts; 4],
     /// The locale's own currency (`EUR`).
     pub currency: String,
