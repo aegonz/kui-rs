@@ -6,10 +6,12 @@
 //! merge at every push, and the waker a full non-blocking push leaves),
 //! the latest map, the row table (a slot assigned while its row is
 //! written, two writers beside the UI thread and the worker, the worker's
-//! wait and a write waking it, a removal racing the worker's take, a free
-//! racing it, the drain's carry racing a writer, a drain that finds
-//! the lock held, an insert between two pages of an extend, an extend the
-//! close meets, two extends at once, an extend whose chunks another
+//! wait and a write waking it, a removal racing the worker's take, a reuse
+//! racing it, a worker's free racing the slot's move, the drain's carry
+//! racing a writer, a drain beside a writer with no lock, the shown cells'
+//! hand-off alone, a move beside writes to both keys, a spent drain
+//! between writes, an insert between two pages of an extend, an extend
+//! the close meets, two extends at once, an extend whose chunks another
 //! extend's growth used, the close meeting its top-up, and an assign
 //! beside a paging writer), a later window's subscription to a cell made
 //! for several (the pairing per cell shape, and the slots' reuse across a
@@ -1405,11 +1407,10 @@ fn the_carry_racing_a_writer_keeps_the_newest_and_its_wake() {
 
 /// A row (its value, and whether a write of it yields) whose `==` yields
 /// to the scheduler when both rows say so. A write to a shown key compares
-/// its row with itself inside the shown slots' lock (a hook in the loom
-/// build), so loom runs another thread while that write holds the lock the
-/// drain tries; with no loom operation inside the lock it never would, and
-/// a `try_lock` would never miss. The writer's compare with the old row,
-/// under the table's lock, does not yield (only the new row says so), which
+/// its row with itself between its copy and its swap (a hook in the loom
+/// build's publish), so loom runs another thread while that write is
+/// paused inside its copy. The writer's compare with the old row, under
+/// the table's lock, does not yield (only the new row says so), which
 /// keeps the model small. Rows compare by value.
 #[derive(Clone, Copy, Debug)]
 struct Yielding(u32, bool);
@@ -1423,20 +1424,23 @@ impl PartialEq for Yielding {
     }
 }
 
-/// A drain that finds the lock held. A writer writes a shown row twice
-/// while the UI thread drains twice, each time the table is reported;
-/// a drain that meets the writer's hold of the shown slots' lock applies
-/// nothing and marks the table again. Once the writer is done, the slot
-/// shows the last row or the table's bit is set, and a last drain ends on
-/// the last row. The second write yields inside that hold, so some
-/// interleaving's drain does find the lock held.
+/// A drain beside a writer, with no lock between them. A writer writes a
+/// shown row twice (the second pauses inside its copy) while the UI thread
+/// drains twice, each time the table is reported. Once the writer is done,
+/// the slot shows the last row or the table's bit is set (no wake lost),
+/// and a last drain ends on the last row. Positive controls: some
+/// interleaving's drain applies the first row between the two writes, and
+/// some drain finds the slot's bit with no fresh row (an earlier drain took
+/// the row the bit was set for, and a newer one).
 #[test]
-fn a_drain_that_finds_the_lock_held_keeps_its_wake() {
-    // Positive control: some interleaving's drain does find the lock held
-    // (it applies nothing and reports one slot left).
-    let misses = std::sync::Arc::new(AtomicUsize::new(0));
-    let counter = std::sync::Arc::clone(&misses);
-    model_counted("row table try drain", move || {
+fn a_drain_beside_a_writer_never_loses_the_newest_row() {
+    let between = std::sync::Arc::new(AtomicUsize::new(0));
+    let stale_bits = std::sync::Arc::new(AtomicUsize::new(0));
+    let (between_seen, stale_seen) = (
+        std::sync::Arc::clone(&between),
+        std::sync::Arc::clone(&stale_bits),
+    );
+    model_counted("row table drain beside a writer", move || {
         let (changes, _) = counted_changes();
         let RowTable {
             tx,
@@ -1457,8 +1461,16 @@ fn a_drain_that_finds_the_lock_held_keeps_its_wake() {
         for _ in 0..2 {
             if changes.take(|_| {}) {
                 let drained = feed.drain(Budget::UNLIMITED, |_, row| shown = row.0);
-                if drained.applied == 0 && drained.left == 1 {
-                    counter.fetch_add(1, Ordering::Relaxed);
+                if drained.applied == 1 && shown == 1 {
+                    between_seen.fetch_add(1, Ordering::Relaxed);
+                }
+                if drained
+                    == (inbox::Drained {
+                        applied: 0,
+                        left: 0,
+                    })
+                {
+                    stale_seen.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -1471,9 +1483,133 @@ fn a_drain_that_finds_the_lock_held_keeps_its_wake() {
         assert_eq!(shown, 2);
     });
     assert!(
-        misses.load(Ordering::Relaxed) > 0,
-        "no interleaving found the lock held"
+        between.load(Ordering::Relaxed) > 0,
+        "no interleaving drained between the writes"
     );
+    assert!(
+        stale_bits.load(Ordering::Relaxed) > 0,
+        "no interleaving found a bit with no fresh row"
+    );
+}
+
+/// The shown slots' cells alone: one thread publishes four rows to a slot
+/// while another takes it three times, so a cell the drain read comes
+/// back to the writer and is written again (it takes four publishes and
+/// two takes). loom reports a write that overlaps a read with no
+/// happens-before edge, which is what the swaps' orderings give; the rows
+/// the drain takes only grow, and it ends on the last.
+#[test]
+fn the_shown_cells_pass_between_writer_and_drain_with_one_owner() {
+    loom::model(|| {
+        let (mut writer, mut reader) = cells::row_table::shown_ends(1);
+        let publisher = thread::spawn(move || {
+            for row in 1..=4 {
+                writer.publish(0, row);
+            }
+        });
+        let mut last = 0;
+        for _ in 0..3 {
+            if let Some(row) = reader.take(0) {
+                assert!(row > last, "took {row} after {last}");
+                last = row;
+            }
+        }
+        publisher.join().expect("publisher");
+        if let Some(row) = reader.take(0) {
+            last = row;
+        }
+        assert_eq!(last, 4);
+    });
+}
+
+/// An assign that moves a slot from one key to another while a writer
+/// writes both. The UI thread shows key A in slot 0, drains if reported,
+/// moves the slot to key B, and drains again if reported. No drain after
+/// the move applies a row of A's (the move publishes B's row as the
+/// slot's newest, so a row of A's still pending is never read), and the
+/// slot ends on B's last row.
+#[test]
+fn an_assign_then_a_write_then_a_drain_never_shows_the_old_key() {
+    model_counted("row table move beside writes", || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            worker: _worker,
+        } = RowTable::<u32>::new(&changes, Capacity::new(2, 2), 1);
+        let a = tx.insert(10).expect("room");
+        let b = tx.insert(20).expect("room");
+        let mut shown = u32::MAX;
+        slots
+            .assign(&[(0, a)], |_, row| shown = *row)
+            .expect("known");
+        let writer = thread::spawn(move || {
+            tx.upsert(a, 11).expect("open");
+            tx.upsert(b, 21).expect("open");
+            tx
+        });
+        if changes.take(|_| {}) {
+            feed.drain(Budget::UNLIMITED, |_, row| shown = *row);
+        }
+        slots
+            .assign(&[(0, b)], |_, row| shown = *row)
+            .expect("known");
+        assert!(shown >= 20, "the move applied {shown}");
+        if changes.take(|_| {}) {
+            feed.drain(Budget::UNLIMITED, |_, row| shown = *row);
+            assert!(shown >= 20, "a drain after the move applied {shown}");
+        }
+        let _tx = writer.join().expect("writer");
+        assert!(
+            shown == 21 || changes.take(|_| {}),
+            "the slot shows {shown} with no wake to follow"
+        );
+        feed.drain(Budget::UNLIMITED, |_, row| shown = *row);
+        assert!(shown >= 20, "a last drain applied {shown}");
+        assert_eq!(shown, 21);
+    });
+}
+
+/// A drain with a spent budget between two writes. A writer writes a
+/// shown row twice more while the UI thread drains in full once, then
+/// with no budget, each after taking the table's bit: a spent drain still
+/// clears the first-mark flag a write may have set during the full drain
+/// (or carries the slot and marks the table), so the last write is never
+/// left with the flag set and no mark to come.
+#[test]
+fn a_spent_drain_between_writes_keeps_the_last_wake() {
+    model_counted("row table spent drain", || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            worker: _worker,
+        } = RowTable::<u32>::new(&changes, Capacity::new(1, 1), 1);
+        let key = tx.insert(0).expect("room");
+        let mut shown = u32::MAX;
+        slots
+            .assign(&[(0, key)], |_, row| shown = *row)
+            .expect("known");
+        tx.upsert(key, 1).expect("open");
+        let writer = thread::spawn(move || {
+            tx.upsert(key, 2).expect("open");
+            tx.upsert(key, 3).expect("open");
+            tx
+        });
+        changes.take(|_| {});
+        feed.drain(Budget::UNLIMITED, |_, row| shown = *row);
+        changes.take(|_| {});
+        feed.drain(Budget::events(0), |_, row| shown = *row);
+        let _tx = writer.join().expect("writer");
+        assert!(
+            shown == 3 || changes.take(|_| {}),
+            "the slot shows {shown} with no wake to follow"
+        );
+        feed.drain(Budget::UNLIMITED, |_, row| shown = *row);
+        assert_eq!(shown, 3);
+    });
 }
 
 /// An insert between two pages of an extend. A writer extends a table by
