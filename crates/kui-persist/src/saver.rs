@@ -513,17 +513,25 @@ fn run(saver: &Saver) {
     loop {
         PASSES.fetch_add(1, Ordering::Relaxed);
         tried.clear();
-        let (wanted, flush_all, soon, waiting) = {
+        let (wanted, flush_all, soon, waiting, closing) = {
             let mut state = lock(&saver.state);
             state.jobs.retain(|job| job.strong_count() > 0);
             jobs.extend(state.jobs.iter().filter_map(Weak::upgrade));
-            // The opens waiting when the pass began: a store this pass saves
-            // and fails is given up for them, if they still wait then.
+            // The opens waiting when the pass began, and the stores closing
+            // then: a store this pass saves and fails is given up for them
+            // if it was closing already (no change can come after its try)
+            // and they still wait.
+            let closing: Vec<*const ()> = state
+                .closing
+                .iter()
+                .map(|job| Arc::as_ptr(job).cast())
+                .collect();
             let taken = (
                 state.requested,
                 state.flush_all,
                 state.soon,
                 state.give_up.clone(),
+                closing,
             );
             state.flush_all = false;
             state.soon = false;
@@ -575,12 +583,14 @@ fn run(saver: &Saver) {
                 Err(e) => answer.fail(e),
             }
         }
-        // A store still busy, or handed over after the pass began, was not
-        // tried by it.
+        // A store still busy, or not yet closing when the pass began (handed
+        // over, or changed after its try), was not tried for its close.
         close_done(saver, &waiting, |job| {
-            tried.iter().any(|&i| {
-                !busy.contains(&i) && std::ptr::addr_eq(Arc::as_ptr(&jobs[i]), Arc::as_ptr(job))
-            })
+            let at = Arc::as_ptr(job).cast::<()>();
+            closing.contains(&at)
+                && tried
+                    .iter()
+                    .any(|&i| !busy.contains(&i) && Arc::as_ptr(&jobs[i]).cast::<()>() == at)
         });
         if flushing {
             if mode.flush_all {
@@ -593,6 +603,9 @@ fn run(saver: &Saver) {
             done = wanted;
             let mut state = lock(&saver.state);
             state.done = done;
+            // The opens this pass served have their answer: an entry left
+            // (its store not tried) must not give up a later store's change.
+            state.give_up.retain(|&(_, asked)| asked > done);
             if mode.flush_all {
                 let pass = Pass {
                     answer: answer.flushed(),
