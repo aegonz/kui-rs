@@ -15,13 +15,13 @@
 //! the close meets, two extends at once, an extend whose chunks another
 //! extend's growth used, the close meeting its top-up, an assign beside a
 //! paging writer, single-row writes beside a bulk writer, a single-row
-//! write beside a UI end, and a bulk writer's aside for a single-row
-//! count that stays up), a later window's subscription to a cell made
-//! for several (the pairing per cell shape, and the slots' reuse across a
-//! writer, a last drop and a drain), and a window's host outbox
-//! (`src/host/outbox.rs`) as the producer of the hand-off's take: a cancel
-//! removes its request still queued or follows it, and a close racing a
-//! push answers every job once. loom runs each model under every
+//! write beside a UI end, all three at once, and a bulk writer's aside
+//! for a single-row count that stays up), a later window's subscription
+//! to a cell made for several (the pairing per cell shape, and the slots'
+//! reuse across a writer, a last drop and a drain), and a window's host
+//! outbox (`src/host/outbox.rs`) as the producer of the hand-off's take: a
+//! cancel removes its request still queued or follows it, and a close
+//! racing a push answers every job once. loom runs each model under every
 //! interleaving up to the preemption bound, including the older stores a
 //! load may read, and reports a write to a `loom::cell::UnsafeCell` that
 //! overlaps a live read with no happens-before edge, so a slot recycled
@@ -75,7 +75,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cells::Changes;
 use cells::latest::Latest;
-use cells::row_table::{CHUNK, Capacity, LOOK, NO_ROW, PAGE, RowError, RowTable};
+use cells::row_table::{AsideCounts, CHUNK, Capacity, LOOK, NO_ROW, PAGE, RowError, RowTable};
 use cells::shared::Shared;
 use inbox::{Budget, Closed, Inbox, Never, Tail, TryPushError};
 use kui_types::host::{
@@ -1251,37 +1251,55 @@ fn two_writers_leave_the_slot_and_the_worker_on_one_row() {
     });
 }
 
-/// The asides a single-row model's runs took, summed over its runs: the
-/// single-row calls that counted in, the asides that gave up, the most
-/// yields one run made standing aside, and the asides that ended at a
-/// hand-off.
+/// The asides a single-row model's runs took, over its runs: the sums of
+/// the counts, and the most yields one run made for a single-row write and
+/// for a UI end.
 #[derive(Default)]
 struct Asides {
     counted_in: AtomicUsize,
     gave_up: AtomicUsize,
-    most_yields: AtomicUsize,
+    most_single_yields: AtomicUsize,
     handed_off: AtomicUsize,
+    most_ui_yields: AtomicUsize,
+    ui_capped: AtomicUsize,
 }
 
 impl Asides {
-    fn add(&self, [counted_in, gave_up, yields, handed_off]: [usize; 4]) {
-        self.counted_in.fetch_add(counted_in, Ordering::Relaxed);
-        self.gave_up.fetch_add(gave_up, Ordering::Relaxed);
-        self.most_yields.fetch_max(yields, Ordering::Relaxed);
-        self.handed_off.fetch_add(handed_off, Ordering::Relaxed);
+    fn add(&self, counts: AsideCounts) {
+        self.counted_in
+            .fetch_add(counts.counted_in, Ordering::Relaxed);
+        self.gave_up.fetch_add(counts.gave_up, Ordering::Relaxed);
+        self.most_single_yields
+            .fetch_max(counts.single_yields, Ordering::Relaxed);
+        self.handed_off
+            .fetch_add(counts.handed_off, Ordering::Relaxed);
+        self.most_ui_yields
+            .fetch_max(counts.ui_yields, Ordering::Relaxed);
+        self.ui_capped
+            .fetch_add(counts.ui_capped, Ordering::Relaxed);
     }
 
-    fn print(&self, name: &str) -> [usize; 4] {
-        let read = [
-            self.counted_in.load(Ordering::Relaxed),
-            self.gave_up.load(Ordering::Relaxed),
-            self.most_yields.load(Ordering::Relaxed),
-            self.handed_off.load(Ordering::Relaxed),
-        ];
+    /// Print the tally; the counts come back with the most yields a run in
+    /// the yields' places.
+    fn print(&self, name: &str) -> AsideCounts {
+        let read = AsideCounts {
+            counted_in: self.counted_in.load(Ordering::Relaxed),
+            gave_up: self.gave_up.load(Ordering::Relaxed),
+            single_yields: self.most_single_yields.load(Ordering::Relaxed),
+            handed_off: self.handed_off.load(Ordering::Relaxed),
+            ui_yields: self.most_ui_yields.load(Ordering::Relaxed),
+            ui_capped: self.ui_capped.load(Ordering::Relaxed),
+        };
         eprintln!(
-            "{name}: {} single-row calls counted in, {} asides gave up, at most {} yields a \
-             run, {} asides ended at a hand-off",
-            read[0], read[1], read[2], read[3]
+            "{name}: {} single-row calls counted in, {} asides gave up, {} ended at a \
+             hand-off; at most {} yields a run for a single-row write and {} for a UI end; {} \
+             UI asides capped",
+            read.counted_in,
+            read.gave_up,
+            read.handed_off,
+            read.single_yields,
+            read.ui_yields,
+            read.ui_capped
         );
         read
     }
@@ -1373,12 +1391,12 @@ fn two_single_writers_beside_a_bulk_writer() {
             seen.add(asides);
         },
     );
-    let [_, _, yields, handed_off] = asides.print("row table two single writers");
+    let read = asides.print("row table two single writers");
     assert!(
-        yields > 0,
+        read.single_yields > 0,
         "no run's bulk holder stood aside for a single write"
     );
-    assert!(handed_off > 0, "no run's aside ended at a hand-off");
+    assert!(read.handed_off > 0, "no run's aside ended at a hand-off");
 }
 
 /// A single-row write beside a UI end: one writer upserts a key while the
@@ -1417,12 +1435,12 @@ fn a_single_writer_beside_a_ui_end() {
             seen.add(tx.asides());
         },
     );
-    let [counted_in, _, yields, _] = asides.print("row table a single writer and a UI end");
+    let read = asides.print("row table a single writer and a UI end");
     assert!(
-        yields > 0,
+        read.ui_yields > 0,
         "no run's single write stood aside for the UI end"
     );
-    assert!(counted_in > 0, "no run's single write counted in");
+    assert!(read.counted_in > 0, "no run's single write counted in");
 }
 
 /// A single-row write, a bulk writer and a UI end at once: one writer
@@ -1437,8 +1455,10 @@ fn a_single_writer_beside_a_ui_end() {
 /// the branch bound with the scaled pages too, while a real UI end
 /// waiting for a lock no writer holds runs. The capped aside's yields
 /// only read the count, so the model's orderings include every uncapped
-/// one. Positive controls: some run's writers stood aside, and some run's
-/// bulk aside ended at a hand-off.
+/// one. Positive controls: some run's writer stood aside for the UI end,
+/// some run's bulk writer for the single write, and some run's bulk aside
+/// ended at a hand-off (the tally prints how many UI asides the cap
+/// ended).
 #[test]
 fn a_single_writer_a_bulk_writer_and_a_ui_end() {
     let asides = std::sync::Arc::new(Asides::default());
@@ -1483,10 +1503,19 @@ fn a_single_writer_a_bulk_writer_and_a_ui_end() {
             seen.add(asides);
         },
     );
-    let [_, _, yields, handed_off] =
-        asides.print("row table a single writer, a bulk writer and a UI end");
-    assert!(yields > 0, "no run's writer stood aside");
-    assert!(handed_off > 0, "no run's bulk aside ended at a hand-off");
+    let read = asides.print("row table a single writer, a bulk writer and a UI end");
+    assert!(
+        read.ui_yields > 0,
+        "no run's writer stood aside for the UI end"
+    );
+    assert!(
+        read.single_yields > 0,
+        "no run's bulk writer stood aside for the single write"
+    );
+    assert!(
+        read.handed_off > 0,
+        "no run's bulk aside ended at a hand-off"
+    );
 }
 
 /// A bulk writer's aside for single-row writes is capped: with the count
@@ -1513,8 +1542,12 @@ fn a_bulk_writer_gives_up_its_aside_to_a_count_that_stays_up() {
             let pairs: Vec<(u32, u32)> = keys.iter().map(|&key| (key, 7)).collect();
             tx.upsert_all(&pairs).expect("open");
             tx.count_single(false);
-            let [_, gave_up, _, handed_off] = tx.asides();
-            assert_eq!((gave_up, handed_off), (2, 0), "one give-up a page");
+            let counts = tx.asides();
+            assert_eq!(
+                (counts.gave_up, counts.handed_off),
+                (2, 0),
+                "one give-up a page"
+            );
             for key in [keys[0], keys[PAGE - 1], keys[BULK - 1]] {
                 assert_eq!(tx.get(key), Some(7));
             }

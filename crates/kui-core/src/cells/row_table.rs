@@ -140,6 +140,26 @@ const SINGLE_ASIDE: u32 = 4_096;
 #[cfg(loom)]
 const SINGLE_ASIDE: u32 = 2;
 
+/// What a row table's asides did (the loom models, through
+/// [`RowTableTx::asides`]).
+#[cfg(all(test, loom))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AsideCounts {
+    /// The single-row calls that counted in.
+    pub(crate) counted_in: usize,
+    /// The bulk asides for a single-row write that gave up.
+    pub(crate) gave_up: usize,
+    /// The yields bulk holders made for a waiting single-row write.
+    pub(crate) single_yields: usize,
+    /// The bulk asides that ended at a hand-off.
+    pub(crate) handed_off: usize,
+    /// The yields writers made for a waiting UI end.
+    pub(crate) ui_yields: usize,
+    /// The asides for a UI end that the model's cap ended
+    /// ([`RowTableTx::cap_ui_aside`]).
+    pub(crate) ui_capped: usize,
+}
+
 /// No key, or no slot.
 pub const NO_ROW: u32 = u32::MAX;
 
@@ -842,10 +862,22 @@ struct Shared<R> {
     /// tests).
     #[cfg(test)]
     counted_in: std::sync::atomic::AtomicUsize,
-    /// The yields the lock paths made standing aside (the loom models: a
-    /// model's most in one run shows the asides end).
+    /// The yields bulk holders made standing aside for a single-row write
+    /// (the loom models: a model's most in one run shows the asides end).
     #[cfg(all(test, loom))]
     aside_yields: std::sync::atomic::AtomicUsize,
+    /// The yields writers made standing aside for a UI end (the loom
+    /// models).
+    #[cfg(all(test, loom))]
+    ui_aside_yields: std::sync::atomic::AtomicUsize,
+    /// The asides for a UI end that `ui_aside_capped` ended (the loom
+    /// models).
+    #[cfg(all(test, loom))]
+    ui_asides_capped: std::sync::atomic::AtomicUsize,
+    /// The bulk asides for a single-row write begun (their first look at a
+    /// count up; the unit tests wait on it).
+    #[cfg(all(test, not(loom)))]
+    asides_begun: std::sync::atomic::AtomicUsize,
     /// Taken dirty bits whose slot had no fresh row (a loom model's
     /// positive control).
     #[cfg(all(test, loom))]
@@ -914,8 +946,9 @@ fn held<T>(guard: LockGuard<'_, T>) -> Probed<'_, T> {
 /// One hold's walk over a writer's page or the worker's batch: it lets the
 /// lock go early while a UI end waits for it, looking every [`LOOK`] rows
 /// or keys (a hint, read relaxed), so a UI end waits for at most about
-/// [`LOOK`] of them, not a page. At least [`LOOK`] pass per hold, so the
-/// call goes on; the caller takes the lock again through
+/// [`LOOK`] of them, not a page. At least one row or key passes per hold
+/// (at least [`LOOK`] when only a waiting UI end ends it), so the call goes
+/// on; the caller takes the lock again through
 /// [`Shared::lock_bulk`], which stands aside. Nothing promised a page was one
 /// write to readers: the drain, the worker and `get` could already see
 /// another writer between two pages.
@@ -1002,29 +1035,36 @@ impl<R> Shared<R> {
             let ui = ui && !self.ui_aside_spent(&mut ui_yields);
             if ui {
                 #[cfg(all(test, loom))]
-                self.aside_yields.fetch_add(1, Ordering::Relaxed);
+                self.ui_aside_yields.fetch_add(1, Ordering::Relaxed);
                 yield_now();
-            } else if self.single_waiting.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            if self.single_waiting.load(Ordering::Acquire) == 0 {
                 break;
-            } else if *served.get_or_insert(self.single_served.load(Ordering::Acquire))
-                != self.single_served.load(Ordering::Acquire)
-            {
+            }
+            // The first look's count is the one a hand-off moves.
+            let now = self.single_served.load(Ordering::Acquire);
+            #[cfg(all(test, not(loom)))]
+            if served.is_none() {
+                self.asides_begun.fetch_add(1, Ordering::AcqRel);
+            }
+            if *served.get_or_insert(now) != now {
                 #[cfg(test)]
                 self.handed_off.fetch_add(1, Ordering::Relaxed);
                 #[cfg(all(test, not(loom)))]
                 self.handoff_yields[(u32::BITS - yields.leading_zeros()).min(15) as usize]
                     .fetch_add(1, Ordering::Relaxed);
                 break;
-            } else if yields == SINGLE_ASIDE {
+            }
+            if yields == SINGLE_ASIDE {
                 #[cfg(test)]
                 self.gave_up.fetch_add(1, Ordering::Relaxed);
                 break;
-            } else {
-                yields += 1;
-                #[cfg(all(test, loom))]
-                self.aside_yields.fetch_add(1, Ordering::Relaxed);
-                yield_now();
             }
+            yields += 1;
+            #[cfg(all(test, loom))]
+            self.aside_yields.fetch_add(1, Ordering::Relaxed);
+            yield_now();
         }
         #[cfg(all(test, not(loom)))]
         self.past_aside.fetch_add(1, Ordering::AcqRel);
@@ -1052,7 +1092,7 @@ impl<R> Shared<R> {
                 break;
             }
             #[cfg(all(test, loom))]
-            self.aside_yields.fetch_add(1, Ordering::Relaxed);
+            self.ui_aside_yields.fetch_add(1, Ordering::Relaxed);
             yield_now();
         }
         #[cfg(all(test, loom))]
@@ -1078,6 +1118,9 @@ impl<R> Shared<R> {
             return false;
         }
         *yields += 1;
+        if *yields == SINGLE_ASIDE + 1 {
+            self.ui_asides_capped.fetch_add(1, Ordering::Relaxed);
+        }
         *yields > SINGLE_ASIDE
     }
 
@@ -1240,6 +1283,12 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             counted_in: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, loom))]
             aside_yields: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, loom))]
+            ui_aside_yields: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, loom))]
+            ui_asides_capped: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, not(loom)))]
+            asides_begun: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, loom))]
             stale_bits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, loom))]
@@ -1654,17 +1703,18 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         self.shared.ui_aside_capped.store(true, Ordering::Relaxed);
     }
 
-    /// The single-row calls that counted in, the asides that gave up, the
-    /// yields the lock paths made standing aside, and the asides that ended
-    /// at a hand-off (the loom models).
+    /// What the lock paths' asides did so far (the loom models).
     #[cfg(all(test, loom))]
-    pub(crate) fn asides(&self) -> [usize; 4] {
-        [
-            self.shared.counted_in.load(Ordering::Relaxed),
-            self.shared.gave_up.load(Ordering::Relaxed),
-            self.shared.aside_yields.load(Ordering::Relaxed),
-            self.shared.handed_off.load(Ordering::Relaxed),
-        ]
+    pub(crate) fn asides(&self) -> AsideCounts {
+        let shared = &self.shared;
+        AsideCounts {
+            counted_in: shared.counted_in.load(Ordering::Relaxed),
+            gave_up: shared.gave_up.load(Ordering::Relaxed),
+            single_yields: shared.aside_yields.load(Ordering::Relaxed),
+            handed_off: shared.handed_off.load(Ordering::Relaxed),
+            ui_yields: shared.ui_aside_yields.load(Ordering::Relaxed),
+            ui_capped: shared.ui_asides_capped.load(Ordering::Relaxed),
+        }
     }
 
     /// Rows an extend handed out after the close.
@@ -3962,7 +4012,6 @@ mod tests {
     /// The yields of the asides that ended at a hand-off, by powers of two
     /// (`[0]` none, `[1]` one, `[2]` 2-3, ...), printed with the last
     /// bucket's top: the measurements set [`SINGLE_ASIDE`] from its tail.
-    #[cfg(not(loom))]
     fn handoff_yields<R: Copy + PartialEq + Send + 'static>(tx: &RowTableTx<R>) -> String {
         let counts: Vec<usize> = tx
             .shared
@@ -4023,6 +4072,90 @@ mod tests {
         let handed_off = tx.shared.handed_off.load(Ordering::Relaxed);
         assert_eq!(taken, ROWS as usize);
         assert!(handed_off >= 1, "no aside ended at a hand-off");
+    }
+
+    /// A bulk holder's aside ends at a counted single-row call's hand-off
+    /// only once that call holds the lock, not when it counts in: with the
+    /// count held up by hand, an extend stands aside; the test holds the
+    /// table's lock and starts an `upsert`, which counts in and blocks. No
+    /// hand-off shows while the test holds the lock; once it lets go, the
+    /// upsert's hand-off ends the aside. A trial whose aside gave up before
+    /// the upsert got the lock (its yields can run out in a few hundred
+    /// microseconds) shows no hand-off and runs again (20 at most; one must
+    /// show it). The check while the test holds the lock is a 20 µs sample:
+    /// a hand-off at the count-in that the extend's thread, off its core,
+    /// sees only later passes that trial.
+    #[test]
+    fn a_hand_off_waits_for_the_counted_call_to_hold_the_lock() {
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !done() {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(10),
+                    "{what} took 10 s"
+                );
+                std::hint::spin_loop();
+            }
+        };
+        let mut handed = 0;
+        for _ in 0..20 {
+            let (changes, _) = counted();
+            let RowTable {
+                tx,
+                feed: _feed,
+                worker: _worker,
+                ..
+            } = table(&changes, PAGE as u32 + 1, 2);
+            let single = tx.insert((0, 0)).unwrap();
+            tx.shared.single_waiting.fetch_add(1, Ordering::Release);
+            let held = tx.shared.lock_now();
+            // Started first, so its spawn falls outside the aside's few
+            // hundred microseconds of yields.
+            let go = Arc::new(AtomicBool::new(false));
+            let writer = {
+                let (tx, go) = (tx.clone(), Arc::clone(&go));
+                std::thread::spawn(move || {
+                    while !go.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                    tx.upsert(single, (0, 1)).unwrap();
+                })
+            };
+            let loader = {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let rows: Vec<Row> = (0..PAGE as u32).map(|k| (k, 1)).collect();
+                    tx.extend(&rows, &mut Vec::new()).unwrap();
+                })
+            };
+            wait_for("the extend's aside", &|| {
+                tx.shared.asides_begun.load(Ordering::Acquire) > 0
+            });
+            go.store(true, Ordering::Release);
+            wait_for("the upsert's count-in", &|| {
+                tx.shared.counted_in.load(Ordering::Relaxed) > 0
+            });
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_micros(20) {
+                assert_eq!(
+                    tx.shared.handed_off.load(Ordering::Relaxed),
+                    0,
+                    "a hand-off before the counted call held the lock"
+                );
+            }
+            drop(held);
+            writer.join().unwrap();
+            tx.shared.single_waiting.fetch_sub(1, Ordering::Release);
+            loader.join().unwrap();
+            handed += tx.shared.handed_off.load(Ordering::Relaxed);
+            if handed > 0 {
+                break;
+            }
+        }
+        assert!(
+            handed > 0,
+            "no trial's aside ended at the upsert's hand-off"
+        );
     }
 
     /// The cap on a page's or batch's aside for single-row writes: with the
@@ -4143,19 +4276,8 @@ mod tests {
     #[test]
     #[ignore = "a measurement: run alone, in release, with --ignored --nocapture"]
     fn a_single_write_beside_a_bulk_writer() {
-        // SAFETY: the C library's and the kernel's calls, which every
-        // process links.
-        unsafe extern "C" {
-            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
-            fn mach_thread_self() -> u32;
-            fn thread_info(port: u32, flavor: u32, info: *mut i32, count: *mut u32) -> i32;
-            fn getloadavg(loads: *mut f64, count: i32) -> i32;
-        }
-        /// `QOS_CLASS_UTILITY`.
-        const UTILITY: u32 = 0x11;
         const ROWS: u32 = 1_000_000;
-        let debug = std::hint::black_box(cfg!(debug_assertions));
-        assert!(!debug, "a measurement: run the release build");
+        measure::refuse_a_debug_build();
         let (changes, _) = counted();
         let RowTable {
             tx,
@@ -4169,8 +4291,7 @@ mod tests {
         let bulk = {
             let (stop, tx, keys) = (Arc::clone(&stop), tx.clone(), keys.clone());
             std::thread::spawn(move || {
-                // SAFETY: sets the calling thread's own QoS class.
-                assert_eq!(unsafe { pthread_set_qos_class_self_np(UTILITY, 0) }, 0);
+                measure::set_qos(measure::UTILITY);
                 let mut pairs = Vec::with_capacity(keys.len());
                 let mut pass = 0_u64;
                 while !stop.load(Ordering::Relaxed) {
@@ -4181,23 +4302,12 @@ mod tests {
                 }
             })
         };
-        // SAFETY: sets the calling thread's own QoS class.
-        assert_eq!(unsafe { pthread_set_qos_class_self_np(UTILITY, 0) }, 0);
-        let (mut info, mut count, mut loads) = ([0_i32; 28], 28_u32, [0.0_f64; 3]);
-        // SAFETY: the calling thread's port (`THREAD_EXTENDED_INFO`, 28
-        // words: base priority at 10, current at 9); `loads` has room for
-        // 3 samples.
-        unsafe {
-            assert_eq!(
-                thread_info(mach_thread_self(), 5, info.as_mut_ptr(), &raw mut count),
-                0
-            );
-            assert_eq!(getloadavg(loads.as_mut_ptr(), 3), 3);
-        }
+        measure::set_qos(measure::UTILITY);
+        let (base, current) = measure::priority(measure::this_thread());
         println!(
-            "a single write beside a bulk writer (utility QoS): base/current priority {}/{}, \
-             load {:.1}",
-            info[10], info[9], loads[0]
+            "a single write beside a bulk writer (utility QoS): base/current priority \
+             {base}/{current}, load {:.1}",
+            measure::load()
         );
         std::thread::sleep(std::time::Duration::from_millis(30));
         let (counted_before, gave_up_before, handed_off_before) = (
