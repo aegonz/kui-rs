@@ -106,6 +106,18 @@ mod mac {
         )
     }
 
+    /// `text` from its UTF-16 units, each lone surrogate as U+FFFD: objc2's
+    /// conversion (`to_string`) slices the NULL `UTF8String` of a string with
+    /// no UTF-8 form, an abort in a dev build (kui-host reads its own through
+    /// `ns_string::utf8_of`, which an example cannot call; F-767). The strings
+    /// here are short: one message a unit is cheap.
+    fn lossy(text: &NSString) -> String {
+        let units: Vec<u16> = (0..text.length())
+            .map(|at| text.characterAtIndex(at))
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
     /// One line of the log: the wall-clock time, the seconds since `start`,
     /// then `text`.
     fn say(start: Instant, text: impl Display) {
@@ -130,7 +142,7 @@ mod mac {
         let zone = NSTimeZone::localTimeZone();
         put(
             "time_zone",
-            format!("{} {}", zone.name(), zone.secondsFromGMT()),
+            format!("{} {}", lossy(&zone.name()), zone.secondsFromGMT()),
         );
         put("id", raw.id.clone());
         put("language", raw.language.clone());
@@ -237,19 +249,15 @@ mod mac {
             start,
             format_args!(
                 "time_zone = {} (UTC{sign}{:02}:{:02})",
-                zone.name(),
+                lossy(&zone.name()),
                 offset / 3_600,
                 offset / 60 % 60
             ),
         );
-        let auto = NSLocale::autoupdatingCurrentLocale().localeIdentifier();
+        let auto = lossy(&NSLocale::autoupdatingCurrentLocale().localeIdentifier());
         say(start, format_args!("autoupdating_locale = {auto}"));
-        let words = |list: &NSArray<NSString>| {
-            list.iter()
-                .map(|l| l.to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
+        let words =
+            |list: &NSArray<NSString>| list.iter().map(|l| lossy(&l)).collect::<Vec<_>>().join(" ");
         say(
             start,
             format_args!(
@@ -271,7 +279,7 @@ mod mac {
                 "bundle.development_localization = {}",
                 bundle
                     .developmentLocalization()
-                    .map_or_else(|| "(none)".to_owned(), |l| l.to_string())
+                    .map_or_else(|| "(none)".to_owned(), |l| lossy(&l))
             ),
         );
     }
@@ -323,7 +331,7 @@ mod mac {
             ]
         };
         for (name, workspace, reread, wake) in names {
-            let label = name.to_string();
+            let label = lossy(name);
             let facts = Rc::clone(&facts);
             let counts = Rc::clone(&counts);
             let deadline = Rc::clone(&deadline);
