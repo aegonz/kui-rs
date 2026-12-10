@@ -1191,7 +1191,7 @@ pub struct DecoratedFrame {
 /// [`TextStep::Tick`]'s do, and the names paint again at the same text:
 /// the struck prices run Measure and Paint and are written, each a glyph
 /// run and one line record; the names run Paint, draw their underline
-/// pieces from their shape's cached cuts and their glyphs, and equal what
+/// pieces as their shape keeps them and their glyphs, and equal what
 /// is stored, so nothing of theirs is written. Warm, every shape is a
 /// cache hit and no cut is made. The other 800 labels draw nothing, as in
 /// [`TextLoad`].
@@ -4736,13 +4736,6 @@ mod tests {
         assert_eq!(evicted, 0);
     }
 
-    /// `core/layout_text_decorated_1k`, warm: the hundred struck prices
-    /// run Measure and Paint and are written, each its glyph run and one
-    /// line record; the hundred underlined names run Paint and equal what
-    /// is stored (their underline pieces first, cut at the descenders,
-    /// then their glyphs). Nothing is shaped, no cut is made, and the
-    /// store does not grow: no page, no chunk moved, no paint past its
-    /// reserve, no scratch growth.
     /// `core/layout_text_paint_1k`'s window paints its 200 labels plain:
     /// per frame the prices run Measure and Paint and are written, a glyph
     /// run each and no line; the names paint again and equal what is
@@ -4777,6 +4770,13 @@ mod tests {
         assert_eq!(load.shapes(), shapes, "warm: no shape");
     }
 
+    /// `core/layout_text_decorated_1k`, warm: the hundred struck prices
+    /// run Measure and Paint and are written, each its glyph run and one
+    /// line record; the hundred underlined names run Paint and equal what
+    /// is stored (their underline pieces first, cut at the descenders,
+    /// then their glyphs). Nothing is shaped, no cut is made, and the
+    /// store does not grow: no page, no chunk moved, no paint past its
+    /// reserve, no scratch growth.
     #[test]
     fn a_decorated_tick_frame_strikes_the_prices_and_keeps_the_underlines() {
         let mut load = DecoratedTextLoad::new(fonts());

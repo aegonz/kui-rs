@@ -431,7 +431,7 @@ fn window_text(
 }
 
 /// Struck prices ticking and underlined names painting again, their
-/// underline pieces from their shape's cached cuts: nothing allocates (no
+/// underline pieces as their shape keeps them: nothing allocates (no
 /// list, no buffer a call).
 #[test]
 fn decorated_text_floor() {

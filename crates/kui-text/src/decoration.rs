@@ -932,17 +932,21 @@ mod engine_tests {
         assert_eq!(rtl[0].len(), 2, "{rtl:?}");
     }
 
-    /// A window whose declared styles draw no line keeps no geometry
-    /// table; one that declares a decorated style has room for every
-    /// declared style from the start.
+    /// Every window's geometry table has room for its declared styles from
+    /// the start, decorated or not, so the decoration verb's first use in
+    /// a declared style grows nothing in a frame.
     #[test]
-    fn only_a_decorated_declaration_sizes_the_geometry_table() {
+    fn the_geometry_table_has_room_for_every_declared_style() {
         let library = library();
         let mut plain = crate::DeclaredStyles::new();
         plain.declare(&plex(13.0));
         plain.declare(&plex(16.0));
-        let (engine, _) = TextEngine::prepared(&library, &plain);
-        assert_eq!(engine.geometry_room(), 0, "no decorated style, no table");
+        let (mut engine, _) = TextEngine::prepared(&library, &plain);
+        let room = engine.geometry_room();
+        assert!(room >= 2, "no decorated style, still a table: {room}");
+        let geometry = engine.decoration_geometry(StyleId::at(1));
+        assert!(geometry.is_some(), "anchor: the verb's geometry");
+        assert_eq!(engine.geometry_room(), room, "the first use grew nothing");
         let mut mixed = crate::DeclaredStyles::new();
         mixed.declare(&plex(13.0));
         mixed.declare(&plex(16.0).underline());

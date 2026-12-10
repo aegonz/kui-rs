@@ -246,24 +246,10 @@ impl WindowText {
         wt
     }
 
-    /// Paint's fast pre-filter: returns `false` for any known non-numeric,
-    /// undecorated style without touching `TextEngine::styles`, and `true`
-    /// for numeric-eligible, decorated, freshly registered (pre-refresh), or
-    /// unknown `StyleId`s: the text is drawn apart from the plain path.
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    pub(super) fn drawn_apart(&self, id: StyleId) -> bool {
-        let idx = id.index();
-        if idx < 64 {
-            (self.numeric_mask & (1_u64 << idx)) != 0
-        } else {
-            self.mask_high(&self.high_numeric_mask, idx)
-        }
-    }
-
-    /// [`Self::drawn_apart`] without the decorated styles: `false` for any
-    /// known style that is not numeric-eligible. Measure's pre-filter, and
-    /// Paint's second test.
+    /// Measure's pre-filter: `false` for any known style that is not
+    /// numeric-eligible, without touching `TextEngine::styles`; `true` for
+    /// numeric-eligible, freshly registered (pre-refresh) or unknown
+    /// `StyleId`s.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn maybe_numeric(&self, id: StyleId) -> bool {
@@ -273,6 +259,42 @@ impl WindowText {
         } else {
             self.mask_high(&self.high_numeric_only_mask, idx)
         }
+    }
+
+    /// Paint's fast pre-filter: `None` for any known non-numeric,
+    /// undecorated style (the plain path, one mask test), without touching
+    /// `TextEngine::styles`; else the text is drawn apart from the plain
+    /// path (numeric-eligible, decorated, freshly registered pre-refresh, or
+    /// unknown), and `Some(numeric)` carries [`Self::maybe_numeric`]'s bit.
+    /// A style id `>= 64` reads both bits in one cold call (F-738).
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn apart(&self, id: StyleId) -> Option<bool> {
+        let idx = id.index();
+        if idx < 64 {
+            let bit = 1_u64 << idx;
+            if (self.numeric_mask & bit) == 0 {
+                None
+            } else {
+                Some((self.numeric_only_mask & bit) != 0)
+            }
+        } else {
+            self.apart_high(idx)
+        }
+    }
+
+    /// [`Self::apart`] for a style id `>= 64`: one bounds check and one
+    /// word index for both masks.
+    #[cold]
+    #[inline(never)]
+    fn apart_high(&self, idx: usize) -> Option<bool> {
+        if idx >= self.mask_styles {
+            return Some(true);
+        }
+        let hi = idx - 64;
+        let (word, bit) = (hi >> 6, 1_u64 << (hi & 63));
+        let on = |high: &[u64]| high.get(word).is_none_or(|&w| (w & bit) != 0);
+        on(&self.high_numeric_mask).then(|| on(&self.high_numeric_only_mask))
     }
 
     #[cold]
@@ -1425,12 +1447,12 @@ impl Phases {
             .is_some_and(|wt| wt.maybe_numeric(style))
     }
 
-    /// Whether `style` passes Paint's pre-filter, `WindowText::drawn_apart`
-    /// (for style-mask regression tests).
+    /// Paint's pre-filter for `style`, `WindowText::apart`: `None` on the
+    /// plain path, else `Some(numeric)` (for style-mask regression tests).
     #[doc(hidden)]
     #[must_use]
-    pub fn style_drawn_apart(&self, style: StyleId) -> bool {
-        self.text.as_deref().is_some_and(|wt| wt.drawn_apart(style))
+    pub fn style_apart(&self, style: StyleId) -> Option<bool> {
+        self.text.as_deref().and_then(|wt| wt.apart(style))
     }
 
     /// What prewarming the window's engine cost, in [`Phases::new`].
