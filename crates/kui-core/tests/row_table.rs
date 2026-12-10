@@ -584,7 +584,8 @@ enum Load {
 /// `flags[0]` (writing) is set, pages `upsert_all` over `order` back to
 /// back ([`Load::Pages`]) or upserts `held` back to back, each write's wall
 /// time kept ([`Load::Hold`]); idle 1 ms at a time while it is not; ends
-/// once `flags[1]` (stop) is set, with the writes' wall times.
+/// once `flags[1]` (stop) is set, with the held writes' wall times and how
+/// many writes it made (pages or upserts), so a starved writer shows.
 #[cfg(target_os = "macos")]
 fn spawn_writer(
     tx: RowTableTx<Wide>,
@@ -593,14 +594,14 @@ fn spawn_writer(
     held: u32,
     flags: [Arc<std::sync::atomic::AtomicBool>; 2],
     port: Arc<std::sync::atomic::AtomicU32>,
-) -> std::thread::JoinHandle<Vec<std::time::Duration>> {
+) -> std::thread::JoinHandle<(Vec<std::time::Duration>, u64)> {
     std::thread::spawn(move || {
         let [writing, stop] = flags;
         kernel::set_qos(kernel::UTILITY);
         port.store(kernel::this_thread(), Ordering::Release);
         let mut pairs = Vec::with_capacity(1_024);
         let mut holds = Vec::with_capacity(1 << 20);
-        let mut pass = 0_u64;
+        let (mut pass, mut writes) = (0_u64, 0_u64);
         while !stop.load(Ordering::Relaxed) {
             if !writing.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -616,18 +617,20 @@ fn spawn_writer(
                         pairs.clear();
                         pairs.extend(page.iter().map(|&key| (key, Wide([pass; 16]))));
                         tx.upsert_all(&pairs).unwrap();
+                        writes += 1;
                     }
                 }
                 Load::Hold => {
                     let start = Instant::now();
                     tx.upsert(held, Wide([pass; 16])).unwrap();
+                    writes += 1;
                     if holds.len() < holds.capacity() {
                         holds.push(start.elapsed());
                     }
                 }
             }
         }
-        holds
+        (holds, writes)
     })
 }
 
@@ -647,13 +650,14 @@ fn scattered(keys: &[u32]) -> Vec<u32> {
 }
 
 /// One table's run: its no-writer and writer arms, the writer's holds'
-/// wall times (the hold arm's), and the writer's and the worker's
-/// priorities at the start and at the end.
+/// wall times (the hold arm's) and its writes, and the writer's and the
+/// worker's priorities at the start and at the end.
 #[cfg(target_os = "macos")]
 struct TableRun {
     quiet: Arm,
     loaded: Arm,
     holds: Vec<std::time::Duration>,
+    writes: u64,
     writer: [(i32, i32); 2],
     worker: [(i32, i32); 2],
 }
@@ -692,7 +696,8 @@ fn table_run(rows: u32, load: Load, blocks: usize, per_block: usize) -> TableRun
             .map(|(at, &(slot, key))| (slot, if at < 8 { key + 1 } else { key }))
             .collect(),
     ];
-    let single = [keys[7], keys[(rows / 2) as usize]];
+    // Keys no slot shows (shown keys sit at multiples of `spacing`).
+    let single = [keys[7], keys[(rows / 2 + 3) as usize]];
     let order = scattered(&keys);
     let (writing, stop) = (
         Arc::new(AtomicBool::new(false)),
@@ -755,34 +760,37 @@ fn table_run(rows: u32, load: Load, blocks: usize, per_block: usize) -> TableRun
     let at_end = ports.map(kernel::priority);
     writing.store(false, Ordering::Relaxed);
     stop.store(true, Ordering::Relaxed);
-    let holds = writer.join().unwrap();
+    let (holds, made) = writer.join().unwrap();
     drop(feed);
     worker.join().unwrap();
     TableRun {
         quiet,
         loaded,
         holds,
+        writes: made,
         writer: [at_start[0], at_end[0]],
         worker: [at_start[1], at_end[1]],
     }
 }
 
 /// `count` threads at the default QoS class that spin until `stop` is
-/// set, and the first one's port.
+/// set, and their ports.
 #[cfg(target_os = "macos")]
 fn spinners(
     count: usize,
     stop: &Arc<std::sync::atomic::AtomicBool>,
-) -> (u32, Vec<std::thread::JoinHandle<()>>) {
-    let first = Arc::new(std::sync::atomic::AtomicU32::new(0));
+) -> (Vec<u32>, Vec<std::thread::JoinHandle<()>>) {
+    let ports: Arc<Vec<std::sync::atomic::AtomicU32>> = Arc::new(
+        (0..count)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect(),
+    );
     let threads = (0..count)
         .map(|at| {
-            let (stop, first) = (Arc::clone(stop), Arc::clone(&first));
+            let (stop, ports) = (Arc::clone(stop), Arc::clone(&ports));
             std::thread::spawn(move || {
                 kernel::set_qos(kernel::DEFAULT);
-                if at == 0 {
-                    first.store(kernel::this_thread(), Ordering::Release);
-                }
+                ports[at].store(kernel::this_thread(), Ordering::Release);
                 let mut spun = 0_u64;
                 while !stop.load(Ordering::Relaxed) {
                     spun = std::hint::black_box(spun.wrapping_add(1));
@@ -790,10 +798,47 @@ fn spinners(
             })
         })
         .collect();
-    while first.load(Ordering::Acquire) == 0 {
+    while ports.iter().any(|port| port.load(Ordering::Acquire) == 0) {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    (first.load(Ordering::Acquire), threads)
+    (
+        ports
+            .iter()
+            .map(|port| port.load(Ordering::Acquire))
+            .collect(),
+        threads,
+    )
+}
+
+/// Every spinner's base and current priority.
+#[cfg(target_os = "macos")]
+fn spinner_priorities(ports: &[u32]) -> Vec<(i32, i32)> {
+    ports.iter().map(|&port| kernel::priority(port)).collect()
+}
+
+/// A writer arm's verdict against the pass line: INCONCLUSIVE unless it
+/// has 200 more contended calls than its no-writer arm (a starved writer,
+/// or slow calls with no writer, cannot vouch for a PASS), else PASS or
+/// FAIL. An INCONCLUSIVE one says whether it was over the line too.
+#[cfg(target_os = "macos")]
+fn writer_verdict(
+    waits: &mut [std::time::Duration],
+    quiet: &[std::time::Duration],
+    line: impl Fn(&mut [std::time::Duration]) -> bool,
+) -> String {
+    let (loaded_count, quiet_count) = (contended(waits), contended(quiet));
+    let under = line(waits);
+    if loaded_count < quiet_count + 200 {
+        format!(
+            "INCONCLUSIVE ({loaded_count} contended calls against {quiet_count} with no \
+             writer, fewer than 200 more; {} the line)",
+            if under { "under" } else { "over" }
+        )
+    } else if under {
+        format!("PASS ({loaded_count} contended against {quiet_count} with no writer)")
+    } else {
+        format!("FAIL ({loaded_count} contended against {quiet_count} with no writer)")
+    }
 }
 
 /// A measurement's build check: a debug build's times say nothing of
@@ -807,7 +852,8 @@ fn refuse_a_debug_build() {
     );
 }
 
-/// The machine's cores: 12 on the owner's (8 performance, 4 efficiency).
+/// One spinner a core of the measuring machine (12: 8 performance, 4
+/// efficiency).
 #[cfg(target_os = "macos")]
 const SPINNERS: usize = 12;
 
@@ -821,11 +867,13 @@ const SPINNERS: usize = 12;
 ///
 /// Valid only under `at-owner-priority.sh` (the process's role `UI_FOCAL`):
 /// the UI thread's base priority 47, the writer's and the worker's below
-/// 31, a spinner's 31, each the same at the end; a debug build refuses.
-/// A writer arm with fewer than 200 contended calls (over 10 µs) is
-/// INCONCLUSIVE. A no-writer arm over the line voids its table's run,
-/// which runs again, twice at most. Prints PASS, FAIL, INCONCLUSIVE or
-/// INVALID, and fails on anything but PASS. Run the release test binary
+/// 31, every spinner's 31, each the same at the end; a debug build
+/// refuses. A writer arm with fewer than 200 more contended calls (over
+/// 10 µs) than its no-writer arm is INCONCLUSIVE. A no-writer arm over the
+/// line voids its table's run, which runs again, twice at most. Prints
+/// PASS, FAIL, INCONCLUSIVE or INVALID, and fails on anything but PASS. A
+/// PASS holds only beside [`assign_wait_donation_control`]'s BROKE in the
+/// same quiet window (run the control first). Run the release test binary
 /// itself, not through cargo (the role holds across exec, not fork):
 /// `at-owner-priority.sh target/release/deps/row_table-<hash> --ignored
 /// --nocapture --exact assign_wait_at_the_owners_priority`.
@@ -838,29 +886,30 @@ fn assign_wait_at_the_owners_priority() {
     kernel::set_qos(kernel::INTERACTIVE);
     let ui = kernel::this_thread();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (spinner, spinning) = spinners(SPINNERS, &stop);
+    let (spinner_ports, spinning) = spinners(SPINNERS, &stop);
     std::thread::sleep(std::time::Duration::from_millis(200));
-    let (role, ui_start, spinner_start) = (
+    let (role, ui_start, spinners_start) = (
         kernel::role(),
         kernel::priority(ui),
-        kernel::priority(spinner),
+        spinner_priorities(&spinner_ports),
     );
     println!(
         "assign at the owner's priority: role {role}, release build, load {:.1}; \
-         UI thread base/current {ui_start:?}, a spinner {spinner_start:?} ({SPINNERS} spinners)",
+         UI thread base/current {ui_start:?}, spinners {spinners_start:?}",
         kernel::load()
     );
     let mut invalid = Vec::new();
-    if role != 1 || ui_start.0 != 47 || spinner_start.0 != 31 {
+    if role != 1 || ui_start.0 != 47 || spinners_start.iter().any(|spinner| spinner.0 != 31) {
         invalid.push(format!(
-            "role {role}, UI thread {ui_start:?}, spinner {spinner_start:?}"
+            "role {role}, UI thread {ui_start:?}, spinners {spinners_start:?}"
         ));
     }
     let mut verdicts = Vec::new();
     let check = |name: String, run: &TableRun, invalid: &mut Vec<String>| {
         println!(
-            "  {name}: writer base/current {:?} -> {:?}, worker {:?} -> {:?}",
-            run.writer[0], run.writer[1], run.worker[0], run.worker[1]
+            "  {name}: writer base/current {:?} -> {:?}, worker {:?} -> {:?}; the writer made \
+             {} writes in its blocks",
+            run.writer[0], run.writer[1], run.worker[0], run.worker[1], run.writes
         );
         for (who, [start, end]) in [("writer", run.writer), ("worker", run.worker)] {
             if start.0 >= 31 || end.0 != start.0 {
@@ -881,62 +930,81 @@ fn assign_wait_at_the_owners_priority() {
                 println!("  {name}: the no-writer arm is over the line; its run is void, rerun");
                 continue;
             }
-            for (call, waits) in [
-                ("assign 1 slot", &mut run.loaded.singles),
-                ("assign 16 slots", &mut run.loaded.windows),
+            for (call, waits, quiet) in [
+                ("assign 1 slot", &mut run.loaded.singles, &run.quiet.singles),
+                (
+                    "assign 16 slots",
+                    &mut run.loaded.windows,
+                    &run.quiet.windows,
+                ),
             ] {
                 let verdict = if quiet_over {
-                    "VOID (no-writer arm over the line, 3 runs)"
-                } else if contended(waits) < 200 {
-                    "INCONCLUSIVE (fewer than 200 contended calls)"
-                } else if under_the_line(waits) {
-                    "PASS"
+                    "VOID (no-writer arm over the line, 3 runs)".to_owned()
                 } else {
-                    "FAIL"
+                    writer_verdict(waits, quiet, under_the_line)
                 };
                 verdicts.push((format!("{rows} rows, a writer, {call}"), verdict));
             }
             break;
         }
     }
-    HOLD.store(true, Ordering::Relaxed);
-    let mut run = table_run(1_000, Load::Hold, 40, 1_000);
-    HOLD.store(false, Ordering::Relaxed);
-    check("donation, 1,000 rows".to_owned(), &run, &mut invalid);
-    print_arm("donation, no writer", &mut run.quiet);
-    print_arm("donation, a 200 µs holder", &mut run.loaded);
-    let [p50, p99, p999, max] = spread(&mut run.holds);
-    println!(
-        "  donation: the writer's {} holds' wall times p50 {p50:?}, p99 {p99:?}, p99.9 \
-         {p999:?}, max {max:?}",
-        run.holds.len()
-    );
-    for (call, waits) in [
-        ("assign 1 slot", &mut run.loaded.singles),
-        ("assign 16 slots", &mut run.loaded.windows),
-    ] {
+    let under_half_a_ms = |waits: &mut [std::time::Duration]| {
         let [.., max] = spread(waits);
-        let verdict = if contended(waits) < 200 {
-            "INCONCLUSIVE (fewer than 200 contended calls)"
-        } else if max <= std::time::Duration::from_micros(500) {
-            "PASS"
-        } else {
-            "FAIL"
-        };
-        verdicts.push((format!("donation, {call}"), verdict));
+        max <= std::time::Duration::from_micros(500)
+    };
+    for attempt in 0..3 {
+        HOLD.store(true, Ordering::Relaxed);
+        let mut run = table_run(1_000, Load::Hold, 40, 1_000);
+        HOLD.store(false, Ordering::Relaxed);
+        let name = format!("donation, 1,000 rows, run {}", attempt + 1);
+        check(name.clone(), &run, &mut invalid);
+        print_arm(&format!("{name}, no writer"), &mut run.quiet);
+        print_arm(&format!("{name}, a 200 µs holder"), &mut run.loaded);
+        let [p50, p99, p999, max] = spread(&mut run.holds);
+        println!(
+            "  {name}: the writer's {} holds' wall times p50 {p50:?}, p99 {p99:?}, p99.9 \
+             {p999:?}, max {max:?}",
+            run.holds.len()
+        );
+        let quiet_over =
+            !under_half_a_ms(&mut run.quiet.singles) || !under_half_a_ms(&mut run.quiet.windows);
+        if quiet_over && attempt < 2 {
+            println!("  {name}: the no-writer arm is over the line; its run is void, rerun");
+            continue;
+        }
+        for (call, waits, quiet) in [
+            ("assign 1 slot", &mut run.loaded.singles, &run.quiet.singles),
+            (
+                "assign 16 slots",
+                &mut run.loaded.windows,
+                &run.quiet.windows,
+            ),
+        ] {
+            let verdict = if quiet_over {
+                "VOID (no-writer arm over the line, 3 runs)".to_owned()
+            } else {
+                writer_verdict(waits, quiet, under_half_a_ms)
+            };
+            verdicts.push((format!("donation, {call}"), verdict));
+        }
+        break;
     }
-    let (ui_end, spinner_end) = (kernel::priority(ui), kernel::priority(spinner));
+    let (ui_end, spinners_end) = (kernel::priority(ui), spinner_priorities(&spinner_ports));
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for thread in spinning {
         thread.join().unwrap();
     }
     println!(
-        "  at the end: UI thread {ui_end:?}, a spinner {spinner_end:?}, load {:.1}",
+        "  at the end: UI thread {ui_end:?}, spinners {spinners_end:?}, load {:.1}",
         kernel::load()
     );
-    if ui_end.0 != ui_start.0 || spinner_end.0 != spinner_start.0 {
+    let moved = spinners_start
+        .iter()
+        .zip(&spinners_end)
+        .any(|(start, end)| start.0 != end.0);
+    if ui_end.0 != ui_start.0 || moved {
         invalid.push(format!(
-            "at the end: UI thread {ui_end:?}, spinner {spinner_end:?}"
+            "at the end: UI thread {ui_end:?}, spinners {spinners_end:?}"
         ));
     }
     for (arm, verdict) in &verdicts {
@@ -944,14 +1012,23 @@ fn assign_wait_at_the_owners_priority() {
     }
     let verdict = if !invalid.is_empty() {
         format!("INVALID ({})", invalid.join("; "))
-    } else if verdicts.iter().all(|(_, verdict)| *verdict == "PASS") {
+    } else if verdicts
+        .iter()
+        .all(|(_, verdict)| verdict.starts_with("PASS"))
+    {
         "PASS".to_owned()
-    } else if verdicts.iter().any(|(_, verdict)| *verdict == "FAIL") {
+    } else if verdicts
+        .iter()
+        .any(|(_, verdict)| verdict.starts_with("FAIL"))
+    {
         "FAIL".to_owned()
     } else {
         "INCONCLUSIVE".to_owned()
     };
-    println!("assign at the owner's priority: {verdict}");
+    println!(
+        "assign at the owner's priority: {verdict} (a PASS holds only beside the donation \
+         control's BROKE in the same quiet window)"
+    );
     assert_eq!(verdict, "PASS");
 }
 
@@ -960,7 +1037,7 @@ fn assign_wait_at_the_owners_priority() {
 /// wrapper), where the blocked UI thread lends the holder no priority over
 /// the spinners. The `assign` wait must break 0.5 ms, or the owner-priority
 /// run cannot tell a donated wait from an undonated one and is INVALID.
-/// Valid only with the UI thread and a spinner at base priority 31.
+/// Valid only with the UI thread and every spinner at base priority 31.
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "a measurement: run alone, in release, with no wrapper"]
@@ -969,30 +1046,30 @@ fn assign_wait_donation_control() {
     kernel::set_qos(kernel::INTERACTIVE);
     let ui = kernel::this_thread();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (spinner, spinning) = spinners(SPINNERS, &stop);
+    let (spinner_ports, spinning) = spinners(SPINNERS, &stop);
     std::thread::sleep(std::time::Duration::from_millis(200));
-    let (role, ui_start, spinner_start) = (
+    let (role, ui_start, spinners_start) = (
         kernel::role(),
         kernel::priority(ui),
-        kernel::priority(spinner),
+        spinner_priorities(&spinner_ports),
     );
     println!(
         "donation control: role {role}, release build, load {:.1}; UI thread base/current \
-         {ui_start:?}, a spinner {spinner_start:?} ({SPINNERS} spinners)",
+         {ui_start:?}, spinners {spinners_start:?}",
         kernel::load()
     );
     HOLD.store(true, Ordering::Relaxed);
     let mut run = table_run(1_000, Load::Hold, 40, 1_000);
     HOLD.store(false, Ordering::Relaxed);
-    let (ui_end, spinner_end) = (kernel::priority(ui), kernel::priority(spinner));
+    let (ui_end, spinners_end) = (kernel::priority(ui), spinner_priorities(&spinner_ports));
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for thread in spinning {
         thread.join().unwrap();
     }
     println!(
-        "  writer base/current {:?} -> {:?}, worker {:?} -> {:?}; at the end: UI thread \
-         {ui_end:?}, a spinner {spinner_end:?}",
-        run.writer[0], run.writer[1], run.worker[0], run.worker[1]
+        "  writer base/current {:?} -> {:?}, worker {:?} -> {:?}, the writer's writes {}; at \
+         the end: UI thread {ui_end:?}, spinners {spinners_end:?}",
+        run.writer[0], run.writer[1], run.worker[0], run.worker[1], run.writes
     );
     print_arm("control, no writer", &mut run.quiet);
     print_arm("control, a 200 µs holder", &mut run.loaded);
@@ -1002,7 +1079,12 @@ fn assign_wait_donation_control() {
          {p999:?}, max {max:?}",
         run.holds.len()
     );
-    let valid = ui_start.0 == 31 && spinner_start.0 == 31 && ui_end.0 == 31;
+    let valid = ui_start.0 == 31
+        && ui_end.0 == 31
+        && spinners_start
+            .iter()
+            .chain(&spinners_end)
+            .all(|spinner| spinner.0 == 31);
     let [.., max] = spread(&mut run.loaded.singles);
     let verdict = if !valid {
         "INVALID (not every thread at 31)"
