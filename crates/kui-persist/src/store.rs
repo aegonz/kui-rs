@@ -84,9 +84,14 @@ pub enum SaveError {
     /// the pull next completes.
     Interrupted,
     /// The folder's lock file was removed or replaced, and another instance
-    /// took the new one: the change is not saved, and is tried again as a
-    /// failed write is (that instance may quit).
+    /// took the new one. That instance may have written the folder's files
+    /// since, so no store of this process writes there again: each change
+    /// stays unsaved, is tried only when the value changes again, and every
+    /// flush says so. A store opened in the folder after that is read-only.
     LockLost,
+    /// The store is read-only, for this reason, and its value was changed:
+    /// the change is never saved. [`Store::access`] tells the app at open.
+    ReadOnly(ReadOnly),
 }
 
 impl fmt::Display for SaveError {
@@ -96,6 +101,12 @@ impl fmt::Display for SaveError {
             Self::WouldNotLoad => f.write_str("the value would not load back, so it was not saved"),
             Self::Interrupted => f.write_str("a write to the value panicked, so it was not saved"),
             Self::LockLost => f.write_str("another instance took the folder's lock"),
+            Self::ReadOnly(ReadOnly::OtherInstance) => {
+                f.write_str("another instance holds the folder, so changes are not saved")
+            }
+            Self::ReadOnly(ReadOnly::NewerFile { .. }) => {
+                f.write_str("a newer build wrote the file, so changes are not saved")
+            }
         }
     }
 }
@@ -104,6 +115,12 @@ impl std::error::Error for SaveError {}
 
 /// A store's pull: run on the save thread, under the store's lock, just
 /// before each save, to bring in state kept elsewhere (a hand-off slot).
+///
+/// It must not call its own store (the lock is held: that deadlocks). A
+/// flush, a [`flush_all`](crate::flush_all) or a store's open called from
+/// it returns at once ([`Flushed::TimedOut`], or the open's
+/// [`OpenError::AlreadyOpen`] for a name still closing): the save thread
+/// cannot wait for itself.
 pub type Pull<T> = Box<dyn Fn(&mut T) + Send + Sync>;
 
 /// What [`Store::open`] loaded.
@@ -283,8 +300,15 @@ struct Shared<T> {
     /// Flushes of this store waiting.
     flush_wanted: AtomicUsize,
     /// The save thread's last attempt found the value held by another
-    /// thread; cleared when an attempt ends.
+    /// thread; cleared when an attempt that got the value ends.
     busy: AtomicBool,
+    /// `save_all_soon` reached the store while its value was held: the
+    /// next attempt that gets the value clears it.
+    soon: AtomicBool,
+    /// A read-only store was changed: its flush never answers Clean.
+    changed_read_only: AtomicBool,
+    /// The folder's lock was lost to another instance: no save writes.
+    lock_lost: Arc<AtomicBool>,
     /// The last save's error, if it failed.
     error: Mutex<Option<SaveError>>,
     handles: AtomicUsize,
@@ -452,6 +476,9 @@ impl<T: Persisted> Store<T> {
             saved: AtomicU64::new(0),
             flush_wanted: AtomicUsize::new(0),
             busy: AtomicBool::new(false),
+            soon: AtomicBool::new(false),
+            changed_read_only: AtomicBool::new(false),
+            lock_lost: registration.lock_lost(),
             error: Mutex::new(None),
             handles: AtomicUsize::new(1),
             closing: AtomicBool::new(false),
@@ -517,43 +544,76 @@ impl<T: Persisted> Store<T> {
 
     /// Saves the latest change now and waits for it, at most `within`
     /// (an ordering-only save is made durable too). [`Flushed::Saved`] when
-    /// the file holds the value as it was at the call; [`Flushed::Clean`]
-    /// when nothing was unsaved. Takes no lock the value's writers take.
+    /// the file holds the value as it was at the call, made durable;
+    /// [`Flushed::Clean`] when nothing was unsaved and nothing is owed;
+    /// [`Flushed::Failed`] when the save failed or was refused, and, for a
+    /// read-only store, [`SaveError::ReadOnly`] once it was changed (its
+    /// changes are never saved); [`Flushed::TimedOut`] past `within`, and
+    /// at once on the save thread. Takes no lock the value's writers take.
     pub fn flush(&self, within: Duration) -> Flushed {
         let shared = &self.shared;
-        if self.is_read_only() {
-            return Flushed::Clean;
+        if let Access::ReadOnly(why) = shared.access {
+            return if shared.changed_read_only.load(Ordering::Acquire) {
+                Flushed::Failed(SaveError::ReadOnly(why))
+            } else {
+                Flushed::Clean
+            };
         }
         let mark = shared.mark.load(Ordering::Acquire);
         if mark & DIRTY == 0 && saver::owed(&shared.paths.dir) == Debt::None {
             return Flushed::Clean;
         }
         let deadline = Instant::now().checked_add(within);
-        let saved = || mark & DIRTY == 0 || shared.saved.load(Ordering::Acquire) >= mark >> 1;
         shared.flush_wanted.fetch_add(1, Ordering::AcqRel);
-        let passed = loop {
+        let flushed = self.flush_wanted(mark, deadline);
+        shared.flush_wanted.fetch_sub(1, Ordering::AcqRel);
+        flushed
+    }
+
+    /// [`flush`](Self::flush) once its flush is marked wanted (so each pass
+    /// saves the store now and settles its folder's owed syncs): `mark` is
+    /// the store's mark at the call.
+    fn flush_wanted(&self, mark: u64, deadline: Option<Instant>) -> Flushed {
+        let shared = &self.shared;
+        let saved = || mark & DIRTY == 0 || shared.saved.load(Ordering::Acquire) >= mark >> 1;
+        loop {
             if saver::flush(saver::left(deadline), false).is_none() {
-                break false;
+                return Flushed::TimedOut;
             }
             // Its value was held by another thread past the pass's short
             // wait: ask again while time is left.
             if saved() || !shared.busy.load(Ordering::Acquire) {
-                break true;
+                break;
             }
-        };
-        shared.flush_wanted.fetch_sub(1, Ordering::AcqRel);
-        if !passed {
-            return Flushed::TimedOut;
         }
-        let saved = saved();
-        if !saved {
+        if !saved() {
             return self.last_error().map_or(Flushed::TimedOut, Flushed::Failed);
         }
+        self.durable(deadline)
+    }
+
+    /// The value at a flush's call is in the file: [`Flushed::Saved`] once
+    /// its folder owes no sync, after one more flush pass if it does.
+    fn durable(&self, deadline: Option<Instant>) -> Flushed {
+        let shared = &self.shared;
         match saver::owed(&shared.paths.dir) {
-            // Owed again only by a save after this flush's pass.
-            Debt::None | Debt::Owed => Flushed::Saved,
+            Debt::None => Flushed::Saved,
             // Its folder's sync failed: the file is in place, not durable.
             Debt::Failed(kind) => Flushed::Failed(SaveError::Io(kind)),
+            // Saved by a pass that settles nothing (a timed one, while this
+            // flush's pass found the value held), or owed again since: one
+            // more flush pass settles the folder.
+            Debt::Owed => {
+                if saver::flush(saver::left(deadline), false).is_none() {
+                    return Flushed::TimedOut;
+                }
+                match saver::owed(&shared.paths.dir) {
+                    Debt::Failed(kind) => Flushed::Failed(SaveError::Io(kind)),
+                    // Owed again only by a save after that pass: the value
+                    // at the call is durable (its own sync settled first).
+                    Debt::None | Debt::Owed => Flushed::Saved,
+                }
+            }
         }
     }
 
@@ -603,6 +663,17 @@ impl<T: Persisted> Store<T> {
         &*self.shared
     }
 
+    /// The end of a flush whose loop found the value saved: here, by a save
+    /// no flush pass made (a timed pass's, while the flush's own pass found
+    /// the value held).
+    #[cfg(test)]
+    pub(crate) fn flush_after_saved(&self) -> Flushed {
+        self.shared.flush_wanted.fetch_add(1, Ordering::AcqRel);
+        let flushed = self.durable(None);
+        self.shared.flush_wanted.fetch_sub(1, Ordering::AcqRel);
+        flushed
+    }
+
     /// Forgets the store as a killed process would: no save, the name freed.
     #[cfg(test)]
     pub(crate) fn abandon(self) {
@@ -617,7 +688,11 @@ impl<T: Persisted> Shared<T> {
     /// store is unsaved. `true` when this is the first change since the
     /// last save began, which wakes the save thread (once per burst).
     fn changed(&self) -> bool {
-        if matches!(self.access, Access::ReadOnly(_)) {
+        if let Access::ReadOnly(why) = self.access {
+            // Never saved: its flush, and every flush_all, say so from now.
+            if !self.changed_read_only.swap(true, Ordering::AcqRel) {
+                saver::read_only_changed(why);
+            }
             return false;
         }
         let now = saver::now();
@@ -690,18 +765,20 @@ impl<T: Persisted> Shared<T> {
             return Outcome::Clean;
         }
         // Every attempt that gets the value clears the busy mark when it
-        // ends (also by a panic), so "not busy" means tried and done.
-        let ends = AttemptEnds(&self.busy);
+        // ends (also by a panic), so "not busy" means tried and done. Made
+        // only once the value is got: a miss leaves the mark set throughout.
+        let _ends: AttemptEnds<'_>;
         let (seq, data) = {
             let mut held = if wait {
                 lock(&self.value)
             } else if let Some(held) = try_lock(&self.value) {
                 held
             } else {
-                drop(ends);
                 self.busy.store(true, Ordering::Release);
                 return Outcome::Busy;
             };
+            _ends = AttemptEnds(&self.busy);
+            self.soon.store(false, Ordering::Relaxed);
             let mark = self.mark.load(Ordering::Acquire);
             if mark & DIRTY == 0 {
                 return Outcome::Clean;
@@ -712,6 +789,11 @@ impl<T: Persisted> Shared<T> {
             self.first_change.store(0, Ordering::Relaxed);
             if held.torn == Some(Torn::Edit) {
                 return self.block(io, seq, SaveError::Interrupted);
+            }
+            // Lost to another instance for the rest of the run: refused
+            // before any work, and tried again only when the value changes.
+            if self.lock_lost.load(Ordering::Acquire) {
+                return self.block(io, seq, SaveError::LockLost);
             }
             if let Some(pull) = &self.pull {
                 held.torn = Some(Torn::Pull);
@@ -759,7 +841,11 @@ impl<T: Persisted> Shared<T> {
         if self.access == Access::Writer
             && let Err(error) = registry::check_lock(&self.paths.dir)
         {
-            return self.fail(io, seq, error);
+            return if error == SaveError::LockLost {
+                self.block(io, seq, error)
+            } else {
+                self.fail(io, seq, error)
+            };
         }
         match write::save(
             &self.paths,
@@ -864,7 +950,7 @@ impl<T: Persisted> Job for Shared<T> {
             return Due::at(io.failed_at.saturating_add(saver::ticks(wait)), now);
         }
         drop(io);
-        if urgent || closing || mode.soon {
+        if urgent || closing || mode.soon || self.soon.load(Ordering::Relaxed) {
             return Due::Now;
         }
         let last = self.last_change.load(Ordering::Relaxed);
@@ -901,6 +987,14 @@ impl<T: Persisted> Job for Shared<T> {
 
     fn wants_flush(&self) -> bool {
         self.flush_wanted.load(Ordering::Acquire) > 0
+    }
+
+    fn carry_soon(&self) {
+        self.soon.store(true, Ordering::Relaxed);
+    }
+
+    fn ceiling(&self) -> Duration {
+        self.options.ceiling
     }
 
     fn unsaved(&self) -> Option<SaveError> {
