@@ -1,0 +1,19 @@
+[package]
+name = "kui-locale"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's numbers in the user's locale: the exact decimal every amount is held in, std only"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "locale", "decimal", "kui"]
+categories = ["gui", "internationalization"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# std only: no dependency, KUI's or another's. kui-core's
+# `tests/dependency_gate.rs` holds this crate to the leaf rule (`LEAVES`: no
+# KUI crate) and its direct dependencies to an empty list (`LEAF_DIRECT`).
+[dependencies]

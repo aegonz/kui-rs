@@ -1446,6 +1446,7 @@ version = "0.32.1"
 dependencies = [
  "bytemuck",
  "kui-counters",
+ "kui-locale",
  "kui-records",
  "kui-text",
  "kui-types",
@@ -1509,6 +1510,10 @@ dependencies = [
  "wgpu",
  "winit",
 ]
+
+[[package]]
+name = "kui-locale"
+version = "0.32.1"
 
 [[package]]
 name = "kui-oracle"

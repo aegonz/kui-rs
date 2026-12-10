@@ -28,6 +28,9 @@ mutants = []
 counters = []
 
 [dependencies]
+# `Fixed`, the exact decimal, re-exported from `numeric`: std only, so the
+# graph gains no package but kui-locale.
+kui-locale.workspace = true
 # Node-scoped rows are `PropId`s, record reserves are sized by kind, and
 # paint records into kui-records' record kinds.
 kui-records.workspace = true
