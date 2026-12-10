@@ -1549,6 +1549,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kui-persist"
+version = "0.32.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kui-proofs"
 version = "0.32.1"
 dependencies = [
