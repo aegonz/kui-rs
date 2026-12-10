@@ -54,8 +54,8 @@ pub fn bundle(options: &Options) -> Result<Built, Error> {
     let (package, kind, target) = select(&metadata, options, &cwd)?;
     let mut facts = meta::resolve(package, kind, &target)?;
     let package_name = package["name"].as_str().unwrap_or_default();
-    let executable = build(options, package_name, kind, &target)?;
-    facts.minimum_macos = minimum_macos(&executable)?;
+    let (executable, reused) = build(options, package_name, kind, &target)?;
+    facts.minimum_macos = minimum_macos(&executable, reused, package_name)?;
     let root = bundle_root(&executable, kind)?;
     let app = root.join(format!("{}.app", facts.name));
     lay_out(&app, &executable, &facts)?;
@@ -77,18 +77,43 @@ pub fn facts(options: &Options) -> Result<Facts, Error> {
 
 /// The bundle's `LSMinimumSystemVersion`: the built binary's own `minos`,
 /// so the plist never admits a macOS the loader refuses. One below KUI's
-/// floor is refused: KUI's code assumes the floor's APIs.
-fn minimum_macos(executable: &Path) -> Result<String, Error> {
+/// floor is refused: KUI's code assumes the floor's APIs. `reused` is
+/// cargo's `fresh` flag for the executable (`package` names the fix then).
+fn minimum_macos(executable: &Path, reused: bool, package: &str) -> Result<String, Error> {
     let minos = macho::minimum_macos(executable)?;
     if minos < FLOOR {
-        return Err(Error::Binary(format!(
-            "{} is built to run on macOS {minos} and later, below KUI's floor, {FLOOR}: build \
-             it with MACOSX_DEPLOYMENT_TARGET={FLOOR} or higher (KUI's workspace sets it in \
-             .cargo/config.toml)",
-            executable.display()
+        return Err(Error::Binary(below_floor(
+            executable, minos, reused, package,
         )));
     }
     Ok(minos.to_string())
+}
+
+/// The refusal of a binary built below KUI's floor. When cargo reused an
+/// earlier build, the deployment target alone may not relink it (rustc
+/// does not track the variable; only a dependency that reads it, such as
+/// objc2, makes cargo rebuild), so the fix names `cargo clean -p` too.
+fn below_floor(
+    executable: &Path,
+    minos: macho::MacosVersion,
+    reused: bool,
+    package: &str,
+) -> String {
+    let reuse = if reused {
+        format!(
+            "; cargo reused an earlier build of it, which the deployment target alone may not \
+             relink: run `cargo clean -p {package}` (with the same manifest and target folder) \
+             first"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{} is built to run on macOS {minos} and later, below KUI's floor, {FLOOR}: build it \
+         with MACOSX_DEPLOYMENT_TARGET={FLOOR} or higher (KUI's workspace sets it in \
+         .cargo/config.toml){reuse}",
+        executable.display()
+    )
 }
 
 /// The cargo the tool runs: `$CARGO` (cargo sets it for the programs it
@@ -273,13 +298,14 @@ fn default_package<'a>(packages: &[&'a Value], options: &Options, cwd: &Path) ->
 }
 
 /// Builds the target and returns the executable's path, read from cargo's
-/// `compiler-artifact` message. Cargo's diagnostics go to the terminal.
+/// `compiler-artifact` message, and whether cargo reused it (the message's
+/// `fresh`). Cargo's diagnostics go to the terminal.
 fn build(
     options: &Options,
     package: &str,
     kind: TargetKind,
     target: &str,
-) -> Result<PathBuf, Error> {
+) -> Result<(PathBuf, bool), Error> {
     let mut command = cargo();
     command.arg("build");
     if let Some(path) = &options.manifest_path {
@@ -316,7 +342,7 @@ fn build(
             if let Ok(message) = serde_json::from_str::<Value>(&line)
                 && let Some(path) = artifact_executable(&message, kind, target)
             {
-                executable = Some(path);
+                executable = Some((path, message["fresh"].as_bool().unwrap_or(false)));
             }
         }
     }
@@ -517,7 +543,35 @@ fn verify(app: &Path) -> Result<(), Error> {
 mod tests {
     use std::path::Path;
 
-    use super::in_temporary_folder;
+    use super::{below_floor, in_temporary_folder};
+    use crate::macho::MacosVersion;
+
+    /// A binary below the floor is refused with the deployment target to
+    /// set; when cargo reused an earlier build, the refusal also names
+    /// `cargo clean -p <package>`, as the variable alone may not relink it.
+    #[test]
+    fn a_reused_build_below_the_floor_names_cargo_clean() {
+        let v13 = MacosVersion {
+            major: 13,
+            minor: 0,
+            patch: 0,
+        };
+        let path = Path::new("/b/target/debug/probe");
+        let built = below_floor(path, v13, false, "probe");
+        assert!(
+            built.contains("/b/target/debug/probe is built to run on macOS 13.0 and later")
+                && built.contains("MACOSX_DEPLOYMENT_TARGET=14.0 or higher")
+                && !built.contains("cargo clean"),
+            "{built}"
+        );
+        let reused = below_floor(path, v13, true, "probe");
+        assert!(
+            reused.starts_with(&built)
+                && reused.contains("cargo reused an earlier build")
+                && reused.contains("`cargo clean -p probe`"),
+            "{reused}"
+        );
+    }
 
     /// The system's temporary folders, through their links or not, and the
     /// process's own (`$TMPDIR`), are temporary; a build folder elsewhere

@@ -13,7 +13,9 @@
 //!   record shows that the app itself holds no power assertion.
 //!   - `open -n -W`. No role pin (no `taskpolicy`, no priority wrapper):
 //!     the app runs at the role LaunchServices gives it, and each reading
-//!     records the priority that role gives it (`ps -o pri,nice`).
+//!     records `ps -o pri,nice`: `pri` is the app's highest current thread
+//!     priority at that moment (boosts included), not the base its role
+//!     gives it, so one reading does not prove the role.
 //!   - A separate `caffeinate -d` keeps the display awake for the run, so
 //!     the app never needs to. It watches the tool's own pid (`-w`), so it
 //!     ends with the tool even when a signal kills the tool.
@@ -308,12 +310,14 @@ fn pids_of(executable: &Path) -> Result<Vec<u32>, Error> {
     ))
 }
 
-/// A process's scheduling priority as `ps` reads it: `pri`, which follows
-/// the role macOS gives the process (LaunchServices gives an app it starts
-/// its role), and `nice`.
+/// A process's scheduling priority as `ps` reads it: `pri` and `nice`.
+///
+/// `pri` is the highest current priority among its threads at that moment
+/// (boosts included: it moves between reads, so it does not by itself show
+/// the role macOS gives the process).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Priority {
-    /// `ps -o pri`: the scheduling priority.
+    /// `ps -o pri`: the highest current thread priority.
     pub pri: i32,
     /// `ps -o nice`: the nice value.
     pub nice: i32,
@@ -617,6 +621,11 @@ pub fn prove(
     };
     fs::write(&record_path, record_text(&header, &run, &line))
         .map_err(|e| Error::io(format!("writing {}", record_path.display()), e))?;
+    // The verdict does not judge the running code's hash (ruled): a
+    // different or unread one is still named here, not in the record only.
+    if let Some(note) = launched_note(&run, signed_cdhash) {
+        eprintln!("kui-bundle: {note}");
+    }
     match verdict {
         Verdict::Pass => Ok(record_path),
         Verdict::Fail(why) => Err(Error::Launch(format!(
@@ -794,6 +803,22 @@ fn yes_no(flag: bool) -> &'static str {
     if flag { "yes" } else { "no" }
 }
 
+/// The stderr note for a running code's hash that is not the one signed,
+/// or was not read; none when it is the one signed or before the first
+/// reading.
+fn launched_note(run: &Run, signed_cdhash: &str) -> Option<String> {
+    match run.launched_cdhash.as_ref()? {
+        Ok(hash) if hash == signed_cdhash => None,
+        Ok(hash) => Some(format!(
+            "the running code's CDHash is {hash}, NOT the one signed ({signed_cdhash}); the \
+             record names it"
+        )),
+        Err(why) => Some(format!(
+            "the running code's CDHash was not read ({why}); the record says so"
+        )),
+    }
+}
+
 /// The record's line naming the running code: its CDHash and whether it is
 /// the one signed, or why it was not read; none before the first reading.
 fn launched_line(run: &Run, signed_cdhash: &str) -> Option<String> {
@@ -821,7 +846,8 @@ fn record_text(header: &Header<'_>, run: &Run, verdict_line: &str) -> String {
     let _ = writeln!(
         out,
         "launch: {OPEN} -n -W (LaunchServices; no role pin: no taskpolicy, no priority wrapper; \
-         the app's priority, `ps -o pri,nice`, is read after each reading)"
+         the app's priority, `ps -o pri,nice`, is read after each reading; pri is its highest \
+         current thread priority, boosts included, not its role's base)"
     );
     let _ = writeln!(
         out,
@@ -1322,11 +1348,30 @@ Kernel Assertions: 0x100=MAGICWAKE
             "launched: CDHash 1b0ea3e27fb70399a5f15776aec9e556651f751c (codesign -d and --verify \
              on the app's pid after reading 1), NOT the one signed"
         ));
+        // Stderr names a hash that is not the one signed, or not read,
+        // too; nothing when it is the one signed or before reading 1.
+        assert_eq!(
+            super::launched_note(&running, signed).as_deref(),
+            Some(
+                "the running code's CDHash is 1b0ea3e27fb70399a5f15776aec9e556651f751c, NOT the \
+                 one signed (5349f15f7202503288577c1c530d17c83d969362); the record names it"
+            )
+        );
         running.launched_cdhash = Some(Err("codesign -d 1234 failed: gone".to_owned()));
         let text_unread = record_text(&header, &running, "x");
         assert!(text_unread.contains("launched: CDHash not read: codesign -d 1234 failed: gone\n"));
+        assert_eq!(
+            super::launched_note(&running, signed).as_deref(),
+            Some(
+                "the running code's CDHash was not read (codesign -d 1234 failed: gone); the \
+                 record says so"
+            )
+        );
+        running.launched_cdhash = Some(Ok(signed.to_owned()));
+        assert_eq!(super::launched_note(&running, signed), None);
         running.launched_cdhash = None;
         assert!(!record_text(&header, &running, "x").contains("launched:"));
+        assert_eq!(super::launched_note(&running, signed), None);
         for (number, at, whole) in [
             (1, 90, true),
             (2, 5090, true),
@@ -1353,21 +1398,24 @@ Kernel Assertions: 0x100=MAGICWAKE
 
     /// `open` returning while the readings wait for the next one ends the
     /// wait at once, not at the next reading: a stand-in `open` that is
-    /// itself the "app" (this test binary, sleeping 1 s: no other process
-    /// runs from its path) is seen, read once, and its exit ends a 30 s
-    /// wait about a second later.
+    /// itself the "app" (a copy of this test binary in a folder of its
+    /// own, sleeping 3 s: no other process runs from its path) is seen,
+    /// read once, and its exit ends a 30 s
+    /// wait about three seconds later. (Three, not one: the first
+    /// reading's `ps` and `pmset` runs and the two codesign runs on the
+    /// pid must end while it still runs.)
     #[cfg(target_os = "macos")]
     #[test]
     fn open_returning_ends_the_wait_between_readings() {
-        let me = std::fs::canonicalize(std::env::current_exe().expect("this test's path"))
-            .expect("canonical");
-        let before = super::pids_of(&me).expect("ps runs");
-        let command = crate::test_process::sleeper(&me, 1000);
+        let stand_in = StandIn::new("open-returning");
+        let me = &stand_in.exe;
+        let before = super::pids_of(me).expect("ps runs");
+        let command = crate::test_process::sleeper(me, 3000);
         let started = std::time::Instant::now();
         let mut calls = 0;
         let run = super::watch(
             command,
-            &me,
+            me,
             &before,
             Some(Duration::from_secs(30)),
             &mut |_: &Run| calls += 1,
@@ -1383,8 +1431,66 @@ Kernel Assertions: 0x100=MAGICWAKE
         let hash = run.launched_cdhash.expect("read after reading 1");
         assert_eq!(
             hash,
-            super::signature::cdhash_of_path(&me).map_err(|e| e.to_string())
+            super::signature::cdhash_of_path(me).map_err(|e| e.to_string())
         );
+    }
+
+    /// A copy of this test binary in a folder of its own, removed when
+    /// dropped: a stand-in app no other test's process runs from (two
+    /// tests that ran this binary itself could each adopt the other's).
+    struct StandIn {
+        dir: std::path::PathBuf,
+        exe: std::path::PathBuf,
+    }
+
+    impl StandIn {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("kui-bundle-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("a folder");
+            let exe = dir.join("stand-in");
+            std::fs::copy(std::env::current_exe().expect("this test's path"), &exe)
+                .expect("a copy");
+            let exe = std::fs::canonicalize(exe).expect("canonical");
+            Self { dir, exe }
+        }
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The wait between readings ends when the next one is due: a stand-in
+    /// (a copy of this test binary in a folder of its own) that lives 3 s,
+    /// read every 250 ms, is read more than once (at least twice, as the
+    /// first reading's codesign runs take some of the time), and the run
+    /// still ends with its `open`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_due_reading_ends_the_wait() {
+        let stand_in = StandIn::new("due-reading");
+        let me = &stand_in.exe;
+        let before = super::pids_of(me).expect("ps runs");
+        let command = crate::test_process::sleeper(me, 3000);
+        let started = std::time::Instant::now();
+        let mut calls = 0;
+        let run = super::watch(
+            command,
+            me,
+            &before,
+            Some(Duration::from_millis(250)),
+            &mut |_: &Run| calls += 1,
+        )
+        .expect("starts");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(10), "the wait took {took:?}");
+        assert!(run.app_pid.is_some() && run.failure.is_none(), "{run:?}");
+        assert!(run.readings.len() >= 2, "{run:?}");
+        assert_eq!(calls, run.readings.len());
+        assert!(run.open.as_ref().is_some_and(|end| end.ok), "{run:?}");
     }
 
     /// A launch whose `open` returns at once, cleanly or with an error,

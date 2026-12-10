@@ -25,8 +25,9 @@ once: a link to a scheme of a bundle LaunchServices has never seen fails with
 with `codesign -d`; of the native slice, for a universal binary): the same bytes
 sign to the same hash, so equal hashes say two runs made the same code.
 `--check` builds nothing: it prints the Info.plist the metadata resolves to
-(with KUI's floor as the minimum: a build writes its binary's own), so a
-manifest's table is checked in milliseconds. `--help` lists the flags.
+(with KUI's floor as the minimum: a build writes its binary's own, and refuses
+one built below the floor; set `MACOSX_DEPLOYMENT_TARGET`), so a manifest's
+table is checked in milliseconds. `--help` lists the flags.
 
 **Not in a temporary folder** (F-680): macOS binds no URL scheme to an app in
 `/tmp`, `/var/folders` or `$TMPDIR`, even registered (`lsregister -dump` lists
@@ -42,10 +43,14 @@ take the others out with `lsregister -u <other .app>` (`lsregister` is in
 `/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/`);
 a link an app opens itself goes wherever LaunchServices picks.
 
-Inside KUI's workspace `cargo kui-bundle` is an alias for `cargo run --locked
--p kui-bundle --` (`.cargo/config.toml`), so it always runs the checkout's own
-tool. Anywhere else, install the binary once; it is named `cargo-kui-bundle`,
-so cargo runs it as its `kui-bundle` subcommand:
+Inside KUI's workspace `cargo kui-bundle` is an alias for
+`cargo run --locked -p kui-bundle --` (`.cargo/config.toml`), so it always runs
+the checkout's own tool. That config also forces `MACOSX_DEPLOYMENT_TARGET` to
+KUI's floor, and the tool's build inherits it: an outside app bundled through
+the alias (`--manifest-path`) builds at 14.0 whatever its own config says, so
+run the tool from the app's own repository to use its target. Anywhere else,
+install the binary once; it is named `cargo-kui-bundle`, so cargo runs it as its
+`kui-bundle` subcommand:
 
 ```sh
 cargo install --path ../kui/crates/kui-bundle    # then, in the app's repository:
@@ -135,7 +140,7 @@ Written by the tool's own XML writer in `plutil`'s exact form (keys sorted,
 | `CFBundleInfoDictionaryVersion` | `6.0` |
 | `CFBundlePackageType` | `APPL` (and `Contents/PkgInfo` = `APPL????`) |
 | `CFBundleShortVersionString`, `CFBundleVersion` | the version, the build |
-| `LSMinimumSystemVersion` | the binary's own minimum, its `minos` (`LC_BUILD_VERSION`, which the linker writes from `MACOSX_DEPLOYMENT_TARGET`), so the plist never admits a macOS the loader refuses. Below KUI's floor, `14.0`, the tool refuses the binary and names the fix. KUI's workspace builds at the floor (`.cargo/config.toml`; a test holds the two equal); an app outside it may build higher, and its bundle says so |
+| `LSMinimumSystemVersion` | the binary's own minimum, its `minos` (`LC_BUILD_VERSION`, which the linker writes from `MACOSX_DEPLOYMENT_TARGET`), so the plist never admits a macOS the loader refuses. Below KUI's floor, `14.0`, the tool refuses the binary and names the fix. KUI's workspace builds at the floor (`.cargo/config.toml`; a test holds the two equal); an app outside it may build higher, and its bundle says so, when the tool runs from the app's own repository (through KUI's alias the build inherits KUI's forced 14.0) |
 | `NSHighResolutionCapable` | true |
 | `NSPrincipalClass` | `NSApplication` |
 | `NSSupportsAutomaticTermination`, `NSSupportsSuddenTermination` | false (the macOS defaults, written down: the OS never ends the app silently, so its exit hook runs on every quit) |
@@ -166,8 +171,10 @@ it.
   `--launch` for the three.
   - `open -n -W`, with no role pin (no `taskpolicy`, no priority wrapper):
     the app runs at the role LaunchServices gives it, and each reading
-    records the priority that gives it (`ps -o pri,nice`, read with the
-    check that the app still runs), so a timed run names its priority.
+    records `ps -o pri,nice` (read with the check that the app still runs).
+    `pri` is the app's highest current thread priority at that moment,
+    boosts included, not the base its role gives it: it moves between
+    readings, and one high value does not prove a launch had no role pin.
   - `open` is waited for on a thread of its own: between two readings the
     tool sleeps until the next one is due or `open` returns, and never
     wakes in between.
