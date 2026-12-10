@@ -967,6 +967,25 @@ struct Suspect {
 /// landing late again; as many on time clear it (rule 4).
 const SUSPECT_READINGS: u8 = 3;
 
+/// The probe a skip due is (rule 4): what its frame does when it starts
+/// ([`Pacer::spend_skip`]), and what dropping it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeKind {
+    /// A startup probe: dropped at a path change, it tested the path left.
+    Startup,
+    /// The probe that confirms the floor the startup probes left: applied,
+    /// it is done; dropped after idle, it is due again.
+    Confirm,
+    /// A probe of a floor above the path's lowest (the ladder): applied,
+    /// it doubles the gap to the next and marks the floor probed; dropped
+    /// after idle it marks it too (no queue stood in front of that frame).
+    Ladder,
+    /// A recheck of a lowest floor the ladder set: applied, it doubles the
+    /// gap to the next; dropped after idle or at a path change, it tested
+    /// nothing.
+    Recheck,
+}
+
 /// Recent readings' lateness, for the floor: a fixed ring of the last
 /// [`FLOOR_SLOTS`] puts, and over it a monotone queue of the ring slots that
 /// can still be the floor (F-340). The queue holds, oldest first, readings
@@ -1297,22 +1316,14 @@ pub struct Pacer {
     /// cost, F-691 (b) release check).
     recheck_at: Option<u64>,
     recheck_gap_ns: Option<u64>,
-    /// The skip due is a probe of a raised floor: applied, it doubles the
-    /// gap to the next; dropped after idle, it tested nothing.
-    probe_due: bool,
     /// The presented time from which one more probe confirms the floor the
     /// startup probes left (rule 4); `None` before they end and once it is
     /// applied.
     confirm_at: Option<u64>,
-    /// The skip due is that probe: applied, it is done; dropped after idle,
-    /// it is due again.
-    confirm_due: bool,
-    /// The skip due is a startup probe: dropped at a path change, it tested
-    /// the path left.
-    startup_due: bool,
-    /// The skip due is a recheck: applied, it doubles the gap to the next;
-    /// dropped after idle or at a path change, it tested nothing.
-    recheck_due: bool,
+    /// The skip due is a probe, of this kind: its frame's start spends it
+    /// ([`Self::spend_skip`]), a path change drops it. `None` with no skip
+    /// due, or one a late reading asked for.
+    probe_due: Option<ProbeKind>,
     /// A floor rise waiting on its check at the ceiling (rule 4).
     check: Option<RiseCheck>,
     /// A lead a kept check suspects, waiting for its confirmation (rule 4).
@@ -1394,11 +1405,8 @@ impl Pacer {
             probe_gap_ns: PROBE_FIRST_GAP_NS,
             recheck_at: None,
             recheck_gap_ns: None,
-            probe_due: false,
             confirm_at: None,
-            confirm_due: false,
-            startup_due: false,
-            recheck_due: false,
+            probe_due: None,
             check: None,
             suspect: None,
             floor_probed: false,
@@ -1493,7 +1501,8 @@ impl Pacer {
         // it again (F-708 mid-drain).
         let settled = self.confirm_at.is_none()
             && (self.recheck_gap_ns.is_some()
-                || (self.judge_from.is_none() && (self.skip_due == 0 || self.recheck_due)));
+                || (self.judge_from.is_none()
+                    && (self.skip_due == 0 || self.probe_due == Some(ProbeKind::Recheck))));
         let base = self.base.and_then(|base| i8::try_from(base).ok());
         match base {
             Some(base) if settled => {
@@ -1520,11 +1529,7 @@ impl Pacer {
         // a target no longer after idle (a skip of one reaches the floor-0
         // edge on an anchor half a refresh off, see `need`). One held
         // before the skip came due is still good.
-        if std::mem::take(&mut self.probe_due)
-            | std::mem::take(&mut self.confirm_due)
-            | std::mem::take(&mut self.startup_due)
-            | std::mem::take(&mut self.recheck_due)
-        {
+        if self.probe_due.take().is_some() {
             self.counts.dropped_after_idle += self.skip_due;
             self.skip_due = 0;
             if let Some(plan) = self.plan.as_mut().filter(|plan| plan.skip_moved > 0) {
@@ -1723,11 +1728,8 @@ impl Pacer {
             self.probe_gap_ns = PROBE_FIRST_GAP_NS;
             self.recheck_at = None;
             self.recheck_gap_ns = None;
-            self.probe_due = false;
             self.confirm_at = None;
-            self.confirm_due = false;
-            self.startup_due = false;
-            self.recheck_due = false;
+            self.probe_due = None;
             self.check = None;
             self.suspect = None;
             self.floor_probed = false;
@@ -2026,29 +2028,7 @@ impl Pacer {
     #[inline(never)]
     fn take_due_now(&mut self, plan: &Plan) {
         if self.skip_due > 0 {
-            if plan.after_idle {
-                self.counts.dropped_after_idle += self.skip_due;
-                self.floor_probed |= self.probe_due;
-            } else {
-                if self.probe_due {
-                    self.probe_gap_ns = (self.probe_gap_ns * 2).min(LADDER_DONE_GAP_NS);
-                    self.floor_probed = true;
-                }
-                if self.confirm_due {
-                    self.confirm_at = None;
-                }
-                if self.recheck_due {
-                    self.recheck_gap_ns = self
-                        .recheck_gap_ns
-                        .map(|gap| (gap * 2).min(RECHECK_MAX_GAP_NS));
-                }
-            }
-            self.probe_due = false;
-            self.confirm_due = false;
-            self.startup_due = false;
-            self.recheck_due = false;
-            self.skip_due = 0;
-            self.judge_from = Some(plan.target_ns);
+            self.spend_skip(plan.target_ns, plan.after_idle);
         }
         if let Some(check) = self.check.filter(|check| !check.planned) {
             if plan.after_idle || (plan.leaves_check && check.left) {
@@ -2060,6 +2040,39 @@ impl Pacer {
                 });
             }
         }
+    }
+
+    /// The skip due, spent by the frame aimed at `target_ns` as it starts
+    /// ([`Self::take_due`]) or as its acquire moves it ([`Self::on_acquired`]):
+    /// readings are judged again from that frame on. Applied, a probe does
+    /// its part ([`ProbeKind`]): a ladder probe doubles the ladder's gap and
+    /// marks the floor probed, the confirming probe is done, a recheck
+    /// doubles its gap. Dropped on a frame `after_idle`, the skip is counted
+    /// with those dropped after idle and a probe tests nothing, but a ladder
+    /// probe still marks the floor probed (no queue stood in front of that
+    /// frame, rule 4).
+    fn spend_skip(&mut self, target_ns: u64, after_idle: bool) {
+        let probe = self.probe_due.take();
+        if after_idle {
+            self.counts.dropped_after_idle += self.skip_due;
+            self.floor_probed |= probe == Some(ProbeKind::Ladder);
+        } else {
+            match probe {
+                Some(ProbeKind::Ladder) => {
+                    self.probe_gap_ns = (self.probe_gap_ns * 2).min(LADDER_DONE_GAP_NS);
+                    self.floor_probed = true;
+                }
+                Some(ProbeKind::Confirm) => self.confirm_at = None,
+                Some(ProbeKind::Recheck) => {
+                    self.recheck_gap_ns = self
+                        .recheck_gap_ns
+                        .map(|gap| (gap * 2).min(RECHECK_MAX_GAP_NS));
+                }
+                Some(ProbeKind::Startup) | None => {}
+            }
+        }
+        self.skip_due = 0;
+        self.judge_from = Some(target_ns);
     }
 
     /// `plan` as the rise check's frame (rule 4): called at the reserve's
@@ -2572,21 +2585,7 @@ impl Pacer {
         let pending = *pending;
         self.last_target_ns = Some(pending.target_ns);
         if due > 0 {
-            if std::mem::take(&mut self.probe_due) {
-                self.probe_gap_ns = (self.probe_gap_ns * 2).min(LADDER_DONE_GAP_NS);
-                self.floor_probed = true;
-            }
-            if std::mem::take(&mut self.confirm_due) {
-                self.confirm_at = None;
-            }
-            if std::mem::take(&mut self.recheck_due) {
-                self.recheck_gap_ns = self
-                    .recheck_gap_ns
-                    .map(|gap| (gap * 2).min(RECHECK_MAX_GAP_NS));
-            }
-            self.startup_due = false;
-            self.skip_due = 0;
-            self.judge_from = Some(pending.target_ns);
+            self.spend_skip(pending.target_ns, false);
         }
         self.counts.acquire_moves += targets - due;
         self.moved = Some((pending.target_ns, targets));
@@ -3044,8 +3043,8 @@ impl Pacer {
             // is most likely steady too; dropped after idle, it is retried
             // once frames have run PROBE_FIRST_GAP again.
             if steady && self.confirm_at.is_some_and(|due| at >= due) {
-                self.confirm_due = true;
                 self.probe();
+                self.probe_due = Some(ProbeKind::Confirm);
                 return;
             }
             // A lowest floor the ladder set is rechecked on steady frames
@@ -3061,7 +3060,7 @@ impl Pacer {
                         self.recheck_at = None;
                         self.counts.rechecks += 1;
                         self.probe();
-                        self.recheck_due = true;
+                        self.probe_due = Some(ProbeKind::Recheck);
                     }
                     Some(_) => {}
                 }
@@ -3081,7 +3080,7 @@ impl Pacer {
             None => self.probe_at = Some(at.saturating_add(self.probe_gap_ns)),
             Some(due) if at >= due => {
                 self.probe();
-                self.probe_due = true;
+                self.probe_due = Some(ProbeKind::Ladder);
             }
             Some(_) => {}
         }
@@ -3091,7 +3090,7 @@ impl Pacer {
     const fn startup_probe(&mut self) {
         self.counts.startup_probes += 1;
         self.probe();
-        self.startup_due = true;
+        self.probe_due = Some(ProbeKind::Startup);
     }
 
     /// The probe ladder starts again: the floor moved (rule 4). A
@@ -6384,7 +6383,7 @@ mod tests {
         sim.run(200);
         sim.deadline += DELL.period_ns;
         assert!(sim.run_until(1_000, |sim| sim.pacer.counts().rebases == 1));
-        sim.stop = Some(|pacer| pacer.recheck_due);
+        sim.stop = Some(|pacer| pacer.probe_due == Some(ProbeKind::Recheck));
         sim.run(2_000);
         assert!(sim.stopped, "a recheck due");
         sim.stop = None;
@@ -6394,7 +6393,7 @@ mod tests {
         sim.pacer.plan = None;
         let dropped = sim.pacer.counts().dropped_after_idle;
         sim.after_idle(1_000 * MS);
-        assert!(!sim.pacer.recheck_due);
+        assert_eq!(sim.pacer.probe_due, None);
         assert_eq!(sim.pacer.counts().dropped_after_idle, dropped + 1);
         assert_eq!(sim.pacer.recheck_gap_ns, Some(RECHECK_FIRST_GAP_NS));
     }
@@ -7026,9 +7025,9 @@ mod tests {
             pacer.confirm_at = Some(BASE);
             pacer.recheck_gap_ns = Some(RECHECK_FIRST_GAP_NS);
             match kind {
-                "ladder" => pacer.probe_due = true,
-                "confirm" => pacer.confirm_due = true,
-                _ => pacer.recheck_due = true,
+                "ladder" => pacer.probe_due = Some(ProbeKind::Ladder),
+                "confirm" => pacer.probe_due = Some(ProbeKind::Confirm),
+                _ => pacer.probe_due = Some(ProbeKind::Recheck),
             }
             let moved = pacer
                 .on_acquired(
@@ -7038,10 +7037,7 @@ mod tests {
                 .expect("moved");
             assert_eq!(moved.target_ns, start.target_ns + t, "{kind}");
             assert_eq!(pacer.skip_due, 0, "{kind}");
-            assert!(
-                !(pacer.probe_due || pacer.confirm_due || pacer.recheck_due),
-                "{kind}"
-            );
+            assert_eq!(pacer.probe_due, None, "{kind}");
             let ladder = kind == "ladder";
             assert_eq!(
                 (pacer.probe_gap_ns, pacer.floor_probed),
@@ -7952,7 +7948,7 @@ mod tests {
     /// its skip taken by the next frame's start (`rest` false) or dropped
     /// by a frame after idle.
     fn startup_spent(sim: &mut Sim, rest: bool) {
-        sim.stop = Some(|pacer| pacer.startup_due);
+        sim.stop = Some(|pacer| pacer.probe_due == Some(ProbeKind::Startup));
         sim.run(20_000);
         assert!(sim.stopped, "a startup probe due (rest {rest})");
         sim.stop = None;
@@ -7967,8 +7963,8 @@ mod tests {
             assert_eq!(sim.pacer.counts().dropped_after_idle, dropped);
         }
         assert_eq!(
-            (sim.pacer.skip_due, sim.pacer.startup_due),
-            (0, false),
+            (sim.pacer.skip_due, sim.pacer.probe_due),
+            (0, None),
             "rest {rest}: spent"
         );
     }
@@ -7993,18 +7989,25 @@ mod tests {
         // Its name, the run before it, and when the run stops.
         type Case = (&'static str, fn(&mut Sim), fn(&Pacer) -> bool);
         let cases: [Case; 7] = [
-            ("startup", |_| {}, |pacer| pacer.startup_due),
-            ("confirming", |_| {}, |pacer| pacer.confirm_due),
+            (
+                "startup",
+                |_| {},
+                |pacer| pacer.probe_due == Some(ProbeKind::Startup),
+            ),
+            (
+                "confirming",
+                |_| {},
+                |pacer| pacer.probe_due == Some(ProbeKind::Confirm),
+            ),
             ("ladder", a_refresh_deeper, |pacer| {
-                pacer.probe_due && pacer.probe_gap_ns > PROBE_FIRST_GAP_NS
+                pacer.probe_due == Some(ProbeKind::Ladder)
+                    && pacer.probe_gap_ns > PROBE_FIRST_GAP_NS
             }),
-            ("recheck", a_refresh_deeper, |pacer| pacer.recheck_due),
+            ("recheck", a_refresh_deeper, |pacer| {
+                pacer.probe_due == Some(ProbeKind::Recheck)
+            }),
             ("drain", a_refresh_deeper, |pacer| {
-                pacer.skip_due > 0
-                    && !pacer.probe_due
-                    && !pacer.confirm_due
-                    && !pacer.startup_due
-                    && !pacer.recheck_due
+                pacer.skip_due > 0 && pacer.probe_due.is_none()
             }),
             (
                 "drain after a startup probe's start",
@@ -8012,7 +8015,13 @@ mod tests {
                     startup_spent(sim, false);
                     a_refresh_deeper(sim);
                 },
-                |pacer| pacer.skip_due > 0 && !pacer.probe_due && !pacer.confirm_due,
+                |pacer| {
+                    pacer.skip_due > 0
+                        && !matches!(
+                            pacer.probe_due,
+                            Some(ProbeKind::Ladder | ProbeKind::Confirm)
+                        )
+                },
             ),
             (
                 "drain after a startup probe dropped after idle",
@@ -8020,7 +8029,13 @@ mod tests {
                     startup_spent(sim, true);
                     a_refresh_deeper(sim);
                 },
-                |pacer| pacer.skip_due > 0 && !pacer.probe_due && !pacer.confirm_due,
+                |pacer| {
+                    pacer.skip_due > 0
+                        && !matches!(
+                            pacer.probe_due,
+                            Some(ProbeKind::Ladder | ProbeKind::Confirm)
+                        )
+                },
             ),
         ];
         for (name, setup, due) in cases {
@@ -8047,13 +8062,7 @@ mod tests {
             );
             if !kept {
                 assert_eq!(skip, 1, "{name}");
-                assert!(
-                    !(sim.pacer.probe_due
-                        || sim.pacer.confirm_due
-                        || sim.pacer.startup_due
-                        || sim.pacer.recheck_due),
-                    "{name}"
-                );
+                assert_eq!(sim.pacer.probe_due, None, "{name}");
                 assert_eq!(
                     (
                         sim.pacer.probe_at,
@@ -8177,8 +8186,7 @@ mod tests {
         pacer.grid.observe(anchor + t / 2);
         pacer.plan = None;
         pacer.skip_due = 0;
-        pacer.probe_due = false;
-        pacer.confirm_due = false;
+        pacer.probe_due = None;
         pacer.check = None;
         pacer.startup_probe();
         let at = sim.now + US;
@@ -8213,7 +8221,7 @@ mod tests {
         };
         let stops: [fn(&Pacer) -> bool; 2] = [
             |pacer| pacer.confirm_at.is_some(),
-            |pacer| pacer.confirm_due,
+            |pacer| pacer.probe_due == Some(ProbeKind::Confirm),
         ];
         for (case, stop) in stops.into_iter().enumerate() {
             let mut sim = dell(600 * US);
@@ -9935,8 +9943,7 @@ mod tests {
         // due: the ceiling alone would move it.
         sim.pacer.plan = None;
         sim.pacer.skip_due = 0;
-        sim.pacer.probe_due = false;
-        sim.pacer.confirm_due = false;
+        sim.pacer.probe_due = None;
         assert!(
             sim.pacer.check.is_some_and(|check| !check.planned),
             "{name}"
@@ -10041,8 +10048,7 @@ mod tests {
                 pacer.grid.observe(anchor + late);
                 pacer.plan = None;
                 pacer.skip_due = 0;
-                pacer.probe_due = false;
-                pacer.confirm_due = false;
+                pacer.probe_due = None;
                 assert!(pacer.check.is_some_and(|check| !check.planned), "{case}");
                 let target = last + 2 * t + late;
                 let now = add_signed(target - WORK, -m);
@@ -10092,8 +10098,7 @@ mod tests {
         sim.now = now;
         sim.pacer.plan = None;
         sim.pacer.skip_due = 0;
-        sim.pacer.probe_due = false;
-        sim.pacer.confirm_due = false;
+        sim.pacer.probe_due = None;
         assert!(sim.pacer.check.is_some_and(|check| !check.planned));
         assert_eq!(sim.pacer.plan_at_of(now, WORK).target_ns, edge - t);
         let start = start_by_hand(&mut sim);
@@ -10129,8 +10134,7 @@ mod tests {
                 pacer.grid.observe(anchor + late);
                 pacer.plan = None;
                 pacer.skip_due = 0;
-                pacer.probe_due = false;
-                pacer.confirm_due = false;
+                pacer.probe_due = None;
                 assert!(pacer.check.is_some_and(|check| !check.planned));
                 let target = last + pacer.queue_ns(floor) + late;
                 // A tenth of a millisecond before the ceiling's call less
@@ -10190,8 +10194,7 @@ mod tests {
         sim.now = now;
         sim.pacer.plan = None;
         sim.pacer.skip_due = 0;
-        sim.pacer.probe_due = false;
-        sim.pacer.confirm_due = false;
+        sim.pacer.probe_due = None;
         assert!(sim.pacer.check.is_some_and(|check| !check.planned));
         sim.pacer.check.as_mut().expect("a check").left = left;
         let PaceDecision::WaitUntil(_) = sim.pacer.decide(now, WORK) else {
@@ -10243,8 +10246,7 @@ mod tests {
         sim.now = now;
         sim.pacer.plan = None;
         sim.pacer.skip_due = 0;
-        sim.pacer.probe_due = false;
-        sim.pacer.confirm_due = false;
+        sim.pacer.probe_due = None;
         let PaceDecision::WaitUntil(start_ns) = sim.pacer.decide(now, WORK) else {
             panic!("the plan waits for its start");
         };
@@ -10450,8 +10452,7 @@ mod tests {
         let mut sim = with_a_check();
         sim.pacer.plan = None;
         sim.pacer.skip_due = 0;
-        sim.pacer.probe_due = false;
-        sim.pacer.confirm_due = false;
+        sim.pacer.probe_due = None;
         let PaceDecision::WaitUntil(_) = sim.pacer.decide(sim.now, WORK) else {
             panic!("the check's plan waits for its start");
         };
@@ -10544,7 +10545,7 @@ mod tests {
         sim.run(200);
         assert_eq!((sim.pacer.base, sim.pacer.floor()), (Some(1), Some(1)));
         sim.pacer.skip_due = 1;
-        sim.pacer.probe_due = true;
+        sim.pacer.probe_due = Some(ProbeKind::Ladder);
         sim.pacer.floor_probed = false;
         sim.pacer.probe_gap_ns = 2 * PROBE_FIRST_GAP_NS;
         let PaceDecision::WaitUntil(start_ns) = sim.pacer.decide(sim.now, WORK) else {
@@ -10568,7 +10569,7 @@ mod tests {
         assert_eq!((reading.late, reading.floor), (2, 2));
         assert_eq!(sim.pacer.counts().floor_changes, changes + 1);
         assert!(
-            sim.pacer.probe_due && !sim.pacer.floor_probed,
+            sim.pacer.probe_due == Some(ProbeKind::Ladder) && !sim.pacer.floor_probed,
             "the probe stays due"
         );
         assert_eq!(
@@ -10577,7 +10578,7 @@ mod tests {
         );
         let start = start_by_hand(&mut sim);
         assert!(sim.pacer.floor_probed, "the probe ran, at the new floor");
-        assert!(!sim.pacer.probe_due);
+        assert_eq!(sim.pacer.probe_due, None);
         assert_eq!(
             sim.pacer.probe_gap_ns,
             2 * PROBE_FIRST_GAP_NS,
