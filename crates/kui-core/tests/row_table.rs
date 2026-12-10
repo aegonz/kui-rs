@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use kui_core::cells::{Capacity, Local, NO_ROW, RowError, RowSlots, RowTable, RowTableTx};
 use kui_core::inbox::Budget;
@@ -233,9 +234,20 @@ fn a_write_out_of_view_wakes_nothing_and_shows_fresh_later() {
     assert_eq!(w.seen(), [(50_000, 960), (50_063, 959), (2, 0), (3, 0)]);
 }
 
-/// The table's dirty slots share the window's ingest budget with its
-/// other feeds: what the budget leaves is applied the next frame, with
-/// the newer value written meanwhile.
+/// A frame, then one that applies a row (a window's first frame with a
+/// row to apply allocates once), so the next frame's allocations are its
+/// own.
+fn warm(w: &mut Window) {
+    w.frame();
+    w.tx.upsert(0, (0, 1)).unwrap();
+    w.frame();
+}
+
+/// The window's ingest budget bounds the table's drain, and what it leaves
+/// comes the next frame with no new write: a budget of events leaves the
+/// rest dirty in the table, first in line; a timed budget that runs out
+/// leaves it in the drain's carry, which goes first the next frame, ahead
+/// of a slot written since. A frame the budget cuts allocates nothing.
 #[test]
 fn the_ingest_budget_holds_and_the_rest_comes_next_frame() {
     let mut w = Window::new(
@@ -248,16 +260,50 @@ fn the_ingest_budget_holds_and_the_rest_comes_next_frame() {
         8,
     );
     w.show(&[(0, 0), (1, 1), (2, 2)]);
-    w.frame();
+    warm(&mut w);
     for k in 0..3 {
         w.tx.upsert(k, (k, 5)).unwrap();
     }
-    w.frame();
+    let cut = allocations(|| w.frame());
     assert_eq!(w.seen(), [(0, 5), (1, 5), (2, 0)], "two of three");
+    assert_eq!(cut, 0, "the cut frame allocated");
     assert!(w.phases.changes().is_changed(), "the third is owed");
-    w.tx.upsert(2, (2, 6)).unwrap();
     w.frame();
-    assert_eq!(w.seen(), [(0, 5), (1, 5), (2, 6)], "its newer value");
+    assert_eq!(w.seen(), [(0, 5), (1, 5), (2, 5)], "the third, unwritten");
+    // A timed budget whose deadline has passed: each frame applies
+    // `Budget::CLOCK_EVERY` (16) rows, then stops.
+    const SHOWN: u32 = 40;
+    let mut w = Window::new(
+        Config {
+            ingest: Budget::until(Instant::now()),
+            ..config()
+        },
+        64,
+        SHOWN,
+        64,
+    );
+    let pairs: Vec<(u32, u32)> = (0..SHOWN).map(|k| (k, k)).collect();
+    w.show(&pairs);
+    warm(&mut w);
+    for k in 0..SHOWN {
+        w.tx.upsert(k, (k, 5)).unwrap();
+    }
+    let cut = allocations(|| w.frame());
+    let fresh = |seen: &[Row]| seen.iter().filter(|row| row.1 == 5).count();
+    assert_eq!(fresh(&w.seen()), 16, "the first frame's 16");
+    assert_eq!(cut, 0, "the cut frame allocated");
+    assert!(w.phases.changes().is_changed(), "the carry is owed");
+    // A slot written after the cut goes behind the carry: the next frame
+    // applies 16 carried rows, not it.
+    w.tx.upsert(SHOWN - 1, (SHOWN - 1, 6)).unwrap();
+    w.frame();
+    let seen = w.seen();
+    assert_eq!(fresh(&seen), 32, "16 more carried rows");
+    assert_eq!(seen[SHOWN as usize - 1], (SHOWN - 1, 0), "the write waits");
+    w.frame();
+    let seen = w.seen();
+    assert_eq!(fresh(&seen), 39, "the rest of the carry");
+    assert_eq!(seen[SHOWN as usize - 1], (SHOWN - 1, 6), "then the write");
 }
 
 /// Removing the state that owns the drain closes the table.

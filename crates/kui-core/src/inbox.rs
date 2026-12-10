@@ -228,6 +228,13 @@ impl Budget {
         }
     }
 
+    /// The most events this budget allows ([`usize::MAX`] for a timed or
+    /// unlimited one): a drain that copies before it applies copies no
+    /// more.
+    pub(crate) const fn event_cap(&self) -> usize {
+        self.events
+    }
+
     pub(crate) fn spent(&self, applied: usize) -> bool {
         applied >= self.events
             || self.until.is_some_and(|deadline| {
