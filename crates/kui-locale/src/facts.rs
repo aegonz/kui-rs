@@ -736,18 +736,7 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
     let id = push(&raw.id);
     let language = push(&raw.language);
     let region = push(&raw.region);
-    let signs = [(&raw.minus, "-"), (&raw.plus, "+"), (&raw.percent, "%")].map(|(sign, plain)| {
-        if sign.is_empty() {
-            plain
-        } else {
-            sign.as_str()
-        }
-    });
-    let sign_chars = signs.map(|sign| {
-        let bidi = |c: &char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}');
-        sign.chars().find(|c| !bidi(c)).unwrap_or('\0')
-    });
-    let signs = signs.map(&mut push);
+    let (signs, sign_chars) = own_signs(raw, &mut push);
 
     // Digits: ten consecutive code points from a zero KUI writes.
     let mut digits = digit_system(&raw.digits).unwrap_or_else(|| {
@@ -857,9 +846,7 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         sign_chars,
         styles,
         currency,
-        own: currencies
-            .binary_search_by_key(&currency, |e| e.code)
-            .map_or(u16::MAX, |i| i as u16),
+        own: own_index(&currencies, currency),
         currencies,
         compact,
         text: {
@@ -888,6 +875,34 @@ fn text_size(raw: &RawFacts) -> usize {
             .map(|c| c.symbol.len() + c.name.len())
             .sum::<usize>()
         + 6 * 4 * AFFIX_TEXT_MAX
+}
+
+/// The minus, plus and percent signs as the locale writes them on their
+/// own (the plain sign when the OS gave none), and each one's first
+/// character that is no bidi mark.
+fn own_signs(raw: &RawFacts, push: &mut impl FnMut(&str) -> Span) -> ([Span; 3], [char; 3]) {
+    let signs = [(&raw.minus, "-"), (&raw.plus, "+"), (&raw.percent, "%")].map(|(sign, plain)| {
+        if sign.is_empty() {
+            plain
+        } else {
+            sign.as_str()
+        }
+    });
+    let sign_chars = signs.map(|sign| {
+        let bidi = |c: &char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}');
+        sign.chars().find(|c| !bidi(c)).unwrap_or('\0')
+    });
+    (signs.map(push), sign_chars)
+}
+
+/// The locale's own currency's index in the sorted table; `u16::MAX` when
+/// the table does not list it.
+fn own_index(currencies: &[Entry], currency: Currency) -> u16 {
+    currencies
+        .binary_search_by_key(&currency, |e| e.code)
+        .ok()
+        .and_then(|i| u16::try_from(i).ok())
+        .unwrap_or(u16::MAX)
 }
 
 /// The currency table: each code KUI reads, sorted, once, at its size.
