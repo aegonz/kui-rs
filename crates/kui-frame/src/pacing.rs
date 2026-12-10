@@ -1165,9 +1165,10 @@ impl Recheck {
 
     /// The wait before an armed recheck with `tries` rechecks before it
     /// since it was armed afresh: [`RECHECK_FIRST_GAP`] doubled that often,
-    /// at most [`RECHECK_MAX_GAP`].
-    const fn gap_ns(tries: u8) -> u64 {
-        RECHECK_FIRST_GAP_NS << tries
+    /// at most [`RECHECK_MAX_GAP`] (the shift capped here as well as where
+    /// `tries` is counted).
+    fn gap_ns(tries: u8) -> u64 {
+        RECHECK_FIRST_GAP_NS << tries.min(RECHECK_DOUBLINGS)
     }
 }
 
@@ -7382,8 +7383,9 @@ mod tests {
         sim.shallow = Some((1_000, 0));
         let set = *sim.glasses.last().expect("a reading");
         let (counts, from) = (sim.pacer.counts(), sim.probed_at.len());
-        // To the sixth recheck's verdict.
-        assert!(sim.run_until(40_000, |sim| {
+        // To the sixth recheck's verdict: 188 s of frames, or 252 s if the
+        // last wait were 128 s (the budget, 60 000 frames, is 363 s).
+        assert!(sim.run_until(60_000, |sim| {
             sim.pacer.counts().shallow_dropped >= counts.shallow_dropped + 6
         }));
         let after = sim.pacer.counts();
@@ -7397,16 +7399,6 @@ mod tests {
             (6, 6, 6, 6),
             "{after:?}"
         );
-        assert_eq!(
-            (sim.pacer.base, sim.pacer.recheck),
-            (
-                Some(3),
-                Some(Recheck::Armed {
-                    tries: RECHECK_DOUBLINGS,
-                    once: false
-                })
-            )
-        );
         let gaps: Vec<u64> = std::iter::once(&set)
             .chain(&sim.probed_at[from..])
             .collect::<Vec<_>>()
@@ -7417,6 +7409,16 @@ mod tests {
         for (gap, want) in gaps.iter().zip([4, 8, 16, 32, 64, 64]) {
             assert!((want * S..want * S + S / 2).contains(gap), "{gaps:?}");
         }
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.recheck),
+            (
+                Some(3),
+                Some(Recheck::Armed {
+                    tries: RECHECK_DOUBLINGS,
+                    once: false
+                })
+            )
+        );
         // A re-arm (a lower reading) starts the wait from the first again.
         sim.depth = 2;
         sim.deadline -= DELL.period_ns;
