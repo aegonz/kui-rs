@@ -10,7 +10,7 @@ use kui_core::input::{
     Button as PointerButton, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point,
     Stamp, Text,
 };
-use kui_core::layout::{Align, Size};
+use kui_core::layout::{Align, Constraints, Size};
 use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::numeric::{Fixed, Num};
 use kui_core::phase::{
@@ -208,6 +208,9 @@ struct KeyCatcher<P, A> {
     enter: bool,
     on_pick: P,
     on_activate: A,
+    /// An entry field's stand-in ([`FieldSpot`]) over the table's
+    /// bottom-right corner.
+    field: bool,
 }
 
 impl<P, A> Widget for KeyCatcher<P, A>
@@ -247,20 +250,31 @@ where
                 .on_pick(props.on_pick)
                 .on_activate(props.on_activate),
         );
+        if props.field {
+            ui.add(FieldSpot);
+        }
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let c = cx.constraints();
-        if let Some(child) = cx.first_child() {
-            cx.measure(child, c)
-        } else {
-            c.min
+        let Some(child) = cx.first_child() else {
+            return c.min;
+        };
+        let size = cx.measure(child, c);
+        if let Some(field) = cx.next_sibling(child) {
+            cx.measure(field, Constraints::tight(FieldSpot::SIZE));
         }
+        size
     }
 
     fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
         if let Some(child) = cx.first_child() {
             cx.place(child, 0.0, 0.0);
+            if let Some(field) = cx.next_sibling(child) {
+                let size = cx.size();
+                let (x, y) = FieldSpot::at(size);
+                cx.place(field, x, y);
+            }
         }
     }
 
@@ -288,6 +302,51 @@ where
     }
 }
 
+/// An entry field's focus flags on a 20-point square, drawing nothing: a
+/// press focuses it (`CLICK_FOCUS`), and while it has the focus a primary
+/// press outside it that focuses nothing else clears the focus
+/// (`BLUR_OUTSIDE`).
+#[derive(Clone, Copy, PartialEq)]
+struct FieldSpot;
+
+impl FieldSpot {
+    const SIZE: Size = Size::new(20.0, 20.0);
+
+    /// Its corner in a parent of `size`: the bottom-right.
+    fn at(size: Size) -> (f32, f32) {
+        (
+            size.width - Self::SIZE.width,
+            size.height - Self::SIZE.height,
+        )
+    }
+}
+
+struct FieldSpotBody;
+
+impl Body for FieldSpotBody {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.constraints().constrain(FieldSpot::SIZE)
+    }
+}
+
+impl Widget for FieldSpot {
+    type Body = FieldSpotBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            flags: NodeFlags::POINTER
+                | NodeFlags::FOCUSABLE
+                | NodeFlags::CLICK_FOCUS
+                | NodeFlags::BLUR_OUTSIDE,
+            ..MountSpec::new(NodeKind::of(CatalogId::TEST, 203))
+        }
+    }
+
+    fn make() -> FieldSpotBody {
+        FieldSpotBody
+    }
+}
+
 #[derive(PartialEq)]
 struct KeyedScreen {
     shelf: StateId<Shelf>,
@@ -298,6 +357,7 @@ struct KeyedScreen {
     enter: bool,
     on_pick: Action<Shelf, (), Picked>,
     on_activate: Action<Shelf, (), RowHit>,
+    field: bool,
 }
 
 impl Component for KeyedScreen {
@@ -311,6 +371,7 @@ impl Component for KeyedScreen {
             enter: self.enter,
             on_pick: self.on_pick,
             on_activate: self.on_activate,
+            field: self.field,
         });
     }
 }
@@ -323,6 +384,24 @@ fn mount_keyed(
     keys: NavKeys,
     enter: bool,
     theme: &Theme,
+) -> (Phases, StateId<Shelf>, Source<Shelf, Product>, FrameDelta) {
+    mount_keyed_by(
+        total_keys, slots, initial, viewport, keys, enter, theme, false,
+    )
+}
+
+/// [`mount_keyed`], with an entry field's stand-in ([`FieldSpot`]) over
+/// the table's bottom-right corner when `field`.
+#[allow(clippy::too_many_arguments)]
+fn mount_keyed_by(
+    total_keys: usize,
+    slots: u16,
+    initial: impl IntoIterator<Item = Slot>,
+    viewport: (u32, u32),
+    keys: NavKeys,
+    enter: bool,
+    theme: &Theme,
+    field: bool,
 ) -> (Phases, StateId<Shelf>, Source<Shelf, Product>, FrameDelta) {
     let styles = make_styles();
     let config = Config {
@@ -362,6 +441,7 @@ fn mount_keyed(
         enter,
         on_pick: Action::new(st, (), on_pick),
         on_activate: Action::new(st, (), on_activate),
+        field,
     }));
     let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     phases.frame(true, &mut delta);
@@ -1063,6 +1143,7 @@ fn inbox_apply_and_pre_mount_select_reveal_and_oversized_offset_anchor() {
         enter: false,
         on_pick: Action::new(st, (), on_pick),
         on_activate: Action::new(st, (), on_activate),
+        field: false,
     }));
     let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     phases.frame(true, &mut delta);
@@ -2135,6 +2216,45 @@ fn nav_keys_filtering_enter_opt_in_and_none_not_focusable() {
         },
         Some(1)
     );
+}
+
+/// A keyed table takes the focus on a press (`CLICK_FOCUS`), as an entry
+/// field does: a click on one of its rows moves the focus there from a
+/// focused entry field (`BLUR_OUTSIDE`). A `NavKeys::NONE` table is not
+/// focusable, so the same click clears the field's focus and focuses
+/// nothing. Each arm first clicks the field, which takes the focus
+/// (positive control).
+#[test]
+fn a_click_on_a_keyed_table_takes_the_focus_from_an_entry_field() {
+    for (keys, takes) in [(NavKeys::ARROWS, true), (NavKeys::NONE, false)] {
+        let (mut phases, _, _, _) = mount_keyed_by(
+            16,
+            10,
+            (0..10_u32).map(Slot::row),
+            (400, 220),
+            keys,
+            false,
+            &kui_widgets::probe::THEME,
+            true,
+        );
+        let table = nodes_of::<
+            TableBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+        >(&phases)[0];
+        let field = nodes_of::<FieldSpotBody>(&phases)[0];
+        let t0 = Instant::now();
+        click_point(&mut phases, Point::new(390.0, 210.0), t0);
+        assert_eq!(phases.focused(), Some(field), "{keys:?}: the field");
+        click_point(
+            &mut phases,
+            Point::new(50.0, 50.0),
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(
+            phases.focused(),
+            takes.then_some(table),
+            "{keys:?}: a click on a row takes the focus only with keys"
+        );
+    }
 }
 
 /// MT-14 test 7: `on_pick` fires once per table-made change (pointer or
