@@ -3509,7 +3509,7 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
-    use crate::reserve::{PACED_RESERVE_MIN, PACED_RESERVE_START};
+    use crate::reserve::{PACED_MARGIN_STEP_UP, PACED_RESERVE_MIN, PACED_RESERVE_START};
 
     const US: u64 = 1_000;
     const MS: u64 = 1_000_000;
@@ -7230,6 +7230,65 @@ mod tests {
             (1, 0),
             "{after:?}"
         );
+    }
+
+    /// F-780 (d), the recovery after a recheck finds the path (Fable R1-4a,
+    /// M2 of the R1 read-verify): at the false lowest of [`a_lowest_at_3`]
+    /// the reserve stepped E under the path's need, so once the floor is
+    /// back at 2 the frames called at E land a refresh late. When the floor
+    /// moved, the reserve forgot the leads it read at the old depth
+    /// ([`ReserveController::floor_moved`]), so each such landing is E's own
+    /// miss: ours, it steps E up and joins no floor-rise run (and a rise
+    /// read on the display's landings would be checked at the ceiling
+    /// first, F-303). So in the 60 s after the find the floor never rises,
+    /// nothing re-bases, and the lowest the recheck lowered is rechecked as
+    /// any armed afresh: 4 s later and 8 s after that, both unchanged, then
+    /// done, two rechecks. The cost is E's misses until it is back over
+    /// the need: six here, each a skip (the miss and the three frames
+    /// queued behind it read late), the last 0.92 s after the find; the
+    /// bound is eight, all in the first 2 s, and E ends within a step
+    /// ([`PACED_MARGIN_STEP_UP`]) of the need. With the reserve's misses
+    /// read as the display's and a rise taken without its check, it
+    /// cycles (rise, ladder, re-base, recheck, find) every 5 s.
+    #[test]
+    fn a_path_found_by_its_recheck_recovers_without_a_cycle() {
+        const NEED: i64 = 250 * US as i64;
+        let mut sim = a_lowest_at_3(WORK, true);
+        to_the_recheck(&mut sim);
+        assert!(sim.run_until(100, |sim| sim.pacer.base == Some(2)));
+        let (found, counts, readings) = (sim.now, sim.pacer.counts(), sim.readings.len());
+        assert_eq!(sim.pacer.recheck, Some(Recheck::ARMED), "armed afresh");
+        while sim.now < found + 60_000 * MS {
+            sim.run(1);
+        }
+        let after = sim.pacer.counts();
+        assert_eq!(
+            (
+                after.floor_rises - counts.floor_rises,
+                after.rebases - counts.rebases,
+                after.rechecks - counts.rechecks,
+            ),
+            (0, 0, 2),
+            "{after:?}"
+        );
+        assert_eq!(
+            (sim.pacer.floor(), sim.pacer.base, sim.pacer.recheck),
+            (Some(2), Some(2), Some(Recheck::Done))
+        );
+        assert!(after.skips - counts.skips <= 8, "{after:?}");
+        let late = sim.readings[readings..]
+            .iter()
+            .zip(&sim.glasses[readings..])
+            .filter(|(reading, _)| reading.late > reading.floor)
+            .map(|(_, &glass)| glass - found);
+        assert!(
+            late.clone().all(|at| at < 2_000 * MS),
+            "{:?}",
+            late.collect::<Vec<_>>()
+        );
+        let margin = sim.pacer.lead_of(false).1.margin_ns.expect("a margin");
+        let step = PACED_MARGIN_STEP_UP.as_nanos() as i64;
+        assert!((NEED..=NEED + step).contains(&margin), "E {margin} ns");
     }
 
     /// F-780 (d): a hold of two refreshes on the recheck's frame, at the
