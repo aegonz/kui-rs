@@ -35,7 +35,7 @@
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use crate::decoration::close_run;
+use crate::decoration::{end_run, into_pieces, merge_run};
 use crate::raster::{GlyphRasterizer, RasterFont};
 use crate::{GlyphKey, ShapedText};
 
@@ -151,8 +151,8 @@ impl GlyphBounds {
         ink
     }
 
-    /// The underline's cuts for `shaped` ([`crate::UnderlineCuts`]): per
-    /// displayed run, each glyph whose box, grown by a pixel up and down,
+    /// The underline's cuts for `shaped`: per displayed run, each glyph
+    /// whose box, grown by a pixel up and down,
     /// reaches the rows `band` (from the run's baseline row, down,
     /// `[top, bottom)`) cuts the x-extent of its unhinted outline within
     /// them ([`GlyphRasterizer::band_extent`]), widened by `pad` on each
@@ -160,9 +160,36 @@ impl GlyphBounds {
     /// band but whose outline reaches it. A glyph's box is measured as
     /// [`Self::ink_of`] measures it, and its extent within the rows is
     /// held by its key and rows the same way, scaled from its outline on a
-    /// miss. Only the boxed cut list allocates, once, at its length, past
-    /// the first pass, which allocates the extents' map whole.
+    /// miss. Only the boxed list allocates, once, at its length, past the
+    /// first pass, which allocates the extents' map whole. The engine keeps
+    /// [`Self::underline_pieces`]; the cuts themselves are what tests read.
+    #[cfg(test)]
     pub(crate) fn underline_cuts(
+        &mut self,
+        shaped: &ShapedText,
+        band: [f32; 2],
+        pad: f32,
+        faces: &[(u16, RasterFont)],
+    ) -> Box<[[f32; 2]]> {
+        self.cut_list::<false>(shaped, band, pad, faces)
+    }
+
+    /// [`Self::underline_cuts`] turned into what the underline draws, as
+    /// the engine keeps it ([`crate::UnderlinePieces`]): each displayed
+    /// run's extent less its cuts, made in the same list (one allocation,
+    /// the boxed list).
+    pub(crate) fn underline_pieces(
+        &mut self,
+        shaped: &ShapedText,
+        band: [f32; 2],
+        pad: f32,
+        faces: &[(u16, RasterFont)],
+    ) -> Box<[[f32; 2]]> {
+        self.cut_list::<true>(shaped, band, pad, faces)
+    }
+
+    /// The cut pass: with `PIECES`, each run's cuts turned into its pieces.
+    fn cut_list<const PIECES: bool>(
         &mut self,
         shaped: &ShapedText,
         band: [f32; 2],
@@ -201,7 +228,11 @@ impl GlyphBounds {
                     list.push([x + x0 - pad, x + x1 + pad]);
                 }
             }
-            close_run(&mut list, start);
+            merge_run(&mut list, start);
+            if PIECES {
+                into_pieces(&mut list, start, run.extent());
+            }
+            end_run(&mut list);
         }
         let cuts = Box::from(list.as_slice());
         self.cuts = list;

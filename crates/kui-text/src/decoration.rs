@@ -92,6 +92,17 @@ pub struct DecorationGeometry {
     pub strike: Stroke,
 }
 
+// Two 16-byte strokes (three `f32`s and a flag each); the engine keeps one
+// a style in its table, `None` in the flag's niche.
+const _: () = assert!(
+    size_of::<DecorationGeometry>() == 32,
+    "a style's geometry is 32 bytes"
+);
+const _: () = assert!(
+    size_of::<Option<DecorationGeometry>>() == 32,
+    "an unset geometry takes no more room"
+);
+
 /// The relative amount each input is lowered by before any rounding:
 /// CoreText's values sit a hair under the exact table values (IBM Plex
 /// Sans at 40 pt has a descent of 10.9998 where its hhea gives 11), and
@@ -381,37 +392,41 @@ fn x_outline_top(face: swash::FontRef<'_>, size: f64) -> Option<f64> {
     (top > 0.0).then_some(top)
 }
 
-/// The end of a displayed run's cuts in a cut list.
+/// The end of a displayed run's pieces in a kept list.
 const RUN_END: [f32; 2] = [f32::INFINITY; 2];
 
-/// A shape's underline cuts, borrowed from its cache slot
+/// A shape's underline pieces, borrowed from its cache slot
 /// ([`crate::TextEngine::decorated`]).
 ///
 /// Per displayed run, in order, the x spans (device pixels from the text's
-/// left, sorted, merged) the underline skips.
+/// left) the underline draws: the run's extent less its ink cuts
+/// ([`underline_pieces`]), made once a shape and stroke and kept, so a
+/// paint reads them and walks no glyph.
 #[derive(Clone, Copy, Debug)]
-pub struct UnderlineCuts<'a> {
+pub struct UnderlinePieces<'a> {
     list: &'a [[f32; 2]],
 }
 
-impl<'a> UnderlineCuts<'a> {
-    /// The cuts in `list`, as [`close_run`] ends each run's.
+impl<'a> UnderlinePieces<'a> {
+    /// The pieces in `list`, as [`end_run`] ends each run's.
     pub(crate) const fn new(list: &'a [[f32; 2]]) -> Self {
         Self { list }
     }
 
-    /// Each displayed run's cuts, in the order of
+    /// Each displayed run's pieces, in the order of
     /// [`crate::ShapedText::displayed_runs`].
     pub fn runs(self) -> impl Iterator<Item = &'a [[f32; 2]]> {
         self.list
-            .split_inclusive(|cut| *cut == RUN_END)
+            .split_inclusive(|piece| *piece == RUN_END)
             .map(|run| &run[..run.len() - 1])
     }
 }
 
-/// The pieces of the span `extent` outside `cuts` (sorted and merged):
-/// what an underline draws between a run's ink cuts. A cut that reaches
-/// past the span trims it; no piece is empty.
+/// The pieces of the span `extent` outside `cuts` (sorted and merged).
+///
+/// What an underline draws between a run's ink cuts. A cut that reaches
+/// past the span trims it; no piece is empty. The rule the kept pieces
+/// follow ([`UnderlinePieces`]).
 pub fn underline_pieces(
     extent: [f32; 2],
     cuts: &[[f32; 2]],
@@ -436,8 +451,8 @@ pub fn underline_pieces(
 }
 
 /// Sort and merge the cuts `list` holds past `start` (one displayed run's,
-/// one per glyph), then end the run with [`RUN_END`].
-pub(crate) fn close_run(list: &mut Vec<[f32; 2]>, start: usize) {
+/// one per glyph).
+pub(crate) fn merge_run(list: &mut Vec<[f32; 2]>, start: usize) {
     list[start..].sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
     let mut kept = start;
     for at in start..list.len() {
@@ -450,7 +465,37 @@ pub(crate) fn close_run(list: &mut Vec<[f32; 2]>, start: usize) {
         }
     }
     list.truncate(kept);
+}
+
+/// End a run's cuts or pieces in `list` with [`RUN_END`].
+pub(crate) fn end_run(list: &mut Vec<[f32; 2]>) {
     list.push(RUN_END);
+}
+
+/// Replace the merged cuts `list` holds past `start` with the pieces of
+/// `extent` outside them.
+///
+/// As [`underline_pieces`] gives them, in place: a piece is written no
+/// later than the cut it ends at. A run with no extent keeps no piece.
+pub(crate) fn into_pieces(list: &mut Vec<[f32; 2]>, start: usize, extent: Option<[f32; 2]>) {
+    let Some([left, right]) = extent else {
+        list.truncate(start);
+        return;
+    };
+    let (mut x, mut pieces) = (left, start);
+    for at in start..list.len() {
+        let [c0, c1] = list[at];
+        let piece = [x, c0.min(right)];
+        x = x.max(c1);
+        if piece[1] > piece[0] {
+            list[pieces] = piece;
+            pieces += 1;
+        }
+    }
+    list.truncate(pieces);
+    if right > x {
+        list.push([x, right]);
+    }
 }
 
 #[cfg(test)]
@@ -673,7 +718,7 @@ mod engine_tests {
 
     use super::*;
     use crate::library::tests::{PLEX, TUFFY, bundled};
-    use crate::{FontLibrary, TextEngine, TextOverflow, TextStyle};
+    use crate::{FontLibrary, GlyphRun, StyleId, TextEngine, TextOverflow, TextStyle};
 
     fn library() -> FontLibrary {
         bundled()
@@ -697,15 +742,27 @@ mod engine_tests {
         scale: f32,
     ) -> Vec<Vec<[f32; 2]>> {
         let id = engine.style(style);
+        engine.underline_cuts(text, id, None, scale)
+    }
+
+    /// The underline pieces the engine keeps for `text` in `id` at `scale`,
+    /// per displayed run.
+    fn pieces(
+        engine: &mut TextEngine,
+        text: &str,
+        id: StyleId,
+        max_width_px: Option<u32>,
+        scale: f32,
+    ) -> Vec<Vec<[f32; 2]>> {
         let lines = engine
-            .decorated(text, id, None, scale, None)
+            .decorated(text, id, max_width_px, scale, None)
             .expect("an underlined style");
-        lines
-            .cuts
-            .expect("an underlined style has cuts")
-            .runs()
-            .map(<[[f32; 2]]>::to_vec)
-            .collect()
+        (lines
+            .underline
+            .expect("an underlined style has pieces")
+            .runs())
+        .map(<[[f32; 2]]>::to_vec)
+        .collect()
     }
 
     /// Sorted, apart (merged) and inside the run's extent widened by the
@@ -861,17 +918,146 @@ mod engine_tests {
         let id = engine.style(&style);
         let text = "gg gg gg gg gg gg gg gg";
         let lines = engine.decorated(text, id, Some(40), 1.0, None).unwrap();
-        let runs = lines.shaped.displayed_runs().len();
-        assert_eq!(runs, 2, "wrapped to two shown lines");
-        let lists: Vec<_> = lines.cuts.unwrap().runs().collect();
-        assert_eq!(lists.len(), runs);
-        for (run, list) in lines.shaped.displayed_runs().iter().zip(&lists) {
+        let extents: Vec<_> = lines.shaped.extents().collect();
+        assert_eq!(extents.len(), 2, "wrapped to two shown lines");
+        assert_eq!(lines.underline.unwrap().runs().count(), 2);
+        let lists = engine.underline_cuts(text, id, Some(40), 1.0);
+        assert_eq!(lists.len(), 2);
+        for (extent, list) in extents.iter().zip(&lists) {
             assert!(!list.is_empty());
-            assert_well_formed(list, run.extent().unwrap(), 1.0);
+            assert_well_formed(list, extent.unwrap(), 1.0);
         }
         let rtl = cuts(&mut engine, "gאבג g", &plex(13.0).underline(), 1.0);
         assert_eq!(rtl.len(), 1);
         assert_eq!(rtl[0].len(), 2, "{rtl:?}");
+    }
+
+    /// A window whose declared styles draw no line keeps no geometry
+    /// table; one that declares a decorated style has room for every
+    /// declared style from the start.
+    #[test]
+    fn only_a_decorated_declaration_sizes_the_geometry_table() {
+        let library = library();
+        let mut plain = crate::DeclaredStyles::new();
+        plain.declare(&plex(13.0));
+        plain.declare(&plex(16.0));
+        let (engine, _) = TextEngine::prepared(&library, &plain);
+        assert_eq!(engine.geometry_room(), 0, "no decorated style, no table");
+        let mut mixed = crate::DeclaredStyles::new();
+        mixed.declare(&plex(13.0));
+        mixed.declare(&plex(16.0).underline());
+        mixed.declare(&plex(20.0));
+        let (engine, _) = TextEngine::prepared(&library, &mixed);
+        assert!(engine.geometry_room() >= 3, "room for the declared styles");
+    }
+
+    /// A handle names the shape its slot held when the cache issued it:
+    /// another engine's handle draws no lines, nor does one whose slot has
+    /// since taken another shape.
+    #[test]
+    fn a_stale_or_foreign_handle_draws_no_lines() {
+        let text = "a quiet gully";
+        let mut engine = TextEngine::new(&library());
+        let id = engine.style(&plex(13.0).underline());
+        let (handle, _) = engine.shape_with_handle(text, id, None, 1.0, None).unwrap();
+        assert!(
+            engine.decorated_shape(handle, id, 1.0).is_some(),
+            "anchor: live"
+        );
+        let mut other = TextEngine::new(&library());
+        let other_id = other.style(&plex(13.0).underline());
+        let (own, _) = other
+            .shape_with_handle(text, other_id, None, 1.0, None)
+            .unwrap();
+        assert!(
+            other.decorated_shape(own, other_id, 1.0).is_some(),
+            "anchor: its own"
+        );
+        assert!(
+            other.decorated_shape(handle, other_id, 1.0).is_none(),
+            "another engine's handle"
+        );
+        for index in 0..20_000 {
+            engine.shape(&format!("w{index}"), id, None, 1.0);
+        }
+        assert!(engine.evictions() > 0, "anchor: the cache turned over");
+        assert!(
+            engine.decorated_shape(handle, id, 1.0).is_none(),
+            "a stale handle"
+        );
+    }
+
+    /// A thick underline draws as the regular one where `ceil(2T)` and
+    /// `ceil(T)` are both 1 point: `T` in [0.35, 0.5], Tuffy's at 15 to
+    /// 20 pt (its post thickness is 0.0244 em). Pinned so a change to the
+    /// rule is made on purpose (native's thick stroke is measured only on
+    /// Plex 20 pt, F-706); at 21 pt the two part.
+    #[test]
+    fn a_thick_stroke_under_half_a_point_draws_as_the_regular_one() {
+        let mut engine = TextEngine::new(&library());
+        let lines = |engine: &mut TextEngine, size: f32| {
+            let id = engine.style(&TextStyle::default().font_family("Tuffy").font_size(size));
+            let geometry = engine.decoration_geometry(id).unwrap();
+            let line = DecorationLine::new(DecorationKind::Underline);
+            (
+                geometry.underline,
+                line.stroke(&geometry),
+                line.thick().stroke(&geometry),
+            )
+        };
+        for size in 15..=20 {
+            let (underline, regular, thick) = lines(&mut engine, size as f32);
+            assert!(
+                !underline.hairline && (0.35..=0.5).contains(&underline.raw),
+                "{size} pt: {underline:?}"
+            );
+            assert_eq!(thick, regular, "{size} pt");
+        }
+        let (_, regular, thick) = lines(&mut engine, 21.0);
+        assert!(thick.thickness > regular.thickness, "21 pt: {thick:?}");
+    }
+
+    /// What the engine keeps is each displayed run's extent less its cuts,
+    /// as [`underline_pieces`] gives them, and a shape's extents are its
+    /// runs' (the first kept, the rest walked): on one line, with no cut,
+    /// around an empty line, wrapped, right to left, at 1x and 2x.
+    #[test]
+    fn the_kept_pieces_are_each_extent_less_its_cuts() {
+        let mut engine = TextEngine::new(&library());
+        for (text, style, width) in [
+            ("Ag gy fjord quay 1,234.56", plex(16.0).underline(), None),
+            ("xoax", plex(13.0).underline(), None),
+            ("gy\n\ngy", plex(13.0).underline().max_lines(0), None),
+            (
+                "gg gg gg gg gg gg gg gg",
+                plex(13.0).underline().max_lines(2),
+                Some(40),
+            ),
+            ("gאבג g", plex(13.0).underline(), None),
+        ] {
+            let id = engine.style(&style);
+            for scale in [1.0, 2.0] {
+                let shaped = engine.shape(text, id, width, scale).unwrap();
+                let extents: Vec<_> = shaped.extents().collect();
+                let walked: Vec<_> = shaped
+                    .displayed_runs()
+                    .iter()
+                    .map(GlyphRun::extent)
+                    .collect();
+                assert_eq!(extents, walked, "{text:?} {scale}x");
+                let cuts = engine.underline_cuts(text, id, width, scale);
+                let expected: Vec<Vec<_>> = (extents.iter().zip(&cuts))
+                    .map(|(extent, cuts)| {
+                        extent.map_or_else(Vec::new, |extent| {
+                            underline_pieces(extent, cuts).collect()
+                        })
+                    })
+                    .collect();
+                assert!(expected.iter().any(|run| !run.is_empty()), "{text:?}");
+                let kept = pieces(&mut engine, text, id, width, scale);
+                assert_eq!(kept, expected, "{text:?} {scale}x");
+            }
+        }
     }
 
     /// Underline on and off on one label: no shape, the handle still
@@ -897,12 +1083,12 @@ mod engine_tests {
         let lines = engine
             .decorated(text, struck, None, 1.0, Some(handle))
             .unwrap();
-        assert!(lines.cuts.is_none() && lines.decoration.strikethrough);
+        assert!(lines.underline.is_none() && lines.decoration.strikethrough);
         assert_eq!(engine.cut_passes(), 0, "a strikethrough alone cuts nothing");
         let lines = engine
             .decorated(text, underlined, None, 1.0, Some(handle))
             .unwrap();
-        assert!(lines.decoration.underline && !lines.cuts.unwrap().list.is_empty());
+        assert!(lines.decoration.underline && !lines.underline.unwrap().list.is_empty());
         assert_eq!(engine.cut_passes(), 1);
         for _ in 0..3 {
             engine.decorated(text, underlined, None, 1.0, Some(handle));
@@ -916,7 +1102,7 @@ mod engine_tests {
         let lines = engine
             .decorated(text, struck, None, 1.0, Some(handle))
             .unwrap();
-        assert!(lines.cuts.is_none() && lines.decoration.strikethrough);
+        assert!(lines.underline.is_none() && lines.decoration.strikethrough);
         assert_eq!(engine.cut_passes(), 1, "a strikethrough cuts nothing");
         assert_eq!(engine.shape_invocations(), shapes, "nothing reshaped");
     }
@@ -933,22 +1119,13 @@ mod engine_tests {
         let small = engine.style(&plex(16.0).underline());
         let large = engine.style(&plex(32.0).underline());
         let fresh = |size: f32, scale: f32| {
-            cuts(
-                &mut TextEngine::new(&library()),
-                text,
-                &plex(size).underline(),
-                scale,
-            )
+            let mut engine = TextEngine::new(&library());
+            let id = engine.style(&plex(size).underline());
+            pieces(&mut engine, text, id, None, scale)
         };
         let (own_small, own_large) = (fresh(16.0, 2.0), fresh(32.0, 1.0));
         assert_ne!(own_small, own_large, "anchor: the rows cut other x-extents");
-        let read = |engine: &mut TextEngine, id, scale| {
-            let lines = engine
-                .decorated(text, id, None, scale, None)
-                .expect("underlined");
-            let runs = lines.cuts.expect("cuts").runs();
-            runs.map(<[[f32; 2]]>::to_vec).collect::<Vec<_>>()
-        };
+        let read = |engine: &mut TextEngine, id, scale| pieces(engine, text, id, None, scale);
         assert_eq!(read(&mut engine, small, 2.0), own_small);
         let shapes = engine.shape_invocations();
         assert_eq!(read(&mut engine, large, 1.0), own_large);

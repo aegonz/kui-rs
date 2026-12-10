@@ -92,6 +92,30 @@ impl Label {
 /// A node `height` points tall that draws nothing.
 struct Spacer(f32);
 
+/// A node drawing `texts` one under another in `style`.
+struct Labels {
+    texts: Vec<String>,
+    style: StyleId,
+}
+
+impl Body for Labels {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let mut size = Size::new(0.0, 0.0);
+        for text in &self.texts {
+            let text = cx.text(text, self.style).size;
+            size = Size::new(size.width.max(text.width), size.height + 20.0);
+        }
+        size
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        for (at, text) in self.texts.iter().enumerate() {
+            let y = 20.0 * at as f32;
+            cx.text_str([0.0, y], text, self.style, Align2::LEFT_TOP, Paint::slot(3));
+        }
+    }
+}
+
 impl Body for Spacer {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
         Size::new(10.0, self.0)
@@ -205,11 +229,14 @@ fn a_decorated_label_draws_its_lines_before_its_glyphs() {
     assert_eq!((underline.offset, underline.thickness), (1.0, 1.0));
     assert_eq!((strike.offset, strike.thickness), (-4.0, 1.0));
     let lines = engine.decorated(text, ids[1], None, 1.0, None).unwrap();
-    let extent = lines.shaped.displayed_runs()[0].extent().unwrap();
-    let list = lines.cuts.unwrap().runs().next().unwrap();
-    let cuts = list.len();
-    let pieces = kui_text::underline_pieces(extent, list).count();
-    assert!(cuts >= 3, "g, y, q and y cut: {cuts}");
+    let [x0, x1] = lines.shaped.displayed_runs()[0].extent().unwrap();
+    let list = lines.underline.unwrap().runs().next().unwrap();
+    let pieces = list.len();
+    let drawn: f32 = list.iter().map(|[a, b]| b - a).sum();
+    assert!(
+        pieces >= 2 && drawn < x1 - x0 - 1.0,
+        "g, y, q and y cut: {list:?}"
+    );
 
     let (runs, _, lines) = records(&delta, nodes[0]);
     assert!(lines.is_empty() && runs.iter().all(|run| run.kind == KindId::Glyph));
@@ -279,6 +306,74 @@ fn a_hairline_hangs_from_the_glyph_baseline() {
     }
 }
 
+/// A node that draws more texts than it keeps shape handles for (two)
+/// strikes every one: past its kept slots the shape path still hands the
+/// decorated paint the handle it vouched for.
+#[test]
+fn every_text_of_a_many_text_node_is_struck() {
+    let (mut phases, ids) = window(&[plex(14.0).strikethrough()], 1.0);
+    let texts = (0..5).map(|at| format!("label {at}")).collect();
+    let node = mount(
+        &mut phases,
+        Labels {
+            texts,
+            style: ids[0],
+        },
+    );
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    let (_, glyphs, lines) = records(&delta, node);
+    assert!(glyphs.len() >= 5 * 7, "anchor: five labels drawn");
+    assert_eq!(lines.len(), 5, "one strike a text");
+}
+
+/// Paint's pre-filter passes numeric and decorated styles; its second
+/// word, Measure's, passes numeric ones only, so a decorated style that is
+/// not numeric tries no numeric table: in the first word's 64 styles and
+/// past them.
+#[test]
+fn the_numeric_word_leaves_decorated_styles_out() {
+    let numeric = plex(14.0).max_lines(1).shaping(TextShaping::Numeric);
+    let cases = [
+        (plex(14.0), false, false),
+        (plex(14.0).underline(), true, false),
+        (numeric, true, true),
+        (numeric.strikethrough(), true, true),
+        (plex(15.0).strikethrough(), true, false),
+    ];
+    for filler in [0, 66] {
+        let mut styles: Vec<TextStyle> =
+            (0..filler).map(|at| plex(30.0 + at as f32 * 0.5)).collect();
+        styles.extend(cases.iter().map(|case| case.0));
+        let (phases, ids) = window(&styles, 1.0);
+        for (at, &(_, apart, numeric)) in cases.iter().enumerate() {
+            let id = ids[filler + at];
+            assert_eq!(phases.style_drawn_apart(id), apart, "{filler} + {at}");
+            assert_eq!(phases.style_maybe_numeric(id), numeric, "{filler} + {at}");
+        }
+    }
+}
+
+/// A numeric decorated style whose text its table does not draw ("n/a")
+/// still draws its lines, around its shape: the numeric word sends it to
+/// the table first, then, refused, to its lines.
+#[test]
+fn a_numeric_style_s_refused_text_keeps_its_lines() {
+    let style = plex(14.0)
+        .max_lines(1)
+        .overflow(TextOverflow::Visible)
+        .shaping(TextShaping::Numeric)
+        .strikethrough();
+    let (mut phases, ids) = window(&[style], 1.0);
+    assert!(phases.style_maybe_numeric(ids[0]), "anchor: numeric");
+    let node = mount(&mut phases, Label::new("n/a", ids[0]));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    phases.frame(true, &mut delta);
+    let (_, glyphs, lines) = records(&delta, node);
+    assert!(!glyphs.is_empty(), "anchor: drawn");
+    assert_eq!(lines.len(), 1, "its strike");
+}
+
 /// A wrapped label and a right-to-left one, underlined and struck: each
 /// displayed line has its own underline pieces and its own strike, hung
 /// from its own baseline, every line record before the glyphs.
@@ -301,15 +396,19 @@ fn every_displayed_line_is_decorated_from_its_own_baseline() {
         let decorated = engine.decorated(text, ids[0], None, 1.0, None).unwrap();
         let shaped_runs = decorated.shaped.displayed_runs();
         assert_eq!(shaped_runs.len(), lines_shaped, "anchor: {text:?}'s lines");
-        let cuts = decorated.cuts.unwrap();
-        assert!(
-            cuts.runs().all(|cuts| !cuts.is_empty()),
-            "anchor: the descenders cut every line of {text:?}"
-        );
+        let kept = decorated.underline.unwrap();
         let pieces: Vec<usize> = shaped_runs
             .iter()
-            .zip(cuts.runs())
-            .map(|(run, cuts)| kui_text::underline_pieces(run.extent().unwrap(), cuts).count())
+            .zip(kept.runs())
+            .map(|(run, pieces)| {
+                let [x0, x1] = run.extent().unwrap();
+                let drawn: f32 = pieces.iter().map(|[a, b]| b - a).sum();
+                assert!(
+                    drawn < x1 - x0 - 1.0,
+                    "anchor: the descenders cut every line of {text:?}"
+                );
+                pieces.len()
+            })
             .collect();
         let (runs, glyphs, lines) = records(&delta, *node);
         let kinds: Vec<KindId> = runs.iter().map(|run| run.kind).collect();
@@ -408,8 +507,10 @@ fn a_numeric_figure_draws_its_decoration_solid() {
             "numeric table did not land",
         );
         let shaped = engine.decorated(text, ids[0], None, 1.0, None).unwrap();
-        let cuts = shaped.cuts.unwrap().runs().next().unwrap().len();
-        assert!(cuts >= 1, "anchor: the shaped comma cuts");
+        let [x0, x1] = shaped.shaped.displayed_runs()[0].extent().unwrap();
+        let pieces = shaped.underline.unwrap().runs().next().unwrap();
+        let drawn: f32 = pieces.iter().map(|[a, b]| b - a).sum();
+        assert!(drawn < x1 - x0 - 1.0, "anchor: the shaped comma cuts");
     }
     let node = mount(&mut phases, Label::new(text, ids[0]));
     let mut delta = FrameDelta::with_capacity(CAP);

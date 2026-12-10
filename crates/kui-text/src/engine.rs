@@ -30,7 +30,7 @@ use cosmic_text::fallback::FontFallbackIter;
 use cosmic_text::{Buffer, CacheKeyFlags, FontSystem as CosmicFontSystem};
 
 use crate::color_glyph::ColorClass;
-use crate::decoration::{DecorationGeometry, DecorationMetrics, UnderlineCuts};
+use crate::decoration::{DecorationGeometry, DecorationMetrics, UnderlinePieces};
 use crate::face_table::FaceTable;
 use crate::family::FontFamily;
 use crate::glyph_bounds::GlyphBounds;
@@ -47,7 +47,7 @@ use crate::text_buffer::{
     EllipsisContext, EllipsisMetrics, EllipsisScratch, PLACEHOLDER_METRICS, text_style_to_attrs,
 };
 use crate::text_key::{EllipsisStyleKey, StyleKeyPrefix, WidthKey, bounds_width};
-use crate::{GlyphRun, ShapedText, TextBuffer, TextKey};
+use crate::{ShapedText, TextBuffer, TextKey};
 
 /// Entries a shape cache holds, until the cache is bounded by bytes.
 pub(crate) const SHAPE_CACHE_CAPACITY: NonZeroU16 =
@@ -63,11 +63,6 @@ const SCRATCH_MAX_LINES: usize = 8;
 /// (roughly 180 bytes a glyph).
 const SCRATCH_MAX_TEXT: usize = 512;
 
-/// Lines whose run extents a window with a declared decorated style has
-/// room for from the start ([`TextEngine::prewarm_decorations`]): 8, as
-/// a kept scratch buffer's, 12 bytes a line.
-const PREWARMED_EXTENTS: usize = SCRATCH_MAX_LINES;
-
 /// A decorated text's lines ([`TextEngine::decorated`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Decorated<'a> {
@@ -77,12 +72,10 @@ pub struct Decorated<'a> {
     pub geometry: DecorationGeometry,
     /// The lines its style draws: never [`TextDecoration::NONE`].
     pub decoration: TextDecoration,
-    /// The underline's ink cuts, for an underlined style.
-    pub cuts: Option<UnderlineCuts<'a>>,
-    /// Each displayed run's extent ([`crate::GlyphRun::extent`]), in the
-    /// order of [`ShapedText::displayed_runs`]: walked once for both
-    /// lines.
-    pub extents: &'a [Option<[f32; 2]>],
+    /// The underline's pieces, for an underlined style: each displayed
+    /// run's extent less its ink cuts, kept with the shape. A strike spans
+    /// each run's extent ([`ShapedText::extents`]).
+    pub underline: Option<UnderlinePieces<'a>>,
 }
 
 /// A style registered with one engine ([`TextEngine::style`]): a dense
@@ -325,11 +318,6 @@ pub struct TextEngine {
     /// Geometries worked out on a call, not before: one per style,
     /// whatever its scales.
     pub(crate) geometry_misses: u64,
-    /// The extents of the last decorated text's runs
-    /// ([`Decorated::extents`]), kept for the next: room for 8 lines from
-    /// the start when a declared style is decorated, and it grows only for
-    /// a text with more lines than any before it.
-    extents: Vec<Option<[f32; 2]>>,
     /// Underline cut lists made ([`Self::cut_passes`]).
     cut_passes: u64,
     owner: DebugOwner,
@@ -370,7 +358,6 @@ impl TextEngine {
             bounds: GlyphBounds::new(),
             geometry: Vec::new(),
             geometry_misses: 0,
-            extents: Vec::new(),
             cut_passes: 0,
             owner: DebugOwner::default(),
             not_sync: PhantomData,
@@ -701,7 +688,8 @@ impl TextEngine {
     /// Wrong-pixels hazard if exposed broadly: does not check `id`, `text`,
     /// `max_width_px`, or `scale` (a scale change between measure and paint
     /// would still resolve the old scale's live slot). Production callers must
-    /// use [`Self::shape_with_handle`].
+    /// use [`Self::shape_with_handle`], or hand a handle it has just returned
+    /// to [`Self::decorated_shape`].
     #[cfg(test)]
     #[inline]
     pub(crate) fn resolve_handle(&mut self, handle: ShapeHandle) -> Option<&Arc<ShapedText>> {
@@ -803,22 +791,23 @@ impl TextEngine {
     }
 
     /// Work out the geometry of every declared style that draws a
-    /// decoration, the table sized to the declared styles
-    /// ([`Self::prepared`]): start-up work, so their first decorated paint
-    /// reads a table (design note 1.13b §3.2 item 2), and room for the
-    /// extents of a text of up to [`PREWARMED_EXTENTS`] lines. Not counted
-    /// as misses.
+    /// decoration ([`Self::prepared`]): start-up work, so their first
+    /// decorated paint reads a table (design note 1.13b §3.2 item 2). The
+    /// table is sized to the declared styles at the first decorated one: a
+    /// window with none keeps no table. Not counted as misses.
     pub(crate) fn prewarm_decorations(&mut self) {
         let declared = self.declared as usize;
-        if self.geometry.len() < declared {
-            self.geometry.resize(declared, None);
-        }
         for index in 0..declared {
             let style = self.styles[index].style;
-            if style.decoration != TextDecoration::NONE && self.geometry[index].is_none() {
+            if style.decoration == TextDecoration::NONE {
+                continue;
+            }
+            if self.geometry.len() < declared {
+                self.geometry.resize(declared, None);
+            }
+            if self.geometry[index].is_none() {
                 self.geometry[index] =
                     Some(DecorationGeometry::from_metrics(&self.metrics_of(&style)));
-                self.extents.reserve(PREWARMED_EXTENTS);
             }
         }
     }
@@ -867,10 +856,10 @@ impl TextEngine {
     /// The decoration lines of `text` in the style registered as `id`, as
     /// [`Self::shape_with_handle`] shapes it (`handle` one it returned, or
     /// `None`): the shape, the style's [`DecorationGeometry`], and for an
-    /// underlined style the underline's ink cuts. `None` for a style with
-    /// no decoration, and for an id past the table (counted).
+    /// underlined style the underline's pieces. `None` for a style with no
+    /// decoration, and for an id past the table (counted).
     ///
-    /// The cuts are made on the shape's first underlined call
+    /// The pieces are made on the shape's first underlined call
     /// ([`Self::cut_passes`]) and kept in its cache slot until the slot
     /// takes another shape: later calls read them. They are the same for
     /// every style that shares the shape's key and its underline's device
@@ -886,49 +875,124 @@ impl TextEngine {
         handle: Option<ShapeHandle>,
     ) -> Option<Decorated<'_>> {
         self.owner.check();
+        if self.resolved(id)?.style.decoration == TextDecoration::NONE {
+            return None;
+        }
+        let (handle, _) = self.shape_with_handle(text, id, max_width_px, scale, handle)?;
+        self.decorated_shape(handle, id, scale)
+    }
+
+    /// [`Self::decorated`] for the shape `handle` names, which
+    /// [`Self::shape_with_handle`] has just returned for `id` at `scale`
+    /// (the cache unchanged since): no key, no text compare, no lookup. A
+    /// handle no longer live (its slot took another shape) gives `None`,
+    /// as does a style with no decoration or an id past the table
+    /// (counted).
+    ///
+    /// Wrong-pixels hazard, not a memory one: the handle is checked by its
+    /// engine, slot and generation alone, so a live handle to another
+    /// text's shape, or one shaped for another style or scale, gives that
+    /// shape's glyphs with this style's lines at this scale. Hand it only
+    /// the handle the shape call just returned for the same text, `id` and
+    /// `scale`.
+    ///
+    /// The style is read once; the underline's band is worked out for an
+    /// underlined style only, and its kept pieces checked once.
+    pub fn decorated_shape(
+        &mut self,
+        handle: ShapeHandle,
+        id: StyleId,
+        scale: f32,
+    ) -> Option<Decorated<'_>> {
+        self.owner.check();
         let decoration = self.resolved(id)?.style.decoration;
         if decoration == TextDecoration::NONE {
             return None;
         }
-        let geometry = self.decoration_geometry(id)?;
-        // Through the shape path's own entry, so its lookups keep one
-        // caller each and stay inlined there.
-        let (handle, _) = self.shape_with_handle(text, id, max_width_px, scale, handle)?;
-        let slot = ShapeCache::slot_of_handle(handle);
-        let made = CutsFor {
-            band: geometry.underline.band(scale),
-            pad: geometry.underline.thickness * scale,
+        let slot = self.cache.live_slot(handle)?;
+        let geometry = match self.geometry.get(id.index()) {
+            Some(Some(geometry)) => *geometry,
+            _ => self.geometry_of(id)?,
         };
-        if decoration.underline && self.cache.cuts(slot, made).is_none() {
-            let list = self.bounds.underline_cuts(
-                self.cache.shaped(slot),
-                made.band,
-                made.pad,
-                &self.faces,
-            );
-            self.cache.set_cuts(slot, made, list);
-            self.cut_passes += 1;
+        if decoration.underline {
+            let made = CutsFor {
+                band: geometry.underline.band(scale),
+                pad: geometry.underline.thickness * scale,
+            };
+            if !self.cache.has_cuts(slot, made) {
+                self.cut_pass(slot, made);
+            }
         }
-        let shaped = self.cache.shaped(slot);
-        self.extents.clear();
-        (self.extents).extend(shaped.displayed_runs().iter().map(GlyphRun::extent));
         Some(Decorated {
-            shaped,
+            shaped: self.cache.shaped(slot),
             geometry,
             decoration,
-            cuts: decoration
+            underline: decoration
                 .underline
-                .then(|| UnderlineCuts::new(self.cache.cuts(slot, made).unwrap_or_default())),
-            extents: &self.extents,
+                .then(|| UnderlinePieces::new(self.cache.kept_cuts(slot))),
         })
     }
 
-    /// Underline cut lists made ([`Self::decorated`]): one per shape, on
+    /// A style's geometry worked out on a call: one registered at run
+    /// time, on its first decorated paint.
+    #[cold]
+    #[inline(never)]
+    fn geometry_of(&mut self, id: StyleId) -> Option<DecorationGeometry> {
+        let style = self.resolved(id)?.style;
+        Some(self.geometry_miss(id, &style))
+    }
+
+    /// Make and keep the underline pieces of the shape in `slot` for the
+    /// stroke `made`: once a shape and stroke.
+    #[cold]
+    #[inline(never)]
+    fn cut_pass(&mut self, slot: Slot, made: CutsFor) {
+        let list =
+            self.bounds
+                .underline_pieces(self.cache.shaped(slot), made.band, made.pad, &self.faces);
+        self.cache.set_cuts(slot, made, list);
+        self.cut_passes += 1;
+    }
+
+    /// Underline piece lists made ([`Self::decorated`]): one per shape, on
     /// its first underlined call, and again after its slot took another
     /// shape.
     #[must_use]
     pub const fn cut_passes(&self) -> u64 {
         self.cut_passes
+    }
+
+    /// The underline cuts of `text` in the underlined style `id` at `scale`,
+    /// per displayed run, as the cut pass makes them before it turns them
+    /// into the pieces it keeps: what the cut tests read.
+    #[cfg(test)]
+    pub(crate) fn underline_cuts(
+        &mut self,
+        text: &str,
+        id: StyleId,
+        max_width_px: Option<u32>,
+        scale: f32,
+    ) -> Vec<Vec<[f32; 2]>> {
+        let geometry = self.decoration_geometry(id).expect("a known style");
+        let (band, pad) = (
+            geometry.underline.band(scale),
+            geometry.underline.thickness * scale,
+        );
+        let shaped = Arc::clone(
+            self.shape(text, id, max_width_px, scale)
+                .expect("a known style"),
+        );
+        let list = self.bounds.underline_cuts(&shaped, band, pad, &self.faces);
+        UnderlinePieces::new(&list)
+            .runs()
+            .map(<[[f32; 2]]>::to_vec)
+            .collect()
+    }
+
+    /// The room the geometry table keeps, in styles.
+    #[cfg(test)]
+    pub(crate) fn geometry_room(&self) -> usize {
+        self.geometry.capacity()
     }
 
     /// The room the shape cache keeps for underline cuts, in slots.

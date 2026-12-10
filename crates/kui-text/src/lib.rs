@@ -68,7 +68,7 @@ pub use builder::{
 pub(crate) use counters::{TextCounters, note_cut_search, note_shape, note_text_shaped};
 pub use decoration::{
     DecorationDash, DecorationGeometry, DecorationKind, DecorationLine, DecorationMetrics,
-    DecorationWeight, Stroke, UnderlineCuts, underline_pieces,
+    DecorationWeight, Stroke, UnderlinePieces, underline_pieces,
 };
 pub use engine::{Decorated, LineBox, NumericStatus, StyleId, TextEngine};
 pub use family::FontFamily;

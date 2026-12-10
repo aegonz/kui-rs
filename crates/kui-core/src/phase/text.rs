@@ -170,16 +170,22 @@ pub(crate) struct WindowText {
     /// Last observed [`TextEngine::numeric_declared_gen`] processed by
     /// [`Self::begin_frame`].
     seen_declared_gen: u64,
-    /// Pre-filter bitmask for style indices `< 64`: bit `i` is `0` iff `i` is a
-    /// known non-numeric, undecorated style (`1` for numeric-eligible,
-    /// decorated, newly registered prior to refresh, or unknown ids),
-    /// rejecting ordinary styles in ~2 insns: Paint draws a decorated style's
-    /// lines past it, and Measure tries the numeric table for nothing.
+    /// Paint's pre-filter bitmask for style indices `< 64`: bit `i` is `0`
+    /// iff `i` is a known non-numeric, undecorated style (`1` for
+    /// numeric-eligible, decorated, newly registered prior to refresh, or
+    /// unknown ids), rejecting ordinary styles in ~2 insns: Paint draws a
+    /// numeric style's figures and a decorated style's lines past it.
     numeric_mask: u64,
     /// Per-style bitmask for indices `>= 64` (empty when `styles_len <= 64`).
     high_numeric_mask: Vec<u64>,
-    /// Number of engine styles currently baked into `numeric_mask` /
-    /// `high_numeric_mask`; refreshed at frame start whenever `styles_len` grows.
+    /// [`Self::numeric_mask`] without the decorated styles: what Measure
+    /// tests, and what Paint tests once the first passed, so a decorated
+    /// style that is not numeric tries no numeric table (F-738).
+    numeric_only_mask: u64,
+    /// Its bits for indices `>= 64`, word for word with `high_numeric_mask`.
+    high_numeric_only_mask: Vec<u64>,
+    /// Number of engine styles currently baked into the masks; refreshed at
+    /// frame start whenever `styles_len` grows.
     mask_styles: usize,
     pub(super) fonts: Arc<FontLibrary>,
     pub(super) numeric_ink: Vec<NumericInkEntry>,
@@ -224,6 +230,8 @@ impl WindowText {
             seen_declared_gen,
             numeric_mask: u64::MAX,
             high_numeric_mask: Vec::new(),
+            numeric_only_mask: u64::MAX,
+            high_numeric_only_mask: Vec::new(),
             mask_styles: 0,
             fonts: Arc::clone(&config.fonts),
             numeric_ink: Vec::new(),
@@ -238,31 +246,44 @@ impl WindowText {
         wt
     }
 
-    /// Fast pre-filter: returns `false` for any known non-numeric,
+    /// Paint's fast pre-filter: returns `false` for any known non-numeric,
     /// undecorated style without touching `TextEngine::styles`, and `true`
     /// for numeric-eligible, decorated, freshly registered (pre-refresh), or
-    /// unknown `StyleId`s.
+    /// unknown `StyleId`s: the text is drawn apart from the plain path.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn drawn_apart(&self, id: StyleId) -> bool {
+        let idx = id.index();
+        if idx < 64 {
+            (self.numeric_mask & (1_u64 << idx)) != 0
+        } else {
+            self.mask_high(&self.high_numeric_mask, idx)
+        }
+    }
+
+    /// [`Self::drawn_apart`] without the decorated styles: `false` for any
+    /// known style that is not numeric-eligible. Measure's pre-filter, and
+    /// Paint's second test.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn maybe_numeric(&self, id: StyleId) -> bool {
         let idx = id.index();
         if idx < 64 {
-            (self.numeric_mask & (1_u64 << idx)) != 0
+            (self.numeric_only_mask & (1_u64 << idx)) != 0
         } else {
-            self.maybe_numeric_high(idx)
+            self.mask_high(&self.high_numeric_only_mask, idx)
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn maybe_numeric_high(&self, idx: usize) -> bool {
+    fn mask_high(&self, high: &[u64], idx: usize) -> bool {
         if idx >= self.mask_styles {
             return true;
         }
         let hi = idx - 64;
         let word = hi >> 6;
-        self.high_numeric_mask
-            .get(word)
+        high.get(word)
             .is_none_or(|&w| (w & (1_u64 << (hi & 63))) != 0)
     }
 
@@ -271,33 +292,43 @@ impl WindowText {
     #[cold]
     #[inline(never)]
     fn refresh_numeric_mask(&mut self) {
+        fn set(low: &mut u64, high: &mut [u64], i: usize, on: bool) {
+            let (word, bit) = if i < 64 {
+                (low, 1_u64 << i)
+            } else {
+                let hi = i - 64;
+                (&mut high[hi >> 6], 1_u64 << (hi & 63))
+            };
+            if on {
+                *word |= bit;
+            } else {
+                *word &= !bit;
+            }
+        }
         let total = self.engine.styles_len();
         if total > 64 {
             let words = (total - 64).div_ceil(64);
             if self.high_numeric_mask.len() < words {
                 self.high_numeric_mask.resize(words, u64::MAX);
+                self.high_numeric_only_mask.resize(words, u64::MAX);
             }
         }
         for i in self.mask_styles..total {
-            let eligible = self.engine.style_at(i).is_none_or(|style| {
-                is_numeric_eligible(style) || style.decoration != TextDecoration::NONE
-            });
-            if i < 64 {
-                if eligible {
-                    self.numeric_mask |= 1_u64 << i;
-                } else {
-                    self.numeric_mask &= !(1_u64 << i);
-                }
-            } else {
-                let hi = i - 64;
-                let word = hi >> 6;
-                let bit = 1_u64 << (hi & 63);
-                if eligible {
-                    self.high_numeric_mask[word] |= bit;
-                } else {
-                    self.high_numeric_mask[word] &= !bit;
-                }
-            }
+            let style = self.engine.style_at(i);
+            let numeric = style.is_none_or(is_numeric_eligible);
+            let decorated = style.is_some_and(|style| style.decoration != TextDecoration::NONE);
+            set(
+                &mut self.numeric_mask,
+                &mut self.high_numeric_mask,
+                i,
+                numeric || decorated,
+            );
+            set(
+                &mut self.numeric_only_mask,
+                &mut self.high_numeric_only_mask,
+                i,
+                numeric,
+            );
         }
         self.mask_styles = total;
     }
@@ -686,7 +717,10 @@ impl WindowText {
 /// bypassing directly to [`TextEngine::shape`] past that.
 ///
 /// Shared by both Measure and Paint (borrowing only `engine` and `node_shapes`
-/// so Paint retains disjoint access to `slots`).
+/// so Paint retains disjoint access to `slots`). Kept apart from
+/// [`shape_for_node_handle`] on purpose: one generic body for both cost the
+/// plain path about 2,300 instructions a frame on
+/// `core/layout_text_resize_seen_1k` (F-738's arm, 2026-12-10).
 #[allow(clippy::inline_always, clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn shape_for_node<'a>(
@@ -777,6 +811,80 @@ fn shape_for_node_grow<'a>(
         node_shapes[idx].handles[slot] = Some(handle);
     }
     Some(shaped)
+}
+
+/// [`shape_for_node`], with the handle of the shape it returns, which the
+/// cache has just vouched for: a decorated paint hands it to
+/// [`TextEngine::decorated_shape`], which then checks no text again. The
+/// calls that keep no handle (past the inline slots, a volatile slot) still
+/// take one from [`TextEngine::shape_with_handle`], so every shape comes
+/// with its handle.
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) fn shape_for_node_handle<'a>(
+    engine: &'a mut TextEngine,
+    node_shapes: &mut Vec<NodeShape>,
+    idx: usize,
+    text_call: &mut u8,
+    policy: HandlePolicy,
+    text: &str,
+    style: StyleId,
+    max_px: Option<u32>,
+    scale: f32,
+) -> Option<(ShapeHandle, &'a ShapedText)> {
+    let unkept = |engine: &'a mut TextEngine| {
+        engine
+            .shape_with_handle(text, style, max_px, scale, None)
+            .map(|(handle, shaped)| (handle, shaped.as_ref()))
+    };
+    let slot = usize::from(*text_call);
+    if slot >= INLINE_NODE_SHAPES {
+        return unkept(engine);
+    }
+    *text_call += 1;
+    if let Some(entry) = node_shapes.get_mut(idx) {
+        let misses = &mut entry.misses[slot];
+        if *misses >= VOLATILE_SHAPE_THRESHOLD {
+            if policy == HandlePolicy::Commit {
+                *misses = misses.wrapping_add(1);
+            }
+            return unkept(engine);
+        }
+        let dst = &mut entry.handles[slot];
+        let prev = *dst;
+        let (handle, shaped) = engine.shape_with_handle(text, style, max_px, scale, prev)?;
+        if prev == Some(handle) {
+            if policy != HandlePolicy::ReadOnly && *misses != 0 {
+                *misses = 0;
+            }
+        } else {
+            match policy {
+                HandlePolicy::Commit => {
+                    let next = *misses + 1;
+                    if next >= VOLATILE_SHAPE_THRESHOLD {
+                        *dst = None;
+                        *misses = VOLATILE_SHAPE_THRESHOLD;
+                    } else {
+                        *dst = Some(handle);
+                        *misses = next;
+                    }
+                }
+                HandlePolicy::DrySeed => {
+                    if prev.is_none() {
+                        *dst = Some(handle);
+                    }
+                }
+                HandlePolicy::ReadOnly => {}
+            }
+        }
+        return Some((handle, shaped.as_ref()));
+    }
+    let (handle, shaped) = engine.shape_with_handle(text, style, max_px, scale, None)?;
+    if policy != HandlePolicy::ReadOnly {
+        node_shapes.resize(idx + 1, NodeShape::default());
+        node_shapes[idx].handles[slot] = Some(handle);
+    }
+    Some((handle, shaped.as_ref()))
 }
 
 /// Measure the exact rasterized ink envelope `[left, top, right, bottom]`
@@ -1315,6 +1423,14 @@ impl Phases {
         self.text
             .as_deref()
             .is_some_and(|wt| wt.maybe_numeric(style))
+    }
+
+    /// Whether `style` passes Paint's pre-filter, `WindowText::drawn_apart`
+    /// (for style-mask regression tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn style_drawn_apart(&self, style: StyleId) -> bool {
+        self.text.as_deref().is_some_and(|wt| wt.drawn_apart(style))
     }
 
     /// What prewarming the window's engine cost, in [`Phases::new`].

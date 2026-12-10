@@ -41,7 +41,7 @@ use kui_core::phase::{Body, Config, MeasureCx, PaintCx, Rd, TextConfig, lane};
 use kui_records::Paint;
 use kui_text::{
     DeclaredStyles, DecorationGeometry, DecorationMetrics, FamilyStatus, FontLibrary, Stroke,
-    StyleId, SystemFonts, TextEngine, TextStyle, underline_pieces,
+    StyleId, SystemFonts, TextEngine, TextStyle,
 };
 use kui_types::{Color, Size};
 use serde_json::Value as Json;
@@ -1249,13 +1249,10 @@ fn the_pieces_end_where_the_native_ones_do() {
                 panic!("{}: one line", row.id);
             };
             let extent = run.extent().expect("a run with glyphs");
-            let cuts = (lines.cuts.and_then(|c| c.runs().next())).expect("the run's cuts");
+            let pieces = (lines.underline.and_then(|p| p.runs().next())).expect("the run's pieces");
             let pt = |[a, b]: [f32; 2]| [f64::from(a / scale), f64::from(b / scale)];
             let ours = [
-                (
-                    "underline",
-                    underline_pieces(extent, cuts).map(pt).collect(),
-                ),
+                ("underline", pieces.iter().copied().map(pt).collect()),
                 ("strikethrough", vec![pt(extent)]),
             ];
             for (stroke, kui) in ours {
