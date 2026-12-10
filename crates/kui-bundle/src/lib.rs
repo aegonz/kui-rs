@@ -38,7 +38,9 @@ pub use error::Error;
 /// The bundle's path is printed on stdout once it is signed, checked and
 /// registered with LaunchServices, before any launch (a `--run` app's own
 /// output follows it); progress goes to stderr, with a warning when the
-/// bundle is in a temporary folder ([`bundle::in_temporary_folder`]).
+/// bundle is in a temporary folder ([`bundle::in_temporary_folder`]), and
+/// a line for each URL scheme saying which app its links open, a warning
+/// when that is another copy or none ([`bundle::scheme_lines`]).
 pub fn run(args: &[String]) -> Result<(), Error> {
     let options = args::parse(args)?;
     if options.help {
@@ -76,6 +78,19 @@ pub fn run(args: &[String]) -> Result<(), Error> {
              (CARGO_TARGET_DIR, or the target-dir in a cargo config).",
             built.app.display()
         );
+    }
+    // Which app a link that names none opens: this bundle, or a copy
+    // another checkout registered (the bundle works either way).
+    let schemes = &built.facts.url_schemes;
+    match bundle::apps_opening(schemes) {
+        Ok(opening) => {
+            for line in bundle::scheme_lines(&built.app, schemes, &opening) {
+                eprintln!("{line}");
+            }
+        }
+        Err(error) => {
+            eprintln!("kui-bundle: which app opens the bundle's links is unknown: {error}")
+        }
     }
     println!("{}", built.app.display());
     // The hash the signature names the code by: an unchanged build signs to

@@ -21,6 +21,9 @@ pub const PLUTIL: &str = "/usr/bin/plutil";
 /// LaunchServices' registration tool.
 pub const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/\
                               LaunchServices.framework/Support/lsregister";
+/// The script runner that asks LaunchServices which app opens a scheme's
+/// links ([`apps_opening`]).
+pub const OSASCRIPT: &str = "/usr/bin/osascript";
 const SIPS: &str = "/usr/bin/sips";
 const ICONUTIL: &str = "/usr/bin/iconutil";
 
@@ -497,6 +500,85 @@ fn register(app: &Path) -> Result<(), Error> {
     run("lsregister -f", Command::new(LSREGISTER).arg("-f").arg(app)).map(drop)
 }
 
+/// The script [`apps_opening`] runs (JavaScript for Automation): for each
+/// scheme it is given, the path of the app AppKit's `NSWorkspace` says
+/// opens `<scheme>://` links, or `null`, as one JSON list. It asks only:
+/// no window, no launch, nothing registered.
+const WHICH_APP: &str = r#"ObjC.import("AppKit");
+function run(schemes) {
+  const workspace = $.NSWorkspace.sharedWorkspace;
+  return JSON.stringify(schemes.map((scheme) => {
+    const url = $.NSURL.URLWithString(scheme + "://");
+    if (url.isNil()) return null;
+    const app = workspace.URLForApplicationToOpenURL(url);
+    return app.isNil() ? null : app.path.js;
+  }));
+}"#;
+
+/// The app LaunchServices opens each of `schemes`' links with, in order
+/// (`None` where none does), asked through `osascript`.
+///
+/// That is the app a link that names none reaches (a browser's sign-in
+/// redirect, `open <url>`). Every checkout that bundles the same app
+/// registers a copy that claims its schemes, so this may be a stale copy
+/// from another (the host-seam note's risk 2); the tool prints it after
+/// registering ([`scheme_lines`]).
+pub fn apps_opening(schemes: &[String]) -> Result<Vec<Option<PathBuf>>, Error> {
+    if schemes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let what = "osascript (which app opens the bundle's links)";
+    let output = run(
+        what,
+        Command::new(OSASCRIPT)
+            .args(["-l", "JavaScript", "-e", WHICH_APP])
+            .args(schemes),
+    )?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let unexpected = || Error::Tool {
+        what: what.to_owned(),
+        detail: format!("not a list of {} paths: {}", schemes.len(), text.trim()),
+    };
+    let apps: Value = serde_json::from_str(text.trim()).map_err(|_| unexpected())?;
+    let apps = apps
+        .as_array()
+        .filter(|apps| apps.len() == schemes.len())
+        .ok_or_else(unexpected)?;
+    Ok(apps
+        .iter()
+        .map(|app| app.as_str().map(PathBuf::from))
+        .collect())
+}
+
+/// What the tool prints for each of `schemes` once `app` is registered,
+/// given the apps that open their links ([`apps_opening`]).
+///
+/// A line that says its links open this bundle, or a warning that names
+/// the copy they open instead (with the two ways round it), or that no app
+/// opens them.
+pub fn scheme_lines(app: &Path, schemes: &[String], opening: &[Option<PathBuf>]) -> Vec<String> {
+    let resolved = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let this = resolved(app);
+    schemes
+        .iter()
+        .zip(opening)
+        .map(|(scheme, opens)| match opens {
+            Some(other) if resolved(other) == this => {
+                format!("kui-bundle: {scheme}: links open this bundle")
+            }
+            Some(other) => format!(
+                "kui-bundle: warning: {scheme}: links open {}, not this bundle (another copy \
+                 claims the scheme): name this one (open -a '{}' '{scheme}://...'), or take that \
+                 one out (lsregister -u '{}')",
+                other.display(),
+                app.display(),
+                other.display()
+            ),
+            None => format!("kui-bundle: warning: {scheme}: no app opens its links"),
+        })
+        .collect()
+}
+
 /// Whether `app` is in a temporary folder, where macOS binds no URL scheme
 /// to an app.
 ///
@@ -543,7 +625,7 @@ fn verify(app: &Path) -> Result<(), Error> {
 mod tests {
     use std::path::Path;
 
-    use super::{below_floor, in_temporary_folder};
+    use super::{below_floor, in_temporary_folder, scheme_lines};
     use crate::macho::MacosVersion;
 
     /// A binary below the floor is refused with the deployment target to
@@ -602,5 +684,34 @@ mod tests {
                 "{app}"
             );
         }
+    }
+
+    /// A scheme whose links open the bundle just built says so; one whose
+    /// links open another copy warns and names it, with the two ways round
+    /// it; one no app opens warns too. The paths are compared as written
+    /// when they do not exist.
+    #[test]
+    fn each_scheme_says_which_app_its_links_open() {
+        let app = Path::new("/w/one/target/debug/bundle/A.app");
+        let other = Path::new("/w/two/target/debug/bundle/A.app");
+        let schemes = ["one".to_owned(), "two".to_owned(), "three".to_owned()];
+        let lines = scheme_lines(
+            app,
+            &schemes,
+            &[Some(app.to_path_buf()), Some(other.to_path_buf()), None],
+        );
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "kui-bundle: one: links open this bundle");
+        assert_eq!(
+            lines[1],
+            "kui-bundle: warning: two: links open /w/two/target/debug/bundle/A.app, not this \
+             bundle (another copy claims the scheme): name this one (open -a \
+             '/w/one/target/debug/bundle/A.app' 'two://...'), or take that one out (lsregister \
+             -u '/w/two/target/debug/bundle/A.app')"
+        );
+        assert_eq!(
+            lines[2],
+            "kui-bundle: warning: three: no app opens its links"
+        );
     }
 }

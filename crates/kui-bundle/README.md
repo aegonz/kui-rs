@@ -37,9 +37,13 @@ one.
 
 **One copy per scheme.** Every bundle the tool makes is registered, so each
 checkout or build profile that bundles the same app adds a copy that claims
-the same schemes, and LaunchServices picks one of them for a link. To test
-links against one build, name it (`open -a <bundle> '<scheme>://...'`), and
-take the others out with `lsregister -u <other .app>` (`lsregister` is in
+the same schemes, and LaunchServices picks one of them for a link. After
+registering, the tool asks LaunchServices which app a link with each of the
+bundle's schemes opens and says so on stderr: `kui-bundle: <scheme>: links
+open this bundle`, or a warning that names the other copy, or that no app
+opens them (a bundle in a temporary folder). To test links against one build,
+name it (`open -a <bundle> '<scheme>://...'`), and take the others out with
+`lsregister -u <other .app>` (`lsregister` is in
 `/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/`);
 a link an app opens itself goes wherever LaunchServices picks.
 
