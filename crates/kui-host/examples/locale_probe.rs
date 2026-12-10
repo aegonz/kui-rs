@@ -124,6 +124,14 @@ mod mac {
         let mut put = |key: &str, value: String| {
             out.insert(key.to_owned(), value);
         };
+        // The cached system zone, read again: a change notification may
+        // have come.
+        NSTimeZone::resetSystemTimeZone();
+        let zone = NSTimeZone::localTimeZone();
+        put(
+            "time_zone",
+            format!("{} {}", zone.name(), zone.secondsFromGMT()),
+        );
         put("id", raw.id.clone());
         put("language", raw.language.clone());
         put("region", raw.region.clone());

@@ -234,13 +234,15 @@ pub const RANGE_SKELETONS: [&str; 3] = ["yMMMd", "yMd", "MMMd"];
 /// midnight to just before (UTC), so a range read in any other zone shows
 /// another day. Every day and month is one digit, and within a pair the
 /// days differ from each other and from the months, so the output shows
-/// whether each is padded and which is which; the months
-/// are ones whose Russian short forms differ between a date and a name
-/// alone (`марта`, `март`), so it shows which form a pattern takes.
+/// whether each is padded and which is which. Each pair has a month whose
+/// Russian short forms differ between a date and a name alone (`марта`,
+/// `март`: March, May, June, July), so it shows which form a pattern
+/// takes, and the last ends in February, which Russian and German shorten
+/// (`февр.`, `Feb.`), so it shows the month's width.
 pub const RANGES: [(Civil, Civil); 3] = [
     (at(2026, 3, 2, 12, 0, 0), at(2026, 3, 9, 12, 0, 0)),
     (at(2026, 5, 4, 12, 0, 0), at(2026, 7, 8, 12, 0, 0)),
-    (at(2025, 7, 3, 0, 30, 0), at(2026, 6, 8, 23, 30, 0)),
+    (at(2025, 7, 3, 0, 30, 0), at(2026, 2, 8, 23, 30, 0)),
 ];
 
 /// Date ranges the raw facts do not keep, whose OS output is a golden
@@ -338,11 +340,15 @@ mod tests {
 
     /// The kept ranges show each field's width and which field it is: one
     /// digit at both ends, days that differ from each other and from the
-    /// months, two months when the pair spans months, months whose Russian
-    /// date and name forms differ (3, 5, 6 and 7), and an end in another
-    /// day for any zone but UTC. A date in the 2000s pads its short year.
+    /// months, two months when the pair spans months, in each pair a month
+    /// whose Russian date and name forms differ (3, 5, 6 or 7), a month
+    /// German and Russian shorten (outside those four), and an end in
+    /// another day for any zone but UTC. A date in the 2000s pads its
+    /// short year.
     #[test]
     fn ranges_show_widths_and_forms() {
+        // The months whose Russian short forms differ.
+        const FORMS: [u8; 4] = [3, 5, 6, 7];
         for (a, b) in RANGES {
             let fields = [a.day, a.month, b.day, b.month];
             assert!(fields.iter().all(|&f| f < 10), "{a:?} {b:?}");
@@ -351,12 +357,20 @@ mod tests {
                 assert!(![a.month, b.month].contains(&day), "{a:?} {b:?}");
             }
             assert!(
-                [a.month, b.month]
-                    .iter()
-                    .all(|m| (3..=7).contains(m) && *m != 4)
+                [a.month, b.month].iter().any(|m| FORMS.contains(m)),
+                "{a:?} {b:?}"
             );
             assert!(a.unix_seconds() < b.unix_seconds());
         }
+        let months = RANGES.iter().flat_map(|(a, b)| [a.month, b.month]);
+        assert!(
+            months.clone().any(|m| !FORMS.contains(&m)),
+            "a shortened month"
+        );
+        assert!(
+            months.clone().all(|m| m != 4),
+            "April's Russian forms agree"
+        );
         assert_eq!(RANGES[0].0.month, RANGES[0].1.month, "within one month");
         for (a, b) in &RANGES[1..] {
             assert_ne!(a.month, b.month, "{a:?} {b:?}");
