@@ -229,8 +229,12 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
         self
     }
 
-    /// Navigation keys consumed while this table holds keyboard focus
-    /// (default [`NavKeys::NONE`]: not focusable, clicks never move focus).
+    /// Navigation keys consumed while this table holds keyboard focus.
+    /// With any, a pointer press on the table takes the focus
+    /// ([`NodeFlags::CLICK_FOCUS`]), from a focused entry field too. The
+    /// default [`NavKeys::NONE`] is not focusable: a click never focuses
+    /// it, and clears a focused entry field's focus as a click on empty
+    /// space does ([`NodeFlags::BLUR_OUTSIDE`]).
     #[must_use]
     pub const fn keys(mut self, keys: NavKeys) -> Self {
         self.keys = keys;
@@ -364,7 +368,8 @@ where
     fn spec(&self) -> MountSpec {
         let mut flags = NodeFlags::POINTER | NodeFlags::SCROLLS_Y;
         if !self.keys.is_empty() {
-            flags |= NodeFlags::FOCUSABLE | NodeFlags::KEYS;
+            // A press on the table takes the focus, as on an entry field.
+            flags |= NodeFlags::FOCUSABLE | NodeFlags::KEYS | NodeFlags::CLICK_FOCUS;
         }
         MountSpec {
             flags,
