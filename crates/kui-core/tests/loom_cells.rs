@@ -8,7 +8,8 @@
 //! written, two writers beside the UI thread and the worker, the worker's
 //! wait and a write waking it, a removal racing the worker's take, a reuse
 //! racing it, a worker's free racing the slot's move, the drain's carry
-//! racing a writer, a drain beside a writer with no lock, the shown cells'
+//! racing a writer, a drain beside a writer with no lock and beside
+//! writes to two slots, the shown cells'
 //! hand-off alone, a move beside writes to both keys, a spent drain
 //! between writes, an insert between two pages of an extend, an extend
 //! the close meets, two extends at once, an extend whose chunks another
@@ -1707,6 +1708,78 @@ fn a_drain_beside_a_writer_never_loses_the_newest_row() {
     assert!(
         stale_bits.load(Ordering::Relaxed) > 0,
         "no interleaving found a bit with no fresh row"
+    );
+}
+
+/// A drain beside writes to two shown slots: a writer writes the first
+/// slot's row, the second's, then the first's again, while the UI thread
+/// drains twice, each time the table is reported. Once the writer is done,
+/// both slots show their last rows or the table's bit is set (no wake
+/// lost), and a last drain ends on them. The losses one slot written twice
+/// cannot show: a write whose bit lands after a drain took the words, to a
+/// slot that drain did not take, sends a mark only if the drain cleared
+/// the flag first; and a write after a drain that found nothing sees that
+/// drain's cleared flag only through the drain's swap of its word.
+/// Positive controls: some drain applies the first slot's row alone, and
+/// some drain finds nothing (its mark's bit was taken by the drain
+/// before).
+#[test]
+fn a_drain_beside_writes_to_two_slots_loses_no_wake() {
+    let first_alone = std::sync::Arc::new(AtomicUsize::new(0));
+    let nothing = std::sync::Arc::new(AtomicUsize::new(0));
+    let (alone_seen, nothing_seen) = (
+        std::sync::Arc::clone(&first_alone),
+        std::sync::Arc::clone(&nothing),
+    );
+    model_counted("row table drain beside writes to two slots", move || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            mut feed,
+            mut slots,
+            worker: _worker,
+        } = RowTable::<Yielding>::new(&changes, Capacity::new(2, 2), 2);
+        let first = tx.insert(Yielding(0, false)).expect("room");
+        let second = tx.insert(Yielding(0, false)).expect("room");
+        let mut shown = [u32::MAX; 2];
+        slots
+            .assign(&[(0, first), (1, second)], |slot, row| {
+                shown[slot as usize] = row.0;
+            })
+            .expect("known");
+        let writer = thread::spawn(move || {
+            tx.upsert(first, Yielding(1, false)).expect("open");
+            tx.upsert(second, Yielding(1, false)).expect("open");
+            tx.upsert(first, Yielding(2, false)).expect("open");
+            tx
+        });
+        for _ in 0..2 {
+            if changes.take(|_| {}) {
+                let drained =
+                    feed.drain(Budget::UNLIMITED, |slot, row| shown[slot as usize] = row.0);
+                if shown == [1, 0] {
+                    alone_seen.fetch_add(1, Ordering::Relaxed);
+                }
+                if drained.applied == 0 {
+                    nothing_seen.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let _tx = writer.join().expect("writer");
+        assert!(
+            shown == [2, 1] || changes.take(|_| {}),
+            "the slots show {shown:?} with no wake to follow"
+        );
+        feed.drain(Budget::UNLIMITED, |slot, row| shown[slot as usize] = row.0);
+        assert_eq!(shown, [2, 1]);
+    });
+    assert!(
+        first_alone.load(Ordering::Relaxed) > 0,
+        "no drain applied the first slot's row alone"
+    );
+    assert!(
+        nothing.load(Ordering::Relaxed) > 0,
+        "no drain found nothing"
     );
 }
 
