@@ -12,8 +12,9 @@
 //! hand-off alone, a move beside writes to both keys, a spent drain
 //! between writes, an insert between two pages of an extend, an extend
 //! the close meets, two extends at once, an extend whose chunks another
-//! extend's growth used, the close meeting its top-up, and an assign
-//! beside a paging writer), a later window's subscription to a cell made
+//! extend's growth used, the close meeting its top-up, an assign beside a
+//! paging writer, and single-row writes beside a bulk writer and a UI
+//! end), a later window's subscription to a cell made
 //! for several (the pairing per cell shape, and the slots' reuse across a
 //! writer, a last drop and a drain), and a window's host outbox
 //! (`src/host/outbox.rs`) as the producer of the hand-off's take: a cancel
@@ -1217,6 +1218,57 @@ fn two_writers_leave_the_slot_and_the_worker_on_one_row() {
         feed.drain(Budget::UNLIMITED, |_, row| shown = *row);
         worker.take(|_, row| mirror = *row.expect("live"));
         assert_eq!((shown, mirror), (last, last));
+    });
+}
+
+/// Single-row writes beside a bulk writer and a UI end. Two writers each
+/// upsert one key while a third pages `upsert_all` over two pages of other
+/// keys and the UI thread nudges: none deadlocks (loom fails a model in
+/// which every thread blocks, and a bulk holder that stood aside for a
+/// waiting single write past its cap would spin with no end), both
+/// waiting counts end at zero, and each key ends on its own write.
+#[test]
+fn single_writers_beside_a_bulk_writer_and_a_ui_end() {
+    const BULK: usize = 1_025;
+    model_counted("row table single writers", || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            feed: _feed,
+            worker: _worker,
+            ..
+        } = RowTable::<u32>::new(&changes, Capacity::new(1_027, 1_027), 1);
+        let singles = [tx.insert(0).expect("room"), tx.insert(0).expect("room")];
+        let mut keys = Vec::new();
+        tx.extend(&[0; BULK], &mut keys).expect("room");
+        let writers: Vec<_> = singles
+            .iter()
+            .enumerate()
+            .map(|(at, &key)| {
+                let tx = tx.clone();
+                thread::spawn(move || tx.upsert(key, 10 + at as u32).expect("open"))
+            })
+            .collect();
+        let bulk = {
+            let (tx, keys) = (tx.clone(), keys.clone());
+            thread::spawn(move || {
+                let pairs: Vec<(u32, u32)> = keys.iter().map(|&key| (key, 7)).collect();
+                tx.upsert_all(&pairs).expect("open");
+            })
+        };
+        tx.nudge();
+        for writer in writers {
+            writer.join().expect("single writer");
+        }
+        bulk.join().expect("bulk writer");
+        assert_eq!(tx.waiting(), (0, 0));
+        assert_eq!(tx.get(singles[0]), Some(10));
+        assert_eq!(tx.get(singles[1]), Some(11));
+        // The bulk call's first key and each page's last (a read a key
+        // would cost loom a branch each, past its bound).
+        for key in [keys[0], keys[1_023], keys[BULK - 1]] {
+            assert_eq!(tx.get(key), Some(7));
+        }
     });
 }
 
