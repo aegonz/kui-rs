@@ -393,7 +393,16 @@
 //!    moves them forward once. The estimate never goes back. The pacer's
 //!    judging never reads it (targets, calls, skips and readings stay on
 //!    the target); a present deadline picks its target by it
-//!    ([`Pacer::decide_for`]).
+//!    ([`Pacer::decide_for`]). Every deadline frame planned on a grid
+//!    anchored at a presented time is at or after its time. One exception,
+//!    whatever the seed: a deadline frame planned on a grid with no
+//!    presented time yet (the plan's `on_grid` false: at startup, and after
+//!    a display, mode or rate change until the new grid's first presented
+//!    time comes back) can reach the glass up to its call lead early, at
+//!    most 3/4 of the new refresh (in kui-app's `paint_wakes`, 6.1 ms back
+//!    onto a 120 Hz panel, 4.5 ms onto a 165 Hz display, 0.8 ms on a 120 to
+//!    165 Hz rise). Holding that call to its target would cost the frame up
+//!    to 3/4 of a refresh of latency.
 //!
 //! # The wait the host must use
 //! Waiting is the host's. It waits for the instants the pacer gives
@@ -1938,7 +1947,7 @@ impl Pacer {
     }
 
     /// The window is on `display`. A new display, or a new rate or kind on
-    /// the same one, seeds the glass offset ([`Self::seed_glass`]), resets
+    /// the same one, seeds the glass offset (`seed_glass`, rule 8), resets
     /// the grid, the floor, the skip state, the unread frames and the
     /// G-times, sets the GPU-end judge's rank for it
     /// ([`PaceDisplay::judge_rank`], unless an arm holds it), and follows
@@ -1994,14 +2003,15 @@ impl Pacer {
     /// its floor, no deeper than `base`, once the startup probes have
     /// settled a base and the confirmation probe has checked it, and while
     /// no path change waits for its first reading (before these, the floor
-    /// can be a queue's, or the old path's). On the same display (a new rate or kind) the depth is the
-    /// floor; on a display whose key was learned, that depth; on one not
-    /// seen, the lower of the held offset and one refresh, or none where
-    /// the floor is 0 (a display's depth in refreshes is not known before
-    /// its floor; one refresh is the least a composited display shows a
-    /// frame). Where no floor is read, the held offset in whole refreshes
+    /// can be a queue's, or the old path's). On the same display (a new
+    /// rate or kind) the depth is the floor; on a display whose key was
+    /// learned, that depth; on one not seen, the lower of the held offset
+    /// and one refresh, or none where the floor is 0 (a display's depth in
+    /// refreshes is not known before its floor; one refresh is the least a
+    /// composited display shows a frame). Where no floor is read, the held offset in whole refreshes
     /// (rounded down) stands for it. A low offset errs late, which keeps a
-    /// present deadline's frame at or after it ([`Self::present_target`]);
+    /// present deadline's frame at or after it ([`Self::present_target`];
+    /// once the new grid has a presented time, rule 8's exception before);
     /// a held one taken onto a shallower display put it before. Onto the
     /// slots, which sample at their targets, 0; after them the offset stays
     /// 0 and slews up, where a learned depth would jump the samples ahead.
@@ -2058,7 +2068,8 @@ impl Pacer {
 
     /// [`Self::decide`], for the frame a present deadline wants when one
     /// is all the demand (`present_ns`: a frame on the glass at or after
-    /// it, F-446). That frame holds no plan: it is solved again at every
+    /// it, F-446; before the grid has a presented time, up to its call lead
+    /// early, rule 8). That frame holds no plan: it is solved again at every
     /// decide, aimed at the first target whose glass is at or after the
     /// deadline ([`Self::present_start`]), and while its start is ahead
     /// the answer is `WaitUntil` of it with no write (a plan held for
