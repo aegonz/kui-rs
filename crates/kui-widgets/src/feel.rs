@@ -1280,7 +1280,8 @@ impl Feel {
         }
     }
 
-    /// Part `part`'s recipe in finish `finish` ([`Self::resolve`]).
+    /// Part `part`'s recipe in finish `finish`: its own row's, else its
+    /// fallback's in the same finish, else its stand-in's.
     #[must_use]
     pub const fn recipe(&self, part: Part, finish: Finish) -> &'static Recipe {
         if part.in_widgets() {
