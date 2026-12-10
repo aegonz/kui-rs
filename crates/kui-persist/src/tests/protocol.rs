@@ -832,6 +832,46 @@ fn a_dropped_store_with_spent_retries_saves_at_once() {
     );
 }
 
+/// A store found busy backs off on its own count: from 1 ms, doubling, up
+/// to its ceiling but never under 64 ms; an attempt that gets the value
+/// starts it over. A store held for long never stretches the first retry
+/// of another store found busy once.
+#[test]
+fn each_store_backs_off_on_its_own() {
+    let ms = std::time::Duration::from_millis;
+    let backoffs = |store: &Store<Prefs>, n: usize| -> Vec<_> {
+        (0..n).map(|_| store.job().backoff()).collect()
+    };
+    let wedged_dir = TempDir::new("backoff-wedged");
+    let (wedged, _) = open::<Prefs>(&wedged_dir);
+    let long = backoffs(&wedged, 21);
+    assert_eq!(long[20], ms(1 << 20), "an hour's ceiling: {long:?}");
+
+    let short_dir = TempDir::new("backoff-short");
+    let options = |ceiling| StoreOptions {
+        quiet: ceiling,
+        ceiling,
+        ..manual()
+    };
+    let (short, _) = Store::<Prefs>::open(short_dir.path(), options(ms(200))).expect("open");
+    assert_eq!(
+        backoffs(&short, 10),
+        [1, 2, 4, 8, 16, 32, 64, 128, 200, 200].map(ms),
+        "a 200 ms ceiling, after another store's long backoff"
+    );
+    save(&short, prefs("dusk", 2));
+    assert_eq!(backoffs(&short, 2), [ms(1), ms(2)], "not started over");
+
+    let zero_dir = TempDir::new("backoff-zero");
+    let (zero, _) =
+        Store::<Prefs>::open(zero_dir.path(), options(std::time::Duration::ZERO)).expect("open");
+    assert_eq!(
+        backoffs(&zero, 9),
+        [1, 2, 4, 8, 16, 32, 64, 64, 64].map(ms),
+        "a 0 ceiling backs off to 64 ms"
+    );
+}
+
 static CLOSE_GATE: Gate = Gate::new();
 
 /// An open that stops waiting for a closing store's final save takes its
@@ -851,14 +891,11 @@ fn an_open_that_stops_waiting_keeps_the_change() {
     faults.once(Op::LockId, 0, Fault::Hold(&CLOSE_GATE));
     let opens = CLOSE_GATE.opened_on_drop();
     let file = shim::canonical(dir.path()).join("prefs.json");
-    assert!(
-        saver::ask_close(&file).is_some(),
-        "the store is not closing"
-    );
+    let wanted = saver::ask_close(&file).expect("the store is not closing");
     assert!(CLOSE_GATE.arrived(TEN), "no pass tried the final save");
     // The open stops waiting while that pass saves.
     assert!(
-        saver::withdraw(&file),
+        saver::withdraw(&file, wanted),
         "a pass took the file up before its save"
     );
     drop(opens);

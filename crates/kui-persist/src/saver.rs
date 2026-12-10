@@ -30,9 +30,11 @@ pub(crate) trait Job: Send + Sync {
     /// `save_all_soon` reached the store while another thread held its
     /// value: it saves at its next try, its quiet period skipped.
     fn carry_soon(&self);
-    /// Its ceiling: the longest its change waits while changes keep coming,
-    /// and so the longest the thread backs off while its value is held.
-    fn ceiling(&self) -> Duration;
+    /// A pass found its value held by another thread: how long until the
+    /// thread tries it again. Doubles with each such pass, from
+    /// [`BUSY_FIRST`] up to its ceiling (never under [`BUSY_FLOOR`]); an
+    /// attempt that gets the value starts it over.
+    fn backoff(&self) -> Duration;
     /// For a store whose last handle dropped: closes it once its change is
     /// saved, or given up (`give_up`, or a save refused for good).
     fn try_close(&self, give_up: bool) -> Closed;
@@ -134,10 +136,11 @@ struct State {
     /// Stores whose last handle dropped with a change unsaved, kept alive
     /// until they close.
     closing: Vec<Arc<dyn Job>>,
-    /// Files of closing stores an open is waiting on: given up if a pass
-    /// that began after the open asked saves them and fails, while the open
-    /// still waits (an open that gives up waiting takes its file back).
-    give_up: Vec<PathBuf>,
+    /// Files of closing stores an open is waiting on, with the open's
+    /// request: given up if a pass that began after the open asked tries
+    /// their save and it fails, while the open still waits (an open that
+    /// stops waiting takes its entry back).
+    give_up: Vec<(PathBuf, u64)>,
     /// Flush requests made, and the last one a pass finished.
     requested: u64,
     done: u64,
@@ -156,8 +159,14 @@ static SAVER: OnceLock<Saver> = OnceLock::new();
 const BUSY_BOUND: Duration = Duration::from_millis(20);
 const BUSY_POLL: Duration = Duration::from_millis(1);
 /// How soon a timed pass tries such a store again, doubling while its
-/// writer holds it, up to the store's ceiling.
-const BUSY_FIRST: Duration = Duration::from_millis(1);
+/// writer holds it, up to the store's ceiling: a writer wedged in an
+/// `update` costs one wake per ceiling. Each store backs off on its own,
+/// so one held for long never delays another found busy once.
+pub(crate) const BUSY_FIRST: Duration = Duration::from_millis(1);
+/// The backoff's cap is never lower than this, whatever the ceiling (a
+/// store whose ceiling is 0 would otherwise be tried a thousand times a
+/// second while held).
+pub(crate) const BUSY_FLOOR: Duration = Duration::from_millis(64);
 
 /// What a flush pass tells its waiters.
 #[derive(Debug, Clone, Copy)]
@@ -198,11 +207,16 @@ pub fn save_thread_passes() -> u64 {
     PASSES.load(Ordering::Relaxed)
 }
 
+thread_local! {
+    /// Set on the save thread, first thing.
+    static SAVE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether the caller is the save thread: a flush or an open's wait called
 /// from it (from a pull, a hook, or an app's `Drop`) could only wait for
 /// itself.
-fn on_save_thread(saver: &Saver) -> bool {
-    thread::current().id() == saver.thread.id()
+fn on_save_thread() -> bool {
+    SAVE_THREAD.with(std::cell::Cell::get)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -213,8 +227,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///
 /// KUI's app layer passes one that sets the thread's scheduling class.
 /// `false` once the thread exists (it is made when the first store that
-/// saves opens), and then the hook is not set. A flush or a store's open
-/// called from the hook returns at once, as from a [`Pull`](crate::Pull).
+/// saves opens), and then the hook is not set. The hook runs before the
+/// thread serves any store: it must not open, flush or wait on one.
 pub fn set_thread_hook(hook: fn()) -> bool {
     let mut slot = lock(&HOOK);
     if SAVER.get().is_some() {
@@ -246,6 +260,7 @@ fn start() -> std::io::Result<&'static Saver> {
     let handle = thread::Builder::new()
         .name("kui-persist".to_owned())
         .spawn(move || {
+            SAVE_THREAD.with(|on| on.set(true));
             // A hook that panics must not take every store's saves with it.
             if let Some(first) = first {
                 let _ = caught(first);
@@ -303,14 +318,17 @@ pub(crate) fn await_close(file: &Path, within: Duration) {
     let Some(saver) = SAVER.get() else {
         return;
     };
-    if on_save_thread(saver) {
+    if on_save_thread() {
         return;
     }
     let Some(wanted) = ask_close(file) else {
         return;
     };
-    if wait_for(saver, lock(&saver.state), wanted, within).is_none() && !withdraw(file) {
-        // A pass took the file up before the open stopped waiting: it is
+    let served = wait_for(saver, lock(&saver.state), wanted, within).is_some();
+    // Takes the entry back. Still there after a pass ran only when that
+    // pass did not try the store (it was handed over during the pass).
+    if !withdraw(file, wanted) && !served {
+        // A pass took the entry up before the open stopped waiting: it is
         // closing the store now, its change saved or given up. Waits for
         // that pass, so the open finds the name free.
         let _ = wait_for(saver, lock(&saver.state), wanted, within);
@@ -319,29 +337,35 @@ pub(crate) fn await_close(file: &Path, within: Duration) {
 
 /// An open waits on the closing store of `file`: asks for a pass that
 /// saves it now and gives its change up if that save fails. The request to
-/// wait for, or `None` when no such store is closing.
+/// wait for (it names the open's entry), or `None` when no such store is
+/// closing.
 pub(crate) fn ask_close(file: &Path) -> Option<u64> {
     let saver = SAVER.get()?;
     let mut state = lock(&saver.state);
     if !state.closing.iter().any(|job| job.file() == file) {
         return None;
     }
-    state.give_up.push(file.to_path_buf());
     state.requested += 1;
     let wanted = state.requested;
+    state.give_up.push((file.to_path_buf(), wanted));
     drop(state);
     saver.thread.unpark();
     Some(wanted)
 }
 
-/// The open stopped waiting: takes its file back, so no pass gives the
-/// change up for it. `false` when a pass already took the file up.
-pub(crate) fn withdraw(file: &Path) -> bool {
+/// The open that asked with request `wanted` stopped waiting: takes its
+/// entry back, so no pass gives the change up for it. `false` when a pass
+/// already took the entry up.
+pub(crate) fn withdraw(file: &Path, wanted: u64) -> bool {
     let Some(saver) = SAVER.get() else {
         return false;
     };
     let mut state = lock(&saver.state);
-    let Some(i) = state.give_up.iter().position(|f| f == file) else {
+    let Some(i) = state
+        .give_up
+        .iter()
+        .position(|(f, w)| *w == wanted && f == file)
+    else {
         return false;
     };
     state.give_up.swap_remove(i);
@@ -402,11 +426,13 @@ pub fn flush_all(within: Duration) -> Flushed {
             };
         }
     };
-    // A change given up when its store closed: reported once, to this caller.
-    let lost = lock(&LOST).drain(..).next();
-    match (answer, lost) {
-        (Flushed::Failed(_), _) => answer,
-        (_, Some((_, e))) => Flushed::Failed(e),
+    // A change given up when its store closed: reported once, to this
+    // caller, and kept for the next call while another failure is the
+    // answer.
+    let mut lost = lock(&LOST);
+    match answer {
+        Flushed::Failed(_) => answer,
+        _ if !lost.is_empty() => Flushed::Failed(lost.remove(0).1),
         _ => read_only.unwrap_or(answer),
     }
 }
@@ -430,7 +456,7 @@ pub(crate) fn flush(within: Duration, all: bool) -> Option<Pass> {
     let Some(saver) = SAVER.get() else {
         return Some(clean);
     };
-    if on_save_thread(saver) {
+    if on_save_thread() {
         return None;
     }
     let mut state = lock(&saver.state);
@@ -481,10 +507,12 @@ fn wait_for<'a>(
 
 fn run(saver: &Saver) {
     let mut jobs: Vec<Arc<dyn Job>> = Vec::new();
+    // The stores this pass tried to save, by index.
+    let mut tried: Vec<usize> = Vec::new();
     let mut done = 0;
-    let mut busy_wait = BUSY_FIRST;
     loop {
         PASSES.fetch_add(1, Ordering::Relaxed);
+        tried.clear();
         let (wanted, flush_all, soon, waiting) = {
             let mut state = lock(&saver.state);
             state.jobs.retain(|job| job.strong_count() > 0);
@@ -514,6 +542,7 @@ fn run(saver: &Saver) {
         let mut busy: Vec<usize> = Vec::new();
         for (i, job) in jobs.iter().enumerate() {
             if job.due(now(), mode) == Due::Now {
+                tried.push(i);
                 match save(job.as_ref()) {
                     Outcome::Busy => busy.push(i),
                     outcome => answer.add(outcome),
@@ -546,7 +575,13 @@ fn run(saver: &Saver) {
                 Err(e) => answer.fail(e),
             }
         }
-        close_done(saver, &waiting);
+        // A store still busy, or handed over after the pass began, was not
+        // tried by it.
+        close_done(saver, &waiting, |job| {
+            tried.iter().any(|&i| {
+                !busy.contains(&i) && std::ptr::addr_eq(Arc::as_ptr(&jobs[i]), Arc::as_ptr(job))
+            })
+        });
         if flushing {
             if mode.flush_all {
                 for job in &jobs {
@@ -568,7 +603,7 @@ fn run(saver: &Saver) {
             }
             saver.flushed.notify_all();
         }
-        let next = next_wake(&jobs, &busy, &mut busy_wait);
+        let next = next_wake(&jobs, &busy);
         // Each pass holds its stores only while it runs. A store whose
         // last handle dropped may be freed here, running the app's `Drop`
         // code: a panic there must not end the thread for every store.
@@ -620,9 +655,8 @@ fn poll_busy(
 
 /// The next wake, from every store as it stands after the pass (so a
 /// change made while it ran is seen); a store found busy is tried again
-/// soon, then less often while its writer holds it, up to its ceiling (a
-/// writer wedged in an `update` costs one wake per ceiling).
-fn next_wake(jobs: &[Arc<dyn Job>], busy: &[usize], busy_wait: &mut Duration) -> Option<Tick> {
+/// after its own backoff.
+fn next_wake(jobs: &[Arc<dyn Job>], busy: &[usize]) -> Option<Tick> {
     let mut next: Option<Tick> = None;
     for (i, job) in jobs.iter().enumerate() {
         if busy.contains(&i) {
@@ -635,18 +669,9 @@ fn next_wake(jobs: &[Arc<dyn Job>], busy: &[usize], busy_wait: &mut Duration) ->
         };
         next = Some(next.map_or(when, |n| n.min(when)));
     }
-    if busy.is_empty() {
-        *busy_wait = BUSY_FIRST;
-    } else {
-        let when = now().saturating_add(ticks(*busy_wait));
+    for &i in busy {
+        let when = now().saturating_add(ticks(jobs[i].backoff()));
         next = Some(next.map_or(when, |n| n.min(when)));
-        let longest = busy
-            .iter()
-            .map(|&i| jobs[i].ceiling())
-            .min()
-            .unwrap_or(BUSY_FIRST)
-            .max(BUSY_FIRST);
-        *busy_wait = busy_wait.saturating_mul(2).min(longest);
     }
     next
 }
@@ -658,29 +683,33 @@ fn save(job: &dyn Job) -> Outcome {
 }
 
 /// Closes the closing stores that are done: saved, or given up. A store
-/// is given up when its save is refused for good, or for an open that was
-/// waiting when the pass began (`waiting`), whose save this pass made, and
-/// that still waits now: the file is taken up here, under the state lock,
-/// so an open that stops waiting first keeps the change for a later save.
-/// Each store stays listed until it is closed, so an open looking for it
-/// finds it.
-fn close_done(saver: &Saver, waiting: &[PathBuf]) {
+/// is given up when its save is refused for good, or when this pass
+/// `tried` its save and an open of its file was waiting when the pass
+/// began (`waiting`) and still waits now. The entries this pass serves are
+/// taken up here, under the state lock, so an open that stops waiting
+/// first keeps the change for a later save; an entry whose store this pass
+/// did not try stays for its open to take back. Each store stays listed
+/// until it is closed, so an open looking for it finds it.
+fn close_done(saver: &Saver, waiting: &[(PathBuf, u64)], tried: impl Fn(&Arc<dyn Job>) -> bool) {
     let (closing, give_up) = {
         let mut state = lock(&saver.state);
+        let closing = state.closing.clone();
         let mut give_up: Vec<PathBuf> = Vec::new();
-        state.give_up.retain(|file| {
-            if waiting.contains(file) {
+        state.give_up.retain(|entry| {
+            let file = &entry.0;
+            let served = waiting.contains(entry)
+                && closing.iter().all(|job| job.file() != file || tried(job));
+            if served {
                 give_up.push(file.clone());
-                false
-            } else {
-                true
             }
+            !served
         });
-        (state.closing.clone(), give_up)
+        (closing, give_up)
     };
     let mut closed: Vec<*const ()> = Vec::new();
     for job in &closing {
-        match job.try_close(give_up.iter().any(|file| file == job.file())) {
+        let give_up = tried(job) && give_up.iter().any(|file| file == job.file());
+        match job.try_close(give_up) {
             Closed::No => {}
             Closed::Yes => closed.push(Arc::as_ptr(job).cast()),
             Closed::Lost(e) => {
@@ -826,8 +855,9 @@ fn settle_owed(dirs: &[&Path], all: bool) -> Result<bool, SaveError> {
                 if owed[i].owings == owings {
                     owed.swap_remove(i);
                 } else {
-                    // Owed again by a save during the sync: that save's own
-                    // sync is still owed (the file it wrote stays listed).
+                    // Owed again by a save during the sync (a save on
+                    // another thread, which only the tests make today):
+                    // that save's own sync is still owed.
                     owed[i].failed = None;
                 }
             }
