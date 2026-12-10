@@ -705,9 +705,11 @@ impl Body for ListRoot {
     }
 }
 
-/// The extra values a wide row reads: its Paint's reads move from a
-/// two-entry span class to a sixteen-entry one, and each value's readers
-/// to one past the warm rows' too, past what the arenas hold room for.
+/// The extra values a wide row reads: its Paint's fourteen reads take a
+/// sixteen-entry forward span where a warm row's two took a two-entry one,
+/// and a value read by up to thirteen rows a sixteen-entry reverse span
+/// where it had one reader: classes no warm row used, past what the arenas
+/// hold room for.
 const WIDE_READS: usize = 12;
 
 /// A list row's mount: a segment and room for its quad, so its Paint runs.
@@ -747,7 +749,10 @@ impl Body for ListRow {
 }
 
 /// A window holding a [`ListRoot`] over a fresh model, past its first
-/// frame, and the list's node.
+/// frame, and the list's node. Beside the list, one wide row over values
+/// the list never reaches: its first Paint warms the window's read log to
+/// a wide row's reads, so the control below counts the edges' arenas and
+/// not that log, and its spans stay held, so no wide class has a free one.
 fn list_window(fixed: bool) -> (Phases, FrameDelta, NodeId) {
     let mut phases = Phases::new(Config::default(), || {}, ());
     phases.set_viewport(800, 600, 1.0);
@@ -774,6 +779,18 @@ fn list_window(fixed: bool) -> (Phases, FrameDelta, NodeId) {
             },
         )
         .expect("the list mounts");
+    lease
+        .mount(
+            Some(root),
+            At::End,
+            list_row_spec(),
+            ListRow {
+                st,
+                index: LIST_VALUES - 1 - WIDE_READS,
+                wide: true,
+            },
+        )
+        .expect("the wide row mounts");
     let mut delta = FrameDelta::new();
     phases.frame(false, &mut delta);
     delta.reset();
@@ -802,8 +819,10 @@ fn row_reads(phases: &Phases, list: NodeId) -> Vec<usize> {
         .collect()
 }
 
-/// Steps of 4 rows and two jumps past the list's height, then the same
-/// again measured: the allocations of the measured part.
+/// Steps of 4 rows, a jump of the list's height and one of twice it, then
+/// the same four times again, measured: the allocations of the measured
+/// part. Four, so the entries a lost release would leak outgrow any room
+/// the warm-up's last doubling left.
 fn scrolled_list(fixed: bool) -> u64 {
     let (mut phases, mut delta, list) = list_window(fixed);
     let pass = |phases: &mut Phases, delta: &mut FrameDelta| {
@@ -815,7 +834,11 @@ fn scrolled_list(fixed: bool) -> u64 {
         phases.check_edges().expect("the edges agree");
     };
     pass(&mut phases, &mut delta);
-    let measured = allocations(|| pass(&mut phases, &mut delta));
+    let measured = allocations(|| {
+        for _ in 0..4 {
+            pass(&mut phases, &mut delta);
+        }
+    });
     assert_eq!(
         row_reads(&phases, list),
         [2; LIST_ROWS as usize],
@@ -844,7 +867,8 @@ fn a_scrolled_lists_new_reads_allocate_no_more_than_one_value_read() {
 /// The control: after the same warm-up, rows of another shape (each also
 /// reading the next [`WIDE_READS`] rows' values) take span classes the
 /// warm rows never used, past the arenas' room, and the count sees them
-/// grow: the equal counts above are a reading.
+/// grow (the read log is warm already: [`list_window`]'s wide row): the
+/// equal counts above are a reading.
 #[test]
 fn a_scrolled_lists_new_row_shape_grows_the_edges() {
     let (mut phases, mut delta, list) = list_window(false);
