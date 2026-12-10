@@ -29,12 +29,13 @@
 //! the free heads through their first lane, so giving a span or a head
 //! back, or taking a free one, never allocates: an arena takes room only
 //! where it grows, and the heads only where a head is made.
-//! A frame that mounts allocates anyway, and at its end the arenas get
-//! room for as many entries again as they hold, and the heads room for
-//! every node ([`Edges::fit`], F-746): a later frame whose reads change (a
-//! crossing that reads a source no reader read before, whose list grows a
-//! new span while its old readers still hold theirs) takes that room and
-//! allocates nothing, unless it needs more than the arena already holds.
+//! A frame that mounts allocates anyway, and at its end each arena gets
+//! room past its length for a fresh span of every class up to the largest
+//! it holds, and the heads room for every node ([`Edges::fit`], F-746): a
+//! later frame whose reads change (a crossing that moves the readers of a
+//! source to a source none read before, whose span grows through its
+//! classes while the old one is still held) takes that room and allocates
+//! nothing, unless it needs more spans than that at once.
 //! The per-source columns are sized for a state's ids when the state is
 //! inserted ([`Edges::reserve`]), in a lease, and for the cells' ids from
 //! the start, so a frame's first read of a source grows no column; so is
@@ -218,6 +219,8 @@ struct Arena<T> {
     items: Vec<T>,
     /// Each class's first free span's start, or `NONE`.
     free: [u32; CLASSES],
+    /// The largest class a span was made of.
+    top: u8,
 }
 
 impl<T: Link> Arena<T> {
@@ -225,6 +228,17 @@ impl<T: Link> Arena<T> {
         Self {
             items: Vec::new(),
             free: [NONE; CLASSES],
+            top: 0,
+        }
+    }
+
+    /// Room past the arena's length for a fresh span of each class up to
+    /// its largest (`2 << top` entries), if it holds any: what a source's
+    /// span growing through its classes, beside a held span of the top
+    /// class, can take before either is given back.
+    fn fit(&mut self) {
+        if !self.items.is_empty() {
+            self.items.reserve(2 << self.top);
         }
     }
 
@@ -290,6 +304,7 @@ impl<T: Link> Arena<T> {
     #[cold]
     #[inline(never)]
     fn grow(&mut self, class: u8, item: T) -> u32 {
+        self.top = self.top.max(class);
         let start = u32::try_from(self.items.len()).expect("fewer than 2^32 edges");
         self.items
             .resize(self.items.len() + (1_usize << class), item);
@@ -529,15 +544,13 @@ impl Edges {
             let span = self.memos[at].fwd;
             for n in 0..span.len {
                 let input = self.fwd.items[(span.start + n) as usize].src;
-                let memo = self.is_memo(input);
-                let summary = &mut self.summary[input as usize];
-                let gained = bits & !*summary;
+                let gained = bits & !self.summary[input as usize];
                 if gained != 0 {
-                    *summary |= gained;
+                    self.summary[input as usize] |= gained;
                     written += 1;
                     // Only a memo has reads to push down: a plain source
                     // ends here, so the list holds memos only.
-                    if memo {
+                    if self.is_memo(input) {
                         stack.push((input, gained));
                     }
                 }
@@ -577,7 +590,9 @@ impl Edges {
     /// pointer is fixed when its reader is there and names `src` there; an
     /// entry whose reader is gone is removed too. A span left empty goes
     /// back to its free list, for the next source's first reader, and the
-    /// source's summary is cleared: no lane reads it.
+    /// source's summary is cleared: no lane reads it. A memo's next reader
+    /// then pushes its lane down the memo's inputs again (a read of each
+    /// input's summary, which already holds it).
     fn take_rev(&mut self, table: &NodeTable, src: u32, at: u32) {
         let mut span = self.revs[src as usize];
         let mut moved = self.rev.swap_remove(&mut span, at);
@@ -624,7 +639,9 @@ impl Edges {
     /// slot below `memo_slots`: a state's insert calls it, in a lease, so a
     /// frame that reads one of the state's ids first grows no column, and
     /// a frame whose reader first reads a memo with more memo inputs than
-    /// any before grows no work list.
+    /// any before grows no work list while the push-down lists each memo
+    /// once (a memo reached on two paths with different lanes is listed
+    /// for each).
     pub(crate) fn reserve(&mut self, sources: u32, memo_slots: u32) {
         if self.revs.len() < sources as usize {
             self.grow_sources(sources as usize);
@@ -632,24 +649,21 @@ impl Edges {
         if self.memos.len() < memo_slots as usize {
             self.grow_memos(memo_slots as usize);
         }
-        let memos = memo_slots as usize;
-        self.push.reserve(memos.saturating_sub(self.push.len()));
+        super::reserve_to(&mut self.push, memo_slots as usize);
     }
 
-    /// The end of a frame that mounted (F-746): room in each arena for as
-    /// many entries again as it holds, and heads for `slots` nodes. A frame
-    /// whose reads change moves a list to a span of its new class before
-    /// its old readers give theirs back, so it may need new spans while
-    /// the free lists hold none of that class; this room takes them. A
-    /// reserve that grows an arena doubles it.
+    /// The end of a frame that mounted (F-746): room in each arena past its
+    /// length for a fresh span of each class up to its largest
+    /// ([`Arena::fit`]), and heads for `slots` nodes. A frame whose reads
+    /// change moves a list to a span of its new class before its old
+    /// readers give theirs back, so it may need new spans while the free
+    /// lists hold none of that class; this room takes them. A reserve that
+    /// grows an arena doubles it.
     pub(crate) fn fit(&mut self, slots: usize) {
-        let fwd = self.fwd.items.len();
-        self.fwd.items.reserve(fwd);
-        let rev = self.rev.items.len();
-        self.rev.items.reserve(rev);
-        self.heads.reserve(slots.saturating_sub(self.heads.len()));
-        self.head_of
-            .reserve(slots.saturating_sub(self.head_of.len()));
+        self.fwd.fit();
+        self.rev.fit();
+        super::reserve_to(&mut self.heads, slots);
+        super::reserve_to(&mut self.head_of, slots);
     }
 
     /// Each arena's length and capacity, forward then reverse (F-746's
@@ -986,7 +1000,8 @@ impl Edges {
     }
 
     /// Report each reader of `src` there to `each`, and prune the others:
-    /// a memo's upgrade walk (no stamp, the summary kept).
+    /// a memo's upgrade walk (no stamp; the summary is kept unless the
+    /// prune empties the span).
     pub(crate) fn readers(
         &mut self,
         table: &NodeTable,

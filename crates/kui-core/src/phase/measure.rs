@@ -690,17 +690,15 @@ impl Layout {
     /// the frame that mounts them, not in its first resize or crossing. A
     /// reserve that grows a list doubles it.
     pub(crate) fn fit(&mut self, slots: usize) {
-        fn room<T>(list: &mut Vec<T>, want: usize) {
-            list.reserve(want.saturating_sub(list.len()));
-        }
-        room(&mut self.touched, slots);
-        room(&mut self.resized, slots);
-        room(&mut self.moved, slots);
-        room(&mut self.paint_moved, slots);
+        use super::reserve_to;
+        reserve_to(&mut self.touched, slots);
+        reserve_to(&mut self.resized, slots);
+        reserve_to(&mut self.moved, slots);
+        reserve_to(&mut self.paint_moved, slots);
         let deferred = deferred(slots);
-        room(&mut self.commits, deferred);
-        room(&mut self.tails, deferred * DEFERRED_READS);
-        room(&mut self.requests, deferred);
+        reserve_to(&mut self.commits, deferred);
+        reserve_to(&mut self.tails, deferred * DEFERRED_READS);
+        reserve_to(&mut self.requests, deferred);
     }
 
     /// Whether `mutant` is planted.
@@ -1464,8 +1462,9 @@ mod growth_tests {
     /// The length and capacity of each list kui-core reserves for a
     /// frame's growth (F-519's, F-742's and F-746's), after a frame and its
     /// re-test: Layout's seven, the refit list, the Props asks, the lanes'
-    /// eight work lists (from [`WORK`]), the painter's three, the phase
-    /// queue's order and the read edges' two arenas (from [`ARENAS`]).
+    /// eight work lists (from [`WORK`]), the painter's five, the moved
+    /// subtree's walk, the phase queue's order ([`ORDER`]) and the read
+    /// edges' two arenas (from [`ARENAS`]).
     fn lists(phases: &Phases) -> Lists {
         let layout = &phases.layout;
         let asks = &phases.tree.paint.scratch.props_asks;
@@ -1482,6 +1481,7 @@ mod growth_tests {
         ];
         lists.extend(phases.tree.work.room());
         lists.extend(phases.tree.paint.room());
+        lists.push((phases.walk.len(), phases.walk.capacity()));
         lists.push(phases.queue.room());
         lists.extend(phases.edges.arena_room());
         lists
@@ -1493,16 +1493,19 @@ mod growth_tests {
     /// Where the lanes' work lists start in [`lists`].
     const WORK: usize = 9;
 
+    /// Where the phase queue's order is in [`lists`].
+    const ORDER: usize = WORK + 14;
+
     /// Where the read edges' arenas start in [`lists`]: they hold reads,
     /// not nodes, so they grow as the tiles first read and are not
     /// reserved with the window.
-    const ARENAS: usize = WORK + 12;
+    const ARENAS: usize = ORDER + 1;
 
     /// The lists that hold at most one entry a node a frame: room for every
     /// slot is room enough (the deferred lists, their tails, the refit list
     /// and the Props asks are capped or sized otherwise).
     fn per_node(list: usize) -> bool {
-        list < 4 || (WORK..WORK + 11).contains(&list)
+        list < 4 || (WORK..ORDER).contains(&list)
     }
 
     /// A column of 64 tiles (`tile` makes each) mounted one a frame, in a
@@ -1577,6 +1580,10 @@ mod growth_tests {
         }
         // The first resize listed every tile.
         assert_eq!(rounds[0][0][0].0, 65, "touched: the tiles and the column");
+        assert!(
+            !phases.tree.work.mounted,
+            "the mounts' frames fitted the lists"
+        );
         (phases, reserved, grown, rounds)
     }
 
@@ -1640,9 +1647,9 @@ mod growth_tests {
             grown[8]
         );
         assert!(
-            grown[WORK + 11].1 >= crate::paint::props_asks(slots),
+            grown[ORDER].1 >= crate::paint::props_asks(slots),
             "order: {:?}",
-            grown[WORK + 11]
+            grown[ORDER]
         );
     }
 
@@ -1662,5 +1669,65 @@ mod growth_tests {
             crossed > held,
             "the crossing took new spans: {held} -> {crossed} entries in {room}"
         );
+    }
+
+    /// A leaf as wide as its column.
+    struct Leaf;
+
+    impl Body for Leaf {
+        fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+            let c = cx.constraints();
+            c.constrain(Size::new(c.max.width, 10.0))
+        }
+    }
+
+    /// Mounts and unmounts between two frames, far more than the window
+    /// ever lists, leave each work list near the most nodes listed in it,
+    /// though its room is the window's declared nodes: a list drops its
+    /// stale entries at its drop mark, not when its room is full (F-185
+    /// with F-746's room). Before the marks, a 65-node window carried up to
+    /// 4,096 stale entries a lane into its next frame.
+    #[test]
+    fn churn_between_frames_leaves_each_work_list_near_its_listed_nodes() {
+        let config = Config::default();
+        let nodes = config.nodes;
+        let mut phases = Phases::new(config, || {}, Flex::column());
+        phases.set_viewport(800, 600, 1.0);
+        let spec = MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+            overlay: false,
+            root: true,
+        });
+        {
+            let mut lease = phases.lease();
+            let root = lease.root();
+            for _ in 0..64 {
+                lease
+                    .mount(Some(root), At::End, spec, Leaf)
+                    .expect("a leaf");
+            }
+        }
+        let mut delta = FrameDelta::new();
+        phases.frame(false, &mut delta);
+        delta.reset();
+        {
+            let mut lease = phases.lease();
+            let root = lease.root();
+            for _ in 0..1_000 {
+                let leaf = lease
+                    .mount(Some(root), At::End, spec, Leaf)
+                    .expect("a leaf");
+                lease.unmount(leaf).expect("a mounted leaf");
+            }
+        }
+        let room = phases.tree.work.room();
+        assert!(room[0].0 > 16, "the churn listed its leaves: {:?}", room[0]);
+        for (list, &(len, capacity)) in room[..6].iter().enumerate() {
+            assert!(
+                len <= 128,
+                "list {list}: {len} entries, 65 nodes listed at most"
+            );
+            assert!(capacity >= nodes, "list {list} keeps its room: {capacity}");
+        }
+        phases.frame(false, &mut delta);
     }
 }
