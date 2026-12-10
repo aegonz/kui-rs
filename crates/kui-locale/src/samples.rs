@@ -3,19 +3,21 @@
 //! against the OS's own output on any platform.
 //!
 //! **The sample rule.** The OS formats doubles, KUI exact decimals. Every
-//! number here has at most 15 significant digits, and every rounding tie in
-//! it is exact in binary (x.5, x.25, x.125), so the OS's double arithmetic
-//! and exact arithmetic give the same digits. No number rounds to zero
-//! (KUI's sign rule for a rounded zero is its own).
+//! number here has at most 15 significant digits (the OS reads a double as
+//! a decimal of about that many), and every rounding tie in it is exact in
+//! binary (x.5, x.25, x.125), so the OS's double arithmetic and exact
+//! arithmetic give the same digits. No number rounds to zero (KUI's sign
+//! rule for a rounded zero is its own).
 //!
 //! **Golden keys.** A fixture names the OS's output for each sample by a
 //! key: `golden.decimal.<i>` ([`NUMBERS`]), `golden.percent.<i>`
-//! ([`PERCENTS`]), `golden.money.<code>.<i>` ([`MONEY`] in each of
-//! [`MONEY_CODES`] and the locale's own currency, at the currency's own
-//! decimals), `golden.accounting.<i>` ([`MONEY`] in the locale's own
-//! currency), and `golden.<form>.<i>` ([`DATES`] in each form of
-//! [`DATE_STYLES`] and `tpl.<template>` of [`TEMPLATES`]), `<i>` counting
-//! from 0.
+//! ([`PERCENTS`]), `golden.money.<code>.<i>` and
+//! `golden.accounting.<code>.<i>` ([`MONEY`] in each of [`MONEY_CODES`] and
+//! the locale's own currency, at the currency's own decimals), and
+//! `golden.<form>.<i>` ([`DATES`] in each form of [`DATE_STYLES`] and
+//! `tpl.<template>` of [`TEMPLATES`]), `<i>` counting from 0. A later
+//! sample is added at a list's end, so the keys before it keep their
+//! meaning.
 
 use crate::Fixed;
 
@@ -37,8 +39,10 @@ const fn n(raw: i64, scale: u8, decimals: u8) -> NumberSample {
 
 /// The decimal style's samples: zero, signs, the grouping cases (four
 /// digits, where a minimum grouping of two leaves them ungrouped, five,
-/// seven), half-even ties both ways and 15 significant digits.
-pub const NUMBERS: [NumberSample; 15] = [
+/// seven), half-even ties both ways, 15 significant digits, then rounding
+/// off a tie (2.1251, 2.126 and 2.124 at two decimals) and a carry into a
+/// new group (999.5 and -99.5 at none).
+pub const NUMBERS: [NumberSample; 20] = [
     n(0, 0, 0),
     n(7, 0, 0),
     n(-7, 0, 0),
@@ -54,28 +58,35 @@ pub const NUMBERS: [NumberSample; 15] = [
     n(135, 1, 0),
     n(123_456_789_012_345, 3, 3),
     n(999_999_999_999_999, 0, 0),
+    n(21_251, 4, 2),
+    n(2_126, 3, 2),
+    n(2_124, 3, 2),
+    n(9_995, 1, 0),
+    n(-995, 1, 0),
 ];
 
 /// The percent style's samples, as ratios (0.125 shows as 12.5 %), with
-/// the decimals of the percentage shown. No ties: the OS multiplies a
-/// double by 100 first.
-pub const PERCENTS: [NumberSample; 6] = [
+/// the decimals of the percentage shown; the last rounds (12.346 % at one
+/// decimal). No ties: the OS multiplies a double by 100 first.
+pub const PERCENTS: [NumberSample; 7] = [
     n(0, 0, 0),
     n(125, 3, 1),
     n(-5, 1, 0),
     n(1, 0, 0),
     n(12_345, 3, 1),
     n(525, 4, 2),
+    n(12_346, 5, 1),
 ];
 
 /// The money styles' samples, each shown at its currency's own decimals:
-/// 1234.5 is a tie at none (the yen).
-pub const MONEY: [Fixed; 5] = [
+/// 1234.5 is a tie at none (the yen), 1.126 rounds at two and none.
+pub const MONEY: [Fixed; 6] = [
     Fixed::new(0, 0),
     Fixed::new(12_345, 1),
     Fixed::new(-12_345, 1),
     Fixed::new(1_000_000, 0),
     Fixed::new(-75, 2),
+    Fixed::new(1_126, 3),
 ];
 
 /// The currencies the money samples are shown in, besides the locale's
@@ -162,20 +173,24 @@ pub enum Style {
 }
 
 /// The date and time styles sampled, by form name: the date in each style
-/// with no time, and the time in two with no date.
-pub const DATE_STYLES: [(&str, Style, Style); 6] = [
+/// with no time, the time in two with no date, and a date and a time
+/// together in two, whose join (`{1}, {0}`, `{1} 'um' {0}`) is the locale's.
+pub const DATE_STYLES: [(&str, Style, Style); 8] = [
     ("date.short", Style::Short, Style::None),
     ("date.medium", Style::Medium, Style::None),
     ("date.long", Style::Long, Style::None),
     ("date.full", Style::Full, Style::None),
     ("time.short", Style::None, Style::Short),
     ("time.medium", Style::None, Style::Medium),
+    ("datetime.short", Style::Short, Style::Short),
+    ("datetime.medium", Style::Medium, Style::Short),
 ];
 
 /// The templates whose patterns the OS chooses for the locale (`j` is the
-/// locale's own hour, 12- or 24-hour). Their form name is `tpl.<template>`.
-pub const TEMPLATES: [&str; 10] = [
-    "yMd", "yMMMd", "MMMd", "MMMMd", "yMMM", "yMMMM", "EEEMMMd", "EEEE", "jm", "jms",
+/// locale's own hour, 12- or 24-hour), one for each date form a later
+/// reader needs. Their form name is `tpl.<template>`.
+pub const TEMPLATES: [&str; 12] = [
+    "yMd", "yMMMd", "MMMd", "MMMMd", "yMMM", "yMMMM", "y", "EEE", "EEEMMMd", "EEEE", "jm", "jms",
 ];
 
 /// The days from today read as named words where the locale has a name.
@@ -197,29 +212,47 @@ pub const RELATIVE_DAYS: [i8; 60] = {
 /// The interval skeletons whose OS output is read for [`RANGES`].
 pub const RANGE_SKELETONS: [&str; 3] = ["yMMMd", "yMd", "MMMd"];
 
-/// The date ranges read: within one month, one year, and across years.
+/// The date ranges read: within one month, one year, and across years,
+/// the last from just after midnight to just before (UTC), so a range read
+/// in any other zone shows another day.
 pub const RANGES: [(Civil, Civil); 3] = [
     (at(2026, 1, 15, 12, 0, 0), at(2026, 1, 20, 12, 0, 0)),
     (at(2026, 1, 15, 12, 0, 0), at(2026, 3, 9, 12, 0, 0)),
-    (at(2025, 12, 27, 12, 0, 0), at(2026, 1, 15, 12, 0, 0)),
+    (at(2025, 12, 27, 0, 30, 0), at(2026, 1, 15, 23, 30, 0)),
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The sample rule: at most 15 significant digits, and a tie only
-    /// where it is exact in binary.
+    /// The sample rule: at most 15 significant digits, a tie only where it
+    /// is exact in binary, and no percent tie at all.
     #[test]
     fn numbers_keep_the_sample_rule() {
         for s in NUMBERS.iter().chain(&PERCENTS) {
             let digits = s.value.raw.unsigned_abs().to_string().len();
             assert!(digits <= 15, "{s:?}");
         }
-        let money = MONEY
-            .iter()
-            .map(|&value| NumberSample { value, decimals: 0 });
-        for s in NUMBERS.iter().copied().chain(money) {
+        // Money at none, two and three decimals: the currencies sampled.
+        let money = [0, 2, 3].into_iter().flat_map(|decimals| {
+            MONEY
+                .iter()
+                .map(move |&value| NumberSample { value, decimals })
+        });
+        // A percentage's decimals count from the ratio's scale less two.
+        let percents = PERCENTS.iter().map(|&s| NumberSample {
+            decimals: s.decimals + 2,
+            ..s
+        });
+        for s in percents.clone() {
+            let dropped = s.value.scale.saturating_sub(s.decimals);
+            let unit = 10_u64.pow(u32::from(dropped));
+            assert!(
+                dropped == 0 || (s.value.raw.unsigned_abs() % unit) * 2 != unit,
+                "{s:?} is a percent tie"
+            );
+        }
+        for s in NUMBERS.iter().copied().chain(money).chain(percents) {
             let dropped = s.value.scale.saturating_sub(s.decimals);
             if dropped == 0 {
                 continue;

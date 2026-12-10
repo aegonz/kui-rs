@@ -5,11 +5,13 @@
 //! which notification and what each one changes.
 //!
 //! ```text
-//! cargo run -p kui-host --example locale_probe [-- <seconds> | --once]
+//! cargo run -p kui-host --example locale_probe [-- <seconds> | --once | --time-cold]
 //! ```
 //!
 //! It runs the main run loop for `<seconds>` (150 by default), then prints
-//! how many of each notification came; `--once` prints the facts and exits.
+//! how many of each notification came; `--once` prints the facts and the
+//! warm read times and exits; `--time-cold` times a fresh process's first
+//! raw read.
 //! Opens no window: an unbundled binary, so `currentLocale` is the one an
 //! app with no localization of its own gets. Each line starts with the
 //! seconds since it started.
@@ -61,13 +63,7 @@ mod mac {
         put("grouping", format!("{:?}", raw.grouping));
         put("currency_decimal", format!("{:?}", raw.currency_decimal));
         put("currency_grouping", format!("{:?}", raw.currency_grouping));
-        put(
-            "grouping_sizes",
-            format!(
-                "{} {} min {}",
-                raw.grouping_size, raw.secondary_grouping_size, raw.minimum_grouping_digits
-            ),
-        );
+        put("minimum_grouping", raw.minimum_grouping_digits.to_string());
         put("digits", raw.digits.concat());
         put("minus", format!("{:?}", raw.minus));
         put("first_weekday", raw.first_weekday.to_string());
@@ -78,7 +74,13 @@ mod mac {
         for (style, facts) in NumberStyle::ALL.iter().zip(&raw.styles) {
             put(
                 &format!("format.{}", style.key()),
-                format!("{:?} ; {:?}", facts.positive_format, facts.negative_format),
+                format!(
+                    "{:?} ; {:?} ; groups {} {}",
+                    facts.positive_format,
+                    facts.negative_format,
+                    facts.grouping_size,
+                    facts.secondary_grouping_size
+                ),
             );
         }
         for (form, pattern) in &raw.patterns {
@@ -89,12 +91,15 @@ mod mac {
         for (days, words) in &raw.relative_named {
             put(&format!("relative.{days}"), words.clone());
         }
+        for (skeleton, outputs) in &raw.ranges {
+            put(&format!("range.{skeleton}"), format!("{outputs:?}"));
+        }
         let goldens: BTreeMap<String, String> = read_goldens(None).into_iter().collect();
         for key in [
             "decimal.5",
             "decimal.6",
             "percent.1",
-            "accounting.2",
+            "accounting.USD.2",
             "date.short.0",
             "date.medium.0",
             "time.short.1",
@@ -116,6 +121,24 @@ mod mac {
         out
     }
 
+    /// Each read's time, for the reader thread's budget: the first
+    /// `read_raw` in this process was inside `summary`, so these are warm
+    /// reads; a cold one is the first line of a fresh process
+    /// (`--time-cold`).
+    fn timings() {
+        let ms = |f: &dyn Fn()| {
+            let at = Instant::now();
+            f();
+            at.elapsed().as_secs_f64() * 1e3
+        };
+        let raw = ms(&|| drop(read_raw(None)));
+        let goldens = ms(&|| drop(read_goldens(None)));
+        let probes = ms(&|| drop(read_probes(None)));
+        println!(
+            "time.warm read_raw {raw:.2} ms, read_goldens {goldens:.2} ms, read_probes {probes:.2} ms"
+        );
+    }
+
     fn print_all(at: f64, facts: &BTreeMap<String, String>) {
         for (key, value) in facts {
             println!("{at:8.3}  {key} = {value}");
@@ -124,6 +147,17 @@ mod mac {
 
     pub fn main() {
         let start = Instant::now();
+        if std::env::args().nth(1).is_some_and(|a| a == "--time-cold") {
+            // The process's first read, then the same read again.
+            let cold = Instant::now();
+            drop(read_raw(None));
+            let cold = cold.elapsed().as_secs_f64() * 1e3;
+            let warm = Instant::now();
+            drop(read_raw(None));
+            let warm = warm.elapsed().as_secs_f64() * 1e3;
+            println!("time.cold read_raw {cold:.2} ms, then {warm:.2} ms");
+            return;
+        }
         let once = std::env::args().nth(1).is_some_and(|a| a == "--once");
         let seconds: f64 = (std::env::args().nth(1))
             .filter(|_| !once)
@@ -140,6 +174,7 @@ mod mac {
         let facts = Rc::new(RefCell::new(summary()));
         print_all(start.elapsed().as_secs_f64(), &facts.borrow());
         if once {
+            timings();
             return;
         }
 
