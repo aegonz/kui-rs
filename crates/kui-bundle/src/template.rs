@@ -20,6 +20,18 @@ pub const FLOOR: MacosVersion = MacosVersion {
     patch: 0,
 };
 
+/// The language a KUI app's own words are in unless its table names another
+/// (`development_region`), written as `CFBundleDevelopmentRegion`.
+///
+/// macOS gives an app the user's region with a language the app has. With
+/// this key a German user of an English app gets `en_DE`: English words,
+/// German separators, date order and currency, as a native app shows them.
+/// A bundle that declares no language (no such key, no
+/// `CFBundleLocalizations`, no `.lproj` folder), or a program run outside
+/// one (`cargo run`), gets the user's own language (`de_DE`), whatever its
+/// words are in.
+pub const DEVELOPMENT_REGION: &str = "en";
+
 /// The icon's file name in `Contents/Resources`, without its `.icns`.
 pub const ICON_NAME: &str = "AppIcon";
 
@@ -30,7 +42,10 @@ pub const ICON_NAME: &str = "AppIcon";
 /// template's, and its own metadata key (when it has one) is checked where
 /// a pass-through value would not be.
 pub const TEMPLATE_KEYS: &[(&str, &str)] = &[
-    ("CFBundleDevelopmentRegion", "always `en`"),
+    (
+        "CFBundleDevelopmentRegion",
+        "from `development_region`, `en` by default",
+    ),
     ("CFBundleDisplayName", "from `name`"),
     ("CFBundleDocumentTypes", "from `document_types`"),
     ("CFBundleExecutable", "the target's name"),
@@ -72,7 +87,10 @@ pub fn template_key(key: &str) -> Option<&'static str> {
 /// refused any of [`TEMPLATE_KEYS`].
 pub fn info_plist(facts: &Facts) -> String {
     let mut root: Vec<Entry> = vec![
-        entry("CFBundleDevelopmentRegion", Value::string("en")),
+        entry(
+            "CFBundleDevelopmentRegion",
+            Value::string(&facts.development_region),
+        ),
         entry("CFBundleDisplayName", Value::string(&facts.name)),
         entry("CFBundleExecutable", Value::string(&facts.executable)),
         entry("CFBundleIdentifier", Value::string(&facts.id)),

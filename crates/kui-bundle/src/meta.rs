@@ -10,12 +10,13 @@ use serde_json::{Map, Value};
 
 use crate::Error;
 use crate::plist;
-use crate::template::{MINIMUM_MACOS, template_key};
+use crate::template::{DEVELOPMENT_REGION, MINIMUM_MACOS, template_key};
 
 /// The keys of the package's table.
 pub const PACKAGE_KEYS: &[&str] = &[
     "build",
     "category",
+    "development_region",
     "document_types",
     "examples",
     "icon",
@@ -30,6 +31,7 @@ pub const PACKAGE_KEYS: &[&str] = &[
 pub const EXAMPLE_KEYS: &[&str] = &[
     "build",
     "category",
+    "development_region",
     "document_types",
     "icon",
     "id",
@@ -156,6 +158,9 @@ pub struct Facts {
     pub icon: Option<PathBuf>,
     /// `LSApplicationCategoryType`.
     pub category: Option<String>,
+    /// `CFBundleDevelopmentRegion`: the language of the app's own words,
+    /// [`DEVELOPMENT_REGION`] (`en`) unless the table names another.
+    pub development_region: String,
     /// `CFBundleURLTypes`' schemes.
     pub url_schemes: Vec<String>,
     /// `CFBundleDocumentTypes`.
@@ -180,6 +185,7 @@ struct Table {
     icon: Option<PathBuf>,
     build: Option<String>,
     category: Option<String>,
+    development_region: Option<String>,
     url_schemes: Option<Vec<String>>,
     document_types: Option<Vec<DocumentType>>,
     local_network_usage: Option<String>,
@@ -230,6 +236,9 @@ pub fn resolve(package: &Value, kind: TargetKind, target: &str) -> Result<Facts,
             build: base.build.unwrap_or_else(|| version.to_owned()),
             icon: base.icon,
             category: base.category,
+            development_region: base
+                .development_region
+                .unwrap_or_else(|| DEVELOPMENT_REGION.to_owned()),
             url_schemes: base.url_schemes.unwrap_or_default(),
             document_types: base.document_types.unwrap_or_default(),
             local_network_usage: base.local_network_usage,
@@ -260,6 +269,11 @@ pub fn resolve(package: &Value, kind: TargetKind, target: &str) -> Result<Facts,
                     .unwrap_or_else(|| version.to_owned()),
                 icon: own.icon.or(base.icon),
                 category: own.category.or(base.category),
+                // The example's words are the app's, in the app's language.
+                development_region: own
+                    .development_region
+                    .or(base.development_region)
+                    .unwrap_or_else(|| DEVELOPMENT_REGION.to_owned()),
                 // An example claims no scheme or file type of the app's:
                 // it would take the app's links.
                 url_schemes: own.url_schemes.unwrap_or_default(),
@@ -388,6 +402,10 @@ impl Table {
         if let Some(category) = &category {
             check_category(label, category)?;
         }
+        let development_region = string(label, map, "development_region")?;
+        if let Some(language) = &development_region {
+            check_language(label, language)?;
+        }
         let url_schemes = strings(label, map, "url_schemes")?;
         for scheme in url_schemes.iter().flatten() {
             check_scheme(label, scheme)?;
@@ -437,6 +455,7 @@ impl Table {
             icon,
             build,
             category,
+            development_region,
             url_schemes,
             document_types,
             local_network_usage,
@@ -701,6 +720,32 @@ fn check_category(label: &str, category: &str) -> Result<(), Error> {
             "category",
             category,
             "a category is `public.app-category.<name>`, e.g. `public.app-category.productivity`",
+        ))
+    }
+}
+
+/// A language ID as `CFBundleDevelopmentRegion` takes it: a lowercase
+/// language code of two or three letters, then any subtags of one to eight
+/// letters and digits, each after a `-` or `_` (`en`, `pt-BR`, `zh-Hans`).
+/// The old English names are refused: macOS still reads them (`English`
+/// gives a German user `en_DE`), but a language ID is the current form.
+fn check_language(label: &str, language: &str) -> Result<(), Error> {
+    let mut parts = language.split(['-', '_']);
+    let code = parts.next().unwrap_or_default();
+    let ok = (2..=3).contains(&code.len())
+        && code.bytes().all(|b| b.is_ascii_lowercase())
+        && parts.all(|tag| {
+            (1..=8).contains(&tag.len()) && tag.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(bad(
+            label,
+            "development_region",
+            language,
+            "a language ID is a lowercase language code of two or three letters, then any \
+             subtags of letters and digits after `-` or `_` (`en`, `de`, `pt-BR`, `zh-Hans`)",
         ))
     }
 }

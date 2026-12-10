@@ -28,8 +28,9 @@ const ID: &str = "dev.kui.bundle-probe";
 /// Writes the probe crate into a fresh `dir`: a binary that sleeps for the
 /// milliseconds its first argument names, prints a line with its other
 /// arguments and `PROBE_ENV`, and exits with the code `PROBE_EXIT` names;
-/// an example, an icon, a URL scheme, a document type, the Local Network
-/// text and two pass-through keys.
+/// an example (whose own table names German as its language), an icon, a
+/// URL scheme, a document type, the Local Network text and two pass-through
+/// keys.
 fn probe_crate(dir: &Path) {
     if dir.exists() {
         fs::remove_dir_all(dir).expect("remove the old probe");
@@ -46,7 +47,8 @@ fn probe_crate(dir: &Path) {
              url_schemes = [\"kui-bundle-probe\"]\n\
              document_types = [{{ name = \"Probe file\", content_types = [\"public.plain-text\"] }}]\n\
              local_network_usage = \"The probe & <LAN>.\"\n\n\
-             [package.metadata.kui.bundle.plist]\nLSRequiresNativeExecution = true\nNSProbeLevel = 7\n"
+             [package.metadata.kui.bundle.plist]\nLSRequiresNativeExecution = true\nNSProbeLevel = 7\n\n\
+             [package.metadata.kui.bundle.examples.side]\ndevelopment_region = \"de\"\n"
         ),
     )
     .expect("probe manifest");
@@ -225,6 +227,9 @@ fn a_headless_crate_bundles_signs_and_checks() {
         String::from_utf8_lossy(&checked.stdout),
         fs::read_to_string(&plist).unwrap()
     );
+    // English unless the table names another language: a German user gets
+    // en_DE, English words with German marks.
+    assert_eq!(plist_value(&plist, "CFBundleDevelopmentRegion"), "en");
     assert_eq!(plist_value(&plist, "CFBundleIconFile"), "AppIcon");
     assert_eq!(
         plist_value(&plist, "CFBundleURLTypes.0.CFBundleURLSchemes.0"),
@@ -458,8 +463,8 @@ fn run_and_sign(dir: &Path, app: &Path) {
 }
 
 /// The release profile's bundle goes under its own folder; an example gets
-/// its own folder name and derived id, beside the binary's, and none of the
-/// app's URL schemes.
+/// its own folder name and derived id, beside the binary's, none of the
+/// app's URL schemes, and the language its own table names.
 fn release_and_example(dir: &Path) {
     let release = bundle_path(&kui_bundle(dir, &["--release"]));
     assert_eq!(
@@ -480,6 +485,7 @@ fn release_and_example(dir: &Path) {
         plist_value(&side_plist, "CFBundleIdentifier"),
         format!("{ID}.side")
     );
+    assert_eq!(plist_value(&side_plist, "CFBundleDevelopmentRegion"), "de");
     assert!(
         !Command::new("/usr/bin/plutil")
             .args(["-extract", "CFBundleURLTypes", "raw", "-o", "-"])
