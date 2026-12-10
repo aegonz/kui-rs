@@ -159,19 +159,24 @@ fn newer_file_read_only() {
     assert_eq!(envelope_of(&control, "layout.json")["version"], 3);
 }
 
-/// A newer `.bak` behind an unusable file also makes the store read-only:
-/// a save would otherwise replace it at the next link.
+/// A newer `.bak` behind an unusable file also makes the store read-only
+/// (a save would otherwise replace it at the next link), and the unusable
+/// file stays where it is: a read-only store renames nothing.
 #[test]
 fn a_newer_bak_makes_the_store_read_only() {
     let dir = TempDir::new("newer-bak");
+    plant(&dir, ".kui-persist.lock", b"");
     plant(&dir, "layout.json", b"torn");
     let newer = envelope_bytes("layout", 7, &json!({"x": 1}));
     plant(&dir, "layout.json.bak", &newer);
+    let before = dir.listing();
     let (store, opened) = open::<Layout>(&dir);
     assert_eq!(opened, Opened::Defaulted(Why::NewerFile { version: 7 }));
     assert!(store.is_read_only());
     store.update(|layout| layout.font_size = 2);
     assert!(!wrote(&store));
+    assert_eq!(dir.listing(), before);
+    assert_eq!(bytes(&dir, "layout.json"), b"torn");
     assert_eq!(bytes(&dir, "layout.json.bak"), newer);
 }
 

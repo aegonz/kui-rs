@@ -106,9 +106,11 @@ impl From<serde_json::Error> for DecodeError {
 /// `Value` in between; any other keeps the `data` as a `Value`.
 ///
 /// A file this build's rules refuse is looked at once more, loosely: if it
-/// says it is a newer build's (a newer envelope, laid out however it likes,
-/// or a version above `version`), it is newer, not bad, so it is never moved
-/// aside or written over.
+/// says it is a newer build's, it is newer, not bad, so it is never moved
+/// aside or written over. That is the one contract every envelope format
+/// keeps: the file starts with a JSON object whose `kui_persist` is a whole
+/// number, above 1 for a newer envelope (laid out however it likes inside
+/// and after that object), or 1 with a `version` above `version`.
 pub(crate) fn decode<T: DeserializeOwned>(
     bytes: &[u8],
     name: &str,

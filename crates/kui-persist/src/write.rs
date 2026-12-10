@@ -121,14 +121,12 @@ pub(crate) fn copy_aside(source: &Path, target: &Path) -> io::Result<()> {
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     fs::remove(&tmp)?;
-    let copied = fs::copy_new(source, &tmp).and_then(|()| {
-        // One writer holds the folder, so nothing can make `target` between
-        // this look and the rename.
-        if fs::exists(target)? {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        fs::rename(&tmp, target)
-    });
+    // One writer holds the folder, so nothing can make `target` between
+    // this look and the rename.
+    if fs::exists(target)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let copied = fs::copy_new(source, &tmp).and_then(|()| fs::rename(&tmp, target));
     if copied.is_err() {
         let _ = fs::remove(&tmp);
     }

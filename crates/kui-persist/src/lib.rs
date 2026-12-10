@@ -31,7 +31,8 @@
 //!   `<NAME>.json.bak`, is tried the same way (a bad one is renamed to
 //!   `<NAME>.json.bak.bad`), then the type's default;
 //! - a file written by a newer build (a higher version, or a newer
-//!   envelope, however it is laid out) opens the store **read-only**: it
+//!   envelope: any file that starts with a JSON object whose `kui_persist`
+//!   is a whole number above 1) opens the store **read-only**: it
 //!   loads a readable `.bak` or the default, saves, renames and removes
 //!   nothing, and leaves the newer file where it is, so the newer build
 //!   later finds its data untouched;

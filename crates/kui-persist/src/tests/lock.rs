@@ -64,6 +64,7 @@ fn save_refused(store: &Store<Prefs>) {
 fn lock_error_opens_writer() {
     let dir = TempDir::new("lock-error");
     fs::create_dir_all(dir.file(".kui-persist.lock")).expect("a folder where the lock goes");
+    plant(&dir, "prefs.json.tmp", b"half");
     let (store, _) = open::<Prefs>(&dir);
     assert!(
         matches!(store.access(), Access::Unlocked(_)),
@@ -71,6 +72,8 @@ fn lock_error_opens_writer() {
         store.access()
     );
     assert!(!store.is_read_only());
+    // It writes, so it tidies what a killed run left, as a writer does.
+    assert!(!dir.file("prefs.json.tmp").exists());
     save(&store, prefs("dark", 12));
     assert!(dir.file("prefs.json").exists());
 }

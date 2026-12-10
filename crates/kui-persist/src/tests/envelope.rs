@@ -165,7 +165,12 @@ fn newer_files_are_known_by_version_or_format() {
             String::from_utf8_lossy(bytes)
         );
     }
-    let refused: [&[u8]; 4] = [
+    // The contract's edge: a format that is not a whole number, or bytes
+    // before the object, is not a newer envelope but a bad file.
+    let refused: [&[u8]; 7] = [
+        br#"{"kui_persist":2.0,"name":"prefs","version":3,"data":{}}"#,
+        br#"{"kui_persist":"2","name":"prefs","version":3,"data":{}}"#,
+        b"kui 2\n{\"kui_persist\":2,\"version\":3}",
         br#"{"kui_persist":1,"name":{"id":"prefs"},"version":1,"data":{}}"#,
         br#"{"kui_persist":1,"kui_persist":1,"name":"prefs","version":1,"data":{}}"#,
         br#"{"kui_persist":1,"name":"prefs","version":"1","data":{}}"#,
