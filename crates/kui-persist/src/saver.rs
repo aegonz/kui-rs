@@ -272,8 +272,12 @@ pub(crate) fn await_close(file: &Path, within: Duration) {
     let wanted = state.requested;
     saver.thread.unpark();
     if wait_for(saver, state, wanted, within).is_none() {
-        // The open gave up first: no later pass gives the change up for it.
-        lock(&saver.state).give_up.retain(|f| f != file);
+        // The open gave up first: no later pass gives the change up for it
+        // (another open of the name still waiting keeps its own request).
+        let mut state = lock(&saver.state);
+        if let Some(i) = state.give_up.iter().position(|f| f == file) {
+            state.give_up.swap_remove(i);
+        }
     }
 }
 
@@ -302,22 +306,22 @@ pub fn flush_all(within: Duration) -> Flushed {
         return Flushed::Clean;
     }
     let deadline = Instant::now().checked_add(within);
-    let mut answer = Flushed::Clean;
-    loop {
+    let mut wrote = false;
+    let answer = loop {
         let Some(pass) = flush(left(deadline), true) else {
             return Flushed::TimedOut;
         };
-        answer = match (answer, pass.answer) {
-            (Flushed::Failed(e), _) | (_, Flushed::Failed(e)) => Flushed::Failed(e),
-            (Flushed::Saved, _) | (_, Flushed::Saved) => Flushed::Saved,
-            (other, _) => other,
-        };
+        wrote |= pass.answer == Flushed::Saved;
         // A store's value was held by another thread: ask again while time
-        // is left (each such pass waits a little for it).
+        // is left (each such pass waits a little for it). Each pass reads
+        // every store's failure afresh, so the last one's stands.
         if !pass.busy {
-            break;
+            break match pass.answer {
+                Flushed::Clean if wrote => Flushed::Saved,
+                answer => answer,
+            };
         }
-    }
+    };
     // A change given up when its store closed: reported once, to this caller.
     let lost = lock(&LOST).drain(..).next();
     match lost {
@@ -393,6 +397,8 @@ fn run(saver: &Saver) {
     let mut jobs: Vec<Arc<dyn Job>> = Vec::new();
     let mut done = 0;
     let mut busy_wait = BUSY_FIRST;
+    // `save_all_soon` carried past a pass that found a store busy.
+    let mut soon_left = false;
     loop {
         let (wanted, flush_all, soon, give_up) = {
             let mut state = lock(&saver.state);
@@ -409,6 +415,7 @@ fn run(saver: &Saver) {
             taken
         };
         let flushing = wanted > done;
+        let soon = soon || soon_left;
         let mode = Mode {
             flushing,
             flush_all: flush_all && flushing,
@@ -427,19 +434,13 @@ fn run(saver: &Saver) {
                 }
             }
         }
-        if flushing && !busy.is_empty() {
-            let until = Instant::now() + BUSY_BOUND;
-            while !busy.is_empty() && Instant::now() < until {
-                thread::sleep(BUSY_POLL);
-                busy.retain(|&i| match save(jobs[i].as_ref()) {
-                    Outcome::Busy => true,
-                    outcome => {
-                        answer.add(outcome);
-                        false
-                    }
-                });
-            }
+        // Only the stores a flush asked for are waited for; the others go
+        // to the timed retry.
+        let wanted_busy = |i: &usize| mode.flush_all || jobs[*i].wants_flush();
+        if flushing {
+            poll_busy(&jobs, &mut busy, wanted_busy, &mut answer);
         }
+        soon_left = soon && !busy.is_empty();
         if flushing {
             // Only the folders a flush asked for: another store's ordered
             // saves stay ordered until its own flush.
@@ -468,34 +469,13 @@ fn run(saver: &Saver) {
             if mode.flush_all {
                 let pass = Pass {
                     answer: answer.flushed(),
-                    busy: !busy.is_empty(),
+                    busy: busy.iter().any(wanted_busy),
                 };
                 state.all_answer = Some((wanted, pass));
             }
             saver.flushed.notify_all();
         }
-        // The next wake, from every store as it stands after the pass (so a
-        // change made while it ran is seen); a store found busy is tried
-        // again soon, then less often while its writer holds it.
-        let mut next: Option<Tick> = None;
-        for (i, job) in jobs.iter().enumerate() {
-            if busy.contains(&i) {
-                continue;
-            }
-            let when = match job.due(now(), Mode::default()) {
-                Due::Idle => continue,
-                Due::Now => 0,
-                Due::At(when) => when,
-            };
-            next = Some(next.map_or(when, |n| n.min(when)));
-        }
-        if busy.is_empty() {
-            busy_wait = BUSY_FIRST;
-        } else {
-            let when = now().saturating_add(ticks(busy_wait));
-            next = Some(next.map_or(when, |n| n.min(when)));
-            busy_wait = (busy_wait * 2).min(BUSY_LONGEST);
-        }
+        let next = next_wake(&jobs, &busy, &mut busy_wait);
         // Each pass holds its stores only while it runs.
         jobs.clear();
         let asked = {
@@ -515,6 +495,58 @@ fn run(saver: &Saver) {
             }
         }
     }
+}
+
+/// Waits up to [`BUSY_BOUND`], polling, for the busy stores `wanted`
+/// picks; each one saved leaves `busy`.
+fn poll_busy(
+    jobs: &[Arc<dyn Job>],
+    busy: &mut Vec<usize>,
+    wanted: impl Fn(&usize) -> bool,
+    answer: &mut Answer,
+) {
+    let until = Instant::now() + BUSY_BOUND;
+    while busy.iter().any(&wanted) && Instant::now() < until {
+        thread::sleep(BUSY_POLL);
+        busy.retain(|&i| {
+            if !wanted(&i) {
+                return true;
+            }
+            match save(jobs[i].as_ref()) {
+                Outcome::Busy => true,
+                outcome => {
+                    answer.add(outcome);
+                    false
+                }
+            }
+        });
+    }
+}
+
+/// The next wake, from every store as it stands after the pass (so a
+/// change made while it ran is seen); a store found busy is tried again
+/// soon, then less often while its writer holds it.
+fn next_wake(jobs: &[Arc<dyn Job>], busy: &[usize], busy_wait: &mut Duration) -> Option<Tick> {
+    let mut next: Option<Tick> = None;
+    for (i, job) in jobs.iter().enumerate() {
+        if busy.contains(&i) {
+            continue;
+        }
+        let when = match job.due(now(), Mode::default()) {
+            Due::Idle => continue,
+            Due::Now => 0,
+            Due::At(when) => when,
+        };
+        next = Some(next.map_or(when, |n| n.min(when)));
+    }
+    if busy.is_empty() {
+        *busy_wait = BUSY_FIRST;
+    } else {
+        let when = now().saturating_add(ticks(*busy_wait));
+        next = Some(next.map_or(when, |n| n.min(when)));
+        *busy_wait = (*busy_wait * 2).min(BUSY_LONGEST);
+    }
+    next
 }
 
 /// One save on the thread. A panic that escapes the store's own guards (a
