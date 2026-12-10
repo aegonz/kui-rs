@@ -1269,6 +1269,34 @@ mod engine_tests {
         assert_eq!(room(&[figure]), (0, false));
     }
 
+    /// The table of an underlined numeric style has its characters'
+    /// outlines scaled once, at the frame start it lands on; a struck
+    /// style's does not.
+    #[test]
+    fn an_underlined_figure_s_outlines_are_scaled_when_its_table_lands() {
+        let library = library();
+        let mut engine = TextEngine::new(&library);
+        let styles = [
+            plex(13.0).numeric().max_lines(1).underline(),
+            plex(14.0).numeric().max_lines(1).strikethrough(),
+        ];
+        let specs: Vec<crate::FontSpec> = styles.iter().map(crate::FontSpec::of).collect();
+        engine.prewarm(&specs);
+        let ids = styles.map(|style| engine.style(&style));
+        let warm = |engine: &TextEngine| ids.map(|id| engine.numeric_outlines_warm(id));
+        assert_eq!(warm(&engine), [false, false], "anchor: no table yet");
+        // The load-proof wait (F-419, F-510): no wall-clock bound.
+        crate::numeric::table::wait_for_worker(
+            &library,
+            || {
+                engine.drain_numeric();
+                (ids.iter().all(|&id| engine.numeric(id).is_some())).then_some(())
+            },
+            "no numeric table landed",
+        );
+        assert_eq!(warm(&engine), [true, false]);
+    }
+
     /// A figure drawn from its numeric table cuts its underline where the
     /// same text shaped does, to the bit: the same glyphs at the same
     /// positions, and the same extents. The comma and the brackets cut;
@@ -1393,12 +1421,19 @@ mod engine_tests {
                     .is_empty()
             );
         }
-        // Past 64 styles and scales the list starts again.
+        // Past 64 styles and scales the list starts again: 28 keys held,
+        // then 67 new ones (3 of the 70 are held) fill it, and the 37th
+        // starts it again, so 31 are held after.
+        let before = engine.numeric_cuts_held();
         for step in 0..70_u16 {
             let scale = 1.0 + f32::from(step) / 64.0;
             numeric_cuts(&mut engine, "1,2", id, style, scale, 4);
         }
-        assert!(engine.numeric_cuts_held() <= 64);
+        assert_eq!(
+            (before, engine.numeric_cuts_held()),
+            (28, 31),
+            "anchor: the list started again"
+        );
         // After it, a figure held before the restart and one never held cut
         // where their shapes do: each starts from extents of its own.
         for (style, &id, scale) in [(&styles[4], &ids[4], 3.0), (&styles[2], &ids[2], 1.75)] {

@@ -38,7 +38,7 @@ use crate::glyph_key::NO_FACE;
 use crate::library::{FamilyStatus, FontLibrary, family_status};
 use crate::match_ledger::FontMatchLedger;
 use crate::numeric::table::NumericTables;
-use crate::numeric::{ALPHABET_LEN, GlyphPlace, NumericFace, NumericKey, alphabet_index};
+use crate::numeric::{ALPHABET, ALPHABET_LEN, GlyphPlace, NumericFace, NumericKey, alphabet_index};
 use crate::prewarm::{FontSpec, PREWARM_SAMPLE, TemplateKey, template_glyphs_of};
 use crate::raster::{DrawnWeight, FaceKey, RasterFont};
 use crate::shape_cache::{CutsFor, ShapeCache, ShapeHandle, Slot};
@@ -186,6 +186,9 @@ struct ResolvedStyle {
     /// Cached result of [`bounds_width`] for `style`: whether bounded widths
     /// key on `WidthKey::Px` rather than collapsing to `WidthKey::Unbounded`.
     bounds_width: bool,
+    /// Whether its landed numeric table's outlines were scaled once for
+    /// its underline ([`TextEngine::warm_numeric_outlines`]).
+    outlines_warm: bool,
 }
 
 impl ResolvedStyle {
@@ -197,6 +200,7 @@ impl ResolvedStyle {
             numeric,
             status,
             bounds_width: bounds_width(&style),
+            outlines_warm: false,
             style,
         }
     }
@@ -600,9 +604,38 @@ impl TextEngine {
         self.owner.check();
         if self.numeric.pending() && self.numeric.drain() {
             self.numeric_landed_count = self.numeric_landed_count.wrapping_add(1);
+            self.warm_numeric_outlines();
             true
         } else {
             false
+        }
+    }
+
+    /// Scale, once, the outline of each character the landed table of an
+    /// underlined numeric style accepted, through the rasterizer that
+    /// measures underline cuts: its outline buffers grow to the largest of
+    /// them at the frame start a table lands on, not in a later paint whose
+    /// figure shows a character no frame showed before. Nothing is kept,
+    /// and an engine that underlines no numeric style scales nothing.
+    #[cold]
+    #[inline(never)]
+    fn warm_numeric_outlines(&mut self) {
+        for resolved in &mut self.styles {
+            let style = resolved.style;
+            if resolved.outlines_warm || !style.decoration.underline {
+                continue;
+            }
+            let Some(table) = resolved.numeric.and_then(|key| self.numeric.get(key)) else {
+                continue;
+            };
+            let mut placed = [GlyphPlace::default()];
+            for byte in ALPHABET {
+                if table.place(&[byte], style.font_size, &mut placed).is_some() {
+                    let (key, _) = table.locate(&placed[0], style.font_size, 1.0, 0.0);
+                    self.bounds.warm_outline(key, &self.faces);
+                }
+            }
+            resolved.outlines_warm = true;
         }
     }
 
@@ -1051,6 +1084,9 @@ impl TextEngine {
     /// extents does not make it measure again. The engine keeps 64 such
     /// keys: a new key when all 64 are held starts the list again, so with
     /// more keys drawn than that, a key measures again after each restart.
+    /// The table's characters' outlines are scaled once at the frame start
+    /// it lands on, so a character no frame drew before, measured at its
+    /// first figure, does not grow the rasterizer's buffers either.
     /// A style with no landed table, no underline geometry or an unknown id
     /// cuts nothing. The table's face is open: a table lands for a style
     /// prewarm declared, which shaped its sample in that face.
@@ -1140,6 +1176,14 @@ impl TextEngine {
     #[cfg(test)]
     pub(crate) fn band_extents_room(&self) -> usize {
         self.bounds.bands_room()
+    }
+
+    /// Whether the outlines of `id`'s numeric table were scaled for its
+    /// underline ([`Self::warm_numeric_outlines`]; tests).
+    #[cfg(test)]
+    pub(crate) fn numeric_outlines_warm(&self, id: StyleId) -> bool {
+        self.resolved(id)
+            .is_some_and(|resolved| resolved.outlines_warm)
     }
 
     /// Start the glyph boxes and band extents again, as a full map does
