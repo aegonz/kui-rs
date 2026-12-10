@@ -40,6 +40,7 @@ fn a_binary_takes_every_key_of_the_package_table() {
             "icon": "tests/fixtures/icon.png",
             "build": "42",
             "category": "public.app-category.productivity",
+            "development_region": "de",
             "url_schemes": ["ledger"],
             "document_types": [
                 { "name": "CSV file", "content_types": ["public.comma-separated-values-text"],
@@ -61,6 +62,7 @@ fn a_binary_takes_every_key_of_the_package_table() {
             build: "42".to_owned(),
             icon: Some(icon()),
             category: Some("public.app-category.productivity".to_owned()),
+            development_region: "de".to_owned(),
             url_schemes: vec!["ledger".to_owned()],
             document_types: vec![
                 DocumentType {
@@ -97,8 +99,36 @@ fn only_the_id_is_required() {
     assert_eq!(facts.build, "1.2.3", "the build defaults to the version");
     assert_eq!(facts.version, "1.2.3");
     assert!(facts.icon.is_none() && facts.category.is_none());
+    assert_eq!(
+        facts.development_region, "en",
+        "an app's words are English unless its table says otherwise"
+    );
     assert!(facts.url_schemes.is_empty() && facts.document_types.is_empty());
     assert!(facts.local_network_usage.is_none() && facts.plist.is_empty());
+}
+
+/// `development_region` takes a language ID as Xcode writes one, with a
+/// region or a script after `-` or `_`.
+#[test]
+fn the_development_region_takes_language_ids() {
+    for language in [
+        "en",
+        "de",
+        "haw",
+        "pt-BR",
+        "zh-Hans",
+        "zh_TW",
+        "es-419",
+        "sr-Latn-RS",
+    ] {
+        let facts = resolve(
+            &package(json!({ "id": "dev.kui.ledger", "development_region": language })),
+            TargetKind::Bin,
+            "ledger",
+        )
+        .expect(language);
+        assert_eq!(facts.development_region, language);
+    }
 }
 
 /// The pass-through table's values arrive as written, each kind as its
@@ -191,6 +221,10 @@ fn pass_through_mistakes_name_the_key() {
             "NSLocalNetworkUsageDescription",
             "from `local_network_usage`",
         ),
+        (
+            "CFBundleDevelopmentRegion",
+            "from `development_region`, `en` by default",
+        ),
         ("NSSupportsSuddenTermination", "always false"),
     ] {
         fails(
@@ -264,6 +298,7 @@ fn an_example_derives_its_id_and_claims_nothing_of_the_apps() {
             "icon": "tests/fixtures/icon.png",
             "build": "42",
             "category": "public.app-category.productivity",
+            "development_region": "fr",
             "url_schemes": ["ledger"],
             "document_types": [{ "name": "CSV", "content_types": ["public.data"] }],
         })),
@@ -280,6 +315,7 @@ fn an_example_derives_its_id_and_claims_nothing_of_the_apps() {
         facts.category.as_deref(),
         Some("public.app-category.productivity")
     );
+    assert_eq!(facts.development_region, "fr", "the app's language");
     assert!(facts.url_schemes.is_empty() && facts.document_types.is_empty());
 }
 
@@ -289,18 +325,22 @@ fn an_examples_own_table_overrides_what_it_names() {
         "id": "dev.kui.ledger",
         "url_schemes": ["ledger"],
         "examples": {
-            "probe": { "id": "dev.kui.probe", "name": "Probe", "url_schemes": ["kui-probe"] },
+            "probe": { "id": "dev.kui.probe", "name": "Probe", "url_schemes": ["kui-probe"],
+                       "development_region": "zh-Hans" },
         },
     });
     let probe = resolve(&package(bundle.clone()), TargetKind::Example, "probe").expect("probe");
     assert_eq!(probe.id, "dev.kui.probe");
     assert_eq!(probe.name, "Probe");
     assert_eq!(probe.url_schemes, ["kui-probe"]);
+    assert_eq!(probe.development_region, "zh-Hans");
     // Another example and the binary are untouched by it.
     let other = resolve(&package(bundle.clone()), TargetKind::Example, "menu_edit").expect("other");
     assert_eq!(other.id, "dev.kui.ledger.menu-edit");
+    assert_eq!(other.development_region, "en");
     let bin = resolve(&package(bundle), TargetKind::Bin, "ledger").expect("bin");
     assert_eq!(bin.url_schemes, ["ledger"]);
+    assert_eq!(bin.development_region, "en");
 }
 
 /// `bundle` resolved for the binary must fail, and its message must name
@@ -342,8 +382,8 @@ fn keys_are_named_when_missing_unknown_or_of_the_wrong_type() {
     fails(
         &json!({ "id": "a.b", "idd": "a.b" }),
         TABLE,
-        "unknown key `idd` (known keys: build, category, document_types, examples, icon, id, \
-         local_network_usage, name, plist, url_schemes)",
+        "unknown key `idd` (known keys: build, category, development_region, document_types, \
+         examples, icon, id, local_network_usage, name, plist, url_schemes)",
     );
     fails(&json!({ "id": 5 }), TABLE, "`id` must be a string");
     fails(
@@ -428,6 +468,38 @@ fn values_that_break_a_rule_are_named_with_the_rule() {
         (
             json!({ "id": "a.b", "icon": "icon.jpg" }),
             "an icon is a `.png`",
+        ),
+        (
+            json!({ "id": "a.b", "development_region": "English" }),
+            "`development_region` = \"English\": a language ID is",
+        ),
+        (
+            json!({ "id": "a.b", "development_region": "EN" }),
+            "a language ID is",
+        ),
+        (
+            json!({ "id": "a.b", "development_region": "e" }),
+            "a language ID is",
+        ),
+        (
+            json!({ "id": "a.b", "development_region": "" }),
+            "a language ID is",
+        ),
+        (
+            json!({ "id": "a.b", "development_region": "pt-" }),
+            "a language ID is",
+        ),
+        (
+            json!({ "id": "a.b", "development_region": "en US" }),
+            "a language ID is",
+        ),
+        (
+            json!({ "id": "a.b", "development_region": "de-latn-abcdefghi" }),
+            "a language ID is",
+        ),
+        (
+            json!({ "id": "a.b", "development_region": 5 }),
+            "`development_region` must be a string",
         ),
         (
             json!({ "id": "a.b", "icon": "missing.png" }),

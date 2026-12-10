@@ -75,6 +75,7 @@ name = "Ledger"                             # default: the target's name
 icon = "assets/icon.png"                    # a .png (converted) or .icns (copied)
 build = "42"                                # CFBundleVersion; default: the version
 category = "public.app-category.productivity"  # LSApplicationCategoryType
+development_region = "en"                   # CFBundleDevelopmentRegion; default: en
 url_schemes = ["ledger"]                    # CFBundleURLTypes
 document_types = [
     { name = "CSV file", content_types = ["public.comma-separated-values-text"], role = "Editor" },
@@ -97,6 +98,18 @@ url_schemes = ["ledger-probe"]              # an example's own keys
   becomes `AppIcon.icns` through the system's `sips` and `iconutil`. Without
   one the bundle has no icon.
 - **The version** is always the package's (CFBundleShortVersionString).
+- **`development_region`**: the language the app's own words are in, a
+  language ID (`en`, `de`, `pt-BR`, `zh-Hans`); `en` when not set. macOS gives
+  an app the user's region with a language the app has, so a German user of
+  an English app gets `en_DE`: English words with German separators, date
+  order and currency, as a native app shows them. The region is always the
+  user's (a `pt-BR` app gives a German user `pt_DE`). The tool declares this
+  one language; an app in more lists them all in `CFBundleLocalizations`
+  through the `plist` table, and then a German user gets `de_DE` and a French
+  one the development language, `en_FR`. A program run without a bundle
+  (`cargo run`) declares no language and gets the user's own (`de_DE`): its
+  numbers usually look the same, but month and day names are in the user's
+  language, so bundle it to see what a user sees.
 - **`url_schemes`**: lowercase, RFC 3986 scheme syntax. `http`, `https`, `file`
   and `mailto` are refused: a dev bundle registered for them would take the
   browser's, Finder's or Mail's links.
@@ -115,13 +128,13 @@ url_schemes = ["ledger-probe"]              # an example's own keys
   where the scheme rules apply, never from a pass-through value.
 - **Examples**: an example bundles with the id `<id>.<example>` (`_` becomes
   `-`) and the example's name. It keeps the package's `icon`, `build`,
-  `category`, `local_network_usage` and `plist`, and claims none of its URL
-  schemes or document types (it would take the app's links). Its own table,
-  `[package.metadata.kui.bundle.examples.<name>]`, may set any key but
-  `examples`; a key it sets replaces the package's whole (its own `plist`
-  table is the example's only pass-through keys, and `plist = {}` drops the
-  package's). An example cannot drop an inherited `local_network_usage`: a
-  blank text is refused.
+  `category`, `development_region`, `local_network_usage` and `plist`, and
+  claims none of its URL schemes or document types (it would take the app's
+  links). Its own table, `[package.metadata.kui.bundle.examples.<name>]`, may
+  set any key but `examples`; a key it sets replaces the package's whole (its
+  own `plist` table is the example's only pass-through keys, and `plist = {}`
+  drops the package's). An example cannot drop an inherited
+  `local_network_usage`: a blank text is refused.
 
 An unknown key, a value of the wrong type or a value that breaks a rule stops
 the tool before it builds, with a message naming the package, the table, the
@@ -134,7 +147,7 @@ Written by the tool's own XML writer in `plutil`'s exact form (keys sorted,
 
 | Key | Value |
 |---|---|
-| `CFBundleDevelopmentRegion` | `en` |
+| `CFBundleDevelopmentRegion` | `development_region`: `en` unless the app names its own language |
 | `CFBundleExecutable` | the target's name |
 | `CFBundleIdentifier`, `CFBundleName`, `CFBundleDisplayName` | from the facts |
 | `CFBundleInfoDictionaryVersion` | `6.0` |

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use kui_bundle::meta::{DocumentType, Facts, Rank, Role};
 use kui_bundle::plist::{Value, entry};
-use kui_bundle::template::{FLOOR, MINIMUM_MACOS, TEMPLATE_KEYS, info_plist};
+use kui_bundle::template::{DEVELOPMENT_REGION, FLOOR, MINIMUM_MACOS, TEMPLATE_KEYS, info_plist};
 
 fn minimal() -> Facts {
     Facts {
@@ -17,6 +17,7 @@ fn minimal() -> Facts {
         build: "0.1.0".to_owned(),
         icon: None,
         category: None,
+        development_region: DEVELOPMENT_REGION.to_owned(),
         url_schemes: Vec::new(),
         document_types: Vec::new(),
         local_network_usage: None,
@@ -75,6 +76,7 @@ fn full() -> Facts {
         build: "42".to_owned(),
         icon: Some(PathBuf::from("/icon.png")),
         category: Some("public.app-category.productivity".to_owned()),
+        development_region: "pt-BR".to_owned(),
         url_schemes: vec!["ledger".to_owned(), "ledger-dev".to_owned()],
         document_types: vec![
             DocumentType {
@@ -101,7 +103,7 @@ const FULL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <plist version=\"1.0\">
 <dict>
 \t<key>CFBundleDevelopmentRegion</key>
-\t<string>en</string>
+\t<string>pt-BR</string>
 \t<key>CFBundleDisplayName</key>
 \t<string>Notes &amp; &lt;Drafts&gt;</string>
 \t<key>CFBundleDocumentTypes</key>
@@ -274,6 +276,24 @@ fn text_is_escaped_in_every_string() {
             );
         }
     }
+}
+
+/// Every bundle names the language of its words: English unless the app
+/// names its own. With it macOS gives a German user of an English app
+/// `en_DE` (English words, German marks); a bundle that declares no
+/// language gets the user's own `de_DE`.
+#[test]
+fn every_bundle_names_its_development_region() {
+    let key = |language: &str| {
+        format!("\t<key>CFBundleDevelopmentRegion</key>\n\t<string>{language}</string>\n")
+    };
+    assert_eq!(DEVELOPMENT_REGION, "en");
+    assert!(info_plist(&minimal()).contains(&key("en")));
+    let mut german = minimal();
+    german.development_region = "de".to_owned();
+    let xml = info_plist(&german);
+    assert!(xml.contains(&key("de")), "{xml}");
+    assert_eq!(xml.matches("CFBundleDevelopmentRegion").count(), 1);
 }
 
 /// The minimum-version key is written for every bundle: the facts' own
