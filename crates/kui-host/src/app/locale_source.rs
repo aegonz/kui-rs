@@ -52,9 +52,11 @@ pub fn read_goldens(id: Option<&str>) -> Vec<(String, String)> {
 /// - `rounded_zero.decimal`, `rounded_zero.currency`: -0.001 at two
 ///   decimals (the currency's own): the OS's sign on a rounded zero.
 /// - `rounding_mode`: the number formatter's default rounding mode.
-/// - `double.<v>`, `decimal_number.<v>`: 2.675 and 1.115 at two decimals
-///   from a double and from a decimal number: whether a decimal number
-///   formats exactly.
+/// - `double.<v>`, `decimal_number.<v>`: 2.675, 2.665, 1.115 and
+///   12345678901234567.89 at two decimals, half-even, from a double and from
+///   a decimal number: whether the OS rounds a double's shortest decimal
+///   form or its binary value (2.675 and 2.665 tell them apart), and whether
+///   a decimal number formats exactly past a double's 17 digits.
 /// - `template_api.<t>`: `dateFormatFromTemplate:options:locale:`'s pattern
 ///   for each template, beside the raw facts' formatter-chosen ones.
 /// - `relative.middle.<n>`: the named relative days in the middle of a
@@ -363,7 +365,7 @@ impl Reader {
             "rounding_mode".to_owned(),
             fresh.roundingMode().0.to_string(),
         ));
-        for text in ["2.675", "1.115"] {
+        for text in ["2.675", "2.665", "1.115", "12345678901234567.89"] {
             decimal.setMinimumFractionDigits(2);
             decimal.setMaximumFractionDigits(2);
             decimal.setRoundingMode(NSNumberFormatterRoundingMode::RoundHalfEven);

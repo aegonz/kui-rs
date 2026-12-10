@@ -181,12 +181,13 @@ pub const TEMPLATES: [&str; 10] = [
 /// The days from today read as named words where the locale has a name.
 pub const RELATIVE_NAMED: [i8; 5] = [-2, -1, 0, 1, 2];
 
-/// The days from today read as numeric words: 1 to 30 back and forward.
+/// The days from today read as numeric words: 1 to 30 back and forward,
+/// ascending (-30 to -1, then 1 to 30), the order a fixture keeps them in.
 pub const RELATIVE_DAYS: [i8; 60] = {
     let mut out = [0_i8; 60];
     let mut i = 0;
     while i < 30 {
-        out[i] = -(i as i8) - 1;
+        out[i] = i as i8 - 30;
         out[30 + i] = i as i8 + 1;
         i += 1;
     }
@@ -257,9 +258,8 @@ mod tests {
 
     #[test]
     fn relative_days_run_one_to_thirty_both_ways() {
-        assert_eq!(RELATIVE_DAYS[0], -1);
-        assert_eq!(RELATIVE_DAYS[29], -30);
-        assert_eq!(RELATIVE_DAYS[30], 1);
-        assert_eq!(RELATIVE_DAYS[59], 30);
+        assert_eq!((RELATIVE_DAYS[0], RELATIVE_DAYS[29]), (-30, -1));
+        assert_eq!((RELATIVE_DAYS[30], RELATIVE_DAYS[59]), (1, 30));
+        assert!(RELATIVE_DAYS.windows(2).all(|w| w[0] < w[1]), "ascending");
     }
 }
