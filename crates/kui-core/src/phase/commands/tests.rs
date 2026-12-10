@@ -39,9 +39,11 @@ fn phases(root: impl Body) -> Phases {
     Phases::new(config, || {}, root)
 }
 
-/// What a take hands over: the Edit pair's bits and each changed entry
-/// with its text and stamp.
-fn taken(phases: &mut Phases) -> Option<(u8, Vec<(usize, String, u32)>)> {
+/// A changed entry as a take hands it over: its entry, text and stamp.
+type Entry = (usize, String, u32);
+
+/// What a take hands over: the Edit pair's bits and each changed entry.
+fn taken(phases: &mut Phases) -> Option<(u8, Vec<Entry>)> {
     phases.take_menu_titles().map(|(edit, changed)| {
         let changed = changed
             .map(|(entry, text, stamp)| (entry, text.as_str().to_owned(), stamp))

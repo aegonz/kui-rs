@@ -197,7 +197,7 @@ pub fn english_edit_title(undo: bool, name: &str) -> String {
 
 /// The counts of the menu side's work on this thread: the headless menu
 /// tests' bars (`menu/chord_no_retitle`, `menu/open_unchanged`,
-/// `menu/open_changed`). Counted only with `testing` ([`counts`]).
+/// `menu/open_changed`). Counted only with `testing` (`counts`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TitleCounts {
     /// Generation loads (one per retitled item validated at a menu open).
