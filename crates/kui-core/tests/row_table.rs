@@ -419,3 +419,96 @@ fn another_windows_row_table_is_refused() {
     let st = lease.insert_state(|_| ());
     lease.own_row_table(feed, st, |(): &mut (), _, _, _| {});
 }
+
+/// Rows of 128 bytes, for the measured `assign` wait.
+#[cfg(target_os = "macos")]
+type Wide = [u64; 16];
+
+/// Set the calling thread's QoS class (`QOS_CLASS_UTILITY` is 0x11,
+/// `QOS_CLASS_USER_INTERACTIVE` 0x21).
+#[cfg(target_os = "macos")]
+fn set_qos(class: u32) {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+    }
+    // SAFETY: sets the calling thread's own QoS class; nothing is borrowed.
+    assert_eq!(unsafe { pthread_set_qos_class_self_np(class, 0) }, 0);
+}
+
+/// `calls` waits of the UI thread's `assign`, sorted, 2 ms apart, beside a
+/// writer that pages `upsert_all` over all `rows` keys back to back, a page
+/// of 1,024 keys a call in a scattered order, at utility QoS.
+#[cfg(target_os = "macos")]
+fn assign_waits(rows: u32, calls: usize) -> Vec<std::time::Duration> {
+    let changes = kui_core::cells::Changes::new(64, || {});
+    let RowTable {
+        tx,
+        feed: _feed,
+        mut slots,
+        worker: _worker,
+    } = RowTable::<Wide>::new(&changes, Capacity::new(rows, rows), 4);
+    let mut keys = Vec::new();
+    tx.extend(&vec![[0; 16]; rows as usize], &mut keys).unwrap();
+    // A fixed shuffle (xorshift), so the keys a page writes are scattered.
+    let mut order = keys;
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    for at in (1..order.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        order.swap(at, usize::try_from(seed % (at as u64 + 1)).unwrap());
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            set_qos(0x11);
+            let mut pairs = Vec::with_capacity(1_024);
+            let mut pass = 0_u64;
+            while !stop.load(Ordering::Relaxed) {
+                pass += 1;
+                for page in order.chunks(1_024) {
+                    pairs.clear();
+                    pairs.extend(page.iter().map(|&key| (key, [pass; 16])));
+                    tx.upsert_all(&pairs).unwrap();
+                }
+            }
+        })
+    };
+    set_qos(0x21);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let mut waits = Vec::with_capacity(calls);
+    for call in 0..calls {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let key = [7, rows / 2][call % 2];
+        let start = Instant::now();
+        slots.assign(&[(0, key)], |_, _| {}).unwrap();
+        waits.push(start.elapsed());
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    waits.sort_unstable();
+    waits
+}
+
+/// Measured, not a bound (the 1.5 design's I-3 row; W6a's gate reads it):
+/// how long the UI thread's `assign` waits beside a saturating writer
+/// ([`assign_waits`]), 500 calls at 100,000 and at 1,000,000 rows of 128
+/// bytes. Prints p50, p99 and the max; read them with the machine's load
+/// and the writer's QoS. Opt in, alone and in release:
+/// `cargo test --release -p kui-core --test row_table -- --ignored
+/// --nocapture assign_wait`.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "a measurement: run alone, in release, with --ignored --nocapture"]
+fn assign_wait_beside_a_saturating_writer() {
+    for rows in [100_000, 1_000_000] {
+        let waits = assign_waits(rows, 500);
+        println!(
+            "assign wait, {rows} rows of 128 B: p50 {:?}, p99 {:?}, max {:?}",
+            waits[waits.len() / 2],
+            waits[waits.len() * 99 / 100],
+            waits[waits.len() - 1]
+        );
+    }
+}

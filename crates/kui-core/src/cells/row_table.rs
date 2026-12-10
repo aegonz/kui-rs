@@ -6,14 +6,16 @@
 //! thread holds only a cell per slot, and the slots show the rows in view.
 //! One lock orders every write, so a key's writes reach the UI thread and
 //! the data worker in one order. Nobody holds it long: a writer for at most
-//! a page of 1,024 rows, the worker for a batch of 256 keys. The lock is
-//! not fair (a writer that lets it go takes it straight back), so the UI
-//! thread's blocking calls ([`RowSlots::assign`], [`RowSlots::get`],
-//! [`RowSlots::free`], [`RowTableTx::nudge`], the feed's drop) count
-//! themselves in before they lock, and writers and the worker stand aside
-//! while any is counted: the UI thread waits for the page or batch in
-//! hand, and at most one more from each writer (and the worker) that
-//! passed its check before the count rose, not for a whole bulk call. The
+//! a page of 1,024 rows, the worker for a batch of 256 keys, and fewer while
+//! a UI end waits. The lock is not fair (a writer that lets it go takes it
+//! straight back), so the UI thread's blocking calls ([`RowSlots::assign`],
+//! [`RowSlots::get`], [`RowSlots::free`], [`RowTableTx::nudge`], the feed's
+//! drop) count themselves in before they lock; writers and the worker
+//! stand aside while any is counted, and a page or batch in hand looks
+//! every 64 rows or keys and lets the lock go if one is: the UI thread
+//! waits for at most 64 of the page or batch in hand, and at most 64 more
+//! from each writer (and the worker) that passed its check before the
+//! count rose, not for a page nor a whole bulk call. The
 //! other writers' calls do not count in, so one made on the UI thread
 //! ([`RowTableTx::get`] included) can still wait for another writer's
 //! whole bulk call.
@@ -74,11 +76,15 @@ use crate::inbox::{Budget, Drained};
 /// Keys per chunk of storage.
 const CHUNK: u32 = 1_024;
 
-/// Keys the worker copies per lock.
+/// Keys the worker copies per lock, at most.
 const BATCH: usize = 256;
 
-/// Rows a writer hands out, writes or removes per lock.
+/// Rows a writer hands out, writes or removes per lock, at most.
 const PAGE: usize = 1_024;
+
+/// The rows or keys a writer's page or the worker's batch handles between
+/// two looks at a waiting UI end ([`Part`]).
+const LOOK: usize = 64;
 
 /// No key, or no slot.
 pub const NO_ROW: u32 = u32::MAX;
@@ -458,6 +464,10 @@ struct Shared<R> {
     /// two UI ends on two threads cannot clear each other's wait; a hint
     /// only (the lock orders the data): a stale read lets one more page in.
     ui_waiting: AtomicU64,
+    /// The most rows or keys one hold handled while a UI end was seen
+    /// waiting (the unit tests' check of [`Part`]).
+    #[cfg(all(test, not(loom)))]
+    longest_waited: std::sync::atomic::AtomicUsize,
     max: u32,
     pool: u32,
     /// The window's change set and the table's id there. The id's lifetime
@@ -502,11 +512,57 @@ fn unheld<T>(guard: Probed<'_, T>) -> MutexGuard<'_, T> {
     guard.into_inner()
 }
 
+/// One hold's walk over a writer's page or the worker's batch: it lets the
+/// lock go early while a UI end waits for it, looking every [`LOOK`] rows
+/// or keys (a hint, read relaxed), so a UI end waits for at most about
+/// [`LOOK`] of them, not a page. At least [`LOOK`] pass per hold, so the
+/// call goes on; the caller takes the lock again through
+/// [`Shared::lock`], which stands aside. Nothing promised a page was one
+/// write to readers: the drain, the worker and `get` could already see
+/// another writer between two pages.
+#[derive(Default)]
+struct Part {
+    done: usize,
+    /// Rows or keys handled while a UI end was seen waiting (unit tests).
+    #[cfg(all(test, not(loom)))]
+    waited: usize,
+}
+
+impl Part {
+    /// Whether to handle one more row or key under this hold.
+    fn more<R>(&mut self, shared: &Shared<R>) -> bool {
+        if self.done > 0
+            && self.done.is_multiple_of(LOOK)
+            && shared.ui_waiting.load(Ordering::Relaxed) != 0
+        {
+            return false;
+        }
+        #[cfg(all(test, not(loom)))]
+        {
+            self.waited += usize::from(shared.ui_waiting.load(Ordering::Relaxed) != 0);
+        }
+        self.done += 1;
+        true
+    }
+
+    /// The rows or keys this hold handled.
+    fn end<R>(self, shared: &Shared<R>) -> usize {
+        #[cfg(all(test, not(loom)))]
+        shared
+            .longest_waited
+            .fetch_max(self.waited, Ordering::Relaxed);
+        #[cfg(not(all(test, not(loom))))]
+        let _ = shared;
+        self.done
+    }
+}
+
 impl<R> Shared<R> {
     /// A writer's or the worker's lock: first stand aside while a UI end
     /// waits for it, since the lock is not fair and a writer between two
     /// pages would take it straight back. Whoever holds the lock meanwhile
-    /// holds it for a page or a batch, and a UI end counts itself out once
+    /// holds it for at most [`LOOK`] more rows or keys ([`Part`]), and a
+    /// UI end counts itself out once
     /// it has the lock, so the spin ends (it has no cap: nothing holds the
     /// lock while it spins, and nothing panics between a count's in and
     /// out).
@@ -518,7 +574,9 @@ impl<R> Shared<R> {
     }
 
     /// A UI end's blocking lock: counted in while it waits, so it waits
-    /// for the page or batch in hand, not for a whole bulk call.
+    /// for at most [`LOOK`] rows or keys of the page or batch in hand (and
+    /// as many of each writer's that passed its check before the count
+    /// rose), not for a page nor a whole bulk call.
     fn lock_ui(&self) -> Locked<'_, R> {
         self.ui_waiting.fetch_add(1, Ordering::Release);
         let table = self.lock_now();
@@ -567,7 +625,7 @@ impl<R> Shared<R> {
         // A loom operation inside this hold (the models' rows yield in
         // `==`), so a model's drain can find the lock held.
         #[cfg(all(test, loom))]
-        std::hint::black_box(row == row);
+        std::hint::black_box(std::hint::black_box(row) == row);
         shown.dirty_slot(slot)
     }
 
@@ -660,6 +718,8 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             shown: Mutex::new(shown),
             wake: Condvar::new(),
             ui_waiting: AtomicU64::new(0),
+            #[cfg(all(test, not(loom)))]
+            longest_waited: std::sync::atomic::AtomicUsize::new(0),
             max: capacity.max,
             pool,
             changes: changes.clone(),
@@ -746,10 +806,10 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         Ok(key)
     }
 
-    /// Add each of `rows` under a new key, pushed to `keys` in order, a
-    /// page of 1,024 rows per lock (one lock a page, not a row, nor one for
-    /// the whole call), standing aside between pages while a UI end waits
-    /// for the lock. The room for every row is reserved under the first
+    /// Add each of `rows` under a new key, pushed to `keys` in order, at
+    /// most a page of 1,024 rows per lock (one lock a page, not a row, nor
+    /// one for the whole call), fewer while a UI end waits for the lock,
+    /// and standing aside between pages while one does. The room for every row is reserved under the first
     /// lock, so a concurrent writer cannot take it; the chunks it needs are
     /// allocated, and their pages written, before the pages' locks (and
     /// `keys`' pages for the new keys), and a page whose chunks another
@@ -788,7 +848,9 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         touch(keys, rows.len());
         let mut left = count;
         let mut spare = false;
-        for page in rows.chunks(PAGE) {
+        let mut rest = rows;
+        while !rest.is_empty() {
+            let page = &rest[..rest.len().min(PAGE)];
             let mut table = self.shared.lock();
             // Another writer may have grown the table since the chunks were
             // made: top this page's up outside the lock and look again (a
@@ -806,14 +868,16 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 fresh.extend((0..short).map(|_| touched_chunk()));
                 table = self.shared.lock();
             }
-            // The page is the lock's bound: this guards the loop's shape.
-            debug_assert!(page.len() <= PAGE, "a page past {PAGE} rows");
             #[cfg(test)]
             {
                 table.handed_closed += u32::from(table.closed) * page.len() as u32;
             }
             let mut wake = false;
+            let mut part = Part::default();
             for &row in page {
+                if !part.more(&self.shared) {
+                    break;
+                }
                 let key = table
                     .hand_out(row, self.shared.max, &mut fresh)
                     .expect("the room was reserved");
@@ -821,7 +885,10 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 wake |= table.worker_dirty(key);
                 keys.push(key);
             }
-            left -= page.len() as u32;
+            // The rows handed out: `left`, `reserved` and `keys` agree.
+            let done = part.end(&self.shared);
+            left -= done as u32;
+            rest = &rest[done..];
             if table.spare.is_none() {
                 table.spare = fresh.pop();
             }
@@ -857,9 +924,9 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         Ok(())
     }
 
-    /// Set each pair's row, a page of 1,024 pairs per lock, as
-    /// [`Self::upsert`] does: every live key is written, and a key that is
-    /// not live is skipped.
+    /// Set each pair's row, at most a page of 1,024 pairs per lock (fewer
+    /// while a UI end waits for it), as [`Self::upsert`] does: every live
+    /// key is written, and a key that is not live is skipped.
     ///
     /// # Errors
     ///
@@ -868,15 +935,18 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     /// two pages: the pages before stay written.
     pub fn upsert_all(&self, pairs: &[(u32, R)]) -> Result<(), RowError> {
         let mut skipped = false;
-        for page in pairs.chunks(PAGE) {
+        let mut rest = pairs;
+        while !rest.is_empty() {
             let mut table = self.shared.lock();
             if table.closed {
                 return Err(RowError::Closed);
             }
-            // The page is the lock's bound: this guards the loop's shape.
-            debug_assert!(page.len() <= PAGE, "a page past {PAGE} pairs");
             let (mut ui_first, mut wake) = (false, false);
-            for &(key, row) in page {
+            let mut part = Part::default();
+            for &(key, row) in &rest[..rest.len().min(PAGE)] {
+                if !part.more(&self.shared) {
+                    break;
+                }
                 if !table.live(key) {
                     skipped = true;
                     continue;
@@ -885,6 +955,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 ui_first |= ui;
                 wake |= worker;
             }
+            rest = &rest[part.end(&self.shared)..];
             drop(table);
             self.shared.after_write(ui_first, wake);
         }
@@ -914,9 +985,9 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         Ok(())
     }
 
-    /// Remove each of `keys`, a page of 1,024 keys per lock, as
-    /// [`Self::remove`] does: every live key is removed, and a key that is
-    /// not live is skipped.
+    /// Remove each of `keys`, at most a page of 1,024 keys per lock (fewer
+    /// while a UI end waits for it), as [`Self::remove`] does: every live
+    /// key is removed, and a key that is not live is skipped.
     ///
     /// # Errors
     ///
@@ -925,20 +996,24 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
     /// two pages: the pages before stay removed.
     pub fn remove_all(&self, keys: &[u32]) -> Result<(), RowError> {
         let mut skipped = false;
-        for page in keys.chunks(PAGE) {
+        let mut rest = keys;
+        while !rest.is_empty() {
             let mut table = self.shared.lock();
             if table.closed {
                 return Err(RowError::Closed);
             }
-            // The page is the lock's bound: this guards the loop's shape.
-            debug_assert!(page.len() <= PAGE, "a page past {PAGE} keys");
             let mut wake = false;
-            for &key in page {
+            let mut part = Part::default();
+            for &key in &rest[..rest.len().min(PAGE)] {
+                if !part.more(&self.shared) {
+                    break;
+                }
                 match table.remove(key) {
                     Some(worker) => wake |= worker,
                     None => skipped = true,
                 }
             }
+            rest = &rest[part.end(&self.shared)..];
             drop(table);
             self.shared.after_write(false, wake);
         }
@@ -1207,8 +1282,8 @@ impl<R: Copy + PartialEq + Send> RowSlots<R> {
 
     /// `key`'s row, if it is live (a copy, under the lock): the UI
     /// thread's read of a row it may not show. Counted in like
-    /// [`Self::assign`], so it waits for the page or batch in hand, not
-    /// for a whole bulk call ([`RowTableTx::get`] is the read for other
+    /// [`Self::assign`], so it waits for at most 64 rows or keys of the
+    /// page or batch in hand, not for a whole bulk call ([`RowTableTx::get`] is the read for other
     /// threads).
     #[must_use]
     pub fn get(&self, key: u32) -> Option<R> {
@@ -1379,8 +1454,9 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
     /// "release this key": drop it from the order, and have the UI thread
     /// free it ([`RowSlots::free`]) once the order without it is shown.
     /// Returns how many. The dirty keys are swapped out under the lock,
-    /// then copied in batches of 256 under short locks, standing aside
-    /// between batches while the UI thread waits for the lock: a write
+    /// then copied in batches of 256 under short locks (fewer per lock
+    /// while the UI thread waits for it), standing aside between them while
+    /// it does: a write
     /// meanwhile is in its batch's copy, or dirties its key again for the
     /// next take. If `each` panics, the rest of its batch is lost: its
     /// removals are taken and not reported again, so their keys are never
@@ -1399,22 +1475,36 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
             if self.batch.is_empty() {
                 return count;
             }
-            {
+            // Each key is looked at once, under one of the batch's holds (a
+            // waiting UI end ends a hold early): a removal is reported
+            // once, as `Removed` becomes `Dropped`, and a dropped or free
+            // key's leftover bit reports nothing.
+            let (mut at, mut kept) = (0, 0);
+            while at < self.batch.len() {
                 let mut table = self.shared.lock();
-                // A removal is reported once: `Removed` becomes `Dropped`,
-                // and a dropped or free key's leftover bit reports nothing.
-                self.batch.retain_mut(|(key, row)| {
-                    let Some(entry) = table.entry_mut(*key) else {
-                        return false;
-                    };
-                    match entry.state {
-                        State::Live => *row = Some(entry.row),
-                        State::Removed => entry.state = State::Dropped,
-                        State::Dropped | State::Free => return false,
+                let mut part = Part::default();
+                while let Some(&(key, _)) = self.batch.get(at) {
+                    if !part.more(&self.shared) {
+                        break;
                     }
-                    true
-                });
+                    at += 1;
+                    let Some(entry) = table.entry_mut(key) else {
+                        continue;
+                    };
+                    let row = match entry.state {
+                        State::Live => Some(entry.row),
+                        State::Removed => {
+                            entry.state = State::Dropped;
+                            None
+                        }
+                        State::Dropped | State::Free => continue,
+                    };
+                    self.batch[kept] = (key, row);
+                    kept += 1;
+                }
+                part.end(&self.shared);
             }
+            self.batch.truncate(kept);
             for (key, row) in &self.batch {
                 each(*key, row.as_ref());
             }
@@ -2628,31 +2718,129 @@ mod tests {
 
     /// The UI ends' blocking locks beside one writer that pages without a
     /// break: the writer stands aside while `assign`, `free`, the slots'
-    /// `get` or a `nudge` waits, so a page or two pass, not the whole bulk
-    /// write (the lock alone is not
-    /// fair, and lets a writer take it back page after page). Counted, not
-    /// timed; the median of 41 calls is read, so one preempted between its
-    /// two counts does not decide.
+    /// `get` or a `nudge` waits, and lets the lock go within [`LOOK`] pairs
+    /// of the page in hand, so about [`LOOK`] pairs pass, not the page nor
+    /// the whole bulk write (the lock alone is not fair, and lets a writer
+    /// take it back page after page). Counted, not timed; the median of 41
+    /// calls is read, so one preempted between its two counts does not
+    /// decide.
     #[test]
-    fn a_ui_call_beside_a_paging_writer_waits_a_page_or_two() {
+    fn a_ui_call_beside_a_paging_writer_waits_a_part_or_two() {
         let passed = pairs_past_a_paging_writer(|slots, _, two, _, i| {
             slots.assign(&[(0, two[i % 2])], |_, _| {}).unwrap();
         });
         let median = passed[passed.len() / 2];
-        assert!(median <= 2 * PAGE, "assign: {median} pairs: {passed:?}");
+        assert!(median <= 2 * LOOK, "assign: {median} pairs: {passed:?}");
         let passed = pairs_past_a_paging_writer(|slots, _, _, removed, i| {
             slots.free(&[removed[i]]).unwrap();
         });
         let median = passed[passed.len() / 2];
-        assert!(median <= 2 * PAGE, "free: {median} pairs: {passed:?}");
+        assert!(median <= 2 * LOOK, "free: {median} pairs: {passed:?}");
         let passed = pairs_past_a_paging_writer(|slots, _, two, _, i| {
             assert!(slots.get(two[i % 2]).is_some());
         });
         let median = passed[passed.len() / 2];
-        assert!(median <= 2 * PAGE, "get: {median} pairs: {passed:?}");
+        assert!(median <= 2 * LOOK, "get: {median} pairs: {passed:?}");
         let passed = pairs_past_a_paging_writer(|_, tx, _, _, _| tx.nudge());
         let median = passed[passed.len() / 2];
-        assert!(median <= 2 * PAGE, "nudge: {median} pairs: {passed:?}");
+        assert!(median <= 2 * LOOK, "nudge: {median} pairs: {passed:?}");
+    }
+
+    /// What pages beside the UI ends in
+    /// [`a_page_or_batch_lets_the_lock_go_for_a_waiting_ui_end`].
+    #[derive(Clone, Copy, Debug)]
+    enum Paging {
+        /// `upsert_all` over every key, back to back.
+        UpsertAll,
+        /// `remove_all` over every key, back to back (removed, then
+        /// skipped).
+        RemoveAll,
+        /// `extend` by 16 pages, then their removal, the worker's take and
+        /// their free, over and over.
+        Extend,
+        /// `upsert_all` over every key, then the worker's take, over and
+        /// over.
+        Take,
+    }
+
+    /// The most rows or keys one hold handled while a UI end was seen
+    /// waiting, with `paging` run back to back on another thread over 16
+    /// pages of live keys, beside 41 `nudge`s 200 µs apart.
+    fn longest_waited_beside(paging: Paging) -> usize {
+        const KEYS: usize = 16 * PAGE;
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut slots,
+            mut worker,
+        } = table(&changes, 2 * KEYS as u32, 2);
+        let mut keys = Vec::new();
+        tx.extend(&vec![(0, 0); KEYS], &mut keys).unwrap();
+        worker.take(|_, _| {});
+        let sweeps: [Vec<(u32, Row)>; 2] =
+            [1, 2].map(|v| keys.iter().map(|&k| (k, (k, v))).collect());
+        let rows = vec![(0, 0); KEYS];
+        let stop = Arc::new(AtomicBool::new(false));
+        let ui_tx = tx.clone();
+        let shared = Arc::clone(&tx.shared);
+        let pager = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut more = Vec::with_capacity(KEYS);
+                let mut done = 0_usize;
+                while !stop.load(Ordering::Relaxed) {
+                    match paging {
+                        Paging::UpsertAll => tx.upsert_all(&sweeps[done % 2]).unwrap(),
+                        Paging::RemoveAll => {
+                            let _ = tx.remove_all(&keys);
+                        }
+                        Paging::Extend => {
+                            more.clear();
+                            tx.extend(&rows, &mut more).unwrap();
+                            tx.remove_all(&more).unwrap();
+                            worker.take(|_, _| {});
+                            slots.free(&more).unwrap();
+                        }
+                        Paging::Take => {
+                            tx.upsert_all(&sweeps[done % 2]).unwrap();
+                            worker.take(|_, _| {});
+                        }
+                    }
+                    done += 1;
+                }
+                done
+            })
+        };
+        for _ in 0..41 {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            ui_tx.nudge();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let done = pager.join().unwrap();
+        assert!(done > 0, "{paging:?}: no paging call finished");
+        shared.longest_waited.load(Ordering::Relaxed)
+    }
+
+    /// While a UI end waits for the lock, a writer's page and the worker's
+    /// batch let it go within [`LOOK`] rows or keys ([`Part`]): no hold
+    /// handles more than [`LOOK`] once a UI end is seen waiting. Counted,
+    /// not timed (a hold's count does not grow while its thread is
+    /// preempted). A positive control: some hold did see a UI end wait.
+    #[test]
+    fn a_page_or_batch_lets_the_lock_go_for_a_waiting_ui_end() {
+        for paging in [
+            Paging::UpsertAll,
+            Paging::RemoveAll,
+            Paging::Extend,
+            Paging::Take,
+        ] {
+            let longest = longest_waited_beside(paging);
+            assert!(
+                longest > 0 && longest <= LOOK,
+                "{paging:?}: a hold handled {longest} rows or keys while a UI end waited"
+            );
+        }
     }
 
     thread_local! {
