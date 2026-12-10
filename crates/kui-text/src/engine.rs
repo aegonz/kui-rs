@@ -645,6 +645,55 @@ impl TextEngine {
         Some(self.cache.handle_and_shaped(slot))
     }
 
+    /// Keep the shape `handle` names from being dropped when the cache is
+    /// full, until as many [`Self::unpin`]s: for text a widget shapes ahead
+    /// of the frames that draw it (a table's column words), so a frame
+    /// that draws it after a long while does not shape it again. `handle`
+    /// is a live handle of this engine's, as [`Self::shape_with_handle`]
+    /// returns it; another engine's, or one whose slot has since taken
+    /// another shape, pins nothing (`false`).
+    ///
+    /// Pins hold at most a sixteenth of the cache's slots (625 of 10,000)
+    /// and a slot at most `u16::MAX` counts: past either the pin is
+    /// refused (`false`, counted in [`Self::pins_refused`]) and the shape
+    /// stays cached as any other. Eviction steps past pinned slots: a
+    /// cache with no pin pays one branch an eviction, and lookups and hits
+    /// pay nothing either way. The first pin allocates the cache's counts
+    /// (20 KB).
+    #[cold]
+    pub fn pin(&mut self, handle: ShapeHandle) -> bool {
+        self.owner.check();
+        self.cache
+            .slot_of_live_handle(handle, true)
+            .is_some_and(|slot| self.cache.pin(slot))
+    }
+
+    /// Release one pin taken by [`Self::pin`] with `handle`: the slot it
+    /// named, whatever its shape now (a pinned slot keeps its pins when a
+    /// shape of the same key replaces it). A handle with no pin left is a
+    /// caller's bug: a debug assert, and nothing in release.
+    #[cold]
+    pub fn unpin(&mut self, handle: ShapeHandle) {
+        self.owner.check();
+        match self.cache.slot_of_live_handle(handle, false) {
+            Some(slot) => self.cache.unpin(slot),
+            None => debug_assert!(false, "{handle:?} is not this engine's"),
+        }
+    }
+
+    /// The distinct cache slots pinned now ([`Self::pin`]).
+    #[must_use]
+    pub fn pinned(&self) -> usize {
+        self.cache.pinned()
+    }
+
+    /// Pins refused since the engine was made: past the cap or a full
+    /// count ([`Self::pin`]).
+    #[must_use]
+    pub const fn pins_refused(&self) -> u64 {
+        self.cache.pins_refused()
+    }
+
     /// Test-only O(1) lookup by `(engine_tag, slot, generation)` alone,
     /// marking the slot hit in the frame clock on a match and returning `None`
     /// once evicted, overwritten, or issued by another engine.
@@ -1008,9 +1057,9 @@ impl TextEngine {
         if crowded == 0 && self.cache.crowded_frames() == 1 {
             tracing::warn!(
                 capacity = SHAPE_CACHE_CAPACITY.get(),
-                "a frame used every shape the cache holds and asked for another: its texts \
-                 outnumber the cache, which drops shapes the frame is using (counted in \
-                 crowded_frames)"
+                "a frame used every shape the cache holds (less the pinned ones) and asked for \
+                 another: its texts outnumber the cache, which drops shapes the frame is using \
+                 (counted in crowded_frames)"
             );
         }
         slot

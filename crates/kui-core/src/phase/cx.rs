@@ -902,6 +902,86 @@ pub struct MeasureCx<'a> {
     text_call: u8,
 }
 
+/// A node's set of pinned texts in its Measure, from
+/// [`MeasureCx::pin_set`].
+pub struct PinSet<'c, 'a> {
+    cx: &'c mut MeasureCx<'a>,
+    /// The set's signature, mixed with the window's.
+    sig: u64,
+    /// Every pin so far held.
+    held: bool,
+    /// Finished (or dropped).
+    closed: bool,
+}
+
+impl PinSet<'_, '_> {
+    /// `text` in `style` within `max_width` logical points, measured as
+    /// [`MeasureCx::text_within`] measures it, its shape pinned in a
+    /// commit run. Text that draws no shape (empty, a numeric style's
+    /// table figures) pins nothing.
+    pub fn text_within(&mut self, text: &str, style: StyleId, max_width: f32) -> TextSize {
+        let cx = &mut *self.cx;
+        if cx.charge.is_some() {
+            return cx.text_within(text, style, max_width);
+        }
+        let bound = cx.constraints.max.width.min(max_width.max(0.0));
+        let (width, scale, _) = cx.prepare_text_measure(bound);
+        let node = cx.node;
+        let Some(wt) = cx.nest.text.as_deref_mut() else {
+            return cx.textless_measure();
+        };
+        let (size, held) = text::measure_pinned(wt, node, text, style, width, scale);
+        self.held &= held;
+        let size = MeasureCx::finish_text_measure(node, size, style);
+        #[cfg(any(test, feature = "counters"))]
+        cx.check_text(size.size, width);
+        size
+    }
+
+    /// Close the set: release the node's previous set and, if every pin
+    /// held, store its signature. Whether every pin held (`true` in a dry
+    /// run, which pins nothing).
+    #[must_use = "whether every pin held; `false` means the next Measure pins again"]
+    pub fn finish(mut self) -> bool {
+        self.close();
+        self.held
+    }
+
+    fn close(&mut self) {
+        if std::mem::replace(&mut self.closed, true) || self.cx.charge.is_some() {
+            return;
+        }
+        let node = self.cx.node;
+        if let Some(wt) = self.cx.nest.text.as_deref_mut() {
+            wt.close_pin_set(node, self.sig, self.held);
+        }
+    }
+}
+
+impl Drop for PinSet<'_, '_> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// `sig` mixed with what else decides the shapes a pin set holds: the
+/// window's scale (its shapes' key) and its numeric tables' generations
+/// (a landed table draws a numeric style's figures with no shape).
+fn pin_signature(sig: u64, scale: f32, engine: &kui_text::TextEngine) -> u64 {
+    let words = [
+        u64::from(scale.to_bits()),
+        engine.numeric_landed_count(),
+        engine.numeric_declared_gen(),
+    ];
+    words
+        .into_iter()
+        .fold(sig ^ 0x9e37_79b9_7f4a_7c15, |h, word| {
+            (h ^ word)
+                .wrapping_mul(0x0000_0100_0000_01b3)
+                .rotate_left(29)
+        })
+}
+
 impl<'a> MeasureCx<'a> {
     pub(crate) const fn new(
         node: NodeId,
@@ -934,7 +1014,7 @@ impl<'a> MeasureCx<'a> {
     }
 }
 
-impl MeasureCx<'_> {
+impl<'a> MeasureCx<'a> {
     /// Queue a write of state `id`, applied at this phase's boundary in
     /// push order. Its edits must mark only later phases' readers: a mark
     /// of a lane already run is deferred to the next frame (and stops a
@@ -1221,6 +1301,45 @@ impl MeasureCx<'_> {
     pub fn text_within(&mut self, text: &str, style: StyleId, max_width: f32) -> TextSize {
         let bound = self.constraints.max.width.min(max_width.max(0.0));
         self.measure_text_at(text, style, bound)
+    }
+
+    /// Start this node's set of pinned texts: shapes the window's cache
+    /// keeps however full it gets, for text a widget shapes ahead of the
+    /// frames that draw it (a table's column words at each column width),
+    /// so a frame that draws one after a long while shapes nothing.
+    ///
+    /// `sig` names the set: the caller's signature of what it pins (its
+    /// words and widths); the window mixes in its scale and its numeric
+    /// tables' generations. `None` when the node's held set has this
+    /// signature and every pin of it held: the set is current, and the
+    /// caller skips pinning. Otherwise a [`PinSet`] whose
+    /// [`PinSet::text_within`] measures as [`Self::text_within`] does and,
+    /// in a commit run, pins the shape; [`PinSet::finish`] (or the set's
+    /// drop) then releases the node's previous set and stores `sig` if
+    /// every pin held, so a refused pin (the cache keeps pins in at most a
+    /// sixteenth of its slots) makes the next Measure pin again. In a dry
+    /// run (a parent's query) the set measures alone: it pins, releases and
+    /// stores nothing. Unmounting the node releases its pins. One pin set
+    /// a node a Measure: a second, under another signature, would release
+    /// the first. `None` too in a window with no text engine.
+    ///
+    /// Pinning is cold work (a lookup and a pin a text, on a changed
+    /// signature only): a current set costs a mix of four words, one bit
+    /// test and a look through the pinning nodes' signatures, and lookups
+    /// and hits of every text pay nothing for pins.
+    pub fn pin_set(&mut self, sig: u64) -> Option<PinSet<'_, 'a>> {
+        let scale = self.nest.layout.scale;
+        let wt = self.nest.text.as_deref()?;
+        let sig = pin_signature(sig, scale, &wt.engine);
+        if wt.pin_sig(self.node) == Some(sig) {
+            return None;
+        }
+        Some(PinSet {
+            cx: self,
+            sig,
+            held: true,
+            closed: false,
+        })
     }
 
     /// Compute pixel width, scale, and handle policy shared by

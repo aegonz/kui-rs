@@ -134,6 +134,15 @@ pub(super) fn is_numeric_eligible(style: &TextStyle) -> bool {
         && style.shape.letter_spacing == 0.0
 }
 
+/// One shape a node holds pinned ([`WindowText::pins`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PinEntry {
+    node: NodeId,
+    handle: ShapeHandle,
+    /// Pinned by the node's set still open.
+    open: bool,
+}
+
 /// A window's text engine, its per-window glyph slot cache, reusable format
 /// scratch, per-node retained [`ShapeHandle`] table, compact pre-landing
 /// numeric waiter bitset, cached numeric ink envelopes, and what preparing the
@@ -172,6 +181,22 @@ pub(crate) struct WindowText {
     pub(super) fonts: Arc<FontLibrary>,
     pub(super) numeric_ink: Vec<NumericInkEntry>,
     prewarm: PrewarmReport,
+    /// The shapes nodes pinned in their Measure ([`MeasureCx::pin_set`]):
+    /// one entry a node and shape it holds, each one count of the shape's
+    /// pin in the engine, and whether it was pinned by the node's set
+    /// still open (a nested child's set leaves a parent's entries alone).
+    /// Empty until the first pin set.
+    pins: Vec<PinEntry>,
+    /// Each pinning node's held set's signature (the caller's, mixed with
+    /// the scale and the numeric generations): stored only for a set whose
+    /// every pin held, so a set with a refused pin is pinned again.
+    pin_sigs: Vec<(NodeId, u64)>,
+    /// Bitset indexed by `NodeId::index()` of the nodes with an entry in
+    /// [`Self::pins`] or [`Self::pin_sigs`]: unmount looks at the lists
+    /// only for a gone node whose bit is set. Empty until the first.
+    pin_nodes: Vec<u64>,
+    /// The gone nodes whose pins an unmount releases (reused).
+    pin_gone: Vec<NodeId>,
 }
 
 impl WindowText {
@@ -198,6 +223,10 @@ impl WindowText {
             fonts: Arc::clone(&config.fonts),
             numeric_ink: Vec::new(),
             prewarm,
+            pins: Vec::new(),
+            pin_sigs: Vec::new(),
+            pin_nodes: Vec::new(),
+            pin_gone: Vec::new(),
         };
         wt.refresh_numeric_mask();
         wt
@@ -287,6 +316,131 @@ impl WindowText {
                 self.clear_numeric_waiter_index(idx);
             }
         }
+        if !self.pin_nodes.is_empty() {
+            self.unmount_pins(gone);
+        }
+    }
+
+    /// Whether `node` holds pins or a pin signature (its bit).
+    fn pin_bit(&self, node: NodeId) -> bool {
+        let idx = node.index() as usize;
+        self.pin_nodes
+            .get(idx >> 6)
+            .is_some_and(|word| (word & (1_u64 << (idx & 63))) != 0)
+    }
+
+    /// Set or clear `node`'s bit.
+    fn set_pin_bit(&mut self, node: NodeId, on: bool) {
+        let idx = node.index() as usize;
+        let (word, bit) = (idx >> 6, 1_u64 << (idx & 63));
+        if on {
+            if word >= self.pin_nodes.len() {
+                self.pin_nodes.resize(word + 1, 0);
+            }
+            self.pin_nodes[word] |= bit;
+        } else if let Some(entry) = self.pin_nodes.get_mut(word) {
+            *entry &= !bit;
+        }
+    }
+
+    /// Release every pin and drop the signature of each gone node that
+    /// holds any: one pass over the lists, only when one does.
+    #[cold]
+    #[inline(never)]
+    fn unmount_pins(&mut self, gone: &[NodeId]) {
+        self.pin_gone.clear();
+        for &node in gone {
+            if self.pin_bit(node) {
+                self.set_pin_bit(node, false);
+                self.pin_gone.push(node);
+            }
+        }
+        if self.pin_gone.is_empty() {
+            return;
+        }
+        let Self {
+            engine,
+            pins,
+            pin_sigs,
+            pin_gone,
+            ..
+        } = self;
+        pins.retain(|entry| {
+            let keep = !pin_gone.contains(&entry.node);
+            if !keep {
+                engine.unpin(entry.handle);
+            }
+            keep
+        });
+        pin_sigs.retain(|(node, _)| !pin_gone.contains(node));
+    }
+
+    /// The signature `node`'s held pin set was stored with, if every pin
+    /// of it held ([`MeasureCx::pin_set`]).
+    pub(super) fn pin_sig(&self, node: NodeId) -> Option<u64> {
+        if !self.pin_bit(node) {
+            return None;
+        }
+        self.pin_sigs
+            .iter()
+            .find_map(|&(held, sig)| (held == node).then_some(sig))
+    }
+
+    /// Pin `handle`'s shape for `node`'s open set: nothing to do when the
+    /// set holds it already (a word that fits serves every width from one
+    /// shape). `false` when the engine refused it.
+    fn pin_for(&mut self, node: NodeId, handle: ShapeHandle) -> bool {
+        let entry = PinEntry {
+            node,
+            handle,
+            open: true,
+        };
+        if self.pins.contains(&entry) {
+            return true;
+        }
+        if !self.engine.pin(handle) {
+            return false;
+        }
+        self.pins.push(entry);
+        self.set_pin_bit(node, true);
+        true
+    }
+
+    /// Close `node`'s open pin set: release its previous set (after the
+    /// new one is pinned, so no insert between drops a shape both hold),
+    /// and store `sig` when every pin held (`held`), else forget the
+    /// node's signature so its next Measure pins again.
+    pub(super) fn close_pin_set(&mut self, node: NodeId, sig: u64, held: bool) {
+        if self.pin_bit(node) {
+            let Self { engine, pins, .. } = self;
+            pins.retain_mut(|entry| {
+                if entry.node != node {
+                    return true;
+                }
+                if entry.open {
+                    entry.open = false;
+                    return true;
+                }
+                engine.unpin(entry.handle);
+                false
+            });
+        }
+        let at = self.pin_sigs.iter().position(|&(owner, _)| owner == node);
+        match (at, held) {
+            (Some(at), true) => self.pin_sigs[at].1 = sig,
+            (None, true) => self.pin_sigs.push((node, sig)),
+            (Some(at), false) => {
+                self.pin_sigs.swap_remove(at);
+            }
+            (None, false) => {}
+        }
+        let holds = held || self.pins.iter().any(|entry| entry.node == node);
+        self.set_pin_bit(node, holds);
+    }
+
+    /// The shapes pinned for `node` (for tests).
+    pub(super) fn pins_of(&self, node: NodeId) -> usize {
+        self.pins.iter().filter(|entry| entry.node == node).count()
     }
 
     fn clear_numeric_waiter_index(&mut self, idx: usize) {
@@ -911,6 +1065,72 @@ pub(super) fn measure(
     })
 }
 
+/// [`measure`] for a node's pin set ([`MeasureCx::pin_set`], a commit
+/// run): the same size, from a lookup with no handle slot of the node's
+/// (its text-call ordinals and inline handles stay as they were), and the
+/// shape pinned for `node`. Text that draws no shape pins nothing and
+/// counts as held: empty text, a numeric style's figures drawn from its
+/// table, an unknown style. The second value is `false` only when the
+/// engine refused the pin.
+#[cold]
+#[inline(never)]
+pub(super) fn measure_pinned(
+    wt: &mut WindowText,
+    node: NodeId,
+    text: &str,
+    style: StyleId,
+    max_px: Option<u32>,
+    scale: f32,
+) -> (Option<TextSize>, bool) {
+    if text.is_empty() {
+        return (measure_empty(&mut wt.engine, style, scale), true);
+    }
+    if wt.maybe_numeric(style) {
+        match try_measure_numeric(wt, node, text, style, max_px, scale) {
+            NumericMeasure::Handled {
+                width,
+                height,
+                baseline,
+            } => {
+                let size = TextSize {
+                    size: Size::new(width, height),
+                    first_baseline: Some(baseline),
+                    last_baseline: Some(baseline),
+                };
+                return (Some(size), true);
+            }
+            NumericMeasure::UnknownStyle => return (None, true),
+            NumericMeasure::Fallback => {}
+        }
+    }
+    let Some((handle, shape)) = wt
+        .engine
+        .shape_with_handle(text, style, max_px, scale, None)
+    else {
+        return (None, true);
+    };
+    // As `measure`'s tail.
+    let size = shape.size();
+    let (width, height) = (size.width, size.height);
+    let (first, last) = (shape.first_baseline(), shape.last_baseline());
+    let glyphless = shape
+        .displayed_runs()
+        .iter()
+        .all(|run| run.located().len() == 0);
+    let held = wt.pin_for(node, handle);
+    if glyphless {
+        let size = measure_glyphless(&mut wt.engine, style, scale, width, height, first, last);
+        return (size, held);
+    }
+    let row = |y: f32| y.trunc() / scale;
+    let size = TextSize {
+        size: Size::new(width / scale, height / scale),
+        first_baseline: first.map(row),
+        last_baseline: last.map(row),
+    };
+    (Some(size), held)
+}
+
 #[cold]
 #[inline(never)]
 fn measure_empty(engine: &mut TextEngine, style: StyleId, scale: f32) -> Option<TextSize> {
@@ -1023,6 +1243,13 @@ impl Phases {
         self.text
             .as_deref()
             .map_or(0, WindowText::numeric_waiter_count)
+    }
+
+    /// The shapes `node` holds pinned ([`MeasureCx::pin_set`]) (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn node_pins(&self, node: NodeId) -> usize {
+        self.text.as_deref().map_or(0, |wt| wt.pins_of(node))
     }
 
     /// Whether `style` passes `WindowText::maybe_numeric` (for style-mask
