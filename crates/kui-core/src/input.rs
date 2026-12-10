@@ -875,7 +875,8 @@ pub enum Event<'a> {
     /// alone ([`Pass::Direct`]), in time order among the input, stamped at
     /// its own instant ([`Stamp::at`]). A deadline that passed while the
     /// window was covered fires at the first dispatch after it shows
-    /// ([`crate::phase::EventCx::covered_epoch`] tells a handler so).
+    /// ([`crate::phase::EventCx::covered_epoch`] tells a handler that the
+    /// window was covered since the arm).
     Deadline {
         /// The instant the node armed.
         at: Instant,

@@ -41,11 +41,12 @@ impl Lease<'_> {
     /// not mounted, or when all eight deadlines are held by mounted nodes
     /// (counted, [`Phases::deadlines_full`](super::Phases::deadlines_full));
     /// a cancel is never refused.
+    #[must_use = "a refused deadline never fires: act now or ask again"]
     pub fn arm_deadline(&mut self, node: NodeId, at: Option<Instant>) -> bool {
         self.phases.arm_node_deadline(node, at)
     }
 
-    /// How many times the window has been covered
+    /// The window's covers and shows, counted
     /// ([`Phases::covered_epoch`](super::Phases::covered_epoch)).
     #[must_use]
     pub fn covered_epoch(&self) -> u32 {

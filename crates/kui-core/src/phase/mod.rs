@@ -3236,7 +3236,8 @@ impl Phases {
     /// on its end value, and palette cross-fades snap to their targets.
     /// Clearing `occluded` to `false` resumes active loops cleanly on the next
     /// frame at the current planned time, and S-anim one-shots still live ask
-    /// for that one frame, in which those that ended meanwhile settle.
+    /// for that one frame, in which those that ended meanwhile settle. Each
+    /// change, either way, counts in [`Self::covered_epoch`].
     pub fn set_occluded(&mut self, occluded: bool) {
         if self.tree.anim.set_occluded(occluded) {
             if occluded && self.tree.anim.table.has_palette_fades() {

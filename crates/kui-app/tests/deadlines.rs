@@ -3,7 +3,8 @@
 //! fire allocates; a cancel before it costs no wake and no frame at the
 //! old time; one that passed while the window was covered woke nothing and
 //! fires at the first dispatch after the window shows, where its handler
-//! sees the cover counted.
+//! sees the cover counted; a cover that ends before it leaves it waiting
+//! as if none came.
 
 use std::time::{Duration, Instant};
 
@@ -177,11 +178,43 @@ fn a_deadline_passed_while_covered_fires_when_the_window_shows() {
         (1, 1),
         "the exposure frame, which its handler's repaint joins: {shown:?}"
     );
-    assert_eq!(fired(&harness, node), [(at, 1)], "late, once, cover seen");
-    assert_eq!(harness.core().phases().next_deadline(), None);
     assert_eq!(
-        harness.core().phases().covered_epoch(),
-        1,
-        "showing is no cover"
+        fired(&harness, node),
+        [(at, 2)],
+        "late, once, the cover and the show counted"
     );
+    assert_eq!(harness.core().phases().next_deadline(), None);
+}
+
+/// A cover that ends before the deadline (a short Space switch inside a
+/// tooltip's delay): once shown, the loop waits on the deadline again, no
+/// wake and no frame before it, one at it, and its handler sees the cover.
+#[test]
+fn a_cover_that_ends_before_the_deadline_leaves_it_waiting() {
+    let (mut harness, node) = window();
+    let at = arm(&mut harness, node, 300 * MS);
+    harness.send(WindowEvent::Occluded { occluded: true });
+    let now = harness.now();
+    harness.run_until(now);
+    assert_eq!(harness.armed(), None, "a covered window arms nothing");
+    let shown_at = harness.now() + 100 * MS;
+    assert_eq!(harness.run_until(shown_at), 0, "covered: no wake");
+    harness.send(WindowEvent::Occluded { occluded: false });
+    // The exposure frame, then the link's idle refreshes until it stops.
+    let shown = harness.steps(16);
+    assert_eq!(
+        (shown.builds, shown.frames),
+        (1, 1),
+        "the exposure frame alone: {shown:?}"
+    );
+    assert!(harness.now() < at, "shown before the deadline");
+    assert!(fired(&harness, node).is_empty(), "not yet due");
+    assert_eq!(harness.armed(), Some(at), "the loop waits on it again");
+    let presents = harness.presents();
+    assert_eq!(harness.run_until(at - MS), 0, "no wake before it");
+    assert_eq!(harness.presents(), presents, "nor a frame");
+    let due = harness.steps(4);
+    assert_eq!((due.builds, due.frames), (1, 1), "its frame: {due:?}");
+    assert_eq!(fired(&harness, node), [(at, 2)], "once, at its instant");
+    assert_eq!(harness.armed(), None);
 }
