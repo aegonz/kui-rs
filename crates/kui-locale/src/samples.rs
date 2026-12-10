@@ -276,7 +276,7 @@ mod tests {
             let digits = value.raw.unsigned_abs().to_string().len();
             assert!(digits <= 15, "{value:?}");
         }
-        // The largest of each kind has 15 digits.
+        // The largest number and money samples have 15 digits.
         let most = |list: &mut dyn Iterator<Item = Fixed>| {
             list.map(|v| v.raw.unsigned_abs().to_string().len()).max()
         };

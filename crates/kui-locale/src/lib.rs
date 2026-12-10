@@ -40,5 +40,5 @@ pub mod testing;
 pub use facts::{Currency, CurrencyInfo, Fallbacks, Locale, LocaleBuilder};
 pub use figure::{AFFIX_MAX, BODY_MAX, DigitSystem, Figure, UTF8_MAX, codes};
 pub use fixed::{Fixed, MAX_SCALE};
-pub use fmt::{Fmt, Round, Sign};
+pub use fmt::{CurrencyDisplay, Fmt, Round, Sign};
 pub use raw::{CurrencyFacts, NumberStyle, RawFacts, StyleFacts};

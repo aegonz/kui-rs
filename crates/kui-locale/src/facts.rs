@@ -12,6 +12,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use crate::MAX_SCALE;
 use crate::figure::{AFFIX_MAX, DigitSystem, codes};
 use crate::raw::{CurrencyFacts, NumberStyle, RawFacts, StyleFacts};
 
@@ -149,15 +150,20 @@ impl Fallbacks {
     /// The digits were not ten consecutive code points of a system KUI
     /// writes: ASCII digits.
     pub const DIGITS: Self = Self(1);
-    /// A decimal or grouping mark a body cannot hold: `.` and `,`.
+    /// A decimal or grouping mark a body cannot hold: that pair (numbers'
+    /// or money's) takes the other's marks, and `.` and `,` when neither
+    /// pair holds.
     pub const MARKS: Self = Self(1 << 1);
     /// The decimal style: the locale's marks, ASCII digits, primary
-    /// grouping only and a plain minus.
+    /// grouping only and a plain minus. A locale has one digit system, so
+    /// every style then writes ASCII digits, and [`Self::DIGITS`] is
+    /// reported too when the locale's digits were others.
     pub const DECIMAL: Self = Self(1 << 2);
-    /// The percent style: the decimal style with the percent sign after.
+    /// The percent style: the decimal style's grouping with the percent
+    /// sign after.
     pub const PERCENT: Self = Self(1 << 3);
-    /// The currency style: the decimal style with the ISO code and U+00A0
-    /// in front.
+    /// The currency style: the decimal style's grouping with the ISO code
+    /// and U+00A0 in front.
     pub const CURRENCY: Self = Self(1 << 4);
     /// The accounting style: the currency style.
     pub const ACCOUNTING: Self = Self(1 << 5);
@@ -515,19 +521,20 @@ impl LocaleBuilder {
         self
     }
 
-    /// The numbers' decimal and grouping marks.
+    /// The numbers' decimal and grouping marks; a grouping of U+0000
+    /// groups nothing, as [`Locale::grouping`] reports it.
     #[must_use]
     pub fn marks(mut self, decimal: char, grouping: char) -> Self {
         self.raw.decimal = decimal.to_string();
-        self.raw.grouping = grouping.to_string();
+        self.raw.grouping = grouping_text(grouping);
         self
     }
 
-    /// Money's decimal and grouping marks.
+    /// Money's decimal and grouping marks, as [`Self::marks`].
     #[must_use]
     pub fn money_marks(mut self, decimal: char, grouping: char) -> Self {
         self.raw.currency_decimal = decimal.to_string();
-        self.raw.currency_grouping = grouping.to_string();
+        self.raw.currency_grouping = grouping_text(grouping);
         self
     }
 
@@ -559,10 +566,20 @@ impl LocaleBuilder {
         self
     }
 
-    /// The minus and plus signs the affixes use.
+    /// The minus and plus signs: the old minus in each style's negative
+    /// affixes becomes `minus` (the plus forms follow from them).
     #[must_use]
     pub fn signs(mut self, minus: &str, plus: &str) -> Self {
-        minus.clone_into(&mut self.raw.minus);
+        let old = std::mem::replace(&mut self.raw.minus, minus.to_owned());
+        if !old.is_empty() {
+            for style in &mut self.raw.styles {
+                for affix in [&mut style.negative_prefix, &mut style.negative_suffix] {
+                    if affix.contains(&old) {
+                        *affix = affix.replacen(&old, minus, 1);
+                    }
+                }
+            }
+        }
         plus.clone_into(&mut self.raw.plus);
         self
     }
@@ -689,25 +706,34 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
     }
 
     // Marks: each pair as body codes, the Arabic marks swapped in at write.
+    // A pair a body cannot hold takes the other pair's codes (pt_CV's money
+    // decimal mark is `$`), and `.` and `,` when neither holds.
     let pairs = [
         (&raw.decimal, &raw.grouping),
         (&raw.currency_decimal, &raw.currency_grouping),
     ];
-    let mut marks = [[b'.', b','], [b'.', b',']];
-    let read: [Option<([u8; 2], bool)>; 2] = pairs.map(|(d, g)| mark_pair(d, g));
+    let mut read: [Option<([u8; 2], bool)>; 2] = pairs.map(|(d, g)| mark_pair(d, g));
     let arabic = read.iter().flatten().any(|&(_, arabic)| arabic);
-    for (i, pair) in read.into_iter().enumerate() {
-        match pair {
-            // Under the Arabic swap a literal `.` or `,` would be swapped
-            // too.
-            Some((codes, false)) if arabic && codes.iter().any(|c| matches!(c, b'.' | b',')) => {
-                taken |= Fallbacks::MARKS;
-            }
-            Some((codes, _)) if !force.contains(Fallbacks::MARKS) => marks[i] = codes,
-            _ => taken |= Fallbacks::MARKS,
+    for pair in &mut read {
+        // Under the Arabic swap a literal `.` or `,` would be swapped too.
+        if let Some((codes, false)) = *pair
+            && arabic
+            && codes.iter().any(|c| matches!(c, b'.' | b','))
+        {
+            *pair = None;
         }
     }
-    let swapped = arabic && !taken.contains(Fallbacks::MARKS);
+    if force.contains(Fallbacks::MARKS) {
+        read = [None, None];
+    }
+    if read.contains(&None) {
+        taken |= Fallbacks::MARKS;
+    }
+    let (marks, swapped) = match read {
+        [Some((numbers, a)), Some((money, b))] => ([numbers, money], a || b),
+        [Some((codes, arabic)), None] | [None, Some((codes, arabic))] => ([codes, codes], arabic),
+        [None, None] => ([[b'.', b','], [b'.', b',']], false),
+    };
     if swapped {
         digits = digits.with_arabic_marks();
     }
@@ -727,7 +753,11 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         }
     }
     if taken.contains(Fallbacks::DECIMAL) {
-        // The decimal fallback writes ASCII digits, the locale's marks.
+        // The decimal fallback writes ASCII digits, the locale's marks; a
+        // locale has one digit system, so every style does.
+        if digits.zero() != '0' {
+            taken |= Fallbacks::DIGITS;
+        }
         digits = if swapped {
             DigitSystem::LATIN.with_arabic_marks()
         } else {
@@ -802,7 +832,7 @@ fn currency_table(raw: &RawFacts, push: &mut impl FnMut(&str) -> Span) -> Vec<En
     currencies.extend(raw.currencies.iter().filter_map(|c| {
         Some(Entry {
             code: Currency::parse(&c.code)?,
-            digits: c.digits,
+            digits: c.digits.min(MAX_SCALE),
             common: c.common,
             edges: c.symbol_edges,
             symbol: push(&c.symbol),
@@ -864,13 +894,23 @@ fn mark_pair(decimal: &str, grouping: &str) -> Option<([u8; 2], bool)> {
     (d != g).then_some(([d, g], arabic))
 }
 
+/// A grouping mark as raw text: U+0000 is none.
+fn grouping_text(grouping: char) -> String {
+    if grouping == '\0' {
+        String::new()
+    } else {
+        grouping.to_string()
+    }
+}
+
 /// The largest affix text a style keeps: room for an ISO code and a
 /// U+00A0 beside it, in money.
 const AFFIX_TEXT_MAX: usize = AFFIX_MAX - 5;
 
 /// A style's derived affixes and grouping; `None` when they do not derive:
-/// an affix too long, a money style without its `¤` in both signs, or a
-/// `¤` where no currency goes.
+/// an affix too long, a money style without its `¤` in both signs, a `¤`
+/// where no currency goes, or negative affixes the same as the positive
+/// ones (a negative number never loses its minus).
 fn style_of(
     facts: &StyleFacts,
     money: bool,
@@ -879,6 +919,9 @@ fn style_of(
     push: &mut impl FnMut(&str) -> Span,
 ) -> Option<Style> {
     let negative = [facts.negative_prefix.as_str(), &facts.negative_suffix];
+    if negative == [facts.positive_prefix.as_str(), &facts.positive_suffix] {
+        return None;
+    }
     // A positive number shown with its sign: the minus in the negative
     // affixes made a plus, else the plus in front.
     let plus = if !minus.is_empty() && negative.iter().any(|t| t.contains(minus)) {
@@ -943,9 +986,11 @@ fn split_slot(text: &str) -> Option<(String, Option<usize>)> {
 const SIGN_MAX: usize = 8;
 
 /// A style's named fallback (§3.3 of the design note): accounting takes the
-/// currency style; currency the decimal style with the ISO code and U+00A0
-/// in front, after the sign; percent the decimal style with the percent
-/// sign after; decimal a plain minus with primary grouping only.
+/// currency style; currency the decimal style's grouping with the ISO code
+/// and U+00A0 in front, after the sign; percent the decimal style's
+/// grouping with the percent sign after; decimal a plain minus with primary
+/// grouping only. `done` holds the decimal style already (derived or its
+/// fallback).
 fn fallback_style(
     style: NumberStyle,
     done: &[Style; 4],
@@ -961,6 +1006,11 @@ fn fallback_style(
         .to_owned()
     };
     let (minus, plus) = (or(&raw.minus, "-"), or(&raw.plus, "+"));
+    let decimal = &done[NumberStyle::Decimal as usize];
+    let (primary, secondary) = match style {
+        NumberStyle::Decimal => (raw.styles[NumberStyle::Decimal as usize].grouping_size, 0),
+        _ => (decimal.primary, decimal.secondary),
+    };
     let (before, after, money) = match style {
         NumberStyle::Decimal => (String::new(), String::new(), false),
         NumberStyle::Percent => (String::new(), or(&raw.percent, "%"), false),
@@ -983,8 +1033,8 @@ fn fallback_style(
             affix(&format!("{plus}{before}"), slot(&plus)),
             affix(&after, None),
         ],
-        primary: raw.styles[NumberStyle::Decimal as usize].grouping_size,
-        secondary: 0,
+        primary,
+        secondary,
         iso: money,
     }
 }
