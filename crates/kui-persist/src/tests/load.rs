@@ -79,7 +79,7 @@ fn a_bad_file_left_in_place_is_moved_before_the_save() {
         main_is_bad: true,
         aside: None,
     };
-    write_save(&paths, &mut pending, b"new").expect("save");
+    write_save(&paths, &mut pending, b"new", crate::Durability::Full).expect("save");
     assert!(!pending.main_is_bad);
     assert_eq!(bytes(&dir, "prefs.json.bad"), b"{ torn");
     assert_eq!(bytes(&dir, "prefs.json.bak"), b"good bytes");

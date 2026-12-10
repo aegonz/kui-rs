@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::fs;
+use crate::store::Durability;
 
 /// A store's files, all in its folder.
 pub(crate) struct Paths {
@@ -65,6 +66,10 @@ pub(crate) struct Pending {
 pub(crate) enum Replaced {
     /// The new file and its rename are on the drive.
     Durable,
+    /// The new file replaced the old one in order (a barrier save): a power
+    /// loss keeps the previous or the new file, and the exit's full sync
+    /// makes it durable.
+    Ordered,
     /// The new file replaced the old one, but the folder's sync failed. The
     /// save is made: running the protocol again would make the new file the
     /// `.bak` and lose the previous one.
@@ -74,7 +79,12 @@ pub(crate) enum Replaced {
 /// Writes `bytes` as the store's file: first what the load left pending,
 /// then the protocol. On an error the previous file and `.bak` stay, what
 /// is still pending stays pending, and no partial temporary file remains.
-pub(crate) fn save(paths: &Paths, pending: &mut Pending, bytes: &[u8]) -> io::Result<Replaced> {
+pub(crate) fn save(
+    paths: &Paths,
+    pending: &mut Pending,
+    bytes: &[u8],
+    durability: Durability,
+) -> io::Result<Replaced> {
     if pending.main_is_bad {
         match fs::rename(&paths.main, &paths.bad) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -85,7 +95,7 @@ pub(crate) fn save(paths: &Paths, pending: &mut Pending, bytes: &[u8]) -> io::Re
         keep_aside(paths, aside)?;
         pending.aside = None;
     }
-    replace(paths, bytes)
+    replace(paths, bytes, durability)
 }
 
 /// Keeps a migrated file's original as `<NAME>.v<old>.json`: a hard link,
@@ -152,22 +162,26 @@ pub(crate) fn no_links(e: &io::Error) -> bool {
     )
 }
 
-/// The protocol, for a store whose every save reaches the drive:
-/// 1. write `<NAME>.json.tmp` (mode 0600) and sync it to the drive;
+/// The protocol:
+/// 1. write `<NAME>.json.tmp` (mode 0600) and sync it: to the drive itself
+///    ([`Durability::Full`]), or in order ([`Durability::Barrier`]);
 /// 2. if `<NAME>.json` exists, link it as `<NAME>.json.bak.tmp` and rename
-///    that over `<NAME>.json.bak`: the previous good file, not copied;
+///    that over `<NAME>.json.bak`: the previous good file, not copied. A
+///    volume without hard links renames `<NAME>.json` itself to the `.bak`
+///    (until step 3 there is then no `<NAME>.json`, and a load reads the
+///    `.bak`);
 /// 3. rename the temporary file over `<NAME>.json`, an atomic replace;
-/// 4. sync the folder, so the renames are on the drive too.
+/// 4. [`Durability::Full`] only: sync the folder, so the renames are on the
+///    drive too.
 ///
-/// A process killed at any step leaves `<NAME>.json` holding the previous
-/// or the new value: the temporary file is complete before the rename. A
-/// failed folder sync after the rename is reported, not undone: the file is
-/// replaced.
-pub(crate) fn replace(paths: &Paths, bytes: &[u8]) -> io::Result<Replaced> {
+/// A process killed at any step leaves the previous or the new value: the
+/// temporary file is complete before the rename. A failed folder sync after
+/// the rename is reported, not undone: the file is replaced.
+pub(crate) fn replace(paths: &Paths, bytes: &[u8], durability: Durability) -> io::Result<Replaced> {
     // Left by a run killed mid-save: the link and the create need the names free.
     fs::remove(&paths.bak_tmp)?;
     fs::remove(&paths.tmp)?;
-    let written = write_and_swap(paths, bytes);
+    let written = write_and_swap(paths, bytes, durability);
     if written.is_err() {
         let _ = fs::remove(&paths.tmp);
         let _ = fs::remove(&paths.bak_tmp);
@@ -175,16 +189,23 @@ pub(crate) fn replace(paths: &Paths, bytes: &[u8]) -> io::Result<Replaced> {
     written
 }
 
-fn write_and_swap(paths: &Paths, bytes: &[u8]) -> io::Result<Replaced> {
+fn write_and_swap(paths: &Paths, bytes: &[u8], durability: Durability) -> io::Result<Replaced> {
     let file = fs::write_new(&paths.tmp, bytes)?;
-    fs::sync_full(&file)?;
+    match durability {
+        Durability::Full => fs::sync_full(&file, &paths.tmp)?,
+        Durability::Barrier => fs::sync_barrier(&file, &paths.tmp)?,
+    }
     drop(file);
     match fs::link(&paths.main, &paths.bak_tmp) {
         Ok(()) => fs::rename(&paths.bak_tmp, &paths.bak)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) if no_links(&e) => fs::rename(&paths.main, &paths.bak)?,
         Err(e) => return Err(e),
     }
     fs::rename(&paths.tmp, &paths.main)?;
+    if durability == Durability::Barrier {
+        return Ok(Replaced::Ordered);
+    }
     Ok(match fs::sync_folder(&paths.dir) {
         Ok(()) => Replaced::Durable,
         Err(e) => Replaced::FolderNotSynced(e),

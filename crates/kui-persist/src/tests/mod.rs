@@ -2,6 +2,7 @@
 //! temporary folder and removes it when done.
 
 mod envelope;
+mod kill;
 mod load;
 mod lock;
 mod migrate;
@@ -9,6 +10,8 @@ mod migrate;
 mod modes;
 #[cfg(unix)]
 mod perms;
+mod protocol;
+mod thread;
 mod write;
 
 use std::fs;
@@ -151,9 +154,21 @@ pub(super) fn envelope_of(dir: &TempDir, name: &str) -> Value {
     serde_json::from_slice(&bytes(dir, name)).expect("the file is JSON")
 }
 
-/// Opens `T`'s store in `dir` with the default options.
+/// Options whose quiet period and ceiling never pass in a test: only the
+/// test's own saves write.
+pub(super) fn manual() -> StoreOptions {
+    StoreOptions {
+        quiet: HOUR,
+        ceiling: HOUR,
+        ..StoreOptions::default()
+    }
+}
+
+pub(super) const HOUR: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// Opens `T`'s store in `dir`, saving only when the test says.
 pub(super) fn open<T: Persisted>(dir: &TempDir) -> (Store<T>, crate::Opened) {
-    Store::<T>::open(dir.path(), StoreOptions::default()).expect("open the store")
+    Store::<T>::open(dir.path(), manual()).expect("open the store")
 }
 
 /// Saves `store`: whether it wrote, and made it durable (a save whose
@@ -161,7 +176,7 @@ pub(super) fn open<T: Persisted>(dir: &TempDir) -> (Store<T>, crate::Opened) {
 pub(super) fn wrote<T: Persisted>(store: &Store<T>) -> bool {
     match store.save_now().expect("save") {
         Saved::Nothing => false,
-        Saved::Durable => true,
+        Saved::Durable | Saved::Ordered => true,
         Saved::FolderNotSynced(kind) => panic!("the folder did not sync: {kind:?}"),
     }
 }
@@ -172,10 +187,18 @@ pub(super) fn save<T: Persisted>(store: &Store<T>, value: T) {
     assert!(wrote(store), "the save wrote nothing");
 }
 
+/// A stored type that is not `Clone`.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct NotClone;
+
+impl Persisted for NotClone {
+    const NAME: &'static str = "not-clone";
+    const VERSION: u32 = 1;
+}
+
 /// A store is a handle any thread may hold, cloned whatever `T` is.
 const _: () = {
     const fn handle<S: Send + Sync + Clone>() {}
-    struct NotClone;
     let _ = handle::<Store<Prefs>>;
     let _ = handle::<Store<NotClone>>;
 };

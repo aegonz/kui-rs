@@ -44,12 +44,33 @@
 //!
 //! # Saving
 //!
-//! A save writes `<NAME>.json.tmp` (mode 0600) and syncs it to the drive,
-//! makes the current file the `.bak` with a hard link (no copy), renames
-//! the temporary file over `<NAME>.json` (an atomic replace), and syncs the
-//! folder. A process killed at any point leaves `<NAME>.json` holding the
-//! previous or the new value, never a torn one; a failed save deletes its
-//! partial temporary file.
+//! [`Store::set`] and [`Store::update`] change the value in memory; the
+//! process's save thread (`kui-persist`, made with the first store that
+//! saves, parked while every store is clean) writes it:
+//! - once the value has been quiet for [`StoreOptions::quiet`] (200 ms), or
+//!   at the latest [`StoreOptions::ceiling`] (1 s) into a burst of changes,
+//!   so a continuous drag saves once a second;
+//! - serialized under the store's lock into a buffer it reuses, then, outside
+//!   the lock: skipped when the bytes equal the file's; parsed back, and
+//!   refused if they would not load ([`SaveError::WouldNotLoad`]); written;
+//! - a failed write keeps the previous file and is tried again after 5 s and
+//!   30 s, then at the next change or flush ([`Store::last_error`] says why).
+//!
+//! A save writes `<NAME>.json.tmp` (mode 0600) and syncs it, makes the
+//! current file the `.bak` with a hard link (no copy; a volume without hard
+//! links renames it instead), renames the temporary file over `<NAME>.json`
+//! (an atomic replace), and, for [`Durability::Full`], syncs the folder. A
+//! [`Durability::Barrier`] save only orders its writes (`F_BARRIERFSYNC` on
+//! Apple targets), and a flush makes it durable with one full sync. A
+//! process killed at any point leaves the previous or the new value, never
+//! a torn one; a failed save deletes its partial temporary file.
+//!
+//! [`flush_all`] saves every store's changes now and waits, within a bound
+//! and taking no store's lock ([`Store::flush`] does it for one store);
+//! [`save_all_soon`] starts every pending save now; [`set_thread_hook`]
+//! gives the save thread a function to run first (KUI's app layer sets its
+//! scheduling class there). When the last handle of a store drops with a
+//! change unsaved, the drop saves it.
 //!
 //! # One writer
 //!
@@ -66,14 +87,23 @@
 //! link is the original file, with its own mode). Secrets belong in the
 //! system keychain, never in a store.
 //!
-//! The crate prints and logs nothing: [`Opened`] and [`Store::access`]
-//! carry what an app may want to report.
+//! The crate prints and logs nothing: [`Opened`], [`Store::access`] and
+//! [`Store::last_error`] carry what an app may want to report. Its one
+//! direct system call is the ordering sync, and a plain `fsync` where a
+//! volume refuses `F_FULLFSYNC` (Apple targets only).
+
+#![deny(unsafe_code)]
 
 mod envelope;
 mod fs;
 mod load;
 mod registry;
+mod saver;
+#[cfg(test)]
+mod shim;
 mod store;
+#[cfg(target_vendor = "apple")]
+mod sys;
 mod write;
 
 #[cfg(test)]
@@ -84,7 +114,11 @@ use std::fmt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-pub use store::{Access, OpenError, Opened, ReadOnly, Store, StoreOptions, Why};
+pub use saver::{flush_all, save_all_soon, set_thread_hook};
+pub use store::{
+    Access, Durability, Flushed, OpenError, Opened, Pull, ReadOnly, SaveError, Store, StoreOptions,
+    Why,
+};
 
 /// A type kept in a [`Store`]: its file's name, its schema's version, and
 /// the steps that bring an older file up to that version.

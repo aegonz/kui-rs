@@ -87,7 +87,7 @@ fn take_lock(path: &Path) -> (Lock, Option<File>) {
         Ok(file) => file,
         Err(e) => return (Lock::Failed(e.kind()), None),
     };
-    match fs::try_lock(&file) {
+    match fs::try_lock(&file, path) {
         Ok(()) => (Lock::Held, Some(file)),
         Err(TryLockError::WouldBlock) => (Lock::Taken, None),
         Err(TryLockError::Error(e)) => (Lock::Failed(e.kind()), None),
