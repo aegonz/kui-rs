@@ -26,6 +26,21 @@ serde.workspace = true
 # The file format, and the `Value` a migration edits.
 serde_json.workspace = true
 
+# The crate's own tests and the bench rows only: none of them reaches the
+# dependency gate, which reads normal dependencies.
 [dev-dependencies]
-# The crate's own tests build with `testing`.
+# The crate's own tests build with `testing` (the benches too: it only
+# counts the save thread's passes).
 kui-persist = { path = ".", features = ["testing"] }
+# The rows' counting allocator.
+kui-counters.workspace = true
+# The rows' `[alloc-totals]` lines.
+kui-perf-schema.workspace = true
+criterion.workspace = true
+
+# `persist/*` for `cargo perfcheck` (design 1.12 §6): a set while dirty and
+# from clean, the longest store-lock hold, a 64 KB save at each durability,
+# and a 64 KB load.
+[[bench]]
+name = "persist"
+harness = false

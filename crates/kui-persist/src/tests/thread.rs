@@ -191,3 +191,27 @@ fn flush_saves_now_and_a_clean_flush_is_free() {
     );
     save(&store, prefs("dark", 14));
 }
+
+/// The counts of the bench rows `persist/set_first` and `persist/set_burst`
+/// (design 1.12 §6): the change that makes a saved store unsaved wakes the
+/// save thread once, and every set, update or touch after it, while the
+/// store stays unsaved, wakes nothing. A save that begins makes the next
+/// change wake it again.
+#[test]
+fn only_the_first_change_of_a_burst_wakes_the_thread() {
+    let dir = TempDir::new("wakes");
+    let (store, _) = open::<Prefs>(&dir);
+    assert_eq!(store.wakes(), 0);
+    store.set(prefs("dark", 12));
+    assert_eq!(store.wakes(), 1);
+    for n in 0..64 {
+        store.set(prefs("dark", n));
+        store.update(|p| p.font_size += 1);
+        store.touch();
+    }
+    assert_eq!(store.wakes(), 1, "a change while unsaved woke the thread");
+    save(&store, prefs("dim", 3));
+    assert_eq!(store.wakes(), 1);
+    store.set(prefs("dim", 4));
+    assert_eq!(store.wakes(), 2, "the first change after a save");
+}

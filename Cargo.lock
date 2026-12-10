@@ -1558,6 +1558,9 @@ dependencies = [
 name = "kui-persist"
 version = "1.0.0-alpha.1"
 dependencies = [
+ "criterion",
+ "kui-counters",
+ "kui-perf-schema",
  "kui-persist",
  "serde",
  "serde_json",

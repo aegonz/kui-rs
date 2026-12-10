@@ -337,6 +337,10 @@ struct Shared<T> {
     closed: AtomicBool,
     /// Frees the name in the folder when the store closes.
     registration: Mutex<Option<Registration>>,
+    /// The changes that woke the save thread (the first of each burst),
+    /// for the tests.
+    #[cfg(test)]
+    wakes: AtomicU64,
 }
 
 struct Held<T> {
@@ -534,6 +538,8 @@ impl<T: Persisted> Store<T> {
             closing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             registration: Mutex::new(Some(registration)),
+            #[cfg(test)]
+            wakes: AtomicU64::new(0),
         });
         if saves {
             let job: Weak<dyn Job> = Arc::downgrade(&shared) as Weak<dyn Job>;
@@ -724,6 +730,12 @@ impl<T: Persisted> Store<T> {
         flushed
     }
 
+    /// How many of its changes woke the save thread.
+    #[cfg(test)]
+    pub(crate) fn wakes(&self) -> u64 {
+        self.shared.wakes.load(Ordering::Relaxed)
+    }
+
     /// Forgets the store as a killed process would: no save, the name freed.
     #[cfg(test)]
     pub(crate) fn abandon(self) {
@@ -758,9 +770,13 @@ impl<T: Persisted> Shared<T> {
         if before & DIRTY == 0 {
             DIRTY_STORES.fetch_add(1, Ordering::AcqRel);
         }
-        self.first_change
+        let first = self
+            .first_change
             .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
+            .is_ok();
+        #[cfg(test)]
+        self.wakes.fetch_add(u64::from(first), Ordering::Relaxed);
+        first
     }
 
     /// Clears the unsaved bit if no change came since the change count
