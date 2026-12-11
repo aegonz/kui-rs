@@ -1319,7 +1319,7 @@ mod engine_tests {
         assert_eq!(
             engine.outlines_warmed(),
             PLEX_OUTLINES,
-            "once for the table"
+            "each accepted character, once for the table"
         );
     }
 
