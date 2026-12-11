@@ -2691,13 +2691,13 @@ impl PaintCx<'_> {
                 });
         // The lines go before the glyphs, as a shaped run's do, so stacked
         // decorated figures keep to the layers their glyphs take.
-        let (placed, line_y) = (&placed[..info.len], info.line_y as i32);
+        let line_y = info.line_y as i32;
         if DECORATED && decoration.underline {
-            let figure = (bytes, info.device_size, info.line_y);
-            self.decorate_numeric(style, placed, Some(figure), origin_px, line_y, paint);
+            let figure = (bytes, &placed[..info.len], info.device_size, info.line_y);
+            self.decorate_numeric(style, Some(figure), origin_px, info.right_px, line_y, paint);
         }
         if DECORATED && decoration.strikethrough {
-            self.decorate_numeric(style, placed, None, origin_px, line_y, paint);
+            self.decorate_numeric(style, None, origin_px, info.right_px, line_y, paint);
         }
         // Digits never come from a colour face: the plain glyph pipeline.
         self.scratch.push_glyph_run(
@@ -2958,17 +2958,18 @@ impl PaintCx<'_> {
         place.push(self.scratch, slots, lines.shaped);
     }
 
-    /// Draw the underline of a numeric figure whose glyphs are `placed`,
-    /// or its strike when `underline` is `None`, from `origin` (whole device
+    /// Draw a numeric figure's underline, or its strike when `underline`
+    /// is `None`, across `right` device pixels from `origin` (whole device
     /// pixels from the node's origin row) on the glyphs' `line_y` row.
     ///
-    /// Both span the glyphs' advances, from the first's pen position to
-    /// the right edge the furthest one reaches, unrounded, as a shaped
-    /// run's lines do ([`kui_text::GlyphRun::extent`]): not the figure's
-    /// box, whose width is that edge rounded up. The underline skips ink as
-    /// a shaped run's does: `underline` is the figure's characters with the
-    /// device size and line its glyphs were placed at, and each glyph whose
-    /// outline reaches the underline's band cuts it
+    /// `right` is the right edge the figure's furthest glyph reaches,
+    /// unrounded (`place_numeric` keeps it), so both lines span the
+    /// glyphs' advances, from the first's pen position, as a shaped run's
+    /// lines do ([`kui_text::GlyphRun::extent`]): not the figure's box,
+    /// whose width is that edge rounded up. The underline skips ink as a
+    /// shaped run's does: `underline` is the figure's characters and placed
+    /// glyphs with the device size and line they were placed at, and each
+    /// glyph whose outline reaches the underline's band cuts it
     /// ([`kui_text::TextEngine::numeric_underline_cuts`]), so it draws one
     /// piece between each two cuts. The cuts go in a list on the stack: a
     /// paint whose extents are held allocates nothing. The strike is drawn
@@ -2979,9 +2980,9 @@ impl PaintCx<'_> {
     fn decorate_numeric(
         &mut self,
         style: StyleId,
-        placed: &[GlyphPlace],
-        underline: Option<(&[u8], f32, f32)>,
+        underline: Option<(&[u8], &[GlyphPlace], f32, f32)>,
         origin: [i32; 2],
+        right: f32,
         line_y: i32,
         paint: Paint,
     ) {
@@ -2994,10 +2995,7 @@ impl PaintCx<'_> {
         let Some(geometry) = wt.engine.decoration_geometry(style) else {
             return;
         };
-        // The edge the figure's box is measured from (on the 1x digit
-        // pitch, from the snapped advances `place_numeric` wrote back).
-        let right = (placed.iter()).fold(0.0_f32, |right, glyph| right.max(glyph.x + glyph.w));
-        let Some((bytes, size, at_y)) = underline else {
+        let Some((bytes, placed, size, at_y)) = underline else {
             let x = [left / scale, (left + right) / scale];
             *self.scratch.slot() = decoration_record(geometry.strike, x, baseline, paint, row);
             return;
