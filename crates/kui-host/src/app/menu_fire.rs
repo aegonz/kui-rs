@@ -35,7 +35,11 @@
 //!   "will also highlight the menu (if present in the main menu)".
 //! - `send`: as `item`, but the application sends the action
 //!   (`sendAction:to:from:`): no search, no highlight and no notice. The
-//!   no-flash arm, and the route ([`ROUTE`]).
+//!   no-flash arm, and the route ([`ROUTE`]). Its key press touches no
+//!   AppKit state: `sendAction:to:from:` reads no enabled state, so the
+//!   view's validation is not mirrored into the item (`item` mirrors it,
+//!   as `performActionForItemAtIndex:` obeys it; `menu` leaves it to
+//!   AppKit's own search, which updates the item itself).
 //!
 //! The view's arms fire a chord only when its key types one character
 //! with its modifiers and without them, up to a letter's case (so a
@@ -319,11 +323,11 @@ pub(crate) const fn one_character(typed: u16, ignoring: u16) -> bool {
     lower(typed) == lower(ignoring)
 }
 
-#[cfg(all(target_os = "macos", feature = "testing"))]
-#[doc(hidden)]
-pub use mac::finds;
 #[cfg(target_os = "macos")]
 pub(crate) use mac::{find, fire_item};
+#[cfg(all(target_os = "macos", feature = "testing"))]
+#[doc(hidden)]
+pub use mac::{finds, flips};
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -362,6 +366,24 @@ mod mac {
     #[cfg(feature = "testing")]
     pub fn finds() -> u32 {
         FINDS.with(std::cell::Cell::get)
+    }
+
+    #[cfg(feature = "testing")]
+    thread_local! {
+        /// The `setEnabled:` calls `fire_item` made ([`flips`]).
+        static FLIPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The `setEnabled:` calls the view's arms made so far on this thread.
+    ///
+    /// Each mirrors a chord's validation into its item: one per
+    /// open-then-chord cycle on the `item` arm (an item the open greyed),
+    /// none on the `send` route, whose key press changes no item's state.
+    /// AppKit's own search (the `menu` arm) updates the item itself,
+    /// uncounted. For tests that count a chord's AppKit calls.
+    #[cfg(feature = "testing")]
+    pub fn flips() -> u32 {
+        FLIPS.with(std::cell::Cell::get)
     }
 
     /// `flags`' four modifiers and `unit` as [`Keyed`].
@@ -487,14 +509,21 @@ mod mac {
     /// target the application would send the action to
     /// (`targetForAction:to:from:`, the item's own or the responder
     /// chain's), then its `validateMenuItem:`, else its
-    /// `validateUserInterfaceItem:`, else on; and, as AppKit's, it leaves
-    /// its answer in the item's enabled state, which
-    /// `performActionForItemAtIndex:` obeys (an item an earlier validation
-    /// greyed sends nothing). A menu that does not enable its items reads
-    /// the item's own enabled state. `send` ([`Fire::Send`]) sends the
-    /// action to the target the validation resolved, so the responder
-    /// chain is walked once (the item's own target when its menu does not
-    /// enable its items). [`Fire::Menu`] fires nothing here: false.
+    /// `validateUserInterfaceItem:`, else on. `item` ([`Fire::Item`])
+    /// leaves the answer in the item's enabled state, as AppKit's
+    /// validation does, because `performActionForItemAtIndex:` obeys it (an
+    /// item an earlier validation greyed sends nothing): one `setEnabled:`
+    /// when the last menu open left the item the other way. `send`
+    /// ([`Fire::Send`], the route) does not: `sendAction:to:from:` reads no
+    /// enabled state, nothing is shown during a chord, and the next open,
+    /// or AppKit's own search, validates the item again; so its key press
+    /// changes no item's state. A menu that does not enable its items reads
+    /// the item's own enabled state. `send` sends the action to the target
+    /// the validation resolved, so the responder chain is walked once (the
+    /// item's own target when its menu does not enable its items).
+    /// [`Fire::Menu`] fires nothing here: false; under it AppKit's own
+    /// `performKeyEquivalent:` validates and updates the item, which is
+    /// AppKit's, not the view's, to change.
     pub(crate) fn fire_item(app: &NSApplication, found: &Found, fire: Fire) -> bool {
         let Found { menu, index, item } = found;
         let Some(action) = item.action() else {
@@ -509,7 +538,9 @@ mod mac {
             let to =
                 unsafe { app.targetForAction_to_from(action, target.as_deref(), Some(sender)) };
             let on = to.as_deref().is_some_and(|to| validates(to, item));
-            if item.isEnabled() != on {
+            if fire == Fire::Item && item.isEnabled() != on {
+                #[cfg(feature = "testing")]
+                FLIPS.with(|flips| flips.set(flips.get().wrapping_add(1)));
                 item.setEnabled(on);
             }
             (on, to)

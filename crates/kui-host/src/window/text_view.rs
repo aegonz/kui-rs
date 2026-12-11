@@ -1716,33 +1716,37 @@ impl TextView {
     }
 
     /// `validateMenuItem:` as the view's offer of `event` runs it, the
-    /// chord path (the offer's flag set around the one validation, then put
-    /// back), for tests that count and time it headless.
+    /// chord path (an offer started around the one validation, its flag
+    /// then put back), for tests that count and time it headless.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn validate_offering(&self, event: &NSEvent, item: &NSMenuItem) -> bool {
-        let held = self.offered().replace(Some(key_down(event)));
-        // SAFETY: the view's own `validateMenuItem:`, with its signature: an
-        // item in, a `BOOL` out.
-        let valid: bool = unsafe { msg_send![self, validateMenuItem: item] };
+        let held = self.offered().get();
+        let valid: bool = {
+            let _offer = Offering::start(self.offered(), key_down(event));
+            // SAFETY: the view's own `validateMenuItem:`, with its
+            // signature: an item in, a `BOOL` out.
+            unsafe { msg_send![self, validateMenuItem: item] }
+        };
         self.offered().set(held);
         valid
     }
 
     /// Retitle `item` from the window's run-time titles as the menu opens
     /// ([`menu_titles::retitle`]): Undo, Redo and an app's item, never on a
-    /// typed chord's path: not while the view offers a chord to the menu
-    /// (its own search and the item it fires itself, `menu_fire`), nor
-    /// inside AppKit's own key search of the main menu after the view
-    /// declined ([`menu_chords::searching`]), so a typed chord makes no
-    /// title call. The `setTitle:` is timed as the check marks' `setState:`
-    /// are.
+    /// typed chord's path: not while a view's offer of a chord to the menu
+    /// runs on this thread ([`in_offer`]: its own search, the item it fires
+    /// itself, `menu_fire`, and the action's whole run, also after
+    /// [`MenuView::act`] took the offered key-down), nor inside AppKit's
+    /// own key search of the main menu after the view declined
+    /// ([`menu_chords::searching`]), so a typed chord makes no title call.
+    /// The `setTitle:` is timed as the check marks' `setState:` are.
     fn retitle(&self, action: MenuAction, item: &NSMenuItem, set_states: &SetStates) {
         let retitles = matches!(
             action,
             MenuAction::Undo | MenuAction::Redo | MenuAction::App
         );
-        if !retitles || self.offered().get().is_some() || menu_chords::searching() {
+        if !retitles || in_offer() || menu_chords::searching() {
             return;
         }
         if let Some(titles) = MenuView::titles(self) {
@@ -2636,20 +2640,41 @@ trait MenuView: ModeView {
 }
 
 /// An offer to the menu in progress: it ends as this drops, so on every way
-/// out of the menu's call.
+/// out of the menu's call. It holds the view's offered key-down, which
+/// [`MenuView::act`] takes for the action it runs, and one step of the
+/// thread's offer depth ([`in_offer`]), which nothing takes before the
+/// offer ends.
 struct Offering<'a>(&'a Cell<Option<KeyDown>>);
 
 impl<'a> Offering<'a> {
     fn start(offered: &'a Cell<Option<KeyDown>>, key: KeyDown) -> Self {
         offered.set(Some(key));
+        OFFER_DEPTH.with(|depth| depth.set(depth.get() + 1));
         Self(offered)
     }
 }
 
 impl Drop for Offering<'_> {
     fn drop(&mut self) {
+        OFFER_DEPTH.with(|depth| depth.set(depth.get() - 1));
         self.0.set(None);
     }
+}
+
+thread_local! {
+    /// The offers of a chord to the menu running on this thread, any
+    /// view's ([`Offering`]; [`in_offer`]).
+    static OFFER_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Whether a view's offer of a chord to the menu runs on this thread (the
+/// main thread): a validation inside one is on a typed chord's path. Unlike
+/// the view's offered key-down, which [`MenuView::act`] takes as the action
+/// starts, it holds for the action's whole run (a validation the action
+/// sets off), and for every view (a key-window change inside the offer).
+/// One thread-local read.
+fn in_offer() -> bool {
+    OFFER_DEPTH.with(|depth| depth.get() > 0)
 }
 
 /// A key-down a menu action may come from: whether it repeats, and its OS

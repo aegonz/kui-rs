@@ -199,8 +199,14 @@ impl ItemTag {
 /// parentheses ("Buy (B)", [`Item::hint`]). The hint is never the item's
 /// key equivalent.
 pub fn shown_title(item: &Item) -> Cow<'static, str> {
-    let title = item.title();
-    match item.hint_text() {
+    with_hint(item.title(), item.hint_text())
+}
+
+/// `title`, then `hint` in parentheses ("Buy (B)"), as the bar shows an
+/// app's item: [`shown_title`] at the bar's build, and a retitled item's
+/// run-time title (`menu_titles`). No allocation without a hint.
+pub(crate) fn with_hint<'a>(title: &'a str, hint: Option<&str>) -> Cow<'a, str> {
+    match hint {
         Some(hint) => Cow::Owned(format!("{title} ({hint})")),
         None => Cow::Borrowed(title),
     }
