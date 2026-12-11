@@ -81,13 +81,17 @@ const BACKEND: &str = if cfg!(target_os = "macos") {
 };
 /// Fenced frames before the sample.
 const WARMUP_FRAMES: u32 = 8;
-/// Fenced frames before a key board's sample: two laps of its path. Each
+/// Fenced frames before a key board's sample: four laps of its path. Each
 /// hover re-cuts the layering's groups, so a group's bounds tree holds a
 /// different group from frame to frame and grows to the largest it is
 /// given; after a lap every tree has seen the path's largest, and a frame
 /// allocates nothing (the renderer's `own` region, in `BoundsTree::build`,
 /// read 20 allocations in 64 frames after 8 warm-up frames, 0 after 16).
-const KEY_WARMUP_FRAMES: u32 = 2 * PATH as u32;
+/// The cut keeps two sets of trees, its own and the last cut's, which
+/// trade places at each cut (F-764 A2), so each set reaches the path's
+/// largest on its own cuts: the hover boards read 14 and 13 allocations in
+/// the third and fourth laps, then none.
+const KEY_WARMUP_FRAMES: u32 = 4 * PATH as u32;
 /// Fenced frames in the allocation sample.
 const SAMPLE_FRAMES: u64 = 64;
 

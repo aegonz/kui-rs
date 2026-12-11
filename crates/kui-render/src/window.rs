@@ -805,8 +805,9 @@ pub struct FrameReport {
     pub entries_walked: u32,
     /// Container groups the layering visited, counted once for the layers
     /// and once for the absolute layers: every group twice on a frame
-    /// layered whole, and on a structural frame every group but those it
-    /// kept whole ([`Self::groups_kept`]); on a frame layered from what changed,
+    /// layered whole, and on a structural frame every group once for the
+    /// absolute layers and, for the layers, every group but those it kept
+    /// whole ([`Self::groups_kept`]); on a frame layered from what changed,
     /// the groups with work (a seed, a changed container entry) and the
     /// groups whose base they may have moved, however many groups the
     /// window holds, and every group once more on the first such frame
