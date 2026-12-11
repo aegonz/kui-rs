@@ -24,9 +24,11 @@
 //! holder whose yields ran out before it got the lock, not a whole bulk
 //! call. Only a bulk call waits for whole bulk calls. These bounds count
 //! rows, not time: a holder preempted or parked inside its hold adds its
-//! scheduling delay (a UI end blocked on
-//! the lock lends the holder its priority; `tests/row_table.rs` measures
-//! the wait at the window's priority beside a loaded machine).
+//! scheduling delay. The lock is `kui_sync::Lock`: on Apple targets an
+//! `os_unfair_lock`, whose word names its holder, so a UI end blocked on
+//! it lends the holder its priority; on other targets std's lock, which
+//! lends none (the wait's bound there is owed). `tests/row_table.rs`
+//! measures the wait at the window's priority beside a loaded machine.
 //!
 //! The shown slots' rows reach the UI thread with no lock. Each slot hands
 //! its newest row over through three cells (a triple buffer): the writer
@@ -90,8 +92,8 @@
 //! are sized for the pool. `tests/loom_cells.rs` models the hand-offs.
 
 use crate::cells::sync::{
-    Arc, AtomicBool, AtomicU8, AtomicU64, Condvar, Mutex, MutexGuard, Ordering, UnsafeCell,
-    yield_now,
+    Arc, AtomicBool, AtomicU8, AtomicU64, Lock, LockGuard, Ordering, Thread, UnsafeCell, current,
+    park, yield_now,
 };
 use crate::cells::{CellId, Changes, Feed, Mark};
 use crate::inbox::{Budget, Drained};
@@ -335,6 +337,9 @@ struct Table<R> {
     #[cfg(test)]
     most_fresh: usize,
     worker_waiting: bool,
+    /// The worker's thread while it waits (recorded at each wait), to
+    /// unpark past the lock.
+    worker_thread: Option<Thread>,
     nudged: bool,
     /// Each slot's key, [`NO_ROW`] if none.
     slots: Box<[u32]>,
@@ -342,6 +347,18 @@ struct Table<R> {
     /// that only a holder of the lock publishes.
     backs: Backs,
     closed: bool,
+}
+
+impl<R> Table<R> {
+    /// The waiting worker's thread to unpark past the lock, if `wake`. A
+    /// handle's clone counts a reference: nothing allocated under the lock.
+    fn waker(&self, wake: bool) -> Option<Thread> {
+        if wake {
+            self.worker_thread.clone()
+        } else {
+            None
+        }
+    }
 }
 
 impl<R: Copy> Table<R> {
@@ -458,7 +475,7 @@ impl<R: Copy> Table<R> {
     }
 
     /// Mark `key` dirty for the worker; whether to wake it. The first mark
-    /// since it waited takes its waiting flag, so a burst notifies once.
+    /// since it waited takes its waiting flag, so a burst wakes it once.
     fn worker_dirty(&mut self, key: u32) -> bool {
         self.worker.set(key) && std::mem::take(&mut self.worker_waiting)
     }
@@ -769,12 +786,10 @@ impl ShownReader {
 }
 
 struct Shared<R> {
-    table: Mutex<Table<R>>,
+    table: Lock<Table<R>>,
     /// The shown slots' rows and dirty bits, handed to the drain with no
     /// lock.
     shown: Shown<R>,
-    /// The worker's wait.
-    wake: Condvar,
     /// The UI ends' calls waiting for the lock ([`Shared::lock_ui`]):
     /// writers and the worker stand aside while it is not zero. A count, so
     /// two UI ends on two threads cannot clear each other's wait; a hint
@@ -831,34 +846,22 @@ struct Shared<R> {
 /// A lock of the table's, held. The unit tests' build wraps the guard to
 /// count the page faults taken while it is held (`tests::probe`).
 #[cfg(not(all(test, not(loom))))]
-type Probed<'a, T> = MutexGuard<'a, T>;
+type Probed<'a, T> = LockGuard<'a, T>;
 #[cfg(all(test, not(loom)))]
-type Probed<'a, T> = tests::probe::Held<MutexGuard<'a, T>>;
+type Probed<'a, T> = tests::probe::Held<LockGuard<'a, T>>;
 
 /// The table's lock, held.
 type Locked<'a, R> = Probed<'a, Table<R>>;
 
 #[cfg(not(all(test, not(loom))))]
 #[inline]
-const fn held<T>(guard: MutexGuard<'_, T>) -> Probed<'_, T> {
+const fn held<T>(guard: LockGuard<'_, T>) -> Probed<'_, T> {
     guard
 }
 
 #[cfg(all(test, not(loom)))]
-fn held<T>(guard: MutexGuard<'_, T>) -> Probed<'_, T> {
+fn held<T>(guard: LockGuard<'_, T>) -> Probed<'_, T> {
     tests::probe::Held::new(guard)
-}
-
-/// The guard itself, for the condition variable.
-#[cfg(not(all(test, not(loom))))]
-#[inline]
-const fn unheld<T>(guard: Probed<'_, T>) -> MutexGuard<'_, T> {
-    guard
-}
-
-#[cfg(all(test, not(loom)))]
-fn unheld<T>(guard: Probed<'_, T>) -> MutexGuard<'_, T> {
-    guard.into_inner()
 }
 
 /// One hold's walk over a writer's page or the worker's batch: it lets the
@@ -987,16 +990,13 @@ impl<R> Shared<R> {
             self.counted_in.fetch_add(1, Ordering::Relaxed);
             return self.lock_now();
         }
-        match self.table.try_lock() {
-            Ok(table) => held(table),
-            Err(std::sync::TryLockError::Poisoned(table)) => held(table.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                let _waiting = Waiting::count_in(&self.single_waiting);
-                #[cfg(test)]
-                self.counted_in.fetch_add(1, Ordering::Relaxed);
-                self.lock_now()
-            }
+        if let Some(table) = self.table.try_lock() {
+            return held(table);
         }
+        let _waiting = Waiting::count_in(&self.single_waiting);
+        #[cfg(test)]
+        self.counted_in.fetch_add(1, Ordering::Relaxed);
+        self.lock_now()
     }
 
     /// A UI end's blocking lock: counted in while it waits, so it waits
@@ -1004,18 +1004,15 @@ impl<R> Shared<R> {
     /// as many of each writer's that passed its check before the count
     /// rose), not for a page nor a whole bulk call. Rows, not time: a
     /// holder preempted or parked inside its hold adds its scheduling
-    /// delay, shortened by the priority the blocked wait lends it.
+    /// delay, shortened by the priority the blocked wait lends it (Apple
+    /// targets).
     fn lock_ui(&self) -> Locked<'_, R> {
         let _waiting = Waiting::count_in(&self.ui_waiting);
         self.lock_now()
     }
 
     fn lock_now(&self) -> Locked<'_, R> {
-        held(
-            self.table
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        held(self.table.lock())
     }
 
     /// A write's copy of `row` to the slot showing its key, which is set
@@ -1031,20 +1028,21 @@ impl<R> Shared<R> {
 
     /// Past the lock: the first dirty slot since a drain marks the table's
     /// bit and tells the feed waker; the first dirty key since the worker's
-    /// take wakes a waiting worker. The mark follows the page's or call's
+    /// take unparks a waiting worker (`wake`, its thread taken under the
+    /// lock by [`Table::waker`]). The mark follows the page's or call's
     /// lock, and later shown writes send none until the next drain (they
     /// find the flag set), so a writer paused inside a page, or between its
     /// unlock and this call, delays the window's wake for every shown row
     /// written meanwhile; their rows are in their cells already.
-    fn after_write(&self, ui_first: bool, wake_worker: bool) {
+    fn after_write(&self, ui_first: bool, wake: Option<Thread>) {
         if ui_first {
             // Past the lock, the UI end may have closed the table and
             // freed the id: a spurious change at most.
             self.changes.mark(self.id);
             self.changes.feed(Feed::Waiting);
         }
-        if wake_worker {
-            self.wake.notify_one();
+        if let Some(worker) = wake {
+            worker.unpark();
         }
     }
 }
@@ -1113,6 +1111,7 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             #[cfg(test)]
             most_fresh: 0,
             worker_waiting: false,
+            worker_thread: None,
             nudged: false,
             slots: vec![NO_ROW; pool as usize].into_boxed_slice(),
             backs,
@@ -1125,9 +1124,8 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
         }
         let mark = changes.register();
         let shared = Arc::new(Shared {
-            table: Mutex::new(table),
+            table: Lock::new(table),
             shown,
-            wake: Condvar::new(),
             ui_waiting: AtomicU64::new(0),
             single_waiting: AtomicU64::new(0),
             #[cfg(test)]
@@ -1229,6 +1227,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         let wake = table.worker_dirty(key);
         let spare = table.wants_spare(self.shared.max);
         let cold = table.take_cold(u64::from(spare));
+        let wake = table.waker(wake);
         drop(table);
         self.shared.after_write(false, wake);
         if spare {
@@ -1350,6 +1349,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 want = table.chunks_short(ahead(rest.len()), fresh.len());
                 cold = table.take_cold(want);
             }
+            let wake = table.waker(wake);
             drop(table);
             self.shared.after_write(false, wake);
             #[cfg(all(test, not(loom)))]
@@ -1380,6 +1380,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             return Err(RowError::Unknown);
         }
         let (ui_first, wake) = Self::write(&self.shared, &mut table, key, row);
+        let wake = table.waker(wake);
         drop(table);
         self.shared.after_write(ui_first, wake);
         Ok(())
@@ -1417,6 +1418,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 wake |= worker;
             }
             rest = &rest[part.end(&self.shared)..];
+            let wake = table.waker(wake);
             drop(table);
             self.shared.after_write(ui_first, wake);
         }
@@ -1437,6 +1439,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
             return Err(RowError::Closed);
         }
         let wake = table.remove(key).ok_or(RowError::Unknown)?;
+        let wake = table.waker(wake);
         drop(table);
         self.shared.after_write(false, wake);
         Ok(())
@@ -1471,6 +1474,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                 }
             }
             rest = &rest[part.end(&self.shared)..];
+            let wake = table.waker(wake);
             drop(table);
             self.shared.after_write(false, wake);
         }
@@ -1558,6 +1562,7 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         let mut table = self.shared.lock_ui();
         table.nudged = true;
         let wake = std::mem::take(&mut table.worker_waiting);
+        let wake = table.waker(wake);
         drop(table);
         self.shared.after_write(false, wake);
     }
@@ -1780,8 +1785,12 @@ impl<R> Drop for RowFeed<R> {
     fn drop(&mut self) {
         let mut table = self.shared.lock_ui();
         table.closed = true;
+        let waiting = std::mem::take(&mut table.worker_waiting);
+        let wake = table.waker(waiting);
         drop(table);
-        self.shared.wake.notify_all();
+        if let Some(worker) = wake {
+            worker.unpark();
+        }
     }
 }
 
@@ -2056,22 +2065,26 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
     /// table closes; `false` once it is closed. Returns at once if any
     /// happened since the last take or wait.
     pub fn wait(&mut self) -> bool {
-        let mut table = self.shared.lock_bulk();
+        // Before the lock: a thread's first handle can allocate.
+        let me = current();
         loop {
+            let mut table = self.shared.lock_bulk();
             if table.closed {
                 return false;
             }
             if std::mem::take(&mut table.nudged) || table.worker.count > 0 {
+                table.worker_waiting = false;
                 return true;
             }
+            // A write, a nudge or the close past this unlock takes the
+            // flag and unparks this thread: a token `park` then returns on
+            // at once. A spurious return looks again.
             table.worker_waiting = true;
-            table = held(
-                self.shared
-                    .wake
-                    .wait(unheld(table))
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            table.worker_waiting = false;
+            let before = table.worker_thread.replace(me.clone());
+            drop(table);
+            // Past the lock: a handle of a thread that has ended frees.
+            drop(before);
+            park();
         }
     }
 }
@@ -2171,12 +2184,6 @@ mod tests {
                     guard: Some(guard),
                     from: ON.load(Ordering::Relaxed).then(faults),
                 }
-            }
-
-            /// The guard, its faults counted to now.
-            pub(in super::super) fn into_inner(mut self) -> G {
-                self.count();
-                self.guard.take().expect("held")
             }
 
             fn count(&mut self) {
@@ -4425,6 +4432,20 @@ mod tests {
         take(&mut worker);
         tx.nudge();
         assert!(worker.wait(), "nudged");
+        // The waits that block run on a thread of their own, so a lost wake
+        // fails here (10 s) instead of hanging the run.
+        let wait_within = |mut worker: RowWorker<_>| {
+            let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let woke = worker.wait();
+                woke_tx.send(()).unwrap();
+                (woke, worker)
+            });
+            woke_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the worker is woken");
+            waiter.join().unwrap()
+        };
         let writer = {
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -4432,14 +4453,16 @@ mod tests {
                 tx.upsert(0, (0, 1)).unwrap();
             })
         };
-        assert!(worker.wait(), "woken by the write");
+        let (woke, mut worker) = wait_within(worker);
+        assert!(woke, "woken by the write");
         writer.join().unwrap();
         assert_eq!(take(&mut worker), [(0, Some((0, 1)))]);
         let closer = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(20));
             drop(feed);
         });
-        assert!(!worker.wait(), "closed");
+        let (woke, _worker) = wait_within(worker);
+        assert!(!woke, "closed");
         closer.join().unwrap();
     }
 

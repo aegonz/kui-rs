@@ -8,8 +8,8 @@
 //!   gate half): `kui-core` reaches no window, GPU or AppKit crate,
 //!   `kui-host` reaches no core crate, and neither reaches `kui-app`, the
 //!   crate that joins them. Among KUI crates the core reaches only the
-//!   plain data, the exact decimal (`kui-locale`) and the text engine
-//!   ([`CORE_ALLOWED`]). The host's direct
+//!   plain data, the exact decimal (`kui-locale`), the locks
+//!   (`kui-sync`) and the text engine ([`CORE_ALLOWED`]). The host's direct
 //!   dependencies are held to an exact list ([`HOST_DIRECT`], host-seam
 //!   note §6), so a new OS binding (a Security, notifications or type
 //!   identifier crate) is a reviewed change. Only a
@@ -58,6 +58,10 @@
 //!   decimal, roadmap 1.9) is std only: no dependency at all, KUI's or
 //!   another's; the core reaches it, and through the core every crate
 //!   above. A planted `kui-locale -> kui-types` edge proves its rows live.
+//!   `kui-sync` (the locks a UI thread shares with lower-priority threads,
+//!   lane D 2026-12-10) has no dependency either, so any crate may use it,
+//!   the frame crate included; the core reaches it. A planted
+//!   `kui-sync -> kui-types` edge proves its rows live.
 //!   The ban names crates, so
 //!   each leaf's direct dependencies are also held to an exact list
 //!   ([`LEAF_DIRECT`]): a new one fails until it is reviewed against this
@@ -168,10 +172,16 @@ fn is_jiff(name: &str) -> bool {
 }
 
 /// The KUI crates `kui-core`'s closure may reach: the plain data, the
-/// exact decimal (`kui-locale`, re-exported from `numeric`) and the text
-/// engine, each window's (`Config::text`), each a leaf. A new one is a
-/// review of the core line.
-const CORE_ALLOWED: &[&str] = &["kui-locale", "kui-records", "kui-text", "kui-types"];
+/// exact decimal (`kui-locale`, re-exported from `numeric`), the locks
+/// (`kui-sync`, the row table's) and the text engine, each window's
+/// (`Config::text`), each a leaf. A new one is a review of the core line.
+const CORE_ALLOWED: &[&str] = &[
+    "kui-locale",
+    "kui-records",
+    "kui-sync",
+    "kui-text",
+    "kui-types",
+];
 
 /// Crates the host must never reach: the core and the crates above it (and
 /// [`is_clock`]'s, asserted beside this list).
@@ -236,6 +246,7 @@ const NO_RUNTIME: &[&str] = &[
     "kui-time",
     "kui-types",
     "kui-locale",
+    "kui-sync",
     "kui-records",
     "kui-render",
     "kui-frame",
@@ -255,6 +266,7 @@ const NO_FUTURES: &[&str] = &[
     "kui-time",
     "kui-types",
     "kui-locale",
+    "kui-sync",
     "kui-records",
 ];
 
@@ -264,6 +276,7 @@ const TOKIO_ALLOWED: &[&str] = &[
     "kui-core",
     "kui-locale",
     "kui-records",
+    "kui-sync",
     "kui-text",
     "kui-types",
 ];
@@ -335,6 +348,7 @@ const WIDGETS_ALLOWED: &[&str] = &[
     "kui-core",
     "kui-locale",
     "kui-records",
+    "kui-sync",
     "kui-text",
     "kui-time",
     "kui-types",
@@ -369,6 +383,7 @@ const LEAVES: &[(&str, &[&str])] = &[
     ("kui-text", &["kui-types"]),
     ("kui-time", &[]),
     ("kui-locale", &[]),
+    ("kui-sync", &[]),
 ];
 
 /// Each leaf crate's direct normal dependencies: exactly these. A change
@@ -397,6 +412,8 @@ const LEAF_DIRECT: &[(&str, &[&str])] = &[
     ("kui-time", &["jiff"]),
     // std only.
     ("kui-locale", &[]),
+    // No dependency: libSystem's lock on Apple targets, std's elsewhere.
+    ("kui-sync", &[]),
 ];
 
 /// Each renderer crate and the KUI crates its closure may reach.
@@ -409,8 +426,9 @@ const RENDERERS: &[(&str, &[&str])] = &[
             "kui-counters",
             "kui-frame",
             "kui-host",
-            // Through the core: the exact decimal.
+            // Through the core: the exact decimal and the locks.
             "kui-locale",
+            "kui-sync",
             "kui-perf-schema",
             "kui-records",
             "kui-render",
@@ -1541,6 +1559,35 @@ fn kui_locale_is_a_leaf_that_depends_on_nothing() {
     assert_eq!(
         leaf_direct_changes(&other),
         [r#"kui-locale: added ["smallvec"], dropped []"#]
+    );
+}
+
+/// `kui-sync` is a leaf that depends on nothing, and the core reaches it.
+/// The controls: the core names it, and planted edges from it fail its
+/// rows: one to `kui-types` both lines (its reach and its direct list),
+/// one to `smallvec`, no KUI crate, the direct list alone.
+#[test]
+fn kui_sync_is_a_leaf_that_depends_on_nothing() {
+    let graph = graph();
+    assert!(
+        direct(graph, "kui-core").contains("kui-sync"),
+        "control: the core names kui-sync"
+    );
+    assert_eq!(direct(graph, "kui-sync"), BTreeSet::new());
+    assert_eq!(leaf_offences(graph), Vec::<String>::new());
+    assert_eq!(leaf_direct_changes(graph), Vec::<String>::new());
+
+    let kui = with_edge(graph, "kui-sync", "kui-types");
+    assert_eq!(leaf_offences(&kui), ["kui-sync -> kui-types"]);
+    assert_eq!(
+        leaf_direct_changes(&kui),
+        [r#"kui-sync: added ["kui-types"], dropped []"#]
+    );
+    let other = with_edge(graph, "kui-sync", "smallvec");
+    assert_eq!(leaf_offences(&other), Vec::<String>::new());
+    assert_eq!(
+        leaf_direct_changes(&other),
+        [r#"kui-sync: added ["smallvec"], dropped []"#]
     );
 }
 

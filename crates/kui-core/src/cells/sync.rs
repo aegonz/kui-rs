@@ -13,6 +13,12 @@
 //! happens-before edge, so a recycled slot written while it is still read
 //! fails a model. std's build gets the same shape over a plain
 //! `std::cell::UnsafeCell`, with no checking and no cost.
+//!
+//! [`Lock`] is the row table's lock: `kui_sync::Lock`, an
+//! `os_unfair_lock` on Apple targets, which a blocked thread lends its
+//! priority whichever path took it (std's pthread mutex there does not
+//! always), and std's `Mutex` elsewhere. Under the models it is a wrapper
+//! over loom's `Mutex` with the same shape (`kui-sync` has no loom build).
 
 #[cfg(not(all(test, loom)))]
 pub(crate) use std::{
@@ -21,7 +27,7 @@ pub(crate) use std::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    thread::yield_now,
+    thread::{Thread, current, park, yield_now},
 };
 
 #[cfg(all(test, loom))]
@@ -32,11 +38,69 @@ pub(crate) use loom::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    thread::yield_now,
+    thread::{Thread, current, park, yield_now},
 };
 
 #[cfg(not(all(test, loom)))]
 pub(crate) use self::plain::{ConstPtr, UnsafeCell};
+
+#[cfg(not(all(test, loom)))]
+pub(crate) use kui_sync::{Lock, LockGuard};
+
+#[cfg(all(test, loom))]
+pub(crate) use self::modelled::{Lock, LockGuard};
+
+/// `kui_sync::Lock`'s shape over loom's `Mutex`, for the models. A panic
+/// under it does not poison it, as with `kui_sync`'s lock.
+#[cfg(all(test, loom))]
+mod modelled {
+    use loom::sync::{Mutex, MutexGuard};
+    use std::marker::PhantomData;
+    use std::ops::{Deref, DerefMut};
+    use std::sync::{PoisonError, TryLockError};
+
+    pub(crate) struct Lock<T>(Mutex<T>);
+
+    impl<T> Lock<T> {
+        pub(crate) fn new(data: T) -> Self {
+            Self(Mutex::new(data))
+        }
+
+        pub(crate) fn lock(&self) -> LockGuard<'_, T> {
+            LockGuard(
+                self.0.lock().unwrap_or_else(PoisonError::into_inner),
+                PhantomData,
+            )
+        }
+
+        pub(crate) fn try_lock(&self) -> Option<LockGuard<'_, T>> {
+            match self.0.try_lock() {
+                Ok(guard) => Some(LockGuard(guard, PhantomData)),
+                Err(TryLockError::Poisoned(guard)) => {
+                    Some(LockGuard(guard.into_inner(), PhantomData))
+                }
+                Err(TryLockError::WouldBlock) => None,
+            }
+        }
+    }
+
+    /// The lock, held. Not `Send`, as `kui_sync`'s guard.
+    pub(crate) struct LockGuard<'a, T>(MutexGuard<'a, T>, PhantomData<*const ()>);
+
+    impl<T> Deref for LockGuard<'_, T> {
+        type Target = T;
+
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+
+    impl<T> DerefMut for LockGuard<'_, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.0
+        }
+    }
+}
 
 #[cfg(not(all(test, loom)))]
 mod plain {

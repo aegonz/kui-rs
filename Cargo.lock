@@ -1448,6 +1448,7 @@ dependencies = [
  "kui-counters",
  "kui-locale",
  "kui-records",
+ "kui-sync",
  "kui-text",
  "kui-types",
  "loom",
@@ -1655,6 +1656,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "kui-sync"
+version = "0.32.1"
 
 [[package]]
 name = "kui-text"

@@ -1,0 +1,20 @@
+[package]
+name = "kui-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's locks for data a UI thread shares with lower-priority threads: a waiter lends the holder its priority"
+license.workspace = true
+repository.workspace = true
+keywords = ["lock", "mutex", "priority", "kui"]
+categories = ["concurrency"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# No dependency, KUI's or another's (the Apple targets' lock is libSystem's,
+# which every process there links): a leaf any KUI crate may use, the frame
+# crate included. kui-core's `tests/dependency_gate.rs` holds it to that
+# (`LEAVES`: no KUI crate; `LEAF_DIRECT`: no dependency).
+[dependencies]
