@@ -3,13 +3,15 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Barrier;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::{Barrier, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use super::{Layout, Prefs, TempDir, bytes, open, plant, prefs, save, wrote};
 use crate::fs::Op;
 use crate::registry::{Lock, lock_outcome};
-use crate::shim::{Fault, Faults, Gate, Recorder};
+use crate::shim::{CrashPoint, Fault, Faults, Gate, Recorder};
 use crate::{Access, Flushed, OpenError, Opened, ReadOnly, SaveError, Store, StoreOptions, Why};
 
 /// Holds the folder's lock the way another process would: its own open
@@ -543,6 +545,176 @@ fn a_save_under_way_is_left_out_of_a_relock() {
     assert!(
         matches!(other.try_lock(), Err(TryLockError::WouldBlock)),
         "the lock file was not locked again"
+    );
+}
+
+static READ_GATE: Gate = Gate::new();
+
+/// A relock reads the stores' files with the registry unlocked: while its
+/// read is held, an open in another folder goes on. A volume that hangs
+/// then holds up only its own folder.
+#[test]
+fn a_relock_reads_the_stores_files_with_the_registry_unlocked() {
+    let dir = TempDir::new("relock-unlocked");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    let faults = Faults::new(dir.path());
+    faults.once(Op::DataId, 0, Fault::Hold(&READ_GATE));
+    let opens = READ_GATE.opened_on_drop();
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    store.set(prefs("dusk", 17));
+    let saving = store.clone();
+    let relocking = thread::spawn(move || saving.save_now().map_err(|e| e.kind()));
+    assert!(
+        READ_GATE.arrived(Duration::from_secs(10)),
+        "the relock never read the store's file"
+    );
+    let other = TempDir::new("relock-unlocked-other");
+    let path = other.path().to_path_buf();
+    let (sent, got) = mpsc::channel();
+    thread::spawn(move || {
+        let opened = Store::<Prefs>::open(&path, super::manual()).is_ok();
+        let _ = sent.send(opened);
+    });
+    assert_eq!(
+        got.recv_timeout(Duration::from_secs(5)),
+        Ok(true),
+        "an open in another folder waited for the relock's read"
+    );
+    drop(opens);
+    assert!(relocking.join().expect("the save").is_ok());
+    assert_eq!(store.last_error(), None);
+}
+
+static WAIT_GATE: Gate = Gate::new();
+
+/// An open in a folder whose relock is under way waits for its answer
+/// (it would otherwise take this process's own fresh lock for another
+/// instance's), then opens as the writer.
+#[test]
+fn an_open_waits_for_a_relock_under_way() {
+    let dir = TempDir::new("relock-wait");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    let faults = Faults::new(dir.path());
+    faults.once(Op::DataId, 0, Fault::Hold(&WAIT_GATE));
+    let opens = WAIT_GATE.opened_on_drop();
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    store.set(prefs("dusk", 17));
+    let saving = store.clone();
+    let relocking = thread::spawn(move || saving.save_now().map_err(|e| e.kind()));
+    assert!(
+        WAIT_GATE.arrived(Duration::from_secs(10)),
+        "the relock never read the store's file"
+    );
+    let path = dir.path().to_path_buf();
+    let (sent, got) = mpsc::channel();
+    let opening = thread::spawn(move || {
+        let (layout, _) = Store::<Layout>::open(&path, super::manual()).expect("open the store");
+        let _ = sent.send(());
+        layout
+    });
+    assert!(
+        got.recv_timeout(Duration::from_millis(300)).is_err(),
+        "an open went on beside a relock under way"
+    );
+    drop(opens);
+    let layout = opening.join().expect("the open");
+    assert_eq!(layout.access(), Access::Writer);
+    assert!(relocking.join().expect("the save").is_ok());
+    save(
+        &layout,
+        Layout {
+            font_size: 14,
+            columns: vec![80],
+        },
+    );
+}
+
+static RENAME_GATE: Gate = Gate::new();
+static SECOND_READ_GATE: Gate = Gate::new();
+
+/// A store's own save that records its file after a relock read it, and
+/// before the relock compares, is left out of the compare (the relock read
+/// the file before the save replaced it): both saves write, and the folder
+/// stays the writer's.
+#[test]
+fn a_record_made_while_a_relock_reads_is_left_out() {
+    let dir = TempDir::new("relock-record");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    let (layout, _) = open::<Layout>(&dir);
+    save(
+        &layout,
+        Layout {
+            font_size: 13,
+            columns: vec![120],
+        },
+    );
+    let faults = Faults::new(dir.path());
+    // The store's save waits before its file replaces the store's.
+    faults.once(Op::Rename, 1, Fault::Hold(&RENAME_GATE));
+    let renames = RENAME_GATE.opened_on_drop();
+    store.set(prefs("dusk", 17));
+    let saving = store.clone();
+    let first = thread::spawn(move || saving.save_now().map_err(|e| e.kind()));
+    assert!(
+        RENAME_GATE.arrived(Duration::from_secs(10)),
+        "the save never reached its rename"
+    );
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    // The relock reads the store's file, then waits at the layout's.
+    faults.once(Op::DataId, 1, Fault::Hold(&SECOND_READ_GATE));
+    let reads = SECOND_READ_GATE.opened_on_drop();
+    layout.set(Layout {
+        font_size: 14,
+        columns: vec![80],
+    });
+    let relocking = layout.clone();
+    let second = thread::spawn(move || relocking.save_now().map_err(|e| e.kind()));
+    assert!(
+        SECOND_READ_GATE.arrived(Duration::from_secs(10)),
+        "the relock never read the second file"
+    );
+    drop(renames);
+    assert!(first.join().expect("the first save").is_ok());
+    drop(reads);
+    let second = second.join().expect("the second save");
+    assert!(second.is_ok(), "lost to a record made while it read: {second:?}");
+    assert_eq!(store.last_error(), None);
+    assert_eq!(layout.last_error(), None);
+    let other = File::open(dir.file(".kui-persist.lock")).expect("the lock file");
+    assert!(
+        matches!(other.try_lock(), Err(TryLockError::WouldBlock)),
+        "the lock file was not locked again"
+    );
+}
+
+/// A relock that dies part way (a read that panics) still ends: an open in
+/// the folder afterwards does not wait for it.
+#[test]
+fn a_relock_that_panics_lets_its_waiters_go() {
+    let dir = TempDir::new("relock-panic");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    let faults = Faults::new(dir.path());
+    faults.once(Op::DataId, 0, Fault::Crash);
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    store.set(prefs("dusk", 17));
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| store.save_now()));
+    assert!(crashed.expect_err("no crash").is::<CrashPoint>());
+    store.abandon();
+    faults.clear();
+    let path = dir.path().to_path_buf();
+    let (sent, got) = mpsc::channel();
+    thread::spawn(move || {
+        let opened = Store::<Layout>::open(&path, super::manual()).is_ok();
+        let _ = sent.send(opened);
+    });
+    assert_eq!(
+        got.recv_timeout(Duration::from_secs(5)),
+        Ok(true),
+        "an open waited for a relock that died"
     );
 }
 

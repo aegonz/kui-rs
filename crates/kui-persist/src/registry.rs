@@ -4,7 +4,7 @@ use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::SaveError;
 use crate::fs::{self, DataId, FileId};
@@ -37,6 +37,10 @@ struct Folder {
     /// wrote the folder's files while it held one: every store of the
     /// folder reads it before a save.
     lost: Arc<AtomicBool>,
+    /// A relock of this folder is under way, with the registry unlocked
+    /// ([`relock`]): a save or an open that finds the lock file replaced
+    /// meanwhile waits for its answer.
+    relocking: bool,
     names: Vec<Name>,
 }
 
@@ -57,6 +61,9 @@ pub(crate) struct Track {
     /// file once that is done, and a compare meanwhile leaves it out (a save
     /// checked the lock before it began).
     busy: bool,
+    /// Counts the records: a relock that read the file before a record and
+    /// compares after it leaves the store out, as it would a busy one.
+    count: u64,
 }
 
 /// A store's file as its store last saw it.
@@ -108,8 +115,15 @@ pub(crate) fn saw(tracked: &Mutex<Track>, main: &Path, before: Seen) {
         Seen::Unknown
     };
     let mut tracked = track(tracked);
-    tracked.seen = seen;
+    tracked.record(seen);
     tracked.busy = false;
+}
+
+impl Track {
+    fn record(&mut self, seen: Seen) {
+        self.seen = seen;
+        self.count = self.count.wrapping_add(1);
+    }
 }
 
 /// A save of the store's own under way: from just before it writes until it
@@ -145,13 +159,16 @@ impl Drop for Saving<'_> {
         let now = Seen::of(fs::data_id(self.main));
         let mut tracked = track(self.tracked);
         if self.replaced || now == Seen::Absent {
-            tracked.seen = now;
+            tracked.record(now);
         }
         tracked.busy = false;
     }
 }
 
 static FOLDERS: Mutex<Vec<Folder>> = Mutex::new(Vec::new());
+
+/// Woken when a relock ends ([`Folder::relocking`]).
+static RELOCKED: Condvar = Condvar::new();
 
 fn folders() -> MutexGuard<'static, Vec<Folder>> {
     FOLDERS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -198,58 +215,86 @@ pub(crate) fn register(
     folder: &Path,
     name: &'static str,
 ) -> Result<(Registration, Lock, PathBuf), PathBuf> {
-    let (mut folders, found) = find(folders(), folder);
-    let index = match found {
-        Some(index) => index,
-        None => {
-            let (lock, held) = take_lock(&folder.join(LOCK_FILE));
-            let (file, id) = held.map_or((None, None), |(file, id)| (Some(Arc::new(file)), id));
-            folders.push(Folder {
-                path: folder.to_path_buf(),
-                lock,
-                file,
-                id,
-                lost: Arc::new(AtomicBool::new(false)),
-                names: Vec::new(),
-            });
-            folders.len() - 1
+    // The folder's lock identity this open found still its lock file's, read
+    // with the registry unlocked.
+    let mut checked: Option<Option<FileId>> = None;
+    loop {
+        let (mut folders, found) = find(folders(), folder);
+        let index = match found {
+            Some(index) => index,
+            None => {
+                let (lock, held) = take_lock(&folder.join(LOCK_FILE));
+                let (file, id) = held.map_or((None, None), |(file, id)| (Some(Arc::new(file)), id));
+                // Just taken: nothing to check.
+                checked = Some(id);
+                folders.push(Folder {
+                    path: folder.to_path_buf(),
+                    lock,
+                    file,
+                    id,
+                    lost: Arc::new(AtomicBool::new(false)),
+                    relocking: false,
+                    names: Vec::new(),
+                });
+                folders.len() - 1
+            }
+        };
+        let entry = &mut folders[index];
+        // Most Mac volumes ignore case: `Prefs` and `prefs` are one file.
+        if entry
+            .names
+            .iter()
+            .any(|n| n.name.eq_ignore_ascii_case(name))
+        {
+            return Err(entry.path.clone());
         }
-    };
-    let entry = &mut folders[index];
-    // Most Mac volumes ignore case: `Prefs` and `prefs` are one file.
-    if entry
-        .names
-        .iter()
-        .any(|n| n.name.eq_ignore_ascii_case(name))
-    {
-        return Err(entry.path.clone());
+        // A later store checks the folder's lock file first, as a save does,
+        // with the registry unlocked; a replaced one is locked again, and if
+        // another instance holds it or wrote meanwhile, the store opens as
+        // that instance's second would. Then the registry is asked again.
+        if entry.lock == Lock::Held && checked != Some(entry.id) {
+            let (path, held, file) = (entry.path.clone(), entry.id, entry.file.clone());
+            drop(folders);
+            checked = if still_ours(&path.join(LOCK_FILE), held, file.as_deref()) {
+                Some(held)
+            } else {
+                match relock(&path, held) {
+                    // Not locked again (no lock file could be made): the
+                    // folder keeps its lock as it is, as for a save, and a
+                    // second check would only fail again.
+                    Err(SaveError::Io(_)) => Some(held),
+                    _ => None,
+                }
+            };
+            continue;
+        }
+        return Ok(add(entry, name));
     }
-    // A later store in a folder whose lock file was replaced, and whose new
-    // lock another instance took, opens as that instance's second would.
-    let lock = match verify(entry) {
-        Err(SaveError::LockLost) => Lock::Taken,
-        _ => entry.lock,
-    };
+}
+
+/// Adds `name` to the folder `entry`, its open checked.
+fn add(entry: &mut Folder, name: &'static str) -> (Registration, Lock, PathBuf) {
     // Busy until its open records what it loaded.
     let tracked = Arc::new(Mutex::new(Track {
         seen: Seen::Unknown,
         busy: true,
+        count: 0,
     }));
     entry.names.push(Name {
         name,
         main: write::main_path(&entry.path, name),
         track: Arc::clone(&tracked),
     });
-    Ok((
+    (
         Registration {
             folder: entry.path.clone(),
             name,
             lost: Arc::clone(&entry.lost),
             track: tracked,
         },
-        lock,
+        entry.lock,
         entry.path.clone(),
-    ))
+    )
 }
 
 /// The entry for `folder`: its own spelling, or another spelling of the
@@ -306,7 +351,7 @@ fn find(
 /// store open here, [`SaveError::LockLost`], for the rest of the run (that
 /// instance may write the folder's files, and none is read again). The file
 /// system is asked outside the registry's lock, which opens and closes on
-/// other threads take.
+/// other threads take, a relock's reads included ([`relock`]).
 pub(crate) fn check_lock(folder: &Path) -> Result<(), SaveError> {
     let (path, held, file) = {
         let folders = folders();
@@ -321,32 +366,95 @@ pub(crate) fn check_lock(folder: &Path) -> Result<(), SaveError> {
     if still_ours(&path, held, file.as_deref()) {
         return Ok(());
     }
-    // The rare relock runs under the lock, so an open meanwhile never meets
-    // this process's own fresh lock as another instance's.
-    let mut folders = folders();
-    match folders.iter_mut().find(|f| f.path == folder) {
-        // Lost meanwhile (an open found it so): never locked again.
-        Some(entry) if entry.lost.load(Ordering::Acquire) => Err(SaveError::LockLost),
-        Some(entry) if entry.id == held => {
-            let taken = take_lock(&path);
-            install(entry, taken)
-        }
-        // Locked again by another save meanwhile: its answer stands.
-        _ => Ok(()),
-    }
+    relock(folder, held)
 }
 
-/// [`check_lock`] for an open, under the registry's lock.
-fn verify(entry: &mut Folder) -> Result<(), SaveError> {
-    if entry.lock != Lock::Held {
-        return Ok(());
+/// A store's file as a relock read it, with the registry unlocked.
+struct Read {
+    track: Arc<Mutex<Track>>,
+    /// The store's record count before the read: a record made since (its
+    /// open, or a save of its own, ran meanwhile) leaves it out.
+    count: u64,
+    now: Seen,
+}
+
+/// Locks the removed or replaced lock file of `folder` again, unless it was
+/// locked again since `held` was read, and answers whether the folder stays
+/// this process's ([`install`]). The new lock is taken and the stores' files
+/// are read with the registry unlocked, so a volume that hangs holds up only
+/// this folder: a save or an open here that finds the lock file replaced
+/// meanwhile waits for the answer (it would otherwise meet this process's
+/// own fresh lock as another instance's), and every other open, close and
+/// save goes on. The files are read after the new lock is taken: no other
+/// instance writes after that.
+fn relock(folder: &Path, held: Option<FileId>) -> Result<(), SaveError> {
+    let names: Vec<(PathBuf, Arc<Mutex<Track>>)> = {
+        let mut folders = folders();
+        loop {
+            // Entries are only ever pushed: a folder found once stays.
+            let Some(entry) = folders.iter_mut().find(|f| f.path == folder) else {
+                return Ok(());
+            };
+            // Lost meanwhile (an open found it so): never locked again.
+            if entry.lost.load(Ordering::Acquire) {
+                return Err(SaveError::LockLost);
+            }
+            if entry.relocking {
+                folders = RELOCKED
+                    .wait(folders)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            // Locked again by another save or open meanwhile: its answer
+            // stands.
+            if entry.id != held {
+                return Ok(());
+            }
+            entry.relocking = true;
+            break entry
+                .names
+                .iter()
+                .map(|n| (n.main.clone(), Arc::clone(&n.track)))
+                .collect();
+        }
+    };
+    let ending = Ending(folder);
+    let taken = take_lock(&folder.join(LOCK_FILE));
+    let reads: Vec<Read> = if matches!(taken, (Lock::Held, Some(_))) {
+        names
+            .into_iter()
+            .map(|(main, tracked)| {
+                let count = track(&tracked).count;
+                let now = Seen::of(fs::data_id_at(&main));
+                Read {
+                    track: tracked,
+                    count,
+                    now,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let answer = match folders().iter_mut().find(|f| f.path == folder) {
+        Some(entry) => install(entry, taken, &reads),
+        None => Ok(()),
+    };
+    drop(ending);
+    answer
+}
+
+/// Ends a relock, even one that unwinds (a read that panicked): the folder
+/// is no longer relocking, and the saves and opens waiting for it go on.
+struct Ending<'a>(&'a Path);
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = folders().iter_mut().find(|f| f.path == self.0) {
+            entry.relocking = false;
+        }
+        RELOCKED.notify_all();
     }
-    let path = entry.path.join(LOCK_FILE);
-    if still_ours(&path, entry.id, entry.file.as_deref()) {
-        return Ok(());
-    }
-    let taken = take_lock(&path);
-    install(entry, taken)
 }
 
 /// Whether the file at the lock file's name `path` is the one this process
@@ -379,24 +487,29 @@ fn still_ours(path: &Path, held: Option<FileId>, file: Option<&File>) -> bool {
 /// another instance held the replaced lock and wrote, and a save now would
 /// write over its change without having read it. If no such file changed,
 /// the other instance wrote nothing, and the folder stays this process's.
+/// The files were read in `reads`, with the registry unlocked; a store
+/// opened since, or whose record changed since its read, is left out, as a
+/// busy one is.
 fn install(
     entry: &mut Folder,
     taken: (Lock, Option<(File, Option<FileId>)>),
+    reads: &[Read],
 ) -> Result<(), SaveError> {
     match taken {
         (Lock::Held, Some((file, id))) => {
             // Held until the folder is marked lost: a save that starts
-            // meanwhile then finds it lost before it writes. The files are
-            // read under these locks and the registry's, as the relock
-            // itself is: a volume that hangs holds every open, close and
-            // save start meanwhile, a cost the rare relock already pays.
+            // meanwhile then finds it lost before it writes.
             let tracks: Vec<MutexGuard<'_, Track>> =
                 entry.names.iter().map(|name| track(&name.track)).collect();
-            let written = entry
-                .names
-                .iter()
-                .zip(&tracks)
-                .any(|(name, tracked)| !tracked.busy && changed(&name.main, tracked.seen));
+            let written = entry.names.iter().zip(&tracks).any(|(name, tracked)| {
+                !tracked.busy
+                    && reads
+                        .iter()
+                        .find(|read| Arc::ptr_eq(&read.track, &name.track))
+                        .is_some_and(|read| {
+                            read.count == tracked.count && changed(read.now, tracked.seen)
+                        })
+            });
             if written {
                 // The new lock is let go with `file`: this process writes
                 // here no more.
@@ -428,11 +541,10 @@ fn lose(entry: &mut Folder) {
     entry.id = None;
 }
 
-/// Whether the store's file `main` is not the one its store last saw:
-/// another identity, there or gone since, or one that cannot be read now or
+/// Whether a store's file read as `now` is not the one its store last saw:
+/// another identity, there or gone since, or one that could not be read or
 /// was not known (counted as changed: nothing tells it is not).
-fn changed(main: &Path, seen: Seen) -> bool {
-    let now = Seen::of(fs::data_id_at(main));
+fn changed(now: Seen, seen: Seen) -> bool {
     now == Seen::Unknown || now != seen
 }
 
