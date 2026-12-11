@@ -632,7 +632,9 @@ fn a_warm_underlined_figure_paints_without_allocating() {
 /// style and scale), and nothing more. Nor does a value no frame showed,
 /// at 1x or 2x, which holds every character the table accepts: each one
 /// whose outline is larger than any the first value drew measures its
-/// cuts there, and a warm-up that skipped one would show here.
+/// cuts there, so a warm-up that skipped one whose outline needs more
+/// room than the others left would show here. That each accepted
+/// character is scaled, whatever its room, kui-text's own tests hold.
 ///
 /// A struck twin draws each value first, so the glyphs' slots and the
 /// line records' room are warm, and a shaped label of the same size,
