@@ -567,6 +567,16 @@ fn currencies_match_through_the_fold() {
         parse_number("12,30 z", &pl, typed.money(pln)),
         Err(ParseError::Character { at: 6 })
     );
+    // A token never ends inside one character's fold: `s` is not `ß`.
+    let (xsu, s_loc) = builder(b"XSU", "s");
+    assert_eq!(
+        parse_number("12 s", &s_loc, typed.money(xsu)),
+        Ok(money(12, 0, xsu))
+    );
+    assert_eq!(
+        parse_number("12 ß", &s_loc, typed.money(xsu)),
+        Err(ParseError::Character { at: 3 })
+    );
     // Another currency, folded, is the wrong one.
     for (text, at) in [
         ("1,00 usd", 5),

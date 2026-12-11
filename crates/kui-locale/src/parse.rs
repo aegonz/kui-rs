@@ -509,10 +509,25 @@ enum Match {
 /// combining caron for `Kč`), and never inside one character's fold (`s`
 /// is not `ß`).
 fn match_at(input: &str, at: usize, token: &str) -> Match {
-    let mut want = fold::chars(token).filter(|&c| !is_bidi(c)).peekable();
     let Some(rest) = input.get(at..) else {
         return Match::No;
     };
+    // Two ASCII characters fold alike only as one letter in either case.
+    match (rest.as_bytes().first(), token.as_bytes().first()) {
+        (Some(i), Some(t)) if i.is_ascii() && t.is_ascii() && !i.eq_ignore_ascii_case(t) => {
+            return Match::No;
+        }
+        _ => {}
+    }
+    // Written as it is, the token matches whole when no mark that folds
+    // to nothing can follow it (one that does is read past below).
+    if let Some(tail) = rest.strip_prefix(token)
+        && token.chars().next_back().is_some_and(|c| !is_bidi(c))
+        && tail.as_bytes().first().is_none_or(u8::is_ascii)
+    {
+        return Match::Whole(at + token.len());
+    }
+    let mut want = fold::chars(token).filter(|&c| !is_bidi(c)).peekable();
     if want.peek().is_none() {
         return Match::No;
     }
