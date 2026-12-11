@@ -364,7 +364,7 @@ fn stepwise_layers_equal_layers_from_scratch() {
     stepwise.render_full(&target_a);
     scratch.render_full(&target_b);
     let mut delta = FrameDelta::new();
-    let (mut light, mut layered) = (0u32, 0u32);
+    let (mut light, mut worked, mut layered) = (0u32, 0u32, 0u32);
     // Structural frames holding effects, and frames whose effects came or
     // went: the frames that move a barrier in the painter list.
     let (mut structural, mut changed, mut effects) = (0u32, 0u32, 0u32);
@@ -391,6 +391,12 @@ fn stepwise_layers_equal_layers_from_scratch() {
         if report.footprint_writes + report.layer_writes > 0 {
             layered += 1;
             light += u32::from(report.entries_walked < whole.entries_walked / 4);
+            // The walk and the offsets computed (a marked pass's work,
+            // which the walk leaves out).
+            worked += u32::from(
+                report.entries_walked + report.layer_writes
+                    < (whole.entries_walked + whole.layer_writes) / 4,
+            );
         }
         structural += u32::from(report.lists_built && report.effect_barriers > 0);
         changed += u32::from(report.effect_barriers != effects);
@@ -405,7 +411,9 @@ fn stepwise_layers_equal_layers_from_scratch() {
         "{light} of {layered} layering frames walked under a quarter of the entries; \
          {structural} structural frames held effects, {changed} changed their count"
     );
+    eprintln!("{worked} of {layered} walked and layered under a quarter of a fresh build's");
     assert!(light * 3 > layered, "{light} of {layered}");
+    assert!(worked * 3 > layered, "{worked} of {layered}");
     assert!(
         scene.reparented.iter().all(|&edits| edits > 0),
         "rows 5, 6 and 7 reparented {:?} times",
@@ -1786,7 +1794,7 @@ fn carry_cases_split() -> Vec<CarryCase> {
         what: "a child's segment index is reused",
         before: carry_base(),
         after: reused,
-        carried: None,
+        carried: Some(false),
         whole: false,
     });
     // An effect before the child: the child's parent is opened after the
@@ -1936,6 +1944,8 @@ fn carry_case(what: &str) {
         whole.layer_fallbacks > 0,
         "{what}: a fresh build counts none"
     );
+    // An update that layers every group whole reuses nothing.
+    assert_eq!(whole.entries_carried, 0, "{what}: a fresh build carried");
     if case.whole {
         assert!(
             report.layer_fallbacks > 0,
@@ -2034,6 +2044,49 @@ fn an_effect_removed_after_a_carried_child_layers_as_from_scratch() {
 #[test]
 fn a_cascade_down_a_chain_on_a_cut_layers_the_rest_whole() {
     carry_case("a change cascades down a chain");
+}
+
+/// A cut that moves every filler of `P` (each segment written again, so
+/// each vacates its footprint: more than a quarter of the entries) layers
+/// every group whole, a fallback, and so reuses nothing: it reads no entry
+/// carried, though the child kept its key and parent.
+#[test]
+fn a_cut_past_the_quarter_layers_whole_and_carries_nothing() {
+    let shared = common::shared();
+    let mut stepwise = WindowRenderer::new(&shared, config());
+    let mut scratch = WindowRenderer::new(&shared, config());
+    let targets = [
+        &RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        &RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    ];
+    let before = carry_base();
+    step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &before.full(),
+        "past the quarter: the full frame",
+    );
+    let mut after = carry_base();
+    for piece in &mut after.pieces {
+        if piece.id >= 20 {
+            piece.order += 1_000;
+        }
+    }
+    let [report, whole] = step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &before.to(&after),
+        "past the quarter",
+    );
+    assert_eq!(report.groups_visited, whole.groups_visited, "not a cut");
+    assert!(
+        report.layer_fallbacks > 0 && report.entries_carried == 0,
+        "{} fallbacks, {} entries carried",
+        report.layer_fallbacks,
+        report.entries_carried
+    );
 }
 
 /// The chain of [`carry_chain`] in `P` behind the child `H`, its first
