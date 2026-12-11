@@ -824,6 +824,12 @@ pub struct FrameReport {
     /// entries changed, a run left it on a cut, or a change that cascaded
     /// past a quarter of its entries). 0 on a frame whose changes were few.
     pub layer_fallbacks: u32,
+    /// Queries of a container group's bounds tree for the earlier entries
+    /// an entry may sit above: at most one a stretch of entries in a pass
+    /// over a whole group (a segment's runs, or child groups in a row,
+    /// share one; none when the stretch misses every earlier entry), one
+    /// an entry in a pass over the changed ones.
+    pub layer_queries: u32,
     /// Nanoseconds preparing the draws: the painter list brought up to
     /// date (a re-sort and a walk after a structural change), the layers
     /// and the draw lists. Only with the `metrics` feature; 0 without.
@@ -2473,6 +2479,7 @@ impl WindowRenderer {
         report.groups_visited = prepared.layers.groups;
         report.entries_carried = prepared.layers.carried;
         report.layer_fallbacks = prepared.layers.fallbacks;
+        report.layer_queries = prepared.layers.queries;
         report.ordered_instances = self.encoder.ordered_instances();
         report.spare_slots = self.encoder.spare_slots();
         self.choose_outcome(picture, how, wanted, report);

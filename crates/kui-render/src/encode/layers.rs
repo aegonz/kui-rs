@@ -630,6 +630,11 @@ pub(crate) struct LayerReport {
     pub(crate) layers: u32,
     /// Entries walked in passes over a whole group or the painter list.
     pub(crate) walked: u32,
+    /// Queries of a group's bounds tree for the earlier entries an entry
+    /// may sit above: at most one a stretch in a full pass (none for a
+    /// stretch that misses every earlier entry), one an entry in a marked
+    /// pass.
+    pub(crate) queries: u32,
     /// Group visits: each group layered or checked for work, each group
     /// whose base and absolute layers were computed, and each group the
     /// container chain was built over.
@@ -2088,7 +2093,8 @@ impl Layering {
     /// a group of more than 64 (a change that cascades down a chain of
     /// overlapping entries, as a key's profile through a board of
     /// overlapping keys), the rest is layered by [`Self::full_pass_from`],
-    /// which makes at most one query an entry where this pass makes two:
+    /// which makes at most one query a stretch where this pass makes two
+    /// an entry:
     /// the worst cascade costs about a full pass and a quarter of this one,
     /// not this one whole (about twice a full pass). The offsets before the
     /// cursor are final either way; on an incremental update the caller
@@ -2119,6 +2125,7 @@ impl Layering {
             self.cands.clear();
             let cands = &mut self.cands;
             self.trees[g].query(0, e - lo, &foot, |j| cands.push((lo + j) as u32));
+            report.queries += 1;
             let mut best = 0;
             if !self.cands.is_empty() {
                 let me = self.entry(e, painter, runs);
@@ -2211,8 +2218,12 @@ impl Layering {
             if bounds_tree::overlaps(&earlier, &reach) {
                 let cands = &mut self.cands;
                 tree.query(0, e - lo, &reach, |j| cands.push((lo + j) as u32));
+                report.queries += 1;
             }
             earlier = bounds_tree::union(&earlier, &reach);
+            // The union of the stretch's entries before `at`: an entry
+            // that misses it overlaps none of them.
+            let mut before = EMPTY;
             for at in e..end {
                 let tree = &self.trees[g];
                 let foot = tree.get(at - lo);
@@ -2227,12 +2238,15 @@ impl Layering {
                             best = best.max(self.after(j, at, &me, painter, runs));
                         }
                     }
-                    for j in e..at {
-                        if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
-                            best = best.max(self.after(j, at, &me, painter, runs));
+                    if bounds_tree::overlaps(&before, &foot) {
+                        for j in e..at {
+                            if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
+                                best = best.max(self.after(j, at, &me, painter, runs));
+                            }
                         }
                     }
                 }
+                before = bounds_tree::union(&before, &foot);
                 self.off[at] = best;
                 report.layers += 1;
             }
