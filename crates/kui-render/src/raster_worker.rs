@@ -18,9 +18,9 @@
 //!   chunk that runs past [`CHUNK_BUDGET`] (slow rasters: a hostile
 //!   colour face's, F-783) hands the keys it has not reached back to
 //!   their queue, so a first use queued meanwhile waits for the raster in
-//!   progress, not the chunk. A
-//!   first use no slot wants any more by the time the worker reaches it
-//!   goes behind prewarm, and no window waits on it.
+//!   progress, not the chunk. A first use no slot wants any more by the
+//!   time the worker reaches it goes behind prewarm, and no window waits
+//!   on it.
 //! - **A raster** goes from the source into the worker's own scratch,
 //!   gains one empty (transparent) texel on every side, at its format's
 //!   bytes per texel (so a turned or zoomed glyph's filtered edge falls to
@@ -69,12 +69,15 @@ pub const CHUNK: usize = 32;
 /// caps takes about 150 ms to decode, and 32 of them held the worker about
 /// 4.8 s. One asked for in the same frame as slow ones, behind them, still
 /// waits for each of them in turn. kui-text's rasterizer stops decoding a
-/// face's colour bitmaps after a few slow or failed decodes, which bounds
-/// what one hostile face costs a worker in all.
+/// face's colour bitmaps after a few slow decodes or more failed ones,
+/// which bounds what one hostile face costs a worker in all.
 ///
-/// 4 ms: a chunk of trusted rasters (32 of about 2-20 µs) never reaches
-/// it, and a frame at 120 Hz is 8.3 ms. A cut costs a take of the atlas
-/// lock and the waker calls a chunk's end makes anyway.
+/// 4 ms: a chunk of trusted rasters at text sizes (32 of about 2-20 µs)
+/// stays well under it, and a frame at 120 Hz is 8.3 ms. A chunk of large
+/// trusted colour glyphs can pass it (32 Apple Color Emoji glyphs at 80 to
+/// 160 px take about 9 to 12 ms): it is then cut, the keys it has not
+/// reached handed back as above. A cut costs a take of the atlas lock and
+/// the waker calls a chunk's end makes anyway.
 pub const CHUNK_BUDGET: Duration = Duration::from_millis(4);
 
 /// The bytes the worker keeps between glyphs in its raster scratch

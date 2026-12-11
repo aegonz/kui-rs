@@ -4,8 +4,9 @@
 //! frame late, the window's waker called once; prewarm runs behind first
 //! uses, and a first use no slot wants any more behind the wanted ones;
 //! a chunk of slow rasters stops at the worker's time budget, so a first
-//! use queued meanwhile is the next raster (F-783); terminal failures draw nothing and are counted by reason, and the
-//! worker outlives a source that panics; every raster gains an empty texel
+//! use queued meanwhile is the next raster (F-783); terminal failures draw
+//! nothing and are counted by reason, and the worker outlives a source
+//! that panics; every raster gains an empty texel
 //! on each side, four bytes wide for an RGBA raster, which is placed,
 //! shown and drawn in its own colour; a stop ends a window's wait, a stopped
 //! worker returns and no window waits for it, nor for a worker dropped

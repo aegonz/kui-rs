@@ -353,9 +353,10 @@ struct ColorBitmaps {
     /// swash's key for it (as [`BitmapFace::key`]).
     class: Option<(swash::CacheKey, ColorClass)>,
     /// The strikes against faces' colour bitmaps (F-783): a face with
-    /// [`STRIKES`] is spent. Empty unless a face struck, so a trusted
-    /// face's glyphs look at nothing more; a face holds [`STRIKES`] at
-    /// most (spent, it decodes nothing more).
+    /// [`SLOW_STRIKES`] slow decodes or [`FAILED_STRIKES`] failed ones is
+    /// spent. Empty unless a face struck, so a trusted face's glyphs look
+    /// at nothing more; a face holds at most `SLOW_STRIKES +
+    /// FAILED_STRIKES - 1` (spent, it decodes nothing more).
     struck: Vec<Strike>,
     /// The decode time that strikes, when a test sets one other than
     /// [`SLOW_DECODE`]; set, every decode is timed.
@@ -366,37 +367,53 @@ struct ColorBitmaps {
     decodes: u32,
 }
 
-/// The strikes after which a face's colour bitmaps are no longer drawn
-/// (F-783).
+/// The slow decodes after which a face's colour bitmaps are no longer
+/// drawn (F-783).
 ///
-/// A strike is what a decode cost for nothing or too much: an image that
-/// does not decode (once an image: asked again, at another size, it fails
-/// at once, with no decode and no strike), or a timed decode that takes
-/// [`SLOW_DECODE`] or more ([`TIMED_BYTES`]; each such decode). A record
-/// refused before any decode (a `jpg `, an image past the sides KUI
-/// draws) is no strike, nor a box past the bound or a resample: they cost
-/// no decode, or follow the size drawn at, not the face. A spent face's
-/// colour bitmap glyphs fail at once ([`ColorFailed`]), nothing decoded;
-/// a glyph with no image still draws nothing, and its other glyphs draw
-/// as before. So a hostile face costs a raster worker at most this many
-/// slow or failed decodes in its rasterizer's life (about 150 ms each at
-/// [`color_png`]'s caps), and decodes under the threshold (a face can keep
-/// each one just under it, on every glyph: the worker's chunk budget
+/// A strike is what a decode cost for nothing or too much, counted by the
+/// face, in two bounds. A slow strike is a timed decode that takes
+/// [`SLOW_DECODE`] or more ([`TIMED_BYTES`]), drawn or not: each one
+/// counts toward this bound. A failed strike is an image that does not
+/// decode in less than that: it counts toward [`FAILED_STRIKES`]. An
+/// image that did not decode, fast or slow, is struck once: asked again,
+/// at another size, it fails at once, with no decode and no strike. A
+/// record refused before any decode (a `jpg `, an image past the sides
+/// KUI draws) is no strike, nor a box past the bound or a resample: they
+/// cost no decode, or follow the size drawn at, not the face. A face is
+/// spent at either bound: its colour bitmap glyphs fail at once
+/// ([`ColorFailed`]), nothing decoded; a glyph with no image still draws
+/// nothing, and its other glyphs draw as before. So a hostile face costs
+/// a raster worker, in its rasterizer's life, at most this many slow
+/// decodes (about 150 ms each at [`color_png`]'s caps) and
+/// [`FAILED_STRIKES`] fast failures (each under [`SLOW_DECODE`], and
+/// under about 5 ms untimed), plus decodes under the threshold (a face can
+/// keep each one just under it, on every glyph: the worker's chunk budget
 /// bounds what that costs a first use).
-const STRIKES: usize = 3;
+const SLOW_STRIKES: usize = 3;
 
-/// A strike against a face's colour bitmaps ([`STRIKES`]).
+/// The failed decodes, each under [`SLOW_DECODE`], after which a face's
+/// colour bitmaps are no longer drawn (F-783, [`SLOW_STRIKES`]): a bound of
+/// its own, so a damaged but honest face, a few of whose images do not
+/// decode, keeps drawing the rest, while a face of undecodable images
+/// costs at most this many short decodes.
+const FAILED_STRIKES: usize = 16;
+
+/// A strike against a face's colour bitmaps ([`SLOW_STRIKES`],
+/// [`FAILED_STRIKES`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Strike {
     face: swash::CacheKey,
     /// The image that did not decode, by its strike and glyph, `None` for
-    /// a slow decode (which drew).
+    /// a slow decode that drew.
     failed: Option<(u32, u16)>,
+    /// The decode took [`SLOW_DECODE`] or more: a slow strike, failed or
+    /// not; else a failed strike.
+    slow: bool,
 }
 
 /// A timed colour bitmap decode that takes this much of its thread's CPU
-/// time strikes its face ([`STRIKES`]). A PNG at [`color_png`]'s caps
-/// (1 MiB) decodes in about 150 ms.
+/// time strikes its face as slow ([`SLOW_STRIKES`]). A PNG at
+/// [`color_png`]'s caps (1 MiB) decodes in about 150 ms.
 const SLOW_DECODE: Duration = Duration::from_millis(16);
 
 /// The PNG bytes from which a decode is timed ([`SLOW_DECODE`]), 32 KiB;
@@ -453,37 +470,49 @@ fn give_back(bytes: &mut Vec<u8>) {
 
 impl ColorBitmaps {
     /// Whether `face`'s image `image` (its strike and glyph) is not to be
-    /// decoded: the face is spent ([`STRIKES`]), or the image did not
-    /// decode before.
+    /// decoded: the face is spent ([`SLOW_STRIKES`], [`FAILED_STRIKES`]),
+    /// or the image did not decode before.
     fn refused(&self, face: swash::CacheKey, image: (u32, u16)) -> bool {
         if self.struck.is_empty() {
             return false;
         }
-        let mut strikes = 0;
+        let (mut slow, mut failed) = (0, 0);
         for struck in self.struck.iter().filter(|struck| struck.face == face) {
             if struck.failed == Some(image) {
                 return true;
             }
-            strikes += 1;
+            if struck.slow {
+                slow += 1;
+            } else {
+                failed += 1;
+            }
         }
-        strikes >= STRIKES
+        slow >= SLOW_STRIKES || failed >= FAILED_STRIKES
     }
 
-    /// A strike against `face`'s colour bitmaps ([`STRIKES`]): `failed`,
-    /// the image that did not decode, or `None` for a slow decode.
+    /// A strike against `face`'s colour bitmaps: `failed`, the image that
+    /// did not decode, or `None` for a slow decode that drew; `slow`, the
+    /// decode took [`SLOW_DECODE`] or more ([`SLOW_STRIKES`]), else it
+    /// failed fast ([`FAILED_STRIKES`]).
     #[cold]
-    fn strike(&mut self, face: swash::CacheKey, failed: Option<(u32, u16)>) {
-        self.struck.push(Strike { face, failed });
+    fn strike(&mut self, face: swash::CacheKey, failed: Option<(u32, u16)>, slow: bool) {
+        self.struck.push(Strike { face, failed, slow });
         let strikes = self
             .struck
             .iter()
-            .filter(|struck| struck.face == face)
+            .filter(|struck| struck.face == face && struck.slow == slow)
             .count();
-        if strikes == STRIKES {
+        if slow && strikes == SLOW_STRIKES {
             tracing::warn!(
                 face = face.value(),
-                "a colour bitmap face is spent: {STRIKES} of its images did not decode or \
-                 decoded slowly, and its colour bitmaps draw nothing from now on (F-783)"
+                "a colour bitmap face is spent: {SLOW_STRIKES} of its images decoded slowly, \
+                 and its colour bitmaps draw nothing from now on (F-783)"
+            );
+        } else if !slow && strikes == FAILED_STRIKES {
+            tracing::warn!(
+                face = face.value(),
+                "a colour bitmap face is spent: {FAILED_STRIKES} of its images did not decode, \
+                 and its colour bitmaps draw nothing from now on (F-783)"
             );
         }
     }
@@ -822,10 +851,11 @@ impl GlyphRasterizer {
     /// image of the resampler's kept size: a larger one, the last glyph's
     /// result, is given back before this glyph is drawn.
     ///
-    /// A face [`STRIKES`] of whose images did not decode or decoded slowly
-    /// is spent for this rasterizer: its colour bitmap glyphs fail with
-    /// nothing decoded (F-783), and an image that did not decode fails at
-    /// once when asked again.
+    /// A face [`SLOW_STRIKES`] of whose images decoded slowly, or
+    /// [`FAILED_STRIKES`] of whose images did not decode, is spent for this
+    /// rasterizer: its colour bitmap glyphs fail with nothing decoded
+    /// (F-783), and an image that did not decode fails at once when asked
+    /// again.
     ///
     /// # Errors
     ///
@@ -931,14 +961,15 @@ impl GlyphRasterizer {
             Err(wall) => wall.elapsed(),
         });
         if !decoded_ok {
-            // A failure holds nothing to draw.
+            // A failure holds nothing to draw; a slow one counts as slow.
             decoded.clear();
-            self.color.strike(face.key, Some(id));
+            let slow = took.is_some_and(|took| self.color.slow(took));
+            self.color.strike(face.key, Some(id), slow);
             return Some(Err(ColorFailed));
         }
         if took.is_some_and(|took| self.color.slow(took)) {
             // Drawn, and a strike all the same.
-            self.color.strike(face.key, None);
+            self.color.strike(face.key, None, true);
         }
         let ColorBitmaps {
             decoded,
