@@ -715,3 +715,36 @@ fn a_second_instance_leaves_the_marker() {
     assert!(file(MARKER).exists() && file("session.json").exists());
     assert!(!file("session.json.bad").exists());
 }
+
+/// A store that saves without the folder's lock (a volume with no file
+/// locks) makes this launch's marker but does not act on one it finds,
+/// which may be another instance's: the session loads and stays in place,
+/// and the marker it makes says the session was loaded. A folder in the
+/// lock file's place stands in for such a volume: the lock file cannot be
+/// opened, so the lock fails for a reason other than another instance
+/// holding it, as kui-persist's own `lock_error_opens_writer` sets it up.
+#[test]
+fn an_unlocked_store_makes_its_marker_and_acts_on_none() {
+    let dir = TempDir::new("unlocked");
+    let file = |name: &str| dir.path().join(name);
+    fs::create_dir_all(file(".kui-persist.lock")).expect("a folder where the lock goes");
+    let original = session_json(&a_session());
+    fs::write(file("session.json"), &original).expect("plant");
+    fs::write(file(MARKER), b"").expect("a marker this launch did not make");
+
+    let session = open(dir.path(), options()).expect("open");
+    assert!(
+        matches!(session.store.access(), Access::Unlocked(_)),
+        "{:?}",
+        session.store.access()
+    );
+    assert_eq!(session.last_launch, LastLaunch::Restored);
+    assert_eq!(session.opened, Opened::Loaded);
+    assert_ne!(session.store.read(Clone::clone), SessionFile::default());
+    assert_eq!(fs::read(file("session.json")).expect("in place"), original);
+    assert!(!file("session.json.bad").exists());
+    let marker = session.marker.expect("this launch's marker");
+    assert_eq!(fs::read(file(MARKER)).expect("marker"), b"restoring\n");
+    marker.finish().expect("finish");
+    assert!(!file(MARKER).exists());
+}
