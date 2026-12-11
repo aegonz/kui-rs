@@ -714,7 +714,12 @@ impl Look {
     /// Scrollbar geometry metrics for the held feel, read in `rd`'s lane: a
     /// feel switch that changes them re-runs that lane for scope looks, or
     /// resolves directly with zero cell reads for [`Self::sealed`] looks.
-    #[inline]
+    ///
+    /// Always inlined: with the scroll grips' Props as another caller, the
+    /// compiler moved the Props copy out of line, which costs the bar's
+    /// Props about 40 instructions a call (table/arrow +0.7 %, traced).
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     #[must_use]
     pub fn scroll_metrics<L: Lane>(self, rd: &Rd<'_, L>) -> ScrollMetrics {
         match self.source {

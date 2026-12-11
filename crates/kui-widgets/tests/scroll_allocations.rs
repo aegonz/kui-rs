@@ -500,7 +500,8 @@ fn scroll_frame_with_scrollbar_is_two_row_writes() {
     assert!(rig.delta.segments().is_empty());
     assert_eq!(rig.delta.rows().len(), 2);
 
-    // Warm viewport resize with scrollbar: 0 allocs, 1 Paint (ScrollBar only), 2 Props.
+    // Warm viewport resize with scrollbar: 0 allocs, 1 Paint (ScrollBar only), 3 Props
+    // (the port, the bar, and the bar's grip slot, which reads the extent).
     let (allocs, v_resize) = allocations(|| {
         rig.phases
             .lease()
@@ -508,7 +509,7 @@ fn scroll_frame_with_scrollbar_is_two_row_writes() {
         rig.frame(false)
     });
     assert_eq!(allocs, 0, "warm viewport resize with scrollbar allocated");
-    assert_eq!(v_resize.lane(PROPS), 2);
+    assert_eq!(v_resize.lane(PROPS), 3);
     assert_eq!(rig.delta.rows().len(), 2);
 
     assert_eq!(rig.phases.paint_stats().over_reserve, 0);

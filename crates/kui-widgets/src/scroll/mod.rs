@@ -2,7 +2,8 @@
 //! `child_row` seam (`R5-3`) and `kui-render`'s `RowKind::Scroll` transform
 //! (`F-310`), with a true foreground scrollbar (`W2a-sb`).
 //!
-//! [`crate::Ui::scroll`] mounts up to three nodes sharing one [`ScrollState`]:
+//! [`crate::Ui::scroll`] mounts up to three nodes (and the bar's grips)
+//! sharing one model ([`ScrollModel`]; [`ScrollState`] for a plain scroll):
 //! - **`ScrollFrame`** ([`ScrollFrameBody`]): non-root segment holding
 //!   `POINTER | SCROLLS_X/Y`. Paints the optional [`Elevation`] chassis,
 //!   handles [`kui_core::input::Event::Wheel`], and insets its port (and bar)
@@ -19,9 +20,14 @@
 //!   last under fixed key `1` only when [`Scroll::scrollbar`] is `true`. Its
 //!   tracks draw on its `origin_row` and its thumbs draw in `cx.group(row_k)`
 //!   on top of opaque content without scrolling or being clipped by the port.
+//! - **The grips** ([`ScrollGripSlotBody`], [`ScrollGripBody`]): under the bar,
+//!   one `POINTER` strip per scrolling axis along its track, which drags the
+//!   thumb through [`ScrollAt::set_fraction`]. A grip takes presses only
+//!   while its bar shows; otherwise the content under the strip takes them.
 //!
-//! Because [`ScrollBarBody::paint`] reads [`ScrollExtent`] and
-//! [`crate::feel::ScrollMetrics`] only (never `stored_offset`), a steady
+//! Because [`ScrollBarBody::paint`] reads [`ScrollModel::bar_extent`] and
+//! [`crate::feel::ScrollMetrics`] only (never the position), and the grips
+//! read no position either, a steady
 //! scroll frame with a visible scrollbar runs **`0` Build, `0` Measure, `0`
 //! Place, `0` Paint, `2` Props (`ScrollPort` + `ScrollBar`), `0` record bytes, `2`
 //! `RowWrite`s (on a single-axis scroll, including under [`ScrollAxes::Both`]),
@@ -29,11 +35,13 @@
 
 mod bar;
 mod frame;
+mod grip;
 mod port;
 
 use kui_core::cells::Local;
-use kui_core::layout::Size;
-use kui_core::phase::{Lease, Lens, Marks, State, StateCx, StateId, Untracked};
+use kui_core::layout::{Axis, Size};
+use kui_core::phase::lane::Lane;
+use kui_core::phase::{Lease, Lens, Marks, Rd, State, StateCx, StateId, Untracked};
 
 use crate::feel::{Recipe, ScrollMetrics};
 use crate::non_negative;
@@ -41,10 +49,12 @@ use crate::surface::Elevation;
 
 pub use bar::ScrollBarBody;
 pub use frame::ScrollFrameBody;
+pub use grip::{ScrollGripBody, ScrollGripSlotBody};
 pub use port::ScrollPortBody;
 
 pub(crate) use bar::ScrollBar;
 pub(crate) use frame::ScrollFrame;
+pub(crate) use grip::ScrollGrip;
 pub(crate) use port::ScrollPort;
 
 /// The content and viewport dimensions last placed by a [`Scroll`] container's
@@ -58,29 +68,147 @@ pub struct ScrollExtent {
     pub viewport: Size,
 }
 
-/// Address of a [`ScrollState`] inside a window state [`Self::S`]: either a
+/// How a [`ScrollModel`]'s reads see its cells: tracked through a phase's
+/// [`Rd`] (the read is the reader's input), or as they stand through a
+/// [`Lease`] (a handler's, or code outside the phases).
+///
+/// One read path serves both, so a handler hit-tests the thumb with the
+/// arithmetic the frame draws it with. It reads [`Local`]s only: a model
+/// keeps everything [`ScrollModel::shown`] and [`ScrollModel::bar_extent`]
+/// depend on in `Local`s (a virtual list's pitch, gap and base too, not in
+/// an `Untracked` book), since a change to any of them must re-run the
+/// port's and the bar's `Props`.
+pub trait ScrollReads {
+    /// `cell`'s value.
+    fn local<'c, T>(&self, cell: &'c Local<T>) -> &'c T;
+}
+
+impl<L: Lane> ScrollReads for Rd<'_, L> {
+    #[inline]
+    fn local<'c, T>(&self, cell: &'c Local<T>) -> &'c T {
+        Rd::local(self, cell)
+    }
+}
+
+impl ScrollReads for Lease<'_> {
+    #[inline]
+    fn local<'c, T>(&self, cell: &'c Local<T>) -> &'c T {
+        cell.get(self)
+    }
+}
+
+/// What a scroll shows: [`ScrollModel::shown`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Shown {
+    /// The `[x, y]` translation of the port's content, negated, in logical
+    /// points: `0.0` on an axis that does not scroll. The port snaps it on
+    /// [`Self::scale`]. For [`ScrollState`] it is the stored offset clamped
+    /// to the placed extent; a virtual list's is its offset from the rows
+    /// it has placed (their base).
+    pub offset: [f32; 2],
+    /// Where each thumb sits on its travel: `0.0` at the start, `1.0` at
+    /// the end; `0.0` on an axis with nothing to scroll.
+    pub fraction: [f32; 2],
+    /// Device pixels per point the port was placed at (`0.0` before the
+    /// first place).
+    pub scale: f32,
+    /// The port's size as placed (zero before the first place).
+    pub viewport: Size,
+}
+
+/// Where a scroll is and what it shows: the state a [`Scroll`] container's
+/// port, frame and bar read and write, through [`ScrollAt`].
+///
+/// [`ScrollState`] is the model of a plain scroll (an offset in points). A
+/// virtual list keeps its position as a row and an offset within it, and
+/// implements the same trait, so the port, the wheel and the bar serve
+/// both. Calls are monomorphised: no frame pays for a `dyn`.
+///
+/// The reads come in two parts so a scroll repaints nothing: the bar's
+/// `Paint` reads only [`Self::bar_extent`], and the position
+/// ([`Self::shown`]) is read in `Props`.
+pub trait ScrollModel: Send + 'static {
+    /// The extent the scrollbar sizes its tracks and thumbs on: the port's
+    /// placed extent for [`ScrollState`]; a virtual list's whole length,
+    /// not the rows it has placed.
+    fn bar_extent<R: ScrollReads>(&self, r: &R) -> ScrollExtent;
+
+    /// What the port draws and where the thumbs sit, along `axes`.
+    fn shown<R: ScrollReads>(&self, r: &R, axes: ScrollAxes) -> Shown;
+
+    /// The port's `Place` publishes what it placed. A model may apply work
+    /// that waited for a viewport here (a pending reveal); it marks only
+    /// what changed.
+    fn place(&mut self, marks: &mut Marks, placed: Placed);
+
+    /// Move the offset by `d` points along `axes` (positive toward the
+    /// end), from the offset drawn, clamped to the placed extent. Returns
+    /// the move made: `[0.0, 0.0]` at an end, so the wheel goes on to the
+    /// page. A component that is not finite moves nothing.
+    fn scroll_by(&mut self, marks: &mut Marks, axes: ScrollAxes, d: [f32; 2]) -> [f32; 2];
+
+    /// Move `axis` ([`Axis::Row`] is x, [`Axis::Column`] is y) to the
+    /// fraction `f` of its range: `0.0` at the start, `1.0` at the end,
+    /// clamped. The thumb drag calls it. A fraction that is not finite
+    /// moves nothing.
+    fn set_fraction(&mut self, marks: &mut Marks, axis: Axis, f: f64);
+}
+
+/// Address of a scroll's model inside a window state [`Self::S`]: either a
 /// standalone [`StateId<ScrollState>`] or a projection into a parent state
 /// (such as a table state's nested scroll).
 ///
-/// Implementing `ScrollAt` lets a container embed [`ScrollState`] directly
-/// inside its own state struct so ingest applies, reducers, and handlers reach
-/// both the container's state and its scroll in one `Lease::update`.
+/// Implementing `ScrollAt` lets a container embed its model directly inside
+/// its own state struct so ingest applies, reducers, and handlers reach both
+/// the container's state and its scroll in one `Lease::update`.
 pub trait ScrollAt: Copy + PartialEq + Send + 'static {
-    /// The window state that owns the [`ScrollState`].
+    /// The window state that owns the model.
     type S: State;
+
+    /// The model: [`ScrollState`] for a plain scroll.
+    type Model: ScrollModel;
 
     /// Handle of the owning window state.
     fn state(self) -> StateId<Self::S>;
 
-    /// Borrow the [`ScrollState`] from `state`.
-    fn get(self, state: &Self::S) -> &ScrollState;
+    /// Borrow the model from `state`.
+    fn get(self, state: &Self::S) -> &Self::Model;
 
-    /// Mutably borrow the [`ScrollState`] from `state`.
-    fn get_mut(self, state: &mut Self::S) -> &mut ScrollState;
+    /// Mutably borrow the model from `state`.
+    fn get_mut(self, state: &mut Self::S) -> &mut Self::Model;
+
+    /// The move the wheel (and later the keys) makes: by default the
+    /// model's [`ScrollModel::scroll_by`]. A container whose scroll moves
+    /// other state beside the model (a table that re-keys its slots)
+    /// overrides it, since it reaches the whole root state.
+    fn scroll_by(
+        self,
+        root: &mut Self::S,
+        marks: &mut Marks,
+        axes: ScrollAxes,
+        d: [f32; 2],
+    ) -> [f32; 2] {
+        self.get_mut(root).scroll_by(marks, axes, d)
+    }
+
+    /// The thumb drag's move: by default the model's
+    /// [`ScrollModel::set_fraction`]; overridden as [`Self::scroll_by`] is.
+    fn set_fraction(self, root: &mut Self::S, marks: &mut Marks, axis: Axis, f: f64) {
+        self.get_mut(root).set_fraction(marks, axis, f);
+    }
+
+    /// What the port's `Place` publishes: by default the model's
+    /// [`ScrollModel::place`]; overridden as [`Self::scroll_by`] is (a
+    /// viewport change, or a reveal that waited for one, may move state
+    /// beside the model).
+    fn place(self, root: &mut Self::S, marks: &mut Marks, placed: Placed) {
+        self.get_mut(root).place(marks, placed);
+    }
 }
 
 impl ScrollAt for StateId<ScrollState> {
     type S = ScrollState;
+    type Model = ScrollState;
 
     #[inline]
     fn state(self) -> StateId<Self::S> {
@@ -100,6 +228,7 @@ impl ScrollAt for StateId<ScrollState> {
 
 impl<S: State> ScrollAt for Lens<S, ScrollState> {
     type S = S;
+    type Model = ScrollState;
 
     #[inline]
     fn state(self) -> StateId<Self::S> {
@@ -117,21 +246,24 @@ impl<S: State> ScrollAt for Lens<S, ScrollState> {
     }
 }
 
-/// What `ScrollPort`'s `Place` publishes into [`ScrollState`]: the
-/// [`ScrollExtent`], the scale (device pixels per point) it was placed at
-/// (which `ScrollPort`'s `Props` snaps the scroll translation on), and the
-/// active [`ScrollAxes`] (for clamping [`ScrollState::at_start`]).
+/// What `ScrollPort`'s `Place` publishes into its [`ScrollModel`]: the
+/// extent, the scale and the active axes.
 ///
-/// The scale rides in the cell `Props` already reads, so it is a tracked
+/// The scale (device pixels per point) is the one `ScrollPort`'s `Props`
+/// snaps the scroll translation on; the axes clamp
+/// [`ScrollState::at_start`]. The scale rides in the cell `Props` already reads, so it is a tracked
 /// input of the snap: a scale-only change (a window moved between a 2x and
 /// a 1x display at the same logical size) re-runs every node's `Place`, and
 /// this write then re-runs the snap. A steady or scrolling frame pays
 /// nothing for it (no extra read, and `Place` does not run).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub(crate) struct Placed {
-    pub(crate) extent: ScrollExtent,
-    pub(crate) scale: f32,
-    pub(crate) axes: ScrollAxes,
+pub struct Placed {
+    /// The content and viewport sizes.
+    pub extent: ScrollExtent,
+    /// Device pixels per point (`0.0` before the first place).
+    pub scale: f32,
+    /// The axes the port scrolls.
+    pub axes: ScrollAxes,
 }
 
 kui_core::state! {
@@ -389,7 +521,7 @@ impl ScrollState {
     /// offset until the next wheel input or [`Self::set_offset`]. Use
     /// [`Self::shown_offset`] for the clamped offset currently drawn.
     #[must_use]
-    pub fn get_offset<A: ScrollAt>(lease: &Lease<'_>, state: A) -> [f32; 2] {
+    pub fn get_offset<A: ScrollAt<Model = Self>>(lease: &Lease<'_>, state: A) -> [f32; 2] {
         lease
             .state(state.state())
             .map_or([0.0, 0.0], |root| *state.get(root).stored_offset.get(lease))
@@ -398,7 +530,7 @@ impl ScrollState {
     /// Read the last placed [`ScrollExtent`] (content and viewport sizes in
     /// logical points) through `lease`.
     #[must_use]
-    pub fn extent<A: ScrollAt>(lease: &Lease<'_>, state: A) -> ScrollExtent {
+    pub fn extent<A: ScrollAt<Model = Self>>(lease: &Lease<'_>, state: A) -> ScrollExtent {
         lease
             .state(state.state())
             .map_or(ScrollExtent::default(), |root| {
@@ -409,7 +541,11 @@ impl ScrollState {
     /// Read the clamped `[x, y]` logical scroll offset currently drawn for
     /// `axes`, clamping [`Self::get_offset`] to [`Self::extent`].
     #[must_use]
-    pub fn shown_offset<A: ScrollAt>(lease: &Lease<'_>, state: A, axes: ScrollAxes) -> [f32; 2] {
+    pub fn shown_offset<A: ScrollAt<Model = Self>>(
+        lease: &Lease<'_>,
+        state: A,
+        axes: ScrollAxes,
+    ) -> [f32; 2] {
         let raw = Self::get_offset(lease, state);
         let max = max_offset(Self::extent(lease, state), axes);
         clamp_offset(raw, max, axes)
@@ -421,7 +557,7 @@ impl ScrollState {
     ///
     /// Like [`Self::set_offset_in`], it cancels a pending reveal, even when
     /// the offset is unchanged.
-    pub fn set_offset<A: ScrollAt>(lease: &mut Lease<'_>, state: A, x: f32, y: f32) {
+    pub fn set_offset<A: ScrollAt<Model = Self>>(lease: &mut Lease<'_>, state: A, x: f32, y: f32) {
         let next = [sanitize_offset(x), sanitize_offset(y)];
         let cur = Self::get_offset(lease, state);
         let pending = lease
@@ -431,6 +567,90 @@ impl ScrollState {
             lease.update(state.state(), |root, marks| {
                 state.get_mut(root).set_offset_in(marks, next[0], next[1]);
             });
+        }
+    }
+}
+
+// Both reads are always inlined: the port's and the bar's Props each use part
+// of what `shown` returns, and an out-of-line call that builds all of it costs
+// each of them about 40 instructions (table/arrow +1.4 %, traced).
+impl ScrollModel for ScrollState {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn bar_extent<R: ScrollReads>(&self, r: &R) -> ScrollExtent {
+        r.local(&self.placed).extent
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn shown<R: ScrollReads>(&self, r: &R, axes: ScrollAxes) -> Shown {
+        let Placed { extent, scale, .. } = *r.local(&self.placed);
+        let raw = *r.local(&self.stored_offset);
+        let max = max_offset(extent, axes);
+        let offset = clamp_offset(raw, max, axes);
+        let along = |i: usize| {
+            if max[i] > 0.0 {
+                (offset[i] / max[i]).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        Shown {
+            offset,
+            fraction: [along(0), along(1)],
+            scale,
+            viewport: extent.viewport,
+        }
+    }
+
+    fn place(&mut self, marks: &mut Marks, placed: Placed) {
+        self.placed.set(marks, placed);
+        if placed.extent.viewport.height > 0.0
+            && let Some((span, margin)) = self.pending_reveal.get_mut().take()
+        {
+            self.reveal_y(marks, span, margin);
+        }
+        // After a reveal too: one that needs no scroll writes no offset, and
+        // a state made at a non-zero offset still has its start-up flags. It
+        // marks only on a crossing.
+        self.sync_at_start(marks);
+    }
+
+    fn scroll_by(&mut self, marks: &mut Marks, axes: ScrollAxes, d: [f32; 2]) -> [f32; 2] {
+        let extent = self.placed.current().extent;
+        let max = max_offset(extent, axes);
+        let cur = *self.stored_offset.current();
+        let from = clamp_offset(cur, max, axes);
+        let step = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let next = clamp_offset([from[0] + step(d[0]), from[1] + step(d[1])], max, axes);
+        // A stored offset past the end is pulled back even when the drawn
+        // offset does not move.
+        if next != cur {
+            self.set_offset_in(marks, next[0], next[1]);
+        }
+        [next[0] - from[0], next[1] - from[1]]
+    }
+
+    fn set_fraction(&mut self, marks: &mut Marks, axis: Axis, f: f64) {
+        if !f.is_finite() {
+            return;
+        }
+        let placed = *self.placed.current();
+        let max = max_offset(placed.extent, placed.axes);
+        let i = match axis {
+            Axis::Row => 0,
+            Axis::Column => 1,
+        };
+        // Nothing to scroll on that axis (or nothing placed yet): no move,
+        // so a stored start-up offset survives.
+        if max[i] <= 0.0 {
+            return;
+        }
+        let cur = *self.stored_offset.current();
+        let mut next = cur;
+        next[i] = (f.clamp(0.0, 1.0) * f64::from(max[i])) as f32;
+        if next != cur {
+            self.set_offset_in(marks, next[0], next[1]);
         }
     }
 }
@@ -567,6 +787,27 @@ impl<A: ScrollAt> Scroll<A> {
             state: self.state,
             axes: self.axes,
         }
+    }
+
+    /// The grips under the bar: one per scrolling axis, vertical first.
+    pub(crate) fn grip_props(&self) -> [Option<ScrollGrip<A>>; 2] {
+        let grip = |axis| ScrollGrip {
+            state: self.state,
+            axes: self.axes,
+            axis,
+        };
+        [
+            if self.axes.scrolls_y() {
+                Some(grip(BarAxis::Vertical))
+            } else {
+                None
+            },
+            if self.axes.scrolls_x() {
+                Some(grip(BarAxis::Horizontal))
+            } else {
+                None
+            },
+        ]
     }
 }
 

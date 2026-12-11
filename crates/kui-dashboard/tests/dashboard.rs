@@ -344,18 +344,19 @@ fn an_add_or_a_remove_builds_the_grid_once_and_hits_the_other_tiles() {
     let spans = [1, 2].map(|bp| DashState::rect_at(&lease, window.state, id(9), bp).map(|r| r.w));
     assert_eq!(spans, [Some(3), Some(1)]);
     let step = window.frame();
-    // The new tile is 8 nodes, its content in a scroll (frame, port and
-    // bar): 10 Builds with the grid and the second frame Build, 10
-    // Measures with them, 9 Places, 4 Paints (the tile frame and its
-    // scroll's three segments), and each node's first Props. And the page:
-    // the port's Measure, whose run hits the grid, its Place and Props,
-    // and the bar's Paint and Props. The placements: 9 tiles, the frame's
-    // 4 children, the tile scroll's port, bar and content, and the page's
-    // grid.
-    assert_eq!(lanes(step), [10, 11, 10, 5, 10], "{step:?}");
+    // The new tile is 10 nodes, its content in a scroll (frame, port, bar,
+    // and the bar's grip slot and grip): 12 Builds with the grid and the
+    // second frame Build, 12 Measures with them, 11 Places, 4 Paints (the
+    // tile frame and its scroll's three segments), and each node's first
+    // Props. And the page: the port's Measure, whose run hits the grid, its
+    // Place and Props, the bar's Paint and Props, and its grip slot's Props
+    // (the extent moved). The placements: 9 tiles, the frame's 4 children,
+    // the tile scroll's port, bar, content, grip slot and grip, and the
+    // page's grid.
+    assert_eq!(lanes(step), [12, 13, 12, 5, 13], "{step:?}");
     assert_eq!(
         (step.layout_hits(), step.placements()),
-        (9, 17),
+        (9, 19),
         "the other tiles and the grid hit: {step:?}"
     );
     let scroll = DashState::scroll_state(&window.phases.lease(), window.state, id(9))
@@ -366,7 +367,7 @@ fn an_add_or_a_remove_builds_the_grid_once_and_hits_the_other_tiles() {
     window.remove(9).expect("there");
     let step = window.frame();
     // The grid's Build, Measure and Place, and the page's lanes as above.
-    assert_eq!(lanes(step), [1, 2, 2, 1, 2], "{step:?}");
+    assert_eq!(lanes(step), [1, 2, 2, 1, 3], "{step:?}");
     assert_eq!(
         (step.layout_hits(), step.placements()),
         (9, 9),

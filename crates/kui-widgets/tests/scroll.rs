@@ -4,6 +4,7 @@
 //! tests for `W2a` (`Scroll`, `ScrollState`, `ScrollAxes`, `Ui::scroll`).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -11,11 +12,11 @@ use kui_core::cells::Local;
 use kui_core::input::{
     Button as Pointer, CursorIcon, Input, Modifiers, Pending, Point, Stamp, WheelPhase,
 };
-use kui_core::layout::{Constraints, EdgeInsets, Size, SizedBox};
+use kui_core::layout::{Axis, Constraints, EdgeInsets, Size, SizedBox};
 use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
-    Action, ActionCx, BUILD, Body, BuildCx, Config, Frame, MEASURE, MeasureCx, PAINT, PLACE, PROPS,
-    PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId, TextConfig, lane,
+    Action, ActionCx, BUILD, Body, BuildCx, Config, Frame, MEASURE, Marks, MeasureCx, PAINT, PLACE,
+    PROPS, PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId, TextConfig, lane,
 };
 use kui_core::slots::At;
 use kui_core::visits::Visits;
@@ -29,8 +30,9 @@ use kui_widgets::feel::{Recipe, ScrollMetrics};
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
     Button, ButtonBody, Component, Elevation, Feel, FeelId, Finish, Label, Palette, PaletteId,
-    Part, Scheme, SchemeId, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody,
-    ScrollPortBody, ScrollState, Theme, Themes, Toggle, ToggleBody, Token, Ui, Widget,
+    Part, Placed, Root, Scheme, SchemeId, ScrollAt, ScrollAxes, ScrollBarBody, ScrollExtent,
+    ScrollFrameBody, ScrollGripBody, ScrollGripSlotBody, ScrollModel, ScrollPortBody, ScrollReads,
+    ScrollState, Shown, Theme, Themes, Toggle, ToggleBody, Token, Ui, Widget,
 };
 
 const THEME: Theme = kui_widgets::probe::THEME;
@@ -2223,7 +2225,11 @@ fn thumb_follows_content_alone() {
         1,
         "only ScrollBar paints on content resize: {v:?}"
     );
-    assert_eq!(v.lane(PROPS), 2, "ScrollPort + ScrollBar update Props");
+    assert_eq!(
+        v.lane(PROPS),
+        3,
+        "ScrollPort + ScrollBar update Props, and the grip's slot re-reads the extent"
+    );
     assert_eq!(delta.segments().len(), 1);
     assert_eq!(delta.segments()[0].id.index(), bar_node.index());
     assert!(
@@ -2283,6 +2289,7 @@ struct StripHitScreen {
     scroll: StateId<ScrollState>,
     clicks: StateId<ListClickState>,
     style: StyleId,
+    rows: u32,
 }
 
 impl Component for StripHitScreen {
@@ -2293,7 +2300,7 @@ impl Component for StripHitScreen {
             .show(|ui| {
                 ui.scroll(scroll).scrollbar(true).show(|ui| {
                     ui.column().show(|ui| {
-                        for row in 0..12_u32 {
+                        for row in 0..self.rows {
                             ui.keyed(u64::from(row), |ui| {
                                 ui.sized(SizedBox::fixed(Size::new(220.0, 35.0)))
                                     .show(|ui| {
@@ -2311,9 +2318,11 @@ impl Component for StripHitScreen {
     }
 }
 
-/// Positive control: a foreground bar sibling WITH `NodeFlags::POINTER` steals
-/// clicks over the strip, proving `ScrollBar`'s lack of `POINTER` is what keeps
-/// content underneath clickable.
+/// Control for the hit rule the grips rely on: a foreground sibling WITH
+/// `NodeFlags::POINTER` takes the clicks over its rect from the content under
+/// it, and one without passes them through. So `ScrollBar` (the port's size)
+/// carries none, and a grip's slot moves its `POINTER` grip out of reach
+/// while its bar does not show.
 struct ClickTargetBody(StateId<ListClickState>);
 
 impl Body for ClickTargetBody {
@@ -2402,8 +2411,16 @@ impl Body for PointerBarControlRoot {
     }
 }
 
-#[test]
-fn wheel_over_the_strip_scrolls_and_content_under_strip_is_clickable() {
+/// The strip screen with `rows` rows of 35 points in a 220 by 140 port,
+/// after its first (FULL) frame.
+fn mount_strip(
+    rows: u32,
+) -> (
+    Phases,
+    StateId<ScrollState>,
+    StateId<ListClickState>,
+    RowMirror,
+) {
     let (cfg, style) = text_config();
     let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
     unrooted.set_viewport(240, 180, 1.0);
@@ -2422,12 +2439,26 @@ fn wheel_over_the_strip_scrolls_and_content_under_strip_is_clickable() {
         scroll: scroll_st,
         clicks: click_st,
         style,
+        rows,
     }));
     let mut delta = FrameDelta::with_capacity(CAP);
-    let mut pending = Pending::new();
-    let mut rows = RowMirror::default();
+    let mut mirror = RowMirror::default();
     step_frame(&mut phases, &mut delta, true);
-    rows.apply(&delta);
+    mirror.apply(&delta);
+    (phases, scroll_st, click_st, mirror)
+}
+
+fn clicks_of(phases: &mut Phases, st: StateId<ListClickState>) -> (Option<u32>, u32) {
+    let lease = phases.lease();
+    let m = lease.state(st).unwrap();
+    (*m.last_clicked.get(&lease), *m.total_clicks.get(&lease))
+}
+
+#[test]
+fn wheel_over_the_strip_scrolls_and_the_strip_takes_presses_only_while_its_bar_shows() {
+    let (mut phases, scroll_st, click_st, mut rows) = mount_strip(12);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
 
     let bar_node = nodes_of::<ScrollBarBody>(&phases)[0];
     let bar_row_y = phases
@@ -2439,13 +2470,20 @@ fn wheel_over_the_strip_scrolls_and_content_under_strip_is_clickable() {
         .unwrap();
     let buttons = nodes_of::<ButtonBody<Action<ListClickState, u32, ()>>>(&phases);
     assert_eq!(buttons.len(), 12);
+    let grips = nodes_of::<ScrollGripBody>(&phases);
+    assert_eq!(grips.len(), 1, "one grip on a vertical scroll");
+    assert_eq!(nodes_of::<ScrollGripSlotBody>(&phases).len(), 1);
 
     // Point squarely inside the vertical scrollbar thumb strip:
-    // track x = [220 - 2 - 6, 220 - 2] = [212, 218], thumb y = [2, 2 + 45.33].
+    // track x = [220 - 2 - 6, 220 - 2] = [212, 218], thumb y = [2, 2 + 45.33];
+    // the grip's strip is the track and its insets, x = [210, 220).
     let strip_pt = Point::new(215.0, 18.0);
+    // Beside the strip, over the same row.
+    let beside_pt = Point::new(205.0, 18.0);
 
-    // 1. Click directly over the scrollbar strip hits row 0's button underneath!
-    assert_eq!(phases.hit(strip_pt), Some(buttons[0]));
+    // 1. While the bar shows, a press on the strip is the grip's: no row
+    //    under it hears it. Beside the strip, the row does.
+    assert_eq!(phases.hit(strip_pt), Some(grips[0]));
     send_inputs(
         &mut phases,
         &mut pending,
@@ -2453,17 +2491,28 @@ fn wheel_over_the_strip_scrolls_and_content_under_strip_is_clickable() {
         &[move_to(strip_pt), down(strip_pt), up(strip_pt)],
     );
     rows.apply(&delta);
-    {
-        let lease = phases.lease();
-        assert_eq!(
-            *lease.state(click_st).unwrap().last_clicked.get(&lease),
-            Some(0)
-        );
-        assert_eq!(*lease.state(click_st).unwrap().total_clicks.get(&lease), 1);
-    }
+    assert_eq!(clicks_of(&mut phases, click_st), (None, 0));
+    assert_eq!(
+        ScrollState::get_offset(&phases.lease(), scroll_st),
+        [0.0, 0.0],
+        "a press and release on the thumb with no move scrolls nothing"
+    );
+    assert_eq!(
+        phases.hit(beside_pt),
+        Some(buttons[0]),
+        "beside the strip, the row takes the press"
+    );
+    send_inputs(&mut phases, &mut pending, &mut delta, &click(beside_pt));
+    rows.apply(&delta);
+    assert_eq!(clicks_of(&mut phases, click_st), (Some(0), 1));
 
     // 2. Wheel directly over the scrollbar strip scrolls ScrollFrame and moves
-    //    both ScrollPort and ScrollBar thumb in Props only (2 RowWrites)!
+    //    both ScrollPort and ScrollBar thumb in Props only (2 RowWrites): the
+    //    grip passes the wheel up, and its slot reads no position. (The move
+    //    onto the strip is a frame of its own: the row beside it loses its
+    //    hover there and repaints.)
+    send_inputs(&mut phases, &mut pending, &mut delta, &[move_to(strip_pt)]);
+    rows.apply(&delta);
     let (v, shown) = send_inputs(
         &mut phases,
         &mut pending,
@@ -2484,20 +2533,34 @@ fn wheel_over_the_strip_scrolls_and_content_under_strip_is_clickable() {
         "thumb row must translate down after wheel over strip"
     );
 
-    // Clicking the same strip point now hits row 2 (content y = 70..105 -> vp y = 0..35).
-    assert_eq!(phases.hit(strip_pt), Some(buttons[2]));
-    send_inputs(&mut phases, &mut pending, &mut delta, &click(strip_pt));
-    {
-        let lease = phases.lease();
-        assert_eq!(
-            *lease.state(click_st).unwrap().last_clicked.get(&lease),
-            Some(2)
-        );
-        assert_eq!(*lease.state(click_st).unwrap().total_clicks.get(&lease), 2);
-    }
+    // Beside the strip now hits row 2 (content y = 70..105 -> vp y = 0..35).
+    assert_eq!(phases.hit(beside_pt), Some(buttons[2]));
+    send_inputs(&mut phases, &mut pending, &mut delta, &click(beside_pt));
+    assert_eq!(clicks_of(&mut phases, click_st), (Some(2), 2));
 
-    // 3. Positive control: giving the foreground bar `NodeFlags::POINTER` makes
-    //    `phases.hit(strip_pt)` land on the bar instead of the target underneath.
+    // 3. With nothing to scroll (3 rows, 105 < 140) no bar shows: the slot
+    //    keeps its grip out of reach, and the row under the strip takes the
+    //    press.
+    let (mut short, _, short_clicks, _) = mount_strip(3);
+    let short_buttons = nodes_of::<ButtonBody<Action<ListClickState, u32, ()>>>(&short);
+    assert_eq!(nodes_of::<ScrollGripBody>(&short).len(), 1);
+    assert_eq!(
+        short.hit(strip_pt),
+        Some(short_buttons[0]),
+        "with no bar shown, the row under the strip takes the press"
+    );
+    let mut short_delta = FrameDelta::with_capacity(CAP);
+    let mut short_pending = Pending::new();
+    send_inputs(
+        &mut short,
+        &mut short_pending,
+        &mut short_delta,
+        &[move_to(strip_pt), down(strip_pt), up(strip_pt)],
+    );
+    assert_eq!(clicks_of(&mut short, short_clicks), (Some(0), 1));
+
+    // 4. Control: a foreground sibling with `NodeFlags::POINTER` takes the
+    //    hit over content; one without passes it through.
     assert_pointer_bar_blocks_strip_click(strip_pt);
 }
 
@@ -2655,20 +2718,38 @@ fn scrollbar_toggle_mounts_and_unmounts_the_bar() {
 #[derive(PartialEq)]
 struct BothBarScreen {
     scroll: StateId<ScrollState>,
+    port: Size,
+    content: Size,
 }
 
 impl Component for BothBarScreen {
     fn view(&self, ui: &mut Ui<'_>) {
-        ui.sized(SizedBox::fixed(Size::new(200.0, 200.0)))
-            .show(|ui| {
-                ui.scroll(self.scroll).both().scrollbar(true).show(|ui| {
-                    ui.add(kui_widgets::Spacer::fixed(Size::new(600.0, 600.0)));
-                });
+        let content = self.content;
+        ui.sized(SizedBox::fixed(self.port)).show(|ui| {
+            ui.scroll(self.scroll).both().scrollbar(true).show(|ui| {
+                ui.add(kui_widgets::Spacer::fixed(content));
             });
+        });
     }
 }
 
 fn mount_both_bar(offset_x: f32, offset_y: f32) -> (Phases, StateId<ScrollState>, RowMirror) {
+    mount_both_bar_over(
+        Size::new(200.0, 200.0),
+        Size::new(600.0, 600.0),
+        offset_x,
+        offset_y,
+    )
+}
+
+/// A both-axes scroll with a bar, `port` big over `content`, after its first
+/// (FULL) frame.
+fn mount_both_bar_over(
+    port: Size,
+    content: Size,
+    offset_x: f32,
+    offset_y: f32,
+) -> (Phases, StateId<ScrollState>, RowMirror) {
     let (cfg, _) = text_config();
     let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
     unrooted.set_viewport(240, 240, 1.0);
@@ -2678,7 +2759,11 @@ fn mount_both_bar(offset_x: f32, offset_y: f32) -> (Phases, StateId<ScrollState>
         let scroll = lease.insert_state(|cx| ScrollState::at(cx, offset_x, offset_y));
         (themes, scroll)
     };
-    let mut phases = unrooted.root(themes.root(BothBarScreen { scroll }));
+    let mut phases = unrooted.root(themes.root(BothBarScreen {
+        scroll,
+        port,
+        content,
+    }));
     let mut delta = FrameDelta::with_capacity(CAP);
     let mut rows = RowMirror::default();
     step_frame(&mut phases, &mut delta, true);
@@ -3274,4 +3359,812 @@ fn placed_scale_reads_the_ports_scale() {
             .update(st, |s, _| placed = s.scroll.placed_scale());
         assert_eq!(placed, scale);
     }
+}
+
+// =============================================================================
+// W5-1: the scroll model seam and the thumb drag
+// =============================================================================
+
+fn cancel() -> Input {
+    Input::Cancel {
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn offset_of(phases: &mut Phases, st: StateId<ScrollState>) -> [f32; 2] {
+    ScrollState::get_offset(&phases.lease(), st)
+}
+
+/// A secondary button's down (`down`) or up at `at`.
+fn secondary(down: bool, at: Point) -> Input {
+    let stamp = Stamp::at(Instant::now());
+    let (button, modifiers) = (Pointer::Secondary, Modifiers::NONE);
+    if down {
+        Input::Down {
+            button,
+            at,
+            modifiers,
+            stamp,
+        }
+    } else {
+        Input::Up {
+            button,
+            at,
+            modifiers,
+            stamp,
+        }
+    }
+}
+
+/// What a gesture-taking ancestor saw bubble to it: primary clicks, drag
+/// starts and long presses.
+type Seen = Arc<[AtomicU32; 3]>;
+
+/// A node over the view that takes gestures, as a container that starts its
+/// own drag from a press (a tile's move, a sortable list) would: it takes
+/// the primary clicks, drag starts and long presses that bubble to it, and
+/// counts them. Its host mounts it `POINTER | GESTURES`.
+struct GestureCatcher {
+    view: Option<Root<BarContentScreen>>,
+    seen: Seen,
+}
+
+impl Body for GestureCatcher {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        if let Some(view) = self.view.take() {
+            let me = cx.node();
+            let spec = MountSpec::new(NodeKind::of(CatalogId::TEST, 27));
+            cx.mount(Some(me), At::End, spec, view)
+                .expect("mount the view");
+        }
+    }
+
+    fn event(
+        &mut self,
+        _cx: &mut kui_core::phase::EventCx<'_>,
+        event: &kui_core::input::Event<'_>,
+    ) -> kui_core::input::Handled {
+        use kui_core::input::Event;
+        let at = match *event {
+            Event::Click {
+                button: Pointer::Primary,
+                ..
+            } => 0,
+            Event::DragStart {
+                button: Pointer::Primary,
+                ..
+            } => 1,
+            Event::LongPress {
+                button: Pointer::Primary,
+                ..
+            } => 2,
+            _ => return kui_core::input::Handled::No,
+        };
+        self.seen[at].fetch_add(1, Ordering::Relaxed);
+        kui_core::input::Handled::Yes
+    }
+}
+
+/// The window's root: mounts its [`GestureCatcher`] `POINTER | GESTURES`.
+struct CatcherHost(Option<GestureCatcher>);
+
+impl Body for CatcherHost {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        if let Some(catcher) = self.0.take() {
+            let me = cx.node();
+            let spec = MountSpec {
+                flags: NodeFlags::POINTER | NodeFlags::GESTURES,
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 26))
+            };
+            cx.mount(Some(me), At::End, spec, catcher)
+                .expect("mount the catcher");
+        }
+    }
+}
+
+/// [`BarContentScreen`] (a 220 by 140 port over 560 points, its bar shown)
+/// under a [`GestureCatcher`], after its first (FULL) frame.
+fn mount_bar_under_a_catcher() -> (Phases, StateId<ScrollState>, Seen) {
+    let (cfg, _) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(320, 220, 1.0);
+    let (themes, scroll, model) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let scroll = lease.insert_state(ScrollState::new);
+        let model = lease.insert_state(|cx| BarContentModel {
+            content_h: cx.local(560.0),
+            scrollbar: cx.local(true),
+        });
+        (themes, scroll, model)
+    };
+    let seen: Seen = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
+    let catcher = GestureCatcher {
+        view: Some(themes.root(BarContentScreen { scroll, model })),
+        seen: Arc::clone(&seen),
+    };
+    let mut phases = unrooted.root(CatcherHost(Some(catcher)));
+    step_frame(&mut phases, &mut FrameDelta::with_capacity(CAP), true);
+    (phases, scroll, seen)
+}
+
+/// A press held at `at` to its long press's deadline, then let go.
+fn long_press(phases: &mut Phases, pending: &mut Pending, delta: &mut FrameDelta, at: Point) {
+    send_inputs(phases, pending, delta, &[move_to(at), down(at)]);
+    let deadline = phases
+        .next_deadline()
+        .expect("a long press is armed: the catcher has GESTURES");
+    phases.dispatch(pending, deadline);
+    step_frame(phases, delta, false);
+    send_inputs(phases, pending, delta, &[up(at)]);
+}
+
+/// The strip's presses are the grip's (council round 1, Opus 3d): while its
+/// bar shows, a click, a drag start or a long press that starts on the
+/// strip, on the thumb or on the track beside it, reaches no ancestor that
+/// takes gestures. Off the strip, each reaches it.
+#[test]
+fn a_press_on_the_strip_reaches_no_gesture_taking_ancestor() {
+    let (mut phases, scroll_st, seen) = mount_bar_under_a_catcher();
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    let grip = nodes_of::<ScrollGripBody>(&phases)[0];
+    let bar = nodes_of::<ScrollBarBody>(&phases)[0];
+    let [bx, by] = window_origin(&phases, bar);
+    let seen_now = || -> [u32; 3] { std::array::from_fn(|i| seen[i].load(Ordering::Relaxed)) };
+    // The probe's strip is x = [212, 220); the thumb y = [2, 36), the track
+    // below it.
+    let content = Point::new(bx + 100.0, by + 50.0);
+    let thumb = Point::new(bx + 215.0, by + 12.0);
+    let track = Point::new(bx + 215.0, by + 100.0);
+    assert_ne!(phases.hit(content), Some(grip));
+    assert_eq!(phases.hit(thumb), Some(grip));
+    assert_eq!(phases.hit(track), Some(grip));
+    let drag = |phases: &mut Phases, pending: &mut Pending, delta: &mut FrameDelta, at: Point| {
+        let past = Point::new(at.x, at.y + 20.0);
+        send_inputs(
+            phases,
+            pending,
+            delta,
+            &[move_to(at), down(at), move_to(past), up(past)],
+        );
+    };
+
+    // The controls, off the strip: each gesture reaches the catcher.
+    long_press(&mut phases, &mut pending, &mut delta, content);
+    assert_eq!(
+        seen_now(),
+        [0, 0, 1],
+        "a long press off the strip reaches the catcher"
+    );
+    send_inputs(&mut phases, &mut pending, &mut delta, &click(content));
+    assert_eq!(
+        seen_now(),
+        [1, 0, 1],
+        "a click off the strip reaches the catcher"
+    );
+    drag(&mut phases, &mut pending, &mut delta, content);
+    assert_eq!(
+        seen_now(),
+        [1, 1, 1],
+        "a drag start off the strip reaches the catcher"
+    );
+
+    // On the strip, the thumb's and the track's: none does.
+    for at in [thumb, track] {
+        long_press(&mut phases, &mut pending, &mut delta, at);
+        assert_eq!(
+            seen_now(),
+            [1, 1, 1],
+            "the strip's long press is the grip's"
+        );
+        send_inputs(&mut phases, &mut pending, &mut delta, &click(at));
+        assert_eq!(seen_now(), [1, 1, 1], "the strip's click is the grip's");
+        drag(&mut phases, &mut pending, &mut delta, at);
+        assert_eq!(
+            seen_now(),
+            [1, 1, 1],
+            "the strip's drag start is the grip's"
+        );
+    }
+    // The thumb's drag moved it: 20 of the travel's 102 points.
+    let [_, y] = offset_of(&mut phases, scroll_st);
+    assert!(
+        (y - 20.0 * 420.0 / 102.0).abs() < 0.01,
+        "the thumb dragged: {y}"
+    );
+}
+
+#[test]
+fn the_thumb_drag_moves_the_offset_by_the_pointers_travel() {
+    // A 220 x 140 port (inside a 4 pt chassis) over 560 points: the track
+    // is 136 long from y = 2, the thumb 136 * 140 / 560 = 34, its travel
+    // 102, and the offset's range 420.
+    let (mut phases, _, _, scroll_st, _, mut rows) = mount_bar_content(560.0, true, 0.0, false);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    let bar_node = nodes_of::<ScrollBarBody>(&phases)[0];
+    let thumb_row = phases
+        .nodes()
+        .node(bar_node)
+        .unwrap()
+        .rows()
+        .get(0)
+        .unwrap();
+    let grip = nodes_of::<ScrollGripBody>(&phases)[0];
+    let [bx, by] = window_origin(&phases, bar_node);
+    let at = |y: f32| Point::new(bx + 215.0, by + y);
+
+    // Down 10 points into the thumb: the grip takes the pointer.
+    assert_eq!(phases.hit(at(12.0)), Some(grip));
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[move_to(at(12.0)), down(at(12.0))],
+    );
+    rows.apply(&delta);
+    assert_eq!(offset_of(&mut phases, scroll_st), [0.0, 0.0]);
+
+    // Half the travel down: half the range, and the thumb under the
+    // pointer; the frame is a scroll frame (Props only, no record).
+    let (v, _) = send_inputs(&mut phases, &mut pending, &mut delta, &[move_to(at(63.0))]);
+    rows.apply(&delta);
+    assert_eq!(
+        offset_of(&mut phases, scroll_st),
+        [0.0, 210.0],
+        "half the travel is half the range"
+    );
+    assert_eq!(
+        lane_counts(v),
+        [0, 0, 0, 0, 2],
+        "a drag frame is a scroll frame"
+    );
+    assert!(delta.segments().is_empty());
+    assert_eq!(rows.get(thumb_row).affine[2][1], 51.0);
+
+    // Past either end it clamps; the capture keeps the pointer outside the
+    // strip and the window.
+    send_inputs(&mut phases, &mut pending, &mut delta, &[move_to(at(400.0))]);
+    assert_eq!(offset_of(&mut phases, scroll_st), [0.0, 420.0]);
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[move_to(Point::new(bx - 100.0, by - 100.0))],
+    );
+    assert_eq!(offset_of(&mut phases, scroll_st), [0.0, 0.0]);
+
+    // The up ends the drag: a later move over the strip moves nothing.
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[up(Point::new(bx - 100.0, by - 100.0)), move_to(at(80.0))],
+    );
+    assert_eq!(
+        offset_of(&mut phases, scroll_st),
+        [0.0, 0.0],
+        "the up ends the drag"
+    );
+
+    // A secondary press on the thumb does not drag.
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[
+            move_to(at(12.0)),
+            secondary(true, at(12.0)),
+            move_to(at(63.0)),
+            secondary(false, at(63.0)),
+        ],
+    );
+    assert_eq!(
+        offset_of(&mut phases, scroll_st),
+        [0.0, 0.0],
+        "a secondary press does not drag"
+    );
+
+    // A press on the track below the thumb moves nothing yet (track clicks
+    // are 1.8's), and no drag follows it.
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[down(at(100.0)), move_to(at(130.0)), up(at(130.0))],
+    );
+    assert_eq!(
+        offset_of(&mut phases, scroll_st),
+        [0.0, 0.0],
+        "a press on the track beside the thumb moves nothing"
+    );
+
+    // The OS taking the pointer ends a drag.
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[move_to(at(12.0)), down(at(12.0)), move_to(at(22.2))],
+    );
+    let dragged = offset_of(&mut phases, scroll_st);
+    assert!(dragged[1] > 0.0, "{dragged:?}");
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[cancel(), move_to(at(90.0))],
+    );
+    assert_eq!(
+        offset_of(&mut phases, scroll_st),
+        dragged,
+        "a cancel ends the drag"
+    );
+}
+
+#[test]
+fn the_horizontal_thumb_drags_on_its_own_axis() {
+    // 200 x 200 over 600 x 600, both bars: each track is 200 - 2 * 2 - 8
+    // (the corner) = 188 long, its thumb 188 / 3 = 62.67, its travel
+    // 125.33; the range is 400 on each axis.
+    let (mut phases, scroll_st, _) = mount_both_bar(0.0, 0.0);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    let grips = nodes_of::<ScrollGripBody>(&phases);
+    assert_eq!(grips.len(), 2, "one grip per axis");
+    let bar_node = nodes_of::<ScrollBarBody>(&phases)[0];
+    let [bx, by] = window_origin(&phases, bar_node);
+    let at = |x: f32| Point::new(bx + x, by + 195.0);
+    assert_eq!(phases.hit(at(10.0)), Some(grips[1]));
+    let travel = (200.0 - 4.0 - 8.0) * (2.0 / 3.0);
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[
+            move_to(at(10.0)),
+            down(at(10.0)),
+            move_to(at(10.0 + 0.25 * travel)),
+        ],
+    );
+    let [x, y] = offset_of(&mut phases, scroll_st);
+    assert!((x - 100.0).abs() < 1e-3, "a quarter of the travel: {x}");
+    assert_eq!(y, 0.0, "the other axis stays");
+    send_inputs(&mut phases, &mut pending, &mut delta, &[up(at(10.0))]);
+}
+
+kui_core::state! {
+    /// A model that keeps its position in whole rows of 20 points over 100
+    /// rows: what the port, the bar, the wheel and the drag show and do is
+    /// the model's, not `ScrollState`'s arithmetic.
+    struct RowModel {
+        row: Local<u32>,
+        placed: Local<Placed>,
+        /// The `ScrollAt` writers' calls: scroll_by, set_fraction, place.
+        calls: kui_core::phase::Untracked<[u32; 3]>,
+    }
+}
+
+const MODEL_PITCH: f32 = 20.0;
+const MODEL_ROWS: u32 = 100;
+
+fn model_range(placed: &Placed) -> f32 {
+    (MODEL_ROWS as f32 * MODEL_PITCH - placed.extent.viewport.height).max(0.0)
+}
+
+impl RowModel {
+    fn last_row(&mut self) -> u32 {
+        let range = model_range(self.placed.current());
+        (range / MODEL_PITCH).floor() as u32
+    }
+}
+
+impl ScrollModel for RowModel {
+    fn bar_extent<R: ScrollReads>(&self, r: &R) -> ScrollExtent {
+        let viewport = r.local(&self.placed).extent.viewport;
+        ScrollExtent {
+            content: Size::new(viewport.width, MODEL_ROWS as f32 * MODEL_PITCH),
+            viewport,
+        }
+    }
+
+    fn shown<R: ScrollReads>(&self, r: &R, _axes: ScrollAxes) -> Shown {
+        let placed = *r.local(&self.placed);
+        let range = model_range(&placed);
+        let y = (*r.local(&self.row) as f32 * MODEL_PITCH).min(range);
+        Shown {
+            offset: [0.0, y],
+            fraction: [0.0, if range > 0.0 { y / range } else { 0.0 }],
+            scale: placed.scale,
+            viewport: placed.extent.viewport,
+        }
+    }
+
+    fn place(&mut self, marks: &mut Marks, placed: Placed) {
+        self.placed.set(marks, placed);
+    }
+
+    fn scroll_by(&mut self, marks: &mut Marks, _axes: ScrollAxes, d: [f32; 2]) -> [f32; 2] {
+        let step = (d[1] / MODEL_PITCH).trunc() as i64;
+        let cur = i64::from(*self.row.current());
+        let next = (cur + step).clamp(0, i64::from(self.last_row()));
+        if next != cur {
+            self.row.set(marks, u32::try_from(next).unwrap());
+        }
+        let moved = (next - cur) as f32 * MODEL_PITCH;
+        [0.0, moved]
+    }
+
+    fn set_fraction(&mut self, marks: &mut Marks, axis: Axis, f: f64) {
+        if axis == Axis::Column && f.is_finite() {
+            let row = (f.clamp(0.0, 1.0) * f64::from(self.last_row())).round() as u32;
+            self.row.set(marks, row);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowsAt(StateId<RowModel>);
+
+impl ScrollAt for RowsAt {
+    type S = RowModel;
+    type Model = RowModel;
+
+    fn state(self) -> StateId<RowModel> {
+        self.0
+    }
+
+    fn get(self, state: &RowModel) -> &RowModel {
+        state
+    }
+
+    fn get_mut(self, state: &mut RowModel) -> &mut RowModel {
+        state
+    }
+
+    // The overrides a container that moves state beside its model makes
+    // (W6a's table): the frame, the grip and the port must call these, not
+    // the model.
+    fn scroll_by(
+        self,
+        root: &mut RowModel,
+        marks: &mut Marks,
+        axes: ScrollAxes,
+        d: [f32; 2],
+    ) -> [f32; 2] {
+        root.calls.get_mut()[0] += 1;
+        root.scroll_by(marks, axes, d)
+    }
+
+    fn set_fraction(self, root: &mut RowModel, marks: &mut Marks, axis: Axis, f: f64) {
+        root.calls.get_mut()[1] += 1;
+        root.set_fraction(marks, axis, f);
+    }
+
+    fn place(self, root: &mut RowModel, marks: &mut Marks, placed: Placed) {
+        root.calls.get_mut()[2] += 1;
+        root.place(marks, placed);
+    }
+}
+
+fn calls_of(phases: &mut Phases, st: StateId<RowModel>) -> [u32; 3] {
+    let lease = phases.lease();
+    *lease.state(st).unwrap().calls.get(&lease)
+}
+
+#[derive(PartialEq)]
+struct RowModelScreen(StateId<RowModel>);
+
+impl Component for RowModelScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let at = RowsAt(self.0);
+        ui.sized(SizedBox::fixed(Size::new(220.0, 140.0)))
+            .show(|ui| {
+                ui.scroll(at).scrollbar(true).show(|ui| {
+                    ui.add(kui_widgets::Spacer::fixed(Size::new(
+                        220.0,
+                        MODEL_ROWS as f32 * MODEL_PITCH,
+                    )));
+                });
+            });
+    }
+}
+
+fn row_of(phases: &mut Phases, st: StateId<RowModel>) -> u32 {
+    let lease = phases.lease();
+    *lease.state(st).unwrap().row.get(&lease)
+}
+
+#[test]
+fn a_scroll_shows_and_moves_through_its_model() {
+    let (cfg, _) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport(240, 180, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| RowModel {
+            row: cx.local(3),
+            placed: cx.local(Placed::default()),
+            calls: kui_core::phase::Untracked::new([0; 3]),
+        });
+        (themes, st)
+    };
+    let mut phases = unrooted.root(themes.root(RowModelScreen(st)));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    let mut rows = RowMirror::default();
+    step_frame(&mut phases, &mut delta, true);
+    rows.apply(&delta);
+    let port = nodes_of::<ScrollPortBody<RowsAt>>(&phases)[0];
+    let bar = nodes_of::<ScrollBarBody<RowsAt>>(&phases)[0];
+    let thumb_row = phases.nodes().node(bar).unwrap().rows().get(0).unwrap();
+    let grip = nodes_of::<ScrollGripBody<RowsAt>>(&phases)[0];
+
+    // The port draws row 3 at the top; the thumb sits at 60 of the 1860
+    // range on a travel of 136 - 24 (the minimum thumb, as 136 * 140 / 2000
+    // is shorter).
+    assert_eq!(phases.child_offset(port), [0.0, -60.0]);
+    assert_eq!(
+        calls_of(&mut phases, st),
+        [0, 0, 1],
+        "the port's place goes through ScrollAt::place"
+    );
+    let travel = 136.0 - 24.0;
+    let thumb_at = |y: f32| y / 1_860.0 * travel;
+    assert!((rows.get(thumb_row).affine[2][1] - thumb_at(60.0)).abs() < 1e-4);
+
+    // The wheel moves through the model's scroll_by: whole rows.
+    let [bx, by] = window_origin(&phases, bar);
+    let over = Point::new(bx + 100.0, by + 70.0);
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[move_to(over), wheel(0.0, -25.0, WheelPhase::None)],
+    );
+    rows.apply(&delta);
+    assert_eq!(row_of(&mut phases, st), 4);
+    assert_eq!(phases.child_offset(port), [0.0, -80.0]);
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[wheel(0.0, -15.0, WheelPhase::None)],
+    );
+    assert_eq!(row_of(&mut phases, st), 4, "under a row moves nothing");
+    assert_eq!(
+        calls_of(&mut phases, st)[0],
+        2,
+        "the wheel goes through ScrollAt::scroll_by"
+    );
+
+    // The drag moves through its set_fraction: a quarter of the travel is
+    // row round(0.25 * 93) = 23.
+    let start = 2.0 + thumb_at(80.0);
+    let at = |y: f32| Point::new(bx + 215.0, by + y);
+    assert_eq!(phases.hit(at(start + 5.0)), Some(grip));
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[
+            move_to(at(start + 5.0)),
+            down(at(start + 5.0)),
+            move_to(at(2.0 + 0.25 * travel + 5.0)),
+            up(at(2.0 + 0.25 * travel + 5.0)),
+        ],
+    );
+    rows.apply(&delta);
+    assert_eq!(row_of(&mut phases, st), 23);
+    assert_eq!(
+        calls_of(&mut phases, st)[1],
+        1,
+        "the drag goes through ScrollAt::set_fraction"
+    );
+    assert_eq!(phases.child_offset(port), [0.0, -460.0]);
+    assert!((rows.get(thumb_row).affine[2][1] - thumb_at(460.0)).abs() < 1e-4);
+}
+
+#[test]
+fn a_grip_follows_its_bar_as_the_content_grows_and_shrinks() {
+    let (mut phases, _, _, _, model_st, _) = mount_bar_content(100.0, true, 0.0, false);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let frame = nodes_of::<ScrollFrameBody>(&phases)[0];
+    let grip = nodes_of::<ScrollGripBody>(&phases)[0];
+    let bar = nodes_of::<ScrollBarBody>(&phases)[0];
+    let [bx, by] = window_origin(&phases, bar);
+    let strip = Point::new(bx + 215.0, by + 50.0);
+    assert_eq!(phases.hit(strip), Some(frame), "nothing to scroll: no grip");
+    for (content_h, shows) in [(560.0, true), (100.0, false), (560.0, true)] {
+        phases
+            .lease()
+            .update(model_st, |m, marks| m.content_h.set(marks, content_h));
+        step_frame(&mut phases, &mut delta, false);
+        let expected = if shows { grip } else { frame };
+        assert_eq!(
+            phases.hit(strip),
+            Some(expected),
+            "the grip shows with its bar at content {content_h}"
+        );
+    }
+}
+
+/// Only the scroll metrics differ from the probe's (its chassis keeps the
+/// port where it was): thickness 8, inset 3, min thumb 28.
+static WIDE_FEEL: Feel = kui_widgets::probe::FEEL
+    .derive("scroll wide")
+    .with_scroll_metrics(ScrollMetrics {
+        thickness: 8.0,
+        inset: 3.0,
+        min_thumb: 28.0,
+    });
+
+/// A grip 7 points thick (thickness 5, inset 2): 10.5 device pixels at 1.5x,
+/// rounded to 11.
+static ODD_FEEL: Feel = kui_widgets::probe::FEEL
+    .derive("scroll odd")
+    .with_scroll_metrics(ScrollMetrics {
+        thickness: 5.0,
+        inset: 2.0,
+        min_thumb: 24.0,
+    });
+
+/// [`BarContentScreen`] (a 220 by 140 port) over `content_h` points, its
+/// bar on, in a 320 by 220 point window at `scale`, with `feel` added (and
+/// set first when `set`), after its first (FULL) frame.
+fn mount_bar_feel(
+    content_h: f32,
+    scale: f32,
+    feel: &'static Feel,
+    set: bool,
+) -> (Phases, Themes, FeelId, StateId<ScrollState>) {
+    let (cfg, _) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    unrooted.set_viewport((320.0 * scale) as u32, (220.0 * scale) as u32, scale);
+    let (themes, id, scroll, model) = {
+        let mut lease = unrooted.lease();
+        let themes = THEME.install(&mut lease);
+        let id = themes.add_feel(&mut lease, feel);
+        let scroll = lease.insert_state(ScrollState::new);
+        let model = lease.insert_state(|cx| BarContentModel {
+            content_h: cx.local(content_h),
+            scrollbar: cx.local(true),
+        });
+        (themes, id, scroll, model)
+    };
+    let mut phases = unrooted.root(themes.root(BarContentScreen { scroll, model }));
+    if set {
+        themes.set_feel(&mut phases.lease(), id);
+    }
+    let mut delta = FrameDelta::with_capacity(CAP);
+    step_frame(&mut phases, &mut delta, true);
+    (phases, themes, id, scroll)
+}
+
+#[test]
+fn a_theme_change_moves_the_strip_and_the_thumb_drag() {
+    // Under WIDE_FEEL, over 560 points, the track is 140 - 6 = 134 long
+    // from y = 3, the thumb 33.5 and its travel 100.5; the strip is
+    // x = [220 - 11, 220) (the probe's, [220 - 8, 220)).
+    let (mut phases, themes, wide, scroll_st) = mount_bar_feel(560.0, 1.0, &WIDE_FEEL, false);
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    let frame = nodes_of::<ScrollFrameBody>(&phases)[0];
+    let grip = nodes_of::<ScrollGripBody>(&phases)[0];
+    let bar = nodes_of::<ScrollBarBody>(&phases)[0];
+    let [bx, by] = window_origin(&phases, bar);
+    let wide_pt = Point::new(bx + 210.0, by + 60.0);
+    assert_eq!(
+        phases.hit(wide_pt),
+        Some(frame),
+        "outside the probe's strip"
+    );
+    themes.set_feel(&mut phases.lease(), wide);
+    step_frame(&mut phases, &mut delta, false);
+    assert_eq!(window_origin(&phases, bar), [bx, by]);
+    assert_eq!(phases.hit(wide_pt), Some(grip), "inside the wider strip");
+    let at = |y: f32| Point::new(bx + 214.0, by + y);
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[
+            move_to(at(13.0)),
+            down(at(13.0)),
+            move_to(at(63.25)),
+            up(at(63.25)),
+        ],
+    );
+    assert_eq!(
+        offset_of(&mut phases, scroll_st),
+        [0.0, 210.0],
+        "the drag reads the new metrics"
+    );
+}
+
+#[test]
+fn a_hidden_grip_leaves_no_sliver_at_a_fractional_scale() {
+    // The 7-point grip lays out 11 pixels (7.33 points) wide at 1.5x: moved
+    // away by its unrounded 7 points, a third of a point of it would stay
+    // over the content.
+    let (mut phases, _, _, _) = mount_bar_feel(100.0, 1.5, &ODD_FEEL, true);
+    let frame = nodes_of::<ScrollFrameBody>(&phases)[0];
+    let grip = nodes_of::<ScrollGripBody>(&phases)[0];
+    let bar = nodes_of::<ScrollBarBody>(&phases)[0];
+    let grip_w = phases.rect(grip).expect("grip rect")[2];
+    assert!(grip_w > 7.0, "the grip is rounded up to the grid: {grip_w}");
+    let [bx, by] = window_origin(&phases, bar);
+    let width = phases.rect(bar).expect("bar rect")[2];
+    let edge = Point::new(bx + width - 0.1, by + 50.0);
+    assert_eq!(
+        phases.hit(edge),
+        Some(frame),
+        "no sliver of the hidden grip at the port's edge"
+    );
+}
+
+#[test]
+fn with_one_bar_of_two_the_other_strip_is_the_contents_and_the_corner_is_the_grips() {
+    // Only the width overflows: the right strip is the content's, the
+    // bottom one the horizontal grip's.
+    let (mut phases, _, _) =
+        mount_both_bar_over(Size::new(200.0, 200.0), Size::new(600.0, 100.0), 0.0, 0.0);
+    let frame = nodes_of::<ScrollFrameBody>(&phases)[0];
+    let grips = nodes_of::<ScrollGripBody>(&phases);
+    assert_eq!(grips.len(), 2);
+    let bar = nodes_of::<ScrollBarBody>(&phases)[0];
+    let [bx, by] = window_origin(&phases, bar);
+    assert_eq!(
+        phases.hit(Point::new(bx + 196.0, by + 50.0)),
+        Some(frame),
+        "the right strip is the content's while its bar does not show"
+    );
+    assert_eq!(
+        phases.hit(Point::new(bx + 50.0, by + 196.0)),
+        Some(grips[1])
+    );
+
+    // Both bars: the corner is the horizontal grip's (the later sibling),
+    // beside its thumb, and a press there moves nothing.
+    let (mut both, scroll_st, _) = mount_both_bar(0.0, 0.0);
+    let grips = nodes_of::<ScrollGripBody>(&both);
+    let bar = nodes_of::<ScrollBarBody>(&both)[0];
+    let [bx, by] = window_origin(&both, bar);
+    let corner = Point::new(bx + 196.0, by + 196.0);
+    assert_eq!(both.hit(corner), Some(grips[1]));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let mut pending = Pending::new();
+    send_inputs(
+        &mut both,
+        &mut pending,
+        &mut delta,
+        &[move_to(corner), down(corner), move_to(corner), up(corner)],
+    );
+    assert_eq!(offset_of(&mut both, scroll_st), [0.0, 0.0]);
+
+    // A port narrower than a grip shows no vertical bar: its grip, as wide
+    // as the port, is out of reach.
+    let (mut narrow, _, _) =
+        mount_both_bar_over(Size::new(5.0, 200.0), Size::new(600.0, 600.0), 0.0, 0.0);
+    let frame = nodes_of::<ScrollFrameBody>(&narrow)[0];
+    let bar = nodes_of::<ScrollBarBody>(&narrow)[0];
+    let [bx, by] = window_origin(&narrow, bar);
+    assert_eq!(narrow.hit(Point::new(bx + 2.0, by + 100.0)), Some(frame));
+}
+
+#[test]
+fn a_fraction_with_nothing_to_scroll_on_its_axis_moves_nothing() {
+    // Before its first frame a scroll has placed nothing: a thumb move then
+    // (1.8's Home and End keys will make them) keeps its start-up offset.
+    let (cfg, _) = text_config();
+    let mut unrooted = Phases::unrooted(cfg, || {}, |_| {});
+    let mut lease = unrooted.lease();
+    let st = lease.insert_state(|cx| ScrollState::at(cx, 0.0, 50.0));
+    lease.update(st, |s, marks| s.set_fraction(marks, Axis::Column, 0.5));
+    assert_eq!(
+        ScrollState::get_offset(&lease, st),
+        [0.0, 50.0],
+        "the start-up offset survives"
+    );
 }

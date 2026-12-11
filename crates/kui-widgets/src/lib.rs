@@ -175,6 +175,8 @@ pub(crate) mod kinds {
         KEYMAP_ROW = 28;
         LEGEND = 29;
         LEGEND_ITEM = 30;
+        SCROLL_GRIP_SLOT = 31;
+        SCROLL_GRIP = 32;
     }
 
     /// The panels catalog's kinds ([`CatalogId::PANELS`]): the action pad
@@ -264,8 +266,9 @@ pub use readout::{
     ReadoutRowBody, RowList, RowTextSpec,
 };
 pub use scroll::{
-    Scroll, ScrollAt, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody, ScrollPortBody,
-    ScrollState, chassis_inset,
+    Placed, Scroll, ScrollAt, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody,
+    ScrollGripBody, ScrollGripSlotBody, ScrollModel, ScrollPortBody, ScrollReads, ScrollState,
+    Shown, chassis_inset,
 };
 pub use segmented::{
     BoolSource, CUSTOM_INDEX, CopyCell, CountSource, CustomSeg, GroupSegmentBody, Hint, HintBody,

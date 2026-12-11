@@ -10,7 +10,7 @@ use kui_records::{RowIndex, RowKind, RowLocal};
 
 use crate::kinds;
 
-use super::{Placed, ScrollAt, ScrollAxes, ScrollExtent, ScrollState, clamp_offset, max_offset};
+use super::{Placed, ScrollAt, ScrollAxes, ScrollExtent, ScrollModel, ScrollState, Shown};
 
 /// Props of the inner [`ScrollPortBody`] node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,36 +129,28 @@ impl<A: ScrollAt> Body for ScrollPortBody<A> {
         };
         let state = port.state;
         cx.update(state.state(), move |root, marks| {
-            let st = state.get_mut(root);
-            st.placed.set(marks, next);
-            if next.extent.viewport.height > 0.0
-                && let Some((span, margin)) = st.pending_reveal.get_mut().take()
-            {
-                st.reveal_y(marks, span, margin);
-            }
-            // After a reveal too: one that needs no scroll writes no offset,
-            // and a state made at a non-zero offset still has its start-up
-            // flags. It marks only on a crossing.
-            st.sync_at_start(marks);
+            state.place(root, marks, next);
         });
     }
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let port = rd.props::<ScrollPort<A>>();
-        let st = port.state.get(rd.state(port.state.state()));
-        let Placed { extent, scale, .. } = *rd.local(&st.placed);
-        let raw = *rd.local(&st.stored_offset);
-        let max = max_offset(extent, port.axes);
-        let [sx, sy] = clamp_offset(raw, max, port.axes);
+        let model = port.state.get(rd.state(port.state.state()));
+        let Shown {
+            offset: [sx, sy],
+            scale,
+            viewport,
+            ..
+        } = model.shown(rd, port.axes);
         let tx = snap_scroll(-sx, scale);
         let ty = snap_scroll(-sy, scale);
         if let Some(scroll_id) = cx.row(0) {
             let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
             let mut row = RowLocal::new(parent, RowKind::Scroll).with_translation(tx, ty);
-            if extent.viewport.width <= 0.0 || extent.viewport.height <= 0.0 {
+            if viewport.width <= 0.0 || viewport.height <= 0.0 {
                 row.opacity = 0.0;
             } else {
-                row.params = [0.0, 0.0, extent.viewport.width, extent.viewport.height];
+                row.params = [0.0, 0.0, viewport.width, viewport.height];
             }
             cx.delta().write_row(scroll_id, row);
         }

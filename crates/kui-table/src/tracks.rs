@@ -35,16 +35,13 @@ const ACT_GAP: f32 = 4.0;
 
 /// The room a table keeps at its rows' right edge: [`CELL_PAD_X`], or with
 /// the overlay scrollbar enough to keep the action keys and the last column
-/// clear of the bar (its inset and thickness plus [`ACT_GAP`]), and where
-/// the bar's track starts, to keep presses on it from the rows.
+/// clear of the bar (its inset and thickness plus [`ACT_GAP`]). Presses on
+/// the bar's zone are its grip's while it shows (kui-widgets' scroll grips).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Gutter {
     /// Right pad after the last key, or after the last column's own pad
     /// when the table has no keys.
     pad: f32,
-    /// Width of the bar's zone at the right edge (inset and thickness);
-    /// `0.0` without a scrollbar.
-    bar_w: f32,
 }
 
 impl Gutter {
@@ -59,13 +56,9 @@ impl Gutter {
             let bar_w = non_negative(m.inset) + non_negative(m.thickness);
             Self {
                 pad: CELL_PAD_X.max(bar_w + ACT_GAP),
-                bar_w,
             }
         } else {
-            Self {
-                pad: CELL_PAD_X,
-                bar_w: 0.0,
-            }
+            Self { pad: CELL_PAD_X }
         }
     }
 }
@@ -189,9 +182,6 @@ pub(crate) struct TrackCache {
     actions: [ActionTrack; MAX_ACTIONS],
     actions_len: u8,
     pub(crate) total_width: f32,
-    /// Row-local x where the scrollbar's zone starts (`INFINITY` without a
-    /// scrollbar or in an unbounded row).
-    bar_x0: f32,
 }
 
 impl TrackCache {
@@ -201,7 +191,6 @@ impl TrackCache {
         actions: [ActionTrack::EMPTY; MAX_ACTIONS],
         actions_len: 0,
         total_width: 0.0,
-        bar_x0: f32::INFINITY,
     };
 
     #[inline]
@@ -225,14 +214,6 @@ impl TrackCache {
             }
         }
         None
-    }
-
-    /// Whether row-local `x` lies in the scrollbar's zone at the right edge
-    /// (the bar is drawn there while the rows overflow the viewport).
-    #[inline]
-    #[must_use]
-    pub(crate) fn under_bar(&self, x: f32) -> bool {
-        x >= self.bar_x0
     }
 
     /// Return the column id containing `x`, or the nearest visible column's
@@ -553,9 +534,6 @@ pub(crate) fn compute_tracks_masked(
     let (act_widths, rail_w) = measure_action_widths(cx, actions, text, gutter);
     let natural_total = x + rail_w;
     if row_width.is_finite() {
-        if gutter.bar_w > 0.0 {
-            cache.bar_x0 = row_width - gutter.bar_w;
-        }
         // Half a point of slack: the tier sum and this one round apart.
         let room = (row_width - rail_w).max(0.0);
         if out_len > 0 && cache.tracks[out_len - 1].x1 > room + 0.5 {
