@@ -21,8 +21,8 @@ use kui_core::time::FrameInstant;
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, QuadRec};
 use kui_table::{
     By, Cell, Col, Cursor, HoverBody, Level, NO_KEY, Picked, RowAct, RowAction, RowHit, RowInk,
-    RowKey, RowsBody, Slot, SlotRowBody, Source, Table, TableAction, TableBody, TableHeadBody,
-    TableState, Tone,
+    RowKey, RowsBody, Shown, Slot, SlotRowBody, Source, Table, TableAction, TableBody,
+    TableHeadBody, TableState, Tone,
 };
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::feel::{
@@ -3434,3 +3434,163 @@ fn eight_row_actions_mount() {
         &NINE_ACTIONS[..8],
     );
 }
+
+/// Wheel to the end, then insert 2 rows above and then 2 more in one update:
+/// the key at the top (5) stays at the top, in slot 9. The second
+/// `set_rows` reads the first one's rows, not the extent the port last
+/// placed.
+#[test]
+fn two_anchored_set_rows_in_one_update_keep_the_top_key() {
+    let (mut phases, st, _, _, mut delta) = mount_interactive(
+        20,
+        20,
+        (0..10_u32).map(Slot::row),
+        (400, 120),
+        &kui_widgets::probe::THEME,
+        &[],
+    );
+    let ten: Vec<u32> = (0..10).collect();
+    write_rows(&mut phases, st, &ten, 10, &mut delta);
+    let slots = nodes_of::<ShelfSlot>(&phases);
+    wheel(
+        &mut phases,
+        Point::new(50.0, 10.0),
+        -1_000.0,
+        Instant::now(),
+        &mut delta,
+    );
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[5]),
+        "key 5 at the top"
+    );
+    phases.lease().update(st, |s, marks| {
+        let first: Vec<u32> = [10, 11].into_iter().chain(0..10).collect();
+        s.table
+            .set_rows(marks, first.into_iter().map(Slot::row), 12);
+        let second: Vec<u32> = [12, 13, 10, 11].into_iter().chain(0..10).collect();
+        s.table
+            .set_rows(marks, second.into_iter().map(Slot::row), 14);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        phases.hit(Point::new(50.0, 30.0)),
+        Some(slots[9]),
+        "key 5, now in slot 9, stays at the top"
+    );
+}
+
+/// How a table reaches the end of its rows.
+#[derive(Clone, Copy, Debug)]
+enum ToTheEnd {
+    /// A wheel past the end: the port clamps to the end it placed.
+    Wheel,
+    /// Selecting the last row: its reveal clamps to the table's own end.
+    SelectLast,
+    /// Selecting the last row before the first frame: the port applies the
+    /// pending reveal against the content it places.
+    SelectLastFirst,
+}
+
+/// The (Props, Paint, Place) visits of an unchanged `set_rows` on a 7-row
+/// table of `row_h` points under a 100-point port, after it reaches its end
+/// by `how`.
+fn unchanged_set_rows_at_the_end(row_h: f32, how: ToTheEnd) -> (u64, u64, u64) {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 2_500,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(400, 120, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, 10, row_h),
+            rows: (0..10_i64)
+                .map(|i| cx.local(Product::new(1_000 + i * 5)))
+                .collect(),
+            picks: cx.local(Vec::new()),
+            hits: cx.local(Vec::new()),
+            acts: cx.local(Vec::new()),
+        });
+        lease.update(st, |s, marks| {
+            s.table.set_rows(marks, (0..7_u32).map(Slot::row), 7);
+            if matches!(how, ToTheEnd::SelectLastFirst) {
+                assert_eq!(s.table.select(marks, Some(6), 0), Shown::Yes(6));
+            }
+        });
+        (themes, st)
+    };
+    let source = Source::new(Shelf::table(st), shelf_row);
+    let mut phases = unrooted.root(themes.root(InteractiveScreen {
+        source,
+        cols: &BASE_COLS,
+        actions: &[],
+        empty: "",
+        figures: styles.figures,
+        text: styles.text,
+        alerts: false,
+        head_height: None,
+        on_pick: (),
+        on_activate: (),
+        on_action: (),
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    match how {
+        ToTheEnd::SelectLastFirst => {}
+        ToTheEnd::Wheel => wheel(
+            &mut phases,
+            Point::new(50.0, 60.0),
+            -1_000.0,
+            Instant::now(),
+            &mut delta,
+        ),
+        ToTheEnd::SelectLast => {
+            phases.lease().update(st, |s, marks| {
+                assert_eq!(s.table.select(marks, Some(6), 0), Shown::Yes(6));
+            });
+            delta.reset();
+            phases.frame(false, &mut delta);
+        }
+    }
+    let before = phases.visits();
+    phases.lease().update(st, |s, marks| {
+        s.table.set_rows(marks, (0..7_u32).map(Slot::row), 7);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let v = phases.visits().since(before);
+    (v.lane(PROPS), v.lane(PAINT), v.lane(PLACE))
+}
+
+/// The table's own end is the port's to the pixel: at a row height whose
+/// rows end between device pixels (20.2 rounds the content down, 20.4 up),
+/// an unchanged `set_rows` after a wheel to the end or a reveal of the last
+/// row (made after the first frame or before it) writes no offset, as at a
+/// whole row height.
+#[test]
+fn an_unchanged_set_rows_at_the_end_writes_nothing_at_a_fractional_row_height() {
+    for how in [
+        ToTheEnd::Wheel,
+        ToTheEnd::SelectLast,
+        ToTheEnd::SelectLastFirst,
+    ] {
+        for row_h in [20.0, 20.2, 20.4] {
+            assert_eq!(
+                unchanged_set_rows_at_the_end(row_h, how),
+                (0, 0, 0),
+                "{how:?} at row_h {row_h}"
+            );
+        }
+    }
+}
+

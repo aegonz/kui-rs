@@ -543,6 +543,15 @@ pub(crate) struct Book {
     pub(crate) pivot: Pivot,
     pub(crate) pivot_at: u16,
     pub(crate) pointer_slot: Option<u16>,
+    /// The key (and band, `None` for any) of a reveal recorded while the
+    /// port had placed no viewport height, which `set_rows` moves with its
+    /// key. Only `reveal_slot` records the scroll's pending span, and it
+    /// writes this in the same call; this may outlive that span (the port
+    /// applied it, or an offset write cancelled it), so `set_rows` acts on
+    /// it only while `cancel_pending_reveal` finds the span still pending.
+    /// A `select` of a key no slot shows leaves an earlier pending reveal,
+    /// as a placed table keeps the offset that reveal already wrote.
+    pub(crate) pending_reveal: Option<(RowKey, Option<u8>)>,
 }
 
 kui_core::state! {
@@ -614,6 +623,7 @@ impl TableState {
                 pivot: Pivot::None,
                 pivot_at: u16::MAX,
                 pointer_slot: None,
+                pending_reveal: None,
             }),
         }
     }
@@ -782,6 +792,21 @@ impl TableState {
         let cur_pivot = self.book.get_mut().pivot;
         let (pivot, pivot_at) = self.resolve_pivot(count, cur_pivot);
         self.apply_pivot(marks, old_count, count, pivot, pivot_at);
+
+        // A reveal recorded before the first Place keeps a span; the rows
+        // written since may have moved its key. It follows the key, and is
+        // dropped with it.
+        if let Some((key, band)) = self.book.get_mut().pending_reveal.take()
+            && self.scroll.cancel_pending_reveal()
+        {
+            let slot = match band {
+                Some(band) => self.find_key_in_band(count, Some(key), band),
+                None => self.find_key_any_band(count, key),
+            };
+            if let Some(slot) = slot {
+                self.reveal_slot(marks, slot, key, band);
+            }
+        }
     }
 
     /// Select `(key, band)`, marking only the old and new selected slots'
@@ -819,8 +844,8 @@ impl TableState {
         self.update_selected_slot(marks, new_slot, band);
         match new_slot {
             Some(slot) => {
-                if reveal {
-                    self.reveal_slot(marks, slot);
+                if reveal && let Some(key) = normalized {
+                    self.reveal_slot(marks, slot, key, Some(band));
                 }
                 Shown::Yes(slot)
             }
@@ -834,7 +859,7 @@ impl TableState {
         let count = *self.count_cell.current();
         match self.find_key_any_band(count, key) {
             Some(slot) => {
-                self.reveal_slot(marks, slot);
+                self.reveal_slot(marks, slot, key, None);
                 Shown::Yes(slot)
             }
             None => Shown::No,
@@ -1169,9 +1194,24 @@ impl TableState {
         if !vp_h.is_finite() || vp_h <= 0.0 {
             return None;
         }
+        Some((self.own_content_h(count, has_more) - vp_h).max(0.0))
+    }
+
+    /// The height the port will place for `count` rows (and the "+N more"
+    /// footer row when `has_more`): on the device grid of the scale the port
+    /// last placed at, as Rows' measure commits it, so the table's end is
+    /// the port's to the pixel. Unsnapped before the first `Place`. With no
+    /// rows, Rows also measures the empty line, which this leaves out: the
+    /// end differs only under a viewport shorter than one row.
+    fn own_content_h(&mut self, count: u16, has_more: bool) -> f32 {
         let row_h = self.book.get_mut().row_h;
-        let rows = count.saturating_add(u16::from(has_more));
-        Some((f32::from(rows) * row_h - vp_h).max(0.0))
+        let raw = f32::from(count.saturating_add(u16::from(has_more))) * row_h;
+        let scale = self.scroll.placed_scale();
+        if scale.is_finite() && scale > 0.0 {
+            kui_core::layout::snap(raw, scale)
+        } else {
+            raw
+        }
     }
 
     /// The live slot showing `key` in `band` nearest `near`, searching
@@ -1236,10 +1276,16 @@ impl TableState {
         i32::try_from(rows).unwrap_or(i32::MAX)
     }
 
-    fn reveal_slot(&mut self, marks: &mut Marks, slot: u16) {
+    /// Reveal `slot`, which shows `key` (in `band`, or any band for
+    /// `None`). Before the first `Place` the scroll keeps the span pending
+    /// and the table keeps the key, so a `set_rows` before the first frame
+    /// moves the reveal with its row.
+    fn reveal_slot(&mut self, marks: &mut Marks, slot: u16, key: RowKey, band: Option<u8>) {
         let row_h = self.book.get_mut().row_h;
         let vp_h = self.scroll.viewport_h();
-        let margin = if vp_h.is_finite() && vp_h > 0.0 {
+        let placed = vp_h.is_finite() && vp_h > 0.0;
+        self.book.get_mut().pending_reveal = (!placed).then_some((key, band));
+        let margin = if placed {
             let vp_rows = self.viewport_rows();
             let margin_rows = (vp_rows.saturating_sub(1) / 2).min(2);
             #[expect(clippy::cast_precision_loss, reason = "margin_rows is 0..=2")]
@@ -1252,10 +1298,12 @@ impl TableState {
             2.0 * row_h
         };
         // Against the rows as written, not as the port last placed them:
-        // a `set_rows` earlier in this frame changed them.
+        // a `set_rows` earlier in this frame changed them. The content is on
+        // the port's device grid, and `reveal_y_within` takes the span's
+        // bottom on it, so the last row's reveal stores the port's own end.
         let count = *self.count_cell.current();
         let has_more = *self.has_more_cell.current();
-        let content_h = f32::from(count.saturating_add(u16::from(has_more))) * row_h;
+        let content_h = self.own_content_h(count, has_more);
         let top = row_y(slot, row_h);
         self.scroll
             .reveal_y_within(marks, [top, top + row_h], margin, content_h);
