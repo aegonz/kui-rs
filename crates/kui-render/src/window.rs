@@ -814,13 +814,15 @@ pub struct FrameReport {
     pub groups_visited: u32,
     /// Container groups' entries a structural frame carried from the last
     /// (their offsets kept, a seed only if their footprint or profile
-    /// changed): the work a frame that rebuilt its groups did not redo.
+    /// changed): the work a frame that rebuilt its groups did not redo. 0
+    /// on a frame that layered every group whole.
     pub entries_carried: u32,
     /// The layering's fallbacks to layering whole: the frame layered every
     /// group whole (a reset, or more footprints vacated than it checks one
     /// by one), layered without the store's list of reshaped runs, or
-    /// layered a group of more than 64 entries whole. 0 on a frame whose
-    /// changes were few.
+    /// layered a group of more than 64 entries whole (a quarter of its
+    /// entries changed, a run left it on a cut, or a change that cascaded
+    /// past a quarter of its entries). 0 on a frame whose changes were few.
     pub layer_fallbacks: u32,
     /// Nanoseconds preparing the draws: the painter list brought up to
     /// date (a re-sort and a walk after a structural change), the layers
