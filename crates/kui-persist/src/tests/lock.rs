@@ -464,13 +464,31 @@ fn an_open_under_way_is_left_out_of_a_relock() {
     );
 }
 
+/// A layout file as another instance would write it: `font_size`, saved
+/// by a store in a folder of its own.
+fn layout_file(font_size: u32) -> Vec<u8> {
+    let dir = TempDir::new(&format!("layout-file-{font_size}"));
+    let (layout, _) = open::<Layout>(&dir);
+    save(
+        &layout,
+        Layout {
+            font_size,
+            columns: vec![120],
+        },
+    );
+    bytes(&dir, "layout.json")
+}
+
 static LOAD_GATE: Gate = Gate::new();
 
-/// A file another instance writes while an open loads it is counted
-/// changed (which of the two files the open read is not known): a replaced
-/// lock file taken again afterwards loses the folder.
+/// A file another instance writes while an open loads it is loaded again,
+/// so the store's value and its record are the file the value came from.
+/// Here the open has read the old file and waits; another instance takes a
+/// replaced lock, writes, and lets go; this process's relock leaves the
+/// opening store out (it is busy) and keeps the folder. The store then
+/// holds the other instance's value, and saves over a file it has read.
 #[test]
-fn a_file_written_while_an_open_loads_it_is_counted_changed() {
+fn a_file_written_while_an_open_loads_it_is_loaded_again() {
     let dir = TempDir::new("relock-loading");
     let (store, _) = open::<Prefs>(&dir);
     save(&store, prefs("dark", 12));
@@ -484,27 +502,90 @@ fn a_file_written_while_an_open_loads_it_is_counted_changed() {
             },
         );
     }
+    let theirs = layout_file(97);
     let faults = Faults::new(dir.path());
-    faults.once(Op::Read, 0, Fault::Hold(&LOAD_GATE));
+    // The open's read of the file's identity once its load has ended.
+    faults.once(Op::DataId, 0, Fault::Hold(&LOAD_GATE));
     let opens = LOAD_GATE.opened_on_drop();
     let path = dir.path().to_path_buf();
     let opening = thread::spawn(move || {
         Store::<Layout>::open(&path, super::manual()).expect("open the store")
     });
     assert!(
-        LOAD_GATE.arrived(std::time::Duration::from_secs(10)),
-        "the open never read its file"
+        LOAD_GATE.arrived(Duration::from_secs(10)),
+        "the open never ended its load"
     );
-    // A file that loads, so the open keeps it (a bad one is set aside).
-    let same = bytes(&dir, "layout.json");
-    write_as_another_instance(&dir, "layout.json", &same);
-    drop(opens);
-    let (_layout, opened) = opening.join().expect("the open");
-    assert_eq!(opened, Opened::Loaded);
     fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
-    store.set(prefs("dusk", 17));
-    assert!(store.save_now().is_err(), "the changed file was taken up");
-    assert_eq!(store.last_error(), Some(SaveError::LockLost));
+    let held = hold_lock(&dir);
+    write_as_another_instance(&dir, "layout.json", &theirs);
+    drop(held);
+    save(&store, prefs("dusk", 17));
+    drop(opens);
+    let (layout, opened) = opening.join().expect("the open");
+    assert_eq!(opened, Opened::Loaded);
+    assert_eq!(layout.access(), Access::Writer);
+    assert_eq!(
+        layout.read(|value| value.font_size),
+        97,
+        "the store kept a value older than its file"
+    );
+    save(
+        &layout,
+        Layout {
+            font_size: 14,
+            columns: vec![80],
+        },
+    );
+}
+
+static CHANGING_GATES: [Gate; 3] = [Gate::new(), Gate::new(), Gate::new()];
+
+/// A file another process keeps writing while an open loads it (each of
+/// the open's loads) opens the store read-only: its value may be older than
+/// the file, so it never saves over it. The folder's other stores go on.
+#[test]
+fn a_file_that_keeps_changing_while_an_open_loads_it_opens_read_only() {
+    let dir = TempDir::new("relock-changing");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    {
+        let (layout, _) = open::<Layout>(&dir);
+        save(
+            &layout,
+            Layout {
+                font_size: 13,
+                columns: vec![120],
+            },
+        );
+    }
+    let files: Vec<Vec<u8>> = (0..3).map(|n| layout_file(90 + n)).collect();
+    let faults = Faults::new(dir.path());
+    for (n, gate) in CHANGING_GATES.iter().enumerate() {
+        faults.once(Op::DataId, n, Fault::Hold(gate));
+    }
+    let opens: Vec<_> = CHANGING_GATES.iter().map(Gate::opened_on_drop).collect();
+    let path = dir.path().to_path_buf();
+    let opening = thread::spawn(move || {
+        Store::<Layout>::open(&path, super::manual()).expect("open the store")
+    });
+    for ((gate, file), open) in CHANGING_GATES.iter().zip(&files).zip(opens) {
+        assert!(
+            gate.arrived(Duration::from_secs(10)),
+            "the open did not load again"
+        );
+        write_as_another_instance(&dir, "layout.json", file);
+        drop(open);
+    }
+    let (layout, opened) = opening.join().expect("the open");
+    assert_eq!(opened, Opened::Loaded);
+    assert_eq!(layout.access(), Access::ReadOnly(ReadOnly::OtherInstance));
+    layout.set(Layout {
+        font_size: 14,
+        columns: vec![80],
+    });
+    assert!(!wrote(&layout), "saved over a file it may not have read");
+    assert_eq!(bytes(&dir, "layout.json"), files[2]);
+    save(&store, prefs("dusk", 17));
 }
 
 static SAVE_GATE: Gate = Gate::new();
