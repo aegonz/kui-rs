@@ -904,6 +904,13 @@ impl CommandBits {
         group
     }
 
+    /// [`Self::undo_push`] now: the push path's one clock read, for the
+    /// merge window (design 1.12 §3.3: one read per push, a user action,
+    /// not a frame). Every public push comes through here.
+    fn undo_push_now<E: UndoEdit>(&mut self, edit: E, into: Option<GroupId>) -> GroupId {
+        self.undo_push(edit, into, Instant::now())
+    }
+
     fn undo_name(&mut self, name: &str) {
         if self.refused("undo_name") {
             return;
@@ -1018,10 +1025,7 @@ impl Lease<'_> {
     /// per window). Then a push allocates nothing once the lists have
     /// grown, but for a window's ninth edit type, which is boxed.
     pub fn undo_push<E: UndoEdit>(&mut self, edit: E) -> GroupId {
-        self.phases
-            .marks
-            .commands
-            .undo_push(edit, None, Instant::now())
+        self.phases.marks.commands.undo_push_now(edit, None)
     }
 
     /// [`Self::undo_push`], joining `group` while it is still the window's
@@ -1029,10 +1033,7 @@ impl Lease<'_> {
     /// which arrive in different steps); otherwise the edit is a group of
     /// its own. The group it landed in.
     pub fn undo_push_into<E: UndoEdit>(&mut self, group: GroupId, edit: E) -> GroupId {
-        self.phases
-            .marks
-            .commands
-            .undo_push(edit, Some(group), Instant::now())
+        self.phases.marks.commands.undo_push_now(edit, Some(group))
     }
 
     /// Name the group the last push landed in ("Split"), while it is still
@@ -1135,12 +1136,12 @@ impl Marks {
     /// [`Lease::undo_push`]: a push outside any input is a group of its
     /// own.
     pub fn undo_push<E: UndoEdit>(&mut self, edit: E) -> GroupId {
-        self.commands.undo_push(edit, None, Instant::now())
+        self.commands.undo_push_now(edit, None)
     }
 
     /// [`Lease::undo_push_into`]: a reply's edit joins its request's group.
     pub fn undo_push_into<E: UndoEdit>(&mut self, group: GroupId, edit: E) -> GroupId {
-        self.commands.undo_push(edit, Some(group), Instant::now())
+        self.commands.undo_push_now(edit, Some(group))
     }
 
     /// [`Lease::undo_name`].
