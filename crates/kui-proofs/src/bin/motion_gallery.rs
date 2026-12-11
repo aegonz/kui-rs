@@ -27,7 +27,8 @@
 //!   floor 2 changes 0 unread 0 | glass err 0 of 119 slew 0 x 0 | replans 0 kept 0 probes 0 \
 //!   latch 0 | max produce->present 3.12 ms wait 0.21 ms | land 2:119 \
 //!   | no-visit 120 late 0 gaps 1:118 2:1 | allocs untagged 0 own 0 \
-//!   | window 120 Hz adaptive windowed visible changed 0 | tour A hold
+//!   | window 120 Hz adaptive windowed visible changed 0 | tour A hold \
+//!   | space active app active
 //! ```
 //!
 //! - `built`, `shown`, `replans`: the window's frames built, presents made
@@ -116,9 +117,17 @@
 //!   missing from the readout, not marked: the `idle` line carries the
 //!   window field too, and the next line that prints counts the changes.
 //! - `tour`: with `--tour`, the arm the tour is on as the line prints,
-//!   `seek` while it moves the window there and `hold` once it is there,
-//!   or `done`. The tour also prints a `tour` line at each step on the
-//!   same clock: its plan, each command, each arrival, a skip.
+//!   `seek` while it moves the window there and `hold` once it is there
+//!   and visible, or `done`. The tour also prints a `tour` line at each
+//!   step on the same clock: its plan, each command, each arrival, an
+//!   `occluded at arrival` (in its place, not visible: the hold waits for
+//!   visible), the full-screen entry's wait on this clock (F-759 (6)), a
+//!   skip.
+//! - `space` (F-759 (5), last, so the fields before it keep their
+//!   places): `active` when the window is on the active Space
+//!   (`isOnActiveSpace`), else `inactive`; `app`, `active` when the app is
+//!   (`NSApp.isActive`); `?` before the first read. Neither counts in
+//!   `changed`.
 //!
 //! ## The trace
 //!
@@ -2549,7 +2558,7 @@ mod tests {
         let watch = Watch::default();
         assert_eq!(
             with_window("motion_gallery: 1.0 s | built 1".to_owned(), &watch, 0),
-            "motion_gallery: 1.0 s | built 1 | window ? changed 0"
+            "motion_gallery: 1.0 s | built 1 | window ? changed 0 | space ? app ?"
         );
         watch.note(WindowState {
             screen: Some(Place {
@@ -2560,6 +2569,8 @@ mod tests {
             full_screen: false,
             part_off: false,
             visible: true,
+            on_active_space: true,
+            app_active: true,
         });
         watch.set_tour(TourStatus::Hold('A'));
         let mut gaps = [0; GAPS];
@@ -2590,7 +2601,8 @@ mod tests {
              | late 0 of 119 floor 2 changes 0 unread 0 | glass err 0 of 119 slew 0 x 0 \
              | replans 0 kept 0 probes 0 latch 0 | max produce->present 3.12 ms wait 0.00 ms \
              | land - | no-visit 120 late 0 gaps 1:118 2:1 | allocs untagged 0 own 0 \
-             | window 120 Hz adaptive windowed visible changed 0 | tour A hold"
+             | window 120 Hz adaptive windowed visible changed 0 | tour A hold \
+             | space active app active"
         );
     }
 
