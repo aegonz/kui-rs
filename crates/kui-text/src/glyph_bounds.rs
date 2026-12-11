@@ -80,6 +80,9 @@ pub(crate) struct GlyphBounds {
     pub(crate) bands_measured: u64,
     /// Times the extents' map was full and started again.
     pub(crate) band_clears: u64,
+    /// Outlines scaled ahead of their measure ([`Self::warm_outline`]):
+    /// one per glyph scaled.
+    pub(crate) outlines_warmed: u64,
     /// The cut list being built, kept for the next one: a cut list is
     /// boxed from it at its exact length, one allocation.
     cuts: Vec<[f32; 2]>,
@@ -115,6 +118,7 @@ impl GlyphBounds {
             band_capacity,
             bands_measured: 0,
             band_clears: 0,
+            outlines_warmed: 0,
             cuts: Vec::new(),
         }
     }
@@ -308,13 +312,15 @@ impl GlyphBounds {
         measured
     }
 
-    /// Scale `key`'s outline once, unhinted, as an extent's miss does, and
-    /// keep nothing: the rasterizer's outline buffers grow to it now, not
-    /// at a later miss. A glyph whose face is not in `faces` scales
-    /// nothing.
+    /// Scale `key`'s outline once, unhinted, and keep nothing: the
+    /// rasterizer's outline buffers grow to it now, not at a later miss,
+    /// a box's or an extent's ([`GlyphRasterizer::warm_outline`]). A glyph
+    /// whose face is not in `faces` scales nothing.
     pub(crate) fn warm_outline(&mut self, key: GlyphKey, faces: &[(u16, RasterFont)]) {
-        if let Ok(at) = faces.binary_search_by_key(&key.face_index(), |(face, _)| *face) {
-            let _ = (self.rasterizer).band_extent(&faces[at].1, key, 0.0, 0.0);
+        if let Ok(at) = faces.binary_search_by_key(&key.face_index(), |(face, _)| *face)
+            && self.rasterizer.warm_outline(&faces[at].1, key)
+        {
+            self.outlines_warmed += 1;
         }
     }
 

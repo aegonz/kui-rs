@@ -123,6 +123,35 @@ fn new_numeric_cuts(list: &mut Vec<NumericCuts>, style: StyleId, held: [u32; 3])
     list.len() - 1
 }
 
+/// Scale, once per table, the outline of each character `key`'s landed
+/// table accepted, through `bounds`' rasterizer, which measures underline
+/// cuts: its outline buffers grow to the largest of them here, not in a
+/// later paint whose figure shows a character no frame showed before.
+/// Their size does not change how much room they take, so one scale a
+/// character covers every size and scale its figures draw at. Nothing is
+/// kept, and a table not landed, or scaled before, scales nothing.
+#[cold]
+#[inline(never)]
+fn scale_numeric_outlines(
+    numeric: &mut NumericTables,
+    bounds: &mut GlyphBounds,
+    faces: &[(u16, RasterFont)],
+    key: NumericKey,
+) {
+    // Any size: the outlines are scaled for their room, not their pixels.
+    const SIZE: f32 = 16.0;
+    let Some(table) = numeric.unscaled(key) else {
+        return;
+    };
+    let mut placed = [GlyphPlace::default()];
+    for byte in ALPHABET {
+        if table.place(&[byte], SIZE, &mut placed).is_some() {
+            let (glyph, _) = table.locate(&placed[0], SIZE, 1.0, 0.0);
+            bounds.warm_outline(glyph, faces);
+        }
+    }
+}
+
 /// A decorated text's lines ([`TextEngine::decorated`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Decorated<'a> {
@@ -186,9 +215,6 @@ struct ResolvedStyle {
     /// Cached result of [`bounds_width`] for `style`: whether bounded widths
     /// key on `WidthKey::Px` rather than collapsing to `WidthKey::Unbounded`.
     bounds_width: bool,
-    /// Whether its landed numeric table's outlines were scaled once for
-    /// its underline ([`TextEngine::warm_numeric_outlines`]).
-    outlines_warm: bool,
 }
 
 impl ResolvedStyle {
@@ -200,7 +226,6 @@ impl ResolvedStyle {
             numeric,
             status,
             bounds_width: bounds_width(&style),
-            outlines_warm: false,
             style,
         }
     }
@@ -437,7 +462,9 @@ impl TextEngine {
 
     /// Register `style` and return its id: the same id for an equal style.
     /// A scan of the registered styles, meant for setup and for the theme,
-    /// not per tick. Resolves the style's family on first sight.
+    /// not per tick. Resolves the style's family on first sight. A new
+    /// underlined numeric style whose table landed before scales the
+    /// table's outlines here if no style did ([`Self::drain_numeric`]).
     ///
     /// # Panics
     ///
@@ -467,11 +494,16 @@ impl TextEngine {
                 );
             }
         }
-        self.styles.push(ResolvedStyle::new(
-            *style,
-            status,
-            self.numeric.key_for(style),
-        ));
+        let numeric = self.numeric.key_for(style);
+        self.styles
+            .push(ResolvedStyle::new(*style, status, numeric));
+        // An underlined style registered after its table landed (a palette
+        // or feel switch makes new ids) has no landing to scale it at.
+        if style.decoration.underline
+            && let Some(key) = numeric
+        {
+            scale_numeric_outlines(&mut self.numeric, &mut self.bounds, &self.faces, key);
+        }
         StyleId(id)
     }
 
@@ -599,6 +631,10 @@ impl TextEngine {
     /// start: zero atomic loads once every declared numeric key has landed,
     /// and one load + compare while a declared table is still pending. Returns
     /// whether a table landed.
+    ///
+    /// The frame start a table lands on also scales its accepted
+    /// characters' outlines (19 at most), once per table, when an
+    /// underlined style draws from it ([`Self::numeric_underline_cuts`]).
     #[inline]
     pub fn drain_numeric(&mut self) -> bool {
         self.owner.check();
@@ -611,31 +647,20 @@ impl TextEngine {
         }
     }
 
-    /// Scale, once, the outline of each character the landed table of an
-    /// underlined numeric style accepted, through the rasterizer that
-    /// measures underline cuts: its outline buffers grow to the largest of
-    /// them at the frame start a table lands on, not in a later paint whose
-    /// figure shows a character no frame showed before. Nothing is kept,
-    /// and an engine that underlines no numeric style scales nothing.
+    /// Scale the outlines of each landed table an underlined numeric style
+    /// draws from, once per table ([`scale_numeric_outlines`]): at the
+    /// frame start a table lands on, and where a prewarm keys a style to a
+    /// table that landed before. An engine that underlines no numeric
+    /// style scales nothing.
     #[cold]
     #[inline(never)]
-    fn warm_numeric_outlines(&mut self) {
-        for resolved in &mut self.styles {
-            let style = resolved.style;
-            if resolved.outlines_warm || !style.decoration.underline {
-                continue;
+    pub(crate) fn warm_numeric_outlines(&mut self) {
+        for resolved in &self.styles {
+            if resolved.style.decoration.underline
+                && let Some(key) = resolved.numeric
+            {
+                scale_numeric_outlines(&mut self.numeric, &mut self.bounds, &self.faces, key);
             }
-            let Some(table) = resolved.numeric.and_then(|key| self.numeric.get(key)) else {
-                continue;
-            };
-            let mut placed = [GlyphPlace::default()];
-            for byte in ALPHABET {
-                if table.place(&[byte], style.font_size, &mut placed).is_some() {
-                    let (key, _) = table.locate(&placed[0], style.font_size, 1.0, 0.0);
-                    self.bounds.warm_outline(key, &self.faces);
-                }
-            }
-            resolved.outlines_warm = true;
         }
     }
 
@@ -1084,9 +1109,11 @@ impl TextEngine {
     /// extents does not make it measure again. The engine keeps 64 such
     /// keys: a new key when all 64 are held starts the list again, so with
     /// more keys drawn than that, a key measures again after each restart.
-    /// The table's characters' outlines are scaled once at the frame start
-    /// it lands on, so a character no frame drew before, measured at its
-    /// first figure, does not grow the rasterizer's buffers either.
+    /// The table's characters' outlines are scaled once, when the table
+    /// lands or when an underlined style that draws from it is registered
+    /// or keyed to it later ([`Self::drain_numeric`]), so a character no
+    /// frame drew before, measured at its first figure, does not grow the
+    /// rasterizer's buffers either.
     /// A style with no landed table, no underline geometry or an unknown id
     /// cuts nothing. The table's face is open: a table lands for a style
     /// prewarm declared, which shaped its sample in that face.
@@ -1178,12 +1205,37 @@ impl TextEngine {
         self.bounds.bands_room()
     }
 
-    /// Whether the outlines of `id`'s numeric table were scaled for its
+    /// Whether the outlines of `id`'s numeric table were scaled for an
     /// underline ([`Self::warm_numeric_outlines`]; tests).
     #[cfg(test)]
     pub(crate) fn numeric_outlines_warm(&self, id: StyleId) -> bool {
-        self.resolved(id)
-            .is_some_and(|resolved| resolved.outlines_warm)
+        (self.resolved(id))
+            .and_then(|resolved| resolved.numeric)
+            .is_some_and(|key| self.numeric.scaled(key))
+    }
+
+    /// Outlines the warm-ups scaled, one per glyph
+    /// ([`Self::warm_numeric_outlines`]; tests).
+    #[cfg(test)]
+    pub(crate) fn outlines_warmed(&self) -> u64 {
+        self.bounds.outlines_warmed
+    }
+
+    /// Forget that `id`'s numeric table's outlines were scaled, and with
+    /// `fresh` start the glyph boxes, extents and rasterizer again (tests:
+    /// what the warm-up costs).
+    #[cfg(test)]
+    pub(crate) fn unscale_numeric_outlines(&mut self, id: StyleId, fresh: bool) {
+        if let Some(key) = self
+            .styles
+            .get(id.index())
+            .and_then(|resolved| resolved.numeric)
+        {
+            self.numeric.unmark(key);
+        }
+        if fresh {
+            self.bounds = GlyphBounds::new();
+        }
     }
 
     /// Start the glyph boxes and band extents again, as a full map does
@@ -1413,6 +1465,9 @@ impl TextEngine {
             for resolved in &mut self.styles {
                 resolved.numeric = self.numeric.key_for(&resolved.style);
             }
+            // A style keyed here to a table that landed before (another
+            // spec drawn in the same face) has no landing to scale it at.
+            self.warm_numeric_outlines();
         }
         lap();
         let buffer = TextBuffer::new_in(

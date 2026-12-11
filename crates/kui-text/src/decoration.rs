@@ -1269,32 +1269,167 @@ mod engine_tests {
         assert_eq!(room(&[figure]), (0, false));
     }
 
-    /// The table of an underlined numeric style has its characters'
-    /// outlines scaled once, at the frame start it lands on; a struck
-    /// style's does not.
-    #[test]
-    fn an_underlined_figure_s_outlines_are_scaled_when_its_table_lands() {
-        let library = library();
-        let mut engine = TextEngine::new(&library);
-        let styles = [
-            plex(13.0).numeric().max_lines(1).underline(),
-            plex(14.0).numeric().max_lines(1).strikethrough(),
-        ];
-        let specs: Vec<crate::FontSpec> = styles.iter().map(crate::FontSpec::of).collect();
-        engine.prewarm(&specs);
-        let ids = styles.map(|style| engine.style(&style));
-        let warm = |engine: &TextEngine| ids.map(|id| engine.numeric_outlines_warm(id));
-        assert_eq!(warm(&engine), [false, false], "anchor: no table yet");
+    /// Wait until `ids`' numeric tables have landed in `engine`.
+    fn land(library: &FontLibrary, engine: &mut TextEngine, ids: &[crate::StyleId]) {
         // The load-proof wait (F-419, F-510): no wall-clock bound.
         crate::numeric::table::wait_for_worker(
-            &library,
+            library,
             || {
                 engine.drain_numeric();
                 (ids.iter().all(|&id| engine.numeric(id).is_some())).then_some(())
             },
             "no numeric table landed",
         );
-        assert_eq!(warm(&engine), [true, false]);
+    }
+
+    /// The outlines an IBM Plex Sans numeric table's warm-up scales: one
+    /// for each of the 19 characters it accepts, the space's empty one
+    /// included.
+    const PLEX_OUTLINES: u64 = 19;
+
+    /// The table of an underlined numeric style has its characters'
+    /// outlines scaled at the frame start it lands on, once for the table
+    /// whatever number of underlined styles draw from it; a table only a
+    /// struck style draws from is not scaled.
+    #[test]
+    fn an_underlined_figure_s_outlines_are_scaled_when_its_table_lands() {
+        let library = library();
+        let mut engine = TextEngine::new(&library);
+        let under = plex(13.0).numeric().max_lines(1).underline();
+        let styles = [
+            under,
+            under.font_size(20.0),
+            // Synthesized italic: a table of its own on the same face.
+            plex(14.0).italic().numeric().max_lines(1).strikethrough(),
+        ];
+        let specs: Vec<crate::FontSpec> = styles.iter().map(crate::FontSpec::of).collect();
+        engine.prewarm(&specs);
+        let ids = styles.map(|style| engine.style(&style));
+        let warm = |engine: &TextEngine| ids.map(|id| engine.numeric_outlines_warm(id));
+        assert_eq!(warm(&engine), [false; 3], "anchor: no table yet");
+        land(&library, &mut engine, &ids);
+        assert!(
+            !std::ptr::eq(
+                engine.numeric(ids[0]).unwrap(),
+                engine.numeric(ids[2]).unwrap()
+            ),
+            "anchor: the struck style draws from a table of its own"
+        );
+        assert_eq!(warm(&engine), [true, true, false]);
+        assert_eq!(
+            engine.outlines_warmed(),
+            PLEX_OUTLINES,
+            "once for the table"
+        );
+    }
+
+    /// An underlined style registered after its table landed (a palette
+    /// or feel switch makes new style ids; a plain figure's underlined
+    /// variant) has the table's outlines scaled when it is registered,
+    /// once for the table.
+    #[test]
+    fn an_underlined_style_registered_after_its_table_landed_scales_it() {
+        let library = library();
+        let mut engine = TextEngine::new(&library);
+        let plain = plex(13.0).numeric().max_lines(1);
+        engine.prewarm(&[crate::FontSpec::of(&plain)]);
+        let plain_id = engine.style(&plain);
+        land(&library, &mut engine, &[plain_id]);
+        assert!(
+            !engine.numeric_outlines_warm(plain_id),
+            "anchor: nothing underlines"
+        );
+        assert_eq!(engine.outlines_warmed(), 0, "anchor");
+        let under = engine.style(&plain.underline());
+        assert!(engine.numeric_outlines_warm(under));
+        assert_eq!(engine.outlines_warmed(), PLEX_OUTLINES);
+        let recoloured = plain.underline().color(kui_types::Color::BLACK);
+        assert_ne!(engine.style(&recoloured), under, "anchor: a new style id");
+        assert_eq!(
+            engine.outlines_warmed(),
+            PLEX_OUTLINES,
+            "once for the table"
+        );
+    }
+
+    /// A style that a later prewarm keys to a table that landed before
+    /// (its spec names the same face another way) gets no landing: the
+    /// prewarm scales the table's outlines.
+    #[test]
+    fn a_style_a_late_prewarm_keys_to_a_landed_table_scales_it() {
+        let library = library();
+        let mut engine = TextEngine::new(&library);
+        let plain = plex(13.0).numeric().max_lines(1);
+        engine.prewarm(&[crate::FontSpec::of(&plain)]);
+        let plain_id = engine.style(&plain);
+        land(&library, &mut engine, &[plain_id]);
+        // The default family, which is IBM Plex Sans here: another spec.
+        let under = TextStyle::default()
+            .font_size(13.0)
+            .numeric()
+            .max_lines(1)
+            .underline();
+        let under_id = engine.style(&under);
+        assert!(
+            engine.numeric(under_id).is_none(),
+            "anchor: not declared yet"
+        );
+        assert_eq!(engine.outlines_warmed(), 0, "anchor");
+        engine.prewarm(&[crate::FontSpec::of(&under)]);
+        assert!(
+            std::ptr::eq(
+                engine.numeric(under_id).unwrap(),
+                engine.numeric(plain_id).unwrap()
+            ),
+            "anchor: keyed to the landed table, with no landing"
+        );
+        assert!(!engine.drain_numeric(), "anchor: no landing");
+        assert!(engine.numeric_outlines_warm(under_id));
+        assert_eq!(engine.outlines_warmed(), PLEX_OUTLINES);
+    }
+
+    /// What the outline warm-up of a table costs at the frame start it
+    /// lands on (IBM Plex Sans, 19 outlines): on a rasterizer that has
+    /// scaled nothing yet, so its outline buffers grow and its face is
+    /// set up, and on one that scaled the same outlines before. The
+    /// median of 201 runs each. Timed, so ignored by default; run in
+    /// release:
+    /// `cargo test --release -p kui-text --lib what_a_table_s_outline_warm_up_costs -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timed"]
+    fn what_a_table_s_outline_warm_up_costs() {
+        use std::time::Instant;
+
+        use crate::glyph_bounds::tests::allocations;
+        let library = library();
+        let mut engine = TextEngine::new(&library);
+        let under = plex(13.0).numeric().max_lines(1).underline();
+        engine.prewarm(&[crate::FontSpec::of(&under)]);
+        let id = engine.style(&under);
+        land(&library, &mut engine, &[id]);
+        let mut time = |fresh: bool| {
+            let mut runs: Vec<(f64, u64)> = (0..201)
+                .map(|_| {
+                    engine.unscale_numeric_outlines(id, fresh);
+                    let (before, start) = (allocations(), Instant::now());
+                    engine.warm_numeric_outlines();
+                    let ns = start.elapsed().as_nanos() as f64;
+                    (ns, allocations() - before)
+                })
+                .collect();
+            assert!(engine.numeric_outlines_warm(id), "anchor: it scaled");
+            runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            runs[runs.len() / 2]
+        };
+        let ((fresh, fresh_allocs), (warm, warm_allocs)) = (time(true), time(false));
+        eprintln!(
+            "a table's outline warm-up ({PLEX_OUTLINES} outlines): {:.2} µs on a fresh \
+             rasterizer ({fresh_allocs} allocations), {:.2} µs on a warm one \
+             ({warm_allocs} allocations); {:.0} ns an outline warm",
+            fresh / 1_000.0,
+            warm / 1_000.0,
+            warm / PLEX_OUTLINES as f64,
+        );
     }
 
     /// A figure drawn from its numeric table cuts its underline where the

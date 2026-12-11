@@ -402,8 +402,10 @@ pub(crate) struct NumericTables {
     board: Arc<Board>,
     /// The board's count when this engine last drained it.
     seen: usize,
-    /// The engine's copies, one per declared key whose face has landed.
-    tables: Vec<(NumericKey, NumericFace)>,
+    /// The engine's copies, one per declared key whose face has landed,
+    /// each with whether its characters' outlines were scaled for an
+    /// underlined style ([`Self::unscaled`]).
+    tables: Vec<(NumericKey, NumericFace, bool)>,
     /// The numeric specs this engine prewarmed, with their keys.
     declared: Vec<(FontSpec, NumericKey)>,
     /// Distinct [`NumericKey`] count across [`Self::declared`]: once
@@ -474,7 +476,8 @@ impl NumericTables {
         if !key_known {
             self.unique_keys += 1;
             // Room for every declared key's table, so the frame a table
-            // lands on allocates nothing.
+            // lands on allocates nothing for the list (the rasterizer's
+            // outline buffers may grow there, as the engine's drain says).
             self.tables
                 .reserve(self.unique_keys.saturating_sub(self.tables.len()));
         }
@@ -525,10 +528,10 @@ impl NumericTables {
         let mut landed = false;
         for (face, table) in tables.iter() {
             for (_, key) in &self.declared {
-                if key.face == *face && !self.tables.iter().any(|(known, _)| known == key) {
+                if key.face == *face && !self.tables.iter().any(|(known, ..)| known == key) {
                     let index = self.faces.index_of(face.id).unwrap_or(NO_FACE);
                     let copy = table.with_flags(key.flags).placed(self.tag, index);
-                    self.tables.push((*key, copy));
+                    self.tables.push((*key, copy, false));
                     landed = true;
                 }
             }
@@ -542,7 +545,35 @@ impl NumericTables {
     pub(crate) fn get(&self, key: NumericKey) -> Option<&NumericFace> {
         self.tables
             .iter()
-            .find(|(known, _)| *known == key)
-            .map(|(_, table)| table)
+            .find(|(known, ..)| *known == key)
+            .map(|(_, table, _)| table)
+    }
+
+    /// The table under `key` when it landed and its characters' outlines
+    /// were not scaled yet, which this marks done: the engine scales them
+    /// once per table, whatever number of underlined styles draw from it.
+    pub(crate) fn unscaled(&mut self, key: NumericKey) -> Option<&NumericFace> {
+        let (_, table, scaled) = self.tables.iter_mut().find(|(known, ..)| *known == key)?;
+        (!std::mem::replace(scaled, true)).then_some(&*table)
+    }
+
+    /// Whether `key`'s table landed and its characters' outlines were
+    /// scaled ([`Self::unscaled`]; tests).
+    #[cfg(test)]
+    pub(crate) fn scaled(&self, key: NumericKey) -> bool {
+        self.tables
+            .iter()
+            .any(|&(known, _, scaled)| known == key && scaled)
+    }
+
+    /// Forget that `key`'s table's outlines were scaled (tests: what the
+    /// scale costs).
+    #[cfg(test)]
+    pub(crate) fn unmark(&mut self, key: NumericKey) {
+        for (known, _, scaled) in &mut self.tables {
+            if *known == key {
+                *scaled = false;
+            }
+        }
     }
 }

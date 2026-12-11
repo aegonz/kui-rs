@@ -1229,6 +1229,26 @@ impl GlyphRasterizer {
         (span[0] <= span[1]).then(|| [span[0] + offset.x, span[1] + offset.x])
     }
 
+    /// Scale the outline of the glyph `key` names, unhinted, into the
+    /// outline [`Self::band_extent`] and [`Self::ink_box`] scale into, and
+    /// keep nothing: its buffers grow to it now, not at a later measure.
+    /// Its size, hinting, subpixel bin and slant do not change how many
+    /// points and verbs it has, so one scale covers all of them. Returns
+    /// whether it scaled one: not for a face with colour glyphs, whose
+    /// glyphs [`Self::band_extent`] never scales, nor for a glyph with no
+    /// outline.
+    ///
+    /// `font` must be the face `key` names.
+    pub(crate) fn warm_outline(&mut self, font: &RasterFont, key: GlyphKey) -> bool {
+        let mut key = key.cache_key(font.0.id());
+        key.flags.insert(CacheKeyFlags::DISABLE_HINTING);
+        let mut scaler = scaler_for(&mut self.context, font, &key);
+        !scaler.has_color_outlines()
+            && !scaler.has_color_bitmaps()
+            && scaler.has_outlines()
+            && scaler.scale_outline_into(key.glyph_id, &mut self.outline)
+    }
+
     /// Rasterize the glyph `key` names from `font` into `out`, as
     /// cosmic-text's `SwashCache::get_image_uncached` does over a
     /// handed-over face. Returns `false`, leaving `out` empty, when the
