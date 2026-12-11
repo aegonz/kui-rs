@@ -360,10 +360,20 @@
 //!    so a steady reading at the lowest starts no run again), nor a done
 //!    recheck. The run starts again, count and span, on a lone reading at the
 //!    lowest or deeper, a lowered lowest, a path change and a display, mode or
-//!    rate change. A known gap (F-806): a burst's second frame that lands
-//!    below the lowest after its lone first frame did is neither lone nor
-//!    guarded (the guard opens a run only on the first frame judged after a
-//!    skip or probe), so it lowers the floor at once, whatever the count.
+//!    rate change.
+//!
+//!    A lone frame held at the lowest opens the guard's run (F-806): the
+//!    burst's next frames below the lowest wait with it, and the
+//!    [`LONE_GUARD_READINGS`]th reading in a row, the lone frame's the first,
+//!    lowers the floor to the highest of them. A reading at the lowest or
+//!    above, or another frame after idle, ends the run unread; one that held
+//!    no reading yet ends quietly (no dropped run is counted, and a recheck
+//!    is not read). Before, a burst's second frame that landed below the
+//!    lowest after its lone first frame did was neither lone nor guarded (the
+//!    guard opened a run only on the first frame judged after a skip or
+//!    probe), so it lowered the floor at once, whatever the lone count: about
+//!    every 10 to 17 bursts in the Sim. A lone run's last reading opens no
+//!    run: it lowers the floor itself.
 //!
 //!    A stream of frames after idle (24 or 30 a second on the DELL) is no
 //!    rest: the floor follows its readings. A skip is counted from the next
@@ -504,9 +514,11 @@
 //!    target) reaches the glass that many refreshes before its stamp, and,
 //!    while the lead still makes the shallower latch, so do the frames after
 //!    it until readings lower the floor; below the path's lowest, a guard
-//!    run's [`FLOOR_DROP_READINGS`] readings, or a lone run's (F-781, rule
-//!    4). On the DELL's landing that is one frame, two when a burst's next
-//!    one lands shallow too; while a path back shallower is unread, the lone
+//!    run's [`FLOOR_DROP_READINGS`] readings, a run a lone frame opened
+//!    ([`LONE_GUARD_READINGS`], the lone frame's the first, F-806), or a lone
+//!    run's (F-781, rule 4). On the DELL's landing that is one frame, two
+//!    when a burst's next one lands shallow too; while a path back shallower
+//!    is unread, a burst's first [`LONE_GUARD_READINGS`] frames, or the lone
 //!    run's frames up to the lowering: at least [`LONE_DROP_READINGS`], and
 //!    [`LONE_DROP_SPAN`]'s worth at a faster cadence (up to about 71 at 20
 //!    Hz). A lone landing at the lowest between them starts the run again.
@@ -634,6 +646,26 @@ pub const LONE_DROP_READINGS: u32 = 5;
 /// with the landings all at the path). The span binds from about 1.14 Hz: 8
 /// readings on a 2 Hz caret, 15 at 4 Hz, 36 at 10 Hz, 71 at 20 Hz.
 pub const LONE_DROP_SPAN: Duration = Duration::from_millis(3_500);
+
+/// Readings in a row below the path's lowest floor that lower the floor
+/// when the first is a lone frame's: the guard's run that frame opens
+/// (F-806, rule 4 in the module docs).
+///
+/// A burst's lone first frame, held at the lowest, left the burst's next
+/// frame unguarded: below the lowest, it lowered the floor at once, about
+/// every 10 to 17 bursts in the Sim at any lone count. Ruled 2026-12-11 by
+/// the F-805/F-806 council (the review folder `lane-p-f805-f806-2026-12-11`,
+/// `RECONCILED.md`): in the Sim's model of the DELL's runs of shallow
+/// landings, 5 lowered the floor falsely 1.8 to 5.0 times per 100 short
+/// bursts where the guard's 3 did 5.8 to 10.1, with 0.43 to 0.56 repeated
+/// refreshes a burst against 0.68 to 1.08. A path that came back shallower,
+/// read this way, waits four frames after the lone one (rule 8).
+pub const LONE_GUARD_READINGS: u32 = 5;
+
+const _: () = assert!(
+    1 < FLOOR_DROP_READINGS && FLOOR_DROP_READINGS < LONE_GUARD_READINGS,
+    "a run that needs LONE_GUARD_READINGS - 1 more is one a lone frame opened"
+);
 
 /// The wait, on the presented clock, before the first probe of a floor
 /// above the path's lowest (rule 4 in the module docs): a quarter of
@@ -1020,7 +1052,8 @@ pub struct PaceCounts {
     /// read (rule 5).
     pub off_after_idle: u64,
     /// Readings below the path's lowest floor, on the first frame planned
-    /// after a skip or probe, that the floor did not take at once (rule 4).
+    /// after a skip or probe, or on the frame after a lone frame held at the
+    /// lowest (F-806), that the floor did not take at once (rule 4).
     pub shallow_held: u64,
     /// Of those, the ones the next readings did not confirm: the floor
     /// never took them.
@@ -1680,7 +1713,12 @@ pub struct Pacer {
     rise_readings: u32,
     /// A shallower landing waiting for its confirmation (rule 4): the
     /// highest level of its run of readings below the path's lowest floor,
-    /// and how many.
+    /// and how many more readings below it lower the floor. A guard's run
+    /// needs [`FLOOR_DROP_READINGS`] in all, its first held; one a lone
+    /// frame opened (F-806) [`LONE_GUARD_READINGS`], the lone frame's the
+    /// first, which went to the floor window at the lowest, held by nothing.
+    /// A run that still needs `LONE_GUARD_READINGS - 1` is one a lone frame
+    /// opened that held no reading yet.
     shallow: Option<(i64, u32)>,
     /// The lowest floor read on the window's path since that path's
     /// startup probes; `None` until they end.
@@ -3531,8 +3569,9 @@ impl Pacer {
     /// it ends any run), once the path has a lowest floor, is a rest there,
     /// whatever its gap (F-775); below the lowest it lowers the floor only as
     /// the last of a lone run of [`LONE_DROP_READINGS`] over
-    /// [`LONE_DROP_SPAN`] ([`Self::lone_level`], F-781). Whether the reading
-    /// is held. Out of line: the steady reading never comes here.
+    /// [`LONE_DROP_SPAN`] ([`Self::lone_level`], F-781), and held at the
+    /// lowest before that, it opens the guard's run (F-806). Whether the
+    /// reading is held. Out of line: the steady reading never comes here.
     #[cold]
     #[inline(never)]
     fn shallow_reading(
@@ -3549,8 +3588,14 @@ impl Pacer {
         let lone = frame.after_idle && self.presented_after_idle(presented, previous);
         let lowest = self.base.filter(|_| lone);
         match (self.shallow_guard(frame, late, queued), lowest) {
-            (Some(level), Some(lowest)) => {
-                let level = self.lone_level(level, lowest, presented);
+            (Some(read), Some(lowest)) => {
+                let level = self.lone_level(read, lowest, presented);
+                // Held at the lowest, its lone run not done, it opens the
+                // guard's run (F-806): a burst's next frames below the
+                // lowest wait with it, [`LONE_GUARD_READINGS`] in all.
+                if read < lowest && level == lowest {
+                    self.shallow = Some((read, LONE_GUARD_READINGS - 1));
+                }
                 self.window.rest(presented, level);
                 false
             }
@@ -3568,39 +3613,51 @@ impl Pacer {
     /// lowest floor on the first frame judged after a skip or probe waits,
     /// and so does each reading below it after that one; the
     /// [`FLOOR_DROP_READINGS`]th in a row lowers the floor to the highest of
-    /// them. A reading at the lowest floor or above, or a frame after idle,
-    /// ends the run: a landing of the display's, not the path's (a lone
-    /// frame's reading below the lowest lowers the floor only as the last of
-    /// a lone run, [`LONE_DROP_READINGS`] over [`LONE_DROP_SPAN`], F-781).
-    /// A run a recheck's drain opened, so ended, leaves the recheck
-    /// inconclusive: a miss inside the run reads as a lone early landing
-    /// does. A stream slower than the display (its frames at most
-    /// [`IDLE_GAP_PERIODS`] refreshes apart, after idle or not) opens no
-    /// run: a landing below the lowest there lowers the floor at once, as a
-    /// steady reading does (F-781's limit).
+    /// them. A run a lone frame held at the lowest opened (F-806) lowers it
+    /// on the [`LONE_GUARD_READINGS`]th, the lone frame's the first. A
+    /// reading at the lowest floor or above, or a frame after idle, ends the
+    /// run: a landing of the display's, not the path's (a lone frame's
+    /// reading below the lowest lowers the floor only as the last of a lone
+    /// run, [`LONE_DROP_READINGS`] over [`LONE_DROP_SPAN`], F-781). A run a
+    /// recheck's drain opened, so ended, leaves the recheck inconclusive: a
+    /// miss inside the run reads as a lone early landing does. A lone
+    /// frame's run that held no reading yet ends quietly. A stream slower
+    /// than the display (its frames at most [`IDLE_GAP_PERIODS`] refreshes
+    /// apart, after idle or not) opens no run: a landing below the lowest
+    /// there lowers the floor at once, as a steady reading does (F-781's
+    /// limit).
     fn shallow_guard(&mut self, frame: &Unread, late: i64, queued: bool) -> Option<i64> {
         let below = self.base.is_some_and(|base| late < base) && !frame.after_idle;
-        if let Some((level, run)) = self.shallow {
+        if let Some((level, left)) = self.shallow {
+            // A run a lone frame opened that held no reading yet (F-806).
+            let untouched = left == LONE_GUARD_READINGS - 1;
             if !below {
                 self.shallow = None;
-                self.counts.shallow_dropped += 1;
-                if matches!(self.recheck, Some(Recheck::Running { .. })) {
-                    self.recheck_read(false);
+                // Ended so, it ends quietly: nothing waited.
+                if !untouched {
+                    self.counts.shallow_dropped += 1;
+                    if matches!(self.recheck, Some(Recheck::Running { .. })) {
+                        self.recheck_read(false);
+                    }
                 }
                 return Some(late);
             }
             let level = level.max(late);
-            if run + 1 >= FLOOR_DROP_READINGS {
+            if left <= 1 {
                 self.shallow = None;
                 return Some(level);
             }
-            self.shallow = Some((level, run + 1));
+            // A lone frame's run holds its first reading now.
+            if untouched {
+                self.counts.shallow_held += 1;
+            }
+            self.shallow = Some((level, left - 1));
             return None;
         }
         // The first frame judged after a skip or probe: not queued, and a
         // skip's mark still set.
         if below && !queued && self.judge_from.is_some() {
-            self.shallow = Some((late, 1));
+            self.shallow = Some((late, FLOOR_DROP_READINGS - 1));
             self.counts.shallow_held += 1;
             return None;
         }
@@ -6759,9 +6816,9 @@ mod tests {
     }
 
     /// F-781 with a guard run open: a lone frame below the lowest ends the
-    /// run, as a frame after idle does, and its reading (the first lone one
-    /// in a row below it) goes to the floor at the lowest, not its own
-    /// level.
+    /// run, as a frame after idle does (a dropped run), and its reading (the
+    /// first lone one in a row below it) goes to the floor at the lowest,
+    /// not its own level; held there, it opens a run of its own (F-806).
     #[test]
     fn a_lone_frame_ending_a_run_reads_at_the_lowest() {
         let t = DELL.period_ns;
@@ -6779,15 +6836,185 @@ mod tests {
             .next()
             .expect("a frame in flight");
         frame.after_idle = true;
-        sim.pacer.shallow = Some((1, 1));
+        sim.pacer.shallow = Some((1, FLOOR_DROP_READINGS - 1));
+        let dropped = sim.pacer.counts().shallow_dropped;
         let previous = sim.pacer.window.newest();
         let presented = previous + (IDLE_GAP_PERIODS + 1) * t;
         let held = sim
             .pacer
             .shallow_reading(&frame, presented, Some(previous), 1, false);
         assert!(!held);
-        assert_eq!(sim.pacer.shallow, None, "the run ends");
+        assert_eq!(
+            sim.pacer.counts().shallow_dropped,
+            dropped + 1,
+            "the run ends"
+        );
+        assert_eq!(
+            sim.pacer.shallow,
+            Some((1, LONE_GUARD_READINGS - 1)),
+            "the lone frame's opens"
+        );
         assert_eq!(sim.pacer.window.floor(), Some(2));
+    }
+
+    /// The first frame in flight of `sim`, as a steady frame (not after
+    /// idle).
+    fn a_steady_frame(sim: &Sim) -> Unread {
+        Unread {
+            after_idle: false,
+            ..a_frame_after_idle(sim)
+        }
+    }
+
+    /// F-806: a lone frame held at the lowest opens the guard's run, so a
+    /// burst's next frames below the lowest wait with it. On the DELL's
+    /// path at its lowest (2), a lone reading at 1, then steady readings at
+    /// 1: the second to the fourth are held (one held run counted, the
+    /// floor kept), and the [`LONE_GUARD_READINGS`]th lowers the floor to 1.
+    #[test]
+    fn a_lone_frame_below_the_lowest_opens_the_guards_run() {
+        assert_eq!(LONE_GUARD_READINGS, 5);
+        let t = DELL.period_ns;
+        let mut sim = dell_path_at_its_lowest();
+        let (lone, steady) = (a_frame_after_idle(&sim), a_steady_frame(&sim));
+        let held_before = sim.pacer.counts().shallow_held;
+        let mut previous = sim.pacer.window.newest();
+        let mut presented = previous + (IDLE_GAP_PERIODS + 1) * t;
+        assert!(
+            !sim.pacer
+                .shallow_reading(&lone, presented, Some(previous), 1, false)
+        );
+        assert_eq!(
+            (sim.pacer.shallow, sim.pacer.window.floor()),
+            (Some((1, LONE_GUARD_READINGS - 1)), Some(2)),
+            "the lone frame opens the run, at the lowest"
+        );
+        let mut held = Vec::new();
+        for _ in 1..LONE_GUARD_READINGS {
+            previous = presented;
+            presented += t;
+            held.push(
+                sim.pacer
+                    .shallow_reading(&steady, presented, Some(previous), 1, false),
+            );
+            assert!(sim.pacer.window.floor() <= Some(2));
+        }
+        assert_eq!(held, [true, true, true, false]);
+        assert_eq!(
+            (sim.pacer.shallow, sim.pacer.window.floor()),
+            (None, Some(1)),
+            "the fifth lowers the floor"
+        );
+        assert_eq!(sim.pacer.counts().shallow_held, held_before + 1);
+    }
+
+    /// F-806's run ends as the guard's does, on a reading at the lowest or
+    /// above; one that held no reading yet ends quietly (no dropped run
+    /// counted, a running recheck not read), one that held one is a dropped
+    /// run (a running recheck read inconclusive).
+    #[test]
+    fn a_lone_frames_run_ends_on_a_reading_at_the_lowest() {
+        let t = DELL.period_ns;
+        let mut sim = dell_path_at_its_lowest();
+        let (lone, steady) = (a_frame_after_idle(&sim), a_steady_frame(&sim));
+        let counts = sim.pacer.counts();
+        let mut previous = sim.pacer.window.newest();
+        let mut read = |sim: &mut Sim, frame: &Unread, gap: u64, late: i64| {
+            let presented = previous + gap;
+            let held = sim
+                .pacer
+                .shallow_reading(frame, presented, Some(previous), late, false);
+            previous = presented;
+            held
+        };
+        let rest = (IDLE_GAP_PERIODS + 1) * t;
+        let running = Some(Recheck::Running {
+            tries: 0,
+            once: false,
+        });
+        sim.pacer.recheck = running;
+        assert!(!read(&mut sim, &lone, rest, 1));
+        assert!(!read(&mut sim, &steady, t, 2), "at the lowest: read");
+        assert_eq!(sim.pacer.shallow, None);
+        assert_eq!(
+            (sim.pacer.counts().shallow_dropped, sim.pacer.recheck),
+            (counts.shallow_dropped, running),
+            "held nothing: quiet"
+        );
+        assert!(!read(&mut sim, &lone, rest, 1));
+        assert!(read(&mut sim, &steady, t, 1), "below: held");
+        assert!(!read(&mut sim, &steady, t, 2));
+        assert_eq!(sim.pacer.shallow, None);
+        assert_eq!(
+            (sim.pacer.counts().shallow_dropped, sim.pacer.recheck),
+            (
+                counts.shallow_dropped + 1,
+                Some(Recheck::Armed {
+                    tries: 1,
+                    once: false
+                })
+            ),
+            "held one: dropped"
+        );
+        assert_eq!(sim.pacer.window.floor(), Some(2));
+    }
+
+    /// F-806 opens no run on a lone run's last reading, which lowers the
+    /// floor itself (F-781): lone readings a second apart at 1 under the
+    /// lowest 2 each open a run (the next one ends it quietly), and the
+    /// fifth lowers the floor and opens none.
+    #[test]
+    fn a_lone_runs_last_reading_opens_no_run() {
+        let mut sim = dell_path_at_its_lowest();
+        let lone = a_frame_after_idle(&sim);
+        let counts = sim.pacer.counts();
+        let mut previous = sim.pacer.window.newest();
+        let mut runs = Vec::new();
+        for _ in 0..LONE_DROP_READINGS {
+            let presented = previous + 1_000 * MS;
+            assert!(
+                !sim.pacer
+                    .shallow_reading(&lone, presented, Some(previous), 1, false)
+            );
+            previous = presented;
+            runs.push((sim.pacer.shallow, sim.pacer.window.floor()));
+        }
+        let open = (Some((1, LONE_GUARD_READINGS - 1)), Some(2));
+        assert_eq!(runs, [open, open, open, open, (None, Some(1))]);
+        assert_eq!(sim.pacer.counts().shallow_dropped, counts.shallow_dropped);
+    }
+
+    /// F-806 in the Sim: on the DELL's path at its lowest (2), bursts whose
+    /// frames all land a refresh shallow. A burst of four (its lone frame
+    /// and three after it) keeps the floor and the lowest; before F-806 its
+    /// second frame lowered both at once. The positive control: a burst of
+    /// [`LONE_GUARD_READINGS`] lowers them on its last.
+    #[test]
+    fn a_bursts_second_frame_below_the_lowest_waits_with_its_lone_frame() {
+        let short = usize::try_from(LONE_GUARD_READINGS - 1).expect("small");
+        for (frames, lowered) in [(short, false), (short + 1, true)] {
+            let mut sim = dell_path_at_its_lowest();
+            sim.deliver(sim.now + 1_000 * MS);
+            sim.shallow_until = u64::MAX;
+            let from = sim.starts.len();
+            sim.after_idle(1_000 * MS);
+            sim.run(u64::try_from(frames - 1).expect("small"));
+            sim.deliver(sim.now + 100 * MS);
+            assert_eq!(sim.starts.len() - from, frames);
+            assert!(
+                sim.readings[sim.readings.len() - frames..]
+                    .iter()
+                    .all(|reading| reading.late == 1),
+                "every frame shallow: {:?}",
+                sim.last_late(frames)
+            );
+            let floor = if lowered { 1 } else { 2 };
+            assert_eq!(
+                (sim.pacer.floor(), sim.pacer.base),
+                (Some(floor), Some(floor)),
+                "a burst of {frames}"
+            );
+        }
     }
 
     /// Presented times a nanosecond either way, frame by frame.
@@ -6857,10 +7084,13 @@ mod tests {
             (eight + t, 2),
         ] {
             let mut pacer = sim.pacer.clone();
-            pacer.shallow = Some((1, 1));
+            pacer.shallow = Some((1, FLOOR_DROP_READINGS - 1));
             let held = pacer.shallow_reading(&frame, previous + gap, Some(previous), 1, false);
             assert!(!held);
-            assert_eq!(pacer.shallow, None, "the run ends");
+            // The run ends; a lone frame held at the lowest opens its own
+            // (F-806).
+            let run = (floor == 2).then_some((1, LONE_GUARD_READINGS - 1));
+            assert_eq!(pacer.shallow, run, "the run ends");
             assert_eq!(pacer.window.floor(), Some(floor), "{gap} ns on");
         }
     }
@@ -7594,13 +7824,17 @@ mod tests {
                 .expect("a frame in flight");
             frame.after_idle = after_idle;
             let dropped = sim.pacer.counts().shallow_dropped;
-            sim.pacer.shallow = Some((1, 1));
+            sim.pacer.shallow = Some((1, FLOOR_DROP_READINGS - 1));
             let level = sim.pacer.shallow_guard(&frame, 1, false);
             if after_idle {
                 assert_eq!((level, sim.pacer.shallow), (Some(1), None), "ends the run");
                 assert_eq!(sim.pacer.counts().shallow_dropped, dropped + 1);
             } else {
-                assert_eq!((level, sim.pacer.shallow), (None, Some((1, 2))), "carried");
+                assert_eq!(
+                    (level, sim.pacer.shallow),
+                    (None, Some((1, FLOOR_DROP_READINGS - 2))),
+                    "carried"
+                );
             }
             sim.pacer.shallow = None;
             sim.pacer.judge_from = Some(frame.target_ns);
