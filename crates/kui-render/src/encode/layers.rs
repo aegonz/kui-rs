@@ -633,13 +633,16 @@ pub(crate) struct LayerReport {
     /// whose base and absolute layers were computed, and each group the
     /// container chain was built over.
     pub(crate) groups: u32,
-    /// Child-group entries a cut carried from the last ([`Layering::carry`]).
+    /// Child-group entries a cut carried from the last ([`Layering::carry`]);
+    /// 0 on an update that layered every group whole.
     pub(crate) carried: u32,
     /// Fallbacks to layering whole (F-764 A1's tail): an update with every
     /// group layered whole (a reset, the first, or more footprints vacated
-    /// than it checks one by one), a non-structural update without the
-    /// store's list of reshaped runs, and each group of more than 64
-    /// entries layered whole.
+    /// or groups left than it checks one by one), a non-structural update
+    /// without the store's list of reshaped runs, and, on other updates,
+    /// each group of more than 64 entries layered whole (a quarter of its
+    /// entries seeded or vacated, a run left it on a cut, or a marked pass
+    /// past a quarter of its entries).
     pub(crate) fallbacks: u32,
 }
 
@@ -777,6 +780,13 @@ pub(crate) struct Layering {
     /// layered whole).
     departed: Vec<(u32, Bounds)>,
     departed_over: bool,
+    /// The keys of the groups clean runs left on a cut (a run neither
+    /// stale nor of another container, now in a group of another key: its
+    /// group was split by order edits around it), sorted: a group of this
+    /// cut that still holds one is layered whole, as its later entries'
+    /// offsets counted the run (F-764 A1's council). Bounded as
+    /// `departed`.
+    left_keys: Vec<u64>,
     /// Per painter index: its absolute layer (barriers: 0).
     pub(crate) layer: Vec<u32>,
     /// Per epoch: its highest absolute layer.
@@ -916,16 +926,13 @@ impl Layering {
         self.now += 1;
         self.departed.clear();
         self.departed_over = false;
-        let mut barriers_changed = false;
         if structure {
-            let barriers = self.barriers.len();
             self.build_groups(painter, runs, max_rows);
-            barriers_changed = self.barriers.len() != barriers;
         }
-        // Layer every group whole after a reset, a change to the effect
-        // barriers' count, or when the vacated footprints (the store's and
-        // the cut's) are too many to check one by one.
-        let mut full = changes.reset || !self.built || barriers_changed || self.departed_over;
+        // Layer every group whole after a reset, or when the vacated
+        // footprints (the store's and the cut's) or the left groups' keys
+        // are too many to check one by one.
+        let mut full = changes.reset || !self.built || self.departed_over;
         self.vacated.clear();
         match vacated {
             Some(list) if !full && (list.len() + self.departed.len()) * 4 <= self.entries.len() => {
@@ -965,6 +972,10 @@ impl Layering {
                 report.groups += 2 * self.groups.len() as u32;
                 report.walked += painter.len() as u32;
                 report.changed = self.absolute(painter) || structure;
+                if full {
+                    // Nothing was reused.
+                    report.carried = 0;
+                }
             }
         }
         report
@@ -1200,9 +1211,17 @@ impl Layering {
             tree.query(0, hi - lo, &foot, |at| set_bit(&mut self.marks, lo + at));
         }
         let start = self.touched.len() as u32;
-        let processed = self.marked_pass(g, painter, runs, report);
+        let (processed, whole) = self.marked_pass(g, painter, runs, report);
         let end = self.touched.len() as u32;
         self.touched_at[g] = (start, end);
+        if whole {
+            // Gone whole past a quarter: its offsets past the cursor were
+            // not noted as touched, so it is closed and rebased whole.
+            clear_bits(&mut self.seeds, lo, hi);
+            self.whole[g] = true;
+            self.close_group(g, painter, runs, report);
+            return;
+        }
         for at in start..end {
             let e = self.touched[at as usize].0 as usize;
             self.seeds[e / 64] &= !(1 << (e % 64));
@@ -1369,6 +1388,7 @@ impl Layering {
         std::mem::swap(&mut self.off, &mut self.old_off);
         self.groups.clear();
         self.carry.clear();
+        self.left_keys.clear();
         self.roots.clear();
         self.pairs.clear();
         self.stack.clear();
@@ -1456,9 +1476,41 @@ impl Layering {
             let g = *self.stack.last().expect("a group is open");
             self.pairs.push((g, p as u32));
             self.group_of[p] = g;
+            if !info.stale && info.container == container {
+                self.note_left(info.group, self.groups[g as usize].key);
+            }
         }
-        // Entries by group, in painter's order within each (a stable
-        // counting sort).
+        self.left_keys.sort_unstable();
+        self.left_keys.dedup();
+        let entries = self.place_entries();
+        if self.trees.len() < self.groups.len() {
+            self.trees
+                .resize_with(self.groups.len(), BoundsTree::default);
+        }
+        self.size_for_cut(entries, max_rows);
+        self.carry_children();
+        self.index_rows(painter, runs, max_rows);
+    }
+
+    /// A clean run cached under group key `was` sits in a group of key
+    /// `now`: when they differ, the group it was in was split around it,
+    /// and `was` is noted ([`Self::left_keys`]; consecutive runs share
+    /// one), while the reserve holds.
+    fn note_left(&mut self, was: u64, now: u64) {
+        if was == now || self.left_keys.last() == Some(&was) {
+            return;
+        }
+        if self.left_keys.len() < self.left_keys.capacity() {
+            self.left_keys.push(was);
+        } else {
+            self.departed_over = true;
+        }
+    }
+
+    /// The cut's entries by group, in painter's order within each (a
+    /// stable counting sort of `pairs`), with each group's range, each
+    /// child's place in its parent and each run's position; how many.
+    fn place_entries(&mut self) -> usize {
         for &(g, _) in &self.pairs {
             self.groups[g as usize].end += 1;
         }
@@ -1486,13 +1538,7 @@ impl Layering {
                 self.pos_of[entry as usize] = pos;
             }
         }
-        if self.trees.len() < self.groups.len() {
-            self.trees
-                .resize_with(self.groups.len(), BoundsTree::default);
-        }
-        self.size_for_cut(at as usize, max_rows);
-        self.carry_children();
-        self.index_rows(painter, runs, max_rows);
+        at as usize
     }
 
     /// A footprint the cut vacates ([`Self::departed`]), while it holds.
@@ -1543,29 +1589,28 @@ impl Layering {
                 continue;
             }
             self.carry[g] = NO_GROUP;
-            let group = self.groups[g];
-            if group.parent == NO_GROUP {
+            let (key, parent, container) = {
+                let group = &self.groups[g];
+                (group.key, group.parent, group.container)
+            };
+            if parent == NO_GROUP {
                 // A root is no entry.
                 continue;
             }
-            let found = if self
-                .old_groups
-                .get(next)
-                .is_some_and(|old| old.key == group.key)
-            {
+            let found = if self.old_groups.get(next).is_some_and(|old| old.key == key) {
                 Some(next)
             } else {
                 let (first, end) = self
                     .seg_groups
-                    .get((group.key >> 32) as usize)
+                    .get((key >> 32) as usize)
                     .copied()
                     .unwrap_or((NO_GROUP, NO_GROUP));
                 if first == NO_GROUP {
                     None
                 } else {
                     let stretch = &self.old_groups[first as usize..end as usize];
-                    let at = stretch.partition_point(|old| old.key < group.key);
-                    (stretch.get(at).is_some_and(|old| old.key == group.key))
+                    let at = stretch.partition_point(|old| old.key < key);
+                    (stretch.get(at).is_some_and(|old| old.key == key))
                         .then_some(first as usize + at)
                 }
             };
@@ -1573,30 +1618,43 @@ impl Layering {
                 continue;
             };
             next = o + 1;
-            let old = self.old_groups[o];
-            if old.parent == NO_GROUP || old.container != group.container {
+            let old = &self.old_groups[o];
+            if old.parent == NO_GROUP || old.container != container {
                 continue;
             }
-            let (parent, was) = (
-                &self.groups[group.parent as usize],
+            let (now, was) = (
+                &self.groups[parent as usize],
                 &self.old_groups[old.parent as usize],
             );
-            if parent.key != was.key || parent.container != was.container {
+            if now.key != was.key || now.container != was.container {
                 continue;
             }
+            let (foot, top, bot, profile_at) = (old.foot, old.top, old.bot, old.profile_at);
             self.carry[g] = o as u32;
             set_bit(&mut self.taken, o);
             let group = &mut self.groups[g];
-            group.foot = old.foot;
-            group.top = old.top;
-            group.bot = old.bot;
-            group.profile_at = old.profile_at;
+            group.foot = foot;
+            group.top = top;
+            group.bot = bot;
+            group.profile_at = profile_at;
         }
-        for o in 0..self.old_groups.len() {
-            let old = self.old_groups[o];
-            if old.parent != NO_GROUP && !bit(&self.taken, o) && !bounds_tree::is_empty(&old.foot) {
-                let container = self.old_groups[old.parent as usize].container;
-                self.depart(container, old.foot);
+        // The last cut's children nothing took, by the clear bits of
+        // `taken` (a cut that changes little takes nearly every one).
+        let olds = self.old_groups.len();
+        for word in 0..self.taken.len() {
+            let mut free = !self.taken[word];
+            while free != 0 {
+                let o = word * 64 + free.trailing_zeros() as usize;
+                free &= free - 1;
+                if o >= olds {
+                    break;
+                }
+                let old = &self.old_groups[o];
+                if old.parent != NO_GROUP && !bounds_tree::is_empty(&old.foot) {
+                    let (container, foot) =
+                        (self.old_groups[old.parent as usize].container, old.foot);
+                    self.depart(container, foot);
+                }
             }
         }
     }
@@ -1634,9 +1692,14 @@ impl Layering {
         self.cands.reserve(entries);
         self.vacated.clear();
         self.vacated.reserve(entries / 4);
-        // The next cut's departed footprints past a quarter of its entries
-        // layer it whole: room for that many, so none allocates.
-        self.departed.reserve(entries / 4 + 1);
+        // The next cut's departed footprints or left keys past a quarter of
+        // its entries layer it whole: room for that many, so none
+        // allocates.
+        let room = entries / 4 + 1;
+        self.departed
+            .reserve(room.saturating_sub(self.departed.len()));
+        self.left_keys
+            .reserve(room.saturating_sub(self.left_keys.len()));
     }
 
     /// The painter entries by row, as one list a row ([`Self::row_entries`]),
@@ -1819,16 +1882,18 @@ impl Layering {
         // The footprints vacated in this group's container.
         let from = self.vacated.partition_point(|&(c, _)| c < group.container);
         let to = self.vacated.partition_point(|&(c, _)| c <= group.container);
-        let processed = if full || (seeds + to - from) * 4 > hi - lo {
+        // A group a clean run left on this cut ([`Self::left_keys`]).
+        let left = structure && self.left_keys.binary_search(&group.key).is_ok();
+        let processed = if full || left || (seeds + to - from) * 4 > hi - lo {
             self.full_pass(g, painter, runs, report);
-            report.fallbacks += u32::from(hi - lo > 64);
+            report.fallbacks += u32::from(!full && hi - lo > 64);
             true
         } else {
             let tree = &self.trees[g];
             for &(_, foot) in &self.vacated[from..to] {
                 tree.query(0, hi - lo, &foot, |at| set_bit(&mut self.marks, lo + at));
             }
-            self.marked_pass(g, painter, runs, report)
+            self.marked_pass(g, painter, runs, report).0
         };
         // This group's seed bits are spent.
         clear_bits(&mut self.seeds, lo, hi);
@@ -2011,19 +2076,36 @@ impl Layering {
 
     /// Layer the marked entries of group `g` in order; an entry whose
     /// offset changes, or a seed, marks the later entries it overlaps (at
-    /// its old or new footprint). Whether any entry was marked.
+    /// its old or new footprint). Whether any entry was marked, and whether
+    /// the pass went whole: once it has layered a quarter of the entries of
+    /// a group of more than 64 (a change that cascades down a chain of
+    /// overlapping entries, as a key's profile through a board of
+    /// overlapping keys), the rest is layered by [`Self::full_pass_from`],
+    /// which makes at most one query an entry where this pass makes two:
+    /// the worst cascade costs about a full pass and a quarter of this one,
+    /// not this one whole (about twice a full pass). The offsets before the
+    /// cursor are final either way; on an incremental update the caller
+    /// then treats the group as layered whole. A group of 64 or fewer is
+    /// never cut short: its pass is short either way.
     fn marked_pass(
         &mut self,
         g: usize,
         painter: &[PRun],
         runs: &[RunInfo],
         report: &mut LayerReport,
-    ) -> bool {
+    ) -> (bool, bool) {
         let group = self.groups[g];
         let (lo, hi) = (group.first as usize, group.end as usize);
         let mut cursor = lo;
         let mut any = false;
+        let mut layered = 0;
         while let Some(e) = take_next(&mut self.marks, cursor, hi) {
+            if hi - lo > 64 && layered * 4 > hi - lo {
+                self.full_pass_from(g, e, painter, runs, report);
+                report.fallbacks += 1;
+                return (true, true);
+            }
+            layered += 1;
             cursor = e + 1;
             any = true;
             let foot = self.trees[g].get(e - lo);
@@ -2057,16 +2139,30 @@ impl Layering {
                 self.trees[g].query(e - lo + 1, hi - lo, &reach, |at| set_bit(marks, lo + at));
             }
         }
-        any
+        (any, false)
     }
 
-    /// Layer every entry of group `g` in order: each stretch of one
-    /// segment's entries shares one query for the earlier entries, skipped
-    /// when the stretch misses the union of every earlier entry (a list's
-    /// rows, stacked in painter's order).
+    /// Layer every entry of group `g` in order ([`Self::full_pass_from`]).
     fn full_pass(
         &mut self,
         g: usize,
+        painter: &[PRun],
+        runs: &[RunInfo],
+        report: &mut LayerReport,
+    ) {
+        let lo = self.groups[g].first as usize;
+        self.full_pass_from(g, lo, painter, runs, report);
+    }
+
+    /// Layer the entries of group `g` from `from` on in order, those
+    /// before it final: each stretch of one segment's entries shares one
+    /// query for the earlier entries, skipped when the stretch misses the
+    /// union of every earlier entry (a list's rows, stacked in painter's
+    /// order). Clears the group's marks.
+    fn full_pass_from(
+        &mut self,
+        g: usize,
+        from: usize,
         painter: &[PRun],
         runs: &[RunInfo],
         report: &mut LayerReport,
@@ -2077,8 +2173,11 @@ impl Layering {
             let entry = layering.entries[e];
             (entry & GROUP == 0).then(|| painter[entry as usize].seg)
         };
-        let mut e = lo;
+        let mut e = from;
         let mut earlier = EMPTY;
+        for at in lo..from {
+            earlier = bounds_tree::union(&earlier, &self.trees[g].get(at - lo));
+        }
         report.walked += (hi - lo) as u32;
         while e < hi {
             let mut end = e + 1;
