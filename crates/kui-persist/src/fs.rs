@@ -291,7 +291,12 @@ pub(crate) fn folder_id(path: &Path) -> Option<FileId> {
 /// A store's file's identity: its device, inode, length, and modification
 /// time in nanoseconds. Every save replaces the file by a rename, so a file
 /// another writer saved has another inode; the length and time tell a reused
-/// inode number apart.
+/// inode number apart. (The weakest case is a FAT volume: 2 s times and
+/// inode numbers made from the directory entry.) The device is in it, so a
+/// remounted external or network volume reads as changed: a folder there
+/// whose lock file was also replaced is lost though nobody wrote. The
+/// change count and link count are left out: the `.bak` and migration hard
+/// links change both on the store's own file.
 pub(crate) type DataId = (u64, u64, u64, i128);
 
 /// The identity of the store's file at `path` now, through the seam: what a
