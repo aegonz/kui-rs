@@ -102,15 +102,36 @@ fn track(track: &Mutex<Track>) -> MutexGuard<'_, Track> {
     track.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What an open's load left at the store's file.
+pub(crate) enum Settled {
+    /// The file the load read (or none): the record to keep.
+    Read(Seen),
+    /// Another file was written while the load ran, or the file could not
+    /// be read after it: which one the load read is not known. Load again.
+    Moved,
+    /// The load set a bad file aside (it renames by name), and what went
+    /// aside is not the file it read: another process's file, unread.
+    SetAsideUnread,
+}
+
 /// The store's file `main` once an open's load ended, against `before`
-/// (read before the load): the record to keep if it is the same file, or
-/// gone (the load set a bad file aside), or cannot be read (`Unknown`, which
-/// a compare counts changed). `None` when another file was written while
-/// the load ran: which one the load read is not known. (Read through the
-/// seam, so a test can hold an open between its load and this read.)
-pub(crate) fn after_load(main: &Path, before: Seen) -> Option<Seen> {
+/// (read before the load); `bad` is where the load sets a bad file aside.
+/// (Read through the seam, so a test can hold an open between its load and
+/// this read.)
+pub(crate) fn after_load(main: &Path, bad: &Path, before: Seen) -> Settled {
     let after = Seen::of(fs::data_id_at(main));
-    (after == before || after == Seen::Absent || after == Seen::Unknown).then_some(after)
+    match after {
+        Seen::Unknown => Settled::Moved,
+        _ if after == before => Settled::Read(after),
+        Seen::Absent if matches!(before, Seen::File(_)) => {
+            if Seen::of(fs::data_id(bad)) == before {
+                Settled::Read(Seen::Absent)
+            } else {
+                Settled::SetAsideUnread
+            }
+        }
+        _ => Settled::Moved,
+    }
 }
 
 /// Records `seen` as the file the store's open loaded, and ends the open's
