@@ -32,6 +32,17 @@
 //!   Either way the map marks itself changed, so the next drain happens. A
 //!   [`LatestMapTx::set_all`] larger than the budget is applied across
 //!   frames.
+//! - **Short holds, and the UI end goes first** (F-798c). The lock is a
+//!   `kui_sync::Lock`: on Apple targets an `os_unfair_lock`, so a UI end
+//!   blocked on it lends the writer holding it its priority. A
+//!   [`LatestMapTx::set_all`] writes its pairs a page at a time (128 pairs
+//!   per hold, `SET_ALL_PAGE`), and every write (each page, each
+//!   [`LatestMapTx::set`]) stands aside before the lock while the UI end
+//!   is blocked on it (the lock is not fair: a writer that lets it go
+//!   would take it straight back). So the UI end waits for the page or key
+//!   in hand of each writer that passed its check, not for a whole call
+//!   nor a run of calls. Rows, not time: a holder preempted inside its
+//!   hold adds its scheduling delay, shortened by the priority lent it.
 //! - **Owned by a state,** as an inbox: a window's frame drains each map a
 //!   state owns (`phase::Lease::own_latest_map`) in its ingest, within the
 //!   window's `Config::ingest`.
@@ -41,7 +52,7 @@
 
 use std::marker::PhantomData;
 
-use crate::cells::sync::{Arc, Mutex, MutexGuard};
+use crate::cells::sync::{Arc, AtomicU64, Lock, LockGuard, Ordering, yield_now};
 use crate::cells::{CellId, Changes, Feed, Mark};
 use crate::inbox::{Budget, Closed, Drained};
 
@@ -112,6 +123,15 @@ impl<V: Copy> Half<V> {
     }
 }
 
+/// The pairs a [`LatestMapTx::set_all`] writes per hold of the lock: a UI
+/// end that waits for the lock waits for at most this many of each call
+/// in hand (about half a microsecond of writes), not a whole call.
+#[cfg(not(all(test, loom)))]
+pub(crate) const SET_ALL_PAGE: usize = 128;
+/// Two in the loom models, so a call of three pairs takes two holds.
+#[cfg(all(test, loom))]
+pub(crate) const SET_ALL_PAGE: usize = 2;
+
 /// The writers' side, under the lock.
 struct Table<V> {
     half: Half<V>,
@@ -121,7 +141,22 @@ struct Table<V> {
 }
 
 struct Shared<V> {
-    table: Mutex<Table<V>>,
+    table: Lock<Table<V>>,
+    /// The UI end's calls blocked on the lock ([`Shared::lock_ui`]): a
+    /// write stands aside before the lock while it is not zero. A count,
+    /// and a hint only (the lock orders the data): a stale read lets one
+    /// more page or key in.
+    ui_waiting: AtomicU64,
+    /// How many times the UI end found the lock held and counted in (the
+    /// unit tests).
+    #[cfg(all(test, not(loom)))]
+    ui_counted: std::sync::atomic::AtomicUsize,
+    /// The holds `set_all` took, and the most pairs one wrote (the unit
+    /// tests).
+    #[cfg(all(test, not(loom)))]
+    pages: std::sync::atomic::AtomicUsize,
+    #[cfg(all(test, not(loom)))]
+    longest_page: std::sync::atomic::AtomicUsize,
     keys: usize,
     /// The window's change set and the map's id there, for the writers'
     /// marks. The id's lifetime is the UI end's [`Mark`].
@@ -130,10 +165,46 @@ struct Shared<V> {
 }
 
 impl<V> Shared<V> {
-    fn lock(&self) -> MutexGuard<'_, Table<V>> {
-        self.table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// A writer's lock (a `set`, a `set_all` page): first stand aside
+    /// while the UI end waits for it, since the lock is not fair and a
+    /// writer between two holds would take it straight back. The spin has
+    /// no cap: the UI end counts itself out once it has the lock, which its
+    /// holder lets go after one page or one key, and nothing panics between
+    /// its count's in and out.
+    fn lock(&self) -> LockGuard<'_, Table<V>> {
+        while self.ui_waiting.load(Ordering::Acquire) != 0 {
+            yield_now();
+        }
+        self.table.lock()
+    }
+
+    /// The UI end's lock: a `try_lock` first, and only if the lock is held
+    /// counted in while it blocks. Uncontended, it costs a `try_lock`.
+    fn lock_ui(&self) -> LockGuard<'_, Table<V>> {
+        if let Some(table) = self.table.try_lock() {
+            return table;
+        }
+        #[cfg(all(test, not(loom)))]
+        self.ui_counted.fetch_add(1, Ordering::Relaxed);
+        let _waiting = Waiting::count_in(&self.ui_waiting);
+        self.table.lock()
+    }
+}
+
+/// The UI end counted in while it blocks on the lock, and out again as
+/// it drops.
+struct Waiting<'a>(&'a AtomicU64);
+
+impl<'a> Waiting<'a> {
+    fn count_in(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::Release);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -169,11 +240,18 @@ impl<K: DenseKey, V: Copy + Send> LatestMap<K, V> {
         );
         let mark = changes.register();
         let shared = Arc::new(Shared {
-            table: Mutex::new(Table {
+            table: Lock::new(Table {
                 half: Half::new(keys, initial),
                 marked: false,
                 closed: false,
             }),
+            ui_waiting: AtomicU64::new(0),
+            #[cfg(all(test, not(loom)))]
+            ui_counted: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, not(loom)))]
+            pages: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, not(loom)))]
+            longest_page: std::sync::atomic::AtomicUsize::new(0),
             keys,
             changes: changes.clone(),
             id: mark.id(),
@@ -213,7 +291,7 @@ impl<K: DenseKey, V: Copy + Send> LatestMap<K, V> {
     /// dirty keys left.
     pub fn drain(&mut self, budget: Budget, mut apply: impl FnMut(K, V)) -> Drained {
         if budget.spent(0) {
-            let left = self.shared.lock().half.list.len();
+            let left = self.shared.lock_ui().half.list.len();
             if left > 0 {
                 self.mark.set();
             }
@@ -221,7 +299,7 @@ impl<K: DenseKey, V: Copy + Send> LatestMap<K, V> {
         }
         self.taken.clear();
         {
-            let mut table = self.shared.lock();
+            let mut table = self.shared.lock_ui();
             std::mem::swap(&mut table.half, &mut self.taken);
             table.marked = false;
         }
@@ -249,9 +327,16 @@ impl<K: DenseKey, V: Copy + Send> LatestMap<K, V> {
     /// dirty there since (its newer value wins and keeps its place). O(the
     /// writers' dirty keys) under the lock: the rotation moves the whole
     /// list. Returns how many keys are dirty there.
+    ///
+    /// The rotation stays under the lock (F-798c weighed moving it out):
+    /// the UI end is the holder, so the hold delays writers only, never
+    /// the UI thread, and the list it moves is the writers' (shared until
+    /// the lock is let go). Doing it outside would take a third half (a
+    /// value and a key more per key) to save writers O(their dirty keys)
+    /// on a drain the budget cut short.
     #[cold]
     fn give_back(&mut self, from: usize) -> usize {
-        let mut table = self.shared.lock();
+        let mut table = self.shared.lock_ui();
         let Table { half, marked, .. } = &mut *table;
         let before = half.list.len();
         for &index in &self.taken.list[from..] {
@@ -271,7 +356,7 @@ impl<K: DenseKey, V: Copy + Send> LatestMap<K, V> {
 impl<K, V> Drop for LatestMap<K, V> {
     /// Close the map, then (with the fields) free its id.
     fn drop(&mut self) {
-        self.shared.lock().closed = true;
+        self.shared.lock_ui().closed = true;
     }
 }
 
@@ -298,35 +383,56 @@ impl<K: DenseKey, V: Copy + Send> LatestMapTx<K, V> {
         Ok(())
     }
 
-    /// Write each pair, under one lock (a book update's levels together;
-    /// a drain whose budget runs out may still apply them across frames).
+    /// Write each pair, in order, 128 pairs per hold of the lock
+    /// (`SET_ALL_PAGE`), standing aside before each page while the UI end
+    /// waits for the lock (F-798c). A call of at most 128 pairs is still
+    /// one hold. A drain may come between two pages, as between two calls
+    /// (and a drain whose budget runs out may apply even one page across
+    /// frames): a larger call (a book's levels, a snapshot) can reach the
+    /// UI thread in two frames. Each page sends the map's mark if it is the
+    /// first write since a drain.
     ///
     /// # Errors
     ///
-    /// [`Closed`], once the map was dropped: nothing is written.
+    /// [`Closed`], once the map was dropped. A close that comes between
+    /// two pages stops the rest; the pages written before it are never
+    /// applied (the map's UI end is gone).
     ///
     /// # Panics
     ///
     /// If a key is not below the map's key count: nothing is written.
     pub fn set_all(&self, pairs: &[(K, V)]) -> Result<(), Closed<()>> {
-        // Checked before the lock: a panic under it would leave the map
-        // marked with no mark sent, and never drained again.
+        // Checked before the first lock: a panic under it would leave the
+        // map marked with no mark sent, and never drained again.
         for &(key, _) in pairs {
             self.index(key);
         }
-        let mut table = self.shared.lock();
-        if table.closed {
-            return Err(Closed(()));
-        }
         if pairs.is_empty() {
-            return Ok(());
+            return if self.shared.lock().closed {
+                Err(Closed(()))
+            } else {
+                Ok(())
+            };
         }
-        for &(key, value) in pairs {
-            table.half.write(key.index(), value);
+        for page in pairs.chunks(SET_ALL_PAGE) {
+            let mut table = self.shared.lock();
+            if table.closed {
+                return Err(Closed(()));
+            }
+            for &(key, value) in page {
+                table.half.write(key.index(), value);
+            }
+            #[cfg(all(test, not(loom)))]
+            {
+                self.shared.pages.fetch_add(1, Ordering::Relaxed);
+                self.shared
+                    .longest_page
+                    .fetch_max(page.len(), Ordering::Relaxed);
+            }
+            let first = !std::mem::replace(&mut table.marked, true);
+            drop(table);
+            self.marked(first);
         }
-        let first = !std::mem::replace(&mut table.marked, true);
-        drop(table);
-        self.marked(first);
         Ok(())
     }
 
@@ -372,7 +478,8 @@ impl<K, V> std::fmt::Debug for LatestMap<K, V> {
 
 impl<K, V> std::fmt::Debug for LatestMapTx<K, V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // A closed map's id is free, or another cell's.
+        // A closed map's id is free, or another cell's. Takes the lock (a
+        // writer's `{:?}`, never the UI end's), standing aside as a write.
         if self.shared.lock().closed {
             return f
                 .debug_struct("LatestMapTx")
@@ -634,5 +741,111 @@ mod tests {
             let want = WRITES - (WRITES - key) % u64::from(KEYS);
             assert_eq!(last[key as usize], want, "key {key}");
         }
+    }
+
+    /// F-798c: a `set_all` takes a hold per page of [`SET_ALL_PAGE`]
+    /// pairs, none longer, and the drain still brings every pair, in
+    /// order, latest value winning.
+    #[test]
+    fn a_set_all_holds_the_lock_for_a_page_at_most() {
+        const KEYS: u32 = 1_000;
+        let (changes, wakes) = counted();
+        let (mut map, tx) = LatestMap::<u32, u64>::new(&changes, KEYS as usize, 0);
+        let pairs: Vec<(u32, u64)> = (0..KEYS).map(|key| (key, u64::from(key) + 7)).collect();
+        tx.set_all(&pairs).unwrap();
+        let pages = map.shared.pages.load(Ordering::Relaxed);
+        let longest = map.shared.longest_page.load(Ordering::Relaxed);
+        assert_eq!(
+            pages,
+            (KEYS as usize).div_ceil(SET_ALL_PAGE),
+            "one hold per page"
+        );
+        assert_eq!(longest, SET_ALL_PAGE, "no hold past a page");
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "one wake for the burst");
+        let (seen, _) = drain_all(&mut map, Budget::UNLIMITED);
+        assert_eq!(seen, pairs);
+        // A key written twice in one call ends on its second value, even
+        // across a page boundary.
+        let mut twice: Vec<(u32, u64)> = (0..SET_ALL_PAGE as u32).map(|key| (key, 1)).collect();
+        twice.push((0, 2));
+        tx.set_all(&twice).unwrap();
+        let (seen, _) = drain_all(&mut map, Budget::UNLIMITED);
+        assert_eq!(seen.len(), SET_ALL_PAGE);
+        assert_eq!(seen[0], (0, 2));
+    }
+
+    /// F-798c: while the UI end is counted in (blocked on the lock), a
+    /// `set` and a `set_all` take no lock; once it is counted out, both go
+    /// on.
+    #[test]
+    fn a_write_stands_aside_while_the_ui_end_waits() {
+        let (changes, _) = counted();
+        let (mut map, tx) = LatestMap::<u32, u64>::new(&changes, 4, 0);
+        let waiting = Waiting::count_in(&map.shared.ui_waiting);
+        let other = tx.clone();
+        let setter = std::thread::spawn(move || other.set(2, 3));
+        let writer = std::thread::spawn(move || tx.set_all(&[(0, 1), (1, 2)]));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !writer.is_finished(),
+            "the page went in past a waiting UI end"
+        );
+        assert!(
+            !setter.is_finished(),
+            "the set went in past a waiting UI end"
+        );
+        assert_eq!(map.shared.pages.load(Ordering::Relaxed), 0);
+        drop(waiting);
+        assert_eq!(writer.join().unwrap(), Ok(()));
+        assert_eq!(setter.join().unwrap(), Ok(()));
+        let (mut seen, _) = drain_all(&mut map, Budget::UNLIMITED);
+        seen.sort_unstable();
+        assert_eq!(seen, [(0, 1), (1, 2), (2, 3)]);
+    }
+
+    /// F-798c: the UI end's lock counts itself in only when it finds the
+    /// lock held, and out again once it has it.
+    #[test]
+    fn the_ui_end_counts_in_only_while_it_blocks() {
+        let (changes, _) = counted();
+        let (mut map, tx) = LatestMap::<u32, u64>::new(&changes, 4, 0);
+        for round in 0..3 {
+            tx.set(0, round).unwrap();
+            drain_all(&mut map, Budget::UNLIMITED);
+        }
+        assert_eq!(
+            map.shared.ui_counted.load(Ordering::Relaxed),
+            0,
+            "an uncontended drain counted in"
+        );
+        let shared = Arc::clone(&map.shared);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let table = shared.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(table);
+        });
+        held_rx.recv().unwrap();
+        let shared = Arc::clone(&map.shared);
+        let ui = std::thread::spawn(move || shared.lock_ui().closed);
+        let start = std::time::Instant::now();
+        while map.shared.ui_waiting.load(Ordering::Acquire) == 0 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "never counted in"
+            );
+            std::thread::yield_now();
+        }
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(!ui.join().unwrap());
+        assert_eq!(map.shared.ui_counted.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            map.shared.ui_waiting.load(Ordering::Relaxed),
+            0,
+            "counted out"
+        );
     }
 }

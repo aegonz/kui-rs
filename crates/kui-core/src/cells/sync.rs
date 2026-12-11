@@ -21,14 +21,14 @@
 //! over loom's `Mutex` with the same shape (`kui-sync` has no loom build).
 //!
 //! [`Lock`] is also the inbox's lock (F-798a: blocking producers park
-//! instead of waiting on a condition variable, which `Lock` has none of).
+//! instead of waiting on a condition variable, which `Lock` has none of)
+//! and the latest map's (F-798c).
 //!
 //! The `Mutex` exported here is std's: on Apple targets a pthread mutex in
 //! first-fit mode, which lends a holder no priority while its owner hint is
 //! unwritten. A lock a UI end can block on behind a lower-priority thread
-//! belongs in [`Lock`]. The latest map's lock, `Changes::ids`, the marks'
-//! lock and the outbox's are still std's (the UI-lock audit, F-798, ranks
-//! them).
+//! belongs in [`Lock`]. `Changes::ids`, the marks' lock and the outbox's
+//! are still std's (the UI-lock audit, F-798, ranks them).
 
 #[cfg(not(all(test, loom)))]
 pub(crate) use std::{
