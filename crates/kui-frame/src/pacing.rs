@@ -335,19 +335,36 @@
 //!    count, and is to be read (F-807). This rule is a stopgap until that
 //!    reading.
 //!
-//!    Once lowered falsely, the floor stays lowered while frames come alone
-//!    (lone readings at the path's depth only start the run again), so they
-//!    reach the glass a refresh after their stamps. The next burst pays for it
-//!    (the lone-count council's Sim): with the DELL's shallow landings still
-//!    running in it, about 13 repeated refreshes in its first second, the
-//!    floor and the lowest back within about 1 to 3 s in most runs, and the
-//!    reserve's lead about 0.3 ms above a burst's with no false floor (at most
-//!    about 1.4 ms above it), for roughly 4 s of frames (20 s at the worst;
-//!    estimated, not timed). Without them in that burst, about 41: the floor's
-//!    move cleared the reserve's lead window, so every late reading called
-//!    under the ceiling is the reserve's own ([`Landing::ReserveMiss`]) and
-//!    joins no floor-rise run; the floor comes back only once [`FLOOR_SPAN`]
-//!    ages the kept reading out, and bursts shorter than that keep it (F-805).
+//!    Once lowered falsely, the floor is not the path's, and frames stamped on
+//!    it reach the glass a refresh after their stamps until it comes back. A
+//!    lowest read lower stays provisional (F-805, below): the next lone frame
+//!    that lands at the path's depth brings the lowest and the floor back (in
+//!    the Sim's 1 Hz lone-only app, the next lone frame in 8 of 8 runs; with
+//!    the DELL's shallow landings, in 14 of 16, the others at the second or
+//!    third). The reserve keeps judging against its leads from before the
+//!    drop, so a burst's late frames read as the display's: the floor-rise
+//!    rule raises the floor, and the lowest before comes back with it. What
+//!    the next burst pays (the F-805 council's Sim, 20 runs a row, against
+//!    the same burst with no false floor): with no shallow landings in it,
+//!    nothing (2.0 repeated refreshes in its first second, the same; the
+//!    floor back within 18 ms; E unmoved); with them, 2.9 to 3.4 against 2.3
+//!    to 2.6, the floor back within 18 ms in most runs (0.4 s at the worst),
+//!    and E unmoved in most runs, up to 0.3 ms (a kept rise check can still
+//!    prove a miss the shallow landings made, F-817). A false floor opened
+//!    mid-stream behind a probe's skip costs about 6 repeats in the first
+//!    second without them (2 with no false floor), the floor back within
+//!    0.12 s, and 8.3 to 9.2 with them (2.5), the floor back within 0.16 s
+//!    in most runs (1.4 s at the worst). Bursts of 200 to 300 ms
+//!    after a false floor have it back in the first burst without them;
+//!    with them, a burst repeats 0.3 to 0.5 refreshes at a lead within
+//!    0.08 ms of the same bursts' with no false floor. Before F-805 the
+//!    floor's move cleared the reserve's lead window, so every late reading
+//!    called under the ceiling was the reserve's own
+//!    ([`Landing::ReserveMiss`]) and joined no floor-rise run: the floor came
+//!    back only once [`FLOOR_SPAN`] aged the kept reading out, and bursts
+//!    shorter than that kept it. The next burst repeated 41 refreshes in its
+//!    first second without the shallow landings and 12 to 14 with them, and
+//!    those short bursts 7 to 10 a burst at a 4.4 ms lead, never back.
 //!    Each burst's first frame counts in the run too, so the burst that lowers
 //!    can be one an input opened. Lowered on each shallow landing, as before
 //!    F-781, the floor went false every few seconds. A path that did come back
@@ -402,7 +419,14 @@
 //!    re-base settles the lowest. A stream of frames after idle neither
 //!    confirms a lowering nor refutes one (its frames are not steady, no
 //!    rise reads them, and none is lone), and a real lowering read by lone
-//!    frames alone stays unconfirmed until steady frames read it.
+//!    frames alone stays unconfirmed until steady frames read it. The
+//!    reserve's reference kept at a lowered floor has three gaps: a
+//!    lowering right after a rise, before a clean frame joins the reserve's
+//!    window again, keeps none (the rise's move cleared the leads), so the
+//!    path's late frames read as the reserve's own, as before F-805; a
+//!    restore moves the floor, so the reference goes with the leads, though
+//!    it was read at the restored depth; and a kept rise check that proves
+//!    a miss the shallow landings made ends it (F-817).
 //!
 //!    A stream of frames after idle (24 or 30 a second on the DELL) is no
 //!    rest: the floor follows its readings. A skip is counted from the next
@@ -3571,7 +3595,21 @@ impl Pacer {
         if before.is_some() && after != before {
             self.counts.floor_changes += 1;
             self.floor_probed = false;
-            self.reserve.floor_moved();
+            // Down, below the lowest trusted before this reading (the one
+            // before a lowering not yet confirmed, F-805): the reserve keeps
+            // judging against the leads read before. Read after the judge,
+            // which keeps that lowest when it lowers the path's: out of the
+            // steady reading's way.
+            let trusted = self.lowered_from.map_or(self.base, |(old, ..)| Some(old));
+            if after < before
+                && after
+                    .zip(trusted)
+                    .is_some_and(|(after, trusted)| after < trusted)
+            {
+                self.reserve.floor_lowered();
+            } else {
+                self.reserve.floor_moved();
+            }
             // A rise read against the old floor, and a lead suspected
             // there, go with it.
             self.check.take_if(|check| Some(check.floor) != after);
@@ -7526,6 +7564,80 @@ mod tests {
         assert_eq!((followed.base, followed.lowered_from), (None, None));
     }
 
+    /// F-805: the reserve keeps its reference when the floor goes below
+    /// the lowest trusted before the reading, not when the lowest moves: a
+    /// queued frame's reading below the lowest (no run open, so the floor
+    /// takes it, and judged by nothing, so the lowest stays) lowers the
+    /// floor, and the reserve keeps the reference read before it.
+    #[test]
+    fn a_queued_reading_below_the_lowest_keeps_the_reserves_reference() {
+        let mut sim = dell_path_at_its_lowest();
+        let frame = a_steady_frame(&sim);
+        sim.pacer.judge_from = Some(frame.target_ns + 1);
+        let reading = sim
+            .pacer
+            .on_reading(frame.id, Some(frame.target_ns + DELL.period_ns))
+            .expect("a reading");
+        assert_eq!((reading.late, reading.floor), (1, 1));
+        assert_eq!(sim.pacer.base, Some(2), "judged by nothing");
+        assert!(sim.pacer.reserve().lowered_lead().is_some());
+    }
+
+    /// F-805 mid-stream, the shallow landings otherwise off: on the DELL's
+    /// path at its lowest (2), a probe's skip, and the three frames after
+    /// it land a refresh shallow, so the guard's run lowers the floor and
+    /// the lowest to 1. The path's frames after them land at 2 again. Read
+    /// against the leads clean before the lowering (the reference the
+    /// reserve kept), they are the display's: the floor-rise rule's check
+    /// lands as deep, the floor rises, and the lowest before comes back
+    /// with it (the lowering was provisional), within 200 ms and with E
+    /// stepped up at most once. Against an empty lead
+    /// window every one of them was the reserve's own: E stepped up on each,
+    /// no rise ran, and the floor stayed until [`FLOOR_SPAN`] aged the
+    /// lowering out.
+    #[test]
+    fn a_false_floor_mid_stream_rises_back_against_the_lead_before_it() {
+        let t = DELL.period_ns;
+        let mut sim = dell_path_at_its_lowest();
+        let (counts, steps) = (sim.pacer.counts(), dell_entry(&sim).counts().steps_up);
+        let last = sim.starts.last().expect("a frame").target_ns;
+        sim.pacer.probe();
+        // The skip leaves last + T empty: the next three frames' targets.
+        sim.shallow_until = last + 4 * t + t / 2;
+        assert!(
+            sim.run_until(100, |sim| sim.pacer.base == Some(1)),
+            "lowered"
+        );
+        let lowered = sim.now;
+        assert!(
+            sim.run_until(1_000, |sim| sim.pacer.base == Some(2)),
+            "{:?}",
+            sim.pacer.counts()
+        );
+        let after = sim.pacer.counts();
+        assert!(
+            sim.now - lowered <= 200 * MS,
+            "back after {} ms",
+            (sim.now - lowered) / MS
+        );
+        assert_eq!(sim.pacer.floor(), Some(2));
+        assert_eq!(
+            after.lowest_restores,
+            counts.lowest_restores + 1,
+            "{after:?}"
+        );
+        assert_eq!(
+            after.rise_checks_deep,
+            counts.rise_checks_deep + 1,
+            "{after:?}"
+        );
+        assert!(
+            dell_entry(&sim).counts().steps_up <= steps + 1,
+            "E stepped {} times",
+            dell_entry(&sim).counts().steps_up - steps
+        );
+    }
+
     /// Presented times a nanosecond either way, frame by frame.
     fn nanosecond_jitter(id: u64) -> i64 {
         if id.is_multiple_of(2) { 1 } else { -1 }
@@ -9042,21 +9154,30 @@ mod tests {
     /// F-780 (d), the recovery after a recheck finds the path (Fable R1-4a,
     /// M2 of the R1 read-verify): at the false lowest of [`a_lowest_at_3`]
     /// the reserve stepped E under the path's need, so once the floor is
-    /// back at 2 the frames called at E land a refresh late. When the floor
-    /// moved, the reserve forgot the leads it read at the old depth
-    /// ([`ReserveController::floor_moved`]), so each such landing is E's own
-    /// miss: ours, it steps E up and joins no floor-rise run (and a rise
-    /// read on the display's landings would be checked at the ceiling
-    /// first, F-303). So in the 60 s after the find the floor never rises,
+    /// back at 2 the frames called at E land a refresh late. The floor went
+    /// below the lowest trusted before it (3), so the reserve keeps judging
+    /// against the lead it read there
+    /// ([`ReserveController::floor_lowered`], F-805): the first three
+    /// such landings read as the display's and join a floor-rise run, whose
+    /// check, called at the ceiling, lands at the floor (kept), and the next
+    /// late landing is a proven miss. E steps up, the reserve forgets that
+    /// lead, and the landings after are E's own misses: they step E up and
+    /// join no run. So in the 60 s after the find the floor never rises,
     /// nothing re-bases, and the lowest the recheck lowered is rechecked as
     /// any armed afresh: 4 s later and 8 s after that, both unchanged, then
     /// done, two rechecks. The cost is E's misses until it is back over
-    /// the need: six here, each a skip (the miss and the three frames
-    /// queued behind it read late), the last 0.92 s after the find; the
-    /// bound is eight, all in the first 2 s, and E ends within a step
+    /// the need, each a skip (the miss and the three frames queued behind
+    /// it read late): seven, all in the first 0.2 s, then two more when the
+    /// reserve's descent steps E once under the need (to 200 µs, the need
+    /// 250 µs) to find it. A proven miss is remembered, so that descent is
+    /// the slow one, 1,200 clean frames on (7.5 s after the find). Before
+    /// F-805 the misses at the find were all the reserve's own and
+    /// young (its window thin after the move), the descent the fast one
+    /// (120 frames, 0.87 s), and the find cost six. The bound is nine, all
+    /// in the first 2 s but the descent's two, and E ends within a step
     /// ([`PACED_MARGIN_STEP_UP`]) of the need. With the reserve's misses
-    /// read as the display's and a rise taken without its check, it
-    /// cycles (rise, ladder, re-base, recheck, find) every 5 s.
+    /// read as the display's and a rise taken without its check, it cycles
+    /// (rise, ladder, re-base, recheck, find) every 5 s.
     #[test]
     fn a_path_found_by_its_recheck_recovers_without_a_cycle() {
         const NEED: i64 = 250 * US as i64;
@@ -9082,16 +9203,27 @@ mod tests {
             (sim.pacer.floor(), sim.pacer.base, sim.pacer.recheck),
             (Some(2), Some(2), Some(Recheck::Done))
         );
-        assert!(after.skips - counts.skips <= 8, "{after:?}");
-        let late = sim.readings[readings..]
+        assert!(after.skips - counts.skips <= 9, "{after:?}");
+        let late: Vec<u64> = sim.readings[readings..]
             .iter()
             .zip(&sim.glasses[readings..])
             .filter(|(reading, _)| reading.late > reading.floor)
-            .map(|(_, &glass)| glass - found);
+            .map(|(_, &glass)| glass - found)
+            .collect();
+        // After the first 2 s, only the descent's two skips: each miss and
+        // the three frames queued behind it, within 100 ms in all.
+        let descent: Vec<u64> = late
+            .iter()
+            .copied()
+            .filter(|&at| at >= 2_000 * MS)
+            .collect();
         assert!(
-            late.clone().all(|at| at < 2_000 * MS),
-            "{:?}",
-            late.collect::<Vec<_>>()
+            descent.len() <= 8
+                && descent
+                    .first()
+                    .zip(descent.last())
+                    .is_none_or(|(first, last)| last - first <= 100 * MS),
+            "{late:?}"
         );
         let margin = sim.pacer.lead_of(false).1.margin_ns.expect("a margin");
         let step = PACED_MARGIN_STEP_UP.as_nanos() as i64;
