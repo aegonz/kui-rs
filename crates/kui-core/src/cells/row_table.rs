@@ -1405,12 +1405,13 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
 /// removes a key tells the others, and they stop using it.
 ///
 /// `R`'s `==` runs under the table's lock and must not panic. In a build
-/// that unwinds (KUI's own release profile aborts), a panic inside
-/// [`Self::upsert_all`] after an earlier pair of its page changed a row
-/// can lose the window's mark and the worker's wake for good: the shown
-/// rows stop updating, and a waiting worker sleeps until the close (a
-/// nudge wakes only a worker whose wait no write has answered yet). A
-/// single [`Self::upsert`] compares before it changes anything.
+/// that unwinds (KUI's own release profile aborts), a panic leaves the
+/// table usable and loses no wake, but the panicking pair is not written:
+/// a single [`Self::upsert`] compares before it changes anything, and
+/// [`Self::upsert_all`]'s page tells the worker of the rows it changed
+/// before the panic as it unwinds (a page ends at its first shown row, so
+/// no shown row waits for a mark); the page's later pairs are not written
+/// either.
 pub struct RowTableTx<R> {
     shared: Arc<Shared<R>>,
 }
@@ -1850,10 +1851,12 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
 /// A page's hold in [`RowTableTx::upsert_all`], which tells its wakes past
 /// the lock however the page ends. A row's `==` runs under the lock, after
 /// earlier rows of the page may have taken the worker's waiting flag: if it
-/// panics, the drop still unparks the worker (and marks a first shown row)
-/// as the page unwinds, so the worker never sleeps on a key it was not told
-/// of. The other writes compare before they take the flag, or run no `R`
-/// code under the lock.
+/// panics, the drop still unparks the worker as the page unwinds, so the
+/// worker never sleeps on a key it was not told of (with the flag taken,
+/// neither a nudge nor the close would wake it). A first shown row ends
+/// its page before any later `==`, so no mark is owed on unwind. The other
+/// writes compare before they take the flag, or run no `R` code under the
+/// lock.
 struct PageHold<'a, R> {
     shared: &'a Shared<R>,
     /// The lock, until the drop lets it go.
@@ -5292,7 +5295,7 @@ mod tests {
     /// A bulk write whose second row's `==` panics, after its first row
     /// took the waiting worker's flag: the page's hold still wakes the
     /// worker as it unwinds, the worker takes the first row, and the table
-    /// stays usable (a later write wakes it again).
+    /// stays usable (a later write is taken).
     #[test]
     fn a_panic_in_a_rows_eq_mid_page_still_wakes_the_worker() {
         let (changes, _) = counted();
@@ -5313,8 +5316,16 @@ mod tests {
             woke_tx.send(()).unwrap();
             (woke, seen, worker)
         });
-        // The worker parks (its flag set) before the write.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        // The worker's flag is set (it parks or is about to) before the
+        // write, so the first row takes it.
+        let since = std::time::Instant::now();
+        while !tx.shared.lock_now().worker_waiting {
+            assert!(
+                since.elapsed() < std::time::Duration::from_secs(10),
+                "the worker waits"
+            );
+            std::thread::yield_now();
+        }
         let bulk = {
             let tx = tx.clone();
             std::thread::spawn(move || tx.upsert_all(&[(a, Bomb(1)), (b, Bomb(Bomb::LIT))]))
@@ -5327,7 +5338,7 @@ mod tests {
         assert!(woke, "open");
         assert_eq!(seen, [(a, Some(1))]);
         tx.upsert(b, Bomb(2)).unwrap();
-        assert!(worker.wait(), "a later write wakes it");
+        assert!(worker.wait(), "open");
         let mut later = Vec::new();
         worker.take(|key, row| later.push((key, row.map(|row| row.0))));
         assert_eq!(later, [(b, Some(2))]);
