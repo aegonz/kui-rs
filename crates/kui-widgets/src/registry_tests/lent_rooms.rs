@@ -13,8 +13,16 @@
 //! under both, so one frame means the lent part paints where it measures,
 //! clips and hits. A third feel owns the very lent recipes, in the
 //! fallbacks' rooms: its frame differs, so the part is drawn and its room
-//! shows; and a switch from it to the lending feel repaints to the lending
-//! feel's fresh frame.
+//! shows (through Measure as well as Paint); and a switch from it to the
+//! lending feel repaints to the lending feel's fresh frame.
+//!
+//! Paint's own read is shown at a fixed size: two feels whose hint rooms
+//! share the least size and differ in insets alone give a hint inside an
+//! exact box one size, yet different frames, and a switch between them
+//! repaints to the fresh frame; so does a switch that changes the hint's
+//! room cell and none of its recipe cells. A release build's stand-in for
+//! an action pad (an unregistered panels catalog) paints the pad's labels
+//! in the pad's room, not the stand-in recipe's.
 
 use std::ptr;
 use std::sync::{Arc, OnceLock};
@@ -27,6 +35,7 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 
 use super::{bare_of, probe_kernel};
 use crate::feel::{Feel, Finish, Kernel, Layout, Part, PartRow, Recipe};
+use crate::look::{RELEASE_UNREGISTERED, UNREGISTERED_HERE};
 use crate::{
     ActionBay, ActionBayState, ActionPad, Component, Hint, Keymap, KeymapRow, NumField,
     NumFieldState, Seg, Segmented, SegmentedState, Text, Theme, Themes, Ui, Variant, panels, probe,
@@ -81,6 +90,10 @@ enum Kind {
     Keymap,
     /// A strip's page keys: `STRIP_KEY` lends KEY's.
     StripKey,
+    /// A hint inside an exact box: its size is the box's whatever its room.
+    FixedHint,
+    /// An action pad with a label and no hint.
+    PadLabel,
 }
 
 /// One widget of [`Kind`], with the states every kind may read.
@@ -120,6 +133,15 @@ impl Component for Screen {
                     self.small,
                     self.text,
                 ));
+            }
+            Kind::FixedHint => {
+                let size = Size::new(48.0, 36.0);
+                ui.sized(SizedBox::new(size, size)).show(|ui| {
+                    ui.add(Hint::text("Q", self.small));
+                });
+            }
+            Kind::PadLabel => {
+                ui.add(ActionBay::new(self.bay).pad(ActionPad::positive().line1("ADD", self.text)));
             }
             Kind::StripKey => {
                 let segs: [Seg<Text>; 8] = DATES.map(Seg::new);
@@ -221,6 +243,16 @@ fn library() -> Arc<FontLibrary> {
 
 /// `kind` mounted under `feel`, past its first frame.
 fn mount(feel: &'static Feel, kind: Kind) -> (Phases, Themes) {
+    mount_in(feel, kind, &[&panels::CATALOG])
+}
+
+/// `kind` mounted under `feel` with `catalogs` registered, past its first
+/// frame.
+fn mount_in(
+    feel: &'static Feel,
+    kind: Kind,
+    catalogs: &[&'static crate::catalog::Catalog],
+) -> (Phases, Themes) {
     let mut declared = DeclaredStyles::new();
     let numeric = declared.declare(
         &TextStyle::default()
@@ -239,7 +271,7 @@ fn mount(feel: &'static Feel, kind: Kind) -> (Phases, Themes) {
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(480, 320, 1.0);
     let theme = Theme::new(probe::SCHEME, probe::PALETTE, feel);
-    let themes = theme.install_with(&mut unrooted.lease(), &[&panels::CATALOG]);
+    let themes = theme.install_with(&mut unrooted.lease(), catalogs);
     let screen = {
         let mut lease = unrooted.lease();
         Screen {
@@ -383,4 +415,165 @@ fn a_room_switch_repaints_to_the_fresh_frame() {
             "{kind:?}: the switched frame is the fresh one"
         );
     }
+}
+
+/// The lending feel with `HINT` given a row of its own: the recipes it
+/// lends, in a room of the hint's least size and `insets`. Leaked.
+fn hint_in_insets(lending: &'static Feel, name: &'static str, insets: EdgeInsets) -> &'static Feel {
+    let room: &'static Layout = Box::leak(Box::new(Layout {
+        insets,
+        min: Part::HINT.room().min,
+    }));
+    let feel = lending.derive(name).row(
+        Part::HINT,
+        PartRow::of(std::array::from_fn(|f| {
+            let recipe: &'static Recipe = Box::leak(Box::new(Recipe {
+                layout: room,
+                ..*lending.recipe(Part::HINT, Finish::ALL[f])
+            }));
+            recipe
+        })),
+    );
+    assert!(feel.fits(), "{name} fits");
+    Box::leak(Box::new(feel))
+}
+
+/// Mount a fixed-size hint under `from`, switch to `to`: the hint
+/// repaints, to `to`'s fresh frame, which differs from `from`'s.
+fn fixed_hint_switch(from: &'static Feel, to: &'static Feel) {
+    let fresh = frame_of(to, Kind::FixedHint);
+    assert!(
+        fresh.iter().any(|(_, bytes)| !bytes.is_empty()),
+        "control: the hint paints"
+    );
+    assert!(
+        !same(&frame_of(from, Kind::FixedHint), &fresh),
+        "the room shows in the frame at one size: Paint reads it"
+    );
+    let (mut phases, themes) = mount(from, Kind::FixedHint);
+    let id = themes.add_feel(&mut phases.lease(), to);
+    assert!(themes.set_feel(&mut phases.lease(), id));
+    let mut delta = FrameDelta::with_capacity(CAP);
+    let before = phases.visits();
+    phases.frame(false, &mut delta);
+    assert!(
+        phases.visits().since(before).lane(PAINT) > 0,
+        "the hint repaints"
+    );
+    assert!(
+        same(&replay(&mut phases), &fresh),
+        "the switched frame is the fresh one"
+    );
+}
+
+/// Inside an exact box a hint is one size whatever its room, so only Paint
+/// reads the room's insets. Two feels whose hint rooms differ in insets
+/// alone give different frames, and a switch from one to the other
+/// repaints to the other's fresh frame. Then the room cell alone: the
+/// fallback-room feel draws the hint with the very recipes the lending
+/// feel lends it, in SUNKEN's skewed room, and the lending feel in the
+/// hint's own; a switch between them writes the room cell and no recipe
+/// cell, and still repaints to the fresh frame.
+#[test]
+fn a_room_insets_switch_at_a_fixed_size_repaints_to_the_fresh_frame() {
+    let lending = lending();
+    let from = hint_in_insets(
+        lending,
+        "insets from",
+        EdgeInsets {
+            top: 2.0,
+            right: 3.0,
+            bottom: 2.0,
+            left: 3.0,
+        },
+    );
+    let to = hint_in_insets(
+        lending,
+        "insets to",
+        EdgeInsets {
+            top: 9.0,
+            right: 1.0,
+            bottom: 1.0,
+            left: 14.0,
+        },
+    );
+    assert_eq!(
+        from.layout(Part::HINT).min,
+        to.layout(Part::HINT).min,
+        "control: one least size"
+    );
+    fixed_hint_switch(from, to);
+    let owned = in_fallback_room(lending);
+    for finish in Finish::ALL {
+        assert!(
+            ptr::eq(
+                owned.recipe(Part::HINT, finish),
+                lending.recipe(Part::HINT, finish)
+            ),
+            "control: the same recipe cells in {finish:?}"
+        );
+    }
+    assert!(
+        apart(owned.layout(Part::HINT), lending.layout(Part::HINT)),
+        "control: another room"
+    );
+    fixed_hint_switch(owned, lending);
+}
+
+/// Thread-local release-path flag, cleared on drop (a failed assert
+/// included), so a later test on this thread takes the debug path.
+struct ReleasePath;
+
+impl ReleasePath {
+    fn on() -> Self {
+        RELEASE_UNREGISTERED.set(true);
+        Self
+    }
+}
+
+impl Drop for ReleasePath {
+    fn drop(&mut self) {
+        RELEASE_UNREGISTERED.set(false);
+    }
+}
+
+/// A release build draws an action pad of an unregistered panels catalog
+/// with its stand-in, BASE's recipe, which carries BASE's room; its labels
+/// stay in the pad's own room. Two feels whose BASE rows differ in their
+/// room alone paint one frame, and the release path ran in each.
+#[test]
+fn a_stand_in_pad_paints_its_labels_in_the_pad_room() {
+    let skewed = probe::FEEL
+        .derive("skewed base")
+        .row(Part::BASE, in_room(Part::BASE, &SKEWED_KEY));
+    assert!(skewed.fits(), "the skewed feel fits");
+    let skewed: &'static Feel = Box::leak(Box::new(skewed));
+    assert!(
+        apart(
+            probe::FEEL.recipe(Part::BASE, Finish::Neutral).layout,
+            skewed.recipe(Part::BASE, Finish::Neutral).layout
+        ),
+        "control: the two stand-in recipes' rooms differ on every side"
+    );
+    let frame = |feel: &'static Feel| {
+        let _release = ReleasePath::on();
+        let here = UNREGISTERED_HERE.get();
+        let frame = replay(&mut mount_in(feel, Kind::PadLabel, &[]).0);
+        assert!(
+            UNREGISTERED_HERE.get() > here,
+            "control: the release path ran under {}",
+            feel.name
+        );
+        frame
+    };
+    let plain = frame(&probe::FEEL);
+    let moved = frame(skewed);
+    assert!(
+        plain.iter().any(|(_, bytes)| !bytes.is_empty()),
+        "control: the pad paints"
+    );
+    assert!(
+        same(&plain, &moved),
+        "the pad's labels paint in the pad's room, not the stand-in recipe's"
+    );
 }

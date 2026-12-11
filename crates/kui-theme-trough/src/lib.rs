@@ -19,7 +19,7 @@ mod widgets;
 pub use panels::PANELS;
 pub use scheme::{CERAMIC_FIELD, CLOUD, CYAN, GLACIER, MACHINED_DARK, PERSIMMON, PLUM, accent_row};
 
-use kui_widgets::feel::{Kernel, PartRow, ScrollMetrics};
+use kui_widgets::feel::{Curve, Kernel, PartRow, PopupMetrics, ScrollMetrics, Sweep, Transition};
 use kui_widgets::{Feel, Part, Theme};
 
 use crate::kernel::{
@@ -49,6 +49,24 @@ pub const TROUGH_SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
     min_thumb: 28.0,
 };
 
+/// CNC Trough's pop-up metrics: a 100 ms ease-out scale in, a 60 ms fade
+/// out, 8 pt from the window's edge at least, and a 30 % dim behind a
+/// modal.
+pub const TROUGH_POPUP_METRICS: PopupMetrics = PopupMetrics {
+    enter: Transition {
+        ms: 100,
+        curve: Curve::EaseOut,
+        sweep: Sweep::Scale,
+    },
+    exit: Transition {
+        ms: 60,
+        curve: Curve::Linear,
+        sweep: Sweep::Fade(u8::MAX),
+    },
+    margin: 8.0,
+    dim: 0.3,
+};
+
 /// CNC Trough, the machined titanium / ceramic material feel.
 ///
 /// Uses bordered Positive/Negative finishes, crisp 10 pt corners, centered
@@ -72,6 +90,7 @@ pub static TROUGH: Feel = Feel::new(
     },
     TROUGH_SCROLL_METRICS,
 )
+.popup(TROUGH_POPUP_METRICS)
 .part(Part::ROW, &TROUGH_ROW)
 .row(
     Part::ROW_MARK,

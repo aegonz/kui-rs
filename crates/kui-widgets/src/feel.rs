@@ -633,6 +633,48 @@ pub struct ScrollMetrics {
     pub min_thumb: f32,
 }
 
+/// How a feel's pop-ups open, close and keep off the window's edge.
+///
+/// Pop-ups are menus, pop-up lists, popovers, tooltips, sheets and toasts.
+/// The pop-up layer reads these metrics ([`crate::Look::popup_metrics`]);
+/// the body's look is the [`Part::POPOVER`] row, and these are not
+/// per-state recipe motions.
+///
+/// The layer reads a transition's sweep this way: [`Sweep::Flip`], no
+/// motion; [`Sweep::Scale`], the body scales up to its size from the
+/// layer's own start (a slide of a few points from the anchor's side is
+/// the layer's choice, not the theme's); [`Sweep::Fade`], the whole body
+/// fades (the layer mask is not read). [`Sweep::Ink`] means nothing for
+/// a pop-up, so [`Feel::fits`] refuses it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopupMetrics {
+    /// How a pop-up comes in. A menu, list or tooltip is opaque in its
+    /// first frame, so its enter is at most a small scale.
+    pub enter: Transition,
+    /// How a pop-up goes out once dismissed.
+    pub exit: Transition,
+    /// The least distance from a pop-up's body to the window's edge, in
+    /// points: the theme's own figure. A deep shadow's faint tail may be
+    /// cut at the window's edge, as any pop-up drawn inside a window has
+    /// it; [`Feel::popup_shadow_reach`] gives how far the shadows reach,
+    /// for a bound rather than for placing.
+    pub margin: f32,
+    /// How much a modal pop-up dims what is under it: `0.0` (none) to
+    /// `1.0` (black).
+    pub dim: f32,
+}
+
+impl PopupMetrics {
+    /// No motion, no margin and no dim: a feel's pop-up metrics until
+    /// [`Feel::popup`] gives it others.
+    pub const NONE: Self = Self {
+        enter: Transition::INSTANT,
+        exit: Transition::INSTANT,
+        margin: 0.0,
+        dim: 0.0,
+    };
+}
+
 /// What a press does to the chassis, through its row's affine: never a
 /// re-record.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1103,6 +1145,8 @@ pub struct Feel {
     /// Whether the catalog looks' effects play ([`Self::no_fx`] clears it).
     looks_fx: bool,
     scroll: ScrollMetrics,
+    /// The pop-up metrics ([`Self::popup`]).
+    popup: PopupMetrics,
     still: bool,
     has_ambient: bool,
 }
@@ -1171,6 +1215,7 @@ impl Feel {
             look_of: [NO_LOOK; 256],
             looks_fx: true,
             scroll,
+            popup: PopupMetrics::NONE,
             still: false,
             has_ambient: false,
         };
@@ -1401,6 +1446,30 @@ impl Feel {
         self.scroll
     }
 
+    /// This feel's pop-up metrics ([`Self::popup`]).
+    #[must_use]
+    pub const fn popup_metrics(&self) -> PopupMetrics {
+        self.popup
+    }
+
+    /// How far the outer shadows of this feel's pop-up bodies reach past
+    /// the body, in points, on the side they reach furthest: the
+    /// [`Part::FLOAT`], [`Part::POPOVER`], [`Part::TOOLTIP`] and
+    /// [`Part::NOTICE`] rows it draws (its own or lent), in any finish and
+    /// state. A shadow reaches its offset's larger axis plus its spread
+    /// and three sigma, where the Gaussian falls below 1/256 of its peak,
+    /// as the records' footprint counts it; a clear shadow is not drawn
+    /// and a negative sigma draws no blur. A bound on the shadows, not a
+    /// margin: the faint tail it counts is far past what shows. Only the
+    /// shadows' geometry: a clip or damage bound adds the records' own
+    /// anti-aliasing pad and the body's rings and effects. It walks every
+    /// state of the four rows on each call, so read it when the feel is
+    /// held, not per frame.
+    #[must_use]
+    pub const fn popup_shadow_reach(&self) -> f32 {
+        popup_reach(&self.recipes)
+    }
+
     /// A feel named `name` with this one's rows, catalog looks, effects,
     /// stillness, and scrollbar metrics, to change with [`Self::with`],
     /// [`Self::part`], [`Self::row`], [`Self::with_catalog`], [`Self::fx`],
@@ -1418,6 +1487,7 @@ impl Feel {
             look_of: self.look_of,
             looks_fx: self.looks_fx,
             scroll: self.scroll,
+            popup: self.popup,
             still: self.still,
             has_ambient: self.has_ambient,
         }
@@ -1427,6 +1497,15 @@ impl Feel {
     #[must_use]
     pub const fn with_scroll_metrics(mut self, metrics: ScrollMetrics) -> Self {
         self.scroll = metrics;
+        self
+    }
+
+    /// This feel with `metrics` for its pop-ups. [`Self::fits`] checks
+    /// them: bounded motion with no [`Sweep::Ink`], a finite margin of at
+    /// least 0 and a dim from 0 to 1.
+    #[must_use]
+    pub const fn popup(mut self, metrics: PopupMetrics) -> Self {
+        self.popup = metrics;
         self
     }
 
@@ -1625,6 +1704,9 @@ impl Feel {
         {
             return false;
         }
+        if !popup_fits(&self.popup) {
+            return false;
+        }
         let mut p = 0;
         while p < PARTS {
             let part = Part::widget(p as u8);
@@ -1705,18 +1787,74 @@ pub const fn recipe_motion_fits(recipe: &Recipe) -> bool {
     }
     let mut m = 0;
     while m < MOTIONS {
-        let tr = recipe.motion[m];
-        if tr.ms > MOTION_MS {
-            return false;
-        }
-        if let Curve::Bezier([x1, y1, x2, y2]) = tr.curve
-            && !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite())
-        {
+        if !transition_fits(recipe.motion[m]) {
             return false;
         }
         m += 1;
     }
     true
+}
+
+/// Whether `tr` stays within [`MOTION_MS`] with finite Bézier coordinates.
+const fn transition_fits(tr: Transition) -> bool {
+    if tr.ms > MOTION_MS {
+        return false;
+    }
+    !matches!(tr.curve, Curve::Bezier([x1, y1, x2, y2])
+        if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()))
+}
+
+/// Whether `popup` keeps the pop-up rules: bounded enter and exit with no
+/// ink sweep, a finite margin of at least 0 and a dim from 0 to 1.
+const fn popup_fits(popup: &PopupMetrics) -> bool {
+    transition_fits(popup.enter)
+        && transition_fits(popup.exit)
+        && !matches!(popup.enter.sweep, Sweep::Ink)
+        && !matches!(popup.exit.sweep, Sweep::Ink)
+        && popup.margin.is_finite()
+        && popup.margin >= 0.0
+        && popup.dim.is_finite()
+        && popup.dim >= 0.0
+        && popup.dim <= 1.0
+}
+
+/// How far the outer shadows of the pop-up bodies' rows in `recipes`
+/// (catalog 0, resolved) reach past their box, in any finish and state
+/// ([`Feel::popup_shadow_reach`]): the offset's larger axis, and the
+/// spread and three sigma when they grow the shadow (a negative sigma
+/// draws no blur), as the records' footprint counts a shadow. A clear
+/// shadow is not drawn, so it does not count.
+const fn popup_reach(recipes: &[[&'static Recipe; FINISHES]; PARTS]) -> f32 {
+    let bodies = [Part::FLOAT, Part::POPOVER, Part::TOOLTIP, Part::NOTICE];
+    let mut most: f32 = 0.0;
+    let mut b = 0;
+    while b < bodies.len() {
+        let row = &recipes[bodies[b].id().local() as usize];
+        let mut f = 0;
+        while f < FINISHES {
+            let mut s = 0;
+            while s < STATES {
+                let layers = row[f].states[s].layers;
+                let mut l = 0;
+                while l < layers.len() {
+                    if let Layer::Outer(shade) = layers[l]
+                        && !matches!(shade.token(), Token::Clear)
+                    {
+                        let shape = shade.shape();
+                        let [dx, dy] = shape.offset();
+                        let grow = (shape.spread() + 3.0 * shape.sigma().max(0.0)).max(0.0);
+                        let reach = dx.abs().max(dy.abs()) + grow;
+                        most = most.max(reach);
+                    }
+                    l += 1;
+                }
+                s += 1;
+            }
+            f += 1;
+        }
+        b += 1;
+    }
+    most
 }
 
 /// Whether `recipe`'s layers and seam width satisfy `part`'s structural rules:

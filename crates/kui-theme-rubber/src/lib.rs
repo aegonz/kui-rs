@@ -16,7 +16,7 @@ mod widgets;
 pub use panels::PANELS;
 pub use scheme::{DARK_TITANIUM, PERSIMMON, accent_row};
 
-use kui_widgets::feel::{Kernel, PartRow, ScrollMetrics};
+use kui_widgets::feel::{Curve, Kernel, PartRow, PopupMetrics, ScrollMetrics, Sweep, Transition};
 use kui_widgets::{Feel, Part, Theme};
 
 use crate::kernel::{
@@ -46,6 +46,24 @@ pub const RUBBER_SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
     min_thumb: 24.0,
 };
 
+/// Soft Rubber's pop-up metrics: a 120 ms ease-out scale in, an 80 ms fade
+/// out, 8 pt from the window's edge at least, and a 35 % dim behind a
+/// modal.
+pub const RUBBER_POPUP_METRICS: PopupMetrics = PopupMetrics {
+    enter: Transition {
+        ms: 120,
+        curve: Curve::EaseOut,
+        sweep: Sweep::Scale,
+    },
+    exit: Transition {
+        ms: 80,
+        curve: Curve::Ease,
+        sweep: Sweep::Fade(u8::MAX),
+    },
+    margin: 8.0,
+    dim: 0.35,
+};
+
 /// Soft Rubber, the tactile material feel, including pillowed borderless
 /// Positive (Smoked Emerald), Negative (Smoked Crimson), and Warning (Smoked
 /// Amber) finishes.
@@ -68,6 +86,7 @@ pub static RUBBER: Feel = Feel::new(
     },
     RUBBER_SCROLL_METRICS,
 )
+.popup(RUBBER_POPUP_METRICS)
 .part(Part::ROW, &RUBBER_ROW)
 .row(
     Part::ROW_MARK,

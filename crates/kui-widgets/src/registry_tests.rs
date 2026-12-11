@@ -31,6 +31,7 @@ use crate::probe;
 use crate::themes::Themes;
 use crate::{Component, Lay, Ui, Widget};
 
+mod generic;
 mod lent_rooms;
 
 const APP_ID: CatalogId = CatalogId::app(0);
@@ -787,7 +788,7 @@ fn catalog0_lent_row_follows_the_rule() {
         .copied()
         .filter(|p| !p.required())
         .collect();
-    assert_eq!(lent.len(), 7, "control: catalog 0's parts with a fallback");
+    assert_eq!(lent.len(), 17, "control: 7 + A4's 10 lent parts");
     assert_eq!(
         *bare.effect_set(Part::KEY, Finish::Primary),
         DRIFT_FX,
@@ -834,12 +835,18 @@ fn catalog0_lent_row_follows_the_rule() {
         );
     }
     // A new KEY row moves the parts that lend it.
+    let keyed: Vec<Part> = lent
+        .iter()
+        .copied()
+        .filter(|p| p.fallback().is_some_and(|f| f.is(Part::KEY)))
+        .collect();
+    assert_eq!(keyed.len(), 5, "control: the five KEY lenders");
     let moved: &'static Feel = Box::leak(Box::new(
         bare.derive("moved")
             .row(Part::KEY, PartRow::all(&STYLED_KEY)),
     ));
     for finish in Finish::ALL {
-        for part in [Part::MICRO_KEY, Part::STRIP_KEY] {
+        for &part in &keyed {
             assert!(ptr::eq(moved.recipe(part, finish), &raw const STYLED_KEY));
         }
     }
@@ -854,12 +861,16 @@ fn catalog0_lent_row_follows_the_rule() {
         assert!(ptr::eq(layout, part.room()), "{part:?}'s layout cell");
     }
     let visits = w.switch(moved);
-    assert_eq!(visits.lane(PAINT), 2, "MICRO_KEY and STRIP_KEY repaint");
+    assert_eq!(
+        visits.lane(PAINT),
+        keyed.len() as u64,
+        "the parts that lend KEY's repaint"
+    );
     assert_eq!(visits.lane(MEASURE), 0, "their rooms stay");
     let seen_moved = seen();
-    assert_eq!(seen_moved.len(), 2 * FINISHES);
+    assert_eq!(seen_moved.len(), keyed.len() * FINISHES);
     for (part, _, recipe, _) in seen_moved {
-        assert!(part.is(Part::MICRO_KEY) || part.is(Part::STRIP_KEY));
+        assert!(keyed.iter().any(|k| k.is(part)), "{part:?} lends KEY's");
         assert!(
             ptr::eq(recipe, &raw const STYLED_KEY),
             "{part:?} reads KEY's new row"

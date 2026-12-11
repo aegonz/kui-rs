@@ -701,6 +701,7 @@ mod tests {
         "widgets/declared_part_paint_1k",
         "widgets/declared_part_paint_1k_styled",
         "widgets/declared_part_paint_1k_lent",
+        "widgets/room_paint_switch",
         "table/tick_256x50",
         "table/tick_256x50_actions",
         "table/tick_256x50_alerts",

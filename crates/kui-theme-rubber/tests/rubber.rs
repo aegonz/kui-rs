@@ -17,12 +17,15 @@ use kui_widgets::{
 };
 
 /// Every part the feel styles: catalog 0's, then the panels catalog's
-/// (registered with each window here).
+/// (registered with each window here). The parts it leaves to their
+/// fallbacks (the generic set, for now) are not its recipes; the coverage
+/// test below lists them.
 fn every_part() -> Vec<Part> {
     Part::ALL
         .iter()
         .copied()
         .chain(panels::CATALOG.iter())
+        .filter(|&part| RUBBER.styles(part))
         .collect()
 }
 
@@ -1009,5 +1012,45 @@ fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
             chip_n_ink,
             "RUBBER Chip {finish:?} ink must differ from Neutral"
         );
+    }
+}
+
+/// The catalog-0 parts RUBBER may leave to their fallbacks: the generic set
+/// (1.2 A4), until the PR of each control that draws one gives Soft Rubber
+/// its look. The list only shrinks: styling a part on it fails the test
+/// below until the part leaves the list.
+const UNSTYLED: [Part; 10] = [
+    Part::TRACK,
+    Part::FILL,
+    Part::THUMB,
+    Part::CHECK,
+    Part::RADIO,
+    Part::MENU_ITEM,
+    Part::POPOVER,
+    Part::TOOLTIP,
+    Part::NOTICE,
+    Part::SKELETON,
+];
+
+/// Soft Rubber gives a row of its own to every catalog-0 part but the ones on
+/// [`UNSTYLED`], to none of those, and to every part of the panels catalog
+/// (catalog note §5.4 item 8).
+#[test]
+fn rubber_covers_catalog0_and_the_panels() {
+    for &part in Part::ALL {
+        let allowed = UNSTYLED.iter().any(|u| u.is(part));
+        assert_eq!(
+            RUBBER.styles(part),
+            !allowed,
+            "{part:?} {}",
+            if allowed {
+                "is styled: take it off UNSTYLED"
+            } else {
+                "has no row of its own"
+            }
+        );
+    }
+    for part in panels::CATALOG.iter() {
+        assert!(RUBBER.styles(part), "{part:?} has no row of its own");
     }
 }
