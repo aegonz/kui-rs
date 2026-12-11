@@ -92,7 +92,9 @@ fn a_key_board_allocates_nothing_past_its_first_lap() {
             })
             .collect();
         eprintln!("keys warm-up {step:?} {count}: allocations a lap {laps:?}");
-        if laps[1..].iter().any(|&allocs| allocs > 0) {
+        // The first lap allocates (the trees' first growth), or nothing
+        // is counted and the rest proves nothing.
+        if laps[0] == 0 || laps[1..].iter().any(|&allocs| allocs > 0) {
             failed.push(format!("{step:?} {count}: allocations a lap {laps:?}"));
         }
     }

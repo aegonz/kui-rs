@@ -88,9 +88,9 @@ impl BoundsTree {
         }
     }
 
-    /// The nodes the buffer holds without growing: a build over at most
-    /// half as many entries, rounded down to a power of two, allocates
-    /// nothing.
+    /// The nodes the buffer holds without growing. A build over `n` entries
+    /// needs `2 * n.next_power_of_two()` nodes, so it allocates nothing
+    /// when that is at most this.
     pub(crate) fn capacity(&self) -> usize {
         self.nodes.capacity()
     }

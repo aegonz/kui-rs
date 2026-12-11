@@ -1850,13 +1850,15 @@ impl Layering {
                 }
             }
         }
+        // After the departures: it marks the old groups whose trees it
+        // takes as taken.
         self.reuse_trees();
     }
 
     /// Group `g`, built whole on this cut, takes the last cut's tree `o`
     /// when it holds more nodes than the tree at `g`'s place (F-813): only
-    /// its buffer is used, and a group's tree then grows only past the
-    /// largest that group has needed.
+    /// its buffer is used (the build overwrites it), so `g` builds into the
+    /// larger of the two buffers.
     fn take_tree(&mut self, g: usize, o: usize) {
         if self.old_trees[o].capacity() > self.trees[g].capacity() {
             std::mem::swap(&mut self.trees[g], &mut self.old_trees[o]);
@@ -1867,18 +1869,26 @@ impl Layering {
     /// ([`Self::uncarried`]) take the trees of the last cut's groups that
     /// nothing took (F-813): the one under the group's own key first (a
     /// group whose opening run was rewritten is not carried, but its old
-    /// group's tree fits it), then the others in order, each through
-    /// [`Self::take_tree`]. Without this, and without the carried groups
-    /// built whole taking their old group's tree, the tree at a group's
-    /// place is whatever a kept group left there, which moves a place at
-    /// each cut that adds or removes a group before it: a key board's
-    /// fades, each a group added and later removed, kept meeting trees too
-    /// small for them for four laps of the pointer's path.
+    /// group's tree fits it), found as [`Self::find_old`] finds one, then
+    /// the others in order, each through [`Self::take_tree`]. Without
+    /// this, and without the carried groups built whole taking their old
+    /// group's tree, the tree at a group's place is whatever a kept group
+    /// left there, which moves a place at each cut that adds or removes a
+    /// group before it (a key board's fades do, on most cuts).
     fn reuse_trees(&mut self) {
-        let mut left = 0;
+        let (mut left, mut next) = (0, 0);
         for at in 0..self.uncarried.len() {
             let g = self.uncarried[at] as usize;
-            match self.old_by_key(self.groups[g].key) {
+            let key = self.groups[g].key;
+            let found = if self.old_groups.get(next).is_some_and(|old| old.key == key) {
+                Some(next)
+            } else {
+                self.old_by_key(key)
+            };
+            if let Some(o) = found {
+                next = o + 1;
+            }
+            match found {
                 Some(o) if !bit(&self.taken, o) => {
                     set_bit(&mut self.taken, o);
                     self.take_tree(g, o);
