@@ -83,6 +83,14 @@ impl Marks {
         }
     }
 
+    /// These marks with room for `room` writes between two frames, so a
+    /// burst of that many (a feel switch writes one per cell it changes)
+    /// grows no list. The room is reserved when the window is made.
+    pub(crate) fn with_room(mut self, room: usize) -> Self {
+        self.srcs.reserve_exact(room);
+        self
+    }
+
     /// Ask the next frame to run every node's `Props` once, as a full frame
     /// does: for a write whose effect a `Props` run reads with no edge,
     /// such as a theme scope's ambient effect table, which each control's

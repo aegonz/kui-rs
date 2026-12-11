@@ -589,16 +589,18 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
 /// What making a window with `Config::default()` allocates, pinned (F-747).
 /// A window reserves much of its frames' room from its declared node count
 /// when it is made (F-519's Props asks and F-742's refit, deferred and
-/// per-node lists among them), and no frame, timing row or allocation row
-/// sees that, so each such reservation changes this figure and names its
-/// cost in the change that makes it. The second window is counted, so the
-/// process's and the thread's one-time setup stays out. Pinned in a debug
-/// build (a debug build adds fields to some elements), with the default
-/// features and with `mutants` alone, as `size_of::<Phases>()` is: the floor
-/// runs this binary on kui-core alone in both. F-746 added the lanes' eight
-/// work lists, a node each: 397,024 bytes more in a debug build (each id
-/// carries a tag) and about 276 KiB in a release one, and three
-/// allocations net, as the root's first marks no longer grow them.
+/// per-node lists among them), and room for 512 marks (2,048 bytes, so a
+/// feel switch's first burst of writes grows nothing); no frame, timing row
+/// or allocation row sees that, so each such reservation changes this
+/// figure and names its cost in the change that makes it. The second window
+/// is counted, so the process's and the thread's one-time setup stays out.
+/// Pinned in a debug build (a debug build adds fields to some elements),
+/// with the default features and with `mutants` alone, as
+/// `size_of::<Phases>()` is: the floor runs this binary on kui-core alone in
+/// both. F-746 added the lanes' eight work lists, a node each: 397,024 bytes
+/// more in a debug build (each id carries a tag) and about 276 KiB in a
+/// release one, and three allocations net, as the root's first marks no
+/// longer grow them.
 #[test]
 fn a_default_window_is_made_with_a_pinned_room() {
     drop(Phases::new(Config::default(), || {}, ()));
@@ -611,13 +613,13 @@ fn a_default_window_is_made_with_a_pinned_room() {
     #[cfg(all(debug_assertions, not(any(feature = "mutants", feature = "counters"))))]
     assert_eq!(
         room,
-        (88, 3_070_960, 0),
+        (89, 3_073_008, 0),
         "Phases::new(Config::default()): allocations, bytes allocated, bytes freed"
     );
     #[cfg(all(debug_assertions, feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         room,
-        (88, 3_185_656, 0),
+        (89, 3_187_704, 0),
         "Phases::new(Config::default()) under mutants: allocations, bytes allocated, bytes freed"
     );
     let _ = room;

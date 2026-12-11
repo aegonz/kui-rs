@@ -1007,6 +1007,15 @@ struct Owed {
 /// The wakes an [`Owed`] holds.
 const OWED: usize = 16;
 
+/// The writes between two frames a window holds room for when it is made
+/// (`Marks::with_room`). A feel switch writes one mark per theme cell it
+/// changes: a switch between two shipped feels changes about 250 (each
+/// part's five recipes and its room, in catalog 0 and the panels catalog),
+/// and a part a feel leaves to its fallback follows it. 512 marks are
+/// 2 KiB, so the first switch grows no list. A first-burst room, not a
+/// cap: a larger burst grows the list once, as before.
+const MARKS_ROOM: usize = 512;
+
 impl Owed {
     const fn new() -> Self {
         Self {
@@ -2452,7 +2461,7 @@ impl Phases {
                 ..Inboxes::default()
             }),
             queue: Queue::with_capacity(crate::paint::props_asks(config.nodes)),
-            marks: Marks::with_bar(config.menu_bar),
+            marks: Marks::with_bar(config.menu_bar).with_room(MARKS_ROOM),
             levels: vec![Log::new()],
             layout: Layout::new(config.nodes),
             prev: Vec::new(),
