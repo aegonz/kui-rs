@@ -1098,6 +1098,108 @@ fn walk_down_64_rows_keeps_margin_two_and_ticks_never_scroll() {
     assert_eq!(source.nav(&mut phases.lease(), Nav::Up), NavOutcome::Edge);
 }
 
+/// The slot at the top on the first frame of a 64-slot table of 20-point
+/// rows under a 10-row port, after `writes` run before that frame on rows
+/// 0..64 (70 in all).
+fn first_frame_top_after(
+    writes: impl FnOnce(&mut TableState, &mut kui_core::phase::Marks),
+) -> usize {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 128,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(400, 220, 1.0); // head 20 + scroll 200 (10 rows)
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, 64, 20.0),
+            rows: (0..80_i64)
+                .map(|i| cx.local(Product::new(1_000 + i)))
+                .collect(),
+            picks: cx.local(Vec::new()),
+            hits: cx.local(Vec::new()),
+            ancestor_keys: cx.local(Vec::new()),
+        });
+        lease.update(st, |s, marks| {
+            s.table.set_rows(marks, (0..64_u32).map(Slot::row), 70);
+            writes(&mut s.table, marks);
+        });
+        (themes, st)
+    };
+    let source = Source::new(Shelf::table(st), shelf_row);
+    let mut phases = unrooted.root(themes.root(KeyedScreen {
+        shelf: st,
+        source,
+        figures: styles.figures,
+        text: styles.text,
+        keys: NavKeys::ARROWS,
+        enter: false,
+        on_pick: Action::new(st, (), on_pick),
+        on_activate: Action::new(st, (), on_activate),
+        field: false,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let slot_nodes = nodes_of::<
+        SlotRowBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
+    >(&phases);
+    top_visible_slot(&mut phases, &slot_nodes, 20.0)
+}
+
+/// Rows 0..64 with `first` inserted above them, cut to the 64 slots.
+fn inserted_above(first: &[u32]) -> impl Iterator<Item = Slot> {
+    first.iter().copied().chain(0..64).take(64).map(Slot::row)
+}
+
+/// A reveal made before the first frame follows its key through the
+/// `set_rows` written before that frame, and is dropped with it. Key 40 at
+/// a 2-row margin puts slot `key's slot - 7` at the top.
+#[test]
+fn a_reveal_before_the_first_frame_follows_its_key_through_set_rows() {
+    // Control: nothing moves key 40, so slot 33 is at the top.
+    let top = first_frame_top_after(|t, marks| {
+        assert_eq!(t.select(marks, Some(40), 0), Shown::Yes(40));
+    });
+    assert_eq!(top, 33, "control: the reveal of slot 40");
+
+    // Three rows inserted above move key 40 to slot 43.
+    let top = first_frame_top_after(|t, marks| {
+        assert_eq!(t.select(marks, Some(40), 0), Shown::Yes(40));
+        t.set_rows(marks, inserted_above(&[70, 71, 72]), 70);
+    });
+    assert_eq!(top, 36, "select: the reveal follows key 40 to slot 43");
+
+    // Twice: 3 rows, then 2 more, put key 40 in slot 45.
+    let top = first_frame_top_after(|t, marks| {
+        assert_eq!(t.select(marks, Some(40), 0), Shown::Yes(40));
+        t.set_rows(marks, inserted_above(&[70, 71, 72]), 70);
+        t.set_rows(marks, inserted_above(&[73, 74, 70, 71, 72]), 70);
+    });
+    assert_eq!(top, 38, "select: the reveal follows key 40 to slot 45");
+
+    // `reveal` (in either band) follows its key as `select` does.
+    let top = first_frame_top_after(|t, marks| {
+        assert_eq!(t.reveal(marks, 40), Shown::Yes(40));
+        t.set_rows(marks, inserted_above(&[70, 71, 72]), 70);
+    });
+    assert_eq!(top, 36, "reveal: the reveal follows key 40 to slot 43");
+
+    // Key 40 leaves the rows: the reveal is dropped, and the top stays.
+    let top = first_frame_top_after(|t, marks| {
+        assert_eq!(t.select(marks, Some(40), 0), Shown::Yes(40));
+        t.set_rows(marks, (0..40_u32).chain(41..64).map(Slot::row), 70);
+    });
+    assert_eq!(top, 0, "the reveal is dropped with its key");
+}
+
 /// MT-14 test 3: an inbox/state apply moves the selection (highlight + reveal
 /// in that frame); a `select` before the first frame reveals on the first
 /// frame; the insert anchor works with a stored offset past the maximum (and
