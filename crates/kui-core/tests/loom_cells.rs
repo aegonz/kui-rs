@@ -1446,19 +1446,25 @@ fn a_single_writer_beside_a_ui_end() {
 /// A single-row write, a bulk writer and a UI end at once: one writer
 /// upserts a key, counted in, while a second pages `upsert_all` over two
 /// pages of other keys and the UI thread nudges. The bulk writer stands
-/// aside for both, the single write for the UI end. None deadlocks (loom
-/// fails a model in which every thread blocks), both waiting counts end
-/// at zero, and every key ends on its write. The writers' asides for the
-/// UI end are capped here (`RowTableTx::cap_ui_aside`): uncapped, loom's
-/// search hands the two writers' yields back and forth without end (a
-/// switch away from a yielding thread spends no preemption) and passes
-/// the branch bound with the scaled pages too, while a real UI end
-/// waiting for a lock no writer holds runs. The capped aside's yields
-/// only read the count, so the model's orderings include every uncapped
-/// one. Positive controls: some run's writer stood aside for the UI end,
-/// some run's bulk writer for the single write, and some run's bulk aside
-/// ended at a hand-off (the tally prints how many UI asides the cap
-/// ended).
+/// aside for both, the single write for the UI end. The writers' asides
+/// for the UI end are capped here (`RowTableTx::cap_ui_aside`, at
+/// `SINGLE_ASIDE` yields): uncapped, loom's search hands the two writers'
+/// yields back and forth without end (a switch away from a yielding
+/// thread spends no preemption) and passes the branch bound with the
+/// scaled pages too, while a real UI end waiting for a lock no writer
+/// holds runs. The capped aside's yields only read the count, so the
+/// model's orderings include every uncapped one, and more (a writer that
+/// passed its check before the count rose). What it checks, over that
+/// superset: safety (every key ends on its write), no deadlock (loom
+/// fails a model in which every thread blocks), and both waiting counts
+/// back at zero. What it does not: that a UI end's aside ends with all
+/// three threads present. The pairwise models carry that, with the
+/// argument that nothing holds the lock on a spinning writer's behalf and
+/// a holder lets it go within `LOOK` rows (ruling 5 as amended
+/// 2026-12-10, lane-D UI-lock council). Positive controls: some run's
+/// writer stood aside for the UI end, some run's bulk writer for the
+/// single write, some run's bulk aside ended at a hand-off, and some
+/// run's cap ended a UI aside.
 #[test]
 fn a_single_writer_a_bulk_writer_and_a_ui_end() {
     let asides = std::sync::Arc::new(Asides::default());
@@ -1516,6 +1522,7 @@ fn a_single_writer_a_bulk_writer_and_a_ui_end() {
         read.handed_off > 0,
         "no run's bulk aside ended at a hand-off"
     );
+    assert!(read.ui_capped > 0, "no run's cap ended a UI aside");
 }
 
 /// A bulk writer's aside for single-row writes is capped: with the count
