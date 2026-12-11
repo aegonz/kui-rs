@@ -27,12 +27,17 @@ pub(crate) struct Paths {
     temp: String,
 }
 
+/// A store's file, `<NAME>.json` in `dir`.
+pub(crate) fn main_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.json"))
+}
+
 impl Paths {
     pub(crate) fn new(dir: &Path, name: &'static str) -> Self {
         let file = |suffix: &str| dir.join(format!("{name}.json{suffix}"));
         Self {
             dir: dir.to_path_buf(),
-            main: file(""),
+            main: main_path(dir, name),
             bak: file(".bak"),
             tmp: file(".tmp"),
             bak_tmp: file(".bak.tmp"),

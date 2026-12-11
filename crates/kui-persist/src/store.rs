@@ -85,10 +85,13 @@ pub enum SaveError {
     /// the pull next completes.
     Interrupted,
     /// The folder's lock file was removed or replaced, and another instance
-    /// took the new one. That instance may have written the folder's files
-    /// since, so no store of this process writes there again: each change
-    /// stays unsaved, is tried only when the value changes again, and every
-    /// flush says so. A store opened in the folder after that is read-only.
+    /// took the new one, or held it and wrote the file of a store open here
+    /// (that file is not the one its store last read or wrote, or cannot be
+    /// read). That instance may have written the folder's files, so no store
+    /// of this process writes there again: each change stays unsaved, is
+    /// tried only when the value changes again, and every flush says so. A
+    /// store opened in the folder after that is read-only
+    /// ([`ReadOnly::OtherInstance`]).
     LockLost,
     /// The store is read-only, for this reason, and its value was changed:
     /// the change is never saved. [`Store::access`] tells the app at open.
@@ -101,9 +104,11 @@ impl fmt::Display for SaveError {
             Self::Io(kind) => write!(f, "the save failed: {kind}"),
             Self::WouldNotLoad => f.write_str("the value would not load back, so it was not saved"),
             Self::Interrupted => f.write_str("a write to the value panicked, so it was not saved"),
-            Self::LockLost => f.write_str("another instance took the folder's lock"),
+            Self::LockLost => f.write_str(
+                "another instance took the folder's lock, or wrote its files under a replaced lock",
+            ),
             Self::ReadOnly(ReadOnly::OtherInstance) => {
-                f.write_str("another instance holds the folder, so changes are not saved")
+                f.write_str("another instance holds or took the folder, so changes are not saved")
             }
             Self::ReadOnly(ReadOnly::NewerFile { .. }) => {
                 f.write_str("a newer build wrote the file, so changes are not saved")
@@ -179,7 +184,8 @@ pub enum Access {
 /// Why a store never saves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadOnly {
-    /// Another process (another run of the program) holds the folder.
+    /// Another process (another run of the program) holds the folder, or
+    /// took it from this one ([`SaveError::LockLost`]).
     OtherInstance,
     /// A newer build's file was found and is left as it is; `version` as
     /// in [`Why::NewerFile`].
@@ -425,6 +431,10 @@ impl<T: Persisted> Store<T> {
         // The registry's spelling of the folder, which another spelling of
         // the same folder shares.
         let mut paths = Paths::new(&dir, T::NAME);
+        // What a lock file replaced and taken again is compared with: the
+        // file as it was before the load, checked again after it.
+        let track = registration.track();
+        let before = registry::look(&paths.main);
         let loaded = load::load::<T>(&paths, lock != Lock::Taken)?;
         let access = match (lock, loaded.newer) {
             (Lock::Taken, _) => Access::ReadOnly(ReadOnly::OtherInstance),
@@ -442,8 +452,7 @@ impl<T: Persisted> Store<T> {
             let _ = fs::remove(&paths.tmp);
             let _ = fs::remove(&paths.bak_tmp);
         }
-        let track = registration.track();
-        registry::saw(&track, &paths.main);
+        registry::saw(&track, &paths.main, before);
         let mut io = Io {
             next: Vec::new(),
             last: Vec::new(),
@@ -865,7 +874,7 @@ impl<T: Persisted> Shared<T> {
         // taken again before this mark is seen here.
         let saving = Saving::begin(&self.track, &self.paths.main);
         if self.lock_lost.load(Ordering::Acquire) {
-            drop(saving);
+            saving.finish(false);
             return self.block(io, seq, SaveError::LockLost);
         }
         let saved = write::save(
@@ -874,7 +883,7 @@ impl<T: Persisted> Shared<T> {
             &io.next,
             self.options.durability,
         );
-        drop(saving);
+        saving.finish(saved.is_ok());
         match saved {
             Ok(replaced) => {
                 mem::swap(&mut io.next, &mut io.last);

@@ -96,14 +96,13 @@
 //! files under names of its own process's, so a second unguarded writer
 //! never removes or renames a file it is still writing. Before each save a
 //! writer checks that the lock file is still the one it locked; one removed
-//! or replaced is locked again. If another instance took it, or took it and
-//! wrote the file of a store open here (that file is not the one its store
-//! last read or wrote, or cannot be read), the folder is that instance's for
-//! the rest of the run: no store writes there again
+//! or replaced is locked again. If another instance holds the new one, or
+//! held it and wrote the file of a store open here (that file is not the one
+//! its store last read or wrote, or cannot be read), the folder is that
+//! instance's for the rest of the run: no store writes there again
 //! ([`SaveError::LockLost`]), and later opens there are read-only. A
 //! replaced lock file whose other instance wrote nothing keeps the folder
-//! this process's. A
-//! read-only store's changes are never saved, and its flush, and every
+//! this process's. A read-only store's changes are never saved, and its flush, and every
 //! [`flush_all`], says so ([`SaveError::ReadOnly`]) once it was changed.
 //! Within one process a name opens once per folder at a time
 //! ([`OpenError::AlreadyOpen`]).

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::SaveError;
 use crate::fs::{self, DataId, FileId};
+use crate::write;
 
 /// The lock file each folder's first store takes.
 pub(crate) const LOCK_FILE: &str = ".kui-persist.lock";
@@ -39,9 +40,11 @@ struct Folder {
     names: Vec<Name>,
 }
 
-/// A name open in a folder, and what its store last saw of its file.
+/// A name open in a folder, its file, and what its store last saw of it.
 struct Name {
     name: &'static str,
+    /// `<NAME>.json` in the folder's registered spelling.
+    main: PathBuf,
     track: Arc<Mutex<Track>>,
 }
 
@@ -57,58 +60,93 @@ pub(crate) struct Track {
 }
 
 /// A store's file as its store last saw it.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum Seen {
-    /// Not read yet, or it could not be read.
-    #[default]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// Not read yet, or it could not be read, or it changed while the open
+    /// loaded it: a compare counts it changed.
     Unknown,
     /// There was no file.
     Absent,
     File(DataId),
+    /// The platform gives files no identity: nothing to compare, so a
+    /// compare counts it unchanged. Not met today: without identities the
+    /// lock file is never found replaced ([`still_ours`]), so no compare
+    /// runs.
+    NoId,
 }
 
 impl Seen {
     fn of(read: io::Result<Option<DataId>>) -> Self {
         match read {
             Ok(Some(id)) => Self::File(id),
+            Ok(None) => Self::NoId,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Self::Absent,
-            _ => Self::Unknown,
+            Err(_) => Self::Unknown,
         }
     }
+}
+
+/// The store's file `main` as it is now, read before an open loads it.
+pub(crate) fn look(main: &Path) -> Seen {
+    Seen::of(fs::data_id(main))
 }
 
 fn track(track: &Mutex<Track>) -> MutexGuard<'_, Track> {
     track.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Records the store's file `main` as its store sees it now, once its open
-/// has loaded it.
-pub(crate) fn saw(tracked: &Mutex<Track>, main: &Path) {
-    let seen = Seen::of(fs::data_id(main));
+/// Records the store's file `main` once its open has loaded it: the file
+/// as it is now if it is the one `before` (read before the load) saw, or is
+/// gone (the load set a bad file aside). Any other file was written while
+/// the load ran, so which one the store read is not known: `Unknown`, which
+/// a compare counts changed.
+pub(crate) fn saw(tracked: &Mutex<Track>, main: &Path, before: Seen) {
+    let after = Seen::of(fs::data_id(main));
+    let seen = if after == before || after == Seen::Absent {
+        after
+    } else {
+        Seen::Unknown
+    };
     let mut tracked = track(tracked);
     tracked.seen = seen;
     tracked.busy = false;
 }
 
 /// A save of the store's own under way: from just before it writes until it
-/// records the file it left, even if it fails or panics.
+/// records the file it left. A save that did not replace the file (it
+/// failed, or panicked) keeps the record it had, or records the file gone:
+/// it never takes up a file it did not write, which another instance may
+/// have written meanwhile. (One that panics after its rename is then
+/// counted changed: the safe side.)
 pub(crate) struct Saving<'a> {
     tracked: &'a Mutex<Track>,
     main: &'a Path,
+    replaced: bool,
 }
 
 impl<'a> Saving<'a> {
     pub(crate) fn begin(tracked: &'a Mutex<Track>, main: &'a Path) -> Self {
         track(tracked).busy = true;
-        Self { tracked, main }
+        Self {
+            tracked,
+            main,
+            replaced: false,
+        }
+    }
+
+    /// Ends the save: `replaced` when its file replaced the store's.
+    pub(crate) fn finish(mut self, replaced: bool) {
+        self.replaced = replaced;
     }
 }
 
 impl Drop for Saving<'_> {
     fn drop(&mut self) {
-        let seen = Seen::of(fs::data_id(self.main));
+        let now = Seen::of(fs::data_id(self.main));
         let mut tracked = track(self.tracked);
-        tracked.seen = seen;
+        if self.replaced || now == Seen::Absent {
+            tracked.seen = now;
+        }
         tracked.busy = false;
     }
 }
@@ -199,6 +237,7 @@ pub(crate) fn register(
     }));
     entry.names.push(Name {
         name,
+        main: write::main_path(&entry.path, name),
         track: Arc::clone(&tracked),
     });
     Ok((
@@ -347,17 +386,22 @@ fn install(
     match taken {
         (Lock::Held, Some((file, id))) => {
             // Held until the folder is marked lost: a save that starts
-            // meanwhile then finds it lost before it writes.
+            // meanwhile then finds it lost before it writes. The files are
+            // read under these locks and the registry's, as the relock
+            // itself is: a volume that hangs holds every open, close and
+            // save start meanwhile, a cost the rare relock already pays.
             let tracks: Vec<MutexGuard<'_, Track>> =
                 entry.names.iter().map(|name| track(&name.track)).collect();
-            let written = entry.names.iter().zip(&tracks).any(|(name, tracked)| {
-                !tracked.busy && changed(&entry.path, name.name, tracked.seen)
-            });
+            let written = entry
+                .names
+                .iter()
+                .zip(&tracks)
+                .any(|(name, tracked)| !tracked.busy && changed(&name.main, tracked.seen));
             if written {
                 // The new lock is let go with `file`: this process writes
                 // here no more.
-                entry.lock = Lock::Taken;
-                entry.lost.store(true, Ordering::Release);
+                drop(tracks);
+                lose(entry);
                 return Err(SaveError::LockLost);
             }
             drop(tracks);
@@ -366,8 +410,7 @@ fn install(
             Ok(())
         }
         (Lock::Taken, _) => {
-            entry.lock = Lock::Taken;
-            entry.lost.store(true, Ordering::Release);
+            lose(entry);
             Err(SaveError::LockLost)
         }
         (Lock::Failed(kind), _) => Err(SaveError::Io(kind)),
@@ -376,11 +419,20 @@ fn install(
     }
 }
 
-/// Whether the store `name`'s file in `folder` is not the one its store
-/// last saw: another identity, there or gone since, or one that cannot be
-/// read (counted as changed: nothing tells it is not).
-fn changed(folder: &Path, name: &str, seen: Seen) -> bool {
-    let now = Seen::of(fs::data_id_at(&folder.join(format!("{name}.json"))));
+/// Marks the folder lost for good, and lets the old lock file go (it was
+/// removed or replaced).
+fn lose(entry: &mut Folder) {
+    entry.lock = Lock::Taken;
+    entry.lost.store(true, Ordering::Release);
+    entry.file = None;
+    entry.id = None;
+}
+
+/// Whether the store's file `main` is not the one its store last saw:
+/// another identity, there or gone since, or one that cannot be read now or
+/// was not known (counted as changed: nothing tells it is not).
+fn changed(main: &Path, seen: Seen) -> bool {
+    let now = Seen::of(fs::data_id_at(main));
     now == Seen::Unknown || now != seen
 }
 

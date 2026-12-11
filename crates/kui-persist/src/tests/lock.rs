@@ -317,6 +317,194 @@ fn a_replaced_lock_file_nobody_wrote_under_stays_the_writers() {
     );
 }
 
+/// A file another instance made where a store had none, under a replaced
+/// lock, is a change: the folder is lost.
+#[test]
+fn a_file_made_under_a_replaced_lock_loses_the_folder() {
+    let dir = TempDir::new("relock-made");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    let (_layout, _) = open::<Layout>(&dir);
+    assert!(!dir.file("layout.json").exists());
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    let held = hold_lock(&dir);
+    write_as_another_instance(&dir, "layout.json", b"the other instance's");
+    drop(held);
+    store.set(prefs("dusk", 17));
+    assert!(
+        store.save_now().is_err(),
+        "saved beside a file another made"
+    );
+    assert_eq!(store.last_error(), Some(SaveError::LockLost));
+}
+
+/// A store's file another instance removed under a replaced lock is a
+/// change: the folder is lost.
+#[test]
+fn a_file_removed_under_a_replaced_lock_loses_the_folder() {
+    let dir = TempDir::new("relock-removed");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    let (layout, _) = open::<Layout>(&dir);
+    save(
+        &layout,
+        Layout {
+            font_size: 13,
+            columns: vec![120],
+        },
+    );
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    let held = hold_lock(&dir);
+    fs::remove_file(dir.file("layout.json")).expect("remove as the other instance");
+    drop(held);
+    store.set(prefs("dusk", 17));
+    assert!(
+        store.save_now().is_err(),
+        "saved after another removed a file"
+    );
+    assert_eq!(store.last_error(), Some(SaveError::LockLost));
+}
+
+/// An open that finds the lock file replaced compares too: opened after
+/// another instance wrote under a replaced lock, it is read-only, and the
+/// folder is lost for the stores open before it.
+#[test]
+fn an_open_compares_a_replaced_lock_file_too() {
+    let dir = TempDir::new("relock-open");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    let (layout, _) = open::<Layout>(&dir);
+    save(
+        &layout,
+        Layout {
+            font_size: 13,
+            columns: vec![120],
+        },
+    );
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    let held = hold_lock(&dir);
+    write_as_another_instance(&dir, "layout.json", b"the other instance's");
+    drop(held);
+    let (later, _) = open::<super::NotClone>(&dir);
+    assert_eq!(later.access(), Access::ReadOnly(ReadOnly::OtherInstance));
+    store.set(prefs("dusk", 17));
+    assert!(store.save_now().is_err(), "saved in a folder an open lost");
+    assert_eq!(store.last_error(), Some(SaveError::LockLost));
+}
+
+/// A save that fails before its file replaces the store's takes up no file
+/// it did not write: a file another instance wrote meanwhile (planted here
+/// before the save, as a race would leave it) is still counted changed when
+/// a replaced lock file is taken again.
+#[test]
+fn a_failed_save_takes_up_no_file_it_did_not_write() {
+    let dir = TempDir::new("relock-failed");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    write_as_another_instance(&dir, "prefs.json", b"the other instance's");
+    let faults = Faults::new(dir.path());
+    // The second rename: the new file over the store's.
+    faults.once(Op::Rename, 1, Fault::Error(5));
+    store.set(prefs("dusk", 17));
+    assert!(store.save_now().is_err(), "the save did not fail");
+    faults.clear();
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    store.set(prefs("dusk", 18));
+    assert!(store.save_now().is_err(), "wrote over the other instance");
+    assert_eq!(store.last_error(), Some(SaveError::LockLost));
+    assert_eq!(bytes(&dir, "prefs.json"), b"the other instance's");
+}
+
+static OPEN_GATE: Gate = Gate::new();
+
+/// A store whose open is under way (registered, still loading) when another
+/// store's save locks a replaced lock file again is left out of the
+/// compare: it has recorded nothing yet. Both stay writers.
+#[test]
+fn an_open_under_way_is_left_out_of_a_relock() {
+    let dir = TempDir::new("relock-opening");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    {
+        let (layout, _) = open::<Layout>(&dir);
+        save(
+            &layout,
+            Layout {
+                font_size: 13,
+                columns: vec![120],
+            },
+        );
+    }
+    let faults = Faults::new(dir.path());
+    // Held at its load's read of the file.
+    faults.once(Op::Read, 0, Fault::Hold(&OPEN_GATE));
+    let opens = OPEN_GATE.opened_on_drop();
+    let path = dir.path().to_path_buf();
+    let opening = thread::spawn(move || {
+        Store::<Layout>::open(&path, super::manual()).expect("open the store")
+    });
+    assert!(
+        OPEN_GATE.arrived(std::time::Duration::from_secs(10)),
+        "the open never read its file"
+    );
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    save(&store, prefs("dusk", 17));
+    drop(opens);
+    let (layout, opened) = opening.join().expect("the open");
+    assert_eq!(opened, Opened::Loaded);
+    assert_eq!(layout.access(), Access::Writer);
+    save(
+        &layout,
+        Layout {
+            font_size: 14,
+            columns: vec![80],
+        },
+    );
+}
+
+static LOAD_GATE: Gate = Gate::new();
+
+/// A file another instance writes while an open loads it is counted
+/// changed (which of the two files the open read is not known): a replaced
+/// lock file taken again afterwards loses the folder.
+#[test]
+fn a_file_written_while_an_open_loads_it_is_counted_changed() {
+    let dir = TempDir::new("relock-loading");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    {
+        let (layout, _) = open::<Layout>(&dir);
+        save(
+            &layout,
+            Layout {
+                font_size: 13,
+                columns: vec![120],
+            },
+        );
+    }
+    let faults = Faults::new(dir.path());
+    faults.once(Op::Read, 0, Fault::Hold(&LOAD_GATE));
+    let opens = LOAD_GATE.opened_on_drop();
+    let path = dir.path().to_path_buf();
+    let opening = thread::spawn(move || {
+        Store::<Layout>::open(&path, super::manual()).expect("open the store")
+    });
+    assert!(
+        LOAD_GATE.arrived(std::time::Duration::from_secs(10)),
+        "the open never read its file"
+    );
+    // A file that loads, so the open keeps it (a bad one is set aside).
+    let same = bytes(&dir, "layout.json");
+    write_as_another_instance(&dir, "layout.json", &same);
+    drop(opens);
+    let (_layout, opened) = opening.join().expect("the open");
+    assert_eq!(opened, Opened::Loaded);
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    store.set(prefs("dusk", 17));
+    assert!(store.save_now().is_err(), "the changed file was taken up");
+    assert_eq!(store.last_error(), Some(SaveError::LockLost));
+}
+
 static SAVE_GATE: Gate = Gate::new();
 
 /// A store's own save under way when another store's save locks a replaced
