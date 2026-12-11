@@ -96,6 +96,9 @@ const NO_TOP: i32 = i32::MIN;
 const NO_BOT: i32 = i32::MAX;
 /// The longest container chain followed (as the row resolver's depth).
 const MAX_DEPTH: usize = 64;
+/// The depth field of a run's identity ([`run_id`]): past every group's.
+const RUN_DEPTH: usize = 0x7f;
+const _: () = assert!(MAX_DEPTH < RUN_DEPTH);
 /// Entries of one segment, or child groups in a row, layered together
 /// against one shared query.
 const STRETCH: usize = 16;
@@ -618,6 +621,13 @@ fn group_key(seg: u32, offset: usize, depth: usize) -> u64 {
     (u64::from(seg) << 32) | ((offset as u64 & 0x1ff_ffff) << 7) | (depth as u64 & 0x7f)
 }
 
+/// A run entry's identity across cuts (F-764 A2): its segment and its
+/// place among the segment's runs, as a group's key names them, with a
+/// depth no group has, so no run shares a child group's identity.
+fn run_id(seg: u32, offset: usize) -> u64 {
+    group_key(seg, offset, RUN_DEPTH)
+}
+
 /// What one layering update did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LayerReport {
@@ -635,13 +645,16 @@ pub(crate) struct LayerReport {
     /// stretch that misses every earlier entry), one an entry in a marked
     /// pass.
     pub(crate) queries: u32,
-    /// Group visits: each group layered or checked for work, each group
-    /// whose base and absolute layers were computed, and each group the
-    /// container chain was built over.
+    /// Group visits: each group layered or checked for work (on a cut, every
+    /// group not kept whole), each group whose base and absolute layers were
+    /// computed, and each group the container chain was built over.
     pub(crate) groups: u32,
     /// Child-group entries a cut carried from the last ([`Layering::carry`]);
     /// 0 on an update that layered every group whole.
     pub(crate) carried: u32,
+    /// Groups a cut kept whole from the last and did not visit (F-764 A2,
+    /// [`Layering::keep`]): no child of theirs changed its entry.
+    pub(crate) kept: u32,
     /// Fallbacks to layering whole (F-764 A1's tail): an update with every
     /// group layered whole (a reset, the first, or more footprints vacated
     /// or groups left than it checks one by one), a non-structural update
@@ -793,6 +806,38 @@ pub(crate) struct Layering {
     /// offsets counted the run (F-764 A1's council). Bounded as
     /// `departed`.
     left_keys: Vec<u64>,
+    /// Per entry position: its identity, a run's ([`run_id`]) or a child
+    /// group's key; `pair_ids` holds the cut's in `pairs`' order. The last
+    /// cut's identities and entries are kept to the next cut (F-764 A2).
+    ids: Vec<u64>,
+    pair_ids: Vec<u64>,
+    old_ids: Vec<u64>,
+    old_entries: Vec<u32>,
+    /// The last cut's trees, kept to the next cut: a group kept whole takes
+    /// its old group's.
+    old_trees: Vec<BoundsTree>,
+    /// Per group of the cut: each of its run entries is clean, as the cut
+    /// reads it: on a row whose geometry held, and not stale, of the group's
+    /// container and cached under the group's key (the last three one test
+    /// in effect: the store resets the cache of a run it marks stale, and a
+    /// clean run of another group's key changes this group's identities).
+    clean: Vec<bool>,
+    /// Per group, as bits: kept whole from the last cut (F-764 A2). A group
+    /// whose last-cut group (found as [`Self::carry`] finds a child, or a
+    /// root by its key) held the same entries, by identity and in order,
+    /// in the same epoch, with every run entry clean, every child carried
+    /// and its container's entry unchanged, keeps that
+    /// group's tree, offsets, profile and entry footprint, and is not
+    /// visited: provisionally, as a child's change is known only when the
+    /// child is done. A child whose entry footprint or profile changes
+    /// seeds it as an incremental update does ([`Self::settle`]), and the
+    /// group then takes an incremental visit (its entries identical and its
+    /// runs clean, the visit's footing holds).
+    keep: Vec<u64>,
+    /// The structural update in progress keeps groups ([`Self::keep`]).
+    cutting: bool,
+    /// Child-group entries the last cut carried ([`LayerReport::carried`]).
+    cut_carried: u32,
     /// Per painter index: its absolute layer (barriers: 0).
     pub(crate) layer: Vec<u32>,
     /// Per epoch: its highest absolute layer.
@@ -971,24 +1016,86 @@ impl Layering {
             }
             _ => {
                 report.fallbacks += u32::from(!structure && !full);
+                // A cut keeps groups whole unless it layers every group
+                // whole (F-764 A2).
+                self.cutting = structure && !full;
+                if self.cutting {
+                    report.carried = self.cut_carried;
+                    self.confirm_keep();
+                }
+                self.touched.clear();
                 // Children before their parents: a child is cut after its
                 // parent.
                 for g in (0..self.groups.len()).rev() {
+                    if self.cutting && bit(&self.keep, g) {
+                        if bit(&self.work, g) {
+                            self.work[g / 64] &= !(1 << (g % 64));
+                            report.groups += 1;
+                            self.layer_kept(g, painter, runs, &mut report);
+                        } else {
+                            report.kept += 1;
+                        }
+                        continue;
+                    }
+                    report.groups += 1;
                     self.layer_group(g, painter, runs, full, structure, &mut report);
                 }
+                self.cutting = false;
+                debug_assert!(self.work.iter().all(|&bits| bits == 0), "work left");
                 for &p in &self.barriers {
                     self.barrier_footprint(p as usize, painter, runs, false, &mut report);
                 }
-                report.groups += 2 * self.groups.len() as u32;
+                report.groups += self.groups.len() as u32;
                 report.walked += painter.len() as u32;
                 report.changed = self.absolute(painter) || structure;
-                if full {
-                    // Nothing was reused.
-                    report.carried = 0;
-                }
             }
         }
         report
+    }
+
+    /// Drop from [`Self::keep`] each group whose container changed its
+    /// entry: its close is what computes its entry footprint again.
+    ///
+    /// A footprint vacated in a kept group's container needs no test: the
+    /// store vacates a run's footprint only when it marks the run stale (and
+    /// resets its cache), which a kept group's runs are not, and a run that
+    /// left the group or a child that left it changes its entries, which a
+    /// kept group's are not; a footprint another group of the container
+    /// vacated changes nothing in this one, whose offsets read only its own
+    /// entries (it reaches their parent through that group's close).
+    fn confirm_keep(&mut self) {
+        if self.containers.dirty_entries.is_empty() {
+            return;
+        }
+        for word in 0..self.keep.len() {
+            let mut bits = self.keep[word];
+            while bits != 0 {
+                let g = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if self.containers.entry_dirty(self.groups[g].container) {
+                    self.keep[word] &= !(1 << (g % 64));
+                }
+            }
+        }
+    }
+
+    /// A kept group a child seeded on a cut ([`Self::settle`]): visited as
+    /// in an incremental update, its tree, offsets and profile the last
+    /// cut's, its seeds the children whose entry changed; then its
+    /// per-group state is cleared, as the cut's absolute pass does not.
+    fn layer_kept(
+        &mut self,
+        g: usize,
+        painter: &[PRun],
+        runs: &mut [RunInfo],
+        report: &mut LayerReport,
+    ) {
+        self.stepwise = true;
+        self.layer_group_incremental(g, painter, runs, report);
+        self.stepwise = false;
+        self.seed_count[g] = 0;
+        self.touched_at[g] = (0, 0);
+        self.whole[g] = false;
     }
 
     /// An update with no structural change, driven by what changed: the
@@ -1393,11 +1500,18 @@ impl Layering {
 
     /// Cut the painter list into groups, and index its entries by row.
     fn build_groups(&mut self, painter: &[PRun], runs: &[RunInfo], max_rows: usize) {
-        // The last cut's groups and offsets, for the carry (F-764 A1).
+        // The last cut's groups and offsets, for the carry (F-764 A1), and
+        // its entries, their identities and its trees, for the groups kept
+        // whole (F-764 A2).
         std::mem::swap(&mut self.groups, &mut self.old_groups);
         std::mem::swap(&mut self.off, &mut self.old_off);
+        std::mem::swap(&mut self.entries, &mut self.old_entries);
+        std::mem::swap(&mut self.ids, &mut self.old_ids);
+        std::mem::swap(&mut self.trees, &mut self.old_trees);
         self.groups.clear();
         self.carry.clear();
+        self.clean.clear();
+        self.pair_ids.clear();
         self.left_keys.clear();
         self.roots.clear();
         self.pairs.clear();
@@ -1477,19 +1591,31 @@ impl Layering {
                         profile_at: 0,
                     });
                     self.carry.push(if kept { CANDIDATE } else { NO_GROUP });
+                    self.clean.push(true);
                     if parent == NO_GROUP {
                         self.roots.push(g);
                     } else {
                         self.pairs.push((parent, GROUP | g));
+                        self.pair_ids
+                            .push(group_key(entry.seg, p - seg_first, depth));
                     }
                     self.stack.push(g);
                 }
             }
             let g = *self.stack.last().expect("a group is open");
             self.pairs.push((g, p as u32));
+            self.pair_ids.push(run_id(entry.seg, p - seg_first));
             self.group_of[p] = g;
+            let key = self.groups[g as usize].key;
             if !info.stale && info.container == container {
-                self.note_left(info.group, self.groups[g as usize].key);
+                self.note_left(info.group, key);
+            }
+            if info.stale
+                || info.container != container
+                || info.group != key
+                || self.containers.row_dirty(info.row)
+            {
+                self.clean[g as usize] = false;
             }
         }
         self.left_keys.sort_unstable();
@@ -1520,8 +1646,9 @@ impl Layering {
     }
 
     /// The cut's entries by group, in painter's order within each (a
-    /// stable counting sort of `pairs`), with each group's range, each
-    /// child's place in its parent and each run's position; how many.
+    /// stable counting sort of `pairs`), and their identities, with each
+    /// group's range, each child's place in its parent and each run's
+    /// position; how many.
     fn place_entries(&mut self) -> usize {
         for &(g, _) in &self.pairs {
             self.groups[g as usize].end += 1;
@@ -1535,15 +1662,18 @@ impl Layering {
         }
         self.entries.clear();
         self.entries.resize(at as usize, 0);
+        self.ids.clear();
+        self.ids.resize(at as usize, 0);
         self.off.clear();
         self.off.resize(at as usize, 0);
         self.prev.clear();
         self.prev.resize(at as usize, EMPTY);
-        for &(g, entry) in &self.pairs {
+        for (&(g, entry), &id) in self.pairs.iter().zip(&self.pair_ids) {
             let group = &mut self.groups[g as usize];
             let pos = group.end;
             group.end += 1;
             self.entries[pos as usize] = entry;
+            self.ids[pos as usize] = id;
             if entry & GROUP != 0 {
                 self.groups[(entry & !GROUP) as usize].at = pos;
             } else {
@@ -1562,17 +1692,22 @@ impl Layering {
         }
     }
 
-    /// Match this cut's child groups to the last cut's by key (F-764 A1):
-    /// a candidate ([`CANDIDATE`]) found under its key, with the same
-    /// container and the same parent (key and container), carries the old
-    /// group's entry footprint and profile, so its close settles against
-    /// them and marks it a seed in its parent only on a change; its offset
-    /// is read back in [`Self::layer_group`]. Each child of the last cut
-    /// that nothing carries leaves its entry footprint in its old parent's
-    /// container ([`Self::departed`]): one that left, moved in painter's
-    /// order, was renewed or went to another parent (F-789). The groups
-    /// are found through their segment's stretch, with the group after the
-    /// last match tried first (a cut that changes little keeps the order).
+    /// Match this cut's groups to the last cut's (F-764 A1): a candidate
+    /// ([`CANDIDATE`]) found under its key, with the same container and,
+    /// for a child, the same parent (key and container), or a root found
+    /// as a root, carries the old group's entry footprint and profile, so
+    /// its close settles against them and marks it a seed in its parent
+    /// only on a change; a child's offset is read back in
+    /// [`Self::layer_group`]. A group whose entries are the old group's, by
+    /// identity and in order, carries each child in its place that kept its
+    /// container, whatever that child's opening run (F-764 A2: one place in
+    /// one unchanged list), and is kept whole when it also passes
+    /// [`Self::keep`]'s other tests. Each child of the last cut that nothing
+    /// carries leaves its entry footprint in its old parent's container
+    /// ([`Self::departed`]): one that left, moved in painter's order, was
+    /// renewed or went to another parent (F-789). The groups are found
+    /// through their segment's stretch, with the group after the last match
+    /// tried first (a cut that changes little keeps the order).
     fn carry_children(&mut self) {
         for &seg in &self.seg_used {
             self.seg_groups[seg as usize] = (NO_GROUP, NO_GROUP);
@@ -1595,60 +1730,34 @@ impl Layering {
         }
         self.taken.clear();
         self.taken.resize(self.old_groups.len().div_ceil(64), 0);
+        self.keep.clear();
+        self.keep.resize(self.groups.len().div_ceil(64), 0);
+        self.cut_carried = 0;
         let mut next = 0;
         for g in 0..self.groups.len() {
-            if self.carry[g] != CANDIDATE {
-                continue;
-            }
-            self.carry[g] = NO_GROUP;
-            let (key, parent, container) = {
-                let group = &self.groups[g];
-                (group.key, group.parent, group.container)
+            let o = match self.carry[g] {
+                CANDIDATE => self.find_old(g, &mut next),
+                // None, or a child its parent carried in its place.
+                o => o,
             };
-            if parent == NO_GROUP {
-                // A root is no entry.
+            self.carry[g] = o;
+            if o == NO_GROUP {
                 continue;
             }
-            let found = if self.old_groups.get(next).is_some_and(|old| old.key == key) {
-                Some(next)
-            } else {
-                let (first, end) = self
-                    .seg_groups
-                    .get((key >> 32) as usize)
-                    .copied()
-                    .unwrap_or((NO_GROUP, NO_GROUP));
-                if first == NO_GROUP {
-                    None
-                } else {
-                    let stretch = &self.old_groups[first as usize..end as usize];
-                    let at = stretch.partition_point(|old| old.key < key);
-                    (stretch.get(at).is_some_and(|old| old.key == key))
-                        .then_some(first as usize + at)
-                }
-            };
-            let Some(o) = found else {
-                continue;
-            };
-            next = o + 1;
-            let old = &self.old_groups[o];
-            if old.parent == NO_GROUP || old.container != container {
-                continue;
-            }
-            let (now, was) = (
-                &self.groups[parent as usize],
-                &self.old_groups[old.parent as usize],
-            );
-            if now.key != was.key || now.container != was.container {
-                continue;
-            }
-            let (foot, top, bot, profile_at) = (old.foot, old.top, old.bot, old.profile_at);
-            self.carry[g] = o as u32;
+            next = o as usize + 1;
+            let o = o as usize;
             set_bit(&mut self.taken, o);
+            let (foot, top, bot, profile_at) = {
+                let old = &self.old_groups[o];
+                (old.foot, old.top, old.bot, old.profile_at)
+            };
             let group = &mut self.groups[g];
             group.foot = foot;
             group.top = top;
             group.bot = bot;
             group.profile_at = profile_at;
+            self.cut_carried += u32::from(group.parent != NO_GROUP);
+            self.keep_whole(g, o);
         }
         // The last cut's children nothing took, by the clear bits of
         // `taken` (a cut that changes little takes nearly every one).
@@ -1669,6 +1778,101 @@ impl Layering {
                 }
             }
         }
+    }
+
+    /// The last cut's group candidate `g` carries ([`Self::carry_children`]),
+    /// or [`NO_GROUP`]: found under its key (the group after the last match
+    /// first, `next`), with the same container, and either both roots or
+    /// both children of parents of one key and container.
+    fn find_old(&self, g: usize, next: &mut usize) -> u32 {
+        let (key, parent, container) = {
+            let group = &self.groups[g];
+            (group.key, group.parent, group.container)
+        };
+        let found = if self.old_groups.get(*next).is_some_and(|old| old.key == key) {
+            Some(*next)
+        } else {
+            let (first, end) = self
+                .seg_groups
+                .get((key >> 32) as usize)
+                .copied()
+                .unwrap_or((NO_GROUP, NO_GROUP));
+            if first == NO_GROUP {
+                None
+            } else {
+                let stretch = &self.old_groups[first as usize..end as usize];
+                let at = stretch.partition_point(|old| old.key < key);
+                (stretch.get(at).is_some_and(|old| old.key == key)).then_some(first as usize + at)
+            }
+        };
+        let Some(o) = found else {
+            return NO_GROUP;
+        };
+        *next = o + 1;
+        let old = &self.old_groups[o];
+        if old.container != container || (old.parent == NO_GROUP) != (parent == NO_GROUP) {
+            return NO_GROUP;
+        }
+        if parent != NO_GROUP {
+            let (now, was) = (
+                &self.groups[parent as usize],
+                &self.old_groups[old.parent as usize],
+            );
+            if now.key != was.key || now.container != was.container {
+                return NO_GROUP;
+            }
+        }
+        o as u32
+    }
+
+    /// Group `g`, carrying the last cut's group `o`: when its entries are
+    /// `o`'s, by identity and in order, each child in its place that kept
+    /// its container carries the old one there, and `g` is kept whole
+    /// ([`Self::keep`]) when every child did, its run entries are clean
+    /// ([`Self::clean`]), its epoch is `o`'s and no run left it: it takes
+    /// `o`'s tree and offsets. Its container's entry is tested once the
+    /// cut is done ([`Self::confirm_keep`]).
+    ///
+    /// Of these tests, the clean runs' row and the children's carry are
+    /// what a cut needs; the others are guards that no case is known to
+    /// need: a run's identity given clean runs (a clean run kept its
+    /// segment's place and its group), a child's key at its place (another
+    /// child there would be measured against the old one, as soundly), the
+    /// epoch (a barrier before the group moves its base, not its offsets)
+    /// and the left keys (a run that left changes the identities).
+    fn keep_whole(&mut self, g: usize, o: usize) {
+        let (group, old) = (self.groups[g], self.old_groups[o]);
+        let (lo, hi) = (group.first as usize, group.end as usize);
+        let (old_lo, old_hi) = (old.first as usize, old.end as usize);
+        if hi - lo != old_hi - old_lo || self.ids[lo..hi] != self.old_ids[old_lo..old_hi] {
+            return;
+        }
+        let mut keep = self.clean[g]
+            && group.epoch == old.epoch
+            && self.left_keys.binary_search(&group.key).is_err();
+        for at in 0..hi - lo {
+            let entry = self.entries[lo + at];
+            if entry & GROUP == 0 {
+                continue;
+            }
+            // One identity: a child group there too, of the same key.
+            let (child, was) = (
+                (entry & !GROUP) as usize,
+                self.old_entries[old_lo + at] & !GROUP,
+            );
+            debug_assert_eq!(self.old_entries[old_lo + at] & GROUP, GROUP);
+            if self.groups[child].container == self.old_groups[was as usize].container {
+                self.carry[child] = was;
+            } else {
+                keep = false;
+            }
+        }
+        if !keep {
+            return;
+        }
+        set_bit(&mut self.keep, g);
+        std::mem::swap(&mut self.trees[g], &mut self.old_trees[o]);
+        self.off[lo..hi].copy_from_slice(&self.old_off[old_lo..old_hi]);
     }
 
     /// Sized at a cut of `entries` entries, so a frame without a structural
@@ -1966,7 +2170,6 @@ impl Layering {
                 } else if self.carry[c] == NO_GROUP {
                     (EMPTY, true)
                 } else {
-                    report.carried += 1;
                     (self.old_groups[self.carry[c] as usize].foot, false)
                 };
                 self.prev[e] = old;
@@ -2046,8 +2249,9 @@ impl Layering {
     }
 
     /// Give group `g` its entry footprint and profile; a change to either
-    /// makes it a seed in its parent (in an incremental update, with its
-    /// parent's tree leaf set, as the parent is not walked).
+    /// makes it a seed in its parent (in an incremental update, or on a cut
+    /// whose parent is kept whole, with its parent's tree leaf set, as the
+    /// parent is not walked).
     fn settle(
         &mut self,
         g: usize,
@@ -2073,7 +2277,13 @@ impl Layering {
         if parent == NO_GROUP {
             return;
         }
-        if self.stepwise && !bit(&self.seeds, at) {
+        // On a cut, a kept parent is not walked either (F-764 A2).
+        let stepwise = if self.cutting {
+            bit(&self.keep, parent as usize)
+        } else {
+            self.stepwise
+        };
+        if stepwise && !bit(&self.seeds, at) {
             let parent = parent as usize;
             let lo = self.groups[parent].first as usize;
             self.prev[at] = self.trees[parent].get(at - lo);

@@ -168,6 +168,9 @@ pub struct EncodeStats {
     pub layer_writes: u64,
     /// Container groups' entries carried across structural frames.
     pub entries_carried: u64,
+    /// Container groups structural frames kept whole, unvisited
+    /// ([`FrameReport::groups_kept`](crate::FrameReport::groups_kept)).
+    pub groups_kept: u64,
     /// The layering's fallbacks to layering whole ([`FrameReport::layer_fallbacks`](crate::FrameReport::layer_fallbacks)).
     pub layer_fallbacks: u64,
     /// Bytes written to the order ring.
@@ -256,6 +259,23 @@ pub(crate) struct Prepared {
     pub(crate) rebuilt: bool,
     /// The lists were patched in place.
     pub(crate) patched: bool,
+}
+
+impl Prepared {
+    /// Its lists' and layering's counters into a frame's `report`.
+    pub(crate) const fn report(&self, report: &mut crate::FrameReport) {
+        report.lists_built = self.rebuilt;
+        report.lists_patched = self.patched;
+        let layers = &self.layers;
+        report.footprint_writes = layers.footprints;
+        report.layer_writes = layers.layers;
+        report.entries_walked = layers.walked;
+        report.groups_visited = layers.groups;
+        report.entries_carried = layers.carried;
+        report.groups_kept = layers.kept;
+        report.layer_fallbacks = layers.fallbacks;
+        report.layer_queries = layers.queries;
+    }
 }
 
 /// What [`Encoder::record`] encoded.
@@ -458,6 +478,7 @@ impl Encoder {
         self.stats.footprint_writes += u64::from(prepared.layers.footprints);
         self.stats.layer_writes += u64::from(prepared.layers.layers);
         self.stats.entries_carried += u64::from(prepared.layers.carried);
+        self.stats.groups_kept += u64::from(prepared.layers.kept);
         self.stats.layer_fallbacks += u64::from(prepared.layers.fallbacks);
         if !(changes.structure || changes.addresses || prepared.layers.changed || self.stale) {
             return prepared;
