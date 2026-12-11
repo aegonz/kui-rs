@@ -34,6 +34,7 @@ use kui_core::input::{Event, Handled};
 use kui_core::node::NodeFlags;
 use kui_core::phase::{Body, Config, EventCx, PaintCx, Rd, StateId, lane};
 use kui_frame::RefreshKind;
+use kui_host::app::wake::WakeReason;
 use kui_host::event::WindowEvent;
 use kui_records::Paint;
 use kui_types::Color;
@@ -294,8 +295,9 @@ fn launch_events_are_handled_before_the_first_frame() {
 
 /// On the paced panel (the pacer times its frames), a parked window (its
 /// link stopped, nothing armed) wakes for a link sent as the runner sends
-/// it (`Harness::app_event`), runs its handlers, presents the one frame
-/// their write asks, and parks again.
+/// it (`Harness::app_event`): the send's own wake, with no refresh tick,
+/// runs its handlers. It then presents the one frame their write asks, and
+/// parks again.
 #[test]
 fn a_parked_paced_window_handles_an_app_event_with_one_frame() {
     let env = Env::PANEL.paced(RefreshKind::Adaptive, Duration::from_micros(1_500), 2);
@@ -306,15 +308,20 @@ fn a_parked_paced_window_handles_an_app_event_with_one_frame() {
         "parked"
     );
     let presents = harness.presents();
+    let builds = harness.core().builds();
 
     harness.app_event(AppEvent::OpenUrl("kuiproof://ping?n=3".to_owned()));
-    let step = harness.steps(16);
+    let now = harness.now();
+    let reasons = harness.wake_once(now).expect("the send wakes the thread");
+    assert!(reasons.contains(WakeReason::EVENT), "{reasons:?}");
     assert_eq!(
         taken(&log),
-        ["first kuiproof://ping?n=3", "second kuiproof://ping?n=3"]
+        ["first kuiproof://ping?n=3", "second kuiproof://ping?n=3"],
+        "the handlers ran at the wake"
     );
+    let step = harness.steps(16);
     assert_eq!(seen(&mut harness, links), 1);
-    assert_eq!(step.builds, 1, "{step:?}");
+    assert_eq!(harness.core().builds(), builds + 1, "{step:?}");
     assert_eq!(harness.presents(), presents + 1, "one frame presented");
     assert!(
         !harness.link_running() && harness.armed().is_none(),
