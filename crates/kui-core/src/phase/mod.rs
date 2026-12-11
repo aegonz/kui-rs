@@ -148,6 +148,7 @@ pub use measure::LayoutMutant;
 pub use memo::Memo;
 #[cfg(feature = "mutants")]
 pub use memo::MemoMutant;
+pub use overlay::InitCx;
 #[cfg(feature = "mutants")]
 pub use overlay::PopupMutant;
 #[cfg(feature = "mutants")]
@@ -155,7 +156,10 @@ pub use reconcile::ReconcileMutant;
 pub use reconcile::{AlwaysRebuild, Kids, Named};
 #[doc(hidden)]
 pub use state::__state;
-pub use state::{Lens, LensAt, LensAtMut, State, StateCx, StateId, Tracked, Untracked};
+pub use state::{
+    ErasedStateId, Lens, LensAt, LensAtMut, MAX_OWNED, Owned, State, StateCx, StateId, Tracked,
+    Untracked,
+};
 pub use text::{TextConfig, TextSize};
 pub use wake::WakeStats;
 
@@ -181,7 +185,7 @@ use edges::{Edges, Fwd, LANES, OVERLAY_PAINT, OVERLAY_PROPS, Reader};
 use hit::Change;
 use measure::{Ask, Dry, Entry, Layout, MAX_NESTING, Nest, rect_size};
 use memo::{CHECK, Env, Memos, STALE};
-use state::{Freed, StateKey, States};
+use state::{StateKey, States};
 
 /// The lanes, as types: a reader's lane is its [`Rd`]'s.
 pub mod lane {
@@ -428,6 +432,22 @@ pub trait Body: Any + Send + 'static {
     /// not make.
     fn text_input(&self, cx: &TextInputCx<'_>) -> Option<ImeSnapshotLocal> {
         None
+    }
+    /// Make the states the node owns, once, at its first Build (before
+    /// the Build runs), when it was mounted with
+    /// [`crate::node::MountSpec::init`] ([`InitCx::state`]): a popup
+    /// button's open flag, a list's highlight. The body keeps the ids
+    /// ([`InitCx::owned`]) and reports them through [`Self::owned`]; they
+    /// are freed at the node's unmount, in that frame, where each state's
+    /// `Drop` runs (keep it short). An event that reaches the node before
+    /// its first frame finds no state made yet. A window's root is never
+    /// mounted with `init`, so its `init` never runs.
+    fn init(&mut self, cx: &mut InitCx<'_>) {}
+    /// Exactly the states its [`Self::init`] made ([`InitCx::owned`]),
+    /// none if it made none: the core removes these at the node's
+    /// unmount, whatever they are.
+    fn owned(&self) -> Owned {
+        Owned::NONE
     }
     /// A reconcile's child's own body, which `body` and `body_mut` see
     /// through to. Not for implementing (its argument is unnameable).
@@ -878,6 +898,9 @@ pub(crate) struct Tree {
     hits: hit::Hits,
     /// The reconcile's keys and scratch index.
     keyed: reconcile::Keyed,
+    /// The cold pop-up and owned-state side ([`overlay::Overlay`]), made at
+    /// its first use.
+    overlay: Option<Box<overlay::Overlay>>,
     /// Semantics runs each frame ([`Phases::set_semantics`]), so a mount
     /// marks it too.
     semantics: bool,
@@ -1320,6 +1343,7 @@ impl Tree {
         self.child_offsets[index] = [0.0; 2];
         // A new node in a reused slot has not built, nor been measured.
         self.entries[index] = Entry::NONE;
+        self.entries[index].init_owed = spec.init;
         debug_assert_eq!(
             self.anim.loops.below(node),
             0,
@@ -1622,8 +1646,8 @@ impl Tree {
         }
     }
 
-    /// Replace `node`'s flags but the ones fixed at mount
-    /// ([`NodeFlags::AT_MOUNT`], `OVERLAY` among them, so the overlay
+    /// Replace `node`'s flags but the ones fixed at mount and the core's
+    /// own ([`NodeFlags::AT_MOUNT`], `OVERLAY` among them, so the overlay
     /// edges keep their order): a change to what a hit test finds is a
     /// restructure.
     fn set_flags(&mut self, node: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
@@ -1700,10 +1724,13 @@ impl Tree {
             paint,
             wakes,
             anim_state,
+            bodies,
+            overlay,
             ..
         } = self;
         let count = table.unmount(node, |node| {
             gone.push(node.id);
+            Self::gone_owner(overlay, bodies, node.flags, node.id.index() as usize);
             if paint.unmount(&node) {
                 unmount_wake(wakes, anim_state, node.id);
             }
@@ -2074,13 +2101,13 @@ trait Ingest: Send {
     fn id(&self) -> CellId;
 }
 
-struct Owned<E, S> {
+struct OwnedInbox<E, S> {
     inbox: Inbox<E>,
     state: StateId<S>,
     apply: fn(&mut S, &mut Marks, &mut E),
 }
 
-impl<E: Send + 'static, S: Send + 'static> Ingest for Owned<E, S> {
+impl<E: Send + 'static, S: Send + 'static> Ingest for OwnedInbox<E, S> {
     fn drain(&mut self, budget: Budget, states: &mut States, marks: &mut Marks) -> usize {
         let apply = self.apply;
         match states.get_mut(self.state) {
@@ -2180,8 +2207,11 @@ impl Inboxes {
         self.first = Some(self.due[0]);
     }
 
-    /// Give `inbox` a slot, an empty one first.
-    fn insert(&mut self, inbox: Box<dyn Ingest>) {
+    /// Give `inbox` a slot, an empty one first, and note in `states` that
+    /// its state owns one: only such a state's removal scans the inboxes,
+    /// so every owned inbox, latest map and row table comes in here.
+    fn insert(&mut self, states: &mut States, inbox: Box<dyn Ingest>) {
+        states.note_inbox(inbox.owner());
         let id = inbox.id().index();
         let slot = match self.free.pop() {
             Some(slot) => {
@@ -2386,6 +2416,7 @@ impl Phases {
             anim: Box::new(AnimState::new(config.nodes)),
             hits: hit::Hits::new(config.hit_index),
             keyed: reconcile::Keyed::default(),
+            overlay: None,
             semantics: false,
             semantics_stale: true,
             #[cfg(feature = "mutants")]
@@ -3512,6 +3543,10 @@ impl Phases {
         if self.tree.work.mounted {
             self.fit_room();
         }
+        debug_assert!(
+            !self.owes_frees(),
+            "an owner unmounted after the layout passes: its states wait a frame"
+        );
         Frame {
             shown,
             deferred: self.deferred.len(),
@@ -4769,6 +4804,12 @@ impl Phases {
         self.mark_resized();
         self.pass(PLACE, full, delta);
         self.boundary(PLACE);
+        // The states of the owners this frame's Builds unmounted
+        // ([`Body::owned`]): only a Build unmounts inside a frame, and no
+        // reader is alive here, so they go in the frame that unmounted them.
+        if self.owes_frees() {
+            self.free_owned();
+        }
     }
 
     /// F-132's layout rounds, after the first Build and Measure, when
@@ -5219,7 +5260,11 @@ impl Phases {
                 if !self.enter_build(node) {
                     continue;
                 }
-                self.tree.entries[index].reads_constraints = false;
+                let entry = &mut self.tree.entries[index];
+                entry.reads_constraints = false;
+                if entry.init_owed {
+                    self.init_node(node, index);
+                }
             }
             let Some(mut body) = self.tree.bodies[index].take() else {
                 continue;
@@ -5239,7 +5284,7 @@ impl Phases {
                 self.commit(node, lane);
                 self.tree.bodies[index] = Some(body);
             } else {
-                drop_unmounted(body);
+                self.tree.drop_gone(body);
             }
             if computed {
                 self.memo_upgrades();
@@ -5360,7 +5405,7 @@ impl Phases {
                 self.commit(node, PROPS);
                 self.tree.bodies[index] = Some(body);
             } else {
-                drop_unmounted(body);
+                self.tree.drop_gone(body);
             }
             if computed {
                 self.memo_upgrades();
@@ -5788,16 +5833,6 @@ impl Phases {
     }
 }
 
-/// Drop the body of a node that its own run unmounted. Out of line and
-/// cold: inlined, the free let the compiler start every pass, an empty
-/// one included, with the allocator's set-up (in the timing tool's
-/// counting allocator, two thread-local lookups a pass).
-#[cold]
-#[inline(never)]
-fn drop_unmounted(body: Box<dyn Body>) {
-    drop(body);
-}
-
 /// A frame's Paint of `node`: its call, then its records cut off against
 /// the store. Out of line: the pass that runs it runs every lane's
 /// nodes, and the painter's work would crowd Measure's and Place's there.
@@ -6088,30 +6123,10 @@ impl Lease<'_> {
     /// into another state.
     #[must_use = "false: the state was removed already"]
     pub fn remove_state<S: Send + 'static>(&mut self, id: StateId<S>) -> bool {
-        let phases = &mut *self.phases;
-        if phases.states.get(id).is_none() {
+        if self.phases.states.get(id).is_none() {
             return false;
         }
-        phases.inboxes.remove(id.key());
-        let Phases {
-            states,
-            memos,
-            edges,
-            tree,
-            visits,
-            ..
-        } = phases;
-        states.remove(id, |freed| match freed {
-            Freed::Memo(memo) => {
-                edges.remove_memo(&tree.table, memo, visits);
-                memos.remove(memo);
-            }
-            Freed::Source(src) => {
-                edges.free_source(&tree.table, src, visits, |reader| {
-                    memos.drop_dead_inputs(reader);
-                });
-            }
-        })
+        self.phases.drop_state(id.into())
     }
 
     /// The state `id`.
@@ -6164,17 +6179,24 @@ impl Lease<'_> {
     ///
     /// # Errors
     ///
-    /// As [`NodeTable::unmount`].
+    /// As [`NodeTable::unmount`]. The states its nodes owned
+    /// ([`Body::owned`]) are removed before it returns.
     pub fn unmount(&mut self, node: NodeId) -> Result<u32, NodeError> {
         let phases = &mut *self.phases;
-        phases.tree.unmount(
+        let count = phases.tree.unmount(
             &mut phases.edges,
             &mut phases.visits,
             &mut phases.gone,
             phases.text.as_deref_mut(),
             node,
             |_| {},
-        )
+        )?;
+        // No reader is alive outside a frame's lanes: the states its nodes
+        // owned go now.
+        if phases.owes_frees() {
+            phases.free_owned();
+        }
+        Ok(count)
     }
 
     /// Move the key focus to `to`, or clear it with `None`:
@@ -6197,7 +6219,8 @@ impl Lease<'_> {
     }
 
     /// Replace `node`'s flags but the ones fixed at mount
-    /// ([`NodeFlags::AT_MOUNT`]).
+    /// ([`NodeFlags::AT_MOUNT`]) and the core's own
+    /// ([`NodeFlags::CORE_SET`]).
     ///
     /// # Errors
     ///
@@ -6597,11 +6620,15 @@ impl Lease<'_> {
             self.phases.states.get(state).is_some(),
             "own_inbox for {state:?}, which was removed"
         );
-        self.phases.inboxes.insert(Box::new(Owned {
-            inbox,
-            state,
-            apply,
-        }));
+        let phases = &mut *self.phases;
+        phases.inboxes.insert(
+            &mut phases.states,
+            Box::new(OwnedInbox {
+                inbox,
+                state,
+                apply,
+            }),
+        );
     }
 
     /// Give state `state` the latest map `map`: each frame's ingest drains
@@ -6626,9 +6653,10 @@ impl Lease<'_> {
             self.phases.states.get(state).is_some(),
             "own_latest_map for {state:?}, which was removed"
         );
-        self.phases
+        let phases = &mut *self.phases;
+        phases
             .inboxes
-            .insert(Box::new(OwnedMap { map, state, apply }));
+            .insert(&mut phases.states, Box::new(OwnedMap { map, state, apply }));
     }
 }
 
@@ -6662,6 +6690,8 @@ mod loop_tests;
 mod memo_tests;
 #[cfg(all(test, not(loom)))]
 mod overflow_tests;
+#[cfg(all(test, not(loom)))]
+mod owned_tests;
 #[cfg(all(test, not(loom)))]
 mod tests;
 #[cfg(all(test, not(loom)))]

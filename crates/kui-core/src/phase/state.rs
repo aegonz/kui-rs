@@ -889,12 +889,100 @@ impl<S> fmt::Debug for StateId<S> {
 /// A state's slot, whatever its type ([`StateId::key`]).
 pub(crate) type StateKey = Handle<StateBox>;
 
+/// A state a node owns, whatever its type: an id its body keeps in
+/// [`Owned`] ([`super::Body::owned`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ErasedStateId(StateKey);
+
+impl ErasedStateId {
+    /// The state's slot.
+    pub(crate) const fn key(self) -> StateKey {
+        self.0
+    }
+}
+
+impl<S> From<StateId<S>> for ErasedStateId {
+    fn from(id: StateId<S>) -> Self {
+        Self(id.handle)
+    }
+}
+
+impl fmt::Debug for ErasedStateId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ErasedStateId({:?})", self.0)
+    }
+}
+
+/// The most states one node makes at its init
+/// ([`super::InitCx::state`]).
+pub const MAX_OWNED: usize = 4;
+
+/// The states a node made at its init ([`super::Body::init`]).
+///
+/// They are kept inline in its body: no side list, so neither a lookup nor
+/// an unmount scans another node's. The body takes them from
+/// [`super::InitCx::owned`] and reports them through
+/// [`super::Body::owned`]; they are freed at its unmount.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Owned([Option<ErasedStateId>; MAX_OWNED]);
+
+impl Owned {
+    /// No state.
+    pub const NONE: Self = Self([None; MAX_OWNED]);
+
+    /// Keep `id`; false, keeping nothing, when [`MAX_OWNED`] are kept.
+    /// Only an init fills one ([`super::InitCx::owned`]), so a body cannot
+    /// report a state it did not make.
+    pub(crate) fn push(&mut self, id: impl Into<ErasedStateId>) -> bool {
+        let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) else {
+            return false;
+        };
+        *slot = Some(id.into());
+        true
+    }
+
+    /// The states kept, in the order they were made.
+    pub fn iter(&self) -> impl Iterator<Item = ErasedStateId> + '_ {
+        self.0.iter().map_while(|slot| *slot)
+    }
+
+    /// How many are kept.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.iter().count()
+    }
+
+    /// Whether none is.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0[0].is_none()
+    }
+
+    /// The first state of type `S` kept, as `states` holds it: `None`
+    /// when none is (or it was removed).
+    pub(crate) fn find<S: Send + 'static>(&self, states: &States) -> Option<StateId<S>> {
+        self.iter()
+            .map(|id| StateId::from_key(id.key()))
+            .find(|&id| states.get::<S>(id).is_some())
+    }
+}
+
+impl fmt::Debug for Owned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
 /// A state's value, the source ids of the locals and memos made with it,
 /// and its memos.
 pub(crate) struct StateBox {
     value: Box<dyn Any + Send>,
     locals: Vec<u32>,
     memos: Vec<MemoKey>,
+    /// It owns an inbox, a latest map or a row table (`Lease::own_inbox`):
+    /// its removal scans the window's inboxes, which a state that owns none
+    /// skips.
+    inboxes: bool,
 }
 
 /// The local source ids: the UI thread's, past the cells' range. No lock,
@@ -959,7 +1047,7 @@ impl<S: Send + 'static> StateCx<'_, S> {
     }
 }
 
-/// What a removed state frees ([`States::remove`]), in that order.
+/// What a removed state frees ([`States::remove_key`]), in that order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Freed {
     /// One of its memos.
@@ -1010,6 +1098,7 @@ impl States {
             value: Box::new(value),
             locals,
             memos: made,
+            inboxes: false,
         });
         if let Some(state) = self.slab.get(handle) {
             for &key in &state.memos {
@@ -1022,18 +1111,11 @@ impl States {
         }
     }
 
-    /// Remove a state and drop it, handing `gone` each of its memos, then
-    /// each of its locals' and memos' ids, which are free to reuse.
-    /// Returns whether it existed.
-    pub(crate) fn remove<S: Send + 'static>(
-        &mut self,
-        id: StateId<S>,
-        mut gone: impl FnMut(Freed),
-    ) -> bool {
-        if self.get(id).is_none() {
-            return false;
-        }
-        let Some(state) = self.slab.remove(id.handle) else {
+    /// Remove the state in slot `key`, whatever its type, and drop it,
+    /// handing `gone` each of its memos, then each of its locals' and
+    /// memos' ids, which are free to reuse. Returns whether it existed.
+    pub(crate) fn remove_key(&mut self, key: StateKey, mut gone: impl FnMut(Freed)) -> bool {
+        let Some(state) = self.slab.remove(key) else {
             return false;
         };
         for memo in state.memos {
@@ -1044,6 +1126,20 @@ impl States {
         }
         self.sources.free.extend(state.locals);
         true
+    }
+
+    /// Note that the state in slot `key` owns an inbox, a latest map or a
+    /// row table.
+    pub(crate) fn note_inbox(&mut self, key: StateKey) {
+        if let Some(state) = self.slab.get_mut(key) {
+            state.inboxes = true;
+        }
+    }
+
+    /// Whether the state in slot `key` was given an inbox, a latest map or
+    /// a row table ([`Self::note_inbox`]).
+    pub(crate) fn owns_inbox(&self, key: StateKey) -> bool {
+        self.slab.get(key).is_some_and(|state| state.inboxes)
     }
 
     pub(crate) fn get<S: Send + 'static>(&self, id: StateId<S>) -> Option<&S> {
@@ -1058,6 +1154,11 @@ impl States {
 
     pub(crate) fn get_mut<S: Send + 'static>(&mut self, id: StateId<S>) -> Option<&mut S> {
         self.slab.get_mut(id.handle)?.value.downcast_mut()
+    }
+
+    /// How many states there are.
+    pub(crate) fn len(&self) -> usize {
+        self.slab.len()
     }
 }
 

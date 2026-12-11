@@ -8,7 +8,7 @@ use kui_core::layout::{
     Stack, StackFit,
 };
 use kui_core::node::{MountSpec, NodeError, NodeId};
-use kui_core::phase::{Body, Kids, Lens, LensAt, Memo, Named, Rd, State, StateId, lane};
+use kui_core::phase::{Body, Kids, Lens, LensAt, Memo, Named, Owned, Rd, State, StateId, lane};
 
 use crate::clip::Clip;
 use crate::container::{Container, GridLayout, Tracks};
@@ -54,6 +54,9 @@ pub struct Ui<'k> {
     /// argument.
     rd: &'k Rd<'k, lane::Build>,
     look: Look,
+    /// The states the component whose view this is made at its init
+    /// ([`Self::own`]): `None` outside a component's view.
+    owned: Option<&'k Owned>,
     seed: u64,
     /// The key last named and its call site, for the key-stability test
     /// (`last_key`, `last_site`): two words written for each node named.
@@ -78,15 +81,34 @@ impl<'k> Ui<'k> {
     #[inline]
     #[must_use]
     pub fn new(kids: Kids<'k>, rd: &'k Rd<'k, lane::Build>, look: Look) -> Self {
-        Self::nested(kids, rd, look)
+        Self::nested(kids, rd, look, None)
+    }
+
+    /// [`Self::new`] for a component's view, which finds the states the
+    /// component made at its init through `owned` ([`Self::own`]).
+    #[inline]
+    #[must_use]
+    pub(crate) fn owning(
+        kids: Kids<'k>,
+        rd: &'k Rd<'k, lane::Build>,
+        look: Look,
+        owned: &'k Owned,
+    ) -> Self {
+        Self::nested(kids, rd, look, Some(owned))
     }
 
     #[inline]
-    fn nested(kids: Kids<'k>, rd: &'k Rd<'k, lane::Build>, look: Look) -> Self {
+    fn nested(
+        kids: Kids<'k>,
+        rd: &'k Rd<'k, lane::Build>,
+        look: Look,
+        owned: Option<&'k Owned>,
+    ) -> Self {
         Self {
             kids,
             rd,
             look,
+            owned,
             seed: 0,
             last: (0, None),
             #[cfg(debug_assertions)]
@@ -164,6 +186,27 @@ impl<'k> Ui<'k> {
     #[must_use]
     pub fn field_at<S: State, C>(&self, lens: LensAt<S, C>) -> &'k C {
         self.rd.field_at(lens)
+    }
+
+    /// The state of type `S` this component made at its init
+    /// ([`crate::Component::own`]), in its view and the builders nested in
+    /// it: a scan of at most [`kui_core::phase::MAX_OWNED`] ids, by type,
+    /// allocating nothing. Read its cells through [`Self::state`].
+    ///
+    /// # Panics
+    ///
+    /// When the component has no `S`: it does not set
+    /// [`crate::Component::OWNS`], its `own` makes no `S`, the app removed
+    /// it, or this builder is another node's (a widget body that runs its
+    /// own [`Ui::new`]: pass the id in its props).
+    #[inline]
+    #[must_use]
+    #[track_caller]
+    pub fn own<S: State>(&self) -> StateId<S> {
+        match self.owned.and_then(|owned| self.rd.owned::<S>(owned)) {
+            Some(id) => id,
+            None => missing_owned::<S>(),
+        }
     }
 
     /// Name a widget or a component (or a [`Hinted`] one carrying [`Lay`]
@@ -413,7 +456,7 @@ impl<'k> Ui<'k> {
         children: impl FnOnce(&mut Ui<'_>),
     ) -> Option<NodeId> {
         let node = self.bind(site.key, site.at, spec, props, make, site.data)?;
-        let mut nested = Ui::nested(self.kids.nest(node), self.rd, self.look);
+        let mut nested = Ui::nested(self.kids.nest(node), self.rd, self.look, self.owned);
         children(&mut nested);
         Some(node)
     }
@@ -445,7 +488,8 @@ impl<'k> Ui<'k> {
             ScrollFrameBody::<A>::new,
             site.data,
         )?;
-        let mut frame_ui = Ui::nested(self.kids.nest(frame), rd, look);
+        let owned = self.owned;
+        let mut frame_ui = Ui::nested(self.kids.nest(frame), rd, look, owned);
         let port = frame_ui.bind(
             PORT_KEY,
             site.at,
@@ -455,7 +499,7 @@ impl<'k> Ui<'k> {
             ParentData::NONE,
         )?;
         {
-            let mut port_ui = Ui::nested(frame_ui.kids.nest(port), rd, look);
+            let mut port_ui = Ui::nested(frame_ui.kids.nest(port), rd, look, owned);
             children(&mut port_ui);
         }
         if scroll.scrollbar {
@@ -1142,4 +1186,17 @@ impl<A: ScrollAt> Node<'_, '_, Scroll<A>> {
         self.parent = self.parent.scrollbar(show);
         self
     }
+}
+
+/// [`Ui::own`] found no `S`: out of line, so the lookup stays small.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn missing_owned<S>() -> ! {
+    panic!(
+        "Ui::own::<{}>(): the component has no such state (set Component::OWNS and make it in \
+         Component::own; or it was removed; or this builder is another node's: pass the id in \
+         its props)",
+        std::any::type_name::<S>()
+    )
 }

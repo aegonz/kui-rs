@@ -16,10 +16,12 @@
 //! free heads' list becomes one index (3424 -> 3616, 3448 -> 3632). Each
 //! arena's largest class takes 8 B with its padding, and the work lists'
 //! mount flag and unmount count fit padding (3616 -> 3632, 3632 -> 3648).
+//! The tree's cold pop-up and owned-state side, one boxed pointer, takes
+//! 8 B in both (3632 -> 3640, 3648 -> 3656).
 
 /// `size_of::<Phases>()` with neither the `mutants` nor the `counters`
 /// feature.
-pub const PHASES_BYTES: usize = 3632;
+pub const PHASES_BYTES: usize = 3640;
 
 /// `size_of::<Phases>()` with the `mutants` feature alone.
-pub const PHASES_BYTES_MUTANTS: usize = 3648;
+pub const PHASES_BYTES_MUTANTS: usize = 3656;

@@ -282,4 +282,4 @@ pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token, Tone};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
 pub use toggle::{OnToggle, Toggle, ToggleBody, toggle_state};
 pub use ui::{Hinted, IntoNode, Lay, Node, ParentNode, Ui};
-pub use widget::{AppRoot, Component, Root, View, Widget};
+pub use widget::{AppRoot, Component, OwnCx, Root, View, Widget};
