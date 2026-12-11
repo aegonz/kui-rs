@@ -375,6 +375,35 @@
 //!    every 10 to 17 bursts in the Sim. A lone run's last reading opens no
 //!    run: it lowers the floor itself.
 //!
+//!    A lowest read lower is not the path's until steady readings confirm
+//!    it (F-805), whichever way it came down: a lone run, a guard run, or a
+//!    steady reading below it. The lowest before it is kept beside it, with
+//!    where its recheck stood. A rise of the floor (the rise's check landing
+//!    as deep, or a rise read with no check possible) refutes it, and so
+//!    does a lone reading at that lowest or deeper: the lowest before comes
+//!    back with its recheck (one running then is armed again: the frames it
+//!    read are gone), the ladder starts again, and on a lone reading the
+//!    floor comes back to it too, as a lone frame there rests. Before, the
+//!    false lowest stayed until the ladder rebased it, and while it stood
+//!    the guard did not hold a landing at it (not below the lowest): each
+//!    shallow landing dropped the floor again at once.
+//!    [`LOWEST_CONFIRM_READINGS`] steady readings in a row at the new lowest
+//!    confirm it: each judged, clean, at the floor with the floor at the new
+//!    lowest, and not the first judged after a skip or probe. That frame is
+//!    the one the DELL lands a refresh shallow, so a rise check kept at the
+//!    new floor (its frame comes after the rise's skip) confirms nothing. A
+//!    frame after idle, or a reading the guard holds, neither counts nor
+//!    ends the count, so it carries across bursts; any other reading starts
+//!    it again. A second lowering before the confirmation keeps the first's
+//!    lowest and starts the count again; a path change keeps the lowest
+//!    before for its path, not the new one; a display, mode or rate change
+//!    drops both. A false lowest whose floor ages out under [`FLOOR_SPAN`]
+//!    leaves the floor above it: the ladder probes that floor, and its
+//!    re-base settles the lowest. A stream of frames after idle neither
+//!    confirms a lowering nor refutes one (its frames are not steady, no
+//!    rise reads them, and none is lone), and a real lowering read by lone
+//!    frames alone stays unconfirmed until steady frames read it.
+//!
 //!    A stream of frames after idle (24 or 30 a second on the DELL) is no
 //!    rest: the floor follows its readings. A skip is counted from the next
 //!    target after the newest started frame's, so the refreshes a frame's own
@@ -522,6 +551,11 @@
 //!    run's frames up to the lowering: at least [`LONE_DROP_READINGS`], and
 //!    [`LONE_DROP_SPAN`]'s worth at a faster cadence (up to about 71 at 20
 //!    Hz). A lone landing at the lowest between them starts the run again.
+//!    A lowest brought back wrongly (F-805: a lone frame of a path that did
+//!    come back shallower landing at the old depth) stamps frames a refresh
+//!    deep until readings lower the floor again: in a stream, one frame; in
+//!    a burst, its first [`LONE_GUARD_READINGS`]; while frames come alone,
+//!    the lone run's.
 //!
 //! # The wait the host must use
 //! Waiting is the host's. It waits for the instants the pacer gives
@@ -666,6 +700,21 @@ const _: () = assert!(
     1 < FLOOR_DROP_READINGS && FLOOR_DROP_READINGS < LONE_GUARD_READINGS,
     "a run that needs LONE_GUARD_READINGS - 1 more is one a lone frame opened"
 );
+
+/// Steady readings in a row at a lowest a reading lowered that confirm it
+/// (F-805, rule 4 in the module docs): until then, a reading against it
+/// brings back the lowest before it.
+///
+/// Each is judged and clean, at the floor with the floor at the new lowest,
+/// and not the first judged after a skip or probe (the frame the DELL lands
+/// a refresh shallow, as it does the rise check's, which confirms nothing).
+/// A frame after idle, or one the shallow guard holds, neither counts nor
+/// ends the count, so it carries across bursts. Ruled 2026-12-11 by the
+/// F-805/F-806 council (`lane-p-f805-f806-2026-12-11`, `RECONCILED.md`): in
+/// the Sim's model of the DELL's runs of shallow landings, 3 confirmed 0.8
+/// to 1.8 false lowerings per 100 short bursts and 8 none; at 16, bursts of
+/// 30 ms never confirmed a real one.
+pub const LOWEST_CONFIRM_READINGS: u32 = 8;
 
 /// The wait, on the presented clock, before the first probe of a floor
 /// above the path's lowest (rule 4 in the module docs): a quarter of
@@ -1064,6 +1113,13 @@ pub struct PaceCounts {
     /// Probes of a lowest floor the ladder set (rule 4); counted in
     /// `probes` too.
     pub rechecks: u64,
+    /// Lowests a reading lowered that a reading against them refuted before
+    /// [`LOWEST_CONFIRM_READINGS`] confirmed them: the lowest before came
+    /// back (F-805, rule 4).
+    pub lowest_restores: u64,
+    /// Lowests a reading lowered that [`LOWEST_CONFIRM_READINGS`] steady
+    /// readings confirmed (F-805, rule 4).
+    pub lowest_confirms: u64,
 }
 
 /// The refresh grid learned from presented times: a fixed-rate display's
@@ -1377,6 +1433,16 @@ impl Recheck {
         match self {
             Self::Armed { tries, .. } | Self::Running { tries, .. } => tries,
             Self::Done => 0,
+        }
+    }
+
+    /// Where it stands once the frames it was reading are gone (a path
+    /// change, a lowest brought back): one running is armed again, as it
+    /// was; one armed or done stays.
+    const fn paused(self) -> Self {
+        match self {
+            Self::Running { tries, once } => Self::Armed { tries, once },
+            stood => stood,
         }
     }
 
@@ -1729,6 +1795,11 @@ pub struct Pacer {
     /// [`LONE_DROP_SPAN`] lower the floor to that level (rule 4), as a guard
     /// run does.
     lone_below: Option<(i64, u8, u64)>,
+    /// While a lowest a reading lowered is not yet confirmed (F-805, rule
+    /// 4): the lowest before it, its recheck as it stood, and the steady
+    /// readings in a row at the new one so far
+    /// ([`LOWEST_CONFIRM_READINGS`] confirm it).
+    lowered_from: Option<(i64, Option<Recheck>, u32)>,
     /// The lowest floor of each path the window left on this grid, kept
     /// once that path's startup probes and their confirmation had run: the
     /// path's `base` when the window comes back to it, and, when the ladder
@@ -1850,6 +1921,7 @@ impl Pacer {
             shallow: None,
             base: None,
             lone_below: None,
+            lowered_from: None,
             path_bases: [None; PATH_BASES],
             path_bases_next: 0,
             floor_left: false,
@@ -1955,19 +2027,22 @@ impl Pacer {
     #[cold]
     #[inline(never)]
     fn leave_path(&mut self, path: PacePath) {
+        // A lowest not yet confirmed is not kept: the one before it is,
+        // with its recheck as it stood (F-805).
+        let (lowest, recheck) = match self.lowered_from.take() {
+            Some((old, recheck, _)) => (Some(old), recheck),
+            None => (self.base, self.recheck),
+        };
         // A recheck due tests a lowest floor already settled, and a lowest
         // the ladder set is settled with a skip draining (F-708 mid-drain).
         let settled = self.confirm_at.is_none()
-            && (self.recheck.is_some()
+            && (recheck.is_some()
                 || (self.judge_from.is_none()
                     && (self.skip_due == 0 || self.probe_due == Some(ProbeKind::Recheck))));
-        let base = self.base.and_then(|base| i8::try_from(base).ok());
+        let base = lowest.and_then(|base| i8::try_from(base).ok());
         match base {
             Some(base) if settled => {
-                let recheck = self.recheck.map(|recheck| match recheck {
-                    Recheck::Running { tries, once } => Recheck::Armed { tries, once },
-                    stood => stood,
-                });
+                let recheck = recheck.map(Recheck::paused);
                 self.keep_path_base(self.path, base, recheck);
             }
             _ => self.forget_path_base(self.path, base),
@@ -2184,6 +2259,7 @@ impl Pacer {
             self.shallow = None;
             self.base = None;
             self.lone_below = None;
+            self.lowered_from = None;
             self.path_bases = [None; PATH_BASES];
             self.path_bases_next = 0;
             self.floor_left = false;
@@ -3589,6 +3665,17 @@ impl Pacer {
         let lowest = self.base.filter(|_| lone);
         match (self.shallow_guard(frame, late, queued), lowest) {
             (Some(read), Some(lowest)) => {
+                // A lone reading at or deeper than the lowest before a
+                // lowering not yet confirmed refutes it (F-805): that lowest
+                // comes back, and the floor with it (as a lone frame at the
+                // lowest or deeper rests there).
+                if let Some((old, ..)) = self.lowered_from.filter(|&(old, ..)| read >= old) {
+                    self.restore_lowest();
+                    self.window.clear();
+                    self.window.push(presented, old);
+                    self.window.push(presented, read);
+                    return false;
+                }
                 let level = self.lone_level(read, lowest, presented);
                 // Held at the lowest, its lone run not done, it opens the
                 // guard's run (F-806): a burst's next frames below the
@@ -3685,11 +3772,13 @@ impl Pacer {
         if self.skip_due > 0 {
             return;
         }
+        let mut first_after_skip = false;
         if let Some(from) = self.judge_from {
             if frame.target_ns < from {
                 return;
             }
             self.judge_from = None;
+            first_after_skip = true;
             // The first frame judged after a recheck's skip gives its
             // verdict: at the lowest, unchanged (a path back behind a miss
             // of one refresh on this frame reads so too); late, or after
@@ -3776,6 +3865,18 @@ impl Pacer {
             }
         }
         let excess = late - floor;
+        // A lowest not yet confirmed counts its steady readings (F-805); a
+        // frame after idle or held by the guard neither counts nor ends the
+        // count.
+        if self.lowered_from.is_some() && !held && !frame.after_idle {
+            self.confirm_lowest(
+                excess == 0
+                    && landing == Landing::Clean
+                    && !first_after_skip
+                    && frame.lead.measure.is_none()
+                    && self.base == Some(floor),
+            );
+        }
         if excess <= 0 {
             self.rise = None;
             // A held reading is not at the floor: it waits for the ones
@@ -3828,7 +3929,9 @@ impl Pacer {
         self.counts.skipped_targets += skip;
     }
 
-    /// The floor-rise rule's rise to `level`, read at `at` (rule 4).
+    /// The floor-rise rule's rise to `level`, read at `at` (rule 4). A lowest
+    /// a reading lowered and nothing confirmed yet was read too low: the
+    /// lowest before it comes back (F-805).
     fn raise_floor(&mut self, level: i64, at: u64) {
         self.restart_ladder();
         self.window.clear();
@@ -3836,6 +3939,48 @@ impl Pacer {
         self.rise = None;
         self.shallow = None;
         self.counts.floor_rises += 1;
+        if self.lowered_from.is_some() {
+            self.restore_lowest();
+        }
+    }
+
+    /// A lowest a reading lowered was refuted (F-805, rule 4): the lowest
+    /// before it comes back, with its recheck as it stood (one running then
+    /// is armed again, as a path change leaves it: the frames it read are
+    /// gone), and the recheck's wait, the lone run and the ladder start
+    /// again. The floor is the caller's.
+    #[cold]
+    #[inline(never)]
+    fn restore_lowest(&mut self) {
+        let Some((old, recheck, _)) = self.lowered_from.take() else {
+            return;
+        };
+        self.base = Some(old);
+        self.recheck = recheck.map(Recheck::paused);
+        self.recheck_at = None;
+        self.lone_below = None;
+        self.restart_ladder();
+        self.counts.lowest_restores += 1;
+    }
+
+    /// One steady reading at a lowest not yet confirmed (F-805, rule 4):
+    /// `counts`, it is one more of [`LOWEST_CONFIRM_READINGS`] in a row,
+    /// the last of which confirms it; else the count starts again. Out of
+    /// line: only while a lowering is unconfirmed.
+    #[cold]
+    #[inline(never)]
+    fn confirm_lowest(&mut self, counts: bool) {
+        let Some((old, recheck, readings)) = self.lowered_from else {
+            return;
+        };
+        self.lowered_from = if !counts {
+            Some((old, recheck, 0))
+        } else if readings + 1 >= LOWEST_CONFIRM_READINGS {
+            self.counts.lowest_confirms += 1;
+            None
+        } else {
+            Some((old, recheck, readings + 1))
+        };
     }
 
     /// The probe rule (rule 4) for a judged reading at the floor, at `at`
@@ -3867,13 +4012,21 @@ impl Pacer {
                 floor
             }
         };
-        if self.base.is_some_and(|kept| base < kept) {
-            // Read lower. A recheck drains one target, and the level under
-            // it can be one more: a rechecked lowest is rechecked again in
-            // its turn, done or not, its wait from the first again. Lone
-            // frames counted below the old lowest are not below this one
-            // (F-781): their count starts again. (A re-base raises the
-            // lowest: frames below the old one are below it too.)
+        if let Some(kept) = self.base.filter(|&kept| base < kept) {
+            // Read lower, and not yet confirmed (F-805): the lowest before
+            // comes back on a reading against this one until
+            // LOWEST_CONFIRM_READINGS confirm it. A second lowering before
+            // then keeps the first's lowest, and its count starts again.
+            self.lowered_from = Some(match self.lowered_from {
+                Some((old, recheck, _)) => (old, recheck, 0),
+                None => (kept, self.recheck, 0),
+            });
+            // A recheck drains one target, and the level under it can be
+            // one more: a rechecked lowest is rechecked again in its turn,
+            // done or not, its wait from the first again. Lone frames
+            // counted below the old lowest are not below this one (F-781):
+            // their count starts again. (A re-base raises the lowest: frames
+            // below the old one are below it too.)
             self.recheck_at = None;
             self.recheck = self.recheck.map(|_| Recheck::ARMED);
             self.lone_below = None;
@@ -3912,8 +4065,11 @@ impl Pacer {
         }
         match self.probe_at {
             // The ladder's probes changed nothing: the path holds this
-            // floor, and it is the path's lowest from now on.
+            // floor, and it is the path's lowest from now on. A lowest a
+            // reading lowered and nothing confirmed is settled so too
+            // (F-805): its floor aged out above it.
             None if self.probe_gap_ns >= LADDER_DONE_GAP_NS => {
+                self.lowered_from = None;
                 self.base = Some(floor);
                 self.probe_gap_ns = PROBE_FIRST_GAP_NS;
                 self.recheck_at = None;
@@ -7015,6 +7171,359 @@ mod tests {
                 "a burst of {frames}"
             );
         }
+    }
+
+    /// The DELL's path at its lowest (2), lowered falsely to 1 by a lone
+    /// run (every frame landing a refresh shallow while it ran, a second
+    /// apart): the floor and the lowest at 1, not yet confirmed, the lowest
+    /// before (2) kept (F-805). The shallow landings stop.
+    fn a_false_lowest() -> Sim {
+        let mut sim = dell_path_at_its_lowest();
+        sim.shallow = Some((1_000, 1_000));
+        for _ in 0..LONE_DROP_READINGS + 2 {
+            sim.after_idle(1_000 * MS);
+            sim.deliver(sim.now + 100 * MS);
+            if sim.pacer.floor() == Some(1) {
+                break;
+            }
+        }
+        sim.shallow = None;
+        sim.shallow_run = false;
+        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(1), Some(1)));
+        assert!(
+            matches!(sim.pacer.lowered_from, Some((2, _, 0))),
+            "{:?}",
+            sim.pacer.lowered_from
+        );
+        sim
+    }
+
+    /// F-805: a lone reading at or deeper than the lowest before a lowering
+    /// not yet confirmed brings that lowest back, and the floor with it.
+    /// After a false lowest of 1 (the path at 2), the next burst's lone
+    /// frame lands at 2: the lowest and the floor are 2 again (one
+    /// restore), and no reading of three 300 ms bursts lands above the
+    /// floor. Before, each lone frame's rest kept the false floor, and
+    /// bursts shorter than [`FLOOR_SPAN`] never aged it out.
+    #[test]
+    fn a_lone_reading_at_the_lowest_before_brings_it_back() {
+        let mut sim = a_false_lowest();
+        let restores = sim.pacer.counts().lowest_restores;
+        let from = sim.readings.len();
+        for burst in 0..3 {
+            sim.after_idle(600 * MS);
+            let start = sim.now;
+            while sim.now < start + 300 * MS {
+                sim.run(1);
+            }
+            assert_eq!(
+                (sim.pacer.floor(), sim.pacer.base),
+                (Some(2), Some(2)),
+                "burst {burst}"
+            );
+        }
+        sim.deliver(sim.now + 100 * MS);
+        assert_eq!(sim.pacer.counts().lowest_restores, restores + 1);
+        assert_eq!(sim.pacer.lowered_from, None);
+        let late: Vec<(i64, i64)> = sim.readings[from..]
+            .iter()
+            .map(|reading| (reading.late, reading.floor))
+            .filter(|&(late, floor)| late > floor)
+            .collect();
+        assert_eq!(late, [], "no reading above the floor");
+    }
+
+    /// F-805: a lone reading at the new lowest is no evidence against it:
+    /// after a false lowest of 1, a lone frame landing at 1 brings nothing
+    /// back.
+    #[test]
+    fn a_lone_reading_at_the_new_lowest_brings_nothing_back() {
+        let mut sim = a_false_lowest();
+        let restores = sim.pacer.counts().lowest_restores;
+        sim.shallow_until = u64::MAX;
+        sim.after_idle(1_000 * MS);
+        sim.deliver(sim.now + 100 * MS);
+        assert_eq!(sim.last_late(1), [1]);
+        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(1), Some(1)));
+        assert!(matches!(sim.pacer.lowered_from, Some((2, ..))));
+        assert_eq!(sim.pacer.counts().lowest_restores, restores);
+    }
+
+    /// F-805: a lone reading deeper than the lowest before a lowering not
+    /// yet confirmed brings that lowest back too. After a false lowest of 1
+    /// (the path at 2), a lone frame a short rest on lands at 3: the
+    /// lowest is 2 again, and the floor 2 (the false floor's readings gone
+    /// from its window, the lone frame's kept). The recheck's wait, the
+    /// lone run and the ladder start again.
+    #[test]
+    fn a_lone_reading_deeper_than_the_lowest_before_brings_it_back() {
+        let mut sim = a_false_lowest();
+        sim.after_idle(1_000 * MS);
+        let lone = a_frame_after_idle(&sim);
+        let previous = sim.pacer.window.newest();
+        let presented = previous + (IDLE_GAP_PERIODS + 1) * DELL.period_ns;
+        sim.pacer.recheck_at = Some(presented);
+        sim.pacer.lone_below = Some((1, 1, previous));
+        sim.pacer.probe_at = Some(presented);
+        sim.pacer.probe_gap_ns = 2 * PROBE_FIRST_GAP_NS;
+        let restores = sim.pacer.counts().lowest_restores;
+        assert!(
+            !sim.pacer
+                .shallow_reading(&lone, presented, Some(previous), 3, false)
+        );
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.floor(), sim.pacer.lowered_from),
+            (Some(2), Some(2), None)
+        );
+        assert_eq!(sim.pacer.counts().lowest_restores, restores + 1);
+        assert_eq!(
+            (
+                sim.pacer.recheck_at,
+                sim.pacer.lone_below,
+                sim.pacer.probe_at,
+                sim.pacer.probe_gap_ns
+            ),
+            (None, None, None, PROBE_FIRST_GAP_NS)
+        );
+    }
+
+    /// F-805: a false lowest whose floor ages out leaves the floor above
+    /// it, and the ladder's re-base settles it. On the DELL's path at its
+    /// lowest (2), the lowest set to 1 by hand as a lowering not yet
+    /// confirmed (the lowest before, 2, kept), the floor window still at
+    /// 2: the ladder probes 2, changes nothing and re-bases the lowest to
+    /// 2, with its recheck armed afresh. Nothing is left provisional, so
+    /// fifty steady frames at 2 after it confirm nothing and bring nothing
+    /// back.
+    #[test]
+    fn a_rebase_settles_a_lowest_not_yet_confirmed() {
+        let mut sim = dell_path_at_its_lowest();
+        let counts = sim.pacer.counts();
+        sim.pacer.base = Some(1);
+        sim.pacer.lowered_from = Some((2, sim.pacer.recheck, 0));
+        assert!(
+            sim.run_until(1_000, |sim| sim.pacer.counts().rebases > counts.rebases),
+            "{:?}",
+            sim.pacer.counts()
+        );
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.lowered_from, sim.pacer.recheck),
+            (Some(2), None, Some(Recheck::ARMED))
+        );
+        sim.run(50);
+        let after = sim.pacer.counts();
+        assert_eq!(
+            (sim.pacer.base, after.lowest_confirms, after.lowest_restores),
+            (Some(2), counts.lowest_confirms, counts.lowest_restores)
+        );
+    }
+
+    /// F-805: a rise of the floor refutes a lowest not yet confirmed, and
+    /// the lowest before comes back with the rise, whether the rise's check
+    /// landed as deep or the rise needed none (a fixed lead, rule 4). On
+    /// the DELL's call-lead path at 1, the floor and the lowest set to 0 by
+    /// hand, the lowest before (1) kept with a recheck running (the
+    /// reserve's leads kept, so the path's late frames read as the
+    /// display's): the floor rises to 1, the lowest is 1 again, and the
+    /// recheck is armed again, as a path change leaves one (the frames it
+    /// read are gone).
+    #[test]
+    fn a_rise_brings_back_the_lowest_before() {
+        let running = Recheck::Running {
+            tries: 2,
+            once: true,
+        };
+        for fixed in [false, true] {
+            let mut sim = dell(600 * US);
+            if fixed {
+                sim.pacer.set_fixed_lead(Some(signed_ms(1)));
+            }
+            sim.run(400);
+            assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(1), Some(1)));
+            sim.pacer.base = Some(0);
+            sim.pacer.lowered_from = Some((1, Some(running), 0));
+            sim.pacer.window.clear();
+            sim.pacer.window.push(sim.now, 0);
+            let counts = sim.pacer.counts();
+            sim.run(100);
+            let after = sim.pacer.counts();
+            assert_eq!(
+                (sim.pacer.floor(), sim.pacer.base, sim.pacer.lowered_from),
+                (Some(1), Some(1), None),
+                "fixed {fixed}: {after:?}"
+            );
+            assert_eq!(
+                after.lowest_restores,
+                counts.lowest_restores + 1,
+                "fixed {fixed}"
+            );
+            assert_eq!(
+                (
+                    after.floor_rises - counts.floor_rises,
+                    after.rise_checks_deep - counts.rise_checks_deep
+                ),
+                (1, u64::from(!fixed)),
+                "fixed {fixed}: {after:?}"
+            );
+            assert_eq!(
+                sim.pacer.recheck,
+                Some(Recheck::Armed {
+                    tries: 2,
+                    once: true
+                }),
+                "fixed {fixed}"
+            );
+        }
+    }
+
+    /// F-805's confirmation (rule 4): [`LOWEST_CONFIRM_READINGS`] steady
+    /// readings in a row at a lowest a reading lowered confirm it, each
+    /// judged, clean, at the floor at the new lowest, and not the first
+    /// judged after a skip or probe. A frame after idle, or a reading the
+    /// guard holds, neither counts nor ends the count; the first after a
+    /// skip, a miss of ours at the floor, a recheck's frame (led deep), a
+    /// reading at a floor above the new lowest, and a late reading start it
+    /// again. A rise check kept at the new floor (its frame the first after
+    /// the rise's skip) confirms nothing. A second lowering keeps the
+    /// first's lowest, with its recheck, and starts the count again.
+    #[test]
+    fn a_lowered_lowest_is_confirmed_by_eight_steady_readings() {
+        assert_eq!(LOWEST_CONFIRM_READINGS, 8);
+        let mut sim = dell_path_at_its_lowest();
+        let (steady, lone) = (a_steady_frame(&sim), a_frame_after_idle(&sim));
+        let at = sim.now;
+        sim.pacer.base = Some(1);
+        sim.pacer.window.clear();
+        sim.pacer.window.push(at, 1);
+        sim.pacer.recheck = None;
+        sim.pacer.confirm_at = None;
+        sim.pacer.lowered_from = Some((2, Some(Recheck::Done), 0));
+        let confirms = sim.pacer.counts().lowest_confirms;
+        // One judged reading, against the floor 1: the count after it.
+        let judge = |sim: &mut Sim,
+                     frame: &Unread,
+                     late: i64,
+                     landing: Landing,
+                     first: bool,
+                     check: Option<RiseCheck>| {
+            sim.pacer.skip_due = 0;
+            sim.pacer.judge_from = first.then_some(frame.target_ns);
+            sim.pacer.judge(frame, late, 1, landing, at, check, false);
+            sim.pacer.lowered_from.map(|(.., count)| count)
+        };
+        let clean = |sim: &mut Sim| judge(sim, &steady, 1, Landing::Clean, false, None);
+        for count in 1..LOWEST_CONFIRM_READINGS {
+            assert_eq!(clean(&mut sim), Some(count));
+        }
+        assert_eq!(
+            judge(&mut sim, &lone, 1, Landing::Clean, false, None),
+            Some(7),
+            "a frame after idle"
+        );
+        sim.pacer.judge(&steady, 0, 1, Landing::Off, at, None, true);
+        assert_eq!(
+            sim.pacer.lowered_from.map(|(.., count)| count),
+            Some(7),
+            "a held reading"
+        );
+        assert_eq!(
+            judge(&mut sim, &steady, 1, Landing::Clean, true, None),
+            Some(0),
+            "the first after a skip"
+        );
+        clean(&mut sim);
+        assert_eq!(
+            judge(&mut sim, &steady, 1, Landing::CostMiss, false, None),
+            Some(0),
+            "a miss of ours"
+        );
+        clean(&mut sim);
+        let recheck_led = Unread {
+            lead: Lead {
+                measure: Some(Measure::Recheck),
+                ..steady.lead
+            },
+            ..steady
+        };
+        assert_eq!(
+            judge(&mut sim, &recheck_led, 1, Landing::Clean, false, None),
+            Some(0),
+            "a recheck's frame"
+        );
+        clean(&mut sim);
+        sim.pacer
+            .judge(&steady, 2, 2, Landing::Clean, at, None, false);
+        assert_eq!(
+            sim.pacer.lowered_from.map(|(.., count)| count),
+            Some(0),
+            "at a floor above the new lowest"
+        );
+        clean(&mut sim);
+        assert_eq!(
+            judge(&mut sim, &steady, 2, Landing::CompositorMiss, false, None),
+            Some(0),
+            "a late reading"
+        );
+        sim.pacer.rise = None;
+        for _ in 1..LOWEST_CONFIRM_READINGS {
+            clean(&mut sim);
+        }
+        let kept = RiseCheck {
+            level: 2,
+            step_from_ns: Some(signed_us(300)),
+            floor: 1,
+            planned: true,
+            left: false,
+        };
+        let kept_before = sim.pacer.counts().rise_checks_kept;
+        assert_eq!(
+            judge(&mut sim, &steady, 1, Landing::Clean, true, Some(kept)),
+            Some(0),
+            "a kept check confirms nothing"
+        );
+        assert_eq!(sim.pacer.counts().rise_checks_kept, kept_before + 1, "kept");
+        sim.pacer.suspect = None;
+        for _ in 0..3 {
+            clean(&mut sim);
+        }
+        sim.pacer.at_floor(0, at, true);
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.lowered_from),
+            (Some(0), Some((2, Some(Recheck::Done), 0))),
+            "a second lowering"
+        );
+        sim.pacer.base = Some(1);
+        for _ in 1..LOWEST_CONFIRM_READINGS {
+            clean(&mut sim);
+        }
+        assert_eq!(clean(&mut sim), None, "the eighth confirms");
+        assert_eq!(sim.pacer.base, Some(1));
+        assert_eq!(sim.pacer.counts().lowest_confirms, confirms + 1);
+    }
+
+    /// F-805 across a path change: a lowest not yet confirmed is not kept
+    /// for its path, the one before it is, with its recheck. Back on the
+    /// path, the lowest is 2, nothing is provisional, and a display change
+    /// drops the provisional state with the lowest.
+    #[test]
+    fn a_path_change_keeps_the_lowest_before_a_lowering() {
+        let sim = a_false_lowest();
+        let (_, recheck, _) = sim.pacer.lowered_from.expect("provisional");
+        let mut moved = sim.pacer.clone();
+        moved.set_path(PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        });
+        assert_eq!(moved.lowered_from, None);
+        moved.set_path(PacePath::WINDOWED);
+        assert_eq!(
+            (moved.base, moved.recheck, moved.lowered_from),
+            (Some(2), recheck.map(Recheck::paused), None),
+            "back on the path"
+        );
+        let mut followed = sim.pacer.clone();
+        followed.follow(PANEL);
+        assert_eq!((followed.base, followed.lowered_from), (None, None));
     }
 
     /// Presented times a nanosecond either way, frame by frame.
