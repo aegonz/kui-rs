@@ -123,6 +123,11 @@ fn needle_agrees_with_a_plain_search() {
         hits += usize::from(plain);
     }
     assert!(hits > 2_000 && hits < 18_000, "{hits} hits");
+    // A query whose KMP fallback chains (`aabaa` falls back to `aa`, not
+    // to nothing), on both paths.
+    for (q, t) in [("aabaaaa", "aabaaabaaaa"), ("AABAAAA", "aabaaabäaaa")] {
+        assert!(Needle::new(q).expect("q").found_in(t), "{q:?} in {t:?}");
+    }
     // The ASCII path against the general one.
     for (q, t) in [
         ("abab", "abaabab"),
