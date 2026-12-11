@@ -8,7 +8,8 @@
 //! - **Ordered.** Events are applied in the order they were pushed (per
 //!   producer, with several).
 //! - **One wake per burst.** The first push after a drain sets the inbox's
-//!   bit in the window's [`Changes`]; later pushes touch no atomic.
+//!   bit in the window's [`Changes`]; later pushes write no atomic (each
+//!   reads one: whether the UI end waits for the lock).
 //! - **Drained whole.** The UI thread swaps the producers' buffer for its
 //!   own under the lock (O(1)), then applies events outside it, so a
 //!   producer never waits on the UI thread's work.
@@ -64,10 +65,23 @@
 //!   inboxes.
 //! - **Closed by its drop.** Dropping the UI thread's end closes the
 //!   inbox: a later push gets its event back ([`Closed`]), a producer
-//!   waiting for space (on the lock's condvar or through its waker) is
-//!   woken, and the inbox's id is freed at once, whatever producers still
-//!   hold. A push that was already past the closed check may still mark
-//!   the freed id: one spurious change, which a [`CellId`] allows.
+//!   waiting for space (parked, or through its waker) is woken, and the
+//!   inbox's id is freed at once, whatever producers still hold. A push
+//!   that was already past the closed check may still mark the freed id:
+//!   one spurious change, which a [`CellId`] allows.
+//! - **The UI end lends its priority and goes first** (F-798a). The lock
+//!   is a `kui_sync::Lock`: on Apple targets an `os_unfair_lock`, so a
+//!   drain blocked on it lends the producer holding it its priority (std's
+//!   mutex there lends none while its owner hint is unwritten). The lock
+//!   is not fair (a producer that lets it go would take it straight back),
+//!   so the UI end counts itself in while it blocks, and a push stands
+//!   aside before the lock while it is counted: the UI end waits for the
+//!   push in hand of each producer that passed its check, not for a run of
+//!   pushes. Rows, not time: a holder preempted inside its push adds its
+//!   scheduling delay, shortened by the priority lent it. A blocking push
+//!   parks its thread on a full buffer, off the lock; only
+//!   [`InboxTx::try_push`] and [`InboxTx::try_push_with`] may push from
+//!   the UI thread.
 //!
 //! Keys that interleave (a table's rows, a chart's series, written
 //! in turn) never meet at the tail, so a tail merge never catches them:
@@ -76,7 +90,11 @@
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-use crate::cells::sync::{Arc, Condvar, Mutex, MutexGuard};
+use kui_types::FramePath;
+
+use crate::cells::sync::{
+    Arc, AtomicBool, AtomicU64, Lock, LockGuard, Ordering, Thread, current, park, yield_now,
+};
 use crate::cells::{CellId, Changes, Feed, Mark};
 
 /// How a push folds into the newest waiting event: the producers' end's
@@ -299,11 +317,34 @@ struct Queue<T> {
     /// The wakers of async producers waiting for space
     /// ([`InboxTx::poll_space`]), woken by the next drain or the close.
     wakers: Vec<Waker>,
+    /// The threads of blocking producers parked on a full buffer
+    /// ([`InboxTx::push`]), unparked by the next drain or the close.
+    parked: Vec<Thread>,
+    /// Moved by each drain's swap and by the close: a parked producer
+    /// waits for it to move, so a wake it slept through is never lost and
+    /// a spurious one only parks it again.
+    space_epoch: u64,
 }
 
 struct Shared<T> {
-    queue: Mutex<Queue<T>>,
-    space: Condvar,
+    /// A [`Lock`]: the UI thread's drain takes it, and a producer at a
+    /// lower priority that holds it gets the UI thread's priority while it
+    /// does (F-798a; std's pthread mutex lends none while its owner hint is
+    /// unwritten). It has no condition variable: blocking producers park.
+    queue: Lock<Queue<T>>,
+    /// `Queue::closed`, mirrored for the lock-free reads
+    /// ([`InboxTx::is_closed`], `Debug`). Stored under the lock at the
+    /// close, after which it never changes.
+    closed: AtomicBool,
+    /// The UI end's calls blocked on the lock ([`Shared::lock_ui`]): a
+    /// push stands aside before the lock while it is not zero. A count,
+    /// and a hint only (the lock orders the data): a stale read lets one
+    /// more push in.
+    ui_waiting: AtomicU64,
+    /// How many times the UI end found the lock held and counted in (the
+    /// unit tests).
+    #[cfg(all(test, not(loom)))]
+    ui_counted: std::sync::atomic::AtomicUsize,
     capacity: usize,
     /// Half the capacity, rounded up: the fill that calls the feed waker
     /// with `Filling`.
@@ -315,10 +356,45 @@ struct Shared<T> {
 }
 
 impl<T> Shared<T> {
-    fn lock(&self) -> MutexGuard<'_, Queue<T>> {
-        self.queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// A producer's lock: first stand aside while the UI end waits for it,
+    /// since the lock is not fair and a producer between two pushes would
+    /// take it straight back. The spin has no cap: the UI end counts itself
+    /// out once it has the lock, which its holder lets go after one push,
+    /// and nothing panics between its count's in and out.
+    fn lock(&self) -> LockGuard<'_, Queue<T>> {
+        while self.ui_waiting.load(Ordering::Acquire) != 0 {
+            yield_now();
+        }
+        self.queue.lock()
+    }
+
+    /// The UI end's lock: a `try_lock` first, and only if the lock is held
+    /// counted in while it blocks. Uncontended, it costs a `try_lock`.
+    fn lock_ui(&self) -> LockGuard<'_, Queue<T>> {
+        if let Some(queue) = self.queue.try_lock() {
+            return queue;
+        }
+        #[cfg(all(test, not(loom)))]
+        self.ui_counted.fetch_add(1, Ordering::Relaxed);
+        let _waiting = Waiting::count_in(&self.ui_waiting);
+        self.queue.lock()
+    }
+}
+
+/// The UI end counted in while it blocks on the lock, and out again as
+/// it drops.
+struct Waiting<'a>(&'a AtomicU64);
+
+impl<'a> Waiting<'a> {
+    fn count_in(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::Release);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -332,6 +408,9 @@ pub struct Inbox<T> {
     /// The waiting producers' wakers a drain took, woken past the lock;
     /// swapped with the queue's list so neither allocates once grown.
     woken: Vec<Waker>,
+    /// The parked producers' threads a drain took, unparked past the lock;
+    /// swapped as `woken` is.
+    unparked: Vec<Thread>,
     /// The inbox's bit, freed with this end.
     mark: Mark,
 }
@@ -357,14 +436,19 @@ impl<T: Send> Inbox<T> {
         let mark = changes.register();
         let half = capacity.div_ceil(2);
         let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue {
+            queue: Lock::new(Queue {
                 fill: Buffer::new(capacity),
                 marked: false,
                 closed: false,
                 room: half - 1,
                 wakers: Vec::with_capacity(WAITERS),
+                parked: Vec::with_capacity(WAITERS),
+                space_epoch: 0,
             }),
-            space: Condvar::new(),
+            closed: AtomicBool::new(false),
+            ui_waiting: AtomicU64::new(0),
+            #[cfg(all(test, not(loom)))]
+            ui_counted: std::sync::atomic::AtomicUsize::new(0),
             capacity,
             half,
             changes: changes.clone(),
@@ -380,6 +464,7 @@ impl<T: Send> Inbox<T> {
             taken: Buffer::new(capacity),
             next: 0,
             woken: Vec::with_capacity(WAITERS),
+            unparked: Vec::with_capacity(WAITERS),
             mark,
         };
         (inbox, tx)
@@ -415,7 +500,7 @@ impl<T: Send> Inbox<T> {
                     break;
                 }
                 if budget.spent(applied) {
-                    let waiting = self.shared.lock().fill.len;
+                    let waiting = self.shared.lock_ui().fill.len;
                     if waiting > 0 {
                         self.mark.set();
                     }
@@ -447,25 +532,32 @@ impl<T: Send> Inbox<T> {
     /// Take the producers' buffer whole, giving them this one (applied),
     /// and wake the producers waiting for space.
     ///
-    /// The async producers add one check to it, under the lock it holds
-    /// anyway: whether a waker waits (a length load and a branch). Only
-    /// when one does (the buffer was full) does it swap the two waker
-    /// lists (six words) and, past the lock, wake each.
+    /// The waiting producers add two checks to it, under the lock it holds
+    /// anyway: whether a waker waits and whether a thread is parked (a
+    /// length load and a branch each), plus the space epoch's add. Only
+    /// when one waits (the buffer was full) does it swap that list with
+    /// its own (three words) and, past the lock, wake or unpark each.
     fn swap(&mut self) {
         self.taken.len = 0;
         self.next = 0;
-        let mut queue = self.shared.lock();
-        let was_full = queue.fill.len == self.shared.capacity;
+        let mut queue = self.shared.lock_ui();
         std::mem::swap(&mut queue.fill, &mut self.taken);
         queue.marked = false;
         queue.room = self.shared.half - 1;
+        queue.space_epoch = queue.space_epoch.wrapping_add(1);
         let wake = !queue.wakers.is_empty();
         if wake {
             std::mem::swap(&mut queue.wakers, &mut self.woken);
         }
+        let unpark = !queue.parked.is_empty();
+        if unpark {
+            std::mem::swap(&mut queue.parked, &mut self.unparked);
+        }
         drop(queue);
-        if was_full {
-            self.shared.space.notify_all();
+        if unpark {
+            for thread in self.unparked.drain(..) {
+                thread.unpark();
+            }
         }
         if wake {
             for waker in self.woken.drain(..) {
@@ -479,13 +571,20 @@ impl<T> Drop for Inbox<T> {
     /// Close the inbox, wake the producers waiting on it (blocked or
     /// async), then (with the fields) free its id.
     fn drop(&mut self) {
-        let wakers = {
-            let mut queue = self.shared.lock();
+        let (parked, wakers) = {
+            let mut queue = self.shared.lock_ui();
             queue.closed = true;
+            self.shared.closed.store(true, Ordering::Release);
             queue.room = 0;
-            std::mem::take(&mut queue.wakers)
+            queue.space_epoch = queue.space_epoch.wrapping_add(1);
+            (
+                std::mem::take(&mut queue.parked),
+                std::mem::take(&mut queue.wakers),
+            )
         };
-        self.shared.space.notify_all();
+        for thread in parked {
+            thread.unpark();
+        }
         for waker in wakers {
             waker.wake();
         }
@@ -494,11 +593,11 @@ impl<T> Drop for Inbox<T> {
 
 impl<T: Send, M: Merge<T>> InboxTx<T, M> {
     /// Whether the inbox has closed (its owner dropped it): a push now
-    /// returns its event. One lock, never held long; it can turn true just
+    /// returns its event. One atomic load, no lock; it can turn true just
     /// after a false read, never back.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.shared.lock().closed
+        self.shared.closed.load(Ordering::Acquire)
     }
 
     /// Push `event`, first offering it to the merge. The payload it
@@ -509,9 +608,23 @@ impl<T: Send, M: Merge<T>> InboxTx<T, M> {
     /// not applied.
     ///
     /// Push from producer threads only: a push from the UI thread into a
-    /// full inbox waits for a drain only that thread can run, for ever. An
-    /// async producer uses [`Self::try_push`], which never waits.
+    /// full inbox waits for a drain only that thread can run, for ever, so
+    /// a debug build stops a `push` from a thread marked
+    /// [`FramePath::Ui`]. [`Self::try_push`] and [`Self::try_push_with`],
+    /// which never wait, are the only pushes for the UI thread; an async
+    /// producer uses them too.
+    ///
+    /// A waiting producer parks its thread (no condition variable: the
+    /// inbox's lock is a `kui_sync::Lock`, which has none) until a drain or
+    /// the close moves the inbox's space epoch. So a push may use up the
+    /// thread's park token or leave one: a caller's own `park` loop must
+    /// check its condition again, as any must.
     pub fn push(&self, event: T) -> Result<(), Closed<T>> {
+        debug_assert_ne!(
+            FramePath::current(),
+            Some(FramePath::Ui),
+            "a blocking push on the UI thread can wait for ever: use try_push"
+        );
         match self.send(event, true) {
             Ok(_) => Ok(()),
             Err(TryPushError::Closed(event)) => Err(Closed(event)),
@@ -571,11 +684,17 @@ impl<T: Send, M: Merge<T>> InboxTx<T, M> {
     /// push got back (an applied event, or what a merge left in the new
     /// event, buffers intact) or `T::default()`.
     /// A steady stream of pushes allocates nothing once payloads have
-    /// reached their working size.
+    /// reached their working size. It waits as [`Self::push`] does, so it
+    /// too is for producer threads only.
     pub fn push_with(&mut self, fill: impl FnOnce(&mut T)) -> Result<(), Closed<()>>
     where
         T: Default,
     {
+        debug_assert_ne!(
+            FramePath::current(),
+            Some(FramePath::Ui),
+            "a blocking push on the UI thread can wait for ever: use try_push_with"
+        );
         self.fill_and_send(fill, true).map_err(|_| Closed(()))
     }
 
@@ -661,10 +780,24 @@ impl<T: Send, M: Merge<T>> InboxTx<T, M> {
             if !wait {
                 return Err(TryPushError::Full(event));
             }
-            queue = shared
-                .space
-                .wait(queue)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Full: park until a drain or the close moves the epoch. The
+            // thread is listed under the lock, so the next swap or close
+            // unparks it; an unpark that comes before the park is kept by
+            // the thread's token, and a spurious wake finds the epoch
+            // unmoved and parks again (still listed). The listing is the
+            // full path's only cost under the lock: an `Arc` count (and,
+            // on a thread std did not start, its handle's first
+            // allocation), and past four parked at once the list grows.
+            let epoch = queue.space_epoch;
+            queue.parked.push(current());
+            drop(queue);
+            queue = loop {
+                park();
+                let queue = shared.lock();
+                if queue.space_epoch != epoch {
+                    break queue;
+                }
+            };
         }
     }
 
@@ -677,7 +810,7 @@ impl<T: Send, M: Merge<T>> InboxTx<T, M> {
     #[inline(always)]
     fn sent(
         &self,
-        mut queue: MutexGuard<'_, Queue<T>>,
+        mut queue: LockGuard<'_, Queue<T>>,
         displaced: Option<T>,
         half: bool,
     ) -> Option<T> {
@@ -719,9 +852,9 @@ impl<T> std::fmt::Debug for Inbox<T> {
 
 impl<T, M> std::fmt::Debug for InboxTx<T, M> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // A closed inbox's id is free, or another cell's. Takes the queue
-        // lock, so a `{:?}` contends with pushes for a moment.
-        if self.shared.lock().closed {
+        // A closed inbox's id is free, or another cell's. Reads the closed
+        // mirror: no lock.
+        if self.shared.closed.load(Ordering::Acquire) {
             return f.debug_struct("InboxTx").field("closed", &true).finish();
         }
         f.debug_struct("InboxTx")
@@ -1452,6 +1585,166 @@ mod tests {
             buffers.len() <= 9,
             "{} distinct payload buffers",
             buffers.len()
+        );
+    }
+
+    /// F-798a: the closed mirror. `is_closed` reads no lock (it answers
+    /// while another thread holds the queue's lock), and turns true at the
+    /// drop.
+    #[test]
+    fn is_closed_reads_no_lock_and_turns_true_at_the_drop() {
+        let (changes, _) = counted();
+        let (inbox, tx) = Inbox::<u32>::new(&changes, 2, Never);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let shared = Arc::clone(&tx.shared);
+        let holder = std::thread::spawn(move || {
+            let guard = shared.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(guard);
+        });
+        held_rx.recv().unwrap();
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        let reader = {
+            let tx = tx.clone();
+            std::thread::spawn(move || answer_tx.send(tx.is_closed()).unwrap())
+        };
+        let answer = answer_rx.recv_timeout(Duration::from_secs(2));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        reader.join().unwrap();
+        assert_eq!(answer, Ok(false), "is_closed waited on the queue's lock");
+        drop(inbox);
+        assert!(tx.is_closed());
+        assert_eq!(format!("{tx:?}"), "InboxTx { closed: true }");
+    }
+
+    /// F-798a: a blocking push stops a debug build on a thread marked as a
+    /// UI thread, even into an inbox with room.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a blocking push on the UI thread can wait for ever: use try_push")]
+    fn a_blocking_push_on_the_ui_thread_stops_a_debug_build() {
+        let (changes, _) = counted();
+        let (_inbox, tx) = Inbox::new(&changes, 4, Never);
+        let _ui = FramePath::Ui.enter();
+        let _ = tx.push(1_u32);
+    }
+
+    /// F-798a: the same for `push_with`.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(
+        expected = "a blocking push on the UI thread can wait for ever: use try_push_with"
+    )]
+    fn a_blocking_push_with_on_the_ui_thread_stops_a_debug_build() {
+        let (changes, _) = counted();
+        let (_inbox, mut tx) = Inbox::new(&changes, 4, Never);
+        let _ui = FramePath::Ui.enter();
+        let _ = tx.push_with(|page: &mut Vec<u32>| page.push(1));
+    }
+
+    /// F-798a: producers parked on a full inbox are all unparked by one
+    /// drain, and each push lands (the drain freed room for both).
+    #[test]
+    fn one_drain_unparks_every_parked_producer() {
+        let (changes, _) = counted();
+        let (mut inbox, tx) = Inbox::new(&changes, 2, Never);
+        tx.push(1_u32).unwrap();
+        tx.push(2).unwrap();
+        let producers: Vec<_> = [3, 4]
+            .into_iter()
+            .map(|event| {
+                let tx = tx.clone();
+                std::thread::spawn(move || tx.push(event))
+            })
+            .collect();
+        let start = Instant::now();
+        while inbox.shared.lock().parked.len() < 2 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the producers never parked"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(seen, [1, 2]);
+        let start = Instant::now();
+        while !producers.iter().all(std::thread::JoinHandle::is_finished) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "a parked producer was never unparked"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for producer in producers {
+            assert_eq!(producer.join().unwrap(), Ok(()));
+        }
+        let (mut seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+        seen.sort_unstable();
+        assert_eq!(seen, [3, 4]);
+    }
+
+    /// F-798a: while the UI end is counted in (blocked on the lock), a
+    /// push takes no lock; once it is counted out, the push lands.
+    #[test]
+    fn a_push_stands_aside_while_the_ui_end_waits() {
+        let (changes, _) = counted();
+        let (mut inbox, tx) = Inbox::new(&changes, 4, Never);
+        let waiting = Waiting::count_in(&inbox.shared.ui_waiting);
+        let producer = std::thread::spawn(move || tx.push(1_u32));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !producer.is_finished(),
+            "the push went in past a waiting UI end"
+        );
+        drop(waiting);
+        assert_eq!(producer.join().unwrap(), Ok(()));
+        let (seen, _) = drain_all(&mut inbox, Budget::UNLIMITED);
+        assert_eq!(seen, [1]);
+    }
+
+    /// F-798a: the UI end's lock counts itself in only when it finds the
+    /// lock held, and out again once it has it.
+    #[test]
+    fn the_ui_end_counts_in_only_while_it_blocks() {
+        let (changes, _) = counted();
+        let (mut inbox, tx) = Inbox::new(&changes, 4, Never);
+        for round in 0..3 {
+            tx.push(round).unwrap();
+            drain_all(&mut inbox, Budget::UNLIMITED);
+        }
+        assert_eq!(
+            inbox.shared.ui_counted.load(Ordering::Relaxed),
+            0,
+            "an uncontended drain counted in"
+        );
+        let shared = Arc::clone(&inbox.shared);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let queue = shared.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(queue);
+        });
+        held_rx.recv().unwrap();
+        let shared = Arc::clone(&inbox.shared);
+        let ui = std::thread::spawn(move || shared.lock_ui().closed);
+        let start = Instant::now();
+        while inbox.shared.ui_waiting.load(Ordering::Acquire) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "never counted in");
+            std::thread::yield_now();
+        }
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(!ui.join().unwrap());
+        assert_eq!(inbox.shared.ui_counted.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            inbox.shared.ui_waiting.load(Ordering::Relaxed),
+            0,
+            "counted out"
         );
     }
 }

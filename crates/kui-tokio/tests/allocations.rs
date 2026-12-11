@@ -781,11 +781,12 @@ impl Drop for Dropped {
 /// before the counted polls begin; key 5 then takes its row. The cancels
 /// are made in one frame whose wake is held, so one take gets all five.
 ///
-/// The table's allocations on the UI thread are pinned at nine: the queue's
-/// shared ring and its slots (2); the ack inbox's shared end, its two
-/// buffers and its two waker lists (5); the rows (1); the server's slots
-/// (1). None for the owed answers (one more before F-623). A change to any
-/// of those parts moves this count.
+/// The table's allocations on the UI thread are pinned at eleven: the
+/// queue's shared ring and its slots (2); the ack inbox's shared end, its
+/// two buffers, its two waker lists and its two parked-thread lists (7,
+/// the last two since F-798a); the rows (1); the server's slots (1). None
+/// for the owed answers (one more before F-623). A change to any of those
+/// parts moves this count.
 #[test]
 fn a_tables_owed_answers_are_reserved_on_its_worker() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -866,7 +867,7 @@ fn a_tables_owed_answers_are_reserved_on_its_worker() {
     );
     assert_eq!(
         table,
-        (9, 0),
+        (11, 0),
         "table() on the UI thread: the queue, the inbox, the rows and the slots, nothing for the owed answers"
     );
 }
