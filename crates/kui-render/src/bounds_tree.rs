@@ -88,6 +88,13 @@ impl BoundsTree {
         }
     }
 
+    /// The nodes the buffer holds without growing: a build over at most
+    /// half as many entries, rounded down to a power of two, allocates
+    /// nothing.
+    pub(crate) fn capacity(&self) -> usize {
+        self.nodes.capacity()
+    }
+
     /// The box of entry `at`.
     pub(crate) fn get(&self, at: usize) -> Bounds {
         self.nodes[self.size + at]

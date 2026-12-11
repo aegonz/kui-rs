@@ -829,8 +829,12 @@ pub(crate) struct Layering {
     old_ids: Vec<u64>,
     old_entries: Vec<u32>,
     /// The last cut's trees, kept to the next cut: a group kept whole takes
-    /// its old group's.
+    /// its old group's, and a group built whole the larger of its old
+    /// group's and the one at its place (F-813, [`Self::take_tree`]).
     old_trees: Vec<BoundsTree>,
+    /// The groups of the cut that carry none of the last cut's, in order
+    /// ([`Self::reuse_trees`]).
+    uncarried: Vec<u32>,
     /// Per group of the cut: each of its run entries is clean, as the cut
     /// reads it: on a row whose geometry held, and not stale, of the group's
     /// container and cached under the group's key (the last three one test
@@ -1807,6 +1811,7 @@ impl Layering {
             };
             self.carry[g] = o;
             if o == NO_GROUP {
+                self.uncarried.push(g as u32);
                 continue;
             }
             next = o as usize + 1;
@@ -1822,7 +1827,9 @@ impl Layering {
             group.bot = bot;
             group.profile_at = profile_at;
             self.cut_carried += u32::from(group.parent != NO_GROUP);
-            self.keep_whole(g, o);
+            if !self.keep_whole(g, o) {
+                self.take_tree(g, o);
+            }
         }
         // The last cut's children nothing took, by the clear bits of
         // `taken` (a cut that changes little takes nearly every one).
@@ -1843,6 +1850,77 @@ impl Layering {
                 }
             }
         }
+        self.reuse_trees();
+    }
+
+    /// Group `g`, built whole on this cut, takes the last cut's tree `o`
+    /// when it holds more nodes than the tree at `g`'s place (F-813): only
+    /// its buffer is used, and a group's tree then grows only past the
+    /// largest that group has needed.
+    fn take_tree(&mut self, g: usize, o: usize) {
+        if self.old_trees[o].capacity() > self.trees[g].capacity() {
+            std::mem::swap(&mut self.trees[g], &mut self.old_trees[o]);
+        }
+    }
+
+    /// The groups of the cut that carry none of the last cut's
+    /// ([`Self::uncarried`]) take the trees of the last cut's groups that
+    /// nothing took (F-813): the one under the group's own key first (a
+    /// group whose opening run was rewritten is not carried, but its old
+    /// group's tree fits it), then the others in order, each through
+    /// [`Self::take_tree`]. Without this, and without the carried groups
+    /// built whole taking their old group's tree, the tree at a group's
+    /// place is whatever a kept group left there, which moves a place at
+    /// each cut that adds or removes a group before it: a key board's
+    /// fades, each a group added and later removed, kept meeting trees too
+    /// small for them for four laps of the pointer's path.
+    fn reuse_trees(&mut self) {
+        let mut left = 0;
+        for at in 0..self.uncarried.len() {
+            let g = self.uncarried[at] as usize;
+            match self.old_by_key(self.groups[g].key) {
+                Some(o) if !bit(&self.taken, o) => {
+                    set_bit(&mut self.taken, o);
+                    self.take_tree(g, o);
+                }
+                _ => {
+                    self.uncarried[left] = g as u32;
+                    left += 1;
+                }
+            }
+        }
+        let olds = self.old_groups.len();
+        let (mut word, mut free) = (0, 0u64);
+        for at in 0..left {
+            while free == 0 {
+                let Some(&taken) = self.taken.get(word) else {
+                    return;
+                };
+                free = !taken;
+                word += 1;
+            }
+            let o = (word - 1) * 64 + free.trailing_zeros() as usize;
+            if o >= olds {
+                return;
+            }
+            free &= free - 1;
+            self.take_tree(self.uncarried[at] as usize, o);
+        }
+    }
+
+    /// The last cut's group under `key`, through its segment's stretch.
+    fn old_by_key(&self, key: u64) -> Option<usize> {
+        let (first, end) = self
+            .seg_groups
+            .get((key >> 32) as usize)
+            .copied()
+            .unwrap_or((NO_GROUP, NO_GROUP));
+        if first == NO_GROUP {
+            return None;
+        }
+        let stretch = &self.old_groups[first as usize..end as usize];
+        let at = stretch.partition_point(|old| old.key < key);
+        (stretch.get(at).is_some_and(|old| old.key == key)).then_some(first as usize + at)
     }
 
     /// The last cut's group candidate `g` carries ([`Self::carry_children`]),
@@ -1857,18 +1935,7 @@ impl Layering {
         let found = if self.old_groups.get(*next).is_some_and(|old| old.key == key) {
             Some(*next)
         } else {
-            let (first, end) = self
-                .seg_groups
-                .get((key >> 32) as usize)
-                .copied()
-                .unwrap_or((NO_GROUP, NO_GROUP));
-            if first == NO_GROUP {
-                None
-            } else {
-                let stretch = &self.old_groups[first as usize..end as usize];
-                let at = stretch.partition_point(|old| old.key < key);
-                (stretch.get(at).is_some_and(|old| old.key == key)).then_some(first as usize + at)
-            }
+            self.old_by_key(key)
         };
         let Some(o) = found else {
             return NO_GROUP;
@@ -1896,7 +1963,7 @@ impl Layering {
     /// ([`Self::keep`]) when every child did, its run entries are clean
     /// ([`Self::clean`]) and no run left it: it takes `o`'s tree and
     /// offsets. Its container's entry is tested once the cut is done
-    /// ([`Self::confirm_keep`]).
+    /// ([`Self::confirm_keep`]). Whether `g` is kept.
     ///
     /// Of these tests, the clean runs' row and the children's carry are
     /// what a cut needs; the others are guards that no case is known to
@@ -1907,12 +1974,12 @@ impl Layering {
     /// is not tested: a barrier added or removed before a group moves its
     /// base, which the absolute pass computes again, never its offsets, so
     /// an effect window that opens keeps the groups past it.
-    fn keep_whole(&mut self, g: usize, o: usize) {
+    fn keep_whole(&mut self, g: usize, o: usize) -> bool {
         let (group, old) = (self.groups[g], self.old_groups[o]);
         let (lo, hi) = (group.first as usize, group.end as usize);
         let (old_lo, old_hi) = (old.first as usize, old.end as usize);
         if hi - lo != old_hi - old_lo || self.ids[lo..hi] != self.old_ids[old_lo..old_hi] {
-            return;
+            return false;
         }
         let mut keep = self.clean[g] && self.left_keys.binary_search(&group.key).is_err();
         // Only a parent's entries hold children to carry (a board's root
@@ -1937,20 +2004,22 @@ impl Layering {
             }
         }
         if !keep {
-            return;
+            return false;
         }
         set_bit(&mut self.keep, g);
         std::mem::swap(&mut self.trees[g], &mut self.old_trees[o]);
         self.off[lo..hi].copy_from_slice(&self.old_off[old_lo..old_hi]);
+        true
     }
 
     /// Sized at a cut of `entries` entries, so a frame without a structural
     /// change allocates nothing: each group's seed count, touched range and
     /// whole flag (clear between updates: an incremental update clears what
-    /// it set), the work lists (clear too), the container chain, the
-    /// entries a frame touches (each at most once) or a query finds, and
-    /// the vacated footprints it checks (at most a quarter of the entries,
-    /// past which it layers every group whole).
+    /// it set), the work lists (clear too), the container chain, the groups
+    /// that carry none of the last cut's, the entries a frame touches (each
+    /// at most once) or a query finds, and the vacated footprints it checks
+    /// (at most a quarter of the entries, past which it layers every group
+    /// whole).
     fn size_for_cut(&mut self, entries: usize, max_rows: usize) {
         let groups = self.groups.len();
         self.seed_count.resize(groups, 0);
@@ -1970,6 +2039,8 @@ impl Layering {
         self.chain_next.clear();
         self.chain_next.reserve(groups);
         self.chain_used.reserve(groups);
+        self.uncarried.clear();
+        self.uncarried.reserve(groups);
         self.chained = false;
         self.touched.clear();
         self.touched.reserve(entries);
