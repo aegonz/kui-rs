@@ -2756,10 +2756,14 @@ fn kui_core_reads_no_wall_clock_and_no_extra_instant_now() {
     // - inbox.rs: ingest budget check
     // - anim.rs: once-per-window AnimTable epoch
     // - paint/mod.rs: once-per-window PaintTime base
+    // - cells/row_table.rs: a bulk aside's time bound (`Shared::lock_bulk`,
+    //   read only while a single-row write is counted in, 500 us an aside;
+    //   the lane-D UI-lock council's ruling, 2026-12-10)
     let allowed_instant: &[(&str, usize)] = &[
         ("crates/kui-core/src/inbox.rs", 1),
         ("crates/kui-core/src/anim.rs", 1),
         ("crates/kui-core/src/paint/mod.rs", 1),
+        ("crates/kui-core/src/cells/row_table.rs", 1),
     ];
 
     let mut sys_hits = Vec::new();
