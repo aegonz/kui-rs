@@ -5,7 +5,9 @@
 //! kui-locale's sample set, and [`read_probes`] asks the OS the questions
 //! the capture answers once (whether the affix getters return the
 //! currency's `¤` slot, the sign of a rounded zero, whether a decimal
-//! number formats exactly).
+//! number formats exactly). [`os_fold`] folds a text as the OS's search
+//! does, which kui-locale's fold table is generated from and checked
+//! against.
 //!
 //! Each call is blocking and makes its formatters on the calling thread,
 //! inside an autorelease pool, and uses them there only: a reader thread or
@@ -13,14 +15,17 @@
 //! Gregorian calendar in UTC, so a sample's civil date is what the OS
 //! formats. kui-host's `locale_capture` example writes kui-locale's
 //! fixtures from these; its `locale_probe` example prints what the current
-//! locale's notifications change.
+//! locale's notifications change; its `fold_table` example writes
+//! kui-locale's fold table from [`os_fold`].
 
 use std::collections::BTreeSet;
 
 use kui_locale::samples::{self, Civil, Style};
 use kui_locale::{CurrencyFacts, Fixed, NumberStyle, RawFacts, StyleFacts};
 use objc2_06::rc::{Retained, autoreleasepool};
-use objc2_core_foundation_03::{CFNumberFormatter, CFString};
+use objc2_core_foundation_03::{
+    CFMutableString, CFNumberFormatter, CFString, CFStringCompareFlags,
+};
 use objc2_foundation_03::{
     NSArray, NSCalendar, NSCalendarIdentifierGregorian, NSCharacterSet, NSDate, NSDateComponents,
     NSDateFormatter, NSDateFormatterBehavior, NSDateFormatterStyle, NSDateIntervalFormatter,
@@ -81,6 +86,31 @@ pub fn os_version() -> String {
         "macOS {}.{}.{}",
         v.majorVersion, v.minorVersion, v.patchVersion
     )
+}
+
+/// `text` folded as the OS's search folds it.
+///
+/// `CFStringFold`, insensitive to case, diacritics and width, with no
+/// locale (the system's). A tool or a test calls it, never a frame.
+#[must_use]
+pub fn os_fold(text: &str) -> String {
+    // UTF-16 in, so a leading U+FEFF is a character, not a byte-order mark
+    // the UTF-8 decoder would drop.
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let folded = CFMutableString::new(None, 0).expect("CoreFoundation makes a string");
+    // SAFETY: `units` holds `units.len()` UTF-16 code units and outlives the
+    // call, which copies them.
+    unsafe {
+        CFMutableString::append_characters(Some(&folded), units.as_ptr(), units.len() as _);
+    }
+    CFMutableString::fold(
+        Some(&folded),
+        CFStringCompareFlags::CompareCaseInsensitive
+            | CFStringCompareFlags::CompareDiacriticInsensitive
+            | CFStringCompareFlags::CompareWidthInsensitive,
+        None,
+    );
+    folded.to_string()
 }
 
 /// One locale's formatters' common parts: the locale, the Gregorian

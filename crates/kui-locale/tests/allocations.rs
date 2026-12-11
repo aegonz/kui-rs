@@ -4,10 +4,12 @@
 //! percentages, compact values and floats, in seven locales and `ascii`
 //! (every locale with every case), both signs, 1 to 19 digits, every sign,
 //! rounding and currency display, rounded zeros and compact values under a
-//! thousand; so do 100,000 parses and partial checks. And §6.1's memory
-//! row: a locale's heap stays within 24 KB.
+//! thousand; so do 100,000 parses and partial checks, and 100,000 folded
+//! searches and comparisons. And §6.1's memory row: a locale's heap stays
+//! within 24 KB.
 
 use kui_counters::alloc::{Counting, Snapshot};
+use kui_locale::fold::{self, Needle};
 use kui_locale::testing::{FIXTURE_IDS, fixture};
 use kui_locale::{
     Currency, CurrencyDisplay, Fixed, Fmt, Locale, NumberParse, Round, Sign, UTF8_MAX,
@@ -129,6 +131,8 @@ fn parsing_allocates_nothing() {
                 Fmt::percent(Fixed::new(125, 3)).figure(loc).to_string(),
                 "1,234.56 $".to_owned(),
                 "1.23,4 €".to_owned(),
+                "1.234,56 eur".to_owned(),
+                "12,30 ＥＵＲ".to_owned(),
             ]
             .map(|t| (t, i))
         })
@@ -156,6 +160,50 @@ fn parsing_allocates_nothing() {
         (counts.allocs(), counts.deallocs()),
         (0, 0),
         "100,000 parses and partial checks"
+    );
+}
+
+/// Search folding allocates nothing (§3.9): a query folded into a
+/// `Needle`, found or not in ASCII and other texts, and texts compared
+/// folded, through expansions (`ß`, `ﬁ`), marks and fullwidth letters.
+#[test]
+fn folding_allocates_nothing() {
+    const TEXTS: [&str; 12] = [
+        "Café de Flore",
+        "CAFE\u{301} DE FLORE",
+        "Straße 12",
+        "STRASSE",
+        "ﬁle ﬂow",
+        "ＡＢＣ ａｂｃ",
+        "plain ascii text with no marks at all",
+        "Zebra",
+        "apple",
+        "йод Ёлка",
+        "กินข้าว",
+        "\u{f40}\u{f73} か\u{3099}",
+    ];
+    const QUERIES: [&str; 8] = ["cafe", "strasse", "fi", "abc", "zebra", "иод", "กิน", "no"];
+    let (mut found, mut equal, mut before) = (0, 0, 0);
+    let start = Snapshot::now();
+    for i in 0..100_000_usize {
+        let text = TEXTS[i % TEXTS.len()];
+        let other = TEXTS[(i / TEXTS.len()) % TEXTS.len()];
+        let query = QUERIES[(i / 7) % QUERIES.len()];
+        let needle = std::hint::black_box(Needle::new(query));
+        found += usize::from(needle.is_some_and(|n| n.found_in(text)));
+        equal += usize::from(fold::eq(text, other));
+        before += usize::from(fold::cmp(text, other).is_lt());
+        std::hint::black_box(fold::chars(text).count());
+    }
+    let counts = Snapshot::now().since(start);
+    assert!(
+        found > 1000 && equal > 1000 && before > 1000,
+        "{found} {equal} {before}"
+    );
+    assert_eq!(
+        (counts.allocs(), counts.deallocs()),
+        (0, 0),
+        "100,000 folded searches and comparisons"
     );
 }
 

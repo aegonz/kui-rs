@@ -17,18 +17,26 @@
 //!   number (`1.234.567,89`) checked as it is typed: one iteration is all
 //!   twelve.
 //!
+//! - `locale/fold_contains_ascii`: a 6-character query, folded once, found
+//!   at the end of a 64-character ASCII text.
+//! - `locale/fold_contains_latin`: the same in a 64-character French text
+//!   with accents, the query written with them too (`Brûlée`).
+//! - `locale/fold_cmp`: two 16-character Latin texts that fold alike but
+//!   for their last character, compared folded.
+//!
 //! Each format row is one `Fmt::figure` from a locale derived from its
 //! fixture, the value changing each call. Each prints one `[alloc-totals]` record over a
 //! fixed sample after a warm-up, so its counts are exact; the gate holds
 //! them at none. Wall time is advisory (ADR-001), reviewed against the
 //! note's bars (40 ns and 60 ns; 150 ns for a parse, 1 µs for the twelve
-//! prefixes).
+//! prefixes; 80 ns and 200 ns for a search, 100 ns for a comparison).
 
 use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use kui_counters::alloc::{Counting, Snapshot};
+use kui_locale::fold::{self, Needle};
 use kui_locale::testing::fixture;
 use kui_locale::{
     Currency, Figure, Fixed, Fmt, Locale, NumberParse, Partial, check_partial, parse_number,
@@ -209,12 +217,55 @@ fn parsing(c: &mut Criterion) {
     group.finish();
 }
 
+/// The search rows' texts: 64 characters each, the query at the end.
+const ASCII_TEXT: &str = "Fresh bread, cheese and olives from the market by the old window";
+const ASCII_QUERY: &str = "WINDOW";
+const LATIN_TEXT: &str = "Au menu ce soir: café noir, tarte aux pêches et une crème brûlée";
+const LATIN_QUERY: &str = "Brûlée";
+/// The comparison row's texts: 16 characters each.
+const CMP: [&str; 2] = ["Crème brûlée n°1", "CRÈME BRÛLÉE N°2"];
+
+fn folding(c: &mut Criterion) {
+    for (text, query) in [(ASCII_TEXT, ASCII_QUERY), (LATIN_TEXT, LATIN_QUERY)] {
+        assert_eq!((text.chars().count(), query.chars().count()), (64, 6));
+    }
+    assert!(CMP.iter().all(|t| t.chars().count() == 16));
+    let mut group = c.benchmark_group("locale");
+    for (name, text, query) in [
+        ("fold_contains_ascii", ASCII_TEXT, ASCII_QUERY),
+        ("fold_contains_latin", LATIN_TEXT, LATIN_QUERY),
+    ] {
+        let needle = Needle::new(query).expect("a short query");
+        assert!(needle.found_in(text), "{name}");
+        let mut warm = false;
+        group.bench_function(name, |b| {
+            if !std::mem::replace(&mut warm, true) {
+                sample(name, |_| {
+                    black_box(needle.found_in(black_box(text)));
+                });
+            }
+            b.iter(|| needle.found_in(black_box(text)));
+        });
+    }
+    assert!(fold::cmp(CMP[0], CMP[1]).is_lt());
+    let mut warm = false;
+    group.bench_function("fold_cmp", |b| {
+        if !std::mem::replace(&mut warm, true) {
+            sample("fold_cmp", |_| {
+                black_box(fold::cmp(black_box(CMP[0]), black_box(CMP[1])));
+            });
+        }
+        b.iter(|| fold::cmp(black_box(CMP[0]), black_box(CMP[1])));
+    });
+    group.finish();
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(3))
         .sample_size(20);
-    targets = locale, parsing
+    targets = locale, parsing, folding
 );
 criterion_main!(benches);

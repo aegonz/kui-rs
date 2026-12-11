@@ -29,6 +29,11 @@
 //! answers mid-entry, and [`detect_marks`] picks an imported column's
 //! marks: plain functions, with no allocation.
 //!
+//! [`fold`] searches and sorts text whatever its case, accents and width,
+//! as macOS's own search folds it, with no allocation: a query folded once
+//! into a [`fold::Needle`] and found in a text in one pass, two texts
+//! compared folded ([`fold::eq`], [`fold::cmp`]).
+//!
 //! **Which locale an app gets.** The platform picks the current locale,
 //! and on macOS it depends on how the program runs. The OS gives an app
 //! the user's region with a language the app has: a KUI app's bundle
@@ -48,6 +53,7 @@ mod facts;
 mod figure;
 mod fixed;
 mod fmt;
+pub mod fold;
 mod parse;
 mod raw;
 pub mod samples;
