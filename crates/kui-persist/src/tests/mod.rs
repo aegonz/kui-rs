@@ -17,12 +17,32 @@ mod write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::store::Saved;
 use crate::{MigrateError, Migration, Persisted, Store, StoreOptions};
+
+/// Child processes this test binary starts. A child being started holds a
+/// copy of each of the process's open files until it runs its program, so a
+/// lock dropped meanwhile (flock locks belong to the open file, not the
+/// handle) is let go a moment late. A test that starts children holds this
+/// for writing; a test that drops a lock and needs it free at once holds it
+/// for reading.
+static SPAWNS: RwLock<()> = RwLock::new(());
+
+/// Held while a test starts child processes.
+pub(super) fn spawns() -> RwLockWriteGuard<'static, ()> {
+    SPAWNS.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Held while a test needs a lock it drops to be free at once: no child is
+/// being started meanwhile.
+pub(super) fn no_spawns() -> RwLockReadGuard<'static, ()> {
+    SPAWNS.read().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A folder of its own for one test, removed on drop.
 pub(super) struct TempDir(PathBuf);
