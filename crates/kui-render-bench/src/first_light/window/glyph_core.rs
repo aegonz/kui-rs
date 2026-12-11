@@ -344,6 +344,7 @@ impl GlyphCore {
             "unknown_face": atlas.unknown_face - before.unknown_face,
             "raster_failed": atlas.raster_failed - before.raster_failed,
             "color_failed": atlas.color_failed - before.color_failed,
+            "budget_cuts": atlas.budget_cuts - before.budget_cuts,
             "color_resident": atlas.color_resident,
             "color_bytes": atlas.color_bytes,
             "rgba_budget": atlas.rgba_budget,

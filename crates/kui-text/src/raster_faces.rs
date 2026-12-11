@@ -131,8 +131,8 @@ impl RasterFaces {
     ///
     /// As [`Self::font`]'s, and [`RasterError::ColorFailed`] for a colour
     /// glyph KUI cannot draw, or one of a colour bitmap face spent in
-    /// `rasterizer` (its colour bitmaps failed or decoded slowly three
-    /// times: F-783).
+    /// `rasterizer` (three of its colour bitmaps decoded slowly, or 16 did
+    /// not decode: F-783).
     pub fn rasterize(
         &mut self,
         key: GlyphKey,
