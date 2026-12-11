@@ -1659,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "kui-sync"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 
 [[package]]
 name = "kui-text"
