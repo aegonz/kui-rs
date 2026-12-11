@@ -1635,6 +1635,7 @@ impl<S> Eq for TableScroll<S> {}
 
 impl<S: State> ScrollAt for TableScroll<S> {
     type S = S;
+    type Model = ScrollState;
 
     #[inline]
     fn state(self) -> StateId<Self::S> {

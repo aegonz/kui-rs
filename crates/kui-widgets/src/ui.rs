@@ -15,8 +15,8 @@ use crate::container::{Container, GridLayout, Tracks};
 use crate::key;
 use crate::look::{Look, Mute, Themed};
 use crate::scroll::{
-    Scroll, ScrollAt, ScrollAxes, ScrollBar, ScrollBarBody, ScrollFrameBody, ScrollPort,
-    ScrollPortBody,
+    Scroll, ScrollAt, ScrollAxes, ScrollBar, ScrollBarBody, ScrollFrameBody, ScrollGrip,
+    ScrollGripBody, ScrollGripSlotBody, ScrollPort, ScrollPortBody,
 };
 use crate::surface::{ClippedSurface, Elevation, Surface};
 use crate::widget::Widget;
@@ -463,7 +463,8 @@ impl<'k> Ui<'k> {
 
     /// Shared three-node mount for [`Scroll`] ([`Node::show`]): `ScrollFrame`,
     /// `ScrollPort` (fixed key `0`) with `children`, and optional foreground
-    /// `ScrollBar` (fixed key `1`).
+    /// `ScrollBar` (fixed key `1`) with a grip slot and its grip per
+    /// scrolling axis.
     #[inline(always)]
     fn show_scroll<A: ScrollAt>(
         &mut self,
@@ -502,8 +503,8 @@ impl<'k> Ui<'k> {
             let mut port_ui = Ui::nested(frame_ui.kids.nest(port), rd, look, owned);
             children(&mut port_ui);
         }
-        if scroll.scrollbar {
-            let _ = frame_ui.bind(
+        if scroll.scrollbar
+            && let Some(bar) = frame_ui.bind(
                 BAR_KEY,
                 site.at,
                 ScrollBar::<A>::spec(),
@@ -513,7 +514,33 @@ impl<'k> Ui<'k> {
                 },
                 ScrollBarBody::<A>::new,
                 ParentData::NONE,
-            );
+            )
+        {
+            // One grip slot per scrolling axis (keys 0 vertical, 1
+            // horizontal), each holding its grip (key 0).
+            let mut bar_ui = Ui::nested(frame_ui.kids.nest(bar), rd, look, owned);
+            for (key, grip) in (0_u64..).zip(scroll.grip_props()) {
+                let Some(grip) = grip else { continue };
+                let Some(slot) = bar_ui.bind(
+                    key,
+                    site.at,
+                    ScrollGrip::<A>::slot_spec(),
+                    Themed { widget: grip, look },
+                    ScrollGripSlotBody::<A>::new,
+                    ParentData::NONE,
+                ) else {
+                    continue;
+                };
+                let mut slot_ui = Ui::nested(bar_ui.kids.nest(slot), rd, look, owned);
+                let _ = slot_ui.bind(
+                    0,
+                    site.at,
+                    ScrollGrip::<A>::grip_spec(),
+                    Themed { widget: grip, look },
+                    ScrollGripBody::<A>::new,
+                    ParentData::NONE,
+                );
+            }
         }
         Some(frame)
     }

@@ -1873,19 +1873,11 @@ where
         // (a chord, a long press).
         self.pressed = None;
         let is_blank = self.last_level == Level::Blank;
+        // The scrollbar's zone at the right edge is its grip's while the bar
+        // shows (kui-widgets' scroll grips), so no press there reaches a row.
         let tracks = self.tracks.get_mut();
-        let under_bar = tracks.under_bar(at_x);
         let action = tracks.action_at(at_x);
         let col = tracks.col_at(at_x);
-        if under_bar {
-            // The overlay scrollbar's zone: while the bar shows, the press
-            // is the bar's, and no row's.
-            let extent = ScrollState::extent(cx.lease(), TableScroll(table_lens));
-            if extent.content.height > extent.viewport.height {
-                self.last_click = None;
-                return Handled::No;
-            }
-        }
         let stamp = cx.stamp();
         let mut picked: Option<Cursor> = None;
         let mut hit_key = NO_KEY;

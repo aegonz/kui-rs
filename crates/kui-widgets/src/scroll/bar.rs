@@ -6,8 +6,8 @@
 //! `ScrollFrame`, so neither tracks nor thumbs scroll or clip with the port's
 //! content.
 //!
-//! `Paint` reads only `ScrollState`'s `placed` (the extent and the scale it
-//! was placed at) and `ScrollMetrics` (never `stored_offset`), drawing tracks
+//! `Paint` reads only the model's [`super::ScrollModel::bar_extent`] and
+//! `ScrollMetrics` (never the position), drawing tracks
 //! on `origin_row` and each thumb at the start of its track inside its own
 //! `RowKind::Affine` group. `Props` moves each active thumb via a single
 //! `RowWrite`, so steady scroll frames run zero Paint and upload zero record
@@ -15,7 +15,7 @@
 
 use std::marker::PhantomData;
 
-use kui_core::layout::Size;
+use kui_core::layout::{Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{Body, MeasureCx, PaintCx, PropsCx, Rd, StateId, lane};
@@ -25,7 +25,7 @@ use crate::kinds;
 use crate::look::WidgetProps;
 use crate::theme::Token;
 
-use super::{ScrollAt, ScrollAxes, ScrollState, bars, clamp_offset, max_offset};
+use super::{ScrollAt, ScrollAxes, ScrollModel, ScrollState, bars};
 
 /// Reserve 3 quad runs (up to 2 tracks on `origin_row`, 1 vertical thumb on
 /// `row(0)`, 1 horizontal thumb on `row(1)`) so toggling axes or overflow never
@@ -45,9 +45,11 @@ pub(crate) struct ScrollBar<A: ScrollAt = StateId<ScrollState>> {
 impl<A: ScrollAt> ScrollBar<A> {
     pub(crate) const fn spec() -> MountSpec {
         MountSpec {
-            // No POINTER flag until thumb dragging lands (W2b), so pointer hits
-            // pass straight through to content under the strip while wheel
-            // events still hit the ancestor `ScrollFrame`.
+            // No POINTER flag: the bar is the port's size, so it would take
+            // every click meant for the content under it. Its grips take the
+            // presses on a shown track ([`super::grip`]); elsewhere pointer
+            // hits pass through to the content, and the wheel reaches the
+            // ancestor `ScrollFrame`.
             flags: NodeFlags::NONE,
             reserve: BAR_RESERVE,
             rows: 2,
@@ -79,14 +81,24 @@ impl<A: ScrollAt> ScrollBarBody<A> {
 
 impl<A: ScrollAt> Body for ScrollBarBody<A> {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        cx.constraints().min
+        let size = cx.constraints().min;
+        // Its grip slots ([`super::grip`]) take its size, and `Body::place`'s
+        // default puts them at its origin: a grip's drag coordinates along
+        // its axis are the bar's.
+        let mut next = cx.first_child();
+        while let Some(slot) = next {
+            next = cx.next_sibling(slot);
+            let _ = cx.measure(slot, Constraints::tight(size));
+        }
+        size
     }
 
     fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
         let bar = rd.widget::<ScrollBar<A>>();
         let look = bar.look;
-        let st = bar.state.get(rd.state(bar.state.state()));
-        let extent = rd.local(&st.placed).extent;
+        let model = bar.state.get(rd.state(bar.state.state()));
+        // The extent only, never the position: a scroll repaints nothing.
+        let extent = model.bar_extent(rd);
         let metrics = look.scroll_metrics(rd);
 
         let [geom_y, geom_x] = bars(extent, bar.axes, metrics);
@@ -135,12 +147,10 @@ impl<A: ScrollAt> Body for ScrollBarBody<A> {
 
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let bar = rd.widget::<ScrollBar<A>>();
-        let st = bar.state.get(rd.state(bar.state.state()));
-        let extent = rd.local(&st.placed).extent;
-        let raw = *rd.local(&st.stored_offset);
+        let model = bar.state.get(rd.state(bar.state.state()));
+        let extent = model.bar_extent(rd);
+        let [fx, fy] = model.shown(rd, bar.axes).fraction;
         let metrics = bar.look.scroll_metrics(rd);
-        let max = max_offset(extent, bar.axes);
-        let [sx, sy] = clamp_offset(raw, max, bar.axes);
 
         let [geom_y, geom_x] = bars(extent, bar.axes, metrics);
         let parent = cx.origin_row().and_then(|p| RowIndex::new(p.index()).ok());
@@ -149,10 +159,7 @@ impl<A: ScrollAt> Body for ScrollBarBody<A> {
         if bar.axes.scrolls_y()
             && let Some(row_y) = cx.row(0)
         {
-            let dy = match geom_y {
-                Some(gy) if max[1] > 0.0 => (sy / max[1]).clamp(0.0, 1.0) * gy.travel,
-                _ => 0.0,
-            };
+            let dy = geom_y.map_or(0.0, |gy| fy * gy.travel);
             let next = RowLocal::new(parent, RowKind::Affine).with_translation(0.0, dy);
             if full || self.last_rows[0] != Some(next) {
                 cx.delta().write_row(row_y, next);
@@ -163,10 +170,7 @@ impl<A: ScrollAt> Body for ScrollBarBody<A> {
         if bar.axes.scrolls_x()
             && let Some(row_x) = cx.row(1)
         {
-            let dx = match geom_x {
-                Some(gx) if max[0] > 0.0 => (sx / max[0]).clamp(0.0, 1.0) * gx.travel,
-                _ => 0.0,
-            };
+            let dx = geom_x.map_or(0.0, |gx| fx * gx.travel);
             let next = RowLocal::new(parent, RowKind::Affine).with_translation(dx, 0.0);
             if full || self.last_rows[1] != Some(next) {
                 cx.delta().write_row(row_x, next);

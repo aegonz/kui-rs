@@ -13,7 +13,7 @@ use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
 use crate::surface::Elevation;
 
-use super::{ScrollAt, ScrollAxes, ScrollState, chassis_inset, clamp_offset, max_offset};
+use super::{ScrollAt, ScrollAxes, ScrollState, chassis_inset};
 
 /// Largest quad cap of any optional chassis [`Elevation`].
 const CHASSIS_MAX_CAP: u32 = {
@@ -179,17 +179,16 @@ impl<A: ScrollAt> Body for ScrollFrameBody<A> {
                 if dx == 0.0 && dy == 0.0 {
                     return Handled::No;
                 }
-                let extent = ScrollState::extent(cx.lease(), state);
-                let max = max_offset(extent, axes);
-                let cur = ScrollState::get_offset(cx.lease(), state);
-                let clamped = clamp_offset(cur, max, axes);
-                let next = clamp_offset([clamped[0] - dx, clamped[1] - dy], max, axes);
-                if next != cur {
-                    cx.lease().update(state.state(), |root, marks| {
-                        state.get_mut(root).set_offset_in(marks, next[0], next[1]);
-                    });
-                }
-                if next == clamped {
+                // A wheel delta moves the content: the offset goes the other
+                // way. At an end the model moves nothing and the wheel goes
+                // on to the page.
+                let moved = cx
+                    .lease()
+                    .update(state.state(), |root, marks| {
+                        state.scroll_by(root, marks, axes, [-dx, -dy])
+                    })
+                    .unwrap_or_default();
+                if moved == [0.0, 0.0] {
                     Handled::No
                 } else {
                     Handled::Yes
