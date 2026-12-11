@@ -3,26 +3,16 @@
 //! ([`Item::retitled`](kui_types::Item::retitled)), each entry with its
 //! own stamp.
 //!
-//! They live in the window's app box ([`WindowApp`]), made at the first
-//! title write and kept for the window's life. A write that changes an
-//! entry gives it the window's next stamp and marks it; the window hands
-//! the marked entries to its host at the end of the step
+//! They live in the window's app box ([`WindowApp`](super::WindowApp)),
+//! made at the first title write and kept for the window's life. A write
+//! that changes an entry gives it the window's next stamp and marks it; the
+//! window hands the marked entries to its host at the end of the step
 //! ([`Phases::take_menu_titles`](super::super::Phases::take_menu_titles)),
 //! with no wake: the menu reads them as it opens. The host keeps, per
 //! entry, the stamp it last showed, so it retitles only the entries whose
 //! stamp moved.
 
 use kui_types::{CommandIndex, MenuText};
-
-/// The window's app-level state, behind one box in its menu words
-/// (`CommandBits`): its run-time menu titles. Made at the first write that
-/// needs it and kept for the window's life, so a window allocates it at
-/// most once.
-#[derive(Debug, Default)]
-pub(crate) struct WindowApp {
-    /// The run-time menu titles.
-    pub(super) titles: TitleSet,
-}
 
 /// One run-time title: its text and the stamp of the write that set it (0
 /// before any).

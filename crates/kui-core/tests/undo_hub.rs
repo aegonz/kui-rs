@@ -1,0 +1,154 @@
+//! The app undo hub's allocation floor (design 1.12 §9, test 15): once its
+//! lists have grown to their working size, a push of a `Copy` edit, pushes
+//! alternating three edit types, and Undo and Redo of single-edit groups
+//! allocate nothing, past the group limit (each push drops the oldest
+//! group). Counted by `kui-counters`' allocator for the measuring thread.
+//!
+//! The positive control plants one allocation in a measured region and
+//! sees it counted, so a zero is a reading, not a counter that never moves.
+
+use kui_core::phase::{Config, Lease, Phases, StateId};
+use kui_core::undo::{Outcome, UndoEdit};
+use kui_counters::alloc::{Counting, Snapshot};
+use kui_types::{Command, MenuText};
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
+/// Pushes before the count: past the default 100 groups, so the lists
+/// reach the size the limit holds them to.
+const WARMUP: usize = 400;
+
+/// Pushes counted.
+const SAMPLE: usize = 1_000;
+
+/// Allocations `f` makes on this thread.
+fn allocations(f: impl FnOnce()) -> u64 {
+    let before = Snapshot::now();
+    f();
+    Snapshot::now().since(before).allocs()
+}
+
+/// The app's data: one value per edit type.
+#[derive(Default)]
+struct Doc {
+    values: [i32; 3],
+}
+
+/// A plain `Copy` edit of `values[N]`: three types, by `N`.
+#[derive(Clone, Copy)]
+struct Step<const N: usize> {
+    doc: StateId<Doc>,
+    from: i32,
+    to: i32,
+}
+
+impl<const N: usize> Step<N> {
+    fn write(self, cx: &mut Lease<'_>, value: i32) -> Outcome {
+        cx.update(self.doc, |doc, _| doc.values[N] = value)
+            .map_or(Outcome::Gone, |()| Outcome::Done)
+    }
+}
+
+impl<const N: usize> UndoEdit for Step<N> {
+    fn name(&self) -> MenuText {
+        MenuText::from_static("Step")
+    }
+
+    fn undo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        self.write(cx, self.from)
+    }
+
+    fn redo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        self.write(cx, self.to)
+    }
+}
+
+/// Apply `values[N] = to` and push its edit.
+fn change<const N: usize>(phases: &mut Phases, doc: StateId<Doc>, to: i32) {
+    let mut lease = phases.lease();
+    let from = lease
+        .update(doc, |doc, _| std::mem::replace(&mut doc.values[N], to))
+        .expect("the doc");
+    lease.undo_push(Step::<N> { doc, from, to });
+}
+
+/// One push of the type `i` picks, of three.
+fn mixed(phases: &mut Phases, doc: StateId<Doc>, i: usize) {
+    let to = i32::try_from(i).unwrap_or(0);
+    match i % 3 {
+        0 => change::<0>(phases, doc, to),
+        1 => change::<1>(phases, doc, to),
+        _ => change::<2>(phases, doc, to),
+    }
+}
+
+/// A window whose hub has grown to its working size: past the limit with
+/// every type, and its redo lists to the limit by Undo.
+fn warm() -> (Phases, StateId<Doc>) {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let doc = phases.lease().insert_state(|_| Doc::default());
+    for i in 0..WARMUP {
+        mixed(&mut phases, doc, i);
+    }
+    for _ in 0..WARMUP {
+        change::<0>(&mut phases, doc, 1);
+    }
+    for i in 0..WARMUP {
+        mixed(&mut phases, doc, i);
+    }
+    while phases.app_undo(Command::Undo) {}
+    while phases.app_undo(Command::Redo) {}
+    (phases, doc)
+}
+
+#[test]
+fn the_counter_counts_a_planted_allocation() {
+    let (mut phases, doc) = warm();
+    let planted = allocations(|| {
+        change::<0>(&mut phases, doc, 1);
+        drop(std::hint::black_box(Box::new(7_u64)));
+    });
+    assert_eq!(planted, 1);
+}
+
+/// Test 15.
+#[test]
+fn push_allocates_nothing() {
+    let (mut phases, doc) = warm();
+    let copy = allocations(|| {
+        for i in 0..SAMPLE {
+            change::<0>(&mut phases, doc, i32::try_from(i).unwrap_or(0));
+        }
+    });
+    assert_eq!(copy, 0, "a Copy edit's push");
+
+    let (mut phases, doc) = warm();
+    let mixed_pushes = allocations(|| {
+        for i in 0..SAMPLE {
+            mixed(&mut phases, doc, i);
+        }
+    });
+    assert_eq!(mixed_pushes, 0, "pushes alternating three types");
+    assert!(!phases.lease().undo_state().can_redo);
+
+    let cycles = allocations(|| {
+        for _ in 0..SAMPLE / 10 {
+            for _ in 0..10 {
+                assert!(phases.app_undo(Command::Undo));
+            }
+            for _ in 0..10 {
+                assert!(phases.app_undo(Command::Redo));
+            }
+        }
+        // A push that drops a ten-group redo list.
+        for _ in 0..10 {
+            assert!(phases.app_undo(Command::Undo));
+        }
+        mixed(&mut phases, doc, 1);
+    });
+    assert_eq!(
+        cycles, 0,
+        "Undo and Redo, and a push that drops the redo list"
+    );
+}

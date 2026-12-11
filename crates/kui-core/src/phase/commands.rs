@@ -19,23 +19,54 @@
 //! window's: each window sets its own.
 //!
 //! The titles live in the window's app box (`WindowApp`), one allocation
-//! made at the first title write; a window that sets none has no box. A
-//! step reads one inline byte to know whether anything in it changed, and
-//! never the box when nothing did.
+//! made at the first title write, undo push or field report; a window that
+//! makes none has no box. The box also holds the window's app undo hub
+//! (`undo`). A step reads one inline byte to know whether anything in it
+//! changed, and never the box when nothing did.
 
 #[cfg(test)]
 mod tests;
 mod titles;
+mod undo;
 
 use kui_types::{CheckedBar, CommandId, MenuText};
 
-use self::titles::WindowApp;
+use self::titles::TitleSet;
+use self::undo::AppUndo;
 use super::cx::{Marks, PropsCx};
 use super::{Lease, Phases};
 
 /// [`CommandBits::flags`]: a run-time title or the Edit pair's enabled
 /// bits changed since the window last took them.
 const TITLES: u8 = 1;
+/// [`CommandBits::flags`]: the undo hub or the focused field's report
+/// changed since the window last composed the Edit menu from them.
+const UNDO: u8 = 1 << 1;
+/// [`CommandBits::flags`]: edits the hub dropped wait to be freed at the
+/// loop's end-of-iteration hand-off ([`Phases::free_undo_drops`]).
+const DROPS: u8 = 1 << 2;
+/// [`CommandBits::flags`]: the hub runs a group's undo or redo; it is out
+/// of the box, and a push is refused.
+const RUNNING: u8 = 1 << 3;
+/// [`CommandBits::flags`]: a call was refused during this run and warned
+/// of.
+const WARNED: u8 = 1 << 4;
+/// [`CommandBits::flags`]: a dispatched input runs; its pushes join one
+/// group, by [`CommandBits::input`].
+const INPUT: u8 = 1 << 5;
+
+/// The window's app-level state, behind one box in its menu words
+/// (`CommandBits`): its run-time menu titles and its app undo hub. Made at
+/// the first write that needs it and kept for the window's life, so a
+/// window allocates it at most once.
+#[derive(Debug, Default)]
+pub(crate) struct WindowApp {
+    /// The run-time menu titles.
+    titles: TitleSet,
+    /// The app undo hub, the window's undo sequence and the focused field's
+    /// report.
+    undo: AppUndo,
+}
 
 /// A window's enabled and checked words.
 #[derive(Debug)]
@@ -46,20 +77,20 @@ pub(crate) struct CommandBits {
     enabled: u64,
     /// Bit `i`: the bar's checkable item `i` is checked. None at first.
     checked: u64,
-    /// The window's app state: its run-time menu titles. Made at the first
-    /// write that needs it, kept for the window's life.
+    /// The window's app state: its run-time menu titles and its undo hub.
+    /// Made at the first write that needs it, kept for the window's life.
     app: Option<Box<WindowApp>>,
     /// The window's input serial: the app undo hub's group key, moved once
     /// per dispatched input. Kept here, in the words' padding, so the size
     /// of `Phases` moves once, with the titles.
-    #[expect(dead_code, reason = "the app undo hub writes and reads it")]
     input: u32,
     /// Changed since the window last took them. Set at first, so the
     /// window's first hand-over carries them whatever ran before it.
     dirty: bool,
     /// What the app box holds that changed since the window last took it
-    /// ([`TITLES`]), read inline, so a step that changed nothing reads no
-    /// box.
+    /// ([`TITLES`], [`UNDO`], [`DROPS`]) and the hub's state ([`RUNNING`],
+    /// [`WARNED`], [`INPUT`]), read inline, so a step that changed nothing
+    /// reads no box.
     flags: u8,
 }
 

@@ -1,0 +1,892 @@
+//! The app undo hub at kui-core's level (design 1.12 §9, tests 9-14,
+//! 40-42, 44-46 and 48): groups by input, one order across edit types and
+//! with a text field's history, merging, the limits, rollback, re-entry
+//! and deferred drops. Inputs are marked as the key route's `one()` marks
+//! them (`begin_input` and `end_input`), and Undo and Redo run as the
+//! route's fallback runs them ([`Phases::app_undo`]), each as one input.
+
+use std::mem;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use kui_types::{Command, MenuText};
+
+use super::super::WindowApp;
+use super::{BOXED, DEFER_BYTES, MERGE_WINDOW, TYPED};
+use crate::inbox::{Inbox, Never};
+use crate::phase::{Config, Lease, Marks, Phases, StateId};
+use crate::undo::{GroupId, Outcome, TextUndo, Tier, UndoEdit, UndoLimits};
+
+/// The app's data: four values, and a log of each edit's undo (`-tag`)
+/// and redo (`+tag`).
+#[derive(Default)]
+struct Doc {
+    values: [i32; 4],
+    log: Vec<String>,
+    /// Tags whose target a sync removed: their undo and redo answer
+    /// `Gone`.
+    gone: Vec<String>,
+    /// The groups an ingest's pushes landed in.
+    landed: Vec<GroupId>,
+    /// The groups pushes during a run returned.
+    refused: Vec<GroupId>,
+    /// Each merged nudge's token address, as its undo saw it.
+    tokens: Vec<usize>,
+}
+
+/// Write `values[slot] = value` as `tag`'s undo (`sign` `-`) or redo
+/// (`+`), unless its target is gone.
+fn apply(
+    cx: &mut Lease<'_>,
+    doc: StateId<Doc>,
+    tag: &str,
+    sign: char,
+    at: (usize, i32),
+) -> Outcome {
+    cx.update(doc, |doc, _| {
+        if doc.gone.iter().any(|gone| gone == tag) {
+            return Outcome::Gone;
+        }
+        doc.values[at.0] = at.1;
+        doc.log.push(format!("{sign}{tag}"));
+        Outcome::Done
+    })
+    .unwrap_or(Outcome::Gone)
+}
+
+/// The app's own edit: `values[slot]` from `from` to `to`. Never merges.
+struct Set {
+    doc: StateId<Doc>,
+    tag: String,
+    slot: usize,
+    from: i32,
+    to: i32,
+}
+
+impl UndoEdit for Set {
+    fn name(&self) -> MenuText {
+        MenuText::new(&self.tag)
+    }
+
+    fn undo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        apply(cx, self.doc, &self.tag, '-', (self.slot, self.from))
+    }
+
+    fn redo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        apply(cx, self.doc, &self.tag, '+', (self.slot, self.to))
+    }
+}
+
+/// Another edit type per `N`, as a library's ("Move Tile"): a `Set`
+/// inside.
+struct Kind<const N: usize>(Set);
+
+impl<const N: usize> UndoEdit for Kind<N> {
+    fn name(&self) -> MenuText {
+        self.0.name()
+    }
+
+    fn undo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        self.0.undo(cx)
+    }
+
+    fn redo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        self.0.redo(cx)
+    }
+}
+
+/// A slider's nudge: merges with the next nudge of its slot, taking its
+/// target and its token (moved: the token's box is the next one's).
+struct Nudge {
+    set: Set,
+    token: Box<u64>,
+}
+
+impl UndoEdit for Nudge {
+    fn name(&self) -> MenuText {
+        self.set.name()
+    }
+
+    fn undo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        let token = (&raw const *self.token).addr();
+        cx.update(self.set.doc, |doc, _| doc.tokens.push(token));
+        self.set.undo(cx)
+    }
+
+    fn redo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        self.set.redo(cx)
+    }
+
+    fn merge(&mut self, next: Self) -> Result<(), Self> {
+        if next.set.slot != self.set.slot {
+            return Err(next);
+        }
+        self.set.to = next.set.to;
+        self.token = next.token;
+        Ok(())
+    }
+}
+
+/// A window with no root and the app's data.
+fn window() -> (Phases, StateId<Doc>) {
+    let config = Config {
+        cells: 64,
+        nodes: 64,
+        rows: 64,
+        ..Config::default()
+    };
+    let mut phases = Phases::new(config, || {}, ());
+    let doc = phases.lease().insert_state(|_| Doc::default());
+    (phases, doc)
+}
+
+/// Apply `values[slot] = to` as the app does: the edit that reverses it.
+fn change(phases: &mut Phases, doc: StateId<Doc>, tag: &str, slot: usize, to: i32) -> Set {
+    let from = phases
+        .lease()
+        .update(doc, |doc, _| mem::replace(&mut doc.values[slot], to))
+        .expect("the doc");
+    Set {
+        doc,
+        tag: tag.to_owned(),
+        slot,
+        from,
+        to,
+    }
+}
+
+/// One dispatched input, marked as the key route's `one()` marks it.
+fn input<R>(phases: &mut Phases, during: impl FnOnce(&mut Phases) -> R) -> R {
+    phases.marks.commands.begin_input();
+    let out = during(phases);
+    phases.marks.commands.end_input();
+    out
+}
+
+/// A push at `at` (the hub's clock for merging).
+fn push_at(phases: &mut Phases, edit: impl UndoEdit, at: Instant) -> GroupId {
+    phases.marks.commands.undo_push(edit, None, at)
+}
+
+/// Undo, as one input: whether the hub ran a group.
+fn undo(phases: &mut Phases) -> bool {
+    input(phases, |phases| phases.app_undo(Command::Undo))
+}
+
+/// Redo, as one input.
+fn redo(phases: &mut Phases) -> bool {
+    input(phases, |phases| phases.app_undo(Command::Redo))
+}
+
+/// The log since the last read.
+fn log(phases: &mut Phases, doc: StateId<Doc>) -> Vec<String> {
+    phases
+        .lease()
+        .update(doc, |doc, _| mem::take(&mut doc.log))
+        .expect("the doc")
+}
+
+fn values(phases: &mut Phases, doc: StateId<Doc>) -> [i32; 4] {
+    phases.lease().state(doc).expect("the doc").values
+}
+
+/// The window's app box.
+fn app(phases: &Phases) -> &WindowApp {
+    phases.marks.commands.app.as_deref().expect("the app box")
+}
+
+/// The hub's undo and redo groups.
+fn groups(phases: &Phases) -> (usize, usize) {
+    let hub = &app(phases).undo.hub;
+    (hub.undo.recs.len(), hub.redo.recs.len())
+}
+
+/// A nudge of slot 0 from `from` to `to`, applied.
+fn nudge(phases: &mut Phases, doc: StateId<Doc>, to: i32) -> Nudge {
+    Nudge {
+        set: change(phases, doc, "nudge", 0, to),
+        token: Box::new(0),
+    }
+}
+
+/// Test 9: groups undo newest first and redo oldest first; a group's
+/// edits undo in reverse and redo in push order, across edit types.
+#[test]
+fn hub_undo_redo_order() {
+    let (mut phases, doc) = window();
+    input(&mut phases, |phases| {
+        let a1 = change(phases, doc, "a1", 0, 1);
+        phases.lease().undo_push(a1);
+        let a2 = Kind::<1>(change(phases, doc, "a2", 1, 2));
+        phases.lease().undo_push(a2);
+    });
+    input(&mut phases, |phases| {
+        let b1 = change(phases, doc, "b1", 2, 3);
+        phases.lease().undo_push(b1);
+        let b2 = Kind::<1>(change(phases, doc, "b2", 3, 4));
+        phases.lease().undo_push(b2);
+        let b3 = change(phases, doc, "b3", 0, 5);
+        phases.lease().undo_push(b3);
+    });
+    assert_eq!(groups(&phases), (2, 0));
+    assert!(undo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-b3", "-b2", "-b1"]);
+    assert!(undo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-a2", "-a1"], "across two types");
+    assert_eq!(values(&mut phases, doc), [0; 4]);
+    assert!(!undo(&mut phases), "nothing left to undo");
+    assert!(redo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["+a1", "+a2"]);
+    assert!(redo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["+b1", "+b2", "+b3"]);
+    assert!(!redo(&mut phases), "nothing left to redo");
+    assert_eq!(values(&mut phases, doc), [5, 2, 3, 4]);
+}
+
+/// Test 10: three pushes in one handler are one Undo, named as the app
+/// names it, else by the first edit; a push outside any input is a group
+/// of its own.
+#[test]
+fn input_is_one_group() {
+    let (mut phases, doc) = window();
+    let groups_seen = input(&mut phases, |phases| {
+        let a = change(phases, doc, "a", 0, 1);
+        let first = phases.lease().undo_push(a);
+        let b = change(phases, doc, "b", 1, 2);
+        let second = phases.lease().undo_push(b);
+        phases.lease().undo_name("Split");
+        let c = change(phases, doc, "c", 2, 3);
+        let third = phases.lease().undo_push(c);
+        [first, second, third]
+    });
+    assert_eq!(groups_seen[0], groups_seen[1], "one group");
+    assert_eq!(groups_seen[1], groups_seen[2], "one group");
+    assert_eq!(phases.lease().undo_state().undo_name.as_str(), "Split");
+    let d = change(&mut phases, doc, "d", 3, 4);
+    phases.lease().undo_push(d);
+    assert_eq!(groups(&phases), (2, 0), "outside any input: its own group");
+    assert_eq!(
+        phases.lease().undo_state().undo_name.as_str(),
+        "d",
+        "an unnamed group shows its first edit's name"
+    );
+    assert!(undo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-d"]);
+    assert!(undo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-c", "-b", "-a"], "one Undo");
+    assert_eq!(values(&mut phases, doc), [0; 4]);
+    assert_eq!(phases.lease().undo_state().redo_name.as_str(), "Split");
+    assert!(!undo(&mut phases));
+}
+
+/// Test 11: ten nudges within a second merge into one group, the merged
+/// edit holding the last nudge's token (moved, not cloned); an undo, a
+/// field's stamp, another push or a pause between two nudges stops the
+/// merge.
+#[test]
+fn merge_burst() {
+    let (mut phases, doc) = window();
+    let start = Instant::now();
+    let mut last = 0;
+    for i in 1..=10 {
+        let edit = nudge(&mut phases, doc, i);
+        last = (&raw const *edit.token).addr();
+        let at = start + Duration::from_millis(50) * i.unsigned_abs();
+        input(&mut phases, |phases| push_at(phases, edit, at));
+    }
+    assert_eq!(groups(&phases), (1, 0), "ten nudges, one group");
+    assert!(undo(&mut phases));
+    assert_eq!(values(&mut phases, doc), [0; 4], "back before the first");
+    assert_eq!(log(&mut phases, doc), ["-nudge"]);
+    let tokens = phases
+        .lease()
+        .update(doc, |doc, _| mem::take(&mut doc.tokens))
+        .expect("the doc");
+    assert_eq!(tokens, [last], "the last nudge's token, moved");
+    assert!(redo(&mut phases));
+    assert_eq!(values(&mut phases, doc)[0], 10);
+
+    // An undo between: the redone group is sealed.
+    let (mut phases, doc) = window();
+    let at = Instant::now();
+    let first = nudge(&mut phases, doc, 1);
+    input(&mut phases, |phases| push_at(phases, first, at));
+    assert!(undo(&mut phases));
+    assert!(redo(&mut phases));
+    let second = nudge(&mut phases, doc, 2);
+    input(&mut phases, |phases| push_at(phases, second, at));
+    assert_eq!(groups(&phases), (2, 0), "an undo between");
+
+    // A text field's new group between.
+    let (mut phases, doc) = window();
+    let first = nudge(&mut phases, doc, 1);
+    input(&mut phases, |phases| push_at(phases, first, at));
+    input(&mut phases, |phases| phases.marks.commands.field_stamp());
+    let second = nudge(&mut phases, doc, 2);
+    input(&mut phases, |phases| push_at(phases, second, at));
+    assert_eq!(groups(&phases), (2, 0), "a field's stamp between");
+
+    // Another push between.
+    let (mut phases, doc) = window();
+    let first = nudge(&mut phases, doc, 1);
+    input(&mut phases, |phases| push_at(phases, first, at));
+    let other = change(&mut phases, doc, "other", 1, 5);
+    input(&mut phases, |phases| push_at(phases, other, at));
+    let second = nudge(&mut phases, doc, 2);
+    input(&mut phases, |phases| push_at(phases, second, at));
+    assert_eq!(groups(&phases), (3, 0), "another push between");
+
+    // A pause longer than the merge window.
+    let (mut phases, doc) = window();
+    let first = nudge(&mut phases, doc, 1);
+    input(&mut phases, |phases| push_at(phases, first, at));
+    let second = nudge(&mut phases, doc, 2);
+    let later = at + MERGE_WINDOW + Duration::from_millis(1);
+    input(&mut phases, |phases| push_at(phases, second, later));
+    assert_eq!(groups(&phases), (2, 0), "a pause between");
+}
+
+/// Test 12: every push, merged or not, empties the hub's redo list and
+/// moves the epoch, which voids a text field's redo list.
+#[test]
+fn push_drops_redo() {
+    let (mut phases, doc) = window();
+    let a = change(&mut phases, doc, "a", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(a));
+    let b = change(&mut phases, doc, "b", 1, 2);
+    input(&mut phases, |phases| phases.lease().undo_push(b));
+    assert!(undo(&mut phases));
+    assert!(phases.lease().undo_state().can_redo);
+    let c = change(&mut phases, doc, "c", 2, 3);
+    input(&mut phases, |phases| phases.lease().undo_push(c));
+    let state = phases.lease().undo_state();
+    assert!(!state.can_redo, "a push empties the redo list");
+    assert!(!redo(&mut phases));
+
+    // A merged push: the field's redo list, recorded at this epoch,
+    // answers Redo until the push.
+    let at = Instant::now();
+    let first = nudge(&mut phases, doc, 7);
+    input(&mut phases, |phases| push_at(phases, first, at));
+    let epoch = phases.lease().undo_state().epoch;
+    let field = TextUndo {
+        undo_top: None,
+        redo_top: Some(1),
+        redo_epoch: epoch,
+    };
+    assert_eq!(phases.lease().undo_tier(&field, Command::Redo), Tier::Field);
+    let second = nudge(&mut phases, doc, 8);
+    input(&mut phases, |phases| push_at(phases, second, at));
+    assert_eq!(groups(&phases).0, 3, "merged");
+    let state = phases.lease().undo_state();
+    assert_eq!(state.epoch, epoch.wrapping_add(1), "a merged push moves it");
+    assert_eq!(
+        phases.lease().undo_tier(&field, Command::Redo),
+        Tier::Neither,
+        "the field's redo list is void"
+    );
+}
+
+/// Grows on the heap as it is undone (its redo data), by `big` bytes.
+struct Grow {
+    set: Set,
+    big: usize,
+    undone: bool,
+}
+
+impl UndoEdit for Grow {
+    fn name(&self) -> MenuText {
+        self.set.name()
+    }
+
+    fn undo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        self.undone = true;
+        self.set.undo(cx)
+    }
+
+    fn redo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        self.undone = false;
+        self.set.redo(cx)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        if self.undone { self.big } else { 0 }
+    }
+}
+
+/// Test 13: the 101st group drops the first; the byte bound counts the
+/// undo and redo lists together, dropping the oldest undo group, then the
+/// farthest redo, never the group just moved.
+#[test]
+fn limits_drop_oldest() {
+    let (mut phases, doc) = window();
+    for i in 0..=100 {
+        let edit = change(&mut phases, doc, &format!("g{i}"), 0, i);
+        input(&mut phases, |phases| phases.lease().undo_push(edit));
+    }
+    assert_eq!(groups(&phases), (100, 0));
+    for _ in 0..100 {
+        assert!(undo(&mut phases));
+    }
+    assert!(!undo(&mut phases), "the first group went");
+    let undone = log(&mut phases, doc);
+    assert_eq!(undone.len(), 100);
+    assert_eq!(undone.last().map(String::as_str), Some("-g1"));
+    assert_eq!(values(&mut phases, doc)[0], 0, "g1's from: g0's value");
+
+    let (mut phases, doc) = window();
+    phases.lease().set_undo_limits(UndoLimits {
+        groups: 100,
+        heap_bytes: 1 << 20,
+    });
+    for (slot, tag) in ["a", "b", "c"].into_iter().enumerate() {
+        let edit = Grow {
+            set: change(&mut phases, doc, tag, slot, 1),
+            big: 600 << 10,
+            undone: false,
+        };
+        input(&mut phases, |phases| phases.lease().undo_push(edit));
+    }
+    assert!(undo(&mut phases));
+    assert_eq!(groups(&phases), (2, 1), "600 KiB: within the bound");
+    assert!(undo(&mut phases));
+    assert_eq!(
+        groups(&phases),
+        (0, 1),
+        "1.2 MiB over undo and redo: a, then c dropped; b kept"
+    );
+    assert!(!undo(&mut phases), "a went");
+    assert!(redo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-c", "-b", "+b"]);
+    assert!(!redo(&mut phases), "c went");
+}
+
+/// Test 14: a group's third edit undone finds its target gone: the two
+/// undone before it are redone, the group is dropped and the window
+/// beeps, its state as before the Undo; a Redo rolls back the same way.
+#[test]
+fn gone_rolls_back() {
+    let (mut phases, doc) = window();
+    let before = change(&mut phases, doc, "before", 3, 9);
+    phases.lease().undo_push(before);
+    input(&mut phases, |phases| {
+        for (slot, tag) in ["x", "y", "z"].into_iter().enumerate() {
+            let edit = change(phases, doc, tag, slot, 1);
+            phases.lease().undo_push(edit);
+        }
+    });
+    assert!(!phases.take_beep());
+    let held = values(&mut phases, doc);
+    phases
+        .lease()
+        .update(doc, |doc, _| doc.gone.push("x".to_owned()));
+    assert!(undo(&mut phases), "the hub had a group");
+    assert_eq!(log(&mut phases, doc), ["-z", "-y", "+y", "+z"]);
+    assert_eq!(values(&mut phases, doc), held, "as before the Undo");
+    assert!(phases.take_beep(), "a beep");
+    assert_eq!(
+        groups(&phases),
+        (1, 0),
+        "the group dropped, the one before kept"
+    );
+    assert_eq!(phases.lease().undo_state().undo_name.as_str(), "before");
+
+    // A Redo whose second edit's target is gone.
+    let (mut phases, doc) = window();
+    input(&mut phases, |phases| {
+        for (slot, tag) in ["p", "q", "r"].into_iter().enumerate() {
+            let edit = change(phases, doc, tag, slot, 1);
+            phases.lease().undo_push(edit);
+        }
+    });
+    assert!(undo(&mut phases));
+    let held = values(&mut phases, doc);
+    log(&mut phases, doc);
+    phases
+        .lease()
+        .update(doc, |doc, _| doc.gone.push("q".to_owned()));
+    assert!(redo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["+p", "-p"]);
+    assert_eq!(values(&mut phases, doc), held, "as before the Redo");
+    assert!(phases.take_beep());
+    assert_eq!(groups(&phases), (0, 0));
+}
+
+/// Test 40: two clicks that each push, in one dispatched batch (no step
+/// between them): two groups.
+#[test]
+fn two_inputs_two_groups() {
+    let (mut phases, doc) = window();
+    let a = change(&mut phases, doc, "a", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(a));
+    let b = change(&mut phases, doc, "b", 1, 2);
+    input(&mut phases, |phases| phases.lease().undo_push(b));
+    assert_eq!(groups(&phases), (2, 0));
+    assert!(undo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-b"]);
+    assert_eq!(values(&mut phases, doc), [1, 0, 0, 0]);
+}
+
+/// Test 41: a push and an Undo in one batch undo that push only; Undo and
+/// Redo seal the group they leave newest, so a nudge after a Redo does
+/// not merge into the redone one.
+#[test]
+fn push_then_undo_one_batch() {
+    let (mut phases, doc) = window();
+    let early = change(&mut phases, doc, "early", 1, 5);
+    phases.lease().undo_push(early);
+    let at = Instant::now();
+    let first = nudge(&mut phases, doc, 1);
+    input(&mut phases, |phases| push_at(phases, first, at));
+    assert!(undo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-nudge"]);
+    assert_eq!(
+        values(&mut phases, doc),
+        [0, 5, 0, 0],
+        "early's change stays"
+    );
+    assert!(redo(&mut phases));
+    let second = nudge(&mut phases, doc, 2);
+    input(&mut phases, |phases| push_at(phases, second, at));
+    assert_eq!(groups(&phases), (3, 0), "sealed: no merge after the Redo");
+    assert!(undo(&mut phases));
+    assert_eq!(
+        values(&mut phases, doc),
+        [1, 5, 0, 0],
+        "the second nudge only"
+    );
+}
+
+/// An ingest's event: a reply that sets a value, its edit pushed by the
+/// apply, into a named group or its own.
+struct Reply {
+    doc: StateId<Doc>,
+    tag: &'static str,
+    slot: usize,
+    to: i32,
+    into: Option<GroupId>,
+}
+
+/// The apply: the change, then its edit.
+fn reply(doc: &mut Doc, marks: &mut Marks, reply: &mut Reply) {
+    let from = mem::replace(&mut doc.values[reply.slot], reply.to);
+    let edit = Set {
+        doc: reply.doc,
+        tag: reply.tag.to_owned(),
+        slot: reply.slot,
+        from,
+        to: reply.to,
+    };
+    let group = match reply.into {
+        Some(group) => marks.undo_push_into(group, edit),
+        None => marks.undo_push(edit),
+    };
+    doc.landed.push(group);
+}
+
+/// Test 42: an ingest apply's push after a handler's push in the same step
+/// is a group of its own; `undo_push_into` joins a named group while it is
+/// the window's newest, and opens its own once it is not.
+#[test]
+fn ingest_push_own_group() {
+    let (mut phases, doc) = window();
+    let (inbox, tx) = Inbox::new(phases.changes(), 8, Never);
+    phases.lease().own_inbox(inbox, doc, reply);
+    let a = change(&mut phases, doc, "a", 0, 1);
+    let clicked = input(&mut phases, |phases| phases.lease().undo_push(a));
+    let send = |tag, slot, into| Reply {
+        doc,
+        tag,
+        slot,
+        to: 2,
+        into,
+    };
+    assert!(tx.push(send("b", 1, None)).is_ok());
+    assert_eq!(phases.ingest(), 1);
+    let landed = phases.lease().state(doc).expect("the doc").landed.clone();
+    assert_ne!(landed[0], clicked, "its own group");
+    assert_eq!(groups(&phases), (2, 0));
+    assert!(tx.push(send("c", 2, Some(landed[0]))).is_ok());
+    assert_eq!(phases.ingest(), 1);
+    let landed = phases.lease().state(doc).expect("the doc").landed.clone();
+    assert_eq!(landed[1], landed[0], "joined the named group");
+    assert!(tx.push(send("d", 3, Some(clicked))).is_ok());
+    assert_eq!(phases.ingest(), 1);
+    let landed = phases.lease().state(doc).expect("the doc").landed.clone();
+    assert_ne!(landed[2], clicked, "no longer the newest: its own group");
+    assert_eq!(groups(&phases), (3, 0));
+    assert!(undo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-d"]);
+    assert!(undo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-c", "-b"]);
+    assert!(undo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-a"]);
+}
+
+/// Test 44 (and the Undo half of test 16, at this level): Categorize,
+/// typing in a field, Undo, Undo, Redo redoes Categorize first, then the
+/// typing; each step's tier is what the menu would show.
+#[test]
+fn redo_order_across_tiers() {
+    let (mut phases, doc) = window();
+    let categorize = change(&mut phases, doc, "Categorize", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(categorize));
+    let typed = input(&mut phases, |phases| phases.marks.commands.field_stamp());
+    let mut field = TextUndo {
+        undo_top: Some(typed),
+        redo_top: None,
+        redo_epoch: 0,
+    };
+    let tier =
+        |phases: &mut Phases, field: &TextUndo, command| phases.lease().undo_tier(field, command);
+    assert_eq!(
+        tier(&mut phases, &field, Command::Undo),
+        Tier::Field,
+        "typing is newer"
+    );
+    // The field undoes its typing, recording the epoch.
+    field = TextUndo {
+        undo_top: None,
+        redo_top: Some(typed),
+        redo_epoch: phases.lease().undo_state().epoch,
+    };
+    assert_eq!(tier(&mut phases, &field, Command::Undo), Tier::App);
+    assert!(undo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-Categorize"]);
+    assert_eq!(
+        tier(&mut phases, &field, Command::Redo),
+        Tier::App,
+        "Categorize was undone last"
+    );
+    assert!(redo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["+Categorize"]);
+    assert_eq!(
+        tier(&mut phases, &field, Command::Redo),
+        Tier::Field,
+        "then the typing"
+    );
+    assert_eq!(tier(&mut phases, &field, Command::Copy), Tier::Neither);
+    let none = TextUndo::default();
+    assert!(undo(&mut phases));
+    assert_eq!(tier(&mut phases, &none, Command::Undo), Tier::Neither);
+}
+
+/// Test 45: a library's edit, the app's, the library's again, undone in
+/// reverse and redone in order, each type in its own typed queue; a ninth
+/// type still lands, boxed.
+#[test]
+fn mixed_types_one_stack() {
+    let (mut phases, doc) = window();
+    let tile = Kind::<1>(change(&mut phases, doc, "t1", 0, 1));
+    input(&mut phases, |phases| phases.lease().undo_push(tile));
+    let own = change(&mut phases, doc, "c", 1, 2);
+    input(&mut phases, |phases| phases.lease().undo_push(own));
+    let tile = Kind::<1>(change(&mut phases, doc, "t2", 0, 3));
+    input(&mut phases, |phases| phases.lease().undo_push(tile));
+    let typed = |phases: &Phases| {
+        app(phases).undo.hub.queues[..TYPED]
+            .iter()
+            .flatten()
+            .count()
+    };
+    assert_eq!(typed(&phases), 2, "two types, two typed queues");
+    assert!(
+        app(&phases).undo.hub.queues[usize::from(BOXED)].is_none(),
+        "no box"
+    );
+    for _ in 0..3 {
+        assert!(undo(&mut phases));
+    }
+    assert_eq!(log(&mut phases, doc), ["-t2", "-c", "-t1"]);
+    for _ in 0..3 {
+        assert!(redo(&mut phases));
+    }
+    assert_eq!(log(&mut phases, doc), ["+t1", "+c", "+t2"]);
+
+    /// Apply a change and push its edit, as one input.
+    fn push<E: UndoEdit>(phases: &mut Phases, edit: impl FnOnce(&mut Phases) -> E) {
+        input(phases, |phases| {
+            let edit = edit(phases);
+            phases.lease().undo_push(edit)
+        });
+    }
+    push(&mut phases, |phases| {
+        Kind::<2>(change(phases, doc, "k2", 2, 1))
+    });
+    push(&mut phases, |phases| {
+        Kind::<3>(change(phases, doc, "k3", 2, 2))
+    });
+    push(&mut phases, |phases| {
+        Kind::<4>(change(phases, doc, "k4", 2, 3))
+    });
+    push(&mut phases, |phases| {
+        Kind::<5>(change(phases, doc, "k5", 2, 4))
+    });
+    push(&mut phases, |phases| {
+        Kind::<6>(change(phases, doc, "k6", 2, 5))
+    });
+    push(&mut phases, |phases| {
+        Kind::<7>(change(phases, doc, "k7", 2, 6))
+    });
+    assert_eq!(typed(&phases), 8, "eight types");
+    push(&mut phases, |phases| {
+        Kind::<8>(change(phases, doc, "k8", 3, 7))
+    });
+    let boxed = app(&phases).undo.hub.queues[usize::from(BOXED)]
+        .as_ref()
+        .expect("a ninth type is boxed");
+    assert_eq!(boxed.ops.lens(), [1, 0, 0]);
+    assert!(undo(&mut phases));
+    assert!(undo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-k8", "-k7"], "one stack");
+    assert_eq!(values(&mut phases, doc), [3, 2, 5, 0]);
+}
+
+/// Undoes by calling the app's apply function, which pushes, names and
+/// clears as it does outside a run.
+struct Reenter(Set);
+
+impl UndoEdit for Reenter {
+    fn name(&self) -> MenuText {
+        self.0.name()
+    }
+
+    fn undo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        let again = Set {
+            doc: self.0.doc,
+            tag: "again".to_owned(),
+            slot: 2,
+            from: 0,
+            to: 1,
+        };
+        let group = cx.undo_push(again);
+        cx.undo_name("Again");
+        cx.undo_clear();
+        cx.update(self.0.doc, |doc, _| doc.refused.push(group));
+        self.0.undo(cx)
+    }
+
+    fn redo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        self.0.redo(cx)
+    }
+}
+
+/// Test 46: an edit's undo that pushes, names and clears: nothing lands,
+/// each call is refused with one warning for the run, and the box is the
+/// one the window had.
+#[test]
+fn push_during_run_ignored() {
+    let (mut phases, doc) = window();
+    let edit = Reenter(change(&mut phases, doc, "r", 0, 1));
+    input(&mut phases, |phases| phases.lease().undo_push(edit));
+    let boxed: *const WindowApp = app(&phases);
+    assert!(undo(&mut phases));
+    assert_eq!(log(&mut phases, doc), ["-r"]);
+    assert_eq!(
+        phases.lease().state(doc).expect("the doc").refused,
+        [GroupId::NONE]
+    );
+    assert_eq!(app(&phases).undo.refused, 3, "push, name and clear");
+    assert_ne!(
+        phases.marks.commands.flags & super::super::WARNED,
+        0,
+        "warned"
+    );
+    assert!(std::ptr::eq(boxed, app(&phases)), "no new box");
+    assert_eq!(groups(&phases), (0, 1), "the group undone, nothing pushed");
+    let hub = &app(&phases).undo.hub;
+    assert_eq!(
+        hub.queues.iter().flatten().count(),
+        1,
+        "no queue for the push"
+    );
+    assert!(redo(&mut phases));
+    assert_eq!(
+        phases.marks.commands.flags & super::super::WARNED,
+        0,
+        "the next run warns again"
+    );
+    let state = phases.lease().undo_state();
+    assert!(state.can_undo);
+    assert_eq!(state.undo_name.as_str(), "r");
+}
+
+/// Counts its drops; holds `bytes` of heap.
+struct Big {
+    bytes: Vec<u8>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for Big {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl UndoEdit for Big {
+    fn name(&self) -> MenuText {
+        MenuText::from_static("Big")
+    }
+
+    fn undo(&mut self, _: &mut Lease<'_>) -> Outcome {
+        Outcome::Done
+    }
+
+    fn redo(&mut self, _: &mut Lease<'_>) -> Outcome {
+        Outcome::Done
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.bytes.capacity()
+    }
+}
+
+/// Test 48: a push that clears a 16 MiB redo list, in an input's handler,
+/// frees none of it there: it is freed at the loop's end-of-iteration
+/// hand-off. A small redo list is dropped where it goes.
+#[test]
+fn large_drop_after_present() {
+    let (mut phases, doc) = window();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let big = |size: usize| Big {
+        bytes: vec![0; size],
+        drops: Arc::clone(&drops),
+    };
+    input(&mut phases, |phases| {
+        for _ in 0..16 {
+            phases.lease().undo_push(big(1 << 20));
+        }
+    });
+    assert_eq!(
+        groups(&phases),
+        (1, 0),
+        "the newest group kept past the bound"
+    );
+    assert!(undo(&mut phases));
+    let small = change(&mut phases, doc, "small", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(small));
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        0,
+        "nothing freed in the handler"
+    );
+    assert_eq!(groups(&phases), (1, 0));
+    phases.free_undo_drops();
+    assert_eq!(drops.load(Ordering::Relaxed), 16, "freed at the hand-off");
+    phases.free_undo_drops();
+    assert_eq!(drops.load(Ordering::Relaxed), 16, "once");
+
+    // A redo list under the bound goes where it is cleared.
+    input(&mut phases, |phases| {
+        phases.lease().undo_push(big(DEFER_BYTES / 2))
+    });
+    assert!(undo(&mut phases));
+    let other = change(&mut phases, doc, "other", 1, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(other));
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        17,
+        "a small drop is not deferred"
+    );
+}

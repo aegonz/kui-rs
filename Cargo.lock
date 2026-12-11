@@ -1446,8 +1446,10 @@ name = "kui-core"
 version = "1.0.0-alpha.1"
 dependencies = [
  "bytemuck",
+ "criterion",
  "kui-counters",
  "kui-locale",
+ "kui-perf-schema",
  "kui-records",
  "kui-sync",
  "kui-text",

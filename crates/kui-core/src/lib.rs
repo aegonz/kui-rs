@@ -25,7 +25,9 @@
 //! - [`host`]: a window's requests to the OS, started like kui-tokio's
 //!   calls and answered into a `Remote` (host-seam note, B1a);
 //! - [`overlay`]: pop-ups drawn in the window: today the pure placement
-//!   beside an anchor (1.3 P2p).
+//!   beside an anchor (1.3 P2p);
+//! - [`undo`]: the edits an app pushes onto its window's undo hub, and
+//!   what a text field's history shares with it (roadmap 1.10).
 
 // On here though the workspace allows it (ADR-056 F-431): a value a caller
 // builds and drops by mistake is a compile error, not a silent no-op.
@@ -59,6 +61,8 @@ pub mod phase;
 pub mod remote;
 pub mod slots;
 pub mod time;
+#[cfg(not(all(test, loom)))]
+pub mod undo;
 pub mod visits;
 
 #[cfg(not(all(test, loom)))]
