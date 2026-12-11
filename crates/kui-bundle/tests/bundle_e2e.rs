@@ -266,6 +266,9 @@ fn a_headless_crate_bundles_signs_and_checks() {
     let temporary = kui_bundle::bundle::in_temporary_folder(&app, &std::env::temp_dir());
     assert_eq!(stderr.contains(TEMPORARY), temporary, "{stderr}");
     let first_cdhash = printed_cdhash(&first, &app);
+    // The control lays the bundle out again from the same build: the
+    // checks below read its copy, the same inputs signed alike (the CDHash
+    // checks compare with `first`'s).
     let in_temp = kui_bundle_in(&dir, &[], Some(&dir));
     assert_eq!(bundle_path(&in_temp), app);
     assert!(kui_bundle::bundle::in_temporary_folder(&app, &dir));

@@ -79,8 +79,14 @@ pub fn run(args: &[String]) -> Result<(), Error> {
             built.app.display()
         );
     }
+    println!("{}", built.app.display());
+    // The hash the signature names the code by: an unchanged build signs to
+    // the same one, so equal hashes say two runs made the same code.
+    let cdhash = signature::cdhash_of_path(&built.app)?;
+    eprintln!("kui-bundle: CDHash {cdhash}");
     // Which app a link that names none opens: this bundle, or a copy
-    // another checkout registered (the bundle works either way).
+    // another checkout registered (the bundle works either way). Asked
+    // after the path is out, for the scripts that wait for it.
     let schemes = &built.facts.url_schemes;
     match bundle::apps_opening(schemes) {
         Ok(opening) => {
@@ -92,11 +98,6 @@ pub fn run(args: &[String]) -> Result<(), Error> {
             eprintln!("kui-bundle: which app opens the bundle's links is unknown: {error}")
         }
     }
-    println!("{}", built.app.display());
-    // The hash the signature names the code by: an unchanged build signs to
-    // the same one, so equal hashes say two runs made the same code.
-    let cdhash = signature::cdhash_of_path(&built.app)?;
-    eprintln!("kui-bundle: CDHash {cdhash}");
     let (env, app_args) = (&options.env, &options.app_args);
     match &options.launch {
         args::Launch::None => {}
