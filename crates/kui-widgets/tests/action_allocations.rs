@@ -152,7 +152,7 @@ fn steady_value_stage_blocked_refused_and_hold_frames_allocate_zero() {
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(300, 200, 1.0);
-    let themes = THEME.install_with(&mut unrooted.lease(), &[&kui_widgets::dashboard::CATALOG]);
+    let themes = THEME.install_with(&mut unrooted.lease(), &[&kui_widgets::panels::CATALOG]);
     let st = unrooted.lease().insert_state(|cx| AllocForm {
         bay: ActionBayState::new(cx),
         holds: Holds::new(cx, 2),

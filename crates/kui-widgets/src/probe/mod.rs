@@ -1,8 +1,8 @@
 //! Neutral probe scheme, palette, feel, and theme for `kui-widgets`'s own
 //! tests, doctests, and `ab` benchmarks (no named product look).
 
-mod dashboard;
 mod kernel;
+mod panels;
 mod scheme;
 mod widgets;
 
@@ -10,11 +10,11 @@ pub use scheme::{PALETTE, SCHEME};
 
 use crate::feel::{Feel, Kernel, Part, PartRow, ScrollMetrics};
 use crate::look::Theme;
-pub use crate::probe::dashboard::DASHBOARD;
 use crate::probe::kernel::{
     PROBE_BAY, PROBE_DECK, PROBE_FIELD_RING, PROBE_FLOAT, PROBE_KEY, PROBE_PRIMARY, PROBE_RAISED,
     PROBE_RING,
 };
+pub use crate::probe::panels::PANELS;
 use crate::probe::widgets::{
     PROBE_CHIP, PROBE_HINT, PROBE_LED, PROBE_MICRO_KEY, PROBE_READOUT, PROBE_ROW, PROBE_ROW_MARK,
     PROBE_SEGMENT, PROBE_SEGMENT_RING, PROBE_TABLE_HEAD,
@@ -62,7 +62,7 @@ pub static FEEL: Feel = Feel::new(
 .part(Part::CHIP, &PROBE_CHIP)
 .part(Part::LED, &PROBE_LED)
 .part(Part::READOUT, &PROBE_READOUT)
-.with_catalog(&DASHBOARD);
+.with_catalog(&PANELS);
 
 const _: () = assert!(FEEL.fits(), "probe feel stays within its parts' caps");
 

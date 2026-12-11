@@ -13,7 +13,7 @@ pub(crate) mod status;
 // ---------------------------------------------------------------------------
 // CNC Trough plain material recipes for the 19 MT-11b parts (MT-D6 §2, §4–§6,
 // MT-D3 §3.11). Every new recipe has instant motion and `EffectSet::NONE`.
-// The half row, center cell, action bay and action pads are in `dashboard.rs`.
+// The half row, center cell, action bay and action pads are in `panels.rs`.
 // ---------------------------------------------------------------------------
 
 pub(crate) static MARK_LAYOUT: Layout = Layout {

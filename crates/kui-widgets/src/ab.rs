@@ -32,13 +32,13 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 
 use crate::catalog::{Catalog, PartId, PartSpec, Shape, room};
 use crate::chassis::CH_PRESS;
-use crate::dashboard;
 use crate::feel::{
     CatalogLook, Curve, FINISHES, Feel, Finish, Kernel, Layer, MOTION_MS, PARTS, Part, PartDraw,
     PartRow, Position, Press, Recipe, State, Sweep, Transition, paint_part,
 };
 use crate::fx::{Ambient, AmbientKind, Anchor, Blend, EffectSet, Emitter, Sprite, States};
 use crate::look::{Theme, WidgetProps};
+use crate::panels;
 use crate::probe;
 use crate::theme::{ACCENT_TOKENS, CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
 use crate::themes::{FeelId, SchemeId, Themes};
@@ -1437,7 +1437,7 @@ const ALT_FLUSH_RING: &[Layer] = &[Layer::Ring {
     token: Token::Success,
 }];
 
-/// Every part the board mounts, catalog 0's and the dashboard catalog's,
+/// Every part the board mounts, catalog 0's and the panels catalog's,
 /// in the order the board was laid out in when all 26 were catalog 0's.
 static BENCH_PARTS: [Part; BENCH_PART_COUNT] = [
     Part::KEY,
@@ -1448,8 +1448,8 @@ static BENCH_PARTS: [Part; BENCH_PART_COUNT] = [
     Part::RAISED,
     Part::FLOAT,
     Part::ROW,
-    dashboard::HALF_ROW,
-    dashboard::CENTER_CELL,
+    panels::HALF_ROW,
+    panels::CENTER_CELL,
     Part::ROW_MARK,
     Part::TABLE_HEAD,
     Part::MICRO_KEY,
@@ -1461,14 +1461,14 @@ static BENCH_PARTS: [Part; BENCH_PART_COUNT] = [
     Part::STRIP,
     Part::STRIP_SEGMENT,
     Part::STRIP_KEY,
-    dashboard::ACTION_BAY,
-    dashboard::ACTION_PAD,
+    panels::ACTION_BAY,
+    panels::ACTION_PAD,
     Part::CHIP,
     Part::LED,
     Part::READOUT,
 ];
 
-/// How many parts the parts board mounts: catalog 0's and the dashboard
+/// How many parts the parts board mounts: catalog 0's and the panels
 /// catalog's.
 const BENCH_PART_COUNT: usize = PARTS + 4;
 
@@ -1534,17 +1534,17 @@ const fn bench_row(part: Part) -> PartRow {
     PartRow::of([&r[0], &r[1], &r[2], &r[3], &r[4]])
 }
 
-/// The parts-switch feel's rows for the dashboard catalog.
-static PARTS_SWITCH_DASHBOARD_ROWS: [Option<PartRow>; 4] = [
-    Some(bench_row(dashboard::HALF_ROW)),
-    Some(bench_row(dashboard::CENTER_CELL)),
-    Some(bench_row(dashboard::ACTION_BAY)),
-    Some(bench_row(dashboard::ACTION_PAD)),
+/// The parts-switch feel's rows for the panels catalog.
+static PARTS_SWITCH_PANELS_ROWS: [Option<PartRow>; 4] = [
+    Some(bench_row(panels::HALF_ROW)),
+    Some(bench_row(panels::CENTER_CELL)),
+    Some(bench_row(panels::ACTION_BAY)),
+    Some(bench_row(panels::ACTION_PAD)),
 ];
 
-/// The parts-switch feel's look of the dashboard catalog.
-static PARTS_SWITCH_DASHBOARD: CatalogLook =
-    CatalogLook::new(&dashboard::CATALOG, &PARTS_SWITCH_DASHBOARD_ROWS);
+/// The parts-switch feel's look of the panels catalog.
+static PARTS_SWITCH_PANELS: CatalogLook =
+    CatalogLook::new(&panels::CATALOG, &PARTS_SWITCH_PANELS_ROWS);
 
 static PARTS_SWITCH: Feel = {
     let mut feel = Feel::new(
@@ -1565,7 +1565,7 @@ static PARTS_SWITCH: Feel = {
         feel = feel.row(Part::ALL[p], bench_row(Part::ALL[p]));
         p += 1;
     }
-    feel.with_catalog(&PARTS_SWITCH_DASHBOARD)
+    feel.with_catalog(&PARTS_SWITCH_PANELS)
 };
 
 const _: () = assert!(PARTS_SWITCH.fits());
@@ -1639,7 +1639,7 @@ impl Component for PartsBoard {
 }
 
 /// `widgets/feel_switch_parts` (`MT-D6 §11` item 11): switches a scope holding
-/// every [`Part`] of catalog 0 and the dashboard catalog (registered).
+/// every [`Part`] of catalog 0 and the panels catalog (registered).
 ///
 /// Mounts all 26 [`Part`]s across all 5 [`Finish`]es (plus all 4 [`Position`]s
 /// × 2 [`Axis`]es on every positioned part = 235 tiles). Every switch frame
@@ -1706,7 +1706,7 @@ impl FeelSwitchPartsLoad {
         unrooted.set_viewport(1_024, 1_024, 1.0);
         let (themes, other) = {
             let mut lease = unrooted.lease();
-            let themes = theme.install_with(&mut lease, &[&dashboard::CATALOG]);
+            let themes = theme.install_with(&mut lease, &[&panels::CATALOG]);
             let other = themes.add_feel(&mut lease, other_feel);
             (themes, other)
         };

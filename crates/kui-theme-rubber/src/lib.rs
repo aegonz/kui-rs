@@ -8,12 +8,12 @@
 
 #![forbid(unsafe_code)]
 
-mod dashboard;
 mod kernel;
+mod panels;
 mod scheme;
 mod widgets;
 
-pub use dashboard::DASHBOARD;
+pub use panels::PANELS;
 pub use scheme::{DARK_TITANIUM, PERSIMMON, accent_row};
 
 use kui_widgets::feel::{Kernel, PartRow, ScrollMetrics};
@@ -137,7 +137,7 @@ pub static RUBBER: Feel = Feel::new(
         &RUBBER_READOUT,
     ]),
 )
-.with_catalog(&DASHBOARD);
+.with_catalog(&PANELS);
 
 /// Compile-time budget check: Soft Rubber stays within `kui-widgets`'s part caps.
 const _: () = assert!(RUBBER.fits(), "RUBBER stays within its parts' caps");

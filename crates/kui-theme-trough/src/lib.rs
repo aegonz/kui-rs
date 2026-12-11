@@ -11,12 +11,12 @@
 
 #![forbid(unsafe_code)]
 
-mod dashboard;
 mod kernel;
+mod panels;
 mod scheme;
 mod widgets;
 
-pub use dashboard::DASHBOARD;
+pub use panels::PANELS;
 pub use scheme::{CERAMIC_FIELD, CLOUD, CYAN, GLACIER, MACHINED_DARK, PERSIMMON, PLUM, accent_row};
 
 use kui_widgets::feel::{Kernel, PartRow, ScrollMetrics};
@@ -141,7 +141,7 @@ pub static TROUGH: Feel = Feel::new(
         &TROUGH_READOUT,
     ]),
 )
-.with_catalog(&DASHBOARD);
+.with_catalog(&PANELS);
 
 /// Compile-time budget check: CNC Trough stays within `kui-widgets`'s part caps.
 const _: () = assert!(TROUGH.fits(), "TROUGH stays within its parts' caps");

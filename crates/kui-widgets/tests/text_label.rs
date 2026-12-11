@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx};
 use kui_core::layout::{Align2, Cross, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{CatalogId, MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     BUILD, Body, Config, Lease, Lens, MEASURE, Memo, PAINT, PLACE, PaintCx, Phases, Rd, StateId,
     TextConfig, lane,
@@ -1742,7 +1742,7 @@ impl Widget for PlantedLiteralGlyph {
     type Body = PlantedLiteralGlyphBody;
 
     fn spec(&self) -> MountSpec {
-        MountSpec::new(NodeKind::new(9)).segment(SegmentSpec {
+        MountSpec::new(NodeKind::of(CatalogId::TEST, 9)).segment(SegmentSpec {
             overlay: false,
             root: false,
         })

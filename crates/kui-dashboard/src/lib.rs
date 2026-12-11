@@ -70,19 +70,17 @@ mod state;
 mod tile;
 mod tiles;
 
-/// The node kinds kui-dashboard mounts. They still sit in the dashboard
-/// catalog ([`CatalogId::DASHBOARD`]), below local `0x80`, until they move
-/// to a catalog of their own: kui-widgets owns that catalog, one owner per
-/// id, and no crate takes a share of another's. The list is checked in
-/// const: no duplicate, and every kind in its declared locals. Only listed
-/// kinds are checked: a kind packed by hand elsewhere is not.
+/// The node kinds kui-dashboard mounts, in its own catalog
+/// ([`CatalogId::DASHBOARD`]). The list is checked in const: no duplicate,
+/// and every kind in the catalog and its declared locals. Only listed kinds
+/// are checked: a kind packed by hand elsewhere is not.
 ///
 /// [`CatalogId::DASHBOARD`]: kui_core::node::CatalogId::DASHBOARD
 pub(crate) mod kinds {
     use kui_core::node::CatalogId;
 
     kui_types::kinds! {
-        pub(crate) catalog CatalogId::DASHBOARD, locals 0..=0x7F;
+        pub(crate) catalog CatalogId::DASHBOARD, locals 0..=0xFF;
         DASHBOARD = 0;
         GRID = 1;
         FRAME = 2;

@@ -28,8 +28,8 @@ use kui_widgets::ab::{
     RebindStep, ThemeLoad, ThemeStep,
 };
 use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
-use kui_widgets::dashboard;
 use kui_widgets::feel::{CatalogLook, PartRow, Recipe};
+use kui_widgets::panels;
 use kui_widgets::theme::{Scheme, Srgb};
 use kui_widgets::{
     Button, Component, Feel, FeelId, Finish, Lay, Look, Mute, PaletteId, Part, Root, SchemeId,
@@ -238,7 +238,7 @@ fn flip(phases: &mut Phases, delta: &mut FrameDelta, themes: Themes, to: FeelId)
 }
 
 /// A feel switch writes the changed cells of every registered catalog
-/// (catalog 0, the dashboard catalog and an app catalog) and allocates
+/// (catalog 0, the panels catalog and an app catalog) and allocates
 /// nothing once warm, with the frame after each switch.
 #[test]
 fn feel_switch_zero_alloc() {
@@ -246,8 +246,7 @@ fn feel_switch_zero_alloc() {
     unrooted.set_viewport(256, 256, 1.0);
     let (themes, square) = {
         let mut lease = unrooted.lease();
-        let themes =
-            kui_widgets::probe::THEME.install_with(&mut lease, &[&dashboard::CATALOG, &APP]);
+        let themes = kui_widgets::probe::THEME.install_with(&mut lease, &[&panels::CATALOG, &APP]);
         let square = themes.add_feel(&mut lease, &SQUARE_APP);
         (themes, square)
     };

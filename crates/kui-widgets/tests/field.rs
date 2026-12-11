@@ -2470,7 +2470,7 @@ impl Body for PlantedLiteralFieldBody {
 impl Widget for PlantedLiteralField {
     type Body = PlantedLiteralFieldBody;
     fn spec(&self) -> MountSpec {
-        MountSpec::new(NodeKind::new(9)).segment(SegmentSpec {
+        MountSpec::new(NodeKind::of(CatalogId::TEST, 9)).segment(SegmentSpec {
             overlay: false,
             root: false,
         })

@@ -53,8 +53,8 @@ use crate::theme::Token;
 ///
 /// Parts compare and hash by [`PartId`]. Catalog 0's parts are the
 /// constants here ([`crate::catalog::WIDGET_PARTS`]); other catalogs'
-/// are their own constants, such as the dashboard catalog's in
-/// [`crate::dashboard`].
+/// are their own constants, such as the panels catalog's in
+/// [`crate::panels`].
 ///
 /// A part constant is not a pattern: compare with `==` ([`Self::is`] in
 /// `const` code), or read a fact from the spec ([`Self::shape`],
@@ -349,7 +349,7 @@ pub enum State {
     /// pad that flashes its readout).
     Blocked,
     /// A refusal state on refusable parts
-    /// ([`dashboard::ACTION_PAD`](crate::dashboard::ACTION_PAD),
+    /// ([`panels::ACTION_PAD`](crate::panels::ACTION_PAD),
     /// [`Part::READOUT`]): guaranteed distinct from every other state in drawn
     /// layers or border in every finish ([`Feel::fits`]).
     Refused,
@@ -1575,7 +1575,7 @@ impl Feel {
     /// `width > 0`, all ring, seam and shade geometry is finite, seams and
     /// positive `seam_w` appear only on positioned parts (with `seam_w > 0`
     /// whenever a [`Layer::Seam`] is present), every refusable part
-    /// ([`dashboard::ACTION_PAD`](crate::dashboard::ACTION_PAD),
+    /// ([`panels::ACTION_PAD`](crate::panels::ACTION_PAD),
     /// [`Part::READOUT`]) has a [`State::Refused`] look distinct from every
     /// other state in drawn layers or border in every finish, every
     /// transition stays within [`MOTION_MS`], press parameters are finite

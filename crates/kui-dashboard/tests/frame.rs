@@ -19,7 +19,7 @@ use std::time::Instant;
 use kui_core::cells::Local;
 use kui_core::input::{CursorIcon, Input, Pending, Point, Stamp, WheelPhase};
 use kui_core::layout::{Constraints, Size, SizedBox, snap};
-use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
+use kui_core::node::{CatalogId, LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::{
     BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, PAINT, PROPS, Phases, Rd, StateId, lane,
 };
@@ -214,7 +214,7 @@ impl Widget for Spy {
     type Body = SpyBody;
 
     fn spec(&self) -> MountSpec {
-        MountSpec::new(NodeKind::new(90))
+        MountSpec::new(NodeKind::of(CatalogId::TEST, 90))
     }
 
     fn make() -> SpyBody {

@@ -7,22 +7,22 @@ use kui_core::node::{CatalogId, MountSpec, NodeKind, RecordReserve, SegmentSpec}
 use kui_core::phase::{Body, Config, PAINT, PaintCx, Phases, Rd, lane};
 use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint, QuadRec, QuadVariant};
 use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON, RUBBER, RUBBER_SCROLL_METRICS, THEME};
-use kui_widgets::dashboard;
 use kui_widgets::feel::{Fill, Layer, MOTIONS, Press, Shade, Transition};
 use kui_widgets::fx::EffectSet;
+use kui_widgets::panels;
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
 use kui_widgets::{
     Button, Component, Finish, Look, Part, PartDraw, Position, State, Token, Ui, Widget,
     WidgetProps, paint_part,
 };
 
-/// Every part the feel styles: catalog 0's, then the dashboard catalog's
+/// Every part the feel styles: catalog 0's, then the panels catalog's
 /// (registered with each window here).
 fn every_part() -> Vec<Part> {
     Part::ALL
         .iter()
         .copied()
-        .chain(dashboard::CATALOG.iter())
+        .chain(panels::CATALOG.iter())
         .collect()
 }
 
@@ -244,7 +244,7 @@ fn rubber_theme_installs_and_paints_buttons_in_kui_widgets() {
 
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(320, 200, 1.0);
-    let themes = THEME.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
+    let themes = THEME.install_with(&mut unrooted.lease(), &[&panels::CATALOG]);
     let mut phases = unrooted.root(themes.root(Panel));
     let mut delta = FrameDelta::new();
     let frame = phases.frame(true, &mut delta);
@@ -390,7 +390,7 @@ fn rubber_tactile_release_motion_eases_within_160ms_and_settles() {
     let t0 = Instant::now();
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(200, 100, 1.0);
-    let themes = THEME.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
+    let themes = THEME.install_with(&mut unrooted.lease(), &[&panels::CATALOG]);
     let mut phases = unrooted.root(themes.root(OneKey));
     let mut delta = FrameDelta::new();
     phases.frame_sampled(true, t0, &mut delta);
@@ -529,7 +529,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
         "StripKey idle is Strip cushion without its under-shade"
     );
 
-    let action_bay = RUBBER.recipe(dashboard::ACTION_BAY, Finish::Neutral);
+    let action_bay = RUBBER.recipe(panels::ACTION_BAY, Finish::Neutral);
     assert_eq!(action_bay.radius.radii().top_left, 14.0);
     assert_eq!(action_bay.look(State::Idle).layers.len(), 4);
 
@@ -583,7 +583,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
         Finish::Negative,
         Finish::Warning,
     ] {
-        let pad = RUBBER.recipe(dashboard::ACTION_PAD, finish);
+        let pad = RUBBER.recipe(panels::ACTION_PAD, finish);
         assert_eq!((pad.radius.radii().top_left, pad.seam_w), (13.0, 1.0));
         assert_eq!(
             pad.look(State::Hover).ink,
@@ -651,7 +651,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
     );
 
     let half_sel = RUBBER
-        .recipe(dashboard::HALF_ROW, Finish::Neutral)
+        .recipe(panels::HALF_ROW, Finish::Neutral)
         .look(State::Selected);
     assert_eq!(half_sel.layers.len(), 5);
     assert!(half_sel.layers.contains(&Layer::Face(Fill::Gradient {
@@ -666,7 +666,7 @@ fn rubber_mt11c_recipes_match_soft_rubber_translation_and_carry_zero_literals() 
     );
     assert_eq!(
         RUBBER
-            .recipe(dashboard::CENTER_CELL, Finish::Neutral)
+            .recipe(panels::CENTER_CELL, Finish::Neutral)
             .look(State::Selected)
             .layers
             .len(),
@@ -820,7 +820,7 @@ fn paint_rubber_swatches(swatches: &[RubberSwatch]) -> FrameDelta {
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(1200, (rows as u32 * 36 + 64).max(128), 1.0);
-    let themes = THEME.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
+    let themes = THEME.install_with(&mut unrooted.lease(), &[&panels::CATALOG]);
     let mut phases = unrooted.root(themes.root(RubberSwatchGrid(swatches.to_vec())));
     let mut delta = FrameDelta::with_capacity(DeltaCapacity {
         arena_bytes: 2 << 20,
@@ -839,11 +839,11 @@ fn paint_rubber_swatches(swatches: &[RubberSwatch]) -> FrameDelta {
 #[test]
 fn rubber_refused_records_differ_from_every_other_state_when_drawn() {
     let cases = [
-        (dashboard::ACTION_PAD, Position::Only, Axis::Row),
-        (dashboard::ACTION_PAD, Position::First, Axis::Row),
-        (dashboard::ACTION_PAD, Position::Last, Axis::Row),
-        (dashboard::ACTION_PAD, Position::First, Axis::Column),
-        (dashboard::ACTION_PAD, Position::Last, Axis::Column),
+        (panels::ACTION_PAD, Position::Only, Axis::Row),
+        (panels::ACTION_PAD, Position::First, Axis::Row),
+        (panels::ACTION_PAD, Position::Last, Axis::Row),
+        (panels::ACTION_PAD, Position::First, Axis::Column),
+        (panels::ACTION_PAD, Position::Last, Axis::Column),
         (Part::READOUT, Position::Only, Axis::Row),
     ];
     for (part, position, axis) in cases {

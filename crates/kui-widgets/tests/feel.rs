@@ -24,11 +24,11 @@ use kui_core::node::NodeId;
 use kui_core::paint::CornerRadii;
 use kui_records::{Paint, QuadRec, QuadVariant, Record, RowIndex, flags};
 use kui_widgets::catalog::Shape;
-use kui_widgets::dashboard;
 use kui_widgets::feel::{
     CatalogLook, Corners, Curve, FINISHES, Fill, GradientAngle, Kernel, Layer, Layout, MOTIONS,
     PARTS, PartRow, Position, Press, STATES, Shade, StateLook, Sweep, Transition,
 };
+use kui_widgets::panels;
 use kui_widgets::theme::ALL;
 use kui_widgets::{
     Component, Elevation, Feel, Finish, Look, Part, Recipe, Root, State, Theme, Token, Tone, Ui,
@@ -151,7 +151,7 @@ const fn table(
     feel
 }
 
-/// How many parts the probes style: catalog 0's and the dashboard
+/// How many parts the probes style: catalog 0's and the panels
 /// catalog's.
 const PROBED_PARTS: usize = PARTS + 4;
 
@@ -166,8 +166,8 @@ static PROBED: [Part; PROBED_PARTS] = [
     Part::RAISED,
     Part::FLOAT,
     Part::ROW,
-    dashboard::HALF_ROW,
-    dashboard::CENTER_CELL,
+    panels::HALF_ROW,
+    panels::CENTER_CELL,
     Part::ROW_MARK,
     Part::TABLE_HEAD,
     Part::MICRO_KEY,
@@ -179,8 +179,8 @@ static PROBED: [Part; PROBED_PARTS] = [
     Part::STRIP,
     Part::STRIP_SEGMENT,
     Part::STRIP_KEY,
-    dashboard::ACTION_BAY,
-    dashboard::ACTION_PAD,
+    panels::ACTION_BAY,
+    panels::ACTION_PAD,
     Part::CHIP,
     Part::LED,
     Part::READOUT,
@@ -198,21 +198,20 @@ const fn probed_index(part: Part) -> usize {
     panic!("a part the probes style")
 }
 
-/// The probe feel with `row` for dashboard part `part`, its other
-/// dashboard rows kept: the look is leaked for the test's life.
-fn with_dashboard_row(name: &'static str, part: Part, row: PartRow) -> Feel {
-    let mut rows = kui_widgets::probe::DASHBOARD.rows().to_vec();
+/// The probe feel with `row` for panels part `part`, its other
+/// panels rows kept: the look is leaked for the test's life.
+fn with_panels_row(name: &'static str, part: Part, row: PartRow) -> Feel {
+    let mut rows = kui_widgets::probe::PANELS.rows().to_vec();
     rows[usize::from(part.id().local())] = Some(row);
     let rows: &'static [Option<PartRow>] = Box::leak(rows.into_boxed_slice());
-    let look: &'static CatalogLook =
-        Box::leak(Box::new(CatalogLook::new(&dashboard::CATALOG, rows)));
+    let look: &'static CatalogLook = Box::leak(Box::new(CatalogLook::new(&panels::CATALOG, rows)));
     kui_widgets::probe::FEEL.derive(name).with_catalog(look)
 }
 
-/// The probe feel's row for dashboard part `part`.
-fn probe_dashboard_row(part: Part) -> PartRow {
-    kui_widgets::probe::DASHBOARD.rows()[usize::from(part.id().local())]
-        .expect("the probe styles every dashboard part")
+/// The probe feel's row for panels part `part`.
+fn probe_panels_row(part: Part) -> PartRow {
+    kui_widgets::probe::PANELS.rows()[usize::from(part.id().local())]
+        .expect("the probe styles every panels part")
 }
 
 struct RingSpec {
@@ -269,7 +268,7 @@ const fn part_state_layers(
             },
             pad,
         ],
-        Shape::Box if part.is(dashboard::ACTION_PAD) => [
+        Shape::Box if part.is(panels::ACTION_PAD) => [
             Layer::Outer(shade(seed, st_f, token(tok_base, 0))),
             Layer::Face(if state % 2 == 1 {
                 Fill::Flat(token(tok_base, 1))
@@ -431,20 +430,20 @@ const fn probe_row(recipes: &'static [[Recipe; FINISHES]; PROBED_PARTS], part: P
     PartRow::of([&r[0], &r[1], &r[2], &r[3], &r[4]])
 }
 
-/// Probe recipes `recipes`' rows for the dashboard catalog, by local index.
-const fn probe_dashboard_rows(
+/// Probe recipes `recipes`' rows for the panels catalog, by local index.
+const fn probe_panels_rows(
     recipes: &'static [[Recipe; FINISHES]; PROBED_PARTS],
 ) -> [Option<PartRow>; 4] {
     [
-        Some(probe_row(recipes, dashboard::HALF_ROW)),
-        Some(probe_row(recipes, dashboard::CENTER_CELL)),
-        Some(probe_row(recipes, dashboard::ACTION_BAY)),
-        Some(probe_row(recipes, dashboard::ACTION_PAD)),
+        Some(probe_row(recipes, panels::HALF_ROW)),
+        Some(probe_row(recipes, panels::CENTER_CELL)),
+        Some(probe_row(recipes, panels::ACTION_BAY)),
+        Some(probe_row(recipes, panels::ACTION_PAD)),
     ]
 }
 
 /// A probe feel: a row of its own for every catalog-0 part, and `look`
-/// for the dashboard catalog's.
+/// for the panels catalog's.
 const fn build_probe_feel(
     name: &'static str,
     recipes: &'static [[Recipe; FINISHES]; PROBED_PARTS],
@@ -481,10 +480,9 @@ macro_rules! probe {
                 super::build_probe_layers($base, $seeds, $grow, $width, $seg_grow);
             static RECIPES: [[Recipe; FINISHES]; PROBED_PARTS] =
                 super::build_probe_recipes($base, $seeds, $clear, &LAYOUT, &LAYERS);
-            static DASHBOARD_ROWS: [Option<PartRow>; 4] = super::probe_dashboard_rows(&RECIPES);
-            static DASHBOARD: CatalogLook = CatalogLook::new(&dashboard::CATALOG, &DASHBOARD_ROWS);
-            pub static FEEL: Feel =
-                super::build_probe_feel(stringify!($feel), &RECIPES, &DASHBOARD);
+            static PANELS_ROWS: [Option<PartRow>; 4] = super::probe_panels_rows(&RECIPES);
+            static PANELS: CatalogLook = CatalogLook::new(&panels::CATALOG, &PANELS_ROWS);
+            pub static FEEL: Feel = super::build_probe_feel(stringify!($feel), &RECIPES, &PANELS);
             const _: () = assert!(FEEL.fits());
         }
     };
@@ -1657,7 +1655,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
         }
     };
 
-    // 1a. Loop over every part, the dashboard catalog's through a look:
+    // 1a. Loop over every part, the panels catalog's through a look:
     // cap fits, cap + 1 is refused.
     for &part in &PROBED {
         let cap = part.cap();
@@ -1680,10 +1678,10 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
         }
         let ok_static: &'static Recipe = Box::leak(Box::new(ok_recipe));
         let over_static: &'static Recipe = Box::leak(Box::new(over_recipe));
-        let (ok_feel, over_feel) = if part.id().catalog() == dashboard::CATALOG.id() {
+        let (ok_feel, over_feel) = if part.id().catalog() == panels::CATALOG.id() {
             (
-                with_dashboard_row("cap-ok", part, PartRow::all(ok_static)),
-                with_dashboard_row("cap-over", part, PartRow::all(over_static)),
+                with_panels_row("cap-ok", part, PartRow::all(ok_static)),
+                with_panels_row("cap-over", part, PartRow::all(over_static)),
             )
         } else {
             (
@@ -1791,13 +1789,13 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
     // 1d. Refusal rules on ActionPad and Readout.
     // (i) ActionPad whose Refused copies Blocked in Finish::Warning only.
     static PAD_WARN_SAME: Recipe = {
-        let mut r = *kui_widgets::probe::FEEL.recipe(dashboard::ACTION_PAD, Finish::Neutral);
+        let mut r = *kui_widgets::probe::FEEL.recipe(panels::ACTION_PAD, Finish::Neutral);
         r.states[State::Refused as usize] = r.states[State::Blocked as usize];
         r
     };
-    let mut pad_warn_same = probe_dashboard_row(dashboard::ACTION_PAD);
+    let mut pad_warn_same = probe_panels_row(panels::ACTION_PAD);
     pad_warn_same.recipes[Finish::Warning as usize] = &PAD_WARN_SAME;
-    assert!(!with_dashboard_row("pad-warn-same", dashboard::ACTION_PAD, pad_warn_same).fits());
+    assert!(!with_panels_row("pad-warn-same", panels::ACTION_PAD, pad_warn_same).fits());
 
     // (ii) Readout whose Refused differs in ink only.
     static READOUT_INK_ONLY: Recipe = {
@@ -1865,7 +1863,7 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
         },
     ];
     static PAD_EXTRA_SEAM: Recipe = {
-        let mut r = *kui_widgets::probe::FEEL.recipe(dashboard::ACTION_PAD, Finish::Neutral);
+        let mut r = *kui_widgets::probe::FEEL.recipe(panels::ACTION_PAD, Finish::Neutral);
         r.states[State::Refused as usize] = StateLook {
             layers: &PAD_EXTRA_SEAM_LAYERS,
             ..r.states[State::Blocked as usize]
@@ -1873,9 +1871,9 @@ fn fits_enforces_every_part_cap_ring_seam_and_refusal_rule() {
         r
     };
     assert!(
-        !with_dashboard_row(
+        !with_panels_row(
             "pad-extra-seam",
-            dashboard::ACTION_PAD,
+            panels::ACTION_PAD,
             PartRow::all(&PAD_EXTRA_SEAM)
         )
         .fits()
@@ -1963,7 +1961,7 @@ fn every_part_and_positioned_run_matches_probes_and_moves_every_field() {
             let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
             let height = (items.len() as f32 * (H + 4.0) + 16.0).ceil() as u32;
             unrooted.set_viewport(200, height.max(64), 1.0);
-            let themes = theme(feel).install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
+            let themes = theme(feel).install_with(&mut unrooted.lease(), &[&panels::CATALOG]);
             let look = themes.look();
             let mut phases = unrooted.root(themes.root(Batch(items.to_vec())));
             let mut delta = FrameDelta::new();
@@ -2255,7 +2253,7 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
                     ui.look(look, |ui| {
                         ui.sized(fixed).key(999).show(|ui| {
                             ui.add(PartTile {
-                                part: dashboard::ACTION_PAD,
+                                part: panels::ACTION_PAD,
                                 pos_state: Some(self.0),
                             });
                         });
@@ -2303,7 +2301,7 @@ fn incremental_equals_fresh_across_all_26_parts_and_position_cell() {
     let build = |t: Theme, scoped_feel: &'static Feel, pos: (Position, Axis)| {
         let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
         unrooted.set_viewport(120, 900, 1.0);
-        let themes = t.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
+        let themes = t.install_with(&mut unrooted.lease(), &[&panels::CATALOG]);
         let fid = themes.add_feel(&mut unrooted.lease(), scoped_feel);
         let scoped_look = themes.add_scope(&mut unrooted.lease(), Some(fid));
         let st = unrooted.lease().insert_state(|cx| PosModel {

@@ -13,7 +13,7 @@ use kui_core::input::{
     Text as InputText,
 };
 use kui_core::layout::{Cross, EdgeInsets, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, Config, Lease, MEASURE, PAINT, PLACE, PaintCx, Phases, Rd,
     StateId, TextConfig, lane,
@@ -1117,7 +1117,7 @@ impl Widget for PlantedLiteralControl {
     type Body = PlantedLiteralControlBody;
 
     fn spec(&self) -> MountSpec {
-        MountSpec::new(NodeKind::new(9)).segment(SegmentSpec {
+        MountSpec::new(NodeKind::of(CatalogId::TEST, 9)).segment(SegmentSpec {
             overlay: false,
             root: false,
         })

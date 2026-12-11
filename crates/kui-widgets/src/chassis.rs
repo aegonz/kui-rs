@@ -1307,9 +1307,9 @@ mod tests {
     use kui_records::{FrameDelta, QuadRec, QuadVariant};
 
     use crate::catalog::{Catalog, PartId, PartSpec, room};
-    use crate::dashboard;
     use crate::feel::{Curve, MOTIONS, PartDraw, paint_part, paint_part_styled};
     use crate::look::{Theme, WidgetInput, WidgetProps};
+    use crate::panels;
     use crate::probe;
     use crate::{Component, Ui, Widget};
 
@@ -1518,7 +1518,7 @@ mod tests {
         unrooted.set_viewport(120, 60, 1.0);
         let themes = theme.install_with(
             &mut unrooted.lease(),
-            &[&crate::dashboard::CATALOG, &ROWLESS_CATALOG],
+            &[&crate::panels::CATALOG, &ROWLESS_CATALOG],
         );
         let mut phases = unrooted.root(themes.root(One(part, checked)));
         let mut delta = FrameDelta::new();
@@ -1619,7 +1619,7 @@ mod tests {
             for (part, checked) in [
                 (Part::GROUP_SEGMENT, Some(false)),
                 (Part::STRIP_SEGMENT, Some(false)),
-                (dashboard::ACTION_PAD, Some(false)),
+                (panels::ACTION_PAD, Some(false)),
             ] {
                 let (focus_anims, focus_wants, focus_props, press_props, rel_props, quads) =
                     drive_part(feel, part, checked);

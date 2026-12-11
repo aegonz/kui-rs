@@ -11,7 +11,7 @@ pub(crate) mod status;
 
 // ---------------------------------------------------------------------------
 // Soft Rubber × Smoked recipes for the 19 MT-11b parts (MT-11c, RD:1012).
-// The half row, center cell, action bay and action pads are in `dashboard.rs`.
+// The half row, center cell, action bay and action pads are in `panels.rs`.
 //
 // Source of values: the design prototype
 // (sha256 `f765fbe4735e00882c305cf4d208fbd9e19b06601d56b34515205285d246bd45`,

@@ -25,11 +25,11 @@ use kui_records::{
     DeltaCapacity, FrameDelta, GlyphKeyBits, GlyphRec, Paint32, QuadRec, Record, SlotRef,
 };
 use kui_text::{DeclaredStyles, FontLibrary, GlyphKey, StyleId, TextStyle};
-use kui_widgets::dashboard;
 use kui_widgets::feel::{
     CatalogLook, Corners, Fill, GradientAngle, Layer, MOTIONS, PartRow, Press, Recipe, StateLook,
     Transition,
 };
+use kui_widgets::panels;
 use kui_widgets::{
     ActionBay, ActionBayState, ActionPad, Button, ButtonBody, Component, Feel, Finish, Hint, Hold,
     HoldOrigin, HoldRecognizer, HoldStep, Holds, InlineText, Part, Position, State, Theme, Toggle,
@@ -163,7 +163,7 @@ const fn flat_pad_recipe(
     staged_tok: Token,
     ink_tok: Token,
 ) -> Recipe {
-    let base = *kui_widgets::probe::FEEL.recipe(dashboard::ACTION_PAD, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(panels::ACTION_PAD, Finish::Neutral);
     let mut states = base.states;
     states[State::Idle as usize] = StateLook {
         border: Token::Clear,
@@ -275,32 +275,32 @@ static KEY_A: Recipe = {
     Recipe { states, ..base }
 };
 
-/// The probe's dashboard rows with `pad` for the action pad.
+/// The probe's panels rows with `pad` for the action pad.
 const fn with_pad_row(pad: PartRow) -> [Option<PartRow>; 4] {
-    let probe = kui_widgets::probe::DASHBOARD.rows();
+    let probe = kui_widgets::probe::PANELS.rows();
     let mut rows = [probe[0], probe[1], probe[2], probe[3]];
-    rows[dashboard::ACTION_PAD.id().local() as usize] = Some(pad);
+    rows[panels::ACTION_PAD.id().local() as usize] = Some(pad);
     rows
 }
 
-static DASHBOARD_A_ROWS: [Option<PartRow>; 4] = with_pad_row(PartRow::of([
+static PANELS_A_ROWS: [Option<PartRow>; 4] = with_pad_row(PartRow::of([
     &PAD_A_NEUTRAL,
     &PAD_A_NEUTRAL,
     &PAD_A_POS,
     &PAD_A_NEG,
     &PAD_A_NEUTRAL,
 ]));
-static DASHBOARD_A: CatalogLook = CatalogLook::new(&dashboard::CATALOG, &DASHBOARD_A_ROWS);
+static PANELS_A: CatalogLook = CatalogLook::new(&panels::CATALOG, &PANELS_A_ROWS);
 
 static PROBE_FEEL_A: Feel = kui_widgets::probe::FEEL
     .derive("action-probe-a")
     .part(Part::KEY, &KEY_A)
-    .with_catalog(&DASHBOARD_A);
+    .with_catalog(&PANELS_A);
 
 /// Probe feel B: gradient faces, radius 13, seam 2 pt, distinct Selected/Blocked/Refused
 /// (fills cap 5 in Refused so hold-on-refused proves exact cap + 1 + ring reserve fit!).
 static PAD_B_POS: Recipe = {
-    let base = *kui_widgets::probe::FEEL.recipe(dashboard::ACTION_PAD, Finish::Neutral);
+    let base = *kui_widgets::probe::FEEL.recipe(panels::ACTION_PAD, Finish::Neutral);
     let mut states = base.states;
     states[State::Idle as usize] = StateLook {
         border: Token::Clear,
@@ -438,15 +438,15 @@ static PAD_B_NEG: Recipe = {
     Recipe { states, ..base }
 };
 
-static DASHBOARD_B_ROWS: [Option<PartRow>; 4] = with_pad_row(PartRow::of([
+static PANELS_B_ROWS: [Option<PartRow>; 4] = with_pad_row(PartRow::of([
     &PAD_B_POS, &PAD_B_POS, &PAD_B_POS, &PAD_B_NEG, &PAD_B_POS,
 ]));
-static DASHBOARD_B: CatalogLook = CatalogLook::new(&dashboard::CATALOG, &DASHBOARD_B_ROWS);
+static PANELS_B: CatalogLook = CatalogLook::new(&panels::CATALOG, &PANELS_B_ROWS);
 
 static PROBE_FEEL_B: Feel = kui_widgets::probe::FEEL
     .derive("action-probe-b")
     .part(Part::KEY, &KEY_A)
-    .with_catalog(&DASHBOARD_B);
+    .with_catalog(&PANELS_B);
 
 const _: () = assert!(PROBE_FEEL_A.fits(), "PROBE_FEEL_A fits part caps");
 const _: () = assert!(PROBE_FEEL_B.fits(), "PROBE_FEEL_B fits part caps");
@@ -594,10 +594,10 @@ fn find_nodes_by_kind(phases: &Phases, kind_raw: u16) -> Vec<NodeId> {
     out
 }
 
-// The action pad family's kinds: the dashboard catalog's locals from 0x80.
-const KIND_ACTION_BAY: u16 = NodeKind::of(CatalogId::DASHBOARD, 0x80).get();
-const KIND_ACTION_PAD: u16 = NodeKind::of(CatalogId::DASHBOARD, 0x81).get();
-const KIND_ACTION_PAD_HINT: u16 = NodeKind::of(CatalogId::DASHBOARD, 0x82).get();
+// The action pad family's kinds: the panels catalog's locals 0-2.
+const KIND_ACTION_BAY: u16 = NodeKind::of(CatalogId::PANELS, 0).get();
+const KIND_ACTION_PAD: u16 = NodeKind::of(CatalogId::PANELS, 1).get();
+const KIND_ACTION_PAD_HINT: u16 = NodeKind::of(CatalogId::PANELS, 2).get();
 
 // ---------------------------------------------------------------------------
 // Test 1: Button.staged/.blocked/.keys(false) & Toggle.blocked (0 B/M/P)
@@ -667,7 +667,7 @@ fn button_staged_and_blocked_toggle_blocked_zero_bmp_and_blocked_press_reaches_h
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(320, 240, 1.0);
-    let themes = THEME_A.install_with(&mut unrooted.lease(), &[&kui_widgets::dashboard::CATALOG]);
+    let themes = THEME_A.install_with(&mut unrooted.lease(), &[&kui_widgets::panels::CATALOG]);
     let st = unrooted.lease().insert_state(|cx| ControlState {
         btn_staged: cx.local(false),
         btn_blocked: cx.local(false),
@@ -942,7 +942,7 @@ fn setup_form(
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(width, height, 1.0);
-    let themes = theme.install_with(&mut unrooted.lease(), &[&kui_widgets::dashboard::CATALOG]);
+    let themes = theme.install_with(&mut unrooted.lease(), &[&kui_widgets::panels::CATALOG]);
     let st = unrooted.lease().insert_state(|cx| Form {
         bay: ActionBayState::new(cx),
         holds: Holds::new(cx, 2),
@@ -1200,7 +1200,7 @@ fn hold_progress_runs_over_fake_time_under_reduce_motion_and_fires_once() {
         let idle_count = segment_quads(&delta, plus).len();
         let pad_w = bounds_of(&phases, plus)[2];
         let seam_w = PROBE_FEEL_A
-            .recipe(dashboard::ACTION_PAD, Finish::Positive)
+            .recipe(panels::ACTION_PAD, Finish::Positive)
             .seam_w;
         let shrunk_w = pad_w - seam_w;
 
@@ -1287,7 +1287,7 @@ fn hold_progress_runs_over_fake_time_under_reduce_motion_and_fires_once() {
         let fill_mid = qmid.last().expect("hold fill");
         let shrunk_w = bounds_of(&phases, plus)[2]
             - PROBE_FEEL_A
-                .recipe(dashboard::ACTION_PAD, Finish::Positive)
+                .recipe(panels::ACTION_PAD, Finish::Positive)
                 .seam_w;
         assert!((fill_mid.rect[2] - shrunk_w * 0.5).abs() < 0.05);
         assert_eq!(read_state(&mut phases, st, |s, l| *s.plus_fires.get(l)), 0);
@@ -1362,7 +1362,7 @@ fn key_hold_progress_on_button_runs_under_reduce_motion_and_fires_once() {
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(200, 80, 1.0);
-    let themes = THEME_A.install_with(&mut unrooted.lease(), &[&kui_widgets::dashboard::CATALOG]);
+    let themes = THEME_A.install_with(&mut unrooted.lease(), &[&kui_widgets::panels::CATALOG]);
     let st = unrooted.lease().insert_state(|cx| HoldBtnState {
         holds: Holds::new(cx, 1),
         fires: cx.local(0),
@@ -1450,7 +1450,7 @@ fn disabling_button_mid_hold_drops_its_fill_and_clears_its_hold_cell() {
     };
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(200, 80, 1.0);
-    let themes = THEME_A.install_with(&mut unrooted.lease(), &[&kui_widgets::dashboard::CATALOG]);
+    let themes = THEME_A.install_with(&mut unrooted.lease(), &[&kui_widgets::panels::CATALOG]);
     let st = unrooted.lease().insert_state(|cx| DisBtnState {
         holds: Holds::new(cx, 1),
         enabled: cx.local(true),
@@ -1734,7 +1734,7 @@ fn hold_fill_keeps_square_trailing_corners_leaves_seam_visible_and_fits_reserve(
     let pad_w = bounds_of(&phases, plus)[2];
     let pad_h = bounds_of(&phases, plus)[3];
     let seam_w = PROBE_FEEL_B
-        .recipe(dashboard::ACTION_PAD, Finish::Positive)
+        .recipe(panels::ACTION_PAD, Finish::Positive)
         .seam_w;
     assert_eq!(seam_w, 2.0);
 

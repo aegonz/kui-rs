@@ -2,9 +2,9 @@
 //! state ([`Hold`], [`Holds`], [`HoldRecognizer`]), and refusal/staging helpers.
 //!
 //! [`ActionBay`] renders a raised bay cushion
-//! ([`dashboard::ACTION_BAY`](crate::dashboard::ACTION_BAY)) holding one or
+//! ([`panels::ACTION_BAY`](crate::panels::ACTION_BAY)) holding one or
 //! more equal-width [`ActionPad`] controls
-//! ([`dashboard::ACTION_PAD`](crate::dashboard::ACTION_PAD), positioned with
+//! ([`panels::ACTION_PAD`](crate::panels::ACTION_PAD), positioned with
 //! [`Corners::run`](crate::feel::Corners::run) and trailing [`Layer::Seam`](crate::feel::Layer::Seam),
 //! and flush [`Part::SEGMENT_RING`] focus rings):
 //!
@@ -58,7 +58,6 @@ use kui_text::StyleId;
 use crate::button::Interaction;
 use crate::chassis::{self, ChassisMotion};
 use crate::control::{chrome_px, control_cursor, press_dy};
-use crate::dashboard;
 use crate::feel::{
     Finish, Layout, Part, PartDraw, Position, Recipe, State, paint_part, paint_part_styled,
 };
@@ -66,6 +65,7 @@ use crate::fx::{EffectSet, FxOverride};
 use crate::kinds;
 use crate::label::{LabelCell, LabelLens, LabelSlot, LabelSource, LabelValue};
 use crate::look::{Look, Mute, Themed, WidgetInput, WidgetProps};
+use crate::panels;
 use crate::segmented::{BoolSource, HINT_GAP, Hint, InlineList, zeros_num};
 use crate::text::Text;
 use crate::theme::Token;
@@ -296,8 +296,8 @@ pub struct PadExtents {
 
 /// Action pad descriptor added to an [`ActionBay`] via [`ActionBay::pad`].
 ///
-/// Its parts are the dashboard catalog's: register
-/// [`dashboard::CATALOG`](crate::dashboard::CATALOG) with the window
+/// Its parts are the panels catalog's: register
+/// [`panels::CATALOG`](crate::panels::CATALOG) with the window
 /// (`kui::App::catalog`, or [`crate::Theme::install_with`]).
 ///
 /// Defaults to `.keys(false)` (`Enter` and `Space` ignored when focused, while
@@ -774,11 +774,11 @@ where
     ///
     /// # Panics
     ///
-    /// When any recipe in `set` violates the `WFX1` budgets for [`dashboard::ACTION_PAD`](crate::dashboard::ACTION_PAD).
+    /// When any recipe in `set` violates the `WFX1` budgets for [`panels::ACTION_PAD`](crate::panels::ACTION_PAD).
     #[must_use]
     pub const fn fx(mut self, set: &'static EffectSet) -> Self {
         assert!(
-            set.fits_part(dashboard::ACTION_PAD),
+            set.fits_part(panels::ACTION_PAD),
             "a per-instance ActionPad EffectSet violates the WFX1 budgets"
         );
         self.fx = FxOverride::Replace(set);
@@ -790,11 +790,11 @@ where
     ///
     /// # Panics
     ///
-    /// When any recipe in `set` violates the `WFX1` budgets for [`dashboard::ACTION_PAD`](crate::dashboard::ACTION_PAD).
+    /// When any recipe in `set` violates the `WFX1` budgets for [`panels::ACTION_PAD`](crate::panels::ACTION_PAD).
     #[must_use]
     pub const fn fx_also(mut self, set: &'static EffectSet) -> Self {
         assert!(
-            set.fits_part(dashboard::ACTION_PAD),
+            set.fits_part(panels::ACTION_PAD),
             "a per-instance ActionPad EffectSet violates the WFX1 budgets"
         );
         self.fx = FxOverride::Overlay(set);
@@ -1026,13 +1026,13 @@ where
 }
 
 /// Action bay container
-/// ([`dashboard::ACTION_BAY`](crate::dashboard::ACTION_BAY)) arranging
+/// ([`panels::ACTION_BAY`](crate::panels::ACTION_BAY)) arranging
 /// equal-width [`ActionPad`]s.
 ///
 /// Lays out pads in a contiguous horizontal row at normal widths, stacking
 /// vertically into [`Axis::Column`] at narrow widths and re-masking every pad's
 /// corners and seam via [`ActionBayState`]. Register
-/// [`dashboard::CATALOG`](crate::dashboard::CATALOG) with the window first,
+/// [`panels::CATALOG`](crate::panels::CATALOG) with the window first,
 /// as for [`ActionPad`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionBay<St = StateId<ActionBayState>, Pads = ()> {
@@ -1100,12 +1100,12 @@ impl<St: ActionBayStore, Pads: PadList> Widget for ActionBay<St, Pads> {
     type Body = ActionBayBody<St, Pads>;
 
     fn spec(&self) -> MountSpec {
-        let ch = dashboard::ACTION_BAY.chassis();
+        let ch = panels::ACTION_BAY.chassis();
         MountSpec {
             flags: NodeFlags::NONE,
             reserve: ch.reserve,
             rows: ch.rows,
-            ..MountSpec::new(kinds::dashboard::ACTION_BAY).segment(ch.segment)
+            ..MountSpec::new(kinds::panels::ACTION_BAY).segment(ch.segment)
         }
     }
 
@@ -1156,8 +1156,8 @@ impl<St: ActionBayStore, Pads: PadList> Body for ActionBayBody<St, Pads> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let bay = rd.widget::<ActionBay<St, Pads>>();
         let look = bay.look;
-        let bay_layout = look.layout(rd, dashboard::ACTION_BAY);
-        let pad_layout = look.layout(rd, dashboard::ACTION_PAD);
+        let bay_layout = look.layout(rd, panels::ACTION_BAY);
+        let pad_layout = look.layout(rd, panels::ACTION_PAD);
         let n = self.pad_count;
         let c = cx.constraints();
         let scale = cx.scale();
@@ -1244,7 +1244,7 @@ impl<St: ActionBayStore, Pads: PadList> Body for ActionBayBody<St, Pads> {
         if n == 0 {
             return;
         }
-        let bay_layout = bay.look.layout(rd, dashboard::ACTION_BAY);
+        let bay_layout = bay.look.layout(rd, panels::ACTION_BAY);
         let insets = bay_layout.insets;
         let scale = cx.scale();
         let bay_size = cx.size();
@@ -1304,7 +1304,7 @@ impl<St: ActionBayStore, Pads: PadList> Body for ActionBayBody<St, Pads> {
         }
         let bay = rd.widget::<ActionBay<St, Pads>>();
         let look = bay.look;
-        let recipe = look.recipe(rd, dashboard::ACTION_BAY, Finish::Neutral);
+        let recipe = look.recipe(rd, panels::ACTION_BAY, Finish::Neutral);
         let _ = paint_part(
             cx,
             look,
@@ -1336,10 +1336,10 @@ where
     type Body = ActionPadBody<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>;
 
     fn spec(&self) -> MountSpec {
-        let ch = dashboard::ACTION_PAD.chassis();
+        let ch = panels::ACTION_PAD.chassis();
         // Reserve +1 extra quad unconditionally for hold progress fill so a
         // hold on a blocked or refused pad stays strictly inside reserve
-        // (`dashboard::ACTION_PAD.cap() + SEGMENT_RING + 1`, MT-D6 §5).
+        // (`panels::ACTION_PAD.cap() + SEGMENT_RING + 1`, MT-D6 §5).
         let mut reserve = ch.with_extra_quads(1);
         if let Some((ref text, _)) = self.pad.line1 {
             let max_len = match self.pad.short {
@@ -1370,7 +1370,7 @@ where
             flags,
             reserve,
             rows: ch.rows,
-            ..MountSpec::new(kinds::dashboard::ACTION_PAD).segment(ch.segment)
+            ..MountSpec::new(kinds::panels::ACTION_PAD).segment(ch.segment)
         }
     }
 
@@ -1573,7 +1573,7 @@ impl<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt>
         // The room comes from the look, as Measure reads it: a stand-in
         // recipe (an unregistered catalog's, or a sealed feel's without the
         // catalog's look) carries another part's room.
-        let insets = look.layout(rd, dashboard::ACTION_PAD).insets;
+        let insets = look.layout(rd, panels::ACTION_PAD).insets;
         let inner_w = (size.width - insets.left - insets.right).max(0.0);
         let inner_h = (size.height - insets.top - insets.bottom).max(0.0);
         let center_x = insets.left + 0.5 * inner_w;
@@ -1644,7 +1644,7 @@ impl<St, L2, Stg, Blk, Hld: HoldSpec, Ref, Act, Hnt>
         let feel = look.props_feel(rd, cx);
         if self.motion.note_feel(look, feel) || pad.fx.is_override() {
             let target =
-                chassis::ControlTarget::new(look, dashboard::ACTION_PAD, pad.finish, pad.enabled);
+                chassis::ControlTarget::new(look, panels::ACTION_PAD, pad.finish, pad.enabled);
             let state = self.interaction.state(pad.enabled);
             let focused = self.interaction.ring(pad.enabled);
             self.motion
@@ -1693,7 +1693,7 @@ where
         let node = rd.widget::<ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
         let look = node.look;
         self.motion.note_look(look);
-        let layout = look.layout(rd, dashboard::ACTION_PAD);
+        let layout = look.layout(rd, panels::ACTION_PAD);
         let size = cx.constraints().constrain(layout.min);
 
         let l1_h = match node.pad.line1 {
@@ -1732,7 +1732,7 @@ where
             return;
         }
         let node = rd.widget::<ActionPadNode<St, L2, Stg, Blk, Hld, Ref, Act, Hnt>>();
-        let layout = node.look.layout(rd, dashboard::ACTION_PAD);
+        let layout = node.look.layout(rd, panels::ACTION_PAD);
         let insets = layout.insets;
         let size = cx.size();
         let scale = cx.scale();
@@ -1790,9 +1790,9 @@ where
         let look = node.look;
         let pad = &node.pad;
         let slot = node.store.read_slot(rd, node.index);
-        let recipe = look.recipe(rd, dashboard::ACTION_PAD, pad.finish);
+        let recipe = look.recipe(rd, panels::ACTION_PAD, pad.finish);
         let ring = if self.interaction.ring(pad.enabled) {
-            dashboard::ACTION_PAD
+            panels::ACTION_PAD
                 .ring()
                 .map(|r| look.recipe(rd, r, pad.finish))
         } else {
@@ -1904,7 +1904,7 @@ where
             &mut self.motion,
             event,
             chassis::ReactSpec {
-                target: chassis::ControlTarget::new(look, dashboard::ACTION_PAD, finish, enabled),
+                target: chassis::ControlTarget::new(look, panels::ACTION_PAD, finish, enabled),
                 pinned: None,
                 checked: None,
                 fx,
@@ -1948,7 +1948,7 @@ impl<Source: LabelSource, Dis: BoolSource, Stg: StagedSource> Widget
             flags,
             reserve: ch.reserve.glyph_run(self.hint.reserve_glyphs),
             rows: ch.rows,
-            ..MountSpec::new(kinds::dashboard::ACTION_PAD_HINT).segment(ch.segment)
+            ..MountSpec::new(kinds::panels::ACTION_PAD_HINT).segment(ch.segment)
         }
     }
 

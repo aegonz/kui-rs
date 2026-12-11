@@ -1,14 +1,14 @@
-//! Soft Rubber's recipes for the dashboard's dense-panel parts: the half row,
+//! Soft Rubber's recipes for the dense-panel parts: the half row,
 //! the center cell, the action bay and the action pads.
-//! They are the dashboard catalog's parts ([`kui_widgets::dashboard::CATALOG`]):
-//! [`DASHBOARD`] is Soft Rubber's look of that catalog.
+//! They are the panels catalog's parts ([`kui_widgets::panels::CATALOG`]):
+//! [`PANELS`] is Soft Rubber's look of that catalog.
 
 use kui_widgets::Token;
-use kui_widgets::dashboard::CATALOG;
 use kui_widgets::feel::{
     CatalogLook, Corners, Fill, GradientAngle, Layer, Layout, MOTIONS, PartRow, Press, Recipe,
     Shade, StateLook, Transition,
 };
+use kui_widgets::panels::CATALOG;
 
 use crate::kernel::KEY_LAYOUT;
 use crate::widgets::rows::{ROW_DIM, ROW_IDLE};
@@ -17,7 +17,7 @@ use crate::widgets::{
     PAD_PAL_NEUTRAL, SMOKED_NEG, SMOKED_POS, SMOKED_WARN, SmokedPalette, plain_part,
 };
 
-/// Two-sided table half-row channel (`dashboard::HALF_ROW`, prototype `:1997-2021`,
+/// Two-sided table half-row channel (`panels::HALF_ROW`, prototype `:1997-2021`,
 /// soft-rubber §5): radius 6; hover gradient with top `KeyLift` / bottom
 /// `Hairline` lines; pressed sunken `(0, 2, σ3)` + bottom `KeyLift`; selected
 /// sunken channel ending in `AccentPressLo` with side `(2, 0, σ2.5)` and 3 pt
@@ -84,7 +84,7 @@ const CENTER_IDLE: StateLook = StateLook {
     layers: &[Layer::Face(Fill::Flat(Token::RowAlt))],
 };
 
-/// Selected centre cell of a two-sided row (`dashboard::CENTER_CELL`, prototype `:2032-2037`,
+/// Selected centre cell of a two-sided row (`panels::CENTER_CELL`, prototype `:2032-2037`,
 /// soft-rubber §5): sunken 180° `PressHi -> PressLo` with `(0, 2, σ3)` inset
 /// and bottom `KeyLift` line, Persimmon `Accent` numeral.
 pub(crate) static RUBBER_CENTER_CELL: Recipe = Recipe {
@@ -117,7 +117,7 @@ pub(crate) static RUBBER_CENTER_CELL: Recipe = Recipe {
     motion: [Transition::INSTANT; MOTIONS],
 };
 
-/// Action bay cushion (`dashboard::ACTION_BAY`, prototype `:1523-1528`, soft-rubber
+/// Action bay cushion (`panels::ACTION_BAY`, prototype `:1523-1528`, soft-rubber
 /// §2 :68): radius 14, drop `(5, 6, σ7)`, lift `(-3.5, -3.5, σ4.5)`, inner
 /// `(1.5, 1.5, σ1.5, KeyLift)`.
 pub(crate) static RUBBER_ACTION_BAY: Recipe = plain_part(
@@ -221,7 +221,7 @@ static PAD_WARN_LAYERS: SmokedSegLayers = smoked_seg_layers(
     Shade::new(-3.0, -3.0, 4.0, Token::WarningSheen),
 );
 
-/// Action pads (`dashboard::ACTION_PAD`, prototype `:1529-1552`, `:2150-2161`,
+/// Action pads (`panels::ACTION_PAD`, prototype `:1529-1552`, `:2150-2161`,
 /// soft-rubber §2 :77-80, MT-D6 §4, §8): radius 13, `seam_w: 1.0`, face-only
 /// hover, key-depth pressed/staged `(5, 6, σ6.5)` + `(-3, -3, σ4)`, solid
 /// recessed interlock when blocked, and interlock + 2 pt flush `Danger` ring
@@ -231,9 +231,9 @@ pub(crate) static RUBBER_ACTION_PAD_POS: Recipe = pad_recipe(SMOKED_POS, &PAD_PO
 pub(crate) static RUBBER_ACTION_PAD_NEG: Recipe = pad_recipe(SMOKED_NEG, &PAD_NEG_LAYERS);
 pub(crate) static RUBBER_ACTION_PAD_WARN: Recipe = pad_recipe(SMOKED_WARN, &PAD_WARN_LAYERS);
 
-/// Soft Rubber's rows for the dashboard catalog, by local index: the half row, the
+/// Soft Rubber's rows for the panels catalog, by local index: the half row, the
 /// center cell, the action bay and the action pad.
-static DASHBOARD_ROWS: [Option<PartRow>; 4] = [
+static PANELS_ROWS: [Option<PartRow>; 4] = [
     Some(PartRow::all(&RUBBER_HALF_ROW)),
     Some(PartRow::all(&RUBBER_CENTER_CELL)),
     Some(PartRow::all(&RUBBER_ACTION_BAY)),
@@ -246,7 +246,7 @@ static DASHBOARD_ROWS: [Option<PartRow>; 4] = [
     ])),
 ];
 
-/// Soft Rubber's look of the dashboard catalog ([`kui_widgets::dashboard::CATALOG`]),
+/// Soft Rubber's look of the panels catalog ([`kui_widgets::panels::CATALOG`]),
 /// which [`crate::RUBBER`] holds. An app that registers the catalog draws its
 /// parts in it.
-pub static DASHBOARD: CatalogLook = CatalogLook::new(&CATALOG, &DASHBOARD_ROWS);
+pub static PANELS: CatalogLook = CatalogLook::new(&CATALOG, &PANELS_ROWS);

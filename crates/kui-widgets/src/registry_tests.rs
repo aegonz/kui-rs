@@ -19,7 +19,6 @@ use kui_core::visits::Visits;
 use kui_records::FrameDelta;
 
 use crate::catalog::{Catalog, PartId, PartSpec, Shape, room};
-use crate::dashboard;
 use crate::feel::{
     CatalogLook, Corners, EMPTY, FINISHES, Feel, Finish, Kernel, Layout, Part, PartRow, Recipe,
 };
@@ -27,6 +26,7 @@ use crate::fx::{Ambient, AmbientKind, Anchor, Blend, EffectSet, Emitter, Sprite,
 use crate::look::{
     Look, RELEASE_UNREGISTERED, Theme, UNREGISTERED_HERE, WidgetProps, unregistered_reads,
 };
+use crate::panels;
 use crate::probe;
 use crate::themes::Themes;
 use crate::{Component, Lay, Ui, Widget};
@@ -355,7 +355,7 @@ fn unique_feel() -> &'static Feel {
     for &part in Part::ALL {
         feel = feel.row(part, row(part));
     }
-    for catalog in [&dashboard::CATALOG, &APP] {
+    for catalog in [&panels::CATALOG, &APP] {
         let rows: Vec<Option<PartRow>> = catalog
             .parts()
             .iter()
@@ -497,7 +497,7 @@ fn feel_switch_repaints_declared_part_only() {
 #[test]
 fn catalog_slices_exact() {
     let feel = unique_feel();
-    let catalogs: [&'static Catalog; 2] = [&dashboard::CATALOG, &APP];
+    let catalogs: [&'static Catalog; 2] = [&panels::CATALOG, &APP];
     let parts = every_part(&catalogs);
     let _w = Window::new(feel, &catalogs, Board::of(&parts));
     let seen = seen();
@@ -581,7 +581,7 @@ fn a_covering_feel_installs() {
 #[test]
 fn sealed_equals_scope() {
     let feel = unique_feel();
-    let catalogs: [&'static Catalog; 2] = [&dashboard::CATALOG, &APP];
+    let catalogs: [&'static Catalog; 2] = [&panels::CATALOG, &APP];
     let parts = every_part(&catalogs);
     let _scoped = Window::new(feel, &catalogs, Board::of(&parts));
     let scoped = seen();
