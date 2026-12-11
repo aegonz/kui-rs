@@ -1041,25 +1041,15 @@ impl Layering {
                     self.confirm_keep();
                 }
                 self.touched.clear();
-                // Children before their parents: a child is cut after its
-                // parent.
-                for g in (0..self.groups.len()).rev() {
-                    if self.cutting && bit(&self.keep, g) {
-                        if bit(&self.work, g) {
-                            self.work[g / 64] &= !(1 << (g % 64));
-                            report.groups += 1;
-                            self.layer_kept(g, painter, runs, &mut report);
-                        } else {
-                            debug_assert!(
-                                self.kept_holds(g, painter, runs),
-                                "kept group {g} differs from its entries"
-                            );
-                            report.kept += 1;
-                        }
-                        continue;
+                if self.cutting {
+                    self.layer_cut(painter, runs, &mut report);
+                } else {
+                    // Children before their parents: a child is cut after
+                    // its parent.
+                    for g in (0..self.groups.len()).rev() {
+                        report.groups += 1;
+                        self.layer_group(g, painter, runs, full, structure, &mut report);
                     }
-                    report.groups += 1;
-                    self.layer_group(g, painter, runs, full, structure, &mut report);
                 }
                 self.cutting = false;
                 debug_assert!(self.work.iter().all(|&bits| bits == 0), "work left");
@@ -1100,6 +1090,35 @@ impl Layering {
         }
     }
 
+    /// The groups of a cut that keeps groups whole (F-764 A2), children
+    /// before their parents: a kept group is skipped, or visited as
+    /// [`Self::layer_kept`] when a child seeded it; every other group is
+    /// layered on the structural path. Its own function, not inlined, so the
+    /// loop that layers every group whole holds no test of the cut's: with
+    /// the cut's branch in that loop, `render/list_2k_resize`, whose frames
+    /// run it, retired 0.75 % more instructions than before A2.
+    #[inline(never)]
+    fn layer_cut(&mut self, painter: &[PRun], runs: &mut [RunInfo], report: &mut LayerReport) {
+        for g in (0..self.groups.len()).rev() {
+            if bit(&self.keep, g) {
+                if bit(&self.work, g) {
+                    self.work[g / 64] &= !(1 << (g % 64));
+                    report.groups += 1;
+                    self.layer_kept(g, painter, runs, report);
+                } else {
+                    debug_assert!(
+                        self.kept_holds(g, painter, runs),
+                        "kept group {g} differs from its entries"
+                    );
+                    report.kept += 1;
+                }
+                continue;
+            }
+            report.groups += 1;
+            self.layer_group(g, painter, runs, false, true, report);
+        }
+    }
+
     /// Kept group `g`, not visited, holds what a fresh build would (a debug
     /// check, F-764 A2's council): each leaf of its tree is its entry's
     /// footprint (a run's cached one, a child's after its close), and each
@@ -1126,9 +1145,6 @@ impl Layering {
     /// in an incremental update, its tree, offsets and profile the last
     /// cut's, its seeds the children whose entry changed; then its
     /// per-group state is cleared, as the cut's absolute pass does not.
-    /// Not inlined: the loop it is called from is also the whole-layering
-    /// path's, whose code a frame like `render/list_2k_resize` measures.
-    #[inline(never)]
     fn layer_kept(
         &mut self,
         g: usize,
