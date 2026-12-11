@@ -235,6 +235,24 @@ fn plist_value(plist: &Path, key: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+/// Signed ad hoc, with the bundle's id; the strict check passes.
+fn signed_ad_hoc_with_the_id(app: &Path) {
+    let verify = tool(
+        "/usr/bin/codesign",
+        &["--verify", "--strict", "--verbose=2"],
+        app,
+    );
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let details = tool("/usr/bin/codesign", &["-dv"], app);
+    let details = String::from_utf8_lossy(&details.stderr);
+    assert!(details.contains("Signature=adhoc"), "{details}");
+    assert!(details.contains(&format!("Identifier={ID}")), "{details}");
+}
+
 #[test]
 fn a_headless_crate_bundles_signs_and_checks() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kui-bundle-e2e");
@@ -325,21 +343,7 @@ fn a_headless_crate_bundles_signs_and_checks() {
         fs::read_to_string(&plist).unwrap()
     );
 
-    // Signed ad hoc, with the bundle's id; the strict check passes.
-    let verify = tool(
-        "/usr/bin/codesign",
-        &["--verify", "--strict", "--verbose=2"],
-        &app,
-    );
-    assert!(
-        verify.status.success(),
-        "{}",
-        String::from_utf8_lossy(&verify.stderr)
-    );
-    let details = tool("/usr/bin/codesign", &["-dv"], &app);
-    let details = String::from_utf8_lossy(&details.stderr);
-    assert!(details.contains("Signature=adhoc"), "{details}");
-    assert!(details.contains(&format!("Identifier={ID}")), "{details}");
+    signed_ad_hoc_with_the_id(&app);
 
     // A second run starts from nothing: a stale file is gone. Nothing
     // changed, so it signs to the same CDHash (ad hoc signing hashes the
