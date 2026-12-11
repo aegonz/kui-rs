@@ -31,6 +31,10 @@ counters = []
 # `Fixed`, the exact decimal, re-exported from `numeric`: std only, so the
 # graph gains no package but kui-locale.
 kui-locale.workspace = true
+# The row table's lock, which a blocked UI end lends its priority on Apple
+# targets: no dependency of its own, so the graph gains no package but
+# kui-sync.
+kui-sync.workspace = true
 # Node-scoped rows are `PropId`s, record reserves are sized by kind, and
 # paint records into kui-records' record kinds.
 kui-records.workspace = true
