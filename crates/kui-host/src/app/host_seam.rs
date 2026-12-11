@@ -1712,12 +1712,12 @@ mod seam_tests {
     }
 
     /// A job that runs a nested loop, in which the source's callback runs
-    /// again, gets one nested callback per signal: it sets `again` (and
-    /// would make a worker thread a frame-path request owed, none here),
-    /// runs no job and never signals; the outer pass then runs what the
-    /// nested callback was for, after the job, in order. A request queued behind the
-    /// running job (the process queue, still being popped) owes no wake at
-    /// all: the outer pass reaches it.
+    /// again, gets one nested callback per signal: it sets `again` (it
+    /// would also wake a worker's owed frame-path request; none here), runs
+    /// no job and never signals; the outer pass then runs what the nested
+    /// callback was for, after the job, in order. A request queued behind
+    /// the running job (the process queue, still being popped) owes no wake
+    /// at all: the outer pass reaches it.
     #[test]
     fn a_nested_callback_sets_again_and_never_signals() {
         let log = Log::default();

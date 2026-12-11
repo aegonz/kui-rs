@@ -312,8 +312,9 @@ impl<T> Drop for BoundedEventReceiver<T> {
     /// that never comes. The events are dropped after the lock is released:
     /// an event's drop runs code this queue does not control, such as
     /// waking the caller that awaits its reply. The queue's `left` sees
-    /// them first. Every event a send admitted is among them or was
-    /// received; every later send is refused as closed.
+    /// them first. Every app event a send admitted (none is coalesced or
+    /// evicted) is among them or was received; every later send is
+    /// refused as closed.
     fn drop(&mut self) {
         let queued = {
             let mut queue = self
