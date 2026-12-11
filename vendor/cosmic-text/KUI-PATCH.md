@@ -287,7 +287,7 @@ for the run's face and for every face the walk tried, and swash walked
 the walk cost less than before. A missing space character reads its
 stand-in's glyphs from the character map (at most twelve lookups, for
 FIGURE SPACE in a face with no digits). Nothing allocates. Measured
-against the patch before it (`scripts/v2-ab-check.sh`, 106 rows):
+against the patch before it (the A/B timing check, 106 rows):
 `core/layout_text_tofu_basic_resize_1k`, whose Basic shapes walk the host's
 faces, fell from 19.7 M to 11.5 M instructions a frame (-41.7 %, 908 to
 646 µs), the static-face resize rows 0.09 to 0.11 %, and every other row
