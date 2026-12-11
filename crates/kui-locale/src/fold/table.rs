@@ -11,6 +11,34 @@
 /// The OS the table was generated on.
 pub(super) const GENERATED_ON: &str = "macOS 27.2.0";
 
+// The values, one `u16` each: a value outside the surrogates is the one
+// character a character folds to; the surrogates name the rest.
+
+/// The first value that names an expansion: `EXPAND + i` folds to
+/// `POOL[START[i]..START[i + 1]]` (two or more characters, or one past
+/// U+FFFF).
+pub(super) const EXPAND: u16 = 0xd800;
+/// A character that folds to itself and keeps the marks after it (the OS's
+/// few exceptions to the base rule, NUL among them).
+pub(super) const KEEPS: u16 = 0xdffb;
+/// A mark kept after a base that folds to itself, with forms of its own in
+/// `FORMS`.
+pub(super) const MARK_FORMS: u16 = 0xdffc;
+/// An accent dropped right after a base that folds to itself, with forms of
+/// its own in `FORMS`.
+pub(super) const ACCENT_FORMS: u16 = 0xdffd;
+/// A mark kept after a base that folds to itself.
+pub(super) const MARK: u16 = 0xdffe;
+/// An accent dropped right after a base that folds to itself.
+pub(super) const ACCENT: u16 = 0xdfff;
+/// Below this a character's value is `LATIN[c]`.
+pub(super) const LATIN_END: u32 = 0x250;
+/// A base whose fold begins below this (and above NUL) drops every mark
+/// after it.
+pub(super) const STRIP_END: u32 = 0x510;
+/// The BMP's blocks in `INDEX`, of `1 << BLOCK_BITS` characters.
+pub(super) const BLOCK_BITS: u32 = 6;
+
 /// U+0000-U+024F's values, by character.
 #[rustfmt::skip]
 pub(super) static LATIN: [u16; 592] = [

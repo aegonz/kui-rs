@@ -577,6 +577,16 @@ fn currencies_match_through_the_fold() {
         parse_number("12 ß", &s_loc, typed.money(xsu)),
         Err(ParseError::Character { at: 3 })
     );
+    // A code ends where a character's fold ends: `uß` folds to `uss`, the
+    // code USS; `usß` would end it inside `ß`.
+    assert_eq!(
+        parse_number("1,00 uß", &de, typed.money(EUR)),
+        Err(ParseError::WrongCurrency { at: 5 })
+    );
+    assert_eq!(
+        parse_number("1,00 usß", &de, typed.money(EUR)),
+        Err(ParseError::Character { at: 5 })
+    );
     // Another currency, folded, is the wrong one.
     for (text, at) in [
         ("1,00 usd", 5),
@@ -594,9 +604,11 @@ fn currencies_match_through_the_fold() {
     for key in ["Ł", "ł", "Ｚ", "p", "Ｎ"] {
         assert!(is_number_key(key, &pl, FieldKind::Money), "{key:?}");
     }
-    for key in ["č", "Č", "ｋ", "z"] {
+    // A combining caron folds to nothing after `c`, as the parser reads it.
+    for key in ["č", "Č", "ｋ", "z", "\u{30c}", "c\u{30c}"] {
         assert!(is_number_key(key, &cz, FieldKind::Money), "{key:?}");
     }
+    assert!(!is_number_key("\u{30c}", &cz, FieldKind::Number));
     assert!(is_number_key("ｅ", &de, FieldKind::Money));
     assert!(!is_number_key("y", &pl, FieldKind::Money));
     assert!(!is_number_key("Ł", &pl, FieldKind::Number));
