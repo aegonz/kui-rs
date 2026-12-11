@@ -168,6 +168,9 @@ fn undo(c: &mut Criterion) {
     group.bench_function("undo_group_1", move |b| {
         let window =
             one.get_or_insert_with(|| warmed("undo/undo_group_1", |window, _| window.cycle()));
+        // Each timed Undo carries one clock pair (tens of nanoseconds,
+        // against the row's 1 us bar); the Redo that restores the group
+        // runs untimed.
         b.iter_custom(|iters| {
             let mut spent = Duration::ZERO;
             for _ in 0..iters {

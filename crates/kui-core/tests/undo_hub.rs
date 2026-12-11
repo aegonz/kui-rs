@@ -4,6 +4,10 @@
 //! allocate nothing, past the group limit (each push drops the oldest
 //! group). Counted by `kui-counters`' allocator for the measuring thread.
 //!
+//! Also: a push that drops a redo list past 256 KiB, and a clear of a
+//! history past it, allocate and free nothing in the call; the edits are
+//! freed at the hand-off.
+//!
 //! The positive control plants one allocation in a measured region and
 //! sees it counted, so a zero is a reading, not a counter that never moves.
 
@@ -24,9 +28,14 @@ const SAMPLE: usize = 1_000;
 
 /// Allocations `f` makes on this thread.
 fn allocations(f: impl FnOnce()) -> u64 {
+    counts(f).allocs()
+}
+
+/// What `f` allocates and frees on this thread.
+fn counts(f: impl FnOnce()) -> Snapshot {
     let before = Snapshot::now();
     f();
-    Snapshot::now().since(before).allocs()
+    Snapshot::now().since(before)
 }
 
 /// The app's data: one value per edit type.
@@ -150,5 +159,61 @@ fn push_allocates_nothing() {
     assert_eq!(
         cycles, 0,
         "Undo and Redo, and a push that drops the redo list"
+    );
+}
+
+/// An edit holding 64 KiB on the heap, which its drop frees.
+struct Blob(Vec<u8>);
+
+impl UndoEdit for Blob {
+    fn name(&self) -> MenuText {
+        MenuText::from_static("Blob")
+    }
+
+    fn undo(&mut self, _: &mut Lease<'_>) -> Outcome {
+        Outcome::Done
+    }
+
+    fn redo(&mut self, _: &mut Lease<'_>) -> Outcome {
+        Outcome::Done
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+/// A push that drops a 640 KiB redo list, and a clear of a 640 KiB undo
+/// list after it in the same iteration, allocate and free nothing in the
+/// calls: each list is swapped out whole. The hand-off frees the edits.
+#[test]
+fn large_drops_free_nothing_in_the_handler() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let blob = || Blob(vec![0; 64 << 10]);
+    for _ in 0..10 {
+        phases.lease().undo_push(blob());
+    }
+    for _ in 0..10 {
+        assert!(phases.app_undo(Command::Undo));
+    }
+    let mut next: Vec<Blob> = (0..10).map(|_| blob()).collect();
+    let dropped = counts(|| {
+        while let Some(edit) = next.pop() {
+            phases.lease().undo_push(edit);
+        }
+        phases.lease().undo_clear();
+    });
+    assert_eq!(
+        (dropped.allocs(), dropped.deallocs()),
+        (0, 0),
+        "the drops moved no edit and freed no buffer"
+    );
+    let state = phases.lease().undo_state();
+    assert!(!state.can_undo && !state.can_redo);
+    let freed = counts(|| phases.free_undo_drops());
+    assert!(
+        freed.deallocs() >= 20,
+        "the twenty edits freed at the hand-off: {}",
+        freed.deallocs()
     );
 }
