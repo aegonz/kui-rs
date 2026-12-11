@@ -1219,6 +1219,18 @@ fn a_key_board_layered_whole_draws_as_the_per_run_reference() {
         let direct = reference.render_full(&target_b);
         let changes = stepwise.render_full(&target_c);
         marked += u32::from(changes.layer_writes > 0 && changes.layer_fallbacks == 0);
+        if frame == 0 {
+            // The positive control that stretches of keys formed: 415
+            // queries for 300 keys when written, 681 with every key a
+            // stretch of its own; the bound, 11 in 6 keys, sits between,
+            // clear of both.
+            assert!(
+                report.layer_queries > 0 && (report.layer_queries as usize) * 6 < board.keys * 11,
+                "{} queries for {} keys",
+                report.layer_queries,
+                board.keys
+            );
+        }
         assert!(
             report.layer_fallbacks > 0 && report.layer_writes > 0,
             "frame {frame}: layered whole: {report:?}"
@@ -1711,6 +1723,91 @@ fn carry_chain(on: u32, y: f32) -> Vec<Piece> {
             carry_piece(200 + at, 301 + u64::from(at), vec![stretch])
         })
         .collect()
+}
+
+/// A [`Carry`] scene whose `P` holds, after its own 72 runs, a chain of 70
+/// child groups (rows 2 to 71, transforms in `P`) one after another in
+/// painter's order: each one quad or line, in turn, over the five before
+/// it, so each one's offset in `P` is one more than the one before. With
+/// `tall`, the first child paints a quad, a line and a quad (its profile two
+/// layers taller where the second child meets it).
+fn carry_group_chain(tall: bool) -> Carry {
+    let rows: Vec<RowLocal> = (0..70).map(|_| carry_affine(1, 0.0)).collect();
+    let pieces = (0..70u32)
+        .map(|at| {
+            let (x, y, on) = (20.0 + at as f32, 40.0, 2 + at);
+            let quad = carry_quad([x, y, x + 6.0, y + 4.0], 30 + at as u8, on);
+            let line = carry_line([x, y + 2.0], [x + 6.0, y + 2.0], 30 + at as u8, on);
+            let stretches = match (at, tall) {
+                (0, true) => vec![
+                    quad,
+                    carry_line([x, y + 1.0], [x + 6.0, y + 1.0], 200, on),
+                    carry_quad([x + 1.0, y, x + 5.0, y + 4.0], 220, on),
+                ],
+                _ if at % 2 == 0 => vec![quad],
+                _ => vec![line],
+            };
+            carry_piece(200 + at, 301 + u64::from(at), stretches)
+        })
+        .collect();
+    Carry::of(&rows, pieces)
+}
+
+/// The chain of [`carry_group_chain`]: its first child grows two layers
+/// taller (a cut: its segment gains runs; one seed), so every child after
+/// it rises after it. The window layering from the changes takes the marked
+/// pass until it has layered a quarter of `P`'s entries and finishes with
+/// the full pass from its cursor (F-764 A1's bound), whose stretches of
+/// children share queries from the middle of `P` (F-770): the same layers
+/// as a window layering whole, and both the per-run reference's pixels.
+#[test]
+fn a_cascade_down_a_chain_of_child_groups_draws_as_the_per_run_reference() {
+    let shared = common::shared();
+    let config = WindowConfig {
+        max_rows: 128,
+        ..config()
+    };
+    let mut stepwise = WindowRenderer::new(&shared, config);
+    let mut layered = WindowRenderer::new(&shared, config);
+    let mut reference = WindowRenderer::new(&shared, config);
+    reference.set_encode_mode(EncodeMode::PerRun);
+    let targets = [
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    ];
+    let (before, after) = (carry_group_chain(false), carry_group_chain(true));
+    // The first child's segment written again, with its two new runs.
+    let mut edit = FrameDelta::new();
+    let first = after.pieces.iter().find(|piece| piece.id == 200);
+    Carry::write(&mut edit, first.expect("the first child"));
+    for (frame, delta) in [before.full(), edit].into_iter().enumerate() {
+        for window in [&mut stepwise, &mut layered, &mut reference] {
+            window.apply(&delta);
+        }
+        layered.set_encode_mode(EncodeMode::PerRun);
+        layered.set_encode_mode(EncodeMode::Layered);
+        let report = stepwise.render_full(&targets[0]);
+        layered.render_full(&targets[1]);
+        reference.render_full(&targets[2]);
+        assert_eq!(stepwise.layers(), layered.layers(), "the layers differ");
+        let [a, b, c] = targets.each_ref().map(|target| target.read_pixels(&shared));
+        assert!(a.chunks(4).any(|p| p != [0; 4]), "the chain draws");
+        assert_eq!(differing(&a, &c), 0, "the pixels differ from the reference");
+        assert_eq!(differing(&b, &c), 0, "the whole layering differs");
+        if frame == 1 {
+            // Every child rose, the marked pass stopped at a quarter, and
+            // the rest shared queries: about 36 marked entries' queries and
+            // 3 stretches' (39 when written), where a query a child would
+            // make 70.
+            assert!(
+                report.layer_fallbacks > 0
+                    && report.layer_writes >= 70
+                    && report.layer_queries < 50,
+                "{report:?}"
+            );
+        }
+    }
 }
 
 /// An effect on row 1 at `order`, over the child's place.
