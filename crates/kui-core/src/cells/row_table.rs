@@ -1576,7 +1576,9 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
 
     /// Set `key`'s row (latest wins; an equal row changes nothing). `R`'s
     /// `==` runs under the table's lock: keep it cheap, and it must not
-    /// panic. A stale key writes the row that reuses it (see [`Self`]).
+    /// panic (one that does leaves the table usable and loses no wake, but
+    /// its write is not made). A stale key writes the row that reuses it
+    /// (see [`Self`]).
     ///
     /// # Errors
     ///
@@ -1611,11 +1613,16 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         let mut skips = 0_u32;
         let mut rest = pairs;
         while !rest.is_empty() {
-            let mut table = self.shared.lock_bulk();
+            let mut hold = PageHold {
+                shared: &self.shared,
+                table: Some(self.shared.lock_bulk()),
+                ui_first: false,
+                wake: false,
+            };
+            let table = hold.table.as_mut().expect("held until the hold drops");
             if table.closed {
                 return Err(RowError::Closed);
             }
-            let (mut ui_first, mut wake) = (false, false);
             let mut part = Part::default();
             for &(key, row) in &rest[..rest.len().min(PAGE)] {
                 if !part.more(&self.shared) {
@@ -1625,21 +1632,20 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
                     skips = skips.saturating_add(1);
                     continue;
                 }
-                let (ui, worker) = Self::write(&self.shared, &mut table, key, row);
-                wake |= worker;
+                let (ui, worker) = Self::write(&self.shared, table, key, row);
+                hold.wake |= worker;
                 if ui {
                     // The window's first mark since its drain: end the page
                     // here, so the wake leaves with this row, not after the
                     // page's last (once a drain: later shown writes find
                     // the table marked).
-                    ui_first = true;
+                    hold.ui_first = true;
                     break;
                 }
             }
             rest = &rest[part.end(&self.shared)..];
-            let wake = table.waker(wake);
-            drop(table);
-            self.shared.after_write(ui_first, wake);
+            // Its drop takes the worker's thread, lets the lock go and tells.
+            drop(hold);
         }
         skipped(skips)
     }
@@ -1838,6 +1844,31 @@ impl<R: Copy + PartialEq + Send> RowTableTx<R> {
         }
         drop(table);
         drop(chunk);
+    }
+}
+
+/// A page's hold in [`RowTableTx::upsert_all`], which tells its wakes past
+/// the lock however the page ends. A row's `==` runs under the lock, after
+/// earlier rows of the page may have taken the worker's waiting flag: if it
+/// panics, the drop still unparks the worker (and marks a first shown row)
+/// as the page unwinds, so the worker never sleeps on a key it was not told
+/// of. The other writes compare before they take the flag, or run no `R`
+/// code under the lock.
+struct PageHold<'a, R> {
+    shared: &'a Shared<R>,
+    /// The lock, until the drop lets it go.
+    table: Option<Locked<'a, R>>,
+    ui_first: bool,
+    wake: bool,
+}
+
+impl<R> Drop for PageHold<'_, R> {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.take() {
+            let wake = table.waker(self.wake);
+            drop(table);
+            self.shared.after_write(self.ui_first, wake);
+        }
     }
 }
 
@@ -5241,6 +5272,65 @@ mod tests {
         let (woke, _worker) = wait_within(worker);
         assert!(!woke, "closed");
         closer.join().unwrap();
+    }
+
+    /// A row whose `==` panics when the row written is [`Bomb::LIT`].
+    #[derive(Clone, Copy, Debug)]
+    struct Bomb(u32);
+
+    impl Bomb {
+        const LIT: u32 = u32::MAX;
+    }
+
+    impl PartialEq for Bomb {
+        fn eq(&self, other: &Self) -> bool {
+            assert!(other.0 != Self::LIT, "a row's == panicked");
+            self.0 == other.0
+        }
+    }
+
+    /// A bulk write whose second row's `==` panics, after its first row
+    /// took the waiting worker's flag: the page's hold still wakes the
+    /// worker as it unwinds, the worker takes the first row, and the table
+    /// stays usable (a later write wakes it again).
+    #[test]
+    fn a_panic_in_a_rows_eq_mid_page_still_wakes_the_worker() {
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            mut worker,
+            ..
+        } = RowTable::<Bomb>::new(&changes, Capacity::new(4, 0), 1);
+        let (a, b) = (tx.insert(Bomb(0)).unwrap(), tx.insert(Bomb(0)).unwrap());
+        assert!(worker.wait(), "dirty");
+        worker.take(|_, _| {});
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let woke = worker.wait();
+            let mut seen = Vec::new();
+            worker.take(|key, row| seen.push((key, row.map(|row| row.0))));
+            woke_tx.send(()).unwrap();
+            (woke, seen, worker)
+        });
+        // The worker parks (its flag set) before the write.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let bulk = {
+            let tx = tx.clone();
+            std::thread::spawn(move || tx.upsert_all(&[(a, Bomb(1)), (b, Bomb(Bomb::LIT))]))
+        };
+        assert!(bulk.join().is_err(), "the second row's == panicked");
+        woke_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the worker is woken by the page that panicked");
+        let (woke, seen, mut worker) = waiter.join().unwrap();
+        assert!(woke, "open");
+        assert_eq!(seen, [(a, Some(1))]);
+        tx.upsert(b, Bomb(2)).unwrap();
+        assert!(worker.wait(), "a later write wakes it");
+        let mut later = Vec::new();
+        worker.take(|key, row| later.push((key, row.map(|row| row.0))));
+        assert_eq!(later, [(b, Some(2))]);
     }
 
     /// A writer thread far faster than the drains: the shown slot's rows
