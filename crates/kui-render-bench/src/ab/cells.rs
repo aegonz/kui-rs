@@ -57,8 +57,8 @@
 //!   descenders, so the underline is cut), those 200 labels drawing their
 //!   text. Per frame the prices tick a cent (Measure and Paint; each is
 //!   written, its glyph run and one line record) and the names paint again
-//!   at the same text (their underline pieces from their shape's cached
-//!   cuts; nothing written); then Build to Props.
+//!   at the same text (their underline pieces as their shape keeps them,
+//!   made once from its ink cuts; nothing written); then Build to Props.
 //! - `core/layout_text_paint_1k` (F-738): the same window with those 200
 //!   labels' styles undecorated, so they paint plain shaped text: the path
 //!   every label's repaint takes, which no other gating row paints.
