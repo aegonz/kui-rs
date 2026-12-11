@@ -578,6 +578,10 @@ enum Load {
     /// Upserts one key back to back, each write holding the lock for
     /// 200 µs of its CPU time ([`HOLD`]).
     Hold,
+    /// Upserts one key no slot shows back to back with its stored row: an
+    /// equal row sets no dirty bit and wakes no worker, so the lock's only
+    /// traffic is this writer's and the UI thread's ([`assign_wait_tight`]).
+    Tight,
 }
 
 /// The writer of [`table_run`], at utility QoS, its port in `port`: while
@@ -627,6 +631,10 @@ fn spawn_writer(
                     if holds.len() < holds.capacity() {
                         holds.push(start.elapsed());
                     }
+                }
+                Load::Tight => {
+                    tx.upsert(held, Wide([0; 16])).unwrap();
+                    writes += 1;
                 }
             }
         }
@@ -1105,4 +1113,289 @@ fn assign_wait_donation_control() {
     };
     println!("donation control: {verdict}");
     assert!(verdict.starts_with("BROKE"), "{verdict}");
+}
+
+/// The pthread mutex's mode in this process (macOS), for a mutex made as
+/// std's `Mutex` makes one (`PTHREAD_MUTEX_NORMAL`, no policy set):
+/// libpthread's options word (the `u32` at byte 12: the policy in bits 6-8,
+/// the ulock bit 14) and, while this thread holds it, where the holder is
+/// named: its 64-bit thread id in bytes 24-39 (first-fit psynch) or its
+/// port in the word at byte 24 (ulock; the word keeps its low two bits for
+/// flags, so they are left out of the match).
+#[cfg(target_os = "macos")]
+mod mutex_mode {
+    // SAFETY: the C library's calls, which every process links.
+    unsafe extern "C" {
+        fn pthread_mutexattr_init(attr: *mut u64) -> i32;
+        fn pthread_mutexattr_settype(attr: *mut u64, kind: i32) -> i32;
+        fn pthread_mutexattr_destroy(attr: *mut u64) -> i32;
+        fn pthread_mutex_init(mutex: *mut u64, attr: *const u64) -> i32;
+        fn pthread_mutex_lock(mutex: *mut u64) -> i32;
+        fn pthread_mutex_unlock(mutex: *mut u64) -> i32;
+        fn pthread_mutex_destroy(mutex: *mut u64) -> i32;
+        fn pthread_threadid_np(thread: *mut std::ffi::c_void, id: *mut u64) -> i32;
+        fn mach_thread_self() -> u32;
+    }
+
+    /// The mutex's 64 bytes.
+    fn bytes(mutex: &[u64; 8]) -> [u8; 64] {
+        let mut out = [0_u8; 64];
+        for (at, word) in mutex.iter().enumerate() {
+            // SAFETY: a read of an initialized `u64` the mutex's calls may
+            // have written through a raw pointer.
+            let word = unsafe { std::ptr::read_volatile(word) };
+            out[at * 8..at * 8 + 8].copy_from_slice(&word.to_ne_bytes());
+        }
+        out
+    }
+
+    fn u32_at(bytes: &[u8; 64], at: usize) -> u32 {
+        u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    fn u64_at(bytes: &[u8; 64], at: usize) -> u64 {
+        u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap())
+    }
+
+    /// "first-fit psynch", "ulock" or "unknown", then the words read.
+    pub fn probe() -> String {
+        // `pthread_mutexattr_t` is 16 bytes, `pthread_mutex_t` 64.
+        let (mut attr, mut mutex) = ([0_u64; 2], [0_u64; 8]);
+        let mut id = 0_u64;
+        // SAFETY: `attr` and `mutex` have the C types' sizes and alignment,
+        // are initialized before use and destroyed after; 0 is
+        // `PTHREAD_MUTEX_NORMAL`; a null thread is the calling one.
+        let (options, locked) = unsafe {
+            assert_eq!(pthread_mutexattr_init(attr.as_mut_ptr()), 0);
+            assert_eq!(pthread_mutexattr_settype(attr.as_mut_ptr(), 0), 0);
+            assert_eq!(pthread_mutex_init(mutex.as_mut_ptr(), attr.as_ptr()), 0);
+            assert_eq!(pthread_mutexattr_destroy(attr.as_mut_ptr()), 0);
+            let options = u32_at(&bytes(&mutex), 12);
+            assert_eq!(pthread_mutex_lock(mutex.as_mut_ptr()), 0);
+            let locked = bytes(&mutex);
+            assert_eq!(pthread_mutex_unlock(mutex.as_mut_ptr()), 0);
+            assert_eq!(pthread_mutex_destroy(mutex.as_mut_ptr()), 0);
+            assert_eq!(pthread_threadid_np(std::ptr::null_mut(), &raw mut id), 0);
+            (options, locked)
+        };
+        // SAFETY: takes no argument and returns the calling thread's port.
+        let port = unsafe { mach_thread_self() };
+        let (policy, ulock) = ((options >> 6) & 7, (options >> 14) & 1);
+        let psynch = [24, 28, 32].iter().any(|&at| u64_at(&locked, at) == id);
+        let word = u32_at(&locked, 24);
+        let mode = if psynch {
+            "first-fit psynch"
+        } else if word != 0 && word | 3 == port | 3 {
+            "ulock"
+        } else {
+            "unknown"
+        };
+        let held: Vec<String> = locked[24..40].iter().map(|b| format!("{b:02x}")).collect();
+        format!(
+            "{mode} (options 0x{options:08x}: policy {policy}, ulock bit {ulock}; held, bytes \
+             24-39 {}, thread id 0x{id:x}, port 0x{port:x})",
+            held.concat()
+        )
+    }
+}
+
+/// A Tight run's waits and what ran beside them.
+#[cfg(target_os = "macos")]
+struct TightRun {
+    waits: Vec<std::time::Duration>,
+    upserts: u64,
+    writer: [(i32, i32); 2],
+    worker: [(i32, i32); 2],
+}
+
+/// The UI thread's one-slot `assign` on a table of `rows` rows of 128
+/// bytes shown through 64 slots, 48 of them showing keys, beside a
+/// [`Load::Tight`] writer at utility QoS (on throughout) and a waiting
+/// worker at utility QoS (its take of the rows the extend wrote ends before
+/// the first call): `calls` calls 1 ms apart, each a drain, then the
+/// assign of slot 63 to one of two keys no slot shows, by turns (each
+/// assign first after its drain).
+#[cfg(target_os = "macos")]
+fn tight_run(rows: u32, calls: usize) -> TightRun {
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::time::Duration;
+    let changes = kui_core::cells::Changes::new(64, || {});
+    let RowTable {
+        tx,
+        mut feed,
+        mut slots,
+        mut worker,
+    } = RowTable::<Wide>::new(&changes, Capacity::new(rows, rows), 64);
+    let mut keys = Vec::new();
+    tx.extend(&vec![Wide([0; 16]); rows as usize], &mut keys)
+        .unwrap();
+    let spacing = rows / 48;
+    let shown: Vec<(u32, u32)> = (0..48)
+        .map(|slot| (slot, keys[(slot * spacing) as usize]))
+        .collect();
+    slots.assign(&shown, |_, _| {}).unwrap();
+    // Keys no slot shows (shown keys sit at multiples of `spacing`).
+    let single = [keys[7], keys[(rows / 2 + 3) as usize]];
+    let (writing, stop) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (writer_port, worker_port) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    // Set once the worker's first take (the extend's rows) has returned:
+    // the timed calls start after it, so the lock's only traffic is the
+    // writer's and the UI thread's.
+    let caught_up = Arc::new(AtomicBool::new(false));
+    let writer = spawn_writer(
+        tx.clone(),
+        Load::Tight,
+        Vec::new(),
+        keys[1],
+        [Arc::clone(&writing), Arc::clone(&stop)],
+        Arc::clone(&writer_port),
+    );
+    let worker = {
+        let (port, caught_up) = (Arc::clone(&worker_port), Arc::clone(&caught_up));
+        std::thread::spawn(move || {
+            kernel::set_qos(kernel::UTILITY);
+            port.store(kernel::this_thread(), Ordering::Release);
+            while worker.wait() {
+                worker.take(|_, _| {});
+                caught_up.store(true, Ordering::Release);
+            }
+        })
+    };
+    while writer_port.load(Ordering::Acquire) == 0
+        || worker_port.load(Ordering::Acquire) == 0
+        || !caught_up.load(Ordering::Acquire)
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let ports = [
+        writer_port.load(Ordering::Acquire),
+        worker_port.load(Ordering::Acquire),
+    ];
+    let at_start = ports.map(kernel::priority);
+    std::thread::sleep(Duration::from_millis(20));
+    let mut waits = Vec::with_capacity(calls);
+    for call in 0..calls {
+        std::thread::sleep(Duration::from_millis(1));
+        feed.drain(Budget::UNLIMITED, |_, _| {});
+        let start = Instant::now();
+        slots.assign(&[(63, single[call % 2])], |_, _| {}).unwrap();
+        waits.push(start.elapsed());
+    }
+    let at_end = ports.map(kernel::priority);
+    writing.store(false, Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
+    let (_, upserts) = writer.join().unwrap();
+    drop(feed);
+    worker.join().unwrap();
+    TightRun {
+        waits,
+        upserts,
+        writer: [at_start[0], at_end[0]],
+        worker: [at_start[1], at_end[1]],
+    }
+}
+
+/// The UI thread's one-slot `assign` beside a [`Load::Tight`] writer (the
+/// lane-D UI-lock window's arms): beside 12 default-QoS spinners, on
+/// 100,000 rows of 128 bytes, 20,000 calls 1 ms apart, each a drain, then
+/// the assign. Prints the wait's p50, p99, p99.9 and max, the calls over
+/// 1 ms (events) and over 10 µs (contended), the calls over 2 µs (read,
+/// not judged), the writer's upserts, the
+/// pthread mutex's mode ([`mutex_mode`]) and every priority at the start
+/// and the end. INVALID by the owner-priority measurement's rules (role
+/// `UI_FOCAL`, the UI thread's base 47, every spinner's 31, the writer's
+/// and the worker's below 31, each the same at the end; a debug build
+/// refuses); INCONCLUSIVE under 1,000,000 upserts or 200 contended calls;
+/// else VALID. The window's lines judge the numbers: this fails only on
+/// INVALID. Run the release test binary under `at-owner-priority.sh`, as
+/// [`assign_wait_at_the_owners_priority`].
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "a measurement: run alone, in release, under at-owner-priority.sh"]
+fn assign_wait_tight() {
+    refuse_a_debug_build();
+    kernel::set_qos(kernel::INTERACTIVE);
+    let mode = mutex_mode::probe();
+    let ui = kernel::this_thread();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (spinner_ports, spinning) = spinners(SPINNERS, &stop);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let (role, ui_start, spinners_start) = (
+        kernel::role(),
+        kernel::priority(ui),
+        spinner_priorities(&spinner_ports),
+    );
+    println!(
+        "assign wait, tight: role {role}, release build, load {:.1}; mutex mode: {mode}; UI \
+         thread base/current {ui_start:?}, spinners {spinners_start:?}",
+        kernel::load()
+    );
+    let mut invalid = Vec::new();
+    if role != 1 || ui_start.0 != 47 || spinners_start.iter().any(|spinner| spinner.0 != 31) {
+        invalid.push(format!(
+            "role {role}, UI thread {ui_start:?}, spinners {spinners_start:?}"
+        ));
+    }
+    let mut run = tight_run(100_000, 20_000);
+    let (ui_end, spinners_end) = (kernel::priority(ui), spinner_priorities(&spinner_ports));
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for thread in spinning {
+        thread.join().unwrap();
+    }
+    for (who, [start, end]) in [("writer", run.writer), ("worker", run.worker)] {
+        if start.0 >= 31 || end.0 != start.0 {
+            invalid.push(format!("{who} {start:?} -> {end:?}"));
+        }
+    }
+    let moved = spinners_start
+        .iter()
+        .zip(&spinners_end)
+        .any(|(start, end)| start.0 != end.0);
+    if ui_end.0 != ui_start.0 || moved {
+        invalid.push(format!(
+            "at the end: UI thread {ui_end:?}, spinners {spinners_end:?}"
+        ));
+    }
+    let calls = run.waits.len();
+    let events = run
+        .waits
+        .iter()
+        .filter(|&&wait| wait > std::time::Duration::from_millis(1))
+        .count();
+    let contended = contended(&run.waits);
+    // Read, not judged: calls that met a held lock, by a lower bar than
+    // `contended`'s (the uncontended assign's p50 is about 0.1 µs).
+    let met = run
+        .waits
+        .iter()
+        .filter(|&&wait| wait > std::time::Duration::from_micros(2))
+        .count();
+    let [p50, p99, p999, max] = spread(&mut run.waits);
+    println!(
+        "  tight, 100000 rows: p50 {p50:?}, p99 {p99:?}, p99.9 {p999:?}, max {max:?}; {events} \
+         events (over 1 ms), {contended} contended (over 10 µs), {met} over 2 µs, of {calls}; \
+         the writer's upserts {}; writer base/current {:?} -> {:?}, worker {:?} -> {:?}; at \
+         the end: UI thread {ui_end:?}, spinners {spinners_end:?}, load {:.1}",
+        run.upserts,
+        run.writer[0],
+        run.writer[1],
+        run.worker[0],
+        run.worker[1],
+        kernel::load()
+    );
+    let verdict = if !invalid.is_empty() {
+        format!("INVALID ({})", invalid.join("; "))
+    } else if run.upserts < 1_000_000 || contended < 200 {
+        format!(
+            "INCONCLUSIVE ({} upserts, {contended} contended: the arm needs 1,000,000 and 200)",
+            run.upserts
+        )
+    } else {
+        "VALID".to_owned()
+    };
+    println!("assign wait, tight: {verdict}; events {events}, max {max:?}, p99.9 {p999:?}");
+    assert!(!verdict.starts_with("INVALID"), "{verdict}");
 }
