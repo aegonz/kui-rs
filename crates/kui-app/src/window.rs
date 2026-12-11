@@ -852,6 +852,10 @@ impl<'w> AppEventCx<'w> {
 /// The window's viewport is set before the closure runs, so [`Lease::scale`]
 /// and [`Lease::text_mut`] already see the window's initial scale.
 ///
+/// The window's undo bounds are the lease's too: `cx.set_undo_limits(..)`
+/// ([`Lease::set_undo_limits`]) sets how many groups and heap bytes its app
+/// undo hub keeps; set here, they hold from the first push.
+///
 /// The runner opens a window covered, until the window server reports it
 /// visible, and a covered core snaps staged eases and palette fades and
 /// drops band one-shots not yet stamped: an animation started here does not
@@ -1256,13 +1260,15 @@ impl CoreWindow {
     /// each step that changed them, a covered window's too. Its run-time
     /// menu titles ([`Lease::set_command_title`]) go to the cell's
     /// [`HostCallCell::titles`] the same way: here those the setup set,
-    /// then each step's changes, with no wake. The IME mode
+    /// then each step's changes, with no wake; the Edit menu's Undo and
+    /// Redo, composed from the setup's undo history, with them. The IME mode
     /// (whether the focus takes text) is no host call: it rides in the text
     /// client's snapshot ([`Self::with_ime_slot`]).
     #[must_use]
     pub fn with_host_calls(mut self, calls: Arc<HostCallCell>) -> Self {
         let (enabled, checked) = self.phases.command_words();
         calls.commands().publish(enabled, checked);
+        self.phases.compose_edit_menu();
         if let Some((edit, changed)) = self.phases.take_menu_titles() {
             calls.publish_titles(edit, changed);
         }
@@ -1776,6 +1782,7 @@ impl CoreWindow {
     /// app code between steps).
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn hand_off_host(&mut self) {
+        self.phases.compose_edit_menu();
         self.send_host_calls();
     }
 
@@ -2278,9 +2285,12 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
 
     /// The pacer moved this frame to a later refresh target after its
     /// build, before its composite (pacing rule 7): it reaches the glass at
-    /// the moved estimate (`pace.glass_ns`). The next frame samples on
-    /// from there, never before it, and live band emitters, which draw at
-    /// composite time, are drawn at it
+    /// the moved estimate (`pace.glass_ns`), except a move that drains a
+    /// refresh of queue, which lands at the glass the frame had (rule 8's
+    /// fall, [`PaceStart::glass_ns`]); the raised sample floor then puts
+    /// live band emitters a refresh ahead of that frame's picture (F-800).
+    /// The next frame samples on from `pace.glass_ns`, never before it, and
+    /// live band emitters, which draw at composite time, are drawn at it
     /// ([`kui_render::WindowRenderer::note_replanned_target`], in the
     /// order it asks: render, replan, composite). The retained picture
     /// keeps what the build sampled (anim-core §1.3).
@@ -2359,8 +2369,23 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     /// requests started where no frame or dispatch sends host calls after
     /// them (a covered window's ingest, a non-input event's handlers) leave
     /// here, at once. Also the host calls written there.
+    ///
+    /// The Edit menu's Undo and Redo are composed here, after the frame's
+    /// present call, from the app undo hub and the focused field's report
+    /// when either changed or the focus moved
+    /// ([`Phases::compose_edit_menu`]): the menu reads them only as it
+    /// opens, so no input's path to the glass pays the compose or its
+    /// publish. Then what the hub's drops left waiting is freed and its
+    /// over-grown lists shrunk ([`Phases::free_undo_drops`]: a redo list
+    /// past 256 KiB a push dropped, groups past the limits, a clear),
+    /// outside any input's handler, a covered window's too. Each is one
+    /// compare of an inline byte when idle. The free runs inside the
+    /// iteration's held-wake scope: an iteration that frees holds its wakes,
+    /// and on `Again` its next frame, until it is done.
     fn hand_off(&mut self) {
+        self.phases.compose_edit_menu();
         self.send_host_calls();
+        self.phases.free_undo_drops();
     }
 
     /// The loop ends: the app's close handlers run with the lease

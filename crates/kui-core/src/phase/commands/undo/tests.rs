@@ -10,13 +10,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use kui_types::{Command, MenuText};
+use kui_types::{Command, CommandIndex, MenuText};
 
-use super::super::{DROPS, UNDO, WindowApp};
+use super::super::{DROPS, RUNNING, UNDO, WindowApp};
 use super::{BOXED, DEFER_BYTES, MERGE_WINDOW, TYPED};
 use crate::inbox::{Inbox, Never};
-use crate::node::NodeId;
+use crate::node::{MountSpec, NodeId, NodeKind};
 use crate::phase::{Config, Lease, Marks, Phases, StateId};
+use crate::slots::At;
 use crate::undo::{DynEdit, GroupId, Outcome, TextUndo, Tier, UndoEdit, UndoLimits};
 
 /// The app's data: four values, and a log of each edit's undo (`-tag`)
@@ -1113,19 +1114,19 @@ fn field_report_marks_on_change() {
         redo_epoch: 0,
     };
     let bits = &mut phases.marks.commands;
-    bits.set_text_undo(node, report);
+    bits.set_text_undo(node, report, None);
     assert_ne!(bits.flags & UNDO, 0, "a first report");
     bits.flags &= !UNDO;
-    bits.set_text_undo(node, report);
+    bits.set_text_undo(node, report, None);
     assert_eq!(bits.flags & UNDO, 0, "an equal report marks nothing");
-    bits.set_text_undo(NodeId::for_test(2), report);
+    bits.set_text_undo(NodeId::for_test(2), report, None);
     assert_ne!(bits.flags & UNDO, 0, "another node's");
     bits.flags &= !UNDO;
     let changed = TextUndo {
         undo_top: Some(2),
         ..report
     };
-    bits.set_text_undo(NodeId::for_test(2), changed);
+    bits.set_text_undo(NodeId::for_test(2), changed, None);
     assert_ne!(bits.flags & UNDO, 0, "a changed report");
     bits.flags &= !UNDO;
     let edit = change(&mut phases, doc, "a", 0, 1);
@@ -1197,4 +1198,241 @@ fn dyn_edit_is_boxed() {
     assert!(undo(&mut phases));
     assert_eq!(log(&mut phases, doc), ["-boxed"]);
     assert_eq!(values(&mut phases, doc)[0], 0);
+}
+
+/// The Edit pair as the window hands it to its host: each item's name, or
+/// `None` while greyed. A take carries only the entries that changed, so
+/// this keeps the last ones it read.
+#[derive(Default)]
+struct Shown {
+    names: [MenuText; 2],
+    edit: u8,
+}
+
+impl Shown {
+    fn read(&mut self, phases: &mut Phases) -> (Option<String>, Option<String>) {
+        if let Some((edit, changed)) = phases.take_menu_titles() {
+            self.edit = edit;
+            for (entry, text, _) in changed {
+                if entry == CommandIndex::UNDO_TITLE || entry == CommandIndex::REDO_TITLE {
+                    self.names[entry] = text;
+                }
+            }
+        }
+        let item = |entry: usize| {
+            (self.edit >> entry & 1 == 1).then(|| self.names[entry].as_str().to_owned())
+        };
+        (
+            item(CommandIndex::UNDO_TITLE),
+            item(CommandIndex::REDO_TITLE),
+        )
+    }
+}
+
+fn named(undo: Option<&str>, redo: Option<&str>) -> (Option<String>, Option<String>) {
+    (undo.map(str::to_owned), redo.map(str::to_owned))
+}
+
+/// The Edit menu names the tier that answers: "Typing" where the field's
+/// report is newer, the hub's group's name where the hub's is, and greys
+/// what neither can do. A plain push's group shows its edit's name.
+#[test]
+fn edit_titles_name_the_tier() {
+    let (mut phases, doc) = window();
+    let none = TextUndo::default();
+    assert_eq!(
+        phases
+            .marks
+            .commands
+            .app
+            .as_deref()
+            .map(|app| app.undo.edit_titles(&none)),
+        None,
+        "no box yet"
+    );
+    let edit = change(&mut phases, doc, "cat", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(edit));
+    let titles = |phases: &Phases, text: &TextUndo| app(phases).undo.edit_titles(text);
+    let cat = Some(MenuText::new("cat"));
+    assert_eq!(titles(&phases, &none), (cat, None), "the hub's group");
+    let newer = TextUndo {
+        undo_top: Some(app(&phases).undo.stamp + 1),
+        ..none
+    };
+    assert_eq!(
+        titles(&phases, &newer),
+        (Some(super::TYPING), None),
+        "the field's"
+    );
+    let older = TextUndo {
+        undo_top: Some(0),
+        ..none
+    };
+    assert_eq!(titles(&phases, &older), (cat, None), "the hub's is newer");
+    assert!(undo(&mut phases));
+    assert_eq!(titles(&phases, &none), (None, cat), "after an Undo");
+}
+
+/// Redo names the field's typing where the field undid last (its redo is
+/// older than the hub's), while the epoch it recorded holds; a group the
+/// app named shows its name.
+#[test]
+fn edit_titles_name_redo_and_named_groups() {
+    let (mut phases, doc) = window();
+    let titles = |phases: &Phases, text: &TextUndo| app(phases).undo.edit_titles(text);
+    let typed = input(&mut phases, |phases| phases.marks.commands.field_stamp());
+    let edit = change(&mut phases, doc, "cat", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(edit));
+    // Undo reaches the hub's group first, then the field's.
+    assert!(undo(&mut phases));
+    let undone = TextUndo {
+        undo_top: None,
+        redo_top: Some(typed),
+        redo_epoch: app(&phases).undo.epoch,
+    };
+    let cat = Some(MenuText::new("cat"));
+    assert_eq!(
+        titles(&phases, &undone),
+        (None, Some(super::TYPING)),
+        "the field's redo: undone last"
+    );
+    let stale = TextUndo {
+        redo_epoch: undone.redo_epoch.wrapping_sub(1),
+        ..undone
+    };
+    assert_eq!(titles(&phases, &stale), (None, cat), "a stale epoch");
+    input(&mut phases, |phases| {
+        let edit = change(phases, doc, "dog", 1, 2);
+        phases.lease().undo_push(edit);
+        phases.lease().undo_name("Split");
+    });
+    assert_eq!(
+        titles(&phases, &TextUndo::default()),
+        (Some(MenuText::new("Split")), None),
+        "a named group"
+    );
+}
+
+/// The compose counts the report only while its node has the focus: a
+/// mounted node's newer report, with the focus elsewhere, leaves the hub's
+/// title.
+#[test]
+fn compose_counts_the_focused_report_only() {
+    let (mut phases, doc) = window();
+    let mut shown = Shown::default();
+    let edit = change(&mut phases, doc, "cat", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(edit));
+    let root = phases.lease().root();
+    let node = phases
+        .lease()
+        .mount(Some(root), At::End, MountSpec::new(NodeKind::new(1)), ())
+        .expect("a mount");
+    let newer = TextUndo {
+        undo_top: Some(app(&phases).undo.stamp + 1),
+        ..TextUndo::default()
+    };
+    let focus = phases.focused();
+    assert_ne!(focus, Some(node), "not the focus");
+    phases.marks.commands.set_text_undo(node, newer, focus);
+    phases.compose_edit_menu();
+    assert_eq!(shown.read(&mut phases), named(Some("cat"), None));
+}
+
+/// The compose runs only while the hub or the report changed or the focus
+/// moved (the inline flag), and never while the hub runs a group: then it
+/// leaves the titles and the flag for the run's end.
+#[test]
+fn compose_follows_the_flag() {
+    let (mut phases, doc) = window();
+    let mut shown = Shown::default();
+    phases.compose_edit_menu();
+    assert_eq!(shown.read(&mut phases), (None, None), "no box: nothing");
+    let edit = change(&mut phases, doc, "cat", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(edit));
+    phases.compose_edit_menu();
+    assert_eq!(shown.read(&mut phases), named(Some("cat"), None));
+    assert_eq!(
+        phases.marks.commands.flags & UNDO,
+        0,
+        "the compose clears it"
+    );
+
+    let planted = Some(MenuText::new("planted"));
+    phases.marks.commands.set_edit_titles(planted, None);
+    phases.compose_edit_menu();
+    assert_eq!(
+        shown.read(&mut phases),
+        named(Some("planted"), None),
+        "no change: no compose"
+    );
+
+    phases.marks.commands.flags |= UNDO | RUNNING;
+    phases.compose_edit_menu();
+    assert_eq!(
+        shown.read(&mut phases),
+        named(Some("planted"), None),
+        "a run"
+    );
+    assert_ne!(
+        phases.marks.commands.flags & UNDO,
+        0,
+        "kept for the run's end"
+    );
+    phases.marks.commands.flags &= !RUNNING;
+    phases.compose_edit_menu();
+    assert_eq!(
+        shown.read(&mut phases),
+        named(Some("cat"), None),
+        "after it"
+    );
+}
+
+/// A report from a node that is not the focus never displaces the focused
+/// node's; a leaving field's own report (the focus already moved) lands.
+#[test]
+fn unfocused_report_keeps_the_focused() {
+    let (mut phases, _) = window();
+    let (a, b) = (NodeId::for_test(1), NodeId::for_test(2));
+    let report = |top| TextUndo {
+        undo_top: Some(top),
+        redo_top: None,
+        redo_epoch: 0,
+    };
+    let bits = &mut phases.marks.commands;
+    bits.set_text_undo(a, report(1), Some(a));
+    bits.flags &= !UNDO;
+    bits.set_text_undo(b, report(2), Some(a));
+    assert_eq!(
+        bits.app.as_deref().map(|app| app.undo.text),
+        Some(Some((a, report(1)))),
+        "b's report while a has the focus"
+    );
+    assert_eq!(bits.flags & UNDO, 0, "and no mark");
+    bits.set_text_undo(a, TextUndo::default(), Some(b));
+    assert_eq!(
+        bits.app.as_deref().map(|app| app.undo.text),
+        Some(Some((a, TextUndo::default()))),
+        "a's own, as it leaves"
+    );
+    bits.set_text_undo(b, report(2), Some(b));
+    assert_eq!(
+        bits.app.as_deref().map(|app| app.undo.text),
+        Some(Some((b, report(2)))),
+        "the new focus's"
+    );
+}
+
+/// A focus move marks the Edit menu for a compose only in a window with
+/// an app box: one with no history and no report has nothing to show.
+#[test]
+fn focus_move_marks_a_window_with_a_box() {
+    let (mut phases, doc) = window();
+    phases.marks.commands.focus_moved();
+    assert_eq!(phases.marks.commands.flags & UNDO, 0, "no box");
+    let edit = change(&mut phases, doc, "cat", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(edit));
+    phases.compose_edit_menu();
+    assert_eq!(phases.marks.commands.flags & UNDO, 0);
+    phases.marks.commands.focus_moved();
+    assert_ne!(phases.marks.commands.flags & UNDO, 0, "a box");
 }
