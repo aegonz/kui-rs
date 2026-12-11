@@ -908,7 +908,30 @@ impl AppUndo {
         let redo = self.hub.redo.recs.back().map(|group| group.stamp);
         tier(text, command, undo, redo, self.epoch)
     }
+
+    /// The Edit menu's Undo and Redo for `text`, the focused field's report
+    /// (none: no tops): "Typing" where the field answers, the hub's group's
+    /// name where the hub does (empty: a plain "Undo"), `None` (greyed)
+    /// where neither does. The same [`tier`] the field and the key route
+    /// ask, so the menu names what the key does.
+    fn edit_titles(&self, text: &TextUndo) -> (Option<MenuText>, Option<MenuText>) {
+        let undo = self.hub.undo.recs.back();
+        let redo = self.hub.redo.recs.back();
+        let (undo_top, redo_top) = (undo.map(|group| group.stamp), redo.map(|group| group.stamp));
+        let title = |command, group: Option<&GroupRec>| match tier(
+            text, command, undo_top, redo_top, self.epoch,
+        ) {
+            Tier::Field => Some(TYPING),
+            Tier::App => group.map(|group| group.name),
+            Tier::Neither => None,
+        };
+        (title(Command::Undo, undo), title(Command::Redo, redo))
+    }
 }
+
+/// A text field's typing, in the Edit menu ("Undo Typing"). English inside
+/// AppKit's localized prefix until catalogs exist (design 1.12 §3.1).
+const TYPING: MenuText = MenuText::from_static("Typing");
 
 /// Which tier answers `command`: Undo the one whose newest group is newer,
 /// Redo the one whose next redo is older (it was undone last). A field's
@@ -1076,9 +1099,21 @@ impl CommandBits {
         stamp
     }
 
-    fn set_text_undo(&mut self, node: NodeId, text: TextUndo) {
+    /// `node`'s report, with the window's focus `focus`. A report from a
+    /// node that is not the focus never displaces the focused node's (a
+    /// field an ingest changed while another has the focus): it is dropped,
+    /// not kept, as the menu would name the hub while the key reaches the
+    /// focused field. Any other report lands, a leaving field's own in its
+    /// `FocusLost` too.
+    fn set_text_undo(&mut self, node: NodeId, text: TextUndo, focus: Option<NodeId>) {
         let report = Some((node, text));
         let app = self.app.get_or_insert_default();
+        if let Some((held, _)) = app.undo.text
+            && Some(held) == focus
+            && Some(node) != focus
+        {
+            return;
+        }
         if app.undo.text != report {
             app.undo.text = report;
             self.mark_undo(false);
@@ -1240,10 +1275,15 @@ impl EventCx<'_> {
     /// Report this node's text history after each change, undo or redo,
     /// and as it takes the focus: the window composes the Edit menu from
     /// it while this node has the focus, so a blur needs no report. An
-    /// equal report marks nothing.
+    /// equal report marks nothing. One from a node without the focus, while
+    /// the focused node's report is held (a field an ingest changed behind
+    /// the focus), is dropped, not kept: a field reports again, always, as
+    /// it takes the focus.
     pub fn set_text_undo(&mut self, text: TextUndo) {
         let node = self.node();
-        self.lease().phases.marks.commands.set_text_undo(node, text);
+        let phases = &mut *self.lease().phases;
+        let focus = phases.focused();
+        phases.marks.commands.set_text_undo(node, text, focus);
     }
 }
 
@@ -1279,6 +1319,41 @@ impl Marks {
 }
 
 impl Phases {
+    /// Compose the Edit menu's Undo and Redo from the hub and the focused
+    /// field's report, when either changed or the focus moved since the
+    /// last compose: the window calls it at its loop iteration's end, before
+    /// it hands the titles to its host, and as it attaches a host. One
+    /// compare of an inline byte when nothing changed: the box is not read.
+    /// While the hub runs a group it waits for the run's end.
+    #[doc(hidden)]
+    #[inline]
+    pub fn compose_edit_menu(&mut self) {
+        if self.marks.commands.flags & (UNDO | RUNNING) == UNDO {
+            self.compose_edit_menu_now();
+        }
+    }
+
+    /// [`Self::compose_edit_menu`]'s work. The report counts only while its
+    /// node has the focus and is mounted (a focus whose node unmounted is
+    /// moved at the next re-test).
+    #[cold]
+    #[inline(never)]
+    fn compose_edit_menu_now(&mut self) {
+        let focus = self.focused();
+        let table = &self.tree.table;
+        let bits = &mut self.marks.commands;
+        bits.flags &= !UNDO;
+        let Some(app) = bits.app.as_deref() else {
+            return;
+        };
+        let text = match app.undo.text {
+            Some((node, text)) if Some(node) == focus && table.contains(node) => text,
+            _ => TextUndo::default(),
+        };
+        let (undo, redo) = app.undo.edit_titles(&text);
+        bits.set_edit_titles(undo, redo);
+    }
+
     /// Run the hub's newest group's undo (`Command::Undo`), or redo the
     /// group undone last (`Command::Redo`), with the window's lease: the
     /// key route's fallback when no node handled the command, a held
@@ -1318,12 +1393,19 @@ impl Phases {
     /// shrink the lists a burst left far larger than they are: the loop's
     /// end-of-iteration hand-off, after the frame's present call, so no
     /// large free runs inside an input's handler. One compare of an inline
-    /// byte when none wait.
+    /// byte when none wait: the gate is inlined into the caller's crate.
+    #[inline]
     pub fn free_undo_drops(&mut self) {
-        let bits = &mut self.marks.commands;
-        if bits.flags & (DROPS | RUNNING) != DROPS {
-            return;
+        if self.marks.commands.flags & (DROPS | RUNNING) == DROPS {
+            self.free_undo_drops_now();
         }
+    }
+
+    /// [`Self::free_undo_drops`]'s work.
+    #[cold]
+    #[inline(never)]
+    fn free_undo_drops_now(&mut self) {
+        let bits = &mut self.marks.commands;
         bits.flags &= !DROPS;
         if let Some(app) = bits.app.as_deref_mut() {
             app.undo.hub.release();

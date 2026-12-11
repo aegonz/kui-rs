@@ -3427,6 +3427,8 @@ impl Phases {
         // A focus event's handler cannot ask, through its lease either.
         let asked = self.input.asked;
         self.input.focus = to;
+        // The Edit menu follows the focused field's report (design 1.12 §3.3).
+        self.marks.commands.focus_moved();
         // The focus events below read the new focus's text flags
         // (`EventCx::focus_takes_text`), as they read the new focus (F-646).
         self.sync_focus_takes_text();

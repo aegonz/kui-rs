@@ -40,7 +40,8 @@ use super::{Lease, Phases};
 /// bits changed since the window last took them.
 const TITLES: u8 = 1;
 /// [`CommandBits::flags`]: the undo hub or the focused field's report
-/// changed since the window last composed the Edit menu from them.
+/// changed, or the focus moved, since the window last composed the Edit
+/// menu from them ([`Phases::compose_edit_menu`]).
 const UNDO: u8 = 1 << 1;
 /// [`CommandBits::flags`]: edits the hub dropped wait to be freed at the
 /// loop's end-of-iteration hand-off ([`Phases::free_undo_drops`]).
@@ -138,7 +139,6 @@ impl CommandBits {
     /// app undo hub's): each enabled with its action's name (empty for a
     /// plain "Undo"), or greyed for `None`. The menu shows them as it opens;
     /// while it matches a typed chord they answer yes whatever these say.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the app undo hub calls it"))]
     pub(crate) fn set_edit_titles(&mut self, undo: Option<MenuText>, redo: Option<MenuText>) {
         if self.app.is_none() && undo.is_none() && redo.is_none() {
             return;
@@ -146,6 +146,16 @@ impl CommandBits {
         let app = self.app.get_or_insert_default();
         if app.titles.set_edit(undo, redo) {
             self.flags |= TITLES;
+        }
+    }
+
+    /// The focus moved: the Edit menu is composed again at the iteration's
+    /// end, as a field's report counts only while its node has the focus.
+    /// One store at a focus move, and none for a window with no app box
+    /// (no history and no report to compose).
+    pub(crate) const fn focus_moved(&mut self) {
+        if self.app.is_some() {
+            self.flags |= UNDO;
         }
     }
 

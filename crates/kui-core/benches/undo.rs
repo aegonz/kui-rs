@@ -5,11 +5,19 @@
 //! - `undo/push_mixed_types`: pushes alternating three edit types;
 //! - `undo/undo_group_1`: the hub's work around one edit's `undo`: the
 //!   seal, the hub taken out and put back, the group moved to the redo
-//!   list. Each timed Undo is followed by an untimed Redo.
+//!   list. Each timed Undo is followed by an untimed Redo;
+//! - `undo/clean_step` (U1b): the window's end-of-iteration calls when
+//!   nothing changed, the Edit menu's compose and the drops' free, on a
+//!   window with an undo history: each a compare of an inline byte;
+//! - `undo/compose_changed` (U1b): the compose after a push, two tiers
+//!   asked, two names read, one title changed (the pushes alternate two
+//!   types of two names). Each timed compose follows an untimed push.
 //!
 //! Each prints one `[alloc-totals]` record over a fixed sample after a
 //! warm-up, so its counts are exact: the two push rows' gate is none
-//! (`AllocGate::Exact`); the Undo row's sample is Undo and Redo pairs.
+//! (`AllocGate::Exact`); the Undo row's sample is Undo and Redo pairs; the
+//! compose rows' gate is none, `compose_changed`'s sample a push and its
+//! compose.
 //! Wall time is advisory (ADR-001), reviewed against an A/A band. The rows
 //! are not seeded here.
 
@@ -37,6 +45,9 @@ struct Doc {
     values: [i32; 3],
 }
 
+/// The edit types' names, by `N`.
+const NAMES: [&str; 3] = ["Step", "Nudge", "Shift"];
+
 /// A plain `Copy` edit of `values[N]`: three types, by `N`.
 #[derive(Clone, Copy)]
 struct Step<const N: usize> {
@@ -54,7 +65,7 @@ impl<const N: usize> Step<N> {
 
 impl<const N: usize> UndoEdit for Step<N> {
     fn name(&self) -> MenuText {
-        MenuText::from_static("Step")
+        MenuText::from_static(NAMES[N])
     }
 
     fn undo(&mut self, cx: &mut Lease<'_>) -> Outcome {
@@ -114,6 +125,24 @@ impl Window {
     fn cycle(&mut self) {
         black_box(self.phases.app_undo(Command::Undo));
         black_box(self.phases.app_undo(Command::Redo));
+    }
+
+    /// The window's end-of-iteration calls.
+    #[inline]
+    fn clean(&mut self) {
+        let phases = black_box(&mut self.phases);
+        phases.compose_edit_menu();
+        phases.free_undo_drops();
+    }
+
+    /// A push of the type `i` picks, of two (two names).
+    #[inline]
+    fn alternate(&mut self, i: u64) {
+        if i.is_multiple_of(2) {
+            self.push::<0>();
+        } else {
+            self.push::<1>();
+        }
     }
 }
 
@@ -178,6 +207,36 @@ fn undo(c: &mut Criterion) {
                 black_box(window.phases.app_undo(Command::Undo));
                 spent += start.elapsed();
                 black_box(window.phases.app_undo(Command::Redo));
+            }
+            spent
+        });
+    });
+    let mut clean: Option<Window> = None;
+    group.bench_function("clean_step", move |b| {
+        let window = clean.get_or_insert_with(|| warmed("undo/clean_step", |w, _| w.clean()));
+        b.iter(|| window.clean());
+    });
+    let mut changed: Option<Window> = None;
+    group.bench_function("compose_changed", move |b| {
+        let window = changed.get_or_insert_with(|| {
+            warmed("undo/compose_changed", |window, i| {
+                window.alternate(i);
+                window.phases.compose_edit_menu();
+            })
+        });
+        // Each timed compose carries one clock pair, about the compose's
+        // own size (two tier checks and one title compare): the row's time
+        // is an upper bound, read against its A/A band. Its gate is the
+        // allocation count. The push before it runs untimed.
+        let mut i = 0;
+        b.iter_custom(|iters| {
+            let mut spent = Duration::ZERO;
+            for _ in 0..iters {
+                i += 1;
+                window.alternate(i);
+                let start = Instant::now();
+                black_box(&mut window.phases).compose_edit_menu();
+                spent += start.elapsed();
             }
             spent
         });

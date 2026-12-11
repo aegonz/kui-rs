@@ -71,7 +71,8 @@ kui-perf-schema.workspace = true
 loom = { version = "=0.7.2", features = ["checkpoint"] }
 
 # The app undo hub's rows for `cargo perfcheck` (design 1.12 §6): a push
-# of a `Copy` edit, pushes of three types, and one Undo.
+# of a `Copy` edit, pushes of three types, one Undo, and the Edit menu's
+# compose, idle and after a push.
 [[bench]]
 name = "undo"
 harness = false
