@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::envelope::{self, Decoded};
-use crate::registry::{self, Lock, Registration, Saving, Seen, Track};
+use crate::registry::{self, Lock, Registration, Saving, Seen, Settled, Track};
 use crate::saver::{self, Closed, DIRTY_STORES, Debt, Due, Job, Mode, Outcome, Tick, Written};
 use crate::write::{self, Paths, Pending, Replaced};
 use crate::{MigrateError, Persisted, caught, fs, load};
@@ -108,7 +108,9 @@ impl fmt::Display for SaveError {
                 "another instance took the folder's lock, or wrote its files under a replaced lock",
             ),
             Self::ReadOnly(ReadOnly::OtherInstance) => {
-                f.write_str("another instance holds or took the folder, so changes are not saved")
+                f.write_str(
+                    "another instance holds or took the folder, or writes this store's file, so changes are not saved",
+                )
             }
             Self::ReadOnly(ReadOnly::NewerFile { .. }) => {
                 f.write_str("a newer build wrote the file, so changes are not saved")
@@ -446,14 +448,18 @@ impl<T: Persisted> Store<T> {
             let before = registry::look(&paths.main);
             let loaded = load::load::<T>(&paths, lock != Lock::Taken)?;
             loads += 1;
-            match registry::after_load(&paths.main, before) {
-                Some(seen) => break (loaded, Some(seen)),
-                None if loads < LOADS => {}
-                None => break (loaded, None),
+            match registry::after_load(&paths.main, &paths.bad, before) {
+                Settled::Read(seen) => break (loaded, Some(seen)),
+                Settled::Moved if loads < LOADS => {}
+                Settled::Moved | Settled::SetAsideUnread => break (loaded, None),
             }
         };
-        // Another process kept writing the file while it loaded: the value
-        // may be older than the file, so this store never saves over it.
+        registry::saw(&track, seen.unwrap_or(Seen::Unknown));
+        // Another process kept writing the file while it loaded, or its file
+        // went aside unread: the value may be older than the file, so this
+        // store never saves over it. (Its loads ran as a writer's: a bad
+        // file of its own may already be set aside.) An unguarded store
+        // (no lock) writes as before.
         let lock = if seen.is_none() && lock == Lock::Held {
             Lock::Taken
         } else {
@@ -475,7 +481,6 @@ impl<T: Persisted> Store<T> {
             let _ = fs::remove(&paths.tmp);
             let _ = fs::remove(&paths.bak_tmp);
         }
-        registry::saw(&track, seen.unwrap_or(Seen::Unknown));
         let mut io = Io {
             next: Vec::new(),
             last: Vec::new(),

@@ -542,7 +542,9 @@ static CHANGING_GATES: [Gate; 3] = [Gate::new(), Gate::new(), Gate::new()];
 
 /// A file another process keeps writing while an open loads it (each of
 /// the open's loads) opens the store read-only: its value may be older than
-/// the file, so it never saves over it. The folder's other stores go on.
+/// the file, so it never saves over it. The folder's other stores go on
+/// until the lock file is next found replaced: the store's record is then
+/// unknown, which the relock counts changed.
 #[test]
 fn a_file_that_keeps_changing_while_an_open_loads_it_opens_read_only() {
     let dir = TempDir::new("relock-changing");
@@ -586,6 +588,71 @@ fn a_file_that_keeps_changing_while_an_open_loads_it_opens_read_only() {
     assert!(!wrote(&layout), "saved over a file it may not have read");
     assert_eq!(bytes(&dir, "layout.json"), files[2]);
     save(&store, prefs("dusk", 17));
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    store.set(prefs("dusk", 18));
+    assert!(
+        store.save_now().is_err(),
+        "an unknown record counted unchanged"
+    );
+    assert_eq!(store.last_error(), Some(SaveError::LockLost));
+}
+
+/// A store's file whose identity cannot be read after a load is loaded
+/// again (which file the load read is not known); once read, the record is
+/// known, and a relock where nobody wrote keeps the folder.
+#[test]
+fn an_unreadable_identity_after_a_load_loads_again() {
+    let dir = TempDir::new("relock-unread-load");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    {
+        let (layout, _) = open::<Layout>(&dir);
+        save(
+            &layout,
+            Layout {
+                font_size: 13,
+                columns: vec![120],
+            },
+        );
+    }
+    let faults = Faults::new(dir.path());
+    faults.once(Op::DataId, 0, Fault::Error(5));
+    let (layout, opened) = open::<Layout>(&dir);
+    assert_eq!(opened, Opened::Loaded);
+    assert_eq!(layout.access(), Access::Writer);
+    faults.clear();
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    save(&store, prefs("dusk", 17));
+    assert_eq!(store.last_error(), None);
+}
+
+static ASIDE_GATE: Gate = Gate::new();
+
+/// A bad file an open sets aside is renamed by name: if another process
+/// wrote the file between the load's read and that rename, what went aside
+/// is the other process's file, unread, and the store opens read-only.
+#[test]
+fn a_file_set_aside_unread_opens_read_only() {
+    let dir = TempDir::new("relock-set-aside");
+    let theirs = layout_file(97);
+    plant(&dir, "layout.json", b"not json");
+    let faults = Faults::new(dir.path());
+    // The load's rename of the bad file aside.
+    faults.once(Op::Rename, 0, Fault::Hold(&ASIDE_GATE));
+    let opens = ASIDE_GATE.opened_on_drop();
+    let path = dir.path().to_path_buf();
+    let opening = thread::spawn(move || {
+        Store::<Layout>::open(&path, super::manual()).expect("open the store")
+    });
+    assert!(
+        ASIDE_GATE.arrived(Duration::from_secs(10)),
+        "the open never set its bad file aside"
+    );
+    write_as_another_instance(&dir, "layout.json", &theirs);
+    drop(opens);
+    let (layout, _) = opening.join().expect("the open");
+    assert_eq!(layout.access(), Access::ReadOnly(ReadOnly::OtherInstance));
+    assert_eq!(bytes(&dir, "layout.json.bad"), theirs);
 }
 
 static SAVE_GATE: Gate = Gate::new();
