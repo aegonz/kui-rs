@@ -75,8 +75,9 @@ const DEFER_BYTES: usize = 256 << 10;
 
 /// The most bytes one edit counts for: an app's `heap_bytes` past it reads
 /// as this, so the hub's sums never overflow (one such edit is past any
-/// bound, and only the newest group keeps it).
-const EDIT_BYTES_CAP: usize = 1 << 40;
+/// bound, and only the newest group keeps it): 2^48 B with a 64-bit
+/// `usize`, 16 MiB with a 32-bit one.
+const EDIT_BYTES_CAP: usize = usize::MAX >> (usize::BITS / 4);
 
 /// A list is shrunk at the hand-off when its capacity passes four times its
 /// length, and this.
@@ -270,8 +271,11 @@ impl<E: UndoEdit> Typed<E> {
 
     /// Defer `list` whole: swapped into an empty parked slot (no edit
     /// moves, no buffer is freed), or, with both slots taken in one
-    /// iteration, appended to the second.
+    /// iteration, appended to the second. An empty list keeps its buffer.
     fn park(parked: &mut [VecDeque<E>; 2], list: &mut VecDeque<E>) {
+        if list.is_empty() {
+            return;
+        }
         match parked.iter_mut().find(|slot| slot.is_empty()) {
             Some(slot) => mem::swap(slot, list),
             None => parked[1].append(list),
@@ -957,8 +961,8 @@ impl CommandBits {
         self.flags &= !INPUT;
     }
 
-    /// While the hub runs a group, `what` is refused: counted, and warned
-    /// of once a run in a debug build. Whether it is.
+    /// While the hub runs a group, `what` is refused: warned of once a run
+    /// in a debug build (and counted in tests). Whether it is.
     fn refused(&mut self, what: &str) -> bool {
         if self.flags & RUNNING == 0 {
             return false;
