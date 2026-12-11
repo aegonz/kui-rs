@@ -25,6 +25,15 @@ Bundled in [`crates/kui-text/fonts`](crates/kui-text/fonts):
 | IBM Plex Sans | `IBMPlexSans-Regular.ttf`, `IBMPlexSans-Italic.ttf` | SIL Open Font License 1.1 ([`IBMPlexSans-LICENSE.txt`](crates/kui-text/fonts/IBMPlexSans-LICENSE.txt)). Copyright © 2017 IBM Corp., Reserved Font Name "Plex". |
 | Tuffy | `Tuffy.ttf` | Public domain ([`Tuffy-LICENSE.txt`](crates/kui-text/fonts/Tuffy-LICENSE.txt)). |
 
+## Locale data
+
+The locale fixtures in [`crates/kui-locale/testing`](crates/kui-locale/testing)
+are test data, compiled in only under kui-locale's `testing` feature.
+
+| Path | Upstream | License |
+|---|---|---|
+| [`crates/kui-locale/testing`](crates/kui-locale/testing) (`*.facts`) | [Unicode CLDR](https://cldr.unicode.org), as macOS 27.2 ships it | Unicode-3.0 ([`CLDR-LICENSE.txt`](crates/kui-locale/testing/CLDR-LICENSE.txt)). Copyright © 1991-2025 Unicode, Inc. |
+
 ## Dependencies from crates.io
 
 Everything else is pulled from crates.io at build time, under its own license.
