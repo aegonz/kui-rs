@@ -3594,3 +3594,135 @@ fn an_unchanged_set_rows_at_the_end_writes_nothing_at_a_fractional_row_height() 
     }
 }
 
+/// One short column: alone, it is clamped left of the keys at a narrow
+/// width and its title is cut to fewer characters and three dots, more
+/// glyphs than the title has bytes.
+static ONE_COL: [Col; 1] = [Col {
+    id: 0,
+    title: "LOW",
+    chars: 6,
+    align: Align::Max,
+    priority: 0,
+}];
+
+/// Under Soft Rubber, whose looks draw the most records, every table node
+/// paints inside the reserve it declared at mount, and no chunk moves:
+/// a selected, a stale and an alerting row with actions; the hover, a
+/// grouped key hovered and pressed; the head at every width down to the
+/// narrowest, where one column is left and its title is cut (the
+/// one-column table's reserve holds its title's bytes and 2 glyphs); the
+/// "+N more" line and the empty line.
+#[test]
+fn every_table_node_paints_inside_its_reserve_under_soft_rubber() {
+    paints_inside_its_reserve(&BASE_COLS);
+    paints_inside_its_reserve(&ONE_COL);
+}
+
+/// [`every_table_node_paints_inside_its_reserve_under_soft_rubber`] for a
+/// table of `cols`.
+#[allow(clippy::too_many_lines)]
+fn paints_inside_its_reserve(cols: &'static [Col]) {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 2_500,
+        rows: 64,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(400, 200, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_theme_rubber::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, 8, 20.0),
+            rows: (0..10_i64)
+                .map(|i| cx.local(Product::new(1_000 + i * 5)))
+                .collect(),
+            picks: cx.local(Vec::new()),
+            hits: cx.local(Vec::new()),
+            acts: cx.local(Vec::new()),
+        });
+        // Six rows of nine: the "+3 more" line shows.
+        lease.update(st, |s, marks| {
+            s.table.set_rows(marks, (0..6_u32).map(Slot::row), 9);
+        });
+        (themes, st)
+    };
+    let source = Source::new(Shelf::table(st), shelf_row);
+    let mut phases = unrooted.root(themes.root(InteractiveScreen {
+        source,
+        cols,
+        actions: &ACTIONS,
+        empty: "Nothing to show yet",
+        figures: styles.figures,
+        text: styles.text,
+        alerts: true,
+        head_height: None,
+        on_pick: Action::new(st, (), on_pick),
+        on_activate: Action::new(st, (), on_activate),
+        on_action: Action::new(st, (), on_action),
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let moves = phases.paint_stats().chunk_moves;
+    let cols_n = cols.len();
+    let check = |phases: &Phases, what: &str| {
+        let what = format!("{cols_n} columns, {what}");
+        let stats = phases.paint_stats();
+        assert_eq!(
+            stats.over_reserve, 0,
+            "{what}: a node drew past its reserve"
+        );
+        assert_eq!(stats.chunk_moves, moves, "{what}: a chunk moved");
+    };
+    check(&phases, "mount");
+
+    // Row 1 selected, row 2 stale, row 3 alerting, each with its actions.
+    let deadline = FrameInstant::from_input(Instant::now() + Duration::from_mins(1));
+    phases.lease().update(st, |s, marks| {
+        assert_eq!(s.table.select(marks, Some(1), 0), Shown::Yes(1));
+        s.rows[2].edit(marks, |r| r.level = Level::Stale);
+        s.rows[3].edit(marks, |r| r.alert_until = Some(deadline));
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    check(&phases, "selected, stale and alerting rows");
+
+    // Row 1's body hovered, then its grouped key 20 ([340, 364]) hovered,
+    // pressed and released.
+    let now = Instant::now();
+    move_to(&mut phases, Point::new(200.0, 50.0), now, &mut delta);
+    check(&phases, "row hovered");
+    let key = Point::new(352.0, 50.0);
+    move_to(&mut phases, key, now, &mut delta);
+    check(&phases, "grouped key hovered");
+    button(&mut phases, true, PointerButton::Primary, key, now);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    check(&phases, "grouped key pressed");
+    button(&mut phases, false, PointerButton::Primary, key, now);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    check(&phases, "grouped key released");
+
+    // Every width down to the narrowest, 2 device pixels at a time:
+    // columns drop by tier, and the last one shown is cut.
+    for width in (100..=400_u32).rev().step_by(2) {
+        phases.set_viewport(width, 200, 1.0);
+        delta.reset();
+        phases.frame(false, &mut delta);
+        check(&phases, &format!("width {width}"));
+    }
+    phases.set_viewport(400, 200, 1.0);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    check(&phases, "width 400 again");
+
+    // The empty line.
+    write_rows(&mut phases, st, &[], 0, &mut delta);
+    check(&phases, "empty");
+}
