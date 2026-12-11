@@ -19,6 +19,8 @@
 </p>
 <p align="center"><sub>The theme showcase (<code>theme_switch --showcase</code>): palette and scheme cross-fades. Recorded at 30 fps; the window itself ran at the display's 120 Hz.</sub></p>
 
+**Status:** pre-release toward 1.0. See [Releases](https://github.com/aegonz/kui-rs/releases) and [CHANGELOG.md](CHANGELOG.md).
+
 KUI draws native desktop apps on the GPU with [wgpu](https://wgpu.rs) on Metal.
 You describe the screen in plain Rust: state cells, a view builder, widgets.
 KUI does the rest: layout, text, motion, input and the frame loop, down to
