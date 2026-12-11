@@ -935,7 +935,11 @@ impl Layering {
         let mut full = changes.reset || !self.built || self.departed_over;
         self.vacated.clear();
         match vacated {
-            Some(list) if !full && (list.len() + self.departed.len()) * 4 <= self.entries.len() => {
+            Some(list)
+                if !full
+                    && (list.len() + self.departed.len() + self.left_keys.len()) * 4
+                        <= self.entries.len() =>
+            {
                 self.vacated.extend_from_slice(list);
                 self.vacated.extend_from_slice(&self.departed);
                 self.vacated
@@ -1443,7 +1447,9 @@ impl Layering {
                 // The groups this run opens may carry the last cut's under
                 // their keys only if it kept its place and its group: a
                 // stale run is new, rewritten, moved in painter's order or
-                // of a reused segment index (F-764 A1).
+                // of a reused segment index (F-764 A1). The key half is a
+                // guard the stale half already covers (the store resets a
+                // run it vacates): no case is known that it alone catches.
                 let kept = !info.stale
                     && info.group == group_key(entry.seg, p - seg_first, self.chain.len() - 1);
                 for depth in common..self.chain.len() {

@@ -818,8 +818,8 @@ pub struct FrameReport {
     /// on a frame that layered every group whole.
     pub entries_carried: u32,
     /// The layering's fallbacks to layering whole: the frame layered every
-    /// group whole (a reset, or more footprints vacated than it checks one
-    /// by one), layered without the store's list of reshaped runs, or
+    /// group whole (a reset, or more footprints vacated or groups left than
+    /// it checks one by one), layered without the store's list of reshaped runs, or
     /// layered a group of more than 64 entries whole (a quarter of its
     /// entries changed, a run left it on a cut, or a change that cascaded
     /// past a quarter of its entries). 0 on a frame whose changes were few.
