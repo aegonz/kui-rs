@@ -16,7 +16,7 @@ use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
-use kui_widgets::feel::Recipe;
+use kui_widgets::feel::{Corners, PARTS, Recipe};
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
     Component, Feel, FeelId, Finish, InlineText, Label, Palette, PaletteId, Part, Scheme, SchemeId,
@@ -43,6 +43,35 @@ static ALT_KEY: Recipe = Recipe {
 static ALT_FEEL: Feel = kui_widgets::probe::FEEL
     .derive("label alloc alt")
     .part(Part::KEY, &ALT_KEY);
+
+/// Each catalog-0 part's probe recipe with other corners, in its layout.
+static FULL_RECIPES: [Recipe; PARTS] = {
+    let mut out = [ALT_KEY; PARTS];
+    let mut p = 0;
+    while p < PARTS {
+        out[p] = Recipe {
+            radius: Corners::all(3.0),
+            ..*kui_widgets::probe::FEEL.recipe(Part::ALL[p], Finish::Neutral)
+        };
+        p += 1;
+    }
+    out
+};
+/// The probe with another recipe for every catalog-0 part it styles; the
+/// parts it lends follow their fallbacks, so a switch to it changes every
+/// catalog-0 cell.
+static FULL_FEEL: Feel = {
+    let mut feel = kui_widgets::probe::FEEL.derive("label alloc full");
+    let mut p = 0;
+    while p < PARTS {
+        if kui_widgets::probe::FEEL.styles(Part::ALL[p]) {
+            feel = feel.part(Part::ALL[p], &FULL_RECIPES[p]);
+        }
+        p += 1;
+    }
+    feel
+};
+const _: () = assert!(FULL_FEEL.fits());
 
 const CAP: DeltaCapacity = DeltaCapacity {
     arena_bytes: 128 << 10,
@@ -139,6 +168,7 @@ struct Rig {
     slate: SchemeId,
     teal: PaletteId,
     alt: FeelId,
+    full: FeelId,
     tag_a: ByPtr<Arc<str>>,
     tag_b: ByPtr<Arc<str>>,
 }
@@ -159,12 +189,13 @@ impl Rig {
         unrooted.set_viewport(320, 240, 2.0);
         let tag_a = ByPtr::new(Arc::<str>::from("TEMP"));
         let tag_b = ByPtr::new(Arc::<str>::from("LOAD"));
-        let (st, themes, slate, teal, alt) = {
+        let (st, themes, slate, teal, alt, full) = {
             let mut lease = unrooted.lease();
             let themes = THEME.install(&mut lease);
             let slate = themes.add_scheme(&mut lease, SLATE);
             let teal = themes.add_palette(&mut lease, TEAL);
             let alt = themes.add_feel(&mut lease, &ALT_FEEL);
+            let full = themes.add_feel(&mut lease, &FULL_FEEL);
             let st = lease.insert_state(|cx| Model {
                 tick: cx.local(0),
                 shared: cx.local(tag_a.share()),
@@ -174,7 +205,7 @@ impl Rig {
                 price: cx.local(200.501),
                 price_memo: cx.memo(fmt_price),
             });
-            (st, themes, slate, teal, alt)
+            (st, themes, slate, teal, alt, full)
         };
         let phases = unrooted.root(themes.root(Screen {
             st: Some(st),
@@ -190,6 +221,7 @@ impl Rig {
             slate,
             teal,
             alt,
+            full,
             tag_a,
             tag_b,
         }
@@ -413,6 +445,15 @@ fn steady_frames_leaf_ticks_memo_backdate_and_theme_switches_allocate_nothing() 
         [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
         [0, 0, 0, 0]
     );
+
+    // A first switch that changes every catalog-0 cell (about 180 marks,
+    // past anything the frames before wrote): the window's marks room
+    // holds it.
+    let (allocs, _) = allocations(|| {
+        rig.themes.set_feel(&mut rig.phases.lease(), rig.full);
+        rig.frame(false)
+    });
+    assert_eq!(allocs, 0, "a first switch of every part allocated");
 
     let stats = rig.phases.paint_stats();
     assert_eq!(stats.over_reserve, 0);

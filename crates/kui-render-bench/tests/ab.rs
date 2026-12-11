@@ -169,7 +169,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          widgets/scheme_fade_start_1k\nwidgets/scheme_fade_frame_1k\n\
          widgets/feel_switch_parts\n\
          widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
-         widgets/declared_part_paint_1k_lent\n\
+         widgets/declared_part_paint_1k_lent\nwidgets/room_paint_switch\n\
          table/tick_256x50\ntable/tick_256x50_actions\ntable/tick_256x50_alerts\ntable/arrow\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
          render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
@@ -403,6 +403,7 @@ fn the_widgets_workloads_allocate_nothing_once_warm() {
             "widgets/declared_part_paint_1k",
             "widgets/declared_part_paint_1k_styled",
             "widgets/declared_part_paint_1k_lent",
+            "widgets/room_paint_switch",
         ]
     );
     for run in &runs {

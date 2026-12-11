@@ -23,13 +23,43 @@
 //! recipe still carries its fallback's room in `Recipe::layout` (and a
 //! stand-in recipe its stand-in's), so a widget body reads such a part's
 //! room from the look (`Look::layout`) in every lane, Paint included, never
-//! from the recipe. A part with no chassis rows draws no motion. [`Catalog::new`] checks every fallback
-//! in const: it is a catalog-0 part (an earlier one for a catalog-0 part),
-//! the part's cap covers the fallback's, the shapes match, a part is
-//! positioned exactly when its fallback is, a refusable part falls back to
-//! a refusable one, a part with rows to a part with rows, and the part's
-//! toned finishes are the fallback's. A required part's cap covers its
-//! stand-in's (the kernel part of its shape).
+//! from the recipe. A part with no chassis rows draws no motion.
+//! [`Catalog::new`] checks every fallback in const: it is a catalog-0 part
+//! (an earlier one for a catalog-0 part), the part's cap covers the
+//! fallback's, the shapes match, a part is positioned exactly when its
+//! fallback is, a refusable part falls back to a refusable one, a part with
+//! rows to a part with rows, and the part's toned finishes are the
+//! fallback's. A required part's cap covers its stand-in's (the kernel part
+//! of its shape).
+//!
+//! **The generic set** (1.2). After the kernel and the parts of today's
+//! widgets, catalog 0 declares the parts later controls draw:
+//! [`Part::TRACK`], [`Part::FILL`], [`Part::THUMB`], [`Part::CHECK`],
+//! [`Part::RADIO`], [`Part::MENU_ITEM`], [`Part::POPOVER`],
+//! [`Part::TOOLTIP`], [`Part::NOTICE`] and [`Part::SKELETON`]. Each has a
+//! cap, a room and a fallback, so a control drawing one works under every
+//! theme from its first commit; the PR that adds the control gives the
+//! shipped themes its looks. A pop-up's motion, edge margin and dim are
+//! the feel's [`crate::feel::PopupMetrics`], not a recipe's.
+//!
+//! **The contract a theme meets for every part it styles** (ADR-055
+//! decision 9), checked in const by [`crate::Feel::fits`]:
+//! - no recipe draws more records than the part's cap, in any state;
+//! - all five finishes share one layout;
+//! - a ring part draws rings, and a flush ring stays inside its box
+//!   (`grow <= 0`);
+//! - a refusable part keeps `Refused` distinct in every finish;
+//! - every transition stays within [`crate::feel::MOTION_MS`];
+//! - inks name roles, not looks: a recipe's ink is the colour of the
+//!   labels and icons drawn on it.
+//!
+//! A lent row brings its fallback's layers in every state, radius, border
+//! and seam widths, press and motions; never its effects and never its
+//! room. What is not a part: labels, glyphs and icons are inks; a tab is a
+//! [`Part::GROUP_SEGMENT`] in a [`Part::SEGMENT_GROUP`]; a badge is a
+//! [`Part::CHIP`]; a toolbar row is a surface ([`Part::SUNKEN`],
+//! [`Part::BASE`], [`Part::RAISED`] or [`Part::FLOAT`]); scrims, dividers
+//! and splitters are tokens; a spinner is segment lines in an ink.
 
 use std::fmt;
 
@@ -314,6 +344,21 @@ pub mod room {
         insets: EdgeInsets::ZERO,
         min: Size::new(8.0, 8.0),
     };
+
+    /// A small toggle's: a checkbox, a radio circle or a thumb, at least
+    /// 18 points square.
+    pub static TOGGLE: Layout = Layout {
+        insets: EdgeInsets::ZERO,
+        min: Size::new(18.0, 18.0),
+    };
+
+    /// A track's: a groove at least 4 points each way, thin enough for a
+    /// progress bar or a meter. The control sets the length and the
+    /// thickness it draws (a switch's track as tall as its thumb).
+    pub static TRACK: Layout = Layout {
+        insets: EdgeInsets::ZERO,
+        min: Size::new(4.0, 4.0),
+    };
 }
 
 /// The finishes a key tones.
@@ -454,7 +499,58 @@ declare_parts! {
     READOUT = PartSpec::new(5, &room::WELL)
         .refusable()
         .toned(&[Finish::Positive, Finish::Negative]);
+
+    // The generic set (1.2 A4): parts the controls of 1.4, 1.7 and 1.8
+    // draw, declared before those controls so each works under every
+    // theme from its first commit. A theme that does not style one draws
+    // its fallback's row in the part's own room.
+
+    /// The groove of a slider, switch, progress bar or meter.
+    TRACK = PartSpec::new(4, &room::TRACK).falls_back_to(local::SUNKEN);
+    /// The filled share of a progress bar, meter or slider; over a limit
+    /// it takes `Negative` or `Warning`.
+    FILL = PartSpec::new(4, &room::NONE)
+        .toned(GENERIC_STATUS_TONES)
+        .falls_back_to(local::CHIP);
+    /// A slider's or switch's knob.
+    THUMB = PartSpec::new(5, &room::TOGGLE)
+        .interactive(local::FOCUS_RING)
+        .falls_back_to(local::KEY);
+    /// A checkbox's box; checked is `Primary`.
+    CHECK = PartSpec::new(5, &room::TOGGLE)
+        .interactive(local::FOCUS_RING)
+        .toned(&[Finish::Primary])
+        .falls_back_to(local::KEY);
+    /// A radio button's circle; on is `Primary`.
+    RADIO = PartSpec::new(5, &room::TOGGLE)
+        .interactive(local::FOCUS_RING)
+        .toned(&[Finish::Primary])
+        .falls_back_to(local::KEY);
+    /// A row in a menu or pop-up list: a hover highlight, and `Selected`
+    /// for the current choice.
+    MENU_ITEM = PartSpec::new(5, &room::COMPACT).falls_back_to(local::ROW);
+    /// The body of a popover, menu, pop-up list, sheet or alert. Its
+    /// motion, edge margin and dim are the feel's
+    /// [`PopupMetrics`](crate::feel::PopupMetrics), not the recipe's.
+    POPOVER = PartSpec::new(4, &room::PANEL).falls_back_to(local::FLOAT);
+    /// A tooltip's body.
+    TOOLTIP = PartSpec::new(4, &room::COMPACT).falls_back_to(local::FLOAT);
+    /// A toast's or banner's body.
+    NOTICE = PartSpec::new(5, &room::PANEL)
+        .toned(GENERIC_STATUS_TONES)
+        .falls_back_to(local::CHIP);
+    /// A loading placeholder block.
+    SKELETON = PartSpec::new(3, &room::NONE).falls_back_to(local::SUNKEN);
 }
+
+/// The finishes the generic set's status parts tone: [`Part::FILL`] and
+/// [`Part::NOTICE`].
+const GENERIC_STATUS_TONES: &[Finish] = &[
+    Finish::Primary,
+    Finish::Positive,
+    Finish::Negative,
+    Finish::Warning,
+];
 
 /// Catalog 0: kui-widgets' parts and node kinds. Every window registers it
 /// first.
@@ -1056,6 +1152,16 @@ mod tests {
         (Part::CHIP, "CHIP", local::CHIP),
         (Part::LED, "LED", local::LED),
         (Part::READOUT, "READOUT", local::READOUT),
+        (Part::TRACK, "TRACK", local::TRACK),
+        (Part::FILL, "FILL", local::FILL),
+        (Part::THUMB, "THUMB", local::THUMB),
+        (Part::CHECK, "CHECK", local::CHECK),
+        (Part::RADIO, "RADIO", local::RADIO),
+        (Part::MENU_ITEM, "MENU_ITEM", local::MENU_ITEM),
+        (Part::POPOVER, "POPOVER", local::POPOVER),
+        (Part::TOOLTIP, "TOOLTIP", local::TOOLTIP),
+        (Part::NOTICE, "NOTICE", local::NOTICE),
+        (Part::SKELETON, "SKELETON", local::SKELETON),
     ];
 
     #[test]
@@ -1111,7 +1217,8 @@ mod tests {
 
     /// Each part's facts, read from the specs and pinned here, so a changed
     /// fact is a reviewed edit of this list. MICRO_KEY's and STRIP_KEY's
-    /// caps rose from 4 to 5 so they fall back to KEY.
+    /// caps rose from 4 to 5 so they fall back to KEY. The ten after
+    /// READOUT are the generic set (1.2 A4).
     const FACTS: &str = "\
 KEY: cap 5, rows 2, ring Some(FOCUS_RING), Box, positioned false, refusable false, toned {Primary, Positive, Negative}, fallback None
 FOCUS_RING: cap 1, rows 0, ring None, Ring, positioned false, refusable false, toned {}, fallback None
@@ -1135,6 +1242,16 @@ STRIP_KEY: cap 5, rows 2, ring Some(FOCUS_RING), Box, positioned false, refusabl
 CHIP: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {Primary, Positive, Negative, Warning}, fallback None
 LED: cap 2, rows 0, ring None, Box, positioned false, refusable false, toned {Primary, Positive, Negative, Warning}, fallback None
 READOUT: cap 5, rows 0, ring None, Box, positioned false, refusable true, toned {Positive, Negative}, fallback None
+TRACK: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(SUNKEN)
+FILL: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {Primary, Positive, Negative, Warning}, fallback Some(CHIP)
+THUMB: cap 5, rows 2, ring Some(FOCUS_RING), Box, positioned false, refusable false, toned {}, fallback Some(KEY)
+CHECK: cap 5, rows 2, ring Some(FOCUS_RING), Box, positioned false, refusable false, toned {Primary}, fallback Some(KEY)
+RADIO: cap 5, rows 2, ring Some(FOCUS_RING), Box, positioned false, refusable false, toned {Primary}, fallback Some(KEY)
+MENU_ITEM: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(ROW)
+POPOVER: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(FLOAT)
+TOOLTIP: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(FLOAT)
+NOTICE: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {Primary, Positive, Negative, Warning}, fallback Some(CHIP)
+SKELETON: cap 3, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(SUNKEN)
 HALF_ROW: cap 5, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(ROW)
 CENTER_CELL: cap 3, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(SUNKEN)
 ACTION_BAY: cap 4, rows 0, ring None, Box, positioned false, refusable false, toned {}, fallback Some(RAISED)

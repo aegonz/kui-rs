@@ -25,7 +25,9 @@ use kui_text::{DeclaredStyles, FontLibrary, TextStyle};
 use kui_types::Color;
 
 use crate::catalog::Catalog;
-use crate::feel::{EMPTY, FINISHES, Feel, Finish, Layout, Part, Recipe, RowSource, ScrollMetrics};
+use crate::feel::{
+    EMPTY, FINISHES, Feel, Finish, Layout, Part, PopupMetrics, Recipe, RowSource, ScrollMetrics,
+};
 use crate::theme::{self, AccentBlock, ChromeBlock, Palette, Scheme, Token};
 use crate::themes::Themes;
 
@@ -137,6 +139,8 @@ kui_core::state! {
         layouts: [Box<[Local<LayoutRef>]>; 256],
         /// Scrollbar track/thumb geometry metrics for this feel.
         scroll: Local<ScrollMetrics>,
+        /// The feel's pop-up metrics ([`Feel::popup_metrics`]).
+        popup: Local<PopupMetrics>,
         /// The feel it holds now. `Props` reads it untracked for its
         /// effects ([`Look::props_feel`]); [`Scope::hold`]'s full `Props`
         /// pass on an ambient or stillness change covers that read and the
@@ -257,7 +261,8 @@ impl Scope {
         }
     }
 
-    /// Part `part`'s layout, read in `rd`'s lane (Measure): equal in value
+    /// Part `part`'s layout, read in `rd`'s lane (Measure, Paint or any
+    /// other: a body reads a part's room here in every lane): equal in value
     /// to the held feel's, not always the same static, since its cell
     /// keeps an equal layout ([`LayoutRef`]). A part of a catalog the
     /// window did not register takes its own room (after the stop or the
@@ -277,6 +282,13 @@ impl Scope {
     #[must_use]
     pub fn scroll_metrics<'f, L: Lane>(&'f self, rd: &Rd<'f, L>) -> ScrollMetrics {
         *rd.local(&self.scroll)
+    }
+
+    /// Pop-up metrics for the held feel, read in `rd`'s lane: a feel switch
+    /// that changes them re-runs that lane.
+    #[must_use]
+    pub fn popup_metrics<'f, L: Lane>(&'f self, rd: &Rd<'f, L>) -> PopupMetrics {
+        *rd.local(&self.popup)
     }
 
     /// The feel it holds, read outside the phases.
@@ -314,6 +326,7 @@ impl Scope {
             paint,
             layouts,
             scroll: cx.local(feel.scroll_metrics()),
+            popup: cx.local(feel.popup_metrics()),
             held_feel: Untracked::new(feel),
             catalogs: Untracked::new(catalogs),
         }
@@ -373,6 +386,10 @@ impl Scope {
         let next_scroll = feel.scroll_metrics();
         if prev.scroll_metrics() != next_scroll {
             self.scroll.set(marks, next_scroll);
+        }
+        let next_popup = feel.popup_metrics();
+        if prev.popup_metrics() != next_popup {
+            self.popup.set(marks, next_popup);
         }
         if !prev.same_ambient(feel) || prev.is_still() != feel.is_still() {
             marks.request_props_pass();
@@ -680,8 +697,9 @@ impl Look {
         }
     }
 
-    /// Part `part`'s layout, read in `rd`'s lane (Measure): equal in value to
-    /// the held feel's for scope looks, or resolved directly with zero cell
+    /// Part `part`'s layout, read in `rd`'s lane (Measure, Paint or any
+    /// other: a body reads a part's room here in every lane): equal in value
+    /// to the held feel's for scope looks, or resolved directly with zero cell
     /// reads for [`Self::sealed`] looks.
     #[inline]
     #[must_use]
@@ -702,6 +720,19 @@ impl Look {
         match self.source {
             Source::Scope { id, .. } => rd.state(id).scroll_metrics(rd),
             Source::Sealed { feel, .. } => feel.0.scroll_metrics(),
+            Source::Bare { .. } => panic_bare_theme(),
+        }
+    }
+
+    /// Pop-up metrics for the held feel, read in `rd`'s lane: a feel switch
+    /// that changes them re-runs that lane for scope looks, or resolves
+    /// directly with zero cell reads for [`Self::sealed`] looks.
+    #[inline]
+    #[must_use]
+    pub fn popup_metrics<L: Lane>(self, rd: &Rd<'_, L>) -> PopupMetrics {
+        match self.source {
+            Source::Scope { id, .. } => rd.state(id).popup_metrics(rd),
+            Source::Sealed { feel, .. } => feel.0.popup_metrics(),
             Source::Bare { .. } => panic_bare_theme(),
         }
     }

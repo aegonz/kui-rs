@@ -28,13 +28,13 @@ use kui_core::phase::{
 };
 use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry, PresentTime, RowWrite};
-use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 
 use crate::catalog::{Catalog, PartId, PartSpec, Shape, room};
 use crate::chassis::CH_PRESS;
 use crate::feel::{
-    CatalogLook, Curve, FINISHES, Feel, Finish, Kernel, Layer, MOTION_MS, PARTS, Part, PartDraw,
-    PartRow, Position, Press, Recipe, State, Sweep, Transition, paint_part,
+    CatalogLook, Curve, FINISHES, Feel, Finish, Kernel, Layer, MOTION_MS, Part, PartDraw, PartRow,
+    Position, Press, Recipe, State, Sweep, Transition, paint_part,
 };
 use crate::fx::{Ambient, AmbientKind, Anchor, Blend, EffectSet, Emitter, Sprite, States};
 use crate::look::{Theme, WidgetProps};
@@ -1468,9 +1468,11 @@ static BENCH_PARTS: [Part; BENCH_PART_COUNT] = [
     Part::READOUT,
 ];
 
-/// How many parts the parts board mounts: catalog 0's and the panels
-/// catalog's.
-const BENCH_PART_COUNT: usize = PARTS + 4;
+/// How many parts the parts board mounts: catalog 0's before the generic
+/// set, and the panels catalog's. The generic set (1.2 A4) has no
+/// control and no shipped look yet, so the board, and the row it measures,
+/// stay as they were; its parts join the board with their controls.
+const BENCH_PART_COUNT: usize = 26;
 
 /// `part`'s index in [`BENCH_PARTS`].
 const fn bench_index(part: Part) -> usize {
@@ -1561,8 +1563,11 @@ static PARTS_SWITCH: Feel = {
         probe::SCROLL_METRICS,
     );
     let mut p = 0;
-    while p < PARTS {
-        feel = feel.row(Part::ALL[p], bench_row(Part::ALL[p]));
+    while p < BENCH_PART_COUNT {
+        let part = BENCH_PARTS[p];
+        if part.id().catalog().get() == CatalogId::WIDGETS.get() {
+            feel = feel.row(part, bench_row(part));
+        }
         p += 1;
     }
     feel.with_catalog(&PARTS_SWITCH_PANELS)
@@ -2031,5 +2036,219 @@ impl DeclaredPartPaintLoad {
         );
         self.delta.reset();
         fold(visits)
+    }
+}
+
+/// Number fields on a [`RoomPaintLoad`]'s board, each with steppers.
+pub const ROOM_NUMS: usize = 160;
+/// Strips on a [`RoomPaintLoad`]'s board, each windowed with page keys.
+pub const ROOM_STRIPS: usize = 40;
+/// Hints on a [`RoomPaintLoad`]'s board.
+pub const ROOM_HINTS: usize = 160;
+/// A [`RoomPaintLoad`] board's widgets in a row.
+const ROOM_ROW: usize = 8;
+/// The nodes each [`RoomPaintLoad`] frame repaints, pinned: the 160 number
+/// fields (one node each, its well and steppers drawn by its body), the
+/// 160 hints, and five nodes for each of the 40 strips (the strip, the two
+/// presets it shows and its two page keys; a strip that stopped windowing
+/// would repaint nine). A body that stopped repainting changes it too and
+/// stops the run.
+const ROOM_PAINTS: u64 = 520;
+/// The nodes each [`RoomPaintLoad`] frame runs `Props` on, pinned: none.
+const ROOM_PROPS: u64 = 0;
+/// The segments each [`RoomPaintLoad`] frame writes again, pinned: one
+/// per repainted node.
+const ROOM_SEGMENTS: usize = 520;
+
+/// A strip's presets: more than fit its width, so it shows page keys.
+const ROOM_DATES: [&str; 8] = [
+    "JAN 17", "JAN 24", "JAN 31", "FEB 07", "FEB 14", "FEB 21", "FEB 28", "MAR 07",
+];
+
+/// [`RoomPaintLoad`]'s board: number fields with steppers, windowed strips
+/// and hints, each in rows of [`ROOM_ROW`].
+#[derive(PartialEq)]
+struct RoomBoard {
+    nums: Vec<StateId<crate::NumFieldState>>,
+    strips: Vec<StateId<crate::SegmentedState>>,
+    numeric: StyleId,
+    text: StyleId,
+    small: StyleId,
+}
+
+impl Component for RoomBoard {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let segs: [crate::Seg<crate::Text>; 8] = ROOM_DATES.map(crate::Seg::new);
+        let strip_box = SizedBox::new(Size::ZERO, Size::new(240.0, f32::INFINITY));
+        ui.column().gap(4.0).show(|ui| {
+            for (r, row) in self.nums.chunks(ROOM_ROW).enumerate() {
+                ui.row().gap(4.0).key(r as u64).show(|ui| {
+                    for (c, &num) in row.iter().enumerate() {
+                        ui.add(
+                            crate::NumField::new(num, self.numeric)
+                                .stepper(true)
+                                .key(c as u64),
+                        );
+                    }
+                });
+            }
+            for (r, row) in self.strips.chunks(ROOM_ROW / 2).enumerate() {
+                ui.row().gap(4.0).key((1_000 + r) as u64).show(|ui| {
+                    for (c, &strip) in row.iter().enumerate() {
+                        ui.sized(strip_box).key(c as u64).show(|ui| {
+                            ui.add(
+                                crate::Segmented::momentary_of(strip, &segs, self.text)
+                                    .variant(crate::Variant::Strip),
+                            );
+                        });
+                    }
+                });
+            }
+            for r in 0..ROOM_HINTS / (ROOM_ROW * 4) {
+                ui.row().gap(4.0).key((2_000 + r) as u64).show(|ui| {
+                    for c in 0..ROOM_ROW * 4 {
+                        ui.add(crate::Hint::text("Q", self.small).key(c as u64));
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// `widgets/room_paint_switch`: a board of bodies that read their rooms in
+/// Paint, switching feel on alternate frames.
+///
+/// [`ROOM_NUMS`] number fields with steppers, [`ROOM_STRIPS`] strips
+/// windowed with page keys and [`ROOM_HINTS`] hints switch between the
+/// probe feel and one with another recipe for every part in the same room
+/// (the parts switch's).
+///
+/// Every body here reads its part's room from the look in Paint as well as
+/// Measure (ADR-055, decision 12), so the row gates that read on the bodies
+/// that make it: the number field (its well's and steppers' rooms), the
+/// strip's page keys and the hint. The rooms do not change, so no lane but
+/// Paint runs; each frame repaints [`ROOM_PAINTS`] nodes and writes
+/// [`ROOM_SEGMENTS`] segments again (asserted, exactly).
+pub struct RoomPaintLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    themes: Themes,
+    other: FeelId,
+    flipped: bool,
+}
+
+impl RoomPaintLoad {
+    /// The board on the neutral `probe` theme, its text shaped from
+    /// `fonts`, past its first frame.
+    ///
+    /// # Panics
+    ///
+    /// When the first frame did not paint every widget.
+    #[must_use]
+    pub fn new(fonts: Arc<FontLibrary>) -> Self {
+        let mut declared = DeclaredStyles::new();
+        let numeric = declared.declare(
+            &TextStyle::default()
+                .font_size(14.0)
+                .max_lines(1)
+                .overflow(TextOverflow::Visible),
+        );
+        let text = declared.declare(&TextStyle::default().font_size(13.0).single_line());
+        let small = declared.declare(&TextStyle::default().font_size(11.0).single_line());
+        let config = Config {
+            nodes: 4_096,
+            rows: 2_048,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(fonts, declared));
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(VIEW.0, VIEW.1, 1.0);
+        let (themes, other, board) = {
+            let mut lease = unrooted.lease();
+            let themes = probe::THEME.install_with(&mut lease, &[&panels::CATALOG]);
+            let other = themes.add_feel(&mut lease, &PARTS_SWITCH);
+            let nums = (0..ROOM_NUMS)
+                .map(|i| {
+                    lease.insert_state(|cx| {
+                        crate::NumFieldState::new(
+                            cx,
+                            kui_core::numeric::Fixed::new(100 + i as i64, 2),
+                        )
+                    })
+                })
+                .collect();
+            let strips = (0..ROOM_STRIPS)
+                .map(|_| lease.insert_state(crate::SegmentedState::new))
+                .collect();
+            let board = RoomBoard {
+                nums,
+                strips,
+                numeric,
+                text,
+                small,
+            };
+            (themes, other, board)
+        };
+        let mut phases = unrooted.root(themes.root(board));
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 1 << 20,
+            segments: 2_048,
+            runs: 4_096,
+            edits: 2_048,
+            ids: 4_096,
+        });
+        let first = run(&mut phases, &mut delta);
+        assert!(
+            first.lane(PAINT) >= (ROOM_NUMS + ROOM_STRIPS + ROOM_HINTS) as u64,
+            "the board painted"
+        );
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            themes,
+            other,
+            flipped: false,
+        }
+    }
+
+    /// Flip the feel and run the frame: what it visited.
+    fn switch(&mut self) -> Visits {
+        self.flipped = !self.flipped;
+        let target = if self.flipped {
+            self.other
+        } else {
+            FeelId::INSTALLED
+        };
+        assert!(
+            self.themes.set_feel(&mut self.phases.lease(), target),
+            "each room_paint frame flips feel"
+        );
+        let visits = run(&mut self.phases, &mut self.delta);
+        assert_eq!(visits.lane(BUILD), 0, "room_paint runs 0 Build");
+        assert_eq!(visits.lane(MEASURE), 0, "room_paint runs 0 Measure");
+        assert_eq!(visits.lane(PLACE), 0, "room_paint runs 0 Place");
+        assert_eq!(
+            (
+                visits.lane(PROPS),
+                visits.lane(PAINT),
+                self.delta.segments().len()
+            ),
+            (ROOM_PROPS, ROOM_PAINTS, ROOM_SEGMENTS),
+            "room_paint's Props runs, repaints and segments written again"
+        );
+        self.delta.reset();
+        visits
+    }
+
+    /// One frame: the feel flips and the board repaints.
+    ///
+    /// # Panics
+    ///
+    /// When Build, Measure or Place ran, or Props, Paint or the written
+    /// segments differ from their pinned counts.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        fold(self.switch())
     }
 }

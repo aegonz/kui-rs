@@ -156,7 +156,8 @@ const fn table(
 const PROBED_PARTS: usize = PARTS + 4;
 
 /// Every part the probes style, in the order they were laid out in when
-/// all 26 were catalog 0's (each probe value hangs on its index here).
+/// all 26 were catalog 0's, then the generic set (1.2), so each earlier
+/// probe value keeps its index here.
 static PROBED: [Part; PROBED_PARTS] = [
     Part::KEY,
     Part::FOCUS_RING,
@@ -184,6 +185,16 @@ static PROBED: [Part; PROBED_PARTS] = [
     Part::CHIP,
     Part::LED,
     Part::READOUT,
+    Part::TRACK,
+    Part::FILL,
+    Part::THUMB,
+    Part::CHECK,
+    Part::RADIO,
+    Part::MENU_ITEM,
+    Part::POPOVER,
+    Part::TOOLTIP,
+    Part::NOTICE,
+    Part::SKELETON,
 ];
 
 /// `part`'s index in [`PROBED`].
@@ -1086,7 +1097,10 @@ fn a_derived_feel_keeps_its_base_but_what_it_names() {
                 ONE_KEY.recipe(part, finish),
                 RINGS.recipe(part, finish),
             );
-            let named = (part, finish) == (Part::KEY, Finish::Primary);
+            // A part the base leaves to KEY follows KEY's named recipe.
+            let follows_key = part == Part::KEY
+                || (!base.styles(part) && part.fallback().is_some_and(|f| f == Part::KEY));
+            let named = follows_key && finish == Finish::Primary;
             assert!(
                 std::ptr::eq(k, if named { a } else { b }),
                 "{part:?} {finish:?}"

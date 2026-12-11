@@ -8,7 +8,9 @@ mod widgets;
 
 pub use scheme::{PALETTE, SCHEME};
 
-use crate::feel::{Feel, Kernel, Part, PartRow, ScrollMetrics};
+use crate::feel::{
+    Curve, Feel, Kernel, Part, PartRow, PopupMetrics, ScrollMetrics, Sweep, Transition,
+};
 use crate::look::Theme;
 use crate::probe::kernel::{
     PROBE_BAY, PROBE_DECK, PROBE_FIELD_RING, PROBE_FLOAT, PROBE_KEY, PROBE_PRIMARY, PROBE_RAISED,
@@ -25,6 +27,23 @@ pub const SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
     thickness: 6.0,
     inset: 2.0,
     min_thumb: 24.0,
+};
+
+/// Neutral probe pop-up metrics: a 100 ms linear scale in, a 60 ms fade
+/// out, a 6 pt margin and a 25 % dim.
+pub const POPUP_METRICS: PopupMetrics = PopupMetrics {
+    enter: Transition {
+        ms: 100,
+        curve: Curve::Linear,
+        sweep: Sweep::Scale,
+    },
+    exit: Transition {
+        ms: 60,
+        curve: Curve::Linear,
+        sweep: Sweep::Fade(u8::MAX),
+    },
+    margin: 6.0,
+    dim: 0.25,
 };
 
 /// Neutral probe feel used by `kui-widgets` tests, doctests, and `ab` loads.
@@ -47,6 +66,7 @@ pub static FEEL: Feel = Feel::new(
     },
     SCROLL_METRICS,
 )
+.popup(POPUP_METRICS)
 .part(Part::ROW, &PROBE_ROW)
 .part(Part::ROW_MARK, &PROBE_ROW_MARK)
 .part(Part::TABLE_HEAD, &PROBE_TABLE_HEAD)

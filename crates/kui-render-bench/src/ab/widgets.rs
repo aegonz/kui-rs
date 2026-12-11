@@ -21,6 +21,10 @@
 //!   catalog's part the feel styles, and one whose row `KEY` lends. The
 //!   arms stay within +1.00 % instructions of the `KEY` row: a part read
 //!   is the same loads in any registered catalog.
+//! - `widgets/room_paint_switch`: number fields with steppers, windowed
+//!   strips and hints, whose bodies read their parts' rooms from the look
+//!   in Paint, switching feel in the same rooms: Paint re-runs on them and
+//!   no other lane runs.
 //!
 //! The frames are `kui_widgets::ab`'s, as the `core/` workloads' are
 //! kui-core's (base's copy of this file is built against head's crates),
@@ -29,10 +33,11 @@
 //! run instead of reading as faster.
 
 use std::hint::black_box;
+use std::sync::Arc;
 
 use kui_widgets::ab::{
     BuilderLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, ReleaseEaseLoad,
-    SchemeFadeLoad, SchemeFadeStep, ThemeLoad, ThemeStep,
+    RoomPaintLoad, SchemeFadeLoad, SchemeFadeStep, ThemeLoad, ThemeStep,
 };
 
 use super::cells::measure;
@@ -70,6 +75,10 @@ const DECLARED: &[(&str, DeclaredArm)] = &[
     ("widgets/declared_part_paint_1k_lent", DeclaredArm::Lent),
 ];
 
+/// Bodies that read their parts' rooms in Paint, switching feel
+/// ([`RoomPaintLoad`]).
+const ROOM_PAINT: &str = "widgets/room_paint_switch";
+
 /// The workloads, in report order: a slice, as [`super::cells::NAMES`]
 /// explains.
 pub const NAMES: &[&str] = &[
@@ -84,6 +93,7 @@ pub const NAMES: &[&str] = &[
     DECLARED[0].0,
     DECLARED[1].0,
     DECLARED[2].0,
+    ROOM_PAINT,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -121,6 +131,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(&(_, arm)) = DECLARED.iter().find(|workload| workload.0 == name) {
         let mut load = DeclaredPartPaintLoad::new(arm);
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
+    if name == ROOM_PAINT {
+        let mut load = RoomPaintLoad::new(Arc::new(kui_text::testing::plex_sans()));
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });
