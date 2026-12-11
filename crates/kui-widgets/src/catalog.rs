@@ -7,8 +7,8 @@
 //! its own room, and the catalog-0 part it falls back to when a feel gives
 //! it no row (none for a required part). Catalog 0's specs are
 //! [`WIDGET_PARTS`], declared from one list (this crate's `declare_parts!`)
-//! with their [`Part`] constants; the dashboard catalog's are in
-//! [`crate::dashboard`].
+//! with their [`Part`] constants; the panels catalog's are in
+//! [`crate::panels`].
 //!
 //! A part's id names its catalog and its index in that catalog
 //! ([`PartId`]), as a node kind does ([`kui_core::node::NodeKind`]). An app
@@ -1023,8 +1023,8 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::{WIDGET_PARTS, WIDGETS, local};
-    use crate::dashboard;
     use crate::feel::{Finish, PARTS, Part};
+    use crate::panels;
 
     /// Every catalog-0 part constant, its name and its local index: a third
     /// list beside `local` and [`WIDGET_PARTS`], so a constant pointing at
@@ -1087,24 +1087,24 @@ mod tests {
         assert!(std::ptr::eq(all, &raw const crate::feel::ALL_PARTS));
     }
 
-    /// The dashboard catalog's four constants point at its own specs, in
+    /// The panels catalog's four constants point at its own specs, in
     /// its own catalog.
     #[test]
-    fn dashboard_constants_point_at_their_specs() {
+    fn panels_constants_point_at_their_specs() {
         let named = [
-            (dashboard::HALF_ROW, "HALF_ROW"),
-            (dashboard::CENTER_CELL, "CENTER_CELL"),
-            (dashboard::ACTION_BAY, "ACTION_BAY"),
-            (dashboard::ACTION_PAD, "ACTION_PAD"),
+            (panels::HALF_ROW, "HALF_ROW"),
+            (panels::CENTER_CELL, "CENTER_CELL"),
+            (panels::ACTION_BAY, "ACTION_BAY"),
+            (panels::ACTION_PAD, "ACTION_PAD"),
         ];
-        assert_eq!(dashboard::CATALOG.parts().len(), named.len());
+        assert_eq!(panels::CATALOG.parts().len(), named.len());
         for (i, (part, name)) in named.into_iter().enumerate() {
             assert_eq!(part.spec().name, name);
-            assert_eq!(part.id().catalog(), dashboard::CATALOG.id());
+            assert_eq!(part.id().catalog(), panels::CATALOG.id());
             assert_eq!(usize::from(part.id().local()), i);
             assert!(std::ptr::eq(
                 part.spec(),
-                &raw const dashboard::CATALOG.parts()[i]
+                &raw const panels::CATALOG.parts()[i]
             ));
         }
     }
@@ -1147,7 +1147,7 @@ ACTION_PAD: cap 5, rows 2, ring Some(SEGMENT_RING), Box, positioned true, refusa
         let parts = Part::ALL
             .iter()
             .copied()
-            .chain(dashboard::CATALOG.parts().iter().map(Part::of));
+            .chain(panels::CATALOG.parts().iter().map(Part::of));
         for part in parts {
             let spec = part.spec();
             writeln!(

@@ -12,7 +12,7 @@ use kui_core::input::{
     Button as Pointer, CursorIcon, Input, Modifiers, Pending, Point, Stamp, WheelPhase,
 };
 use kui_core::layout::{Constraints, EdgeInsets, Size, SizedBox};
-use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
+use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, BuildCx, Config, Frame, MEASURE, MeasureCx, PAINT, PLACE, PROPS,
     PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId, TextConfig, lane,
@@ -760,7 +760,7 @@ impl Body for PlantedLiteralScrollBody {
 impl Widget for PlantedLiteralScroll {
     type Body = PlantedLiteralScrollBody;
     fn spec(&self) -> MountSpec {
-        MountSpec::new(NodeKind::new(20)).segment(SegmentSpec {
+        MountSpec::new(NodeKind::of(CatalogId::TEST, 20)).segment(SegmentSpec {
             overlay: false,
             root: true,
         })
@@ -1960,7 +1960,7 @@ impl Body for StaleBodyScrollBody {
                 cx.mount(
                     Some(me),
                     At::End,
-                    MountSpec::new(NodeKind::new(22)),
+                    MountSpec::new(NodeKind::of(CatalogId::TEST, 22)),
                     FixedBoxBody(Size::new(220.0, 100.0)),
                 )
                 .expect("mount short"),
@@ -1972,7 +1972,7 @@ impl Body for StaleBodyScrollBody {
                     cx.mount(
                         Some(me),
                         At::Start,
-                        MountSpec::new(NodeKind::new(22)),
+                        MountSpec::new(NodeKind::of(CatalogId::TEST, 22)),
                         FixedBoxBody(Size::new(220.0, 2_000.0)),
                     )
                     .expect("mount tall"),
@@ -2051,7 +2051,7 @@ fn planted_body_field_control_caught_by_incremental_oracle() {
             let root = lease.root();
             let spec = MountSpec {
                 rows: 1,
-                ..MountSpec::new(NodeKind::new(21))
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 21))
                     .segment(SegmentSpec {
                         overlay: false,
                         root: true,
@@ -2357,7 +2357,7 @@ impl Body for PointerBarControlRoot {
         if self.button.is_none() {
             let spec = MountSpec {
                 flags: NodeFlags::POINTER,
-                ..MountSpec::new(NodeKind::new(25))
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 25))
             };
             self.button = Some(
                 cx.mount(Some(me), At::End, spec, ClickTargetBody(self.clicks))
@@ -2372,7 +2372,7 @@ impl Body for PointerBarControlRoot {
             };
             let spec = MountSpec {
                 flags,
-                ..MountSpec::new(NodeKind::new(23))
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 23))
             };
             self.bar = Some(
                 cx.mount(Some(me), At::End, spec, PointerBarBody)
@@ -2518,7 +2518,7 @@ fn assert_pointer_bar_blocks_strip_click(strip_pt: Point) {
                 .mount(
                     Some(root),
                     At::End,
-                    MountSpec::new(NodeKind::new(24)),
+                    MountSpec::new(NodeKind::of(CatalogId::TEST, 24)),
                     PointerBarControlRoot {
                         clicks,
                         bar_pointer,

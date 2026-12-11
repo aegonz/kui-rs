@@ -111,7 +111,7 @@ impl App {
 
     /// Register `catalog`: its parts and kinds, so its widgets draw under
     /// the theme. Catalog 0 ([`kui_widgets::WIDGETS`]) is always registered;
-    /// register the dashboard catalog ([`kui_widgets::dashboard::CATALOG`])
+    /// register the panels catalog ([`kui_widgets::panels::CATALOG`])
     /// to draw its parts, and an app's own catalogs the same way. The list
     /// is frozen when the window installs its theme: a part of a catalog
     /// not registered stops a debug build when drawn.

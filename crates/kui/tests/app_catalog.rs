@@ -15,8 +15,8 @@ use kui::catalog::{Catalog, PartId, PartSpec, room};
 use kui::core::node::SegmentSpec;
 use kui::prelude::*;
 use kui::testing::{Env, Harness, shared_font_library};
-use kui::widgets::dashboard;
 use kui::widgets::feel::Recipe;
+use kui::widgets::panels;
 use kui::widgets::{Finish, Part};
 
 /// The recipes the reader was given, by address.
@@ -35,7 +35,7 @@ impl Body for ReaderBody {
         let read: Vec<usize> = Finish::ALL
             .iter()
             .map(|&finish| {
-                let recipe: *const Recipe = w.look.recipe(rd, dashboard::ACTION_PAD, finish);
+                let recipe: *const Recipe = w.look.recipe(rd, panels::ACTION_PAD, finish);
                 recipe as usize
             })
             .collect();
@@ -77,19 +77,19 @@ fn open(app: &App) -> Harness {
     harness
 }
 
-/// A catalog under the dashboard catalog's id that is not it.
+/// A catalog under the panels catalog's id that is not it.
 static TWIN_SPECS: [PartSpec; 1] = [PartSpec::new(1, &room::NONE)
     .falls_back_to(Part::BASE.id())
-    .named("TWIN", PartId::of(CatalogId::DASHBOARD, 0))];
-static TWIN: Catalog = Catalog::new(CatalogId::DASHBOARD, "twin", &[], &TWIN_SPECS);
+    .named("TWIN", PartId::of(CatalogId::PANELS, 0))];
+static TWIN: Catalog = Catalog::new(CatalogId::PANELS, "twin", &[], &TWIN_SPECS);
 
-/// The app registers the dashboard catalog: the action pad draws Soft
+/// The app registers the panels catalog: the action pad draws Soft
 /// Rubber's row for it.
 #[test]
 fn a_registered_catalog_draws_the_theme_row() {
     let app = App::new(kui::theme_rubber::THEME)
         .fonts(shared_font_library())
-        .catalog(&dashboard::CATALOG);
+        .catalog(&panels::CATALOG);
     let _harness = open(&app);
     let seen = std::mem::take(
         &mut *SEEN
@@ -100,7 +100,7 @@ fn a_registered_catalog_draws_the_theme_row() {
         .iter()
         .map(|&finish| {
             let recipe: *const Recipe =
-                kui::theme_rubber::RUBBER.recipe(dashboard::ACTION_PAD, finish);
+                kui::theme_rubber::RUBBER.recipe(panels::ACTION_PAD, finish);
             recipe as usize
         })
         .collect();
@@ -118,7 +118,7 @@ fn a_registered_catalog_draws_the_theme_row() {
 fn two_catalogs_with_one_id_stop_the_setup() {
     let app = App::new(kui::theme_rubber::THEME)
         .fonts(shared_font_library())
-        .catalog(&dashboard::CATALOG)
+        .catalog(&panels::CATALOG)
         .catalog(&TWIN);
     let _harness = open(&app);
 }

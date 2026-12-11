@@ -99,7 +99,6 @@ mod chip;
 mod clip;
 mod container;
 mod control;
-pub mod dashboard;
 mod divider;
 pub mod feel;
 mod field;
@@ -112,6 +111,7 @@ mod look;
 pub mod metrics;
 mod numfield;
 mod pad;
+pub mod panels;
 // Neutral probe theme for `kui-widgets`'s own tests, doctests, and `ab` loads.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -130,7 +130,7 @@ mod widget;
 
 /// Central table of the [`kui_core::node::NodeKind`]s the built-in widgets
 /// mount, so no two widget types collide: catalog 0 ([`CatalogId::WIDGETS`])
-/// here, and the dashboard catalog's action pad family in [`kinds::dashboard`].
+/// here, and the panels catalog's action pad family in [`kinds::panels`].
 /// kui-widgets owns both catalogs (one owner per id). Each list is one
 /// [`kui_types::kinds!`] list, so every constant is in the const checks: no
 /// duplicate, and every kind in its catalog and declared locals. Only
@@ -143,7 +143,7 @@ mod widget;
 pub(crate) mod kinds {
     use kui_core::node::CatalogId;
 
-    // 17-19 were the action pad family's before it moved to the dashboard
+    // 17-19 were the action pad family's before it moved to the panels
     // catalog.
     kui_types::kinds! {
         pub(crate) catalog CatalogId::WIDGETS, locals 0..=0xFF;
@@ -177,18 +177,18 @@ pub(crate) mod kinds {
         LEGEND_ITEM = 30;
     }
 
-    /// The dashboard catalog's kinds: the action pad family, from local
-    /// `0x80`. kui-widgets owns the catalog; kui-dashboard's own kinds
-    /// still sit below `0x80` until they move to a catalog of their own
-    /// ([`CatalogId::DASHBOARD`]).
-    pub(crate) mod dashboard {
+    /// The panels catalog's kinds ([`CatalogId::PANELS`]): the action pad
+    /// family.
+    ///
+    /// [`CatalogId::PANELS`]: kui_core::node::CatalogId::PANELS
+    pub(crate) mod panels {
         use kui_core::node::CatalogId;
 
         kui_types::kinds! {
-            pub(crate) catalog CatalogId::DASHBOARD, locals 0x80..=0xFF;
-            ACTION_BAY = 0x80;
-            ACTION_PAD = 0x81;
-            ACTION_PAD_HINT = 0x82;
+            pub(crate) catalog CatalogId::PANELS, locals 0..=0xFF;
+            ACTION_BAY = 0;
+            ACTION_PAD = 1;
+            ACTION_PAD_HINT = 2;
         }
     }
 }

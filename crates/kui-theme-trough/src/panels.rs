@@ -1,14 +1,14 @@
-//! CNC Trough's recipes for the dashboard's dense-panel parts: the half row,
+//! CNC Trough's recipes for the dense-panel parts: the half row,
 //! the center cell, the action bay and the action pads.
-//! They are the dashboard catalog's parts ([`kui_widgets::dashboard::CATALOG`]):
-//! [`DASHBOARD`] is CNC Trough's look of that catalog.
+//! They are the panels catalog's parts ([`kui_widgets::panels::CATALOG`]):
+//! [`PANELS`] is CNC Trough's look of that catalog.
 
 use kui_widgets::Token;
-use kui_widgets::dashboard::CATALOG;
 use kui_widgets::feel::{
     CatalogLook, Corners, Fill, GradientAngle, Layer, Layout, MOTIONS, PartRow, Press, Recipe,
     Shade, StateLook, Transition,
 };
+use kui_widgets::panels::CATALOG;
 
 use crate::kernel::KEY_LAYOUT;
 use crate::widgets::rows::ROW_IDLE;
@@ -229,9 +229,9 @@ pub(crate) static TROUGH_ACTION_PAD_POS: Recipe = pad_recipe(SEG_PAL_POSITIVE, &
 pub(crate) static TROUGH_ACTION_PAD_NEG: Recipe = pad_recipe(SEG_PAL_NEGATIVE, &PAD_LAYERS_X);
 pub(crate) static TROUGH_ACTION_PAD_WARN: Recipe = pad_recipe(SEG_PAL_WARNING, &PAD_LAYERS_W);
 
-/// CNC Trough's rows for the dashboard catalog, by local index: the half row, the
+/// CNC Trough's rows for the panels catalog, by local index: the half row, the
 /// center cell, the action bay and the action pad.
-static DASHBOARD_ROWS: [Option<PartRow>; 4] = [
+static PANELS_ROWS: [Option<PartRow>; 4] = [
     Some(PartRow::all(&TROUGH_HALF_ROW)),
     Some(PartRow::all(&TROUGH_CENTER_CELL)),
     Some(PartRow::all(&TROUGH_ACTION_BAY)),
@@ -244,7 +244,7 @@ static DASHBOARD_ROWS: [Option<PartRow>; 4] = [
     ])),
 ];
 
-/// CNC Trough's look of the dashboard catalog ([`kui_widgets::dashboard::CATALOG`]),
+/// CNC Trough's look of the panels catalog ([`kui_widgets::panels::CATALOG`]),
 /// which [`crate::TROUGH`] holds. An app that registers the catalog draws its
 /// parts in it.
-pub static DASHBOARD: CatalogLook = CatalogLook::new(&CATALOG, &DASHBOARD_ROWS);
+pub static PANELS: CatalogLook = CatalogLook::new(&CATALOG, &PANELS_ROWS);

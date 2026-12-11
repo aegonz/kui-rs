@@ -57,7 +57,7 @@ const SCHEME_FADE_START: &str = "widgets/scheme_fade_start_1k";
 /// Mid-flight sampled scheme cross-fade frame across 5 blocks (`WT2 S5`).
 const SCHEME_FADE_FRAME: &str = "widgets/scheme_fade_frame_1k";
 
-/// Every [`Part`](kui_widgets::feel::Part) of catalog 0 and the dashboard
+/// Every [`Part`](kui_widgets::feel::Part) of catalog 0 and the panels
 /// catalog (all 26 parts × 5 finishes + 4
 /// positions × 2 axes on positioned parts) switching feel with 0
 /// allocations (`MT-D6 §11` item 11).

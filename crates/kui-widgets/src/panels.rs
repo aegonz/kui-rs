@@ -1,7 +1,7 @@
-//! The dashboard catalog: the parts of dense panels, and their kinds.
+//! The panels catalog: the parts of dense panels, and their kinds.
 //!
 //! They are a two-sided table row's half and centre cell, and the action
-//! bay with its pads, in their own catalog ([`CatalogId::DASHBOARD`]). An
+//! bay with its pads, in their own catalog ([`CatalogId::PANELS`]). An
 //! app that draws them registers [`CATALOG`] (`kui::App::catalog`, or
 //! [`crate::Theme::install_with`]); a feel styles them with a
 //! [`crate::feel::CatalogLook`] of it. Three fall back to catalog-0 parts;
@@ -14,8 +14,8 @@ use crate::catalog::{Catalog, PartId, PartSpec, SEGMENT_TONES, declare_parts, ro
 use crate::feel::Part;
 
 declare_parts! {
-    catalog CatalogId::DASHBOARD;
-    /// The dashboard catalog's part specs, by local index.
+    catalog CatalogId::PANELS;
+    /// The panels catalog's part specs, by local index.
     static SPECS;
     consts free;
 
@@ -36,14 +36,10 @@ declare_parts! {
         .toned(SEGMENT_TONES);
 }
 
-/// The dashboard catalog: its parts and the action pad family's kinds.
-///
-/// kui-widgets owns the id; kui-dashboard's own kinds still number below
-/// local `0x80` in it until they move to an id of their own, and its kind
-/// names leave them out.
+/// The panels catalog: its parts and the action pad family's kinds.
 pub static CATALOG: Catalog = Catalog::new(
-    CatalogId::DASHBOARD,
-    "dashboard",
-    crate::kinds::dashboard::NAMES,
+    CatalogId::PANELS,
+    "panels",
+    crate::kinds::panels::NAMES,
     &SPECS,
 );

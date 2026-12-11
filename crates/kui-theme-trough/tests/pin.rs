@@ -1,7 +1,7 @@
 //! The shipped looks, pinned: a hash of the Debug output of every
 //! `(part, finish)` recipe and effect set and every part's layout of Soft
 //! Rubber, CNC Trough and the probe feel, in `Part::ALL` order and then the
-//! dashboard catalog's, with their scroll metrics and stillness, schemes
+//! panels catalog's, with their scroll metrics and stillness, schemes
 //! and palettes (FNV-1a, 64 bits). A changed value anywhere is a reviewed
 //! edit of [`PIN`], as a changed part fact is of `kui-widgets`' facts list;
 //! a failing run writes the text it hashed beside the test's other output.
@@ -12,7 +12,7 @@ use kui_theme_rubber::{DARK_TITANIUM, PERSIMMON as RUBBER_PERSIMMON, RUBBER};
 use kui_theme_trough::{
     CERAMIC_FIELD, CLOUD, CYAN, GLACIER, MACHINED_DARK, PERSIMMON, PLUM, TROUGH,
 };
-use kui_widgets::{Feel, Finish, Part, dashboard, probe};
+use kui_widgets::{Feel, Finish, Part, panels, probe};
 
 /// The hash of [`dump`]'s text.
 const PIN: u64 = 0x69EA_8DD0_0D7E_2CF5;
@@ -29,12 +29,12 @@ const fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Every pinned part: catalog 0's, then the dashboard catalog's.
+/// Every pinned part: catalog 0's, then the panels catalog's.
 fn parts() -> Vec<Part> {
     Part::ALL
         .iter()
         .copied()
-        .chain(dashboard::CATALOG.iter())
+        .chain(panels::CATALOG.iter())
         .collect()
 }
 

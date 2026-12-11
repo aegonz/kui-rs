@@ -25,7 +25,7 @@ use kui::core::phase::{Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, P
 use kui::core::time::FrameInstant;
 use kui::core::visits::Visits;
 use kui::records::{DeltaCapacity, FrameDelta, QuadRec};
-use kui::widgets::dashboard;
+use kui::widgets::panels;
 use kui::widgets::{
     ActionBay, ActionBayState, ActionPad, Component, Finish, Hold, Holds, Ui, refuse,
 };
@@ -40,8 +40,8 @@ const CAP: DeltaCapacity = DeltaCapacity {
 
 const MS: Duration = Duration::from_millis(1);
 const FLASH: Duration = Duration::from_millis(250);
-// The action pad's kind: the dashboard catalog's local 0x81.
-const KIND_ACTION_PAD: u16 = NodeKind::of(CatalogId::DASHBOARD, 0x81).get();
+// The action pad's kind: the panels catalog's local 1.
+const KIND_ACTION_PAD: u16 = NodeKind::of(CatalogId::PANELS, 1).get();
 
 fn step_frame(phases: &mut Phases, full: bool, at: Instant, delta: &mut FrameDelta) -> Visits {
     let before = phases.visits();
@@ -147,7 +147,7 @@ fn setup_rubber() -> (Phases, StateId<RubberForm>, NodeId, NodeId) {
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(280, 100, 1.0);
     let themes = kui::theme_rubber::THEME
-        .install_with(&mut unrooted.lease(), &[&kui::widgets::dashboard::CATALOG]);
+        .install_with(&mut unrooted.lease(), &[&kui::widgets::panels::CATALOG]);
     let st = unrooted.lease().insert_state(|cx| RubberForm {
         bay: ActionBayState::new(cx),
         holds: Holds::new(cx, 2),
@@ -279,7 +279,7 @@ fn rubber_plus_pad_refused_and_hold_fill_fits_reserve_and_leaves_seam_visible() 
 
     let [_, _, bw, bh] = bounds_of(&phases, plus);
     let seam_w = kui::theme_rubber::RUBBER
-        .recipe(dashboard::ACTION_PAD, Finish::Positive)
+        .recipe(panels::ACTION_PAD, Finish::Positive)
         .seam_w;
     assert_eq!(seam_w, 1.0);
     let plus_quads = segment_quads(&delta, plus);

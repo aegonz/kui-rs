@@ -2833,7 +2833,7 @@ impl Body for PlainKeyHotkeys {
 /// node (MT-29) should run this check again with its own rows.
 #[test]
 fn a_letter_typed_into_a_focused_numfield_fires_no_plain_key_hotkey() {
-    use kui_core::node::{MountSpec, NodeKind};
+    use kui_core::node::{CatalogId, MountSpec, NodeKind};
     use kui_core::slots::At;
 
     let (cfg, numeric, _) = config();
@@ -2866,7 +2866,12 @@ fn a_letter_typed_into_a_focused_numfield_fires_no_plain_key_hotkey() {
     let fired = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let bare = phases
         .lease()
-        .mount(None, At::End, MountSpec::new(NodeKind::new(901)), BareRoot)
+        .mount(
+            None,
+            At::End,
+            MountSpec::new(NodeKind::of(CatalogId::TEST, 201)),
+            BareRoot,
+        )
         .unwrap();
     phases
         .lease()
@@ -2875,7 +2880,7 @@ fn a_letter_typed_into_a_focused_numfield_fires_no_plain_key_hotkey() {
             At::End,
             MountSpec {
                 flags: NodeFlags::HOTKEYS,
-                ..MountSpec::new(NodeKind::new(900))
+                ..MountSpec::new(NodeKind::of(CatalogId::TEST, 200))
             },
             PlainKeyHotkeys {
                 seen: std::sync::Arc::clone(&seen),

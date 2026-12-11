@@ -1,12 +1,12 @@
-//! The probe's look of the dashboard catalog: the action pad is the one part
+//! The probe's look of the panels catalog: the action pad is the one part
 //! with a recipe of its own (the half row and center cell reuse the row's,
 //! the action bay the bay's).
 
-use crate::dashboard::CATALOG;
 use crate::feel::{
     CatalogLook, Corners, Fill, Layer, MOTIONS, PartRow, Press, Recipe, Shade, StateLook,
     Transition,
 };
+use crate::panels::CATALOG;
 use crate::probe::kernel::{KEY_LAYOUT, PROBE_BAY};
 use crate::probe::widgets::PROBE_ROW;
 use crate::theme::Token;
@@ -50,7 +50,7 @@ static PROBE_ACTION_PAD: Recipe = {
     }
 };
 
-/// The probe's rows for the dashboard catalog, by local index.
+/// The probe's rows for the panels catalog, by local index.
 static ROWS: [Option<PartRow>; 4] = [
     Some(PartRow::all(&PROBE_ROW)),
     Some(PartRow::all(&PROBE_ROW)),
@@ -58,5 +58,5 @@ static ROWS: [Option<PartRow>; 4] = [
     Some(PartRow::all(&PROBE_ACTION_PAD)),
 ];
 
-/// The probe's look of the dashboard catalog, which [`super::FEEL`] holds.
-pub static DASHBOARD: CatalogLook = CatalogLook::new(&CATALOG, &ROWS);
+/// The probe's look of the panels catalog, which [`super::FEEL`] holds.
+pub static PANELS: CatalogLook = CatalogLook::new(&CATALOG, &ROWS);

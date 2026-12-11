@@ -18,11 +18,12 @@
 //! | Ids | Owner |
 //! |---|---|
 //! | `0x00` | kui-widgets ([`CatalogId::WIDGETS`]) |
-//! | `0x01` | kui-widgets' dashboard catalog ([`CatalogId::DASHBOARD`]); kui-dashboard's kinds still sit in it below local `0x80` until they move to a catalog of their own |
+//! | `0x01` | kui-widgets' panels catalog ([`CatalogId::PANELS`]) |
 //! | `0x02` | kui-table ([`CatalogId::TABLE`]) |
 //! | `0x03` | kui-chart ([`CatalogId::CHART`]) |
+//! | `0x04` | kui-dashboard ([`CatalogId::DASHBOARD`]) |
 //! | `0x05` | kui-icons ([`CatalogId::ICONS`], icon sets only) |
-//! | `0x04`, `0x06`-`0x1F` | future KUI crates |
+//! | `0x06`-`0x1F` | future KUI crates |
 //! | `0x20`-`0x3F` | theme crates ([`CatalogId::theme`]): `0x20` rubber, `0x21` trough |
 //! | `0x40`-`0xEF` | apps and third-party crates ([`CatalogId::app`]) |
 //! | `0xF0`-`0xFE` | proofs, the reference app and benches ([`CatalogId::proof`]) |
@@ -39,16 +40,16 @@ pub struct CatalogId(u8);
 impl CatalogId {
     /// kui-widgets: its controls' kinds.
     pub const WIDGETS: Self = Self(0x00);
-    /// The dashboard catalog: parts and kinds for dense panels, owned by
-    /// kui-widgets (its action bay and pad family, kinds from `0x80`). One
-    /// owner per id: kui-dashboard's own kinds still sit below `0x80` here
-    /// until they move to a catalog of their own, and no other crate takes
-    /// a share of it.
-    pub const DASHBOARD: Self = Self(0x01);
+    /// The panels catalog: parts and kinds for dense panels (the two-sided
+    /// row's cells, the action bay and its pads), owned by kui-widgets.
+    pub const PANELS: Self = Self(0x01);
     /// kui-table.
     pub const TABLE: Self = Self(0x02);
     /// kui-chart.
     pub const CHART: Self = Self(0x03);
+    /// kui-dashboard: the snap grid's own kinds (the dashboard, its grid,
+    /// a tile's frame, grip and handle).
+    pub const DASHBOARD: Self = Self(0x04);
     /// kui-icons: icon sets only, no kinds.
     pub const ICONS: Self = Self(0x05);
     /// Tests: a test body mounts with a kind from here, so it is no
@@ -300,9 +301,9 @@ mod tests {
     /// the low one, and reads both back.
     #[test]
     fn a_kind_packs_and_reads_back_its_catalog_and_local() {
-        let kind = NodeKind::of(CatalogId::DASHBOARD, 0x80);
+        let kind = NodeKind::of(CatalogId::PANELS, 0x80);
         assert_eq!(kind.get(), 0x0180);
-        assert_eq!(kind.catalog(), CatalogId::DASHBOARD);
+        assert_eq!(kind.catalog(), CatalogId::PANELS);
         assert_eq!(kind.local(), 0x80);
         let test = NodeKind::of(CatalogId::TEST, 250);
         assert_eq!(test.get(), 0xFFFA);
@@ -367,11 +368,11 @@ mod tests {
     /// either side of the declared locals, and takes both ends.
     #[test]
     fn within_holds_a_list_to_its_catalog_and_locals() {
-        let lo = NodeKind::of(CatalogId::DASHBOARD, 0x80);
-        let hi = NodeKind::of(CatalogId::DASHBOARD, 0xFF);
-        assert!(within(&[lo, hi], CatalogId::DASHBOARD, 0x80, 0xFF));
-        assert!(!within(&[lo], CatalogId::DASHBOARD, 0x81, 0xFF));
-        assert!(!within(&[hi], CatalogId::DASHBOARD, 0x80, 0xFE));
+        let lo = NodeKind::of(CatalogId::PANELS, 0x80);
+        let hi = NodeKind::of(CatalogId::PANELS, 0xFF);
+        assert!(within(&[lo, hi], CatalogId::PANELS, 0x80, 0xFF));
+        assert!(!within(&[lo], CatalogId::PANELS, 0x81, 0xFF));
+        assert!(!within(&[hi], CatalogId::PANELS, 0x80, 0xFE));
         assert!(!within(&[lo], CatalogId::WIDGETS, 0, 0xFF));
     }
 

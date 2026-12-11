@@ -33,8 +33,8 @@ use kui_theme_trough::{
     CERAMIC_FIELD, CLOUD, CYAN, GLACIER, MACHINED_DARK, PERSIMMON, PLUM, THEME_DARK, THEME_LIGHT,
     TROUGH, TROUGH_SCROLL_METRICS,
 };
-use kui_widgets::dashboard;
 use kui_widgets::feel::Press;
+use kui_widgets::panels;
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
 use kui_widgets::{
     Button, Component, Elevation, Feel, FeelId, Finish, Lay, Look, Palette, PaletteId, Part,
@@ -42,13 +42,13 @@ use kui_widgets::{
     paint_part, probe,
 };
 
-/// Every part the feel styles: catalog 0's, then the dashboard catalog's
+/// Every part the feel styles: catalog 0's, then the panels catalog's
 /// (registered with each window here).
 fn every_part() -> Vec<Part> {
     Part::ALL
         .iter()
         .copied()
-        .chain(dashboard::CATALOG.iter())
+        .chain(panels::CATALOG.iter())
         .collect()
 }
 
@@ -549,7 +549,7 @@ fn record_swatches(theme: &Theme, swatches: &[Swatch], scale: f32) -> FrameDelta
         (logical_h * scale).ceil() as u32,
         scale,
     );
-    let themes = theme.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
+    let themes = theme.install_with(&mut unrooted.lease(), &[&panels::CATALOG]);
     let mut phases = unrooted.root(themes.root(SwatchGrid {
         swatches: swatches.to_vec(),
     }));
@@ -632,7 +632,7 @@ fn trough_records_carry_zero_color_literals() {
     }
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(320, 480, 1.0);
-    let themes = THEME_LIGHT.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
+    let themes = THEME_LIGHT.install_with(&mut unrooted.lease(), &[&panels::CATALOG]);
     let mut phases = unrooted.root(themes.root(AllControls));
     let delta = replay_full(&mut phases);
     assert_no_color_literals(&delta);
@@ -867,7 +867,7 @@ fn build_switch_window(
 ) -> (Phases, Themes, StateId<SwitchModel>) {
     let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
     unrooted.set_viewport(240, 420, 1.0);
-    let themes = theme.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
+    let themes = theme.install_with(&mut unrooted.lease(), &[&panels::CATALOG]);
     let scoped = scoped_feel.map(|feel| {
         let fid = themes.add_feel(&mut unrooted.lease(), feel);
         themes.add_scope(&mut unrooted.lease(), Some(fid))
@@ -1144,7 +1144,7 @@ fn full_fidelity_gradients_bevel_catchlights_and_inset_cushions() {
 /// other state's in every finish of `ACTION_PAD` and `READOUT`.
 #[test]
 fn trough_refused_records_differ_from_every_other_state() {
-    for part in [dashboard::ACTION_PAD, Part::READOUT] {
+    for part in [panels::ACTION_PAD, Part::READOUT] {
         for finish in Finish::ALL {
             let swatches: Vec<Swatch> = State::ALL
                 .into_iter()
@@ -1415,7 +1415,7 @@ fn render_run_grid(
         (logical_h * scale).ceil() as u32,
         scale,
     );
-    let themes = theme.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
+    let themes = theme.install_with(&mut unrooted.lease(), &[&panels::CATALOG]);
     let mut phases = unrooted.root(themes.root(RunGrid {
         swatches: swatches.to_vec(),
         cols,
@@ -1706,11 +1706,7 @@ fn assert_positioned_runs_render_distinct_pixels(theme: &Theme) {
         (Position::First, Axis::Column),
         (Position::Last, Axis::Column),
     ];
-    for part in [
-        Part::GROUP_SEGMENT,
-        Part::STRIP_SEGMENT,
-        dashboard::ACTION_PAD,
-    ] {
+    for part in [Part::GROUP_SEGMENT, Part::STRIP_SEGMENT, panels::ACTION_PAD] {
         let pos_swatches: Vec<RunSwatch> = pos_cases
             .iter()
             .map(|&(position, axis)| RunSwatch {
@@ -1765,7 +1761,7 @@ fn oracle_refused_pixels_differ_across_finishes_schemes_positions_and_scales() {
                 (Position::First, Axis::Column),
                 (Position::Last, Axis::Column),
             ] {
-                let diff = min_refused_diff_pixels(theme, dashboard::ACTION_PAD, pos, axis, scale);
+                let diff = min_refused_diff_pixels(theme, panels::ACTION_PAD, pos, axis, scale);
                 assert!(
                     diff >= min_px,
                     "{label} ActionPad {pos:?}/{axis:?} at {scale}x: min_diff={diff} < {min_px}"

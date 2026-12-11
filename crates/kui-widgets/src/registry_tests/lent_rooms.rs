@@ -29,8 +29,7 @@ use super::{bare_of, probe_kernel};
 use crate::feel::{Feel, Finish, Kernel, Layout, Part, PartRow, Recipe};
 use crate::{
     ActionBay, ActionBayState, ActionPad, Component, Hint, Keymap, KeymapRow, NumField,
-    NumFieldState, Seg, Segmented, SegmentedState, Text, Theme, Themes, Ui, Variant, dashboard,
-    probe,
+    NumFieldState, Seg, Segmented, SegmentedState, Text, Theme, Themes, Ui, Variant, panels, probe,
 };
 
 /// KEY's room, skewed: no side and no least size equals COMPACT's, the
@@ -148,14 +147,14 @@ fn in_room(part: Part, room: &'static Layout) -> PartRow {
 }
 
 /// The lending feel: the bare feel over the skewed kernel, with the
-/// dashboard catalog's probe look for the action pad. Leaked.
+/// panels catalog's probe look for the action pad. Leaked.
 fn lending() -> &'static Feel {
     let kernel = Kernel {
         key: in_room(Part::KEY, &SKEWED_KEY),
         sunken: in_room(Part::SUNKEN, &SKEWED_WELL),
         ..probe_kernel()
     };
-    let feel = bare_of(&kernel).with_catalog(&probe::DASHBOARD);
+    let feel = bare_of(&kernel).with_catalog(&probe::PANELS);
     assert!(feel.fits(), "the lending feel fits");
     Box::leak(Box::new(feel))
 }
@@ -240,7 +239,7 @@ fn mount(feel: &'static Feel, kind: Kind) -> (Phases, Themes) {
     let mut unrooted = Phases::unrooted(config, || {}, |_| {});
     unrooted.set_viewport(480, 320, 1.0);
     let theme = Theme::new(probe::SCHEME, probe::PALETTE, feel);
-    let themes = theme.install_with(&mut unrooted.lease(), &[&dashboard::CATALOG]);
+    let themes = theme.install_with(&mut unrooted.lease(), &[&panels::CATALOG]);
     let screen = {
         let mut lease = unrooted.lease();
         Screen {

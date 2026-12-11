@@ -10,7 +10,7 @@ use kui_core::anim::{Curve, LoopSpec, LoopWave, MotionMode, PerceptualQuantum};
 use kui_core::cells::Local;
 use kui_core::input::{Button as PointerButton, Input, Modifiers, Pending, Point, Stamp};
 use kui_core::layout::{Size, SizedBox};
-use kui_core::node::{MountSpec, NodeId, NodeKind};
+use kui_core::node::{CatalogId, MountSpec, NodeId, NodeKind};
 use kui_core::phase::{
     Action, ActionCx, BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, PAINT, PLACE, PROPS,
     Phases, PropsCx, Rd, StateId, TextConfig, lane,
@@ -630,7 +630,7 @@ fn slow_loop_wakes_only_on_8bit_change_fast_runs_native_and_drag_samples_every_f
             .mount(
                 Some(root),
                 At::End,
-                MountSpec::new(NodeKind::new(50)),
+                MountSpec::new(NodeKind::of(CatalogId::TEST, 50)),
                 LoopProbe {
                     log: Arc::clone(&slow_log),
                     ch: 0,
