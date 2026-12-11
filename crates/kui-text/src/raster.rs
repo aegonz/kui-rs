@@ -1232,11 +1232,16 @@ impl GlyphRasterizer {
     /// Scale the outline of the glyph `key` names, unhinted, into the
     /// outline [`Self::band_extent`] and [`Self::ink_box`] scale into, and
     /// keep nothing: its buffers grow to it now, not at a later measure.
-    /// Its size, hinting, subpixel bin and slant do not change how many
-    /// points and verbs it has, so one scale covers all of them. Returns
-    /// whether it scaled one: not for a face with colour glyphs, whose
-    /// glyphs [`Self::band_extent`] never scales, nor for a glyph with no
-    /// outline.
+    /// Its subpixel bin and slant do not change how many points and verbs
+    /// it has, nor, unhinted, does its size for a TrueType outline. A CFF
+    /// outline drops a line whose ends round to one 1/64 px point, so it
+    /// can have fewer at a smaller size: scale it at a size no later
+    /// measure exceeds. A hinted measure ([`Self::ink_box`] below 1.5x, up
+    /// to 24 px) can differ by a point or two where the face's hinting
+    /// flips a point on or off the curve. Returns whether it scaled one:
+    /// not for a face with colour glyphs, whose glyphs
+    /// [`Self::band_extent`] never scales, nor for a face with no outline
+    /// tables or a glyph it does not hold.
     ///
     /// `font` must be the face `key` names.
     pub(crate) fn warm_outline(&mut self, font: &RasterFont, key: GlyphKey) -> bool {

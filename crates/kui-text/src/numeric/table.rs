@@ -404,7 +404,7 @@ pub(crate) struct NumericTables {
     seen: usize,
     /// The engine's copies, one per declared key whose face has landed,
     /// each with whether its characters' outlines were scaled for an
-    /// underlined style ([`Self::unscaled`]).
+    /// underlined style ([`Self::take_unscaled`]).
     tables: Vec<(NumericKey, NumericFace, bool)>,
     /// The numeric specs this engine prewarmed, with their keys.
     declared: Vec<(FontSpec, NumericKey)>,
@@ -552,13 +552,13 @@ impl NumericTables {
     /// The table under `key` when it landed and its characters' outlines
     /// were not scaled yet, which this marks done: the engine scales them
     /// once per table, whatever number of underlined styles draw from it.
-    pub(crate) fn unscaled(&mut self, key: NumericKey) -> Option<&NumericFace> {
+    pub(crate) fn take_unscaled(&mut self, key: NumericKey) -> Option<&NumericFace> {
         let (_, table, scaled) = self.tables.iter_mut().find(|(known, ..)| *known == key)?;
         (!std::mem::replace(scaled, true)).then_some(&*table)
     }
 
     /// Whether `key`'s table landed and its characters' outlines were
-    /// scaled ([`Self::unscaled`]; tests).
+    /// scaled ([`Self::take_unscaled`]; tests).
     #[cfg(test)]
     pub(crate) fn scaled(&self, key: NumericKey) -> bool {
         self.tables

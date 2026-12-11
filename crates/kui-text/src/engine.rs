@@ -127,9 +127,13 @@ fn new_numeric_cuts(list: &mut Vec<NumericCuts>, style: StyleId, held: [u32; 3])
 /// table accepted, through `bounds`' rasterizer, which measures underline
 /// cuts: its outline buffers grow to the largest of them here, not in a
 /// later paint whose figure shows a character no frame showed before.
-/// Their size does not change how much room they take, so one scale a
-/// character covers every size and scale its figures draw at. Nothing is
-/// kept, and a table not landed, or scaled before, scales nothing.
+/// Each is scaled unhinted, at 1024 px, past any figure's size, so one
+/// scale a character covers the unhinted extents its figures measure at
+/// every size and scale
+/// ([`GlyphRasterizer::warm_outline`](crate::raster::GlyphRasterizer::warm_outline)).
+/// Nothing is kept, and a table not landed, or scaled before, scales
+/// nothing. The table's face is open: a table lands for a style prewarm
+/// declared, which shaped its sample in that face.
 #[cold]
 #[inline(never)]
 fn scale_numeric_outlines(
@@ -138,11 +142,18 @@ fn scale_numeric_outlines(
     faces: &[(u16, RasterFont)],
     key: NumericKey,
 ) {
-    // Any size: the outlines are scaled for their room, not their pixels.
-    const SIZE: f32 = 16.0;
-    let Some(table) = numeric.unscaled(key) else {
+    // Large, so a CFF outline keeps every line it keeps at a smaller size
+    // (its points are rounded to 1/64 px before a line that ends where it
+    // starts is dropped); a TrueType outline's room is the same at every
+    // size.
+    const SIZE: f32 = 1024.0;
+    let Some(table) = numeric.take_unscaled(key) else {
         return;
     };
+    debug_assert!(
+        (faces.binary_search_by_key(&table.face_index(), |(held, _)| *held)).is_ok(),
+        "a landed numeric table's face is open"
+    );
     let mut placed = [GlyphPlace::default()];
     for byte in ALPHABET {
         if table.place(&[byte], SIZE, &mut placed).is_some() {
@@ -660,7 +671,7 @@ impl TextEngine {
     /// style scales nothing.
     #[cold]
     #[inline(never)]
-    pub(crate) fn warm_numeric_outlines(&mut self) {
+    fn warm_numeric_outlines(&mut self) {
         for resolved in &self.styles {
             if resolved.style.decoration.underline
                 && let Some(key) = resolved.numeric
@@ -1225,6 +1236,12 @@ impl TextEngine {
     #[cfg(test)]
     pub(crate) fn outlines_warmed(&self) -> u64 {
         self.bounds.outlines_warmed
+    }
+
+    /// [`Self::warm_numeric_outlines`], for the timed test of its cost.
+    #[cfg(test)]
+    pub(crate) fn warm_numeric_outlines_now(&mut self) {
+        self.warm_numeric_outlines();
     }
 
     /// Forget that `id`'s numeric table's outlines were scaled, and with

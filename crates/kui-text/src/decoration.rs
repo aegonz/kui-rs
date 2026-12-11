@@ -1412,7 +1412,7 @@ mod engine_tests {
                 .map(|_| {
                     engine.unscale_numeric_outlines(id, fresh);
                     let (before, start) = (allocations(), Instant::now());
-                    engine.warm_numeric_outlines();
+                    engine.warm_numeric_outlines_now();
                     let ns = start.elapsed().as_nanos() as f64;
                     (ns, allocations() - before)
                 })
