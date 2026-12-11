@@ -630,23 +630,31 @@ fn a_warm_underlined_figure_paints_without_allocating() {
 /// were scaled when the table landed, so it allocates what a struck
 /// figure's first paint does (its style's ink envelope, measured once per
 /// style and scale), and nothing more. Nor does a value no frame showed,
-/// whose brackets, digits and percent sign are larger than any glyph the
-/// first value drew.
+/// at 1x or 2x, which holds every character the table accepts: each one
+/// whose outline is larger than any the first value drew measures its
+/// cuts there, and a warm-up that skipped one would show here.
 ///
 /// A struck twin draws each value first, so the glyphs' slots and the
 /// line records' room are warm, and a shaped label of the same size,
 /// with no character of either value, draws before them all, as any text
 /// there would. What is counted is the underline's own cuts. Without the
-/// label, a window's first hinted cut at a size (up to 24 device pixels
-/// at 1x, a figure's or a shape's) also pays the hinting set-up there,
-/// once: 8 allocations at 1x on the bundled face (2026-12-10).
+/// label, the first hinted cut at a face, device size and weight (below
+/// 1.5x, up to 24 device pixels; a figure's or a shape's) also pays
+/// swash's hinting set-up for them: 8 allocations at 1x on the bundled
+/// face (2026-12-10). That is once per such face, size and weight while
+/// swash's hinting cache (8 of them) holds it, and again after it is
+/// evicted.
 #[test]
 fn a_first_underline_and_an_unseen_value_paint_without_allocating() {
     let (control, boxed) = allocations(|| std::hint::black_box(Box::new(7_u64)));
     assert!(control >= 1, "the counter counts: {control}");
     drop(boxed);
     let library = library();
-    let values = ["1.11", "(8,888.88%)"];
+    let values = ["1.11", "(-1,234,567.890%) +12:30"];
+    assert!(
+        (kui_text::ALPHABET.iter()).all(|byte| values[1].as_bytes().contains(byte)),
+        "anchor: the unseen value holds the whole alphabet"
+    );
     for scale in [1.0, 2.0] {
         let struck = figure(13.0).strikethrough();
         let styles = [
@@ -698,7 +706,7 @@ fn a_first_underline_and_an_unseen_value_paint_without_allocating() {
         );
         assert_eq!(
             unseen, 0,
-            "{scale}x: an unseen value's first cuts allocate nothing"
+            "{scale}x: an unseen value's first cuts allocate nothing, whatever it shows"
         );
     }
 }
