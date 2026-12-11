@@ -96,7 +96,8 @@ const NO_TOP: i32 = i32::MIN;
 const NO_BOT: i32 = i32::MAX;
 /// The longest container chain followed (as the row resolver's depth).
 const MAX_DEPTH: usize = 64;
-/// Entries of one segment layered together against one shared query.
+/// Entries of one segment, or child groups in a row, layered together
+/// against one shared query.
 const STRETCH: usize = 16;
 /// A box for footprints that are not numbers: it overlaps everything.
 const EVERYWHERE: Bounds = [-1.0e30, -1.0e30, 1.0e30, 1.0e30];
@@ -2161,10 +2162,14 @@ impl Layering {
     }
 
     /// Layer the entries of group `g` from `from` on in order, those
-    /// before it final: each stretch of one segment's entries shares one
-    /// query for the earlier entries, skipped when the stretch misses the
-    /// union of every earlier entry (a list's rows, stacked in painter's
-    /// order). Clears the group's marks.
+    /// before it final: each stretch of one segment's entries, or of child
+    /// groups in a row (a board's keys, laid out in painter's order, F-770),
+    /// shares one query for the earlier entries, skipped when the stretch
+    /// misses the union of every earlier entry (a list's rows, stacked in
+    /// painter's order). Exact for any stretch: the query covers every
+    /// earlier entry the stretch's union meets, and each entry still keeps
+    /// only the candidates and the stretch's earlier entries its own
+    /// footprint meets. Clears the group's marks.
     fn full_pass_from(
         &mut self,
         g: usize,
@@ -2175,9 +2180,15 @@ impl Layering {
     ) {
         let group = self.groups[g];
         let (lo, hi) = (group.first as usize, group.end as usize);
-        let seg_of = |layering: &Self, e: usize| {
+        // A run's segment, or one kind past every segment for a child
+        // group.
+        let kind_of = |layering: &Self, e: usize| {
             let entry = layering.entries[e];
-            (entry & GROUP == 0).then(|| painter[entry as usize].seg)
+            if entry & GROUP == 0 {
+                u64::from(painter[entry as usize].seg)
+            } else {
+                u64::MAX
+            }
         };
         let mut e = from;
         let mut earlier = EMPTY;
@@ -2187,10 +2198,9 @@ impl Layering {
         report.walked += (hi - lo) as u32;
         while e < hi {
             let mut end = e + 1;
-            if let Some(seg) = seg_of(self, e) {
-                while end < hi && end - e < STRETCH && seg_of(self, end) == Some(seg) {
-                    end += 1;
-                }
+            let kind = kind_of(self, e);
+            while end < hi && end - e < STRETCH && kind_of(self, end) == kind {
+                end += 1;
             }
             let tree = &self.trees[g];
             let mut reach = EMPTY;

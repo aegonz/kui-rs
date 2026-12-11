@@ -867,7 +867,10 @@ fn reshapes_past_the_stores_list_layer_every_entry() {
 /// content row itself, a face on its own row, a label on its chassis and,
 /// for some, a rim on its own row after the label. Hairs on a row under the
 /// root sit between keys in painter's order (after keys 40, 55, 70 and 85),
-/// so the content's container holds several groups. A key's row may be an
+/// so the content's container holds several groups. Without `plates` a
+/// key paints its plate on its own row, so the content's group holds the
+/// keys' groups one after another, as a widget board's keys draw only in
+/// their own rows (F-770's stretches of groups). A key's row may be an
 /// opacity row instead (`flat`: its runs then sit in the content's group
 /// and its chassis is a group there), and its rim may go on its chassis
 /// row (`low`: the same runs, one on another row).
@@ -884,6 +887,8 @@ struct Board {
     live: Vec<bool>,
     flat: Vec<bool>,
     low: Vec<bool>,
+    /// Whether the keys paint their plates on the content row.
+    plates: bool,
     /// The content's scroll, its viewport's right edge, and the hairs'
     /// row's offset across.
     scroll: f32,
@@ -909,6 +914,7 @@ impl Board {
             live: vec![true; keys],
             flat: vec![false; keys],
             low: vec![false; keys],
+            plates: true,
             scroll: 0.0,
             view: 156.0,
             hairs: 0.0,
@@ -981,11 +987,12 @@ impl Board {
         let [w, h] = self.face[index];
         let fill = |shade: u8| Paint::Literal(Color::rgba(shade, 120, 255 - shade, 170));
         let mut segment = delta.begin_segment(self.header(index));
-        segment.push(&[QuadRec::new(
-            [x - 1.0, y + 1.0, x + w + 1.0, y + h + 2.0],
-            fill(30),
-            content,
-        )]);
+        let plate = if self.plates {
+            ([x - 1.0, y + 1.0, x + w + 1.0, y + h + 2.0], content)
+        } else {
+            ([-1.0, 1.0, w + 1.0, h + 2.0], key)
+        };
+        segment.push(&[QuadRec::new(plate.0, fill(30), plate.1)]);
         segment.push(&[QuadRec::new([0.0, 0.0, w, h], fill(90), key)]);
         segment.push(&[LineRec::new(
             [1.0, h / 2.0],
@@ -1168,6 +1175,73 @@ impl Board {
             _ => {}
         }
     }
+}
+
+/// A scattered board, most keys overlapping others and each drawing only
+/// in its own rows, layered whole every frame draws, pixel for pixel, what
+/// the per-run reference draws (each run in painter's order): on the full
+/// frame and after each of 60 edits. Layered whole, the content's group
+/// takes the full pass, whose stretches of keys in a row share one query
+/// (F-770); the reference shares no code with the layering, so a stretch
+/// that dropped a candidate or an earlier key of its own draws a key under
+/// one it overlaps and is seen here. A third window layers from the
+/// changes, its marked passes querying each key's own footprint, and must
+/// keep the same layers: a stretch that kept a candidate its key does not
+/// overlap raises the key's offset, which no pixel shows.
+#[test]
+fn a_key_board_layered_whole_draws_as_the_per_run_reference() {
+    let shared = common::shared();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut board = Board::scattered(300, &mut rng);
+    board.plates = false;
+    let mut layered = WindowRenderer::new(&shared, board.config());
+    let mut stepwise = WindowRenderer::new(&shared, board.config());
+    let mut reference = WindowRenderer::new(&shared, board.config());
+    reference.set_encode_mode(EncodeMode::PerRun);
+    let (target_a, target_b, target_c) = (
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    );
+    let mut delta = board.full();
+    let mut marked = 0;
+    for frame in 0..=60 {
+        if frame > 0 {
+            board.edit(&mut rng, &mut delta);
+        }
+        layered.apply(&delta);
+        stepwise.apply(&delta);
+        reference.apply(&delta);
+        // A switch of mode drops the layering: the frame layers whole.
+        layered.set_encode_mode(EncodeMode::PerRun);
+        layered.set_encode_mode(EncodeMode::Layered);
+        let report = layered.render_full(&target_a);
+        let direct = reference.render_full(&target_b);
+        let changes = stepwise.render_full(&target_c);
+        marked += u32::from(changes.layer_writes > 0 && changes.layer_fallbacks == 0);
+        assert!(
+            report.layer_fallbacks > 0 && report.layer_writes > 0,
+            "frame {frame}: layered whole: {report:?}"
+        );
+        assert_eq!(
+            stepwise.layers(),
+            layered.layers(),
+            "frame {frame}: the layers from the changes differ"
+        );
+        assert!(
+            report.ordered_instances > 0 && direct.ordered_instances == 0,
+            "frame {frame}: the lists and the reference ran"
+        );
+        let (a, b) = (target_a.read_pixels(&shared), target_b.read_pixels(&shared));
+        assert!(a.chunks(4).any(|p| p != [0; 4]), "the board draws");
+        let differ = differing(&a, &b);
+        assert_eq!(
+            differ, 0,
+            "frame {frame}: the layered lists and the per-run reference differ in {differ} pixels"
+        );
+    }
+    // The positive control: the third window's marked passes ran.
+    assert!(marked >= 20, "{marked} frames layered from the changes");
 }
 
 /// On a board of the key rows' shape, a window layering from the changes,
