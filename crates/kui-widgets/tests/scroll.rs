@@ -3110,3 +3110,168 @@ fn a_reveal_stores_no_offset_past_the_end() {
     });
     assert_eq!(stored(&mut phases), 100.0);
 }
+
+kui_core::state! {
+    struct RevealApp {
+        scroll: ScrollState,
+    }
+}
+
+/// A 200 x 400 box: a vertical port 100 points tall scrolls it to 300.
+#[derive(Clone, Copy, PartialEq)]
+struct TallBox;
+struct TallBoxBody;
+impl Body for TallBoxBody {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.constraints().constrain(Size::new(200.0, 400.0))
+    }
+}
+impl Widget for TallBox {
+    type Body = TallBoxBody;
+    fn spec(&self) -> MountSpec {
+        MountSpec::new(NodeKind::new(227))
+    }
+    fn make() -> TallBoxBody {
+        TallBoxBody
+    }
+}
+
+#[derive(PartialEq)]
+struct RevealScreen(kui_core::phase::Lens<RevealApp, ScrollState>);
+impl Component for RevealScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.scroll(self.0).vertical().show(|ui| {
+            ui.add(TallBox);
+        });
+    }
+}
+
+/// A [`TallBox`] in a 200 x 100 window at `scale`, after `pre` runs before
+/// the first frame; the first frame has run.
+fn reveal_app(
+    scale: f32,
+    pre: impl FnOnce(&mut kui_core::phase::Lease<'_>, StateId<RevealApp>),
+) -> (Phases, StateId<RevealApp>) {
+    let mut u = Phases::unrooted(Config::default(), || {}, |_| {});
+    u.set_viewport(200, 100, scale);
+    let (themes, st) = {
+        let mut lease = u.lease();
+        let themes = THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| RevealApp {
+            scroll: ScrollState::new(cx),
+        });
+        pre(&mut lease, st);
+        (themes, st)
+    };
+    let mut phases = u.root(themes.root(RevealScreen(RevealApp::scroll(st))));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    (phases, st)
+}
+
+/// The stored vertical offset.
+fn stored_y_of(phases: &mut Phases, st: StateId<RevealApp>) -> f32 {
+    let mut y = f32::NAN;
+    phases.lease().update(st, |s, _| y = s.scroll.stored_y());
+    y
+}
+
+/// Reveal the box's last 20 points with no margin: 300 once placed.
+fn reveal_the_end(lease: &mut kui_core::phase::Lease<'_>, st: StateId<RevealApp>) {
+    lease.update(st, |s, marks| s.scroll.reveal_y(marks, [380.0, 400.0], 0.0));
+}
+
+/// A span taller than the viewport takes no margin and shows the edge it
+/// comes in by; a margin over half the room beside the span centres it; a
+/// span's bottom is taken on the device grid for the end's clamp.
+#[test]
+fn a_reveal_of_a_tall_span_or_with_a_wide_margin_moves_the_least() {
+    let (mut phases, st) = reveal_app(1.0, |_, _| {});
+    // 250 points in 100, from the top: its bottom edge, 400 - 100.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.reveal_y(marks, [150.0, 400.0], 20.0);
+    });
+    assert_eq!(stored_y_of(&mut phases, st), 300.0);
+    // 300 points in 100, from below: its top edge.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.reveal_y(marks, [50.0, 350.0], 20.0);
+    });
+    assert_eq!(stored_y_of(&mut phases, st), 50.0);
+    // A 60-point margin around 20 points in 100: 40 fit on each side, so
+    // the span is centred: 220 + 40 - 100.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.set_offset_in(marks, 0.0, 0.0);
+        s.scroll.reveal_y(marks, [200.0, 220.0], 60.0);
+    });
+    assert_eq!(stored_y_of(&mut phases, st), 160.0);
+    // A span that ends inside the content's last device pixel ends with
+    // it: the port's own end, 300, not 300.4.
+    phases.lease().update(st, |s, marks| {
+        s.scroll.set_offset_in(marks, 0.0, 0.0);
+        s.scroll.reveal_y(marks, [380.0, 400.4], 0.0);
+    });
+    assert_eq!(stored_y_of(&mut phases, st), 300.0);
+}
+
+/// A reveal made before the first Place applies at it, unless an offset
+/// written before then cancels it: an equal one too, through the lease
+/// or in an update. `cancel_pending_reveal` drops it and says so once.
+#[test]
+fn a_pending_reveal_applies_at_the_first_place_unless_an_offset_write_cancels_it() {
+    let (mut phases, st) = reveal_app(1.0, reveal_the_end);
+    assert_eq!(stored_y_of(&mut phases, st), 300.0, "control: applied");
+
+    let (mut phases, st) = reveal_app(1.0, |lease, st| {
+        reveal_the_end(lease, st);
+        ScrollState::set_offset(lease, RevealApp::scroll(st), 0.0, 0.0);
+    });
+    assert_eq!(
+        stored_y_of(&mut phases, st),
+        0.0,
+        "an equal set_offset cancels it"
+    );
+
+    let (mut phases, st) = reveal_app(1.0, |lease, st| {
+        reveal_the_end(lease, st);
+        lease.update(st, |s, marks| s.scroll.set_offset_in(marks, 0.0, 0.0));
+    });
+    assert_eq!(
+        stored_y_of(&mut phases, st),
+        0.0,
+        "an equal set_offset_in cancels it"
+    );
+
+    let (mut phases, st) = reveal_app(1.0, |lease, st| {
+        reveal_the_end(lease, st);
+        ScrollState::set_offset(lease, RevealApp::scroll(st), 0.0, 50.0);
+    });
+    assert_eq!(
+        stored_y_of(&mut phases, st),
+        50.0,
+        "the written offset stands"
+    );
+
+    let (mut phases, st) = reveal_app(1.0, |lease, st| {
+        reveal_the_end(lease, st);
+        lease.update(st, |s, _| {
+            assert!(s.scroll.cancel_pending_reveal(), "one was pending");
+            assert!(!s.scroll.cancel_pending_reveal(), "and is gone");
+        });
+    });
+    assert_eq!(stored_y_of(&mut phases, st), 0.0, "cancelled");
+}
+
+/// `placed_scale` reads the scale the port last placed at, and 0 before.
+#[test]
+fn placed_scale_reads_the_ports_scale() {
+    for scale in [1.0_f32, 2.0] {
+        let (mut phases, st) = reveal_app(scale, |lease, st| {
+            lease.update(st, |s, _| assert_eq!(s.scroll.placed_scale(), 0.0));
+        });
+        let mut placed = f32::NAN;
+        phases
+            .lease()
+            .update(st, |s, _| placed = s.scroll.placed_scale());
+        assert_eq!(placed, scale);
+    }
+}
