@@ -12,10 +12,12 @@
 //! currency, a percent sign, spaces) and finds the body, the run of digits
 //! and marks; a second gives each mark its role and reads the digits.
 //! Bidi marks (U+200E, U+200F, U+061C) are skipped everywhere. A digit is
-//! ASCII, fullwidth or the locale's own.
+//! ASCII, fullwidth or the locale's own. A currency is matched as search
+//! matches text ([`crate::fold`]): `ZŁ` is `zł`, `Kč` is `KC`, a fullwidth
+//! `ＥＵＲ` is `EUR`.
 
 use crate::facts::Locale;
-use crate::{Currency, Fixed, MAX_SCALE, NumberStyle, codes};
+use crate::{Currency, Fixed, MAX_SCALE, NumberStyle, codes, fold};
 
 /// How strict a parse is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -194,8 +196,8 @@ pub fn check_partial(input: &str, locale: &Locale, opts: NumberParse) -> Partial
 ///
 /// Digits (ASCII, fullwidth and the locale's), the locale's marks, the
 /// signs and parentheses (a minus) belong in every field; for money also
-/// the currency's symbol and code and spaces, for a percentage the percent
-/// sign and spaces.
+/// spaces and what folds into the currency's symbol or code (`Ł` for `zł`,
+/// `ｅ` for `EUR`), for a percentage the percent sign and spaces.
 #[must_use]
 pub fn is_number_key(text: &str, locale: &Locale, kind: FieldKind) -> bool {
     let signs = Signs::of(locale);
@@ -205,7 +207,12 @@ pub fn is_number_key(text: &str, locale: &Locale, kind: FieldKind) -> bool {
     let symbol = locale
         .entry(currency)
         .map_or("", |entry| locale.text(entry.symbol));
-    let code = currency.letters();
+    let letters = currency.letters();
+    let code = if currency == Currency::NONE {
+        ""
+    } else {
+        std::str::from_utf8(&letters).unwrap_or_default()
+    };
     !text.is_empty()
         && text.chars().all(|c| {
             digit(c, zero).is_some()
@@ -216,12 +223,7 @@ pub fn is_number_key(text: &str, locale: &Locale, kind: FieldKind) -> bool {
                 || mark_kind(c).is_some_and(|k| kinds.iter().flatten().any(|&m| m == k))
                 || match kind {
                     FieldKind::Number => false,
-                    FieldKind::Money => {
-                        is_space(c)
-                            || symbol.chars().any(|s| s.eq_ignore_ascii_case(&c))
-                            || (currency != Currency::NONE
-                                && code.iter().any(|&b| char::from(b).eq_ignore_ascii_case(&c)))
-                    }
+                    FieldKind::Money => is_space(c) || folds_into(c, symbol) || folds_into(c, code),
                     FieldKind::Percent => is_space(c) || signs.percent(c),
                 }
         })
@@ -313,6 +315,14 @@ pub fn detect_marks(samples: &[&str]) -> Option<Marks> {
         decimal: kind_char(decimal),
         grouping: grouping.map(kind_char),
     })
+}
+
+/// Whether `c` folds to characters that are all in `token`'s fold (`Ł` and
+/// `ł` in `zł`).
+fn folds_into(c: char, token: &str) -> bool {
+    let mut buf = [0; 4];
+    let mut folded = fold::chars(c.encode_utf8(&mut buf)).peekable();
+    folded.peek().is_some() && folded.all(|f| fold::chars(token).any(|t| t == f))
 }
 
 /// Whether `c` is a bidi mark, skipped everywhere: LRM, RLM and the Arabic
@@ -493,22 +503,37 @@ enum Match {
     No,
 }
 
-/// Compares `token` with `input` from `at`, skipping bidi marks in both and
-/// ASCII letters' case.
+/// Compares `token` with `input` from `at`, both folded as search folds
+/// them (case, accents and width), skipping bidi marks in both. A whole
+/// match ends past the marks that fold to nothing after it (`Kc` and a
+/// combining caron for `Kč`), and never inside one character's fold (`s`
+/// is not `ß`).
 fn match_at(input: &str, at: usize, token: &str) -> Match {
-    if token.is_empty() {
+    let mut want = fold::chars(token).filter(|&c| !is_bidi(c)).peekable();
+    let Some(rest) = input.get(at..) else {
+        return Match::No;
+    };
+    if want.peek().is_none() {
         return Match::No;
     }
-    let mut rest = input[at..].char_indices().filter(|&(_, c)| !is_bidi(c));
-    let mut end = at;
-    for t in token.chars().filter(|&c| !is_bidi(c)) {
-        match rest.next() {
-            None => return Match::Prefix,
-            Some((i, c)) if c.eq_ignore_ascii_case(&t) => end = at + i + c.len_utf8(),
-            Some(_) => return Match::No,
+    let mut have = fold::chars(rest);
+    for t in want {
+        let c = loop {
+            match have.next() {
+                None => return Match::Prefix,
+                Some(c) if is_bidi(c) => {}
+                Some(c) => break c,
+            }
+        };
+        if c != t {
+            return Match::No;
         }
     }
-    Match::Whole(end)
+    if have.inside() {
+        return Match::No;
+    }
+    have.skip_dropped();
+    Match::Whole(at + have.offset())
 }
 
 /// The tokens of the asked currency: its symbol, its code and the bare
@@ -553,22 +578,36 @@ impl Tokens<'_> {
     }
 }
 
-/// Whether another currency is written at `at`: a code or a symbol of the
-/// locale's table, or a bare symbol.
+/// Whether another currency is written at `at`, folded: a code or a symbol
+/// of the locale's table (`usd`, `ＵＳＤ`, `zł`), or a bare symbol.
 fn other_currency(input: &str, at: usize, locale: &Locale) -> bool {
-    let rest = &input[at..];
-    if let [a, b, c, ..] = *rest.as_bytes()
-        && [a, b, c].iter().all(u8::is_ascii_alphabetic)
-        && locale
-            .currency_info(Currency::code([a, b, c].map(|l| l.to_ascii_uppercase())))
-            .is_some()
-    {
+    let Some(rest) = input.get(at..) else {
+        return false;
+    };
+    let mut code = [0_u8; 3];
+    let mut folded = fold::chars(rest);
+    let mut letters = 0;
+    while letters < 3 {
+        match folded.next() {
+            Some(c) if c.is_ascii_lowercase() => code[letters] = c.to_ascii_uppercase() as u8,
+            _ => break,
+        }
+        letters += 1;
+    }
+    if letters == 3 && locale.currency_info(Currency::code(code)).is_some() {
         return true;
     }
-    BARE.iter().any(|&b| rest.starts_with(b))
-        || locale.currencies().any(|c| {
-            !c.symbol.is_empty() && matches!(match_at(input, at, c.symbol), Match::Whole(_))
-        })
+    // A symbol is matched whole only when its first character is the one
+    // written.
+    let first = |text: &str| fold::chars(text).find(|&c| !is_bidi(c));
+    let Some(written) = first(rest) else {
+        return false;
+    };
+    let whole = |token: &str| {
+        first(token) == Some(written) && matches!(match_at(input, at, token), Match::Whole(_))
+    };
+    BARE.iter().any(|b| whole(b.encode_utf8(&mut [0; 4])))
+        || locale.currencies().any(|c| whole(c.symbol))
 }
 
 /// A failed parse: the error, where it is, and whether more typing can

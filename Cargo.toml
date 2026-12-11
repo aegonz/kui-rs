@@ -218,6 +218,10 @@ objc2-core-foundation-03 = { package = "objc2-core-foundation", version = "0.3.2
     # A currency's default decimals by the OS's data (kui-host
     # `app/locale_source.rs`).
     "CFNumberFormatter",
+    # The OS's search folding (`CFStringFold`, kui-host
+    # `app/locale_source.rs`), which kui-locale's fold table is generated
+    # from and checked against. Feature only: no new package.
+    "CFLocale",
 ] }
 # K7a (S-05): `CGDisplayIsBuiltin`, a safe binding in this version. The
 # package is already in Cargo.lock (wgpu-hal, arboard); the `libc` feature

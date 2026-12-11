@@ -492,6 +492,106 @@ fn keys_a_field_takes() {
     assert!(is_number_key("\u{66b}", &ar, FieldKind::Number));
 }
 
+/// A currency is matched as search matches text (§3.8, §3.9): its symbol
+/// or code in any case, with or without accents, in fullwidth letters, its
+/// accents written as combining marks; another currency's code or symbol
+/// too.
+#[test]
+fn currencies_match_through_the_fold() {
+    let builder = |code: &[u8; 3], symbol: &str| {
+        let currency = Currency::code(*code);
+        let loc = kui_locale::LocaleBuilder::from_raw(fixture("de_DE").raw)
+            .currency(currency)
+            .add_currency(currency, symbol, 2, [false, false])
+            .build()
+            .0;
+        (currency, loc)
+    };
+    let (pln, pl) = builder(b"PLN", "zł");
+    let (czk, cz) = builder(b"CZK", "Kč");
+    let de = locale("de_DE");
+    let cases = [
+        (
+            &pl,
+            pln,
+            [
+                "12,30 zł",
+                "12,30 ZŁ",
+                "12,30 Zł",
+                "12,30 ＰＬＮ",
+                "12,30 pln",
+            ],
+        ),
+        (
+            &cz,
+            czk,
+            [
+                "12,30 Kč",
+                "12,30 KČ",
+                "12,30 Kc\u{30c}",
+                "12,30 kč",
+                "12,30 ＣＺＫ",
+            ],
+        ),
+        (
+            &de,
+            EUR,
+            [
+                "12,30 €",
+                "12,30 eur",
+                "12,30 ＥＵＲ",
+                "12,30 Eur",
+                "€\u{301} 12,30",
+            ],
+        ),
+    ];
+    for (loc, currency, texts) in cases {
+        for text in texts {
+            assert_eq!(
+                parse_number(text, loc, NumberParse::typed().money(currency)),
+                Ok(money(1230, 2, currency)),
+                "{text:?}"
+            );
+        }
+    }
+    let typed = NumberParse::typed();
+    assert_eq!(
+        check_partial("12,30 Z", &pl, typed.money(pln)),
+        Partial::Incomplete
+    );
+    assert_eq!(
+        check_partial("12,30 ｚ", &pl, typed.money(pln)),
+        Partial::Incomplete
+    );
+    assert_eq!(
+        parse_number("12,30 z", &pl, typed.money(pln)),
+        Err(ParseError::Character { at: 6 })
+    );
+    // Another currency, folded, is the wrong one.
+    for (text, at) in [
+        ("1,00 usd", 5),
+        ("1,00 ＵＳＤ", 5),
+        ("1,00 ＄", 5),
+        ("1,00 Pln", 5),
+    ] {
+        assert_eq!(
+            parse_number(text, &de, typed.money(EUR)),
+            Err(ParseError::WrongCurrency { at }),
+            "{text:?}"
+        );
+    }
+    // The keys a money field takes: what folds into its symbol or code.
+    for key in ["Ł", "ł", "Ｚ", "p", "Ｎ"] {
+        assert!(is_number_key(key, &pl, FieldKind::Money), "{key:?}");
+    }
+    for key in ["č", "Č", "ｋ", "z"] {
+        assert!(is_number_key(key, &cz, FieldKind::Money), "{key:?}");
+    }
+    assert!(is_number_key("ｅ", &de, FieldKind::Money));
+    assert!(!is_number_key("y", &pl, FieldKind::Money));
+    assert!(!is_number_key("Ł", &pl, FieldKind::Number));
+}
+
 /// A sign of bidi marks only reads as the plain sign; another currency's
 /// table symbol is `WrongCurrency`; an own currency the table lacks is
 /// read by its code.
