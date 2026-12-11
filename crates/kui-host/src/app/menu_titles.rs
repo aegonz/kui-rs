@@ -11,16 +11,20 @@
 //! **The menu's side** (macOS; the bar's records, kept on the main thread
 //! while the bar lives): the key window's text view retitles inside the
 //! `validateMenuItem:` it already answers, and only as the menu opens.
-//! - While the view offers a typed chord to the menu (its own search, and
-//!   the item it fires itself, `menu_fire`), validation reads the enabled
-//!   bits alone: one atomic load, no lock, no title call. No one sees a
-//!   title during a chord.
+//! - While a view's offer of a typed chord to the menu runs (its own
+//!   search, the item it fires itself, `menu_fire`, and the action that
+//!   item runs), and inside AppKit's own key search of the main menu,
+//!   validation makes no title call and takes no lock: no one sees a title
+//!   during a chord. On the route (`menu_fire::ROUTE`, `send`) the key
+//!   press sets neither a title nor an item's enabled state.
 //! - Otherwise it loads the generation (`Acquire`). When it differs from
-//!   the one the bar last saw for this window, it locks the slot and copies
-//!   the entries whose stamp differs from the bar's record for this
-//!   window. Then, for the item validated, it composes the title when the
-//!   record moved, and calls `setTitle:` when that title differs from the
-//!   item's, or when the item's title is not the one KUI composed last
+//!   the one the bar last saw for this window, it tries the slot's lock
+//!   and copies the entries whose stamp differs from the bar's record for
+//!   this window; a lock held by the window's publish is not waited for
+//!   (the next item validated, or the next open, copies them). Then, for
+//!   the item validated, it composes the title when the record moved, and
+//!   calls `setTitle:` when that title differs from the item's, or when
+//!   the item's title is not the one KUI composed last
 //!   (`isEqualToString:`: a key panel or AppKit's own validation retitled
 //!   the shared item).
 //!
@@ -28,7 +32,7 @@
 //! window's titles show when it becomes key, with no change of
 //! format. Undo's and Redo's prefix is AppKit's localized one, from one
 //! `NSUndoManager` the bar keeps (`undoMenuTitleForUndoActionName:`); off
-//! macOS it is English, "Undo Move" ([`english_edit_title`]).
+//! macOS it is English, "Undo Move" (`english_edit_title`).
 //!
 //! **Cost.** A step that changed no title: none here (the window reads one
 //! inline byte). A change: one lock held for the changed entries' copies
@@ -148,8 +152,19 @@ impl MenuTitles {
     }
 
     /// The window's key in the bar's records.
-    pub const fn id(&self) -> u64 {
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) const fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Run `run` with the slot locked (`testing`), as the window's publish
+    /// holds it: a menu that opens meanwhile, on another thread, finds the
+    /// lock held.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn holding<R>(&self, run: impl FnOnce() -> R) -> R {
+        let _slot = self.slot.lock();
+        run()
     }
 
     /// The generation of the last publish that copied entries
@@ -188,7 +203,9 @@ impl std::fmt::Debug for MenuTitles {
 /// macOS.
 ///
 /// "Undo Move", or "Undo" alone for an empty name. English until KUI has
-/// string catalogs; macOS uses AppKit's localized prefix instead.
+/// string catalogs; macOS uses AppKit's localized prefix instead, so there
+/// this exists for its test only.
+#[cfg(any(test, not(target_os = "macos")))]
 pub fn english_edit_title(undo: bool, name: &str) -> String {
     let verb = if undo { "Undo" } else { "Redo" };
     if name.is_empty() {
@@ -201,6 +218,14 @@ pub fn english_edit_title(undo: bool, name: &str) -> String {
 /// The counts of the menu side's work on this thread (`testing`): the
 /// headless menu tests' bars (`menu/chord_no_retitle`,
 /// `menu/open_unchanged`, `menu/open_changed`).
+///
+/// `menu/chord_no_retitle` is all zero on every arm: a chord makes no title
+/// call. On the route (`send`) its key press sets no enabled state either
+/// (`menu_fire::flips`, the arms' `setEnabled:` mirror, counts none there):
+/// it touches no AppKit state. The `item` arm makes one `setEnabled:` per
+/// open-then-chord cycle, as `performActionForItemAtIndex:` obeys it; under
+/// `menu`, AppKit's own `performKeyEquivalent:` updates the item, which is
+/// not KUI's to change.
 #[cfg(feature = "testing")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TitleCounts {
@@ -269,6 +294,7 @@ mod mac {
     use objc2_foundation_03::{NSString, NSUndoManager};
 
     use super::MenuTitles;
+    use crate::app::menu::with_hint;
     use crate::ns_string::utf8_of;
 
     /// What an item shows when the window set no title: Undo's or Redo's
@@ -350,16 +376,24 @@ mod mac {
 
         /// Copy `titles`' entries whose stamp differs from the records'
         /// for its window, when its generation moved since the last copy:
-        /// one acquire load, and the lock only then.
+        /// one acquire load, and a try of the lock only then.
         fn refresh(&mut self, titles: &MenuTitles) {
             count!(loads);
             let generation = titles.generation.load(Ordering::Acquire);
-            let id = titles.id;
+            let id = titles.id();
             if self.seen == (id, generation) {
                 return;
             }
+            // Never wait for the window's publish: parking_lot's lock
+            // donates no priority, and the main thread would wait on a UI
+            // thread holding it. Held, `seen` and the records stay as they
+            // are: this item shows the title it has, and the next item
+            // validated, or the next open, tries again. F-798h moves this
+            // to kui-sync's `Lock<T>`.
+            let Some(slot) = titles.slot.try_lock() else {
+                return;
+            };
             count!(locks);
-            let slot = titles.slot.lock();
             // A generation is bumped after its slot's write: the slot is at
             // least as new as the generation that sent the menu here.
             debug_assert!(
@@ -442,10 +476,7 @@ mod mac {
             }
             Declared::App { title, hint } => {
                 let title = if text.is_empty() { title } else { text };
-                match hint {
-                    Some(hint) => NSString::from_str(&format!("{title} ({hint})")),
-                    None => NSString::from_str(title),
-                }
+                NSString::from_str(&with_hint(title, hint))
             }
         }
     }
