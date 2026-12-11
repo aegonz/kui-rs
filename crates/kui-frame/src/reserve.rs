@@ -140,7 +140,14 @@
 //! the judge rank clean leads have joined it again, a reserve miss steps
 //! m up but, as in a young window, is not remembered and does not end the
 //! fast descent: against so few leads a compositor miss reads as m's too
-//! often (with none, every late frame with its call in time does).
+//! often (with none, every late frame with its call in time does). When
+//! the floor goes below the lowest the pacer's path had read
+//! ([`ReserveController::floor_lowered`], F-805), the judge's reference
+//! before the move caps the window's own until the window is no longer
+//! thin, a proven miss or another floor move: a lowering the path did not
+//! make (the DELL's shallow landing) leaves its frames landing a refresh
+//! late with the leads that were clean before it, and against an empty
+//! window each read as m's, stepped m up, and joined no floor-rise run.
 //! Three more things come from the pacer's floor (F-303):
 //! - **A proven miss** ([`ReserveController::proven_miss`]). Three frames a
 //!   refresh late in a row, each read as the compositor's, would raise the
@@ -673,6 +680,11 @@ pub struct ReserveEntry {
     /// warm plan: E does not step down below the call minimum less this
     /// (see the module docs). `None` before one.
     recent_gpu_ns: Option<i64>,
+    /// The judge's reference when the pacer lowered its floor below its
+    /// path's lowest ([`ReserveController::floor_lowered`], F-805): while
+    /// the window is thin it caps the reference its own leads give. `None`
+    /// once its leads are cleared again or it starts over.
+    lowered_lead: Option<i64>,
     counts: ReserveCounts,
 }
 
@@ -734,6 +746,7 @@ impl ReserveEntry {
             window_frames: 0,
             clean_leads: 0,
             recent_gpu_ns: None,
+            lowered_lead: None,
             counts: ReserveCounts::default(),
         }
     }
@@ -1138,8 +1151,9 @@ impl ReserveEntry {
     /// ([`Self::note_lead`]) of the clean frames in the window
     /// ([`LEAD_WINDOW_FRAMES`]); with fewer clean frames there than the
     /// rank, the smallest; `i64::MAX` for none. Each block keeps its
-    /// `judge_rank` least, so the window's are among them. Read on late
-    /// frames only.
+    /// `judge_rank` least, so the window's are among them. While the window
+    /// is thin after a lowered floor, the reference before the lowering
+    /// caps it (F-805). Read on late frames only.
     fn recent_clean_lead(&self) -> i64 {
         let rank = usize::from(self.judge_rank);
         let mut kept = [i64::MAX; LEAD_BLOCKS * RANK_SLOTS];
@@ -1150,10 +1164,19 @@ impl ReserveEntry {
                 n += 1;
             }
         }
-        if n < rank {
-            return kept[..n].iter().copied().min().unwrap_or(i64::MAX);
+        let own = if n < rank {
+            kept[..n].iter().copied().min().unwrap_or(i64::MAX)
+        } else {
+            *kept[..n].select_nth_unstable(rank - 1).1
+        };
+        match self.lowered_lead {
+            Some(lowered)
+                if self.clean_leads < THIN_LEADS_PER_RANK * u32::from(self.judge_rank) =>
+            {
+                own.min(lowered)
+            }
+            _ => own,
         }
-        *kept[..n].select_nth_unstable(rank - 1).1
     }
 
     /// A display or present-mode change: the clean count, the recent steps
@@ -1176,6 +1199,7 @@ impl ReserveEntry {
         self.leads = NO_LEADS;
         self.lead_frames = 0;
         self.clean_leads = 0;
+        self.lowered_lead = None;
     }
 
     /// The lead window starts over, young (see the module docs).
@@ -1184,6 +1208,7 @@ impl ReserveEntry {
         self.lead_frames = 0;
         self.window_frames = 0;
         self.clean_leads = 0;
+        self.lowered_lead = None;
     }
 
     /// The key.
@@ -1573,6 +1598,25 @@ impl ReserveController {
         }
     }
 
+    /// The pacer's floor went below the lowest its path had read (F-805):
+    /// as [`Self::floor_moved`], but the judge's reference before it caps the
+    /// reference until the window is no longer thin
+    /// ([`THIN_LEADS_PER_RANK`] times the judge rank clean leads), a proven
+    /// miss or another floor move. A lowering the path did not make (the
+    /// DELL's shallow landing) leaves the path's frames landing late with
+    /// the leads that were clean before it: against an empty window every
+    /// one read as the reserve's own and joined no floor-rise run, and the
+    /// reserve stepped up on each; against that reference they are the
+    /// display's, and the floor rises.
+    pub fn floor_lowered(&mut self) {
+        if let Some(entry) = self.current.and_then(|index| self.entries[index].as_mut()) {
+            let reference = entry.recent_clean_lead();
+            entry.forget_phase();
+            entry.clear_leads();
+            entry.lowered_lead = (reference != i64::MAX).then_some(reference);
+        }
+    }
+
     /// The pacer proved a lead too low (F-303, its rule 4): the frames
     /// called with `frame_reserve_ns` (m, or on an end-lead key E; `None`
     /// when it was not the learned one) landed a refresh deeper three
@@ -1604,6 +1648,15 @@ impl ReserveController {
     #[cfg(test)]
     pub(crate) const fn descent_held(&self) -> bool {
         self.descent_held
+    }
+
+    /// Test only: the current key's reference kept by
+    /// [`Self::floor_lowered`], while it stands.
+    #[cfg(test)]
+    pub(crate) fn lowered_lead(&self) -> Option<i64> {
+        self.current
+            .and_then(|index| self.entries[index].as_ref())
+            .and_then(|entry| entry.lowered_lead)
     }
 
     /// The floor in force.
@@ -4258,6 +4311,125 @@ mod tests {
         assert_eq!(after(rank - 1), (None, 1));
         assert!(after(rank).0.is_some(), "remembered");
         assert_eq!(after(rank).1, 0);
+    }
+
+    /// F-805: a floor lowered below the pacer's lowest keeps the judge's
+    /// reference. The same frame as in the floor move's test (a refresh
+    /// late, its call back 0.1 ms after its instant, against a least clean
+    /// lead back 0.2 ms after) reads as the compositor's after
+    /// [`ReserveController::floor_lowered`], and m stays; after
+    /// [`ReserveController::floor_moved`] it is m's, and m steps up.
+    #[test]
+    fn a_lowered_floor_judges_against_the_reference_before_it() {
+        let read = |lowered: bool| {
+            let mut controller = ReserveController::new();
+            let k = mature_paced(&mut controller);
+            let m = controller.reserve_ns().expect("a key");
+            let landing = controller.observe(&paced_frame(k, m, signed(200 * US), 0), Some(0));
+            assert_eq!(landing, Landing::Clean);
+            if lowered {
+                controller.floor_lowered();
+                assert!(controller.lowered_lead().is_some());
+            } else {
+                controller.floor_moved();
+                assert_eq!(controller.lowered_lead(), None);
+            }
+            let landing = controller.observe(&paced_frame(k + 1, m, signed(100 * US), 1), Some(0));
+            (landing, controller.reserve_ns().expect("a key") - m)
+        };
+        assert_eq!(read(true), (Landing::CompositorMiss, 0));
+        let (landing, up) = read(false);
+        assert_eq!(landing, Landing::ReserveMiss);
+        assert!(up > 0, "m steps up");
+    }
+
+    /// F-805: the reference kept at a lowered floor caps the window's own
+    /// while the window is thin, not only while it is empty. After the
+    /// lowering, a clean lead joins with its call back 0.05 ms after its
+    /// instant: alone, it would be the reference, and the frame back 0.1 ms
+    /// after would be m's; capped, it is the compositor's. Once
+    /// [`THIN_LEADS_PER_RANK`] times the rank have joined, the window's own
+    /// reference is the judge's again, and a proven miss ends the cap at
+    /// once.
+    #[test]
+    fn a_lowered_reference_caps_a_thin_window() {
+        let read = |joined: u64, proven: bool| {
+            let mut controller = ReserveController::new();
+            let k = mature_paced(&mut controller);
+            let m = controller.reserve_ns().expect("a key");
+            let landing = controller.observe(&paced_frame(k, m, signed(200 * US), 0), Some(0));
+            assert_eq!(landing, Landing::Clean);
+            controller.floor_lowered();
+            let mut k = k + 1;
+            for _ in 0..joined {
+                let m = controller.reserve_ns().expect("a key");
+                let landing = controller.observe(&paced_frame(k, m, signed(50 * US), 0), Some(0));
+                assert_eq!(landing, Landing::Clean);
+                k += 1;
+            }
+            if proven {
+                controller.proven_miss(None, BASE + k * T75);
+                assert_eq!(controller.lowered_lead(), None, "a proven miss ends it");
+            }
+            let m = controller.reserve_ns().expect("a key");
+            controller.observe(&paced_frame(k, m, signed(100 * US), 1), Some(0))
+        };
+        let thin = u64::from(THIN_LEADS_PER_RANK);
+        assert_eq!(read(1, false), Landing::CompositorMiss, "one lead: capped");
+        assert_eq!(
+            read(thin - 1, false),
+            Landing::CompositorMiss,
+            "thin: capped"
+        );
+        assert_eq!(read(thin, false), Landing::ReserveMiss, "no longer thin");
+        assert_eq!(read(0, true), Landing::ReserveMiss, "proven: no reference");
+    }
+
+    /// F-805: the reference kept at a lowered floor ends with the window it
+    /// caps. A second lowering keeps it (the window it reads is the empty
+    /// one the first left, capped by it), a later floor move ends it (its
+    /// frame a refresh late is m's again), and so does a judge rank change
+    /// on an end-lead key, which starts its lead window over. A lowering
+    /// with no clean lead in the window keeps none.
+    #[test]
+    fn a_kept_reference_ends_with_its_window() {
+        let read = |then: fn(&mut ReserveController)| {
+            let mut controller = ReserveController::new();
+            let k = mature_paced(&mut controller);
+            let m = controller.reserve_ns().expect("a key");
+            let landing = controller.observe(&paced_frame(k, m, signed(200 * US), 0), Some(0));
+            assert_eq!(landing, Landing::Clean);
+            controller.floor_lowered();
+            then(&mut controller);
+            let kept = controller.lowered_lead().is_some();
+            let m = controller.reserve_ns().expect("a key");
+            let landing = controller.observe(&paced_frame(k + 1, m, signed(100 * US), 1), Some(0));
+            (kept, landing)
+        };
+        assert_eq!(read(|_| {}), (true, Landing::CompositorMiss), "kept");
+        assert_eq!(
+            read(ReserveController::floor_lowered),
+            (true, Landing::CompositorMiss),
+            "lowered again"
+        );
+        assert_eq!(
+            read(ReserveController::floor_moved),
+            (false, Landing::ReserveMiss),
+            "moved"
+        );
+
+        let (mut controller, k) = end_lead_panel();
+        clean_gpu_frames(&mut controller, k, LEAD_WINDOW, 1_400 * US);
+        controller.floor_lowered();
+        assert!(controller.lowered_lead().is_some(), "an end-lead key's");
+        controller.set_judge_rank(6);
+        assert_eq!(controller.lowered_lead(), None, "a rank change");
+
+        let mut controller = ReserveController::new();
+        mature_paced(&mut controller);
+        controller.floor_moved();
+        controller.floor_lowered();
+        assert_eq!(controller.lowered_lead(), None, "no clean lead");
     }
 
     /// F-303 with F-281's rank: on an end-lead key judged at rank 6 (the
