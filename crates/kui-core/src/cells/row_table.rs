@@ -20,13 +20,13 @@
 //! held counts itself in a second count, which pages and batches stand
 //! aside for between two holds until one counted call gets the lock (one
 //! hand-off a gap, so single writers that keep the count up cannot stall
-//! them), or for a bounded number of yields if none does (a single writer
-//! counted in and not running): while it is runnable, it waits for the
-//! page or batch in hand, plus one more from each bulk holder whose yields
-//! ran out before it got the lock or that let another counted call in
-//! first, not a whole bulk call. Only a bulk call waits for whole bulk calls. These bounds count
-//! rows, not time: a holder preempted or parked inside its hold adds its
-//! scheduling delay. The lock is `kui_sync::Lock`: on Apple targets an
+//! them), or until a bounded number of yields or a bounded time has passed
+//! if none does (a single writer counted in and not running): while it is
+//! runnable, it waits for the page or batch in hand, plus one more from
+//! each bulk holder whose aside ran out before it got the lock or that let
+//! another counted call in first, not a whole bulk call. Only a bulk call
+//! waits for whole bulk calls. These bounds count rows: a holder preempted
+//! or parked inside its hold adds its scheduling delay. The lock is `kui_sync::Lock`: on Apple targets an
 //! `os_unfair_lock`, whose word names its holder, so a UI end blocked on
 //! it lends the holder its priority; on other targets std's lock, which
 //! lends none (the wait's bound there is owed). `tests/row_table.rs`
