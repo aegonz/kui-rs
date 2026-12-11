@@ -972,6 +972,11 @@ pub(super) fn snaps_digit_pitch(scale: f32, device_size: f32) -> bool {
 #[derive(Clone, Copy)]
 pub(super) struct PlacedNumeric {
     pub(super) len: usize,
+    /// The right edge the furthest glyph reaches, unrounded (on the 1x
+    /// digit pitch, from the snapped advances): where the figure's
+    /// underline and strike end, as a shaped run's lines do.
+    pub(super) right_px: f32,
+    /// [`Self::right_px`] rounded up: the figure's box.
     pub(super) width_px: f32,
     pub(super) height_px: f32,
     pub(super) line_y: f32,
@@ -1009,6 +1014,7 @@ pub(super) fn place_numeric(
     let line_y = table.baseline(device_size, line_height_px);
     Some(PlacedNumeric {
         len,
+        right_px,
         width_px: right_px.ceil(),
         height_px: line_height_px.ceil(),
         line_y,
