@@ -1968,7 +1968,8 @@ fn persist_offences(graph: &Graph) -> Vec<String> {
 
 /// Each workspace member of `metadata` that names `kui-persist` as a
 /// dependency of any kind and is not in [`PERSIST_DEPENDANTS`]:
-/// `package (kind)`.
+/// `package (kind)`. kui-persist's own development dependency on itself
+/// (its tests build with its `testing` feature) is not a dependant.
 fn persist_dependants_outside(metadata: &Value, graph: &Graph) -> Vec<String> {
     let mut found = Vec::new();
     for package in metadata["packages"].as_array().expect("packages") {
@@ -1976,6 +1977,7 @@ fn persist_dependants_outside(metadata: &Value, graph: &Graph) -> Vec<String> {
         let id = package["id"].as_str().expect("id");
         if graph.members.get(name).map(String::as_str) != Some(id)
             || PERSIST_DEPENDANTS.contains(&name)
+            || name == "kui-persist"
         {
             continue;
         }

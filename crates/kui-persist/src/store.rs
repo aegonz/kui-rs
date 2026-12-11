@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::envelope::{self, Decoded};
-use crate::registry::{self, Lock, Registration};
+use crate::registry::{self, Lock, Registration, Saving, Track};
 use crate::saver::{self, Closed, DIRTY_STORES, Debt, Due, Job, Mode, Outcome, Tick, Written};
 use crate::write::{self, Paths, Pending, Replaced};
 use crate::{MigrateError, Persisted, caught, fs, load};
@@ -314,6 +314,9 @@ struct Shared<T> {
     changed_read_only: AtomicBool,
     /// The folder's lock was lost to another instance: no save writes.
     lock_lost: Arc<AtomicBool>,
+    /// What this store last read or wrote of its file, which a lock file
+    /// taken again compares with the file then.
+    track: Arc<Mutex<Track>>,
     /// The last save's error, if it failed.
     error: Mutex<Option<SaveError>>,
     handles: AtomicUsize,
@@ -439,6 +442,8 @@ impl<T: Persisted> Store<T> {
             let _ = fs::remove(&paths.tmp);
             let _ = fs::remove(&paths.bak_tmp);
         }
+        let track = registration.track();
+        registry::saw(&track, &paths.main);
         let mut io = Io {
             next: Vec::new(),
             last: Vec::new(),
@@ -485,6 +490,7 @@ impl<T: Persisted> Store<T> {
             busy_misses: AtomicU32::new(0),
             changed_read_only: AtomicBool::new(false),
             lock_lost: registration.lock_lost(),
+            track,
             error: Mutex::new(None),
             handles: AtomicUsize::new(1),
             closing: AtomicBool::new(false),
@@ -854,12 +860,22 @@ impl<T: Persisted> Shared<T> {
                 self.fail(io, seq, error)
             };
         }
-        match write::save(
+        // From here until the file it leaves is recorded, a lock taken again
+        // by another store's save leaves this file out of its compare; one
+        // taken again before this mark is seen here.
+        let saving = Saving::begin(&self.track, &self.paths.main);
+        if self.lock_lost.load(Ordering::Acquire) {
+            drop(saving);
+            return self.block(io, seq, SaveError::LockLost);
+        }
+        let saved = write::save(
             &self.paths,
             &mut io.pending,
             &io.next,
             self.options.durability,
-        ) {
+        );
+        drop(saving);
+        match saved {
             Ok(replaced) => {
                 mem::swap(&mut io.next, &mut io.last);
                 io.last_data = Some(data);

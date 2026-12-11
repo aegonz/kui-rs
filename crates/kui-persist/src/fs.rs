@@ -37,6 +37,9 @@ pub(crate) enum Op {
     Lock,
     /// Reads the lock file's identity, before each save.
     LockId,
+    /// Reads a store's file's identity, when a replaced lock file is
+    /// locked again.
+    DataId,
 }
 
 /// The seam: in tests it may record the call, fail it, crash at it, or
@@ -282,6 +285,36 @@ pub(crate) fn folder_id(path: &Path) -> Option<FileId> {
     {
         let _ = path;
         None
+    }
+}
+
+/// A store's file's identity: its device, inode, length, and modification
+/// time in nanoseconds. Every save replaces the file by a rename, so a file
+/// another writer saved has another inode; the length and time tell a reused
+/// inode number apart.
+pub(crate) type DataId = (u64, u64, u64, i128);
+
+/// The identity of the store's file at `path` now, through the seam: what a
+/// lock taken again compares; `None` where the platform gives none.
+pub(crate) fn data_id_at(path: &Path) -> io::Result<Option<DataId>> {
+    enter(Op::DataId, path, None)?;
+    data_id(path)
+}
+
+/// [`data_id_at`] around the seam: what a store records after its load and
+/// after each save, so a save's recorded calls stay as they are.
+pub(crate) fn data_id(path: &Path) -> io::Result<Option<DataId>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path)?;
+        let mtime = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+        Ok(Some((meta.dev(), meta.ino(), meta.size(), mtime)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(None)
     }
 }
 

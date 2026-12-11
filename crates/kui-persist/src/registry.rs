@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::SaveError;
-use crate::fs::{self, FileId};
+use crate::fs::{self, DataId, FileId};
 
 /// The lock file each folder's first store takes.
 pub(crate) const LOCK_FILE: &str = ".kui-persist.lock";
@@ -32,10 +32,82 @@ struct Folder {
     file: Option<Arc<File>>,
     /// The lock file's identity when this process took its lock.
     id: Option<FileId>,
-    /// Set, for good, when another instance took a replaced lock file:
-    /// every store of the folder reads it before a save.
+    /// Set, for good, when another instance took a replaced lock file, or
+    /// wrote the folder's files while it held one: every store of the
+    /// folder reads it before a save.
     lost: Arc<AtomicBool>,
-    names: Vec<&'static str>,
+    names: Vec<Name>,
+}
+
+/// A name open in a folder, and what its store last saw of its file.
+struct Name {
+    name: &'static str,
+    track: Arc<Mutex<Track>>,
+}
+
+/// What a store last read or wrote of its file `<NAME>.json`: a lock file
+/// replaced and taken again compares it with the file now.
+#[derive(Debug, Default)]
+pub(crate) struct Track {
+    seen: Seen,
+    /// A save of the store's own is replacing the file: it checked the lock
+    /// first, and records the file once it is done.
+    saving: bool,
+}
+
+/// A store's file as its store last saw it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// Not read yet, or it could not be read.
+    #[default]
+    Unknown,
+    /// There was no file.
+    Absent,
+    File(DataId),
+}
+
+impl Seen {
+    fn of(read: io::Result<Option<DataId>>) -> Self {
+        match read {
+            Ok(Some(id)) => Self::File(id),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::Absent,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+fn track(track: &Mutex<Track>) -> MutexGuard<'_, Track> {
+    track.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Records the store's file `main` as its store sees it now: after its load,
+/// and after each save.
+pub(crate) fn saw(tracked: &Mutex<Track>, main: &Path) {
+    let seen = Seen::of(fs::data_id(main));
+    track(tracked).seen = seen;
+}
+
+/// A save of the store's own under way: from just before it writes until it
+/// records the file it left, even if it fails or panics.
+pub(crate) struct Saving<'a> {
+    tracked: &'a Mutex<Track>,
+    main: &'a Path,
+}
+
+impl<'a> Saving<'a> {
+    pub(crate) fn begin(tracked: &'a Mutex<Track>, main: &'a Path) -> Self {
+        track(tracked).saving = true;
+        Self { tracked, main }
+    }
+}
+
+impl Drop for Saving<'_> {
+    fn drop(&mut self) {
+        let seen = Seen::of(fs::data_id(self.main));
+        let mut tracked = track(self.tracked);
+        tracked.seen = seen;
+        tracked.saving = false;
+    }
 }
 
 static FOLDERS: Mutex<Vec<Folder>> = Mutex::new(Vec::new());
@@ -49,6 +121,7 @@ pub(crate) struct Registration {
     folder: PathBuf,
     name: &'static str,
     lost: Arc<AtomicBool>,
+    track: Arc<Mutex<Track>>,
 }
 
 impl Registration {
@@ -57,13 +130,19 @@ impl Registration {
     pub(crate) fn lock_lost(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.lost)
     }
+
+    /// What the store last saw of its file, which it records without the
+    /// registry's lock.
+    pub(crate) fn track(&self) -> Arc<Mutex<Track>> {
+        Arc::clone(&self.track)
+    }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
         let mut folders = folders();
         if let Some(folder) = folders.iter_mut().find(|f| f.path == self.folder) {
-            folder.names.retain(|&n| n != self.name);
+            folder.names.retain(|n| n.name != self.name);
         }
     }
 }
@@ -97,7 +176,11 @@ pub(crate) fn register(
     };
     let entry = &mut folders[index];
     // Most Mac volumes ignore case: `Prefs` and `prefs` are one file.
-    if entry.names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+    if entry
+        .names
+        .iter()
+        .any(|n| n.name.eq_ignore_ascii_case(name))
+    {
         return Err(entry.path.clone());
     }
     // A later store in a folder whose lock file was replaced, and whose new
@@ -106,12 +189,17 @@ pub(crate) fn register(
         Err(SaveError::LockLost) => Lock::Taken,
         _ => entry.lock,
     };
-    entry.names.push(name);
+    let tracked = Arc::new(Mutex::new(Track::default()));
+    entry.names.push(Name {
+        name,
+        track: Arc::clone(&tracked),
+    });
     Ok((
         Registration {
             folder: entry.path.clone(),
             name,
             lost: Arc::clone(&entry.lost),
+            track: tracked,
         },
         lock,
         entry.path.clone(),
@@ -168,10 +256,11 @@ fn find(
 /// Checks, before a save, that the folder's lock still guards it: that the
 /// file at the lock file's name is the one this process locked. A lock file
 /// removed or replaced (a cleaner, or the folder made anew) is locked again;
-/// if another instance holds the new one, [`SaveError::LockLost`], for the
-/// rest of the run (that instance may write the folder's files, and none
-/// is read again). The file system is asked outside the registry's lock,
-/// which opens and closes on other threads take.
+/// if another instance holds the new one, or held it and wrote a file of a
+/// store open here, [`SaveError::LockLost`], for the rest of the run (that
+/// instance may write the folder's files, and none is read again). The file
+/// system is asked outside the registry's lock, which opens and closes on
+/// other threads take.
 pub(crate) fn check_lock(folder: &Path) -> Result<(), SaveError> {
     let (path, held, file) = {
         let folders = folders();
@@ -238,13 +327,33 @@ fn still_ours(path: &Path, held: Option<FileId>, file: Option<&File>) -> bool {
 }
 
 /// Puts a lock taken again in the folder's place. One another instance
-/// holds is lost for good: the folder is that instance's from now on.
+/// holds is lost for good: the folder is that instance's from now on. So is
+/// one this process could take again if, meanwhile, a file of a store open
+/// here is not the one that store last read or wrote, or cannot be read:
+/// another instance held the replaced lock and wrote, and a save now would
+/// write over its change without having read it. If no such file changed,
+/// the other instance wrote nothing, and the folder stays this process's.
 fn install(
     entry: &mut Folder,
     taken: (Lock, Option<(File, Option<FileId>)>),
 ) -> Result<(), SaveError> {
     match taken {
         (Lock::Held, Some((file, id))) => {
+            // Held until the folder is marked lost: a save that starts
+            // meanwhile then finds it lost before it writes.
+            let tracks: Vec<MutexGuard<'_, Track>> =
+                entry.names.iter().map(|name| track(&name.track)).collect();
+            let written = entry.names.iter().zip(&tracks).any(|(name, tracked)| {
+                !tracked.saving && changed(&entry.path, name.name, tracked.seen)
+            });
+            if written {
+                // The new lock is let go with `file`: this process writes
+                // here no more.
+                entry.lock = Lock::Taken;
+                entry.lost.store(true, Ordering::Release);
+                return Err(SaveError::LockLost);
+            }
+            drop(tracks);
             entry.file = Some(Arc::new(file));
             entry.id = id;
             Ok(())
@@ -258,6 +367,14 @@ fn install(
         // `take_lock` gives `Held` only with its file.
         (Lock::Held, None) => Err(SaveError::Io(io::ErrorKind::Other)),
     }
+}
+
+/// Whether the store `name`'s file in `folder` is not the one its store
+/// last saw: another identity, there or gone since, or one that cannot be
+/// read (counted as changed: nothing tells it is not).
+fn changed(folder: &Path, name: &str, seen: Seen) -> bool {
+    let now = Seen::of(fs::data_id_at(&folder.join(format!("{name}.json"))));
+    now == Seen::Unknown || now != seen
 }
 
 /// Opens the lock file at `path` and takes its exclusive lock without
