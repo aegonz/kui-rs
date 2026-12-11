@@ -3,9 +3,10 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -515,8 +516,13 @@ function run(schemes) {
   }));
 }"#;
 
+/// How long [`apps_opening`] waits for its answer (about 0.1-0.4 s) before
+/// it gives up.
+const WHICH_APP_LIMIT: Duration = Duration::from_secs(5);
+
 /// The app LaunchServices opens each of `schemes`' links with, in order
-/// (`None` where none does), asked through `osascript`.
+/// (`None` where none does), asked through `osascript`, waiting at most
+/// 5 s.
 ///
 /// That is the app a link that names none reaches (a browser's sign-in
 /// redirect, `open <url>`). Every checkout that bundles the same app
@@ -528,26 +534,91 @@ pub fn apps_opening(schemes: &[String]) -> Result<Vec<Option<PathBuf>>, Error> {
         return Ok(Vec::new());
     }
     let what = "osascript (which app opens the bundle's links)";
-    let output = run(
+    let output = output_within(
         what,
         Command::new(OSASCRIPT)
             .args(["-l", "JavaScript", "-e", WHICH_APP])
             .args(schemes),
+        WHICH_APP_LIMIT,
     )?;
     let text = String::from_utf8_lossy(&output.stdout);
-    let unexpected = || Error::Tool {
+    read_apps(&text, schemes.len()).ok_or_else(|| Error::Tool {
         what: what.to_owned(),
         detail: format!("not a list of {} paths: {}", schemes.len(), text.trim()),
+    })
+}
+
+/// [`WHICH_APP`]'s answer for `count` schemes: a path or `None` for each,
+/// or `None` for an answer of any other shape.
+fn read_apps(text: &str, count: usize) -> Option<Vec<Option<PathBuf>>> {
+    let apps: Value = serde_json::from_str(text.trim()).ok()?;
+    let apps = apps.as_array().filter(|apps| apps.len() == count)?;
+    apps.iter()
+        .map(|app| match app {
+            Value::Null => Some(None),
+            Value::String(path) => Some(Some(PathBuf::from(path))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`run`], waiting at most `limit` for `command` to exit: past it the
+/// child is killed and the call fails. Its output is read once it has
+/// exited, so it must fit the pipes (a few lines).
+fn output_within(what: &str, command: &mut Command, limit: Duration) -> Result<Output, Error> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::io(format!("starting {what}"), e))?;
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| Error::io(format!("waiting for {what}"), e))?
+        {
+            break status;
+        }
+        if started.elapsed() > limit {
+            // Best effort: the error below is what matters.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Tool {
+                what: what.to_owned(),
+                detail: format!("no answer within {limit:?}"),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(5));
     };
-    let apps: Value = serde_json::from_str(text.trim()).map_err(|_| unexpected())?;
-    let apps = apps
-        .as_array()
-        .filter(|apps| apps.len() == schemes.len())
-        .ok_or_else(unexpected)?;
-    Ok(apps
-        .iter()
-        .map(|app| app.as_str().map(PathBuf::from))
-        .collect())
+    let mut output = Output {
+        status,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    let reading = |e| Error::io(format!("reading {what}"), e);
+    if let Some(mut out) = child.stdout.take() {
+        out.read_to_end(&mut output.stdout).map_err(reading)?;
+    }
+    if let Some(mut err) = child.stderr.take() {
+        err.read_to_end(&mut output.stderr).map_err(reading)?;
+    }
+    if status.success() {
+        Ok(output)
+    } else {
+        Err(Error::Tool {
+            what: what.to_owned(),
+            detail: format!("{status}\n{}", String::from_utf8_lossy(&output.stderr))
+                .trim_end()
+                .to_owned(),
+        })
+    }
+}
+
+/// `path` for a POSIX shell: in single quotes, each `'` in it written
+/// `'\''`.
+fn shell_quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
 /// What the tool prints for each of `schemes` once `app` is registered,
@@ -568,11 +639,11 @@ pub fn scheme_lines(app: &Path, schemes: &[String], opening: &[Option<PathBuf>])
             }
             Some(other) => format!(
                 "kui-bundle: warning: {scheme}: links open {}, not this bundle (another copy \
-                 claims the scheme): name this one (open -a '{}' '{scheme}://...'), or take that \
-                 one out (lsregister -u '{}')",
+                 claims the scheme): name this one (open -a {} '{scheme}://...'), or take that \
+                 one out (lsregister -u {})",
                 other.display(),
-                app.display(),
-                other.display()
+                shell_quoted(app),
+                shell_quoted(other)
             ),
             None => format!("kui-bundle: warning: {scheme}: no app opens its links"),
         })
@@ -623,9 +694,11 @@ fn verify(app: &Path) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
 
-    use super::{below_floor, in_temporary_folder, scheme_lines};
+    use super::{below_floor, in_temporary_folder, output_within, read_apps, scheme_lines};
     use crate::macho::MacosVersion;
 
     /// A binary below the floor is refused with the deployment target to
@@ -712,6 +785,55 @@ mod tests {
         assert_eq!(
             lines[2],
             "kui-bundle: warning: three: no app opens its links"
+        );
+        // A quote in a path is written so the command still pastes.
+        let quoted = scheme_lines(
+            Path::new("/w/it's/A.app"),
+            &schemes[..1],
+            &[Some(other.to_path_buf())],
+        );
+        assert!(
+            quoted[0].contains(r"open -a '/w/it'\''s/A.app' 'one://...'"),
+            "{quoted:?}"
+        );
+    }
+
+    /// The answer holds a path or `null` for each scheme; any other shape
+    /// (another kind of item, another length, no JSON) is no answer.
+    #[test]
+    fn the_answer_is_a_path_or_null_for_each_scheme() {
+        assert_eq!(
+            read_apps("[\"/w/A.app\",null]\n", 2),
+            Some(vec![Some(PathBuf::from("/w/A.app")), None])
+        );
+        assert_eq!(read_apps("[\"/w/A.app\",1]", 2), None);
+        assert_eq!(read_apps("[\"/w/A.app\"]", 2), None);
+        assert_eq!(read_apps("not json", 1), None);
+    }
+
+    /// A tool that answers in time gives its output; one that does not is
+    /// killed at the limit and the call fails, long before it would have
+    /// exited.
+    #[test]
+    fn a_slow_tool_is_given_up_at_the_limit() {
+        let output = output_within(
+            "echo",
+            Command::new("/bin/echo").arg("answer"),
+            Duration::from_secs(5),
+        )
+        .expect("in time");
+        assert_eq!(output.stdout, b"answer\n");
+
+        let started = Instant::now();
+        let late = output_within(
+            "sleep",
+            Command::new("/bin/sleep").arg("5"),
+            Duration::from_millis(50),
+        );
+        assert!(late.is_err(), "{late:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "killed at the limit"
         );
     }
 }
