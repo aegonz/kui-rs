@@ -2085,6 +2085,31 @@ fn a_write_wakes_the_waiting_worker() {
     });
 }
 
+/// A nudge alone wakes the waiting worker. The worker waits once while the
+/// UI thread nudges, with no write and no close before the wait returns: a
+/// nudge that sends no wake, or that takes the worker's waiting flag and
+/// sends none (so the close after it finds the flag taken), leaves every
+/// thread blocked, which loom fails.
+#[test]
+fn a_nudge_wakes_the_waiting_worker() {
+    model_counted("row table nudge wake", || {
+        let (changes, _) = counted_changes();
+        let RowTable {
+            tx,
+            feed,
+            slots: _slots,
+            mut worker,
+        } = RowTable::<u32>::new(&changes, Capacity::new(1, 1), 1);
+        let waiter = thread::spawn(move || {
+            assert!(worker.wait(), "open");
+            worker
+        });
+        tx.nudge();
+        let _worker = waiter.join().expect("worker");
+        drop(feed);
+    });
+}
+
 /// An extend the close meets. The UI thread drops the table's drain while
 /// a writer extends the table by two pages ([`BULK`] rows): the extend adds
 /// both pages, none (closed before it began), or its first rows alone and
