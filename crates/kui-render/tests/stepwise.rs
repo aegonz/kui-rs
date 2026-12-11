@@ -1290,6 +1290,7 @@ fn stepwise_layers_of_a_key_board_equal_layers_from_scratch() {
     let mut delta = FrameDelta::new();
     let (mut light, mut layered) = (0u32, 0u32);
     let (mut carrying, mut cuts, mut whole_cuts) = (0u32, 0u32, 0u32);
+    let mut keeping = 0u32;
     for frame in 1..=600 {
         if rng.below(8) == 0 {
             board.edit(&mut rng, &mut delta);
@@ -1320,15 +1321,19 @@ fn stepwise_layers_of_a_key_board_equal_layers_from_scratch() {
             layered += 1;
             light += u32::from(report.groups_visited * 10 < whole.groups_visited);
         }
-        // A cut visits every group twice, as a fresh build does; one with
-        // a fallback (a reset carries nothing by design) is counted apart.
-        // A cut carries nearly every child group: the content's and the
-        // scroll's alone would not reach a share of the keys'.
-        if report.groups_visited == whole.groups_visited {
+        // A cut visits every group twice, as a fresh build does, but those
+        // it keeps whole (F-764 A2); one with a fallback (a reset carries
+        // nothing by design) is counted apart. A cut carries nearly every
+        // child group: the content's and the scroll's alone would not reach
+        // a share of the keys'.
+        if report.groups_visited + report.groups_kept == whole.groups_visited {
             if report.layer_fallbacks == 0 {
                 cuts += 1;
-                let groups = report.groups_visited / 2;
+                let groups = whole.groups_visited / 2;
                 carrying += u32::from(report.entries_carried * 10 >= groups * 8);
+                // And keeps nearly every group whole (F-764 A2): a key's
+                // edit leaves the other keys' groups as they were.
+                keeping += u32::from(report.groups_kept * 10 >= groups * 8);
             } else {
                 whole_cuts += 1;
             }
@@ -1350,14 +1355,15 @@ fn stepwise_layers_of_a_key_board_equal_layers_from_scratch() {
     }
     eprintln!("{light} of {layered} layering frames visited under a tenth of the groups");
     eprintln!(
-        "{carrying} of {cuts} stepwise cuts carried 8 in 10 groups' entries; {whole_cuts} cuts \
-         with a fallback"
+        "{carrying} of {cuts} stepwise cuts carried 8 in 10 groups' entries, {keeping} kept 8 \
+         in 10 groups whole; {whole_cuts} cuts with a fallback"
     );
     assert!(light * 2 > layered, "{light} of {layered}");
     assert!(
         cuts >= 30 && carrying * 10 >= cuts * 9,
         "{carrying} of {cuts}"
     );
+    assert!(keeping * 10 >= cuts * 9, "{keeping} of {cuts}");
 }
 
 /// The frames of key edits [`board_work`] reads first: 12 of each kind.
@@ -1953,7 +1959,11 @@ fn carry_cases_split() -> Vec<CarryCase> {
         whole: true,
     });
     // The child's segment is removed and written again at a new
-    // generation (its index reused in the same cut), its quad off `R`.
+    // generation (its index reused in the same cut), its quad off `R`. Its
+    // opening run is new, but it is carried in its place: `P`'s entries are
+    // the last cut's, by identity and in order, so the new child is
+    // measured against the old one there and seeds `P` with the old
+    // footprint (F-764 A2).
     let mut reused = carry_base();
     reused.pieces[2 + 70] = Piece {
         id: 1,
@@ -1965,7 +1975,7 @@ fn carry_cases_split() -> Vec<CarryCase> {
         what: "a child's segment index is reused",
         before: carry_base(),
         after: reused,
-        carried: Some(false),
+        carried: Some(true),
         whole: false,
     });
     // An effect before the child: the child's parent is opened after the
@@ -2103,9 +2113,10 @@ fn carry_case(what: &str) {
         &case.before.to(&case.after),
         what,
     );
-    // A cut visits every group twice, as a fresh build does.
+    // A cut visits every group twice, as a fresh build does, but those it
+    // keeps whole (F-764 A2).
     assert_eq!(
-        report.groups_visited,
+        report.groups_visited + report.groups_kept,
         whole.groups_visited,
         "{what}: not a cut: {:?} against {:?}",
         work(&report),
@@ -2251,7 +2262,11 @@ fn a_cut_past_the_quarter_layers_whole_and_carries_nothing() {
         &before.to(&after),
         "past the quarter",
     );
-    assert_eq!(report.groups_visited, whole.groups_visited, "not a cut");
+    assert_eq!(
+        report.groups_visited + report.groups_kept,
+        whole.groups_visited,
+        "not a cut"
+    );
     assert!(
         report.layer_fallbacks > 0 && report.entries_carried == 0,
         "{} fallbacks, {} entries carried",
@@ -2397,9 +2412,10 @@ fn cuts_through_a_run_table_compaction_layer_as_from_scratch() {
 
 /// Structural key edits (a rim added and dropped, an order edit, a key
 /// removed and written again, a key's row flattened and back) on boards of
-/// 100, 1,000 and 4,000 keys: each writes the same layers on every board
-/// (A1's target: the work of a cut on a key does not grow with the board),
-/// with no fallback, and carries nearly every child group.
+/// 100, 1,000 and 4,000 keys: each writes the same layers and layers the
+/// same groups on every board (A1's and A2's targets: the work of a cut on
+/// a key does not grow with the board), with no fallback, carries nearly
+/// every child group and keeps nearly every group whole.
 #[test]
 fn a_structural_key_edit_layers_the_same_on_a_board_forty_times_larger() {
     let edits = [
@@ -2414,6 +2430,7 @@ fn a_structural_key_edit_layers_the_same_on_a_board_forty_times_larger() {
         ("flat", 41),
     ];
     let mut writes: Vec<Vec<u32>> = Vec::new();
+    let mut layered: Vec<Vec<u32>> = Vec::new();
     for keys in [100usize, 1_000, 4_000] {
         let shared = common::shared();
         let mut board = Board::grid(keys);
@@ -2423,6 +2440,7 @@ fn a_structural_key_edit_layers_the_same_on_a_board_forty_times_larger() {
         window.render_full(&target);
         let mut delta = FrameDelta::new();
         let mut these = Vec::new();
+        let mut visits = Vec::new();
         for (what, index) in edits {
             delta.reset();
             match what {
@@ -2443,17 +2461,28 @@ fn a_structural_key_edit_layers_the_same_on_a_board_forty_times_larger() {
             }
             window.apply(&delta);
             let report = window.render_full(&target);
-            let groups = report.groups_visited / 2;
+            let groups = (report.groups_visited + report.groups_kept) / 2;
             assert!(
-                report.layer_fallbacks == 0 && report.entries_carried * 10 >= groups * 9,
-                "{keys} keys, {what} {index}: {} fallbacks, {} of {groups} groups carried",
+                report.layer_fallbacks == 0
+                    && report.entries_carried * 10 >= groups * 9
+                    && report.groups_kept * 10 >= groups * 9,
+                "{keys} keys, {what} {index}: {} fallbacks, {} of {groups} groups carried, {} \
+                 kept",
                 report.layer_fallbacks,
-                report.entries_carried
+                report.entries_carried,
+                report.groups_kept
             );
             these.push(report.layer_writes);
+            // The groups layered: the visits but the absolute pass's.
+            visits.push(report.groups_visited - groups);
         }
         writes.push(these);
+        layered.push(visits);
     }
+    assert!(
+        layered.windows(2).all(|pair| pair[0] == pair[1]),
+        "the groups layered grow with the board: {layered:?}"
+    );
     assert!(
         writes.windows(2).all(|pair| pair[0] == pair[1]),
         "the layer writes grow with the board: {writes:?}"

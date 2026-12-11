@@ -1,8 +1,9 @@
-//! The key boards' layering (F-764 A1): a press tick (a cut that moves the
-//! pressed and the released key's runs to another row) carries the key
-//! groups it keeps, layers at most 200 offsets in any frame on the 1,000-
-//! and the 10,000-key board alike, and layers no group whole; a hover tick
-//! carries the key groups too. Needs the Metal adapter; never skipped.
+//! The key boards' layering (F-764 A1, A2): a press tick (a cut that moves
+//! the pressed and the released key's runs to another row) carries the key
+//! groups it keeps, keeps the other keys' groups whole, layers at most 200
+//! offsets in any frame on the 1,000- and the 10,000-key board alike, and
+//! layers no group whole; a hover tick carries and keeps the key groups
+//! too. Needs the Metal adapter; never skipped.
 
 use kui_render::{DeviceOptions, DeviceShared};
 use kui_render_bench::acceptance::{Pacing, SceneRun};
@@ -31,7 +32,11 @@ fn a_press_layers_under_200_offsets_a_frame_on_either_board_with_no_fallback() {
         run.set_damaged(true);
         let report = run.phase(Phase::Tick, Pacing::BackToBack, FRAMES);
         eprintln!("{}", report.line());
-        assert!(report.entries_carried > 0, "{}", report.line());
+        assert!(
+            report.entries_carried > 0 && report.groups_kept > 0,
+            "{}",
+            report.line()
+        );
         if step == KeyStep::Press {
             assert!(
                 report.max_layer_writes <= 200 && report.layer_fallbacks == 0,

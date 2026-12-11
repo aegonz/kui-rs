@@ -804,8 +804,9 @@ pub struct FrameReport {
     /// it layered whole, such as a group of a few entries with a seed.
     pub entries_walked: u32,
     /// Container groups the layering visited, counted once for the layers
-    /// and once for the absolute layers: every group twice on a structural
-    /// frame or one layered whole; on a frame layered from what changed,
+    /// and once for the absolute layers: every group twice on a frame
+    /// layered whole, and on a structural frame every group but those it
+    /// kept whole ([`Self::groups_kept`]); on a frame layered from what changed,
     /// the groups with work (a seed, a changed container entry) and the
     /// groups whose base they may have moved, however many groups the
     /// window holds, and every group once more on the first such frame
@@ -817,6 +818,12 @@ pub struct FrameReport {
     /// changed): the work a frame that rebuilt its groups did not redo. 0
     /// on a frame that layered every group whole.
     pub entries_carried: u32,
+    /// Container groups a structural frame kept whole from the last cut,
+    /// unvisited: their entries the same, their runs clean and no child's
+    /// entry changed (F-764 A2). A cut's visits ([`Self::groups_visited`])
+    /// and its kept groups sum to a fresh build's visits. 0 on a frame that
+    /// layered every group whole.
+    pub groups_kept: u32,
     /// The layering's fallbacks to layering whole: the frame layered every
     /// group whole (a reset, or more footprints vacated or groups left than
     /// it checks one by one), layered without the store's list of reshaped runs, or
@@ -2471,15 +2478,7 @@ impl WindowRenderer {
         } else {
             EmitterTick::NONE
         };
-        report.lists_built = prepared.rebuilt;
-        report.lists_patched = prepared.patched;
-        report.footprint_writes = prepared.layers.footprints;
-        report.layer_writes = prepared.layers.layers;
-        report.entries_walked = prepared.layers.walked;
-        report.groups_visited = prepared.layers.groups;
-        report.entries_carried = prepared.layers.carried;
-        report.layer_fallbacks = prepared.layers.fallbacks;
-        report.layer_queries = prepared.layers.queries;
+        prepared.report(report);
         report.ordered_instances = self.encoder.ordered_instances();
         report.spare_slots = self.encoder.spare_slots();
         self.choose_outcome(picture, how, wanted, report);
