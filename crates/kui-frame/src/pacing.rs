@@ -396,15 +396,27 @@
 //!    judging never reads it (targets, calls, skips and readings stay on
 //!    the target); a present deadline picks its target by it
 //!    ([`Pacer::decide_for`]). Every deadline frame planned on a grid
-//!    anchored at a presented time is at or after its time. One exception,
-//!    whatever the seed: a deadline frame planned on a grid with no
-//!    presented time yet (the plan's `on_grid` false: at startup, and after
-//!    a display, mode or rate change until the new grid's first presented
-//!    time comes back) can reach the glass up to its call lead early, at
-//!    most 3/4 of the new refresh (in kui-app's `paint_wakes`, 6.1 ms back
-//!    onto a 120 Hz panel, 4.5 ms onto a 165 Hz display, 0.8 ms on a 120 to
-//!    165 Hz rise). Holding that call to its target would cost the frame up
-//!    to 3/4 of a refresh of latency.
+//!    anchored at a presented time is at or after its time, with two
+//!    exceptions. One, whatever the seed: a deadline frame planned on a
+//!    grid with no presented time yet (the plan's `on_grid` false: at
+//!    startup, and after a display, mode or rate change until the new
+//!    grid's first presented time comes back) can reach the glass up to its
+//!    call lead early, at most 3/4 of the new refresh (in kui-app's
+//!    `paint_wakes`, 6.1 ms back onto a 120 Hz panel, 4.5 ms onto a 165 Hz
+//!    display, 0.8 ms on a 120 to 165 Hz rise). Holding that call to its
+//!    target would cost the frame up to 3/4 of a refresh of latency. The
+//!    other, a fall (F-762): a frame that drains a refresh of queue the floor
+//!    counted (a skip's or probe's, or a rule-7 move's when the frame ahead
+//!    made its latch) lands a refresh shallower than the floor said. A moved
+//!    frame's own picture is right (built at its unmoved stamp); a skip's or
+//!    probe's frame, and the frames started before the drain's reading, carry
+//!    the old offset and reach the glass a refresh before their stamps, and the
+//!    ramp down keeps the next ones early by ⌈T/8⌉ less each: at most a refresh
+//!    early, for at most the frames in flight plus [`GLASS_SLEW_DIV`]. The
+//!    content steps two refreshes over the drain's one. The pacer cannot tell a
+//!    draining move from a miss's when it moves (the reading comes two or three
+//!    frames later), and stamping every move's frames as a drain would show
+//!    content a refresh old after every miss.
 //!
 //! # The wait the host must use
 //! Waiting is the host's. It waits for the instants the pacer gives
@@ -608,10 +620,14 @@ const HELD_DRAWABLE_WAIT_NS: u64 = HELD_DRAWABLE_WAIT.as_nanos() as u64;
 ///
 /// So while the offset moves, the frames' sample time advances by 7/8 to
 /// 9/8 of their targets' advance: a running ease changes speed by at most
-/// 12.5 %, no drawn value jumps (except at a display or rate change, where
-/// [`Pacer::follow`] seeds the offset), and a floor change of one refresh is taken
-/// in 8 frames (67 ms at 120 Hz). Rounded up, a refresh's change takes 8
-/// frames, not 9 (`8_333_333 / 8 · 8` is short of the period).
+/// 12.5 %, and a floor change of one refresh is taken in 8 frames (67 ms at
+/// 120 Hz). Rounded up, a refresh's change takes 8 frames, not 9
+/// (`8_333_333 / 8 · 8` is short of the period). The slew makes no drawn
+/// value jump; the targets do: a skip, a probe or a rule-7 move steps the
+/// content by the targets it passes (after a miss, catching up the refresh
+/// the glass repeated; after a drain, a refresh ahead of the glass: rule
+/// 8's fall), and [`Pacer::follow`] seeds the offset at a display or rate
+/// change.
 pub const GLASS_SLEW_DIV: u64 = 8;
 
 /// How a display refreshes.
@@ -729,7 +745,9 @@ pub struct PaceStart {
     /// change leaves it standing until the targets pass it (a guard does
     /// the same for a target before the newest started frame's, which the
     /// pacer does not plan).
-    /// A rule-7 move ([`Pacer::on_acquired`]) moves it with the target.
+    /// A rule-7 move ([`Pacer::on_acquired`]) moves it with the target, as
+    /// if the move cost the glass a refresh; one that drains a refresh of
+    /// queue instead lands at the glass it had (rule 8's fall).
     pub glass_ns: u64,
     /// When its present call goes: target − m. Hold the call until then.
     pub call_ns: u64,
@@ -1457,7 +1475,10 @@ impl GlassClock {
     /// solved again from its moved target at the same offset (never before
     /// the glass it had), and the target the next frame's advance counts
     /// from moves with it, so the move itself is no advance to slew by.
-    /// Unclamped, the glass moves `by`.
+    /// Unclamped, the glass moves `by`: the move is taken to cost the glass
+    /// that much, as a miss's does. A move that drains a refresh of queue
+    /// the floor counted costs it nothing; the frames after it are stamped
+    /// a refresh early until the floor's fall is read and slewed (rule 8).
     fn moved(&mut self, by: u64) {
         if let Some(target) = self.target_ns.as_mut() {
             *target = target.saturating_add(by);
@@ -10592,6 +10613,65 @@ mod tests {
             "slewed"
         );
         assert_slewed(&sim.starts, from);
+    }
+
+    /// F-762 (b): rule 8's fall, pinned. The DELL's path goes a refresh
+    /// deeper and the floor follows to 2; then it comes back, and a probe's
+    /// frame drains the refresh of queue the floor counted: its target two
+    /// refreshes on, its glass one, so the content steps two refreshes over
+    /// one. The frames started before its reading carry the old offset and
+    /// reach the glass a refresh before their stamps; the ramp down keeps
+    /// the next [`GLASS_SLEW_DIV`] − 1 early by ⌈T/8⌉ less each; then every
+    /// stamp is the frame's glass. (A rule-7 move that drains does the
+    /// same; the Sim's holds make the frame ahead miss, so its moves follow
+    /// a miss.)
+    #[test]
+    fn a_fall_stamps_the_frames_in_flight_and_the_ramp_early() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        sim.deadline += t;
+        sim.run(100);
+        assert_eq!(sim.pacer.floor(), Some(2));
+        let from = sim.starts.len();
+        sim.deadline -= t;
+        sim.run(300);
+        assert_eq!(sim.pacer.floor(), Some(1));
+        let glass = |id: usize| sim.frame_glass[id].expect("on the glass");
+        // How far each frame's stamp is before its glass.
+        let early: Vec<i64> = (from..sim.starts.len())
+            .map(|id| sim.starts[id].glass_ns.cast_signed() - glass(id).cast_signed())
+            .collect();
+        let first = early.iter().position(|&early| early != 0).expect("a fall");
+        let drain = from + first;
+        let refreshes = |ns: u64| (ns + t / 2) / t;
+        let (now, before) = (sim.starts[drain], sim.starts[drain - 1]);
+        assert_eq!(refreshes(now.target_ns - before.target_ns), 2, "the drain");
+        assert_eq!(refreshes(glass(drain) - glass(drain - 1)), 1, "one refresh");
+        assert_eq!(refreshes(now.glass_ns - before.glass_ns), 2, "the step");
+        let run: Vec<i64> = early[first..]
+            .iter()
+            .copied()
+            .take_while(|&early| early != 0)
+            .collect();
+        let in_flight = (drain..sim.starts.len())
+            .take_while(|&id| sim.floors[id] == Some(2))
+            .count();
+        let (t, slew) = (t.cast_signed(), t.div_ceil(GLASS_SLEW_DIV).cast_signed());
+        assert!(in_flight >= 1, "{run:?}");
+        assert!(run[..in_flight].iter().all(|&early| early == t), "{run:?}");
+        assert_eq!(
+            run.len() - in_flight,
+            GLASS_SLEW_DIV as usize - 1,
+            "{run:?}"
+        );
+        for pair in run[in_flight - 1..].windows(2) {
+            assert_eq!(pair[0] - pair[1], slew, "{run:?}");
+        }
+        assert!(
+            early[first + run.len()..].iter().all(|&early| early == 0),
+            "{early:?}"
+        );
     }
 
     /// A frame after idle takes the floor's offset at once: nothing was
