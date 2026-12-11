@@ -372,23 +372,23 @@ struct ColorBitmaps {
 ///
 /// A strike is what a decode cost for nothing or too much, counted by the
 /// face, in two bounds. A slow strike is a timed decode that takes
-/// [`SLOW_DECODE`] or more ([`TIMED_BYTES`]), drawn or not: each one
-/// counts toward this bound. A failed strike is an image that does not
-/// decode in less than that: it counts toward [`FAILED_STRIKES`]. An
-/// image that did not decode, fast or slow, is struck once: asked again,
-/// at another size, it fails at once, with no decode and no strike. A
-/// record refused before any decode (a `jpg `, an image past the sides
-/// KUI draws) is no strike, nor a box past the bound or a resample: they
-/// cost no decode, or follow the size drawn at, not the face. A face is
-/// spent at either bound: its colour bitmap glyphs fail at once
-/// ([`ColorFailed`]), nothing decoded; a glyph with no image still draws
-/// nothing, and its other glyphs draw as before. So a hostile face costs
-/// a raster worker, in its rasterizer's life, at most this many slow
+/// [`SLOW_DECODE`] or more ([`TIMED_BYTES`]), drawn or not: each one counts
+/// toward this bound. A failed strike is an image whose decode fails in
+/// less than that: it counts toward [`FAILED_STRIKES`]. An image that did
+/// not decode, fast or slow, is struck once: asked again, at another size,
+/// it fails at once, with no decode and no strike. A record refused before
+/// any decode (a `jpg `, an image past the sides KUI draws, one whose bytes
+/// its reader cannot locate) is no strike, nor a box past the bound or a
+/// resample: they cost no decode, or follow the size drawn at, not the
+/// face. A face is spent at either bound: its colour bitmap glyphs fail at
+/// once ([`ColorFailed`]), nothing decoded; a glyph with no image still
+/// draws nothing, and its other glyphs draw as before. So a hostile face
+/// costs a raster worker, in its rasterizer's life, at most this many slow
 /// decodes (about 150 ms each at [`color_png`]'s caps) and
-/// [`FAILED_STRIKES`] fast failures (each under [`SLOW_DECODE`], and
-/// under about 5 ms untimed), plus decodes under the threshold (a face can
-/// keep each one just under it, on every glyph: the worker's chunk budget
-/// bounds what that costs a first use).
+/// [`FAILED_STRIKES`] fast failures (each under [`SLOW_DECODE`], and under
+/// about 5 ms untimed), plus decodes under the threshold (a face can keep
+/// each one just under it, on every glyph: the worker's chunk budget bounds
+/// what that costs a first use).
 const SLOW_STRIKES: usize = 3;
 
 /// The failed decodes, each under [`SLOW_DECODE`], after which a face's
@@ -930,10 +930,6 @@ impl GlyphRasterizer {
             return Some(Err(ColorFailed));
         }
         let image = found.image.size();
-        #[cfg(test)]
-        {
-            self.color.decodes += 1;
-        }
         // The bytes its reader located: a PNG, or a raw bitmap's bits.
         let (bytes, raw) = match found.image {
             FoundImage::Sbix(record) => (Sbix::of(&swash).and_then(|sbix| sbix.png(&record)), None),
@@ -942,8 +938,18 @@ impl GlyphRasterizer {
                 bitmap.raw,
             ),
         };
-        let timed = bytes.is_some_and(|bytes| bytes.len() >= TIMED_BYTES)
-            || u64::from(image[0]) * u64::from(image[1]) >= TIMED_TEXELS;
+        let Some(bytes) = bytes else {
+            // Bytes the reader cannot locate cost no decode: no strike, as
+            // for a record refused before any decode.
+            self.color.decoded.clear();
+            return Some(Err(ColorFailed));
+        };
+        #[cfg(test)]
+        {
+            self.color.decodes += 1;
+        }
+        let timed =
+            bytes.len() >= TIMED_BYTES || u64::from(image[0]) * u64::from(image[1]) >= TIMED_TEXELS;
         #[cfg(test)]
         let timed = timed || self.color.slow_decode.is_some();
         // The thread's CPU time, or the wall clock where there is none.
@@ -951,10 +957,9 @@ impl GlyphRasterizer {
         let decoded = &mut self.color.decoded;
         // KUI's own decode of the bytes its reader located: a PNG to the
         // size its header gave, a raw bitmap unpacked to its metrics' size.
-        let decoded_ok = match (bytes, raw) {
-            (Some(png), None) => color_png::decode(png, decoded) == Some(image),
-            (Some(bits), Some(raw)) => unpack(bits, image, raw, decoded),
-            (None, _) => false,
+        let decoded_ok = match raw {
+            None => color_png::decode(bytes, decoded) == Some(image),
+            Some(raw) => unpack(bytes, image, raw, decoded),
         };
         let took = start.map(|start| match start {
             Ok(then) => thread_cpu().map_or(Duration::ZERO, |now| now.saturating_sub(then)),
