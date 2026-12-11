@@ -1650,10 +1650,10 @@ fn a_local_no_node_reads_asks_for_no_lane() {
     assert_eq!(w.phases.pending_class(), DemandClass::Paint);
 }
 
-/// A work list at its drop mark drops the entries of nodes unmounted while
-/// listed, and only those, and pops what stays in its lane's order: Build and
-/// Place by depth then id, Measure the reverse, the flat lanes last
-/// pushed first (F-185).
+/// A full work list, and an unmount once the lists may be half stale,
+/// drop the entries of nodes unmounted while listed, and only those, and
+/// pop what stays in its lane's order: Build and Place by depth then id,
+/// Measure the reverse, the flat lanes last pushed first (F-185).
 #[test]
 fn a_full_work_list_drops_only_stale_entries_and_keeps_its_order() {
     let mut table = NodeTable::with_capacity(64, 0);
@@ -1668,8 +1668,8 @@ fn a_full_work_list_drops_only_stale_entries_and_keeps_its_order() {
             dirty(&mut table, &mut work, node, lane);
         }
         if k % 2 == 0 {
-            table.unmount(node, |_| {}).unwrap();
-            work.unmounted();
+            let count = table.unmount(node, |_| {}).unwrap();
+            work.unmounted(&table, count);
         } else {
             live.push(node);
         }

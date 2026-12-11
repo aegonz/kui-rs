@@ -466,12 +466,15 @@ pub struct Frame {
 /// its parent too, a check-dirty one once a memo it read changes.
 ///
 /// A node unmounted while listed leaves a stale entry, which a pop skips.
-/// A list that reaches its drop mark drops its stale entries, if a node
-/// was unmounted since its last drop, and the mark rises only while more
-/// than half of the list is still listed ([`Work::make_room`]). So a list
-/// holds under four times the most nodes listed in it at once, or under
-/// twice [`MIN_MARK`] when that is more, however much room it has, not
-/// the mounts and unmounts between two frames (F-185).
+/// A full list drops its stale entries before it grows, if a node was
+/// unmounted since its last drop, and an unmount drops every list's once
+/// they may be half of what the lists hold ([`Work::unmounted`]). So,
+/// however much room they have, the lists hold under twice the entries
+/// still listed in them, all told, or under [`MIN_DROP`], as each unmount
+/// returns: what the nodes listed bound, not the mounts and unmounts
+/// between two frames (F-185).
+/// A push compares a list's length with its room, as it does to grow, and
+/// pays nothing more.
 ///
 /// Every list has room for the window's declared nodes (`Config::nodes`)
 /// from the start, and for a node of each slot the node table has from the
@@ -500,14 +503,14 @@ struct Work {
     /// A node was mounted since the last frame's end: that frame fits the
     /// lists' room to the table ([`Phases::fit_room`]).
     mounted: bool,
-    /// Each list's drop mark, by lane: a push that reaches it makes room
-    /// ([`Self::make_room`]). Never above the list's capacity, so a push
-    /// below it never reallocates.
-    marks: [u32; 6],
+    /// The nodes unmounted since every list's last drop
+    /// ([`Self::unmounted`]).
+    unmounts: u32,
 }
 
-/// The least drop mark a work list starts from.
-const MIN_MARK: usize = 16;
+/// The fewest entries the work lists hold, all told, before an unmount
+/// drops their stale ones ([`Work::unmounted`]).
+const MIN_DROP: usize = 16;
 
 /// Room in `list` for `len` entries: a reserve that grows it doubles it.
 pub(crate) fn reserve_to<T>(list: &mut Vec<T>, len: usize) {
@@ -516,7 +519,7 @@ pub(crate) fn reserve_to<T>(list: &mut Vec<T>, len: usize) {
 
 impl Work {
     /// List `node` in `lane`, whose bit `table` has just set on it; a
-    /// list at its drop mark first makes room ([`Self::make_room`]).
+    /// full list first makes room ([`Self::make_room`]).
     /// Always inline: [`mark`] and [`check_mark`] both list through it,
     /// and an out-of-line call costs a mark more than its work.
     #[allow(clippy::inline_always)]
@@ -524,25 +527,26 @@ impl Work {
     fn push(&mut self, table: &NodeTable, lane: u8, depth: u16, node: NodeId) {
         match lane {
             BUILD => {
-                if self.build.len() >= self.marks[BUILD as usize] as usize {
+                if self.build.len() == self.build.capacity() {
                     self.make_room(table, lane);
                 }
                 self.build.push(Reverse((depth, node)));
             }
             MEASURE => {
-                if self.measure.len() >= self.marks[MEASURE as usize] as usize {
+                if self.measure.len() == self.measure.capacity() {
                     self.make_room(table, lane);
                 }
                 self.measure.push((depth, node));
             }
             PLACE => {
-                if self.place.len() >= self.marks[PLACE as usize] as usize {
+                if self.place.len() == self.place.capacity() {
                     self.make_room(table, lane);
                 }
                 self.place.push(Reverse((depth, node)));
             }
             _ => {
-                if self.flat[(lane - PAINT) as usize].len() >= self.marks[lane as usize] as usize {
+                let list = &mut self.flat[(lane - PAINT) as usize];
+                if list.len() == list.capacity() {
                     self.make_room(table, lane);
                 }
                 self.flat[(lane - PAINT) as usize].push(node);
@@ -568,9 +572,41 @@ impl Work {
         ]
     }
 
-    /// A node unmounted: every list may hold its entries.
-    const fn unmounted(&mut self) {
+    /// `count` nodes unmounted: every list may hold their entries, a node's
+    /// at most once a list. Once those may be half of what the lists hold,
+    /// all told, and the lists hold [`MIN_DROP`] or more, every list drops
+    /// them ([`Self::drop_stale`]). A drop reads what the lists hold, at
+    /// most twice the entries the unmounts since the last one may have
+    /// left (six a node), so it costs O(1) an unmount, amortized, and a
+    /// push pays nothing for it. A full list's drop ([`Self::make_room`])
+    /// keeps the count: it only brings the next drop of every list sooner.
+    /// So the lists' length follows the nodes listed in them, not the room
+    /// reserved ahead (F-185 with F-746's room).
+    fn unmounted(&mut self, table: &NodeTable, count: u32) {
         self.stale = u8::MAX;
+        self.unmounts = self.unmounts.saturating_add(count);
+        let held = self.held();
+        if held >= MIN_DROP && (self.unmounts as usize).saturating_mul(edges::LANES) >= held / 2 {
+            self.drop_stale(table);
+        }
+    }
+
+    /// Every list drops the entries of nodes no longer listed in it
+    /// ([`Self::drop_lane`]). Cold and out of line: an unmount calls it
+    /// only once the stale entries may be half of the lists.
+    #[cold]
+    #[inline(never)]
+    fn drop_stale(&mut self, table: &NodeTable) {
+        for lane in 0..edges::LANES as u8 {
+            let _ = self.drop_lane(table, lane);
+        }
+        self.unmounts = 0;
+    }
+
+    /// What the lists hold, all told.
+    fn held(&self) -> usize {
+        let [a, b, c] = &self.flat;
+        self.build.len() + self.measure.len() + self.place.len() + a.len() + b.len() + c.len()
     }
 
     /// Room in every list for `slots` nodes, each listed once: the window's
@@ -578,8 +614,8 @@ impl Work {
     /// frame that mounted (F-746). A reserve that grows a list doubles it,
     /// so a window built one node a frame grows a list only as its slots
     /// double, and in a frame that mounts. The check flags and rule 2's
-    /// walks are by node too. The drop marks stay: room is not a reason
-    /// to keep stale entries.
+    /// walks are by node too. An unmount still drops stale entries
+    /// ([`Self::unmounted`]): room is not a reason to keep them.
     fn fit(&mut self, slots: usize) {
         self.build.reserve(slots.saturating_sub(self.build.len()));
         self.measure
@@ -592,20 +628,30 @@ impl Work {
         reserve_to(&mut self.dry_walks, slots);
     }
 
-    /// `lane`'s list reached its drop mark. If a node was unmounted since
-    /// its last drop, drop the entries of nodes no longer listed there.
-    /// Then, when more than half of it is still listed, raise the mark:
-    /// double it within the list's room, or, when the mark is the room,
-    /// grow the room, doubling, as a full list did before marks. So the
-    /// drops cost O(1) a push, amortized, and the list's length follows
-    /// the nodes listed in it, not the room reserved ahead (F-185 with
-    /// F-746's room). A heap pops in its keys' order, and the keys are
-    /// distinct, so its order is unchanged; a flat list keeps the order of
-    /// what stays. Cold and out of line: a list reaches its mark only as
-    /// its listed nodes double or after unmounts.
+    /// `lane`'s list is full. Drop its stale entries ([`Self::drop_lane`]);
+    /// then grow it only when more than half of it is still listed, so the
+    /// drops cost O(1) a push, amortized. Cold and out of line: a list is
+    /// full only when it would grow.
     #[cold]
     #[inline(never)]
     fn make_room(&mut self, table: &NodeTable, lane: u8) {
+        let (len, capacity) = self.drop_lane(table, lane);
+        if len > capacity / 2 {
+            match lane {
+                BUILD => self.build.reserve(capacity),
+                MEASURE => self.measure.reserve(capacity),
+                PLACE => self.place.reserve(capacity),
+                _ => self.flat[(lane - PAINT) as usize].reserve(capacity),
+            }
+        }
+    }
+
+    /// If a node was unmounted since `lane`'s list's last drop, drop the
+    /// entries of nodes no longer listed there; return the list's length
+    /// and capacity. A heap pops in its keys' order, and the keys are
+    /// distinct, so its order is unchanged; a flat list keeps the order of
+    /// what stays.
+    fn drop_lane(&mut self, table: &NodeTable, lane: u8) -> (usize, usize) {
         let stale = self.stale & (1 << lane) != 0;
         self.stale &= !(1 << lane);
         let bit = LaneBits::from_bits(1 << lane);
@@ -614,7 +660,7 @@ impl Work {
                 .node(id)
                 .is_some_and(|node| node.lanes().contains(bit))
         };
-        let (len, capacity) = match lane {
+        match lane {
             BUILD => {
                 if stale {
                     self.build.retain(|&Reverse((_, id))| listed(id));
@@ -640,33 +686,6 @@ impl Work {
                 }
                 (list.len(), list.capacity())
             }
-        };
-        let at = self.marks[lane as usize] as usize;
-        if at != 0 && len <= at / 2 {
-            return;
-        }
-        let mark = if at >= capacity {
-            let more = capacity.max(MIN_MARK);
-            match lane {
-                BUILD => self.build.reserve(more),
-                MEASURE => self.measure.reserve(more),
-                PLACE => self.place.reserve(more),
-                _ => self.flat[(lane - PAINT) as usize].reserve(more),
-            }
-            self.capacity(lane)
-        } else {
-            (2 * at).max(MIN_MARK).min(capacity)
-        };
-        self.marks[lane as usize] = u32::try_from(mark).unwrap_or(u32::MAX);
-    }
-
-    /// `lane`'s list's capacity.
-    fn capacity(&self, lane: u8) -> usize {
-        match lane {
-            BUILD => self.build.capacity(),
-            MEASURE => self.measure.capacity(),
-            PLACE => self.place.capacity(),
-            _ => self.flat[(lane - PAINT) as usize].capacity(),
         }
     }
 
@@ -1716,7 +1735,7 @@ impl Tree {
         } else {
             debug_assert_eq!(loop_below, 0, "unmounted loops without anim or band flags");
         }
-        self.work.unmounted();
+        self.work.unmounted(&self.table, count);
         self.restructures += 1;
         self.mark_parent(parent, Change::Other);
         Ok(count)

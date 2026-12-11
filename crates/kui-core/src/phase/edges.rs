@@ -233,12 +233,13 @@ impl<T: Link> Arena<T> {
     }
 
     /// Room past the arena's length for a fresh span of each class up to
-    /// its largest (`2 << top` entries), if it holds any: what a source's
-    /// span growing through its classes, beside a held span of the top
-    /// class, can take before either is given back.
+    /// its largest, if it holds any: `(2 << top) - 2` entries, as a span's
+    /// first class is 1 ([`Self::push`]). What a source's span growing
+    /// through its classes, beside a held span of the top class, can take
+    /// before either is given back.
     fn fit(&mut self) {
         if !self.items.is_empty() {
-            self.items.reserve(2 << self.top);
+            self.items.reserve((2 << self.top) - 2);
         }
     }
 
