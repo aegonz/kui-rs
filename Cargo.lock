@@ -1518,6 +1518,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kui-icons"
+version = "1.0.0-alpha.1"
+dependencies = [
+ "kui-types",
+]
+
+[[package]]
 name = "kui-locale"
 version = "1.0.0-alpha.1"
 dependencies = [

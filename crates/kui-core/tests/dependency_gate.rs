@@ -68,6 +68,11 @@
 //!   lane D 2026-12-10) has no dependency either, so any crate may use it,
 //!   the frame crate included; the core reaches it. A planted
 //!   `kui-sync -> kui-types` edge proves its rows live.
+//!   `kui-icons` (the icon set: its fonts and a constant per icon) reaches
+//!   `kui-types` alone, and the widgets never reach it: theme crates and
+//!   apps name its icons. Planted `kui-icons -> kui-text` and
+//!   `kui-widgets -> kui-icons` edges prove its rows and the widgets' line
+//!   live.
 //!   The ban names crates, so
 //!   each leaf's direct dependencies are also held to an exact list
 //!   ([`LEAF_DIRECT`]): a new one fails until it is reviewed against this
@@ -257,6 +262,7 @@ const NO_RUNTIME: &[&str] = &[
     "kui-types",
     "kui-locale",
     "kui-sync",
+    "kui-icons",
     "kui-records",
     "kui-render",
     "kui-frame",
@@ -278,6 +284,7 @@ const NO_FUTURES: &[&str] = &[
     "kui-types",
     "kui-locale",
     "kui-sync",
+    "kui-icons",
     "kui-records",
 ];
 
@@ -410,6 +417,7 @@ const LEAVES: &[(&str, &[&str])] = &[
     ("kui-time", &[]),
     ("kui-locale", &[]),
     ("kui-sync", &[]),
+    ("kui-icons", &["kui-types"]),
 ];
 
 /// Each leaf crate's direct normal dependencies: exactly these. A change
@@ -440,6 +448,8 @@ const LEAF_DIRECT: &[(&str, &[&str])] = &[
     ("kui-locale", &[]),
     // No dependency: libSystem's lock on Apple targets, std's elsewhere.
     ("kui-sync", &[]),
+    // The plain data: an icon's id and a set's faces.
+    ("kui-icons", &["kui-types"]),
 ];
 
 /// Each renderer crate and the KUI crates its closure may reach.
@@ -1680,6 +1690,39 @@ fn kui_sync_is_a_leaf_that_depends_on_nothing() {
         leaf_direct_changes(&other),
         [r#"kui-sync: added ["smallvec"], dropped []"#]
     );
+}
+
+/// `kui-icons` is a leaf over the plain data, and the widgets never reach
+/// it. The controls: planted edges from it fail its rows, one to
+/// `kui-text` both lines (its reach and its direct list), one to
+/// `smallvec`, no KUI crate, the direct list alone; and a planted
+/// `kui-widgets -> kui-icons` edge fails the widgets' line.
+#[test]
+fn kui_icons_is_a_leaf_over_the_plain_data() {
+    let graph = graph();
+    assert_eq!(
+        direct(graph, "kui-icons"),
+        BTreeSet::from(["kui-types".to_owned()])
+    );
+    assert_eq!(leaf_offences(graph), Vec::<String>::new());
+    assert_eq!(leaf_direct_changes(graph), Vec::<String>::new());
+
+    let kui = with_edge(graph, "kui-icons", "kui-text");
+    assert_eq!(leaf_offences(&kui), ["kui-icons -> kui-text"]);
+    assert_eq!(
+        leaf_direct_changes(&kui),
+        [r#"kui-icons: added ["kui-text"], dropped []"#]
+    );
+    let other = with_edge(graph, "kui-icons", "smallvec");
+    assert_eq!(leaf_offences(&other), Vec::<String>::new());
+    assert_eq!(
+        leaf_direct_changes(&other),
+        [r#"kui-icons: added ["smallvec"], dropped []"#]
+    );
+
+    assert_eq!(widgets_offences(graph), Vec::<String>::new());
+    let widgets = with_edge(graph, "kui-widgets", "kui-icons");
+    assert_eq!(widgets_offences(&widgets), ["kui-icons"]);
 }
 
 #[test]
