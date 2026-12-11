@@ -197,7 +197,8 @@ pub fn check_partial(input: &str, locale: &Locale, opts: NumberParse) -> Partial
 /// Digits (ASCII, fullwidth and the locale's), the locale's marks, the
 /// signs and parentheses (a minus) belong in every field; for money also
 /// spaces and what folds into the currency's symbol or code (`Ł` for `zł`,
-/// `ｅ` for `EUR`), for a percentage the percent sign and spaces.
+/// `ｅ` for `EUR`, a combining caron for `Kč`), for a percentage the percent
+/// sign and spaces.
 #[must_use]
 pub fn is_number_key(text: &str, locale: &Locale, kind: FieldKind) -> bool {
     let signs = Signs::of(locale);
@@ -223,7 +224,13 @@ pub fn is_number_key(text: &str, locale: &Locale, kind: FieldKind) -> bool {
                 || mark_kind(c).is_some_and(|k| kinds.iter().flatten().any(|&m| m == k))
                 || match kind {
                     FieldKind::Number => false,
-                    FieldKind::Money => is_space(c) || folds_into(c, symbol) || folds_into(c, code),
+                    FieldKind::Money => {
+                        is_space(c)
+                            || folds_into(c, symbol)
+                            || folds_into(c, code)
+                            || drops_after(c, symbol)
+                            || drops_after(c, code)
+                    }
                     FieldKind::Percent => is_space(c) || signs.percent(c),
                 }
         })
@@ -323,6 +330,18 @@ fn folds_into(c: char, token: &str) -> bool {
     let mut buf = [0; 4];
     let mut folded = fold::chars(c.encode_utf8(&mut buf)).peekable();
     folded.peek().is_some() && folded.all(|f| fold::chars(token).any(|t| t == f))
+}
+
+/// Whether `c` folds to nothing after one of `token`'s characters: a mark
+/// typed after `Kc` for `Kč`, which the parser reads past.
+fn drops_after(c: char, token: &str) -> bool {
+    token.chars().any(|t| {
+        let mut buf = [0; 8];
+        let base = t.encode_utf8(&mut buf).len();
+        let both = base + c.encode_utf8(&mut buf[base..]).len();
+        std::str::from_utf8(&buf[..both])
+            .is_ok_and(|pair| fold::chars(pair).count() == fold::chars(&pair[..base]).count())
+    })
 }
 
 /// Whether `c` is a bidi mark, skipped everywhere: LRM, RLM and the Arabic
@@ -609,7 +628,9 @@ fn other_currency(input: &str, at: usize, locale: &Locale) -> bool {
         }
         letters += 1;
     }
-    if letters == 3 && locale.currency_info(Currency::code(code)).is_some() {
+    // A code ends where a character's fold ends, as a token does: `uß` is
+    // `USS`, `usß` is no code.
+    if letters == 3 && !folded.inside() && locale.currency_info(Currency::code(code)).is_some() {
         return true;
     }
     // A symbol is matched whole only when its first character is the one

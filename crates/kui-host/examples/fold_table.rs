@@ -52,8 +52,9 @@ mod generate {
 
     use kui_host::app::locale_source::{os_fold, os_version};
 
-    // The encoding kui-locale's `fold` module reads (`fold/mod.rs`): a value
-    // outside the surrogates is the one character a character folds to.
+    // The encoding, written into the table with it (`source`), which
+    // kui-locale's `fold` module reads from there: a value outside the
+    // surrogates is the one character a character folds to.
     const EXPAND: u16 = 0xd800;
     const KEEPS: u16 = 0xdffb;
     const MARK_FORMS: u16 = 0xdffc;
@@ -72,8 +73,8 @@ mod generate {
         Keep,
     }
 
-    /// The rule the fold applies: the state after a base that folds to
-    /// `fold`.
+    /// The rule the fold applies (`fold/mod.rs`'s `after`): the state after
+    /// a base that folds to `fold`.
     fn rule(base: char, fold: &[char]) -> State {
         let first = fold.first().map_or(0, |&c| c as u32);
         if first != 0 && first < STRIP_END {
@@ -334,6 +335,34 @@ mod generate {
 
 /// The OS the table was generated on.
 pub(super) const GENERATED_ON: &str = \"{os}\";
+
+// The values, one `u16` each: a value outside the surrogates is the one
+// character a character folds to; the surrogates name the rest.
+
+/// The first value that names an expansion: `EXPAND + i` folds to
+/// `POOL[START[i]..START[i + 1]]` (two or more characters, or one past
+/// U+FFFF).
+pub(super) const EXPAND: u16 = 0x{EXPAND:04x};
+/// A character that folds to itself and keeps the marks after it (the OS's
+/// few exceptions to the base rule, NUL among them).
+pub(super) const KEEPS: u16 = 0x{KEEPS:04x};
+/// A mark kept after a base that folds to itself, with forms of its own in
+/// `FORMS`.
+pub(super) const MARK_FORMS: u16 = 0x{MARK_FORMS:04x};
+/// An accent dropped right after a base that folds to itself, with forms of
+/// its own in `FORMS`.
+pub(super) const ACCENT_FORMS: u16 = 0x{ACCENT_FORMS:04x};
+/// A mark kept after a base that folds to itself.
+pub(super) const MARK: u16 = 0x{MARK:04x};
+/// An accent dropped right after a base that folds to itself.
+pub(super) const ACCENT: u16 = 0x{ACCENT:04x};
+/// Below this a character's value is `LATIN[c]`.
+pub(super) const LATIN_END: u32 = 0x{LATIN_END:x};
+/// A base whose fold begins below this (and above NUL) drops every mark
+/// after it.
+pub(super) const STRIP_END: u32 = 0x{STRIP_END:x};
+/// The BMP's blocks in `INDEX`, of `1 << BLOCK_BITS` characters.
+pub(super) const BLOCK_BITS: u32 = {BLOCK_BITS};
 
 /// U+0000-U+{latin_end:04X}'s values, by character.
 #[rustfmt::skip]

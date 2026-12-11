@@ -15,9 +15,16 @@
 //! vowel sign, a Devanagari vowel sign, Arabic harakat, the kana voiced
 //! mark), except that an accent of the combining diacritical marks
 //! (U+0300-U+036F, U+0483-U+0489) right after a base that folds to itself
-//! is dropped. At the start of a text a mark folds as a letter. Where macOS
-//! also puts several kept marks after one base in canonical order, KUI
-//! keeps the order they are written in.
+//! is dropped. At the start of a text a mark folds as a letter.
+//!
+//! **A limit.** Where macOS also puts several kept marks in canonical order
+//! (after one base, or at the start of a text), KUI keeps the order they
+//! are written in. Text typed in an order other than the canonical one then
+//! folds apart from the same text normalized: Arabic ba, shadda, fatha
+//! (U+0628 U+0651 U+064E, as typed) is not ba, fatha, shadda (U+0628 U+064E
+//! U+0651, as stored after normalization), where Finder finds one with the
+//! other. Text in one order on both sides folds alike, and Latin, Greek and
+//! Cyrillic drop their marks, so they never meet it.
 //!
 //! [`Needle`] finds a folded query in a text in one pass; [`eq`] and
 //! [`cmp`] compare two texts folded (for sorted columns, the raw order
@@ -34,34 +41,15 @@ mod table;
 /// `fold_table_matches_os` test reports them.
 pub const GENERATED_ON: &str = table::GENERATED_ON;
 
-// The table's values (`table::LATIN`, `table::VALUES`), one `u16` each: a
-// value outside the surrogates is the one character a character folds to;
-// the surrogates name the rest.
-/// The first value that names an expansion: `EXPAND + i` folds to
-/// `table::POOL[table::START[i]..table::START[i + 1]]` (two or more
-/// characters, or one past U+FFFF).
-const EXPAND: u16 = 0xd800;
-/// A character that folds to itself and keeps the marks after it (the
-/// OS's few exceptions to the base rule, NUL among them).
-const KEEPS: u16 = 0xdffb;
-/// A mark kept after a base that folds to itself, with forms of its own in
-/// `table::FORMS`.
-const MARK_FORMS: u16 = 0xdffc;
-/// An accent dropped right after a base that folds to itself, with forms
-/// of its own in `table::FORMS`.
-const ACCENT_FORMS: u16 = 0xdffd;
-/// A mark kept after a base that folds to itself.
-const MARK: u16 = 0xdffe;
-/// An accent dropped right after a base that folds to itself.
-const ACCENT: u16 = 0xdfff;
+// The encoding, as the generator wrote it with the table: a value outside
+// the surrogates is the one character a character folds to; the surrogates
+// name an expansion (`EXPAND..KEEPS`), a base that keeps its marks
+// (`KEEPS`) and the four kinds of mark.
+use table::{
+    ACCENT, ACCENT_FORMS, BLOCK_BITS, EXPAND, KEEPS, LATIN_END, MARK, MARK_FORMS, STRIP_END,
+};
 
-/// Below this a character's value is `table::LATIN[c]`.
-const LATIN_END: u32 = 0x250;
-/// A base whose fold begins below this (and above NUL) drops every mark
-/// after it.
-const STRIP_END: u32 = 0x510;
-/// The BMP's blocks in `table::INDEX`, of `1 << BLOCK_BITS` characters.
-const BLOCK_BITS: u32 = 6;
+/// The BMP's 64-character blocks in `table::INDEX`.
 const BMP_BLOCKS: usize = 0x1_0000 >> BLOCK_BITS;
 
 /// A character's value: `None` when it folds to itself and keeps nothing
@@ -469,16 +457,25 @@ mod tests {
             "no empty fold"
         );
         assert_eq!(usize::from(table::START[expansions]), table::POOL.len());
-        let values = table::LATIN.iter().chain(&table::VALUES).copied();
-        for v in values.chain(table::FORMS.iter().flat_map(|&(_, a, k)| [a, k])) {
-            assert!(
-                !(EXPAND..=0xdfff).contains(&v)
-                    || usize::from(v - EXPAND) < expansions
-                    || v >= KEEPS,
-                "{v:#x}"
-            );
+        // A value names an expansion that exists or a kind; a mark's forms
+        // are folds, never a kind (`decode` reads them).
+        for &v in table::LATIN.iter().chain(&table::VALUES) {
+            let expansion = (EXPAND..KEEPS).contains(&v);
+            assert!(!expansion || usize::from(v - EXPAND) < expansions, "{v:#x}");
+        }
+        for &(m, alone, kept) in &table::FORMS {
+            for v in [alone, kept] {
+                let expansion = (EXPAND..KEEPS).contains(&v);
+                assert!(!(KEEPS..=0xdfff).contains(&v), "{m:?}: {v:#x}");
+                assert!(
+                    !expansion || usize::from(v - EXPAND) < expansions,
+                    "{m:?}: {v:#x}"
+                );
+            }
         }
         assert!(table::FORMS.windows(2).all(|w| w[0].0 < w[1].0));
+        // No Latin character but NUL folds to NUL (`after` reads NUL apart).
+        assert!(table::LATIN[1..].iter().all(|&v| v != 0));
     }
 
     /// An ASCII character folds to itself in lower case: what the ASCII

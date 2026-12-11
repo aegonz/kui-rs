@@ -59,6 +59,15 @@ fn fold_matches() {
         "kept after a kept mark"
     );
     assert_eq!(folded("\u{301}e"), "\u{301}e");
+    // After a dropped accent the next is kept; a mark read as a letter at
+    // the start drops the accent after it.
+    assert_eq!(folded("€\u{301}\u{301}"), "€\u{301}");
+    assert_eq!(folded("\u{301}\u{301}"), "\u{301}");
+    // One character past U+FFFF (Deseret) folds to one past it too.
+    assert!(fold::eq("𐐀", "𐐨") && found("𐐨", "x𐐀y"));
+    // The stated limit: kept marks in another order fold apart (Arabic
+    // shadda and fatha as typed, and as normalized).
+    assert!(!fold::eq("\u{628}\u{651}\u{64e}", "\u{628}\u{64e}\u{651}"));
     // A mark folded in context to its canonical parts (Tibetan U+0F73).
     assert_eq!(folded("\u{f40}\u{f73}"), "\u{f40}\u{f71}\u{f72}");
     // Bidi marks fold to themselves.
