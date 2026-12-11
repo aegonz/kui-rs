@@ -218,17 +218,20 @@ pub(crate) fn register(
     // The folder's lock identity this open found still its lock file's, read
     // with the registry unlocked.
     let mut checked: Option<Option<FileId>> = None;
+    // The registry's spelling once found, so a later turn takes `find`'s
+    // quick path.
+    let mut spelling = folder.to_path_buf();
     loop {
-        let (mut folders, found) = find(folders(), folder);
+        let (mut folders, found) = find(folders(), &spelling);
         let index = match found {
             Some(index) => index,
             None => {
-                let (lock, held) = take_lock(&folder.join(LOCK_FILE));
+                let (lock, held) = take_lock(&spelling.join(LOCK_FILE));
                 let (file, id) = held.map_or((None, None), |(file, id)| (Some(Arc::new(file)), id));
                 // Just taken: nothing to check.
                 checked = Some(id);
                 folders.push(Folder {
-                    path: folder.to_path_buf(),
+                    path: spelling.clone(),
                     lock,
                     file,
                     id,
@@ -240,6 +243,18 @@ pub(crate) fn register(
             }
         };
         let entry = &mut folders[index];
+        spelling.clone_from(&entry.path);
+        // A relock under way answers first: a name is in its compare, or
+        // registered after it (it would otherwise miss a file another
+        // instance wrote before this open loaded it).
+        if entry.relocking {
+            drop(
+                RELOCKED
+                    .wait(folders)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            continue;
+        }
         // Most Mac volumes ignore case: `Prefs` and `prefs` are one file.
         if entry
             .names
@@ -382,11 +397,12 @@ struct Read {
 /// locked again since `held` was read, and answers whether the folder stays
 /// this process's ([`install`]). The new lock is taken and the stores' files
 /// are read with the registry unlocked, so a volume that hangs holds up only
-/// this folder: a save or an open here that finds the lock file replaced
-/// meanwhile waits for the answer (it would otherwise meet this process's
-/// own fresh lock as another instance's), and every other open, close and
-/// save goes on. The files are read after the new lock is taken: no other
-/// instance writes after that.
+/// what waits on this folder: a save here that finds the lock file replaced
+/// meanwhile, and any open here, wait for the answer (a save would otherwise
+/// meet this process's own fresh lock as another instance's). Opens and
+/// closes in other folders go on, and so do their saves unless the one save
+/// thread is itself waiting here. The files are read after the new lock is
+/// taken: no other instance writes after that.
 fn relock(folder: &Path, held: Option<FileId>) -> Result<(), SaveError> {
     let names: Vec<(PathBuf, Arc<Mutex<Track>>)> = {
         let mut folders = folders();
@@ -418,7 +434,10 @@ fn relock(folder: &Path, held: Option<FileId>) -> Result<(), SaveError> {
                 .collect();
         }
     };
-    let ending = Ending(folder);
+    let mut ending = Ending {
+        folder,
+        cleared: false,
+    };
     let taken = take_lock(&folder.join(LOCK_FILE));
     let reads: Vec<Read> = if matches!(taken, (Lock::Held, Some(_))) {
         names
@@ -437,20 +456,30 @@ fn relock(folder: &Path, held: Option<FileId>) -> Result<(), SaveError> {
         Vec::new()
     };
     let answer = match folders().iter_mut().find(|f| f.path == folder) {
-        Some(entry) => install(entry, taken, &reads),
+        Some(entry) => {
+            entry.relocking = false;
+            install(entry, taken, &reads)
+        }
         None => Ok(()),
     };
+    ending.cleared = true;
     drop(ending);
     answer
 }
 
 /// Ends a relock, even one that unwinds (a read that panicked): the folder
-/// is no longer relocking, and the saves and opens waiting for it go on.
-struct Ending<'a>(&'a Path);
+/// is no longer relocking, and the saves and opens waiting for it are woken.
+struct Ending<'a> {
+    folder: &'a Path,
+    /// The install already cleared the mark, in its own critical section.
+    cleared: bool,
+}
 
 impl Drop for Ending<'_> {
     fn drop(&mut self) {
-        if let Some(entry) = folders().iter_mut().find(|f| f.path == self.0) {
+        if !self.cleared
+            && let Some(entry) = folders().iter_mut().find(|f| f.path == self.folder)
+        {
             entry.relocking = false;
         }
         RELOCKED.notify_all();
@@ -511,8 +540,9 @@ fn install(
                         })
             });
             if written {
-                // The new lock is let go with `file`: this process writes
-                // here no more.
+                // Marked lost before the records are let go. The new lock is
+                // let go with `file`: this process writes here no more.
+                entry.lost.store(true, Ordering::Release);
                 drop(tracks);
                 lose(entry);
                 return Err(SaveError::LockLost);

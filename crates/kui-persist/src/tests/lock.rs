@@ -2,8 +2,8 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
 use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::{Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -588,14 +588,15 @@ fn a_relock_reads_the_stores_files_with_the_registry_unlocked() {
 
 static WAIT_GATE: Gate = Gate::new();
 
-/// An open in a folder whose relock is under way waits for its answer
-/// (it would otherwise take this process's own fresh lock for another
-/// instance's), then opens as the writer.
+/// A save in a folder whose relock is under way, which finds the lock file
+/// replaced, waits for its answer (it would otherwise take this process's
+/// own fresh lock for another instance's), then saves.
 #[test]
-fn an_open_waits_for_a_relock_under_way() {
-    let dir = TempDir::new("relock-wait");
+fn a_save_waits_for_a_relock_under_way() {
+    let dir = TempDir::new("relock-save-waits");
     let (store, _) = open::<Prefs>(&dir);
     save(&store, prefs("dark", 12));
+    let (layout, _) = open::<Layout>(&dir);
     let faults = Faults::new(dir.path());
     faults.once(Op::DataId, 0, Fault::Hold(&WAIT_GATE));
     let opens = WAIT_GATE.opened_on_drop();
@@ -607,6 +608,51 @@ fn an_open_waits_for_a_relock_under_way() {
         WAIT_GATE.arrived(Duration::from_secs(10)),
         "the relock never read the store's file"
     );
+    layout.set(Layout {
+        font_size: 14,
+        columns: vec![80],
+    });
+    let (sent, got) = mpsc::channel();
+    let second = layout.clone();
+    let waiting = thread::spawn(move || {
+        let saved = second.save_now().map_err(|e| e.kind());
+        let _ = sent.send(());
+        saved
+    });
+    assert!(
+        got.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a save went on beside a relock under way"
+    );
+    drop(opens);
+    assert!(relocking.join().expect("the save").is_ok());
+    let saved = waiting.join().expect("the waiting save");
+    assert!(saved.is_ok(), "the waiting save failed: {saved:?}");
+    assert_eq!(layout.last_error(), None);
+}
+
+static OPEN_WAIT_GATE: Gate = Gate::new();
+
+/// An open in a folder whose relock is under way waits for its answer even
+/// when its own check of the lock file passes (here, a read that fails,
+/// which tells nothing of another instance): its store is then registered
+/// after the relock, never beside it unseen. It opens as the writer.
+#[test]
+fn an_open_waits_for_a_relock_under_way() {
+    let dir = TempDir::new("relock-wait");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    let faults = Faults::new(dir.path());
+    faults.once(Op::DataId, 0, Fault::Hold(&OPEN_WAIT_GATE));
+    let opens = OPEN_WAIT_GATE.opened_on_drop();
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    store.set(prefs("dusk", 17));
+    let saving = store.clone();
+    let relocking = thread::spawn(move || saving.save_now().map_err(|e| e.kind()));
+    assert!(
+        OPEN_WAIT_GATE.arrived(Duration::from_secs(10)),
+        "the relock never read the store's file"
+    );
+    faults.once(Op::LockId, 0, Fault::Error(5));
     let path = dir.path().to_path_buf();
     let (sent, got) = mpsc::channel();
     let opening = thread::spawn(move || {
@@ -680,7 +726,10 @@ fn a_record_made_while_a_relock_reads_is_left_out() {
     assert!(first.join().expect("the first save").is_ok());
     drop(reads);
     let second = second.join().expect("the second save");
-    assert!(second.is_ok(), "lost to a record made while it read: {second:?}");
+    assert!(
+        second.is_ok(),
+        "lost to a record made while it read: {second:?}"
+    );
     assert_eq!(store.last_error(), None);
     assert_eq!(layout.last_error(), None);
     let other = File::open(dir.file(".kui-persist.lock")).expect("the lock file");
@@ -690,27 +739,46 @@ fn a_record_made_while_a_relock_reads_is_left_out() {
     );
 }
 
-/// A relock that dies part way (a read that panics) still ends: an open in
-/// the folder afterwards does not wait for it.
+static CRASH_GATE: Gate = Gate::new();
+
+/// A relock that dies part way (a read that panics) still ends: an open
+/// that was waiting for it is woken, and opens.
 #[test]
-fn a_relock_that_panics_lets_its_waiters_go() {
+fn a_relock_that_panics_wakes_its_waiters() {
     let dir = TempDir::new("relock-panic");
     let (store, _) = open::<Prefs>(&dir);
     save(&store, prefs("dark", 12));
+    let (_layout, _) = open::<Layout>(&dir);
     let faults = Faults::new(dir.path());
-    faults.once(Op::DataId, 0, Fault::Crash);
+    // The relock waits at its first read, then dies at its second.
+    faults.once(Op::DataId, 0, Fault::Hold(&CRASH_GATE));
+    faults.once(Op::DataId, 1, Fault::Crash);
+    let opens = CRASH_GATE.opened_on_drop();
     fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
     store.set(prefs("dusk", 17));
-    let crashed = panic::catch_unwind(AssertUnwindSafe(|| store.save_now()));
-    assert!(crashed.expect_err("no crash").is::<CrashPoint>());
-    store.abandon();
-    faults.clear();
+    let saving = store.clone();
+    let relocking = thread::spawn(move || {
+        panic::catch_unwind(AssertUnwindSafe(|| saving.save_now()))
+            .err()
+            .map(|crash| crash.is::<CrashPoint>())
+    });
+    assert!(
+        CRASH_GATE.arrived(Duration::from_secs(10)),
+        "the relock never read the store's file"
+    );
     let path = dir.path().to_path_buf();
     let (sent, got) = mpsc::channel();
     thread::spawn(move || {
-        let opened = Store::<Layout>::open(&path, super::manual()).is_ok();
+        let opened = Store::<super::NotClone>::open(&path, super::manual()).is_ok();
         let _ = sent.send(opened);
     });
+    assert!(
+        got.recv_timeout(Duration::from_millis(300)).is_err(),
+        "an open went on beside a relock under way"
+    );
+    drop(opens);
+    assert_eq!(relocking.join().expect("the relock's thread"), Some(true));
+    store.abandon();
     assert_eq!(
         got.recv_timeout(Duration::from_secs(5)),
         Ok(true),
