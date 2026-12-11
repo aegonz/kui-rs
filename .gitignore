@@ -10,6 +10,9 @@
 .AppleDouble
 .LSOverride
 Icon?
+# `Icon?` (macOS's Icon\r files) also matches a directory named `icons` or
+# `Icons` (on a checkout that ignores case, any spelling): keep those.
+![Ii]cons/
 ._*
 Thumbs.db
 Desktop.ini

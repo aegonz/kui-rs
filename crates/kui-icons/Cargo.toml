@@ -1,0 +1,22 @@
+[package]
+name = "kui-icons"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's icon set: a subset of Phosphor Icons in three weights, with a constant per icon"
+# KUI's code is MIT or Apache-2.0; the fonts are Phosphor's, MIT
+# (LICENSE-phosphor.txt).
+license = "(MIT OR Apache-2.0) AND MIT"
+repository.workspace = true
+keywords = ["gui", "icons", "font", "kui"]
+categories = ["gui"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The plain data only: kui-core's `tests/dependency_gate.rs` holds this
+# crate to the leaf rule (`LEAVES`: kui-types alone) and its direct
+# dependencies to an exact list (`LEAF_DIRECT`).
+[dependencies]
+kui-types.workspace = true
