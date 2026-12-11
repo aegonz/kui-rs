@@ -1073,6 +1073,17 @@ pub(super) fn empty_blocks_png(size: [u32; 2], depth: u8, length: usize) -> Vec<
     clear_png(size, depth, (length - clear_png(size, depth, 0).len()) / 12)
 }
 
+/// [`empty_blocks_png`] whose header claims one row more than its data
+/// holds: its decode fails only after it has inflated every block.
+pub(super) fn short_empty_blocks_png(size: [u32; 2], depth: u8, length: usize) -> Vec<u8> {
+    let blocks = (length - clear_png(size, depth, 0).len()) / 12;
+    let rows = size[1] as usize * (1 + size[0] as usize * 4 * usize::from(depth) / 8);
+    file(
+        ihdr([size[0], size[1] + 1], depth, 6, 0),
+        &[chunk(b"IDAT", &zlib_zeros(blocks, rows))],
+    )
+}
+
 /// `side` × `side` clear texels, drawn.
 fn clear(side: u32) -> Expect {
     Expect::Draws(side, side, vec![[0; 4]; (side * side) as usize])

@@ -635,6 +635,54 @@ fn a_long_png_s_slow_decodes_spend_its_face_at_the_real_threshold() {
     );
 }
 
+/// At the real thresholds, a slow decode that fails counts as slow
+/// (F-783): the long PNG above, its header claiming one row more than its
+/// data holds, fails only after its empty blocks, in tens of milliseconds
+/// of CPU. Three such images spend their face, where sixteen fast
+/// failures would be needed.
+#[test]
+fn a_long_png_s_slow_failures_spend_its_face_at_the_real_threshold() {
+    let png = super::color_corpus::short_empty_blocks_png([160; 2], 16, 200_000);
+    assert!(
+        png.len() >= TIMED_BYTES && 160 * 161 < TIMED_TEXELS,
+        "anchor"
+    );
+    let file = font_file(&{
+        let mut tables = tables_of(TUFFY);
+        let mut records = vec![('A', record([0, 0], b"png ", &red_blue(4, 4)))];
+        records.extend(
+            FAILING[..3]
+                .iter()
+                .map(|&ch| (ch, record([0, 0], b"png ", &png))),
+        );
+        tables.push((*b"sbix", tuffy_sbix(&records)));
+        tables
+    });
+    let library = bundled().font_data(file).default_family("Tuffy").build();
+    let mut engine = TextEngine::new(&library);
+    let mut rasterizer = GlyphRasterizer::new();
+    let mut draw =
+        |rasterizer: &mut GlyphRasterizer, ch| draw_with(&mut engine, rasterizer, ch, 20.0);
+    assert_eq!(draw(&mut rasterizer, 'A'), Ok(true), "anchor: drawn");
+    for (at, &ch) in FAILING[..3].iter().enumerate() {
+        assert_eq!(
+            draw(&mut rasterizer, ch),
+            Err(ColorFailed),
+            "slow failure {}",
+            at + 1
+        );
+    }
+    assert!(
+        rasterizer
+            .color
+            .struck
+            .iter()
+            .all(|struck| struck.slow && struck.failed.is_some()),
+        "each slow and failed"
+    );
+    assert_eq!(draw(&mut rasterizer, 'A'), Err(ColorFailed), "spent");
+}
+
 /// A face whose colour bitmaps draw, fast, never strikes: 300 glyphs at
 /// the real threshold leave nothing struck.
 #[test]
