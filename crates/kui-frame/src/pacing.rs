@@ -4082,6 +4082,13 @@ mod tests {
         /// Frame by frame, how much later than its instant frame `id`'s
         /// present call is made, on top of `call_late`.
         call_late_of: Option<fn(u64) -> u64>,
+        /// Frame by frame, how far (signed) frame `id`'s reading puts its
+        /// presented time off its glass: a presented time's jitter (F-710
+        /// report, minor 4). The reading only: where the frame lands, when
+        /// its reading arrives and what the next frames find stay the
+        /// Sim's own lattice (`frame_glass`); `glasses` and `probed_at`
+        /// hold the readings, jitter and all.
+        jitter_of: Option<fn(u64) -> i64>,
         /// Stop [`Sim::run`] before its next decide once a reading leaves
         /// the pacer in this state; `stopped` says it did.
         stop: Option<fn(&Pacer) -> bool>,
@@ -4142,6 +4149,7 @@ mod tests {
                 gpu_ends: Vec::new(),
                 need_of: None,
                 call_late_of: None,
+                jitter_of: None,
                 stop: None,
                 stopped: false,
                 present: None,
@@ -4367,8 +4375,12 @@ mod tests {
                         let glass = self.glass(id, &start, lands_from);
                         self.frame_glass.push(glass);
                         let due = glass.map_or(call + 3 * self.period, |at| at + self.lag);
+                        let read = glass.map(|at| {
+                            self.jitter_of
+                                .map_or(at, |jitter| add_signed(at, jitter(id)))
+                        });
                         let at = self.queue.partition_point(|&(other, ..)| other <= due);
-                        self.queue.insert(at, (due, id, glass));
+                        self.queue.insert(at, (due, id, read));
                         self.deliver(returned);
                     }
                     PaceDecision::WaitUntil(at) => {
@@ -12545,6 +12557,81 @@ mod tests {
                 (target, idle, if idle { cold } else { warm }, idle),
                 "present, {late} ns late"
             );
+        }
+    }
+
+    /// A presented time's jitter for frame `id`: up to 22 us either way,
+    /// about the most the panel's run-2 traces show across floors (F-710
+    /// report, finding 2), spread by a multiplicative hash of the id.
+    fn presented_jitter(id: u64) -> i64 {
+        let spread = id.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        i64::try_from(spread % 44_001).expect("small") - 22_000
+    }
+
+    /// F-710 report, minor 4: the after-idle edge's tolerance in closed
+    /// loop. On the panel at floor 0, frames asked every other refresh
+    /// land on the queue's last refresh (two drawables), where the edge
+    /// is; each reading's presented time jitters ([`presented_jitter`]),
+    /// so the grid's anchor moves a little between one frame's target and
+    /// the next. No frame is led cold and the floor holds. On a path a
+    /// refresh deeper the floor rises to it, and no frame before the rise
+    /// is led cold or drops a skip. With the edge strict (no tolerance)
+    /// about an eighth of the steady frames go cold and the rise drops
+    /// skips; without the jitter a strict edge passes.
+    #[test]
+    fn jittered_readings_keep_the_queues_last_refresh_warm() {
+        for deeper in [false, true] {
+            let mut sim = Sim::gpu_end(PANEL, 0, 250 * US as i64, 600 * US, 3_000 * US);
+            sim.jitter_of = Some(presented_jitter);
+            sim.run(400);
+            assert_eq!((sim.pacer.floor(), PANEL.drawables()), (Some(0), 2));
+            let t = sim.period;
+            let before = sim.pacer.counts();
+            let (from, read_from) = (sim.starts.len(), sim.glasses.len());
+            if deeper {
+                sim.deadline += t;
+            }
+            for _ in 0..1_000 {
+                sim.after_idle(t);
+            }
+            let counts = sim.pacer.counts();
+            // The readings carry the jitter: off the Sim's lattice (the
+            // display's period from `BASE`), never by more than 22 us.
+            let offsets: Vec<i64> = sim.glasses[read_from..]
+                .iter()
+                .map(|&glass| {
+                    let phase = (glass - BASE + t / 2) % t;
+                    i64::try_from(phase).expect("small") - i64::try_from(t / 2).expect("small")
+                })
+                .collect();
+            assert!(offsets.iter().all(|offset| offset.abs() <= 22_000));
+            let off = offsets.iter().filter(|&&offset| offset != 0).count();
+            assert!(off * 2 > offsets.len(), "{off} of {}", offsets.len());
+            let gaps = sim.target_gaps(from);
+            let floor_0 = sim.floors[from..]
+                .iter()
+                .take_while(|floor| **floor == Some(0))
+                .count();
+            let cold = sim.starts[from..from + floor_0]
+                .iter()
+                .filter(|start| start.lead_held)
+                .count();
+            assert_eq!(cold, 0, "deeper {deeper}: {floor_0} frames at floor 0");
+            assert_eq!(
+                counts.dropped_after_idle, before.dropped_after_idle,
+                "deeper {deeper}"
+            );
+            if deeper {
+                assert!(floor_0 < 100, "the floor rises: {floor_0} frames at 0");
+                assert!(
+                    sim.floors[from + floor_0..]
+                        .iter()
+                        .all(|floor| *floor == Some(1))
+                );
+            } else {
+                assert_eq!(floor_0, 1_000, "the floor holds");
+                assert!(gaps.iter().all(|&gap| gap == 2), "{gaps:?}");
+            }
         }
     }
 
