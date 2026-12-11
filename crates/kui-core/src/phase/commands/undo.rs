@@ -1,0 +1,1214 @@
+//! The window's app undo hub: the app's edits, by group, in one order with
+//! the focused text field's typing history.
+//!
+//! The hub lives in the window's app box (`WindowApp`), beside its run-time
+//! menu titles, so every context that writes the window's state reaches it
+//! through the menu words: the [`Lease`], a handler's [`EventCx`], an
+//! ingest's apply through its [`Marks`]. The box is made at the window's
+//! first push, field stamp or field report.
+//!
+//! **Storage.** One typed queue per edit type (an undo list, a redo list,
+//! and a list of large edits waiting to be freed), made at that type's
+//! first push: eight typed queues, then one boxed queue ([`DynEdit`]) for
+//! any further type. Beside them, the groups in order and an order list of
+//! which queue holds each edit, one byte an edit. A push appends to its
+//! typed list and to the order list: no allocation once the lists have
+//! grown to their working size, for any mix of types. Undo pops the newest
+//! group's entries from the order list's back and undoes each from its
+//! queue's back (last in, first out across types); Redo applies a group
+//! oldest edit first.
+//!
+//! **Groups.** One input's pushes form one group: the window's input
+//! serial (`CommandBits::input`, moved once per dispatched input) keys the
+//! open group, and a push in another input, or outside any input, opens a
+//! new one. Undo and Redo seal the open group first. Each group takes the
+//! next stamp of the window's one sequence, which a text field's new
+//! history groups take too ([`EventCx::undo_stamp`]), so the tier whose
+//! newest group is newer answers Undo ([`undo_tier`](EventCx::undo_tier)).
+//! Every new change moves the window's epoch and drops the hub's redo list.
+//!
+//! **Limits.** At most [`UndoLimits::groups`] groups and
+//! [`UndoLimits::heap_bytes`] bytes, over the undo and redo lists
+//! together; the oldest group goes first, the newest is always kept. A
+//! drop of more than 256 KiB of edits is not freed where it happens (an
+//! input's handler): its edits wait in their queue until the loop's
+//! end-of-iteration hand-off ([`Phases::free_undo_drops`]).
+//!
+//! **Running.** While the hub runs a group, the hub itself is out of the
+//! box (the edits get the window's lease), and an inline flag refuses
+//! every push, name, clear and limit change, with one debug-build warning
+//! per run: an app usually applies a change through one function that
+//! also pushes, and an edit's undo calls it.
+
+use std::any::{Any, TypeId};
+use std::collections::VecDeque;
+use std::fmt;
+use std::mem;
+use std::time::{Duration, Instant};
+
+use kui_types::{Command, MenuText};
+
+use super::{CommandBits, DROPS, INPUT, RUNNING, UNDO, WARNED};
+use crate::node::NodeId;
+use crate::phase::{EventCx, Lease, Marks, Phases};
+use crate::undo::{DynEdit, GroupId, Outcome, TextUndo, Tier, UndoEdit, UndoLimits, UndoState};
+
+#[cfg(test)]
+mod tests;
+
+/// The typed queues: the first eight edit types a window pushes get one
+/// each.
+const TYPED: usize = 8;
+
+/// The boxed queue's index: a ninth type's edits, and every [`DynEdit`].
+const BOXED: u8 = TYPED as u8;
+
+/// A push merges into the newest edit at most this long after the last
+/// push or merge.
+const MERGE_WINDOW: Duration = Duration::from_secs(1);
+
+/// A drop of more bytes of edits than this is deferred to the loop's
+/// end-of-iteration hand-off.
+const DEFER_BYTES: usize = 256 << 10;
+
+/// A list is shrunk at the hand-off when its capacity passes four times its
+/// length, and this.
+const SHRINK_FLOOR: usize = 64;
+
+/// The window's undo sequence, the focused field's report, and the hub.
+#[derive(Debug, Default)]
+pub(super) struct AppUndo {
+    /// The window's newest stamp, either tier's (0: none yet).
+    stamp: u64,
+    /// Moved by every new change.
+    epoch: u32,
+    /// The text field's last report ([`EventCx::set_text_undo`]), with its
+    /// node: the menu counts it only while that node has the focus.
+    text: Option<(NodeId, TextUndo)>,
+    /// The calls refused while the hub ran a group, in every build.
+    refused: u32,
+    /// The groups and their edits. Taken out of the box while it runs a
+    /// group.
+    hub: Hub,
+}
+
+/// A group: the edits one Undo reverses.
+#[derive(Clone, Copy, Debug)]
+struct GroupRec {
+    stamp: u64,
+    /// The app's name for it ([`Lease::undo_name`]), else its first edit's.
+    name: MenuText,
+    named: bool,
+    edits: u32,
+    /// Its edits' sizes and heap bytes.
+    bytes: usize,
+}
+
+/// The undo or the redo side: its groups, oldest first, and which queue
+/// holds each of their edits.
+#[derive(Debug, Default)]
+struct Groups {
+    recs: VecDeque<GroupRec>,
+    /// One queue index per edit. Undo: in push order. Redo: in the order
+    /// the edits were undone.
+    order: VecDeque<u8>,
+    bytes: usize,
+}
+
+impl Groups {
+    fn clear(&mut self) {
+        self.recs.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
+
+/// Which group a trim keeps whatever the limits say: the one the change
+/// that trims just made or moved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    Nothing,
+    UndoTop,
+    RedoTop,
+}
+
+/// An end of a queue's undo or redo list.
+#[derive(Clone, Copy)]
+enum End {
+    UndoFront,
+    UndoBack,
+    RedoFront,
+    RedoBack,
+}
+
+/// What a run of a group did.
+#[derive(Clone, Copy, Default)]
+struct Ran {
+    /// An edit's target was gone: the group was rolled back and dropped.
+    gone: bool,
+    /// Edits wait for the end-of-iteration hand-off.
+    deferred: bool,
+}
+
+/// Where an edit type's pushes go.
+enum Place {
+    Typed(u8),
+    Boxed,
+}
+
+/// The groups, their typed queues and the hub's rules' state.
+#[derive(Default)]
+struct Hub {
+    /// Eight typed queues, then the boxed one.
+    queues: [Option<Queue>; TYPED + 1],
+    /// The queue the last push used, compared first.
+    last: u8,
+    undo: Groups,
+    redo: Groups,
+    limits: UndoLimits,
+    /// The input serial whose pushes join the undo list's newest group;
+    /// `None` once sealed.
+    open: Option<u32>,
+    /// The group the last push landed in, while no undo or redo ran since:
+    /// a merge and a name go there.
+    landed: Option<u64>,
+    /// The last push or merge.
+    last_at: Option<Instant>,
+    /// A ninth type was warned of.
+    boxed_warned: bool,
+}
+
+impl fmt::Debug for Hub {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hub")
+            .field("queues", &self.queues.iter().flatten().count())
+            .field("undo", &self.undo)
+            .field("redo", &self.redo)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One edit type's queue.
+struct Queue {
+    edit: TypeId,
+    ops: Box<dyn QueueOps>,
+}
+
+impl Queue {
+    fn new<E: UndoEdit>() -> Self {
+        Self {
+            edit: TypeId::of::<E>(),
+            ops: Box::new(Typed::<E> {
+                undo: VecDeque::new(),
+                redo: VecDeque::new(),
+                free: VecDeque::new(),
+            }),
+        }
+    }
+}
+
+/// A typed queue's lists, as the hub runs them without knowing the type:
+/// one virtual call per edit.
+trait QueueOps: Any + Send {
+    /// Pop the undo list's newest edit, undo it, keep it as the redo
+    /// list's newest: its outcome and its bytes after.
+    fn undo_back(&mut self, cx: &mut Lease<'_>) -> (Outcome, usize);
+    /// Pop the redo list's newest edit, redo it, keep it as the undo
+    /// list's newest: its outcome and its bytes after.
+    fn redo_back(&mut self, cx: &mut Lease<'_>) -> (Outcome, usize);
+    /// Pop the undo list's newest edit, undo it and drop it (a rollback).
+    fn undo_drop_back(&mut self, cx: &mut Lease<'_>, defer: bool) -> Outcome;
+    /// Pop the redo list's newest edit, redo it and drop it (a rollback).
+    fn redo_drop_back(&mut self, cx: &mut Lease<'_>, defer: bool) -> Outcome;
+    /// Drop the edit at `end` without running it.
+    fn drop_one(&mut self, end: End, defer: bool);
+    /// Drop the redo list.
+    fn drop_redo(&mut self, defer: bool);
+    /// Drop both lists.
+    fn drop_all(&mut self, defer: bool);
+    /// Free the deferred edits; shrink a list grown far past its length.
+    fn release(&mut self);
+    /// The undo, redo and deferred lists' lengths.
+    #[cfg(test)]
+    fn lens(&self) -> [usize; 3];
+}
+
+/// One edit type's lists.
+struct Typed<E> {
+    undo: VecDeque<E>,
+    redo: VecDeque<E>,
+    /// Dropped edits waiting for the end-of-iteration hand-off.
+    free: VecDeque<E>,
+}
+
+impl<E: UndoEdit> Typed<E> {
+    /// An edit's bytes for the limits.
+    fn bytes(edit: &E) -> usize {
+        size_of::<E>() + edit.heap_bytes()
+    }
+
+    fn discard(&mut self, edit: E, defer: bool) {
+        if defer {
+            self.free.push_back(edit);
+        } else {
+            drop(edit);
+        }
+    }
+}
+
+impl<E: UndoEdit> QueueOps for Typed<E> {
+    fn undo_back(&mut self, cx: &mut Lease<'_>) -> (Outcome, usize) {
+        let Some(mut edit) = self.undo.pop_back() else {
+            return (Outcome::Gone, 0);
+        };
+        let outcome = edit.undo(cx);
+        let bytes = Self::bytes(&edit);
+        self.redo.push_back(edit);
+        (outcome, bytes)
+    }
+
+    fn redo_back(&mut self, cx: &mut Lease<'_>) -> (Outcome, usize) {
+        let Some(mut edit) = self.redo.pop_back() else {
+            return (Outcome::Gone, 0);
+        };
+        let outcome = edit.redo(cx);
+        let bytes = Self::bytes(&edit);
+        self.undo.push_back(edit);
+        (outcome, bytes)
+    }
+
+    fn undo_drop_back(&mut self, cx: &mut Lease<'_>, defer: bool) -> Outcome {
+        let Some(mut edit) = self.undo.pop_back() else {
+            return Outcome::Gone;
+        };
+        let outcome = edit.undo(cx);
+        self.discard(edit, defer);
+        outcome
+    }
+
+    fn redo_drop_back(&mut self, cx: &mut Lease<'_>, defer: bool) -> Outcome {
+        let Some(mut edit) = self.redo.pop_back() else {
+            return Outcome::Gone;
+        };
+        let outcome = edit.redo(cx);
+        self.discard(edit, defer);
+        outcome
+    }
+
+    fn drop_one(&mut self, end: End, defer: bool) {
+        let edit = match end {
+            End::UndoFront => self.undo.pop_front(),
+            End::UndoBack => self.undo.pop_back(),
+            End::RedoFront => self.redo.pop_front(),
+            End::RedoBack => self.redo.pop_back(),
+        };
+        if let Some(edit) = edit {
+            self.discard(edit, defer);
+        }
+    }
+
+    fn drop_redo(&mut self, defer: bool) {
+        if !defer {
+            self.redo.clear();
+        } else if self.free.is_empty() {
+            // The redo list takes the freed list's emptied buffer: no
+            // allocation and no free here.
+            mem::swap(&mut self.free, &mut self.redo);
+        } else {
+            self.free.append(&mut self.redo);
+        }
+    }
+
+    fn drop_all(&mut self, defer: bool) {
+        self.drop_redo(defer);
+        if defer {
+            self.free.append(&mut self.undo);
+        } else {
+            self.undo.clear();
+        }
+    }
+
+    fn release(&mut self) {
+        self.free.clear();
+        shrink(&mut self.undo);
+        shrink(&mut self.redo);
+        shrink(&mut self.free);
+    }
+
+    #[cfg(test)]
+    fn lens(&self) -> [usize; 3] {
+        [self.undo.len(), self.redo.len(), self.free.len()]
+    }
+}
+
+/// Shrink `list` when a burst left its capacity over four times its
+/// length (and over [`SHRINK_FLOOR`]).
+fn shrink<T>(list: &mut VecDeque<T>) {
+    if list.capacity() > (list.len() * 4).max(SHRINK_FLOOR) {
+        list.shrink_to(list.len() * 2);
+    }
+}
+
+impl Hub {
+    /// Queue `q`.
+    fn ops(&mut self, q: u8) -> &mut dyn QueueOps {
+        let queue = self.queues[usize::from(q)]
+            .as_mut()
+            .expect("an order entry names a queue the hub made");
+        &mut *queue.ops
+    }
+
+    /// Queue `q`, as the type it was made for.
+    fn typed<E: UndoEdit>(&mut self, q: u8) -> &mut Typed<E> {
+        let ops: &mut dyn Any = self.ops(q);
+        ops.downcast_mut()
+            .expect("a queue holds the edit type it was made for")
+    }
+
+    /// Where `E`'s pushes go: its typed queue (made at its first push, the
+    /// last-used one compared first), or the boxed queue for a ninth type.
+    fn place<E: UndoEdit>(&mut self) -> Place {
+        let id = TypeId::of::<E>();
+        if id == TypeId::of::<DynEdit>() {
+            self.make::<DynEdit>(BOXED);
+            return Place::Typed(BOXED);
+        }
+        let last = &self.queues[usize::from(self.last)];
+        if last.as_ref().is_some_and(|queue| queue.edit == id) {
+            return Place::Typed(self.last);
+        }
+        for (index, slot) in self.queues[..TYPED].iter_mut().enumerate() {
+            let q = index as u8;
+            match slot {
+                Some(queue) if queue.edit == id => {
+                    self.last = q;
+                    return Place::Typed(q);
+                }
+                Some(_) => {}
+                None => {
+                    *slot = Some(Queue::new::<E>());
+                    self.last = q;
+                    return Place::Typed(q);
+                }
+            }
+        }
+        self.make::<DynEdit>(BOXED);
+        if !self.boxed_warned {
+            self.boxed_warned = true;
+            if cfg!(debug_assertions) {
+                eprintln!(
+                    "kui-core: a window pushed a ninth undo edit type; its edits are boxed \
+                     (DynEdit), one allocation per push"
+                );
+            }
+        }
+        Place::Boxed
+    }
+
+    /// Make queue `q` for `E` if it is not made.
+    fn make<E: UndoEdit>(&mut self, q: u8) {
+        let slot = &mut self.queues[usize::from(q)];
+        if slot.is_none() {
+            *slot = Some(Queue::new::<E>());
+        }
+    }
+
+    /// The undo or the redo side.
+    const fn side(&mut self, redo: bool) -> &mut Groups {
+        if redo { &mut self.redo } else { &mut self.undo }
+    }
+
+    /// No group joins or merges into the newest any more.
+    const fn seal(&mut self) {
+        self.open = None;
+        self.landed = None;
+    }
+
+    /// Whether the hub holds nothing, as a default one: what the box holds
+    /// while the hub runs a group.
+    fn is_idle(&self) -> bool {
+        self.undo.recs.is_empty()
+            && self.redo.recs.is_empty()
+            && self.queues.iter().all(Option::is_none)
+    }
+
+    /// Whether the two lists, with `groups` more groups and `bytes` more
+    /// bytes, pass the limits.
+    fn over(&self, groups: usize, bytes: usize) -> bool {
+        let limit = self.limits.groups.max(1) as usize;
+        self.undo.recs.len() + self.redo.recs.len() + groups > limit
+            || self.undo.bytes + self.redo.bytes + bytes > self.limits.heap_bytes
+    }
+
+    /// Drop groups while the lists, with `groups` and `bytes` more, pass
+    /// the limits: the oldest undo group first, then the redo group undone
+    /// first (the farthest redo), never `keep`. Whether a drop was
+    /// deferred.
+    fn trim(&mut self, keep: Keep, groups: usize, bytes: usize) -> bool {
+        let mut deferred = false;
+        while self.over(groups, bytes) {
+            if self.undo.recs.len() > usize::from(keep == Keep::UndoTop) {
+                deferred |= self.drop_oldest(false);
+            } else if self.redo.recs.len() > usize::from(keep == Keep::RedoTop) {
+                deferred |= self.drop_oldest(true);
+            } else {
+                break;
+            }
+        }
+        deferred
+    }
+
+    /// Drop the undo list's oldest group, or the redo list's first undone.
+    /// Whether its edits were deferred.
+    fn drop_oldest(&mut self, redo: bool) -> bool {
+        let side = self.side(redo);
+        let Some(rec) = side.recs.pop_front() else {
+            return false;
+        };
+        side.bytes -= rec.bytes;
+        let defer = rec.bytes > DEFER_BYTES;
+        let end = if redo { End::RedoFront } else { End::UndoFront };
+        for _ in 0..rec.edits {
+            let Some(q) = self.side(redo).order.pop_front() else {
+                break;
+            };
+            self.ops(q).drop_one(end, defer);
+        }
+        defer
+    }
+
+    /// Drop the redo list: every new change does. Whether it was
+    /// deferred.
+    fn drop_redo(&mut self) -> bool {
+        if self.redo.recs.is_empty() {
+            return false;
+        }
+        let defer = self.redo.bytes > DEFER_BYTES;
+        for queue in self.queues.iter_mut().flatten() {
+            queue.ops.drop_redo(defer);
+        }
+        self.redo.clear();
+        defer
+    }
+
+    /// Drop both lists. Whether they were deferred.
+    fn clear(&mut self) -> bool {
+        let defer = self.undo.bytes + self.redo.bytes > DEFER_BYTES;
+        for queue in self.queues.iter_mut().flatten() {
+            queue.ops.drop_all(defer);
+        }
+        self.undo.clear();
+        self.redo.clear();
+        self.seal();
+        defer
+    }
+
+    /// Free the deferred edits, and shrink the lists a burst left far
+    /// larger than they are.
+    fn release(&mut self) {
+        for queue in self.queues.iter_mut().flatten() {
+            queue.ops.release();
+        }
+        for side in [&mut self.undo, &mut self.redo] {
+            shrink(&mut side.recs);
+            shrink(&mut side.order);
+        }
+    }
+
+    /// Fold `edit` into the undo list's newest edit, of queue `q`.
+    fn merge_top<E: UndoEdit>(&mut self, q: u8, edit: E) -> Result<(), E> {
+        let (bytes, name) = {
+            let top = self
+                .typed::<E>(q)
+                .undo
+                .back_mut()
+                .expect("a mergeable group holds one edit");
+            top.merge(edit)?;
+            (Typed::<E>::bytes(top), top.name())
+        };
+        if let Some(rec) = self.undo.recs.back_mut() {
+            self.undo.bytes = self.undo.bytes - rec.bytes + bytes;
+            rec.bytes = bytes;
+            if !rec.named {
+                rec.name = name;
+            }
+        }
+        Ok(())
+    }
+
+    /// Undo the newest group, its edits newest first. An edit whose target
+    /// is gone rolls the group back.
+    fn undo_group(&mut self, cx: &mut Lease<'_>) -> Ran {
+        let Some(mut rec) = self.undo.recs.pop_back() else {
+            return Ran::default();
+        };
+        self.undo.bytes -= rec.bytes;
+        let mut bytes = 0;
+        for done in 0..rec.edits {
+            let Some(q) = self.undo.order.pop_back() else {
+                break;
+            };
+            let (outcome, after) = self.ops(q).undo_back(cx);
+            self.redo.order.push_back(q);
+            if outcome == Outcome::Gone {
+                return self.roll_back_undo(cx, rec, done);
+            }
+            bytes += after;
+        }
+        rec.bytes = bytes;
+        self.redo.bytes += bytes;
+        self.redo.recs.push_back(rec);
+        Ran {
+            gone: false,
+            deferred: self.trim(Keep::RedoTop, 0, 0),
+        }
+    }
+
+    /// Redo the group undone last, its edits oldest first. An edit whose
+    /// target is gone rolls the group back.
+    fn redo_group(&mut self, cx: &mut Lease<'_>) -> Ran {
+        let Some(mut rec) = self.redo.recs.pop_back() else {
+            return Ran::default();
+        };
+        self.redo.bytes -= rec.bytes;
+        let mut bytes = 0;
+        for done in 0..rec.edits {
+            let Some(q) = self.redo.order.pop_back() else {
+                break;
+            };
+            let (outcome, after) = self.ops(q).redo_back(cx);
+            self.undo.order.push_back(q);
+            if outcome == Outcome::Gone {
+                return self.roll_back_redo(cx, rec, done);
+            }
+            bytes += after;
+        }
+        rec.bytes = bytes;
+        self.undo.bytes += bytes;
+        self.undo.recs.push_back(rec);
+        Ran {
+            gone: false,
+            deferred: self.trim(Keep::UndoTop, 0, 0),
+        }
+    }
+
+    /// `rec`'s `done` newest edits were undone and the next one's target
+    /// is gone: redo those, oldest first, and drop the whole group, so it
+    /// is never left half undone. A rollback step whose target is gone too
+    /// is skipped, best effort.
+    fn roll_back_undo(&mut self, cx: &mut Lease<'_>, rec: GroupRec, done: u32) -> Ran {
+        let defer = rec.bytes > DEFER_BYTES;
+        if let Some(q) = self.redo.order.pop_back() {
+            self.ops(q).drop_one(End::RedoBack, defer);
+        }
+        let mut clean = true;
+        for _ in 0..done {
+            let Some(q) = self.redo.order.pop_back() else {
+                break;
+            };
+            clean &= self.ops(q).redo_drop_back(cx, defer) == Outcome::Done;
+        }
+        for _ in done + 1..rec.edits {
+            let Some(q) = self.undo.order.pop_back() else {
+                break;
+            };
+            self.ops(q).drop_one(End::UndoBack, defer);
+        }
+        roll_back_report(clean);
+        Ran {
+            gone: true,
+            deferred: defer,
+        }
+    }
+
+    /// `rec`'s `done` oldest edits were redone and the next one's target is
+    /// gone: undo those, newest first, and drop the whole group.
+    fn roll_back_redo(&mut self, cx: &mut Lease<'_>, rec: GroupRec, done: u32) -> Ran {
+        let defer = rec.bytes > DEFER_BYTES;
+        if let Some(q) = self.undo.order.pop_back() {
+            self.ops(q).drop_one(End::UndoBack, defer);
+        }
+        let mut clean = true;
+        for _ in 0..done {
+            let Some(q) = self.undo.order.pop_back() else {
+                break;
+            };
+            clean &= self.ops(q).undo_drop_back(cx, defer) == Outcome::Done;
+        }
+        for _ in done + 1..rec.edits {
+            let Some(q) = self.redo.order.pop_back() else {
+                break;
+            };
+            self.ops(q).drop_one(End::RedoBack, defer);
+        }
+        roll_back_report(clean);
+        Ran {
+            gone: true,
+            deferred: defer,
+        }
+    }
+}
+
+/// A rollback whose own steps found a target gone: logged in a debug
+/// build.
+fn roll_back_report(clean: bool) {
+    if !clean && cfg!(debug_assertions) {
+        eprintln!(
+            "kui-core: an undo group's rollback found a target gone too; the rest was put back \
+             best effort and the group dropped"
+        );
+    }
+}
+
+impl AppUndo {
+    /// A new change: the epoch moves and the redo list goes. Whether the
+    /// drop was deferred.
+    fn renew(&mut self) -> bool {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.hub.drop_redo()
+    }
+
+    /// Push `edit`, applied already: it merges into the newest edit, joins
+    /// the open group (or `into`), or opens a group. The group it landed in,
+    /// and whether a drop was deferred.
+    fn push<E: UndoEdit>(
+        &mut self,
+        edit: E,
+        into: Option<GroupId>,
+        serial: Option<u32>,
+        now: Instant,
+    ) -> (GroupId, bool) {
+        match self.hub.place::<E>() {
+            Place::Typed(q) => self.push_typed(q, edit, into, serial, now),
+            Place::Boxed => self.push_typed(BOXED, DynEdit::new(edit), into, serial, now),
+        }
+    }
+
+    /// Whether a push to queue `q` at `now` may merge: the newest group
+    /// holds one edit, of `q`, the last push landed there with no undo or
+    /// redo since, within [`MERGE_WINDOW`], and nothing newer took a stamp
+    /// (no field typing).
+    fn mergeable(&self, q: u8, now: Instant) -> bool {
+        let hub = &self.hub;
+        hub.undo.recs.back().is_some_and(|top| {
+            hub.landed == Some(top.stamp)
+                && top.stamp == self.stamp
+                && top.edits == 1
+                && hub.undo.order.back() == Some(&q)
+                && hub
+                    .last_at
+                    .is_some_and(|at| now.saturating_duration_since(at) <= MERGE_WINDOW)
+        })
+    }
+
+    fn push_typed<E: UndoEdit>(
+        &mut self,
+        q: u8,
+        mut edit: E,
+        into: Option<GroupId>,
+        serial: Option<u32>,
+        now: Instant,
+    ) -> (GroupId, bool) {
+        let mergeable = into.is_none() && self.mergeable(q, now);
+        // Every push, merged or not, is a new change.
+        let mut deferred = self.renew();
+        let newest = self.stamp;
+        let hub = &mut self.hub;
+        if mergeable {
+            match hub.merge_top(q, edit) {
+                Ok(()) => {
+                    hub.last_at = Some(now);
+                    deferred |= hub.trim(Keep::UndoTop, 0, 0);
+                    return (GroupId(newest), deferred);
+                }
+                Err(next) => edit = next,
+            }
+        }
+        let bytes = Typed::<E>::bytes(&edit);
+        let joins = hub.undo.recs.back().is_some_and(|top| {
+            top.stamp == newest
+                && match into {
+                    Some(group) => group.0 == top.stamp,
+                    None => serial.is_some() && hub.open == serial,
+                }
+        });
+        if joins {
+            hub.typed::<E>(q).undo.push_back(edit);
+            hub.undo.order.push_back(q);
+            if let Some(top) = hub.undo.recs.back_mut() {
+                top.edits += 1;
+                top.bytes += bytes;
+            }
+            hub.undo.bytes += bytes;
+            hub.landed = Some(newest);
+            hub.last_at = Some(now);
+            deferred |= hub.trim(Keep::UndoTop, 0, 0);
+            return (GroupId(newest), deferred);
+        }
+        deferred |= hub.trim(Keep::Nothing, 1, bytes);
+        self.stamp += 1;
+        let stamp = self.stamp;
+        let name = edit.name();
+        let hub = &mut self.hub;
+        hub.typed::<E>(q).undo.push_back(edit);
+        hub.undo.order.push_back(q);
+        hub.undo.recs.push_back(GroupRec {
+            stamp,
+            name,
+            named: false,
+            edits: 1,
+            bytes,
+        });
+        hub.undo.bytes += bytes;
+        hub.open = serial;
+        hub.landed = Some(stamp);
+        hub.last_at = Some(now);
+        (GroupId(stamp), deferred)
+    }
+
+    /// Name the group the last push landed in, while it is still the
+    /// window's newest change. Whether it did.
+    fn name(&mut self, name: MenuText) -> bool {
+        let hub = &mut self.hub;
+        match hub.undo.recs.back_mut() {
+            Some(top) if hub.landed == Some(top.stamp) && top.stamp == self.stamp => {
+                top.name = name;
+                top.named = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drop both lists: a new change. Whether the drop was deferred.
+    fn clear(&mut self) -> bool {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.hub.clear()
+    }
+
+    /// A text field's new history group: the next stamp, a new change.
+    /// The stamp, and whether the hub's redo drop was deferred.
+    fn field_stamp(&mut self) -> (u64, bool) {
+        self.stamp += 1;
+        (self.stamp, self.renew())
+    }
+
+    fn state(&self) -> UndoState {
+        let undo = self.hub.undo.recs.back();
+        let redo = self.hub.redo.recs.back();
+        UndoState {
+            can_undo: undo.is_some(),
+            can_redo: redo.is_some(),
+            undo_name: undo.map_or(MenuText::EMPTY, |group| group.name),
+            redo_name: redo.map_or(MenuText::EMPTY, |group| group.name),
+            undo_top: undo.map(|group| group.stamp),
+            redo_top: redo.map(|group| group.stamp),
+            epoch: self.epoch,
+            newest: self.stamp,
+        }
+    }
+
+    fn tier(&self, text: &TextUndo, command: Command) -> Tier {
+        let undo = self.hub.undo.recs.back().map(|group| group.stamp);
+        let redo = self.hub.redo.recs.back().map(|group| group.stamp);
+        tier(text, command, undo, redo, self.epoch)
+    }
+}
+
+/// Which tier answers `command`: Undo the one whose newest group is newer,
+/// Redo the one whose next redo is older (it was undone last). A field's
+/// redo list counts only while the epoch it recorded holds.
+fn tier(
+    text: &TextUndo,
+    command: Command,
+    undo: Option<u64>,
+    redo: Option<u64>,
+    epoch: u32,
+) -> Tier {
+    match command {
+        Command::Undo => match (text.undo_top, undo) {
+            (Some(field), Some(app)) if field > app => Tier::Field,
+            (Some(_), None) => Tier::Field,
+            (_, Some(_)) => Tier::App,
+            (None, None) => Tier::Neither,
+        },
+        Command::Redo => match (text.redo_top.filter(|_| text.redo_epoch == epoch), redo) {
+            (Some(field), Some(app)) if field < app => Tier::Field,
+            (Some(_), None) => Tier::Field,
+            (_, Some(_)) => Tier::App,
+            (None, None) => Tier::Neither,
+        },
+        _ => Tier::Neither,
+    }
+}
+
+impl CommandBits {
+    /// A dispatched input starts: the serial moves, so its pushes form one
+    /// group. Two inline stores, no box read. The dispatch's per-input
+    /// step (`one()`) calls it before the input's handlers, and
+    /// [`Self::end_input`] after them.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "lane A's route patch calls it from one()")
+    )]
+    pub(crate) const fn begin_input(&mut self) {
+        self.input = self.input.wrapping_add(1);
+        self.flags |= INPUT;
+    }
+
+    /// The input ends: a push before the next one (an ingest's apply, a
+    /// deadline outside an input) is a group of its own.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "lane A's route patch calls it from one()")
+    )]
+    pub(crate) const fn end_input(&mut self) {
+        self.flags &= !INPUT;
+    }
+
+    /// While the hub runs a group, `what` is refused: counted, and warned
+    /// of once a run in a debug build. Whether it is.
+    fn refused(&mut self, what: &str) -> bool {
+        if self.flags & RUNNING == 0 {
+            return false;
+        }
+        if let Some(app) = self.app.as_deref_mut() {
+            app.undo.refused = app.undo.refused.wrapping_add(1);
+        }
+        if self.flags & WARNED == 0 {
+            self.flags |= WARNED;
+            if cfg!(debug_assertions) {
+                eprintln!(
+                    "kui-core: {what} while the window's undo hub runs an edit's undo or redo \
+                     is ignored"
+                );
+            }
+        }
+        true
+    }
+
+    /// Mark the hub changed, and deferred drops waiting when `deferred`.
+    const fn mark_undo(&mut self, deferred: bool) {
+        self.flags |= if deferred { UNDO | DROPS } else { UNDO };
+    }
+
+    fn undo_push<E: UndoEdit>(&mut self, edit: E, into: Option<GroupId>, now: Instant) -> GroupId {
+        if self.refused("undo_push") {
+            return GroupId::NONE;
+        }
+        let serial = (self.flags & INPUT != 0).then_some(self.input);
+        let app = self.app.get_or_insert_default();
+        let (group, deferred) = app.undo.push(edit, into, serial, now);
+        self.mark_undo(deferred);
+        group
+    }
+
+    fn undo_name(&mut self, name: &str) {
+        if self.refused("undo_name") {
+            return;
+        }
+        if let Some(app) = self.app.as_deref_mut()
+            && app.undo.name(MenuText::new(name))
+        {
+            self.mark_undo(false);
+        }
+    }
+
+    fn undo_clear(&mut self) {
+        if self.refused("undo_clear") {
+            return;
+        }
+        if let Some(app) = self.app.as_deref_mut() {
+            app.undo.clear();
+            // Waiting or not, the lists' capacities are checked at the
+            // hand-off.
+            self.mark_undo(true);
+        }
+    }
+
+    fn set_undo_limits(&mut self, limits: UndoLimits) {
+        if self.refused("set_undo_limits") {
+            return;
+        }
+        let hub = &mut self.app.get_or_insert_default().undo.hub;
+        hub.limits = limits;
+        let deferred = hub.trim(Keep::Nothing, 0, 0);
+        self.mark_undo(deferred);
+    }
+
+    fn undo_state(&self) -> UndoState {
+        self.app
+            .as_deref()
+            .map_or_else(UndoState::default, |app| app.undo.state())
+    }
+
+    fn undo_tier(&self, text: &TextUndo, command: Command) -> Tier {
+        match self.app.as_deref() {
+            Some(app) => app.undo.tier(text, command),
+            None => tier(text, command, None, None, 0),
+        }
+    }
+
+    /// A field's new history group: the next stamp. Should one come while
+    /// the hub runs a group, it moves the sequence and the epoch only (the
+    /// hub is out of the box, and its group is sealed).
+    fn field_stamp(&mut self) -> u64 {
+        let app = self.app.get_or_insert_default();
+        let (stamp, deferred) = app.undo.field_stamp();
+        self.mark_undo(deferred);
+        stamp
+    }
+
+    fn set_text_undo(&mut self, node: NodeId, text: TextUndo) {
+        let report = Some((node, text));
+        let app = self.app.get_or_insert_default();
+        if app.undo.text != report {
+            app.undo.text = report;
+            self.mark_undo(false);
+        }
+    }
+
+    /// Seal the open group, then take the hub out to run its newest group
+    /// (`redo`: the group undone last): `None` when it holds none, or runs
+    /// one now.
+    fn take_hub(&mut self, redo: bool) -> Option<Hub> {
+        if self.flags & RUNNING != 0 {
+            return None;
+        }
+        let hub = &mut self.app.as_deref_mut()?.undo.hub;
+        hub.seal();
+        if hub.side(redo).recs.is_empty() {
+            return None;
+        }
+        self.flags = (self.flags | RUNNING | UNDO) & !WARNED;
+        Some(mem::take(hub))
+    }
+
+    /// Put the hub back after its run.
+    fn put_hub(&mut self, hub: Hub, deferred: bool) {
+        self.flags &= !RUNNING;
+        self.mark_undo(deferred);
+        let app = self.app.get_or_insert_default();
+        debug_assert!(
+            app.undo.hub.is_idle(),
+            "a change reached the hub while it ran a group"
+        );
+        app.undo.hub = hub;
+    }
+}
+
+/// The app undo hub, from outside a frame: a handler's, a setup's or a
+/// deadline's change.
+impl Lease<'_> {
+    /// Push the edit that reverses a change the app just applied, onto the
+    /// window's undo hub. Edits pushed during one input (one click, one
+    /// command) form one group, which one Undo reverses; a push outside
+    /// any input (a setup, an ingest's apply) is a group of its own. A push
+    /// merges into the newest edit when [`UndoEdit::merge`] takes it.
+    ///
+    /// Every push drops the hub's redo list and moves the window's epoch,
+    /// which voids a text field's redo list too. While the hub runs an
+    /// edit's undo or redo, a push is ignored ([`GroupId::NONE`]), with one
+    /// warning per run in a debug build: an edit's undo may call the app's
+    /// usual apply function, which pushes.
+    ///
+    /// The window's first push makes its app box (once per window, if no
+    /// title made it); a type's first push makes its queue (once per type
+    /// per window). Then a push allocates nothing once the lists have
+    /// grown, but for a window's ninth edit type, which is boxed.
+    pub fn undo_push<E: UndoEdit>(&mut self, edit: E) -> GroupId {
+        self.phases
+            .marks
+            .commands
+            .undo_push(edit, None, Instant::now())
+    }
+
+    /// [`Self::undo_push`], joining `group` while it is still the window's
+    /// newest change and not undone (a request's edit and its reply's,
+    /// which arrive in different steps); otherwise the edit is a group of
+    /// its own. The group it landed in.
+    pub fn undo_push_into<E: UndoEdit>(&mut self, group: GroupId, edit: E) -> GroupId {
+        self.phases
+            .marks
+            .commands
+            .undo_push(edit, Some(group), Instant::now())
+    }
+
+    /// Name the group the last push landed in ("Split"), while it is still
+    /// the window's newest change: the Edit menu shows "Undo Split".
+    /// Otherwise a group shows its first edit's name
+    /// ([`UndoEdit::name`]). Cut as [`MenuText::new`] cuts.
+    pub fn undo_name(&mut self, name: &str) {
+        self.phases.marks.commands.undo_name(name);
+    }
+
+    /// Drop the hub's undo and redo lists (a full reload of the app's
+    /// data, a sign-out): a new change, which voids a text field's redo
+    /// list too.
+    pub fn undo_clear(&mut self) {
+        self.phases.marks.commands.undo_clear();
+    }
+
+    /// The hub's bounds, over its undo and redo lists together
+    /// ([`UndoLimits::DEFAULT`] until set); the lists are trimmed to them
+    /// at once.
+    pub fn set_undo_limits(&mut self, limits: UndoLimits) {
+        self.phases.marks.commands.set_undo_limits(limits);
+    }
+
+    /// The hub as it stands: what Undo and Redo would do, and the window's
+    /// sequence. While the hub runs an edit's undo or redo, it reads as
+    /// empty.
+    #[must_use]
+    pub fn undo_state(&self) -> UndoState {
+        self.phases.marks.commands.undo_state()
+    }
+
+    /// Which tier answers `command` (Undo or Redo; any other is
+    /// [`Tier::Neither`]): a text field's history as `text` reports it, or
+    /// the hub. The field asks as it takes Undo or Redo, and the window as
+    /// it composes the Edit menu, so the menu's title names what the key
+    /// does.
+    #[must_use]
+    pub fn undo_tier(&self, text: &TextUndo, command: Command) -> Tier {
+        self.phases.marks.commands.undo_tier(text, command)
+    }
+}
+
+/// The app undo hub, from a handler.
+impl EventCx<'_> {
+    /// [`Lease::undo_push`]: the edits one input's handlers push form one
+    /// group.
+    pub fn undo_push<E: UndoEdit>(&mut self, edit: E) -> GroupId {
+        self.lease().undo_push(edit)
+    }
+
+    /// [`Lease::undo_push_into`].
+    pub fn undo_push_into<E: UndoEdit>(&mut self, group: GroupId, edit: E) -> GroupId {
+        self.lease().undo_push_into(group, edit)
+    }
+
+    /// [`Lease::undo_name`].
+    pub fn undo_name(&mut self, name: &str) {
+        self.lease().undo_name(name);
+    }
+
+    /// [`Lease::undo_clear`].
+    pub fn undo_clear(&mut self) {
+        self.lease().undo_clear();
+    }
+
+    /// [`Lease::undo_state`].
+    #[must_use]
+    pub fn undo_state(&mut self) -> UndoState {
+        self.lease().undo_state()
+    }
+
+    /// [`Lease::undo_tier`].
+    #[must_use]
+    pub fn undo_tier(&mut self, text: &TextUndo, command: Command) -> Tier {
+        self.lease().undo_tier(text, command)
+    }
+
+    /// The next stamp of the window's one sequence, for a text field's new
+    /// history group (typing after a caret move, a paste): a new change,
+    /// so it drops the hub's redo list and moves the window's epoch, and
+    /// no push merges into or joins an older group after it.
+    pub fn undo_stamp(&mut self) -> u64 {
+        self.lease().phases.marks.commands.field_stamp()
+    }
+
+    /// Report this node's text history after each change, undo or redo,
+    /// and as it takes the focus: the window composes the Edit menu from
+    /// it while this node has the focus, so a blur needs no report. An
+    /// equal report marks nothing.
+    pub fn set_text_undo(&mut self, text: TextUndo) {
+        let node = self.node();
+        self.lease().phases.marks.commands.set_text_undo(node, text);
+    }
+}
+
+/// The app undo hub, from an ingest's apply: a reply's edit, with no
+/// frame, in a window that is covered or hidden too.
+impl Marks {
+    /// [`Lease::undo_push`]: a push outside any input is a group of its
+    /// own.
+    pub fn undo_push<E: UndoEdit>(&mut self, edit: E) -> GroupId {
+        self.commands.undo_push(edit, None, Instant::now())
+    }
+
+    /// [`Lease::undo_push_into`]: a reply's edit joins its request's group.
+    pub fn undo_push_into<E: UndoEdit>(&mut self, group: GroupId, edit: E) -> GroupId {
+        self.commands.undo_push(edit, Some(group), Instant::now())
+    }
+
+    /// [`Lease::undo_name`].
+    pub fn undo_name(&mut self, name: &str) {
+        self.commands.undo_name(name);
+    }
+
+    /// [`Lease::undo_clear`].
+    pub fn undo_clear(&mut self) {
+        self.commands.undo_clear();
+    }
+
+    /// [`Lease::undo_state`].
+    #[must_use]
+    pub fn undo_state(&self) -> UndoState {
+        self.commands.undo_state()
+    }
+}
+
+impl Phases {
+    /// Run the hub's newest group's undo (`Command::Undo`), or redo the
+    /// group undone last (`Command::Redo`), with the window's lease: the
+    /// key route's fallback when no node handled the command, a held
+    /// chord's repeats included. The open group is sealed first, so a push
+    /// and an Undo in one batch undo that push only. When an edit's target
+    /// is gone ([`Outcome::Gone`]) the group is rolled back, dropped, and
+    /// the window beeps.
+    ///
+    /// Whether the hub had a group to run: when not, the route owes the
+    /// beep (but for a repeat). Any other command runs nothing.
+    pub fn app_undo(&mut self, command: Command) -> bool {
+        let redo = match command {
+            Command::Undo => false,
+            Command::Redo => true,
+            _ => return false,
+        };
+        let Some(mut hub) = self.marks.commands.take_hub(redo) else {
+            return false;
+        };
+        let ran = {
+            let mut lease = self.lease();
+            if redo {
+                hub.redo_group(&mut lease)
+            } else {
+                hub.undo_group(&mut lease)
+            }
+        };
+        self.marks.commands.put_hub(hub, ran.deferred);
+        if ran.gone {
+            self.lease().beep();
+        }
+        true
+    }
+
+    /// Free the edits the hub dropped and deferred (a large redo list a
+    /// push cleared, groups past the limits, [`Lease::undo_clear`]), and
+    /// shrink the lists a burst left far larger than they are: the loop's
+    /// end-of-iteration hand-off, after the frame's present call, so no
+    /// large free runs inside an input's handler. One compare of an inline
+    /// byte when none wait.
+    pub fn free_undo_drops(&mut self) {
+        let bits = &mut self.marks.commands;
+        if bits.flags & (DROPS | RUNNING) != DROPS {
+            return;
+        }
+        bits.flags &= !DROPS;
+        if let Some(app) = bits.app.as_deref_mut() {
+            app.undo.hub.release();
+        }
+    }
+}

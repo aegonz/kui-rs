@@ -56,11 +56,22 @@ serde_json.workspace = true
 kui-text = { workspace = true, features = ["testing", "counters"] }
 # The allocation tests (`tests/allocations.rs`, and the node table's
 # steady-size test `tests/node_table_alloc.rs`) count with KUI's counting
-# allocator.
+# allocator, and so do the undo hub's test (`tests/undo_hub.rs`) and bench
+# rows.
 kui-counters.workspace = true
+# The undo hub's bench rows (`benches/undo.rs`) and their `[alloc-totals]`
+# lines.
+criterion.workspace = true
+kui-perf-schema.workspace = true
 
 # The loom models of the cells and the inbox (`tests/loom_cells.rs`), which
 # only a `RUSTFLAGS="--cfg loom"` build compiles. The version kui-frame's
 # models use, so the lock file gains no package.
 [target.'cfg(loom)'.dev-dependencies]
 loom = { version = "=0.7.2", features = ["checkpoint"] }
+
+# The app undo hub's rows for `cargo perfcheck` (design 1.12 §6): a push
+# of a `Copy` edit, pushes of three types, and one Undo.
+[[bench]]
+name = "undo"
+harness = false
