@@ -87,15 +87,16 @@ by revision. Point both `[dependencies]` and `[patch.crates-io]` at the
 #### By Release Tag
 
 Each KUI release is a git tag, `v` followed by its version, listed on the
-repository's Releases page. The tag is the pin:
+repository's Releases page. Take the newest tag from that page and put it in
+place of `v<version>` in all three lines. The tag is the pin:
 
 ```toml
 [dependencies]
-kui = { git = "https://github.com/aegonz/kui-rs", tag = "v1.0.0-alpha.1" }
+kui = { git = "https://github.com/aegonz/kui-rs", tag = "v<version>" }
 
 [patch.crates-io]
-wgpu-core = { git = "https://github.com/aegonz/kui-rs", tag = "v1.0.0-alpha.1" }
-cosmic-text = { git = "https://github.com/aegonz/kui-rs", tag = "v1.0.0-alpha.1" }
+wgpu-core = { git = "https://github.com/aegonz/kui-rs", tag = "v<version>" }
+cosmic-text = { git = "https://github.com/aegonz/kui-rs", tag = "v<version>" }
 ```
 
 - **No `version` key.** The tag already picks the code. Cargo's version
