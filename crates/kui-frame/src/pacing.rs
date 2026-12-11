@@ -275,19 +275,32 @@
 //!    refresh later; a probe dropped so tested nothing and does not double
 //!    the gap to the next), and its reading does not count toward the
 //!    floor-rise rule (a frame after idle can land deeper than a steady one
-//!    for reasons no queue explains). A rest of more than [`FLOOR_SPAN`]
-//!    keeps the floor read before it, as if read with the first reading
-//!    after it: alone in the span, that reading would be the floor, and a
+//!    for reasons no queue explains). A rest keeps the floor read before
+//!    it, as if read with the first reading after it: a gap of more than
+//!    [`FLOOR_SPAN`] between readings, or, once the path has a lowest floor,
+//!    a lone frame (after idle, and presented more than
+//!    [`IDLE_GAP_PERIODS`] refreshes after the newest), whatever its gap
+//!    (F-775: the span is a strict compare, and a once-a-second frame sits
+//!    on it, 165 of the DELL's refreshes 0.5 ms short of it, 75 of the LG's
+//!    over it). Alone in the span, that reading would be the floor, and a
 //!    burst whose first frame landed a refresh deeper would run a refresh
 //!    late until the first probe, [`PROBE_FIRST_GAP`] later. Judged against
 //!    the kept floor, it skips, and the burst drains. The floor is kept
-//!    across every such rest, so while frames stay more than [`FLOOR_SPAN`]
-//!    apart it is the lowest reading since the last burst; a burst's own
-//!    readings replace it within [`FLOOR_SPAN`], and a path that went
-//!    deeper becomes the floor by the floor-rise rule (four skipped
-//!    targets, with the check's). A skip is counted from the next target
-//!    after the newest started frame's, so the refreshes a frame's own
-//!    target already leaves empty count as skipped, on the plain and
+//!    across every such rest, so while frames come alone it is the lowest
+//!    reading since the last burst; a burst's own readings replace it within
+//!    [`FLOOR_SPAN`], and a path that went deeper becomes the floor by the
+//!    floor-rise rule (four skipped targets, with the check's). So a lone
+//!    frame that lands deeper than the kept floor (the DELL's first frame
+//!    after a rest often does) is stamped, and a present deadline aimed, by
+//!    the kept floor: it reaches the glass a refresh after its stamp, never
+//!    before. A lone frame lowers the floor no further than the path's
+//!    lowest (F-781): alone, it says nothing of the path's depth, and the
+//!    DELL lands a frame after an empty target a refresh shallower now and
+//!    then; a path that did come back shallower is read by the next burst.
+//!    A stream of frames after idle (24 or 30 a second on the DELL) is no
+//!    rest: the floor follows its readings. A skip is counted from the next
+//!    target after the newest started frame's, so the refreshes a frame's
+//!    own target already leaves empty count as skipped, on the plain and
 //!    present-deadline paths (F-508); a frame moved on its acquire (rule 7)
 //!    takes the skip whole, from its own target. And a rise check whose
 //!    call at the ceiling, no longer on time, would move its frame past the
@@ -487,8 +500,9 @@ pub const UNREAD_SLOTS: usize = 8;
 /// slot.
 const PATH_BASES: usize = 4;
 
-/// The span of readings the floor is taken over. A longer rest keeps the
-/// floor read before it (rule 4 in the module docs).
+/// The span of readings the floor is taken over. A longer gap between
+/// readings, or a lone frame's reading, keeps the floor read before it
+/// (rule 4 in the module docs).
 pub const FLOOR_SPAN: Duration = Duration::from_secs(1);
 
 /// Readings the floor can look back over (1 s at up to 256 Hz; 255 Hz
@@ -1306,10 +1320,18 @@ impl FloorWindow {
     /// readings stay that far apart, the floor is the lowest since the last
     /// burst (rule 4).
     fn push(&mut self, at: u64, late: i64) {
-        if self.len > 0
-            && self.newest().saturating_add(FLOOR_SPAN_NS) < at
-            && let Some(floor) = self.floor()
-        {
+        if self.len > 0 && self.newest().saturating_add(FLOOR_SPAN_NS) < at {
+            return self.rest(at, late);
+        }
+        self.put(at, late);
+        self.floor = self.read();
+    }
+
+    /// A reading `late` at `at` after a rest: the floor is kept, as read at
+    /// `at`. [`Self::push`] takes it for a gap of more than [`FLOOR_SPAN`];
+    /// a lone frame's reading, whatever its gap (F-775).
+    fn rest(&mut self, at: u64, late: i64) {
+        if let Some(floor) = self.floor() {
             self.put(at, floor);
         }
         self.put(at, late);
@@ -3233,17 +3255,19 @@ impl Pacer {
         let queued =
             self.skip_due > 0 || self.judge_from.is_some_and(|from| frame.target_ns < from);
         // A shallower landing waiting for its confirmation is not read yet:
-        // not by the floor, nor by the reserve. With no run open and the
-        // reading not below the path's lowest, the guard has nothing to do:
-        // the steady reading goes straight to the floor window, and the
-        // guard's run stays out of line.
+        // not by the floor, nor by the reserve. With no run open, the frame
+        // not after idle and the reading not below the path's lowest, the
+        // guard has nothing to do: the steady reading goes straight to the
+        // floor window, and the guard's run and a lone frame's rest stay out
+        // of line.
         let held = if self.shallow.is_none()
-            && (frame.after_idle || self.base.is_none_or(|base| late >= base))
+            && !frame.after_idle
+            && self.base.is_none_or(|base| late >= base)
         {
             self.window.push(presented, late);
             false
         } else {
-            self.shallow_reading(&frame, presented, late, queued)
+            self.shallow_reading(&frame, presented, previous, late, queued)
         };
         let read = self.window.floor();
         let floor = read.unwrap_or(late);
@@ -3329,18 +3353,43 @@ impl Pacer {
     }
 
     /// [`Self::shallow_guard`] for a reading `late` of `frame`, presented at
-    /// `presented`, with a run open or the reading below the path's lowest:
-    /// the level it reads goes to the floor window. Whether the reading is
-    /// held. Out of line: the steady reading never comes here.
+    /// `presented` (the newest presented time before it `previous`), with a
+    /// run open, the reading below the path's lowest or the frame after
+    /// idle: the level it reads goes to the floor window. A lone frame (after
+    /// idle and presented more than [`IDLE_GAP_PERIODS`] refreshes after the
+    /// newest, as the reserve counts a pause; it ends any run), once the path
+    /// has a lowest floor, is a rest there, whatever its gap (F-775), and
+    /// lowers the floor no further than the lowest (F-781). Whether the
+    /// reading is held. Out of line: the steady reading never comes here.
     #[cold]
     #[inline(never)]
-    fn shallow_reading(&mut self, frame: &Unread, presented: u64, late: i64, queued: bool) -> bool {
-        match self.shallow_guard(frame, late, queued) {
-            Some(level) => {
+    fn shallow_reading(
+        &mut self,
+        frame: &Unread,
+        presented: u64,
+        previous: Option<u64>,
+        late: i64,
+        queued: bool,
+    ) -> bool {
+        // A stream of frames after idle (24 or 30 a second on the DELL) is
+        // no rest: the floor follows its readings, which the reserve reads.
+        // Nor before a lowest: the floor read before is no burst's.
+        let lone = frame.after_idle
+            && previous.is_some_and(|previous| {
+                presented.saturating_sub(previous)
+                    > IDLE_GAP_PERIODS.saturating_mul(self.grid.period_ns())
+            });
+        let lowest = self.base.filter(|_| lone);
+        match (self.shallow_guard(frame, late, queued), lowest) {
+            (Some(level), Some(lowest)) => {
+                self.window.rest(presented, level.max(lowest));
+                false
+            }
+            (Some(level), None) => {
                 self.window.push(presented, level);
                 false
             }
-            None => true,
+            (None, _) => true,
         }
     }
 
@@ -3351,9 +3400,14 @@ impl Pacer {
     /// and so does each reading below it after that one; the
     /// [`FLOOR_DROP_READINGS`]th in a row lowers the floor to the highest of
     /// them. A reading at the lowest floor or above, or a frame after idle,
-    /// ends the run: a landing of the display's, not the path's. A run a
-    /// recheck's drain opened, so ended, leaves the recheck inconclusive: a
-    /// miss inside the run reads as a lone early landing does.
+    /// ends the run: a landing of the display's, not the path's (a lone
+    /// frame's reading lowers the floor no further than the lowest, F-781).
+    /// A run a recheck's drain opened, so ended, leaves the recheck
+    /// inconclusive: a miss inside the run reads as a lone early landing
+    /// does. A stream slower than the display (its frames at most
+    /// [`IDLE_GAP_PERIODS`] refreshes apart, after idle or not) opens no
+    /// run: a landing below the lowest there lowers the floor at once, as a
+    /// steady reading does (F-781's limit).
     fn shallow_guard(&mut self, frame: &Unread, late: i64, queued: bool) -> Option<i64> {
         let below = self.base.is_some_and(|base| late < base) && !frame.after_idle;
         if let Some((level, run)) = self.shallow {
@@ -5898,9 +5952,11 @@ mod tests {
     }
 
     /// Frames 250 ms apart on the DELL, each landing a refresh deeper
-    /// than a steady frame: each reading above the floor sets a skip, and
-    /// once the floor is the idle frames' own, probes come due. None is
-    /// applied: every frame aims at the first refresh it can make.
+    /// than a steady frame: each reading above the floor sets a skip. Each
+    /// is a rest for the floor (F-775), so the floor stays the burst's and
+    /// no probe comes due (before F-775 the idle frames' own floor took
+    /// over once the burst's readings aged out, and probes came due). None
+    /// is applied: every frame aims at the first refresh it can make.
     #[test]
     fn a_skip_set_before_an_idle_gap_is_not_applied_after_it() {
         let mut sim = dell(600 * US);
@@ -5918,7 +5974,8 @@ mod tests {
         }
         let counts = sim.pacer.counts();
         assert!(counts.late_readings > before.late_readings);
-        assert!(counts.probes > before.probes, "the idle floor is probed");
+        assert_eq!(counts.probes, before.probes, "the burst's floor is kept");
+        assert_eq!(sim.pacer.floor(), Some(1));
         let due = counts.skipped_targets - before.skipped_targets + counts.probes - before.probes;
         assert_eq!(counts.dropped_after_idle, due, "every one dropped");
         // A steady frame after the idle frames still drains a queue.
@@ -6056,6 +6113,192 @@ mod tests {
             assert_eq!(after.floor_rises, counts.floor_rises + 1, "{case}");
             assert_eq!(sim.pacer.floor(), Some(2), "{case}");
         }
+    }
+
+    /// F-775: a once-a-second frame (a clock's seconds) is a rest for the
+    /// floor, on every display. 165 of the DELL's refreshes are 0.5 ms short
+    /// of [`FLOOR_SPAN`], the panel's 120 are 40 ns short, the LG's 75 over:
+    /// by the span's compare alone the DELL and the panel lost the burst's
+    /// floor to the lone frames within seconds, and the LG kept it. Each
+    /// frame is after idle, so each keeps it: lone frames on a path a
+    /// refresh deeper change neither the floor nor the reserve's phase, and
+    /// every skip they set is dropped.
+    #[test]
+    fn a_floor_kept_over_once_a_second_frames_holds_on_every_display() {
+        for display in [DELL, PANEL, LG] {
+            let mut sim = Sim::new(display, 1, 250 * US as i64, 600 * US);
+            sim.run(400);
+            sim.deliver(sim.now + 100 * MS);
+            sim.deadline += display.period_ns;
+            let before = sim.pacer.counts();
+            let first = sim.now + 1_000 * MS;
+            for second in 0..20 {
+                let asked = first + second * 1_000 * MS;
+                sim.after_idle(asked - sim.now);
+            }
+            sim.deliver(sim.now + 100 * MS);
+            let counts = sim.pacer.counts();
+            let case = format!("display {}: {counts:?}", display.id);
+            assert_eq!(sim.pacer.floor(), Some(1), "{case}");
+            assert_eq!(counts.floor_changes, before.floor_changes, "{case}");
+            assert_eq!(counts.floor_rises, before.floor_rises, "{case}");
+            assert_eq!(counts.skips - before.skips, 20, "{case}");
+            assert_eq!(
+                counts.dropped_after_idle - before.dropped_after_idle,
+                19,
+                "{case}"
+            );
+            // The positive control: each landed a refresh deeper.
+            assert_eq!(sim.last_late(20), [2; 20], "{case}");
+        }
+    }
+
+    /// F-781: a frame after idle that lands below the path's lowest floor
+    /// does not lower the floor: alone it says nothing of the path's depth
+    /// (the DELL lands a frame after an empty target a refresh shallower now
+    /// and then). The positive control: each landed a refresh shallower.
+    #[test]
+    fn a_frame_after_idle_below_the_lowest_keeps_the_floor() {
+        let mut sim = dell_path();
+        while sim.now < BASE + 2_000 * MS {
+            sim.run(1);
+        }
+        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(2), Some(2)));
+        sim.shallow = Some((1_000, 0));
+        let before = sim.pacer.counts();
+        for _ in 0..5 {
+            sim.after_idle(300 * MS);
+        }
+        sim.deliver(sim.now + 100 * MS);
+        let counts = sim.pacer.counts();
+        let shallower = sim.last_late(5).iter().filter(|&&late| late == 1).count();
+        assert!(shallower >= 2, "{:?} {counts:?}", sim.last_late(5));
+        assert_eq!(sim.pacer.floor(), Some(2), "{counts:?}");
+        assert_eq!(counts.floor_changes, before.floor_changes, "{counts:?}");
+    }
+
+    /// F-775's reach: a stream of frames after idle but closer than
+    /// [`IDLE_GAP_PERIODS`] refreshes (30 a second on the DELL) is no rest.
+    /// On a path a refresh deeper the floor follows its readings once the
+    /// burst's age out, as the reserve, which reads them, does.
+    #[test]
+    fn a_stream_after_idle_is_no_rest_for_the_floor() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        assert_eq!(sim.pacer.floor(), Some(1));
+        sim.deliver(sim.now + 100 * MS);
+        sim.deadline += t;
+        let from = sim.starts.len();
+        for _ in 0..60 {
+            sim.after_idle(5 * t);
+        }
+        let gaps = sim.target_gaps(from);
+        let edge = u64::from(DELL.drawables()) + 1;
+        assert!(
+            gaps.iter()
+                .all(|&gap| gap > edge && gap <= IDLE_GAP_PERIODS),
+            "{gaps:?}"
+        );
+        assert_eq!(sim.last_late(30), [2; 30]);
+        assert_eq!(sim.pacer.floor(), Some(2));
+    }
+
+    /// F-775 and F-781 need a lowest floor: before the path has one (a
+    /// display's first readings), a lone frame's reading goes to the floor
+    /// as before. One that landed a refresh shallower ages out of
+    /// [`FLOOR_SPAN`]; kept by a rest, it would be the floor for good.
+    #[test]
+    fn a_lone_frame_before_a_lowest_is_no_rest() {
+        let mut sim = dell_path();
+        while sim.now < BASE + 2_000 * MS {
+            sim.run(1);
+        }
+        let mut frame = sim
+            .pacer
+            .unread
+            .iter()
+            .flatten()
+            .copied()
+            .next()
+            .expect("a frame in flight");
+        frame.after_idle = true;
+        sim.pacer.base = None;
+        sim.pacer.shallow = None;
+        let first = sim.pacer.window.newest() + 1_000 * MS;
+        sim.pacer.window.clear();
+        sim.pacer.window.push(first, 1);
+        let mut previous = first;
+        for (second, late, floor) in [(1, 0, 0), (2, 1, 0), (3, 1, 1)] {
+            let presented = first + second * 900 * MS;
+            sim.pacer
+                .shallow_reading(&frame, presented, Some(previous), late, false);
+            assert_eq!(sim.pacer.window.floor(), Some(floor), "at {second}");
+            previous = presented;
+        }
+    }
+
+    /// F-781 with a guard run open: a lone frame below the lowest ends the
+    /// run, as a frame after idle does, and its reading goes to the floor
+    /// at the lowest, not its own level.
+    #[test]
+    fn a_lone_frame_ending_a_run_reads_at_the_lowest() {
+        let t = DELL.period_ns;
+        let mut sim = dell_path();
+        while sim.now < BASE + 2_000 * MS {
+            sim.run(1);
+        }
+        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(2), Some(2)));
+        let mut frame = sim
+            .pacer
+            .unread
+            .iter()
+            .flatten()
+            .copied()
+            .next()
+            .expect("a frame in flight");
+        frame.after_idle = true;
+        sim.pacer.shallow = Some((1, 1));
+        let previous = sim.pacer.window.newest();
+        let presented = previous + (IDLE_GAP_PERIODS + 1) * t;
+        let held = sim
+            .pacer
+            .shallow_reading(&frame, presented, Some(previous), 1, false);
+        assert!(!held);
+        assert_eq!(sim.pacer.shallow, None, "the run ends");
+        assert_eq!(sim.pacer.window.floor(), Some(2));
+    }
+
+    /// F-781's limit: a stream slower than the display but not after idle
+    /// (every third refresh of the DELL) is not guarded. Each of its
+    /// frames comes after an empty target, and one that lands below the
+    /// path's lowest lowers the floor at once, as a steady reading does;
+    /// only a run opened after a skip or probe waits for the readings after
+    /// it.
+    #[test]
+    fn a_shallower_landing_in_a_slow_stream_lowers_the_floor() {
+        let t = DELL.period_ns;
+        let mut sim = dell_path();
+        while sim.now < BASE + 2_000 * MS {
+            sim.run(1);
+        }
+        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(2), Some(2)));
+        let from = sim.starts.len();
+        for _ in 0..10 {
+            sim.after_idle(2 * t);
+        }
+        assert!(
+            sim.target_gaps(from).iter().all(|&gap| gap == 3),
+            "{:?}",
+            sim.target_gaps(from)
+        );
+        assert_eq!(sim.pacer.floor(), Some(2));
+        sim.shallow = Some((1_000, 0));
+        sim.after_idle(2 * t);
+        sim.after_idle(2 * t);
+        sim.deliver(sim.now + 2 * t);
+        assert!(sim.last_late(2).contains(&1), "{:?}", sim.last_late(4));
+        assert_eq!(sim.pacer.floor(), Some(1));
     }
 
     /// The rest-then-move scene on 3 drawables, as the 2026-11-20 window's
