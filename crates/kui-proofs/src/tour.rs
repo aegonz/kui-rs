@@ -5,8 +5,10 @@
 //!   refresh as the pacer reads it (kui-frame's [`ScreenRates`]: the native
 //!   rate, and whether that rate varies), whether the window is full
 //!   screen, whether it is part off its screen (under [`ON_SCREEN_SHARE`]
-//!   of it on the screen's frame), and whether any of it is visible
-//!   (`NSWindow.occlusionState`).
+//!   of it on the screen's frame), whether any of it is visible
+//!   (`NSWindow.occlusionState`), and (F-759 (5)) whether it is on the
+//!   active Space (`NSWindow.isOnActiveSpace`) and the app is active
+//!   (`NSApp.isActive`).
 //!   The readout prints the state on each line ([`field`]), with the times
 //!   it changed in that second, so a window check's arms segment
 //!   themselves.
@@ -18,11 +20,20 @@
 //!   their refresh only, never by a system id: home is the display whose
 //!   rate varies (the pacer's adaptive kind), the fastest of them if
 //!   several, else the fastest display; the others follow, fastest first.
-//!   Each arm holds [`HOLD`] from the moment the window is where the arm
-//!   puts it; full screen [`FULL_HOLD`], the arm after it
-//!   [`AFTER_FULL_HOLD`], the part-off arm [`PART_OFF_HOLD`]. An arm the
-//!   window does not reach in [`SEEK_TIMEOUT`] is skipped. The tour prints
-//!   a line at each step, on the readout's clock.
+//!   The tour's start and each move also activate the app and order the
+//!   window front (F-759 (5)). Each arm holds [`HOLD`] from the moment the
+//!   window is where the arm puts it and visible; full screen
+//!   [`FULL_HOLD`], the arm after it [`AFTER_FULL_HOLD`], the part-off arm
+//!   [`PART_OFF_HOLD`]. A window in the arm's place but occluded is noted
+//!   `occluded at arrival` and is not there yet: [`SETTLE`] later it is
+//!   brought front once more, and its hold starts when it is visible (the
+//!   note alone does not void the arm; a `skipped` after it does). Before the
+//!   full-screen entry the tour waits on the readout's clock until the
+//!   entry's event ([`ENTRY_EVENT`] after it) lands [`ENTRY_MARGIN`] (plus
+//!   [`ENTRY_PAD`] to spare) or more from [`ENTRY_AVOID`] modulo
+//!   [`ENTRY_AVOID_PERIOD`] ([`entry_wait`], F-759 (6)). An arm the window does not reach in
+//!   [`SEEK_TIMEOUT`] (counted from the end of that wait) is skipped. The
+//!   tour prints a line at each step, on the readout's clock.
 //!
 //! Costs: one main-thread operation every [`WATCH_EVERY`] (a few reads of
 //! the window and the screen list), and with `--tour` one every
@@ -42,6 +53,26 @@ pub const HOLD: Duration = Duration::from_secs(20);
 /// The full-screen arm's hold: long enough to see an event some 16 s after
 /// the entry (F-691 c) and the floor settle after it (F-709).
 pub const FULL_HOLD: Duration = Duration::from_secs(40);
+/// When the full-screen event falls after the entry (F-691 c): run 2's first
+/// floor change came 15.84-16.12 s after the `entering full screen` note in
+/// all six runs.
+pub const ENTRY_EVENT: Duration = Duration::from_secs(16);
+/// The readout-clock phase the entry's event is kept away from (F-759 (6)).
+/// Runs 2 and 3 entered at about 81 s, so the event fell near 97 s, 37 s
+/// modulo 60, where a 60 s period of the gallery's clock would put an event
+/// too: kept apart, the next run tells the two apart.
+pub const ENTRY_AVOID: Duration = Duration::from_secs(37);
+/// The period [`ENTRY_AVOID`] repeats with.
+pub const ENTRY_AVOID_PERIOD: Duration = Duration::from_mins(1);
+/// The least distance, either side, between the entry's event and
+/// [`ENTRY_AVOID`] (modulo [`ENTRY_AVOID_PERIOD`]): the 2026-12-10 ruling's
+/// bar (Q8).
+pub const ENTRY_MARGIN: Duration = Duration::from_secs(10);
+/// The spare the tour keeps beyond [`ENTRY_MARGIN`], on both sides of the
+/// band (Fable's K2 finding 5): the event came 15.84-16.12 s after the
+/// entry's note, and the toggle runs a main-thread turn after it, so the
+/// bar holds for the measured event, not only the nominal one.
+pub const ENTRY_PAD: Duration = Duration::from_millis(500);
 /// The hold of the arm after full screen, windowed on the home display: long
 /// enough for the pacer's floor probes to show (F-708, F-709).
 pub const AFTER_FULL_HOLD: Duration = Duration::from_secs(35);
@@ -120,6 +151,11 @@ pub struct WindowState {
     pub part_off: bool,
     /// Whether any of it is visible (`NSWindowOcclusionState::Visible`).
     pub visible: bool,
+    /// Whether it is on the active Space (`NSWindow.isOnActiveSpace`,
+    /// F-759 (5)).
+    pub on_active_space: bool,
+    /// Whether the app is active (`NSApp.isActive`, F-759 (5)).
+    pub app_active: bool,
 }
 
 /// [`WindowState::pack`]'s bits: a read state has `KNOWN`, so 0 is "not
@@ -130,8 +166,14 @@ const FULL_SCREEN: u64 = 1 << 2;
 const VISIBLE: u64 = 1 << 3;
 const ADAPTIVE: u64 = 1 << 4;
 const PART_OFF: u64 = 1 << 5;
+const ON_ACTIVE_SPACE: u64 = 1 << 6;
+const APP_ACTIVE: u64 = 1 << 7;
 const INDEX_SHIFT: u32 = 8;
 const HZ_SHIFT: u32 = 16;
+/// The bits [`Watch::changes`] counts: the state before F-759 (5) (screen,
+/// mode, visibility), so the readout's `changed N` keeps its meaning; the
+/// Space and app reads print beside it but are not changes of it.
+const CHANGES: u64 = !(ON_ACTIVE_SPACE | APP_ACTIVE);
 
 impl WindowState {
     /// One word for an atomic, never 0.
@@ -152,6 +194,12 @@ impl WindowState {
         }
         if self.visible {
             word |= VISIBLE;
+        }
+        if self.on_active_space {
+            word |= ON_ACTIVE_SPACE;
+        }
+        if self.app_active {
+            word |= APP_ACTIVE;
         }
         word
     }
@@ -175,6 +223,8 @@ impl WindowState {
             full_screen: word & FULL_SCREEN != 0,
             part_off: word & PART_OFF != 0,
             visible: word & VISIBLE != 0,
+            on_active_space: word & ON_ACTIVE_SPACE != 0,
+            app_active: word & APP_ACTIVE != 0,
         })
     }
 }
@@ -221,11 +271,12 @@ pub struct Watch {
 
 impl Watch {
     /// Keep `state`, counting a change when a state was read before and
-    /// this one differs. One writer (the main thread).
+    /// this one differs in its screen, mode or visibility (not in its Space
+    /// or app reads). One writer (the main thread).
     pub fn note(&self, state: WindowState) {
         let word = state.pack();
         let before = self.state.swap(word, Ordering::AcqRel);
-        if before != 0 && before != word {
+        if before != 0 && (before ^ word) & CHANGES != 0 {
             self.changes.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -253,12 +304,52 @@ impl Watch {
 
 /// The readout's window field, appended to a line:
 /// ` | window 120 Hz adaptive windowed visible changed 0`, then
-/// ` | tour B hold` in a tour. The mode is `windowed`, `full-screen` or
-/// `part-off` (windowed, part off its screen). `changed` is the times the
-/// state changed since the line before. Before the first read the state
-/// reads `?`; off every screen (or on one whose refresh is unknown),
+/// ` | tour B hold` in a tour, then (F-759 (5), last, so the fields before
+/// it keep their places) ` | space active app active`. The mode is
+/// `windowed`, `full-screen` or `part-off` (windowed, part off its screen).
+/// `changed` is the times the state changed since the line before (its
+/// screen, mode or visibility, [`Watch::note`]). `space` is `active` when
+/// the window is on the active Space, else `inactive`; `app`, `active` when
+/// the app is. Before the first read the state reads `?` (and `space ? app
+/// ?`); off every screen (or on one whose refresh is unknown),
 /// `no display`.
 pub fn field(out: &mut String, state: Option<WindowState>, changed: u64, tour: Option<TourStatus>) {
+    window_text(out, state);
+    let _ = write!(out, " changed {changed}");
+    match tour {
+        Some(TourStatus::Seek(label)) => {
+            let _ = write!(out, " | tour {label} seek");
+        }
+        Some(TourStatus::Hold(label)) => {
+            let _ = write!(out, " | tour {label} hold");
+        }
+        Some(TourStatus::Done) => out.push_str(" | tour done"),
+        None => {}
+    }
+    out.push_str(" | ");
+    activity_text(out, state);
+}
+
+/// `space active app active` (F-759 (5)), `?` for each before the first
+/// read.
+fn activity_text(out: &mut String, state: Option<WindowState>) {
+    let word = |on: bool| if on { "active" } else { "inactive" };
+    match state {
+        Some(state) => {
+            let _ = write!(
+                out,
+                "space {} app {}",
+                word(state.on_active_space),
+                word(state.app_active)
+            );
+        }
+        None => out.push_str("space ? app ?"),
+    }
+}
+
+/// ` | window 120 Hz adaptive windowed visible`: the window field up to its
+/// `changed`.
+fn window_text(out: &mut String, state: Option<WindowState>) {
     out.push_str(" | window ");
     match state {
         None => out.push('?'),
@@ -283,17 +374,6 @@ pub fn field(out: &mut String, state: Option<WindowState>, changed: u64, tour: O
                 " occluded"
             });
         }
-    }
-    let _ = write!(out, " changed {changed}");
-    match tour {
-        Some(TourStatus::Seek(label)) => {
-            let _ = write!(out, " | tour {label} seek");
-        }
-        Some(TourStatus::Hold(label)) => {
-            let _ = write!(out, " | tour {label} hold");
-        }
-        Some(TourStatus::Done) => out.push_str(" | tour done"),
-        None => {}
     }
 }
 
@@ -494,6 +574,10 @@ pub enum Command {
     EnterFullScreen,
     /// Toggle out of full screen, if it is full screen.
     LeaveFullScreen,
+    /// Activate the app and order the window front, with no move (F-759
+    /// (5)): once at the tour's start, and for an occluded full-screen
+    /// arrival.
+    Front,
     /// Close the window: the gallery prints its summary and exits.
     Close,
 }
@@ -507,14 +591,38 @@ pub struct Step {
     pub note: Option<String>,
 }
 
+/// An arm's seek: moving the window into the arm's place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Seeking {
+    /// When the arm began, or the last look that held the full-screen entry
+    /// ([`entry_wait`]): [`SEEK_TIMEOUT`] counts from it.
+    since: Duration,
+    /// The last command sent, and when.
+    sent: Option<(Command, Duration)>,
+    /// When the window was noted `occluded at arrival` on this arm.
+    occluded: Option<Duration>,
+    /// Whether the occluded window was brought front again ([`refront`]).
+    refronted: bool,
+    /// Whether the entry's wait was noted on this arm.
+    held: bool,
+}
+
+impl Seeking {
+    const fn new(since: Duration) -> Self {
+        Self {
+            since,
+            sent: None,
+            occluded: None,
+            refronted: false,
+            held: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// Moving into the arm's place since `since`; `sent` is the last
-    /// command and when.
-    Seek {
-        since: Duration,
-        sent: Option<(Command, Duration)>,
-    },
+    /// Moving into the arm's place.
+    Seek(Seeking),
     /// Holding until `until`; `left` once the window was seen elsewhere.
     Hold { until: Duration, left: bool },
     /// Past the last arm: the close is owed.
@@ -529,11 +637,31 @@ pub struct Tour {
     arms: Vec<Arm>,
     at: usize,
     phase: Phase,
+    /// Whether the start's [`Command::Front`] was sent.
+    fronted: bool,
 }
 
 /// Whether `seen` is `arm`'s place (a part-off window on any edge).
 fn reached(arm: &Arm, seen: Option<WindowState>) -> bool {
     need(arm, seen).is_none() && seen.is_some()
+}
+
+/// Whether the window has arrived at `arm`: in its place and visible
+/// (F-759 (5)). A window in its place but occluded has not.
+fn arrived(arm: &Arm, seen: Option<WindowState>) -> bool {
+    reached(arm, seen) && seen.is_some_and(|state| state.visible)
+}
+
+/// The command that brings a window occluded in `arm`'s place to the front
+/// again (F-759 (5)): the arm's move, to the frame it already has, so only
+/// the move's activation and ordering front act; for the full-screen arm a
+/// bare [`Command::Front`], never a toggle.
+const fn refront(arm: &Arm) -> Command {
+    match arm.mode {
+        Mode::Windowed => Command::Move(arm.screen),
+        Mode::PartOff(edge) => Command::PartOff(arm.screen, edge),
+        Mode::FullScreen => Command::Front,
+    }
 }
 
 /// The command that brings the window from `seen` towards `arm`'s place:
@@ -562,12 +690,14 @@ impl Tour {
         let phase = if arms.is_empty() {
             Phase::Closing
         } else {
-            Phase::Seek {
-                since: now,
-                sent: None,
-            }
+            Phase::Seek(Seeking::new(now))
         };
-        Self { arms, at: 0, phase }
+        Self {
+            arms,
+            at: 0,
+            phase,
+            fronted: false,
+        }
     }
 
     /// Whether the window was told to close.
@@ -579,7 +709,7 @@ impl Tour {
     pub fn status(&self) -> TourStatus {
         let label = self.arms.get(self.at).map_or('?', |arm| arm.label);
         match self.phase {
-            Phase::Seek { .. } => TourStatus::Seek(label),
+            Phase::Seek(_) => TourStatus::Seek(label),
             Phase::Hold { .. } => TourStatus::Hold(label),
             Phase::Closing | Phase::Done => TourStatus::Done,
         }
@@ -589,17 +719,26 @@ impl Tour {
     fn advance(&mut self, now: Duration) {
         self.at += 1;
         self.phase = if self.at < self.arms.len() {
-            Phase::Seek {
-                since: now,
-                sent: None,
-            }
+            Phase::Seek(Seeking::new(now))
         } else {
             Phase::Closing
         };
     }
 
-    /// Look at the window as the watch last read it (`seen`) at `now`.
+    /// Look at the window as the watch last read it (`seen`) at `now`. The
+    /// first look of a tour with arms brings the app and the window to the
+    /// front ([`Command::Front`]), so an arm reached with no move holds in
+    /// the same app state as one after a move.
     pub fn poll(&mut self, now: Duration, seen: Option<WindowState>) -> Step {
+        if !self.fronted {
+            self.fronted = true;
+            if matches!(self.phase, Phase::Seek(_)) {
+                return Step {
+                    command: Some(Command::Front),
+                    note: Some(format!("tour: {}", doing(Command::Front, None))),
+                };
+            }
+        }
         match self.phase {
             Phase::Done => Step::default(),
             Phase::Closing => {
@@ -628,77 +767,171 @@ impl Tour {
                 }
                 Step::default()
             }
-            Phase::Seek { since, sent } => {
-                let arm = self.arms[self.at];
-                if reached(&arm, seen) {
-                    self.phase = Phase::Hold {
-                        until: now + arm.hold,
-                        left: false,
-                    };
-                    return Step {
-                        command: None,
-                        note: Some(format!(
-                            "tour {}: on the {} display, {}; holding {} s",
+            Phase::Seek(seeking) => self.seek(now, seen, seeking),
+        }
+    }
+
+    /// [`Tour::poll`] while the window moves into the arm's place: the hold
+    /// starts once it is there and visible ([`arrived`]); an occluded
+    /// arrival is noted once and, [`SETTLE`] later, brought front once
+    /// more ([`refront`]); the full-screen entry waits for [`entry_wait`];
+    /// an arm not reached in [`SEEK_TIMEOUT`] is skipped.
+    fn seek(&mut self, now: Duration, seen: Option<WindowState>, mut seeking: Seeking) -> Step {
+        let arm = self.arms[self.at];
+        if arrived(&arm, seen) {
+            self.phase = Phase::Hold {
+                until: now + arm.hold,
+                left: false,
+            };
+            return note(format!(
+                "tour {}: on the {} display, {}; holding {} s",
+                arm.label,
+                arm.display,
+                arm.mode,
+                arm.hold.as_secs()
+            ));
+        }
+        if now.saturating_sub(seeking.since) >= SEEK_TIMEOUT {
+            let text = format!(
+                "tour {}: not reached in {} s ({}); skipped",
+                arm.label,
+                SEEK_TIMEOUT.as_secs(),
+                seen_text(seen)
+            );
+            self.advance(now);
+            return note(text);
+        }
+        if reached(&arm, seen) {
+            // In its place but occluded (F-759 (5)): not there yet.
+            let Some(noted) = seeking.occluded else {
+                seeking.occluded = Some(now);
+                self.phase = Phase::Seek(seeking);
+                let mut text = format!(
+                    "tour {}: occluded at arrival ({}, ",
+                    arm.label,
+                    seen_text(seen)
+                );
+                activity_text(&mut text, seen);
+                text.push_str("); the hold starts when it is visible");
+                return note(text);
+            };
+            // Once per arm, SETTLE after the note; the timeout still counts
+            // from the arm's start.
+            if seeking.refronted || now.saturating_sub(noted) < SETTLE {
+                return Step::default();
+            }
+            seeking.refronted = true;
+            self.phase = Phase::Seek(seeking);
+            let command = refront(&arm);
+            return Step {
+                command: Some(command),
+                note: Some(format!(
+                    "tour {}: still occluded; {} again",
+                    arm.label,
+                    doing(command, Some(&arm))
+                )),
+            };
+        }
+        let Some(command) = need(&arm, seen) else {
+            return Step::default();
+        };
+        // F-759 (6): the entry waits on the readout's clock, until it is
+        // sent; the seek's timeout counts from the end of the wait.
+        let entry_sent = matches!(seeking.sent, Some((Command::EnterFullScreen, _)));
+        if command == Command::EnterFullScreen && !entry_sent {
+            let wait = entry_wait(now);
+            if !wait.is_zero() {
+                let first = !seeking.held;
+                seeking.held = true;
+                seeking.since = now;
+                self.phase = Phase::Seek(seeking);
+                return Step {
+                    command: None,
+                    note: first.then(|| {
+                        format!(
+                            "tour {}: holding the entry {:.1} s on the readout's clock, so \
+                             entry + {} s lands {} s or more from {} s mod {}, with {:.1} s \
+                             to spare",
                             arm.label,
-                            arm.display,
-                            arm.mode,
-                            arm.hold.as_secs()
-                        )),
-                    };
-                }
-                if now.saturating_sub(since) >= SEEK_TIMEOUT {
-                    let note = format!(
-                        "tour {}: not reached in {} s ({}); skipped",
-                        arm.label,
-                        SEEK_TIMEOUT.as_secs(),
-                        seen_text(seen)
-                    );
-                    self.advance(now);
-                    return Step {
-                        command: None,
-                        note: Some(note),
-                    };
-                }
-                let Some(command) = need(&arm, seen) else {
-                    return Step::default();
+                            wait.as_secs_f64(),
+                            ENTRY_EVENT.as_secs(),
+                            ENTRY_MARGIN.as_secs(),
+                            ENTRY_AVOID.as_secs(),
+                            ENTRY_AVOID_PERIOD.as_secs(),
+                            ENTRY_PAD.as_secs_f64()
+                        )
+                    }),
                 };
-                let send = sent.is_none_or(|(last, at)| {
-                    now.saturating_sub(at) >= SETTLE
-                        && (last != command
-                            || matches!(command, Command::Move(_) | Command::PartOff(..)))
-                });
-                if !send {
-                    return Step::default();
-                }
-                self.phase = Phase::Seek {
-                    since,
-                    sent: Some((command, now)),
-                };
-                let what = match command {
-                    Command::Move(_) => format!("moving the window to the {} display", arm.display),
-                    Command::PartOff(_, edge) => format!(
-                        "putting the window half off the {edge} edge of the {} display",
-                        arm.display
-                    ),
-                    Command::EnterFullScreen => "entering full screen".to_owned(),
-                    Command::LeaveFullScreen => "leaving full screen".to_owned(),
-                    Command::Close => "closing".to_owned(),
-                };
-                Step {
-                    command: Some(command),
-                    note: Some(format!("tour {}: {what}", arm.label)),
-                }
             }
         }
+        let send = seeking.sent.is_none_or(|(last, at)| {
+            now.saturating_sub(at) >= SETTLE
+                && (last != command || matches!(command, Command::Move(_) | Command::PartOff(..)))
+        });
+        if !send {
+            return Step::default();
+        }
+        seeking.sent = Some((command, now));
+        self.phase = Phase::Seek(seeking);
+        Step {
+            command: Some(command),
+            note: Some(format!(
+                "tour {}: {}",
+                arm.label,
+                doing(command, Some(&arm))
+            )),
+        }
+    }
+}
+
+/// What `command` does, for a tour line; `arm` names the display a move
+/// goes to.
+fn doing(command: Command, arm: Option<&Arm>) -> String {
+    let display = arm.map_or_else(String::new, |arm| arm.display.to_string());
+    match command {
+        Command::Move(_) => format!("moving the window to the {display} display"),
+        Command::PartOff(_, edge) => {
+            format!("putting the window half off the {edge} edge of the {display} display")
+        }
+        Command::EnterFullScreen => "entering full screen".to_owned(),
+        Command::LeaveFullScreen => "leaving full screen".to_owned(),
+        Command::Front => "bringing the app and the window to the front".to_owned(),
+        Command::Close => "closing".to_owned(),
+    }
+}
+
+/// A step that only prints `text`.
+fn note(text: String) -> Step {
+    Step {
+        command: None,
+        note: Some(text),
     }
 }
 
 /// `seen` for a tour line: `window 75 Hz fixed windowed visible`.
 fn seen_text(seen: Option<WindowState>) -> String {
     let mut out = String::new();
-    field(&mut out, seen, 0, None);
-    let text = out.trim_start_matches(" | ");
-    text.strip_suffix(" changed 0").unwrap_or(text).to_owned()
+    window_text(&mut out, seen);
+    out.trim_start_matches(" | ").to_owned()
+}
+
+/// How long the tour waits at `now` (the readout's clock) before the
+/// full-screen entry, so the entry's event, [`ENTRY_EVENT`] after it, lands
+/// [`ENTRY_MARGIN`] plus [`ENTRY_PAD`] or more from [`ENTRY_AVOID`] modulo
+/// [`ENTRY_AVOID_PERIOD`] (F-759 (6)): 0 when it already does, else the
+/// time to the first instant it does (at most twice that distance).
+pub fn entry_wait(now: Duration) -> Duration {
+    let period = ENTRY_AVOID_PERIOD.as_nanos();
+    let event = (now + ENTRY_EVENT).as_nanos() % period;
+    let avoid = ENTRY_AVOID.as_nanos() % period;
+    let margin = (ENTRY_MARGIN + ENTRY_PAD).as_nanos();
+    let apart = event.abs_diff(avoid);
+    if apart.min(period - apart) >= margin {
+        return Duration::ZERO;
+    }
+    // Inside the band: wait until the event is the margin past `avoid`.
+    let wait = (avoid + margin + period - event) % period;
+    Duration::from_nanos(u64::try_from(wait).unwrap_or(u64::MAX))
 }
 
 /// A frame of `size` (width, height) centred in `area` (x, y, width,
@@ -741,6 +974,14 @@ pub fn spawn_tour(
 
 /// The main-thread side: reading the window and the screens, and the tour's
 /// commands. The window is found by its title, on the main queue.
+///
+/// Not covered by a headless test: this glue needs a real window. Finding
+/// the window, the screen match, the occlusion, Space (`isOnActiveSpace`)
+/// and app (`NSApp.isActive`) reads, the moves and `Command::Front` with
+/// their activation and ordering front (F-759 (5)), the toggles and the
+/// close are proven only by a window run's first `tour` and watch lines.
+/// Everything they feed (the state's word, the field, [`Tour::poll`]) is
+/// tested headless.
 #[cfg(target_os = "macos")]
 mod appkit {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -827,13 +1068,26 @@ mod appkit {
             visible: window
                 .occlusionState()
                 .contains(NSWindowOcclusionState::Visible),
+            on_active_space: window.isOnActiveSpace(),
+            app_active: NSApplication::sharedApplication(mtm).isActive(),
         }
+    }
+
+    /// Bring the app and `window` to the front after a move (F-759 (5)):
+    /// ask AppKit to activate the app (macOS 14's activation is a request
+    /// it may decline), then order the window to the front of its level
+    /// even if the app stays inactive, so a moved window does not land
+    /// behind another app's. Not covered headless.
+    fn front(window: &NSWindow, mtm: MainThreadMarker) {
+        NSApplication::sharedApplication(mtm).activate();
+        window.orderFrontRegardless();
     }
 
     /// Carry out `command` on the main thread. A move centres a window of
     /// `size` (the window's first, so every arm shows the same window) on
-    /// its screen, or puts it half off the screen's edge; a toggle is sent
-    /// only when the window is not already where it leads.
+    /// its screen, or puts it half off the screen's edge, then brings the
+    /// app and the window to the front ([`front`]), as `Front` alone does;
+    /// a toggle is sent only when the window is not already where it leads.
     fn act(title: &'static str, command: Command, size: (f64, f64)) {
         on_main(title, move |window, mtm| {
             let full = window.styleMask().contains(NSWindowStyleMask::FullScreen);
@@ -846,6 +1100,7 @@ mod appkit {
                     NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)),
                     true,
                 );
+                front(window, mtm);
             };
             match command {
                 Command::Move(index) => {
@@ -862,6 +1117,7 @@ mod appkit {
                 Command::EnterFullScreen if !full => window.toggleFullScreen(None),
                 Command::LeaveFullScreen if full => window.toggleFullScreen(None),
                 Command::EnterFullScreen | Command::LeaveFullScreen => {}
+                Command::Front => front(window, mtm),
                 Command::Close => window.performClose(None),
             }
         });
@@ -972,9 +1228,10 @@ mod tests {
     use kui_frame::vsync::rate::ScreenRates;
 
     use super::{
-        AFTER_FULL_HOLD, Arm, Command, Display, Edge, FULL_HOLD, HOLD, Mode, PART_OFF_HOLD, Place,
-        Rect, SEEK_TIMEOUT, SETTLE, TOUR_EVERY, Tour, TourStatus, Watch, WindowState, centred,
-        describe, field, free_edge, part_off, plan, share_on,
+        AFTER_FULL_HOLD, Arm, Command, Display, ENTRY_AVOID, ENTRY_AVOID_PERIOD, ENTRY_EVENT,
+        ENTRY_MARGIN, ENTRY_PAD, Edge, FULL_HOLD, HOLD, Mode, PART_OFF_HOLD, Place, Rect,
+        SEEK_TIMEOUT, SETTLE, Step, TOUR_EVERY, Tour, TourStatus, Watch, WindowState, centred,
+        describe, entry_wait, field, free_edge, part_off, plan, share_on,
     };
 
     /// NSScreen's readings for a fixed display at `hz`.
@@ -1235,53 +1492,62 @@ mod tests {
         );
     }
 
+    /// Every state round-trips through its word, the Space and app bits
+    /// (F-759 (5)) each on its own; 0 is unread.
     #[test]
     fn the_window_state_packs_into_one_word_and_0_is_unread() {
-        let states = [
-            WindowState {
-                screen: Some(Place {
-                    index: 2,
-                    hz: 165,
-                    adaptive: false,
-                }),
-                full_screen: false,
-                part_off: false,
-                visible: true,
-            },
-            WindowState {
-                screen: Some(Place {
-                    index: 0,
-                    hz: 120,
-                    adaptive: true,
-                }),
-                full_screen: true,
-                part_off: false,
-                visible: false,
-            },
-            WindowState {
-                screen: None,
-                full_screen: false,
-                part_off: false,
-                visible: false,
-            },
-            WindowState {
-                screen: Some(Place {
-                    index: 1,
-                    hz: 120,
-                    adaptive: true,
-                }),
-                full_screen: false,
-                part_off: true,
-                visible: true,
-            },
+        let screens = [
+            Some(Place {
+                index: 2,
+                hz: 165,
+                adaptive: false,
+            }),
+            Some(Place {
+                index: 0,
+                hz: 120,
+                adaptive: true,
+            }),
+            None,
         ];
-        for state in states {
-            assert_ne!(state.pack(), 0);
-            assert_eq!(WindowState::unpack(state.pack()), Some(state));
+        let mut words = std::collections::HashSet::new();
+        for screen in screens {
+            for bits in 0..32_u8 {
+                let state = WindowState {
+                    screen,
+                    full_screen: bits & 1 != 0,
+                    part_off: bits & 2 != 0,
+                    visible: bits & 4 != 0,
+                    on_active_space: bits & 8 != 0,
+                    app_active: bits & 16 != 0,
+                };
+                assert_ne!(state.pack(), 0);
+                assert_eq!(WindowState::unpack(state.pack()), Some(state), "{state:?}");
+                assert!(
+                    words.insert(state.pack()),
+                    "two states share a word: {state:?}"
+                );
+            }
         }
         assert_eq!(WindowState::unpack(0), None);
     }
 
+    /// The window on the panel, centred, visible, on the active Space, the
+    /// app active.
+    const HOME: WindowState = WindowState {
+        screen: Some(Place {
+            index: 0,
+            hz: 120,
+            adaptive: true,
+        }),
+        full_screen: false,
+        part_off: false,
+        visible: true,
+        on_active_space: true,
+        app_active: true,
+    };
+
+    /// `changed` counts the screen, mode and visibility, as before F-759:
+    /// a Space or app change alone is no change.
     #[test]
     fn the_watch_counts_changes_after_the_first_read() {
         let watch = Watch::default();
@@ -1289,16 +1555,7 @@ mod tests {
             (watch.state(), watch.changes(), watch.tour()),
             (None, 0, None)
         );
-        let home = WindowState {
-            screen: Some(Place {
-                index: 0,
-                hz: 120,
-                adaptive: true,
-            }),
-            full_screen: false,
-            part_off: false,
-            visible: true,
-        };
+        let home = HOME;
         watch.note(home);
         watch.note(home);
         assert_eq!((watch.state(), watch.changes()), (Some(home), 0));
@@ -1308,12 +1565,37 @@ mod tests {
         });
         watch.note(home);
         assert_eq!(watch.changes(), 2);
+        let elsewhere = WindowState {
+            on_active_space: false,
+            app_active: false,
+            ..home
+        };
+        watch.note(elsewhere);
+        assert_eq!(
+            (watch.state(), watch.changes()),
+            (Some(elsewhere), 2),
+            "kept and printed, not counted"
+        );
+        watch.note(WindowState {
+            app_active: true,
+            ..elsewhere
+        });
+        watch.note(home);
+        assert_eq!(watch.changes(), 2);
+        watch.note(WindowState {
+            full_screen: true,
+            app_active: false,
+            ..home
+        });
+        assert_eq!(watch.changes(), 3, "a change of mode counts with it");
         watch.set_tour(TourStatus::Hold('C'));
         assert_eq!(watch.tour(), Some(TourStatus::Hold('C')));
         watch.set_tour(TourStatus::Done);
         assert_eq!(watch.tour(), Some(TourStatus::Done));
     }
 
+    /// The old fields keep their text and order; the Space and app reads
+    /// (F-759 (5)) come last, after the tour.
     #[test]
     fn the_window_field_names_display_full_screen_occlusion_and_the_tour() {
         let state = WindowState {
@@ -1322,9 +1604,7 @@ mod tests {
                 hz: 165,
                 adaptive: false,
             }),
-            full_screen: false,
-            part_off: false,
-            visible: true,
+            ..HOME
         };
         let text = |state, changed, tour| {
             let mut out = String::new();
@@ -1333,50 +1613,52 @@ mod tests {
         };
         assert_eq!(
             text(Some(state), 0, None),
-            " | window 165 Hz fixed windowed visible changed 0"
+            " | window 165 Hz fixed windowed visible changed 0 | space active app active"
         );
         assert_eq!(
             text(
                 Some(WindowState {
-                    screen: Some(Place {
-                        index: 0,
-                        hz: 120,
-                        adaptive: true,
-                    }),
                     full_screen: true,
-                    part_off: false,
                     visible: false,
+                    on_active_space: false,
+                    ..HOME
                 }),
                 2,
                 Some(TourStatus::Hold('E'))
             ),
-            " | window 120 Hz adaptive full-screen occluded changed 2 | tour E hold"
+            " | window 120 Hz adaptive full-screen occluded changed 2 | tour E hold \
+             | space inactive app active"
         );
         assert_eq!(
             text(
                 Some(WindowState {
                     screen: None,
+                    app_active: false,
                     ..state
                 }),
                 1,
                 Some(TourStatus::Seek('B'))
             ),
-            " | window no display windowed visible changed 1 | tour B seek"
+            " | window no display windowed visible changed 1 | tour B seek \
+             | space active app inactive"
         );
         assert_eq!(
             text(None, 0, Some(TourStatus::Done)),
-            " | window ? changed 0 | tour done"
+            " | window ? changed 0 | tour done | space ? app ?"
         );
         assert_eq!(
             text(
                 Some(WindowState {
                     part_off: true,
+                    on_active_space: false,
+                    app_active: false,
                     ..state
                 }),
                 0,
                 Some(TourStatus::Hold('P'))
             ),
-            " | window 165 Hz fixed part-off visible changed 0 | tour P hold"
+            " | window 165 Hz fixed part-off visible changed 0 | tour P hold \
+             | space inactive app inactive"
         );
     }
 
@@ -1428,6 +1710,8 @@ mod tests {
         pending: Option<(Command, Duration)>,
         /// Whether full-screen toggles take effect.
         full_screen_works: bool,
+        /// How long a move takes to land.
+        move_takes: Duration,
         closed: bool,
         log: Vec<(Duration, Command)>,
     }
@@ -1438,12 +1722,11 @@ mod tests {
                 screens,
                 state: WindowState {
                     screen: None,
-                    full_screen: false,
-                    part_off: false,
-                    visible: true,
+                    ..HOME
                 },
                 pending: None,
                 full_screen_works: true,
+                move_takes: Duration::from_millis(300),
                 closed: false,
                 log: Vec::new(),
             };
@@ -1464,9 +1747,9 @@ mod tests {
         fn send(&mut self, now: Duration, command: Command) {
             self.log.push((now, command));
             let lands = match command {
-                Command::Move(_) | Command::PartOff(..) => Duration::from_millis(300),
+                Command::Move(_) | Command::PartOff(..) => self.move_takes,
                 Command::EnterFullScreen | Command::LeaveFullScreen => Duration::from_secs(1),
-                Command::Close => Duration::ZERO,
+                Command::Front | Command::Close => Duration::ZERO,
             };
             self.pending = Some((command, now + lands));
         }
@@ -1545,6 +1828,7 @@ mod tests {
         assert_eq!(
             commands,
             [
+                Command::Front,
                 Command::Move(1),
                 Command::Move(2),
                 Command::Move(0),
@@ -1561,7 +1845,7 @@ mod tests {
             ("tour A: on", "tour B: moving", HOLD),
             ("tour B: on", "tour C: moving", HOLD),
             ("tour C: on", "tour D: moving", HOLD),
-            ("tour D: on", "tour E: entering", HOLD),
+            ("tour D: on", "tour E: ", HOLD),
             ("tour E: on", "tour F: leaving", FULL_HOLD),
             ("tour F: on", "tour P: putting", AFTER_FULL_HOLD),
             ("tour P: on", "tour: done", PART_OFF_HOLD),
@@ -1589,9 +1873,30 @@ mod tests {
             notes.iter().any(|(_, note)| note
                 == "tour P: on the 120 Hz adaptive display, part-off; holding 15 s")
         );
-        // About three minutes in all: four 20 s holds, 40 s, 35 s, 15 s, the
-        // moves.
-        let total = at(&notes, "tour: done") - start;
+        // F-759 (6): D's hold ends at 82.0 s; at E's first look, 82.1 s,
+        // entry + 16 s would be 38.1 s mod 60. The entry waits 9.4 s, to
+        // 47.5 s mod 60: 10 s past 37 s, with 0.5 s to spare.
+        assert_eq!(
+            notes
+                .iter()
+                .find(|(_, note)| note.starts_with("tour E: "))
+                .map(|(at, note)| (at.as_millis(), note.as_str())),
+            Some((
+                82_100,
+                "tour E: holding the entry 9.4 s on the readout's clock, so entry + 16 s \
+                 lands 10 s or more from 37 s mod 60, with 0.5 s to spare"
+            ))
+        );
+        let entering = at(&notes, "tour E: entering");
+        let waited = entering - at(&notes, "tour E: ");
+        assert_eq!(entering, Duration::from_millis(91_500), "{notes:#?}");
+        assert_eq!(
+            apart_from_avoid(entering + ENTRY_EVENT),
+            ENTRY_MARGIN + ENTRY_PAD
+        );
+        // About three minutes in all, past the entry's wait: four 20 s holds,
+        // 40 s, 35 s, 15 s, the moves.
+        let total = at(&notes, "tour: done") - start - waited;
         assert!(
             total > Duration::from_secs(170) && total < Duration::from_mins(3),
             "{total:?}"
@@ -1650,12 +1955,19 @@ mod tests {
     }
 
     /// A window someone moves during a hold is noted once; the hold goes
-    /// on. An unread window gets no command.
+    /// on. An unread window gets no command (after the start's front).
     #[test]
     fn a_window_that_leaves_its_place_is_noted_and_an_unread_one_gets_no_command() {
         let screens = rig([0, 1, 2]);
         let mut tour = Tour::new(plan(&screens, walled), Duration::ZERO);
-        assert_eq!(tour.poll(Duration::ZERO, None), Default::default());
+        assert_eq!(
+            tour.poll(Duration::ZERO, None).command,
+            Some(Command::Front)
+        );
+        assert_eq!(
+            tour.poll(Duration::from_millis(50), None),
+            Default::default()
+        );
         let mut window = FakeWindow::new(screens, 0);
         let step = tour.poll(Duration::from_millis(100), Some(window.state));
         assert_eq!(step.command, None);
@@ -1677,6 +1989,457 @@ mod tests {
         // The hold ends on time; the next arm starts.
         tour.poll(Duration::from_millis(20_100), Some(window.state));
         assert_eq!(tour.status(), TourStatus::Seek('B'));
+    }
+
+    /// F-759 (5): a window in the arm's place but occluded has not arrived.
+    /// The tour notes it once and sends nothing (the window is in its
+    /// place) until, SETTLE after the note, it sends the arm's move once
+    /// more (the same frame: its activation and ordering front act). The
+    /// hold starts when the window is visible, for its full time from then.
+    /// An occlusion during a hold is the watch's to print, not a tour note.
+    #[test]
+    fn an_arrival_not_visible_is_noted_and_the_hold_starts_when_visible() {
+        let screens = rig([0, 1, 2]);
+        let mut tour = Tour::new(plan(&screens, walled), Duration::ZERO);
+        let hidden = WindowState {
+            visible: false,
+            on_active_space: false,
+            ..HOME
+        };
+        assert_eq!(
+            tour.poll(Duration::ZERO, Some(hidden)).command,
+            Some(Command::Front)
+        );
+        let ms = Duration::from_millis;
+        let step = tour.poll(ms(100), Some(hidden));
+        assert_eq!(step.command, None);
+        assert_eq!(
+            step.note.as_deref(),
+            Some(
+                "tour A: occluded at arrival (window 120 Hz adaptive windowed occluded, \
+                 space inactive app active); the hold starts when it is visible"
+            )
+        );
+        assert_eq!(tour.status(), TourStatus::Seek('A'));
+        let mut sent = Vec::new();
+        let mut now = ms(200);
+        while now < Duration::from_secs(3) {
+            let step = tour.poll(now, Some(hidden));
+            if step != Step::default() {
+                sent.push((now, step));
+            }
+            assert_eq!(tour.status(), TourStatus::Seek('A'));
+            now += TOUR_EVERY;
+        }
+        assert_eq!(
+            sent,
+            [(
+                ms(100) + SETTLE,
+                Step {
+                    command: Some(Command::Move(0)),
+                    note: Some(
+                        "tour A: still occluded; moving the window to the 120 Hz adaptive \
+                         display again"
+                            .to_owned()
+                    ),
+                }
+            )],
+            "one move, SETTLE after the note"
+        );
+        let step = tour.poll(Duration::from_secs(3), Some(HOME));
+        assert_eq!(
+            step.note.as_deref(),
+            Some("tour A: on the 120 Hz adaptive display, windowed; holding 20 s")
+        );
+        assert_eq!(tour.status(), TourStatus::Hold('A'));
+        assert_eq!(
+            tour.poll(Duration::from_secs(10), Some(hidden)),
+            Step::default()
+        );
+        tour.poll(ms(22_900), Some(HOME));
+        assert_eq!(tour.status(), TourStatus::Hold('A'), "20 s from visible");
+        tour.poll(Duration::from_secs(23), Some(HOME));
+        assert_eq!(tour.status(), TourStatus::Seek('B'));
+
+        // A window that stays occluded in its place is moved once more, then
+        // skipped at the seek's timeout (from the arm's start), like one
+        // that never got there.
+        let mut tour = Tour::new(plan(&screens, walled), Duration::ZERO);
+        tour.poll(Duration::ZERO, Some(hidden));
+        assert!(tour.poll(ms(100), Some(hidden)).note.is_some());
+        let mut commands = Vec::new();
+        let mut now = ms(200);
+        while now < SEEK_TIMEOUT {
+            if let Some(command) = tour.poll(now, Some(hidden)).command {
+                commands.push(command);
+            }
+            now += TOUR_EVERY;
+        }
+        assert_eq!(commands, [Command::Move(0)]);
+        let step = tour.poll(SEEK_TIMEOUT, Some(hidden));
+        assert_eq!(
+            step.note.as_deref(),
+            Some("tour A: not reached in 10 s (window 120 Hz adaptive windowed occluded); skipped")
+        );
+        assert_eq!(tour.status(), TourStatus::Seek('B'));
+    }
+
+    /// F-759 (5), Fable's K2 finding 3: the tour's first look brings the app
+    /// and the window to the front, once, before any arm; an arm reached
+    /// with no move (A, when the window opens on home) then holds in the
+    /// same app state as one after a move. A tour with no arm sends none.
+    #[test]
+    fn the_tour_brings_the_app_and_window_front_once_at_its_start() {
+        let screens = rig([0, 1, 2]);
+        let mut window = FakeWindow::new(screens.clone(), 0);
+        let mut tour = Tour::new(plan(&screens, walled), Duration::ZERO);
+        let first = tour.poll(Duration::ZERO, Some(window.state));
+        assert_eq!(
+            first,
+            Step {
+                command: Some(Command::Front),
+                note: Some("tour: bringing the app and the window to the front".to_owned()),
+            }
+        );
+        assert_eq!(tour.status(), TourStatus::Seek('A'));
+        let notes = drive(&mut tour, &mut window, TOUR_EVERY);
+        assert!(window.closed, "{notes:#?}");
+        assert!(
+            window
+                .log
+                .iter()
+                .all(|&(_, command)| command != Command::Front),
+            "no other front: {:?}",
+            window.log
+        );
+        assert_eq!(at(&notes, "tour A: on"), TOUR_EVERY, "A needs no move");
+        let mut none = Tour::new(Vec::new(), Duration::ZERO);
+        assert_eq!(
+            none.poll(Duration::ZERO, None).command,
+            Some(Command::Close)
+        );
+    }
+
+    /// F-759 (5), Fable's K2 finding 4: an occluded full-screen arrival is
+    /// brought front with a bare `Front`, never a toggle; a part-off arm
+    /// gets its part-off move again.
+    #[test]
+    fn an_occluded_full_screen_arrival_is_fronted_and_never_toggled() {
+        let screens = rig([0, 1, 2]);
+        let arms = plan(&screens, |_| Some(Edge::Left));
+        let full = *arms
+            .iter()
+            .find(|arm| arm.mode == Mode::FullScreen)
+            .expect("a full-screen arm");
+        let part = *arms
+            .iter()
+            .find(|arm| matches!(arm.mode, Mode::PartOff(_)))
+            .expect("a part-off arm");
+        assert_eq!(super::refront(&full), Command::Front);
+        assert_eq!(super::refront(&part), Command::PartOff(0, Edge::Left));
+        assert_eq!(super::refront(&arms[1]), Command::Move(1));
+        let hidden = WindowState {
+            full_screen: true,
+            visible: false,
+            ..HOME
+        };
+        let mut tour = Tour::new(vec![full], Duration::ZERO);
+        let mut sent = Vec::new();
+        let mut now = Duration::ZERO;
+        while tour.status() == TourStatus::Seek('E') {
+            let step = tour.poll(now, Some(hidden));
+            if let Some(command) = step.command {
+                sent.push((now, command, step.note));
+            }
+            now += TOUR_EVERY;
+        }
+        assert_eq!(
+            sent,
+            [
+                (
+                    Duration::ZERO,
+                    Command::Front,
+                    Some("tour: bringing the app and the window to the front".to_owned())
+                ),
+                (
+                    TOUR_EVERY + SETTLE,
+                    Command::Front,
+                    Some(
+                        "tour E: still occluded; bringing the app and the window to the front \
+                         again"
+                            .to_owned()
+                    )
+                ),
+            ]
+        );
+    }
+
+    /// F-759 (5), Fable's K2 re-read: the full-screen arm's re-front is no
+    /// command of the seek's own, so a window that reads windowed for a while
+    /// after it (a flap while the toggle's animation runs) gets no second
+    /// toggle. The toggle is sent once; the arm holds when it is visible.
+    #[test]
+    fn a_refront_never_lets_a_second_toggle_out() {
+        let screens = rig([0, 1, 2]);
+        let arms = plan(&screens, |_| Some(Edge::Left));
+        let full = *arms
+            .iter()
+            .find(|arm| arm.mode == Mode::FullScreen)
+            .expect("a full-screen arm");
+        let hidden = WindowState {
+            full_screen: true,
+            visible: false,
+            ..HOME
+        };
+        let shown = WindowState {
+            full_screen: true,
+            ..HOME
+        };
+        let mut tour = Tour::new(vec![full], Duration::ZERO);
+        let mut sent = Vec::new();
+        let mut now = Duration::ZERO;
+        let mut toggled = None;
+        let mut refronted = None;
+        while tour.status() == TourStatus::Seek('E') && now < SEEK_TIMEOUT {
+            // Windowed until the toggle; full screen, hidden, until the
+            // re-front; windowed again for SETTLE and two looks; then shown.
+            let seen = match (toggled, refronted) {
+                (None, _) => HOME,
+                (Some(_), None) => hidden,
+                (Some(_), Some(at)) if now < at + SETTLE + 2 * TOUR_EVERY => HOME,
+                (Some(_), Some(_)) => shown,
+            };
+            let step = tour.poll(now, Some(seen));
+            match step.command {
+                Some(Command::EnterFullScreen) => toggled = toggled.or(Some(now)),
+                Some(Command::Front) if toggled.is_some() => refronted = Some(now),
+                _ => {}
+            }
+            if let Some(command) = step.command {
+                sent.push(command);
+            }
+            now += TOUR_EVERY;
+        }
+        assert!(
+            refronted.is_some(),
+            "the positive control: a re-front {sent:?}"
+        );
+        assert_eq!(tour.status(), TourStatus::Hold('E'), "{sent:?}");
+        assert_eq!(
+            sent,
+            [Command::Front, Command::EnterFullScreen, Command::Front],
+            "one toggle"
+        );
+    }
+
+    /// F-759 (5) through a whole tour: the window lands occluded on the
+    /// 165 Hz display for 3 s; B's hold runs its full time from visible.
+    #[test]
+    fn a_tour_holds_an_occluded_arrival_from_when_it_is_visible() {
+        let screens = rig([0, 1, 2]);
+        let mut window = FakeWindow::new(screens.clone(), 0);
+        let mut tour = Tour::new(plan(&screens, walled), Duration::ZERO);
+        let mut notes = Vec::new();
+        let mut now = Duration::ZERO;
+        let mut hidden_until = None;
+        while !tour.done() && now < Duration::from_mins(10) {
+            window.tick(now);
+            let on_b = window.state.screen.is_some_and(|place| place.index == 1);
+            if on_b && hidden_until.is_none() {
+                hidden_until = Some(now + Duration::from_secs(3));
+            }
+            window.state.visible = !(on_b && hidden_until.is_some_and(|until| now < until));
+            let step = tour.poll(now, Some(window.state));
+            if let Some(note) = step.note {
+                notes.push((now, note));
+            }
+            if let Some(command) = step.command {
+                window.send(now, command);
+            }
+            now += TOUR_EVERY;
+        }
+        let landed = at(&notes, "tour B: occluded at arrival");
+        let visible = at(&notes, "tour B: on");
+        assert_eq!(visible - landed, Duration::from_secs(3), "{notes:#?}");
+        assert_eq!(
+            at(&notes, "tour B: still occluded; moving"),
+            landed + SETTLE
+        );
+        let to_b: Vec<Duration> = window
+            .log
+            .iter()
+            .filter(|&&(_, command)| command == Command::Move(1))
+            .map(|&(at, _)| at)
+            .collect();
+        assert_eq!(to_b.len(), 2, "the move and one more: {to_b:?}");
+        let held = at(&notes, "tour C: moving") - visible;
+        assert!(held >= HOLD && held <= HOLD + 2 * TOUR_EVERY, "{held:?}");
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|(_, note)| note.contains("occluded at arrival"))
+                .count(),
+            1
+        );
+        assert!(notes.iter().all(|(_, note)| !note.contains("skipped")));
+    }
+
+    /// How far `event` lies from [`ENTRY_AVOID`] on the readout's clock,
+    /// modulo [`ENTRY_AVOID_PERIOD`], either side: worked out apart from
+    /// `entry_wait`'s arithmetic.
+    fn apart_from_avoid(event: Duration) -> Duration {
+        let period = ENTRY_AVOID_PERIOD.as_nanos() as i128;
+        let from = (event.as_nanos() as i128 - ENTRY_AVOID.as_nanos() as i128).rem_euclid(period);
+        Duration::from_nanos(from.min(period - from) as u64)
+    }
+
+    /// F-759 (6), the bar of the 2026-12-10 ruling (Q8): the entry waits
+    /// until entry + 16 s lands at least 10 s from 37 s mod 60, and no
+    /// longer.
+    #[test]
+    fn the_entry_waits_until_its_event_lands_ten_seconds_from_37_s_mod_60() {
+        let s = Duration::from_secs;
+        let ns = Duration::from_nanos;
+        let ms = Duration::from_millis;
+        // Runs 2 and 3 entered at about 81 s: the event at 97 s, 37 mod 60.
+        // The tour waits to 47.5 s mod 60: 10 s, plus 0.5 s to spare.
+        assert_eq!(entry_wait(s(81)), ms(10_500));
+        assert_eq!(entry_wait(s(70)), Duration::ZERO, "26 s mod 60");
+        assert_eq!(
+            entry_wait(ms(70_500)),
+            Duration::ZERO,
+            "26.5 s: 10.5 s away"
+        );
+        assert_eq!(entry_wait(ms(70_500) + ns(1)), s(21) - ns(1));
+        assert_eq!(
+            entry_wait(s(71)),
+            ms(20_500),
+            "27 s: the bar, not the spare"
+        );
+        assert_eq!(entry_wait(ms(91_400)), ms(100));
+        assert_eq!(
+            entry_wait(ms(91_500)),
+            Duration::ZERO,
+            "47.5 s: 10.5 s away"
+        );
+        assert_eq!(entry_wait(s(21)), ms(10_500), "the first period too");
+        // Every ms over three periods: the entry after the wait meets the
+        // bar with the spare, so an event up to ENTRY_PAD early or late
+        // still meets the bar; the instant before it does not; a met bar
+        // waits 0.
+        let step = Duration::from_millis(1);
+        let mut now = Duration::ZERO;
+        while now < s(180) {
+            let wait = entry_wait(now);
+            let entry = now + wait;
+            let bar = ENTRY_MARGIN + ENTRY_PAD;
+            assert!(apart_from_avoid(entry + ENTRY_EVENT) >= bar, "{now:?}");
+            for event in [ENTRY_EVENT - ENTRY_PAD, ENTRY_EVENT + ENTRY_PAD] {
+                assert!(apart_from_avoid(entry + event) >= ENTRY_MARGIN, "{now:?}");
+            }
+            assert!(wait <= 2 * bar, "{now:?}");
+            if wait.is_zero() {
+                assert!(apart_from_avoid(now + ENTRY_EVENT) >= bar);
+            } else {
+                assert!(
+                    apart_from_avoid(entry - ns(1) + ENTRY_EVENT) < bar,
+                    "{now:?}"
+                );
+            }
+            now += step;
+        }
+    }
+
+    /// F-759 (6) through `Tour::poll` on a synthetic clock: whatever the
+    /// moment the tour starts and however long the moves take, the
+    /// full-screen entry lands with entry + 16 s at least 10 s from 37 s
+    /// mod 60; the wait is noted once, never counts against the seek's
+    /// timeout (no arm is skipped, even after a wait near 20 s), and E still
+    /// holds its full time from arrival.
+    #[test]
+    fn the_full_screen_entry_keeps_its_event_off_37_s_mod_60_whatever_the_seek_times() {
+        let mut longest = Duration::ZERO;
+        let mut held = 0;
+        // Moves under SETTLE: a slower one is sent again before it lands.
+        for move_ms in [100, 300, 1_700, 1_900] {
+            for start_ds in (0..600).step_by(7) {
+                let screens = rig([2, 0, 1]);
+                let mut window = FakeWindow::new(screens.clone(), 0);
+                window.move_takes = Duration::from_millis(move_ms);
+                let start = Duration::from_millis(start_ds * 100);
+                let mut tour = Tour::new(plan(&screens, walled), start);
+                let notes = drive(&mut tour, &mut window, start);
+                let case = format!("moves {move_ms} ms, start {start:?}: {notes:#?}");
+                assert!(window.closed, "{case}");
+                assert!(
+                    notes.iter().all(|(_, note)| !note.contains("skipped")),
+                    "{case}"
+                );
+                let entering = at(&notes, "tour E: entering");
+                assert!(
+                    apart_from_avoid(entering + ENTRY_EVENT) >= ENTRY_MARGIN + ENTRY_PAD,
+                    "{case}"
+                );
+                let first = at(&notes, "tour E: ");
+                let waits = notes
+                    .iter()
+                    .filter(|(_, note)| note.starts_with("tour E: holding the entry"))
+                    .count();
+                if first == entering {
+                    assert_eq!(waits, 0, "{case}");
+                } else {
+                    // The wait ends on the first look past it.
+                    assert_eq!(waits, 1, "{case}");
+                    let wait = entry_wait(first);
+                    assert!(
+                        entering - first >= wait && entering - first < wait + TOUR_EVERY,
+                        "{case}"
+                    );
+                    longest = longest.max(wait);
+                    held += 1;
+                }
+                let full = at(&notes, "tour F: leaving") - at(&notes, "tour E: on");
+                assert!(
+                    full >= FULL_HOLD && full <= FULL_HOLD + 2 * TOUR_EVERY,
+                    "{case}"
+                );
+            }
+        }
+        // The sweep reaches the long waits (past the 10 s seek timeout).
+        assert!(held > 0 && longest > SEEK_TIMEOUT, "{longest:?}, {held}");
+    }
+
+    /// An entry sent just before the band is not held again while its
+    /// toggle is in flight, though the clock has crossed into the band.
+    #[test]
+    fn an_entry_in_flight_is_not_held_again() {
+        let screens = rig([0, 1, 2]);
+        let full = plan(&screens, walled)
+            .into_iter()
+            .find(|arm| arm.mode == Mode::FullScreen)
+            .expect("a full-screen arm");
+        let mut window = FakeWindow::new(screens, 0);
+        // The start's front at 10.4 s; the entry at 10.5 s: entry + 16 s is
+        // 26.5 s mod 60, 10.5 s from 37 (the bar and its spare); the toggle
+        // takes 1 s, into the band.
+        let start = Duration::from_millis(10_400);
+        let entry = start + TOUR_EVERY;
+        assert_eq!(entry_wait(entry), Duration::ZERO);
+        assert!(!entry_wait(entry + TOUR_EVERY).is_zero());
+        let mut tour = Tour::new(vec![full], start);
+        let notes = drive(&mut tour, &mut window, start);
+        assert_eq!(at(&notes, "tour E: entering"), entry, "{notes:#?}");
+        assert!(
+            notes
+                .iter()
+                .all(|(_, note)| !note.contains("holding the entry")),
+            "{notes:#?}"
+        );
+        assert_eq!(
+            at(&notes, "tour E: on") - entry,
+            Duration::from_secs(1),
+            "{notes:#?}"
+        );
     }
 
     #[test]
