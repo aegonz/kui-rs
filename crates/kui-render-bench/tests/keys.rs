@@ -3,7 +3,9 @@
 //! groups it keeps, keeps all but at most 100 of the board's groups whole
 //! a frame, layers at most 200 offsets in any frame on the 1,000- and the
 //! 10,000-key board alike, and layers no group whole; a hover tick carries
-//! and keeps the key groups too. Needs the Metal adapter; never skipped.
+//! and keeps the key groups too; and a board's frames allocate nothing past
+//! the first lap of the pointer's path (F-813). Needs the Metal adapter;
+//! never skipped.
 
 use kui_render::{DeviceOptions, DeviceShared};
 use kui_render_bench::acceptance::{Pacing, SceneRun};
@@ -48,4 +50,51 @@ fn a_press_layers_under_200_offsets_a_frame_on_either_board_with_no_fallback() {
             );
         }
     }
+}
+
+/// Laps of the path the warm-up test counts.
+const LAPS: usize = 6;
+
+/// A key board's frames allocate in their first lap only (F-813): the
+/// renderer's own allocations and the untagged ones, each fenced frame
+/// after the last completed, as `render_alloc` samples them, are 0 a lap
+/// from the second on. Each hover or press re-cuts the layering's groups,
+/// and a fade adds a group and later removes it, so the groups after it
+/// change places; a group's bounds tree follows the group, not its place,
+/// so after a lap every tree has seen its group's largest.
+#[test]
+fn a_key_board_allocates_nothing_past_its_first_lap() {
+    let shared = DeviceShared::new(&DeviceOptions::default())
+        .unwrap_or_else(|error| panic!("{error}: the GPU tests need a Metal adapter"));
+    let boards = [
+        (KeyStep::Hover, 1_000),
+        (KeyStep::Hover, 10_000),
+        (KeyStep::Press, 1_000),
+        (KeyStep::Press, 10_000),
+    ];
+    let mut failed = Vec::new();
+    for (step, count) in boards {
+        let mut run = SceneRun::with_grid(&shared, Box::new(KeyScene::new(step, count)), 0);
+        run.set_damaged(true);
+        let laps: Vec<u64> = (0..LAPS)
+            .map(|_| {
+                let start = counters::Snapshot::now();
+                for _ in 0..PATH {
+                    run.wait();
+                    run.frame(Phase::Tick);
+                }
+                let total = counters::Snapshot::now().since(start);
+                counters::sum(
+                    total.region(counters::Region::None),
+                    total.region(counters::Region::Own),
+                )
+                .allocs
+            })
+            .collect();
+        eprintln!("keys warm-up {step:?} {count}: allocations a lap {laps:?}");
+        if laps[1..].iter().any(|&allocs| allocs > 0) {
+            failed.push(format!("{step:?} {count}: allocations a lap {laps:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
