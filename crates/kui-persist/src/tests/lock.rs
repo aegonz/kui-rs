@@ -9,7 +9,7 @@ use std::thread;
 use super::{Layout, Prefs, TempDir, bytes, open, plant, prefs, save, wrote};
 use crate::fs::Op;
 use crate::registry::{Lock, lock_outcome};
-use crate::shim::{Fault, Faults, Recorder};
+use crate::shim::{Fault, Faults, Gate, Recorder};
 use crate::{Access, Flushed, OpenError, Opened, ReadOnly, SaveError, Store, StoreOptions, Why};
 
 /// Holds the folder's lock the way another process would: its own open
@@ -239,23 +239,28 @@ fn write_as_another_instance(dir: &TempDir, name: &str, text: &[u8]) {
 /// A lock file replaced while a writer runs, which another instance took,
 /// wrote a file of the folder under, and let go: at the next save the
 /// writer can lock it again, but the folder is lost all the same
-/// ([`SaveError::LockLost`]). The changed file is another store's, so the
-/// compare covers every store open in the folder; nothing is written over
-/// the other instance's file or beside it, and a store opened there then is
+/// ([`SaveError::LockLost`]). The changed file is another store's, one that
+/// only loaded its file, so the compare covers every store open in the
+/// folder and what each last read; nothing is written over the other
+/// instance's file or beside it, and a store opened there then is
 /// read-only.
 #[test]
 fn a_replaced_lock_file_another_instance_wrote_under_is_lost() {
     let dir = TempDir::new("relock-written");
     let (store, _) = open::<Prefs>(&dir);
     save(&store, prefs("dark", 12));
-    let (layout, _) = open::<Layout>(&dir);
-    save(
-        &layout,
-        Layout {
-            font_size: 13,
-            columns: vec![120],
-        },
-    );
+    {
+        let (layout, _) = open::<Layout>(&dir);
+        save(
+            &layout,
+            Layout {
+                font_size: 13,
+                columns: vec![120],
+            },
+        );
+    }
+    let (layout, opened) = open::<Layout>(&dir);
+    assert_eq!(opened, Opened::Loaded);
     fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
     let held = hold_lock(&dir);
     write_as_another_instance(&dir, "layout.json", b"the other instance's");
@@ -305,6 +310,47 @@ fn a_replaced_lock_file_nobody_wrote_under_stays_the_writers() {
             columns: vec![80],
         },
     );
+    let other = File::open(dir.file(".kui-persist.lock")).expect("the lock file");
+    assert!(
+        matches!(other.try_lock(), Err(TryLockError::WouldBlock)),
+        "the lock file was not locked again"
+    );
+}
+
+static SAVE_GATE: Gate = Gate::new();
+
+/// A store's own save under way when another store's save locks a replaced
+/// lock file again is left out of the compare: the file it is replacing is
+/// its own, not another instance's. Both saves write, and the folder stays
+/// the writer's.
+#[test]
+fn a_save_under_way_is_left_out_of_a_relock() {
+    let dir = TempDir::new("relock-saving");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    let (layout, _) = open::<Layout>(&dir);
+    let faults = Faults::new(dir.path());
+    // Held once its file has replaced the store's, before it records it.
+    faults.once(Op::SyncFolder, 0, Fault::Hold(&SAVE_GATE));
+    let opens = SAVE_GATE.opened_on_drop();
+    store.set(prefs("dusk", 17));
+    let saving = store.clone();
+    let first = thread::spawn(move || saving.save_now().map_err(|e| e.kind()));
+    assert!(
+        SAVE_GATE.arrived(std::time::Duration::from_secs(10)),
+        "the save never reached its folder sync"
+    );
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    layout.set(Layout {
+        font_size: 14,
+        columns: vec![80],
+    });
+    let second = layout.save_now().map_err(|e| e.kind());
+    drop(opens);
+    assert!(first.join().expect("the first save").is_ok());
+    assert!(second.is_ok(), "lost to its own save: {second:?}");
+    assert_eq!(store.last_error(), None);
+    assert_eq!(layout.last_error(), None);
     let other = File::open(dir.file(".kui-persist.lock")).expect("the lock file");
     assert!(
         matches!(other.try_lock(), Err(TryLockError::WouldBlock)),

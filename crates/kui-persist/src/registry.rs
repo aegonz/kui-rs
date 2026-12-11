@@ -47,12 +47,13 @@ struct Name {
 
 /// What a store last read or wrote of its file `<NAME>.json`: a lock file
 /// replaced and taken again compares it with the file now.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Track {
     seen: Seen,
-    /// A save of the store's own is replacing the file: it checked the lock
-    /// first, and records the file once it is done.
-    saving: bool,
+    /// The store's open, or a save of its own, is under way: it records the
+    /// file once that is done, and a compare meanwhile leaves it out (a save
+    /// checked the lock before it began).
+    busy: bool,
 }
 
 /// A store's file as its store last saw it.
@@ -80,11 +81,13 @@ fn track(track: &Mutex<Track>) -> MutexGuard<'_, Track> {
     track.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Records the store's file `main` as its store sees it now: after its load,
-/// and after each save.
+/// Records the store's file `main` as its store sees it now, once its open
+/// has loaded it.
 pub(crate) fn saw(tracked: &Mutex<Track>, main: &Path) {
     let seen = Seen::of(fs::data_id(main));
-    track(tracked).seen = seen;
+    let mut tracked = track(tracked);
+    tracked.seen = seen;
+    tracked.busy = false;
 }
 
 /// A save of the store's own under way: from just before it writes until it
@@ -96,7 +99,7 @@ pub(crate) struct Saving<'a> {
 
 impl<'a> Saving<'a> {
     pub(crate) fn begin(tracked: &'a Mutex<Track>, main: &'a Path) -> Self {
-        track(tracked).saving = true;
+        track(tracked).busy = true;
         Self { tracked, main }
     }
 }
@@ -106,7 +109,7 @@ impl Drop for Saving<'_> {
         let seen = Seen::of(fs::data_id(self.main));
         let mut tracked = track(self.tracked);
         tracked.seen = seen;
-        tracked.saving = false;
+        tracked.busy = false;
     }
 }
 
@@ -189,7 +192,11 @@ pub(crate) fn register(
         Err(SaveError::LockLost) => Lock::Taken,
         _ => entry.lock,
     };
-    let tracked = Arc::new(Mutex::new(Track::default()));
+    // Busy until its open records what it loaded.
+    let tracked = Arc::new(Mutex::new(Track {
+        seen: Seen::Unknown,
+        busy: true,
+    }));
     entry.names.push(Name {
         name,
         track: Arc::clone(&tracked),
@@ -344,7 +351,7 @@ fn install(
             let tracks: Vec<MutexGuard<'_, Track>> =
                 entry.names.iter().map(|name| track(&name.track)).collect();
             let written = entry.names.iter().zip(&tracks).any(|(name, tracked)| {
-                !tracked.saving && changed(&entry.path, name.name, tracked.seen)
+                !tracked.busy && changed(&entry.path, name.name, tracked.seen)
             });
             if written {
                 // The new lock is let go with `file`: this process writes
