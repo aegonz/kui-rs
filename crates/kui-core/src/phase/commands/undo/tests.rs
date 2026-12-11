@@ -561,6 +561,18 @@ fn push_then_undo_one_batch() {
         [1, 5, 0, 0],
         "the second nudge only"
     );
+    // A Redo with nothing to redo seals too. A run also takes a stamp, so
+    // only this case shows the seal on its own.
+    let third = nudge(&mut phases, doc, 3);
+    input(&mut phases, |phases| push_at(phases, third, at));
+    assert!(!redo(&mut phases), "nothing to redo");
+    let fourth = nudge(&mut phases, doc, 4);
+    input(&mut phases, |phases| push_at(phases, fourth, at));
+    assert_eq!(
+        groups(&phases),
+        (4, 0),
+        "sealed: no merge after an empty Redo"
+    );
 }
 
 /// An ingest's event: a reply that sets a value, its edit pushed by the
