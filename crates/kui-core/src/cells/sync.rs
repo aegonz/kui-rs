@@ -20,18 +20,21 @@
 //! always), and std's `Mutex` elsewhere. Under the models it is a wrapper
 //! over loom's `Mutex` with the same shape (`kui-sync` has no loom build).
 //!
+//! [`Lock`] is also the inbox's lock (F-798a: blocking producers park
+//! instead of waiting on a condition variable, which `Lock` has none of).
+//!
 //! The `Mutex` exported here is std's: on Apple targets a pthread mutex in
 //! first-fit mode, which lends a holder no priority while its owner hint is
 //! unwritten. A lock a UI end can block on behind a lower-priority thread
-//! belongs in [`Lock`]. The inbox's lock and condition variable, the latest
-//! map's lock, `Changes::ids` and the marks' lock are still std's; which of
-//! them a UI end waits on is the owed UI-lock audit (F-798).
+//! belongs in [`Lock`]. The latest map's lock, `Changes::ids`, the marks'
+//! lock and the outbox's are still std's (the UI-lock audit, F-798, ranks
+//! them).
 
 #[cfg(not(all(test, loom)))]
 pub(crate) use std::{
     hint::spin_loop,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{Thread, current, park, yield_now},
@@ -42,7 +45,7 @@ pub(crate) use loom::{
     cell::{ConstPtr, UnsafeCell},
     hint::spin_loop,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{Thread, current, park, yield_now},

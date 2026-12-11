@@ -3,8 +3,9 @@
 //! [`Shared`] and its store's compare, the drain's capture into a window's
 //! cell rows, the window's changed bits ([`Changes`]) and the exposure
 //! that clears a waker's cover flag (`Changes::uncover`), the inbox (its
-//! merge at every push, and the waker a full non-blocking push leaves),
-//! the latest map, the row table (a slot assigned while its row is
+//! merge at every push, the waker a full non-blocking push leaves, and the
+//! producers a full blocking push parks), the latest map,
+//! the row table (a slot assigned while its row is
 //! written, two writers beside the UI thread and the worker, the worker's
 //! wait and a write waking it, a removal racing the worker's take, a reuse
 //! racing it, a worker's free racing the slot's move, the drain's carry
@@ -605,6 +606,109 @@ fn a_push_racing_the_inbox_drop_frees_the_id_once() {
         assert_eq!(freed(&changes), 1, "freed once, the producer holding on");
         drop(tx);
         assert_eq!(freed(&changes), 1, "and not again when it lets go");
+    });
+}
+
+/// F-798a: two producers block on a full inbox of two (parked: the inbox's
+/// lock has no condition variable), and the UI thread drains once, then
+/// waits for both. Whether a producer parked before the swap, during it or
+/// found room after it, its push lands: the swap unparks every producer
+/// listed before it, and one listed after it sees the space epoch moved.
+/// A lost wake leaves a producer parked and the join waiting, which loom
+/// reports as a deadlock.
+#[test]
+fn one_drain_wakes_every_producer_parked_on_a_full_inbox() {
+    model_counted("inbox park", || {
+        let (changes, _) = counted_changes();
+        let (mut inbox, tx) = Inbox::new(&changes, 2, Never);
+        tx.push(10_u32).expect("open");
+        tx.push(11).expect("open");
+        let producers: Vec<_> = [1_u32, 2]
+            .into_iter()
+            .map(|event| {
+                let tx = tx.clone();
+                thread::spawn(move || tx.push(event).expect("open"))
+            })
+            .collect();
+        drop(tx);
+        let mut seen = Vec::new();
+        inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
+        assert_eq!(seen, [10, 11], "the producers wait for the drain");
+        for producer in producers {
+            producer.join().expect("producer");
+        }
+        inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
+        seen[2..].sort_unstable();
+        assert_eq!(seen, [10, 11, 1, 2]);
+    });
+}
+
+/// F-798a: two producers block on a full inbox of one while the UI thread
+/// drains until it has every event. A producer a swap unparks may find the
+/// buffer full again (the other took the slot): it lists itself again,
+/// under the new epoch, and the next drain wakes it. A lost wake leaves
+/// the UI thread draining for ever, which loom stops.
+#[test]
+fn a_producer_woken_to_a_full_inbox_parks_again() {
+    model_counted("inbox re-park", || {
+        let (changes, _) = counted_changes();
+        let (mut inbox, tx) = Inbox::new(&changes, 1, Never);
+        tx.push(10_u32).expect("open");
+        let producers: Vec<_> = [1_u32, 2]
+            .into_iter()
+            .map(|event| {
+                let tx = tx.clone();
+                thread::spawn(move || tx.push(event).expect("open"))
+            })
+            .collect();
+        drop(tx);
+        let mut seen = Vec::new();
+        while seen.len() < 3 {
+            inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
+            thread::yield_now();
+        }
+        for producer in producers {
+            producer.join().expect("producer");
+        }
+        seen[1..].sort_unstable();
+        assert_eq!(seen, [10, 1, 2]);
+    });
+}
+
+/// F-798a: a producer whose thread holds a stale park token (an unpark
+/// that woke nothing) blocks on a full inbox: its first park returns at
+/// once, finds the space epoch unmoved and parks again, still listed, and
+/// the drain wakes it.
+#[test]
+fn a_stale_park_token_parks_the_producer_again() {
+    model_counted("inbox stale token", || {
+        let (changes, _) = counted_changes();
+        let (mut inbox, tx) = Inbox::new(&changes, 1, Never);
+        tx.push(10_u32).expect("open");
+        let producer = thread::spawn(move || {
+            thread::current().unpark();
+            tx.push(1).expect("open");
+        });
+        let mut seen = Vec::new();
+        inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
+        producer.join().expect("producer");
+        inbox.drain(Budget::UNLIMITED, |event| seen.push(*event));
+        assert_eq!(seen, [10, 1]);
+    });
+}
+
+/// F-798a: a producer blocks on a full inbox while the UI thread drops the
+/// inbox's end. The close unparks it (or it finds the inbox closed) and
+/// its push gets its event back; a lost wake leaves the join waiting.
+#[test]
+fn the_close_wakes_a_producer_parked_on_a_full_inbox() {
+    model_counted("inbox park close", || {
+        let (changes, _) = counted_changes();
+        let (inbox, tx) = Inbox::new(&changes, 1, Never);
+        tx.push(0_u32).expect("open");
+        let producer = thread::spawn(move || tx.push(1));
+        drop(inbox);
+        assert_eq!(producer.join().expect("producer"), Err(Closed(1)));
     });
 }
 
