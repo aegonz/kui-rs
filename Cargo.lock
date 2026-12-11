@@ -1373,7 +1373,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kui"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "kui-app",
  "kui-audio",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "kui-app"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "block2 0.6.2",
  "bytemuck",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "kui-audio"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "criterion",
  "kui-counters",
@@ -1435,14 +1435,14 @@ dependencies = [
 
 [[package]]
 name = "kui-bundle"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "kui-core"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "bytemuck",
  "kui-counters",
@@ -1456,11 +1456,11 @@ dependencies = [
 
 [[package]]
 name = "kui-counters"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 
 [[package]]
 name = "kui-dashboard"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "kui-core",
  "kui-counters",
@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "kui-frame"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "kui-frame",
  "libc",
@@ -1486,7 +1486,7 @@ dependencies = [
 
 [[package]]
 name = "kui-host"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -1515,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "kui-locale"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "criterion",
  "kui-counters",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "kui-oracle"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "image",
  "kui-records",
@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "kui-perf-schema"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "kui-perfcheck"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1554,7 +1554,7 @@ dependencies = [
 
 [[package]]
 name = "kui-persist"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "kui-persist",
  "serde",
@@ -1563,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "kui-proofs"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "block2 0.6.2",
  "kui-app",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "kui-records"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "bytemuck",
  "kui-types",
@@ -1596,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "kui-reference"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "kui",
  "tokio",
@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "kui-render"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "bytemuck",
  "image",
@@ -1619,7 +1619,7 @@ dependencies = [
 
 [[package]]
 name = "kui-render-bench"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1649,7 +1649,7 @@ dependencies = [
 
 [[package]]
 name = "kui-session"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "kui-persist",
  "serde",
@@ -1658,7 +1658,7 @@ dependencies = [
 
 [[package]]
 name = "kui-text"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "cosmic-text",
  "fontdb",
@@ -1678,7 +1678,7 @@ dependencies = [
 
 [[package]]
 name = "kui-theme-rubber"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "kui-core",
  "kui-records",
@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "kui-theme-trough"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "kui-core",
  "kui-counters",
@@ -1702,7 +1702,7 @@ dependencies = [
 
 [[package]]
 name = "kui-time"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "criterion",
  "jiff",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "kui-tokio"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "bytes",
  "criterion",
@@ -1732,14 +1732,14 @@ dependencies = [
 
 [[package]]
 name = "kui-types"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "smallvec",
 ]
 
 [[package]]
 name = "kui-widgets"
-version = "0.32.1"
+version = "1.0.0-alpha.1"
 dependencies = [
  "kui-core",
  "kui-counters",
