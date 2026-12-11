@@ -229,6 +229,10 @@ impl ScrollState {
     /// directly inside a `Lease::update` / writer closure, marking `Props` only
     /// when the offset changes and [`Self::at_start`] only when a clamped axis
     /// crosses `0.0`.
+    ///
+    /// It cancels a pending reveal (one recorded while the port has placed no
+    /// viewport height), even when the offset is unchanged: the last writer
+    /// wins.
     pub fn set_offset_in(&mut self, marks: &mut Marks, x: f32, y: f32) {
         let next = [sanitize_offset(x), sanitize_offset(y)];
         *self.pending_reveal.get_mut() = None;
@@ -240,9 +244,11 @@ impl ScrollState {
     /// logical points inside the viewport, against the content height the
     /// port last placed. See [`Self::reveal_y_within`].
     ///
-    /// Before the first `ScrollPort::place` (viewport height `<= 0.0`), records
+    /// While the port has placed no viewport height (before the first
+    /// `ScrollPort::place`, or after a collapse to 0), records
     /// `(span, margin)` as a pending reveal that `ScrollPort::place` applies
-    /// once in its existing update closure on the first frame.
+    /// once in its existing update closure, at the next place with a
+    /// viewport height.
     pub fn reveal_y(&mut self, marks: &mut Marks, span: [f32; 2], margin: f32) {
         let content_h = self.placed.current().extent.content.height;
         self.reveal_y_within(marks, span, margin, content_h);
@@ -256,11 +262,16 @@ impl ScrollState {
     /// The stored offset is clamped to `max(content_h, bottom) - viewport`,
     /// so no offset past the content's end is kept for later growth to
     /// release. An offset stored past that end is pulled back even when the
-    /// span needs no scroll.
+    /// span needs no scroll. `bottom` is taken on the port's device grid for
+    /// that clamp: a span that ends inside the content's last device pixel
+    /// ends with the content, so a `content_h` on the grid (as the port
+    /// places it; see [`Self::placed_scale`]) stores the port's own end.
     ///
-    /// Before the first `ScrollPort::place` (viewport height `<= 0.0`), records
+    /// While the port has placed no viewport height (before the first
+    /// `ScrollPort::place`, or after a collapse to 0), records
     /// `(span, margin)` as a pending reveal that `ScrollPort::place` applies
-    /// once on the first frame, against the content it places.
+    /// once at the next place with a viewport height, against the content
+    /// it places.
     pub fn reveal_y_within(
         &mut self,
         marks: &mut Marks,
@@ -296,6 +307,11 @@ impl ScrollState {
             cur_y
         };
         let max_y = if placed.axes.scrolls_y() {
+            let bottom = if placed.scale.is_finite() && placed.scale > 0.0 {
+                kui_core::layout::snap(bottom, placed.scale)
+            } else {
+                bottom
+            };
             (content_h.max(bottom) - vp_h).max(0.0)
         } else {
             0.0
@@ -337,6 +353,29 @@ impl ScrollState {
         self.placed.current().extent.viewport.height
     }
 
+    /// Read the scale (device pixels per point) the port last placed at
+    /// (`0.0` before the first `ScrollPort::place`).
+    ///
+    /// The port's content and viewport sizes are on this scale's device
+    /// grid, so a writer that computes the content's end itself snaps its
+    /// own heights with it (`kui_core::layout::snap`) and stores the end the
+    /// port will clamp to. Takes `&mut self` like [`Self::viewport_h`].
+    #[must_use]
+    pub fn placed_scale(&mut self) -> f32 {
+        self.placed.current().scale
+    }
+
+    /// Drop a reveal recorded while the port has placed no viewport height
+    /// (before the first `ScrollPort::place`; see [`Self::reveal_y_within`]),
+    /// and return whether one was pending.
+    ///
+    /// A writer that moved what the pending span showed (rows written
+    /// before the first frame) drops it and reveals again at the new span.
+    /// Marks nothing: the pending reveal is untracked.
+    pub fn cancel_pending_reveal(&mut self) -> bool {
+        self.pending_reveal.get_mut().take().is_some()
+    }
+
     /// Read the stored (unclamped) `[x, y]` logical scroll offset through
     /// `lease`.
     ///
@@ -373,10 +412,16 @@ impl ScrollState {
     /// Write a precise logical `[x, y]` scroll offset (clamped to `>= 0.0`),
     /// marking `lane::Props` only when the offset actually changes, and
     /// updating [`Self::at_start`] only when a clamped axis crosses `0.0`.
+    ///
+    /// Like [`Self::set_offset_in`], it cancels a pending reveal, even when
+    /// the offset is unchanged.
     pub fn set_offset<A: ScrollAt>(lease: &mut Lease<'_>, state: A, x: f32, y: f32) {
         let next = [sanitize_offset(x), sanitize_offset(y)];
         let cur = Self::get_offset(lease, state);
-        if next != cur {
+        let pending = lease
+            .state(state.state())
+            .is_some_and(|root| state.get(root).pending_reveal.get(lease).is_some());
+        if next != cur || pending {
             lease.update(state.state(), |root, marks| {
                 state.get_mut(root).set_offset_in(marks, next[0], next[1]);
             });
