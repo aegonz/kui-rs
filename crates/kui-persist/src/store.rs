@@ -188,7 +188,8 @@ pub enum Access {
 pub enum ReadOnly {
     /// Another process (another run of the program) holds the folder, or
     /// took it from this one ([`SaveError::LockLost`]), or kept writing the
-    /// store's file while it loaded.
+    /// store's file while it loaded, or the file's identity could not be
+    /// settled at open.
     OtherInstance,
     /// A newer build's file was found and is left as it is; `version` as
     /// in [`Why::NewerFile`].

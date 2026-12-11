@@ -109,8 +109,10 @@ pub(crate) enum Settled {
     /// Another file was written while the load ran, or the file could not
     /// be read after it: which one the load read is not known. Load again.
     Moved,
-    /// The load set a bad file aside (it renames by name), and what went
-    /// aside is not the file it read: another process's file, unread.
+    /// The file the load read is gone, and what is at the bad file's place
+    /// is not it: the load set aside (it renames by name) another process's
+    /// file, unread, or the file vanished and nothing tells whether the
+    /// load set it aside.
     SetAsideUnread,
 }
 
