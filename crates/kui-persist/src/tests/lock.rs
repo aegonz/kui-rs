@@ -228,6 +228,105 @@ fn a_replaced_lock_file_is_locked_again() {
     assert_eq!(bytes(&dir, "prefs.json"), before);
 }
 
+/// Another instance's save, as it makes one: a complete file renamed over
+/// the store's (a new inode, length and time).
+fn write_as_another_instance(dir: &TempDir, name: &str, text: &[u8]) {
+    let tmp = dir.file(&format!("{name}.other"));
+    fs::write(&tmp, text).expect("write as the other instance");
+    fs::rename(&tmp, dir.file(name)).expect("rename as the other instance");
+}
+
+/// A lock file replaced while a writer runs, which another instance took,
+/// wrote a file of the folder under, and let go: at the next save the
+/// writer can lock it again, but the folder is lost all the same
+/// ([`SaveError::LockLost`]). The changed file is another store's, so the
+/// compare covers every store open in the folder; nothing is written over
+/// the other instance's file or beside it, and a store opened there then is
+/// read-only.
+#[test]
+fn a_replaced_lock_file_another_instance_wrote_under_is_lost() {
+    let dir = TempDir::new("relock-written");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    let (layout, _) = open::<Layout>(&dir);
+    save(
+        &layout,
+        Layout {
+            font_size: 13,
+            columns: vec![120],
+        },
+    );
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    let held = hold_lock(&dir);
+    write_as_another_instance(&dir, "layout.json", b"the other instance's");
+    drop(held);
+    let before = bytes(&dir, "prefs.json");
+
+    store.set(prefs("dusk", 17));
+    assert!(store.save_now().is_err(), "wrote over the other instance");
+    assert_eq!(store.last_error(), Some(SaveError::LockLost));
+    assert_eq!(bytes(&dir, "prefs.json"), before);
+    layout.set(Layout {
+        font_size: 14,
+        columns: vec![80],
+    });
+    assert!(layout.save_now().is_err(), "a store saved in a lost folder");
+    assert_eq!(bytes(&dir, "layout.json"), b"the other instance's");
+    let (later, _) = open::<super::NotClone>(&dir);
+    assert_eq!(later.access(), Access::ReadOnly(ReadOnly::OtherInstance));
+    // The lock taken to compare was let go: the next instance can write.
+    let next = File::open(dir.file(".kui-persist.lock")).expect("the lock file");
+    next.try_lock().expect("the lock let go");
+}
+
+/// A lock file replaced while a writer runs, which another instance took
+/// and let go without writing: the writer locks it again at its next save
+/// and keeps writing, its earlier saves' files (not the load's) being the
+/// ones it compares with.
+#[test]
+fn a_replaced_lock_file_nobody_wrote_under_stays_the_writers() {
+    let dir = TempDir::new("relock-clean");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    save(&store, prefs("dark", 13));
+    let (layout, _) = open::<Layout>(&dir);
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    drop(hold_lock(&dir));
+
+    save(&store, prefs("dusk", 17));
+    assert_eq!(store.last_error(), None);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&bytes(&dir, "prefs.json")).expect("JSON");
+    assert_eq!(saved["data"]["font_size"], 17);
+    save(
+        &layout,
+        Layout {
+            font_size: 14,
+            columns: vec![80],
+        },
+    );
+    let other = File::open(dir.file(".kui-persist.lock")).expect("the lock file");
+    assert!(
+        matches!(other.try_lock(), Err(TryLockError::WouldBlock)),
+        "the lock file was not locked again"
+    );
+}
+
+/// A store's file that cannot be read when a replaced lock file is locked
+/// again tells nothing of what another instance did: the folder is lost.
+#[test]
+fn a_store_file_unreadable_at_a_relock_loses_the_folder() {
+    let dir = TempDir::new("relock-unread");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 12));
+    fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
+    let faults = Faults::new(dir.path());
+    faults.once(Op::DataId, 0, Fault::Error(5));
+    store.set(prefs("dusk", 17));
+    assert!(store.save_now().is_err(), "saved after an unread compare");
+    assert_eq!(store.last_error(), Some(SaveError::LockLost));
+}
+
 /// The lock file's identity is read before each save that writes, and
 /// only then: an unchanged value reads nothing.
 #[test]

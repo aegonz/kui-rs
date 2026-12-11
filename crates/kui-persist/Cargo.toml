@@ -13,6 +13,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `save_thread_passes()`, for tests that count the save thread's wakes.
+testing = []
+
 # std, serde and serde_json only: kui-core's `tests/dependency_gate.rs` holds
 # this list exact and keeps every KUI, GPU, window, objc2, runtime and libc
 # crate out of its closure.
@@ -21,3 +25,7 @@ workspace = true
 serde.workspace = true
 # The file format, and the `Value` a migration edits.
 serde_json.workspace = true
+
+[dev-dependencies]
+# The crate's own tests build with `testing`.
+kui-persist = { path = ".", features = ["testing"] }

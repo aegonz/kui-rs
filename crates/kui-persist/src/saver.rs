@@ -3,7 +3,7 @@
 //! period or its ceiling comes, retries a failed save, and runs flushes.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -198,11 +198,13 @@ pub(crate) fn read_only_changed(why: ReadOnly) {
 }
 
 /// The passes the save thread has run: each one is a wake.
-static PASSES: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, feature = "testing"))]
+static PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many passes the save thread has run in this process (each one a
-/// wake), for tests that prove an idle app costs nothing.
-#[doc(hidden)]
+/// wake), for tests that prove an idle app costs nothing. Built with the
+/// `testing` feature only.
+#[cfg(any(test, feature = "testing"))]
 pub fn save_thread_passes() -> u64 {
     PASSES.load(Ordering::Relaxed)
 }
@@ -511,6 +513,7 @@ fn run(saver: &Saver) {
     let mut tried: Vec<usize> = Vec::new();
     let mut done = 0;
     loop {
+        #[cfg(any(test, feature = "testing"))]
         PASSES.fetch_add(1, Ordering::Relaxed);
         tried.clear();
         let (wanted, flush_all, soon, waiting, closing) = {

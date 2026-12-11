@@ -1556,6 +1556,7 @@ dependencies = [
 name = "kui-persist"
 version = "0.32.1"
 dependencies = [
+ "kui-persist",
  "serde",
  "serde_json",
 ]
