@@ -4,8 +4,8 @@
 //! cell rows, the window's changed bits ([`Changes`]) and the exposure
 //! that clears a waker's cover flag (`Changes::uncover`), the inbox (its
 //! merge at every push, the waker a full non-blocking push leaves, and the
-//! producers a full blocking push parks), the latest map,
-//! the row table (a slot assigned while its row is
+//! producers a full blocking push parks), the latest map (and its paged
+//! `set_all`), the row table (a slot assigned while its row is
 //! written, two writers beside the UI thread and the worker, the worker's
 //! wait and a write waking it, a removal racing the worker's take, a reuse
 //! racing it, a worker's free racing the slot's move, the drain's carry
@@ -948,6 +948,49 @@ fn a_latest_map_write_is_never_left_without_its_wake() {
         drain(&mut map, &mut last, Budget::UNLIMITED);
         assert_eq!(last, [1, 3], "a hand-back overwrote a newer write");
         assert!(wakes.load(Ordering::SeqCst) >= 1);
+    });
+}
+
+/// F-798c: a `set_all` of three pairs takes two holds (pages of two in
+/// the models) while the UI thread takes the changed bits and drains when
+/// the map is reported, twice. Where the drain finds the lock held, it
+/// counts itself in and the writer's next page stands aside until it has
+/// had the lock. A key's applied values never go back; each page marks
+/// the map if it is the first write since a drain, so once the writer is
+/// done a value not yet applied has the map's bit and the summary set; a
+/// last drain ends on each key's last value.
+#[test]
+fn a_paged_set_all_racing_the_drain_ends_on_each_keys_last_value() {
+    model_counted("latest map pages", || {
+        let (changes, _) = counted_changes();
+        let (mut map, tx) = LatestMap::<u8, u32>::new(&changes, 2, 0);
+        let id = map.id();
+        let writer = thread::spawn(move || {
+            tx.set_all(&[(0, 1), (1, 2), (0, 3)]).expect("open");
+        });
+        let mut last = [0_u32; 2];
+        let drain = |map: &mut LatestMap<u8, u32>, last: &mut [u32; 2]| {
+            map.drain(Budget::UNLIMITED, |key, value| {
+                assert!(value > last[usize::from(key)], "key {key} went back");
+                last[usize::from(key)] = value;
+            });
+        };
+        for _ in 0..2 {
+            let mut reported = false;
+            changes.take(|cell| reported |= cell == id);
+            if reported {
+                drain(&mut map, &mut last);
+            }
+        }
+        writer.join().expect("writer");
+        if last != [3, 2] {
+            assert!(changes.is_changed(), "a page waits with no wake");
+            let mut reported = false;
+            changes.take(|cell| reported |= cell == id);
+            assert!(reported, "a page waits with no bit");
+        }
+        drain(&mut map, &mut last);
+        assert_eq!(last, [3, 2]);
     });
 }
 
