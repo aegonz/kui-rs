@@ -67,8 +67,10 @@ impl Lease<'_> {
             self.phases.states.get(state).is_some(),
             "own_row_table for {state:?}, which was removed"
         );
-        self.phases
-            .inboxes
-            .insert(Box::new(OwnedRows { feed, state, apply }));
+        let phases = &mut *self.phases;
+        phases.inboxes.insert(
+            &mut phases.states,
+            Box::new(OwnedRows { feed, state, apply }),
+        );
     }
 }

@@ -4,9 +4,11 @@ use std::marker::PhantomData;
 
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
-use kui_core::phase::{BUILD, Body, BuildCx, Lease, MeasureCx, Rd, lane};
+use kui_core::phase::{
+    BUILD, Body, BuildCx, InitCx, Lease, MeasureCx, Owned, Rd, State, StateCx, StateId, lane,
+};
 
-use crate::look::{Look, Mute, WidgetProps};
+use crate::look::{Look, Mute, Themed, WidgetProps};
 use crate::{Elevation, Themes, Ui};
 
 /// A node the builder names, with this value its props.
@@ -98,13 +100,102 @@ pub trait Component: PartialEq + Send + 'static {
     /// }
     /// ```
     fn view(&self, ui: &mut Ui<'_>);
+
+    /// The component makes states it owns ([`Self::own`]): set it with
+    /// `own`. Read at the node's mount. A window root's component may not
+    /// set it, which its root refuses to compile:
+    ///
+    /// ```compile_fail,E0080
+    /// use kui_widgets::{Component, Root, Ui};
+    ///
+    /// #[derive(PartialEq)]
+    /// struct Owns;
+    ///
+    /// impl Component for Owns {
+    ///     const OWNS: bool = true;
+    ///     fn view(&self, _ui: &mut Ui<'_>) {}
+    /// }
+    ///
+    /// let _root = Root::new(Owns);
+    /// ```
+    const OWNS: bool = false;
+
+    /// Make the states this component owns, once, before its first view:
+    /// a popup button's open flag, a list's highlight. Each lives as long
+    /// as the component's node and is freed at its unmount (its `Drop`
+    /// runs in that frame: keep it short); its view finds it by type with
+    /// [`Ui::own`]. Runs only with [`Self::OWNS`] set; at most
+    /// [`kui_core::phase::MAX_OWNED`] states, one of each type. A window
+    /// root's component ([`Root`], [`AppRoot`]) owns none: keep such state
+    /// in a child component.
+    ///
+    /// ```
+    /// use kui_core::cells::Local;
+    /// use kui_widgets::{Component, OwnCx, Ui};
+    ///
+    /// kui_core::state! {
+    ///     struct Open { open: Local<bool> }
+    /// }
+    ///
+    /// #[derive(PartialEq)]
+    /// struct Picker;
+    ///
+    /// impl Component for Picker {
+    ///     const OWNS: bool = true;
+    ///
+    ///     fn own(&self, cx: &mut OwnCx<'_>) {
+    ///         cx.state(|s| Open { open: s.local(false) });
+    ///     }
+    ///
+    ///     fn view(&self, ui: &mut Ui<'_>) {
+    ///         let st = ui.own::<Open>();
+    ///         let _open = *ui.read(&ui.state(st).open);
+    ///     }
+    /// }
+    /// ```
+    #[allow(unused_variables)]
+    fn own(&self, cx: &mut OwnCx<'_>) {}
+}
+
+/// Where a component's [`Component::own`] makes the states it owns.
+pub struct OwnCx<'a> {
+    cx: InitCx<'a>,
+}
+
+impl OwnCx<'_> {
+    /// A new state made by `make`, owned by the component's node: freed at
+    /// its unmount, found by its view with [`Ui::own`]. `None`, making
+    /// nothing, past [`kui_core::phase::MAX_OWNED`] (a debug build stops
+    /// there, and at a second state of one type, which [`Ui::own`] could
+    /// never return).
+    pub fn state<S: State>(
+        &mut self,
+        make: impl FnOnce(&mut StateCx<'_, S>) -> S,
+    ) -> Option<StateId<S>> {
+        debug_assert!(
+            !self.cx.made::<S>(),
+            "Component::own made a second {}: Ui::own finds only the first",
+            std::any::type_name::<S>()
+        );
+        self.cx.state(make)
+    }
 }
 
 impl<C: Component> Widget for C {
     type Body = View<C>;
 
+    /// A plain node; with [`Component::OWNS`], one whose init makes the
+    /// component's states.
+    fn spec(&self) -> MountSpec {
+        let spec = MountSpec::new(NodeKind::new(0));
+        if C::OWNS { spec.init() } else { spec }
+    }
+
     fn make() -> View<C> {
-        View(PhantomData)
+        View {
+            owned: Owned::NONE,
+            component: PhantomData,
+        }
     }
 }
 
@@ -117,14 +208,35 @@ impl<C: Component> Widget for C {
 /// were named in the component's place; they are stacked at its origin.
 /// No baseline is passed up: in a baseline row, a component lines up by
 /// its bottom edge.
-pub struct View<C>(PhantomData<fn() -> C>);
+///
+/// It keeps the ids of the states the component owns ([`Component::own`]),
+/// inline: none unless the component sets [`Component::OWNS`].
+pub struct View<C> {
+    owned: Owned,
+    component: PhantomData<fn() -> C>,
+}
 
 impl<C: Component> Body for View<C> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         let component = rd.widget::<C>();
         component
             .widget
-            .view(&mut Ui::new(cx.kids(), rd, component.look));
+            .view(&mut Ui::owning(cx.kids(), rd, component.look, &self.owned));
+    }
+
+    fn init(&mut self, cx: &mut InitCx<'_>) {
+        if !C::OWNS {
+            return;
+        }
+        let Some(component) = cx.props::<Themed<C>>() else {
+            return;
+        };
+        component.widget.own(&mut OwnCx { cx: cx.reborrow() });
+        self.owned = cx.owned();
+    }
+
+    fn owned(&self) -> Owned {
+        self.owned
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -181,6 +293,12 @@ impl<C: Component> Root<C> {
     /// root (a menu, a modal), mounted as another table root once the
     /// window's theme is installed.
     pub const fn with_look(component: C, look: Look) -> Self {
+        const {
+            assert!(
+                !C::OWNS,
+                "a window root's component owns no state: keep it in a child component"
+            );
+        }
         Self {
             component,
             look: look.apply_outer_mute(Mute::NONE),
@@ -260,6 +378,12 @@ impl<C: Component> AppRoot<C> {
     /// bit an unapplied [`Look::unmuted`] carries is stripped, so the root
     /// holds normalized mute bits only.
     const fn with_look(component: C, look: Look) -> Self {
+        const {
+            assert!(
+                !C::OWNS,
+                "a window root's component owns no state: keep it in a child component"
+            );
+        }
         Self {
             component,
             look: look.apply_outer_mute(Mute::NONE),

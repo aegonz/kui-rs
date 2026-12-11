@@ -402,6 +402,10 @@ pub(crate) struct Entry {
     /// cleared: an unmount leaves it, which costs only a walk that finds
     /// nothing.
     pub(crate) paints: bool,
+    /// Its body's [`super::Body::init`] is owed: it runs once, at the
+    /// node's first Build, which reads this byte on the line it already
+    /// writes ([`crate::node::MountSpec::init`]).
+    pub(crate) init_owed: bool,
     /// The commit before last ([`LayoutMutant::CommitHitsPrevious`]).
     #[cfg(feature = "mutants")]
     pub(crate) previous: Option<(Constraints, Size)>,
@@ -424,6 +428,7 @@ impl Entry {
         reads_constraints: false,
         repaint: false,
         paints: false,
+        init_owed: false,
         #[cfg(feature = "mutants")]
         previous: None,
     };

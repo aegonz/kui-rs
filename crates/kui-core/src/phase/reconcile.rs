@@ -59,8 +59,8 @@ use super::cx::{BuildCx, Rd};
 use super::edges::Edges;
 use super::lane::{self, Lane};
 use super::{
-    Body, CursorCx, EventCx, MeasureCx, PaintCx, Phases, PlaceCx, PropsCx, SemanticsCx,
-    TextInputCx, Tree, seal,
+    Body, CursorCx, EventCx, InitCx, MeasureCx, Owned, PaintCx, Phases, PlaceCx, PropsCx,
+    SemanticsCx, TextInputCx, Tree, seal,
 };
 use crate::input::{CursorIcon, Event, Handled};
 use crate::layout::{BoxProps, Hints, ParentData, Size};
@@ -533,7 +533,7 @@ impl Kids<'_> {
     /// Name a child for [`Self::child`], [`Self::child_with`] and
     /// [`Self::child_named`], writing how into `named` (left as it is for
     /// an equal child). The spec is made only on a mount: a kept child, a
-    /// reconcile's usual case, makes none (a [`MountSpec`] is 24 bytes,
+    /// reconcile's usual case, makes none (a [`MountSpec`] is 32 bytes,
     /// past what a call passes in registers).
     ///
     /// Always inlined into all three, and `named` is an out-parameter, so
@@ -923,6 +923,15 @@ impl<B: Body, P: PartialEq + Send + 'static> Body for Bound<B, P> {
 
     fn text_input(&self, cx: &TextInputCx<'_>) -> Option<ImeSnapshotLocal> {
         self.body.text_input(&cx.with_props(&self.props))
+    }
+
+    fn init(&mut self, cx: &mut InitCx<'_>) {
+        let Self { body, props, .. } = self;
+        cx.with_props(&*props, |cx| body.init(cx));
+    }
+
+    fn owned(&self) -> Owned {
+        self.body.owned()
     }
 
     fn bound_body(&self, _: seal::Hidden) -> Option<&dyn Any> {

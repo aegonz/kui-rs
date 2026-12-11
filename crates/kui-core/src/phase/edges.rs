@@ -37,7 +37,7 @@
 //! classes while the old one is still held) takes that room and allocates
 //! nothing, unless it needs more spans than that at once.
 //! The per-source columns are sized for a state's ids when the state is
-//! inserted ([`Edges::reserve`]), in a lease, and for the cells' ids from
+//! inserted ([`Edges::reserve`]), in a lease or a node's init, and for the cells' ids from
 //! the start, so a frame's first read of a source grows no column; so is
 //! the push-down's work list, for its memos.
 //!
@@ -637,7 +637,8 @@ impl Edges {
 
     /// Size the per-source columns for every source id below `sources`,
     /// and the memo spans and the push-down's work list for every memo
-    /// slot below `memo_slots`: a state's insert calls it, in a lease, so a
+    /// slot below `memo_slots`: a state's insert calls it (in a lease, or in
+    /// a node's init in a Build pass, before the node builds), so a
     /// frame that reads one of the state's ids first grows no column, and
     /// a frame whose reader first reads a memo with more memo inputs than
     /// any before grows no work list while the push-down lists each memo
@@ -873,7 +874,8 @@ impl Edges {
     /// its summary, so the id given again starts with no reader (F-370).
     /// Each live memo reader closed up is handed to `memo_reader`, whose
     /// inputs name memos. Counts each entry removed. It runs at a state's
-    /// removal, in a lease, never in a frame.
+    /// removal: in a lease, or for a node's owned states after a frame's
+    /// layout passes, where no reader is alive.
     pub(crate) fn free_source(
         &mut self,
         table: &NodeTable,

@@ -25,8 +25,8 @@ use kui_core::node::{
     LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec,
 };
 use kui_core::phase::{
-    BUILD, Body, BuildCx, Config, MEASURE, MeasureCx, Memo, PAINT, PROPS, PaintCx, Phases, Rd,
-    StateId, TextConfig, lane,
+    BUILD, Body, BuildCx, Config, InitCx, MEASURE, MeasureCx, Memo, Owned, PAINT, PROPS, PaintCx,
+    Phases, Rd, StateId, TextConfig, lane,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
@@ -566,6 +566,138 @@ fn mount_churn_counts_a_planted_allocation() {
         mount_churn(&[400, 4_000], false, || Boxed(7)),
         [mounts(400), mounts(4_000)]
     );
+}
+
+kui_core::state! {
+    /// An owner's own state, read by its Build.
+    struct Ticks {
+        n: Local<u64>,
+    }
+}
+
+kui_core::state! {
+    /// How many [`Ticker`]s the root names.
+    struct Tickers {
+        count: Local<u64>,
+    }
+}
+
+/// A node that owns a [`Ticks`], made at its init, and reads it in Build.
+#[derive(Default)]
+struct Ticker {
+    owned: Owned,
+    ticks: Option<StateId<Ticks>>,
+}
+
+impl Body for Ticker {
+    fn init(&mut self, cx: &mut InitCx<'_>) {
+        self.ticks = cx.state(|s| Ticks { n: s.local(0) });
+        self.owned = cx.owned();
+    }
+
+    fn owned(&self) -> Owned {
+        self.owned
+    }
+
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, _cx: &mut BuildCx<'_>) {
+        if let Some(st) = rd.owned::<Ticks>(&self.owned) {
+            let _ = *rd.local(&rd.state(st).n);
+        }
+    }
+}
+
+/// The root: names [`Tickers::count`] tickers, each mounted with `init`.
+#[derive(Default)]
+struct TickerList {
+    st: Option<StateId<Tickers>>,
+}
+
+impl Body for TickerList {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let st = self.st.expect("attached");
+        let count = *rd.local(&rd.state(st).count);
+        cx.children(|kids| {
+            for key in 0..count {
+                kids.child_with(
+                    key,
+                    MountSpec::new(NodeKind::new(1)).init(),
+                    (),
+                    Ticker::default,
+                )
+                .expect("a mount");
+            }
+        });
+    }
+}
+
+fn owner_frame(phases: &mut Phases, delta: &mut FrameDelta) {
+    phases.frame(false, delta);
+    delta.reset();
+}
+
+/// Owned state: a warm Build of an owner, re-run by a write of its own
+/// state, allocates nothing; and once the window has unmounted and
+/// mounted its owners one time, another unmount of all of them, their
+/// states freed in that frame, allocates nothing (the free queue's room
+/// was taken at the inits, the free lists' by the first unmount).
+#[test]
+fn owned_state_warm_builds_and_unmounts_allocate_nothing() {
+    const OWNERS: u64 = 32;
+    let mut phases = Phases::new(Config::default(), || {}, TickerList::default());
+    phases.set_viewport(800, 600, 1.0);
+    let st = phases.lease().insert_state(|cx| Tickers {
+        count: cx.local(OWNERS),
+    });
+    let root = phases.root();
+    phases
+        .lease()
+        .body_mut::<TickerList>(root)
+        .expect("the root")
+        .st = Some(st);
+    let mut delta = FrameDelta::new();
+    owner_frame(&mut phases, &mut delta);
+    let first = phases
+        .nodes()
+        .children(root)
+        .and_then(|kids| kids.first())
+        .expect("a ticker");
+    let ticks = phases
+        .body::<Ticker>(first)
+        .and_then(|ticker| ticker.ticks)
+        .expect("made at its init");
+    let tick = |phases: &mut Phases, delta: &mut FrameDelta| {
+        phases
+            .lease()
+            .update(ticks, |t, marks| t.n.edit(marks, |n| *n += 1));
+        owner_frame(phases, delta);
+    };
+    for _ in 0..2 {
+        tick(&mut phases, &mut delta);
+    }
+    assert_eq!(
+        allocations(|| tick(&mut phases, &mut delta)),
+        0,
+        "a warm Build of an owner"
+    );
+
+    let count = |phases: &mut Phases, delta: &mut FrameDelta, n: u64| {
+        phases
+            .lease()
+            .update(st, |list, marks| list.count.set(marks, n));
+        owner_frame(phases, delta);
+    };
+    let all = phases.state_count();
+    let none = all - OWNERS as usize;
+    count(&mut phases, &mut delta, 0);
+    assert_eq!(phases.state_count(), none, "freed in the frame");
+    count(&mut phases, &mut delta, OWNERS);
+    assert_eq!(phases.state_count(), all, "made again");
+    assert_eq!(
+        allocations(|| count(&mut phases, &mut delta, 0)),
+        0,
+        "a warm unmount of every owner"
+    );
+    assert_eq!(phases.state_count(), none);
 }
 
 /// A root whose Build names `outer` and, nested in each, `inner`: keys

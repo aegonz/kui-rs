@@ -303,6 +303,7 @@ fn random_spec(rng: &mut Rng) -> MountSpec {
         segment,
         child_row: None,
         hotkeys_preempt: false,
+        init: false,
     }
 }
 

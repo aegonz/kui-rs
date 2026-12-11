@@ -454,6 +454,12 @@ impl<'f, L: Lane> Rd<'f, L> {
             .unwrap_or_else(|| panic!("{} read state {id:?}, which was removed", L::NAME))
     }
 
+    /// The window's states, for a lookup that reads no cell
+    /// ([`Self::owned`]).
+    pub(super) const fn states(&self) -> &'f States {
+        self.states
+    }
+
     /// `lens`'s field of its state, to read its cells through: no edge of
     /// its own, as [`Self::state`] records none.
     ///
@@ -759,7 +765,8 @@ impl BuildCx<'_> {
     }
 
     /// Replace `node`'s flags but the ones fixed at mount
-    /// ([`NodeFlags::AT_MOUNT`]).
+    /// ([`NodeFlags::AT_MOUNT`]) and the core's own
+    /// ([`NodeFlags::CORE_SET`]).
     ///
     /// # Errors
     ///

@@ -1689,13 +1689,13 @@ impl Phases {
     }
 
     #[cfg(feature = "mutants")]
-    fn popup_planted(&self, mutant: PopupMutant) -> bool {
+    pub(super) fn popup_planted(&self, mutant: PopupMutant) -> bool {
         self.input.mutant == Some(mutant)
     }
 
     #[cfg(not(feature = "mutants"))]
     #[allow(clippy::unused_self)]
-    const fn popup_planted(&self, _mutant: Planted) -> bool {
+    pub(super) const fn popup_planted(&self, _mutant: Planted) -> bool {
         false
     }
 
@@ -4063,6 +4063,8 @@ impl Phases {
         }
         if self.tree.table.contains(hop.node) {
             self.tree.bodies[index] = Some(body);
+        } else {
+            self.drop_gone_now(body);
         }
         (handled, ask)
     }
@@ -4112,6 +4114,8 @@ impl Phases {
         }
         if self.tree.table.contains(hop.node) {
             self.tree.bodies[index] = Some(body);
+        } else {
+            self.drop_gone_now(body);
         }
         (handled, ask)
     }

@@ -345,7 +345,7 @@ pub mod prelude {
     pub use kui_types::{Color, Point, Size};
     // A view: a component, the builder it names its nodes with, leaf/parent
     // hints, and a root that shows one (kui-widgets).
-    pub use kui_widgets::{Component, Hinted, IntoNode, Lay, Node, Root, Ui};
+    pub use kui_widgets::{Component, Hinted, IntoNode, Lay, Node, OwnCx, Root, Ui};
     // The theme a window opens on, its colour roles, and the M1 widgets
     // (kui-widgets). The theme's other nouns are `kui::theme`'s; `State`
     // stays in `kui::body` alone so the two globs never clash.

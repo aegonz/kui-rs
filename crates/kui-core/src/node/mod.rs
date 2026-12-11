@@ -293,6 +293,14 @@ impl NodeFlags {
     /// inside the field (such as its stepper) keeps the focus. Dynamic
     /// (not in [`Self::AT_MOUNT`]).
     pub const BLUR_OUTSIDE: Self = Self(1 << 17);
+    /// The node made states at its init ([`crate::phase::Body::init`]):
+    /// they are freed at its unmount ([`crate::phase::Body::owned`]). Set by
+    /// the core, never by a mount or [`NodeTable::set_flags`], which keep
+    /// it as it is ([`Self::CORE_SET`]).
+    pub const OWNS_STATE: Self = Self(1 << 20);
+    /// The flags only the core sets: a mount's spec and
+    /// [`NodeTable::set_flags`] leave them as they are.
+    pub const CORE_SET: Self = Self(Self::OWNS_STATE.0);
 
     /// The bits `bits`.
     #[must_use]
@@ -389,7 +397,15 @@ pub struct MountSpec {
     /// preempt bindings; fixed at mount. When false, dispatch skips the
     /// [`crate::input::Pass::Preempt`] delivery entirely.
     pub hotkeys_preempt: bool,
+    /// The node's body makes states it owns: its
+    /// [`crate::phase::Body::init`] runs once, before its first Build.
+    /// Read at mount only.
+    pub init: bool,
 }
+
+// Copied by value at every naming of a widget: a field that grows it past
+// 32 bytes is a cost on the reconcile path.
+const _: () = assert!(size_of::<MountSpec>() == 32);
 
 impl MountSpec {
     /// A node of kind `kind` with no flags, no reserve, no rows and no
@@ -404,7 +420,16 @@ impl MountSpec {
             segment: None,
             child_row: None,
             hotkeys_preempt: false,
+            init: false,
         }
+    }
+
+    /// This spec with [`Self::init`] set: the body's
+    /// [`crate::phase::Body::init`] runs before its first Build.
+    #[must_use]
+    pub const fn init(mut self) -> Self {
+        self.init = true;
+        self
     }
 
     /// This spec with segment `spec`: the node paints.
@@ -990,7 +1015,8 @@ impl NodeTable {
     }
 
     /// Replace `id`'s flags but the ones fixed at mount
-    /// ([`NodeFlags::AT_MOUNT`]), which it keeps whatever `flags` says;
+    /// ([`NodeFlags::AT_MOUNT`]) and the core's own
+    /// ([`NodeFlags::CORE_SET`]), which it keeps whatever `flags` says;
     /// returns the old ones. Changing a fixed flag is an unmount and a
     /// mount. Refused, with the flags kept, when the change would leave a
     /// `POINTER` node in a nested overlay, as at mount: O(depth) for an
@@ -1000,8 +1026,9 @@ impl NodeTable {
     pub fn set_flags(&mut self, id: NodeId, flags: NodeFlags) -> Result<NodeFlags, NodeError> {
         let index = self.index_of(id).ok_or(NodeError::Stale)? as usize;
         let old = self.flags[index];
-        let fixed = NodeFlags::from_bits(old.bits() & NodeFlags::AT_MOUNT.bits());
-        let free = NodeFlags::from_bits(flags.bits() & !NodeFlags::AT_MOUNT.bits());
+        let kept = NodeFlags::AT_MOUNT.bits() | NodeFlags::CORE_SET.bits();
+        let fixed = NodeFlags::from_bits(old.bits() & kept);
+        let free = NodeFlags::from_bits(flags.bits() & !kept);
         let flags = fixed | free;
         if old == flags {
             return Ok(old);
@@ -1022,6 +1049,16 @@ impl NodeTable {
         }
         self.flags[index] = flags;
         Ok(old)
+    }
+
+    /// Give `id` [`NodeFlags::OWNS_STATE`]: its init made states
+    /// ([`crate::phase::Body::init`]). False when it is not mounted.
+    pub(crate) fn set_owns_state(&mut self, id: NodeId) -> bool {
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        self.flags[index as usize].insert(NodeFlags::OWNS_STATE);
+        true
     }
 
     /// Replace `id`'s record reserve; returns the old one. The same reserve
@@ -1133,7 +1170,10 @@ impl NodeTable {
     /// with `spec` takes.
     fn mount_flags(&self, parent: u32, spec: MountSpec) -> NodeFlags {
         let mut flags = NodeFlags::from_bits(
-            spec.flags.bits() & !(NodeFlags::ORIGIN.bits() | NodeFlags::PAINTS.bits()),
+            spec.flags.bits()
+                & !(NodeFlags::ORIGIN.bits()
+                    | NodeFlags::PAINTS.bits()
+                    | NodeFlags::CORE_SET.bits()),
         );
         if flags.contains(NodeFlags::WALL) {
             flags.insert(NodeFlags::WAKES);
