@@ -280,11 +280,11 @@
 //!    for reasons no queue explains). A rest keeps the floor read before
 //!    it, as if read with the first reading after it: a gap of more than
 //!    [`FLOOR_SPAN`] between readings, or, once the path has a lowest floor,
-//!    a lone frame (after idle, and presented more than
-//!    [`IDLE_GAP_PERIODS`] refreshes after the newest), whatever its gap
-//!    (F-775: the span is a strict compare, and a once-a-second frame sits
-//!    on it, 165 of the DELL's refreshes 0.5 ms short of it, 75 of the LG's
-//!    over it). Alone in the span, that reading would be the floor, and a
+//!    a lone frame (after idle, and presented more than [`IDLE_GAP_PERIODS`]
+//!    refreshes after the newest, counted as rule 5 counts a pause), whatever
+//!    its gap (F-775: the span is a strict compare, and a once-a-second frame
+//!    sits on it, 165 of the DELL's refreshes 0.5 ms short of it, 75 of the
+//!    LG's over it). Alone in the span, that reading would be the floor, and a
 //!    burst whose first frame landed a refresh deeper would run a refresh
 //!    late until the first probe, [`PROBE_FIRST_GAP`] later. Judged against
 //!    the kept floor, it skips, and the burst drains. The floor is kept
@@ -419,14 +419,15 @@
 //!    display's need, the first floor would be a refresh too deep, and
 //!    nothing would show it.
 //!
-//!    A frame presented more than [`IDLE_GAP_PERIODS`] refreshes after the
-//!    one before it came after idle: where it lands is the display's idle
-//!    path, which no m fixes and no stream of frames shares (on the DELL,
-//!    10 s of frames 250 ms apart read that way took m from 1.5 to
-//!    3.66 ms, a step up for 10 minutes each). Once the key's phase is
-//!    learned the reserve does not read it ([`Landing::Off`], as a queued
-//!    frame); before that it does, so a window whose frames all come after
-//!    idle still learns its phase and leaves the ceiling.
+//!    A frame presented more than [`IDLE_GAP_PERIODS`] refreshes after the one
+//!    before it (in whole refreshes, rounded as the grid counts a gap: from
+//!    eight and a half on) came after idle: where it lands is the display's
+//!    idle path, which no m fixes and no stream of frames shares (on the DELL,
+//!    10 s of frames 250 ms apart read that way took m from 1.5 to 3.66 ms, a
+//!    step up for 10 minutes each). Once the key's phase is learned the
+//!    reserve does not read it ([`Landing::Off`], as a queued frame); before
+//!    that it does, so a window whose frames all come after idle still learns
+//!    its phase and leaves the ceiling.
 //! 6. **Drawables** ([`PaceDisplay::drawables`]): three on a fixed-rate
 //!    display of 150 Hz or more, two elsewhere. The host applies it.
 //! 7. **A drawable after the call** ([`Pacer::on_acquired`]). A frame
@@ -693,7 +694,9 @@ pub const GRID_SAMPLES: usize = 64;
 pub const GRID_MAX_GAP_PERIODS: u64 = 8;
 
 /// The presented gap, in periods, above which a frame came after idle and
-/// the reserve does not read it (rule 5 in the module docs).
+/// the reserve does not read it (rule 5 in the module docs). The gap is
+/// counted in whole periods, rounded as [`PresentedGrid::observe`] counts
+/// one, so the grid's longest stream gap is the reserve's too.
 ///
 /// The grid's own limit on one stream of frames. A steady stream's largest
 /// presented gap is a held frame's or a skip's: under 8 in every steady
@@ -3400,11 +3403,7 @@ impl Pacer {
             self.restart_ladder();
         }
         // Nor does it read a frame after idle once it has a phase (rule 5).
-        let idle = self.reserve.learned()
-            && previous.is_some_and(|previous| {
-                presented.saturating_sub(previous)
-                    > IDLE_GAP_PERIODS.saturating_mul(self.grid.period_ns())
-            });
+        let idle = self.reserve.learned() && self.presented_after_idle(presented, previous);
         self.counts.off_after_idle += u64::from(idle && !queued);
         // No step down while the floor stands above the path's lowest, until
         // a probe has run there (rule 4).
@@ -3503,17 +3502,37 @@ impl Pacer {
         highest
     }
 
+    /// Whether a frame presented at `presented` came after idle (rule 5):
+    /// more than [`IDLE_GAP_PERIODS`] refreshes after `previous`, the newest
+    /// presented time before it, its gap counted in whole refreshes rounded
+    /// as the grid counts one ([`PresentedGrid::observe`]): from eight and a
+    /// half refreshes on. A stream exactly [`IDLE_GAP_PERIODS`] refreshes
+    /// apart is one stream whatever its presented times' jitter; compared
+    /// strictly with eight refreshes, about half its readings came after
+    /// idle (F-710 report, minor 7). The reserve's pause test and F-775's
+    /// lone frame both ask it.
+    #[inline]
+    fn presented_after_idle(&self, presented: u64, previous: Option<u64>) -> bool {
+        let period = self.grid.period_ns();
+        previous.is_some_and(|previous| {
+            presented
+                .saturating_sub(previous)
+                .saturating_add(period / 2)
+                >= (IDLE_GAP_PERIODS + 1).saturating_mul(period)
+        })
+    }
+
     /// [`Self::shallow_guard`] for a reading `late` of `frame`, presented at
     /// `presented` (the newest presented time before it `previous`), with a
-    /// run open, the reading below the path's lowest or the frame after
-    /// idle: the level it reads goes to the floor window. A lone frame (after
-    /// idle and presented more than [`IDLE_GAP_PERIODS`] refreshes after the
-    /// newest, as the reserve counts a pause; it ends any run), once the path
-    /// has a lowest floor, is a rest there, whatever its gap (F-775); below
-    /// the lowest it lowers the floor only as the last of a lone run of
-    /// [`LONE_DROP_READINGS`] over [`LONE_DROP_SPAN`] ([`Self::lone_level`],
-    /// F-781). Whether the
-    /// reading is held. Out of line: the steady reading never comes here.
+    /// run open, the reading below the path's lowest or the frame after idle:
+    /// the level it reads goes to the floor window. A lone frame (after idle
+    /// and presented more than [`IDLE_GAP_PERIODS`] refreshes after the
+    /// newest, as the reserve counts a pause, [`Self::presented_after_idle`];
+    /// it ends any run), once the path has a lowest floor, is a rest there,
+    /// whatever its gap (F-775); below the lowest it lowers the floor only as
+    /// the last of a lone run of [`LONE_DROP_READINGS`] over
+    /// [`LONE_DROP_SPAN`] ([`Self::lone_level`], F-781). Whether the reading
+    /// is held. Out of line: the steady reading never comes here.
     #[cold]
     #[inline(never)]
     fn shallow_reading(
@@ -3527,11 +3546,7 @@ impl Pacer {
         // A stream of frames after idle (24 or 30 a second on the DELL) is
         // no rest: the floor follows its readings, which the reserve reads.
         // Nor before a lowest: the floor read before is no burst's.
-        let lone = frame.after_idle
-            && previous.is_some_and(|previous| {
-                presented.saturating_sub(previous)
-                    > IDLE_GAP_PERIODS.saturating_mul(self.grid.period_ns())
-            });
+        let lone = frame.after_idle && self.presented_after_idle(presented, previous);
         let lowest = self.base.filter(|_| lone);
         match (self.shallow_guard(frame, late, queued), lowest) {
             (Some(level), Some(lowest)) => {
@@ -6773,6 +6788,81 @@ mod tests {
         assert!(!held);
         assert_eq!(sim.pacer.shallow, None, "the run ends");
         assert_eq!(sim.pacer.window.floor(), Some(2));
+    }
+
+    /// Presented times a nanosecond either way, frame by frame.
+    fn nanosecond_jitter(id: u64) -> i64 {
+        if id.is_multiple_of(2) { 1 } else { -1 }
+    }
+
+    /// F-710 report, minor 7: a stream of frames exactly
+    /// [`IDLE_GAP_PERIODS`] refreshes apart is one stream, whatever its
+    /// presented times' jitter: the reserve reads each of its frames. One
+    /// a refresh slower comes after idle each time, and is not read.
+    #[test]
+    fn a_stream_eight_refreshes_apart_is_read_whatever_its_jitter() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.jitter_of = Some(nanosecond_jitter);
+        sim.run(200);
+        assert!(sim.pacer.reserve.learned());
+        for (gap, idle) in [(IDLE_GAP_PERIODS, 0), (IDLE_GAP_PERIODS + 1, 20)] {
+            // A rest, then a frame after it (not read) and 20 more `gap`
+            // refreshes apart.
+            sim.deliver(sim.now + 100 * MS);
+            let before = sim.pacer.counts().off_after_idle;
+            let from = sim.starts.len();
+            for _ in 0..21 {
+                // Asked a refresh short of the gap: the frame's lead takes
+                // it to the next.
+                sim.after_idle((gap - 1) * t);
+            }
+            sim.deliver(sim.now + 100 * MS);
+            let gaps = sim.target_gaps(from);
+            assert!(gaps.iter().all(|&g| g == gap), "{gaps:?}");
+            let off = sim.pacer.counts().off_after_idle - before;
+            assert_eq!(off, 1 + idle, "gap {gap}");
+        }
+    }
+
+    /// The rounding [`Pacer::presented_after_idle`] counts with, at F-775's
+    /// lone frame: a frame after idle presented eight refreshes and a
+    /// nanosecond after the newest is no lone frame (its reading goes to
+    /// the floor as it reads, below the lowest), nor at a nanosecond under
+    /// eight and a half; from eight and a half on it is (a rest, at the
+    /// lowest).
+    #[test]
+    fn a_frame_eight_refreshes_on_is_no_lone_frame() {
+        let t = DELL.period_ns;
+        let mut sim = dell_path();
+        while sim.now < BASE + 2_000 * MS {
+            sim.run(1);
+        }
+        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(2), Some(2)));
+        let mut frame = sim
+            .pacer
+            .unread
+            .iter()
+            .flatten()
+            .copied()
+            .next()
+            .expect("a frame in flight");
+        frame.after_idle = true;
+        let previous = sim.pacer.window.newest();
+        let eight = IDLE_GAP_PERIODS * t;
+        for (gap, floor) in [
+            (eight + 1, 1),
+            (eight + t / 2 - 1, 1),
+            (eight + t / 2, 2),
+            (eight + t, 2),
+        ] {
+            let mut pacer = sim.pacer.clone();
+            pacer.shallow = Some((1, 1));
+            let held = pacer.shallow_reading(&frame, previous + gap, Some(previous), 1, false);
+            assert!(!held);
+            assert_eq!(pacer.shallow, None, "the run ends");
+            assert_eq!(pacer.window.floor(), Some(floor), "{gap} ns on");
+        }
     }
 
     /// F-781's limit: a stream slower than the display but not after idle
