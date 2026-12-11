@@ -354,6 +354,11 @@ impl<R> Table<R> {
     /// handle's clone counts a reference: nothing allocated under the lock.
     fn waker(&self, wake: bool) -> Option<Thread> {
         if wake {
+            // The worker sets its flag and its handle in one hold.
+            debug_assert!(
+                self.worker_thread.is_some(),
+                "a waiting worker with no handle"
+            );
             self.worker_thread.clone()
         } else {
             None
@@ -1788,9 +1793,7 @@ impl<R> Drop for RowFeed<R> {
         let waiting = std::mem::take(&mut table.worker_waiting);
         let wake = table.waker(waiting);
         drop(table);
-        if let Some(worker) = wake {
-            worker.unpark();
-        }
+        self.shared.after_write(false, wake);
     }
 }
 
@@ -2064,6 +2067,10 @@ impl<R: Copy + PartialEq + Send> RowWorker<R> {
     /// Block until a key is written, [`RowTableTx::nudge`] is called, or the
     /// table closes; `false` once it is closed. Returns at once if any
     /// happened since the last take or wait.
+    ///
+    /// It parks the calling thread ([`std::thread::park`]): that thread may
+    /// see a spurious unpark after this returns, so a park protocol of its
+    /// own on the same thread must re-check its condition.
     pub fn wait(&mut self) -> bool {
         // Before the lock: a thread's first handle can allocate.
         let me = current();
