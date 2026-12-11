@@ -38,7 +38,7 @@ pub(crate) enum Op {
     /// Reads the lock file's identity, before each save.
     LockId,
     /// Reads a store's file's identity, when a replaced lock file is
-    /// locked again.
+    /// locked again, and when an open's load has ended.
     DataId,
 }
 

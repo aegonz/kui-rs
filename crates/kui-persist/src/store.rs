@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::envelope::{self, Decoded};
-use crate::registry::{self, Lock, Registration, Saving, Track};
+use crate::registry::{self, Lock, Registration, Saving, Seen, Track};
 use crate::saver::{self, Closed, DIRTY_STORES, Debt, Due, Job, Mode, Outcome, Tick, Written};
 use crate::write::{self, Paths, Pending, Replaced};
 use crate::{MigrateError, Persisted, caught, fs, load};
@@ -185,7 +185,8 @@ pub enum Access {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadOnly {
     /// Another process (another run of the program) holds the folder, or
-    /// took it from this one ([`SaveError::LockLost`]).
+    /// took it from this one ([`SaveError::LockLost`]), or kept writing the
+    /// store's file while it loaded.
     OtherInstance,
     /// A newer build's file was found and is left as it is; `version` as
     /// in [`Why::NewerFile`].
@@ -384,6 +385,10 @@ fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     }
 }
 
+/// How many times an open loads a file that another process writes
+/// meanwhile before it opens the store read-only.
+const LOADS: u32 = 3;
+
 /// How long an open waits for a store of the same name whose last handle
 /// dropped to finish its final save. (The tests, sharing one save thread
 /// on a loaded machine, prove the wait, not its bound.)
@@ -432,10 +437,28 @@ impl<T: Persisted> Store<T> {
         // the same folder shares.
         let mut paths = Paths::new(&dir, T::NAME);
         // What a lock file replaced and taken again is compared with: the
-        // file as it was before the load, checked again after it.
+        // file as it was before the load, checked again after it. A file
+        // written while it loaded is loaded again, so the record is the file
+        // the value came from.
         let track = registration.track();
-        let before = registry::look(&paths.main);
-        let loaded = load::load::<T>(&paths, lock != Lock::Taken)?;
+        let mut loads = 0;
+        let (loaded, seen) = loop {
+            let before = registry::look(&paths.main);
+            let loaded = load::load::<T>(&paths, lock != Lock::Taken)?;
+            loads += 1;
+            match registry::after_load(&paths.main, before) {
+                Some(seen) => break (loaded, Some(seen)),
+                None if loads < LOADS => {}
+                None => break (loaded, None),
+            }
+        };
+        // Another process kept writing the file while it loaded: the value
+        // may be older than the file, so this store never saves over it.
+        let lock = if seen.is_none() && lock == Lock::Held {
+            Lock::Taken
+        } else {
+            lock
+        };
         let access = match (lock, loaded.newer) {
             (Lock::Taken, _) => Access::ReadOnly(ReadOnly::OtherInstance),
             (_, Some(version)) => Access::ReadOnly(ReadOnly::NewerFile { version }),
@@ -452,7 +475,7 @@ impl<T: Persisted> Store<T> {
             let _ = fs::remove(&paths.tmp);
             let _ = fs::remove(&paths.bak_tmp);
         }
-        registry::saw(&track, &paths.main, before);
+        registry::saw(&track, seen.unwrap_or(Seen::Unknown));
         let mut io = Io {
             next: Vec::new(),
             last: Vec::new(),

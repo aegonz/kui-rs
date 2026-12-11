@@ -102,18 +102,20 @@ fn track(track: &Mutex<Track>) -> MutexGuard<'_, Track> {
     track.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Records the store's file `main` once its open has loaded it: the file
-/// as it is now if it is the one `before` (read before the load) saw, or is
-/// gone (the load set a bad file aside). Any other file was written while
-/// the load ran, so which one the store read is not known: `Unknown`, which
-/// a compare counts changed.
-pub(crate) fn saw(tracked: &Mutex<Track>, main: &Path, before: Seen) {
-    let after = Seen::of(fs::data_id(main));
-    let seen = if after == before || after == Seen::Absent {
-        after
-    } else {
-        Seen::Unknown
-    };
+/// The store's file `main` once an open's load ended, against `before`
+/// (read before the load): the record to keep if it is the same file, or
+/// gone (the load set a bad file aside), or cannot be read (`Unknown`, which
+/// a compare counts changed). `None` when another file was written while
+/// the load ran: which one the load read is not known. (Read through the
+/// seam, so a test can hold an open between its load and this read.)
+pub(crate) fn after_load(main: &Path, before: Seen) -> Option<Seen> {
+    let after = Seen::of(fs::data_id_at(main));
+    (after == before || after == Seen::Absent || after == Seen::Unknown).then_some(after)
+}
+
+/// Records `seen` as the file the store's open loaded, and ends the open's
+/// busy mark.
+pub(crate) fn saw(tracked: &Mutex<Track>, seen: Seen) {
     let mut tracked = track(tracked);
     tracked.record(seen);
     tracked.busy = false;
