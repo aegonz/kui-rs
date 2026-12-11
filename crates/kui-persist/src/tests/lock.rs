@@ -179,6 +179,7 @@ fn lock_answers_by_kind() {
 /// (it may have written the folder's files meanwhile), and a flush says so.
 #[test]
 fn a_replaced_lock_file_is_locked_again() {
+    let _spawns = super::no_spawns();
     let dir = TempDir::new("relock");
     let (store, _) = open::<Prefs>(&dir);
     save(&store, prefs("dark", 12));
@@ -248,6 +249,7 @@ fn write_as_another_instance(dir: &TempDir, name: &str, text: &[u8]) {
 /// read-only.
 #[test]
 fn a_replaced_lock_file_another_instance_wrote_under_is_lost() {
+    let _spawns = super::no_spawns();
     let dir = TempDir::new("relock-written");
     let (store, _) = open::<Prefs>(&dir);
     save(&store, prefs("dark", 12));
@@ -292,6 +294,7 @@ fn a_replaced_lock_file_another_instance_wrote_under_is_lost() {
 /// ones it compares with.
 #[test]
 fn a_replaced_lock_file_nobody_wrote_under_stays_the_writers() {
+    let _spawns = super::no_spawns();
     let dir = TempDir::new("relock-clean");
     let (store, _) = open::<Prefs>(&dir);
     save(&store, prefs("dark", 12));
@@ -323,6 +326,7 @@ fn a_replaced_lock_file_nobody_wrote_under_stays_the_writers() {
 /// lock, is a change: the folder is lost.
 #[test]
 fn a_file_made_under_a_replaced_lock_loses_the_folder() {
+    let _spawns = super::no_spawns();
     let dir = TempDir::new("relock-made");
     let (store, _) = open::<Prefs>(&dir);
     save(&store, prefs("dark", 12));
@@ -344,6 +348,7 @@ fn a_file_made_under_a_replaced_lock_loses_the_folder() {
 /// change: the folder is lost.
 #[test]
 fn a_file_removed_under_a_replaced_lock_loses_the_folder() {
+    let _spawns = super::no_spawns();
     let dir = TempDir::new("relock-removed");
     let (store, _) = open::<Prefs>(&dir);
     save(&store, prefs("dark", 12));
@@ -372,6 +377,7 @@ fn a_file_removed_under_a_replaced_lock_loses_the_folder() {
 /// folder is lost for the stores open before it.
 #[test]
 fn an_open_compares_a_replaced_lock_file_too() {
+    let _spawns = super::no_spawns();
     let dir = TempDir::new("relock-open");
     let (store, _) = open::<Prefs>(&dir);
     save(&store, prefs("dark", 12));
@@ -489,6 +495,7 @@ static LOAD_GATE: Gate = Gate::new();
 /// holds the other instance's value, and saves over a file it has read.
 #[test]
 fn a_file_written_while_an_open_loads_it_is_loaded_again() {
+    let _spawns = super::no_spawns();
     let dir = TempDir::new("relock-loading");
     let (store, _) = open::<Prefs>(&dir);
     save(&store, prefs("dark", 12));

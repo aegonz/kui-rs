@@ -81,6 +81,7 @@ impl Xorshift {
 /// its `.bak`.
 #[test]
 fn kill9_never_tears() {
+    let _spawns = super::spawns();
     let dir = TempDir::new("kill9");
     let folder = shim::canonical(dir.path());
     let paths = Paths::new(&folder, Snap::NAME);
