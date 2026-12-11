@@ -2760,8 +2760,8 @@ fn kui_core_reads_no_wall_clock_and_no_extra_instant_now() {
     //   read only while a single-row write is counted in, 500 us an aside;
     //   the lane-D UI-lock council's ruling, 2026-12-10)
     // - phase/commands/undo.rs: the app undo hub's merge window, one read
-    //   per push, a user action, not a frame (design 1.12 §3.3, line 246);
-    //   every public push goes through `CommandBits::undo_push_now`
+    //   per push, a user action, not a frame (design 1.12 §3.3); every
+    //   public push goes through `CommandBits::undo_push_now`
     let allowed_instant: &[(&str, usize)] = &[
         ("crates/kui-core/src/inbox.rs", 1),
         ("crates/kui-core/src/anim.rs", 1),

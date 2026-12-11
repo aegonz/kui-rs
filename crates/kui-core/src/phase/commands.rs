@@ -235,7 +235,8 @@ impl Lease<'_> {
     /// that wrote it, covered or hidden too, and wakes nothing: the menu
     /// takes it as it next opens, never while it matches a typed chord. A
     /// title equal to the one set marks nothing. The window's first title
-    /// write allocates its titles' box (about 1.2 KB), once.
+    /// write allocates its app box (its titles and its undo hub), once,
+    /// unless an undo push or a field's report made it first.
     ///
     /// The titles are per window, and the menu shows the key window's.
     ///

@@ -216,40 +216,42 @@ pub struct UndoState {
     /// records it at each of its undos, and its redo list holds only while
     /// it does.
     pub epoch: u32,
-    /// The window's newest stamp, taken by either tier (0: none yet). A
-    /// text field extends its open group only while that group's stamp is
-    /// still this one.
+    /// The window's newest stamp, taken by either tier (0: none yet), and
+    /// by every run of a hub group, which no group holds. A text field
+    /// extends its open group only while that group's stamp is still this
+    /// one, so after a hub Undo or Redo its typing opens a new group.
     pub newest: u64,
 }
 
 /// [`UndoEdit`] without `merge`, so it can sit behind a pointer
-/// ([`DynEdit`]): every `UndoEdit` is one.
+/// ([`DynEdit`]): every `UndoEdit` is one. Its methods have their own
+/// names, so a type that is both never makes `edit.name()` ambiguous.
 pub trait ErasedEdit: Send + 'static {
     /// [`UndoEdit::name`].
-    fn name(&self) -> MenuText;
+    fn erased_name(&self) -> MenuText;
     /// [`UndoEdit::undo`].
-    fn undo(&mut self, cx: &mut Lease<'_>) -> Outcome;
+    fn erased_undo(&mut self, cx: &mut Lease<'_>) -> Outcome;
     /// [`UndoEdit::redo`].
-    fn redo(&mut self, cx: &mut Lease<'_>) -> Outcome;
+    fn erased_redo(&mut self, cx: &mut Lease<'_>) -> Outcome;
     /// [`UndoEdit::heap_bytes`].
-    fn heap_bytes(&self) -> usize;
+    fn erased_heap_bytes(&self) -> usize;
 }
 
 impl<E: UndoEdit> ErasedEdit for E {
-    fn name(&self) -> MenuText {
-        UndoEdit::name(self)
+    fn erased_name(&self) -> MenuText {
+        self.name()
     }
 
-    fn undo(&mut self, cx: &mut Lease<'_>) -> Outcome {
-        UndoEdit::undo(self, cx)
+    fn erased_undo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        self.undo(cx)
     }
 
-    fn redo(&mut self, cx: &mut Lease<'_>) -> Outcome {
-        UndoEdit::redo(self, cx)
+    fn erased_redo(&mut self, cx: &mut Lease<'_>) -> Outcome {
+        self.redo(cx)
     }
 
-    fn heap_bytes(&self) -> usize {
-        UndoEdit::heap_bytes(self)
+    fn erased_heap_bytes(&self) -> usize {
+        self.heap_bytes()
     }
 }
 
@@ -258,7 +260,8 @@ impl<E: UndoEdit> ErasedEdit for E {
 ///
 /// The hub keeps a typed list for each of the first eight edit types a
 /// window pushes; a ninth type's edits are boxed as this, one box per push
-/// (a debug build warns once).
+/// (a debug build warns once). A boxed edit never merges: its
+/// [`UndoEdit::merge`] cannot see the edit's own type.
 pub struct DynEdit(pub Box<dyn ErasedEdit>);
 
 impl DynEdit {
@@ -270,25 +273,27 @@ impl DynEdit {
 
 impl fmt::Debug for DynEdit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("DynEdit").field(&self.0.name()).finish()
+        f.debug_tuple("DynEdit")
+            .field(&self.0.erased_name())
+            .finish()
     }
 }
 
 impl UndoEdit for DynEdit {
     fn name(&self) -> MenuText {
-        self.0.name()
+        self.0.erased_name()
     }
 
     fn undo(&mut self, cx: &mut Lease<'_>) -> Outcome {
-        self.0.undo(cx)
+        self.0.erased_undo(cx)
     }
 
     fn redo(&mut self, cx: &mut Lease<'_>) -> Outcome {
-        self.0.redo(cx)
+        self.0.erased_redo(cx)
     }
 
     /// The boxed edit's size and its own heap bytes.
     fn heap_bytes(&self) -> usize {
-        size_of_val(&*self.0) + self.0.heap_bytes()
+        size_of_val(&*self.0).saturating_add(self.0.erased_heap_bytes())
     }
 }
