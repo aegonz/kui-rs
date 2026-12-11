@@ -954,6 +954,12 @@ impl Store {
 
     /// Note the cached footprints of `runs` as vacated: the layering checks
     /// what they overlapped.
+    ///
+    /// Every caller marks each of `runs` stale, resets it or removes it with
+    /// its footprint: the layering keeps a group whole on a cut only when
+    /// its runs are clean, and so does not test a kept group's container
+    /// for vacated footprints (F-764 A2). A vacate that leaves its run clean
+    /// would keep a footprint that is gone.
     fn vacate(vacated: &mut Vec<Vacated>, overflow: &mut bool, runs: &[RunInfo]) {
         for run in runs {
             if run.container == NO_CONTAINER {

@@ -1366,6 +1366,80 @@ fn stepwise_layers_of_a_key_board_equal_layers_from_scratch() {
     assert!(keeping * 10 >= cuts * 9, "{keeping} of {cuts}");
 }
 
+/// A smaller board with one to four edits a frame, so a cut meets a row's
+/// or a container's change in the same update far more often than in
+/// [`stepwise_layers_of_a_key_board_equal_layers_from_scratch`] (one frame
+/// in eight there): what a kept group's tests read (F-764 A2's council,
+/// Fable).
+#[test]
+fn stepwise_layers_of_a_densely_edited_key_board_equal_layers_from_scratch() {
+    let shared = common::shared();
+    let mut rng = Rng(0x51ed_270b);
+    let mut board = Board::scattered(150, &mut rng);
+    let mut stepwise = WindowRenderer::new(&shared, board.config());
+    let mut scratch = WindowRenderer::new(&shared, board.config());
+    let mut damaged = WindowRenderer::new(&shared, board.config());
+    let (target_a, target_b, target_c) = (
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    );
+    let full = board.full();
+    for window in [&mut stepwise, &mut scratch, &mut damaged] {
+        window.apply(&full);
+    }
+    stepwise.render_full(&target_a);
+    scratch.render_full(&target_b);
+    damaged.render(&target_c);
+    let mut delta = FrameDelta::new();
+    let (mut keeping, mut seeded) = (0u32, 0u32);
+    for frame in 1..=400 {
+        for _ in 0..=rng.below(4) {
+            board.edit(&mut rng, &mut delta);
+            for window in [&mut stepwise, &mut scratch, &mut damaged] {
+                window.apply(&delta);
+            }
+        }
+        scratch.set_encode_mode(EncodeMode::PerRun);
+        scratch.set_encode_mode(EncodeMode::Layered);
+        let report = stepwise.render_full(&target_a);
+        scratch.render_full(&target_b);
+        damaged.render(&target_c);
+        assert_eq!(
+            stepwise.layers(),
+            scratch.layers(),
+            "frame {frame}: the layers differ"
+        );
+        assert_eq!(
+            damaged.layers(),
+            scratch.layers(),
+            "frame {frame}: the damaged window's layers differ"
+        );
+        if report.groups_kept > 0 {
+            keeping += 1;
+            seeded += u32::from(report.layer_writes > 0);
+        }
+        if frame % CHECK_EVERY == 0 {
+            let (a, b, c) = (
+                target_a.read_pixels(&shared),
+                target_b.read_pixels(&shared),
+                target_c.read_pixels(&shared),
+            );
+            assert_eq!(differing(&a, &b), 0, "frame {frame}: the pixels differ");
+            assert_eq!(
+                differing(&c, &b),
+                0,
+                "frame {frame}: the damaged window's pixels differ"
+            );
+        }
+    }
+    eprintln!("{keeping} cuts kept groups whole, {seeded} of them with layer writes");
+    assert!(
+        keeping >= 50 && seeded >= 25,
+        "{keeping} keeping, {seeded} seeded"
+    );
+}
+
 /// The frames of key edits [`board_work`] reads first: 12 of each kind.
 const KEY_FRAMES: usize = 36;
 
@@ -2486,5 +2560,138 @@ fn a_structural_key_edit_layers_the_same_on_a_board_forty_times_larger() {
     assert!(
         writes.windows(2).all(|pair| pair[0] == pair[1]),
         "the layer writes grow with the board: {writes:?}"
+    );
+}
+
+/// A cut in the frame a plain row of `P` (an opacity row, no container)
+/// moves (F-764 A2's council, Opus). `P`'s entries are the last cut's, by
+/// identity and in order, and every run of `P` is clean but the three on
+/// the moved row, whose footprints leave `R` (so `R` drops) and land on the
+/// fillers (so they rise). `P` must not be kept whole: its runs on the
+/// moved row are not clean. The added piece's id leaves `P`'s entries as
+/// they were, so the keep test reaches the runs' rows.
+#[test]
+fn a_run_on_a_moved_plain_row_in_a_cut_layers_as_from_scratch() {
+    let shared = common::shared();
+    let mut stepwise = WindowRenderer::new(&shared, config());
+    let mut scratch = WindowRenderer::new(&shared, config());
+    let targets = [
+        &RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        &RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    ];
+    let plain = |y: f32| {
+        let mut faded = RowLocal::new(row(1), RowKind::Opacity).with_translation(0.0, y);
+        faded.opacity = 0.8;
+        faded
+    };
+    let before = Carry::of(
+        &[carry_affine(1, 0.0), plain(0.0)],
+        vec![
+            carry_piece(1, 10, vec![carry_quad([30.0, 0.0, 50.0, 20.0], 120, 2)]),
+            carry_piece(
+                13,
+                15,
+                vec![
+                    carry_quad([34.0, 6.0, 46.0, 14.0], 70, 3),
+                    carry_line([34.0, 10.0], [46.0, 10.0], 90, 3),
+                    carry_quad([36.0, 7.0, 44.0, 13.0], 110, 3),
+                ],
+            ),
+        ],
+    );
+    step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &before.full(),
+        "plain row: the full frame",
+    );
+    let mut after = before.clone();
+    after.rows[3] = plain(60.0);
+    after.pieces.push(carry_piece(
+        150,
+        1_000,
+        vec![carry_quad([140.0, 100.0, 150.0, 110.0], 77, 0)],
+    ));
+    let [report, whole] = step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &before.to(&after),
+        "plain row moved in a cut",
+    );
+    assert_eq!(
+        report.groups_visited + report.groups_kept,
+        whole.groups_visited,
+        "not a cut"
+    );
+}
+
+/// The reused child index of [`carry_cases_split`] in the same cut as a
+/// same-count rewrite of a run of `P` (over `R`): `P` is not kept (a run of
+/// it is stale), yet its entries are the last cut's, so the new child is
+/// carried in its place inside a parent layered from its cached offsets
+/// (F-764 A2's council, Opus).
+#[test]
+fn a_reused_child_beside_a_rewritten_run_of_p_layers_as_from_scratch() {
+    let shared = common::shared();
+    let mut stepwise = WindowRenderer::new(&shared, config());
+    let mut scratch = WindowRenderer::new(&shared, config());
+    let targets = [
+        &RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        &RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    ];
+    let mut before = carry_base();
+    before.pieces.push(carry_piece(
+        13,
+        15,
+        vec![carry_quad([36.0, 6.0, 44.0, 14.0], 70, 1)],
+    ));
+    step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &before.full(),
+        "reused beside a rewrite: the full frame",
+    );
+    let mut after = before.clone();
+    let h = after
+        .pieces
+        .iter()
+        .position(|piece| piece.id == 1)
+        .expect("H");
+    after.pieces[h] = Piece {
+        id: 1,
+        generation: 1,
+        order: 10,
+        stretches: vec![carry_quad([0.0, 30.0, 4.0, 34.0], 120, 2)],
+    };
+    let mut delta = before.to(&after);
+    // Piece 13 rewritten in place (same id, generation and order), its quad
+    // off `R`: a same-count rewrite, its run stale.
+    let rewritten = carry_piece(13, 15, vec![carry_quad([100.0, 30.0, 110.0, 36.0], 70, 1)]);
+    Carry::write(&mut delta, &rewritten);
+    let p13 = after
+        .pieces
+        .iter()
+        .position(|piece| piece.id == 13)
+        .expect("13");
+    after.pieces[p13] = rewritten;
+    let [report, whole] = step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &delta,
+        "reused beside a rewrite",
+    );
+    assert_eq!(
+        report.groups_visited + report.groups_kept,
+        whole.groups_visited,
+        "not a cut"
+    );
+    assert!(
+        report.entries_carried > 2,
+        "{} carried",
+        report.entries_carried
     );
 }

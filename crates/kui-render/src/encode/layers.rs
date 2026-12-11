@@ -51,10 +51,22 @@
 //! whole.
 //! Theme, scroll and tick frames compute nothing.
 //!
-//! **Frames without a structural change.** A structural change (runs
-//! added, removed or reordered, a row's container, an effect barrier or a
-//! run's kind changed) cuts the groups again and walks every entry, and so
-//! does a frame whose changes overflow the store's lists. Any other frame
+//! **Cuts.** A structural change (runs added, removed or reordered, a
+//! row's container, an effect barrier or a run's kind changed) cuts the
+//! groups again. A child group found again under its key, or in its place
+//! in a parent whose entries are the same, carries its offset, entry
+//! footprint and profile from the last cut, so it seeds its parent only
+//! when they changed (F-764 A1). A group whose entries are the last cut's
+//! group's, by identity and in order, with its runs clean, its children
+//! carried and its container's entry unchanged, is kept whole: it takes
+//! that group's tree and offsets and is not layered, unless a child's
+//! change seeds it, when it takes an incremental visit (F-764 A2). The
+//! cut itself, the absolute layers and the encoder's lists still walk
+//! every entry. A frame whose changes overflow the store's lists, or
+//! vacate more than the layering checks one by one, layers every group
+//! whole.
+//!
+//! **Frames without a structural change.** Any other frame
 //! is driven by what changed, and walks only what that touches: its seeds
 //! come from the runs the store reshaped in place, the
 //! runs of rows whose container geometry changed (through a row-to-runs
@@ -618,6 +630,7 @@ struct Group {
 /// change to them is a seed or a vacated footprint). A run whose container
 /// changed is a seed whatever the key.
 fn group_key(seg: u32, offset: usize, depth: usize) -> u64 {
+    debug_assert!(offset < 1 << 25, "a segment's place past the key's 25 bits");
     (u64::from(seg) << 32) | ((offset as u64 & 0x1ff_ffff) << 7) | (depth as u64 & 0x7f)
 }
 
@@ -776,10 +789,12 @@ pub(crate) struct Layering {
     /// The last cut's groups and entry offsets, kept to the next cut
     /// (F-764 A1). There a child group found under its key, with the same
     /// container, the same parent (key and container) and an opening run
-    /// that kept its place and its group, carries its entry: its offset in
-    /// its parent, and its entry footprint and profile as what a change is
-    /// measured against, so it is a seed only when one of them changed,
-    /// and then with its old footprint as `prev`.
+    /// that kept its place and its group, or a child in its place in a
+    /// parent whose entries are the last cut's (F-764 A2,
+    /// [`Self::keep_whole`]), carries its entry: its offset in its parent,
+    /// and its entry footprint and profile as what a change is measured
+    /// against, so it is a seed only when one of them changed, and then
+    /// with its old footprint as `prev`.
     old_groups: Vec<Group>,
     old_off: Vec<i32>,
     /// Per group: the last cut's group it carries, or [`NO_GROUP`].
@@ -825,8 +840,8 @@ pub(crate) struct Layering {
     /// Per group, as bits: kept whole from the last cut (F-764 A2). A group
     /// whose last-cut group (found as [`Self::carry`] finds a child, or a
     /// root by its key) held the same entries, by identity and in order,
-    /// in the same epoch, with every run entry clean, every child carried
-    /// and its container's entry unchanged, keeps that
+    /// with every run entry clean, every child carried and its container's
+    /// entry unchanged, keeps that
     /// group's tree, offsets, profile and entry footprint, and is not
     /// visited: provisionally, as a child's change is known only when the
     /// child is done. A child whose entry footprint or profile changes
@@ -834,6 +849,8 @@ pub(crate) struct Layering {
     /// group then takes an incremental visit (its entries identical and its
     /// runs clean, the visit's footing holds).
     keep: Vec<u64>,
+    /// Per group of the cut, as bits: it has a child group entry.
+    parents: Vec<u64>,
     /// The structural update in progress keeps groups ([`Self::keep`]).
     cutting: bool,
     /// Child-group entries the last cut carried ([`LayerReport::carried`]).
@@ -1033,6 +1050,10 @@ impl Layering {
                             report.groups += 1;
                             self.layer_kept(g, painter, runs, &mut report);
                         } else {
+                            debug_assert!(
+                                self.kept_holds(g, painter, runs),
+                                "kept group {g} differs from its entries"
+                            );
                             report.kept += 1;
                         }
                         continue;
@@ -1079,10 +1100,35 @@ impl Layering {
         }
     }
 
+    /// Kept group `g`, not visited, holds what a fresh build would (a debug
+    /// check, F-764 A2's council): each leaf of its tree is its entry's
+    /// footprint (a run's cached one, a child's after its close), and each
+    /// run's cached layer is its offset, computed under the group's key.
+    fn kept_holds(&self, g: usize, painter: &[PRun], runs: &[RunInfo]) -> bool {
+        let group = &self.groups[g];
+        let (lo, hi) = (group.first as usize, group.end as usize);
+        (lo..hi).all(|e| {
+            let entry = self.entries[e];
+            let foot = if entry & GROUP == 0 {
+                let info = &runs[painter[entry as usize].run as usize];
+                if info.layer != self.off[e] || info.group != group.key {
+                    return false;
+                }
+                info.foot
+            } else {
+                self.groups[(entry & !GROUP) as usize].foot
+            };
+            self.trees[g].get(e - lo) == foot
+        })
+    }
+
     /// A kept group a child seeded on a cut ([`Self::settle`]): visited as
     /// in an incremental update, its tree, offsets and profile the last
     /// cut's, its seeds the children whose entry changed; then its
     /// per-group state is cleared, as the cut's absolute pass does not.
+    /// Not inlined: the loop it is called from is also the whole-layering
+    /// path's, whose code a frame like `render/list_2k_resize` measures.
+    #[inline(never)]
     fn layer_kept(
         &mut self,
         g: usize,
@@ -1668,6 +1714,8 @@ impl Layering {
         self.off.resize(at as usize, 0);
         self.prev.clear();
         self.prev.resize(at as usize, EMPTY);
+        self.parents.clear();
+        self.parents.resize(self.groups.len().div_ceil(64), 0);
         for (&(g, entry), &id) in self.pairs.iter().zip(&self.pair_ids) {
             let group = &mut self.groups[g as usize];
             let pos = group.end;
@@ -1676,6 +1724,7 @@ impl Layering {
             self.ids[pos as usize] = id;
             if entry & GROUP != 0 {
                 self.groups[(entry & !GROUP) as usize].at = pos;
+                set_bit(&mut self.parents, g as usize);
             } else {
                 self.pos_of[entry as usize] = pos;
             }
@@ -1829,17 +1878,19 @@ impl Layering {
     /// `o`'s, by identity and in order, each child in its place that kept
     /// its container carries the old one there, and `g` is kept whole
     /// ([`Self::keep`]) when every child did, its run entries are clean
-    /// ([`Self::clean`]), its epoch is `o`'s and no run left it: it takes
-    /// `o`'s tree and offsets. Its container's entry is tested once the
-    /// cut is done ([`Self::confirm_keep`]).
+    /// ([`Self::clean`]) and no run left it: it takes `o`'s tree and
+    /// offsets. Its container's entry is tested once the cut is done
+    /// ([`Self::confirm_keep`]).
     ///
     /// Of these tests, the clean runs' row and the children's carry are
     /// what a cut needs; the others are guards that no case is known to
     /// need: a run's identity given clean runs (a clean run kept its
     /// segment's place and its group), a child's key at its place (another
-    /// child there would be measured against the old one, as soundly), the
-    /// epoch (a barrier before the group moves its base, not its offsets)
-    /// and the left keys (a run that left changes the identities).
+    /// child there would be measured against the old one, as soundly) and
+    /// the left keys (a run that left changes the identities). The epoch
+    /// is not tested: a barrier added or removed before a group moves its
+    /// base, which the absolute pass computes again, never its offsets, so
+    /// an effect window that opens keeps the groups past it.
     fn keep_whole(&mut self, g: usize, o: usize) {
         let (group, old) = (self.groups[g], self.old_groups[o]);
         let (lo, hi) = (group.first as usize, group.end as usize);
@@ -1847,24 +1898,26 @@ impl Layering {
         if hi - lo != old_hi - old_lo || self.ids[lo..hi] != self.old_ids[old_lo..old_hi] {
             return;
         }
-        let mut keep = self.clean[g]
-            && group.epoch == old.epoch
-            && self.left_keys.binary_search(&group.key).is_err();
-        for at in 0..hi - lo {
-            let entry = self.entries[lo + at];
-            if entry & GROUP == 0 {
-                continue;
-            }
-            // One identity: a child group there too, of the same key.
-            let (child, was) = (
-                (entry & !GROUP) as usize,
-                self.old_entries[old_lo + at] & !GROUP,
-            );
-            debug_assert_eq!(self.old_entries[old_lo + at] & GROUP, GROUP);
-            if self.groups[child].container == self.old_groups[was as usize].container {
-                self.carry[child] = was;
-            } else {
-                keep = false;
+        let mut keep = self.clean[g] && self.left_keys.binary_search(&group.key).is_err();
+        // Only a parent's entries hold children to carry (a board's root
+        // of runs is walked no further).
+        if bit(&self.parents, g) {
+            for at in 0..hi - lo {
+                let entry = self.entries[lo + at];
+                if entry & GROUP == 0 {
+                    continue;
+                }
+                // One identity: a child group there too, of the same key.
+                let (child, was) = (
+                    (entry & !GROUP) as usize,
+                    self.old_entries[old_lo + at] & !GROUP,
+                );
+                debug_assert_eq!(self.old_entries[old_lo + at] & GROUP, GROUP);
+                if self.groups[child].container == self.old_groups[was as usize].container {
+                    self.carry[child] = was;
+                } else {
+                    keep = false;
+                }
             }
         }
         if !keep {
