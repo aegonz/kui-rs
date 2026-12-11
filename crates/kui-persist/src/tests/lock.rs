@@ -626,6 +626,29 @@ fn an_unreadable_identity_after_a_load_loads_again() {
     assert_eq!(store.last_error(), None);
 }
 
+/// A store's file whose identity stays unreadable after each of the open's
+/// loads opens the store read-only: which file it read is never known.
+#[test]
+fn an_identity_that_stays_unreadable_after_the_loads_opens_read_only() {
+    let dir = TempDir::new("relock-never-read");
+    {
+        let (layout, _) = open::<Layout>(&dir);
+        save(
+            &layout,
+            Layout {
+                font_size: 13,
+                columns: vec![120],
+            },
+        );
+    }
+    let faults = Faults::new(dir.path());
+    faults.always(Op::DataId, Fault::Error(5));
+    let (layout, opened) = open::<Layout>(&dir);
+    assert_eq!(opened, Opened::Loaded);
+    assert_eq!(layout.access(), Access::ReadOnly(ReadOnly::OtherInstance));
+    assert_eq!(layout.read(|value| value.font_size), 13);
+}
+
 static ASIDE_GATE: Gate = Gate::new();
 
 /// A bad file an open sets aside is renamed by name: if another process
