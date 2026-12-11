@@ -13,13 +13,13 @@
 //! 3416 -> 3424, 3440 -> 3448). The read edges' two arenas each keep 32
 //! classes' first free span inline (their free lists link through the
 //! free spans, so a release or a first read never allocates), and the
-//! free heads' list becomes one index (3424 -> 3616, 3448 -> 3632). The
-//! work lists' six drop marks take 24 B, and each arena's largest class
-//! 8 B with its padding (3616 -> 3656, 3632 -> 3672).
+//! free heads' list becomes one index (3424 -> 3616, 3448 -> 3632). Each
+//! arena's largest class takes 8 B with its padding, and the work lists'
+//! mount flag and unmount count fit padding (3616 -> 3632, 3632 -> 3648).
 
 /// `size_of::<Phases>()` with neither the `mutants` nor the `counters`
 /// feature.
-pub const PHASES_BYTES: usize = 3656;
+pub const PHASES_BYTES: usize = 3632;
 
 /// `size_of::<Phases>()` with the `mutants` feature alone.
-pub const PHASES_BYTES_MUTANTS: usize = 3672;
+pub const PHASES_BYTES_MUTANTS: usize = 3648;

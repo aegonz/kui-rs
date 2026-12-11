@@ -1682,11 +1682,12 @@ mod growth_tests {
     }
 
     /// Mounts and unmounts between two frames, far more than the window
-    /// ever lists, leave each work list near the most nodes listed in it,
-    /// though its room is the window's declared nodes: a list drops its
-    /// stale entries at its drop mark, not when its room is full (F-185
-    /// with F-746's room). Before the marks, a 65-node window carried up to
-    /// 4,096 stale entries a lane into its next frame.
+    /// ever lists, leave each work list near the nodes listed in it, though
+    /// its room is the window's declared nodes: an unmount drops the lists'
+    /// stale entries once they may be half of them, not when a list's room
+    /// is full (F-185 with F-746's room). Without that drop, a 66-node
+    /// window carried up to 4,096 stale entries a lane into its next
+    /// frame.
     #[test]
     fn churn_between_frames_leaves_each_work_list_near_its_listed_nodes() {
         let config = Config::default();
@@ -1709,6 +1710,18 @@ mod growth_tests {
         let mut delta = FrameDelta::new();
         phases.frame(false, &mut delta);
         delta.reset();
+        let before = phases.tree.work.room()[0].0;
+        {
+            let mut lease = phases.lease();
+            let root = lease.root();
+            lease
+                .mount(Some(root), At::End, spec, Leaf)
+                .expect("a leaf");
+        }
+        assert!(
+            phases.tree.work.room()[0].0 > before,
+            "a mount lists its leaf: the churn lists each of its leaves"
+        );
         {
             let mut lease = phases.lease();
             let root = lease.root();
@@ -1720,16 +1733,13 @@ mod growth_tests {
             }
         }
         let room = phases.tree.work.room();
-        assert!(room[0].0 > 16, "the churn listed its leaves: {:?}", room[0]);
-        let marks = phases.tree.work.marks;
         for (list, &(len, capacity)) in room[..6].iter().enumerate() {
+            // The root and the leaf mounted before the churn are listed; the
+            // rest is stale, under what they or MIN_DROP bound.
             assert!(
-                len <= 128,
-                "list {list}: {len} entries, 65 nodes listed at most"
+                len <= 2 * crate::phase::MIN_DROP,
+                "list {list}: {len} entries, 2 nodes listed"
             );
-            // The mark rose only while more than half of the list was
-            // listed: twice 65, rounded to its doublings from 16.
-            assert!(marks[list] <= 128, "list {list}'s mark: {}", marks[list]);
             assert!(capacity >= nodes, "list {list} keeps its room: {capacity}");
         }
         phases.frame(false, &mut delta);
