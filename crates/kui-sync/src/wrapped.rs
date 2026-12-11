@@ -45,6 +45,13 @@ impl<T> Lock<T> {
             Err(TryLockError::WouldBlock) => None,
         }
     }
+
+    /// No word names a holder here, for the tests.
+    #[cfg(test)]
+    #[allow(clippy::unused_self, reason = "the same shape as the Apple lock's")]
+    pub(crate) const fn owner_word(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// The lock, held: its drop lets it go. Not `Send`, as on Apple targets.
@@ -53,6 +60,7 @@ impl<T> Lock<T> {
 /// fn send<T: Send>() {}
 /// send::<kui_sync::LockGuard<'static, u32>>();
 /// ```
+#[must_use = "the lock is let go as soon as the guard drops"]
 pub struct LockGuard<'a, T>(MutexGuard<'a, T>, PhantomData<*const ()>);
 
 impl<T> Deref for LockGuard<'_, T> {

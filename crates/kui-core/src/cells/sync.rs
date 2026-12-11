@@ -19,6 +19,13 @@
 //! priority whichever path took it (std's pthread mutex there does not
 //! always), and std's `Mutex` elsewhere. Under the models it is a wrapper
 //! over loom's `Mutex` with the same shape (`kui-sync` has no loom build).
+//!
+//! The `Mutex` exported here is std's: on Apple targets a pthread mutex in
+//! first-fit mode, which lends a holder no priority while its owner hint is
+//! unwritten. A lock a UI end can block on behind a lower-priority thread
+//! belongs in [`Lock`]. The inbox's lock and condition variable, the latest
+//! map's lock, `Changes::ids` and the marks' lock are still std's; which of
+//! them a UI end waits on is the owed UI-lock audit (F-798).
 
 #[cfg(not(all(test, loom)))]
 pub(crate) use std::{
@@ -85,6 +92,7 @@ mod modelled {
     }
 
     /// The lock, held. Not `Send`, as `kui_sync`'s guard.
+    #[must_use = "the lock is let go as soon as the guard drops"]
     pub(crate) struct LockGuard<'a, T>(MutexGuard<'a, T>, PhantomData<*const ()>);
 
     impl<T> Deref for LockGuard<'_, T> {

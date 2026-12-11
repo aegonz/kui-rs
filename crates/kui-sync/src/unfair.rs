@@ -3,6 +3,8 @@
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU32, Ordering};
 
 // SAFETY: libSystem's lock calls (macOS 10.12, iOS 10 and later), which
 // every process on these targets links; `os_unfair_lock_t` is a pointer to
@@ -29,6 +31,7 @@ unsafe extern "C" {
 /// drop(held);
 /// assert_eq!(lock.try_lock().map(|value| *value), Some(1));
 /// ```
+#[repr(C)]
 pub struct Lock<T> {
     /// `OS_UNFAIR_LOCK_INIT` (0) while free, the holder's thread port while
     /// held. A guard borrows the lock, so the word does not move while it
@@ -78,6 +81,19 @@ impl<T> Lock<T> {
             None
         }
     }
+
+    /// The lock's word now (0 free, the holder's port and two flag bits
+    /// held), for the tests.
+    #[cfg(test)]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "the fallback's has the same shape and no word"
+    )]
+    pub(crate) fn owner_word(&self) -> Option<u32> {
+        // SAFETY: the word is a valid, aligned `u32` that libSystem only
+        // reaches atomically; a load here is one more atomic access.
+        Some(unsafe { AtomicU32::from_ptr(self.word.get()) }.load(Ordering::Relaxed))
+    }
 }
 
 /// The lock, held: its drop lets it go, on unwind too.
@@ -89,6 +105,7 @@ impl<T> Lock<T> {
 /// fn send<T: Send>() {}
 /// send::<kui_sync::LockGuard<'static, u32>>();
 /// ```
+#[must_use = "the lock is let go as soon as the guard drops"]
 pub struct LockGuard<'a, T> {
     lock: &'a Lock<T>,
     _here: PhantomData<*const ()>,

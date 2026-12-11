@@ -586,8 +586,10 @@ enum Load {
 
 /// The writer of [`table_run`], at utility QoS, its port in `port`: while
 /// `flags[0]` (writing) is set, pages `upsert_all` over `order` back to
-/// back ([`Load::Pages`]) or upserts `held` back to back, each write's wall
-/// time kept ([`Load::Hold`]); idle 1 ms at a time while it is not; ends
+/// back ([`Load::Pages`]), upserts `held` back to back, each write's wall
+/// time kept ([`Load::Hold`]), or upserts `held` back to back with its
+/// stored row, no time kept ([`Load::Tight`]); idle 1 ms at a time while it
+/// is not; ends
 /// once `flags[1]` (stop) is set, with the held writes' wall times and how
 /// many writes it made (pages or upserts), so a starved writer shows.
 #[cfg(target_os = "macos")]
@@ -1134,7 +1136,6 @@ mod mutex_mode {
         fn pthread_mutex_unlock(mutex: *mut u64) -> i32;
         fn pthread_mutex_destroy(mutex: *mut u64) -> i32;
         fn pthread_threadid_np(thread: *mut std::ffi::c_void, id: *mut u64) -> i32;
-        fn mach_thread_self() -> u32;
     }
 
     /// The mutex's 64 bytes.
@@ -1178,8 +1179,7 @@ mod mutex_mode {
             assert_eq!(pthread_threadid_np(std::ptr::null_mut(), &raw mut id), 0);
             (options, locked)
         };
-        // SAFETY: takes no argument and returns the calling thread's port.
-        let port = unsafe { mach_thread_self() };
+        let port = super::kernel::this_thread();
         let (policy, ulock) = ((options >> 6) & 7, (options >> 14) & 1);
         let psynch = [24, 28, 32].iter().any(|&at| u64_at(&locked, at) == id);
         let word = u32_at(&locked, 24);
@@ -1329,8 +1329,9 @@ fn assign_wait_tight() {
         spinner_priorities(&spinner_ports),
     );
     println!(
-        "assign wait, tight: role {role}, release build, load {:.1}; mutex mode: {mode}; UI \
-         thread base/current {ui_start:?}, spinners {spinners_start:?}",
+        "assign wait, tight: role {role}, release build, load {:.1}; mutex mode: {mode} \
+         (std's Mutex in this process; the row table's lock is kui_sync::Lock); UI thread \
+         base/current {ui_start:?}, spinners {spinners_start:?}",
         kernel::load()
     );
     let mut invalid = Vec::new();
