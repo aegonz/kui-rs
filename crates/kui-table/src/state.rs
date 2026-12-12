@@ -1207,7 +1207,10 @@ impl TableState {
         let row_h = self.book.get_mut().row_h;
         let raw = f32::from(count.saturating_add(u16::from(has_more))) * row_h;
         let scale = self.scroll.placed_scale();
-        if scale.is_finite() && scale > 0.0 {
+        // `placed_scale` is 0.0 or finite and positive, so one compare: an
+        // `is_finite` test beside it costs each arrow key 19 instructions
+        // (F-773).
+        if scale > 0.0 {
             kui_core::layout::snap(raw, scale)
         } else {
             raw

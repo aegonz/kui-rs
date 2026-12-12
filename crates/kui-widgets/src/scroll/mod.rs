@@ -307,7 +307,11 @@ impl ScrollState {
             cur_y
         };
         let max_y = if placed.axes.scrolls_y() {
-            let bottom = if placed.scale.is_finite() && placed.scale > 0.0 {
+            // A span that ends inside the content leaves the end at
+            // `content_h`, on the grid: only one that ends past it snaps.
+            // One compare tells a placed scale (finite and positive) from
+            // 0.0. The two save each reveal 12 instructions (F-773).
+            let bottom = if bottom > content_h && placed.scale > 0.0 {
                 kui_core::layout::snap(bottom, placed.scale)
             } else {
                 bottom
@@ -354,7 +358,9 @@ impl ScrollState {
     }
 
     /// Read the scale (device pixels per point) the port last placed at
-    /// (`0.0` before the first `ScrollPort::place`).
+    /// (`0.0` before the first `ScrollPort::place`). A placed scale is the
+    /// window's, which kui-core keeps finite and positive
+    /// (`Phases::set_viewport`), so `> 0.0` alone tells the two apart.
     ///
     /// The port's content and viewport sizes are on this scale's device
     /// grid, so a writer that computes the content's end itself snaps its
