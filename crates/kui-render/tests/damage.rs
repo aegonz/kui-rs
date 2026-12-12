@@ -2555,20 +2555,42 @@ fn a_damage_area_still_read_is_staged() {
 /// them. Whether E's patch would have gone in under D's copy depends on
 /// when the GPU runs the copy, so the tag is what is checked. The busy
 /// passes only make the writes staged: a run where the GPU got ahead of
-/// them (a loaded machine) is tried again.
+/// them (a loaded machine) is tried again. In a third arm D's patch passes
+/// the ranges a staged write takes, so the whole list goes, staged, to the
+/// oldest region (the write a build makes), and that region must be
+/// tagged the same way.
 #[test]
 fn a_list_staged_by_a_frame_that_does_not_read_it_is_not_written_under_its_copy() {
     common::busy_group();
-    for drawn in [true, false] {
-        let armed = (0..4).any(|_| list_staged_then_patched(drawn));
-        assert!(armed, "drawn {drawn}: the GPU never held the writes staged");
+    for arm in [StagedArm::Drawn, StagedArm::NotDrawn, StagedArm::Whole] {
+        let armed = (0..4).any(|_| list_staged_then_patched(arm));
+        assert!(armed, "{arm:?}: the GPU never held the writes staged");
     }
 }
 
-/// The staged frame D drawn in rects (`drawn`), or not drawn: the run it
-/// changes is on the target, or off it. Returns whether the busy GPU held
-/// B's and D's writes staged, so the run checked something.
-fn list_staged_then_patched(drawn: bool) -> bool {
+/// How frame D of [`list_staged_then_patched`] changes the lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StagedArm {
+    /// D shortens segment 0, on the target: drawn in rects, its patch
+    /// staged as ranges.
+    Drawn,
+    /// D shortens segment 1, off the target: not drawn, its patch staged
+    /// as ranges.
+    NotDrawn,
+    /// As `NotDrawn`, and D shortens every other one of [`WIDE`] runs off
+    /// the target: more ranges than a staged write takes (64), so the
+    /// whole list goes to the oldest region, staged, as a build's would.
+    Whole,
+}
+
+/// The runs of four quads off the target that [`StagedArm::Whole`] adds
+/// after segment 5; D shortens half of them, each apart from the next.
+const WIDE: u32 = 140;
+
+/// D as `arm` says. Returns whether the busy GPU held B's and D's writes
+/// staged, so the run checked something.
+fn list_staged_then_patched(arm: StagedArm) -> bool {
+    let drawn = arm == StagedArm::Drawn;
     let shared = common::shared();
     let mut pair = Pair::new(config(CLEAR));
     // Long enough that the first busy pass outlasts frames A to D (a pass
@@ -2586,23 +2608,112 @@ fn list_staged_then_patched(drawn: bool) -> bool {
             .submit(encoder.finish())
             .expect("a live device submits")
     };
-    // Segment 0 on the target, 1 off it, 2 the one rewritten to stage.
+    // Segment 0 on the target, 1 off it, 2 the one rewritten to stage; the
+    // wide runs after them.
     let mut delta = one_quad(2, [100.0, 60.0, 120.0, 80.0]);
     write_quads(&mut delta, 0, &staged_run(20.0, 1, 0));
     write_quads(&mut delta, 1, &staged_run(400.0, 1, 0));
+    if arm == StagedArm::Whole {
+        for index in 0..WIDE {
+            write_quads(&mut delta, 6 + index, &staged_run(400.0, 4, 0));
+        }
+    }
     pair.apply(&delta);
     assert_eq!(pair.render().outcome, Outcome::Full);
     while !pair.damaged.poll_completion() {
         std::thread::yield_now();
     }
+    let b_staged = staged_frames_a_to_c(&mut pair, submit);
+    let readers = submit(false);
+    submit(true);
+    // D: a run a quad shorter, patched into C's region, which C still
+    // reads: staged (in the whole arm, the whole list into the oldest
+    // region, which A still reads).
+    let encode = pair.damaged.counters().encode;
+    delta.reset();
+    if drawn {
+        write_quads(&mut delta, 0, &staged_run(20.0, 1, 1));
+    } else {
+        write_quads(&mut delta, 1, &staged_run(400.0, 1, 1));
+    }
+    if arm == StagedArm::Whole {
+        for index in (0..WIDE).step_by(2) {
+            write_quads(&mut delta, 6 + index, &staged_run(400.0, 3, 1));
+        }
+    }
+    pair.apply(&delta);
+    let alone = pair.damaged.counters().damage.copies_alone;
+    let report = pair.render();
+    if drawn {
+        assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
+    } else {
+        assert_eq!(report.outcome, Outcome::IdenticalComposite);
+    }
+    assert!(
+        report.lists_patched && !report.lists_built,
+        "{arm:?}: {report:?}"
+    );
+    let now = pair.damaged.counters().encode;
+    if !b_staged || now.order_staged == encode.order_staged {
+        return false;
+    }
+    assert_eq!(
+        now.order_patch_fallbacks > encode.order_patch_fallbacks,
+        arm == StagedArm::Whole,
+        "{arm:?}: only the whole arm's patch passes the staged ranges"
+    );
+    if !drawn {
+        assert_eq!(
+            pair.damaged.counters().damage.copies_alone,
+            alone + 1,
+            "the identical frame's staged copy went out alone"
+        );
+    }
+    let (tag, last) = pair.damaged.order_region_tag();
+    assert_eq!(
+        tag, last,
+        "{arm:?}: D's region is tagged with the submission carrying its copy"
+    );
+    // E: A to C done. Segment 2 rewritten (staged, in the staging region B
+    // used) and segment 0 in new colours, a quad longer than D left it or
+    // a quad shorter than C did, which the lists' room holds: patched.
+    shared
+        .wait(&readers, std::time::Duration::from_secs(10))
+        .expect("the full frames complete");
+    delta.reset();
+    write_quad(&mut delta, 2, [100.0, 60.0, 120.0, 80.0], BLUE);
+    let count = if drawn { 2 } else { 1 };
+    write_quads(&mut delta, 0, &staged_run(20.0, count, 2));
+    pair.apply(&delta);
+    let report = pair.render();
+    assert!(
+        matches!(report.outcome, Outcome::Damaged(_)),
+        "{arm:?}: {report:?}"
+    );
+    assert!(report.lists_patched, "{arm:?}: {report:?}");
+    while !pair.damaged.poll_completion() {
+        std::thread::yield_now();
+    }
+    pair.damaged.render_full(&pair.a);
+    assert_eq!(
+        pair.differing(),
+        0,
+        "{arm:?}: the full lists hold the patch"
+    );
+    true
+}
+
+/// Frames A to C of [`list_staged_then_patched`], each drawn whole, the
+/// first busy pass submitted after A's apply. A (written in place: the GPU
+/// was idle at its apply) and B (segment 2 rewritten in place in its
+/// block, staged): each lists built again (a segment added). C: segments
+/// 0 and 1 a quad longer, which the exact lists have no room for: built
+/// again with room. Returns whether B's write was staged.
+fn staged_frames_a_to_c(pair: &mut Pair, submit: impl Fn(bool) -> wgpu::SubmissionIndex) -> bool {
     let staged = |pair: &Pair| pair.damaged.counters().upload.frames_staged;
-    // A (written in place: the GPU was idle at its apply) and B (segment 2
-    // rewritten in place in its block, staged): each lists built again (a
-    // segment added). C: segments 0 and 1 a quad longer, which the exact
-    // lists have no room for: built again with room. Each drawn whole.
+    let mut delta = FrameDelta::new();
     let mut b_staged = false;
     for index in 3..6u32 {
-        delta.reset();
         if index < 5 {
             let x = 30.0 * index as f32;
             write_quad(&mut delta, index, [x, 120.0, x + 20.0, 140.0], BLUE);
@@ -2613,8 +2724,9 @@ fn list_staged_then_patched(drawn: bool) -> bool {
         if index == 4 {
             write_quad(&mut delta, 2, [100.0, 60.0, 120.0, 80.0], RED);
         }
-        let before = staged(&pair);
+        let before = staged(pair);
         pair.apply(&delta);
+        delta.reset();
         if index == 3 {
             submit(true);
         }
@@ -2631,76 +2743,12 @@ fn list_staged_then_patched(drawn: bool) -> bool {
             "frame {index}: only C's lists have room"
         );
         if index == 3 {
-            assert_eq!(staged(&pair), before, "A is written in place");
+            assert_eq!(staged(pair), before, "A is written in place");
         } else if index == 4 {
-            b_staged = staged(&pair) > before;
+            b_staged = staged(pair) > before;
         }
     }
-    let readers = submit(false);
-    submit(true);
-    // D: a run a quad shorter, patched into C's region, which C still
-    // reads: staged.
-    let order_staged = pair.damaged.counters().encode.order_staged;
-    delta.reset();
-    if drawn {
-        write_quads(&mut delta, 0, &staged_run(20.0, 1, 1));
-    } else {
-        write_quads(&mut delta, 1, &staged_run(400.0, 1, 1));
-    }
-    pair.apply(&delta);
-    let alone = pair.damaged.counters().damage.copies_alone;
-    let report = pair.render();
-    if drawn {
-        assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
-    } else {
-        assert_eq!(report.outcome, Outcome::IdenticalComposite);
-    }
-    assert!(
-        report.lists_patched && !report.lists_built,
-        "drawn {drawn}: {report:?}"
-    );
-    if !b_staged || pair.damaged.counters().encode.order_staged == order_staged {
-        return false;
-    }
-    if !drawn {
-        assert_eq!(
-            pair.damaged.counters().damage.copies_alone,
-            alone + 1,
-            "the identical frame's staged copy went out alone"
-        );
-    }
-    let (tag, last) = pair.damaged.order_region_tag();
-    assert_eq!(
-        tag, last,
-        "drawn {drawn}: D's region is tagged with the submission carrying its copy"
-    );
-    // E: A to C done. Segment 2 rewritten (staged, in the staging region B
-    // used) and segment 0 in new colours, a quad longer than D left it or
-    // a quad shorter than C did, which the lists' room holds: patched.
-    shared
-        .wait(&readers, std::time::Duration::from_secs(10))
-        .expect("the full frames complete");
-    delta.reset();
-    write_quad(&mut delta, 2, [100.0, 60.0, 120.0, 80.0], BLUE);
-    let count = if drawn { 2 } else { 1 };
-    write_quads(&mut delta, 0, &staged_run(20.0, count, 2));
-    pair.apply(&delta);
-    let report = pair.render();
-    assert!(
-        matches!(report.outcome, Outcome::Damaged(_)),
-        "drawn {drawn}: {report:?}"
-    );
-    assert!(report.lists_patched, "drawn {drawn}: {report:?}");
-    while !pair.damaged.poll_completion() {
-        std::thread::yield_now();
-    }
-    pair.damaged.render_full(&pair.a);
-    assert_eq!(
-        pair.differing(),
-        0,
-        "drawn {drawn}: the full lists hold the patch"
-    );
-    true
+    b_staged
 }
 
 /// A run of `count` quads from `x`, each its own colour, `set` the write's
@@ -2929,7 +2977,7 @@ fn built_whole(pair: &mut Pair, what: &str) -> FrameReport {
 }
 
 /// Frames drawn in rects that add segments build no lists: the next frame
-/// drawn whole builds them once, and draws them (F-771 step 1).
+/// drawn whole builds them once, and draws them (F-771).
 #[test]
 fn frames_drawn_in_rects_leave_the_lists_to_the_next_frame_drawn_whole() {
     let mut pair = lists_built_once(config(CLEAR));
@@ -2943,28 +2991,35 @@ fn frames_drawn_in_rects_leave_the_lists_to_the_next_frame_drawn_whole() {
     let report = built_whole(&mut pair, "three segments added");
     assert_eq!(report.ordered_instances, 5, "{report:?}");
     #[cfg(feature = "metrics")]
-    assert_eq!(
-        pair.damaged.counters().encode.lists_built_deferred,
-        1,
-        "one build waited for a frame drawn whole"
+    assert!(
+        report.lists_built_deferred,
+        "the build waited for a frame drawn whole: {report:?}"
     );
 }
 
-/// A layer change alone (a line moved across a quad, its records as
-/// many) drawn in rects leaves the lists waiting too. A quad moved over a
-/// quad would not do: runs of one kind share a layer.
+/// A layer change alone (a quad moved over a line, its records as many)
+/// drawn in rects leaves the lists waiting too. A quad moved over a quad
+/// would not do: runs of one kind share a layer. Lists not built again
+/// would draw the quad under the line (quads draw first in a layer), so
+/// the picture tells too.
 #[test]
 fn a_layer_change_drawn_in_rects_leaves_the_lists_waiting() {
-    let line = |from: [f32; 2], to: [f32; 2]| {
-        LineRec::new(from, to, 4.0, Paint::Literal(BLUE), RowIndex::ZERO)
-    };
-    let mut delta = one_quad(0, [10.0, 10.0, 30.0, 30.0]);
-    write_lines(&mut delta, 1, &[line([40.0, 20.0], [60.0, 20.0])]);
+    let mut delta = FrameDelta::new();
+    delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    let line = LineRec::new(
+        [10.0, 20.0],
+        [40.0, 20.0],
+        6.0,
+        Paint::Literal(BLUE),
+        RowIndex::ZERO,
+    );
+    write_lines(&mut delta, 0, &[line]);
+    write_quad(&mut delta, 1, [60.0, 10.0, 80.0, 30.0], RED);
     let mut pair = lists_built_from(config(CLEAR), &delta);
     let layers = pair.damaged.layers();
     delta.reset();
-    write_lines(&mut delta, 1, &[line([5.0, 20.0], [35.0, 20.0])]);
-    left_waiting(&mut pair, &delta, true, "the line across the quad");
+    write_quad(&mut delta, 1, [15.0, 10.0, 35.0, 30.0], RED);
+    left_waiting(&mut pair, &delta, true, "the quad over the line");
     assert_ne!(pair.damaged.layers(), layers, "a layer changed");
     built_whole(&mut pair, "a layer change");
 }
@@ -2992,22 +3047,36 @@ fn lists_that_wait_are_not_patched() {
         (before.order_patches, before.order_relayouts),
         "no patch tried"
     );
-    built_whole(&mut pair, "an address change on waiting lists");
+    // The frame drawn whole changes addresses too: had the waiting exact
+    // build been made, its patch would have failed and built, so the build
+    // is not counted as one that waited.
+    delta.reset();
+    write_quads(&mut delta, 0, &quads[..1]);
+    pair.apply(&delta);
+    let report = built_whole(&mut pair, "an address change on waiting lists");
+    #[cfg(feature = "metrics")]
+    assert!(!report.lists_built_deferred, "{report:?}");
+    #[cfg(not(feature = "metrics"))]
+    let _ = report;
 }
 
-/// A patch the lists have no room for, on a frame drawn in rects, leaves
-/// them waiting for a build with room: the next frame drawn whole builds
-/// them with spare slots, and a later frame drawn in rects patches them.
-/// Segment 0 is a column of quads: a build with room keeps a quarter of
-/// the records as slack, so the lists need four records for a spare slot.
-#[test]
-fn a_patch_with_no_room_drawn_in_rects_leaves_a_build_with_room() {
-    let quads: Vec<QuadRec> = (0..5)
+/// Five quads in a column: segment 0's in the tests of lists with room.
+fn room_column() -> Vec<QuadRec> {
+    (0..5)
         .map(|at| {
             let top = 10.0 + 30.0 * at as f32;
             literal([10.0, top, 30.0, top + 20.0], RED, 0)
         })
-        .collect();
+        .collect()
+}
+
+/// Segment 0 four quads of [`room_column`] and segment 1 one quad, the
+/// lists built (exactly); then segment 0 a quad longer on a frame drawn in
+/// rects: the exact lists have no room, so they wait for a build with
+/// room. A build with room keeps a quarter of the records as slack, so the
+/// lists need four records for a spare slot.
+fn left_without_room() -> Pair {
+    let quads = room_column();
     let mut delta = FrameDelta::new();
     delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
     write_quads(&mut delta, 0, &quads[..4]);
@@ -3022,11 +3091,29 @@ fn a_patch_with_no_room_drawn_in_rects_leaves_a_build_with_room() {
         relayouts + 1,
         "the exact lists had no room"
     );
+    pair
+}
+
+/// [`left_without_room`], then the next frame drawn whole: it builds the
+/// lists with spare slots, a build that waited for it.
+fn lists_with_room() -> Pair {
+    let mut pair = left_without_room();
     let report = built_whole(&mut pair, "a patch with no room");
     assert!(report.spare_slots > 0, "built with room: {report:?}");
+    #[cfg(feature = "metrics")]
+    assert!(report.lists_built_deferred, "{report:?}");
+    pair
+}
+
+/// A patch the lists have no room for, on a frame drawn in rects, leaves
+/// them waiting for a build with room: the next frame drawn whole builds
+/// them with spare slots, and a later frame drawn in rects patches them.
+#[test]
+fn a_patch_with_no_room_drawn_in_rects_leaves_a_build_with_room() {
+    let mut pair = lists_with_room();
     // The room takes the next such change, drawn in rects.
-    delta.reset();
-    write_quads(&mut delta, 0, &quads[..4]);
+    let mut delta = FrameDelta::new();
+    write_quads(&mut delta, 0, &room_column()[..4]);
     pair.apply(&delta);
     let report = pair.render();
     assert!(
@@ -3035,6 +3122,63 @@ fn a_patch_with_no_room_drawn_in_rects_leaves_a_build_with_room() {
     );
     assert!(!pair.damaged.lists_waiting());
     assert_eq!(pair.differing(), 0);
+}
+
+/// A patch that fails partway, on a frame drawn in rects, leaves the lists
+/// it wrote part of waiting: a later address frame in rects tries no patch
+/// on them, and the next frame drawn whole builds what a fresh build
+/// gives.
+#[test]
+fn a_patch_that_fails_partway_leaves_the_lists_to_a_whole_build() {
+    let mut pair = lists_with_room();
+    let before = pair.damaged.counters().encode;
+    let lists = pair.damaged.draw_lists();
+    // Segment 0 a quad shorter, which fits its span (written first), and
+    // segment 1 seven quads longer, which no spare slot in reach holds.
+    let long: Vec<QuadRec> = (0..8)
+        .map(|at| {
+            let left = 40.0 + 22.0 * at as f32;
+            literal([left, 10.0, left + 20.0, 30.0], BLUE, 0)
+        })
+        .collect();
+    let mut delta = FrameDelta::new();
+    write_quads(&mut delta, 0, &room_column()[..4]);
+    write_quads(&mut delta, 1, &long);
+    left_waiting(&mut pair, &delta, true, "a patch that failed partway");
+    let after = pair.damaged.counters().encode;
+    assert_eq!(
+        (after.order_relayouts, after.order_patches),
+        (before.order_relayouts + 1, before.order_patches),
+        "the patch failed"
+    );
+    assert_ne!(
+        pair.damaged.draw_lists().0,
+        lists.0,
+        "segment 0's span was written before the patch failed"
+    );
+    // Segment 0 back: an address change, and no patch tried on lists that
+    // wait.
+    delta.reset();
+    write_quads(&mut delta, 0, &room_column());
+    left_waiting(&mut pair, &delta, true, "segment 0 back");
+    assert_eq!(
+        pair.damaged.counters().encode.order_relayouts,
+        after.order_relayouts
+    );
+    built_whole(&mut pair, "lists a failed patch wrote part of");
+}
+
+/// A structural change after a patch with no room, both on frames drawn
+/// in rects, leaves an exact build waiting: a structural frame built its
+/// lists exactly before builds waited, and still does.
+#[test]
+fn a_structural_change_after_a_failed_patch_builds_exactly() {
+    let mut pair = left_without_room();
+    let mut delta = FrameDelta::new();
+    write_quad(&mut delta, 2, [40.0, 150.0, 60.0, 170.0], RED);
+    left_waiting(&mut pair, &delta, true, "segment 2 added");
+    let report = built_whole(&mut pair, "a structural change after a failed patch");
+    assert_eq!(report.spare_slots, 0, "built exactly: {report:?}");
 }
 
 /// Lists that pass the order ring's first region (256 Ki instances) while
@@ -3064,18 +3208,25 @@ fn lists_past_the_ring_left_waiting_grow_it_when_built() {
     assert_eq!(report.ordered_instances, 2 + 1_000 * SEGMENTS, "{report:?}");
 }
 
-/// A structural frame whose damage turns it whole builds its lists itself.
+/// A structural frame whose damage turns it whole builds its lists itself,
+/// with what an earlier frame in rects left waiting: a build of its own,
+/// not one that waited.
 #[test]
 fn a_structural_frame_drawn_whole_builds_its_own_lists() {
     let mut pair = lists_built_once(config(CLEAR));
     let mut delta = FrameDelta::new();
-    write_quad(&mut delta, 2, [0.0, 0.0, WIDTH as f32, HEIGHT as f32], BLUE);
+    write_quad(&mut delta, 2, [10.0, 100.0, 30.0, 120.0], RED);
+    left_waiting(&mut pair, &delta, true, "segment 2 added");
+    delta.reset();
+    write_quad(&mut delta, 3, [0.0, 0.0, WIDTH as f32, HEIGHT as f32], BLUE);
     pair.apply(&delta);
     let report = pair.render();
     assert!(
         report.outcome == Outcome::Full && report.lists_built,
         "{report:?}"
     );
+    #[cfg(feature = "metrics")]
+    assert!(!report.lists_built_deferred, "{report:?}");
     assert!(!pair.damaged.lists_waiting());
     assert_eq!(pair.differing(), 0);
 }

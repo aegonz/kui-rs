@@ -194,6 +194,10 @@ pub struct PhaseReport {
     pub lists_built: u64,
     /// Frames that patched their draw lists in place.
     pub lists_patched: u64,
+    /// Of `lists_built`, frames drawn whole whose build only frames drawn
+    /// in damaged rects before them asked for (F-771); 0 without the
+    /// `metrics` feature.
+    pub lists_built_deferred: u64,
     /// Of the frames that built their lists, those whose entries' addresses
     /// alone changed (the lists had no room for them).
     pub order_relayouts: u64,
@@ -303,7 +307,7 @@ impl PhaseReport {
              load={load} moves={} sorts={} rebuilds={} structure_us_per_change={structure} \
              draw_list_us={draw_list} \
              encode_us={encode} render_us={} submit_us={submit} ordered_instances={} \
-             lists_built={} lists_patched={} \
+             lists_built={} lists_patched={} lists_built_deferred={} \
              order_relayouts={} order_patch_fallbacks={} ring_grows={} order_bytes={} \
              order_mismatches={} footprint_writes={} layer_writes={} entries_walked={} \
              max_layer_writes={} layer_fallbacks={} entries_carried={} groups_kept={} live_bytes={} high_water_bytes={} peak_held_bytes={} render={} partial_frames={} \
@@ -340,6 +344,7 @@ impl PhaseReport {
             self.ordered_instances,
             self.lists_built,
             self.lists_patched,
+            self.lists_built_deferred,
             self.order_relayouts,
             self.order_patch_fallbacks,
             self.ring_grows,
@@ -384,9 +389,10 @@ pub enum Drawn {
     Identical,
     /// With `render_full`, each measured frame after unmeasured frames drawn
     /// with `render`: the first redraws whole (the measured frame before it
-    /// kept no picture), the others in their damaged rects, which they
-    /// check after the measured frames. The measured frame is the first
-    /// drawn whole after frames drawn in rects (F-771's deferred build).
+    /// kept no picture), the others in their damaged rects; the run checks
+    /// those after the measured frames, and that each measured frame built
+    /// the draw lists. The measured frame is the first drawn whole after
+    /// frames drawn in rects (F-771's deferred build).
     WholeAfterRects,
 }
 
@@ -613,6 +619,7 @@ impl SceneRun {
             ordered_instances: 0,
             lists_built: 0,
             lists_patched: 0,
+            lists_built_deferred: 0,
             order_relayouts: 0,
             order_patch_fallbacks: 0,
             ring_grows: 0,
@@ -708,6 +715,7 @@ impl SceneRun {
             report.ordered_instances = drawn.ordered_instances;
             report.lists_built += u64::from(drawn.lists_built);
             report.lists_patched += u64::from(drawn.lists_patched);
+            report.lists_built_deferred += u64::from(drawn.lists_built_deferred);
             report.order_bytes += drawn.order_bytes;
             report.order_mismatches +=
                 u64::from(ring_bytes != order_bytes(&drawn) + drawn.damage_bytes);

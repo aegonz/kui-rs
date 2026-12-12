@@ -29,9 +29,10 @@
 //!   side by side that one pipeline draws are one draw.
 //! - **Damage** (`damage`): a frame drawn with
 //!   [`crate::WindowRenderer::render`] redraws only the rects its changes
-//!   damaged, through lists of its own in the ring's damage areas, after
-//!   the three steps above (so the full lists stay current); or nothing,
-//!   when nothing changed.
+//!   damaged, through lists of its own in the ring's damage areas; or
+//!   nothing, when nothing changed. It reads the layering, never the full
+//!   lists, so it neither builds nor records them: lists it leaves waiting
+//!   are built by the next frame drawn whole.
 //!
 //! Lists that pass a ring region grow the ring (a transition frame,
 //! counted `ring_grows`: the GPU is waited for and the slab replaced) to
@@ -153,12 +154,6 @@ pub struct EncodeStats {
     /// addresses changed and the lists had no room for them, on that frame
     /// or one drawn in damaged rects since the last build.
     pub list_builds: u64,
-    /// Of `list_builds`, those a frame drawn whole made only because frames
-    /// drawn in damaged rects before it left the lists waiting: its own
-    /// changes asked for none (F-771). With the `metrics` feature only; 0
-    /// without.
-    #[cfg(feature = "metrics")]
-    pub lists_built_deferred: u64,
     /// Frames whose draw lists were patched in place: only entries' first
     /// records or counts changed, and the lists had room for them.
     pub order_patches: u64,
@@ -278,6 +273,9 @@ pub(crate) struct Prepared {
     pub(crate) rebuilt: bool,
     /// The lists were patched in place.
     pub(crate) patched: bool,
+    /// The build only frames not drawn whole asked for (`metrics`).
+    #[cfg(feature = "metrics")]
+    pub(crate) deferred: bool,
 }
 
 impl Prepared {
@@ -285,6 +283,10 @@ impl Prepared {
     pub(crate) const fn report(&self, report: &mut crate::FrameReport) {
         report.lists_built = self.rebuilt;
         report.lists_patched = self.patched;
+        #[cfg(feature = "metrics")]
+        {
+            report.lists_built_deferred = self.deferred;
+        }
         let layers = &self.layers;
         report.footprint_writes = layers.footprints;
         report.layer_writes = layers.layers;
@@ -326,18 +328,20 @@ pub(crate) struct Encoder {
     /// first frame, a setting or mode switch, or a frame whose structure,
     /// layers or addresses changed past what a patch takes. They may be
     /// half patched (a patch that failed partway); no patch is tried on
-    /// them, and nothing reads them until the build.
+    /// them, and nothing draws them or writes them to the ring until the
+    /// build (a frame's report still reads their counts).
     stale: bool,
     /// The build the stale lists wait for is with spans and slack: a
     /// failed patch asked for room.
     stale_spans: bool,
     /// The last build was with spans: a ring growth builds the same way.
     spans: bool,
-    /// A frame not drawn whole left the lists stale (`metrics`: counts
+    /// A frame not drawn whole left the lists stale (`metrics`: reports
     /// `lists_built_deferred`).
     #[cfg(feature = "metrics")]
     deferred: bool,
-    /// This frame's own changes made the lists stale (`metrics`).
+    /// This frame's own changes ask for a build, as they did before builds
+    /// waited for a frame drawn whole (`metrics`).
     #[cfg(feature = "metrics")]
     marked: bool,
     mode: EncodeMode,
@@ -392,8 +396,8 @@ impl Encoder {
             * 4
     }
 
-    /// The fewest records a direct unit holds; the next frame builds its
-    /// lists again.
+    /// The fewest records a direct unit holds; the next frame drawn whole
+    /// builds its lists again.
     #[cfg(feature = "testing")]
     pub(crate) fn set_direct_min(&mut self, direct_min: u32) {
         self.direct_min = direct_min.max(1);
@@ -401,7 +405,7 @@ impl Encoder {
     }
 
     /// How the lists split buckets between the slim and full pipelines;
-    /// the next frame builds its lists again.
+    /// the next frame drawn whole builds its lists again.
     #[cfg(feature = "testing")]
     pub(crate) fn set_split(&mut self, split: Split) {
         self.lists.set_split(split);
@@ -410,8 +414,8 @@ impl Encoder {
     }
 
     /// The most instances a ring region may grow to (at least its size
-    /// now), in place of the device's binding limit; the next frame builds
-    /// its lists again.
+    /// now), in place of the device's binding limit; the next frame drawn
+    /// whole builds its lists again.
     #[cfg(feature = "testing")]
     pub(crate) fn set_ring_most(&mut self, most: u32) {
         self.ring.most = most.max(self.ring.region_instances);
@@ -549,6 +553,13 @@ impl Encoder {
         if !changes.addresses || self.stale {
             // Nothing the lists hold changed, or they wait for a build
             // already: a patch of stale lists is not tried.
+            #[cfg(feature = "metrics")]
+            {
+                // Had the waiting exact build been made when it was asked
+                // for, this frame's patch would have failed on it and built
+                // again: the build is this frame's own too.
+                self.marked = changes.addresses && !self.stale_spans;
+            }
             return prepared;
         }
         // Only entries' first records or counts changed: patched in place
@@ -601,8 +612,7 @@ impl Encoder {
         }
         #[cfg(feature = "metrics")]
         {
-            let deferred = std::mem::take(&mut self.deferred);
-            self.stats.lists_built_deferred += u64::from(deferred && !self.marked);
+            prepared.deferred = std::mem::take(&mut self.deferred) && !self.marked;
         }
         self.stale = false;
         prepared.rebuilt = true;
