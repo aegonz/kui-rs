@@ -242,9 +242,13 @@
 //!    lowers the floor to the highest of them, and a reading at the lowest
 //!    or above, or a frame after idle, ends the run unread. A path that
 //!    came back costs two readings' wait; a lone early landing after a skip
-//!    or probe, nothing. A frame after idle, or after a target the stream
-//!    itself left empty with no skip or probe due, is not guarded: its
-//!    landing is read as it comes.
+//!    or probe, nothing. A frame planned again for an unwarmed lead (F-841)
+//!    leaves its first target empty too, and repeats come far more often
+//!    than skips (one a run of unwarmed frames): its run is
+//!    [`REPEAT_GUARD_READINGS`] long, and a path that came back read in it
+//!    costs eleven readings' wait. A frame after idle, or after a target the
+//!    stream itself left empty with no skip, probe or planned repeat due, is
+//!    not guarded: its landing is read as it comes.
 //!
 //!    The lowest floor is the window's path's (F-708). Full screen is
 //!    another surface, often a refresh shallower than the desktop: with one
@@ -591,7 +595,8 @@
 //!    target) reaches the glass that many refreshes before its stamp, and,
 //!    while the lead still makes the shallower latch, so do the frames after
 //!    it until readings lower the floor; below the path's lowest, a guard
-//!    run's [`FLOOR_DROP_READINGS`] readings, a run a lone frame opened
+//!    run's [`FLOOR_DROP_READINGS`] readings, a run a planned repeat opened
+//!    ([`REPEAT_GUARD_READINGS`], F-841), a run a lone frame opened
 //!    ([`LONE_GUARD_READINGS`], the lone frame's the first, F-806), or a lone
 //!    run's (F-781, rule 4). On the DELL's landing that is one frame, two
 //!    when a burst's next one lands shallow too; while a path back shallower
@@ -744,9 +749,37 @@ pub const LONE_DROP_SPAN: Duration = Duration::from_millis(3_500);
 /// read this way, waits four frames after the lone one (rule 8).
 pub const LONE_GUARD_READINGS: u32 = 5;
 
+/// Readings in a row below the path's lowest floor that lower the floor
+/// when the first is the frame's after a planned repeat: the guard's run
+/// the repeat opens (F-841, rule 4 in the module docs).
+///
+/// A frame whose GPU starts unwarmed, its longer lead past its start, is
+/// planned again for the next refresh and leaves the target before it
+/// empty: one repeat a run of unwarmed frames, far more often than skips
+/// and probes come. The DELL lands the frame after an empty target a
+/// refresh shallower about a quarter of the time, and the next one so
+/// about half the time after a shallow one (the module's model of the
+/// 2026-12-08 window run): `n` such landings in a row, which lower the
+/// floor falsely under a run of `n`, come about once in `4 * 2^(n - 1)`
+/// repeats (16 at the guard's 3, 8,192 at 12), and each false lowering
+/// holds the floor below the path for tens of frames (13 to 43 in the
+/// Sim). Ruled 2026-12-12 (F-841's pacer rulings, (a)): held to F-831's
+/// 0.1 % bar. With every 16th frame unwarmed in the Sim, the guard's 3
+/// held the floor below the path's 2 for 4.3 to 26.6 % of 3,200 frames on
+/// each of 40 seeds (11.6 % in all); 10 lowered it falsely on one seed of
+/// 12 (43 frames), and 11, 12 and 14 on none of 40. Expected below the
+/// path: 0.04 to 0.13 % of frames at 10, 0.01 to 0.03 % at 12, the margin
+/// kept against a model read from one window run (F-807 reads the DELL's
+/// runs). A path that came back shallower, read in such a run, waits
+/// eleven frames after the repeat's first (rule 8): rare, as it needs the
+/// path to change on a repeat.
+pub const REPEAT_GUARD_READINGS: u32 = 12;
+
 const _: () = assert!(
-    1 < FLOOR_DROP_READINGS && FLOOR_DROP_READINGS < LONE_GUARD_READINGS,
-    "a run that needs LONE_GUARD_READINGS - 1 more is one a lone frame opened"
+    1 < FLOOR_DROP_READINGS
+        && FLOOR_DROP_READINGS < LONE_GUARD_READINGS
+        && LONE_GUARD_READINGS < REPEAT_GUARD_READINGS,
+    "the guard's runs: a skip's, a lone frame's, a planned repeat's"
 );
 
 /// Steady readings in a row at a lowest a reading lowered that confirm it
@@ -1895,6 +1928,10 @@ pub struct Pacer {
     /// After a skip, readings are judged again from the frame with this
     /// target (the first planned after it) on.
     judge_from: Option<u64>,
+    /// `judge_from` was set by a planned repeat (F-841): the guard's run it
+    /// opens needs [`REPEAT_GUARD_READINGS`]. Read only while `judge_from`
+    /// is set; each place that sets `judge_from` sets this too.
+    judge_after_repeat: bool,
     /// The newest frame its acquire moved (rule 7): its target and the
     /// targets it stepped over. A reading above the floor of a frame planned
     /// before it skips only past those, which the move drained. A newer move
@@ -1915,9 +1952,12 @@ pub struct Pacer {
     /// needs [`FLOOR_DROP_READINGS`] in all, its first held; one a lone
     /// frame opened (F-806) [`LONE_GUARD_READINGS`], the lone frame's the
     /// first, which went to the floor window at the lowest, held by nothing.
-    /// A run that still needs `LONE_GUARD_READINGS - 1` is one a lone frame
-    /// opened that held no reading yet.
+    /// A run a planned repeat opened (F-841) needs
+    /// [`REPEAT_GUARD_READINGS`], its first held.
     shallow: Option<(i64, u32)>,
+    /// The run in `shallow` is one a lone frame opened that held no reading
+    /// yet (F-806).
+    shallow_untouched: bool,
     /// The lowest floor read on the window's path since that path's
     /// startup probes; `None` until they end.
     base: Option<i64>,
@@ -2064,12 +2104,14 @@ impl Pacer {
             glass: GlassClock::new(),
             skip_due: 0,
             judge_from: None,
+            judge_after_repeat: false,
             moved: None,
             moves_in_row: 0,
             window: FloorWindow::new(),
             rise: None,
             rise_readings: FLOOR_RISE_READINGS,
             shallow: None,
+            shallow_untouched: false,
             base: None,
             lone_below: None,
             lowered_from: None,
@@ -2472,11 +2514,13 @@ impl Pacer {
             self.last_target_ns = None;
             self.skip_due = 0;
             self.judge_from = None;
+            self.judge_after_repeat = false;
             self.moved = None;
             self.moves_in_row = 0;
             self.window.clear();
             self.rise = None;
             self.shallow = None;
+            self.shallow_untouched = false;
             self.base = None;
             self.lone_below = None;
             self.lowered_from = None;
@@ -2760,10 +2804,11 @@ impl Pacer {
         self.take_due(&plan);
         // Planned again for an unwarmed lead, it leaves a target empty, as a
         // skip does: the first frame judged from it on is the shallow
-        // guard's (rule 4).
+        // guard's, its run [`REPEAT_GUARD_READINGS`] long (rule 4).
         let repeated = plan.replanned && plan.led_unwarmed;
         if repeated && self.judge_from.is_none() {
             self.judge_from = Some(plan.target_ns);
+            self.judge_after_repeat = true;
         }
         self.last_target_ns = Some(plan.target_ns);
         if plan.lead.is_check()
@@ -3216,6 +3261,7 @@ impl Pacer {
         }
         self.skip_due = 0;
         self.judge_from = Some(target_ns);
+        self.judge_after_repeat = false;
     }
 
     /// `plan` as the rise check's frame (rule 4): called at the reserve's
@@ -3878,6 +3924,7 @@ impl Pacer {
         self.floor_left = false;
         self.window.clear();
         self.shallow = None;
+        self.shallow_untouched = false;
     }
 
     /// The started frame made no present call (no drawable, an occluded
@@ -4113,6 +4160,7 @@ impl Pacer {
                 // lowest wait with it, [`LONE_GUARD_READINGS`] in all.
                 if read < lowest && level == lowest {
                     self.shallow = Some((read, LONE_GUARD_READINGS - 1));
+                    self.shallow_untouched = true;
                 }
                 self.window.rest(presented, level);
                 false
@@ -4131,10 +4179,11 @@ impl Pacer {
     /// lowest floor on the first frame judged after a skip or probe waits,
     /// and so does each reading below it after that one; the
     /// [`FLOOR_DROP_READINGS`]th in a row lowers the floor to the highest of
-    /// them. A run a lone frame held at the lowest opened (F-806) lowers it
-    /// on the [`LONE_GUARD_READINGS`]th, the lone frame's the first. A
-    /// reading at the lowest floor or above, or a frame after idle, ends the
-    /// run: a landing of the display's, not the path's (a lone frame's
+    /// them, the [`REPEAT_GUARD_READINGS`]th when a planned repeat opened the
+    /// run (F-841). A run a lone frame held at the lowest opened (F-806)
+    /// lowers it on the [`LONE_GUARD_READINGS`]th, the lone frame's the
+    /// first. A reading at the lowest floor or above, or a frame after idle,
+    /// ends the run: a landing of the display's, not the path's (a lone frame's
     /// reading below the lowest lowers the floor only as the last of a lone
     /// run, [`LONE_DROP_READINGS`] over [`LONE_DROP_SPAN`], F-781). A run a
     /// recheck's drain opened, so ended, leaves the recheck inconclusive: a
@@ -4148,7 +4197,8 @@ impl Pacer {
         let below = self.base.is_some_and(|base| late < base) && !frame.after_idle;
         if let Some((level, left)) = self.shallow {
             // A run a lone frame opened that held no reading yet (F-806).
-            let untouched = left == LONE_GUARD_READINGS - 1;
+            let untouched = self.shallow_untouched;
+            self.shallow_untouched = false;
             if !below {
                 self.shallow = None;
                 // Ended so, it ends quietly: nothing waited.
@@ -4172,10 +4222,15 @@ impl Pacer {
             self.shallow = Some((level, left - 1));
             return None;
         }
-        // The first frame judged after a skip or probe: not queued, and a
-        // skip's mark still set.
+        // The first frame judged after a skip, probe or planned repeat: not
+        // queued, and the mark still set.
         if below && !queued && self.judge_from.is_some() {
-            self.shallow = Some((late, FLOOR_DROP_READINGS - 1));
+            let readings = if self.judge_after_repeat {
+                REPEAT_GUARD_READINGS
+            } else {
+                FLOOR_DROP_READINGS
+            };
+            self.shallow = Some((late, readings - 1));
             self.counts.shallow_held += 1;
             return None;
         }
@@ -4345,6 +4400,7 @@ impl Pacer {
             skip = skip.saturating_sub(stepped);
             if skip == 0 {
                 self.judge_from = Some(moved);
+                self.judge_after_repeat = false;
                 return;
             }
         }
@@ -4365,6 +4421,7 @@ impl Pacer {
         self.window.push(at, level);
         self.rise = None;
         self.shallow = None;
+        self.shallow_untouched = false;
         self.counts.floor_rises += 1;
         if self.lowered_from.is_some() {
             self.restore_lowest();
@@ -14070,11 +14127,66 @@ mod tests {
         }
     }
 
+    /// F-841: on the DELL's path model (a frame after an empty target lands
+    /// a refresh shallower a quarter of the time, the next one half the time
+    /// after a shallow one), every 16th frame unwarmed and the pacer told:
+    /// each is planned again, a repeat every 16 frames, and the guard's run
+    /// a repeat opens ([`REPEAT_GUARD_READINGS`]) keeps the floor at the
+    /// path's 2 on every frame of 40 seeds x 3,200 (F-831's bar is 0.1 %),
+    /// and the glass repeats only where a frame was planned again. The
+    /// positive control: with a skip's run ([`FLOOR_DROP_READINGS`],
+    /// `judge_after_repeat` cleared before each frame), the floor drops below
+    /// 2 on every seed. Printed with `--nocapture`.
+    #[test]
+    fn planned_unwarmed_repeats_keep_the_dells_floor() {
+        const fn every_16th(id: u64) -> bool {
+            id >= 1_000 && id.is_multiple_of(16)
+        }
+        for control in [false, true] {
+            for seed in 1..=40_u64 {
+                let mut sim = dell_path();
+                sim.seed = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed);
+                sim.run(1_000);
+                assert_eq!(sim.pacer.floor(), Some(2), "seed {seed}");
+                sim.unwarmed_of = Some(every_16th);
+                sim.late_start = 900 * US;
+                sim.shallow = Some((250, 500));
+                let before = sim.pacer.counts();
+                let frames = sim.starts.len();
+                let mut below = 0;
+                for _ in 0..3_200 {
+                    if control {
+                        sim.pacer.judge_after_repeat = false;
+                    }
+                    sim.run(1);
+                    below += u64::from(sim.pacer.floor().unwrap_or(i64::MAX) < 2);
+                }
+                let counts = sim.pacer.counts();
+                let replans = counts.unwarmed_replans - before.unwarmed_replans;
+                let repeats = sim.glass_repeats(frames - 1);
+                let changes = counts.floor_changes - before.floor_changes;
+                let case = format!(
+                    "control {control} seed {seed}: {below} frames below 2, {changes} floor \
+                     changes, {replans} planned again, {repeats} repeats"
+                );
+                println!("F-841 {case}");
+                if control {
+                    assert!(below > 0, "{case}");
+                    continue;
+                }
+                assert_eq!((below, changes), (0, 0), "{case}");
+                assert!(replans >= 195, "{case}");
+                assert!(repeats <= replans, "{case}");
+            }
+        }
+    }
+
     /// F-841: a frame planned again for an unwarmed lead leaves its first
     /// target empty, as a skip does, so the first frame judged from its own
     /// target on is the shallow guard's (rule 4): a display that lands it a
     /// refresh shallow after the empty target does not drop the floor on
-    /// it alone.
+    /// it alone, and the run it opens is a repeat's
+    /// ([`REPEAT_GUARD_READINGS`]).
     #[test]
     fn a_planned_unwarmed_repeat_arms_the_shallow_guard() {
         let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
@@ -14091,6 +14203,77 @@ mod tests {
         assert!(matches!(decision, PaceDecision::Start(_)), "{decision:?}");
         let target = sim.pacer.pending.expect("started").target_ns;
         assert_eq!(sim.pacer.judge_from, Some(target));
+        assert!(sim.pacer.judge_after_repeat);
+    }
+
+    /// F-841: a planned repeat's guard run, on the DELL's path at its lowest
+    /// (2), steady readings at 1 under the mark a repeat left. The first
+    /// opens a run of [`REPEAT_GUARD_READINGS`] (one held run counted) and
+    /// the next ones wait with it, up to the one that leaves the run as long
+    /// as a lone frame's that held nothing (F-806): a run that held
+    /// readings all the same, so a reading at the lowest ends it as a
+    /// dropped run, a running recheck read inconclusive. A skip's mark
+    /// after it opens the guard's [`FLOOR_DROP_READINGS`]; a repeat's again,
+    /// its [`REPEAT_GUARD_READINGS`]th reading lowers the floor to 1.
+    #[test]
+    fn a_planned_unwarmed_repeats_guard_run_waits_its_readings() {
+        let t = DELL.period_ns;
+        let mut sim = dell_path_at_its_lowest();
+        let steady = a_steady_frame(&sim);
+        let counts = sim.pacer.counts();
+        let mut previous = sim.pacer.window.newest();
+        let mut read = |sim: &mut Sim, late: i64| {
+            let presented = previous + t;
+            let held = sim
+                .pacer
+                .shallow_reading(&steady, presented, Some(previous), late, false);
+            previous = presented;
+            held
+        };
+        sim.pacer.judge_from = Some(steady.target_ns);
+        sim.pacer.judge_after_repeat = true;
+        let running = Some(Recheck::Running {
+            tries: 0,
+            once: false,
+        });
+        sim.pacer.recheck = running;
+        // Held so far, the run needs as many more as a lone frame's that
+        // held nothing.
+        let held = REPEAT_GUARD_READINGS - (LONE_GUARD_READINGS - 1);
+        for reading in 0..held {
+            assert!(read(&mut sim, 1), "reading {reading}: held");
+        }
+        assert_eq!(sim.pacer.shallow, Some((1, LONE_GUARD_READINGS - 1)));
+        assert!(!read(&mut sim, 2), "at the lowest: read");
+        let after = sim.pacer.counts();
+        assert_eq!(
+            (sim.pacer.shallow, after.shallow_held, after.shallow_dropped),
+            (None, counts.shallow_held + 1, counts.shallow_dropped + 1),
+            "held {held}: dropped"
+        );
+        assert_eq!(
+            sim.pacer.recheck,
+            Some(Recheck::Armed {
+                tries: 1,
+                once: false
+            })
+        );
+        sim.pacer.spend_skip(steady.target_ns, false, false);
+        assert!(!sim.pacer.judge_after_repeat);
+        assert!(read(&mut sim, 1));
+        assert_eq!(sim.pacer.shallow, Some((1, FLOOR_DROP_READINGS - 1)));
+        assert!(!read(&mut sim, 2));
+        sim.pacer.judge_after_repeat = true;
+        let held: Vec<bool> = (0..REPEAT_GUARD_READINGS)
+            .map(|_| read(&mut sim, 1))
+            .collect();
+        let last = held.len() - 1;
+        assert!(held[..last].iter().all(|&held| held) && !held[last]);
+        assert_eq!(
+            (sim.pacer.shallow, sim.pacer.window.floor()),
+            (None, Some(1)),
+            "the last lowers the floor"
+        );
     }
 
     /// F-841: a warm plan the call minimum holds, led for an unwarmed frame
