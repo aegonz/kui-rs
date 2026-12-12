@@ -1,8 +1,8 @@
-//! The incremental oracle: incremental equals fresh, and thirty-eight
+//! The incremental oracle: incremental equals fresh, and forty-five
 //! planted bugs (on the table, the edges, layout and text, the `Shared`
-//! store compare, the hit index, the reconcile's rebind, the memos and the
-//! painter) and the alternating control are caught by the checks they
-//! break; the two edge bugs also by a behaviour check, with the edge check
+//! store compare, the hit index, the reconcile's rebind, the memos, the
+//! painter and the pop-ups) and the alternating control are caught by the
+//! checks they break; the two edge bugs also by a behaviour check, with the edge check
 //! off, and a memo kept as equal when it is not also by the recheck. Each
 //! layout, store, reconcile and memo bug is hunted by the check named, the
 //! others it may trip first ignored. Each paint bug is caught by the
@@ -105,10 +105,20 @@ fn pop_ups_pass_and_cover(run: Run, plant: impl FnOnce(&mut Phases)) {
         ("a fresh check with pop-ups open", cover.fresh_open),
         ("an owned write", cover.owned_writes),
         ("an open beside an exit", cover.beside_exit),
+        ("a hosted pop-up closed at once", cover.hosted_closes),
+        ("a remount for a host's new tier", cover.hosted_remounts[0]),
+        (
+            "a remount under a host mounted again",
+            cover.hosted_remounts[1],
+        ),
     ];
     for (case, count) in counts {
         assert!(count > 0, "no {case}: {cover:?}");
     }
+    assert!(
+        cover.sets_compared < cover.fresh_open,
+        "the pop-up roots compared as sets in every fresh check: {cover:?}"
+    );
 }
 
 /// `run` passes with `plant` applied to the live window's phases, every
@@ -914,50 +924,46 @@ fn a_paint_that_should_have_re_run_is_caught_by_the_recheck() {
     assert!(failure.failed(Check::Recheck), "{failure}");
 }
 
-/// A pop-ups' hunt with `mutant` planted on the live pop-up layer, `ignore`
-/// not checked: it must fail.
-fn hunt_popup(mutant: PopupMutant, ignore: &'static [Check]) -> Failure {
-    let run = Run {
-        ignore,
-        ..Run::PORTAL_HUNT
-    };
-    let failure = incremental::check_with(&run, |phases| phases.plant_popup(mutant))
+/// A pop-ups' hunt with `mutant` planted on the live pop-up layer: it
+/// must fail, `check` among the failures.
+fn hunt_popup(mutant: PopupMutant, check: Check) {
+    let failure = incremental::check_with(&Run::PORTAL_HUNT, |phases| phases.plant_popup(mutant))
         .expect_err("the planted bug went unseen");
     println!("{mutant:?}: {failure}");
-    failure
+    assert!(failure.failed(check), "{check:?}: {failure}");
 }
 
 #[test]
 fn a_pop_up_that_builds_before_its_owner_is_caught() {
-    hunt_popup(PopupMutant::PortalBuildsFirst, &[]);
+    hunt_popup(PopupMutant::PortalBuildsFirst, Check::Structure);
 }
 
 #[test]
 fn an_owner_that_never_closes_what_it_stopped_naming_is_caught() {
-    hunt_popup(PopupMutant::PortalNotSwept, &[]);
+    hunt_popup(PopupMutant::PortalNotSwept, Check::Popups);
 }
 
 #[test]
 fn a_pop_up_that_ignores_its_tier_is_caught() {
-    hunt_popup(PopupMutant::TierIgnored, &[]);
+    hunt_popup(PopupMutant::TierIgnored, Check::Structure);
 }
 
 #[test]
 fn a_closing_pop_up_that_takes_hits_is_caught() {
-    hunt_popup(PopupMutant::ClosingTakesHits, &[]);
+    hunt_popup(PopupMutant::ClosingTakesHits, Check::Hits);
 }
 
 #[test]
 fn an_owned_state_that_outlives_its_pane_is_caught() {
-    hunt_popup(PopupMutant::OwnedStateLeaks, &[]);
+    hunt_popup(PopupMutant::OwnedStateLeaks, Check::States);
 }
 
 #[test]
 fn a_placement_that_measures_again_is_caught() {
-    hunt_popup(PopupMutant::PlaceRemeasures, &[]);
+    hunt_popup(PopupMutant::PlaceRemeasures, Check::Lanes);
 }
 
 #[test]
 fn a_dismissal_fired_inside_its_frame_is_caught() {
-    hunt_popup(PopupMutant::DismissFiredInFrame, &[]);
+    hunt_popup(PopupMutant::DismissFiredInFrame, Check::Popups);
 }

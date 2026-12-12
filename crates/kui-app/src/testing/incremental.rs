@@ -6455,10 +6455,7 @@ fn check_frames(
     );
     let shown = why.0 || why.1 || why.2 || why.3 || why.4;
     let want = (u64::from(woke), u64::from(woke && shown));
-    // A pop-up placed again may write the row it holds already: the frame
-    // may present or not.
-    let may = woke && reference.pops.may() && step.builds == want.0;
-    if (step.builds, step.frames) != want && !may {
+    if (step.builds, step.frames) != want {
         failures.push((
             Check::Frames,
             format!(
@@ -6748,8 +6745,6 @@ fn check_hits(
     summary.indexed += u64::from(live.phases().hit_indexes() > 0);
 }
 
-/// A fresh window built from the model, with its values, projects, reads
-/// and sees as the live one does.
 /// A fresh window rebuilt from the model's ops, against the live one.
 /// Returns whether its pop-up roots were compared as a set (their opening
 /// order could not be replayed).
@@ -6786,6 +6781,7 @@ fn check_fresh(reference: &Reference, live: &Live, failures: &mut Vec<(Check, St
         }
         fresh.step();
     }
+    check_fresh_pops(reference, &mut fresh, failures);
     let (mut mine, mut theirs) = (fresh.project(), live.project());
     // A fresh window declares the open pop-ups only: an owner of latched
     // ones holds no flag there.
@@ -6872,6 +6868,37 @@ fn check_pops(reference: &Reference, live: &mut Live, failures: &mut Vec<(Check,
             format!("the window's pop-ups {stats:?}; the model's {want:?}"),
         ));
     }
+    check_states(reference, live, "the window", failures);
+}
+
+/// A fresh window's pop-up table: the model's open pop-ups only, with no
+/// name latched, and its states.
+fn check_fresh_pops(reference: &Reference, fresh: &mut Live, failures: &mut Vec<(Check, String)>) {
+    let stats = fresh.phases().popups();
+    let seen = (
+        stats.open,
+        stats.owed,
+        stats.latched,
+        stats.closing,
+        stats.latched_names,
+    );
+    let open = reference.pops.stats().0;
+    if seen != (open, 0, 0, 0, 0) || stats.refused != 0 {
+        failures.push((
+            Check::Fresh,
+            format!("the fresh window's pop-ups {stats:?}; the model's open {open}"),
+        ));
+    }
+    check_states(reference, fresh, "the fresh window", failures);
+}
+
+/// `live`'s state count, and each pane's owned value, against the model's.
+fn check_states(
+    reference: &Reference,
+    live: &mut Live,
+    side: &str,
+    failures: &mut Vec<(Check, String)>,
+) {
     let values = portals::owned_values(live);
     let want: BTreeMap<Key, u64> = reference
         .pops
@@ -6883,7 +6910,7 @@ fn check_pops(reference: &Reference, live: &mut Live, failures: &mut Vec<(Check,
     if values != want || count != BASE_STATES + want.len() {
         failures.push((
             Check::States,
-            format!("{count} states, owned {values:?}; the model's owned {want:?}"),
+            format!("{side}: {count} states, owned {values:?}; the model's owned {want:?}"),
         ));
     }
 }
