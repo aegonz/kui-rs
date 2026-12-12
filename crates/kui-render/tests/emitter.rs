@@ -1046,6 +1046,9 @@ fn emitter_60_ticks_skip_retained_pass_and_allocate_nothing() {
             (0, 0, 0, 0)
         );
         assert!(!report.lists_built && !report.lists_patched);
+        // A frame drawn in rects or not drawn never builds the main lists
+        // (F-771): a tick that left them waiting shows here.
+        assert!(!win.lists_waiting(), "the main lists stay current");
         assert!(needed_present && !still_needed);
 
         if tick == 10 {

@@ -777,7 +777,9 @@ pub struct FrameReport {
     /// the lists wait for a build reports the last built lists'.
     pub ordered_instances: u32,
     /// Of `ordered_instances`, the spare slots: on a frame drawn whole,
-    /// `instances` less these are the records drawn.
+    /// `instances` less these are the records drawn. While the lists wait
+    /// for a build after a patch that failed partway, it counts the entries
+    /// that patch wrote.
     pub spare_slots: u32,
     /// Bytes written to the order ring: 4 a slot (at least 16) when the
     /// lists were built again or a patched list went whole to a free
@@ -796,6 +798,11 @@ pub struct FrameReport {
     /// The draw lists were patched in place: only entries' first records
     /// or counts changed.
     pub lists_patched: bool,
+    /// The draw lists were built on this frame drawn whole only because
+    /// frames drawn in damaged rects (or not drawn) since the last build
+    /// left them waiting: its own changes asked for no build (F-771). Only
+    /// with the `metrics` feature; false without.
+    pub lists_built_deferred: bool,
     /// Footprints computed, of runs and container groups.
     pub footprint_writes: u32,
     /// Layer offsets computed, of runs and container groups.
@@ -2056,7 +2063,7 @@ impl WindowRenderer {
     /// The fewest records a direct unit holds ([`crate::DIRECT_MIN`] by
     /// default): a segment's run of one kind and layer at least this long
     /// draws directly at its block, with no order entries. The next frame
-    /// builds its lists again. For tests.
+    /// drawn whole builds its lists again. For tests.
     #[cfg(feature = "testing")]
     pub fn set_direct_min(&mut self, direct_min: u32) {
         self.encoder.set_direct_min(direct_min);
@@ -2067,8 +2074,8 @@ impl WindowRenderer {
     /// consecutive slim runs between full runs of one list draws slim when
     /// it holds `slim_min` records or more ([`crate::SLIM_MIN`] by
     /// default); `slim` off draws every quad and glyph with the full
-    /// pipeline. The next frame builds its lists again. For tests and
-    /// benches: a record gives the same pixels either way.
+    /// pipeline. The next frame drawn whole builds its lists again. For
+    /// tests and benches: a record gives the same pixels either way.
     #[cfg(feature = "testing")]
     pub fn set_quad_split(&mut self, slim_min: u32, slim: bool) {
         self.encoder
@@ -2108,9 +2115,9 @@ impl WindowRenderer {
         self.encoder.draw_lists()
     }
 
-    /// The bytes the main draw lists' scratch holds room for: it grows on a
-    /// structural frame, never on one that changes only addresses or
-    /// classes. For tests.
+    /// The bytes the main draw lists' scratch holds room for: it grows only
+    /// with a build after a structural change (on the next frame drawn
+    /// whole), never for a change of addresses or classes alone. For tests.
     #[cfg(feature = "testing")]
     pub fn lists_capacity(&self) -> usize {
         self.encoder.lists_capacity()
@@ -2150,8 +2157,8 @@ impl WindowRenderer {
 
     /// The most instances a region of the order ring may grow to, in place
     /// of the device's binding limit (never below the region's size now):
-    /// lists past it draw run by run. The next frame builds its lists
-    /// again. For tests.
+    /// lists past it draw run by run. The next frame drawn whole builds its
+    /// lists again. For tests.
     #[cfg(feature = "testing")]
     pub fn set_order_ring_most(&mut self, most: u32) {
         self.encoder.set_ring_most(most);

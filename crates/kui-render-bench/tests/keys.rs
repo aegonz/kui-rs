@@ -4,7 +4,7 @@
 //! a frame, layers at most 200 offsets in any frame on the 1,000- and the
 //! 10,000-key board alike, and layers no group whole; a hover tick carries
 //! and keeps the key groups too; a frame drawn in its damaged rects builds
-//! no draw lists and writes no order bytes (F-771 step 1); and a board's
+//! no draw lists and writes no order bytes (F-771); and a board's
 //! frames allocate nothing past the first lap of the pointer's path
 //! (F-813). Needs the Metal adapter; never skipped.
 
@@ -28,6 +28,7 @@ fn a_press_layers_under_200_offsets_a_frame_on_either_board_with_no_fallback() {
         (KeyStep::Press, 1_000),
         (KeyStep::Press, 10_000),
         (KeyStep::Hover, 1_000),
+        (KeyStep::Hover, 10_000),
     ];
     for (step, count) in boards {
         let mut run = SceneRun::with_grid(&shared, Box::new(KeyScene::new(step, count)), 0);
@@ -36,10 +37,14 @@ fn a_press_layers_under_200_offsets_a_frame_on_either_board_with_no_fallback() {
         let report = run.phase(Phase::Tick, Pacing::BackToBack, FRAMES);
         eprintln!("{}", report.line());
         // Every frame is drawn in its damaged rects, which never read the
-        // full lists: they wait for a frame drawn whole (F-771 step 1).
+        // full lists: they wait for a frame drawn whole (F-771).
         assert_eq!(
-            (report.lists_built, report.order_bytes),
-            (0, 0),
+            (
+                report.lists_built,
+                report.order_bytes,
+                report.order_mismatches
+            ),
+            (0, 0, 0),
             "{}",
             report.line()
         );

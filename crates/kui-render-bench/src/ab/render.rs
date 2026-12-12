@@ -463,15 +463,17 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
     run.wait();
     let plant = warmup.plant(FRAMES);
     let span = CpuReading::start();
+    let mut built = 0;
     for frame in 0..FRAMES {
         if frame > 0 {
             run.wait();
         }
         lead_frames(&mut run);
         let before = Mark::start();
-        run.frame(phase);
+        let measured = run.frame(phase);
         plant.frame();
         let after = Mark::end();
+        built += u64::from(measured.report.lists_built);
         plant.helper();
         // Every frame publishes one frame; a damaged one with nothing to
         // draw submits none, and still counts as published.
@@ -498,6 +500,10 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
             run.partial_frames() - partial,
             FRAMES * (lead - 1),
             "{name}: all but the first of each measured frame's lead are drawn in their damaged rects"
+        );
+        assert_eq!(
+            built, FRAMES,
+            "{name}: every measured frame builds the draw lists"
         );
     }
     tally.into_run(name.to_owned(), TOOL.is_advisory(name))
