@@ -650,11 +650,11 @@ impl Kids<'_> {
     ///
     /// The root is mounted with `mount` and the core's own: the overlay
     /// band, [`NodeFlags::POINTER`] for [`crate::overlay::Hits::Block`],
-    /// [`NodeFlags::MODAL`] and [`NodeFlags::KEYS`] for a modal one, and two
-    /// rows, its descendants hanging from the second. Row 0 is the
-    /// placement, which the core writes; the root's body writes row 1 in
-    /// Props, parented to row 0 (identity at rest, the open and close
-    /// motion's affine while it moves). Its build depth is its owner's
+    /// [`NodeFlags::MODAL`] and [`NodeFlags::KEYS`] for a modal one, and one
+    /// row, its descendants hanging from it: the placement, which the core
+    /// writes, with the pop-up's enter and exit
+    /// ([`crate::overlay::Motion`]) drawn on it. The root's body writes no
+    /// motion. Its build depth is its owner's
     /// plus one, so its content builds after its owner in a frame. The
     /// panel is its first child: the root's body measures it (at most the
     /// window less the margins) and places it at its origin; the core
@@ -667,8 +667,7 @@ impl Kids<'_> {
     ///
     /// The building node's Build must name its pop-ups each time it runs,
     /// each once: one it does not name closes when the Build ends, at once,
-    /// or fading out over its [`crate::overlay::PopupSpec::exit`], its
-    /// root inert (naming one twice stops a debug build). The content of a
+    /// or playing its [`crate::overlay::PopupSpec::exit`], its root inert (naming one twice stops a debug build). The content of a
     /// fading pop-up declares none. A pop-up named from the
     /// content of another takes at least that one's tier. The root's own
     /// Build must not reconcile its children, or each reconcile unmounts

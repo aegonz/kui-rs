@@ -18,10 +18,11 @@
 //! [`Dismiss::ANCHOR_MOVE`]) or a new viewport (with [`Dismiss::RESIZE`]).
 //! Found inside a frame, the root turns inert at once
 //! ([`crate::node::NodeFlags::INERT`]: hit tests skip it), its placement
-//! row hides it in that frame, and the window asks for a dispatch
+//! row hides it in that frame (or holds it, when it will play its exit),
+//! and the window asks for a dispatch
 //! ([`crate::phase::Phases::wants_frame`]), where
 //! [`crate::input::Event::Dismiss`] goes to the root ([`crate::input::Pass::Direct`])
-//! and the root unmounts. The owner's state stays the one source of truth:
+//! and the root plays its exit, then unmounts. The owner's state stays the one source of truth:
 //! the root's body hands the reason on to the owner, whose next Build
 //! stops naming the pop-up. Until a Build of the owner skips it once, the
 //! pop-up stays closed even while the owner names it (the latch,
@@ -46,6 +47,12 @@
 //! keeps the focus ([`Focus::Keep`]) gives back nothing it did not take. A
 //! modal pop-up keeps the focus: while one is up, nothing below it can
 //! take it.
+//!
+//! **Motion.** The core draws a pop-up's enter and exit ([`Motion`]) on
+//! its placement row, on the frame clock: one row write a frame while it
+//! moves, and nothing at rest. Its body draws no motion. (A body could
+//! drive one itself, from a Paint wake and a Props pass each frame, with a
+//! clock of its own; the core's row costs less, and it knows the side.)
 
 mod place;
 #[cfg(all(test, not(loom)))]
@@ -53,6 +60,7 @@ mod place_tests;
 
 use kui_types::Point;
 
+use crate::anim::{Curve, MotionMode};
 use crate::node::NodeId;
 
 pub use place::{Place, Side, place};
@@ -278,20 +286,118 @@ pub struct PopupSpec {
     pub anchor: Anchor,
     /// How it is placed.
     pub place: Place,
-    /// Its exit, in milliseconds, at most [`MAX_EXIT_MS`]: closed, it
-    /// stays mounted and inert for this long while its panel fades out,
-    /// then unmounts. 0 unmounts it at its close, as does
-    /// [`crate::anim::MotionMode::Off`] or a covered window at the close.
-    /// Not a re-declare: a changed exit applies at the next close.
-    pub exit: u16,
+    /// How it comes in, from its opening placement. Not a re-declare.
+    pub enter: Motion,
+    /// How it goes: closed, it stays mounted and inert while its exit
+    /// plays, then unmounts. An exit that changes nothing unmounts it at
+    /// its close, as does [`MotionMode::Off`] or a covered window at the
+    /// close. Not a re-declare: a changed exit applies at the next close.
+    pub exit: Motion,
+    /// How much it dims the window below while it is the topmost modal
+    /// pop-up, 0 to 1, eased with its motion. A spec value the motion pass
+    /// is to publish beside its placement row's opacity; no window draws
+    /// a dim yet, so it is kept and not drawn.
+    pub dim: f32,
 }
 
-/// The longest exit a pop-up keeps ([`PopupSpec::exit`]).
-pub const MAX_EXIT_MS: u16 = 250;
+// Copied by value at each naming, and with its entry by the anchor pass:
+// a field that grows it is a cost on both.
+const _: () = assert!(size_of::<PopupSpec>() == 144);
+
+/// How a pop-up comes in or goes ([`PopupSpec::enter`],
+/// [`PopupSpec::exit`]), drawn by the core on its placement row.
+///
+/// It plays over `ms` on the frame clock. An enter starts from its far end
+/// and ends at rest; an exit starts where the pop-up was drawn and ends at
+/// its far end. The far end: shrunk to `scale` about the anchor's middle
+/// on the panel's near edge (its centre with no side), `slide` points
+/// nearer its anchor, and transparent with `fade`.
+///
+/// [`MotionMode::Calm`] keeps only the fade, and [`MotionMode::Off`]
+/// nothing. A motion that changes nothing plays nothing: an exit like it
+/// unmounts at the close.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Motion {
+    /// Its length, in milliseconds, at most [`Self::MAX_MS`].
+    pub ms: u16,
+    /// Its easing.
+    pub curve: Curve,
+    /// The scale at its far end, [`Self::MIN_SCALE`] to 1.
+    pub scale: f32,
+    /// How far nearer its anchor the far end sits, in points, 0 to
+    /// [`Self::MAX_SLIDE`].
+    pub slide: f32,
+    /// Whether the far end is transparent.
+    pub fade: bool,
+}
+
+impl Motion {
+    /// No motion.
+    pub const NONE: Self = Self {
+        ms: 0,
+        curve: Curve::EaseOut,
+        scale: 1.0,
+        slide: 0.0,
+        fade: false,
+    };
+    /// The longest motion.
+    pub const MAX_MS: u16 = 250;
+    /// The smallest far-end scale.
+    pub const MIN_SCALE: f32 = 0.97;
+    /// The longest slide, in points.
+    pub const MAX_SLIDE: f32 = 4.0;
+
+    /// A fade alone over `ms`, eased out.
+    #[must_use]
+    pub const fn fade(ms: u16) -> Self {
+        Self {
+            ms,
+            fade: true,
+            ..Self::NONE
+        }
+    }
+
+    /// This motion as `mode` plays it, within its bounds: Calm keeps only
+    /// the fade, Off nothing. A scale or slide that is not a number counts
+    /// as none.
+    pub(crate) fn under(self, mode: MotionMode) -> Self {
+        let scale = if self.scale.is_finite() {
+            self.scale.clamp(Self::MIN_SCALE, 1.0)
+        } else {
+            1.0
+        };
+        let slide = if self.slide.is_finite() {
+            self.slide.clamp(0.0, Self::MAX_SLIDE)
+        } else {
+            0.0
+        };
+        match mode {
+            MotionMode::Full => Self {
+                ms: self.ms.min(Self::MAX_MS),
+                scale,
+                slide,
+                ..self
+            },
+            MotionMode::Calm => Self {
+                ms: self.ms.min(Self::MAX_MS),
+                scale: 1.0,
+                slide: 0.0,
+                ..self
+            },
+            MotionMode::Off => Self::NONE,
+        }
+    }
+
+    /// Whether it changes anything.
+    pub(crate) fn moves(self) -> bool {
+        self.ms > 0 && (self.fade || self.scale < 1.0 || self.slide > 0.0)
+    }
+}
 
 impl PopupSpec {
     /// A [`Tier::Float`] pop-up anchored at `anchor` with `place`'s rules:
-    /// passing hits, not modal, the focus kept, no dismissal rule.
+    /// passing hits, not modal, the focus kept, no dismissal rule, no
+    /// motion and no dim.
     #[must_use]
     pub const fn new(anchor: Anchor, place: Place) -> Self {
         Self {
@@ -302,7 +408,9 @@ impl PopupSpec {
             dismiss: Dismiss::NONE,
             anchor,
             place,
-            exit: 0,
+            enter: Motion::NONE,
+            exit: Motion::NONE,
+            dim: 0.0,
         }
     }
 }

@@ -12,7 +12,7 @@ use kui_records::{DeltaCapacity, FrameDelta, RowIndex, RowKind, RowLocal};
 
 use super::overlay::Planted;
 use super::*;
-use crate::anim::MotionMode;
+use crate::anim::{Curve, MotionMode};
 use crate::cells::Local;
 use crate::input::{
     BlurCause, Button, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
@@ -21,8 +21,8 @@ use crate::input::{
 use crate::layout::Constraints;
 use crate::node::{MountSpec, NodeFlags, NodeKind, SegmentSpec};
 use crate::overlay::{
-    Anchor, Dismiss, Edge, Focus, Hits, MAX_EXIT_MS, MAX_POPUPS, Place, PopupSpec, PopupStats,
-    Reason, Side, Tier,
+    Anchor, Dismiss, Edge, Focus, Hits, MAX_POPUPS, Motion, Place, PopupSpec, PopupStats, Reason,
+    Side, Tier,
 };
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -64,9 +64,12 @@ struct Pop {
     second: bool,
     /// Its root takes the keys with no focus ([`NodeFlags::KEYS`]).
     keys: bool,
-    /// Its exit in milliseconds ([`PopupSpec::exit`]), and its inner
-    /// pop-up's and submenu's.
+    /// Its exit in milliseconds, a fade ([`PopupSpec::exit`]), and its
+    /// inner pop-up's and submenu's.
     exit: u16,
+    /// Its enter ([`PopupSpec::enter`]); none for its inner pop-up and
+    /// submenu.
+    enter: Motion,
 }
 
 /// What a pop-up is anchored to.
@@ -103,6 +106,7 @@ impl Pop {
             second: false,
             keys: false,
             exit: 0,
+            enter: Motion::NONE,
         }
     }
 }
@@ -245,7 +249,9 @@ fn declare(
         dismiss: pop.dismiss,
         anchor,
         place: pop.place,
-        exit: pop.exit,
+        enter: pop.enter,
+        exit: Motion::fade(pop.exit),
+        dim: 0.0,
     };
     let host = HostProps {
         hears: pop.hears,
@@ -585,14 +591,6 @@ impl Body for Host {
         max
     }
 
-    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
-        if let (Some(motion), Some(place)) = (cx.row(1), cx.row(0)) {
-            let parent = RowIndex::new(place.index()).ok();
-            cx.delta()
-                .write_row(motion, RowLocal::new(parent, RowKind::Affine));
-        }
-    }
-
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         let host = *cx.props::<HostProps>().expect("its props");
         let key = self.key;
@@ -812,7 +810,7 @@ impl Win {
     }
 
     /// `root`'s placement row as the last frame's delta wrote it, if it
-    /// did.
+    /// did (a delta keeps a row's last write).
     fn row0_local(&self, root: NodeId) -> Option<RowLocal> {
         let row = self.phases.nodes().node(root)?.rows().get(0)?;
         self.delta
@@ -896,7 +894,7 @@ fn plant_if(phases: &mut Phases, plant: bool, mutant: Planted) {
 }
 
 /// A pop-up is a table root in the overlay band at build depth owner + 1,
-/// with two rows its content hangs from; its panel opens below its anchor
+/// with one row its content hangs from; its panel opens below its anchor
 /// in its first frame, with its row and its child offset written there,
 /// and hits land on the panel where it is drawn. Open and at rest, the
 /// window wants nothing.
@@ -914,11 +912,11 @@ fn a_pop_up_opens_placed_in_its_first_frame() {
     assert!(node.parent().is_none(), "a table root");
     assert!(node.flags().contains(NodeFlags::OVERLAY));
     assert!(!node.flags().contains(NodeFlags::POINTER), "passing hits");
-    assert_eq!(node.rows().len(), 2);
+    assert_eq!(node.rows().len(), 1);
     assert_eq!(
         node.child_row(),
-        node.rows().get(1),
-        "its content hangs from row 1"
+        node.rows().get(0),
+        "its content hangs from the placement row"
     );
     let [x, y, w, h] = anchor_rect([50.0, 50.0]);
     assert_eq!(win.placed(root), (Point::new(x, y + h), Side::Below));
@@ -2372,8 +2370,9 @@ fn after(start: Instant, ms: u64) -> Instant {
 
 /// A pop-up with an exit, closed: inert (a press on its panel reaches
 /// the page), frozen where it was, its row's opacity falling on sampled
-/// frames from the first one (not from the close); the frame that draws
-/// 0 asks for no other, and the re-test after it unmounts the root.
+/// frames from the first one (not from the close), which draws it a
+/// frame period in; the frame that draws 0 asks for no other, and the
+/// re-test after it unmounts the root.
 #[test]
 fn a_pop_up_with_an_exit_fades_out_inert_then_unmounts() {
     let pop = Pop {
@@ -2395,12 +2394,13 @@ fn a_pop_up_with_an_exit_fades_out_inert_then_unmounts() {
     assert!(lines(&w.take(), "panel").is_empty(), "inert: no hits");
     // Its first frame comes 60 ms after the close: the fade starts there.
     w.frame_at(false, after(start, 60));
-    assert_eq!(w.row0(root), None, "drawn whole at its first frame");
+    let first = w.row0_opacity(root).expect("written");
+    assert!(first > 0.0 && first < 1.0, "a frame in: {first}");
     assert_eq!(w.popup_roots(), [root], "let go by its owner, still drawn");
     w.scroll(10.0);
     w.frame_at(false, after(start, 110));
     let opacity = w.row0_opacity(root).expect("written");
-    assert!(opacity > 0.0 && opacity < 1.0, "half way: {opacity}");
+    assert!(opacity > 0.0 && opacity < first, "half way: {opacity}");
     assert_eq!(w.row0(root), Some([at.x, at.y]), "frozen where it was");
     assert!(w.phases.wants_frame());
     w.frame_at(false, after(start, 160));
@@ -2467,7 +2467,7 @@ fn with_motion_off_or_covered_a_close_unmounts_at_once() {
     assert!(!w.phases.nodes().contains(root));
 }
 
-/// An exit longer than [`MAX_EXIT_MS`] ends there.
+/// An exit longer than [`Motion::MAX_MS`] ends there.
 #[test]
 fn an_exit_ends_at_its_longest() {
     let pop = Pop {
@@ -2480,7 +2480,7 @@ fn an_exit_ends_at_its_longest() {
     let start = Instant::now();
     w.send_at(&press(Key::Character('a')), start);
     w.frame_at(false, start);
-    w.frame_at(false, after(start, u64::from(MAX_EXIT_MS)));
+    w.frame_at(false, after(start, u64::from(Motion::MAX_MS)));
     assert_eq!(w.row0_opacity(root), Some(0.0), "its end drawn");
     assert!(!w.phases.wants_frame());
 }
@@ -2511,6 +2511,344 @@ fn an_unsampled_frame_ends_a_fade_and_a_full_one_keeps_it() {
     assert!(!w.phases.wants_frame());
     w.phases.rehover(after(start, 60));
     assert!(!w.phases.nodes().contains(root));
+}
+
+/// A motion over `ms`, eased out.
+const fn motion(ms: u16, scale: f32, slide: f32, fade: bool) -> Motion {
+    Motion {
+        ms,
+        curve: Curve::EaseOut,
+        scale,
+        slide,
+        fade,
+    }
+}
+
+/// A window at `anchor` whose pop-up `pop` opens in a sampled frame at
+/// `start` (an unsampled one would end its enter), planted with `plant`.
+fn open_at(
+    anchor: [f32; 2],
+    pop: Pop,
+    start: Instant,
+    plant: impl FnOnce(&mut Phases),
+) -> (Win, NodeId) {
+    let mut w = Win::planted(Some(anchor), Vec::new(), plant);
+    w.set_pops(vec![pop]);
+    w.frame_at(false, start);
+    let root = w.only_root();
+    (w, root)
+}
+
+/// A placement row's scale, and its translation less `at`.
+fn moved(row: RowLocal, at: Point) -> (f32, [f32; 2]) {
+    (
+        row.affine[0][0],
+        [row.affine[2][0] - at.x, row.affine[2][1] - at.y],
+    )
+}
+
+/// The bare row at `at`: no scale.
+const fn rest_at(at: Point) -> [[f32; 2]; 3] {
+    [[1.0, 0.0], [0.0, 1.0], [at.x, at.y]]
+}
+
+/// An enter is drawn on the placement row from the opening frame, a
+/// frame period in (never at its far end), while hits and the child
+/// offset stay at rest; it asks for frames while it moves, its last frame
+/// writes the bare resting row, and then nothing is written.
+#[test]
+fn an_enter_is_drawn_from_its_first_frame_and_ends_on_the_rest_row() {
+    let pop = Pop {
+        enter: motion(100, 0.97, 4.0, true),
+        ..Pop::new(1)
+    };
+    let start = Instant::now();
+    let (mut w, root) = open_at([50.0, 50.0], pop, start, |_| {});
+    let (at, side) = w.placed(root);
+    assert_eq!(side, Side::Below);
+    let first = w.row0_local(root).expect("written");
+    let (scale, [_, dy]) = moved(first, at);
+    assert!(
+        first.opacity > 0.0 && first.opacity < 1.0,
+        "a frame in: {}",
+        first.opacity
+    );
+    assert!(scale > 0.97 && scale < 1.0, "shrunk, a frame in: {scale}");
+    assert!(dy < 0.0, "nearer its anchor, above its place: {dy}");
+    assert_eq!(w.phases.child_offset(root), [at.x, at.y], "at rest");
+    assert!(w.phases.wants_frame(), "it moves");
+    w.frame_at(false, after(start, 50));
+    let half = w.row0_local(root).expect("written");
+    assert!(half.opacity > first.opacity && half.affine[0][0] > scale);
+    w.frame_at(false, after(start, 100));
+    let end = w.row0_local(root).expect("written");
+    assert_eq!(
+        (end.affine, end.opacity),
+        (rest_at(at), 1.0),
+        "the bare row"
+    );
+    assert!(!w.phases.wants_frame(), "no frame after its end");
+    w.frame_at(false, after(start, 120));
+    assert_eq!(w.row0(root), None, "at rest: no write");
+}
+
+/// An enter with no fade draws its pop-up whole in its first frame.
+#[test]
+fn an_enter_with_no_fade_is_opaque_in_its_first_frame() {
+    let pop = Pop {
+        enter: motion(100, 0.97, 4.0, false),
+        ..Pop::new(1)
+    };
+    let (w, root) = open_at([50.0, 50.0], pop, Instant::now(), |_| {});
+    let row = w.row0_local(root).expect("written");
+    assert_eq!(row.opacity, 1.0);
+    assert!(row.affine[0][0] < 1.0, "control: it moves");
+}
+
+/// Calm plays only an enter's fade, Off none of it; an enter with
+/// nothing left asks for no frame.
+#[test]
+fn calm_keeps_only_an_enters_fade_and_off_drops_it() {
+    let full = motion(100, 0.97, 4.0, true);
+    let unfaded = Motion {
+        fade: false,
+        ..full
+    };
+    for (mode, enter, plays) in [
+        (MotionMode::Calm, full, true),
+        (MotionMode::Calm, unfaded, false),
+        (MotionMode::Off, full, false),
+    ] {
+        let pop = Pop {
+            enter,
+            ..Pop::new(1)
+        };
+        let (w, root) = open_at([50.0, 50.0], pop, Instant::now(), |phases| {
+            phases.set_motion_mode(mode);
+        });
+        let (at, _) = w.placed(root);
+        let row = w.row0_local(root).expect("written");
+        assert_eq!(row.affine, rest_at(at), "{mode:?}: no scale, no slide");
+        assert_eq!(row.opacity < 1.0, plays, "{mode:?}: {}", row.opacity);
+        assert_eq!(w.phases.wants_frame(), plays, "{mode:?}");
+    }
+}
+
+/// An enter's slide starts nearer the anchor on each side, and its scale
+/// pivots on the anchor's middle on the panel's near edge; over the
+/// anchor, with no side, it scales about the panel's centre and does not
+/// slide.
+#[test]
+fn an_enter_slides_from_its_anchor_and_scales_about_its_near_edge() {
+    let first = |side: Side, enter: Motion| {
+        let pop = Pop {
+            enter,
+            place: Place::new(side),
+            ..Pop::new(1)
+        };
+        let (w, root) = open_at([150.0, 150.0], pop, Instant::now(), |_| {});
+        let (at, placed) = w.placed(root);
+        assert_eq!(placed, side, "control: room on every side");
+        let mid = w.phases.popup_placed(root).expect("placed").anchor_mid;
+        let (scale, delta) = moved(w.row0_local(root).expect("written"), at);
+        (scale, delta, mid)
+    };
+    let sign = |v: f32| {
+        if v > 0.0 {
+            1.0
+        } else if v < 0.0 {
+            -1.0
+        } else {
+            0.0
+        }
+    };
+    let [width, height] = Pop::new(1).panel;
+    for (side, toward) in [
+        (Side::Below, [0.0, -1.0]),
+        (Side::Above, [0.0, 1.0]),
+        (Side::Right, [-1.0, 0.0]),
+        (Side::Left, [1.0, 0.0]),
+        (Side::Over { row_y: 0.0 }, [0.0, 0.0]),
+    ] {
+        let (scale, [dx, dy], _) = first(side, motion(100, 1.0, 4.0, false));
+        assert_eq!(scale, 1.0, "{side:?}");
+        assert_eq!([sign(dx), sign(dy)], toward, "{side:?}: slid {dx}, {dy}");
+        let (scale, [dx, dy], mid) = first(side, motion(100, 0.97, 0.0, false));
+        let pivot = match side {
+            Side::Below => [mid, 0.0],
+            Side::Above => [mid, height],
+            Side::Right => [0.0, mid],
+            Side::Left => [width, mid],
+            Side::Over { .. } => [width * 0.5, height * 0.5],
+        };
+        let shrink = 1.0 - scale;
+        assert!(shrink > 0.0, "{side:?}: control, it shrinks");
+        let got = [dx / shrink, dy / shrink];
+        assert!(
+            (got[0] - pivot[0]).abs() < 0.01 && (got[1] - pivot[1]).abs() < 0.01,
+            "{side:?}: pivot {got:?}, not {pivot:?}"
+        );
+    }
+}
+
+/// A close during an enter plays the exit from the pose last drawn: its
+/// opacity never rises above that, and falls to 0.
+#[test]
+fn a_close_mid_enter_exits_from_the_pose_drawn() {
+    let pop = Pop {
+        enter: motion(100, 0.97, 4.0, true),
+        exit: 100,
+        dismiss: Dismiss::ANY_KEY,
+        ..Pop::new(1)
+    };
+    let start = Instant::now();
+    let (mut w, root) = open_at([50.0, 50.0], pop, start, |_| {});
+    let drawn = w.row0_local(root).expect("written");
+    assert!(drawn.opacity < 0.5, "control: early in its enter");
+    w.send_at(&press(Key::Character('a')), after(start, 5));
+    assert_eq!(w.stats().closing, 1);
+    let mut last = drawn.opacity;
+    for ms in [15, 40, 80, 120] {
+        w.frame_at(false, after(start, ms));
+        if let Some(row) = w.row0_local(root) {
+            assert!(row.opacity <= last, "{ms} ms: {} over {last}", row.opacity);
+            last = row.opacity;
+        }
+    }
+    assert_eq!(last, 0.0, "its end drawn");
+    assert!(!w.phases.wants_frame());
+}
+
+/// Every write of the placement row during an enter carries the enter's
+/// pose. An anchor scrolled mid-enter, in a frame whose pose shows no
+/// change (so the motion pass writes nothing), moves the row faded and
+/// scaled as before, and a FULL frame writes it again. An owed pop-up
+/// that will play its exit holds the pose drawn, which a FULL frame
+/// writes, and its exit starts there.
+#[test]
+fn a_placement_mid_enter_keeps_the_enters_pose() {
+    let enter = motion(100, 0.97, 4.0, true);
+    let rows = |plant: bool| {
+        let pop = Pop {
+            enter,
+            ..Pop::new(1)
+        };
+        let start = Instant::now();
+        let (mut w, root) = open_at([50.0, 50.0], pop, start, |phases| {
+            plant_if(phases, plant, Planted::PutDropsMotion);
+        });
+        let first = w.row0_local(root).expect("written");
+        let (at, _) = w.placed(root);
+        w.scroll(10.0);
+        // The same instant: the enter shows what it showed.
+        w.frame_at(false, start);
+        assert_eq!(w.placed(root).0.y, at.y - 10.0, "control: it followed");
+        let followed = w.row0_local(root).expect("written");
+        w.frame_at(true, start);
+        let full = w.row0_local(root).expect("written");
+        (first, followed, full)
+    };
+    let (first, followed, full) = rows(false);
+    assert!(first.opacity < 1.0, "control: mid-enter");
+    assert_eq!(followed.opacity, first.opacity, "faded as before");
+    assert_eq!(followed.affine[..2], first.affine[..2], "scaled as before");
+    let moved = first.affine[2][1] - followed.affine[2][1];
+    assert!(
+        (moved - 10.0).abs() < 1e-3,
+        "moved with its anchor: {moved}"
+    );
+    assert_eq!(
+        (full.affine, full.opacity),
+        (followed.affine, followed.opacity)
+    );
+    #[cfg(feature = "mutants")]
+    assert_eq!(rows(true).1.opacity, 1.0, "planted: drawn at rest");
+
+    let pop = Pop {
+        enter,
+        exit: 100,
+        ..Pop::new(1)
+    };
+    let start = Instant::now();
+    let (mut w, root) = open_at([50.0, 50.0], pop, start, |_| {});
+    let first = w.row0_local(root).expect("written");
+    w.scroll(80.0);
+    w.frame_at(false, start);
+    assert_eq!(w.stats().owed, 1, "control: its anchor left");
+    w.frame_at(true, start);
+    let held = w.row0_local(root).expect("a FULL frame writes it");
+    assert_eq!(
+        (held.opacity, held.affine[0]),
+        (first.opacity, first.affine[0])
+    );
+    w.send_at(&[], start);
+    assert_eq!(w.stats().closing, 1, "control: it fades");
+    w.frame_at(false, after(start, 5));
+    let exit = w.row0_local(root).expect("written");
+    assert!(
+        exit.opacity < held.opacity,
+        "from the pose held: {}",
+        exit.opacity
+    );
+}
+
+/// A pop-up re-declared mid-enter with other rules is placed afresh and
+/// keeps its enter: the frame shows the pose it showed, at its new place.
+#[test]
+fn a_re_declare_mid_enter_keeps_the_enter() {
+    let pop = Pop {
+        enter: motion(100, 0.97, 4.0, true),
+        ..Pop::new(1)
+    };
+    let start = Instant::now();
+    let (mut w, root) = open_at([50.0, 50.0], pop, start, |_| {});
+    w.frame_at(false, after(start, 30));
+    let drawn = w.row0_local(root).expect("written");
+    let mut place = Place::new(Side::Below);
+    place.gap = 2.0;
+    w.set_pops(vec![Pop { place, ..pop }]);
+    w.frame_at(false, after(start, 30));
+    assert_eq!(w.only_root(), root, "control: the same root");
+    let row = w.row0_local(root).expect("placed afresh");
+    assert_eq!(row.opacity, drawn.opacity, "its enter goes on");
+    let moved = row.affine[2][1] - drawn.affine[2][1];
+    assert!((moved - 2.0).abs() < 1e-3, "at its new place: {moved}");
+}
+
+/// Covering the window ends an enter: a covered window asks for no
+/// frame, and its uncovering draws the pop-up at rest. An unsampled
+/// frame draws an enter at its end. A pop-up opened in a covered window
+/// plays no enter.
+#[test]
+fn a_cover_or_an_unsampled_frame_ends_an_enter() {
+    let pop = Pop {
+        enter: motion(100, 0.97, 4.0, true),
+        ..Pop::new(1)
+    };
+    let start = Instant::now();
+    let (mut w, root) = open_at([50.0, 50.0], pop, start, |_| {});
+    let (at, _) = w.placed(root);
+    assert!(w.phases.popups_want_frame(), "control: it moves");
+    w.phases.set_occluded(true);
+    assert!(!w.phases.popups_want_frame(), "ended at the cover");
+    w.phases.set_occluded(false);
+    w.frame_at(true, after(start, 10));
+    let row = w.row0_local(root).expect("the FULL frame writes it");
+    assert_eq!((row.affine, row.opacity), (rest_at(at), 1.0), "at rest");
+    assert!(!w.phases.wants_frame());
+
+    let (mut w, root) = open_at([50.0, 50.0], pop, start, |_| {});
+    w.frame();
+    let row = w.row0_local(root).expect("written");
+    assert_eq!((row.affine, row.opacity), (rest_at(at), 1.0), "its end");
+    assert!(!w.phases.wants_frame());
+
+    let (w, root) = open_at([50.0, 50.0], pop, start, |phases| {
+        phases.set_occluded(true);
+    });
+    let row = w.row0_local(root).expect("written");
+    assert_eq!((row.affine, row.opacity), (rest_at(at), 1.0), "no enter");
+    assert!(!w.phases.popups_want_frame());
 }
 
 /// A fading pop-up gives up its input: the focus in it, with nothing to
