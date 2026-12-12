@@ -2547,15 +2547,10 @@ impl Layering {
     ) {
         let group = self.groups[g];
         let (lo, hi) = (group.first as usize, group.end as usize);
-        // A run's segment, or one kind past every segment for a child
-        // group.
-        let kind_of = |layering: &Self, e: usize| {
+        // A run's segment, `None` for a child group.
+        let seg_of = |layering: &Self, e: usize| {
             let entry = layering.entries[e];
-            if entry & GROUP == 0 {
-                u64::from(painter[entry as usize].seg)
-            } else {
-                u64::MAX
-            }
+            (entry & GROUP == 0).then(|| painter[entry as usize].seg)
         };
         let mut e = from;
         let mut earlier = EMPTY;
@@ -2565,10 +2560,18 @@ impl Layering {
         report.walked += (hi - lo) as u32;
         while e < hi {
             let mut end = e + 1;
-            let kind = kind_of(self, e);
-            while end < hi && end - e < STRETCH && kind_of(self, end) == kind {
-                end += 1;
-            }
+            // One segment's runs, or child groups in a row (gated below).
+            let gated = if let Some(seg) = seg_of(self, e) {
+                while end < hi && end - e < STRETCH && seg_of(self, end) == Some(seg) {
+                    end += 1;
+                }
+                false
+            } else {
+                while end < hi && end - e < STRETCH && self.entries[end] & GROUP != 0 {
+                    end += 1;
+                }
+                true
+            };
             let tree = &self.trees[g];
             let mut reach = EMPTY;
             for at in e..end {
@@ -2581,39 +2584,74 @@ impl Layering {
                 report.queries += 1;
             }
             earlier = bounds_tree::union(&earlier, &reach);
-            // The union of the stretch's entries before `at`: an entry
-            // that misses it overlaps none of them.
-            let mut before = EMPTY;
-            for at in e..end {
-                let tree = &self.trees[g];
-                let foot = tree.get(at - lo);
-                let mut best = 0;
-                // The stretch's first entry has no candidate when the
-                // earlier entries were not queried.
-                if at > e || !self.cands.is_empty() {
-                    let me = self.entry(at, painter, runs);
-                    for c in 0..self.cands.len() {
-                        let j = self.cands[c] as usize;
-                        if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
-                            best = best.max(self.after(j, at, &me, painter, runs));
-                        }
-                    }
-                    if bounds_tree::overlaps(&before, &foot) {
-                        for j in e..at {
-                            if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
-                                best = best.max(self.after(j, at, &me, painter, runs));
-                            }
-                        }
-                    }
-                }
-                before = bounds_tree::union(&before, &foot);
-                self.off[at] = best;
-                report.layers += 1;
+            if gated {
+                self.layer_stretch::<true>(g, e, end, painter, runs, report);
+            } else {
+                self.layer_stretch::<false>(g, e, end, painter, runs, report);
             }
             e = end;
         }
         // Every mark of this group is spent.
         clear_bits(&mut self.marks, lo, hi);
+    }
+
+    /// Layer the entries `e..end` of one stretch of group `g`, the shared
+    /// query's candidates in `self.cands`: each entry keeps only the
+    /// candidates and the stretch's earlier entries its own footprint
+    /// meets.
+    ///
+    /// A stretch of child groups (`GATED`, F-770) checks the stretch's
+    /// earlier entries only when the entry's footprint meets their union so
+    /// far, so a column of keys that overlap nothing skips the loop. One
+    /// segment's runs (a row's background, lines and border) usually overlap
+    /// one another, so the union would rarely skip and its upkeep costs more
+    /// than it saves: they check every earlier run of their stretch, with no
+    /// union kept. Two copies of one loop (F-813): with the gate on every
+    /// run, a 2k list's resize took about 1.9 % more instructions. Measured
+    /// `#[inline]`: `#[inline(always)]` read 0.4 % and 0.7 % more on the two
+    /// list resize rows.
+    #[inline]
+    fn layer_stretch<const GATED: bool>(
+        &mut self,
+        g: usize,
+        e: usize,
+        end: usize,
+        painter: &[PRun],
+        runs: &[RunInfo],
+        report: &mut LayerReport,
+    ) {
+        let lo = self.groups[g].first as usize;
+        // The union of the stretch's entries before `at` (groups only): an
+        // entry that misses it overlaps none of them.
+        let mut before = EMPTY;
+        for at in e..end {
+            let tree = &self.trees[g];
+            let foot = tree.get(at - lo);
+            let mut best = 0;
+            // The stretch's first entry has no candidate when the earlier
+            // entries were not queried.
+            if at > e || !self.cands.is_empty() {
+                let me = self.entry(at, painter, runs);
+                for c in 0..self.cands.len() {
+                    let j = self.cands[c] as usize;
+                    if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
+                        best = best.max(self.after(j, at, &me, painter, runs));
+                    }
+                }
+                if !GATED || bounds_tree::overlaps(&before, &foot) {
+                    for j in e..at {
+                        if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
+                            best = best.max(self.after(j, at, &me, painter, runs));
+                        }
+                    }
+                }
+            }
+            if GATED {
+                before = bounds_tree::union(&before, &foot);
+            }
+            self.off[at] = best;
+            report.layers += 1;
+        }
     }
 
     /// After an incremental update: the bases of groups whose offset in
