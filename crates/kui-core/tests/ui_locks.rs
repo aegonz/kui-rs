@@ -128,7 +128,8 @@ enum Load {
     /// Pushes one key into a folding inbox back to back.
     Fold,
     /// Pushes back to back into an inbox of 256 that does not merge,
-    /// parking on the full buffer.
+    /// parking on the full buffer. Six times the drains of the others
+    /// ([`Load::blocks`]): its writer holds the lock seldom.
     Full,
     /// As `Fold`, each fold holding the lock for 200 µs of its CPU time
     /// ([`HOLD`]), each push's wall time kept.
@@ -158,6 +159,17 @@ impl Load {
         match self {
             Self::Fold | Self::Full => 10_000,
             Self::Hold | Self::Pages => 100,
+        }
+    }
+
+    /// The blocks of the arm's run: [`BLOCKS`], and six times that for
+    /// `Full`, whose parked writer holds the lock seldom (61 of 20,000 drains
+    /// met it held in the first owner window), so that its drains meet it
+    /// held often enough to count (about 366 expected).
+    const fn blocks(self) -> usize {
+        match self {
+            Self::Full => 6 * BLOCKS,
+            Self::Fold | Self::Hold | Self::Pages => BLOCKS,
         }
     }
 
@@ -548,7 +560,8 @@ const PER_BLOCK: usize = 1_000;
 /// a writer `set_all`-ing 10,000 pairs into a latest map, each p99.9 at
 /// most 0.25 ms and the max at most 1 ms; the donation arm (a fold holding
 /// the lock for 200 µs of CPU time) the max at most 0.5 ms. 20,000 drains
-/// an arm, 2 ms apart, in blocks of 1,000 (ABBA: no writer, writer).
+/// an arm (120,000 for the inbox that does not merge), 2 ms apart, in
+/// blocks of 1,000 (ABBA: no writer, writer).
 ///
 /// Valid only under `at-owner-priority.sh` (the process's role `UI_FOCAL`):
 /// the UI thread's base priority 47, the writer's below 31, every
@@ -591,7 +604,7 @@ fn drain_wait_at_the_owners_priority() {
     ] {
         for attempt in 0..3 {
             HOLD.store(load == Load::Hold, Ordering::Relaxed);
-            let mut run = measure(load, BLOCKS, PER_BLOCK);
+            let mut run = measure(load, load.blocks(), PER_BLOCK);
             HOLD.store(false, Ordering::Relaxed);
             let name = format!("{load:?}, run {}", attempt + 1);
             println!(
@@ -623,7 +636,7 @@ fn drain_wait_at_the_owners_priority() {
             let verdict = if quiet_over {
                 "VOID (no-writer arm over the line, 3 runs)".to_owned()
             } else {
-                writer_verdict(&mut run, BLOCKS, line)
+                writer_verdict(&mut run, load.blocks(), line)
             };
             verdicts.push((format!("{load:?} ({line_name})"), verdict));
             break;
