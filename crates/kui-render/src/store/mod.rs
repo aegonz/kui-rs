@@ -462,11 +462,11 @@ pub struct StoreStats {
     /// Deltas whose rekeys did not keep the order, applied as order edits.
     pub rekey_fallbacks: u64,
     /// Painter-list walks: a sort, a run-table compaction, or more
-    /// segments changed than a splice notes.
+    /// segments changed (a run count, or a kept run's row or kind) in one
+    /// render than a splice notes.
     pub rebuilds: u64,
     /// Segments whose entries a refresh spliced into the painter list
-    /// instead of walking it (F-771; counted with `metrics`).
-    #[cfg(feature = "metrics")]
+    /// instead of walking it (F-771); 0 without the `metrics` feature.
     pub splices: u64,
     /// FULL deltas applied: transition frames.
     pub fulls: u64,
@@ -741,8 +741,8 @@ pub(crate) struct Store {
     /// whose runs changed shape in place (the segment kept its runs and
     /// its place) since the layering last ran: the layering computes
     /// those runs' footprints alone. One range a segment, so a frame that
-    /// re-records every segment checks the reserve once a segment; read at
-    /// each refresh from `reshaped_segs`, after its splice. Reserved at a
+    /// re-records every segment checks the reserve once a segment; a
+    /// refresh that splices moves them with their segments. Reserved at a
     /// sixteenth of the runs; past it, `reshaped_overflow`, and the
     /// layering walks every entry.
     reshaped: Vec<(u32, u32)>,
@@ -764,17 +764,12 @@ pub(crate) struct Store {
     /// A write changed a segment's run count since the last refresh: its
     /// entries name new run slots.
     recounted: bool,
-    /// The last refresh's windows, in painter's order; `spliced` is false
-    /// when it walked the list instead (or sorted).
+    /// The last refresh's windows, in painter's order; empty when it
+    /// walked the list instead, or spliced nothing.
     windows: Vec<Window>,
-    spliced: bool,
     /// The run-table compactions the painter list has seen: a compaction
     /// renumbers every run, so the list is walked again.
     compactions_seen: u64,
-    /// The segments whose runs changed shape in place since the last
-    /// refresh, resolved into `reshaped`'s painter ranges there (a splice
-    /// before it may move them).
-    reshaped_segs: Vec<u32>,
     /// A run's shape changed, or a footprint was vacated, since the
     /// layering last ran.
     geometry_dirty: bool,
@@ -839,9 +834,7 @@ impl Store {
             noted_overflow: false,
             recounted: false,
             windows: Vec::with_capacity(changes_capacity(runs)),
-            spliced: false,
             compactions_seen: 0,
-            reshaped_segs: Vec::with_capacity(changes_capacity(runs)),
             geometry_dirty: false,
             reset_since: false,
             regroup_since: false,
@@ -1008,7 +1001,6 @@ impl Store {
         self.vacated_overflow = false;
         self.reshaped.clear();
         self.reshaped_overflow = false;
-        self.reshaped_segs.clear();
         self.noted.clear();
         self.noted_overflow = false;
         self.recounted = false;
@@ -1859,14 +1851,11 @@ impl Store {
     fn place_band_runs(&mut self, index: usize, runs: &[Run], kept_runs: usize) -> bool {
         let max_rows = self.max_rows;
         let same_len = self.table.runs_of(index).len() == kept_runs;
+        // New run slots, for a count that changed: the band's list is
+        // walked again. A compaction that moved every segment's runs is
+        // seen by both refreshes (`compactions_seen`): the retained list
+        // keeps its entries otherwise (F-771).
         if self.table.replace_runs(index, kept_runs) {
-            // The band's own runs moved. A compaction that moved every
-            // segment's runs is seen by both refreshes
-            // (`compactions_seen`): the retained list keeps its entries
-            // otherwise (F-771).
-            self.band_mut().painter_dirty = true;
-        }
-        if !same_len {
             self.band_mut().painter_dirty = true;
         }
         let mut readdress = !same_len;
@@ -2022,6 +2011,10 @@ impl Store {
         let (mut stale, mut regroup) = (false, false);
         let mut readdress = !same_len || moved;
         let mut reshaped = false;
+        // The segment's first painter entry: its runs' entries follow in
+        // order while it keeps its runs and its place (a splice at the
+        // refresh moves the range with it).
+        let first_entry = self.table.rows()[index].painter;
         let slots = self.table.runs_of_mut(index);
         // A write that keeps every run checks none of them again.
         let every = kept_runs == runs.len();
@@ -2074,9 +2067,8 @@ impl Store {
         // rule; a drift between them would leave a stored run stale.
         debug_assert_eq!(at, kept_runs, "the runs stored are the runs kept");
         if reshaped {
-            // Its entries' range is read at the refresh, after any splice.
-            if self.reshaped_segs.len() < self.reshaped_segs.capacity() {
-                self.reshaped_segs.push(index as u32);
+            if self.reshaped.len() < self.reshaped.capacity() {
+                self.reshaped.push((first_entry, first_entry + at as u32));
             } else {
                 self.reshaped_overflow = true;
             }
@@ -2700,7 +2692,6 @@ impl Store {
         self.readdressed.clear();
         self.readdressed_overflow = false;
         self.windows.clear();
-        self.spliced = false;
         if self.order_dirty {
             self.sort();
         }
@@ -2734,7 +2725,7 @@ impl Store {
             }
             #[cfg(debug_assertions)]
             {
-                if self.spliced {
+                if !self.windows.is_empty() {
                     self.check_painter();
                 }
             }
@@ -2744,7 +2735,6 @@ impl Store {
         self.recounted = false;
         self.touched.clear();
         self.addresses_all = false;
-        self.resolve_reshaped();
         if self.band.is_some() {
             self.refresh_band();
         }
@@ -2765,6 +2755,20 @@ impl Store {
         self.noted
             .sort_unstable_by_key(|&index| rows[index as usize].order_at);
         self.noted.dedup();
+        // The reshaped ranges, as their segments, read before any move:
+        // each takes its segment's entries after the splice. A range past
+        // the list (none is) leaves the layering to walk every entry.
+        let mut lost = false;
+        for range in &mut self.reshaped {
+            match self.painter.get(range.0 as usize) {
+                Some(entry) => *range = (entry.seg, 0),
+                None => lost = true,
+            }
+        }
+        if lost {
+            self.reshaped.clear();
+            self.reshaped_overflow = true;
+        }
         // The windows, and the entries drawn full that they drop (read
         // before any move overwrites them).
         let mut shift = 0i64;
@@ -2862,27 +2866,19 @@ impl Store {
             }
         }
         self.full_entries = full as u32;
-        self.spliced = true;
+        let rows = self.table.rows();
+        for range in &mut self.reshaped {
+            let segment = &rows[range.0 as usize];
+            *range = (segment.painter, segment.painter + segment.painter_len);
+        }
+        // The entries the windows read again are not noted one by one: the
+        // frame is structural, and the lists are built again.
+        self.readdressed_overflow = true;
         #[cfg(feature = "metrics")]
         {
             self.stats.splices += self.windows.len() as u64;
         }
         changed
-    }
-
-    /// The reshaped segments' painter ranges, read now that every splice
-    /// is in.
-    fn resolve_reshaped(&mut self) {
-        for at in 0..self.reshaped_segs.len() {
-            let segment = &self.table.rows()[self.reshaped_segs[at] as usize];
-            let range = (segment.painter, segment.painter + segment.runs.len);
-            if self.reshaped.len() < self.reshaped.capacity() {
-                self.reshaped.push(range);
-            } else {
-                self.reshaped_overflow = true;
-            }
-        }
-        self.reshaped_segs.clear();
     }
 
     /// With debug assertions, after a splice: the painter list, each
@@ -2937,7 +2933,7 @@ impl Store {
     /// `None` when it walked the list instead.
     #[cfg(test)]
     pub(crate) fn windows(&self) -> Option<&[Window]> {
-        self.spliced.then_some(self.windows.as_slice())
+        (!self.windows.is_empty()).then_some(self.windows.as_slice())
     }
 
     #[cold]

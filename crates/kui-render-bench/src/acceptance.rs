@@ -165,8 +165,9 @@ pub struct PhaseReport {
     pub sorts: u64,
     /// The store's painter-list walks over the phase: a segment added,
     /// removed or moved in order, or a run-table compaction. A segment
-    /// whose run count changed is spliced instead (`splices`), and a kept
-    /// run on another row re-groups the layering without either.
+    /// whose run count changed is spliced instead (`splices`), and so is
+    /// one whose kept run moved to another row (a press): a window of its
+    /// own length, which moves no other entry.
     pub rebuilds: u64,
     /// The segments whose painter entries the store spliced in place of a
     /// walk over the phase (F-771); 0 without the `metrics` feature.
@@ -273,10 +274,7 @@ impl PhaseReport {
         self.moves = after.store.moves - before.store.moves;
         self.sorts = after.store.sorts - before.store.sorts;
         self.rebuilds = after.store.rebuilds - before.store.rebuilds;
-        #[cfg(feature = "metrics")]
-        {
-            self.splices = after.store.splices - before.store.splices;
-        }
+        self.splices = after.store.splices - before.store.splices;
         let (was, now) = (&before.encode, &after.encode);
         self.order_relayouts = now.order_relayouts - was.order_relayouts;
         self.order_patch_fallbacks = now.order_patch_fallbacks - was.order_patch_fallbacks;

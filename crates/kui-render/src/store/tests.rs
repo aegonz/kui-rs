@@ -1317,6 +1317,20 @@ fn a_full_delta_skips_its_rekeys() {
 /// row 1 and a line on row 0, so each is its own run; every box `x`
 /// units to the right.
 fn write_shaped(delta: &mut FrameDelta, index: u32, layer: Layer, key: u64, runs: u32, x: f32) {
+    write_shaped_first(delta, index, layer, key, runs, x, 1);
+}
+
+/// As [`write_shaped`], the first run of `first` quads: a count that moves
+/// the segment's records, not its runs.
+fn write_shaped_first(
+    delta: &mut FrameDelta,
+    index: u32,
+    layer: Layer,
+    key: u64,
+    runs: u32,
+    x: f32,
+    first: usize,
+) {
     let paint = Paint::Literal(Color::rgb(1, 2, 3));
     let (row0, row1) = (RowIndex::ZERO, RowIndex::new(1).expect("small row"));
     let rect = [x, 0.0, x + 4.0, 4.0];
@@ -1329,6 +1343,7 @@ fn write_shaped(delta: &mut FrameDelta, index: u32, layer: Layer, key: u64, runs
     });
     for at in 0..runs {
         match at % 3 {
+            0 if at == 0 => segment.push(&vec![QuadRec::new(rect, paint, row0); first]),
             0 => segment.push(&[QuadRec::new(rect, paint, row0)]),
             1 => segment.push(&[QuadRec::inset_shadow(
                 rect,
@@ -1437,6 +1452,11 @@ fn a_count_change_splices_the_list_and_equals_a_walk() {
             "frame {frame}: {changes:?}"
         );
         assert_eq!(store.stats().rebuilds, rebuilds, "frame {frame}: no walk");
+        assert_eq!(
+            store.readdressed(),
+            None,
+            "frame {frame}: the windows' entries are not noted one by one"
+        );
         let windows: Vec<u32> = store
             .windows()
             .expect("spliced")
@@ -1481,7 +1501,9 @@ fn several_deltas_before_a_refresh_splice_once() {
         1,
     );
     assert!(changes.structure && changes.addresses, "{changes:?}");
-    let window = store.windows().expect("spliced")[0];
+    let windows = store.windows().expect("spliced");
+    assert_eq!(windows.len(), 1, "one window a segment: {windows:?}");
+    let window = windows[0];
     assert_eq!((window.seg, window.old_len, window.new_len), (1, 3, 3));
     assert_eq!(store.stats().rebuilds, rebuilds);
     equals_a_walk(&mut store, "a count changed and back");
@@ -1660,14 +1682,11 @@ fn random_count_changes_splice_and_equal_a_walk() {
                     delta.set_order_key(id(index), keys[index as usize]);
                 } else {
                     let x = if next(4) == 0 { 8.0 } else { 0.0 };
-                    write_shaped(
-                        &mut delta,
-                        index,
-                        Layer::Base,
-                        keys[index as usize],
-                        next(7),
-                        x,
-                    );
+                    // The first run's records change too: an address
+                    // change with or without a count change.
+                    let first = 1 + next(3) as usize;
+                    let key = keys[index as usize];
+                    write_shaped_first(&mut delta, index, Layer::Base, key, next(7), x, first);
                 }
             }
             apply(&mut store, &delta, idle(u64::from(frame)));
@@ -1733,4 +1752,77 @@ fn a_row_change_is_a_window_of_its_own_length() {
         )
     );
     assert_eq!(painter_state(&store), before, "the list is as it was");
+}
+
+/// More segments changed in one render than the splice notes: the list is
+/// walked, and equals a walk.
+#[test]
+fn more_windows_than_the_reserve_walk_the_list() {
+    let mut store = Store::new(config(1 << 12, u64::MAX));
+    let reserve = store.noted.capacity() as u32;
+    let mut delta = FrameDelta::new();
+    for index in 0..reserve + 2 {
+        write_shaped(&mut delta, index, Layer::Base, u64::from(index), 2, 0.0);
+    }
+    apply(&mut store, &delta, idle(0));
+    store.refresh();
+    let rebuilds = store.stats().rebuilds;
+    delta.reset();
+    for index in 0..reserve + 1 {
+        write_shaped(&mut delta, index, Layer::Base, u64::from(index), 3, 0.0);
+    }
+    apply(&mut store, &delta, idle(1));
+    assert!(store.noted_overflow, "anchor: the reserve overflowed");
+    let changes = store.refresh();
+    assert!(changes.structure && changes.addresses, "{changes:?}");
+    assert_eq!(store.windows(), None);
+    assert_eq!(store.stats().rebuilds, rebuilds + 1, "walked");
+    equals_a_walk(&mut store, "past the reserve");
+}
+
+/// A splice past the painter list's capacity grows it, counted as a walk's
+/// growth is, and still equals a walk.
+#[test]
+fn a_splice_past_the_list_s_capacity_counts_its_growth() {
+    let mut store = seven_shaped(256);
+    store.painter.shrink_to_fit();
+    let grows = store.stats().table_grows;
+    let mut delta = FrameDelta::new();
+    write_shaped(&mut delta, 3, Layer::Base, 30, 9, 0.0);
+    apply(&mut store, &delta, idle(1));
+    store.refresh();
+    assert!(store.windows().is_some(), "anchor: spliced");
+    assert_eq!(store.stats().table_grows, grows + 1);
+    equals_a_walk(&mut store, "grown");
+}
+
+/// A segment noted for a splice, then removed, or moved to the overlay
+/// band, by a later delta of the same render: the sort walks the list, and
+/// the band holds the moved segment.
+#[test]
+fn a_noted_segment_removed_or_moved_to_the_overlay_walks_the_list() {
+    for removed in [true, false] {
+        let mut store = seven_shaped(256);
+        let rebuilds = store.stats().rebuilds;
+        let mut delta = FrameDelta::new();
+        write_shaped(&mut delta, 2, Layer::Base, 20, 6, 0.0);
+        apply(&mut store, &delta, idle(1));
+        delta.reset();
+        if removed {
+            delta.remove_segment(id(2));
+        } else {
+            write_shaped(&mut delta, 2, Layer::Overlay, 20, 6, 0.0);
+        }
+        apply(&mut store, &delta, idle(1));
+        let changes = store.refresh();
+        assert!(changes.structure, "removed {removed}: {changes:?}");
+        assert_eq!(store.windows(), None, "removed {removed}");
+        assert_eq!(store.stats().rebuilds, rebuilds + 1, "removed {removed}");
+        assert!(
+            store.order.iter().all(|&(_, _, index)| index != 2),
+            "removed {removed}: segment 2 left the retained list"
+        );
+        store.layered();
+        equals_a_walk(&mut store, &format!("removed {removed}"));
+    }
 }
