@@ -526,8 +526,9 @@ pub struct WindowLoopParts<U, P> {
     /// The screen's maximum drawable size in device pixels at window open,
     /// when known; updated by [`WindowEvent::DisplayChanged`].
     pub max_drawable_px: Option<(u32, u32)>,
-    /// Whether the host wakes the GPU just before each paced frame
-    /// (F-841): [`GpuPrewarm::On`] by default.
+    /// Whether the host may wake the GPU just before each paced frame
+    /// (F-841): [`GpuPrewarm::On`] by default. Stored for the host's wake,
+    /// still to come; this loop tells its pacer every frame is warm.
     pub gpu_prewarm: GpuPrewarm,
 }
 
@@ -716,7 +717,7 @@ where
         this
     }
 
-    /// Whether the host wakes the GPU just before each paced frame
+    /// Whether the host may wake the GPU just before each paced frame
     /// ([`WindowLoopParts::gpu_prewarm`]).
     pub const fn gpu_prewarm(&self) -> GpuPrewarm {
         self.gpu_prewarm
@@ -932,7 +933,13 @@ where
             None => due,
         };
         if wake > now {
-            self.wait(Some(wake));
+            // A present deadline's solved start is its frame's start; the
+            // scheduler's own due and the rest's early wake are not.
+            if present_ns.is_some() && wake == due {
+                self.wait_start(wake);
+            } else {
+                self.wait(Some(wake));
+            }
             self.none_due = true;
             return Iteration::Park;
         }
@@ -3615,6 +3622,7 @@ mod tests {
                 let log = rig.link.lock();
                 assert!(!log.running, "the link sleeps in the wait: {log:?}");
                 assert_eq!(log.armed, Some(solved - REST_CONFIGURE_ALLOWANCE));
+                assert_eq!(log.start, None, "the configure's wake is no start");
             }
             rig.fire_armed();
             rig.settle();
@@ -3624,6 +3632,8 @@ mod tests {
                 let log = rig.link.lock();
                 assert!(!log.running, "the link sleeps through the configure");
                 assert_eq!(log.armed, Some(solved), "{tenths}");
+                let next = Some(rig.window_loop.next_frame_id);
+                assert_eq!(log.start, next, "the frame's start (F-841)");
             }
             rig.fire_armed();
             rig.settle();
@@ -3666,6 +3676,8 @@ mod tests {
         }
         assert_eq!(rig.presented().len(), presented + 1);
         assert_eq!(rig.link.lock().armed, Some(solved_start(&rig, deadline)));
+        let next = Some(rig.window_loop.next_frame_id);
+        assert_eq!(rig.link.lock().start, next, "the deadline's start (F-841)");
         let early = rig.clock.now() + t * 2;
         rig.window_loop
             .core_mut()
