@@ -3289,15 +3289,23 @@ impl Phases {
     }
 
     /// Store the effective [`MotionMode`] inline and, when it is
-    /// [`MotionMode::Off`], snap every palette cross-fade to its target: the
-    /// effective mode changes through both [`Self::set_motion_mode`] and
-    /// [`Self::set_motion_cap`], so Reduce Motion stops a cross-fade too (WT2
-    /// port, review S4 item 3).
+    /// [`MotionMode::Off`], snap every palette cross-fade to its target and
+    /// end every pop-up's enter and exit: the effective mode changes through
+    /// both [`Self::set_motion_mode`] and [`Self::set_motion_cap`], so Reduce
+    /// Motion stops a cross-fade too (WT2 port, review S4 item 3).
     fn apply_effective_motion_mode(&mut self, effective: MotionMode) {
         self.tree.set_motion_mode_inline(effective);
         if effective == MotionMode::Off && self.tree.anim.table.has_palette_fades() {
             let Tree { anim, paint, .. } = &mut self.tree;
             anim.table.snap_palette_fades(paint);
+        }
+        // Pop-up motions end too, their end rows owed to the next frame
+        // (at the uncovering, in a covered window).
+        if effective == MotionMode::Off && self.popups_moving() {
+            self.end_motions();
+            if !self.tree.is_occluded() {
+                self.owe_end_rows();
+            }
         }
         self.tree.sync_anim_flags();
     }
@@ -3315,11 +3323,13 @@ impl Phases {
     /// (zero frames, zero wakes), and no one-shot asks for a frame: a covered
     /// window cannot show one (review S3). Overlay-band one-shots not yet
     /// drawn are dropped and new ones refused, a staged S-anim one-shot lands
-    /// on its end value, and palette cross-fades snap to their targets.
-    /// Clearing `occluded` to `false` resumes active loops cleanly on the next
-    /// frame at the current planned time, and S-anim one-shots still live ask
-    /// for that one frame, in which those that ended meanwhile settle. Each
-    /// change, either way, counts in [`Self::covered_epoch`].
+    /// on its end value, palette cross-fades snap to their targets, and
+    /// pop-ups' enters and exits end. Clearing `occluded` to `false` resumes
+    /// active loops cleanly on the next frame at the current planned time,
+    /// S-anim one-shots still live ask for that one frame, in which those
+    /// that ended meanwhile settle, and so does a pop-up whose row does not
+    /// show its motion's end. Each change, either way, counts in
+    /// [`Self::covered_epoch`].
     pub fn set_occluded(&mut self, occluded: bool) {
         if self.tree.anim.set_occluded(occluded) {
             if occluded && self.tree.anim.table.has_palette_fades() {
@@ -3328,6 +3338,9 @@ impl Phases {
             }
             if occluded && self.popups_moving() {
                 self.end_motions();
+            }
+            if !occluded && self.popup_gates() != 0 {
+                self.owe_end_rows();
             }
             self.tree.sync_anim_flags();
         }
@@ -3549,7 +3562,7 @@ impl Phases {
         // The anchor pass: open pop-ups follow an anchor that a scroll in
         // this Props, or layout, moved, in this frame, before the loops'
         // and wakes' checks. Pop-ups owed a dismissal are hidden in the
-        // frame that owes them, and fading ones take this frame's opacity.
+        // frame that owes them, and moving ones take this frame's pose.
         // One load of the table's gate byte in a frame with none.
         if self.popup_gates() != 0 {
             if self.popups_open() {
