@@ -597,6 +597,38 @@ fn a_reopen_gives_up_a_failing_final_save() {
     );
 }
 
+/// A store whose last handle dropped with a change unsaved stays on the
+/// save thread's list while it closes: another store's open, which drops
+/// the entries of stores that are gone, keeps it, and a later pass saves
+/// it. Its first save fails (a full disk), so it waits, held by the
+/// thread's closing list alone, while the other store opens.
+#[test]
+fn a_closing_store_keeps_its_entry_through_another_open() {
+    let dir = TempDir::new("closing-kept");
+    let other_dir = TempDir::new("closing-kept-other");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 13));
+    let recorder = Recorder::new(dir.path());
+    let faults = Faults::new(dir.path());
+    faults.once(Op::WriteNew, 0, Fault::Error(ENOSPC));
+    store.set(prefs("dusk", 17));
+    drop(store);
+    assert!(
+        eventually(|| recorder.take().iter().any(|call| call.op == Op::WriteNew)),
+        "the closing store's save never ran"
+    );
+    // The pass that tried it lets it go as it ends.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let (other, _) = open::<Prefs>(&other_dir);
+    // A flush pass saves a closing store now, a failed save included.
+    let _ = saver::flush(std::time::Duration::from_secs(10), false);
+    assert!(
+        eventually(|| super::saved_size(&dir) == Some(17)),
+        "the closing store's change was never saved"
+    );
+    drop(other);
+}
+
 /// A save that panics past the store's own guards (here at a crash point
 /// in a file-system call) backs off as a failed write: tried again after
 /// 5 s, not at once in a loop.

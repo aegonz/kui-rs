@@ -24,9 +24,9 @@
 //! - `persist/load_64k`: an open of a 64 KB file on the calling thread:
 //!   read, parse and deserialize, the serialization of the loaded value an
 //!   open keeps (a later save that writes the same bytes is skipped), the
-//!   open's folder and lock checks, and the clean store's close (its
-//!   memory, kept by its entry on the save thread's list, is freed by the
-//!   next open). Bar: 3 ms.
+//!   open's folder and lock checks, and the clean store's close (the
+//!   store's own block, which its entry on the save thread's list keeps,
+//!   is freed by the next open). Bar: 3 ms.
 //!
 //! The set rows, the lock hold and the load print one `[alloc-totals]`
 //! record each over a fixed sample after a warm-up, counted on the calling
