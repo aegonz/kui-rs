@@ -70,6 +70,8 @@ pub enum PopupMutant {
     /// A pop-up owed a dismissal stays drawn until its dismissal unmounts
     /// it (its placement row is not hidden).
     OwedStaysDrawn,
+    /// A placement writes the row at rest, dropping the pose a motion drew.
+    PutDropsMotion,
 }
 
 #[cfg(feature = "mutants")]
@@ -91,6 +93,7 @@ pub(super) enum Planted {
     PlaceRemeasures,
     DismissFiredInFrame,
     OwedStaysDrawn,
+    PutDropsMotion,
 }
 
 impl Lease<'_> {

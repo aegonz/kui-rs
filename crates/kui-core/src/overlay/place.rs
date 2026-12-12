@@ -101,9 +101,10 @@ pub struct Place {
     pub flip: bool,
     /// Whether the panel is clamped into the safe rect inset by the margin.
     pub shift: bool,
-    /// Whether the panel is measured at least as wide as its anchor (a
-    /// combo box's list, a pop-up button's menu). The measure reads it;
-    /// [`place`] places whatever size it is given.
+    /// Whether the panel is to be measured at least as wide as its anchor
+    /// (a combo box's list, a pop-up button's menu). Nothing reads it yet:
+    /// the root's body measures its panel, and [`place`] places whatever
+    /// size it is given.
     pub match_anchor_width: bool,
 }
 

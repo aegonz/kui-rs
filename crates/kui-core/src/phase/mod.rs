@@ -3326,8 +3326,8 @@ impl Phases {
                 let Tree { anim, paint, .. } = &mut self.tree;
                 anim.table.snap_palette_fades(paint);
             }
-            if occluded && self.popups_closing() {
-                self.end_fades();
+            if occluded && self.popups_moving() {
+                self.end_motions();
             }
             self.tree.sync_anim_flags();
         }
@@ -3558,8 +3558,8 @@ impl Phases {
             if self.popups_owed() {
                 ran |= self.hide_owed(full, delta);
             }
-            if self.popups_closing() {
-                ran |= self.fade_popups(full, delta);
+            if self.popups_moving() {
+                ran |= self.move_popups(full, delta);
             }
         }
         if self.tree.has_ambient() && self.tree.anim.table.needs_vis_sync(self.tree.offset_epoch) {

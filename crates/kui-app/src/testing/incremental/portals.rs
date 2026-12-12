@@ -15,7 +15,8 @@
 //! - the dismissals delivered at the next dispatch;
 //! - the opening placement and the anchor pass, with anchor visibility
 //!   from the model's own rects;
-//! - the hide rows, and the fades on the frame clock.
+//! - the hide rows, and the enters and exits on the frame clock, by the
+//!   rows they write (what a row shows is a record, out of scope).
 //!
 //! Pop-up nodes are not model nodes: the model projects them from its
 //! table, and [`Check::Popups`](super::Check::Popups) and
@@ -40,8 +41,10 @@ use kui_core::input::{Event, Handled, Point};
 use kui_core::layout::{Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind, NodeTable, RecordReserve};
 use kui_core::overlay::{
-    Anchor, Dismiss, Edge, Hits, MAX_EXIT_MS, MAX_POPUPS, Place as Rules, PopupSpec, Side, Tier,
+    Anchor, Dismiss, Edge, Hits, MAX_POPUPS, Motion, Place as Rules, PopupSpec, Side, Tier,
 };
+use std::time::Duration;
+
 use kui_core::phase::lane;
 use kui_core::phase::{
     BUILD, Body, BuildCx, EventCx, InitCx, Kids, Lease, MEASURE, MeasureCx, Owned, Phases, Rd,
@@ -64,9 +67,52 @@ pub const PKEYS: u8 = 4;
 const INNER: u64 = 64;
 /// The key of a pane's own pop-up, in the pane's key space.
 const SUB: u64 = 0;
-/// The exits drawn, in milliseconds: none (a pop-up closes at once), or
-/// one that ends one, two or three frames after its first.
-pub const EXITS: [u16; 4] = [0, 5, 12, 20];
+/// The enters drawn: none, a fade over two frames, a shrink and slide
+/// over three with no fade, and all three over four, eased in and out.
+pub const ENTERS: [Motion; 4] = [
+    Motion::NONE,
+    Motion::fade(12),
+    Motion {
+        ms: 20,
+        curve: Curve::EaseOut,
+        scale: 0.97,
+        slide: 4.0,
+        fade: false,
+    },
+    Motion {
+        ms: 30,
+        curve: Curve::EaseInOut,
+        scale: 0.98,
+        slide: 2.0,
+        fade: true,
+    },
+];
+/// The exits drawn: none (a pop-up closes at once); fades that end at
+/// their first, second and third frame; a fade with a shrink and slide;
+/// and a shrink with no fade, drawn hidden at its end all the same.
+pub const EXITS: [Motion; 6] = [
+    Motion::NONE,
+    Motion::fade(5),
+    Motion::fade(12),
+    Motion::fade(20),
+    Motion {
+        ms: 20,
+        curve: Curve::EaseOut,
+        scale: 0.97,
+        slide: 4.0,
+        fade: true,
+    },
+    Motion {
+        ms: 12,
+        curve: Curve::Linear,
+        scale: 0.98,
+        slide: 0.0,
+        fade: false,
+    },
+];
+/// The core's first-frame lead: a motion's first sampled frame draws it
+/// this far in (`anim::FIRST_FRAME_LEAD`).
+const LEAD: Duration = Duration::from_nanos(8_333_333);
 /// The panes' sizes: even, so whole device pixels at every scale drawn.
 const SIZES: [[f32; 2]; 4] = [[24.0, 16.0], [40.0, 64.0], [120.0, 40.0], [200.0, 120.0]];
 /// Owners mounted at most.
@@ -106,6 +152,8 @@ pub struct Pop {
     pub modal: bool,
     /// [`Dismiss::RESIZE`].
     pub resize: bool,
+    /// Its enter, an index into [`ENTERS`].
+    pub enter: u8,
     /// Its exit, an index into [`EXITS`].
     pub exit: u8,
     /// What it is placed against.
@@ -117,7 +165,11 @@ pub struct Pop {
 }
 
 impl Pop {
-    const fn exit_ms(&self) -> u16 {
+    const fn enter(&self) -> Motion {
+        ENTERS[self.enter as usize]
+    }
+
+    const fn exit(&self) -> Motion {
         EXITS[self.exit as usize]
     }
 
@@ -289,7 +341,8 @@ fn popup_spec(pop: &Pop, anchor: Anchor) -> PopupSpec {
     } else {
         Dismiss::NONE
     };
-    spec.exit = pop.exit_ms();
+    spec.enter = pop.enter();
+    spec.exit = pop.exit();
     spec
 }
 
@@ -619,21 +672,96 @@ impl Life {
     }
 }
 
-/// A fade's progress: its first frame, its opacity last written (in
-/// 255ths), and whether a frame drew it at 0.
+/// How a placement row draws its pop-up, as kui-core's: its opacity,
+/// scale and slide.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pose {
+    opacity: f32,
+    scale: f32,
+    slide: f32,
+}
+
+impl Pose {
+    const REST: Self = Self {
+        opacity: 1.0,
+        scale: 1.0,
+        slide: 0.0,
+    };
+
+    /// `motion`'s far end, from `from`.
+    const fn away(motion: Motion, from: Self) -> Self {
+        Self {
+            opacity: if motion.fade { 0.0 } else { from.opacity },
+            scale: motion.scale,
+            slide: motion.slide,
+        }
+    }
+
+    fn toward(self, to: Self, u: f32) -> Self {
+        if u >= 1.0 {
+            return to;
+        }
+        let lerp = |a: f32, b: f32| a + (b - a) * u;
+        Self {
+            opacity: lerp(self.opacity, to.opacity),
+            scale: lerp(self.scale, to.scale),
+            slide: lerp(self.slide, to.slide),
+        }
+    }
+
+    /// What a row shows of it: a row is written when this changes.
+    fn shown(self) -> [u16; 3] {
+        [
+            (self.opacity * 255.0).round() as u16,
+            ((1.0 - self.scale) * 8192.0).round() as u16,
+            (self.slide * 64.0).round() as u16,
+        ]
+    }
+}
+
+/// Whether `motion` changes anything.
+fn moves(motion: Motion) -> bool {
+    motion.ms > 0 && (motion.fade || motion.scale < 1.0 || motion.slide > 0.0)
+}
+
+/// An enter or exit on the frame clock: its first frame, its ends, and
+/// whether a frame drew its end.
 #[derive(Debug, Clone, Copy)]
-struct Fade {
+struct Move {
     start: Option<u64>,
-    shown: u8,
+    from: Pose,
+    to: Pose,
+    motion: Motion,
     done: bool,
 }
 
-impl Fade {
-    const NEW: Self = Self {
+impl Move {
+    const REST: Self = Self {
         start: None,
-        shown: u8::MAX,
-        done: false,
+        from: Pose::REST,
+        to: Pose::REST,
+        motion: Motion::NONE,
+        done: true,
     };
+
+    const fn new(motion: Motion, from: Pose, to: Pose) -> Self {
+        Self {
+            start: None,
+            from,
+            to,
+            motion,
+            done: false,
+        }
+    }
+
+    /// Its pose `steps` frames after its first, as kui-core samples it:
+    /// `None` once its time is up.
+    fn at(&self, steps: u64) -> Option<Pose> {
+        let ms = f32::from(self.motion.ms.clamp(1, Motion::MAX_MS));
+        let elapsed = Env::PANEL.period * u32::try_from(steps).unwrap_or(u32::MAX) + LEAD;
+        let t = elapsed.as_secs_f32() * 1000.0 / ms;
+        (t < 1.0).then(|| self.from.toward(self.to, self.motion.curve.sample(t)))
+    }
 }
 
 /// One entry of the table, as kui-core's.
@@ -669,7 +797,10 @@ struct Entry {
     size: Option<[f32; 2]>,
     /// Its pane's props as bound.
     props: Props,
-    fade: Fade,
+    /// Its enter while open, its exit while it fades.
+    motion: Move,
+    /// How its row last drew it.
+    drawn: Pose,
     /// Its opening's stamp.
     opened: u64,
 }
@@ -712,6 +843,12 @@ pub struct Cover {
     pub hosted_remounts: [u64; 2],
     /// Builds of a flagged owner over an empty table, which sweep nothing.
     pub empty_builds: u64,
+    /// Enters started.
+    pub enters: u64,
+    /// Exits started mid-enter, from the pose drawn.
+    pub cut_enters: u64,
+    /// Frames that drew an enter short of its end.
+    pub enter_frames: u64,
 }
 
 /// The model's pop-up table, beside the [`Reference`]'s nodes.
@@ -769,19 +906,6 @@ fn view_of(reference: &Reference) -> [u32; 3] {
     ]
 }
 
-/// A fade's opacity `steps` frames after its first, in 255ths, as
-/// kui-core samples it.
-fn shown(steps: u64, exit: u16) -> u8 {
-    let ms = f32::from(exit.clamp(1, MAX_EXIT_MS));
-    let elapsed = Env::PANEL.period * u32::try_from(steps).unwrap_or(u32::MAX);
-    let t = elapsed.as_secs_f32() * 1000.0 / ms;
-    if t >= 1.0 {
-        0
-    } else {
-        ((1.0 - Curve::EaseOut.sample(t)) * 255.0).round() as u8
-    }
-}
-
 impl Pops {
     /// Whether the table holds no pop-up, no list and no unmount to settle.
     fn idle(&self) -> bool {
@@ -821,20 +945,22 @@ impl Pops {
         &self.values
     }
 
-    /// Whether nothing is owed or fading: the fresh comparison's gate.
+    /// Whether nothing is owed, entering or fading: the fresh
+    /// comparison's gate.
     pub(super) fn settled(&self) -> bool {
         !self.removing
-            && self
-                .list
-                .iter()
-                .all(|e| matches!(e.life, Life::Open | Life::Latched))
+            && self.list.iter().all(|e| match e.life {
+                Life::Open => e.motion.done,
+                Life::Latched => true,
+                _ => false,
+            })
     }
 
-    /// Mounted pop-up nodes and their rows: a root's two and its origin
-    /// row; a pane has none.
+    /// Mounted pop-up nodes and their rows: a root's placement row and its
+    /// origin row; a pane has none.
     pub(super) fn count(&self) -> (usize, u32) {
         let roots = self.list.iter().filter(|e| e.root.is_some()).count();
-        (roots * 2, roots as u32 * 3)
+        (roots * 2, roots as u32 * 2)
     }
 
     /// What the run covered.
@@ -924,7 +1050,7 @@ impl Pops {
     /// Whether entry `i`, closing now, fades out.
     fn will_fade(&self, i: usize) -> bool {
         let e = &self.list[i];
-        e.pop.exit_ms() > 0 && e.placed && !e.hid
+        moves(e.pop.exit()) && e.placed && !e.hid
     }
 
     /// Owe entry `i` its dismissal for `why`, and the open pop-ups
@@ -945,11 +1071,14 @@ impl Pops {
         }
     }
 
-    /// Entry `i` starts its exit as `life`; the pop-ups declared in its
-    /// tree close with it.
+    /// Entry `i` starts its exit as `life`, from the pose drawn; the
+    /// pop-ups declared in its tree close with it.
     fn start_fade(&mut self, i: usize, life: Life) {
-        self.list[i].life = life;
-        self.list[i].fade = Fade::NEW;
+        let e = &mut self.list[i];
+        e.life = life;
+        self.cover.cut_enters += u64::from(!e.motion.done);
+        let exit = e.pop.exit();
+        e.motion = Move::new(exit, e.drawn, Pose::away(exit, e.drawn));
         if life == Life::Closing {
             self.cover.closing += 1;
         } else {
@@ -1072,7 +1201,8 @@ impl Pops {
             panel: [0.0; 2],
             size: None,
             props,
-            fade: Fade::NEW,
+            motion: Move::REST,
+            drawn: Pose::REST,
             opened: self.stamps,
         });
         if let Some(seed) = pop.seed {
@@ -1222,7 +1352,7 @@ impl Pops {
         while let Some(i) = self
             .list
             .iter()
-            .position(|e| e.life.fading() && e.fade.done)
+            .position(|e| e.life.fading() && e.motion.done)
         {
             let root = self.list[i].root.take();
             if self.list[i].life == Life::Closing {
@@ -1541,11 +1671,20 @@ impl Reference {
             if !std::mem::take(&mut e.fresh) || e.life != Life::Open || e.root.is_none() {
                 continue;
             }
-            let aim = e.pop.aim;
-            match self.target(aim) {
-                None => self.pops.owe(i, Why::AnchorGone),
-                Some(anchor) => self.pops.put(i, anchor),
+            let (aim, enter, opening) = (e.pop.aim, e.pop.enter(), !e.placed);
+            let Some(anchor) = self.target(aim) else {
+                self.pops.owe(i, Why::AnchorGone);
+                continue;
+            };
+            // Its enter starts at its opening placement.
+            if opening && moves(enter) {
+                let from = Pose::away(enter, Pose::REST);
+                let e = &mut self.pops.list[i];
+                e.motion = Move::new(enter, from, Pose::REST);
+                e.drawn = from;
+                self.pops.cover.enters += 1;
             }
+            self.pops.put(i, anchor);
         }
     }
 
@@ -1591,19 +1730,33 @@ impl Reference {
         }
         let step = pops.step;
         for e in &mut pops.list {
-            if !e.life.fading() || (e.fade.done && !full) || e.root.is_none() {
+            let entering = e.life == Life::Open && !e.motion.done;
+            let fading = e.life.fading();
+            if !(entering || fading) || (e.motion.done && !full) || e.root.is_none() {
                 continue;
             }
-            let shown = if e.fade.done {
-                0
+            let end = if fading {
+                Pose {
+                    opacity: 0.0,
+                    ..e.motion.to
+                }
             } else {
-                let start = *e.fade.start.get_or_insert(step);
-                shown(step - start, e.pop.exit_ms())
+                e.motion.to
             };
-            e.fade.done |= shown == 0;
-            if shown != e.fade.shown || full {
+            let pose = if e.motion.done {
+                end
+            } else {
+                let start = *e.motion.start.get_or_insert(step);
+                e.motion.at(step - start).unwrap_or(end)
+            };
+            e.motion.done |= pose == end;
+            pops.cover.enter_frames += u64::from(entering && !e.motion.done);
+            if pose.shown() != e.drawn.shown() || full {
                 pops.wrote = true;
-                e.fade.shown = shown;
+            }
+            e.drawn = pose;
+            if entering && e.motion.done {
+                e.motion = Move::REST;
             }
         }
         pops.after_present = true;
@@ -1614,10 +1767,11 @@ impl Reference {
         let nodes = &pops.nodes;
         pops.ran.retain(|(key, _)| nodes.contains_key(key));
         pops.wants = pops.removing
-            || pops
-                .list
-                .iter()
-                .any(|e| matches!(e.life, Life::Owed(_)) || (e.life.fading() && !e.fade.done));
+            || pops.list.iter().any(|e| match e.life {
+                Life::Owed(_) => true,
+                Life::Open => !e.motion.done,
+                _ => e.life.fading() && !e.motion.done,
+            });
         pops.cover.stale_flags += u64::from(stale);
     }
 
@@ -1764,7 +1918,7 @@ impl Reference {
                     kind: NodeKind::new(POP_ROOT_KIND),
                     flags,
                     reserve: RecordReserve::default(),
-                    rows: 2,
+                    rows: 1,
                     origin: true,
                 },
             );
@@ -2000,7 +2154,7 @@ fn may_edit(reference: &Reference, owner: Key, edit: &Edit) -> bool {
 fn fading_out(pops: &Pops) -> usize {
     pops.list
         .iter()
-        .filter(|e| e.life == Life::Exiting && !e.fade.done)
+        .filter(|e| e.life == Life::Exiting && !e.motion.done)
         .count()
 }
 
@@ -2069,6 +2223,7 @@ fn draw_pop(rng: &mut Rng, reference: &Reference, key: Key) -> Pop {
         block: rng.chance(40),
         modal,
         resize: rng.chance(30),
+        enter: rng.below(ENTERS.len()) as u8,
         exit: rng.below(EXITS.len()) as u8,
         aim,
         size: rng.below(SIZES.len()) as u8,
