@@ -2088,9 +2088,16 @@ fn a_dismissal_that_unmounts_the_captor_ends_its_capture_on_that_down() {
     w.frame();
     assert_eq!(w.keys(), [1, 2]);
     w.take();
+    let anchor = w.anchor();
+    assert_eq!(
+        w.phases.captor(),
+        Some(anchor),
+        "the anchor holds the capture"
+    );
     let at = in_panel(&w, w.root_of(2));
     w.send(&[down(at.x, at.y)]);
     let log = w.take();
+    assert_ne!(w.phases.captor(), Some(anchor));
     let place = |line: &str| log.iter().position(|seen| seen == line);
     let (closed, went_on) = (place("dismiss 1 OutsidePress"), place("panel down"));
     assert!(
