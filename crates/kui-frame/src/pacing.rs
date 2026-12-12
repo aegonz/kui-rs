@@ -2356,10 +2356,14 @@ impl Pacer {
             frame.gpu_ns = Some(gpu_ns);
         }
         // The frame's warmth bit, spent here: a frame never called (an
-        // unpaced one) reads none of an earlier frame's.
-        let bit = 1 << (frame_id % 64);
-        let unwarmed = self.unwarmed_ids & bit != 0;
-        self.unwarmed_ids &= !bit;
+        // unpaced one) reads none of an earlier frame's. A warmed stream
+        // keeps none set.
+        let mut unwarmed = false;
+        if self.unwarmed_ids != 0 {
+            let bit = 1 << (frame_id % 64);
+            unwarmed = self.unwarmed_ids & bit != 0;
+            self.unwarmed_ids &= !bit;
+        }
         if frame_id < self.gpu_from_id {
             return;
         }
@@ -2778,6 +2782,7 @@ impl Pacer {
         );
         self.counts.unwarmed_starts += u64::from(warmth == Warmth::Unwarmed);
         self.after_unwarmed = unwarmed || repeated;
+        plan.lead.unwarmed = unwarmed;
         let pending = Pending {
             target_ns: plan.target_ns,
             glass_ns: self.glass.glass_ns,
@@ -2785,10 +2790,7 @@ impl Pacer {
             reserve_ns: plan.reserve_ns,
             on_grid: plan.on_grid,
             after_idle: plan.after_idle,
-            lead: Lead {
-                unwarmed,
-                ..plan.lead
-            },
+            lead: plan.lead,
             called: false,
         };
         self.pending = Some(pending);
@@ -3814,15 +3816,20 @@ impl Pacer {
     /// for its reading (and, on the GPU-end plan, its G-time).
     pub fn on_present_called(&mut self, frame_id: u64, submitted_ns: u64, returned_ns: u64) {
         self.last_called_id = Some(frame_id);
-        // Its warmth by id, for its G-time (F-841).
-        let unwarmed = self
-            .pending
-            .is_some_and(|pending| !pending.called && pending.lead.unwarmed);
-        let bit = frame_id % 64;
-        self.unwarmed_ids = (self.unwarmed_ids & !(1 << bit)) | (u64::from(unwarmed) << bit);
         let Some(pending) = self.pending.as_mut().filter(|pending| !pending.called) else {
+            // No frame of the pacer's: warm (F-841).
+            if self.unwarmed_ids != 0 {
+                self.unwarmed_ids &= !(1 << (frame_id % 64));
+            }
             return;
         };
+        // Its warmth by id, for its G-time (F-841): a warmed stream keeps
+        // no bit set, and tests two flags.
+        let unwarmed = pending.lead.unwarmed;
+        if unwarmed || self.unwarmed_ids != 0 {
+            let bit = 1 << (frame_id % 64);
+            self.unwarmed_ids = (self.unwarmed_ids & !bit) | if unwarmed { bit } else { 0 };
+        }
         pending.called = true;
         let unread = Unread {
             id: frame_id,
@@ -14160,6 +14167,20 @@ mod tests {
         sim.pacer.on_gpu_time(2_064, 300 * US);
         let now = (sim.pacer.gpu.pushed(), sim.pacer.gpu_unwarmed.pushed());
         assert_eq!(now, (pushed.0 + 1, pushed.1));
+    }
+
+    /// F-841: a frame's present call writes its warmth bit either way, so a
+    /// bit an unwarmed frame left behind (its G-time never came) does not
+    /// route the G-time of the warmed frame 64 ids on.
+    #[test]
+    fn a_bit_left_by_an_unwarmed_frame_is_cleared_by_the_next_call() {
+        let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
+        sim.run(2_000);
+        sim.pacer.unwarmed_ids |= 1 << ((sim.frames + 10) % 64);
+        let pushed = sim.pacer.gpu_unwarmed.pushed();
+        sim.run(100);
+        assert_eq!(sim.pacer.gpu_unwarmed.pushed(), pushed);
+        assert_eq!(sim.pacer.unwarmed_ids, 0);
     }
 
     /// F-841: a plan already led as long as an unwarmed lead asks (at the

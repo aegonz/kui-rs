@@ -1033,6 +1033,7 @@ where
 
     /// Park until `at`, or until a re-produce or a presented reading owed
     /// before it is due; with neither, park until a wake.
+    #[inline]
     fn wait(&mut self, at: Option<Instant>) {
         let due = [at, self.retry.due(), self.presented.reading_due()]
             .into_iter()
@@ -1049,6 +1050,7 @@ where
     /// or reading owed comes no sooner, so the host can wake the GPU just
     /// before it (F-841); the scheduler's own due, the rest's early wake and
     /// those owed wakes are not starts.
+    #[inline]
     fn wait_start(&mut self, at: Instant) {
         let owed = [self.retry.due(), self.presented.reading_due()]
             .into_iter()
@@ -1699,6 +1701,7 @@ where
 
     /// Arm the deadline on the link thread, as paced frame `start`'s start
     /// if it is one's; re-arming replaces it there.
+    #[inline]
     fn arm(&mut self, at: Instant, start: Option<u64>) {
         if self.armed != Some((at, start)) {
             match start {
