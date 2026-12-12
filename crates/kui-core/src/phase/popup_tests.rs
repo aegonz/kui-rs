@@ -377,6 +377,8 @@ struct Acts {
     /// A pop-up's root, hearing its dismissal, asks for the focus to go
     /// to this node.
     asks: Option<NodeId>,
+    /// A pop-up's root, hearing its dismissal, unmounts this node.
+    unmounts: Option<NodeId>,
 }
 
 impl Acts {
@@ -388,6 +390,7 @@ impl Acts {
         plain: false,
         field: false,
         asks: None,
+        unmounts: None,
     };
 }
 
@@ -600,8 +603,12 @@ impl Body for Host {
         match event {
             Event::Dismiss { reason } => {
                 push(&self.log, format!("dismiss {key} {reason:?}"));
-                if let Some(node) = ACTS.with(std::cell::Cell::get).asks {
+                let acts = ACTS.with(std::cell::Cell::get);
+                if let Some(node) = acts.asks {
                     cx.lease().focus(Some(node));
+                }
+                if let Some(node) = acts.unmounts {
+                    cx.lease().unmount(node).expect("the node unmounts");
                 }
                 if host.hears {
                     cx.lease().update(host.st, |ui, marks| {
@@ -2053,6 +2060,42 @@ fn a_captor_hands_its_press_to_a_pop_up() {
             "panel move",
             "panel up"
         ]
+    );
+}
+
+/// A captor in the page, pressed again outside a pop-up whose dismissal
+/// unmounts it: the capture ends on that down, which goes to the node
+/// under it.
+#[test]
+fn a_dismissal_that_unmounts_the_captor_ends_its_capture_on_that_down() {
+    let mut w = Win::new(Some([20.0, 20.0]), Vec::new());
+    acts(|acts| {
+        acts.capture = true;
+        acts.unmounts = Some(w.anchor());
+    });
+    let (x, y) = (ON_ANCHOR.x, ON_ANCHOR.y);
+    w.send(&[mv(x, y), down(x, y)]);
+    let menu = Pop {
+        dismiss: Dismiss::OUTSIDE_PRESS,
+        aim: Aim::Window(Edge::TopLeft),
+        ..Pop::new(1)
+    };
+    let other = Pop {
+        aim: Aim::Window(Edge::BottomRight),
+        ..Pop::new(2)
+    };
+    w.set_pops(vec![menu, other]);
+    w.frame();
+    assert_eq!(w.keys(), [1, 2]);
+    w.take();
+    let at = in_panel(&w, w.root_of(2));
+    w.send(&[down(at.x, at.y)]);
+    let log = w.take();
+    let place = |line: &str| log.iter().position(|seen| seen == line);
+    let (closed, went_on) = (place("dismiss 1 OutsidePress"), place("panel down"));
+    assert!(
+        closed.is_some() && went_on.is_some() && closed < went_on,
+        "closed, then the down went to the panel under it: {log:?}"
     );
 }
 
