@@ -1,4 +1,5 @@
-//! The save thread itself, in real time: when it saves, and its flush.
+//! The save thread itself: in real time, when it saves, and its flush;
+//! and its list of stores.
 
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;

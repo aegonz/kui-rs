@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use kui_counters::alloc::{Counting, Counts, Snapshot};
-use kui_persist::{Flushed, Opened, Persisted, Store, StoreOptions};
+use kui_persist::{Flushed, Opened, Persisted, Store, StoreOptions, save_thread_passes};
 use serde::{Deserialize, Serialize};
 
 #[global_allocator]
@@ -82,8 +82,16 @@ fn each_open_costs_the_same_and_frees_its_store() {
     for _ in 0..8 {
         reopen(&folder);
     }
+    let passes = save_thread_passes();
     let first = counted(&folder, 64);
     let second = counted(&folder, 64);
+    // A pass would free the closed store's block on the save thread, not
+    // here: the counts below are only exact without one.
+    assert_eq!(
+        save_thread_passes(),
+        passes,
+        "the save thread ran a pass during the runs"
+    );
     assert_eq!(first, second, "two runs of opens counted differently");
     assert_eq!(
         (first.deallocs, first.dealloc_bytes),
