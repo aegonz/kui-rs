@@ -2885,6 +2885,47 @@ fn a_cover_or_an_unsampled_frame_ends_an_enter() {
     assert!(!w.phases.popups_want_frame());
 }
 
+/// A window covered again before the frame its uncovering owed asks for
+/// none while covered, and owes the resting row again at the next
+/// uncovering; the same after motion turned off in a shown window.
+#[test]
+fn a_window_covered_again_before_its_owed_frame_asks_for_none() {
+    let pop = Pop {
+        enter: motion(100, 0.97, 4.0, true),
+        ..Pop::new(1)
+    };
+    let start = Instant::now();
+    for off in [false, true] {
+        let (mut w, root) = open_at([50.0, 50.0], pop, start, |_| {});
+        let (at, _) = w.placed(root);
+        if off {
+            w.phases.set_motion_mode(MotionMode::Off);
+        } else {
+            w.phases.set_occluded(true);
+            w.phases.set_occluded(false);
+        }
+        assert!(
+            w.phases.wants_frame(),
+            "off {off}: control, its row is owed"
+        );
+        w.phases.set_occluded(true);
+        assert!(
+            !w.phases.wants_frame(),
+            "off {off}: covered, it asks for none"
+        );
+        w.phases.set_occluded(false);
+        assert!(w.phases.wants_frame(), "off {off}: owed again");
+        w.frame_at(false, after(start, 10));
+        let row = w.row0_local(root).expect("a plain frame writes it");
+        assert_eq!(
+            (row.affine, row.opacity),
+            (rest_at(at), 1.0),
+            "off {off}: at rest"
+        );
+        assert!(!w.phases.wants_frame());
+    }
+}
+
 /// `n` frame periods of `period` milliseconds after `start`.
 fn stepped(start: Instant, period: f64, n: u32) -> Instant {
     start + Duration::from_secs_f64(period * f64::from(n) / 1000.0)

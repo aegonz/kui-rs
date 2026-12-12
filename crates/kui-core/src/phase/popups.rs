@@ -1574,7 +1574,8 @@ impl Phases {
 
     /// The exit `popup` plays, closing now, from the pose its row shows:
     /// none with no exit under the motion mode, nothing drawn (never
-    /// placed, hidden, or transparent), or the window covered. Its far end
+    /// placed, hidden, or its row showing opacity 0), or the window
+    /// covered. Its far end
     /// is never nearer rest than that pose (the smaller scale, the longer
     /// slide; a fade's opacity 0, else the pose's), and its length is the
     /// exit's times the largest share of the way left on a channel it
@@ -1585,7 +1586,7 @@ impl Phases {
         if !exit.moves()
             || popup.placed.is_none()
             || popup.hid
-            || from.opacity <= 0.0
+            || from.shown()[0] == 0
             || self.tree.is_occluded()
         {
             return None;
@@ -1622,8 +1623,9 @@ impl Phases {
         let exit = self
             .tree
             .popups()
-            .and_then(|popups| self.exit_of(&popups.list[i]))
-            .unwrap_or(Move::REST);
+            .and_then(|popups| self.exit_of(&popups.list[i]));
+        debug_assert!(exit.is_some(), "its caller found an exit");
+        let exit = exit.unwrap_or(Move::REST);
         let Some(popups) = self.tree.popups_mut() else {
             return;
         };
@@ -1862,12 +1864,20 @@ impl Phases {
             return;
         };
         for popup in &mut popups.list {
+            // An end owed since an earlier cover is owed again at the
+            // next uncovering, not while this one lasts.
+            popup.owes_end = false;
             if popup.life.fading() {
                 popup.motion.done = true;
             } else if popup.life == Life::Open && !popup.motion.done {
-                popup.motion = Move {
-                    done: true,
-                    ..popup.motion
+                // Its end is kept while its row does not show it.
+                popup.motion = if popup.drawn == popup.motion.to {
+                    Move::REST
+                } else {
+                    Move {
+                        done: true,
+                        ..popup.motion
+                    }
                 };
             }
         }
