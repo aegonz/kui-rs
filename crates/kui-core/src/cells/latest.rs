@@ -3,18 +3,18 @@
 //!
 //! One writer ([`LatestTx`]) stores whole values; any number of readers
 //! copy the newest whole one and never see half of two. Neither side
-//! blocks the other: a read that overlaps a store retries.
+//! blocks the other.
 //!
-//! The value travels as up to four atomic words ([`Words`]), so a read that
-//! overlaps a store is a race on atomics, not on plain memory. A store makes
-//! `seq` odd, stores each word `Release`, then makes `seq` even again,
-//! `Release`. A read loads `seq` (`Acquire`), the words (`Acquire`), then
-//! `seq` again: a word from a store in progress makes that store's odd
-//! `seq` visible to the second load, so the read sees `seq` move and
-//! retries. kui-frame's `SeqWords` is the same lock for many writers.
+//! The value travels as up to four atomic words ([`Words`]) in the shared
+//! word-group seqlock (`seqlock.rs`, which states the protocol). A value
+//! of two or more words keeps two copies: a store writes the copy readers
+//! are not reading, then publishes it, so a read never waits for a store
+//! in progress, even one whose writer was preempted (F-798e). A read
+//! retries only when the writer published during it. kui-frame's
+//! `SeqWords` is a sequence lock for many writers, with one copy.
 //!
-//! A one-word value (a price) skips the lock: one `Release` store and one
-//! `Acquire` load, so its read never waits on a store in progress.
+//! A one-word value (a price) needs no copies: one `Release` store and one
+//! `Acquire` load.
 //!
 //! A window reads the cell through its row table (`Rows`): the value its
 //! last drain captured. A cell made for several windows
@@ -163,11 +163,26 @@ pub(crate) struct Inner {
     pub(crate) marks: CellMarks,
 }
 
+/// The most tries a drain's capture of a [`Latest`] makes before it keeps
+/// the row's value (F-798e). A try fails only when the writer finished a
+/// store during it, so only a writer storing flat out reaches this. The
+/// loom models cap at one try, so a store racing it caps a capture.
+pub(crate) const CAPTURE_TRIES: u32 = if cfg!(all(test, loom)) { 1 } else { 64 };
+
 impl Inner {
-    /// The newest whole store's words. Spins while a store of more than
-    /// one word is in progress.
+    /// The newest whole store's words. A store of more than one word in
+    /// progress does not hold it up; it retries only while the writer
+    /// finishes a store during each try.
     pub(crate) fn read(&self) -> [u64; 4] {
         self.slot.read()
+    }
+
+    /// [`Self::read`] for a drain's capture, into the row's `words`:
+    /// `false`, leaving them, when the writer finished a store during each
+    /// of [`CAPTURE_TRIES`] tries.
+    #[inline]
+    pub(crate) fn read_bounded_into(&self, words: &mut [u64; 4]) -> bool {
+        self.slot.read_within_into(CAPTURE_TRIES, words)
     }
 
     /// Store the value's words through the shared word-group seqlock.
