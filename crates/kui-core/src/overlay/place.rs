@@ -136,8 +136,9 @@ impl Place {
 ///
 /// Pure arithmetic on its arguments: it never allocates, measures, reads
 /// state or panics. Its inputs are finite (a non-finite one gives a corner
-/// of no use, not a panic); a `scale` that is not finite and positive
-/// counts as 1.
+/// of no use, not a panic, and the side it starts from, `last` or else
+/// the declared one, which means nothing either); a `scale` that is not
+/// finite and positive counts as 1.
 #[must_use]
 pub fn place(
     anchor: Rect,

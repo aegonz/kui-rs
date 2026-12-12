@@ -473,6 +473,9 @@ fn a_panel_with_room_never_covers_its_anchor() {
 fn the_side_follows_the_rules() {
     let mut cases = Cases(0x4_c0d);
     let mut arms = [0_u32; 4];
+    // The cases the tie window skips, and those judged whose `last` was on
+    // the other axis or `Over` (so the declared side started them).
+    let (mut ties, mut foreign_last) = (0_u64, 0_u32);
     for _ in 0..CASES {
         let case = Case::draw(&mut cases);
         let (_, side) = case.run();
@@ -489,7 +492,13 @@ fn the_side_follows_the_rules() {
             // A tie within f32 error of the oracle's own sums: either side
             // of the axis is right.
             assert!(side == start || side == other, "{side:?} off the axis");
+            ties += 1;
             continue;
+        }
+        if case.last.is_some_and(|last| {
+            matches!(last, Side::Over { .. }) || last.is_vertical() != declared.is_vertical()
+        }) {
+            foreign_last += 1;
         }
         if case.fits(start) {
             assert_eq!(side, start, "kept while it fits");
@@ -506,6 +515,14 @@ fn the_side_follows_the_rules() {
     assert!(
         arms.iter().all(|&n| n > 500),
         "control: every arm ran {arms:?}"
+    );
+    assert!(
+        ties < CASES / 100,
+        "control: {ties} ties skipped, 1 % or more"
+    );
+    assert!(
+        foreign_last > 500,
+        "control: {foreign_last} cases judged with a `last` off the axis or `Over`"
     );
 }
 
@@ -620,4 +637,47 @@ fn a_sweep_toward_an_edge_flips_away_once() {
         }
     }
     assert!(flipped > 1_000, "control: {flipped} sweeps flipped");
+}
+
+/// Sweeping the anchor away from the edge on the declared side, carrying
+/// the side taken, changes the side at most once after the first
+/// placement: a panel that started flipped comes back once the declared
+/// side has room, then keeps it (the room there only grows).
+#[test]
+fn a_sweep_away_from_an_edge_changes_side_at_most_once() {
+    let mut cases = Cases(0x9_a3a);
+    let mut came_back = 0_u32;
+    for _ in 0..2_000 {
+        let mut case = Case::draw(&mut cases);
+        case.rules.flip = true;
+        let side = match case.rules.side {
+            Side::Over { .. } => Side::Above,
+            side => side,
+        };
+        case.rules.side = side;
+        case.last = None;
+        let (dx, dy) = match side {
+            Side::Below => (0.0, -4.0),
+            Side::Above => (0.0, 4.0),
+            Side::Right => (-4.0, 0.0),
+            Side::Left | Side::Over { .. } => (4.0, 0.0),
+        };
+        let (_, first) = case.run();
+        case.last = Some(first);
+        let mut changes = 0_u32;
+        let mut taken = first;
+        for _ in 0..400 {
+            case.anchor = case.anchor.translate(dx, dy);
+            let (_, took) = case.run();
+            if took != taken {
+                changes += 1;
+                assert!(changes <= 1, "{side:?}: the side changed twice moving away");
+                assert_eq!(took, side, "changed to a side other than the declared one");
+                came_back += 1;
+            }
+            taken = took;
+            case.last = Some(took);
+        }
+    }
+    assert!(came_back > 100, "control: {came_back} sweeps came back");
 }
