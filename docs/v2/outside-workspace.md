@@ -16,7 +16,9 @@ crates under `vendor/`:
   own), and its own rasterizer asking swash for no colour bitmap (`F-772`,
   KUI's own: KUI reads and decodes colour bitmaps itself), and Basic
   shaping's advances read at the face's instance, with harfrust's stand-ins
-  for a missing space character and U+2011 (`F-740`, KUI's own). See
+  for a missing space character and U+2011 (`F-740`, KUI's own), and a line
+  with no right-to-left or explicit bidi character shaped as one
+  left-to-right span without the bidi algorithm (`F-788`, KUI's own). See
   [`vendor/cosmic-text/KUI-PATCH.md`](../../vendor/cosmic-text/KUI-PATCH.md).
 
 Cargo reads `[patch.crates-io]` **and `[profile.*]` only from the root manifest
