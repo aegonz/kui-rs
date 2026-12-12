@@ -2086,27 +2086,26 @@ impl Phases {
     /// loses the focus to its deepest shown `FOCUSABLE` ancestor, not back
     /// to the node that had it before the ask.
     pub(super) fn take_asked(&mut self, stamp: Stamp, now: Instant) {
-        let asked = match std::mem::replace(&mut self.input.asked, Asked::No) {
+        // Nothing asked returns at once, the common case.
+        let (node, by) = match std::mem::replace(&mut self.input.asked, Asked::No) {
+            Asked::No => return,
+            Asked::Clear => return self.set_focus(None, FocusCause::Program, stamp, now),
+            Asked::To(node, by) => (node, by),
             // Still waiting, so the focus has not moved since the close.
-            Asked::Restore(to) => Asked::To(to, FocusCause::Program),
-            asked => asked,
+            Asked::Restore(node) => (node, FocusCause::Program),
         };
-        match asked {
-            Asked::To(node, by) if has(&self.tree.table, node, NodeFlags::FOCUSABLE) => {
-                let shown = self.tree.entries[node.index() as usize].committed.is_some()
-                    || !hidden(&self.tree, node);
-                if shown || self.wants_frame() {
-                    // Trust is for a move: an ask for the focus itself,
-                    // once hidden, does not renew it.
-                    let moves = self.input.focus != Some(node);
-                    self.set_focus(Some(node), by, stamp, now);
-                    if !shown && moves {
-                        self.input.trusted = Some(self.number as u8);
-                    }
+        if has(&self.tree.table, node, NodeFlags::FOCUSABLE) {
+            let shown = self.tree.entries[node.index() as usize].committed.is_some()
+                || !hidden(&self.tree, node);
+            if shown || self.wants_frame() {
+                // Trust is for a move: an ask for the focus itself, once
+                // hidden, does not renew it.
+                let moves = self.input.focus != Some(node);
+                self.set_focus(Some(node), by, stamp, now);
+                if !shown && moves {
+                    self.input.trusted = Some(self.number as u8);
                 }
             }
-            Asked::Clear => self.set_focus(None, FocusCause::Program, stamp, now),
-            _ => {}
         }
     }
 
@@ -2166,20 +2165,7 @@ impl Phases {
                 self.input.swallow &= !bit;
                 self.input.buttons |= bit;
                 if self.popup_rules().contains(Dismiss::OUTSIDE_PRESS) {
-                    let target = match self.input.captor {
-                        Some(captor) => Some(captor),
-                        None => self.hit(at),
-                    };
-                    self.press_gate(at, target, stamp, now);
-                    // A Dismiss handler unmounted the captor: the down is
-                    // the page's.
-                    if self
-                        .input
-                        .captor
-                        .is_some_and(|captor| !self.tree.table.contains(captor))
-                    {
-                        self.end_capture(stamp, now);
-                    }
+                    self.outside_press(at, stamp, now);
                 }
                 let event = Event::Down {
                     button,
@@ -2290,6 +2276,28 @@ impl Phases {
             .intersects(Dismiss::DEACTIVATE.with(Dismiss::KEY_ELSEWHERE))
         {
             self.blur_gate(cause, stamp, now);
+        }
+    }
+
+    /// A down at `at` with a pop-up open that a press outside closes: its
+    /// target (the captor, or a hit test) tested by the press gate
+    /// ([`Self::press_gate`]). Out of line, so the down's arm holds no hit
+    /// test of its own and the hover's stays inlined.
+    #[cold]
+    #[inline(never)]
+    fn outside_press(&mut self, at: Point, stamp: Stamp, now: Instant) {
+        let target = match self.input.captor {
+            Some(captor) => Some(captor),
+            None => self.hit(at),
+        };
+        self.press_gate(at, target, stamp, now);
+        // A Dismiss handler unmounted the captor: the down is the page's.
+        if self
+            .input
+            .captor
+            .is_some_and(|captor| !self.tree.table.contains(captor))
+        {
+            self.end_capture(stamp, now);
         }
     }
 
@@ -3995,36 +4003,40 @@ impl Phases {
 
     /// A hit test at `at` into the next chain: the roots in turn (see the
     /// module doc) until one yields a target, on hit indexes kept against
-    /// the last frame.
+    /// the last frame. Always inlined, so the hover's copy keeps the code
+    /// it had before the press gate's call (`press_gate`) was added.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn test(&mut self, at: Point) {
         self.keep_hits();
         self.visits.hit_test();
         self.input.next.clear();
         self.input.next_asks = false;
-        // A dismissed pop-up's root, inert, is skipped: one mask compare
-        // where the overlay test was.
-        let mask = if self.popup_planted(Planted::ClosingTakesHits) {
-            NodeFlags::OVERLAY
-        } else {
-            NodeFlags::OVERLAY | NodeFlags::INERT
-        };
         for overlay in [true, false] {
-            let want = if overlay {
-                NodeFlags::OVERLAY
-            } else {
-                NodeFlags::NONE
-            };
             let mut root = self.tree.table.roots().last();
             while let Some(node) = root {
                 let Some(entry) = self.tree.table.node(node) else {
                     break;
                 };
                 root = entry.prev_sibling();
-                if entry.flags().bits() & mask.bits() == want.bits() && self.scan(node, at) {
+                // A dismissed pop-up's root, inert, is skipped. Only a
+                // pop-up's root turns inert, and it is an overlay root, so
+                // the test is in the overlay pass alone, on its roots.
+                if entry.flags().contains(NodeFlags::OVERLAY) == overlay
+                    && !(overlay && self.inert_root(entry.flags()))
+                    && self.scan(node, at)
+                {
                     return;
                 }
             }
         }
+    }
+
+    /// Whether a root with `flags` is a dismissed pop-up's, which no hit
+    /// reaches.
+    #[inline]
+    fn inert_root(&self, flags: NodeFlags) -> bool {
+        flags.contains(NodeFlags::INERT) && !self.popup_planted(Planted::ClosingTakesHits)
     }
 
     /// Search `root`'s subtree for the target at `at`, each level by its
