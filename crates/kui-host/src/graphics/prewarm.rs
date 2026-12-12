@@ -197,7 +197,9 @@ mod metal {
         status == MTLCommandBufferStatus::Completed || status == MTLCommandBufferStatus::Error
     }
 
-    /// A pre-warm command buffer, encoded and never yet committed.
+    /// A pre-warm command buffer, encoded and never yet committed. Dropping
+    /// it releases a Metal buffer on the dropping thread.
+    #[must_use = "a pre-warm buffer is committed, or handed back and kept"]
     pub struct PrewarmBuffer {
         buffer: CommandBuffer,
         /// The byte its fill writes (0 for an empty one).
@@ -325,33 +327,53 @@ mod metal {
         /// every pre-warm before it and waited on (tests).
         #[cfg(test)]
         pub(crate) fn word(&self) -> [u8; WORD] {
-            let readback = self
-                .queue
-                .device()
-                .newBufferWithLength_options(WORD, MTLResourceOptions::StorageModeShared)
-                .expect("a readback buffer");
-            let buffer = self.queue.commandBuffer().expect("a command buffer");
-            let blit = buffer.blitCommandEncoder().expect("a blit encoder");
-            // SAFETY: both buffers hold `WORD` bytes; the copy stays inside
-            // them.
-            unsafe {
-                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                    &self.word, 0, &readback, 0, WORD,
-                );
-            }
-            blit.endEncoding();
-            buffer.commit();
-            buffer.waitUntilCompleted();
-            // SAFETY: a shared buffer of `WORD` bytes (a `u32`; Metal's
-            // contents are page-aligned), written by the copy, which has
-            // completed.
-            unsafe { readback.contents().cast::<u32>().read_volatile() }.to_ne_bytes()
+            autoreleasepool(|_| {
+                let readback = self
+                    .queue
+                    .device()
+                    .newBufferWithLength_options(WORD, MTLResourceOptions::StorageModeShared)
+                    .expect("a readback buffer");
+                let buffer = self.queue.commandBuffer().expect("a command buffer");
+                let blit = buffer.blitCommandEncoder().expect("a blit encoder");
+                // SAFETY: both buffers hold `WORD` bytes; the copy stays
+                // inside them.
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        &self.word, 0, &readback, 0, WORD,
+                    );
+                }
+                blit.endEncoding();
+                buffer.commit();
+                buffer.waitUntilCompleted();
+                // SAFETY: a shared buffer of `WORD` bytes (a `u32`; Metal's
+                // contents are page-aligned), written by the copy, which has
+                // completed.
+                unsafe { readback.contents().cast::<u32>().read_volatile() }.to_ne_bytes()
+            })
+        }
+
+        /// Fill its buffer with `byte` and wait for the fill (tests): an
+        /// empty encoder's buffer then holds a byte its own work never
+        /// writes.
+        #[cfg(test)]
+        pub(crate) fn set_word(&self, byte: u8) {
+            autoreleasepool(|_| {
+                let buffer = self.queue.commandBuffer().expect("a command buffer");
+                let blit = buffer.blitCommandEncoder().expect("a blit encoder");
+                blit.fillBuffer_range_value(&self.word, NSRange::new(0, WORD), byte);
+                blit.endEncoding();
+                buffer.commit();
+                buffer.waitUntilCompleted();
+            });
         }
     }
 
-    /// A pre-warm the GPU has finished, taken out of the slot: reading its
-    /// GPU span and releasing it (Metal's dealloc) happen where the caller
-    /// takes it, off the committing thread.
+    /// A pre-warm the GPU has finished, taken out of the slot.
+    ///
+    /// Reading its GPU span and releasing it (Metal's dealloc) happen where
+    /// the caller takes it, off the committing thread. Dropping it unread
+    /// releases it on the dropping thread, uncounted.
+    #[must_use = "a finished pre-warm is read where it belongs (`FinishedPrewarm::read`)"]
     pub struct FinishedPrewarm(CommandBuffer);
 
     // SAFETY: a finished Metal command buffer may be queried and released
@@ -405,7 +427,9 @@ mod metal {
         /// last one's status is read: when it has finished it comes back
         /// out, for the caller to read and release
         /// ([`FinishedPrewarm::read`]). No clock is read; the caller has
-        /// the time.
+        /// the time. What it returns is the caller's to move off the
+        /// committing thread: dropping it there releases a Metal buffer
+        /// there.
         ///
         /// # Errors
         ///
@@ -428,6 +452,7 @@ mod metal {
 
         /// The last pre-warm, once it has finished, for the caller to read
         /// and release; `None` while it runs or when the slot is empty.
+        #[must_use = "a finished pre-warm is read where it belongs (`FinishedPrewarm::read`)"]
         pub fn take_finished(&mut self) -> Option<FinishedPrewarm> {
             if self.last.as_deref().is_some_and(finished) {
                 self.last.take().map(FinishedPrewarm)
@@ -625,8 +650,9 @@ mod metal {
             gpu_wait::device_idle(&device, "the pre-warms complete");
         }
 
-        /// An empty pre-warm carries no work and commits like a fill; an
-        /// encoded buffer dropped uncommitted leaves the queue running.
+        /// An empty pre-warm carries no work and commits like a fill (its
+        /// buffer keeps a byte set before); an encoded buffer dropped
+        /// uncommitted never runs, and leaves the queue running.
         #[test]
         fn an_empty_or_dropped_pre_warm_leaves_the_queue_running() {
             let _device_lock = METAL_DEVICE
@@ -638,20 +664,27 @@ mod metal {
             let mut empty = PrewarmEncoder::new(&queue, PrewarmWork::Empty).expect("an encoder");
             let mut slot = PrewarmSlot::new();
             let mut read = PrewarmCounts::default();
-            let untouched = empty.word();
+            empty.set_word(7);
             let buffer = empty.encode().expect("a buffer");
             assert_eq!(buffer.value(), 0);
             assert!(slot.commit(buffer).is_ok());
             wait_idle(&slot);
-            assert_eq!(empty.word(), untouched, "an empty pre-warm writes nothing");
+            assert_eq!(empty.word(), [7; 4], "an empty pre-warm writes nothing");
             let mut fill = PrewarmEncoder::new(&queue, PrewarmWork::Fill).expect("an encoder");
+            let first = fill.encode().expect("a buffer");
+            if let Some(done) = slot.commit(first).ok().flatten() {
+                done.read(&mut read);
+            }
+            wait_idle(&slot);
+            assert_eq!(fill.word(), [1; 4], "the first fill landed");
             drop(fill.encode().expect("a buffer"));
+            assert_eq!(fill.word(), [1; 4], "the dropped fill never ran");
             let after = fill.encode().expect("a buffer");
             if let Some(done) = slot.commit(after).ok().flatten() {
                 done.read(&mut read);
             }
             wait_idle(&slot);
-            assert_eq!(fill.word(), [2; 4], "only the committed fill landed");
+            assert_eq!(fill.word(), [3; 4], "the queue ran on");
             gpu_wait::device_idle(&device, "the pre-warms complete");
         }
 
