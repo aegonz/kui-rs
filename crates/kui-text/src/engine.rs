@@ -156,11 +156,11 @@ fn scale_numeric_outlines(
     );
     let mut placed = [GlyphPlace::default()];
     // One face, size and weight: the characters share one scaler.
-    let glyphs = ALPHABET.into_iter().filter_map(|byte| {
+    let keys = ALPHABET.into_iter().filter_map(|byte| {
         table.place(&[byte], SIZE, &mut placed)?;
         Some(table.locate(&placed[0], SIZE, 1.0, 0.0).0)
     });
-    bounds.warm_outlines(table.face_index(), glyphs, faces);
+    bounds.warm_outlines(table.face_index(), keys, faces);
 }
 
 /// A decorated text's lines ([`TextEngine::decorated`]).

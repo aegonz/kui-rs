@@ -1802,6 +1802,52 @@ mod tests {
         let half = scaled_alone(&mut alone, font, eight).expect("an outline");
         assert!(half != outlines[8], "control: another size differs");
     }
+
+    /// The outline warm-up sets up no scaler for no keys; past a glyph
+    /// its face does not hold, it scales the keys after it; and it scales
+    /// nothing of a face with colour glyphs, its outline glyphs included.
+    #[test]
+    fn the_warm_up_scales_what_its_face_holds_and_nothing_in_colour() {
+        let located = |library: &FontLibrary, text: &str| {
+            let mut engine = TextEngine::new(library);
+            let shaped = engine
+                .shape_style(text, &TextStyle::default().font_size(13.0), None, 1.0)
+                .clone();
+            let keys: Vec<GlyphKey> = shaped.glyph_runs()[0]
+                .located()
+                .map(|(key, _)| key)
+                .collect();
+            let font = engine.font_of(keys[0]).expect("the face").clone();
+            (keys, font)
+        };
+        let mut rasterizer = GlyphRasterizer::new();
+        let (keys, font) = located(&three_faces(), "A8");
+        assert_eq!(keys.len(), 2, "anchor: one face");
+        let before = scalers_built();
+        assert_eq!(rasterizer.warm_outlines(&font, []), 0);
+        assert_eq!(scalers_built(), before, "no keys, no scaler");
+        let mut lacked = keys[0].cache_key(font.0.id());
+        lacked.glyph_id = u16::MAX;
+        let lacked = GlyphKey::of(keys[0].library_tag(), keys[0].face_index(), &lacked);
+        assert_eq!(rasterizer.warm_outlines(&font, [lacked]), 0, "anchor");
+        assert_eq!(
+            rasterizer.warm_outlines(&font, [lacked, keys[0], keys[1]]),
+            2,
+            "the keys after a glyph the face lacks"
+        );
+        assert!(
+            Some(outline_bytes(&rasterizer.outline))
+                == scaled_alone(&mut GlyphRasterizer::new(), &font, keys[1]),
+            "the last to the bit"
+        );
+        let colour = bundled()
+            .font_data(super::color_tests::tuffy_with_colr())
+            .default_family("Tuffy")
+            .build();
+        let (keys, font) = located(&colour, "AB");
+        assert_eq!(keys.len(), 2, "anchor: one face");
+        assert_eq!(rasterizer.warm_outlines(&font, keys), 0, "colour");
+    }
 }
 
 #[cfg(test)]
