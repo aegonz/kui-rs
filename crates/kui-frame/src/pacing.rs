@@ -189,7 +189,8 @@
 //!    the ladder sets again. A display, mode or rate change
 //!    ([`Pacer::follow`]) starts the grid and every lowest again, as a new
 //!    pacer does. A path change re-arms nothing: a path keeps where its
-//!    lowest's recheck stood, done or not (below). Once the recheck is
+//!    lowest's recheck stood, done or not (below), bar a lowest it keeps
+//!    over a lowering not yet confirmed (F-829, below). Once the recheck is
 //!    done, a path that comes back shallower, or came back behind such
 //!    misses, is read only by frames after idle (nothing queued in front of
 //!    them; their readings are not guarded and lower the lowest, which
@@ -420,11 +421,11 @@
 //!    lands shallow it can read inconclusive (armed again at a doubled
 //!    wait) or lower the lowest again, for a rise to refute (in the Sim's
 //!    long DELL replays, 4 more of 1024 touch a floor of 1). A path change
-//!    before the confirmation keeps the lowest before for its path with its
-//!    recheck as it stood (a path change re-arms nothing), so a real
-//!    lowering a path change cuts off can be stranded so on the way back,
-//!    until a pause: rarer (the change must fall inside the confirmation),
-//!    and left so.
+//!    before the confirmation keeps the lowest before for its path, its
+//!    recheck brought back as a rise's restore brings it (F-829): a real
+//!    lowering the change cut off comes back with that lowest, and the
+//!    path's frames queued a refresh deep at it, as after a restore, and
+//!    the one recheck finds the path; a false one costs that recheck.
 //!    [`LOWEST_CONFIRM_READINGS`] steady readings in a row at the new lowest
 //!    confirm it: each judged, clean, at the floor with the floor at the new
 //!    lowest, and not the first judged after a skip or probe. That frame is
@@ -1504,7 +1505,9 @@ impl Recheck {
     }
 
     /// The recheck of a lowest brought back over a lowering not confirmed
-    /// (F-805, rule 4), from where it `stood`: one running is armed again,
+    /// (F-805, rule 4), by a rise or a lone refuter ([`Pacer::restore_lowest`])
+    /// or kept for its path at a path change (F-829), from where it
+    /// `stood`: one running is armed again,
     /// as it was ([`Recheck::paused`]); one armed stays; one done, or none
     /// (a lowest the ladder did not set), is armed for one
     /// ([`Recheck::ONCE`]). The lowering was a reading lower than that
@@ -1877,7 +1880,9 @@ pub struct Pacer {
     /// path's `base` when the window comes back to it, and, when the ladder
     /// set it, where its recheck stood (a path change re-arms nothing: one
     /// done stays done; one running, its verdict lost with the path's
-    /// frames, is armed). Slots taken in turn.
+    /// frames, is armed), bar a lowest kept over a lowering not yet
+    /// confirmed, whose recheck is brought back ([`Recheck::brought_back`],
+    /// F-829). Slots taken in turn.
     path_bases: [Option<(PacePath, i8, Option<Recheck>)>; PATH_BASES],
     path_bases_next: u8,
     /// The path changed: the first reading of a frame planned on the new
@@ -2081,7 +2086,9 @@ impl Pacer {
     /// could lower it), bar a recheck of that floor; a lowest the ladder
     /// set, once no confirmation is out, draining or not, with where its
     /// recheck stood (a running one's verdict goes with the path's frames:
-    /// it is kept armed). Left sooner, it
+    /// it is kept armed). Over a lowering not yet confirmed it keeps the
+    /// lowest before it, its recheck brought back ([`Recheck::brought_back`]:
+    /// one done, or none, armed for one; F-829). Left sooner, it
     /// keeps no older lowest than the one the window stands on (F-708
     /// mid-drain: an older, lower one came back with it). The frames in flight
     /// are marked as its own, so no floor reads them; the floor starts
@@ -2100,11 +2107,14 @@ impl Pacer {
     #[cold]
     #[inline(never)]
     fn leave_path(&mut self, path: PacePath) {
-        // A lowest not yet confirmed is not kept: the one before it is,
-        // with its recheck as it stood (F-805).
-        let (lowest, recheck) = match self.lowered_from.take() {
-            Some((old, recheck, _)) => (Some(old), recheck),
-            None => (self.base, self.recheck),
+        // A lowest not yet confirmed is not kept: the one before it is
+        // (F-805), its recheck brought back as a rise's restore brings it
+        // (F-829: a real lowering the change cut off comes back with a
+        // queue only a recheck drains). Whether it is settled is read from
+        // the recheck as it stood.
+        let (lowest, recheck, lowered) = match self.lowered_from.take() {
+            Some((old, recheck, _)) => (Some(old), recheck, true),
+            None => (self.base, self.recheck, false),
         };
         // A recheck due tests a lowest floor already settled, and a lowest
         // the ladder set is settled with a skip draining (F-708 mid-drain).
@@ -2118,7 +2128,11 @@ impl Pacer {
         let base = lowest.and_then(|base| i8::try_from(base).ok());
         match base {
             Some(base) if settled => {
-                let recheck = recheck.map(Recheck::paused);
+                let recheck = if lowered {
+                    Some(Recheck::brought_back(recheck))
+                } else {
+                    recheck.map(Recheck::paused)
+                };
                 self.keep_path_base(self.path, base, recheck);
             }
             _ => self.forget_path_base(self.path, base),
@@ -7754,9 +7768,9 @@ mod tests {
     }
 
     /// F-805 across a path change: a lowest not yet confirmed is not kept
-    /// for its path, the one before it is, with its recheck. Back on the
-    /// path, the lowest is 2, nothing is provisional, and a display change
-    /// drops the provisional state with the lowest.
+    /// for its path, the one before it is, its recheck brought back
+    /// (F-829). Back on the path, the lowest is 2, nothing is provisional,
+    /// and a display change drops the provisional state with the lowest.
     #[test]
     fn a_path_change_keeps_the_lowest_before_a_lowering() {
         let sim = a_false_lowest();
@@ -7770,12 +7784,211 @@ mod tests {
         moved.set_path(PacePath::WINDOWED);
         assert_eq!(
             (moved.base, moved.recheck, moved.lowered_from),
-            (Some(2), recheck.map(Recheck::paused), None),
+            (Some(2), Some(Recheck::brought_back(recheck)), None),
             "back on the path"
         );
         let mut followed = sim.pacer.clone();
         followed.follow(PANEL);
         assert_eq!((followed.base, followed.lowered_from), (None, None));
+    }
+
+    /// F-829: the recheck a path keeps with the lowest before a lowering
+    /// not yet confirmed is brought back as a restore brings it, from
+    /// where it stood: one done, or none, armed for one; one armed stays;
+    /// one running is armed again. A lowest confirmed keeps its recheck as
+    /// it stood (a path change re-arms nothing).
+    #[test]
+    fn a_path_change_brings_back_the_recheck_of_the_lowest_before_a_lowering() {
+        let full_screen = PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        };
+        let armed = Recheck::Armed {
+            tries: 1,
+            once: true,
+        };
+        let running = Recheck::Running {
+            tries: 1,
+            once: false,
+        };
+        for (stood, back) in [
+            (None, Recheck::ONCE),
+            (Some(Recheck::Done), Recheck::ONCE),
+            (Some(Recheck::ARMED), Recheck::ARMED),
+            (Some(armed), armed),
+            (
+                Some(running),
+                Recheck::Armed {
+                    tries: 1,
+                    once: false,
+                },
+            ),
+        ] {
+            let mut sim = dell_path_at_its_lowest();
+            sim.pacer.base = Some(1);
+            sim.pacer.lowered_from = Some((2, stood, 0));
+            sim.pacer.set_path(full_screen);
+            sim.pacer.set_path(PacePath::WINDOWED);
+            assert_eq!(
+                (sim.pacer.base, sim.pacer.recheck, sim.pacer.lowered_from),
+                (Some(2), Some(back), None),
+                "{stood:?}"
+            );
+        }
+        let mut sim = dell_path_at_its_lowest();
+        sim.pacer.recheck = Some(Recheck::Done);
+        sim.pacer.set_path(full_screen);
+        sim.pacer.set_path(PacePath::WINDOWED);
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.recheck),
+            (Some(2), Some(Recheck::Done)),
+            "a lowest confirmed"
+        );
+        // Settled is read from the recheck as it stood: a startup lowest
+        // (none) left with a skip draining is not kept (F-708 mid-drain).
+        let mut sim = dell_path_at_its_lowest();
+        sim.pacer.base = Some(1);
+        sim.pacer.lowered_from = Some((2, None, 0));
+        sim.pacer.skip_due = 1;
+        sim.pacer.set_path(full_screen);
+        sim.pacer.set_path(PacePath::WINDOWED);
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.recheck, sim.pacer.lowered_from),
+            (None, None, None),
+            "left mid-drain"
+        );
+    }
+
+    /// F-829 (F-805 council: Fable 4, Opus 1): a real lowering a path
+    /// change cuts off comes back with the lowest before it, and the
+    /// recheck it brings back finds the path. The DELL's path re-based at
+    /// 2, then back at 1, its frames queued a refresh deep, the recheck
+    /// done; a probe drains the queue and the lowest comes down to 1, not
+    /// yet confirmed. The window goes full screen and back: the windowed
+    /// path takes back the lowest 2, its recheck armed for one, and the
+    /// display holds the first frame back on it, so the path's frames queue
+    /// a refresh deep at that lowest. They stay there until the recheck
+    /// runs, [`RECHECK_FIRST_GAP`] on, and it finds the path at 1. Before,
+    /// with the recheck kept done, nothing drained them until a pause.
+    #[test]
+    fn a_real_lowering_cut_off_by_a_path_change_is_rechecked_once() {
+        let t = DELL.period_ns;
+        let mut sim = dell(600 * US);
+        sim.run(200);
+        sim.deadline += t;
+        assert!(sim.run_until(2_000, |sim| sim.pacer.counts().rebases >= 1));
+        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(2), Some(2)));
+        sim.run(50);
+        sim.deadline -= t;
+        sim.run(20);
+        assert_eq!(sim.last_late(5), [2; 5], "queued a refresh deep");
+        sim.pacer.recheck = Some(Recheck::Done);
+        sim.pacer.recheck_at = None;
+        sim.pacer.probe();
+        assert!(sim.run_until(60, |sim| sim.pacer.base == Some(1)));
+        assert_eq!(sim.pacer.lowered_from, Some((2, Some(Recheck::Done), 0)));
+        sim.pacer.set_path(PacePath {
+            full_screen: true,
+            ..PacePath::WINDOWED
+        });
+        sim.run(30);
+        sim.pacer.set_path(PacePath::WINDOWED);
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.recheck, sim.pacer.lowered_from),
+            (Some(2), Some(Recheck::ONCE), None),
+            "back on the path"
+        );
+        let counts = sim.pacer.counts();
+        sim.holds.push_back((counts.skips, 1));
+        let back = sim.now;
+        sim.run(40);
+        assert_eq!(sim.last_late(20), [2; 20], "queued a refresh deep");
+        assert_eq!(sim.pacer.floor(), Some(2));
+        while sim.now < back + RECHECK_FIRST_GAP_NS - 200 * MS {
+            sim.run(1);
+        }
+        assert_eq!(sim.pacer.floor(), Some(2), "a refresh deep until it");
+        while sim.now < back + RECHECK_FIRST_GAP_NS + 500 * MS {
+            sim.run(1);
+        }
+        assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(1), Some(1)));
+        assert!(sim.last_late(20).iter().all(|&late| late == 1));
+        assert_eq!(sim.pacer.counts().rechecks, counts.rechecks + 1);
+    }
+
+    /// F-831 (F-805 council: Fable 3): the one recheck a false lowering's
+    /// lowest brings back, under the DELL's shallow landings as the Sim
+    /// models them (a quarter of the frames after an empty target land a
+    /// refresh shallow, half of those right after a shallow one), over 40
+    /// seeds, 64 s each. The recheck's own skip leaves an empty target, so
+    /// its verdict frame can land shallow: it then reads inconclusive
+    /// (armed again at a doubled wait) or lowers the lowest again, for a
+    /// rise to refute. Every seed ends at the path's lowest with the
+    /// recheck done and nothing provisional, after at most four rechecks
+    /// (the doubled waits from [`RECHECK_FIRST_GAP`] fit four in 64 s), and
+    /// the floor stands at 1 for under 1 % of the readings. The positive
+    /// control: some seed takes a second recheck. On writing: one recheck
+    /// in 29 seeds, two in 10, three in 1; 2 seeds lowered again, at 1 for
+    /// 46 and 67 of about 10,560 readings. Printed with `--nocapture`.
+    #[test]
+    fn the_one_recheck_under_the_dells_shallow_landing() {
+        let (mut seconds, mut lowered_again, mut at_one_all, mut readings_all) = (0, 0, 0, 0);
+        for trial in 0..40u64 {
+            let mut sim = dell_path();
+            sim.seed = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(trial + 1);
+            while sim.now < BASE + 2_000 * MS {
+                sim.run(1);
+            }
+            assert_eq!((sim.pacer.floor(), sim.pacer.base), (Some(2), Some(2)));
+            sim.pacer.base = Some(1);
+            sim.pacer.window.clear();
+            sim.pacer.window.push(sim.now, 1);
+            sim.pacer.confirm_at = None;
+            sim.pacer.lowered_from = Some((2, Some(Recheck::Done), 0));
+            let counts = sim.pacer.counts();
+            assert!(sim.run_until(400, |sim| {
+                sim.pacer.counts().lowest_restores > counts.lowest_restores
+            }));
+            assert_eq!(sim.pacer.recheck, Some(Recheck::ONCE));
+            sim.shallow = Some((250, 500));
+            let restored = sim.now;
+            let (mut readings, mut at_one) = (0u64, 0u64);
+            while sim.now < restored + 16 * RECHECK_FIRST_GAP_NS {
+                sim.run(1);
+                readings += 1;
+                at_one += u64::from(sim.pacer.floor() == Some(1));
+            }
+            let after = sim.pacer.counts();
+            let rechecks = after.rechecks - counts.rechecks;
+            let lowest_restores = after.lowest_restores - counts.lowest_restores;
+            println!(
+                "F-831 seed {trial}: rechecks {rechecks}, restores {lowest_restores}, at floor 1 {at_one} of {readings}"
+            );
+            assert_eq!(
+                (
+                    sim.pacer.floor(),
+                    sim.pacer.base,
+                    sim.pacer.recheck,
+                    sim.pacer.lowered_from
+                ),
+                (Some(2), Some(2), Some(Recheck::Done), None),
+                "seed {trial}: {after:?}"
+            );
+            assert!(
+                (1..=4).contains(&rechecks),
+                "seed {trial}: {rechecks} rechecks"
+            );
+            seconds += u32::from(rechecks >= 2);
+            lowered_again += u32::from(lowest_restores >= 2);
+            at_one_all += at_one;
+            readings_all += readings;
+        }
+        assert!(seconds >= 1, "no seed read a second recheck");
+        assert!(lowered_again <= 6, "{lowered_again} seeds lowered again");
+        assert!(
+            at_one_all * 100 < readings_all,
+            "at floor 1 for {at_one_all} of {readings_all} readings"
+        );
     }
 
     /// F-805: the reserve keeps its reference when the floor goes below
