@@ -645,13 +645,15 @@ impl TextEngine {
     ///
     /// The frame start a table lands on also scales its accepted
     /// characters' outlines (19 at most), once per table, when an
-    /// underlined style draws from it ([`Self::numeric_underline_cuts`]):
-    /// about 10 µs for IBM Plex Sans's 19, about the same on a rasterizer
-    /// that scaled nothing before (12 allocations, once: its outline
-    /// buffers and the face's entry) as on one that did (none)
-    /// (`what_a_table_s_outline_warm_up_costs`, release, 2026-12-10, on a
-    /// loaded machine). It happens once per declared table, normally in one
-    /// drain a few frames after a window opens.
+    /// underlined style draws from it ([`Self::numeric_underline_cuts`]),
+    /// all through one scaler: about 4.0 µs for IBM Plex Sans's 19 on a
+    /// rasterizer that scaled nothing before (12 allocations, once: its
+    /// outline buffers and the face's entry) and 3.5 µs on one that did
+    /// (none), against 7.0 and 6.4 µs with a scaler for each character
+    /// (`what_a_table_s_outline_warm_up_costs`, release, medians of 8 runs
+    /// alternated with the older code, 2026-12-12, beside other builds).
+    /// It happens once per declared table, normally in one drain a few
+    /// frames after a window opens.
     #[inline]
     pub fn drain_numeric(&mut self) -> bool {
         self.owner.check();
