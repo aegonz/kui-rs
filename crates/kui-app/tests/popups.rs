@@ -1,8 +1,11 @@
 //! Pop-ups declared through `kui_widgets::Ui::popup` in a window: the
-//! outside press, the cancel, Tab in a menu, the reopen and the motion
-//! mode, each through the harness's input.
+//! outside press, the cancel, Tab in a menu, the reopen, a late dismissal,
+//! one call's pop-ups in two rows and the motion mode, each through the
+//! harness's input.
 
-use kui_app::testing::{Env, Harness, Modifiers};
+use std::time::Duration;
+
+use kui_app::testing::{Env, Harness, KeyCode, KeyEdge, Modifiers};
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
 use kui_core::input::NamedKey;
@@ -24,6 +27,8 @@ kui_core::state! {
         /// Whether a dismissal closes the pop-up (a sheet's owner may
         /// decline its cancel).
         closes: Local<bool>,
+        /// The second row's pop-up ([`Kind::Rows`]).
+        other: Local<PopupState>,
     }
 }
 
@@ -34,6 +39,9 @@ enum Kind {
     Popover,
     List,
     Sheet,
+    /// Two rows, each a plain container with a button and a list from one
+    /// call: the first row's is `open`, the second's `other`.
+    Rows,
 }
 
 fn toggle(page: &mut Page, marks: &mut Marks) {
@@ -61,6 +69,21 @@ fn dismissed(cx: &mut ActionCx<'_>, st: StateId<Page>, (): (), heard: Dismissed)
     });
 }
 
+/// A row's dismissal: as [`dismissed`], for row `row`'s state.
+fn row_dismissed(cx: &mut ActionCx<'_>, st: StateId<Page>, row: u8, heard: Dismissed) {
+    cx.update(st, |page, marks| {
+        page.heard.set(marks, Some(heard.reason));
+        let state = if row == 0 {
+            &mut page.open
+        } else {
+            &mut page.other
+        };
+        state.edit(marks, |open| {
+            open.dismissed(heard.generation);
+        });
+    });
+}
+
 #[derive(PartialEq)]
 struct PageView {
     st: StateId<Page>,
@@ -70,10 +93,16 @@ struct PageView {
 
 impl Component for PageView {
     fn view(&self, ui: &mut Ui<'_>) {
+        if self.kind == Kind::Rows {
+            self.rows(ui);
+            return;
+        }
         let st = self.st;
         let open = *ui.read(&ui.state(st).open);
         let style = self.style;
         ui.column().show(|ui| {
+            // A stop before the toggle, so Tab and Shift-Tab from it differ.
+            ui.add(Button::labeled("First", style, Action::on(st, press)));
             let anchor = ui.add(Button::labeled("Open", style, Action::on(st, toggle)));
             // Room under the toggle for its pop-up's panel: the other
             // button is outside it.
@@ -87,7 +116,7 @@ impl Component for PageView {
             let popup = match self.kind {
                 Kind::Menu => Popup::menu(anchor, on_dismiss),
                 Kind::Popover => Popup::popover(anchor, on_dismiss),
-                Kind::List => Popup::list(anchor, on_dismiss),
+                Kind::List | Kind::Rows => Popup::list(anchor, on_dismiss),
                 Kind::Sheet => Popup::sheet(on_dismiss),
             };
             // Its panel is the item and room beside it, which takes no
@@ -100,8 +129,36 @@ impl Component for PageView {
     }
 }
 
-/// The page's room between its two buttons, past any panel below the
-/// toggle.
+impl PageView {
+    /// [`Kind::Rows`]: one call declares each row's list, keyed by its row.
+    /// A list keeps the focus in the page, so neither row's closes the
+    /// other's.
+    fn rows(&self, ui: &mut Ui<'_>) {
+        let st = self.st;
+        let style = self.style;
+        let first = *ui.read(&ui.state(st).open);
+        let second = *ui.read(&ui.state(st).other);
+        ui.column().show(|ui| {
+            for (row, state) in [(0_u8, first), (1, second)] {
+                ui.row().key(u64::from(row)).show(|ui| {
+                    let Some(anchor) = ui.add(Button::labeled("Row", style, Action::on(st, press)))
+                    else {
+                        return;
+                    };
+                    let on_dismiss = Action::new(st, row, row_dismissed);
+                    ui.popup(&state, Popup::list(Anchor::node(anchor), on_dismiss))
+                        .key(u64::from(row))
+                        .show(|ui| {
+                            ui.add(Spacer::fixed(Size::new(PANEL[0], PANEL[1])));
+                        });
+                });
+            }
+        });
+    }
+}
+
+/// The page's room between the toggle and the button after it, past any
+/// panel below the toggle.
 const GAP: f32 = 400.0;
 
 /// The pop-up panel's least size: the room beside its item.
@@ -131,6 +188,7 @@ impl Window {
                 presses: c.local(0),
                 heard: c.local(None),
                 closes: c.local(true),
+                other: c.local(PopupState::new()),
             });
             made = Some(st);
             themes.root(PageView { st, style, kind })
@@ -147,13 +205,19 @@ impl Window {
         self.harness.core().phases()
     }
 
-    /// The page's pointer nodes in tree order: the toggle, then the other
-    /// button.
-    fn buttons(&self) -> (NodeId, NodeId) {
+    /// The page's buttons in tree order: the first, the toggle, then the
+    /// other.
+    fn stops(&self) -> [NodeId; 3] {
         let found = self.pointers(self.phases().root());
-        let [toggle, other] = found[..] else {
-            panic!("two page buttons: {found:?}");
+        let [first, toggle, other] = found[..] else {
+            panic!("three page buttons: {found:?}");
         };
+        [first, toggle, other]
+    }
+
+    /// The toggle and the button after it ([`Self::stops`]).
+    fn buttons(&self) -> (NodeId, NodeId) {
+        let [_, toggle, other] = self.stops();
         (toggle, other)
     }
 
@@ -238,6 +302,18 @@ impl Window {
         self.phases().nodes().roots().iter().skip(1).collect()
     }
 
+    /// The two rows' generations ([`Kind::Rows`]).
+    fn generations(&mut self) -> (u32, u32) {
+        let st = self.st;
+        self.harness.edit(|lease| {
+            let page = lease.state(st).expect("the page");
+            (
+                page.open.get(lease).generation(),
+                page.other.get(lease).generation(),
+            )
+        })
+    }
+
     fn page(&mut self) -> (PopupState, u32, Option<Reason>) {
         let st = self.st;
         self.harness.edit(|lease| {
@@ -268,7 +344,7 @@ impl Window {
     }
 }
 
-/// Flow 2: a press on the page closes a blocking menu, and the page never
+/// A press on the page closes a blocking menu, and the page never
 /// hears it; a passing popover closes, and the press goes on.
 #[test]
 fn a_press_on_the_page_closes_a_menu_unheard_and_a_popover_heard() {
@@ -313,6 +389,10 @@ fn a_press_beside_a_sheet_is_swallowed_and_it_stays() {
     let mut w = Window::new(Kind::Sheet);
     let (_, other) = w.buttons();
     w.write(|page, marks| page.open.edit(marks, PopupState::open));
+    assert!(
+        !w.panel_holds(w.roots()[0], w.middle(other)),
+        "beside its panel"
+    );
     w.click(other);
     let (open, presses, heard) = w.page();
     assert!(open.is_open());
@@ -320,7 +400,7 @@ fn a_press_beside_a_sheet_is_swallowed_and_it_stays() {
     assert_eq!(w.roots().len(), 1);
 }
 
-/// Flow 2: a click on an open popover's anchor toggles it once: the anchor
+/// A click on an open popover's anchor toggles it once: the anchor
 /// is inside, so the press closes nothing, and its action closes it.
 #[test]
 fn a_click_on_an_open_popovers_anchor_closes_it_once() {
@@ -336,7 +416,7 @@ fn a_click_on_an_open_popovers_anchor_closes_it_once() {
     w.settle();
 }
 
-/// Flow 3: Escape closes a menu, and the focus goes back to its anchor.
+/// Escape closes a menu, and the focus goes back to its anchor.
 #[test]
 fn escape_closes_a_menu_and_the_focus_returns_to_its_anchor() {
     let mut w = Window::new(Kind::Menu);
@@ -355,7 +435,7 @@ fn escape_closes_a_menu_and_the_focus_returns_to_its_anchor() {
     w.settle();
 }
 
-/// Flow 3: a sheet's cancel only asks. Its owner hears it, and the sheet
+/// A sheet's cancel only asks. Its owner hears it, and the sheet
 /// stays while the owner keeps it open.
 #[test]
 fn a_sheets_cancel_only_asks() {
@@ -375,28 +455,67 @@ fn a_sheets_cancel_only_asks() {
     assert_eq!((stats.open, stats.latched), (1, 0));
 }
 
-/// Tab in a menu closes it and steps on from its anchor.
+/// A held Escape asks a sheet's owner once: its repeats ask nothing.
+#[test]
+fn a_held_escape_asks_a_sheets_owner_once() {
+    let mut w = Window::new(Kind::Sheet);
+    w.write(|page, marks| {
+        page.closes.set(marks, false);
+        page.open.edit(marks, PopupState::open);
+    });
+    let escape = |w: &mut Window, edge| {
+        w.harness
+            .key(KeyCode::ESCAPE, Modifiers::NONE, edge, Duration::ZERO);
+        w.harness.steps(1);
+    };
+    escape(&mut w, KeyEdge::PRESS);
+    assert_eq!(w.page().2, Some(Reason::Cancel));
+    w.write(|page, marks| {
+        page.heard.set(marks, None);
+    });
+    for _ in 0..3 {
+        escape(&mut w, KeyEdge::REPEAT);
+    }
+    escape(&mut w, KeyEdge::RELEASE);
+    let (open, _, heard) = w.page();
+    assert_eq!(heard, None, "a repeat asks nothing");
+    assert!(open.is_open());
+}
+
+/// Tab in a menu closes it and steps on from its anchor; Shift-Tab steps
+/// back from it; Tab with another modifier leaves it open.
 #[test]
 fn tab_in_a_menu_closes_it_and_steps_on_from_its_anchor() {
-    let mut w = Window::new(Kind::Menu);
-    let (toggle, other) = w.buttons();
-    w.click(toggle);
-    w.key(NamedKey::Tab, Modifiers::NONE);
-    assert_eq!(w.page().2, Some(Reason::Key));
-    w.harness.steps(1);
-    assert_eq!(
-        w.phases().focused(),
-        Some(other),
-        "the stop after its anchor"
-    );
-    w.settle();
+    for (modifiers, to) in [(Modifiers::NONE, "next"), (Modifiers::SHIFT, "back")] {
+        let mut w = Window::new(Kind::Menu);
+        let [first, toggle, other] = w.stops();
+        let beside = if to == "next" { other } else { first };
+        w.click(toggle);
+        w.key(NamedKey::Tab, Modifiers::CONTROL);
+        let (open, _, heard) = w.page();
+        assert!(open.is_open(), "{to}: Control-Tab leaves it");
+        assert_eq!(heard, None, "{to}");
+        w.key(NamedKey::Tab, modifiers);
+        assert_eq!(w.page().2, Some(Reason::Key), "{to}");
+        w.harness.steps(1);
+        assert_eq!(
+            w.phases().focused(),
+            Some(beside),
+            "{to}: the stop beside its anchor"
+        );
+        w.settle();
+    }
 }
 
 /// Only a pop-up that takes the focus takes the keys with no focus: a list
 /// leaves them to the page.
 #[test]
 fn only_a_pop_up_that_takes_the_focus_takes_the_keys() {
-    for (kind, keys) in [(Kind::Menu, true), (Kind::Sheet, true), (Kind::List, false)] {
+    for (kind, keys) in [
+        (Kind::Menu, true),
+        (Kind::Popover, true),
+        (Kind::List, false),
+    ] {
         let mut w = Window::new(kind);
         w.write(|page, marks| page.open.edit(marks, PopupState::open));
         let root = w.roots()[0];
@@ -405,7 +524,7 @@ fn only_a_pop_up_that_takes_the_focus_takes_the_keys() {
     }
 }
 
-/// Flow 11: closed and opened again in one dispatch, a pop-up is a new
+/// Closed and opened again in one dispatch, a pop-up is a new
 /// generation: it mounts fresh beside the one leaving.
 #[test]
 fn a_reopen_in_one_dispatch_mounts_fresh_beside_the_one_leaving() {
@@ -426,7 +545,72 @@ fn a_reopen_in_one_dispatch_mounts_fresh_beside_the_one_leaving() {
     w.settle();
 }
 
-/// Flow 11: a picked item's action fires at the pick, while its menu is
+/// A dismissal that comes late, for an opening closed and opened again
+/// before it, leaves the newer opening open: the host sends its own
+/// generation, and the owner's reducer drops it.
+#[test]
+fn a_late_dismissal_leaves_the_newer_opening_open() {
+    let mut w = Window::new(Kind::Popover);
+    let (_, other) = w.buttons();
+    w.write(|page, marks| page.open.edit(marks, PopupState::open));
+    let st = w.st;
+    // Closed and opened again, and a press on the page, in one dispatch.
+    w.harness.edit(|lease| {
+        lease.update(st, |page, marks| {
+            page.open.edit(marks, |open| {
+                open.close();
+                open.open();
+            });
+        });
+    });
+    let (x, y) = w.middle(other);
+    w.harness.pointer_click(x, y);
+    w.harness.steps(1);
+    let (open, _, heard) = w.page();
+    assert_eq!(heard, Some(Reason::OutsidePress), "the first opening's");
+    assert_eq!((open.is_open(), open.generation()), (true, 2));
+    let stats = w.phases().popups();
+    assert_eq!((stats.open, stats.latched), (1, 0));
+    w.write(|page, marks| page.open.edit(marks, PopupState::close));
+    w.settle();
+}
+
+/// One call reached for two rows, each in a plain container, keeps the
+/// rows' pop-ups apart by their ids: one opening as the other closes
+/// mounts fresh beside it, and both open at one generation are two.
+#[test]
+fn a_call_reached_for_two_rows_keeps_their_pop_ups_apart() {
+    let mut w = Window::new(Kind::Rows);
+    w.write(|page, marks| page.open.edit(marks, PopupState::open));
+    let first = w.roots();
+    assert_eq!(first.len(), 1);
+    w.write(|page, marks| {
+        page.open.edit(marks, PopupState::close);
+        page.other.edit(marks, PopupState::open);
+    });
+    assert_eq!(w.generations(), (1, 1), "one key but for the rows' ids");
+    let roots = w.roots();
+    assert_eq!(roots.len(), 2, "the first leaving, the second fresh");
+    assert!(roots.contains(&first[0]));
+    let stats = w.phases().popups();
+    assert_eq!((stats.open, stats.closing), (1, 1));
+    w.write(|page, marks| page.other.edit(marks, PopupState::close));
+    w.settle();
+    w.write(|page, marks| {
+        page.open.edit(marks, PopupState::open);
+        page.other.edit(marks, PopupState::open);
+    });
+    assert_eq!(w.generations(), (2, 2));
+    assert_eq!(w.roots().len(), 2, "one each");
+    assert_eq!(w.phases().popups().open, 2);
+    w.write(|page, marks| {
+        page.open.edit(marks, PopupState::close);
+        page.other.edit(marks, PopupState::close);
+    });
+    w.settle();
+}
+
+/// A picked item's action fires at the pick, while its menu is
 /// still leaving.
 #[test]
 fn a_picked_items_action_fires_at_the_pick() {
@@ -447,8 +631,9 @@ fn a_picked_items_action_fires_at_the_pick() {
     w.settle();
 }
 
-/// Flow 11: Reduce Motion from the OS caps a pop-up's motion at Calm: the
-/// theme's enter, a scale only, plays no frame, where Full plays it.
+/// Reduce Motion from the OS caps a pop-up's motion at Off: the theme's
+/// enter plays no frame and its exit none, so the pop-up unmounts at its
+/// close, where Full plays both.
 #[test]
 fn reduce_motion_from_the_os_caps_a_pop_ups_enter() {
     let mut frames = Vec::new();
@@ -459,12 +644,20 @@ fn reduce_motion_from_the_os_caps_a_pop_ups_enter() {
         w.write(|page, marks| page.open.edit(marks, PopupState::open));
         assert_eq!(w.roots().len(), 1);
         frames.push(w.harness.steps(30).frames);
+        w.write(|page, marks| page.open.edit(marks, PopupState::close));
+        let left = usize::from(!reduce);
+        assert_eq!(
+            w.roots().len(),
+            left,
+            "reduce {reduce}: Full fades its exit, Off plays none"
+        );
+        w.settle();
     }
     assert!(frames[0] > 0, "Full plays the enter: {frames:?}");
-    assert_eq!(frames[1], 0, "Calm drops its scale: {frames:?}");
+    assert_eq!(frames[1], 0, "Off plays no enter: {frames:?}");
 }
 
-/// Flow 11: with motion off, a closed pop-up unmounts in the frame of its
+/// With motion off, a closed pop-up unmounts in the frame of its
 /// close.
 #[test]
 fn with_motion_off_a_closed_pop_up_unmounts_at_once() {

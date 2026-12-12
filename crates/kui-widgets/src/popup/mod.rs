@@ -195,7 +195,9 @@ impl<S, M> Popup<S, M> {
         self
     }
 
-    /// Where the focus goes when it opens, in place of its preset's.
+    /// Where the focus goes when it opens, in place of its preset's. Read
+    /// when it mounts: declared open again with another rule, it keeps the
+    /// keys it mounted with until it closes.
     #[must_use]
     pub const fn focus(mut self, focus: Focus) -> Self {
         self.spec.focus = focus;
@@ -203,7 +205,7 @@ impl<S, M> Popup<S, M> {
     }
 
     /// Its spec under `metrics`: their enter (without its fade when it is
-    /// opaque), exit and margin.
+    /// opaque), exit and margin, and their dim when it is modal.
     pub(crate) const fn spec(&self, metrics: &PopupMetrics) -> PopupSpec {
         let mut spec = self.spec;
         spec.enter = metrics.enter;
@@ -212,6 +214,9 @@ impl<S, M> Popup<S, M> {
         }
         spec.exit = metrics.exit;
         spec.place.margin = metrics.margin;
+        if spec.modal {
+            spec.dim = metrics.dim;
+        }
         spec
     }
 

@@ -98,6 +98,19 @@ pub(crate) fn explicit(seed: u64, at: &Location<'_>, key: u64) -> u64 {
     with_key(site(seed, at), key)
 }
 
+/// The key of a pop-up declared at call site `at` in a scope seeded
+/// `seed`, at generation `generation`, with the id `id` it was keyed by:
+/// [`explicit`]'s key with the generation for its key when it has no id.
+#[inline(always)]
+pub(crate) fn popup(seed: u64, at: &Location<'_>, id: Option<u64>, generation: u32) -> u64 {
+    let site = site(seed, at);
+    let site = match id {
+        None => site,
+        Some(id) => with_key(site, id),
+    };
+    with_key(site, u64::from(generation))
+}
+
 /// The key the builder gives a call at `file`, `line` and `column` in a
 /// scope seeded `seed` (with an explicit key, `key`): what a node's key is
 /// a function of, for the key-stability test. Not for apps.
