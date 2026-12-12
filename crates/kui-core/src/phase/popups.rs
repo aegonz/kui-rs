@@ -1,5 +1,4 @@
-//! The window's pop-ups (1.3 P2a, design §3.1-§3.4 and §5): the table of
-//! the pop-ups its nodes declared ([`Kids::portal`](super::Kids::portal)),
+//! The window's pop-ups: the table of the pop-ups its nodes declared ([`Kids::portal`](super::Kids::portal)),
 //! the sweep at the end of an owner's Build, the placement in the frame a
 //! pop-up opens and the anchor pass after Props, and the dismissals the
 //! core finds, delivered at the next dispatch.
@@ -31,14 +30,16 @@
 //!
 //! **Dismissal.** A reason found inside a frame (an anchor gone or moved,
 //! a new viewport) marks the pop-up: its root turns [`NodeFlags::INERT`]
-//! at once and the window wants a frame, whose dispatch delivers
-//! [`Event::Dismiss`] to the root and unmounts it. It stays latched until
-//! a Build of its owner skips it once.
+//! at once, its placement row hides it in that frame, and the window wants
+//! a frame, whose dispatch delivers [`Event::Dismiss`] to the root and
+//! unmounts it. A reason a handler causes (its unmount of an anchor) is
+//! delivered after that input, before the next. The pop-up stays latched
+//! until a Build of its owner skips it once.
 
 use std::time::Instant;
 
 use kui_records::{FrameDelta, RowIndex, RowKind, RowLocal};
-use kui_types::{Align, Rect, Size};
+use kui_types::{Align, Point, Rect, Size};
 
 use super::overlay::Planted;
 use super::{Body, MEASURE, Phases, Tree, dirty};
@@ -82,6 +83,8 @@ struct Popup {
     fresh: bool,
     /// Where it was placed last, once placed.
     placed: Option<Placed>,
+    /// Owed, and its placement row written to hide it.
+    hid: bool,
     /// The anchor rect and the panel size its last placement used.
     anchor: Rect,
     panel: Size,
@@ -205,6 +208,13 @@ impl Tree {
         };
         let pass = popups.pass;
         let popup = &mut popups.list[i];
+        // Each owner's Build ends in its sweep, which moves the pass on: an
+        // entry seen in this pass was named, or mounted, in this Build.
+        debug_assert!(
+            popup.seen != pass,
+            "{owner:?}'s Build named its pop-up {key} twice: the second reconcile would unmount \
+             what the first named"
+        );
         popup.seen = pass;
         let Some(root) = popup.root.filter(|_| popup.life == Life::Open) else {
             popups.latched_names = popups.latched_names.saturating_add(1);
@@ -212,8 +222,8 @@ impl Tree {
         };
         let old = popup.spec;
         if !self.table.contains(root) {
-            // Its root was unmounted by hand: the entry goes, and the
-            // pop-up opens again.
+            // Never expected: an unmount of a pop-up's root drops its
+            // entry ([`Tree::unmount`]). Opened again.
             popups.list.remove(i);
             popups.recount();
             self.sync_anchor(old.anchor);
@@ -239,8 +249,10 @@ impl Tree {
         Naming::Kept(root)
     }
 
-    /// Drop the entry of the pop-up rooted at `root`, whose root is about
-    /// to unmount for a new one (its body or props type changed).
+    /// Drop the entry of the pop-up rooted at `root`: its root is about to
+    /// unmount for a new one (its body or props type changed), or was
+    /// unmounted by hand ([`Tree::unmount`]), which closes it with no
+    /// event; its owner's next naming opens it again.
     pub(super) fn forget_popup(&mut self, root: NodeId) {
         let Some(popups) = self.popups_mut() else {
             return;
@@ -254,10 +266,13 @@ impl Tree {
     }
 
     /// Mount `owner`'s new pop-up `key`: its root, with `body`, at build
-    /// depth owner + 1, at the end of its tier's run of roots.
+    /// depth owner + 1, at the end of its tier's run of roots. `host` is
+    /// the node whose children the declaring reconcile names: the owner, a
+    /// node below it, or another pop-up's root (a pop-up declared in the
+    /// content of one the same Build named).
     pub(super) fn mount_popup(
         &mut self,
-        owner: NodeId,
+        (owner, host): (NodeId, NodeId),
         key: u64,
         spec: PopupSpec,
         mount: MountSpec,
@@ -283,10 +298,12 @@ impl Tree {
         } else {
             owner_depth.checked_add(1).ok_or(NodeError::DepthOverflow)?
         };
-        // Inside another pop-up, at least that one's tier.
-        let host = self.table.ancestors(owner).last();
-        let tier = host
-            .and_then(|host| popups.by_root(host))
+        // Declared inside another pop-up's tree, at least that one's tier.
+        let tier = self
+            .table
+            .ancestors(host)
+            .last()
+            .and_then(|root| popups.by_root(root))
             .map_or(spec.tier, |i| popups.list[i].tier.max(spec.tier));
         let at = if popups.planted(Planted::TierIgnored) {
             At::End
@@ -319,6 +336,7 @@ impl Tree {
             seen: pass,
             fresh: true,
             placed: None,
+            hid: false,
             anchor: Rect::from_xywh(0.0, 0.0, 0.0, 0.0),
             panel: Size::ZERO,
         });
@@ -339,8 +357,9 @@ impl Tree {
         self.table.set_core_flags(node, NodeFlags::POPUP_ANCHOR, on);
     }
 
-    /// Mark pop-up `i` dismissed for `reason` inside a frame: its root
-    /// turns inert, and [`Event::Dismiss`] waits for the next dispatch.
+    /// Mark pop-up `i` dismissed for `reason`: its root turns inert, the
+    /// frame hides it ([`Phases::hide_owed`]), and [`Event::Dismiss`] waits
+    /// for the dispatch.
     fn owe_popup(&mut self, i: usize, reason: Reason) {
         let Some(popups) = self.popups_mut() else {
             return;
@@ -433,8 +452,8 @@ impl Tree {
                     let popup = popups.list.remove(i);
                     popups.recount();
                     if let Some(root) = popup.root.filter(|&root| self.table.contains(root)) {
-                        // Its walk may orphan the pop-ups declared inside
-                        // it: the outer loop takes them.
+                        // The pop-ups declared inside it are orphaned by
+                        // its walk, and settled by that unmount.
                         let _ =
                             self.unmount(edges, visits, gone, text.as_deref_mut(), root, |_| {});
                     }
@@ -466,17 +485,7 @@ impl Tree {
         } else {
             anchor.origin.y + anchor.size.height * 0.5 - at.y
         };
-        if let Some(node) = self.table.node(root)
-            && let Some(row) = node.rows().get(0)
-        {
-            let parent = node
-                .origin_row()
-                .and_then(|origin| RowIndex::new(origin.index()).ok());
-            delta.write_row(
-                row,
-                RowLocal::new(parent, RowKind::Affine).with_translation(at.x, at.y),
-            );
-        }
+        self.write_place_row(root, at, 1.0, delta);
         let offset = &mut self.child_offsets[root.index() as usize];
         if *offset != [at.x, at.y] {
             *offset = [at.x, at.y];
@@ -493,6 +502,37 @@ impl Tree {
             popup.anchor = anchor;
             popup.panel = panel;
         }
+    }
+
+    /// Write `root`'s placement row: its content at `at`, with `opacity`
+    /// (0: hidden). Whether it has the row.
+    fn write_place_row(
+        &self,
+        root: NodeId,
+        at: Point,
+        opacity: f32,
+        delta: &mut FrameDelta,
+    ) -> bool {
+        let Some(node) = self.table.node(root) else {
+            return false;
+        };
+        let Some(row) = node.rows().get(0) else {
+            return false;
+        };
+        let parent = node
+            .origin_row()
+            .and_then(|origin| RowIndex::new(origin.index()).ok());
+        let mut local = RowLocal::new(parent, RowKind::Affine).with_translation(at.x, at.y);
+        local.opacity = opacity;
+        delta.write_row(row, local);
+        true
+    }
+
+    /// Whether the table holds an entry: the Build loop's gate for the
+    /// sweep. One count in a window with the overlay box.
+    #[inline]
+    pub(super) fn declares_popups(&self) -> bool {
+        self.popups().is_some_and(|popups| !popups.list.is_empty())
     }
 
     /// The size of the root's panel, its first child (none: zero).
@@ -665,9 +705,9 @@ impl Phases {
         self.tree.popups().is_some_and(|popups| popups.owed > 0)
     }
 
-    /// After `owner`'s Build: when it declares pop-ups, the ones its Build
-    /// did not name close (the sweep). One flag test for a node that
-    /// declares none.
+    /// After `owner`'s Build, in a window whose table holds an entry: when
+    /// it declares pop-ups, the ones its Build did not name close (the
+    /// sweep). One flag test for a node that declares none.
     #[inline]
     pub(super) fn after_owner_build(&mut self, owner: NodeId) {
         if self
@@ -734,18 +774,21 @@ impl Phases {
     /// The Place→Paint boundary: each pop-up opened or re-declared with
     /// other rules is placed afresh, so its first Paint and Props know its
     /// side. Before the loops' and wakes' checks, which see its offset.
+    /// Returns whether it wrote a row, which the frame shows (a re-declare
+    /// may change nothing else).
     #[cold]
     #[inline(never)]
-    pub(super) fn place_opened(&mut self, delta: &mut FrameDelta) {
+    pub(super) fn place_opened(&mut self, delta: &mut FrameDelta) -> bool {
         let (view, scale) = (self.viewport(), self.layout.scale);
         let Some(popups) = self.tree.popups_mut() else {
-            return;
+            return false;
         };
         popups.view.get_or_insert((view, scale));
         let len = popups.list.len();
+        let mut wrote = false;
         for i in 0..len {
             let Some(popup) = self.tree.popups_mut().map(|popups| &mut popups.list[i]) else {
-                return;
+                return wrote;
             };
             if !std::mem::take(&mut popup.fresh) || popup.life != Life::Open {
                 continue;
@@ -768,10 +811,12 @@ impl Phases {
                 .flatten();
             self.tree
                 .put(i, (anchor, rules), panel, last, (view, scale), delta);
+            wrote = true;
         }
         if let Some(popups) = self.tree.popups_mut() {
             popups.recount();
         }
+        wrote
     }
 
     /// The anchor pass, after Props: each open pop-up whose anchor rect,
@@ -787,6 +832,7 @@ impl Phases {
         let ignores_epoch = self.popup_planted(Planted::AnchorPassIgnoresEpoch);
         let drops = self.popup_planted(Planted::FullFrameDropsPlacement);
         let remeasures = self.popup_planted(Planted::PlaceRemeasures);
+        let fires = self.popup_planted(Planted::DismissFiredInFrame);
         let Some(popups) = self.tree.popups_mut() else {
             return false;
         };
@@ -848,6 +894,46 @@ impl Phases {
             popups.seen_epoch = epoch;
             popups.view = Some((view, scale));
         }
+        if fires && self.popups_owed() {
+            // The frame reads no clock: the paint clock's last sample.
+            let at = self.tree.paint.scratch.time.sample;
+            self.deliver_dismissals(at);
+        }
+        wrote
+    }
+
+    /// Each pop-up owed a dismissal is hidden by its placement row
+    /// (opacity 0) in the frame that owes it: gone from the picture a
+    /// frame before its dismissal unmounts it, and never drawn unplaced (a
+    /// pop-up whose anchor was gone at its opening). A FULL frame writes
+    /// the row again. Returns whether it wrote one. The row hides the
+    /// root's content, which hangs from it; the root's own records hang
+    /// from its origin row, so a root's body draws its panel as content,
+    /// never itself.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn hide_owed(&mut self, full: bool, delta: &mut FrameDelta) -> bool {
+        let skips = self.popup_planted(Planted::OwedStaysDrawn);
+        let len = self.tree.popups().map_or(0, |popups| popups.list.len());
+        let mut wrote = false;
+        for i in 0..len {
+            let Some(popup) = self.tree.popups().map(|popups| popups.list[i]) else {
+                break;
+            };
+            if skips || !matches!(popup.life, Life::Owed(_)) || (popup.hid && !full) {
+                continue;
+            }
+            let Some(root) = popup.root else {
+                continue;
+            };
+            let at = popup.placed.map_or(Point::ZERO, |placed| placed.at);
+            if self.tree.write_place_row(root, at, 0.0, delta) {
+                wrote = true;
+                if let Some(popups) = self.tree.popups_mut() {
+                    popups.list[i].hid = true;
+                }
+            }
+        }
         wrote
     }
 
@@ -868,7 +954,7 @@ impl Phases {
         }
     }
 
-    /// The dismissals found since the last dispatch, in open order:
+    /// The dismissals found since the last delivery, in open order:
     /// [`Event::Dismiss`] to each root ([`crate::input::Pass::Direct`]),
     /// then the root unmounts and its pop-up is latched. A focus its
     /// handler asked for is the caller's to take.

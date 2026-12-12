@@ -1,4 +1,4 @@
-//! The pop-up table (1.3 P2a): `Kids::portal`'s roots at build depth
+//! The pop-up table: `Kids::portal`'s roots at build depth
 //! owner + 1 in the overlay band, the sweep at an owner's Build's end, the
 //! tiers' root order, the placement in the opening frame and the anchor
 //! pass after Props, dismissals found inside a frame and delivered at the
@@ -36,8 +36,15 @@ struct Pop {
     aim: Aim,
     place: Place,
     panel: [f32; 2],
+    /// A sheet or an alert.
+    modal: bool,
     /// Its panel declares a pop-up of this tier beside itself (a submenu).
     sub: Option<Tier>,
+    /// Its declarer also declares, in the content it names, a pop-up of
+    /// this tier beside its panel.
+    inner: Option<Tier>,
+    /// A press on its panel unmounts its anchor node.
+    drops_anchor: bool,
     /// Its root's body tells the holder of a dismissal: the pop-up leaves
     /// the state.
     hears: bool,
@@ -64,7 +71,10 @@ impl Pop {
             aim: Aim::Anchor,
             place: Place::new(Side::Below),
             panel: [100.0, 60.0],
+            modal: false,
             sub: None,
+            inner: None,
+            drops_anchor: false,
             hears: true,
         }
     }
@@ -98,8 +108,9 @@ const ANCHOR: [f32; 2] = [40.0, 20.0];
 struct Root {
     st: Option<StateId<Ui>>,
     log: Log,
-    /// The holder it named last.
+    /// The holder and the anchor it named last.
     holder: Option<NodeId>,
+    anchor: Option<NodeId>,
 }
 
 impl Body for Root {
@@ -107,7 +118,7 @@ impl Body for Root {
         let st = self.st.expect("attached");
         let at = *rd.local(&rd.state(st).anchor);
         let log = Arc::clone(&self.log);
-        let mut holder = None;
+        let (mut holder, mut named) = (None, None);
         cx.children(|kids| {
             let props = PortProps {
                 at: at.unwrap_or_default(),
@@ -128,6 +139,7 @@ impl Body for Root {
                         .expect("the anchor"),
                 );
             }
+            named = anchor;
             let made = Arc::clone(&log);
             let props = HolderProps { anchor, st };
             holder = Some(
@@ -137,6 +149,7 @@ impl Body for Root {
             );
         });
         self.holder = holder;
+        self.anchor = named;
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -199,7 +212,7 @@ fn declare(
     let spec = PopupSpec {
         tier: pop.tier,
         hits: pop.hits,
-        modal: false,
+        modal: pop.modal,
         dismiss: pop.dismiss,
         anchor,
         place: pop.place,
@@ -220,12 +233,22 @@ fn declare(
                 size: pop.panel,
                 key,
                 sub: pop.sub,
+                drops: anchor.anchor_node().filter(|_| pop.drops_anchor),
                 st: Some(st),
                 tick,
             };
-            content
+            let panel = content
                 .child_with(1, leaf_spec(), panel, || Leaf::new("panel", &made))
                 .expect("the panel");
+            if let Some(tier) = pop.inner {
+                let inner = Pop {
+                    tier,
+                    place: Place::new(Side::Right),
+                    panel: [50.0, 50.0],
+                    ..Pop::new(key + 200)
+                };
+                declare(&mut content, log, (st, tick), inner, Anchor::node(panel));
+            }
         }
         Ok(None) => push(log, format!("latched {key}")),
         Err(error) => push(log, format!("refused {key} {error:?}")),
@@ -301,6 +324,8 @@ struct Panel {
     size: [f32; 2],
     key: u64,
     sub: Option<Tier>,
+    /// A press on it unmounts this node.
+    drops: Option<NodeId>,
     st: Option<StateId<Ui>>,
     /// The tick its declarer read: an unequal rebind at each tick.
     tick: u32,
@@ -312,14 +337,16 @@ impl Panel {
             size,
             key: 0,
             sub: None,
+            drops: None,
             st: None,
             tick: 0,
         }
     }
 }
 
-/// A sized node that logs its presses and hover; a panel reads the tick,
-/// and may declare a pop-up beside itself.
+/// A sized node that logs its presses, releases and hover; a panel reads
+/// the tick, may declare a pop-up beside itself, and may unmount a node
+/// when pressed.
 struct Leaf {
     name: &'static str,
     log: Log,
@@ -363,14 +390,19 @@ impl Body for Leaf {
         Size::new(width, height)
     }
 
-    fn event(&mut self, _cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         let what = match event {
             Event::Down { .. } => "down",
+            Event::Up { .. } => "up",
             Event::Enter => "enter",
             Event::Leave => "leave",
             _ => return Handled::No,
         };
         push(&self.log, format!("{} {what}", self.name));
+        let drops = cx.props::<Panel>().and_then(|panel| panel.drops);
+        if let (Event::Down { .. }, Some(node)) = (event, drops) {
+            cx.lease().unmount(node).expect("the anchor unmounts");
+        }
         Handled::Yes
     }
 }
@@ -566,6 +598,14 @@ impl Win {
         root.holder.expect("a holder")
     }
 
+    fn anchor(&self) -> NodeId {
+        let root = self
+            .phases
+            .body::<Root>(self.phases.root())
+            .expect("the root");
+        root.anchor.expect("an anchor")
+    }
+
     /// The root's panel.
     fn panel(&self, root: NodeId) -> NodeId {
         self.phases
@@ -575,15 +615,27 @@ impl Win {
             .expect("a panel")
     }
 
-    /// The translation written to `root`'s placement row in the last
-    /// frame's delta, if it was written.
-    fn row0(&self, root: NodeId) -> Option<[f32; 2]> {
+    /// `root`'s placement row as the last frame's delta wrote it, if it
+    /// did.
+    fn row0_local(&self, root: NodeId) -> Option<RowLocal> {
         let row = self.phases.nodes().node(root)?.rows().get(0)?;
         self.delta
             .rows()
             .iter()
             .find(|write| write.id == row)
-            .map(|write| write.row.affine[2])
+            .map(|write| write.row)
+    }
+
+    /// The translation written to `root`'s placement row in the last
+    /// frame's delta, if it was written.
+    fn row0(&self, root: NodeId) -> Option<[f32; 2]> {
+        self.row0_local(root).map(|row| row.affine[2])
+    }
+
+    /// The opacity written to `root`'s placement row in the last frame's
+    /// delta, if it was written.
+    fn row0_opacity(&self, root: NodeId) -> Option<f32> {
+        self.row0_local(root).map(|row| row.opacity)
     }
 
     fn placed(&self, root: NodeId) -> (Point, Side) {
@@ -602,6 +654,15 @@ impl Win {
 
 fn down(x: f32, y: f32) -> Input {
     Input::Down {
+        button: Button::Primary,
+        at: Point::new(x, y),
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn up(x: f32, y: f32) -> Input {
+    Input::Up {
         button: Button::Primary,
         at: Point::new(x, y),
         modifiers: Modifiers::NONE,
@@ -830,7 +891,8 @@ fn a_full_frame_writes_the_placement_rows() {
 }
 
 /// The sticky side holds while the anchor moves; a pop-up re-declared
-/// with other rules starts afresh, on the same root.
+/// with other rules starts afresh, on the same root, in a frame that is
+/// shown though nothing else changed.
 #[test]
 fn a_re_declared_side_starts_afresh() {
     let sides = |plant: bool| {
@@ -845,12 +907,13 @@ fn a_re_declared_side_starts_afresh() {
         win.set_anchor(Some([50.0, 250.0]));
         win.frame();
         sides.push(win.placed(root).1);
-        tall.place = Place::new(Side::Above);
-        win.set_pops(vec![tall]);
-        win.frame();
-        tall.place = Place::new(Side::Below);
-        win.set_pops(vec![tall]);
-        win.frame();
+        for side in [Side::Above, Side::Below] {
+            tall.place = Place::new(side);
+            win.set_pops(vec![tall]);
+            assert!(win.frame(), "a re-declare's row is shown");
+            let at = win.placed(root).0;
+            assert_eq!(win.row0(root), Some([at.x, at.y]), "in this frame");
+        }
         assert_eq!(win.only_root(), root, "the same root");
         sides.push(win.placed(root).1);
         sides
@@ -951,19 +1014,94 @@ fn a_tooltip_closes_when_its_anchor_moves() {
 }
 
 /// An anchor scrolled out of its port's clip is gone; partly in view, it
-/// holds.
+/// holds. The frame that finds it gone hides the pop-up by its placement
+/// row, and so does a FULL frame after; the dismissal waits for the
+/// dispatch.
 #[test]
 fn an_anchor_scrolled_out_of_view_is_gone() {
-    let mut win = Win::new(Some([50.0, 50.0]), vec![Pop::new(1)]);
+    let run = |plant: Option<Planted>| {
+        let mut win = Win::planted(Some([50.0, 50.0]), vec![Pop::new(1)], |phases| {
+            if let Some(mutant) = plant {
+                plant_if(phases, true, mutant);
+            }
+        });
+        let root = win.only_root();
+        win.take();
+        win.scroll(60.0);
+        win.frame();
+        assert_eq!(win.stats().open, 1, "partly in view");
+        win.scroll(20.0);
+        assert!(win.frame());
+        let in_frame = win.take();
+        let hidden = win.row0_opacity(root);
+        assert!(win.frame_with(true).shown);
+        let again = win.row0_opacity(root);
+        win.send(&[]);
+        (in_frame, hidden, again, win.take())
+    };
+    let heard = vec!["dismiss 1 AnchorGone".to_owned()];
+    assert_eq!(
+        run(None),
+        (Vec::new(), Some(0.0), Some(0.0), heard.clone()),
+        "hidden in the frame that found it, and in a FULL frame; heard at the dispatch"
+    );
+    #[cfg(feature = "mutants")]
+    {
+        // Delivered inside the frame: heard there, or a strict stop.
+        let fired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(Some(Planted::DismissFiredInFrame)).0
+        }));
+        assert!(
+            !matches!(fired, Ok(ref in_frame) if in_frame.is_empty()),
+            "planted: the reason did not wait for the dispatch"
+        );
+        let (_, hidden, again, _) = run(Some(Planted::OwedStaysDrawn));
+        assert_eq!((hidden, again), (None, None), "planted: drawn while owed");
+    }
+}
+
+/// A pop-up opened against an anchor already out of view is owed its
+/// dismissal at its opening placement, and its placement row hides it in
+/// that frame: it is never drawn unplaced.
+#[test]
+fn a_pop_up_opened_against_a_hidden_anchor_is_never_drawn() {
+    let run = |plant: bool| {
+        let mut win = Win::planted(Some([50.0, 50.0]), Vec::new(), |phases| {
+            plant_if(phases, plant, Planted::OwedStaysDrawn);
+        });
+        win.scroll(100.0);
+        win.frame();
+        win.set_pops(vec![Pop::new(1)]);
+        assert!(win.frame());
+        let root = win.only_root();
+        assert_eq!(win.stats().owed, 1, "owed at its opening");
+        assert_eq!(win.phases.popup_placed(root), None, "never placed");
+        win.row0_opacity(root)
+    };
+    assert_eq!(run(false), Some(0.0));
+    #[cfg(feature = "mutants")]
+    assert_eq!(run(true), None, "planted: drawn with no placement row");
+}
+
+/// A handler's unmount of an anchor dismisses its pop-up after that
+/// input, before the next: the release that follows the press does not
+/// reach the inert root's panel, which held the pointer.
+#[test]
+fn a_handlers_unmount_of_an_anchor_dismisses_before_the_next_input() {
+    let mut pop = Pop::new(1);
+    pop.drops_anchor = true;
+    let mut win = Win::new(Some([50.0, 50.0]), vec![pop]);
+    let root = win.only_root();
+    let at = win.placed(root).0;
     win.take();
-    win.scroll(60.0);
-    win.frame();
-    assert_eq!(win.stats().open, 1, "partly in view");
-    win.scroll(20.0);
-    win.frame();
-    assert_eq!(win.stats().owed, 1, "out of view");
-    win.send(&[]);
-    assert_eq!(win.take(), ["dismiss 1 AnchorGone"]);
+    let (x, y) = (at.x + 5.0, at.y + 5.0);
+    win.send(&[down(x, y), up(x, y)]);
+    assert_eq!(
+        win.take(),
+        ["panel enter", "panel down", "dismiss 1 AnchorGone"]
+    );
+    assert!(!win.phases.nodes().contains(root));
+    assert_eq!(win.stats().latched, 1);
 }
 
 /// The latch: an owner that does not hear its dismissal keeps naming the
@@ -1021,36 +1159,151 @@ fn an_owners_unmount_closes_its_pop_ups() {
 }
 
 /// One write that marks the owner and its pop-up's content builds the
-/// content once, after the owner, in that frame (strict writes on).
+/// content once, after the owner, in that frame (strict writes on): two
+/// Builds, the holder's and the panel's.
 #[test]
 fn the_content_builds_after_its_owner() {
-    let deferred = |plant: bool| {
+    let built = |plant: bool| {
         let mut win = Win::planted(Some([50.0, 50.0]), vec![Pop::new(1)], |phases| {
             plant_if(phases, plant, Planted::PortalBuildsFirst);
         });
         win.tick();
+        let before = win.phases.visits().lane(BUILD);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            win.frame_with(false).deferred
+            let deferred = win.frame_with(false).deferred;
+            (deferred, win.phases.visits().lane(BUILD) - before)
         }))
+        .ok()
     };
-    assert_eq!(deferred(false).ok(), Some(0));
+    assert_eq!(built(false), Some((0, 2)), "no deferral, each once");
     #[cfg(feature = "mutants")]
     assert!(
-        !matches!(deferred(true), Ok(0)),
+        !matches!(built(true), Some((0, _))),
         "planted: the content built first, and the owner's rebind deferred it"
     );
 }
 
-/// Past the window's room, a pop-up is refused and counted; a debug build
-/// stops.
+/// Past the window's room, a pop-up is refused and counted, and the
+/// others stay open; a debug build stops, a release build reports it to
+/// the declarer.
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "refused"))]
 fn past_the_room_a_pop_up_is_refused() {
-    let pops: Vec<Pop> = (0..=MAX_POPUPS as u64).map(Pop::new).collect();
-    let win = Win::new(Some([50.0, 50.0]), pops);
+    let pops: Vec<Pop> = (0..MAX_POPUPS as u64).map(Pop::new).collect();
+    let mut win = Win::new(Some([50.0, 50.0]), pops.clone());
+    assert_eq!(usize::from(win.stats().open), MAX_POPUPS);
+    win.take();
+    let mut more = pops;
+    more.push(Pop::new(MAX_POPUPS as u64));
+    win.set_pops(more);
+    let framed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| win.frame()));
+    assert_eq!(
+        framed.is_err(),
+        cfg!(debug_assertions),
+        "a debug build stops"
+    );
     assert_eq!(win.stats().refused, 1);
     assert_eq!(usize::from(win.stats().open), MAX_POPUPS);
-    assert_eq!(win.take(), [format!("refused {MAX_POPUPS} PopupsFull")]);
+    if !cfg!(debug_assertions) {
+        assert_eq!(win.take(), [format!("refused {MAX_POPUPS} PopupsFull")]);
+    }
+}
+
+/// A Build that names one key twice stops a debug build: the second
+/// reconcile would unmount what the first named.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "twice")]
+fn a_pop_up_named_twice_stops_a_debug_build() {
+    Win::new(Some([50.0, 50.0]), vec![Pop::new(1), Pop::new(1)]);
+}
+
+/// A pop-up declared inside another takes at least that one's tier: a
+/// float its notice's panel declares, and one its owner declares in the
+/// notice's content, both go above the notice, a float the owner declares
+/// beside it below.
+#[test]
+fn a_pop_up_inside_another_takes_its_tier() {
+    let mut sub = Pop::new(1);
+    sub.tier = Tier::Notice;
+    sub.sub = Some(Tier::Float);
+    let win = Win::new(Some([50.0, 50.0]), vec![sub, Pop::new(2)]);
+    assert_eq!(win.keys(), [2, 1, 101], "declared by the notice's panel");
+    let mut inner = Pop::new(1);
+    inner.tier = Tier::Notice;
+    inner.inner = Some(Tier::Float);
+    let win = Win::new(Some([50.0, 50.0]), vec![inner, Pop::new(2)]);
+    assert_eq!(win.keys(), [2, 1, 201], "declared in the notice's content");
+}
+
+/// A modal pop-up's root blocks the pointer and takes the keys; named
+/// again as not modal, it mounts a new root.
+#[test]
+fn a_modal_change_mounts_a_new_root() {
+    let mut sheet = Pop::new(1);
+    sheet.tier = Tier::Modal;
+    sheet.modal = true;
+    let mut win = Win::new(Some([50.0, 50.0]), vec![sheet]);
+    let root = win.only_root();
+    let flags = win.phases.nodes().node(root).expect("mounted").flags();
+    let modal = NodeFlags::MODAL | NodeFlags::KEYS | NodeFlags::POINTER;
+    assert!(flags.contains(modal));
+    sheet.modal = false;
+    win.set_pops(vec![sheet]);
+    win.frame();
+    let again = win.only_root();
+    assert_ne!(again, root, "a new root");
+    let flags = win.phases.nodes().node(again).expect("mounted").flags();
+    assert!(!flags.intersects(NodeFlags::MODAL | NodeFlags::KEYS));
+}
+
+/// A pop-up's root unmounted by hand leaves the table at once, open or
+/// owed, with no event, and its anchor is no longer one; its owner's next
+/// naming opens it again. An owner unmounted while its pop-up is owed
+/// takes the pop-up with it, unheard.
+#[test]
+fn a_root_unmounted_by_hand_leaves_the_table() {
+    let mut win = Win::new(Some([50.0, 50.0]), vec![Pop::new(1)]);
+    let root = win.only_root();
+    let anchor = win.anchor();
+    win.phases.lease().unmount(root).expect("unmounts");
+    assert_eq!(win.stats(), PopupStats::default());
+    let flags = win.phases.nodes().node(anchor).expect("mounted").flags();
+    assert!(!flags.contains(NodeFlags::POPUP_ANCHOR));
+    win.tick();
+    win.frame();
+    assert_ne!(win.only_root(), root, "opened again");
+    assert_eq!(win.stats().open, 1);
+
+    let mut owed = Pop::new(1);
+    owed.dismiss = Dismiss::RESIZE;
+    for by_owner in [false, true] {
+        let mut win = Win::new(Some([50.0, 50.0]), vec![owed]);
+        let root = win.only_root();
+        win.phases.set_viewport(1000, 790, 1.0);
+        assert_eq!(win.stats().owed, 1);
+        win.take();
+        let node = if by_owner { win.holder() } else { root };
+        win.phases.lease().unmount(node).expect("unmounts");
+        assert_eq!(win.stats(), PopupStats::default(), "gone, owed");
+        win.send(&[]);
+        assert!(win.take().is_empty(), "unheard");
+    }
+}
+
+/// A new viewport places an open pop-up again without `RESIZE`: an
+/// anchor near the window's new right edge shifts its panel inside.
+#[test]
+fn a_new_viewport_places_the_panel_again() {
+    let mut win = Win::new(Some([350.0, 50.0]), vec![Pop::new(1)]);
+    let root = win.only_root();
+    let [x, ..] = anchor_rect([350.0, 50.0]);
+    assert_eq!(win.placed(root).0.x, x);
+    win.phases.set_viewport(500, 800, 1.0);
+    assert!(win.frame());
+    let at = win.placed(root).0;
+    assert_eq!(at.x, 400.0, "shifted inside the window");
+    assert_eq!(win.row0(root), Some([at.x, at.y]), "in this frame");
+    assert_eq!(win.stats().open, 1);
 }
 
 /// `PortalNotSwept`: a pop-up its owner stopped naming stays open.

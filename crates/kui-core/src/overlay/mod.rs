@@ -17,8 +17,9 @@
 //! ([`Reason`]): its anchor gone, moved (for a pop-up with
 //! [`Dismiss::ANCHOR_MOVE`]) or a new viewport (with [`Dismiss::RESIZE`]).
 //! Found inside a frame, the root turns inert at once
-//! ([`crate::node::NodeFlags::INERT`]: hit tests skip it) and the window
-//! asks for a dispatch ([`crate::phase::Phases::wants_frame`]), where
+//! ([`crate::node::NodeFlags::INERT`]: hit tests skip it), its placement
+//! row hides it in that frame, and the window asks for a dispatch
+//! ([`crate::phase::Phases::wants_frame`]), where
 //! [`crate::input::Event::Dismiss`] goes to the root ([`crate::input::Pass::Direct`])
 //! and the root unmounts. The owner's state stays the one source of truth:
 //! the root's body hands the reason on to the owner, whose next Build
@@ -36,14 +37,16 @@ use crate::node::NodeId;
 
 pub use place::{Place, Side, place};
 
-/// The most pop-ups a window holds at once; one more is refused
+/// The most pop-ups a window holds at once, latched ones included (closed
+/// while their owners still name them); one more is refused
 /// ([`crate::node::NodeError::PopupsFull`]).
 pub const MAX_POPUPS: usize = 16;
 
 /// A pop-up's band in the stack, bottom to top.
 ///
-/// A pop-up declared inside another takes the higher of its own tier and that one's, so a submenu
-/// sits above its menu and a list opened in a sheet above the sheet.
+/// A pop-up declared inside another takes the higher of its own tier and
+/// that one's, so a submenu sits above its menu and a list opened in a
+/// sheet above the sheet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Tier {
@@ -136,9 +139,11 @@ impl Anchor {
     }
 }
 
-/// The rules a pop-up closes by on its own, as a set. The core acts on
-/// [`Self::ANCHOR_MOVE`] and [`Self::RESIZE`] today; an anchor that goes
-/// closes every pop-up, whatever its set.
+/// The rules a pop-up closes by on its own, as a set.
+///
+/// The core acts on [`Self::ANCHOR_MOVE`] and [`Self::RESIZE`]; the input
+/// rules are not acted on yet. An anchor that goes closes every pop-up,
+/// whatever its set.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Dismiss(u16);
 
@@ -204,7 +209,9 @@ pub enum Reason {
 
 /// What a pop-up is ([`crate::phase::Kids::portal`]): its tier, how it
 /// takes hits, whether it is modal, what closes it, and where it goes.
+/// Made by [`Self::new`], its fields set after.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct PopupSpec {
     /// Its tier, raised to the tier of the pop-up it is declared in.
     pub tier: Tier,
@@ -243,6 +250,7 @@ impl PopupSpec {
 /// from), and where the anchor's middle lies along the panel's cross axis,
 /// so an arrow keeps pointing at the anchor after the panel shifted.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Placed {
     /// The panel's top-left corner in the window, in points, on the
     /// device grid.
@@ -259,6 +267,7 @@ pub struct Placed {
 
 /// The window's pop-ups, counted ([`crate::phase::Phases::popups`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct PopupStats {
     /// Open: mounted and not dismissed.
     pub open: u8,
@@ -268,8 +277,10 @@ pub struct PopupStats {
     /// Dismissed and gone, kept closed while their owners still name them.
     pub latched: u8,
     /// Every time an owner's Build named a dismissed pop-up, which stayed
-    /// closed (the latch): a test's check that an owner heard its
-    /// dismissal, which returns it to steady state.
+    /// closed (the latch), since the window began: the namings in the
+    /// frame that dismissed it, before its owner could hear, are counted
+    /// too. A test's check that an owner heard its dismissal: the count
+    /// stops growing.
     pub latched_names: u32,
     /// New pop-ups refused because the window held
     /// [`MAX_POPUPS`] ([`crate::node::NodeError::PopupsFull`]).
