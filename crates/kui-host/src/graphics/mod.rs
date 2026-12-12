@@ -9,6 +9,8 @@ mod gpu_wait;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod metal_layer;
+#[doc(hidden)]
+pub mod prewarm;
 pub mod surface;
 
 /// The lock every kui-host test that opens a Metal device holds for its
