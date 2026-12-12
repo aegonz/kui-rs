@@ -132,6 +132,8 @@ struct Saver {
 
 #[derive(Default)]
 struct State {
+    /// The stores that save. An open adds its own and drops those of
+    /// stores that are gone ([`enlist`]); each pass drops those too.
     jobs: Vec<Weak<dyn Job>>,
     /// Stores whose last handle dropped with a change unsaved, kept alive
     /// until they close.
@@ -247,8 +249,19 @@ pub(crate) fn register(job: Weak<dyn Job>) -> std::io::Result<()> {
         Some(saver) => saver,
         None => start()?,
     };
-    lock(&saver.state).jobs.push(job);
+    enlist(&mut lock(&saver.state).jobs, job);
     Ok(())
+}
+
+/// Adds `job` to the save thread's list, first dropping the entries of
+/// stores that are gone. A pass drops them too, but the thread runs none
+/// while every store is clean: without this, each store that opens and
+/// closes clean would leave its entry, and its memory (which the entry
+/// keeps), until the next save, and the list would grow with the opens.
+/// Live entries keep their order.
+pub(crate) fn enlist(jobs: &mut Vec<Weak<dyn Job>>, job: Weak<dyn Job>) {
+    jobs.retain(|job| job.strong_count() > 0);
+    jobs.push(job);
 }
 
 fn start() -> std::io::Result<&'static Saver> {

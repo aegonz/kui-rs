@@ -24,7 +24,9 @@
 //! - `persist/load_64k`: an open of a 64 KB file on the calling thread:
 //!   read, parse and deserialize, the serialization of the loaded value an
 //!   open keeps (a later save that writes the same bytes is skipped), the
-//!   open's folder and lock checks, and the clean store's close. Bar: 3 ms.
+//!   open's folder and lock checks, and the clean store's close (its
+//!   memory, kept by its entry on the save thread's list, is freed by the
+//!   next open). Bar: 3 ms.
 //!
 //! The set rows, the lock hold and the load print one `[alloc-totals]`
 //! record each over a fixed sample after a warm-up, counted on the calling
@@ -48,9 +50,7 @@ use serde::{Deserialize, Serialize};
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
 
-/// Calls before an allocation sample. For the load, enough opens that the
-/// save thread's list of stores (one entry per open, dropped only by a
-/// pass) has grown past what the sample adds.
+/// Calls before an allocation sample.
 const WARMUP: u64 = 256;
 /// Calls in the set rows' allocation samples.
 const SAMPLE: u64 = 4_096;
@@ -456,8 +456,8 @@ impl Load {
         let load = Self { folder };
         assert_eq!(load.open(), COLUMNS as usize);
         // A pass the flush's wake may still owe runs now, not in the
-        // sample: a pass shortens the save thread's list of stores, which
-        // would change where the sample's opens grow it.
+        // sample: each open frees the store the one before it left on the
+        // save thread's list, and a pass would free it on the thread.
         std::thread::sleep(Duration::from_millis(200));
         load
     }
