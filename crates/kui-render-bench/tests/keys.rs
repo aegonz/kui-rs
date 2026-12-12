@@ -4,9 +4,10 @@
 //! a frame, layers at most 200 offsets in any frame on the 1,000- and the
 //! 10,000-key board alike, and layers no group whole; a hover tick carries
 //! and keeps the key groups too; a frame drawn in its damaged rects builds
-//! no draw lists and writes no order bytes (F-771); and a board's
-//! frames allocate nothing past the first lap of the pointer's path
-//! (F-813). Needs the Metal adapter; never skipped.
+//! no draw lists and writes no order bytes, and the store splices a key's
+//! changed run count into its painter list without a walk (F-771); and a
+//! board's frames allocate nothing past the first lap of the pointer's
+//! path (F-813). Needs the Metal adapter; never skipped.
 
 use kui_render::{DeviceOptions, DeviceShared};
 use kui_render_bench::acceptance::{Pacing, SceneRun};
@@ -48,6 +49,12 @@ fn a_press_layers_under_200_offsets_a_frame_on_either_board_with_no_fallback() {
             "{}",
             report.line()
         );
+        // A fade's run starts and ends, and a press's runs moving to
+        // another row, splice the painter list: it is never walked
+        // (F-771).
+        assert_eq!((report.sorts, report.rebuilds), (0, 0), "{}", report.line());
+        #[cfg(feature = "metrics")]
+        assert!(report.splices > 0, "{}", report.line());
         // F-764 A2's target: at most 100 groups layered a frame, of the
         // board's one a key and a few more (on average over the frames).
         assert!(

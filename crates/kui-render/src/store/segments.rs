@@ -139,6 +139,10 @@ pub(crate) struct Segment {
     pub(crate) kinds: u8,
     /// The segment's first entry in the store's painter list.
     pub(crate) painter: u32,
+    /// Its entries in the painter list as the last refresh left them: with
+    /// [`Self::painter`], its old range when a write changed its run count
+    /// since (F-771).
+    pub(crate) painter_len: u32,
     /// Its place in the store's sorted order as the last sort left it, or
     /// [`UNSORTED`] once it is removed, moved or placed anew: then that
     /// entry no longer stands for it until the next sort, even if it moves

@@ -1311,3 +1311,426 @@ fn a_full_delta_skips_its_rekeys() {
     assert_eq!((stats.rekeys, stats.rekey_fallbacks), (0, 0));
     assert_eq!(store.table.rows()[1].key, 5);
 }
+
+/// Segment `index` at `key` in `layer`, of `runs` one-record runs that
+/// cycle through a plain quad on row 0, an inset shadow (drawn full) on
+/// row 1 and a line on row 0, so each is its own run; every box `x`
+/// units to the right.
+fn write_shaped(delta: &mut FrameDelta, index: u32, layer: Layer, key: u64, runs: u32, x: f32) {
+    let paint = Paint::Literal(Color::rgb(1, 2, 3));
+    let (row0, row1) = (RowIndex::ZERO, RowIndex::new(1).expect("small row"));
+    let rect = [x, 0.0, x + 4.0, 4.0];
+    let mut segment = delta.begin_segment(SegmentHeader {
+        id: SegmentId::new(index, 0).expect("small id"),
+        layer,
+        root_row: RowIndex::ZERO,
+        order_key: key,
+        clip_group: 0,
+    });
+    for at in 0..runs {
+        match at % 3 {
+            0 => segment.push(&[QuadRec::new(rect, paint, row0)]),
+            1 => segment.push(&[QuadRec::inset_shadow(
+                rect,
+                paint,
+                [1.0, 1.0],
+                1.0,
+                0.0,
+                row1,
+            )]),
+            _ => segment.push(&[LineRec::new([x, 0.0], [x + 4.0, 4.0], 1.0, paint, row0)]),
+        }
+    }
+    segment.finish();
+}
+
+/// The painter list, every live segment's first entry and entry count, and
+/// the entries drawn full, as `store` holds them.
+fn painter_state(store: &Store) -> (Vec<PRun>, Vec<(u32, u32, u32)>, u32) {
+    let segments = store
+        .order
+        .iter()
+        .map(|&(_, _, index)| {
+            let segment = store.table.rows()[index as usize];
+            (index, segment.painter, segment.painter_len)
+        })
+        .collect();
+    (store.painter.clone(), segments, store.full_entries)
+}
+
+/// The refresh's list equals a walk of it: the state is read, the list
+/// walked again, and the two compared.
+fn equals_a_walk(store: &mut Store, what: &str) {
+    let spliced = painter_state(store);
+    let rebuilds = store.stats().rebuilds;
+    store.painter_dirty = true;
+    store.refresh();
+    assert_eq!(store.stats().rebuilds, rebuilds + 1, "anchor: walked");
+    assert_eq!(
+        painter_state(store),
+        spliced,
+        "{what}: the list against a walk"
+    );
+}
+
+/// Seven segments of 2 to 5 runs at keys 0, 10, .., 60, refreshed, in a
+/// run table of `runs`.
+fn seven_shaped(runs: u32) -> Store {
+    let mut store = Store::new(StoreConfig {
+        runs,
+        ..config(1024, u64::MAX)
+    });
+    let mut delta = FrameDelta::new();
+    for index in 0..7 {
+        write_shaped(
+            &mut delta,
+            index,
+            Layer::Base,
+            10 * u64::from(index),
+            2 + index % 4,
+            0.0,
+        );
+    }
+    apply(&mut store, &delta, idle(0));
+    store.refresh();
+    store.layered();
+    assert!(
+        store.full_entries > 0,
+        "anchor: some entries are drawn full"
+    );
+    store
+}
+
+/// A write that changes segments' run counts splices their entries in
+/// place of a walk (F-771): the entries between them move, the rest keep
+/// theirs, and the list, each segment's first entry and the entries drawn
+/// full equal a walk. Counts that grow, shrink, cancel out, fall to none
+/// and come back, at the list's first and last segment.
+#[test]
+fn a_count_change_splices_the_list_and_equals_a_walk() {
+    let mut store = seven_shaped(256);
+    let frames: [&[(u32, u32)]; 6] = [
+        &[(1, 5)],
+        &[(2, 1), (5, 6)],
+        &[(0, 6), (6, 1)],
+        &[(3, 0)],
+        &[(3, 4), (4, 3)],
+        &[(6, 7), (0, 1), (2, 3)],
+    ];
+    for (frame, writes) in frames.iter().enumerate() {
+        let mut delta = FrameDelta::new();
+        for &(index, runs) in *writes {
+            write_shaped(
+                &mut delta,
+                index,
+                Layer::Base,
+                10 * u64::from(index),
+                runs,
+                0.0,
+            );
+        }
+        let rebuilds = store.stats().rebuilds;
+        apply(&mut store, &delta, idle(frame as u64 + 1));
+        let changes = store.refresh();
+        assert!(
+            changes.structure && changes.addresses,
+            "frame {frame}: {changes:?}"
+        );
+        assert_eq!(store.stats().rebuilds, rebuilds, "frame {frame}: no walk");
+        let windows: Vec<u32> = store
+            .windows()
+            .expect("spliced")
+            .iter()
+            .map(|w| w.seg)
+            .collect();
+        let mut noted: Vec<u32> = writes.iter().map(|&(index, _)| index).collect();
+        noted.sort_unstable();
+        assert_eq!(
+            windows, noted,
+            "frame {frame}: one window a segment, in painter's order"
+        );
+        store.layered();
+        equals_a_walk(&mut store, &format!("frame {frame}"));
+    }
+}
+
+/// One render of several deltas: a segment's count that changes and comes
+/// back (3, 4, 3) still names new run slots; a segment written twice is
+/// one window; a count change then a later segment's address change (a
+/// record count, same runs) reads the later one at its moved place; and a
+/// window noted before a delta that sorts is dropped, the list walked.
+#[test]
+fn several_deltas_before_a_refresh_splice_once() {
+    let mut store = seven_shaped(256);
+    let render = |store: &mut Store, deltas: &[&dyn Fn(&mut FrameDelta)], frame: u64| {
+        for write in deltas {
+            let mut delta = FrameDelta::new();
+            write(&mut delta);
+            apply(store, &delta, idle(frame));
+        }
+        store.refresh()
+    };
+    // 3, 4, 3 on segment 1 (it holds 3 runs).
+    let rebuilds = store.stats().rebuilds;
+    let changes = render(
+        &mut store,
+        &[
+            &|delta: &mut FrameDelta| write_shaped(delta, 1, Layer::Base, 10, 4, 0.0),
+            &|delta: &mut FrameDelta| write_shaped(delta, 1, Layer::Base, 10, 3, 0.0),
+        ],
+        1,
+    );
+    assert!(changes.structure && changes.addresses, "{changes:?}");
+    let window = store.windows().expect("spliced")[0];
+    assert_eq!((window.seg, window.old_len, window.new_len), (1, 3, 3));
+    assert_eq!(store.stats().rebuilds, rebuilds);
+    equals_a_walk(&mut store, "a count changed and back");
+    // A count change in segment 1, then segment 4's first run of two
+    // records: its address changes, its runs stay.
+    let changes = render(
+        &mut store,
+        &[
+            &|delta: &mut FrameDelta| write_shaped(delta, 1, Layer::Base, 10, 5, 0.0),
+            &|delta: &mut FrameDelta| {
+                let mut segment = delta.begin_segment(SegmentHeader {
+                    id: id(4),
+                    layer: Layer::Base,
+                    root_row: RowIndex::ZERO,
+                    order_key: 40,
+                    clip_group: 0,
+                });
+                let quad = QuadRec::new([0.0, 0.0, 4.0, 4.0], Paint::slot(1), RowIndex::ZERO);
+                let inset = QuadRec::inset_shadow(
+                    [0.0, 0.0, 4.0, 4.0],
+                    Paint::slot(1),
+                    [1.0, 1.0],
+                    1.0,
+                    0.0,
+                    RowIndex::new(1).expect("small row"),
+                );
+                segment.push(&[quad, quad]);
+                segment.push(&[inset]);
+                segment.finish();
+            },
+        ],
+        2,
+    );
+    assert!(changes.structure && changes.addresses, "{changes:?}");
+    let at = store.table.rows()[4].painter as usize;
+    assert_eq!(
+        store.painter[at].count, 2,
+        "segment 4's first entry, at its moved place"
+    );
+    equals_a_walk(&mut store, "a count change, then a later address change");
+    // A count change, then a delta that moves a segment in order.
+    let (rebuilds, sorts) = (store.stats().rebuilds, store.stats().sorts);
+    render(
+        &mut store,
+        &[
+            &|delta: &mut FrameDelta| write_shaped(delta, 2, Layer::Base, 20, 1, 0.0),
+            &|delta: &mut FrameDelta| delta.set_order_key(id(5), 5),
+        ],
+        3,
+    );
+    assert_eq!(store.windows(), None, "a sort walks the list");
+    assert_eq!(
+        (store.stats().rebuilds, store.stats().sorts),
+        (rebuilds + 1, sorts + 1)
+    );
+    equals_a_walk(&mut store, "a window, then a sort");
+}
+
+/// A reshape (same runs, new boxes) after a splice in the same render
+/// hands the layering its segment's moved range, not the one it had when
+/// written.
+#[test]
+fn a_reshape_after_a_splice_reads_its_moved_range() {
+    let mut store = seven_shaped(256);
+    let mut delta = FrameDelta::new();
+    write_shaped(&mut delta, 1, Layer::Base, 10, 6, 0.0);
+    apply(&mut store, &delta, idle(1));
+    delta.reset();
+    write_shaped(&mut delta, 5, Layer::Base, 50, 3, 8.0);
+    apply(&mut store, &delta, idle(1));
+    store.refresh();
+    let segment = store.table.rows()[5];
+    let input = store.layering_input();
+    assert_eq!(
+        input.reshaped,
+        Some(&[(segment.painter, segment.painter + 3)][..]),
+        "segment 5's range after segment 1 grew by 3"
+    );
+    assert_eq!(segment.painter, 2 + 6 + 4 + 5 + 2, "anchor: moved by 3");
+}
+
+/// A run-table compaction renumbers every run: the refresh walks the list
+/// whatever it noted, from a retained segment's write or an overlay-band
+/// segment's, and equals a walk before and after. An overlay count change
+/// without one leaves the retained list as it was.
+#[test]
+fn a_compaction_walks_the_list() {
+    // 64 runs: the seven segments' 23, then writes until the table fills.
+    let mut store = seven_shaped(64);
+    let mut frame = 0u64;
+    for band in [false, true] {
+        let mut compacted = false;
+        for at in 0..60u32 {
+            frame += 1;
+            let mut delta = FrameDelta::new();
+            if band {
+                write_shaped(&mut delta, 9, Layer::Overlay, 5, 1 + at % 5, 0.0);
+            } else {
+                let index = at % 7;
+                let key = 10 * u64::from(index);
+                write_shaped(&mut delta, index, Layer::Base, key, 1 + at % 6, 0.0);
+            }
+            let (compactions, rebuilds) = (store.stats().compactions, store.stats().rebuilds);
+            apply(&mut store, &delta, idle(frame));
+            let changes = store.refresh();
+            let what = format!("band {band}, write {at}");
+            if store.stats().compactions > compactions {
+                compacted = true;
+                assert_eq!(store.windows(), None, "{what}: a compaction walks the list");
+                assert_eq!(store.stats().rebuilds, rebuilds + 1, "{what}");
+                assert!(changes.structure, "{what}");
+            } else if band && at > 0 {
+                assert_eq!(
+                    (changes.structure, store.stats().rebuilds),
+                    (false, rebuilds),
+                    "{what}: an overlay count change leaves the retained list"
+                );
+            }
+            store.layered();
+            equals_a_walk(&mut store, &what);
+            if compacted {
+                break;
+            }
+        }
+        assert!(
+            compacted,
+            "anchor: band {band}: a compaction within 60 writes"
+        );
+    }
+}
+
+/// Random count changes, reshapes and moves in order over twelve segments,
+/// one to three deltas a render: after every refresh the list equals a
+/// walk, and most renders splice.
+#[test]
+fn random_count_changes_splice_and_equal_a_walk() {
+    let mut store = Store::new(StoreConfig {
+        runs: 4096,
+        ..config(1 << 14, u64::MAX)
+    });
+    let mut delta = FrameDelta::new();
+    for index in 0..12 {
+        write_shaped(
+            &mut delta,
+            index,
+            Layer::Base,
+            10 * u64::from(index),
+            3,
+            0.0,
+        );
+    }
+    apply(&mut store, &delta, idle(0));
+    store.refresh();
+    let mut seed = 0x9e37_79b9_u32;
+    let mut next = |below: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % below
+    };
+    let mut keys: Vec<u64> = (0..12).map(|index| 10 * index).collect();
+    let mut spliced = 0;
+    const RENDERS: u32 = 400;
+    for frame in 1..=RENDERS {
+        for _ in 0..=next(3) {
+            let mut delta = FrameDelta::new();
+            let mut used = 0u32;
+            for _ in 0..=next(3) {
+                let index = next(12);
+                if used & 1 << index != 0 {
+                    continue;
+                }
+                used |= 1 << index;
+                if next(10) == 0 {
+                    keys[index as usize] = u64::from(next(130));
+                    delta.set_order_key(id(index), keys[index as usize]);
+                } else {
+                    let x = if next(4) == 0 { 8.0 } else { 0.0 };
+                    write_shaped(
+                        &mut delta,
+                        index,
+                        Layer::Base,
+                        keys[index as usize],
+                        next(7),
+                        x,
+                    );
+                }
+            }
+            apply(&mut store, &delta, idle(u64::from(frame)));
+        }
+        store.refresh();
+        spliced += u32::from(store.windows().is_some_and(|windows| !windows.is_empty()));
+        store.layered();
+        equals_a_walk(&mut store, &format!("render {frame}"));
+    }
+    assert!(
+        spliced >= RENDERS / 2,
+        "anchor: {spliced} of {RENDERS} renders spliced"
+    );
+}
+
+/// A kept run moved to another row (a press) is a window of its own
+/// length: its entries keep their places, nothing after it moves, and its
+/// addresses are read only as the write asks.
+#[test]
+fn a_row_change_is_a_window_of_its_own_length() {
+    let mut store = seven_shaped(256);
+    let before = painter_state(&store);
+    let mut delta = FrameDelta::new();
+    // Segment 2's runs: a quad on row 0, a shadow on row 1, a line on row
+    // 0, a quad on row 0; written with every run on row 1 but the shadow
+    // on row 0.
+    let paint = Paint::Literal(Color::rgb(1, 2, 3));
+    let (row0, row1) = (RowIndex::ZERO, RowIndex::new(1).expect("small row"));
+    let rect = [0.0, 0.0, 4.0, 4.0];
+    let mut segment = delta.begin_segment(SegmentHeader {
+        id: id(2),
+        layer: Layer::Base,
+        root_row: RowIndex::ZERO,
+        order_key: 20,
+        clip_group: 0,
+    });
+    segment.push(&[QuadRec::new(rect, paint, row1)]);
+    segment.push(&[QuadRec::inset_shadow(
+        rect,
+        paint,
+        [1.0, 1.0],
+        1.0,
+        0.0,
+        row0,
+    )]);
+    segment.push(&[LineRec::new([0.0, 0.0], [4.0, 4.0], 1.0, paint, row1)]);
+    segment.push(&[QuadRec::new(rect, paint, row0)]);
+    segment.finish();
+    apply(&mut store, &delta, idle(1));
+    let changes = store.refresh();
+    assert!(changes.structure && !changes.addresses, "{changes:?}");
+    let at = store.table.rows()[2].painter;
+    assert_eq!(
+        store.windows(),
+        Some(
+            &[Window {
+                seg: 2,
+                old_start: at,
+                old_len: 4,
+                new_start: at,
+                new_len: 4,
+            }][..]
+        )
+    );
+    assert_eq!(painter_state(&store), before, "the list is as it was");
+}
