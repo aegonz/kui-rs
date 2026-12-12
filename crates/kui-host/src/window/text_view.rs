@@ -81,7 +81,9 @@
 //! composition: the view discards the marked text, sends an empty
 //! composition (discarding calls nothing back), and drops the key's
 //! key-up. With no composition it goes to winit, which reports the key,
-//! unless it is a repeat of a press the composition took. Sent with no
+//! unless it is a repeat of a press the composition took. It goes with a
+//! cancel note ([`KeyNote::cancel`]), so the translator reports it as
+//! Escape: AppKit, not the key's character, decides what the cancel is. Sent with no
 //! key-down current (by a menu item or an accessibility action), it does
 //! nothing: winit's own handler reads a key code.
 //!
@@ -958,7 +960,13 @@ define_class!(
                         // whose text winit cannot read goes to its
                         // `keyDown:` as a copy, which winit reports as the
                         // same key (its IME is off).
-                        match readable_key(&key) {
+                        // The cancel note goes with a key winit reads; an
+                        // unreadable one leaves none for the next key.
+                        let readable = readable_key(&key);
+                        if !matches!(readable, Readable::Unreadable) {
+                            self.ivars().notes.push(KeyNote::cancel(u32::from(key.keyCode())));
+                        }
+                        match readable {
                             Readable::Itself => forward!(self, cancelOperation: sender),
                             Readable::Copy(copy) => forward!(self, keyDown: &*copy),
                             Readable::Unreadable => {}

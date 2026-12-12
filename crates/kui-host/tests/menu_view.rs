@@ -158,7 +158,7 @@ mod mac {
     use kui_host::app::menu_fire::{self, Fire};
     use kui_host::app::menu_titles::MenuTitles;
     use kui_host::app::quit::QuitRequests;
-    use kui_host::input::{KeyNotes, KeyTime, TextFrom, TextInputEvent};
+    use kui_host::input::{KeyNote, KeyNotes, KeyTime, TextFrom, TextInputEvent};
     use kui_host::window::text_view::{TextHost, TextView, TextViewRef, menu_searches};
     use kui_types::{
         CheckedBar, Command, CommandId, ImeMode, ImeSnapshot, ImeSnapshotLocal, Item, Menu,
@@ -717,6 +717,8 @@ mod mac {
         bar: Option<MenuBar>,
         /// AppKit's own item's receiver.
         system: Retained<System>,
+        /// The notes the view leaves for the translator.
+        notes: KeyNotes,
     }
 
     impl Fixture {
@@ -1074,15 +1076,17 @@ mod mac {
         // SAFETY: NSView's initializer on a fresh allocation.
         let root: Retained<Root> = unsafe { msg_send![Root::alloc(mtm), init] };
         let (slot, tx) = ime_slot(ImeSnapshot::NONE);
+        let notes = KeyNotes::new();
         let mut t = Fixture {
             main: app.mainMenu().expect("the bar is the main menu"),
-            view: TextView::install_headless(&root, KeyNotes::new(), Box::new(Host), slot)
+            view: TextView::install_headless(&root, notes.clone(), Box::new(Host), slot)
                 .expect("on the main thread"),
             tx,
             keys: Keys::find(),
             bar: Some(bar),
             // SAFETY: NSObject's initializer on a fresh allocation.
             system: unsafe { msg_send![System::alloc(mtm), init] },
+            notes,
         };
         // Arm, Remove, Keep, the six Edit items, Minimize and Close.
         assert_eq!(aim(&t.main, &t.view), 11, "the items the view answers");
@@ -2154,7 +2158,8 @@ mod mac {
     /// flags, repeat, time and window number. Cmd-period's goes to winit's
     /// `keyDown:` as a copy too (winit's `cancelOperation:` reads the
     /// current event, which the view cannot replace); one whose strings
-    /// read goes to its `cancelOperation:`. A key whose strings read
+    /// read goes to its `cancelOperation:`. Either way it leaves the
+    /// translator a cancel note for its key, so it is reported as Escape. A key whose strings read
     /// reaches winit uncopied. The current event is left an
     /// application-defined one, so no later check reads a key-down.
     fn a_key_winit_cannot_read_reaches_it_lossy(t: &mut Fixture) {
@@ -2221,6 +2226,12 @@ mod mac {
             let got = winit_read_since(start);
             assert_eq!(got.len(), 1, "{sel}: forwarded once: {got:?}");
             assert_eq!(got[0].sel, sel);
+            assert_eq!(
+                t.notes.take(|code| code == u32::from(ESCAPE)),
+                Some(KeyNote::cancel(u32::from(ESCAPE))),
+                "{sel}: the cancel note"
+            );
+            assert!(t.notes.is_empty(), "{sel}: one note");
             assert_eq!(got[0].strings, Some([read.to_owned(), read.to_owned()]));
             assert_eq!(got[0].fields, fields_of(&key), "{sel}");
         }
