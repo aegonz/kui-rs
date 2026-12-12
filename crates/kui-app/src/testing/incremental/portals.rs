@@ -62,8 +62,9 @@ pub const PKEYS: u8 = 4;
 const INNER: u64 = 64;
 /// The key of a pane's own pop-up, in the pane's key space.
 const SUB: u64 = 0;
-/// The exits drawn, in milliseconds.
-pub const EXITS: [u16; 3] = [5, 12, 20];
+/// The exits drawn, in milliseconds: none (a pop-up closes at once), or
+/// one that ends one, two or three frames after its first.
+pub const EXITS: [u16; 4] = [0, 5, 12, 20];
 /// The panes' sizes: even, so whole device pixels at every scale drawn.
 const SIZES: [[f32; 2]; 4] = [[24.0, 16.0], [40.0, 64.0], [120.0, 40.0], [200.0, 120.0]];
 /// Owners mounted at most.
@@ -160,6 +161,17 @@ impl Edit {
     /// Whether it may mount a pop-up.
     const fn mounts(&self) -> bool {
         !matches!(self, Self::Close(_))
+    }
+
+    /// The key of the entry it changes.
+    const fn pkey(&self) -> u8 {
+        match *self {
+            Self::Open(decl) => decl.pkey,
+            Self::Close(pkey)
+            | Self::Respec(pkey, _)
+            | Self::Inner(pkey, _)
+            | Self::Sub(pkey, _) => pkey,
+        }
     }
 }
 
@@ -693,6 +705,9 @@ pub struct Cover {
     pub beside_exit: u64,
     /// Fresh checks whose pop-up roots compared as sets.
     pub sets_compared: u64,
+    /// Kept pop-ups mounted anew for their host: its tier changed, and it
+    /// mounted again after them at their tier.
+    pub hosted_remounts: [u64; 2],
 }
 
 /// The model's pop-up table, beside the [`Reference`]'s nodes.
@@ -725,8 +740,6 @@ pub(super) struct Pops {
     ran: BTreeSet<(Key, u8)>,
     /// A row written or removed this frame.
     wrote: bool,
-    /// The frame placed a pop-up again: it may present or not.
-    may: bool,
     /// Rows the settle after the present removed: the next frame shows it.
     removing: bool,
     /// The settle after the present runs.
@@ -766,7 +779,7 @@ fn shown(steps: u64, exit: u16) -> u8 {
 }
 
 impl Pops {
-    /// Whether the table never held a pop-up or a list.
+    /// Whether the table holds no pop-up, no list and no unmount to settle.
     fn idle(&self) -> bool {
         self.list.is_empty() && self.decls.is_empty() && self.gone.is_empty()
     }
@@ -831,11 +844,6 @@ impl Pops {
             self.cover.fresh_open += 1;
             self.cover.sets_compared += u64::from(sets);
         }
-    }
-
-    /// Whether the frame may present for the anchor pass.
-    pub(super) const fn may(&self) -> bool {
-        self.may
     }
 
     /// The window asks for a frame.
@@ -1121,6 +1129,8 @@ impl Pops {
         {
             self.list.remove(i);
             self.cover.remounts += 1;
+            self.cover.hosted_remounts[0] += u64::from(e.pop.tier == pop.tier && e.tier != raised);
+            self.cover.hosted_remounts[1] += u64::from(under);
             self.unmount_root(root);
             return self.mount((owner, host), key, (pop, props), depth);
         }
@@ -1270,30 +1280,48 @@ impl Pops {
         self.sweep(owner);
     }
 
-    /// The panes' Builds due this frame, shallowest first: each names its
-    /// own pop-up, then sweeps.
-    fn build_panes(&mut self) {
-        while let Some((_, _, pane)) = self.due.pop_first() {
-            self.dirty.remove(&pane);
-            let Some(e) = self
-                .list
-                .iter()
-                .find(|e| e.root.is_some() && e.keys[1] == pane)
-                .copied()
-            else {
-                continue;
-            };
-            self.ran.insert((pane, BUILD));
-            self.touched |= self.values.contains_key(&pane);
-            if let Some(sub) = e.props.sub {
-                let new = self.find(pane, SUB).is_none();
-                let named = (sub, sub.props(None));
-                if self.name((pane, pane), SUB, named, e.depth + 2).is_some() && new {
-                    self.cover.nested[1] += 1;
+    /// The Builds of a round, owners' and due panes', shallowest first, as
+    /// the window's Build heap pops them: an owner's pane is deeper than it,
+    /// so a pane its Build makes due slots in after it. At one depth, owners
+    /// go first (the draws keep a modal off a shared depth).
+    fn build_round(&mut self, mut owners: BTreeSet<(u16, Key)>) {
+        loop {
+            let pane = self.due.first().map(|&(depth, ..)| depth);
+            match (owners.first().copied(), pane) {
+                (None, None) => return,
+                (Some((depth, owner)), pane) if pane.is_none_or(|pane| depth <= pane) => {
+                    owners.pop_first();
+                    self.build_owner(owner, depth + 1);
+                }
+                _ => {
+                    let (_, _, pane) = self.due.pop_first().expect("a pane is due");
+                    self.build_pane(pane);
                 }
             }
-            self.sweep(pane);
         }
+    }
+
+    /// Pane `pane`'s Build: its own pop-up named, then its sweep.
+    fn build_pane(&mut self, pane: Key) {
+        self.dirty.remove(&pane);
+        let Some(e) = self
+            .list
+            .iter()
+            .find(|e| e.root.is_some() && e.keys[1] == pane)
+            .copied()
+        else {
+            return;
+        };
+        self.ran.insert((pane, BUILD));
+        self.touched |= self.values.contains_key(&pane);
+        if let Some(sub) = e.props.sub {
+            let new = self.find(pane, SUB).is_none();
+            let named = (sub, sub.props(None));
+            if self.name((pane, pane), SUB, named, e.depth + 2).is_some() && new {
+                self.cover.nested[1] += 1;
+            }
+        }
+        self.sweep(pane);
     }
 
     /// The panes measured this frame: a new size measures the root again,
@@ -1314,40 +1342,36 @@ impl Pops {
         }
     }
 
-    /// Placed, what it was placed against kept. Its first placement
-    /// writes its row; a later one may write the row it holds already, so
-    /// the frame may present or not.
+    /// Placed: its row written (an equal row too), what it was placed
+    /// against kept.
     fn put(&mut self, i: usize, anchor: [f32; 4]) {
         let e = &mut self.list[i];
-        if e.placed {
-            self.may = true;
-        } else {
-            self.wrote = true;
-        }
+        self.wrote = true;
         e.placed = true;
         e.anchor = Some(anchor);
         e.panel = e.size.unwrap_or_default();
     }
 
-    fn replay_one(
-        &self,
-        e: &Entry,
-        open: &[&Entry],
-        done: &mut BTreeSet<u64>,
-        ops: &mut Vec<Op>,
-        faithful: &mut bool,
-    ) {
-        if done.contains(&e.opened) {
-            return;
-        }
+    /// Open pop-up `e` opened again ([`Reference::replay_pops`]), unless
+    /// its host is still to open: then it waits for its host, and the pop-ups
+    /// waiting for it open right after it.
+    fn replay_one<'a>(&self, e: &'a Entry, open: &[&'a Entry], replay: &mut Replay<'a>) {
         if let Some(top) = self.top_of(e.host)
             && let Some(host) = open.iter().find(|h| h.root == Some(top))
-            && !done.contains(&host.opened)
+            && !replay.done.contains(&host.opened)
         {
-            *faithful = false;
-            self.replay_one(host, open, done, ops, faithful);
+            // Only a pop-up of a higher own tier than its host is kept when
+            // the host mounts again, so it is never a float. Nor a modal:
+            // the draws never re-declare an entry whose content holds one.
+            assert!(
+                !e.pop.modal && e.pop.tier != Tier::Float,
+                "a pop-up older than its host is a float or a modal: {e:?}"
+            );
+            replay.faithful = false;
+            replay.waiting.entry(host.opened).or_default().push(e);
+            return;
         }
-        done.insert(e.opened);
+        replay.done.insert(e.opened);
         let pop = Pop {
             keys: e.keys,
             seed: self.values.get(&e.keys[1]).copied(),
@@ -1382,8 +1406,24 @@ impl Pops {
                 edit: Edit::Sub(outer.key as u8, Some(pop)),
             }
         };
-        ops.push(op);
+        replay.ops.push(op);
+        for hosted in replay.waiting.remove(&e.opened).unwrap_or_default() {
+            self.replay_one(hosted, open, replay);
+        }
     }
+}
+
+/// The fresh window's replay as it is built ([`Reference::replay_pops`]).
+#[derive(Default)]
+struct Replay<'a> {
+    /// The ops, one step each.
+    ops: Vec<Op>,
+    /// The pop-ups opened, by opening stamp.
+    done: BTreeSet<u64>,
+    /// The pop-ups waiting for a host to open, by the host's stamp.
+    waiting: BTreeMap<u64, Vec<&'a Entry>>,
+    /// Whether the ops follow the opening order.
+    faithful: bool,
 }
 
 // ---------------------------------------------------------------------
@@ -1435,7 +1475,7 @@ impl Reference {
         pops.step += 1;
         pops.ran.clear();
         pops.wrote = std::mem::take(&mut pops.removing);
-        (pops.touched, pops.may) = (false, false);
+        (pops.touched, pops.wants) = (false, false);
         if pops.idle() {
             return;
         }
@@ -1455,22 +1495,18 @@ impl Reference {
     }
 
     /// After a Build round over `runs`: each owner among them names its
-    /// list, shallowest first, then the panes due build.
+    /// list and each pane due builds, shallowest first.
     pub(super) fn pops_build(&mut self, runs: &[Key]) {
         if self.pops.idle() {
             return;
         }
-        let mut owners: Vec<(u16, Key)> = runs
+        let owners = runs
             .iter()
             .copied()
             .filter(|&key| self.pops.owns(key))
             .map(|key| (self.node(key).depth, key))
             .collect();
-        owners.sort_unstable();
-        for (depth, owner) in owners {
-            self.pops.build_owner(owner, depth + 1);
-        }
-        self.pops.build_panes();
+        self.pops.build_round(owners);
     }
 
     /// After the layout rounds: the panes measured.
@@ -1771,7 +1807,12 @@ impl Reference {
             let want = if top == key {
                 [0.0, 0.0, view.width, view.height]
             } else {
-                let [width, height] = pops.list[pops.by_root(top)?].size?;
+                let Some([width, height]) = pops.by_root(top).and_then(|i| pops.list[i].size)
+                else {
+                    return Some(format!(
+                        "pop-up node {key} is laid out; the model has no size"
+                    ));
+                };
                 [0.0, 0.0, width, height]
             };
             (rect != want)
@@ -1801,9 +1842,10 @@ impl Reference {
     }
 
     /// The ops that open the open pop-ups again in a fresh window, one
-    /// step each, in opening order, a host's before what it hosts, each
-    /// owned state seeded with its value now; and whether that order is
-    /// the opening order (a host opened after what it hosts is lifted).
+    /// step each, in opening order, each owned state seeded with its value
+    /// now; and whether that order is the opening order. A pop-up opened
+    /// before its host (a host mounted again keeps a pop-up of a higher
+    /// tier) waits for it, so no host opens earlier than it did.
     pub(super) fn replay_pops(&self) -> (Vec<Op>, bool) {
         let pops = &self.pops;
         let mut open: Vec<&Entry> = pops
@@ -1812,11 +1854,14 @@ impl Reference {
             .filter(|e| e.life == Life::Open && e.root.is_some())
             .collect();
         open.sort_by_key(|e| e.opened);
-        let (mut done, mut ops, mut faithful) = (BTreeSet::new(), Vec::new(), true);
+        let mut replay = Replay {
+            faithful: true,
+            ..Replay::default()
+        };
         for e in &open {
-            pops.replay_one(e, &open, &mut done, &mut ops, &mut faithful);
+            pops.replay_one(e, &open, &mut replay);
         }
-        (ops, faithful)
+        (replay.ops, replay.faithful)
     }
 }
 
@@ -1886,34 +1931,47 @@ fn draw_owner(rng: &mut Rng, reference: &Reference, run: &Run, owners: usize) ->
 /// One that may mount needs none waiting at all, so at most one pane
 /// mounts its own pop-up in a frame, and room for three more pop-ups.
 ///
-/// A modal opening owes the open floating pop-ups, whoever declares them,
-/// so a node naming them in the same frame sees them open or owed by the
-/// order the two build in. That order is the window's for two nodes at one
-/// depth: an entry that may open a modal is edited only while no other
-/// owner or pane sits at a depth it names pop-ups from (its owner's and
-/// its pane's).
+/// The order two nodes at one depth build in is the window's (by id), and
+/// two things depend on it. A modal opening owes the open floating pop-ups,
+/// whoever declares them, so a node naming them in the same frame sees them
+/// open or owed. And a mount into a full table evicts the first fading
+/// pop-up, which a sweep in the same frame may just have made. So an edit
+/// that may open a modal, or mount into a full table, is drawn only while no
+/// other owner or pane sits at the depth that mounts it: the owner's, for
+/// its own pop-up and its content's, and its pane's, for the pane's.
 fn may_edit(reference: &Reference, owner: Key, edit: &Edit) -> bool {
     let pops = &reference.pops;
     if !edit.mounts() {
         return pops.pending.iter().all(|&pending| pending == owner);
     }
-    if !pops.pending.is_empty() || pops.list.len() + mounts(edit) > MAX_POPUPS + fading_out(pops) {
+    let after = pops.list.len() + mounts(edit);
+    if !pops.pending.is_empty() || after > MAX_POPUPS + fading_out(pops) {
         return false;
     }
-    if !modal_after(pops, owner, edit) {
+    let (mounting, modal) = levels(pops, owner, edit);
+    let evicts = after > MAX_POPUPS;
+    let depth = reference.node(owner).depth;
+    let named: Vec<u16> = [depth, depth + 2]
+        .into_iter()
+        .zip(mounting.into_iter().zip(modal))
+        .filter(|&(_, (mounts, modal))| modal || (mounts && evicts))
+        .map(|(depth, _)| depth)
+        .collect();
+    if named.is_empty() {
         return true;
     }
-    let depth = reference.node(owner).depth;
-    let named = [depth, depth + 2];
+    let pkey = edit.pkey();
     let owners = pops
         .decls
         .keys()
         .filter(|&&other| other != owner)
         .any(|&other| named.contains(&reference.node(other).depth));
-    let panes = pops
-        .list
-        .iter()
-        .any(|e| e.root.is_some() && named.contains(&(e.depth + 1)));
+    // The edited entry's own pane is the node that mounts, or is replaced.
+    let panes = pops.list.iter().any(|e| {
+        e.root.is_some()
+            && named.contains(&(e.depth + 1))
+            && !(e.owner == owner && e.key == u64::from(pkey))
+    });
     !owners && !panes
 }
 
@@ -1938,8 +1996,10 @@ fn mounts(edit: &Edit) -> usize {
     }
 }
 
-/// Whether `owner`'s entry that `edit` changes holds a modal after it.
-fn modal_after(pops: &Pops, owner: Key, edit: &Edit) -> bool {
+/// The levels `owner`'s entry that `edit` changes may mount a pop-up from,
+/// and those it holds a modal at after it: the owner's (the pop-up and its
+/// content's) and its pane's.
+fn levels(pops: &Pops, owner: Key, edit: &Edit) -> ([bool; 2], [bool; 2]) {
     let decls = &pops.decls[&owner];
     let find = |pkey: u8| decls.iter().find(|decl| decl.pkey == pkey).copied();
     let decl = match *edit {
@@ -1949,12 +2009,18 @@ fn modal_after(pops: &Pops, owner: Key, edit: &Edit) -> bool {
         Edit::Inner(pkey, inner) => find(pkey).map(|decl| Decl { inner, ..decl }),
         Edit::Sub(pkey, sub) => find(pkey).map(|decl| Decl { sub, ..decl }),
     };
-    decl.is_some_and(|decl| {
-        [Some(decl.pop), decl.inner, decl.sub]
-            .into_iter()
-            .flatten()
-            .any(|pop| pop.modal)
-    })
+    let Some(decl) = decl else {
+        return ([false; 2], [false; 2]);
+    };
+    let modal = |pop: Option<Pop>| pop.is_some_and(|pop| pop.modal);
+    let mounting = match *edit {
+        Edit::Open(_) | Edit::Respec(..) => [true, decl.sub.is_some()],
+        Edit::Inner(_, pop) => [pop.is_some(), false],
+        Edit::Sub(_, pop) => [false, pop.is_some()],
+        Edit::Close(_) => [false; 2],
+    };
+    let modal = [modal(Some(decl.pop)) || modal(decl.inner), modal(decl.sub)];
+    (mounting, modal)
 }
 
 /// A new pop-up keyed from `key`.
@@ -2028,13 +2094,25 @@ fn draw_change(rng: &mut Rng, reference: &Reference, owners: &[Key]) -> Option<O
     let (owner, decl) = any_decl(rng, reference, owners)?;
     let key = reference.next_key();
     let edit = match rng.below(4) {
+        // A modal in its content would be kept when its host mounts again,
+        // older than the host: a fresh window could not open the two in
+        // that order.
+        0 | 1 if decl.inner.is_some_and(|pop| pop.modal) => return None,
         0 | 1 => {
             let drawn = draw_pop(rng, reference, key);
             let mut next = Pop {
                 keys: drawn.keys,
                 ..decl.pop
             };
-            for _ in 0..=rng.below(2) {
+            // A new hit rule alone mounts a host again at its tier, over
+            // the pop-up in its content.
+            let changes = if decl.inner.is_some() && rng.chance(25) {
+                next.block = !next.block;
+                0
+            } else {
+                1 + rng.below(2)
+            };
+            for _ in 0..changes {
                 match rng.below(7) {
                     0 => (next.tier, next.modal) = (drawn.tier, drawn.modal),
                     1 => next.block = !next.block,
