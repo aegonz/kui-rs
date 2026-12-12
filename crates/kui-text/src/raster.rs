@@ -1280,7 +1280,7 @@ impl GlyphRasterizer {
         if scaler.has_color_outlines() || scaler.has_color_bitmaps() || !scaler.has_outlines() {
             return 0;
         }
-        let mut scaled = u32::from(scaler.scale_outline_into(key.glyph_id, &mut self.outline));
+        let mut count = u32::from(scaler.scale_outline_into(key.glyph_id, &mut self.outline));
         for next in keys {
             debug_assert!(
                 next.face_index() == first.face_index()
@@ -1288,9 +1288,9 @@ impl GlyphRasterizer {
                     && next.weight() == first.weight(),
                 "the keys share one scaler: {next:?} against {first:?}"
             );
-            scaled += u32::from(scaler.scale_outline_into(next.glyph_id(), &mut self.outline));
+            count += u32::from(scaler.scale_outline_into(next.glyph_id(), &mut self.outline));
         }
-        scaled
+        count
     }
 
     /// Rasterize the glyph `key` names from `font` into `out`, as
