@@ -103,6 +103,19 @@ pub const SYNC_WORD_SIZE: u64 = 4;
 /// fresh (an estimate; see the carry-over plan's open questions).
 pub(crate) const STALE_AFTER_FRAMES: u32 = 4;
 
+/// The late start past which a frame is counted in [`GpuLateStarts::over`]
+/// (F-841 D6).
+///
+/// A frame's late start is how long after its submit returned its GPU
+/// work started: an idle GPU's wake-up is 0.4 to 1.2 ms, a busy or
+/// pre-warmed one's under 0.1 ms.
+pub const LATE_START_OVER: Duration = Duration::from_micros(150);
+
+/// Whether the ring reads each frame's late start
+/// ([`FrameGpuCost::late_start`]): with kui-host's `metrics` feature only,
+/// since it costs one more `GPUStartTime` read per buffer.
+const READ_LATE_START: bool = cfg!(feature = "metrics");
+
 /// The value frame `frame_id` writes to the sync word: the low 32 bits of
 /// `frame_id + 1`, so that no frame's value is the zero a fresh slot holds
 /// until the count wraps (once in 2^32 frames; a frame whose value is 0
@@ -210,6 +223,32 @@ pub struct FrameGpuCost {
     /// Its submit's return to its GPU end's `GPUEndTime` (its own buffers'
     /// latest, or its sentinel's).
     pub cost: Duration,
+    /// Its submit's return to the earliest `GPUStartTime` of its own
+    /// buffers, 0 when the GPU started first: how long an idle GPU took to
+    /// start the frame (F-841 D6). Read only with kui-host's `metrics`
+    /// feature and [`GpuEndSource::FrameEnd`]; `None` otherwise, and for a
+    /// frame whose buffers read no start.
+    pub late_start: Option<Duration>,
+}
+
+/// The frames read with a late start ([`FrameGpuCost::late_start`]), and
+/// those over [`LATE_START_OVER`]. All 0 without the `metrics` feature, off
+/// [`GpuEndSource::FrameEnd`] and off macOS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuLateStarts {
+    /// Frames read with a late start.
+    pub read: u64,
+    /// Those whose late start was over [`LATE_START_OVER`].
+    pub over: u64,
+}
+
+impl GpuLateStarts {
+    /// Count one frame's late start.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn note(&mut self, late_start: Duration) {
+        self.read += 1;
+        self.over += u64::from(late_start > LATE_START_OVER);
+    }
 }
 
 /// Every frame-tagged GPU cost one poll read, oldest first.
@@ -229,6 +268,7 @@ impl GpuDone {
         costs: [FrameGpuCost {
             frame_id: 0,
             cost: Duration::ZERO,
+            late_start: None,
         }; IN_FLIGHT],
         len: 0,
     };
@@ -317,8 +357,8 @@ mod metal {
     use tracing::warn;
 
     use super::{
-        FrameGpuCost, GpuCostSample, GpuDone, GpuEndDropped, GpuEndSource, IN_FLIGHT,
-        SYNC_WORD_SIZE, SampleAge, sync_value,
+        FrameGpuCost, GpuCostSample, GpuDone, GpuEndDropped, GpuEndSource, GpuLateStarts,
+        IN_FLIGHT, READ_LATE_START, SYNC_WORD_SIZE, SampleAge, sync_value,
     };
 
     type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
@@ -371,8 +411,8 @@ mod metal {
     /// A finished entry's reading; each but `Ended` gives no sample and is
     /// counted ([`GpuEndDropped`]).
     enum Finished {
-        /// The frame it ends and its cost.
-        Ended(Option<u64>, Duration),
+        /// The frame it ends, its cost and its late start.
+        Ended(Option<u64>, Duration, Option<Duration>),
         /// Every buffer completed, and one read a 0 `GPUEndTime`.
         Unstamped,
         /// A buffer ended in error, or the word it copied was replaced
@@ -479,6 +519,8 @@ mod metal {
         done: GpuDone,
         /// Frames read without a sample, by cause.
         dropped: GpuEndDropped,
+        /// Frames read with a late start.
+        late_starts: GpuLateStarts,
     }
 
     // SAFETY: the ring owns retained Metal command buffers: committed ones,
@@ -531,6 +573,7 @@ mod metal {
                 newest: None,
                 done: GpuDone::EMPTY,
                 dropped: GpuEndDropped::default(),
+                late_starts: GpuLateStarts::default(),
             }
         }
 
@@ -765,6 +808,14 @@ mod metal {
             self.dropped
         }
 
+        /// The frames read with a late start so far, and those over
+        /// [`super::LATE_START_OVER`] (`metrics` and
+        /// [`GpuEndSource::FrameEnd`] only).
+        #[inline]
+        pub const fn late_starts(&self) -> GpuLateStarts {
+            self.late_starts
+        }
+
         /// [`GpuEndSource::FrameEnd`] frames whose submit handed no buffer
         /// over, and so gave no sample.
         #[inline]
@@ -868,6 +919,10 @@ mod metal {
             let sentinel = self.in_flight.front()?;
             let mut end_ns = 0;
             let mut stamped = true;
+            // The frame's own buffers' earliest start (a sentinel's start
+            // says nothing about the frame's).
+            let read_start = READ_LATE_START && matches!(sentinel.ends, Ends::Frame(_));
+            let mut start_ns = u64::MAX;
             // Newest first: the likeliest still to run.
             for buffer in sentinel.ends.buffers().iter().rev() {
                 let status = buffer.status();
@@ -877,6 +932,12 @@ mod metal {
                     let end = secs_to_host_ns(buffer.GPUEndTime());
                     stamped &= end != 0;
                     end_ns = end_ns.max(end);
+                    if read_start {
+                        let start = secs_to_host_ns(buffer.GPUStartTime());
+                        if start != 0 {
+                            start_ns = start_ns.min(start);
+                        }
+                    }
                 } else if status == MTLCommandBufferStatus::Error {
                     return Some(Finished::Errored);
                 } else {
@@ -901,15 +962,24 @@ mod metal {
             Some(Finished::Ended(
                 sentinel.frame_id,
                 Duration::from_nanos(end_ns.saturating_sub(sentinel.submitted_ns)),
+                (start_ns != u64::MAX)
+                    .then(|| Duration::from_nanos(start_ns.saturating_sub(sentinel.submitted_ns))),
             ))
         }
 
         fn note(&mut self, finished: Finished) {
             match finished {
-                Finished::Ended(frame_id, cost) => {
+                Finished::Ended(frame_id, cost, late_start) => {
                     self.newest = Some(cost);
+                    if let Some(late_start) = late_start {
+                        self.late_starts.note(late_start);
+                    }
                     if let Some(frame_id) = frame_id {
-                        self.done.push(FrameGpuCost { frame_id, cost });
+                        self.done.push(FrameGpuCost {
+                            frame_id,
+                            cost,
+                            late_start,
+                        });
                     }
                 }
                 Finished::Unstamped => self.dropped.unstamped += 1,
@@ -1324,6 +1394,10 @@ impl GpuCompletion {
         0
     }
 
+    pub const fn late_starts(&self) -> GpuLateStarts {
+        GpuLateStarts { read: 0, over: 0 }
+    }
+
     pub const fn wrong_words(&self) -> u64 {
         0
     }
@@ -1405,6 +1479,7 @@ mod tests {
         let cost = |frame_id: u64| FrameGpuCost {
             frame_id,
             cost: Duration::from_micros(frame_id),
+            late_start: None,
         };
         let mut done = GpuDone::EMPTY;
         let past = IN_FLIGHT as u64 + 2;
@@ -1881,6 +1956,7 @@ mod tests {
             Some(FrameGpuCost {
                 frame_id: IN_FLIGHT as u64 - 1,
                 cost: newest,
+                late_start: None,
             }),
             "the newest cost names its own frame"
         );

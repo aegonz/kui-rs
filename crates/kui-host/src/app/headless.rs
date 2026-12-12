@@ -851,6 +851,7 @@ impl GpuEnds {
             done: [FrameGpuCost {
                 frame_id: 0,
                 cost: Duration::ZERO,
+                late_start: None,
             }; GPU_PENDING],
             done_len: 0,
             measured: false,
@@ -898,6 +899,7 @@ impl GpuEnds {
             self.done[self.done_len] = FrameGpuCost {
                 frame_id,
                 cost: self.cost,
+                late_start: None,
             };
             self.done_len += 1;
         }
@@ -1202,6 +1204,7 @@ mod tests {
                 let done = FrameGpuCost {
                     frame_id: read,
                     cost: GPU,
+                    late_start: None,
                 };
                 assert_eq!(
                     headless.window_loop.presenter().gpu_done(),
@@ -1268,6 +1271,7 @@ mod tests {
         let seven = FrameGpuCost {
             frame_id: 7,
             cost: GPU,
+            late_start: None,
         };
         assert_eq!(
             (early.gpu_cost, early.gpu_newest),
@@ -1287,6 +1291,7 @@ mod tests {
         let [eight, nine] = [8, 9].map(|frame_id| FrameGpuCost {
             frame_id,
             cost: GPU,
+            late_start: None,
         });
         assert_eq!(later.gpu_newest, Some(nine));
         assert_eq!(surface.gpu_done(), [eight, nine]);
