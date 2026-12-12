@@ -773,7 +773,8 @@ pub struct FrameReport {
     pub effect_barriers: u32,
     /// Slots of the cached full order lists, the spare slots a list keeps
     /// for patching included (they draw nothing): what a frame drawn whole
-    /// draws, reported on every frame.
+    /// draws, reported on every frame. A frame drawn in damaged rects while
+    /// the lists wait for a build reports the last built lists'.
     pub ordered_instances: u32,
     /// Of `ordered_instances`, the spare slots: on a frame drawn whole,
     /// `instances` less these are the records drawn.
@@ -786,9 +787,11 @@ pub struct FrameReport {
     /// Bytes of a damaged frame's lists, written to the ring's damage area:
     /// 4 a slot, at least 16 (0 when its rects draw only directly).
     pub damage_bytes: u64,
-    /// The draw lists were built again: the painter list's structure or a
-    /// layer changed, or entries' addresses did and the lists had no room
-    /// for them.
+    /// The draw lists were built again, on a frame drawn whole: the painter
+    /// list's structure or a layer changed, or entries' addresses did and
+    /// the lists had no room for them, on this frame or on one drawn in
+    /// damaged rects since the last build. A frame drawn in damaged rects,
+    /// or not drawn, never builds them: it does not read them (F-771).
     pub lists_built: bool,
     /// The draw lists were patched in place: only entries' first records
     /// or counts changed.
@@ -839,8 +842,10 @@ pub struct FrameReport {
     /// an entry in a pass over the changed ones.
     pub layer_queries: u32,
     /// Nanoseconds preparing the draws: the painter list brought up to
-    /// date (a re-sort and a walk after a structural change), the layers
-    /// and the draw lists. Only with the `metrics` feature; 0 without.
+    /// date (a re-sort and a walk after a structural change), the layers,
+    /// the damage gathered and the draw lists (a build waiting since a frame
+    /// drawn in damaged rects included). Only with the `metrics` feature; 0
+    /// without.
     pub draw_list_ns: u64,
     /// Nanoseconds of the whole encode: [`Self::draw_list_ns`], the order
     /// ring's write and the passes' recording (not the uploads, the staged
@@ -1285,21 +1290,23 @@ fn damage_outcome(
     lists.count_full(Some(full));
 }
 
-/// The encode's layers and lists brought up to date, and where the order
-/// list's bytes go: a rebuilt list's region, or a patched one's rewritten
-/// slots. When the lists passed a ring region, the frame is a transition
-/// frame: the GPU is waited for, the ring replaced by a larger one (it
-/// keeps nothing: the lists are written whole), the bind group made again
-/// and the lists built into it.
-fn prepare_lists(
+/// Once the frame's outcome is known: the lists built when a frame drawn
+/// whole (`whole`) reads them and they wait for a build, and where the
+/// order list's bytes go: a rebuilt list's region, or a patched one's
+/// rewritten slots. When the lists passed a ring region, the frame is a
+/// transition frame: the GPU is waited for, the ring replaced by a larger
+/// one (it keeps nothing: the lists are written whole), the bind group
+/// made again and the lists built into it.
+fn finish_lists(
     shared: &DeviceShared,
     uploader: &mut Uploader,
     groups: &mut Groups,
     lists: &mut Encoder,
-    store: &mut Store,
-    rows: &Rows,
-) -> (Prepared, Option<RingWrite>) {
-    let prepared = lists.prepare(store, rows);
+    store: &Store,
+    prepared: &mut Prepared,
+    whole: bool,
+) -> Option<RingWrite> {
+    lists.build_stale(whole, prepared, store.painter(), store.full_entries());
     if let Some(region) = lists.take_ring_growth() {
         let bytes = Encoder::ring_bytes(region);
         uploader.grow(shared, SlabId::Order, bytes, 0);
@@ -1308,14 +1315,13 @@ fn prepare_lists(
             lists.ring_grown(region, store.painter(), store.full_entries());
         }
     }
-    let ring = if prepared.rebuilt {
+    if prepared.rebuilt {
         lists.ring_write(uploader.fence())
     } else if prepared.patched {
         lists.patch_write(uploader.fence())
     } else {
         None
-    };
-    (prepared, ring)
+    }
 }
 
 /// How [`WindowRenderer::draw`] draws.
@@ -2077,6 +2083,31 @@ impl WindowRenderer {
         self.encoder.layers().to_vec()
     }
 
+    /// Whether the main draw lists wait for a build: a frame drawn in
+    /// damaged rects or not drawn leaves them waiting after a structural,
+    /// layer or unpatched address change, and the next frame drawn whole
+    /// builds them (F-771). For tests.
+    #[cfg(feature = "testing")]
+    pub fn lists_waiting(&self) -> bool {
+        self.encoder.lists_waiting()
+    }
+
+    /// The next frame drawn whole builds the main draw lists again, as the
+    /// last build did (with slack, or exact), from the same painter list
+    /// and layers. For tests: the lists a frame built after frames drawn
+    /// in rects must equal those.
+    #[cfg(feature = "testing")]
+    pub fn build_lists_again(&mut self) {
+        self.encoder.build_again();
+    }
+
+    /// The main draw lists: the order list, and each item as (slot,
+    /// ordered, full, first, count). For tests.
+    #[cfg(feature = "testing")]
+    pub fn draw_lists(&self) -> (Vec<u32>, Vec<crate::encode::DrawListItem>) {
+        self.encoder.draw_lists()
+    }
+
     /// The bytes the main draw lists' scratch holds room for: it grows on a
     /// structural frame, never on one that changes only addresses or
     /// classes. For tests.
@@ -2463,14 +2494,7 @@ impl WindowRenderer {
         };
         #[cfg(feature = "metrics")]
         let start = std::time::Instant::now();
-        let (prepared, ring) = prepare_lists(
-            &self.shared,
-            &mut self.uploader,
-            &mut self.groups,
-            &mut self.encoder,
-            &mut self.store,
-            &self.rows,
-        );
+        let mut prepared = self.encoder.prepare(&mut self.store, &self.rows);
         if self.encoder.layered() {
             self.rows.clear_geom_touched();
         }
@@ -2479,10 +2503,21 @@ impl WindowRenderer {
         } else {
             EmitterTick::NONE
         };
+        self.choose_outcome(picture, how, wanted, report);
+        // The lists are built after the outcome, and only for a frame drawn
+        // whole (F-771); the report reads them once built.
+        let ring = finish_lists(
+            &self.shared,
+            &mut self.uploader,
+            &mut self.groups,
+            &mut self.encoder,
+            &self.store,
+            &mut prepared,
+            report.outcome == Outcome::Full,
+        );
         prepared.report(report);
         report.ordered_instances = self.encoder.ordered_instances();
         report.spare_slots = self.encoder.spare_slots();
-        self.choose_outcome(picture, how, wanted, report);
         #[cfg(feature = "metrics")]
         {
             report.draw_list_ns = start.elapsed().as_nanos() as u64;

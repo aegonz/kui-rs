@@ -3,13 +3,16 @@
 //!
 //! A frame's encode is three steps.
 //! - **Prepare** ([`Encoder::prepare`]): the store's painter list is
-//!   brought up to date, the layers (`layers`) are updated for what changed,
-//!   and the draw lists (`lists`) are built again when the painter list's
-//!   structure or a layer changed. When only entries' first records or
-//!   counts changed, the lists are patched in place where they have room
-//!   (counted `order_patches`); a frame they have no room for builds them
-//!   again with slack, or exactly when slack would not help (counted
-//!   `order_relayouts`). Theme, scroll and tick frames build nothing.
+//!   brought up to date and the layers (`layers`) are updated for what
+//!   changed. The draw lists (`lists`) wait for a build when the painter
+//!   list's structure or a layer changed, and the next frame drawn whole
+//!   builds them ([`Encoder::build_stale`]): a frame drawn in damaged rects
+//!   never reads them (F-771). When only entries' first records or counts
+//!   changed, lists that are current are patched in place where they have
+//!   room (counted `order_patches`), on any frame; lists with no room wait
+//!   for a build with slack, or an exact one when slack would not help
+//!   (counted `order_relayouts`). Theme, scroll and tick frames build
+//!   nothing.
 //! - **The order ring** ([`Encoder::ring_write`]): rebuilt lists go to one
 //!   of three regions of the ring slab, each tagged with the last
 //!   submission that reads it. The region is one no running submission
@@ -145,21 +148,29 @@ const WHOLE_FRESH_SLOTS: u32 = 1 << 14;
 /// Cumulative encode counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeStats {
-    /// Draw-list builds: the painter list's structure or a layer changed,
-    /// or (`order_relayouts`) entries' addresses changed and the lists had
-    /// no room for them.
+    /// Draw-list builds, each on a frame drawn whole: the painter list's
+    /// structure or a layer changed, or (`order_relayouts`) entries'
+    /// addresses changed and the lists had no room for them, on that frame
+    /// or one drawn in damaged rects since the last build.
     pub list_builds: u64,
+    /// Of `list_builds`, those a frame drawn whole made only because frames
+    /// drawn in damaged rects before it left the lists waiting: its own
+    /// changes asked for none (F-771). With the `metrics` feature only; 0
+    /// without.
+    #[cfg(feature = "metrics")]
+    pub lists_built_deferred: u64,
     /// Frames whose draw lists were patched in place: only entries' first
     /// records or counts changed, and the lists had room for them.
     pub order_patches: u64,
-    /// Frames whose entries' addresses alone changed, and the lists were
-    /// built again. With slack when they were built without it (after a
-    /// structural or layer change), an entry had no span (it held no
-    /// records, or was in a direct unit), a grow found no spare slot in
-    /// reach or a list was left more than half spare. Exactly when a
-    /// changed entry's segment held `DIRECT_MIN` records of its kind (no
-    /// slack lets such a frame patch), or more entries changed than a
-    /// frame notes.
+    /// Frames whose entries' addresses alone changed, and the lists must be
+    /// built again (on the next frame drawn whole). With slack when they
+    /// were built without it (after a structural or layer change), an
+    /// entry had no span (it held no records, or was in a direct unit), a
+    /// grow found no spare slot in reach or a list was left more than half
+    /// spare. Exactly when a changed entry's segment held `DIRECT_MIN`
+    /// records of its kind (no slack lets such a frame patch), or more
+    /// entries changed than a frame notes. Lists already waiting for a
+    /// build try no patch, and count nothing here.
     pub order_relayouts: u64,
     /// Patched frames whose list went whole to another region because the
     /// GPU read its own: the list was short and a region was free, or its
@@ -254,7 +265,12 @@ pub(crate) struct RingWrite {
     pub(crate) ranges: bool,
 }
 
-/// What [`Encoder::prepare`] did this frame.
+/// A draw-list item as tests compare it: (slot, ordered, full, first,
+/// count).
+#[cfg(feature = "testing")]
+pub type DrawListItem = (u8, bool, bool, u32, u32);
+
+/// What [`Encoder::prepare`] and [`Encoder::build_stale`] did this frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Prepared {
     pub(crate) layers: LayerReport,
@@ -306,10 +322,24 @@ pub(crate) struct Encoder {
     ring: OrderRing,
     direct_min: u32,
     max_rows: usize,
-    /// The lists must be built again: the first frame, or a mode switch.
+    /// The lists must be built again before a frame draws them whole: the
+    /// first frame, a setting or mode switch, or a frame whose structure,
+    /// layers or addresses changed past what a patch takes. They may be
+    /// half patched (a patch that failed partway); no patch is tried on
+    /// them, and nothing reads them until the build.
     stale: bool,
+    /// The build the stale lists wait for is with spans and slack: a
+    /// failed patch asked for room.
+    stale_spans: bool,
     /// The last build was with spans: a ring growth builds the same way.
     spans: bool,
+    /// A frame not drawn whole left the lists stale (`metrics`: counts
+    /// `lists_built_deferred`).
+    #[cfg(feature = "metrics")]
+    deferred: bool,
+    /// This frame's own changes made the lists stale (`metrics`).
+    #[cfg(feature = "metrics")]
+    marked: bool,
     mode: EncodeMode,
     /// The frame's order list, padded to 16 bytes when shorter.
     pad: [u32; 4],
@@ -341,7 +371,12 @@ impl Encoder {
             direct_min: DIRECT_MIN,
             max_rows: max_rows as usize,
             stale: true,
+            stale_spans: false,
             spans: false,
+            #[cfg(feature = "metrics")]
+            deferred: false,
+            #[cfg(feature = "metrics")]
+            marked: false,
             mode: EncodeMode::Layered,
             pad: [0; 4],
             damage: damage::Damage::new(max_rows as usize),
@@ -362,7 +397,7 @@ impl Encoder {
     #[cfg(feature = "testing")]
     pub(crate) fn set_direct_min(&mut self, direct_min: u32) {
         self.direct_min = direct_min.max(1);
-        self.stale = true;
+        self.stale_again(false);
     }
 
     /// How the lists split buckets between the slim and full pipelines;
@@ -371,7 +406,7 @@ impl Encoder {
     pub(crate) fn set_split(&mut self, split: Split) {
         self.lists.set_split(split);
         self.damage.set_split(split);
-        self.stale = true;
+        self.stale_again(false);
     }
 
     /// The most instances a ring region may grow to (at least its size
@@ -380,7 +415,14 @@ impl Encoder {
     #[cfg(feature = "testing")]
     pub(crate) fn set_ring_most(&mut self, most: u32) {
         self.ring.most = most.max(self.ring.region_instances);
+        self.stale_again(false);
+    }
+
+    /// The lists wait for a build, with `spans` and slack or exact, before
+    /// a frame draws them whole.
+    const fn stale_again(&mut self, spans: bool) {
         self.stale = true;
+        self.stale_spans = spans;
     }
 
     /// The region size the last build asked the ring to grow to.
@@ -446,20 +488,32 @@ impl Encoder {
             return false;
         }
         self.mode = mode;
-        self.stale = true;
+        self.stale_again(false);
         self.layering = Layering::default();
         true
     }
 
-    /// The store's lists and layers brought up to date.
+    /// The store's painter list and layers brought up to date, and the
+    /// lists patched in place when only addresses changed and they have
+    /// room; otherwise left to wait for a build, which the next frame drawn
+    /// whole makes ([`Self::build_stale`]). The per-run reference builds
+    /// its lists here.
     pub(crate) fn prepare(&mut self, store: &mut Store, rows: &Rows) -> Prepared {
         let changes = store.refresh();
         let mut prepared = Prepared::default();
+        #[cfg(feature = "metrics")]
+        {
+            self.marked = false;
+        }
         if self.mode == EncodeMode::PerRun {
             store.layered();
             if changes.structure || changes.addresses || self.stale {
                 self.lists.per_run(store.painter(), false);
                 self.stale = false;
+                #[cfg(feature = "metrics")]
+                {
+                    self.deferred = false;
+                }
                 prepared.rebuilt = true;
             }
             return prepared;
@@ -483,36 +537,77 @@ impl Encoder {
         self.stats.entries_carried += u64::from(prepared.layers.carried);
         self.stats.groups_kept += u64::from(prepared.layers.kept);
         self.stats.layer_fallbacks += u64::from(prepared.layers.fallbacks);
-        if !(changes.structure || changes.addresses || prepared.layers.changed || self.stale) {
+        if changes.structure || prepared.layers.changed {
+            // Built again exactly, as after any structural or layer change.
+            self.stale_again(false);
+            #[cfg(feature = "metrics")]
+            {
+                self.marked = true;
+            }
+            return prepared;
+        }
+        if !changes.addresses || self.stale {
+            // Nothing the lists hold changed, or they wait for a build
+            // already: a patch of stale lists is not tried.
             return prepared;
         }
         // Only entries' first records or counts changed: patched in place
         // where the lists have room, else built again (with slack, unless
         // no slack would let such a frame patch). Past the changes the
-        // store notes, built exactly.
-        let mut spans = false;
-        if !(changes.structure || prepared.layers.changed || self.stale) {
-            let patch = store.readdressed().map_or(Patch::Exact, |changed| {
-                self.lists.patch(store.painter(), changed, self.direct_min)
-            });
-            #[cfg(any(test, feature = "testing"))]
+        // store notes, built exactly. A failed patch may leave the lists
+        // half patched: the build writes them whole.
+        let patch = store.readdressed().map_or(Patch::Exact, |changed| {
+            self.lists.patch(store.painter(), changed, self.direct_min)
+        });
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.stats.piece_no_room = u64::from(self.lists.no_room);
+            self.stats.piece_follows = u64::from(self.lists.follows);
+        }
+        if patch == Patch::Done {
+            prepared.patched = true;
+            self.stats.order_patches += 1;
+            return prepared;
+        }
+        self.stats.order_relayouts += 1;
+        self.stale_again(patch == Patch::Spans);
+        #[cfg(feature = "metrics")]
+        {
+            self.marked = true;
+        }
+        prepared
+    }
+
+    /// A frame drawn whole (`whole`) reads the lists: build them when they
+    /// wait for a build, from the painter list with `full_entries` entries
+    /// drawn full, and say so in `prepared`. A frame drawn in damaged rects,
+    /// or not drawn, builds nothing and leaves them waiting.
+    pub(crate) fn build_stale(
+        &mut self,
+        whole: bool,
+        prepared: &mut Prepared,
+        painter: &[PRun],
+        full_entries: u32,
+    ) {
+        if !self.stale {
+            return;
+        }
+        if !whole {
+            #[cfg(feature = "metrics")]
             {
-                self.stats.piece_no_room = u64::from(self.lists.no_room);
-                self.stats.piece_follows = u64::from(self.lists.follows);
+                self.deferred = true;
             }
-            if patch == Patch::Done {
-                prepared.patched = true;
-                self.stats.order_patches += 1;
-                return prepared;
-            }
-            self.stats.order_relayouts += 1;
-            spans = patch == Patch::Spans;
+            return;
+        }
+        #[cfg(feature = "metrics")]
+        {
+            let deferred = std::mem::take(&mut self.deferred);
+            self.stats.lists_built_deferred += u64::from(deferred && !self.marked);
         }
         self.stale = false;
         prepared.rebuilt = true;
         self.stats.list_builds += 1;
-        self.build(store.painter(), store.full_entries() > 0, true, spans);
-        prepared
+        self.build(painter, full_entries > 0, true, self.stale_spans);
     }
 
     /// The frame's staged write into the current ring region, if it made
@@ -548,6 +643,32 @@ impl Encoder {
     #[cfg(feature = "testing")]
     pub(crate) fn layers(&self) -> &[u32] {
         &self.layering.layer
+    }
+
+    /// Whether the lists wait for a build. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn lists_waiting(&self) -> bool {
+        self.stale
+    }
+
+    /// The lists wait for a build of the kind the last one was (with spans
+    /// and slack, or exact). For tests: the next frame drawn whole builds
+    /// what a fresh build of the same painter list and layers gives.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn build_again(&mut self) {
+        self.stale_again(self.spans);
+    }
+
+    /// The order list and the items. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) fn draw_lists(&self) -> (Vec<u32>, Vec<DrawListItem>) {
+        let items = self.lists.items.iter();
+        (
+            self.lists.order.clone(),
+            items
+                .map(|item| (item.slot, item.ordered, item.full, item.first, item.count))
+                .collect(),
+        )
     }
 
     /// Slots in the current order list: instances, spare ones included.
