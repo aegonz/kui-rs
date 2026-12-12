@@ -94,6 +94,7 @@
 //!     _: (Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, Toggle, Token, Tracks),
 //!     _: (Button, Label, TextField<Lens<Counter, FieldState>>),
 //!     _: (Remote<u64, String>, Failure<String>, ProcessActivity),
+//!     _: (Popup<Counter, ()>, PopupState, Dismissed, PopupNode<'_, '_, Counter, ()>, popup::Reason),
 //! ) {
 //! }
 //! # #[derive(PartialEq)] struct Bar;
@@ -346,6 +347,10 @@ pub mod prelude {
     // A view: a component, the builder it names its nodes with, leaf/parent
     // hints, and a root that shows one (kui-widgets).
     pub use kui_widgets::{Component, Hinted, IntoNode, Lay, Node, OwnCx, Root, Ui};
+    // A pop-up a view declares while its state is open, and its kinds,
+    // placement and rules (`popup::Anchor`, `popup::Reason`, ...)
+    // (kui-widgets).
+    pub use kui_widgets::{Dismissed, Popup, PopupNode, PopupState, popup};
     // The theme a window opens on, its colour roles, and the M1 widgets
     // (kui-widgets). The theme's other nouns are `kui::theme`'s; `State`
     // stays in `kui::body` alone so the two globs never clash.

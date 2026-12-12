@@ -7,13 +7,16 @@ use kui_core::layout::{
     Align2, AlignBox, Cross, EdgeInsets, Flex, Main, MainSize, Padding, ParentData, SizedBox,
     Stack, StackFit,
 };
-use kui_core::node::{MountSpec, NodeError, NodeId};
+use kui_core::node::{MountSpec, NodeError, NodeFlags, NodeId};
+use kui_core::overlay::Focus;
 use kui_core::phase::{Body, Kids, Lens, LensAt, Memo, Named, Owned, Rd, State, StateId, lane};
 
 use crate::clip::Clip;
 use crate::container::{Container, GridLayout, Tracks};
 use crate::key;
+use crate::kinds;
 use crate::look::{Look, Mute, Themed};
+use crate::popup::{HostBody, HostProps, PanelBody, Popup, PopupState};
 use crate::scroll::{
     Scroll, ScrollAt, ScrollAxes, ScrollBar, ScrollBarBody, ScrollFrameBody, ScrollGrip,
     ScrollGripBody, ScrollGripSlotBody, ScrollPort, ScrollPortBody,
@@ -461,6 +464,90 @@ impl<'k> Ui<'k> {
         Some(node)
     }
 
+    /// Declare `popup` while `state` is open, its content named by
+    /// [`PopupNode::show`] or [`PopupNode::add`]: a root of its own in the
+    /// window's overlay band, owned by this view's node and keyed by this
+    /// call's site and `state`'s generation, so an opening after a close
+    /// mounts fresh beside the one still leaving. A pop-up this view stops
+    /// declaring (its state closed) leaves with its exit.
+    #[inline(always)]
+    #[track_caller]
+    pub fn popup<S, M>(
+        &mut self,
+        state: &PopupState,
+        popup: Popup<S, M>,
+    ) -> PopupNode<'_, 'k, S, M> {
+        PopupNode {
+            ui: self,
+            at: Location::caller(),
+            open: state.is_open().then_some(state.generation()),
+            popup,
+        }
+    }
+
+    /// The pop-up root of `popup` at generation `generation`, named at
+    /// `at`, and its panel with `children` in it: the root's spec under the
+    /// look's pop-up metrics, `KEYS` when it takes the focus. `None` when
+    /// it is latched closed, declared in a leaving pop-up, or refused.
+    #[inline(never)]
+    fn show_popup<S: Send + 'static, M: Copy + PartialEq + Send + 'static>(
+        &mut self,
+        at: &'static Location<'static>,
+        generation: u32,
+        popup: &Popup<S, M>,
+        children: impl FnOnce(&mut Ui<'_>),
+    ) -> Option<NodeId> {
+        let key = self.key_at(at, Some(u64::from(generation)));
+        self.last = (key, Some(at));
+        let metrics = self.look.popup_metrics_or_none(self.rd);
+        let spec = popup.spec(&metrics);
+        let flags = if matches!(spec.focus, Focus::Keep) {
+            NodeFlags::NONE
+        } else {
+            NodeFlags::KEYS
+        };
+        let mount = MountSpec {
+            flags,
+            ..MountSpec::new(kinds::POPUP_HOST)
+        };
+        let props = HostProps {
+            on_dismiss: *popup.on_dismiss(),
+            generation,
+            rules: spec.dismiss,
+            modal: spec.modal,
+            tab_steps: popup.tab_steps(),
+            anchor: spec.anchor.anchor_node(),
+            margin: metrics.margin,
+        };
+        let (root, content) = match self
+            .kids
+            .portal(key, spec, mount, props, HostBody::<S, M>::new)
+        {
+            Ok(Some(named)) => named,
+            Ok(None) => return None,
+            Err(error) => {
+                refused(at, error);
+                return None;
+            }
+        };
+        let mut ui = Ui::nested(content, self.rd, self.look, self.owned);
+        let panel = MountSpec {
+            flags: if popup.pressed() {
+                NodeFlags::POINTER
+            } else {
+                NodeFlags::NONE
+            },
+            ..MountSpec::new(kinds::POPUP_PANEL)
+        };
+        let site = Site {
+            key: 0,
+            at,
+            data: ParentData::NONE,
+        };
+        ui.show_nested(site, panel, (), || PanelBody, children);
+        Some(root)
+    }
+
     /// Shared three-node mount for [`Scroll`] ([`Node::show`]): `ScrollFrame`,
     /// `ScrollPort` (fixed key `0`) with `children`, and optional foreground
     /// `ScrollBar` (fixed key `1`) with a grip slot and its grip per
@@ -642,6 +729,39 @@ struct Site {
     key: u64,
     at: &'static Location<'static>,
     data: ParentData,
+}
+
+/// A pop-up being declared ([`Ui::popup`]): [`Self::show`] or
+/// [`Self::add`] names its content, in its panel.
+#[must_use]
+pub struct PopupNode<'u, 'k, S, M> {
+    ui: &'u mut Ui<'k>,
+    at: &'static Location<'static>,
+    /// Its state's generation while it is open.
+    open: Option<u32>,
+    popup: Popup<S, M>,
+}
+
+impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static> PopupNode<'_, '_, S, M> {
+    /// Its content, named by `children` in its panel, while its state is
+    /// open. Its root; `None` when its state is closed, or it is latched
+    /// closed, declared in a leaving pop-up, or refused.
+    pub fn show(self, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
+        let generation = self.open?;
+        self.ui
+            .show_popup(self.at, generation, &self.popup, children)
+    }
+
+    /// Its content, one widget or component ([`Self::show`]).
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "the builder's verb, as `Ui::add`: it takes the node by value and is no sum"
+    )]
+    pub fn add<N: IntoNode>(self, node: N) -> Option<NodeId> {
+        self.show(|ui| {
+            ui.add(node);
+        })
+    }
 }
 
 /// Layout hints attached to a leaf ([`Hinted`]) or parent ([`Node`]).
