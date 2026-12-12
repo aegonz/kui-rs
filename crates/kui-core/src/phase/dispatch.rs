@@ -1642,12 +1642,24 @@ impl Phases {
     /// The pop-ups' dismissals owed ([`Self::deliver_dismissals`]) and
     /// their exits to settle ([`Self::settle_exits`]), and the focus their
     /// handlers asked for. One load and one test of the table's gate byte
-    /// in a window with a pop-up table, one pointer test in one without.
-    #[inline]
+    /// in a window with a pop-up table, one pointer test in one without;
+    /// the work is out of line ([`Self::settle_popups`]).
+    #[allow(
+        clippy::inline_always,
+        reason = "a dispatch runs it once, then once after each input: a call each time costs the key path"
+    )]
+    #[inline(always)]
     fn dismiss_owed(&mut self, now: Instant) {
-        if !self.popups_settle() {
-            return;
+        if self.popups_settle() {
+            self.settle_popups(now);
         }
+    }
+
+    /// [`Self::dismiss_owed`]'s work: a dismissal owed, or a pop-up
+    /// fading.
+    #[cold]
+    #[inline(never)]
+    fn settle_popups(&mut self, now: Instant) {
         if self.popups_owed() {
             self.deliver_dismissals(Stamp::at(now), now);
             if self.input.asked.waits() {
