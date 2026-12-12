@@ -8,6 +8,7 @@
 //! records from different windows and threads share one clock domain. A
 //! stamp of `0` means "stage not reached"; real stamps are at least 1 ns.
 
+use std::num::NonZeroU32;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -515,11 +516,12 @@ pub struct FrameTimings {
     /// late latch sums [`Self::latch_gpu_ns`] instead.
     pub gpu_cost_ns: Option<u64>,
     /// The frame's GPU late start, in ns: its submit's return to the
-    /// earliest GPU start of its own command buffers, 0 when the GPU started
-    /// first, saturating at `u32::MAX` (4.3 s) (F-841 D6). Amended with
-    /// [`Self::gpu_cost_ns`]; read only with kui-host's `metrics` feature
-    /// from a frame's own buffers, `None` otherwise.
-    pub gpu_late_start_ns: Option<u32>,
+    /// earliest GPU start of its own command buffers (F-841 D6), at least 1
+    /// (a GPU that started inside the submit reads 1) and saturating at
+    /// `u32::MAX` (4.3 s), so the field fits in the record's padding.
+    /// Amended with [`Self::gpu_cost_ns`]; read only with kui-host's
+    /// `metrics` feature from a frame's own buffers, `None` otherwise.
+    pub gpu_late_start_ns: Option<NonZeroU32>,
     /// The late latch's GPU term for this frame, in ns, exactly as its
     /// estimator summed it: the GPU's end after the present call's return
     /// ([`Self::gpu_cost_ns`] less the present call, at most one native
@@ -953,11 +955,11 @@ mod tests {
     /// The record is made and copied on every frame, metrics or not: its
     /// size is pinned, so a field that grows it is seen. F-451's 3-byte
     /// `pace` took it from 288 to 296 bytes (padding to its 8-byte
-    /// alignment), F-449's `glass_ns` to 304, F-841's `gpu_late_start_ns`
-    /// (an `Option<u32>`, not an `Option<u64>`) to 312.
+    /// alignment), F-449's `glass_ns` to 304; F-841's `gpu_late_start_ns`
+    /// (an `Option<NonZeroU32>`, 4 bytes) fits in its padding.
     #[test]
-    fn a_frame_record_is_312_bytes() {
-        assert_eq!(size_of::<FrameTimings>(), 312);
+    fn a_frame_record_is_304_bytes() {
+        assert_eq!(size_of::<FrameTimings>(), 304);
     }
 
     /// F-451: a record carries the pacer's reading, each count clamped to

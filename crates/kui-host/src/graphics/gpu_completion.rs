@@ -107,8 +107,9 @@ pub(crate) const STALE_AFTER_FRAMES: u32 = 4;
 /// (F-841 D6).
 ///
 /// A frame's late start is how long after its submit returned its GPU
-/// work started: an idle GPU's wake-up is 0.4 to 1.2 ms, a busy or
-/// pre-warmed one's under 0.1 ms.
+/// work started: an idle GPU's wake-up is 0.4 to 1.2 ms in a presenting
+/// window (F-841 P0), a busy or pre-warmed one's under 0.1 ms in the
+/// offscreen probe (P1).
 pub const LATE_START_OVER: Duration = Duration::from_micros(150);
 
 /// Whether the ring reads each frame's late start
@@ -424,6 +425,24 @@ mod metal {
         WrongWord,
     }
 
+    /// The earlier of `start_ns`, the earliest start so far (`u64::MAX`
+    /// before any), and `start`, one buffer's GPU start (host ns); a start
+    /// of 0 (no stamp yet) leaves it.
+    pub(super) const fn earlier_start(start_ns: u64, start: u64) -> u64 {
+        if start != 0 && start < start_ns {
+            start
+        } else {
+            start_ns
+        }
+    }
+
+    /// A frame's late start: from `submitted_ns`, when its submit returned,
+    /// to `start_ns`, its buffers' earliest stamped GPU start; 0 when the
+    /// GPU started inside the submit, `None` when no buffer had a stamp.
+    pub(super) fn late_start(start_ns: u64, submitted_ns: u64) -> Option<Duration> {
+        (start_ns != u64::MAX).then(|| Duration::from_nanos(start_ns.saturating_sub(submitted_ns)))
+    }
+
     /// The frame's sync word and the ring's copies of it
     /// ([`GpuCompletion::sync_word`]).
     struct SyncWord {
@@ -531,12 +550,13 @@ mod metal {
     // (`wgpu-hal-31.0.1/src/metal/mod.rs:1466`, `unsafe impl Send for
     // CommandBuffer`; its `CommandEncoder`, which holds an uncommitted one,
     // is `Send` too). The retained queue is `Send` and `Sync` already:
-    // objc2-metal declares `MTLCommandQueue: Send + Sync`, and so are the
-    // sync word's buffers (`MTLBuffer: Send + Sync` through `MTLResource`),
-    // as wgpu-hal asserts for its own (`unsafe impl Send for Buffer`); the
-    // pointer into the copy's contents moves with the buffer that owns
-    // them. The ring belongs to one `WindowSurface`, which one render thread
-    // owns.
+    // objc2-metal declares `MTLCommandQueue: Send + Sync`. The sync word's
+    // buffers are not marked `Send` there (`MTLBuffer` and `MTLResource` add
+    // no bound to `NSObjectProtocol`), but a Metal buffer may be retained,
+    // released and encoded against on any thread, as wgpu-hal asserts for
+    // its own (`unsafe impl Send for Buffer`, `:896`); the pointer into the
+    // copy's contents moves with the buffer that owns them. The ring
+    // belongs to one `WindowSurface`, which one render thread owns.
     // The allow: `Retained<ProtocolObject<dyn MTLCommandBuffer>>` is not
     // `Send`, so clippy's denied nursery lint fires on this impl, as it does
     // for the same shape on `SendLink`'s `Send` impl in
@@ -933,10 +953,7 @@ mod metal {
                     stamped &= end != 0;
                     end_ns = end_ns.max(end);
                     if read_start {
-                        let start = secs_to_host_ns(buffer.GPUStartTime());
-                        if start != 0 {
-                            start_ns = start_ns.min(start);
-                        }
+                        start_ns = earlier_start(start_ns, secs_to_host_ns(buffer.GPUStartTime()));
                     }
                 } else if status == MTLCommandBufferStatus::Error {
                     return Some(Finished::Errored);
@@ -962,8 +979,7 @@ mod metal {
             Some(Finished::Ended(
                 sentinel.frame_id,
                 Duration::from_nanos(end_ns.saturating_sub(sentinel.submitted_ns)),
-                (start_ns != u64::MAX)
-                    .then(|| Duration::from_nanos(start_ns.saturating_sub(sentinel.submitted_ns))),
+                late_start(start_ns, sentinel.submitted_ns),
             ))
         }
 
@@ -1408,7 +1424,7 @@ impl GpuCompletion {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     #[cfg(target_os = "macos")]
@@ -1962,11 +1978,45 @@ mod tests {
         );
     }
 
+    /// A frame's late start is its buffers' earliest stamped GPU start
+    /// after its submit returned, whatever order they are read in: a
+    /// buffer with no stamp is skipped, none stamped is no late start, and
+    /// a start inside the submit is 0.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_late_start_is_the_earliest_stamped_start_after_the_submit() {
+        use super::metal::{earlier_start, late_start};
+        let fold = |starts: &[u64]| {
+            starts
+                .iter()
+                .fold(u64::MAX, |at, &start| earlier_start(at, start))
+        };
+        for starts in [
+            [9_000, 4_000, 7_000],
+            [4_000, 9_000, 7_000],
+            [7_000, 9_000, 4_000],
+        ] {
+            assert_eq!(fold(&starts), 4_000, "{starts:?}");
+        }
+        assert_eq!(fold(&[0, 6_000, 0]), 6_000, "no stamp is skipped");
+        assert_eq!(
+            late_start(fold(&[0, 6_000]), 1_000),
+            Some(Duration::from_micros(5))
+        );
+        assert_eq!(late_start(fold(&[0, 0]), 1_000), None, "none stamped");
+        assert_eq!(late_start(fold(&[]), 1_000), None);
+        assert_eq!(
+            late_start(fold(&[800]), 1_000),
+            Some(Duration::ZERO),
+            "started inside the submit"
+        );
+    }
+
     /// A Metal test that found no device: a failure, unless
     /// `KUI_SKIP_METAL_TESTS=1` asks it to skip, which it says (as the
     /// surface tests do), so the tests cannot pass by not running.
     #[cfg(target_os = "macos")]
-    fn skip_without_metal(reason: &str) {
+    pub(crate) fn skip_without_metal(reason: &str) {
         assert!(
             std::env::var_os("KUI_SKIP_METAL_TESTS").is_some_and(|skip| skip == "1"),
             "{reason}: set KUI_SKIP_METAL_TESTS=1 to skip the Metal tests"
@@ -1975,7 +2025,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn metal_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
+    pub(crate) fn metal_device() -> Result<(wgpu::Device, wgpu::Queue), String> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::METAL;
         let instance = wgpu::Instance::new(descriptor);

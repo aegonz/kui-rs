@@ -46,7 +46,7 @@ use wgpu::{
 use winit::window::Window;
 
 use super::gpu_completion::{
-    FrameGpuCost, GpuCompletion, GpuCostSample, GpuEndDropped, GpuEndSource,
+    FrameGpuCost, GpuCompletion, GpuCostSample, GpuEndDropped, GpuEndSource, GpuLateStarts,
 };
 use crate::app::pace_wait::PaceWait;
 
@@ -517,6 +517,14 @@ impl WindowSurface {
     /// value, and entries that completed without an end time or errored.
     pub const fn gpu_end_dropped(&self) -> GpuEndDropped {
         self.gpu_completion.dropped()
+    }
+
+    /// Frames whose GPU late start was read, and those over
+    /// [`LATE_START_OVER`](super::LATE_START_OVER) ([`GpuLateStarts`]):
+    /// frame-end frames only, with kui-host's `metrics` feature; 0 without
+    /// it, and off macOS.
+    pub const fn gpu_late_starts(&self) -> GpuLateStarts {
+        self.gpu_completion.late_starts()
     }
 
     /// The word every frame's last pass writes ([`Self::with_sync_word`]);
@@ -1370,6 +1378,11 @@ mod tests {
             window.gpu_end_dropped(),
             GpuEndDropped::default(),
             "no sample dropped"
+        );
+        assert_eq!(
+            window.gpu_late_starts(),
+            GpuLateStarts::default(),
+            "a sentinel says nothing of its frame's start"
         );
         drop(window);
         drop(layer);

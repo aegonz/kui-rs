@@ -6,6 +6,8 @@
 //! and `amend_gpu` never allocate, and [`FrameTimingsRing::latest`] reserves
 //! its output before taking the lock.
 
+use std::num::NonZeroU32;
+
 use kui_frame::timings::{DrawableReading, FrameTimings, PaceSample};
 use parking_lot::Mutex;
 
@@ -63,9 +65,10 @@ impl FrameTimingsRing {
         let mut state = self.state.lock();
         for done in gpu_done {
             let gpu_ns = u64::try_from(done.cost.as_nanos()).unwrap_or(u64::MAX);
-            let late_ns = done
-                .late_start
-                .map(|late| u32::try_from(late.as_nanos()).unwrap_or(u32::MAX));
+            let late_ns = done.late_start.map(|late| {
+                let ns = u32::try_from(late.as_nanos()).unwrap_or(u32::MAX);
+                NonZeroU32::new(ns).unwrap_or(NonZeroU32::MIN)
+            });
             let _ = Self::amend_gpu_locked(&mut state, capacity, done.frame_id, gpu_ns, late_ns);
         }
         let index = (state.committed % capacity) as usize;
@@ -78,7 +81,7 @@ impl FrameTimingsRing {
         capacity: u64,
         frame_id: u64,
         gpu_cost_ns: u64,
-        late_start_ns: Option<u32>,
+        late_start_ns: Option<NonZeroU32>,
     ) -> Option<FrameTimings> {
         let scan = state.committed.min(capacity).min(AMEND_SCAN as u64);
         for back in 1..=scan {
@@ -363,7 +366,7 @@ mod tests {
         assert_eq!(out[1].gpu_cost_ns, Some(410_000));
         assert_eq!(out[2].gpu_cost_ns, None);
         assert_eq!(
-            [0, 1, 2].map(|at| out[at].gpu_late_start_ns),
+            [0, 1, 2].map(|at| out[at].gpu_late_start_ns.map(NonZeroU32::get)),
             [None, Some(270_000), None],
             "a late start is amended with its frame's cost, and only where read"
         );
@@ -372,8 +375,34 @@ mod tests {
         out.clear();
         ring.latest(8, &mut out);
         assert_eq!(
-            (out[1].gpu_cost_ns, out[1].gpu_late_start_ns),
+            (
+                out[1].gpu_cost_ns,
+                out[1].gpu_late_start_ns.map(NonZeroU32::get)
+            ),
             (Some(415_000), Some(270_000))
+        );
+        // A late start past `u32::MAX` ns saturates; one of 0 reads 1 ns.
+        ring.commit_with_gpu(
+            record(4),
+            &[FrameGpuCost {
+                frame_id: 3,
+                cost: Duration::from_secs(6),
+                late_start: Some(Duration::from_secs(5)),
+            }],
+        );
+        ring.commit_with_gpu(
+            record(5),
+            &[FrameGpuCost {
+                frame_id: 4,
+                cost: Duration::from_micros(90),
+                late_start: Some(Duration::ZERO),
+            }],
+        );
+        out.clear();
+        ring.latest(8, &mut out);
+        assert_eq!(
+            [2, 3].map(|at| out[at].gpu_late_start_ns),
+            [Some(NonZeroU32::MAX), Some(NonZeroU32::MIN)]
         );
     }
 
