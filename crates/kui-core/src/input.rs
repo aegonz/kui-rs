@@ -881,6 +881,16 @@ pub enum Event<'a> {
         /// The instant the node armed.
         at: Instant,
     },
+    /// The pop-up whose root this is was dismissed for `reason`
+    /// ([`crate::overlay`]): to the root alone ([`Pass::Direct`]), at the
+    /// dispatch after the core found it (a reason found inside a frame
+    /// waits for the next one, which the window asks for). The root
+    /// unmounts right after its handler returns; the handler tells the
+    /// owner, whose state says whether the pop-up is open.
+    Dismiss {
+        /// Why it closed.
+        reason: crate::overlay::Reason,
+    },
 }
 
 // Each hop of a chain gets its own copy, moved to its origin: `Text` holds
@@ -972,9 +982,11 @@ impl Event<'_> {
             | Self::LongPress { .. }
             | Self::Enter
             | Self::Leave => FocusCause::Pointer,
-            Self::Cancel | Self::FocusGained { .. } | Self::FocusLost | Self::Deadline { .. } => {
-                FocusCause::Program
-            }
+            Self::Cancel
+            | Self::FocusGained { .. }
+            | Self::FocusLost
+            | Self::Deadline { .. }
+            | Self::Dismiss { .. } => FocusCause::Program,
         }
     }
 }

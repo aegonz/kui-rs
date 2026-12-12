@@ -58,6 +58,7 @@ use kui_types::ImeSnapshotLocal;
 use super::cx::{BuildCx, Rd};
 use super::edges::Edges;
 use super::lane::{self, Lane};
+use super::popups::Naming;
 use super::{
     Body, CursorCx, EventCx, InitCx, MeasureCx, Owned, PaintCx, Phases, PlaceCx, PropsCx,
     SemanticsCx, TextInputCx, Tree, seal,
@@ -635,6 +636,109 @@ impl Kids<'_> {
                 .as_mut()
                 .map(|removed| &mut **removed as &mut dyn FnMut(Unmounted)),
         }
+    }
+
+    /// Name a pop-up of the building node, its owner ([`crate::overlay`]):
+    /// a table root of its own in the overlay band, kept by `key` among
+    /// the owner's pop-ups (not among this reconcile's children, whose
+    /// cursor it leaves as it is), bound to `props` as [`Self::child`]
+    /// binds a child, with a body made by `make` at its mount. Returns the
+    /// root and the reconcile of its content, which ends when it is
+    /// dropped, as [`Self::nest`]'s does; `None` while the pop-up is
+    /// dismissed and a Build of its owner has not skipped it once since
+    /// (the latch: it stays closed, and its content is not named).
+    ///
+    /// The root is mounted with `mount` and the core's own: the overlay
+    /// band, [`NodeFlags::POINTER`] for [`crate::overlay::Hits::Block`],
+    /// [`NodeFlags::MODAL`] and [`NodeFlags::KEYS`] for a modal one, and two
+    /// rows, its descendants hanging from the second. Row 0 is the
+    /// placement, which the core writes; the root's body writes row 1 in
+    /// Props, parented to row 0 (identity at rest, the open and close
+    /// motion's affine while it moves). Its build depth is its owner's
+    /// plus one, so its content builds after its owner in a frame. The
+    /// panel is its first child: the root's body measures it (at most the
+    /// window less the margins) and places it at its origin; the core
+    /// places the root's content beside the anchor. A pop-up named again
+    /// with other placement rules or another anchor is placed afresh; with
+    /// another tier, hit rule or modal flag it mounts a new root.
+    ///
+    /// The building node's Build must name its pop-ups each time it runs:
+    /// one it does not name closes when the Build ends, at once.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeTable::mount`], when it mounts; [`NodeError::PopupsFull`]
+    /// past [`crate::overlay::MAX_POPUPS`] open (a debug build stops).
+    pub fn portal<B: Body, P: PartialEq + Send + 'static>(
+        &mut self,
+        key: u64,
+        spec: crate::overlay::PopupSpec,
+        mount: MountSpec,
+        props: P,
+        make: impl FnOnce() -> B,
+    ) -> Result<Option<(NodeId, Kids<'_>)>, NodeError> {
+        let owner = self.building;
+        let props = match self.tree.name_popup(owner, key, spec) {
+            Naming::Closed => return Ok(None),
+            Naming::Kept(root) => match self.rebind::<B, P>(root, props, &mut Named::Kept) {
+                Ok(()) => return Ok(Some((root, self.portal_kids(root)))),
+                Err(props) => {
+                    self.tree.forget_popup(root);
+                    self.unmount_quiet(root);
+                    props
+                }
+            },
+            Naming::Remount(old) => {
+                self.unmount_quiet(old);
+                props
+            }
+            Naming::New => props,
+        };
+        let bound = Bound {
+            body: make(),
+            props,
+            mask: Cell::new(0),
+        };
+        let root = self
+            .tree
+            .mount_popup(owner, key, spec, mount, Box::new(bound))?;
+        Ok(Some((root, self.portal_kids(root))))
+    }
+
+    /// The reconcile of a pop-up root's content, at the next index depth.
+    fn portal_kids(&mut self, root: NodeId) -> Kids<'_> {
+        Kids {
+            tree: &mut *self.tree,
+            edges: &mut *self.edges,
+            visits: &mut *self.visits,
+            gone: &mut *self.gone,
+            text: self.text.as_deref_mut(),
+            building: self.building,
+            parent: root,
+            prev: None,
+            nested: false,
+            stamp: 0,
+            depth: self.depth + 1,
+            removed: self
+                .removed
+                .as_mut()
+                .map(|removed| &mut **removed as &mut dyn FnMut(Unmounted)),
+        }
+    }
+
+    /// Unmount a pop-up's old root, reported to no one: it is not a child
+    /// of this reconcile's parent.
+    fn unmount_quiet(&mut self, root: NodeId) {
+        self.tree
+            .unmount(
+                self.edges,
+                self.visits,
+                self.gone,
+                self.text.as_deref_mut(),
+                root,
+                |_| {},
+            )
+            .expect("a mounted pop-up root unmounts");
     }
 
     /// The flags fixed at mount ([`NodeFlags::AT_MOUNT`]) a child named

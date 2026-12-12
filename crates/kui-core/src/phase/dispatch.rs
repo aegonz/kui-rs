@@ -1582,6 +1582,8 @@ impl Phases {
             // A lease's ask from outside any handler: the next input sees it.
             self.take_asked(Stamp::at(now), now);
         }
+        // Pop-ups dismissed inside a frame hear it before the input.
+        self.dismiss_owed(now);
         // Unarmed, nothing waits: no press, so no long press, and no
         // deadline (`settled`).
         if pending.is_empty() && !(self.input.armed && self.armed_without_input(now)) {
@@ -1611,11 +1613,26 @@ impl Phases {
             self.input.armed =
                 self.input.gesture.is_some() || self.input.flags & INPUT_HAS_DEADLINES != 0;
         }
+        // An anchor a handler unmounted: its pop-up hears it now.
+        self.dismiss_owed(now);
         debug_assert!(
             !self.input.asked.waits() && self.settled(),
             "a focus ask, a press or a deadline outlived the dispatch unarmed"
         );
         self.ask_cursor();
+    }
+
+    /// The pop-ups' dismissals owed ([`Self::deliver_dismissals`]), and
+    /// the focus their handlers asked for. One count in a window with a
+    /// pop-up table, one pointer test in one without.
+    #[inline]
+    fn dismiss_owed(&mut self, now: Instant) {
+        if self.popups_owed() {
+            self.deliver_dismissals(now);
+            if self.input.asked.waits() {
+                self.take_asked(Stamp::at(now), now);
+            }
+        }
     }
 
     /// Whether an armed dispatch with no input has a deadline to fire by
@@ -1684,8 +1701,13 @@ impl Phases {
     /// Plant `mutant` on the pop-up layer's input side (the pop-up flows'
     /// tests).
     #[cfg(feature = "mutants")]
-    pub const fn plant_popup(&mut self, mutant: PopupMutant) {
+    pub fn plant_popup(&mut self, mutant: PopupMutant) {
         self.input.mutant = Some(mutant);
+        self.tree
+            .overlay
+            .get_or_insert_with(Box::default)
+            .popups
+            .mutant = Some(mutant);
     }
 
     #[cfg(feature = "mutants")]
@@ -3877,14 +3899,26 @@ impl Phases {
         self.visits.hit_test();
         self.input.next.clear();
         self.input.next_asks = false;
+        // A dismissed pop-up's root, inert, is skipped: one mask compare
+        // where the overlay test was.
+        let mask = if self.popup_planted(Planted::ClosingTakesHits) {
+            NodeFlags::OVERLAY
+        } else {
+            NodeFlags::OVERLAY | NodeFlags::INERT
+        };
         for overlay in [true, false] {
+            let want = if overlay {
+                NodeFlags::OVERLAY
+            } else {
+                NodeFlags::NONE
+            };
             let mut root = self.tree.table.roots().last();
             while let Some(node) = root {
                 let Some(entry) = self.tree.table.node(node) else {
                     break;
                 };
                 root = entry.prev_sibling();
-                if entry.flags().contains(NodeFlags::OVERLAY) == overlay && self.scan(node, at) {
+                if entry.flags().bits() & mask.bits() == want.bits() && self.scan(node, at) {
                     return;
                 }
             }

@@ -42,6 +42,26 @@ pub enum PopupMutant {
     /// The states of an unmounted owner are never removed: they outlive
     /// the node.
     OwnedStateLeaks,
+    /// A pop-up's root takes build depth 0, not its owner's plus one: its
+    /// content builds before its owner, whose rebind then defers it.
+    PortalBuildsFirst,
+    /// An owner's Build never closes the pop-ups it stopped naming.
+    PortalNotSwept,
+    /// A dismissed pop-up's inert root still takes hits.
+    ClosingTakesHits,
+    /// The anchor pass skips a frame whose only change is a scroll (a new
+    /// offset epoch): a pop-up lags its scrolled anchor.
+    AnchorPassIgnoresEpoch,
+    /// A FULL frame skips the placement rows of unmoved pop-ups, which no
+    /// body's Props writes again.
+    FullFrameDropsPlacement,
+    /// A new pop-up's root goes last among the roots, whatever its tier.
+    TierIgnored,
+    /// A pop-up re-declared with other placement rules keeps the side the
+    /// old rules chose.
+    StickyOnRedeclare,
+    /// The anchor pass marks the root's Measure when it places it.
+    PlaceRemeasures,
 }
 
 #[cfg(feature = "mutants")]
@@ -53,6 +73,14 @@ pub(super) use PopupMutant as Planted;
 pub(super) enum Planted {
     DeadlineFiresAtNow,
     OwnedStateLeaks,
+    PortalBuildsFirst,
+    PortalNotSwept,
+    ClosingTakesHits,
+    AnchorPassIgnoresEpoch,
+    FullFrameDropsPlacement,
+    TierIgnored,
+    StickyOnRedeclare,
+    PlaceRemeasures,
 }
 
 impl Lease<'_> {
@@ -77,10 +105,11 @@ impl Lease<'_> {
 }
 
 /// The window's cold pop-up and owned-state side, made at its first use
-/// and kept, so a window that never uses it pays one pointer; the pop-up
-/// table will live here too.
+/// and kept, so a window that never uses it pays one pointer.
 #[derive(Debug, Default)]
 pub(crate) struct Overlay {
+    /// The pop-ups its nodes declared ([`super::Kids::portal`]).
+    pub(super) popups: super::popups::Popups,
     /// The states of nodes unmounted and not yet removed
     /// ([`Phases::free_owned`]). Its room is reserved at each init for
     /// every owned state alive ([`Self::live`]), so no unmount, of any
@@ -353,20 +382,28 @@ impl Tree {
         drop(body);
     }
 
-    /// At an unmount's walk, a node with [`NodeFlags::OWNS_STATE`] whose
-    /// body is in the tree: its states are queued before the body drops.
-    /// One flag test a gone node.
+    /// At an unmount's walk, the core-set flags it acts on, one test a gone
+    /// node ([`NodeFlags::GONE_HOOKS`]): a node with
+    /// [`NodeFlags::OWNS_STATE`] whose body is in the tree has its states
+    /// queued before the body drops; a pop-up's owner or anchor is noted,
+    /// for the walk's end ([`Tree::settle_popups`]).
     #[inline]
-    pub(super) fn gone_owner(
+    pub(super) fn gone_hooks(
         overlay: &mut Option<Box<Overlay>>,
         bodies: &[Option<Box<dyn Body>>],
         flags: NodeFlags,
         index: usize,
     ) {
+        if !flags.intersects(NodeFlags::GONE_HOOKS) {
+            return;
+        }
         if flags.contains(NodeFlags::OWNS_STATE)
             && let Some(Some(body)) = bodies.get(index)
         {
             Self::owe_frees(overlay, body.owned());
+        }
+        if flags.intersects(NodeFlags::POPUP_OWNER | NodeFlags::POPUP_ANCHOR) {
+            Self::note_gone_popups(overlay, flags);
         }
     }
 }
