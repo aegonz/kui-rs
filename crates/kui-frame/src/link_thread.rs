@@ -94,6 +94,14 @@ pub trait LinkControl: Send {
     fn stop(&self);
     /// Wake the sink at `at`, replacing any deadline armed earlier.
     fn arm_deadline(&self, at: Instant);
+    /// [`Self::arm_deadline`] at the start of paced frame `frame`: the
+    /// earliest its pacer lets it start ([`crate::Pacer::decide_with`]),
+    /// with nothing else due before it. A link may wake the GPU just
+    /// before it (F-841). By default it only arms the deadline.
+    fn arm_frame_start(&self, at: Instant, frame: u64) {
+        let _ = frame;
+        self.arm_deadline(at);
+    }
     /// Drop the armed deadline, if any, so it never fires. A deadline
     /// that already came due may have reached the sink.
     fn disarm_deadline(&self);

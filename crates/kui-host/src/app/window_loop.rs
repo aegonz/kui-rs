@@ -145,11 +145,11 @@ use kui_frame::timings::{
 };
 pub use kui_frame::timings::{FullRenderReason, RenderOutcome};
 use kui_frame::{
-    ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, GpuTerm, JoinedCosts,
-    LATCH_RESERVE, Lane, MIN_STAGE_COST_SAMPLES, PaceCounts, PaceDecision, PaceDisplay, PacePath,
-    PacePlan, PaceReading, PaceStart, PacedDue, PacedFrame, Pacer, Presented, Produce, RenderCost,
-    STAGE_COST_WINDOW, SchedulerConfig, SchedulerEvent, SlotOutcome, SortedWindow, StageCostJoin,
-    SystemClock,
+    ActivityState, Clock, ControlFlow, Decision, FrameDemand, FrameScheduler, GpuPrewarm, GpuTerm,
+    JoinedCosts, LATCH_RESERVE, Lane, MIN_STAGE_COST_SAMPLES, PaceCounts, PaceDecision,
+    PaceDisplay, PacePath, PacePlan, PaceReading, PaceStart, PacedDue, PacedFrame, Pacer,
+    Presented, Produce, RenderCost, STAGE_COST_WINDOW, SchedulerConfig, SchedulerEvent,
+    SlotOutcome, SortedWindow, StageCostJoin, SystemClock, Warmth,
 };
 use kui_types::wake_defer;
 
@@ -526,6 +526,9 @@ pub struct WindowLoopParts<U, P> {
     /// The screen's maximum drawable size in device pixels at window open,
     /// when known; updated by [`WindowEvent::DisplayChanged`].
     pub max_drawable_px: Option<(u32, u32)>,
+    /// Whether the host wakes the GPU just before each paced frame
+    /// (F-841): [`GpuPrewarm::On`] by default.
+    pub gpu_prewarm: GpuPrewarm,
 }
 
 /// The pacer's work estimate until frames are measured.
@@ -635,8 +638,9 @@ where
     clock: Box<dyn Clock>,
     scheduler: FrameScheduler,
     activity: ActivityState,
-    /// The deadline armed on the link.
-    armed: Option<Instant>,
+    /// The deadline armed on the link, and the paced frame it is the start
+    /// of, if it is one's ([`LinkControl::arm_frame_start`]).
+    armed: Option<(Instant, Option<u64>)>,
     retry: RetryBackoff,
     /// A frame was presented: a later failure is not a first frame's.
     presented_any: bool,
@@ -651,6 +655,7 @@ where
     /// readiness for the present call.
     work: WorkEstimate,
     max_drawable_px: Option<(u32, u32)>,
+    gpu_prewarm: GpuPrewarm,
     #[cfg(feature = "metrics")]
     timings: Option<Arc<crate::metrics::window_timings::WindowTimings>>,
 }
@@ -701,6 +706,7 @@ where
             rest: RestDrawables::new(),
             work: WorkEstimate::new(PACED_WORK_SEED),
             max_drawable_px: parts.max_drawable_px,
+            gpu_prewarm: parts.gpu_prewarm,
             #[cfg(feature = "metrics")]
             timings: None,
         };
@@ -708,6 +714,12 @@ where
             this.follow(display);
         }
         this
+    }
+
+    /// Whether the host wakes the GPU just before each paced frame
+    /// ([`WindowLoopParts::gpu_prewarm`]).
+    pub const fn gpu_prewarm(&self) -> GpuPrewarm {
+        self.gpu_prewarm
     }
 
     /// Set the screen's opening maximum drawable size in device pixels.
@@ -937,7 +949,12 @@ where
         };
         let work = self.work.p95();
         let work_ns = u64::try_from(work.as_nanos()).unwrap_or(u64::MAX);
-        match self.pacer.decide_for(stamp_ns(now), work_ns, present_ns) {
+        // This loop wakes no GPU ahead of its frames (F-841): each is
+        // planned warm, the GPU's late start in its G-time.
+        match self
+            .pacer
+            .decide_with(stamp_ns(now), work_ns, present_ns, Warmth::Warm)
+        {
             PaceDecision::Start(start) => {
                 let at = |ns| instant_from_stamp_ns(ns).unwrap_or(now);
                 let produce = self.scheduler.produce_paced(
@@ -955,7 +972,7 @@ where
                 Iteration::Again
             }
             PaceDecision::WaitUntil(ns) => {
-                self.wait(Some(instant_from_stamp_ns(ns).unwrap_or(now)));
+                self.wait_start(instant_from_stamp_ns(ns).unwrap_or(now));
                 Iteration::Park
             }
             // Every frame the pacer starts is called or abandoned before
@@ -1015,8 +1032,24 @@ where
             .flatten()
             .min();
         match due {
-            Some(due) => self.arm(due),
+            Some(due) => self.arm(due, None),
             None => self.disarm(),
+        }
+    }
+
+    /// [`Self::wait`] for the pacer's `WaitUntil` (`at`): the earliest the
+    /// next frame can start. Armed as that frame's start when a re-produce
+    /// or reading owed comes no sooner, so the host can wake the GPU just
+    /// before it (F-841); the scheduler's own due, the rest's early wake and
+    /// those owed wakes are not starts.
+    fn wait_start(&mut self, at: Instant) {
+        let owed = [self.retry.due(), self.presented.reading_due()]
+            .into_iter()
+            .flatten()
+            .min();
+        match owed {
+            Some(owed) if owed < at => self.arm(owed, None),
+            _ => self.arm(at, Some(self.next_frame_id)),
         }
     }
 
@@ -1312,7 +1345,7 @@ where
         // can come due after a take and before its `arm` replaced it.
         if reasons.contains(WakeReason::DEADLINE)
             && let Some(fired) = self.wake.take_deadline()
-            && self.armed == Some(fired)
+            && self.armed.is_some_and(|(at, _)| at == fired)
         {
             self.armed = None;
         }
@@ -1657,11 +1690,15 @@ where
         }
     }
 
-    /// Arm the deadline on the link thread; re-arming replaces it there.
-    fn arm(&mut self, at: Instant) {
-        if self.armed != Some(at) {
-            self.link.arm_deadline(at);
-            self.armed = Some(at);
+    /// Arm the deadline on the link thread, as paced frame `start`'s start
+    /// if it is one's; re-arming replaces it there.
+    fn arm(&mut self, at: Instant, start: Option<u64>) {
+        if self.armed != Some((at, start)) {
+            match start {
+                Some(frame) => self.link.arm_frame_start(at, frame),
+                None => self.link.arm_deadline(at),
+            }
+            self.armed = Some((at, start));
         }
     }
 
@@ -2172,6 +2209,10 @@ mod tests {
         starts: u32,
         stops: u32,
         armed: Option<Instant>,
+        /// The paced frame the armed deadline is the start of, if any.
+        start: Option<u64>,
+        /// Arms of either kind.
+        arms: u32,
     }
 
     struct FakeLink(Arc<Mutex<LinkLog>>);
@@ -2188,10 +2229,21 @@ mod tests {
             log.stops += 1;
         }
         fn arm_deadline(&self, at: Instant) {
-            self.0.lock().armed = Some(at);
+            let mut log = self.0.lock();
+            log.armed = Some(at);
+            log.start = None;
+            log.arms += 1;
+        }
+        fn arm_frame_start(&self, at: Instant, frame: u64) {
+            let mut log = self.0.lock();
+            log.armed = Some(at);
+            log.start = Some(frame);
+            log.arms += 1;
         }
         fn disarm_deadline(&self) {
-            self.0.lock().armed = None;
+            let mut log = self.0.lock();
+            log.armed = None;
+            log.start = None;
         }
         fn set_period(&self, _period: Duration) {}
     }
@@ -2362,6 +2414,7 @@ mod tests {
                     occluded,
                     display,
                     max_drawable_px: None,
+                    gpu_prewarm: kui_frame::GpuPrewarm::default(),
                 },
                 Box::new(SharedClock(Arc::clone(&clock))),
             );
@@ -2502,6 +2555,7 @@ mod tests {
         assert_eq!(rig.presented(), &[1], "the next frame waits for its start");
         let start = rig.link.lock().armed.expect("its start is armed");
         assert!(start > second_at);
+        assert_eq!(rig.link.lock().start, Some(2), "as frame 2's start (F-841)");
         rig.fire_armed();
         rig.settle();
         assert_eq!(rig.presented(), &[1, 2]);
@@ -2514,6 +2568,43 @@ mod tests {
         assert!(second.target_ns > first.target_ns + DELL.period_ns / 2);
         assert_eq!(rig.window_loop.presenter.calls[1], Some(at(second.call_ns)));
         assert_eq!(rig.window_loop.core().events(), 1, "the move was taken");
+    }
+
+    /// F-841: the pacer's wait is armed as the next frame's start only
+    /// when nothing owed comes sooner: a re-produce owed before it is armed
+    /// plain, and the start is armed again, marked, once that is gone. The
+    /// same instant armed plain and then as a start reaches the link twice.
+    #[test]
+    fn only_the_pacers_wait_is_armed_as_a_frame_start() {
+        // One lock at a time: the link's log is not reentrant.
+        let armed = |rig: &Rig| {
+            let log = rig.link.lock();
+            (log.armed, log.start, log.arms)
+        };
+        let mut rig = Rig::paced(DELL);
+        rig.settle();
+        rig.pointer(10.0);
+        rig.settle();
+        let (start, frame, _) = armed(&rig);
+        let start = start.expect("its start is armed");
+        assert_eq!(frame, Some(2));
+        let owed = start - Duration::from_micros(500);
+        rig.window_loop.retry.due = Some(owed);
+        rig.window_loop.wait_start(start);
+        assert_eq!(armed(&rig).0, Some(owed));
+        assert_eq!(armed(&rig).1, None, "armed plain");
+        rig.window_loop.retry.due = None;
+        rig.window_loop.wait_start(start);
+        assert_eq!(armed(&rig).0, Some(start));
+        assert_eq!(armed(&rig).1, Some(2), "as frame 2's start");
+        let arms = armed(&rig).2;
+        rig.window_loop.wait(Some(start));
+        assert_eq!(armed(&rig).1, None, "armed plain");
+        rig.window_loop.wait_start(start);
+        assert_eq!(armed(&rig).1, Some(2), "and as the start again");
+        assert_eq!(armed(&rig).2, arms + 2);
+        rig.window_loop.wait_start(start);
+        assert_eq!(armed(&rig).2, arms + 2, "the same arm, once");
     }
 
     /// Each presented reading of a paced frame feeds its pacer: the grid
@@ -4536,6 +4627,7 @@ mod tests {
                 occluded: false,
                 display: Some(DELL),
                 max_drawable_px: Some((3840, 2160)),
+                gpu_prewarm: kui_frame::GpuPrewarm::default(),
             },
             Box::new(SharedClock(Arc::clone(&clock))),
         );
@@ -4647,6 +4739,7 @@ mod tests {
                 occluded: false,
                 display: None,
                 max_drawable_px: None,
+                gpu_prewarm: kui_frame::GpuPrewarm::default(),
             },
             Box::new(SharedClock(Arc::clone(&clock))),
         );
@@ -4898,6 +4991,7 @@ mod tests {
                 occluded: false,
                 display: None,
                 max_drawable_px: None,
+                gpu_prewarm: kui_frame::GpuPrewarm::default(),
             },
             Box::new(SharedClock(Arc::clone(&clock))),
         );
@@ -5052,6 +5146,7 @@ mod tests {
                 occluded: false,
                 display: None,
                 max_drawable_px: None,
+                gpu_prewarm: kui_frame::GpuPrewarm::default(),
             },
             Box::new(SharedClock(Arc::clone(&clock))),
         );
@@ -5192,6 +5287,7 @@ mod tests {
                 occluded: false,
                 display: Some(DELL),
                 max_drawable_px: None,
+                gpu_prewarm: kui_frame::GpuPrewarm::default(),
             },
             Box::new(SharedClock(Arc::clone(&clock))),
         );
@@ -5379,6 +5475,7 @@ mod tests {
                 occluded: false,
                 display: None,
                 max_drawable_px: None,
+                gpu_prewarm: kui_frame::GpuPrewarm::default(),
             },
             Box::new(SharedClock(Arc::clone(&clock))),
         )

@@ -2046,6 +2046,7 @@ impl CompositeHarness {
                 occluded: false,
                 display,
                 max_drawable_px: env.max_drawable_px,
+                gpu_prewarm: kui_frame::GpuPrewarm::default(),
             },
             Box::new(CompositeClock(Arc::clone(&clock))),
         )
