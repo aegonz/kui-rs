@@ -3539,6 +3539,12 @@ impl Pacer {
     /// Frame `frame_id`'s reading, in presentation order: its exact
     /// presented time, or `None` when it has none. Returns how a tracked
     /// frame on the presented grid was read.
+    ///
+    /// Out of line: inlined into the window loop's iteration, the reading's
+    /// code raised that loop's register pressure, which cost every paced
+    /// frame more in moves and rebuilt constants than the call costs
+    /// (F-805's step-traced read, 2026-12-12).
+    #[inline(never)]
     pub fn on_reading(&mut self, frame_id: u64, presented_ns: Option<u64>) -> Option<PaceReading> {
         let slot = self
             .unread
