@@ -105,8 +105,8 @@ impl PositionedGlyph {
     /// its pen. The pen moves through the glyph's drawing offset alone;
     /// its advance and its x (carets, hit tests) stay. The engine that
     /// shapes the glyph calls this once, when the shape is made. A glyph
-    /// whose offset the move would make infinite (a subnormal size) keeps
-    /// its offset.
+    /// whose new offset would not be finite (at a subnormal size, or from a
+    /// pen or offset that is not) keeps its offset.
     pub(crate) fn snap_to_pixel(&mut self) {
         let size = self.glyph.font_size;
         if size == 0.0 || !size.is_finite() {
@@ -142,7 +142,8 @@ impl PositionedGlyph {
     /// by its index under `tag`. [`GlyphRun::located`] is the public form:
     /// it pairs each glyph with its own run's baseline and tag. A colour
     /// bitmap face's glyph is on a whole pixel, x bin 0
-    /// ([`Self::snap_to_pixel`]).
+    /// ([`Self::snap_to_pixel`]), unless its snap kept its offset (at a
+    /// subnormal size).
     #[inline]
     #[must_use]
     pub(crate) fn locate(&self, line_y: f32, tag: u32) -> (GlyphKey, [i32; 2]) {
@@ -637,7 +638,8 @@ mod tests {
 
     /// At a subnormal size the snap's quotient overflows (a 0.3 px move
     /// over 1e-40 px is past `f32::MAX`): the glyph keeps its drawing
-    /// offset, finite, and still locates.
+    /// offset, finite, and still locates. A pen or an offset that is not
+    /// finite, at a normal size, keeps its offset too.
     #[test]
     fn a_subnormal_size_keeps_its_offset() {
         let mut fonts = crate::library::tests::tuffy().font_system();
@@ -659,6 +661,23 @@ mod tests {
                 let (_, at) = moved.locate(run.line_y, run.tag);
                 assert_eq!(at[0], x.floor() as i32, "{size} px at {x}");
             }
+        }
+        for (x, offset) in [
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (0.3, f32::NAN),
+            (0.3, f32::NEG_INFINITY),
+        ] {
+            let mut moved = run.glyphs[0].clone();
+            moved.glyph.font_size = 13.0;
+            moved.glyph.x = x;
+            moved.glyph.x_offset = offset;
+            moved.snap_to_pixel();
+            assert_eq!(
+                moved.glyph.x_offset.to_bits(),
+                offset.to_bits(),
+                "at {x}, offset {offset}"
+            );
         }
     }
 
