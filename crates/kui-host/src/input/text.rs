@@ -90,9 +90,11 @@ pub enum TextInputEvent {
     Command(TextCommand),
 }
 
-/// The note for a key the text view forwards to winit after the text
-/// system turned it into commands: drop its text, and give it these
-/// commands.
+/// The note for a key the text view forwards to winit.
+///
+/// A key the text system turned into commands: drop its text, and give it
+/// these commands. The key AppKit sent as `cancelOperation:` (Command-period,
+/// [`KeyNote::cancel`]): the translator reports it as Escape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyNote {
     /// The key's virtual key code (macOS `keyCode`), from which winit makes
@@ -104,6 +106,10 @@ pub struct KeyNote {
     /// all unmapped ones (`insertNewline:`, `noop:`): the key goes on with
     /// no text and no command.
     pub commands: [Option<TextCommand>; KeyNote::COMMANDS],
+    /// Whether AppKit sent the key as `cancelOperation:`, the platform's
+    /// cancel (Command-period): the translator reports it, its repeats and
+    /// its release as Escape.
+    pub cancel: bool,
 }
 
 impl KeyNote {
@@ -117,6 +123,16 @@ impl KeyNote {
         Self {
             code,
             commands: [None; Self::COMMANDS],
+            cancel: false,
+        }
+    }
+
+    /// The note for key `code` that AppKit sent as `cancelOperation:`
+    /// (Command-period): no text, no command, and reported as Escape.
+    pub const fn cancel(code: u32) -> Self {
+        Self {
+            cancel: true,
+            ..Self::new(code)
         }
     }
 

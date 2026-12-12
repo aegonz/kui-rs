@@ -104,6 +104,33 @@
 //! its input through the input method, this path serves only the widgets
 //! with the input method off.
 //!
+//! **⌘.** On macOS Command-period is the platform's cancel, as Escape is
+//! (MT-D2 rule 8). AppKit sends it as `cancelOperation:`, and the text view
+//! forwards it with a cancel note ([`KeyNote::cancel`]), so AppKit, not the
+//! key's character, decides which key is the cancel (a layout whose Command
+//! map differs from its own keeps AppKit's choice). A first press with that
+//! note is reported as the logical key Escape with Command cleared from the
+//! event's modifiers (the held modifiers still have it), its physical key
+//! kept, and no text; so are its repeats. Each such press gets one Escape
+//! release (key-up pairing): the key's own while Command is held (winit's
+//! `sendEvent:` hands a Command key-up to the key window, which AppKit
+//! alone would not), or one the translator makes, with the modifiers held
+//! before it (less Command), stamped as the event that made it and sent
+//! before it: when Command goes up first; when the window loses key (the
+//! key's own release goes to the window that took key: winit reports the
+//! modifiers released first, so the Command arm makes it, and the focus
+//! loss's own arm is the backstop); or at a first press that starts the
+//! alias again, on this key or another, or that is this key's and not the
+//! cancel, when the release never came. After a made release the key's own
+//! repeats and release are dropped, until its next first press here (one
+//! held across a key loss and back is dropped too: a ⌘. key still held
+//! then would otherwise repeat "."). A repeat never starts the alias (a
+//! held "." stays "." when Command goes down). A composition takes ⌘.
+//! before winit sees it
+//! (`crate::window::text_view`), so a key that reaches the translator has
+//! no marked text under it. The core and the widgets test one logical
+//! cancel.
+//!
 //! **A noted key.** While the focus takes text, the text view routes each
 //! key through the text system, and a key the system turned into commands
 //! goes on to winit with a [`KeyNote`] (`crate::input::text`). The
@@ -116,7 +143,8 @@
 //! when a window gains focus, and synthetic releases for those held when it
 //! loses it. The presses are dropped, since the user typed nothing in this
 //! window; the releases are kept. On macOS winit sends neither: keys held at
-//! a focus loss get no release. The core sees `WindowFocusLost`, preceded,
+//! a focus loss get no release, except the ⌘. alias's key (above). The core
+//! sees `WindowFocusLost`, preceded,
 //! when a modifier was held, by a `ModifiersChanged` with nothing held.
 
 use std::borrow::Cow;
@@ -130,17 +158,25 @@ use crate::event::{
 };
 use crate::input::{
     EventTimestamp, InputEvent, Key, KeyNote, KeyNotes, KeyText, KeyboardEvent, Modifiers,
-    PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta, TextEntry, TextInputEvent,
+    NamedKey, PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta, TextEntry,
+    TextInputEvent,
 };
 
 /// The host events one winit event stands for, in order (module doc):
-/// none, one, or for a wheel event or a noted key up to three.
+/// none, one, or for a wheel event or a noted key up to three, after the
+/// release the ⌘. alias owes, if any.
 #[derive(Debug, Default)]
 pub struct Translated {
-    events: [Option<HostEvent>; 3],
+    events: [Option<HostEvent>; TRANSLATED],
     len: usize,
     next: usize,
 }
+
+/// The most host events one winit event stands for: a release the ⌘.
+/// alias owes, then a noted key and its note's other commands.
+const TRANSLATED: usize = 1 + KeyNote::COMMANDS;
+// A wheel event's three fit too.
+const _: () = assert!(TRANSLATED >= 3);
 
 impl Translated {
     /// Add `event` after the others.
@@ -248,6 +284,12 @@ pub struct InputTranslator {
     sequence: u64,
     /// The text view's notes for the keys it forwards (module doc).
     notes: KeyNotes,
+    /// The key whose press reported ⌘. as Escape, until its release
+    /// (module doc).
+    cancel: Option<CancelKey>,
+    /// The Escape release the ⌘. alias owes, sent before the event that
+    /// made it (module doc).
+    owed: Option<InputEvent>,
 }
 
 impl InputTranslator {
@@ -261,6 +303,8 @@ impl InputTranslator {
             open: Open::None,
             sequence: 0,
             notes: KeyNotes::new(),
+            cancel: None,
+            owed: None,
         }
     }
 
@@ -288,10 +332,22 @@ impl InputTranslator {
         if let WindowEvent::MouseWheel { delta, phase, .. } = event {
             let timestamp = clock.stamp(OsInputKind::Wheel);
             self.wheel(*delta, *phase, appkit_phases(), timestamp, &mut out);
-        } else if let Some((input, note)) = self.input(event, clock) {
-            noted_input(input, note, &mut out);
+        } else {
+            let input = self.input(event, clock);
+            self.emit(input, &mut out);
         }
         out
+    }
+
+    /// `input` into `out`, with its key's note's other commands, after the
+    /// release the ⌘. alias owes, if any (module doc).
+    fn emit(&mut self, input: Option<(InputEvent, Option<KeyNote>)>, out: &mut Translated) {
+        if let Some(release) = self.owed.take() {
+            out.push(HostEvent::Input(release));
+        }
+        if let Some((input, note)) = input {
+            noted_input(input, note, out);
+        }
     }
 
     /// The input event `event` is, if any, with a pressed key's note; the
@@ -334,7 +390,8 @@ impl InputTranslator {
                 // calls are tested; the arm itself is checked by reading.
                 let pressed = *state == ElementState::Pressed;
                 // A dropped synthetic press is not stamped, so the clock's
-                // counts see only input that reaches the window.
+                // counts see only input that reaches the window (a key the
+                // ⌘. alias drops did reach it; a made release is no input).
                 if !delivers_key(pressed, *is_synthetic) {
                     return None;
                 }
@@ -353,7 +410,7 @@ impl InputTranslator {
                 let key = Key::from(logical_key);
                 let physical_key = PhysicalKey::from(*physical_key);
                 let text = text.as_deref();
-                let event = self.key(key, physical_key, pressed, *repeat, text, note, timestamp);
+                let event = self.key(key, physical_key, pressed, *repeat, text, note, timestamp)?;
                 return Some((event, note));
             }
             WindowEvent::ModifiersChanged(modifiers) => Some(self.modifiers_changed(
@@ -363,9 +420,12 @@ impl InputTranslator {
             WindowEvent::Focused(true) => Some(InputEvent::WindowFocusGained {
                 timestamp: clock.receipt(),
             }),
-            WindowEvent::Focused(false) => Some(InputEvent::WindowFocusLost {
-                timestamp: clock.receipt(),
-            }),
+            WindowEvent::Focused(false) => {
+                let timestamp = clock.receipt();
+                // A key held now is released in the window that took key.
+                self.owe_release(timestamp);
+                Some(InputEvent::WindowFocusLost { timestamp })
+            }
             // Not reached by a test (winit's size writer has private fields);
             // the setter it calls is tested.
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -432,12 +492,15 @@ impl InputTranslator {
 
     /// A key went down (with its repeat flag and the text it typed) or up.
     /// A noted press types nothing and carries its note's first command.
+    /// ⌘. (a first press with a cancel note) and its key's repeats and
+    /// release are Escape, with Command cleared and no text; nothing once
+    /// the alias made the key's release (module doc).
     #[allow(
         clippy::too_many_arguments,
         reason = "one key's fields, as winit gives them, and its note"
     )]
     fn key(
-        &self,
+        &mut self,
         key: Key,
         physical_key: PhysicalKey,
         pressed: bool,
@@ -445,8 +508,20 @@ impl InputTranslator {
         text: Option<&KeyText>,
         note: Option<KeyNote>,
         timestamp: EventTimestamp,
-    ) -> InputEvent {
-        let modifiers = self.modifiers;
+    ) -> Option<InputEvent> {
+        let mut modifiers = self.modifiers;
+        let cancel_note = note.is_some_and(|note| note.cancel);
+        let alias = self.cancel_alias(physical_key, pressed, repeat, cancel_note, timestamp);
+        if alias == Alias::Dropped {
+            return None;
+        }
+        let cancel = alias == Alias::Escape;
+        let key = if cancel {
+            modifiers.super_key = false;
+            Key::Named(NamedKey::Escape)
+        } else {
+            key
+        };
         let event = if pressed {
             KeyboardEvent::Pressed {
                 key,
@@ -454,7 +529,7 @@ impl InputTranslator {
                 modifiers,
                 repeat,
                 text: text
-                    .filter(|text| note.is_none() && typed(text, modifiers))
+                    .filter(|text| !cancel && note.is_none() && typed(text, modifiers))
                     .cloned(),
                 command: note.and_then(|note| note.commands[0]),
             }
@@ -465,15 +540,71 @@ impl InputTranslator {
                 modifiers,
             }
         };
-        InputEvent::Keyboard { event, timestamp }
+        Some(InputEvent::Keyboard { event, timestamp })
     }
 
-    /// The modifiers changed.
-    const fn modifiers_changed(
+    /// What the ⌘. alias makes of this key event of `physical_key`
+    /// (module doc): a first press with a cancel note (`cancel_note`)
+    /// starts the alias, and it, or any other first press of the alias's
+    /// key, first owes the release that never came; the key's release ends
+    /// it.
+    fn cancel_alias(
         &mut self,
-        modifiers: Modifiers,
+        physical_key: PhysicalKey,
+        pressed: bool,
+        repeat: bool,
+        cancel_note: bool,
         timestamp: EventTimestamp,
-    ) -> InputEvent {
+    ) -> Alias {
+        let held = self.cancel.map(CancelKey::key) == Some(physical_key);
+        if pressed && !repeat {
+            if CANCEL_ALIAS && cancel_note {
+                self.owe_release(timestamp);
+                self.cancel = Some(CancelKey::Down(physical_key));
+                return Alias::Escape;
+            }
+            if held {
+                self.owe_release(timestamp);
+                self.cancel = None;
+            }
+            return Alias::Key;
+        }
+        let alias = match self.cancel {
+            Some(CancelKey::Down(_)) if held => Alias::Escape,
+            Some(CancelKey::Released(_)) if held => Alias::Dropped,
+            _ => return Alias::Key,
+        };
+        if !pressed {
+            self.cancel = None;
+        }
+        alias
+    }
+
+    /// Owe the Escape release of the ⌘. alias's key while it is down, with
+    /// the modifiers held now less Command, stamped `timestamp` (module
+    /// doc); the key's own repeats and release are then dropped.
+    fn owe_release(&mut self, timestamp: EventTimestamp) {
+        if let Some(CancelKey::Down(physical_key)) = self.cancel {
+            let mut modifiers = self.modifiers;
+            modifiers.super_key = false;
+            self.cancel = Some(CancelKey::Released(physical_key));
+            self.owed = Some(InputEvent::Keyboard {
+                event: KeyboardEvent::Released {
+                    key: Key::Named(NamedKey::Escape),
+                    physical_key,
+                    modifiers,
+                },
+                timestamp,
+            });
+        }
+    }
+
+    /// The modifiers changed. Command going up before the ⌘. alias's key
+    /// owes its release, with the modifiers held before (module doc).
+    fn modifiers_changed(&mut self, modifiers: Modifiers, timestamp: EventTimestamp) -> InputEvent {
+        if self.modifiers.super_key && !modifiers.super_key {
+            self.owe_release(timestamp);
+        }
         self.modifiers = modifiers;
         InputEvent::Keyboard {
             event: KeyboardEvent::ModifiersChanged { modifiers },
@@ -759,6 +890,40 @@ fn composed<'a>(
     })
 }
 
+/// Whether ⌘. is reported as Escape: on macOS, where it is the cancel
+/// (module doc).
+const CANCEL_ALIAS: bool = cfg!(target_os = "macos");
+
+/// The key the ⌘. alias holds (module doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelKey {
+    /// Pressed as the cancel, its release to come.
+    Down(PhysicalKey),
+    /// Its release made by the translator: the key's own repeats and
+    /// release are dropped.
+    Released(PhysicalKey),
+}
+
+impl CancelKey {
+    /// The key.
+    const fn key(self) -> PhysicalKey {
+        match self {
+            Self::Down(key) | Self::Released(key) => key,
+        }
+    }
+}
+
+/// What the ⌘. alias makes of a key event (module doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Alias {
+    /// The key as winit reported it.
+    Key,
+    /// Escape.
+    Escape,
+    /// Nothing: the translator made the key's release.
+    Dropped,
+}
+
 /// Whether a press's winit text is text it typed (module doc): not with
 /// Control or Command held, and not a control character.
 fn typed(text: &str, modifiers: Modifiers) -> bool {
@@ -920,15 +1085,17 @@ mod tests {
     fn a_key_press_carries_its_text_and_a_release_does_not() {
         let mut translator = InputTranslator::new(1.0);
         translator.modifiers_changed(ModifiersState::ALT.into(), EventTimestamp::now());
-        let pressed = translator.key(
-            Key::from(winit::keyboard::Key::Character("a".into())),
-            PhysicalKey::Code(KeyCode::KeyA),
-            true,
-            true,
-            Some(&KeyText::new_inline("a")),
-            None,
-            EventTimestamp::now(),
-        );
+        let pressed = translator
+            .key(
+                Key::from(winit::keyboard::Key::Character("a".into())),
+                PhysicalKey::Code(KeyCode::KeyA),
+                true,
+                true,
+                Some(&KeyText::new_inline("a")),
+                None,
+                EventTimestamp::now(),
+            )
+            .expect("a key event");
         match pressed {
             InputEvent::Keyboard {
                 event:
@@ -951,15 +1118,17 @@ mod tests {
             }
             other => panic!("a key press, not {other:?}"),
         }
-        let released = translator.key(
-            Key::from(winit::keyboard::Key::Named(WinitNamed::Enter)),
-            PhysicalKey::Code(KeyCode::Enter),
-            false,
-            false,
-            None,
-            None,
-            EventTimestamp::now(),
-        );
+        let released = translator
+            .key(
+                Key::from(winit::keyboard::Key::Named(WinitNamed::Enter)),
+                PhysicalKey::Code(KeyCode::Enter),
+                false,
+                false,
+                None,
+                None,
+                EventTimestamp::now(),
+            )
+            .expect("a key event");
         assert!(matches!(
             released,
             InputEvent::Keyboard {
@@ -972,22 +1141,388 @@ mod tests {
         ));
     }
 
+    /// The cancel note AppKit's `cancelOperation:` leaves for the "." key.
+    const CANCEL: Option<KeyNote> = Some(KeyNote::cancel(47));
+
+    /// The input events `translator` reports for `key` on the "." key, with
+    /// `note`, as [`InputTranslator::translate`] sends them.
+    fn period(
+        translator: &mut InputTranslator,
+        key: char,
+        pressed: bool,
+        repeat: bool,
+        note: Option<KeyNote>,
+    ) -> Vec<InputEvent> {
+        let text = KeyText::new_inline(".");
+        let input = translator.key(
+            Key::Character(key),
+            PhysicalKey::Code(KeyCode::Period),
+            pressed,
+            repeat,
+            pressed.then_some(&text),
+            note,
+            EventTimestamp::now(),
+        );
+        emitted(translator, input.map(|input| (input, note)))
+    }
+
+    /// The input events `translator` reports when the held modifiers become
+    /// `modifiers`.
+    fn held(translator: &mut InputTranslator, modifiers: ModifiersState) -> Vec<InputEvent> {
+        let input = translator.modifiers_changed(modifiers.into(), EventTimestamp::now());
+        emitted(translator, Some((input, None)))
+    }
+
+    /// `input` as [`InputTranslator::translate`] sends it, as input events.
+    fn emitted(
+        translator: &mut InputTranslator,
+        input: Option<(InputEvent, Option<KeyNote>)>,
+    ) -> Vec<InputEvent> {
+        let mut out = Translated::default();
+        translator.emit(input, &mut out);
+        out.map(|event| match event {
+            HostEvent::Input(input) => input,
+            other => panic!("an input event, not {other:?}"),
+        })
+        .collect()
+    }
+
+    /// The one event in `events`.
+    fn one(events: &[InputEvent]) -> &InputEvent {
+        assert_eq!(events.len(), 1, "{events:?}");
+        &events[0]
+    }
+
+    /// The press `event` is: its key, whether Command is in its modifiers,
+    /// and its text.
+    fn pressed(event: &InputEvent) -> (Key, bool, Option<&str>) {
+        match event {
+            InputEvent::Keyboard {
+                event:
+                    KeyboardEvent::Pressed {
+                        key,
+                        physical_key,
+                        modifiers,
+                        text,
+                        command,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(*physical_key, PhysicalKey::Code(KeyCode::Period));
+                assert_eq!(*command, None);
+                (key.clone(), modifiers.super_key, text.as_deref())
+            }
+            other => panic!("a press, not {other:?}"),
+        }
+    }
+
+    /// The release `event` is: its key, and whether Command is in its
+    /// modifiers.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn released(event: &InputEvent) -> (Key, bool) {
+        match event {
+            InputEvent::Keyboard {
+                event:
+                    KeyboardEvent::Released {
+                        key,
+                        physical_key,
+                        modifiers,
+                    },
+                ..
+            } => {
+                assert_eq!(*physical_key, PhysicalKey::Code(KeyCode::Period));
+                (key.clone(), modifiers.super_key)
+            }
+            other => panic!("a release, not {other:?}"),
+        }
+    }
+
+    /// `event`'s stamp's tick, unique to the event that made the stamp.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn tick(event: &InputEvent) -> u64 {
+        event.timestamp().tick
+    }
+
+    /// The modifiers in the release `event`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn released_with(event: &InputEvent) -> Modifiers {
+        match event {
+            InputEvent::Keyboard {
+                event: KeyboardEvent::Released { modifiers, .. },
+                ..
+            } => *modifiers,
+            other => panic!("a release, not {other:?}"),
+        }
+    }
+
+    /// Escape, as the cancel reports.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    const ESCAPE: Key = Key::Named(NamedKey::Escape);
+
+    /// ⌘. (a first press with a cancel note) is Escape with Command cleared
+    /// and its physical key kept, as are its repeats, with or without a
+    /// note, and its own release while Command is held. When Command goes
+    /// up first, the release is made before the modifier change, and the
+    /// key's own repeats and release are dropped; the next press is ".".
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn command_period_is_escape_and_its_release_pairs() {
+        let mut translator = InputTranslator::new(1.0);
+        held(&mut translator, ModifiersState::SUPER);
+        let press = period(&mut translator, '.', true, false, CANCEL);
+        assert_eq!(pressed(one(&press)), (ESCAPE, false, None), "the cancel");
+        let repeat = period(&mut translator, '.', true, true, CANCEL);
+        assert_eq!(pressed(one(&repeat)), (ESCAPE, false, None), "a repeat");
+        let unnoted = period(&mut translator, '.', true, true, None);
+        assert_eq!(
+            pressed(one(&unnoted)),
+            (ESCAPE, false, None),
+            "types nothing"
+        );
+        let up = period(&mut translator, '.', false, false, None);
+        assert_eq!(released(one(&up)), (ESCAPE, false), "its own release");
+        assert_eq!(held(&mut translator, ModifiersState::empty()).len(), 1);
+        // Command goes up first.
+        held(&mut translator, ModifiersState::SUPER);
+        let press = period(&mut translator, '.', true, false, CANCEL);
+        assert_eq!(pressed(one(&press)).0, ESCAPE);
+        let lifted = held(&mut translator, ModifiersState::empty());
+        assert_eq!(lifted.len(), 2, "{lifted:?}");
+        assert_eq!(released(&lifted[0]), (ESCAPE, false), "made, and first");
+        assert!(matches!(
+            lifted[1],
+            InputEvent::Keyboard {
+                event: KeyboardEvent::ModifiersChanged { .. },
+                ..
+            }
+        ));
+        assert_eq!(tick(&lifted[0]), tick(&lifted[1]), "stamped as the change");
+        assert!(
+            period(&mut translator, '.', true, true, None).is_empty(),
+            "dropped"
+        );
+        // Command back down: the key's noted repeat and release are dropped.
+        assert_eq!(held(&mut translator, ModifiersState::SUPER).len(), 1);
+        assert!(
+            period(&mut translator, '.', true, true, CANCEL).is_empty(),
+            "dropped"
+        );
+        assert!(
+            period(&mut translator, '.', false, false, None).is_empty(),
+            "dropped"
+        );
+        assert_eq!(held(&mut translator, ModifiersState::empty()).len(), 1);
+        let again = period(&mut translator, '.', true, false, None);
+        assert_eq!(
+            pressed(one(&again)),
+            (Key::Character('.'), false, Some("."))
+        );
+        let up = period(&mut translator, '.', false, false, None);
+        assert_eq!(released(one(&up)).0, Key::Character('.'));
+    }
+
+    /// A first press of the alias's key whose release never came is sent
+    /// after a made release: the cancel's again, or a key that is not the
+    /// cancel, with all its note's commands (four events, the most one
+    /// winit event makes).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lost_release_is_made_at_the_next_press() {
+        let mut translator = InputTranslator::new(1.0);
+        held(&mut translator, ModifiersState::SUPER);
+        let press = period(&mut translator, '.', true, false, CANCEL);
+        assert_eq!(pressed(one(&press)).0, ESCAPE);
+        let again = period(&mut translator, '.', true, false, CANCEL);
+        assert_eq!(again.len(), 2, "{again:?}");
+        assert_eq!(released(&again[0]), (ESCAPE, false));
+        assert_eq!(pressed(&again[1]).0, ESCAPE);
+        held(
+            &mut translator,
+            ModifiersState::SUPER | ModifiersState::CONTROL,
+        );
+        let mut note = KeyNote::new(47);
+        for dir in [
+            EditDirection::Left,
+            EditDirection::Right,
+            EditDirection::Forward,
+        ] {
+            assert!(note.push(TextCommand::Move {
+                dir,
+                unit: kui_types::EditUnit::Word,
+                extend: false,
+            }));
+        }
+        let other = period(&mut translator, '.', true, false, Some(note));
+        assert_eq!(other.len(), 4, "{other:?}");
+        assert_eq!(released(&other[0]), (ESCAPE, false));
+        assert!(matches!(
+            &other[1],
+            InputEvent::Keyboard {
+                event: KeyboardEvent::Pressed { key, .. },
+                ..
+            } if *key == Key::Character('.')
+        ));
+        assert!(
+            other[2..]
+                .iter()
+                .all(|event| matches!(event, InputEvent::Text { .. }))
+        );
+        let up = period(&mut translator, '.', false, false, None);
+        assert_eq!(released(one(&up)).0, Key::Character('.'));
+    }
+
+    /// A made release carries the modifiers held before it, less Command,
+    /// and the stamp of the event that made it, which it precedes. At a key
+    /// loss winit reports the modifiers released first: that change makes
+    /// the release, the focus loss is one event, and the key's own release
+    /// is dropped. A cancel press on another key makes the first key's
+    /// release.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_made_release_is_stamped_and_held_as_before() {
+        let mut clock = EventClock::new();
+        let mut translator = InputTranslator::new(1.0);
+        held(
+            &mut translator,
+            ModifiersState::SUPER | ModifiersState::SHIFT,
+        );
+        let press = period(&mut translator, '.', true, false, CANCEL);
+        assert_eq!(pressed(one(&press)).0, ESCAPE);
+        let lifted = held(&mut translator, ModifiersState::empty());
+        assert_eq!(lifted.len(), 2, "{lifted:?}");
+        let modifiers = released_with(&lifted[0]);
+        assert!(modifiers.shift && !modifiers.super_key, "{modifiers:?}");
+        // Again at the next cancel press, stamped as the press.
+        held(&mut translator, ModifiersState::SUPER);
+        let press = period(&mut translator, '.', true, false, CANCEL);
+        assert_eq!(pressed(one(&press)).0, ESCAPE);
+        let again = period(&mut translator, '.', true, false, CANCEL);
+        assert_eq!(again.len(), 2, "{again:?}");
+        assert_eq!(released(&again[0]), (ESCAPE, false));
+        assert_eq!(tick(&again[0]), tick(&again[1]), "stamped as the press");
+        // A key loss, in winit's order.
+        let lifted = held(&mut translator, ModifiersState::empty());
+        assert_eq!(released(&lifted[0]), (ESCAPE, false));
+        assert_eq!(lifted.len(), 2, "{lifted:?}");
+        let lost: Vec<_> = translator
+            .translate(&WindowEvent::Focused(false), &mut clock)
+            .collect();
+        assert!(
+            matches!(
+                lost[..],
+                [HostEvent::Input(InputEvent::WindowFocusLost { .. })]
+            ),
+            "{lost:?}"
+        );
+        assert!(
+            period(&mut translator, '.', false, false, None).is_empty(),
+            "dropped"
+        );
+        // A cancel press on another key while the first is down.
+        held(&mut translator, ModifiersState::SUPER);
+        let press = period(&mut translator, '.', true, false, CANCEL);
+        assert_eq!(pressed(one(&press)).0, ESCAPE);
+        let decimal = PhysicalKey::Code(KeyCode::NumpadDecimal);
+        let input = translator.key(
+            Key::Character('.'),
+            decimal,
+            true,
+            false,
+            None,
+            Some(KeyNote::cancel(65)),
+            EventTimestamp::now(),
+        );
+        let other = emitted(&mut translator, input.map(|input| (input, None)));
+        assert_eq!(other.len(), 2, "{other:?}");
+        assert_eq!(released(&other[0]), (ESCAPE, false), "the first key's");
+        assert!(matches!(
+            &other[1],
+            InputEvent::Keyboard {
+                event: KeyboardEvent::Pressed { key, physical_key, .. },
+                ..
+            } if *key == ESCAPE && *physical_key == decimal
+        ));
+    }
+
+    /// Only a first press AppKit sent as the cancel starts the alias: "."
+    /// with Command but no cancel note stays "."; a held "." whose repeat
+    /// comes with the note once Command goes down stays ".". The focus
+    /// loss's own arm, the backstop (winit reports the modifiers released
+    /// first), makes the release when Command is still held, before the
+    /// focus loss and stamped as it, and drops the key's own repeats.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_first_cancel_press_starts_the_alias() {
+        let dot = Key::Character('.');
+        let mut clock = EventClock::new();
+        let mut translator = InputTranslator::new(1.0);
+        held(&mut translator, ModifiersState::SUPER);
+        let unnoted = period(&mut translator, '.', true, false, None);
+        assert_eq!(pressed(one(&unnoted)), (dot.clone(), true, None), "no note");
+        let up = period(&mut translator, '.', false, false, None);
+        assert_eq!(released(one(&up)), (dot.clone(), true));
+        // A held ".", then Command: its noted repeat is still ".".
+        held(&mut translator, ModifiersState::empty());
+        let typed = period(&mut translator, '.', true, false, None);
+        assert_eq!(pressed(one(&typed)), (dot.clone(), false, Some(".")));
+        held(&mut translator, ModifiersState::SUPER);
+        let repeat = period(&mut translator, '.', true, true, CANCEL);
+        assert_eq!(pressed(one(&repeat)).0, dot, "a repeat starts no alias");
+        let up = period(&mut translator, '.', false, false, None);
+        assert_eq!(released(one(&up)).0, dot);
+        // The window losing key, Command still held.
+        let press = period(&mut translator, '.', true, false, CANCEL);
+        assert_eq!(pressed(one(&press)).0, ESCAPE);
+        let lost: Vec<_> = translator
+            .translate(&WindowEvent::Focused(false), &mut clock)
+            .collect();
+        assert_eq!(lost.len(), 2, "{lost:?}");
+        match (&lost[0], &lost[1]) {
+            (
+                HostEvent::Input(release),
+                HostEvent::Input(lost @ InputEvent::WindowFocusLost { .. }),
+            ) => {
+                assert_eq!(released(release), (ESCAPE, false));
+                assert_eq!(tick(release), tick(lost), "stamped as the focus loss");
+            }
+            other => panic!("the made release, then the focus loss, not {other:?}"),
+        }
+        assert!(
+            period(&mut translator, '.', true, true, None).is_empty(),
+            "dropped"
+        );
+        let next = period(&mut translator, '.', true, false, None);
+        assert_eq!(pressed(one(&next)).0, dot);
+    }
+
+    /// Elsewhere a cancel note is no alias: Command-period is macOS's.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_cancel_note_is_no_alias_elsewhere() {
+        let mut translator = InputTranslator::new(1.0);
+        let press = period(&mut translator, '.', true, false, CANCEL);
+        assert_eq!(pressed(one(&press)).0, Key::Character('.'));
+    }
+
     /// A noted press types nothing, whatever winit's text, and carries its
     /// note's first command; its release carries neither.
     #[test]
     fn a_noted_press_types_nothing_and_carries_its_first_command() {
-        let translator = InputTranslator::new(1.0);
+        let mut translator = InputTranslator::new(1.0);
         let mut note = KeyNote::new(0);
         assert!(note.push(TextCommand::SelectAll));
-        let pressed = translator.key(
-            Key::Character('a'),
-            PhysicalKey::Code(KeyCode::KeyA),
-            true,
-            false,
-            Some(&KeyText::new_inline("a")),
-            Some(note),
-            EventTimestamp::now(),
-        );
+        let pressed = translator
+            .key(
+                Key::Character('a'),
+                PhysicalKey::Code(KeyCode::KeyA),
+                true,
+                false,
+                Some(&KeyText::new_inline("a")),
+                Some(note),
+                EventTimestamp::now(),
+            )
+            .expect("a key event");
         assert!(
             matches!(
                 pressed,
@@ -1002,15 +1537,17 @@ mod tests {
             ),
             "{pressed:?}"
         );
-        let unmapped = translator.key(
-            Key::Named(NamedKey::Enter),
-            PhysicalKey::Code(KeyCode::Enter),
-            true,
-            false,
-            Some(&KeyText::new_inline("\r")),
-            Some(KeyNote::new(36)),
-            EventTimestamp::now(),
-        );
+        let unmapped = translator
+            .key(
+                Key::Named(NamedKey::Enter),
+                PhysicalKey::Code(KeyCode::Enter),
+                true,
+                false,
+                Some(&KeyText::new_inline("\r")),
+                Some(KeyNote::new(36)),
+                EventTimestamp::now(),
+            )
+            .expect("a key event");
         assert!(
             matches!(
                 unmapped,
@@ -1122,15 +1659,18 @@ mod tests {
         let text_of = |text: &str, modifiers: ModifiersState| {
             let mut translator = InputTranslator::new(1.0);
             translator.modifiers_changed(modifiers.into(), EventTimestamp::now());
-            match translator.key(
-                Key::from(winit::keyboard::Key::Character(text.into())),
-                PhysicalKey::Code(KeyCode::KeyA),
-                true,
-                false,
-                Some(&KeyText::new(text)),
-                None,
-                EventTimestamp::now(),
-            ) {
+            match translator
+                .key(
+                    Key::from(winit::keyboard::Key::Character(text.into())),
+                    PhysicalKey::Code(KeyCode::KeyA),
+                    true,
+                    false,
+                    Some(&KeyText::new(text)),
+                    None,
+                    EventTimestamp::now(),
+                )
+                .expect("a key event")
+            {
                 InputEvent::Keyboard {
                     event: KeyboardEvent::Pressed { text, .. },
                     ..
@@ -1193,15 +1733,18 @@ mod tests {
             translator.modifiers_changed(modifiers.into(), EventTimestamp::now());
             let space = KeyText::new(" ");
             let text = composed(Some(&space), Some(characters));
-            match translator.key(
-                Key::from(winit::keyboard::Key::Named(WinitNamed::Space)),
-                PhysicalKey::Code(KeyCode::Space),
-                true,
-                false,
-                text.as_deref(),
-                None,
-                EventTimestamp::now(),
-            ) {
+            match translator
+                .key(
+                    Key::from(winit::keyboard::Key::Named(WinitNamed::Space)),
+                    PhysicalKey::Code(KeyCode::Space),
+                    true,
+                    false,
+                    text.as_deref(),
+                    None,
+                    EventTimestamp::now(),
+                )
+                .expect("a key event")
+            {
                 InputEvent::Keyboard {
                     event: KeyboardEvent::Pressed { text, .. },
                     ..
@@ -1271,7 +1814,7 @@ mod tests {
     /// when it is too long to inline (F-205a).
     #[test]
     fn a_key_press_allocates_nothing() {
-        let translator = InputTranslator::new(1.0);
+        let mut translator = InputTranslator::new(1.0);
         let texts = [
             KeyText::new_inline("a"),
             KeyText::new("a press's text longer than 23 bytes"),
@@ -1280,15 +1823,17 @@ mod tests {
         let timestamp = EventTimestamp::now();
         let before = crate::alloc_counter::thread_snapshot();
         for text in &texts {
-            let pressed = translator.key(
-                Key::Character('a'),
-                PhysicalKey::Code(KeyCode::KeyA),
-                true,
-                false,
-                Some(text),
-                None,
-                timestamp,
-            );
+            let pressed = translator
+                .key(
+                    Key::Character('a'),
+                    PhysicalKey::Code(KeyCode::KeyA),
+                    true,
+                    false,
+                    Some(text),
+                    None,
+                    timestamp,
+                )
+                .expect("a key event");
             let InputEvent::Keyboard {
                 event:
                     KeyboardEvent::Pressed {
