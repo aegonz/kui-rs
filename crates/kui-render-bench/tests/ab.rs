@@ -92,6 +92,7 @@ fn a_render_run_reports_what_the_names_list() {
             "render/key_hover_10k",
             "render/key_press_1k",
             "render/key_press_10k",
+            "render/key_hover_whole_after_rects_1k",
             "render/empty_full",
             "render/rows_1k_scroll_1",
             "render/rows_1k_scroll_subpx",
@@ -181,6 +182,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          render/scroll_keys_100\nrender/scroll_keys_1k\n\
          render/key_hover_1k\nrender/key_hover_10k\nrender/key_press_1k\n\
          render/key_press_10k\n\
+         render/key_hover_whole_after_rects_1k\n\
          render/empty_full\n\
          render/rows_1k_scroll_1\nrender/rows_1k_scroll_subpx\nrender/rows_1k_pan_pane\n\
          render/rows_1k_whole\nrender/rows_4k_scroll_1\nrender/rows_4k_scroll_subpx\n\
