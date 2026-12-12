@@ -27,7 +27,9 @@
 //! and records or FULL replays under a placement row. A refusal in a
 //! fading root cannot be reached by these draws: a pane in one builds only
 //! for an owned-state write, and names nothing there. The quiet unmounts
-//! the table makes are outside the retired-id and freed-row checks.
+//! the table makes are outside the retired-id and freed-row checks. The
+//! draws never re-declare an entry whose content holds a modal (the fresh
+//! window could not open the modal before its host's new root).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -708,6 +710,8 @@ pub struct Cover {
     /// Kept pop-ups mounted anew for their host: its tier changed, and it
     /// mounted again after them at their tier.
     pub hosted_remounts: [u64; 2],
+    /// Builds of a flagged owner over an empty table, which sweep nothing.
+    pub empty_builds: u64,
 }
 
 /// The model's pop-up table, beside the [`Reference`]'s nodes.
@@ -1151,7 +1155,11 @@ impl Pops {
     /// runs only while the table holds an entry, so a flag outlives the
     /// last entry's exit until a sweep runs.
     fn sweep(&mut self, owner: Key) {
-        if self.list.is_empty() || !self.flagged.contains(&owner) {
+        if !self.flagged.contains(&owner) {
+            return;
+        }
+        if self.list.is_empty() {
+            self.cover.empty_builds += 1;
             return;
         }
         let pass = self.pass;
@@ -1887,13 +1895,25 @@ fn clip(edges: &mut [f32; 4], width: f32, height: f32) {
 /// A portal draw: an owner's mount, an edit of an owner's list, or an
 /// owned state's write.
 pub(super) fn draw(rng: &mut Rng, reference: &Reference, run: &Run) -> Option<Op> {
-    let owners: Vec<Key> = reference.pops.decls.keys().copied().collect();
-    // A fade beside a full table: an open there evicts it.
-    if fading_out(&reference.pops) > 0
-        && reference.pops.list.len() + 3 > MAX_POPUPS
-        && rng.chance(60)
+    let pops = &reference.pops;
+    let owners: Vec<Key> = pops.decls.keys().copied().collect();
+    // A fade beside a full table: an open there evicts it. Each owner is
+    // tried, from a random one, for an open the rules allow.
+    if fading_out(pops) > 0 && pops.list.len() + 3 > MAX_POPUPS && rng.chance(60) {
+        let start = rng.below(owners.len().max(1));
+        return (0..owners.len())
+            .find_map(|i| draw_open_for(rng, reference, owners[(start + i) % owners.len()]));
+    }
+    // An owner whose flag outlived its last pop-up builds over an empty
+    // table, which sweeps nothing.
+    if pops.list.is_empty()
+        && rng.chance(30)
+        && let Some(&owner) = pops.flagged.iter().find(|&&key| pops.owns(key))
     {
-        return draw_open(rng, reference, &owners);
+        return Some(Op::Spin {
+            key: owner,
+            frames: 1,
+        });
     }
     match rng.below(10) {
         0 | 1 => draw_owner(rng, reference, run, owners.len()),
@@ -1970,7 +1990,7 @@ fn may_edit(reference: &Reference, owner: Key, edit: &Edit) -> bool {
     let panes = pops.list.iter().any(|e| {
         e.root.is_some()
             && named.contains(&(e.depth + 1))
-            && !(e.owner == owner && e.key == u64::from(pkey))
+            && !(e.owner == owner && e.key == u64::from(pkey) && e.life != Life::Exiting)
     });
     !owners && !panes
 }
@@ -2058,6 +2078,12 @@ fn draw_pop(rng: &mut Rng, reference: &Reference, key: Key) -> Pop {
 
 fn draw_open(rng: &mut Rng, reference: &Reference, owners: &[Key]) -> Option<Op> {
     let owner = *owners.get(rng.below(owners.len().max(1)))?;
+    draw_open_for(rng, reference, owner)
+}
+
+/// A new entry last in `owner`'s list, if it has a free key and the rules
+/// allow it.
+fn draw_open_for(rng: &mut Rng, reference: &Reference, owner: Key) -> Option<Op> {
     let decls = &reference.pops.decls[&owner];
     let pkey = (0..PKEYS).find(|&pkey| decls.iter().all(|decl| decl.pkey != pkey))?;
     let key = reference.next_key();
