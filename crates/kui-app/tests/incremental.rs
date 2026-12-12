@@ -16,7 +16,8 @@ use kui_app::testing::incremental::{self, Check, Failure, Run};
 use kui_core::cells::StoreMutant;
 use kui_core::node::Mutant;
 use kui_core::phase::{
-    EdgeMutant, HitMutant, LayoutMutant, MemoMutant, PAINT, PaintMutant, Phases, ReconcileMutant,
+    EdgeMutant, HitMutant, LayoutMutant, MemoMutant, PAINT, PaintMutant, Phases, PopupMutant,
+    ReconcileMutant,
 };
 
 #[test]
@@ -44,6 +45,70 @@ fn incremental_equals_fresh_over_a_long_run_without_the_recheck() {
     passes_and_covers(Run::LONG.from_env(), |phases| {
         phases.set_recheck_memos(false);
     });
+}
+
+/// The suite's draws with pop-ups among them: owners naming portals, the
+/// pop-ups their contents and panes declare, and the panes' own states.
+#[test]
+fn incremental_equals_fresh_with_pop_ups() {
+    pop_ups_pass_and_cover(Run::PORTALS.from_env(), |_| {});
+}
+
+/// The pop-ups' run with the memos' recheck off, as a window runs them.
+#[test]
+fn incremental_equals_fresh_with_pop_ups_without_the_recheck() {
+    pop_ups_pass_and_cover(Run::PORTALS.from_env(), |phases| {
+        phases.set_recheck_memos(false);
+    });
+}
+
+#[test]
+#[ignore = "10^5 ops; run: cargo test -p kui-app --release --test incremental -- --ignored"]
+fn incremental_equals_fresh_with_pop_ups_over_a_long_run() {
+    let run = Run {
+        ops: 100_000,
+        ..Run::PORTALS
+    };
+    pop_ups_pass_and_cover(run.from_env(), |_| {});
+}
+
+/// A pop-ups' run passes with `plant` applied, its pop-up ops came up,
+/// and so did the pop-up cases: each reason a pop-up is owed, each way it
+/// closes, both nestings, an orphan, a stale owner flag, and fresh checks
+/// with pop-ups open. The suite's own cases are its runs' to cover.
+fn pop_ups_pass_and_cover(run: Run, plant: impl FnOnce(&mut Phases)) {
+    let summary =
+        incremental::check_with(&run, plant).unwrap_or_else(|failure| panic!("{failure}"));
+    println!("{summary:?}");
+    assert_eq!(summary.ops, run.ops);
+    for kind in ["portal", "owned"] {
+        assert!(
+            summary.by_kind.get(kind).is_some_and(|n| *n > 0),
+            "no {kind}: {summary:?}"
+        );
+    }
+    let cover = summary.portals;
+    let counts = [
+        ("an open", cover.opens),
+        ("a remount", cover.remounts),
+        ("a latch", cover.latches),
+        ("a closing fade", cover.closing),
+        ("an exiting fade", cover.exiting),
+        ("an eviction", cover.evictions),
+        ("an owe on a resize", cover.owed[0]),
+        ("an owe for a gone anchor", cover.owed[1]),
+        ("an owe under a modal", cover.owed[2]),
+        ("a pop-up in a content", cover.nested[0]),
+        ("a pop-up in a pane", cover.nested[1]),
+        ("an orphan", cover.orphans),
+        ("a stale owner flag", cover.stale_flags),
+        ("a fresh check with pop-ups open", cover.fresh_open),
+        ("an owned write", cover.owned_writes),
+        ("an open beside an exit", cover.beside_exit),
+    ];
+    for (case, count) in counts {
+        assert!(count > 0, "no {case}: {cover:?}");
+    }
 }
 
 /// `run` passes with `plant` applied to the live window's phases, every
@@ -847,4 +912,52 @@ fn a_paint_that_should_have_re_run_is_caught_by_the_recheck() {
     ];
     let failure = hunt_edges(EdgeMutant::DropPaintEdge, ALL_BUT_RECHECK);
     assert!(failure.failed(Check::Recheck), "{failure}");
+}
+
+/// A pop-ups' hunt with `mutant` planted on the live pop-up layer, `ignore`
+/// not checked: it must fail.
+fn hunt_popup(mutant: PopupMutant, ignore: &'static [Check]) -> Failure {
+    let run = Run {
+        ignore,
+        ..Run::PORTAL_HUNT
+    };
+    let failure = incremental::check_with(&run, |phases| phases.plant_popup(mutant))
+        .expect_err("the planted bug went unseen");
+    println!("{mutant:?}: {failure}");
+    failure
+}
+
+#[test]
+fn a_pop_up_that_builds_before_its_owner_is_caught() {
+    hunt_popup(PopupMutant::PortalBuildsFirst, &[]);
+}
+
+#[test]
+fn an_owner_that_never_closes_what_it_stopped_naming_is_caught() {
+    hunt_popup(PopupMutant::PortalNotSwept, &[]);
+}
+
+#[test]
+fn a_pop_up_that_ignores_its_tier_is_caught() {
+    hunt_popup(PopupMutant::TierIgnored, &[]);
+}
+
+#[test]
+fn a_closing_pop_up_that_takes_hits_is_caught() {
+    hunt_popup(PopupMutant::ClosingTakesHits, &[]);
+}
+
+#[test]
+fn an_owned_state_that_outlives_its_pane_is_caught() {
+    hunt_popup(PopupMutant::OwnedStateLeaks, &[]);
+}
+
+#[test]
+fn a_placement_that_measures_again_is_caught() {
+    hunt_popup(PopupMutant::PlaceRemeasures, &[]);
+}
+
+#[test]
+fn a_dismissal_fired_inside_its_frame_is_caught() {
+    hunt_popup(PopupMutant::DismissFiredInFrame, &[]);
 }
