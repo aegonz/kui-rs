@@ -622,6 +622,33 @@ fn shape_skip(
     font_system.shape_buffer.scripts = scripts;
 }
 
+/// KUI patch (`vendor/cosmic-text/KUI-PATCH.md`, F-788): whether `line` is one left-to-right
+/// paragraph whose every bidi level is 0, so [`ShapeLine::build`] can skip
+/// [`unicode_bidi::BidiInfo`]. True when no character is of a right-to-left class (R, AL, AN), an
+/// explicit embedding, override or isolate (LRE, LRO, RLE, RLO, PDF, LRI, RLI, FSI, PDI) or a
+/// paragraph separator (B). unicode-bidi takes the same shortcut inside BidiInfo: a paragraph
+/// stays "pure left-to-right" until it meets R, AL, AN, LRE, RLE, LRO, RLO, LRI, RLI or FSI,
+/// and a pure left-to-right paragraph at level 0 gets every level 0 with no rule run (0.3.18,
+/// `compute_bidi_info_for_para`). The check refuses a superset of those classes, plus B, which
+/// would split the line into paragraphs (PDF and PDI need not be refused; it costs nothing). An
+/// empty line has no paragraph either way. ASCII text is read byte by byte; its only class-B
+/// characters are LF, CR and U+001C-U+001E.
+pub fn bidi_ltr_only(line: &str) -> bool {
+    if line
+        .bytes()
+        .all(|b| b < 0x80 && !matches!(b, b'\n' | b'\r' | 0x1C..=0x1E))
+    {
+        return true;
+    }
+    line.chars().all(|c| {
+        use unicode_bidi::BidiClass::{AL, AN, B, FSI, LRE, LRI, LRO, PDF, PDI, R, RLE, RLI, RLO};
+        !matches!(
+            unicode_bidi::bidi_class(c),
+            R | AL | AN | B | LRE | LRO | RLE | RLO | PDF | LRI | RLI | FSI | PDI
+        )
+    })
+}
+
 /// KUI patch (`vendor/cosmic-text/KUI-PATCH.md`, F-713): whether `c` is one of harfrust's
 /// default-ignorables (a subset of Unicode's `Default_Ignorable_Code_Point`: like HarfBuzz it keeps
 /// the Hangul fillers, U+180F and U+1BCA0-1BCA3 as glyphs), which harfrust hides.
@@ -1448,63 +1475,36 @@ impl ShapeLine {
         cached_spans.clear();
         cached_spans.extend(spans.drain(..).rev());
 
-        let bidi = unicode_bidi::BidiInfo::new(line, None);
-        let rtl = if bidi.paragraphs.is_empty() {
+        // KUI patch (F-788): a line with no right-to-left or explicit bidi character is one
+        // left-to-right paragraph at level 0 (see `bidi_ltr_only`), so it is one span, built
+        // without BidiInfo's class and level tables. An empty line has no span, as before.
+        let rtl = if bidi_ltr_only(line) {
+            if !line.is_empty() {
+                let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+                span.build(
+                    font_system,
+                    line,
+                    attrs_list,
+                    0..line.len(),
+                    false,
+                    unicode_bidi::Level::ltr(),
+                    shaping,
+                );
+                spans.push(span);
+            }
             false
         } else {
-            bidi.paragraphs[0].level.is_rtl()
-        };
-
-        log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
-
-        for para_info in &bidi.paragraphs {
-            let line_rtl = para_info.level.is_rtl();
-            assert_eq!(line_rtl, rtl);
-
-            let line_range = para_info.range.clone();
-            let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
-
-            // Find consecutive level runs. We use this to create Spans.
-            // Each span is a set of characters with equal levels.
-            let mut start = line_range.start;
-            let mut run_level = levels[start];
-            spans.reserve(line_range.end - start + 1);
-
-            for (i, &new_level) in levels
-                .iter()
-                .enumerate()
-                .take(line_range.end)
-                .skip(start + 1)
-            {
-                if new_level != run_level {
-                    // End of the previous run, start of a new one.
-                    let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
-                    span.build(
-                        font_system,
-                        line,
-                        attrs_list,
-                        start..i,
-                        line_rtl,
-                        run_level,
-                        shaping,
-                    );
-                    spans.push(span);
-                    start = i;
-                    run_level = new_level;
-                }
-            }
-            let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
-            span.build(
+            Self::build_bidi(
                 font_system,
                 line,
                 attrs_list,
-                start..line_range.end,
-                line_rtl,
-                run_level,
                 shaping,
-            );
-            spans.push(span);
-        }
+                &mut spans,
+                &mut cached_spans,
+            )
+        };
+
+        log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
 
         // Adjust for tabs
         let mut x = 0.0;
@@ -1558,6 +1558,74 @@ impl ShapeLine {
 
         // Return the buffer for later reuse.
         font_system.shape_buffer.spans = cached_spans;
+    }
+
+    /// The bidi path of [`Self::build`]: each paragraph's level runs become spans. Returns
+    /// whether the line is right-to-left (its first paragraph's direction).
+    fn build_bidi(
+        font_system: &mut FontSystem,
+        line: &str,
+        attrs_list: &AttrsList,
+        shaping: Shaping,
+        spans: &mut Vec<ShapeSpan>,
+        cached_spans: &mut Vec<ShapeSpan>,
+    ) -> bool {
+        let bidi = unicode_bidi::BidiInfo::new(line, None);
+        let rtl = if bidi.paragraphs.is_empty() {
+            false
+        } else {
+            bidi.paragraphs[0].level.is_rtl()
+        };
+
+        for para_info in &bidi.paragraphs {
+            let line_rtl = para_info.level.is_rtl();
+            assert_eq!(line_rtl, rtl);
+
+            let line_range = para_info.range.clone();
+            let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
+
+            // Find consecutive level runs. We use this to create Spans.
+            // Each span is a set of characters with equal levels.
+            let mut start = line_range.start;
+            let mut run_level = levels[start];
+            spans.reserve(line_range.end - start + 1);
+
+            for (i, &new_level) in levels
+                .iter()
+                .enumerate()
+                .take(line_range.end)
+                .skip(start + 1)
+            {
+                if new_level != run_level {
+                    // End of the previous run, start of a new one.
+                    let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+                    span.build(
+                        font_system,
+                        line,
+                        attrs_list,
+                        start..i,
+                        line_rtl,
+                        run_level,
+                        shaping,
+                    );
+                    spans.push(span);
+                    start = i;
+                    run_level = new_level;
+                }
+            }
+            let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+            span.build(
+                font_system,
+                line,
+                attrs_list,
+                start..line_range.end,
+                line_rtl,
+                run_level,
+                shaping,
+            );
+            spans.push(span);
+        }
+        rtl
     }
 
     // A modified version of first part of unicode_bidi::bidi_info::visual_run

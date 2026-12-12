@@ -31,10 +31,12 @@
   KUI's own: no upstream issue asks for it, and upstream chose one fallback
   face for Basic shaping on purpose, to keep it cheap (PR 498, merged
   2026-04-04, in 0.19.0).
-- Five changes, each its own commit after the plain copy's, so `git show`
-  of each is exactly that change: F-321, F-688, F-713, F-772 and F-740,
-  below. The fifth (F-740) is KUI's own too: it gives Basic shaping
-  Advanced shaping's advances and harfrust's stand-ins.
+- Six changes, each its own commit after the plain copy's, so `git show`
+  of each is exactly that change: F-321, F-688, F-713, F-772, F-740 and
+  F-788, below. The fifth (F-740) is KUI's own too: it gives Basic shaping
+  Advanced shaping's advances and harfrust's stand-ins. The sixth (F-788),
+  KUI's own as well and not filed upstream, skips the bidi algorithm on
+  left-to-right lines.
 
 ## The change (F-321)
 
@@ -308,6 +310,34 @@ reach it, and a bitmap-only glyph there now draws its outline, or nothing.
 
 One file differs for this change, `src/swash.rs`.
 
+## The change (F-788): no bidi algorithm for a left-to-right line
+
+`ShapeLine::build` (`src/shape.rs`) ran `unicode_bidi::BidiInfo::new` on
+every line it shaped: a class lookup a character, class and level tables
+the length of the line in bytes and the paragraph split, then
+`adjust_levels`' own table and a walk of it, before cutting the line into
+spans of equal level. (BidiInfo already skips the level rules for a
+paragraph with no right-to-left or explicit character.) For such a line
+all of that finds one paragraph at level 0, so the line is one span; a
+profile of KUI's text resize rows put BidiInfo at 6.7-11.7 % of the
+samples.
+
+The copy adds `bidi_ltr_only(line)` (public, re-exported at the crate
+root): true when no character is of class R, AL or AN, an explicit
+embedding, override or isolate (LRE, LRO, RLE, RLO, PDF, LRI, RLI, FSI,
+PDI) or a paragraph separator (B). ASCII is read byte by byte (its class-B
+characters are LF, CR and U+001C-U+001E); other text a character at a time
+through `unicode_bidi::bidi_class`. When it holds, `build` shapes the line
+as one span over all of it, left-to-right at level 0, the arguments the bidi
+path passed; an empty line still has no span. Otherwise the bidi path runs
+as before, moved unchanged into `ShapeLine::build_bidi`. kui-text's
+`tests/bidi_ltr_only.rs` holds the check to BidiInfo: every Unicode scalar
+value it passes, alone and among letters, figures, spaces and punctuation,
+and every sequence of up to four characters of the classes it passes, is
+one left-to-right paragraph with every resolved level 0.
+
+One file differs for this change, `src/shape.rs`.
+
 ## Checking the copy
 
 To check the tree against the registry:
@@ -323,7 +353,11 @@ cosmic-text release ships an equivalent of F-321, F-688, F-713 and F-740,
 or of the first two once KUI stops using Basic shaping. F-772's change needs no
 release: it only keeps swash's colour bitmap reader out of a path kui-text
 never takes outside its tests, and kui-text's source guard keeps that so
-(its `no_crate_rasters_through_cosmic_text` scan). For F-713: Basic shaping
+(its `no_crate_rasters_through_cosmic_text` scan). Nor does F-788's: it is a
+speed-up only, so a release without it shapes the same spans at BidiInfo's
+cost (read the text resize rows before and after), and
+`tests/bidi_ltr_only.rs` goes with the copy (it names `bidi_ltr_only`).
+For F-713: Basic shaping
 walks the fallback list for a missing character; kui-text's
 `basic_fallback` tests must still pass on the release. For F-740: Basic
 shaping draws Advanced shaping's advances at the face's instance and

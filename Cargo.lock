@@ -1708,6 +1708,7 @@ dependencies = [
  "rustc-hash 2.1.2",
  "swash",
  "tracing",
+ "unicode-bidi",
  "unicode-script",
  "unicode-segmentation",
 ]

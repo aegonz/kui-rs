@@ -57,6 +57,10 @@ libc = "0.2.186"
 # holds `CURATED_FALLBACK_FAMILIES` to cosmic's own list. The version
 # cosmic-text already pulls in.
 unicode-script = "0.5.8"
+# The bidi algorithm cosmic-text runs, for the test that holds its skip of
+# BidiInfo on left-to-right text (F-788) to BidiInfo's own levels. The version
+# cosmic-text already pulls in, with its Unicode tables.
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
 # The table the shape cache had before its own (F-353): the control its
 # no-rehash timing must see rehash.
 hashbrown.workspace = true

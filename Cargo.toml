@@ -273,6 +273,8 @@ bytes = "1.10"
 #   Advanced shaping walks (F-713). And its own rasterizer asks swash for no
 #   colour bitmap (F-772). And Basic shaping reads advances at the face's
 #   instance and draws harfrust's stand-ins, as Advanced shaping does (F-740).
+#   And a line with no right-to-left or explicit bidi character skips the bidi
+#   algorithm and shapes as one left-to-right span (F-788).
 [patch.crates-io]
 wgpu-core = { path = "vendor/wgpu-core" }
 cosmic-text = { path = "vendor/cosmic-text" }
