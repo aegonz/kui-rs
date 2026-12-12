@@ -742,6 +742,16 @@ impl Look {
         }
     }
 
+    /// [`Self::popup_metrics`], or none for a bare look: a pop-up declared
+    /// in a view with no theme opens and closes in its frame, at no margin.
+    #[inline]
+    pub(crate) fn popup_metrics_or_none<L: Lane>(self, rd: &Rd<'_, L>) -> PopupMetrics {
+        match self.source {
+            Source::Bare { .. } => PopupMetrics::NONE,
+            _ => self.popup_metrics(rd),
+        }
+    }
+
     /// The look of scope `scope` with the ambient blocks and no mutes.
     pub(crate) const fn of(scope: StateId<Scope>) -> Self {
         Self {

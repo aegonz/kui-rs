@@ -112,6 +112,7 @@ pub mod metrics;
 mod numfield;
 mod pad;
 pub mod panels;
+pub mod popup;
 // Neutral probe theme for `kui-widgets`'s own tests, doctests, and `ab` loads.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
@@ -143,8 +144,8 @@ mod widget;
 pub(crate) mod kinds {
     use kui_core::node::CatalogId;
 
-    // 17-19 were the action pad family's before it moved to the panels
-    // catalog.
+    // 17 and 18 are the pop-up's, 19 free: the action pad family's before
+    // it moved to the panels catalog.
     kui_types::kinds! {
         pub(crate) catalog CatalogId::WIDGETS, locals 0..=0xFF;
         CONTAINER = 0;
@@ -164,6 +165,8 @@ pub(crate) mod kinds {
         SEGMENTED_ITEM = 14;
         HINT = 15;
         STRIP_KEY = 16;
+        POPUP_HOST = 17;
+        POPUP_PANEL = 18;
         LED = 20;
         CHIP = 21;
         READOUT = 22;
@@ -260,6 +263,7 @@ pub use pad::{
     Holds, InstantCell, InstantSource, Line2Spec, MAX_ACTION_PADS, OnPress, PadHints, PadList,
     RefusedSource, StagedSource, Timed, action_pad_state, refuse,
 };
+pub use popup::{Dismissed, Popup, PopupState};
 pub use readout::{
     BlockerCell, BlockerSource, BlockerValue, FinishCell, FinishSource, MAX_READOUT_ROWS, Readout,
     ReadoutBody, ReadoutChipRow, ReadoutChipRowBody, ReadoutHeadBody, ReadoutHeadSpec, ReadoutRow,
@@ -284,5 +288,5 @@ pub use text::{InlineText, InlineTextFull, Text};
 pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token, Tone};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
 pub use toggle::{OnToggle, Toggle, ToggleBody, toggle_state};
-pub use ui::{Hinted, IntoNode, Lay, Node, ParentNode, Ui};
+pub use ui::{Hinted, IntoNode, Lay, Node, ParentNode, PopupNode, Ui};
 pub use widget::{AppRoot, Component, OwnCx, Root, View, Widget};

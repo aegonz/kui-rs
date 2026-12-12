@@ -55,14 +55,14 @@ pub const TROUGH_SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
 pub const TROUGH_POPUP_METRICS: PopupMetrics = PopupMetrics {
     enter: PopupMotion {
         ms: 100,
-        curve: Curve::EaseOut,
+        curve: Curve::EaseOut.to_core(),
         scale: 0.97,
         slide: 0.0,
         fade: false,
     },
     exit: PopupMotion {
         ms: 60,
-        curve: Curve::Linear,
+        curve: Curve::Linear.to_core(),
         scale: 1.0,
         slide: 0.0,
         fade: true,

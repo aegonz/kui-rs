@@ -263,7 +263,7 @@ fn popup_metrics_are_checked() {
             ..still
         },
         PopupMotion {
-            curve: Curve::Bezier([0.0, f32::NAN, 1.0, 1.0]),
+            curve: Curve::Bezier([0.0, f32::NAN, 1.0, 1.0]).to_core(),
             ..still
         },
     ];
@@ -408,7 +408,7 @@ fn popup_metrics_follow_feel() {
     static TO: Feel = probe::FEEL.derive("popup to").popup(PopupMetrics {
         enter: PopupMotion {
             ms: 200,
-            curve: Curve::Ease,
+            curve: Curve::Ease.to_core(),
             scale: 1.0,
             slide: 2.0,
             fade: true,

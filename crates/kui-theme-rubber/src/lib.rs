@@ -52,14 +52,14 @@ pub const RUBBER_SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
 pub const RUBBER_POPUP_METRICS: PopupMetrics = PopupMetrics {
     enter: PopupMotion {
         ms: 120,
-        curve: Curve::EaseOut,
+        curve: Curve::EaseOut.to_core(),
         scale: 0.97,
         slide: 0.0,
         fade: false,
     },
     exit: PopupMotion {
         ms: 80,
-        curve: Curve::Ease,
+        curve: Curve::Ease.to_core(),
         scale: 1.0,
         slide: 0.0,
         fade: true,

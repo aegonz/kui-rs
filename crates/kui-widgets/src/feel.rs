@@ -643,8 +643,8 @@ pub struct ScrollMetrics {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PopupMetrics {
     /// How a pop-up comes in. A menu, list or tooltip is opaque in its
-    /// first frame: the layer drops this motion's fade for them, so theirs
-    /// is at most a small scale and slide.
+    /// first frame: their presets drop this motion's fade, so theirs is at
+    /// most a small scale and slide.
     pub enter: PopupMotion,
     /// How a pop-up goes out once dismissed.
     pub exit: PopupMotion,
@@ -670,63 +670,12 @@ impl PopupMetrics {
     };
 }
 
-/// One pop-up motion, its enter or its exit: a small scale, a short slide
-/// and a fade, eased together.
-///
-/// An enter runs from these values to the pop-up at rest; an exit, from
-/// rest to them. The scale and the slide ride the pop-up's motion row, an
-/// affine as a press's is, so the body's records never change and its hits
-/// keep its resting place: while it moves, the drawn body is off its hit
-/// rect by at most the slide plus `1 - scale` of its length (3 % at the
-/// least scale). [`Feel::fits`] keeps a motion within [`Self::MAX_MS`],
-/// [`Self::MIN_SCALE`] and [`Self::MAX_SLIDE`].
-///
-/// The layer drops what a pop-up's kind and the motion mode leave out: an
-/// enter's fade for a menu, list or tooltip, the scale and the slide in
-/// Calm, all of it in Off. A motion of 0 ms, or one that changes nothing once that is
-/// dropped, runs no track: the pop-up shows, or goes, in its frame, and a
-/// modal's dim with it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PopupMotion {
-    /// How long it takes, in milliseconds: at most [`Self::MAX_MS`].
-    pub ms: u16,
-    /// Its easing.
-    pub curve: Curve,
-    /// The body's scale at the motion's far end: [`Self::MIN_SCALE`] to 1
-    /// (none). It scales about the side the pop-up opens from; one with no
-    /// side (placed over its anchor, or centred) scales about its centre.
-    pub scale: f32,
-    /// How far the body sits from its resting place at the motion's far
-    /// end, in points, toward the side it opens from (its anchor's, or the
-    /// window's edge it hangs from): 0 (none) to [`Self::MAX_SLIDE`]. A
-    /// pop-up with no side does not slide.
-    pub slide: f32,
-    /// Whether its opacity eases too: from 0 on an enter, to 0 on an exit.
-    /// An exit without a fade leaves at its end, as it is.
-    pub fade: bool,
-}
-
-impl PopupMotion {
-    /// No motion: the pop-up shows, or goes, in its frame.
-    pub const NONE: Self = Self {
-        ms: 0,
-        curve: Curve::Linear,
-        scale: 1.0,
-        slide: 0.0,
-        fade: false,
-    };
-
-    /// The longest a pop-up motion may take, in milliseconds: short, since
-    /// its hits keep the resting place while it moves and a dismissed
-    /// pop-up stays mounted, taking nothing, through its exit.
-    pub const MAX_MS: u16 = 250;
-
-    /// The smallest scale a pop-up motion may reach.
-    pub const MIN_SCALE: f32 = 0.97;
-
-    /// The longest slide a pop-up motion may have, in points.
-    pub const MAX_SLIDE: f32 = 4.0;
-}
+/// One pop-up motion, its enter or its exit: kui-core's
+/// [`kui_core::overlay::Motion`], a small scale, a short slide and a fade,
+/// eased together, which the core draws on the pop-up's placement row.
+/// A feel's metrics map straight through to a pop-up's spec; the core
+/// holds a motion to its bounds and to the motion mode.
+pub use kui_core::overlay::Motion as PopupMotion;
 
 /// What a press does to the chassis, through its row's affine: never a
 /// re-record.
@@ -1877,11 +1826,8 @@ const fn popup_fits(popup: &PopupMetrics) -> bool {
 /// non-finite value).
 const fn popup_motion_fits(motion: PopupMotion) -> bool {
     motion.ms <= PopupMotion::MAX_MS
-        && transition_fits(Transition {
-            ms: motion.ms,
-            curve: motion.curve,
-            sweep: Sweep::Flip,
-        })
+        && !matches!(motion.curve, kui_core::anim::Curve::CubicBezier([x1, y1, x2, y2])
+            if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()))
         && motion.scale >= PopupMotion::MIN_SCALE
         && motion.scale <= 1.0
         && motion.slide >= 0.0
