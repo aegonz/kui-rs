@@ -36,14 +36,26 @@
 //! delivered after that input, before the next. The pop-up stays latched
 //! until a Build of its owner skips it once.
 //!
-//! **Exit.** A pop-up with an exit ([`PopupSpec::exit`]) closes by fading
-//! out: its root stays mounted, inert and frozen where it was drawn, gives
-//! up the input it held ([`Phases::retire_root`]), and its placement row's
-//! opacity falls on the frame clock until a frame draws it at 0; the next
-//! dispatch or re-test unmounts it. The pop-ups declared in its content
-//! close with it. With no exit, motion off, or the window covered, it
-//! unmounts at its close; a remount, an unmount by hand and its owner's
-//! unmount never fade. Covering the window ends every fade.
+//! **Enter.** A pop-up with an enter ([`PopupSpec::enter`]) is drawn from
+//! the enter's far end at its opening placement, a frame period in, on its
+//! placement row: one row write a frame while it moves, the bare resting
+//! row at its end, and nothing at rest. Its hits and child offset are at
+//! the resting place throughout.
+//!
+//! **Exit.** A pop-up with an exit ([`PopupSpec::exit`]) closes by playing
+//! it: its root stays mounted, inert and frozen where it was placed, gives
+//! up the input it held ([`Phases::retire_root`]), and its placement row
+//! moves on the frame clock from the pose it showed (an enter cut short
+//! included) until a frame draws it hidden; the next dispatch or re-test
+//! unmounts it. The pop-ups declared in its content close with it. With no
+//! exit, motion off, nothing drawn, or the window covered, it unmounts at
+//! its close; a remount, an unmount by hand and its owner's unmount never
+//! fade.
+//!
+//! Covering the window, or turning motion off, ends every enter and exit
+//! at once; a row that then does not show its end is owed, and written in
+//! the first frame the window shows. An unsampled frame draws each at its
+//! end.
 //!
 //! **Input rules.** A rule an input breaks (a press outside, a fresh key,
 //! the window losing key) is tested at that input, before it is delivered,
@@ -65,7 +77,7 @@ use kui_types::{Align, Point, Rect, Size};
 use super::dispatch::{has, hidden, tab_stop};
 use super::overlay::Planted;
 use super::{Body, MEASURE, Phases, Tree, dirty};
-use crate::anim::{Curve, FIRST_FRAME_LEAD, MotionMode};
+use crate::anim::{Curve, FIRST_FRAME_LEAD};
 use crate::input::{BlurCause, Event, Stamp};
 use crate::node::{MountSpec, NodeError, NodeFlags, NodeId, NodeRef, NodeTable};
 use crate::overlay::{
@@ -119,10 +131,11 @@ impl Pose {
         slide: 0.0,
     };
 
-    /// `motion`'s far end, from `from`: an enter's start, an exit's end.
-    fn away(motion: Motion, from: Self) -> Self {
+    /// An enter's far end, where it starts: its fade's opacity 0, its
+    /// scale and slide.
+    const fn away(motion: Motion) -> Self {
         Self {
-            opacity: if motion.fade { 0.0 } else { from.opacity },
+            opacity: if motion.fade { 0.0 } else { 1.0 },
             scale: motion.scale,
             slide: motion.slide,
         }
@@ -143,8 +156,8 @@ impl Pose {
     }
 
     /// What a row shows of it: the opacity in 255ths, the scale's shrink in
-    /// 8192ths, the slide in 64ths of a point. A row is written only when
-    /// this changes.
+    /// 8192ths, the slide in 64ths of a point (each in its bounds, so no
+    /// cast meets a negative). A row is written when this changes.
     fn shown(self) -> [u16; 3] {
         [
             (self.opacity * 255.0).round() as u16,
@@ -233,12 +246,15 @@ struct Popup {
     /// Its enter while it comes in, its exit while it fades; at rest
     /// otherwise.
     motion: Move,
-    /// How its placement row last drew it.
+    /// What its placement row shows: changed only where the row is written.
     drawn: Pose,
     /// Where it was placed last, once placed.
     placed: Option<Placed>,
     /// Owed, and its placement row written to hide it.
     hid: bool,
+    /// Its motion ended where no frame was built (a cover, motion turned
+    /// off), and its row does not show that end: owed to the next frame.
+    owes_end: bool,
     /// The anchor rect and the panel size its last placement used.
     anchor: Rect,
     panel: Size,
@@ -247,9 +263,9 @@ struct Popup {
     ret: Option<NodeId>,
 }
 
-// Copied by value per open pop-up by the anchor pass and the motion pass:
-// a field that grows it is a cost there.
-const _: () = assert!(size_of::<Popup>() == 336);
+// Copied by value per open pop-up by the anchor pass: a field that grows it
+// is a cost there. At most: an `Instant`'s size is the platform's.
+const _: () = assert!(size_of::<Popup>() <= 336);
 
 /// [`Popups::gates`]: an entry owes its opening placement.
 const GATE_FRESH: u8 = 1;
@@ -264,6 +280,9 @@ const GATE_FADING: u8 = 1 << 3;
 const GATE_FADED: u8 = 1 << 4;
 /// An open entry's enter is not drawn to its end yet.
 const GATE_ENTERING: u8 = 1 << 5;
+/// An entry's motion ended unseen, and its end row is owed to the next
+/// frame: set once the window shows.
+const GATE_SNAPPED: u8 = 1 << 6;
 
 /// An unmount's walk met a [`NodeFlags::POPUP_OWNER`].
 const ORPHANED: u8 = 1;
@@ -322,7 +341,7 @@ impl Popups {
     }
 
     /// The counts again, after a change: at most [`MAX_POPUPS`] entries,
-    /// and only at an open, a close or a dismissal.
+    /// and only at an open, a close, a dismissal or a motion's end.
     fn recount(&mut self) {
         let (mut open, mut fresh, mut owed, mut closing) = (0, 0, 0, 0);
         let mut gates = 0;
@@ -336,6 +355,9 @@ impl Popups {
                     if !popup.motion.done {
                         gates |= GATE_ENTERING;
                     }
+                    if popup.owes_end {
+                        gates |= GATE_SNAPPED;
+                    }
                 }
                 Life::Owed(_) => owed += 1,
                 Life::Closing | Life::Exiting => {
@@ -345,6 +367,9 @@ impl Popups {
                     } else {
                         GATE_FADING
                     };
+                    if popup.owes_end {
+                        gates |= GATE_SNAPPED;
+                    }
                 }
                 Life::Latched => {}
             }
@@ -610,6 +635,7 @@ impl Tree {
             drawn: Pose::REST,
             placed: None,
             hid: false,
+            owes_end: false,
             anchor: Rect::from_xywh(0.0, 0.0, 0.0, 0.0),
             panel: Size::ZERO,
             ret: None,
@@ -868,19 +894,25 @@ impl Tree {
         });
         popup.anchor = anchor;
         popup.panel = panel;
-        // Placed while it moves, it keeps the pose its motion drew.
-        let popup = *popup;
+        // Placed while it moves, it keeps the pose its row shows.
+        let (root, placed) = (popup.root, popup.placed);
         let pose = if drops { Pose::REST } else { popup.drawn };
-        self.write_pose(&popup, pose, delta);
+        self.write_pose((root, placed, panel), pose, delta);
     }
 
-    /// Write `popup`'s placement row: its panel at its place, in `pose`,
-    /// slid toward its anchor and scaled about its pivot (the anchor's
-    /// middle on the panel's near edge; its centre with no side). The
-    /// row's one writer, so a placement made while it moves keeps the
-    /// motion's pose. Whether it has the row.
-    fn write_pose(&self, popup: &Popup, pose: Pose, delta: &mut FrameDelta) -> bool {
-        let Some(node) = popup.root.and_then(|root| self.table.node(root)) else {
+    /// Write a pop-up's placement row, from its root, placement and panel
+    /// size: its panel at its place, in `pose`, slid toward its anchor and
+    /// scaled about its pivot (the anchor's middle on the panel's near
+    /// edge; its centre with no side). At scale 1 it is the bare
+    /// translation. The row's one writer, so a placement made while it
+    /// moves keeps the motion's pose. Whether it has the row.
+    fn write_pose(
+        &self,
+        (root, placed, panel): (Option<NodeId>, Option<Placed>, Size),
+        pose: Pose,
+        delta: &mut FrameDelta,
+    ) -> bool {
+        let Some(node) = root.and_then(|root| self.table.node(root)) else {
             return false;
         };
         let Some(row) = node.rows().get(0) else {
@@ -889,31 +921,44 @@ impl Tree {
         let parent = node
             .origin_row()
             .and_then(|origin| RowIndex::new(origin.index()).ok());
-        let (at, slid, pivot) =
-            popup
-                .placed
-                .map_or((Point::ZERO, Point::ZERO, Point::ZERO), |placed| {
-                    let (width, height) = (popup.panel.width, popup.panel.height);
-                    let along = |extent: f32| placed.anchor_mid.clamp(0.0, extent.max(0.0));
-                    let s = pose.slide;
-                    let (slid, pivot) = match placed.side {
-                        Side::Below => (Point::new(0.0, -s), Point::new(along(width), 0.0)),
-                        Side::Above => (Point::new(0.0, s), Point::new(along(width), height)),
-                        Side::Right => (Point::new(-s, 0.0), Point::new(0.0, along(height))),
-                        Side::Left => (Point::new(s, 0.0), Point::new(width, along(height))),
-                        Side::Over { .. } => (Point::ZERO, Point::new(width * 0.5, height * 0.5)),
-                    };
-                    (placed.at, slid, pivot)
-                });
+        let Some(placed) = placed else {
+            // Never placed (its anchor gone at the opening): hidden where
+            // it is.
+            let mut local = RowLocal::new(parent, RowKind::Affine);
+            local.opacity = pose.opacity;
+            delta.write_row(row, local);
+            return true;
+        };
+        let (width, height) = (panel.width.max(0.0), panel.height.max(0.0));
+        // The anchor's middle along the near edge; a middle that is not a
+        // number (a rect that is not), the panel's.
+        let along = |extent: f32| {
+            if placed.anchor_mid.is_finite() {
+                placed.anchor_mid.clamp(0.0, extent)
+            } else {
+                extent * 0.5
+            }
+        };
+        let s = pose.slide;
+        let (slid, pivot) = match placed.side {
+            Side::Below => (Point::new(0.0, -s), Point::new(along(width), 0.0)),
+            Side::Above => (Point::new(0.0, s), Point::new(along(width), height)),
+            Side::Right => (Point::new(-s, 0.0), Point::new(0.0, along(height))),
+            Side::Left => (Point::new(s, 0.0), Point::new(width, along(height))),
+            Side::Over { .. } => (Point::ZERO, Point::new(width * 0.5, height * 0.5)),
+        };
+        let (x, y) = (placed.at.x + slid.x, placed.at.y + slid.y);
         let k = pose.scale;
-        let mut local = RowLocal::new(parent, RowKind::Affine).with_affine([
-            [k, 0.0],
-            [0.0, k],
-            [
-                at.x + slid.x + pivot.x * (1.0 - k),
-                at.y + slid.y + pivot.y * (1.0 - k),
-            ],
-        ]);
+        #[allow(clippy::float_cmp, reason = "the rest pose's scale is 1 exactly")]
+        let mut local = if k == 1.0 {
+            RowLocal::new(parent, RowKind::Affine).with_translation(x, y)
+        } else {
+            RowLocal::new(parent, RowKind::Affine).with_affine([
+                [k, 0.0],
+                [0.0, k],
+                [x + pivot.x * (1.0 - k), y + pivot.y * (1.0 - k)],
+            ])
+        };
         local.opacity = pose.opacity;
         delta.write_row(row, local);
         true
@@ -1107,19 +1152,20 @@ impl Phases {
         self.popup_gates() & GATE_OWED != 0
     }
 
-    /// Whether a frame is owed for the table: a dismissal to deliver, or an
-    /// enter or a fade not yet drawn to its end. An unsampled frame ends
-    /// every motion, so a loop of them never keeps asking.
+    /// Whether a frame is owed for the table: a dismissal to deliver, an
+    /// enter or a fade not yet drawn to its end, or an end row owed since a
+    /// cover. An unsampled frame ends every motion, so a loop of them never
+    /// keeps asking.
     #[inline]
     pub(super) fn popups_want_frame(&self) -> bool {
-        self.popup_gates() & (GATE_OWED | GATE_FADING | GATE_ENTERING) != 0
+        self.popup_gates() & (GATE_OWED | GATE_FADING | GATE_ENTERING | GATE_SNAPPED) != 0
     }
 
-    /// Whether a pop-up enters or fades, or was drawn to its end and waits
-    /// to unmount: the motion pass's gate.
+    /// Whether a pop-up enters or fades, was drawn to its end and waits to
+    /// unmount, or owes its end row: the motion pass's gate.
     #[inline]
     pub(super) fn popups_moving(&self) -> bool {
-        self.popup_gates() & (GATE_ENTERING | GATE_FADING | GATE_FADED) != 0
+        self.popup_gates() & (GATE_ENTERING | GATE_FADING | GATE_FADED | GATE_SNAPPED) != 0
     }
 
     /// Whether a pop-up fades out, or was drawn to its end and waits to
@@ -1269,7 +1315,7 @@ impl Phases {
             // far end by this frame's motion pass.
             let enter = spec.enter.under(self.tree.motion_mode());
             if opening && enter.moves() && !self.tree.is_occluded() {
-                let from = Pose::away(enter, Pose::REST);
+                let from = Pose::away(enter);
                 if let Some(popup) = self.tree.popups_mut().map(|popups| &mut popups.list[i]) {
                     popup.motion = Move::new(enter, from, Pose::REST);
                     popup.drawn = from;
@@ -1418,7 +1464,10 @@ impl Phases {
                     ..popup.drawn
                 }
             };
-            if self.tree.write_pose(&popup, pose, delta) {
+            if self
+                .tree
+                .write_pose((popup.root, popup.placed, popup.panel), pose, delta)
+            {
                 wrote = true;
                 if let Some(popups) = self.tree.popups_mut() {
                     popups.list[i].hid = !fades;
@@ -1518,37 +1567,70 @@ impl Phases {
         }
     }
 
-    /// Whether `popup`, closing now, fades out: it has an exit, it is
-    /// drawn (placed, and not hidden by an earlier frame), motion is on,
-    /// and the window is not covered.
+    /// Whether `popup`, closing now, plays an exit ([`Self::exit_of`]).
     fn will_fade(&self, popup: &Popup) -> bool {
-        popup.spec.exit.under(self.tree.motion_mode()).moves()
-            && popup.placed.is_some()
-            && !popup.hid
-            && self.tree.motion_mode() != MotionMode::Off
-            && !self.tree.is_occluded()
+        self.exit_of(popup).is_some()
+    }
+
+    /// The exit `popup` plays, closing now, from the pose its row shows:
+    /// none with no exit under the motion mode, nothing drawn (never
+    /// placed, hidden, or transparent), or the window covered. Its far end
+    /// is never nearer rest than that pose (the smaller scale, the longer
+    /// slide; a fade's opacity 0, else the pose's), and its length is the
+    /// exit's times the largest share of the way left on a channel it
+    /// moves; with none left it plays nothing.
+    fn exit_of(&self, popup: &Popup) -> Option<Move> {
+        let exit = popup.spec.exit.under(self.tree.motion_mode());
+        let from = popup.drawn;
+        if !exit.moves()
+            || popup.placed.is_none()
+            || popup.hid
+            || from.opacity <= 0.0
+            || self.tree.is_occluded()
+        {
+            return None;
+        }
+        let to = Pose {
+            opacity: if exit.fade { 0.0 } else { from.opacity },
+            scale: exit.scale.min(from.scale),
+            slide: exit.slide.max(from.slide),
+        };
+        let mut share = 0.0_f32;
+        if exit.fade {
+            share = share.max(from.opacity);
+        }
+        if exit.scale < 1.0 {
+            share = share.max((from.scale - exit.scale) / (1.0 - exit.scale));
+        }
+        if exit.slide > 0.0 {
+            share = share.max((exit.slide - from.slide) / exit.slide);
+        }
+        let ms = (f32::from(exit.ms) * share.min(1.0)).ceil() as u16;
+        (ms > 0).then(|| Move::new(Motion { ms, ..exit }, from, to))
     }
 
     /// Pop-up `i` starts its exit as `life` ([`Life::Closing`] or
-    /// [`Life::Exiting`]): its root stays mounted and inert, and its exit
-    /// plays from the pose it was drawn in (an enter cut short ends where
-    /// it got to) from the next sampled frame; the nodes under the pointer
-    /// are tested again (the page there hears `Enter` now, not at the
-    /// unmount), and the pop-ups declared in its content close with it.
+    /// [`Life::Exiting`]; its caller found one, [`Self::will_fade`]): its
+    /// root stays mounted and inert, and its exit plays from the pose its
+    /// row shows (an enter cut short included) from the next sampled
+    /// frame; the nodes under the pointer are tested again (the page there
+    /// hears `Enter` now, not at the unmount), and the pop-ups declared in
+    /// its content close with it.
     /// `retired`: its caller retires the root now ([`Self::retire_root`]),
     /// else the next dispatch or re-test does ([`Self::settle_exits`]).
     fn start_fade(&mut self, i: usize, life: Life, retired: bool) {
-        let mode = self.tree.motion_mode();
+        let exit = self
+            .tree
+            .popups()
+            .and_then(|popups| self.exit_of(&popups.list[i]))
+            .unwrap_or(Move::REST);
         let Some(popups) = self.tree.popups_mut() else {
             return;
         };
         let popup = &mut popups.list[i];
         popup.life = life;
-        let exit = popup.spec.exit.under(mode);
-        popup.motion = Move {
-            retired,
-            ..Move::new(exit, popup.drawn, Pose::away(exit, popup.drawn))
-        };
+        popup.motion = Move { retired, ..exit };
+        popup.owes_end = false;
         let (root, anchor) = (popup.root, popup.spec.anchor);
         popups.recount();
         self.tree.sync_anchor(anchor);
@@ -1675,30 +1757,42 @@ impl Phases {
     }
 
     /// The motion pass, after the anchor pass: each pop-up that enters or
-    /// fades takes this frame's pose on the frame clock, from its first
-    /// sampled frame (drawn a frame period in). An unsampled frame draws
-    /// each at its end (one-shots snap to their end there), so a loop of
-    /// them ends it. An enter's end is its rest; an exit's is drawn hidden,
-    /// and marks it done: it unmounts at the next dispatch or re-test
-    /// ([`Self::settle_exits`]). A row is written only when the pose shows
-    /// otherwise, and each on a FULL frame. Returns whether it wrote one.
+    /// exits takes this frame's pose on the frame clock, from its first
+    /// sampled frame (drawn a frame period in). A pose that shows as its
+    /// end is its end, so an eased tail that would draw nothing new ends
+    /// there; an unsampled frame draws each at its end. An enter's end is
+    /// its rest, written as the bare row; an exit's is drawn hidden, and
+    /// marks it done: it unmounts at the next dispatch or re-test
+    /// ([`Self::settle_exits`]). A row is written when what it shows
+    /// changes, when it ends anywhere but its exact end, on a FULL frame,
+    /// and for an end owed since a cover. Returns whether it wrote one.
     #[cold]
     #[inline(never)]
     pub(super) fn move_popups(&mut self, full: bool, delta: &mut FrameDelta) -> bool {
         let sampled = self.tree.is_sampled_frame();
         let now = self.tree.paint.scratch.time.sample;
         let len = self.tree.popups().map_or(0, |popups| popups.list.len());
-        let (mut wrote, mut ended) = (false, false);
+        let (mut wrote, mut changed) = (false, false);
         for i in 0..len {
-            let Some(popup) = self.tree.popups().map(|popups| popups.list[i]) else {
+            let Some(&Popup {
+                life,
+                root,
+                placed,
+                panel,
+                mut motion,
+                drawn,
+                owes_end,
+                ..
+            }) = self.tree.popups().map(|popups| &popups.list[i])
+            else {
                 break;
             };
-            let entering = popup.life == Life::Open && !popup.motion.done;
-            let exiting = popup.life.fading();
-            if !(entering || exiting) || (popup.motion.done && !full) {
+            let entering = life == Life::Open && !motion.done;
+            let exiting = life.fading();
+            let owed = owes_end && (life == Life::Open || exiting);
+            if !(entering || exiting || owed) || (motion.done && !owed && !full) {
                 continue;
             }
-            let mut motion = popup.motion;
             let end = if exiting {
                 Pose {
                     opacity: 0.0,
@@ -1707,7 +1801,7 @@ impl Phases {
             } else {
                 motion.to
             };
-            let pose = if motion.done || !sampled {
+            let mut pose = if motion.done || !sampled {
                 end
             } else {
                 let start = *motion
@@ -1718,38 +1812,49 @@ impl Phases {
                 if t >= 1.0 {
                     end
                 } else {
-                    motion.from.toward(motion.to, motion.curve.sample(t))
+                    // Held to the motion's two ends (an overshooting
+                    // curve), a value that is not a number at its start.
+                    let u = motion.curve.sample(t);
+                    let u = if u.is_nan() { 0.0 } else { u.clamp(0.0, 1.0) };
+                    motion.from.toward(motion.to, u)
                 }
             };
+            if pose.shown() == end.shown() {
+                pose = end;
+            }
             if pose == end && !motion.done {
                 motion.done = true;
-                ended = true;
+                changed = true;
             }
-            if pose.shown() != popup.drawn.shown() || full {
-                wrote |= self.tree.write_pose(&popup, pose, delta);
+            let writes = full || pose.shown() != drawn.shown() || (pose == end && pose != drawn);
+            if writes && self.tree.write_pose((root, placed, panel), pose, delta) {
+                wrote = true;
+                if let Some(popups) = self.tree.popups_mut() {
+                    popups.list[i].drawn = pose;
+                }
             }
+            changed |= owed;
             if let Some(popups) = self.tree.popups_mut() {
-                let popup = &mut popups.list[i];
-                popup.drawn = pose;
+                popups.list[i].owes_end = false;
                 // An enter over is at rest.
-                popup.motion = if entering && motion.done {
+                popups.list[i].motion = if life == Life::Open && motion.done {
                     Move::REST
                 } else {
                     motion
                 };
             }
         }
-        if ended && let Some(popups) = self.tree.popups_mut() {
+        if changed && let Some(popups) = self.tree.popups_mut() {
             popups.recount();
         }
         wrote
     }
 
-    /// The window turned covered: every enter and fade is drawn to its end
-    /// at once (no frame is built while covered), so none asks for a frame
-    /// and the uncovering FULL frame draws each at its end (an enter at
-    /// rest, a fade hidden); the next dispatch or re-test unmounts the
-    /// faded ones ([`Self::settle_exits`]).
+    /// Every enter and exit ends at once, where no frame is built: the
+    /// window turned covered, or motion off. Nothing is written here; the
+    /// faded pop-ups unmount at the next dispatch or re-test
+    /// ([`Self::settle_exits`]), and a row that does not show its end is
+    /// owed to the first frame the window shows ([`Self::owe_end_rows`]).
     #[cold]
     #[inline(never)]
     pub(super) fn end_motions(&mut self) {
@@ -1760,8 +1865,35 @@ impl Phases {
             if popup.life.fading() {
                 popup.motion.done = true;
             } else if popup.life == Life::Open && !popup.motion.done {
-                popup.drawn = popup.motion.to;
-                popup.motion = Move::REST;
+                popup.motion = Move {
+                    done: true,
+                    ..popup.motion
+                };
+            }
+        }
+        popups.recount();
+    }
+
+    /// The window shows (again): each pop-up whose motion ended unseen
+    /// and whose row does not show that motion's end owes the row, which
+    /// the next frame's motion pass writes; the window asks for that frame.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn owe_end_rows(&mut self) {
+        let Some(popups) = self.tree.popups_mut() else {
+            return;
+        };
+        for popup in &mut popups.list {
+            let end = match popup.life {
+                Life::Open => popup.motion.to,
+                Life::Closing | Life::Exiting => Pose {
+                    opacity: 0.0,
+                    ..popup.motion.to
+                },
+                _ => continue,
+            };
+            if popup.root.is_some() && popup.motion.done && popup.drawn != end {
+                popup.owes_end = true;
             }
         }
         popups.recount();

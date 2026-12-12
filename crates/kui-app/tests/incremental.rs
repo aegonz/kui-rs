@@ -75,7 +75,8 @@ fn incremental_equals_fresh_with_pop_ups_over_a_long_run() {
 /// A pop-ups' run passes with `plant` applied, its pop-up ops came up,
 /// and so did the pop-up cases: each reason a pop-up is owed, each way it
 /// closes, both nestings, an orphan, a stale owner flag, fresh checks
-/// with pop-ups open, and enters, whole and cut short by a close. The suite's own cases are its runs' to cover.
+/// with pop-ups open, and enters, whole and cut short by a close. The
+/// suite's own cases are its runs' to cover.
 fn pop_ups_pass_and_cover(run: Run, plant: impl FnOnce(&mut Phases)) {
     let summary =
         incremental::check_with(&run, plant).unwrap_or_else(|failure| panic!("{failure}"));
@@ -114,6 +115,7 @@ fn pop_ups_pass_and_cover(run: Run, plant: impl FnOnce(&mut Phases)) {
         ("an enter", cover.enters),
         ("a frame mid-enter", cover.enter_frames),
         ("an exit cut into an enter", cover.cut_enters),
+        ("a motion ended where it showed its end", cover.early_ends),
     ];
     for (case, count) in counts {
         assert!(count > 0, "no {case}: {cover:?}");

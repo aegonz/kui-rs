@@ -295,8 +295,8 @@ pub struct PopupSpec {
     pub exit: Motion,
     /// How much it dims the window below while it is the topmost modal
     /// pop-up, 0 to 1, eased with its motion. A spec value the motion pass
-    /// is to publish beside its placement row's opacity; no window draws
-    /// a dim yet, so it is kept and not drawn.
+    /// is to publish beside its placement row's opacity, clamped there; no
+    /// window draws a dim yet, so it is kept as given and not drawn.
     pub dim: f32,
 }
 
@@ -313,9 +313,15 @@ const _: () = assert!(size_of::<PopupSpec>() == 144);
 /// on the panel's near edge (its centre with no side), `slide` points
 /// nearer its anchor, and transparent with `fade`.
 ///
+/// An exit that cuts an enter short starts from the pose drawn: its far
+/// end is never nearer rest than that pose (the smaller scale, the longer
+/// slide), an exit with no fade holds the drawn opacity until its end, and
+/// it plays only the share of its length left to go.
+///
 /// [`MotionMode::Calm`] keeps only the fade, and [`MotionMode::Off`]
 /// nothing. A motion that changes nothing plays nothing: an exit like it
-/// unmounts at the close.
+/// unmounts at the close. The curve's value is held to 0..=1, so an
+/// overshooting one stops at the motion's ends.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Motion {
     /// Its length, in milliseconds, at most [`Self::MAX_MS`].

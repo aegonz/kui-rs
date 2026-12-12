@@ -68,8 +68,11 @@ const INNER: u64 = 64;
 /// The key of a pane's own pop-up, in the pane's key space.
 const SUB: u64 = 0;
 /// The enters drawn: none, a fade over two frames, a shrink and slide
-/// over three with no fade, and all three over four, eased in and out.
-pub const ENTERS: [Motion; 4] = [
+/// over three with no fade, and all three over four and over eighteen.
+///
+/// The four-frame one is eased in and out; the eighteen-frame one eased
+/// out, its last frame showing as its end before its time is up.
+pub const ENTERS: [Motion; 5] = [
     Motion::NONE,
     Motion::fade(12),
     Motion {
@@ -84,6 +87,13 @@ pub const ENTERS: [Motion; 4] = [
         curve: Curve::EaseInOut,
         scale: 0.98,
         slide: 2.0,
+        fade: true,
+    },
+    Motion {
+        ms: 144,
+        curve: Curve::EaseOut,
+        scale: 0.97,
+        slide: 4.0,
         fade: true,
     },
 ];
@@ -688,10 +698,10 @@ impl Pose {
         slide: 0.0,
     };
 
-    /// `motion`'s far end, from `from`.
-    const fn away(motion: Motion, from: Self) -> Self {
+    /// An enter's far end: its fade's opacity 0, its scale and slide.
+    const fn away(motion: Motion) -> Self {
         Self {
-            opacity: if motion.fade { 0.0 } else { from.opacity },
+            opacity: if motion.fade { 0.0 } else { 1.0 },
             scale: motion.scale,
             slide: motion.slide,
         }
@@ -754,13 +764,15 @@ impl Move {
         }
     }
 
-    /// Its pose `steps` frames after its first, as kui-core samples it:
-    /// `None` once its time is up.
+    /// Its pose `steps` frames after its first, as kui-core samples it,
+    /// the curve held to 0..=1: `None` once its time is up.
     fn at(&self, steps: u64) -> Option<Pose> {
         let ms = f32::from(self.motion.ms.clamp(1, Motion::MAX_MS));
         let elapsed = Env::PANEL.period * u32::try_from(steps).unwrap_or(u32::MAX) + LEAD;
         let t = elapsed.as_secs_f32() * 1000.0 / ms;
-        (t < 1.0).then(|| self.from.toward(self.to, self.motion.curve.sample(t)))
+        let u = self.motion.curve.sample(t);
+        let u = if u.is_nan() { 0.0 } else { u.clamp(0.0, 1.0) };
+        (t < 1.0).then(|| self.from.toward(self.to, u))
     }
 }
 
@@ -849,6 +861,9 @@ pub struct Cover {
     pub cut_enters: u64,
     /// Frames that drew an enter short of its end.
     pub enter_frames: u64,
+    /// Motions ended at a frame that showed as their end before their
+    /// time was up.
+    pub early_ends: u64,
 }
 
 /// The model's pop-up table, beside the [`Reference`]'s nodes.
@@ -945,15 +960,15 @@ impl Pops {
         &self.values
     }
 
-    /// Whether nothing is owed, entering or fading: the fresh
-    /// comparison's gate.
+    /// Whether nothing is owed or fading: the fresh comparison's gate. An
+    /// enter changes no node, flag or row count, so the comparison runs
+    /// while one plays.
     pub(super) fn settled(&self) -> bool {
         !self.removing
-            && self.list.iter().all(|e| match e.life {
-                Life::Open => e.motion.done,
-                Life::Latched => true,
-                _ => false,
-            })
+            && self
+                .list
+                .iter()
+                .all(|e| matches!(e.life, Life::Open | Life::Latched))
     }
 
     /// Mounted pop-up nodes and their rows: a root's placement row and its
@@ -1047,10 +1062,37 @@ impl Pops {
             .is_some_and(|i| self.list[i].life.fading())
     }
 
-    /// Whether entry `i`, closing now, fades out.
+    /// Whether entry `i`, closing now, plays an exit.
     fn will_fade(&self, i: usize) -> bool {
+        self.exit_of(i).is_some()
+    }
+
+    /// The exit entry `i` plays, closing now, as kui-core plans it: from
+    /// the pose drawn, never nearer rest than it, for the share of its
+    /// length left; none when nothing is drawn or nothing is left.
+    fn exit_of(&self, i: usize) -> Option<Move> {
         let e = &self.list[i];
-        moves(e.pop.exit()) && e.placed && !e.hid
+        let (exit, from) = (e.pop.exit(), e.drawn);
+        if !moves(exit) || !e.placed || e.hid || from.opacity <= 0.0 {
+            return None;
+        }
+        let to = Pose {
+            opacity: if exit.fade { 0.0 } else { from.opacity },
+            scale: exit.scale.min(from.scale),
+            slide: exit.slide.max(from.slide),
+        };
+        let mut share = 0.0_f32;
+        if exit.fade {
+            share = share.max(from.opacity);
+        }
+        if exit.scale < 1.0 {
+            share = share.max((from.scale - exit.scale) / (1.0 - exit.scale));
+        }
+        if exit.slide > 0.0 {
+            share = share.max((exit.slide - from.slide) / exit.slide);
+        }
+        let ms = (f32::from(exit.ms) * share.min(1.0)).ceil() as u16;
+        (ms > 0).then(|| Move::new(Motion { ms, ..exit }, from, to))
     }
 
     /// Owe entry `i` its dismissal for `why`, and the open pop-ups
@@ -1074,11 +1116,11 @@ impl Pops {
     /// Entry `i` starts its exit as `life`, from the pose drawn; the
     /// pop-ups declared in its tree close with it.
     fn start_fade(&mut self, i: usize, life: Life) {
+        let exit = self.exit_of(i).unwrap_or(Move::REST);
         let e = &mut self.list[i];
         e.life = life;
         self.cover.cut_enters += u64::from(!e.motion.done);
-        let exit = e.pop.exit();
-        e.motion = Move::new(exit, e.drawn, Pose::away(exit, e.drawn));
+        e.motion = exit;
         if life == Life::Closing {
             self.cover.closing += 1;
         } else {
@@ -1678,7 +1720,7 @@ impl Reference {
             };
             // Its enter starts at its opening placement.
             if opening && moves(enter) {
-                let from = Pose::away(enter, Pose::REST);
+                let from = Pose::away(enter);
                 let e = &mut self.pops.list[i];
                 e.motion = Move::new(enter, from, Pose::REST);
                 e.drawn = from;
@@ -1743,18 +1785,26 @@ impl Reference {
             } else {
                 e.motion.to
             };
-            let pose = if e.motion.done {
+            let mut pose = if e.motion.done {
                 end
             } else {
                 let start = *e.motion.start.get_or_insert(step);
                 e.motion.at(step - start).unwrap_or(end)
             };
+            // A pose that shows as its end is its end.
+            if pose != end && pose.shown() == end.shown() {
+                pose = end;
+                pops.cover.early_ends += 1;
+            }
             e.motion.done |= pose == end;
             pops.cover.enter_frames += u64::from(entering && !e.motion.done);
-            if pose.shown() != e.drawn.shown() || full {
+            // The row is written, and shows the pose, when what it shows
+            // changes, at an end it does not show exactly, or in a FULL
+            // frame.
+            if full || pose.shown() != e.drawn.shown() || (pose == end && pose != e.drawn) {
                 pops.wrote = true;
+                e.drawn = pose;
             }
-            e.drawn = pose;
             if entering && e.motion.done {
                 e.motion = Move::REST;
             }
