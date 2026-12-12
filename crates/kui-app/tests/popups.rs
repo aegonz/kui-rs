@@ -44,6 +44,12 @@ fn press(page: &mut Page, marks: &mut Marks) {
     page.presses.edit(marks, |presses| *presses += 1);
 }
 
+/// A pop-up item's pick: the press, and its pop-up closes.
+fn pick(page: &mut Page, marks: &mut Marks) {
+    page.presses.edit(marks, |presses| *presses += 1);
+    page.open.edit(marks, PopupState::close);
+}
+
 fn dismissed(cx: &mut ActionCx<'_>, st: StateId<Page>, (): (), heard: Dismissed) {
     cx.update(st, |page, marks| {
         page.heard.set(marks, Some(heard.reason));
@@ -87,7 +93,7 @@ impl Component for PageView {
             // Its panel is the item and room beside it, which takes no
             // press of its own.
             ui.popup(&open, popup).show(|ui| {
-                ui.add(Button::labeled("Item", style, Action::on(st, press)));
+                ui.add(Button::labeled("Item", style, Action::on(st, pick)));
                 ui.add(Spacer::fixed(Size::new(PANEL[0], PANEL[1])));
             });
         });
@@ -144,8 +150,17 @@ impl Window {
     /// The page's pointer nodes in tree order: the toggle, then the other
     /// button.
     fn buttons(&self) -> (NodeId, NodeId) {
+        let found = self.pointers(self.phases().root());
+        let [toggle, other] = found[..] else {
+            panic!("two page buttons: {found:?}");
+        };
+        (toggle, other)
+    }
+
+    /// The pointer nodes under `from`, itself included, in tree order.
+    fn pointers(&self, from: NodeId) -> Vec<NodeId> {
         let phases = self.phases();
-        let mut stack = vec![phases.root()];
+        let mut stack = vec![from];
         let mut found = Vec::new();
         while let Some(node) = stack.pop() {
             if phases
@@ -163,10 +178,23 @@ impl Window {
                 .collect();
             stack.extend(kids.into_iter().rev());
         }
-        let [toggle, other] = found[..] else {
-            panic!("two page buttons: {found:?}");
-        };
-        (toggle, other)
+        found
+    }
+
+    /// `node`'s middle in the window, for a node in `root`'s panel: its
+    /// place in the panel from where the core placed the panel.
+    fn middle_in(&self, root: NodeId, node: NodeId) -> (f32, f32) {
+        let phases = self.phases();
+        let at = phases.popup_placed(root).expect("placed").at;
+        let panel = phases
+            .nodes()
+            .children(root)
+            .expect("mounted")
+            .first()
+            .expect("its panel");
+        let [px, py, _, _] = phases.abs_rect(panel).expect("laid out");
+        let [x, y, width, height] = phases.abs_rect(node).expect("laid out");
+        (at.x + x - px + width / 2.0, at.y + y - py + height / 2.0)
     }
 
     /// `node`'s middle in the window.
@@ -343,7 +371,8 @@ fn a_sheets_cancel_only_asks() {
     assert!(open.is_open());
     w.harness.steps(4);
     assert_eq!(w.roots().len(), 1, "it stays");
-    assert_eq!(w.phases().popups().open, 1);
+    let stats = w.phases().popups();
+    assert_eq!((stats.open, stats.latched), (1, 0));
 }
 
 /// Tab in a menu closes it and steps on from its anchor.
@@ -395,6 +424,44 @@ fn a_reopen_in_one_dispatch_mounts_fresh_beside_the_one_leaving() {
     assert!(roots.contains(&first[0]));
     w.write(|page, marks| page.open.edit(marks, PopupState::close));
     w.settle();
+}
+
+/// Flow 11: a picked item's action fires at the pick, while its menu is
+/// still leaving.
+#[test]
+fn a_picked_items_action_fires_at_the_pick() {
+    let mut w = Window::new(Kind::Menu);
+    let (toggle, _) = w.buttons();
+    w.click(toggle);
+    let root = w.roots()[0];
+    let found = w.pointers(root);
+    // Its root (a menu's scrim), its panel and its item.
+    let [_, _, item] = found[..] else {
+        panic!("its root, its panel and its item: {found:?}");
+    };
+    let (x, y) = w.middle_in(root, item);
+    w.click_at(x, y);
+    let (open, presses, heard) = w.page();
+    assert_eq!((open.is_open(), presses, heard), (false, 1, None));
+    assert_eq!(w.roots(), [root], "its exit has not ended");
+    w.settle();
+}
+
+/// Flow 11: Reduce Motion from the OS caps a pop-up's motion at Calm: the
+/// theme's enter, a scale only, plays no frame, where Full plays it.
+#[test]
+fn reduce_motion_from_the_os_caps_a_pop_ups_enter() {
+    let mut frames = Vec::new();
+    for reduce in [false, true] {
+        let mut w = Window::new(Kind::List);
+        w.harness.system_preferences(reduce, false);
+        w.harness.steps(1);
+        w.write(|page, marks| page.open.edit(marks, PopupState::open));
+        assert_eq!(w.roots().len(), 1);
+        frames.push(w.harness.steps(30).frames);
+    }
+    assert!(frames[0] > 0, "Full plays the enter: {frames:?}");
+    assert_eq!(frames[1], 0, "Calm drops its scale: {frames:?}");
 }
 
 /// Flow 11: with motion off, a closed pop-up unmounts in the frame of its
