@@ -231,6 +231,7 @@ where
                 // Paced on the display; unpaced, the scheduler's slots.
                 display: paced.map(|(display, _)| display),
                 max_drawable_px: None,
+                gpu_prewarm: kui_frame::GpuPrewarm::default(),
             },
             Box::new(SharedClock {
                 clock: Arc::clone(&clock),

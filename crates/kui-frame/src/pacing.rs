@@ -840,6 +840,14 @@ pub const IDLE_GAP_PERIODS: u64 = GRID_MAX_GAP_PERIODS;
 /// The longest spin the host's wait may use (see the module docs).
 pub const PACE_MAX_SPIN: Duration = Duration::from_micros(250);
 
+/// How much longer than the warmed prediction an unwarmed frame's G-time
+/// is planned, until its own are known (F-841).
+///
+/// It holds until [`crate::GPU_KNOWN_MIN`] unwarmed G-times
+/// ([`Warmth::Unwarmed`]) are known: the p90 of the GPU's late start that
+/// F-841's P0 read in a presenting window (1.24 ms; p50 0.88 ms).
+pub const UNWARMED_GPU_PRIOR: Duration = Duration::from_micros(1_250);
+
 const FLOOR_SPAN_NS: u64 = FLOOR_SPAN.as_nanos() as u64;
 const LONE_DROP_SPAN_NS: u64 = LONE_DROP_SPAN.as_nanos() as u64;
 const PROBE_FIRST_GAP_NS: u64 = PROBE_FIRST_GAP.as_nanos() as u64;
@@ -852,6 +860,7 @@ const RECHECK_DOUBLINGS: u8 =
 const _: () =
     assert!(RECHECK_FIRST_GAP_NS << RECHECK_DOUBLINGS == RECHECK_MAX_GAP.as_nanos() as u64);
 const PACE_MAX_SPIN_NS: u64 = PACE_MAX_SPIN.as_nanos() as u64;
+const UNWARMED_GPU_PRIOR_NS: u64 = UNWARMED_GPU_PRIOR.as_nanos() as u64;
 const PACED_CALL_SLACK_NS: u64 = crate::PACED_CALL_SLACK.as_nanos() as u64;
 const GPU_MISS_EXCESS_NS: u64 = GPU_MISS_EXCESS.as_nanos() as u64;
 
@@ -1051,6 +1060,39 @@ pub enum PaceDecision {
     NoDisplay,
 }
 
+/// Whether a frame's GPU work reaches a GPU already awake (F-841): what
+/// the window loop tells [`Pacer::decide_with`] at each decide.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Warmth {
+    /// Awake: the window woke the GPU just before the frame, or the GPU is
+    /// still busy with the window's previous frame, or nothing on the
+    /// window wakes it (then the GPU's late start is in every frame's
+    /// G-time, and so in the prediction). Planned as every frame is.
+    #[default]
+    Warm,
+    /// Asleep: the window wakes the GPU before its frames, and missed this
+    /// one, so its work waits for the GPU to wake. The GPU-end plan leads
+    /// it at the G-time of such frames ([`Pacer::decide_with`]), and its
+    /// own G-time joins theirs, never the warmed frames' prediction.
+    Unwarmed,
+}
+
+/// Whether a window wakes the GPU just before each frame its pacer plans
+/// (F-841): on by default.
+///
+/// The wake is the host's; it never runs while nothing is planned, nor for
+/// an unpaced or covered window, and the host leaves it off at run time
+/// where the GPU or the system's power setting does not allow it. Carried
+/// by the window loop to the host's wake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuPrewarm {
+    /// Wake the GPU ahead of each planned frame.
+    #[default]
+    On,
+    /// Never: every frame is planned with the GPU's late start in it.
+    Off,
+}
+
 /// One reading of a tracked frame, as the pacer read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaceReading {
@@ -1124,6 +1166,12 @@ pub struct PaceCounts {
     /// Plans a path change moved back, taken as they were before the move
     /// at a late wake (rule 1), in place of a replan.
     pub restores: u64,
+    /// Frames started with their GPU unwarmed ([`Warmth::Unwarmed`]).
+    pub unwarmed_starts: u64,
+    /// Plans of unwarmed frames whose longer lead was past the wake: the
+    /// frame was planned again for a later refresh (counted in `replans`
+    /// too).
+    pub unwarmed_replans: u64,
     /// Targets stepped over because a frame's drawable was held past its
     /// planned call (rule 7), less a skip already due that the move took
     /// (counted in `skipped_targets`).
@@ -1324,6 +1372,9 @@ struct Lead {
     /// Planned with the lead and floor of a path the window has since left
     /// ([`Pacer::set_path`]): no floor reads it, nor the reserve.
     left_path: bool,
+    /// Started with its GPU unwarmed ([`Warmth::Unwarmed`]): its G-time
+    /// joins the unwarmed frames', not the prediction.
+    unwarmed: bool,
 }
 
 impl Lead {
@@ -1388,6 +1439,9 @@ struct Plan {
     /// the ceiling again keeps it (its target, start and call move
     /// together, so it is taken back at the lead it was given).
     moved_back: u8,
+    /// Led at the G-time of unwarmed frames ([`Pacer::led_unwarmed`]):
+    /// started warm or not, it keeps that lead.
+    led_unwarmed: bool,
 }
 
 /// A floor rise waiting on its check (rule 4): the third judged reading at
@@ -1948,6 +2002,13 @@ pub struct Pacer {
     /// the next frame they give, kept as each arrives.
     gpu: Box<GpuTimes>,
     gpu_predicted: Option<GpuPrediction>,
+    /// The newest G-times of unwarmed frames ([`Warmth::Unwarmed`]) on this
+    /// display and path, kept apart from `gpu`, and their prediction.
+    gpu_unwarmed: Box<GpuTimes>,
+    gpu_unwarmed_predicted: Option<GpuPrediction>,
+    /// The newest started frame was unwarmed: the next is led for one
+    /// while its start allows ([`Pacer::led_after_unwarmed`]).
+    after_unwarmed: bool,
     /// The newest frame id a present call gave ([`Pacer::on_present_called`]).
     last_called_id: Option<u64>,
     /// The first frame id whose G-time joins [`Self::gpu`]: frames called
@@ -2021,6 +2082,9 @@ impl Pacer {
             path: PacePath::WINDOWED,
             gpu: Box::new(GpuTimes::new()),
             gpu_predicted: None,
+            gpu_unwarmed: Box::new(GpuTimes::new()),
+            gpu_unwarmed_predicted: None,
+            after_unwarmed: false,
             last_called_id: None,
             gpu_from_id: 0,
             gpu_ref: None,
@@ -2264,22 +2328,14 @@ impl Pacer {
     /// default the latest end of the frame's own command buffers, else a
     /// sentinel committed after it: kui-host's `gpu_completion`), as a
     /// later frame's present read it. It joins the prediction, unless the
-    /// frame was called before the G-times were last cleared, and, while
-    /// the frame waits for its reading, the frame (rule 5).
+    /// frame was called before the G-times were last cleared, or started
+    /// with its GPU unwarmed once the prediction is made (it joins the
+    /// unwarmed frames' then, F-841: a stream never warmed is predicted
+    /// from its own; one whose reading came before its G-time is taken as
+    /// warmed), and, while the frame waits for its reading, the frame
+    /// (rule 5).
     pub fn on_gpu_time(&mut self, frame_id: u64, gpu_ns: u64) {
-        if frame_id >= self.gpu_from_id {
-            self.gpu.push(gpu_ns);
-            self.gpu_predicted = self.gpu.predict();
-            if self.gpu_ref.is_none()
-                && let Some(prediction) = self.gpu_predicted
-            {
-                self.gpu_ref_from[self.gpu_ref_len] = prediction.predicted_ns;
-                self.gpu_ref_len += 1;
-                if self.gpu_ref_len == self.gpu_ref_from.len() {
-                    self.gpu_ref = Some(order_statistic(&mut self.gpu_ref_from[..], 500));
-                }
-            }
-        }
+        let mut unwarmed = false;
         if let Some(frame) = self
             .unread
             .iter_mut()
@@ -2287,7 +2343,36 @@ impl Pacer {
             .find(|frame| frame.id == frame_id)
         {
             frame.gpu_ns = Some(gpu_ns);
+            unwarmed = frame.lead.unwarmed;
         }
+        if frame_id < self.gpu_from_id {
+            return;
+        }
+        if unwarmed && self.gpu_predicted.is_some() {
+            self.unwarmed_gpu_time(gpu_ns);
+            return;
+        }
+        self.gpu.push(gpu_ns);
+        self.gpu_predicted = self.gpu.predict();
+        if self.gpu_ref.is_none()
+            && let Some(prediction) = self.gpu_predicted
+        {
+            self.gpu_ref_from[self.gpu_ref_len] = prediction.predicted_ns;
+            self.gpu_ref_len += 1;
+            if self.gpu_ref_len == self.gpu_ref_from.len() {
+                self.gpu_ref = Some(order_statistic(&mut self.gpu_ref_from[..], 500));
+            }
+        }
+    }
+
+    /// An unwarmed frame's G-time ([`Self::on_gpu_time`]): it joins the
+    /// unwarmed frames' prediction alone. Out of line: a warmed stream
+    /// never comes here.
+    #[cold]
+    #[inline(never)]
+    fn unwarmed_gpu_time(&mut self, gpu_ns: u64) {
+        self.gpu_unwarmed.push(gpu_ns);
+        self.gpu_unwarmed_predicted = self.gpu_unwarmed.predict();
     }
 
     /// The GPU time predicted for the next frame; `None` while fewer than
@@ -2301,6 +2386,8 @@ impl Pacer {
     const fn clear_gpu(&mut self) {
         self.gpu.clear();
         self.gpu_predicted = None;
+        self.gpu_unwarmed.clear();
+        self.gpu_unwarmed_predicted = None;
         self.gpu_ref = None;
         self.gpu_ref_len = 0;
         self.gpu_from_id = match self.last_called_id {
@@ -2469,7 +2556,7 @@ impl Pacer {
     /// What to do at `now_ns`, for a frame whose work from its start to
     /// its present call takes `work_ns` (the host's estimate).
     pub fn decide(&mut self, now_ns: u64, work_ns: u64) -> PaceDecision {
-        self.decide_for(now_ns, work_ns, None)
+        self.decide_with(now_ns, work_ns, None, Warmth::Warm)
     }
 
     /// [`Self::decide`], for the frame a present deadline wants when one
@@ -2487,11 +2574,37 @@ impl Pacer {
     /// starts, as any frame's. Woken past its start's tolerance, it takes
     /// the next target it can still make and waits for that start (no
     /// replan is counted).
+    #[inline]
     pub fn decide_for(
         &mut self,
         now_ns: u64,
         work_ns: u64,
         present_ns: Option<u64>,
+    ) -> PaceDecision {
+        self.decide_with(now_ns, work_ns, present_ns, Warmth::Warm)
+    }
+
+    /// [`Self::decide_for`], for a frame whose GPU work reaches the GPU
+    /// `warmth` (F-841). Each `WaitUntil` is the earliest the frame can
+    /// start: the window loop marks it so on its link, and the host wakes
+    /// the GPU just before it. An unwarmed frame on the GPU-end plan is
+    /// led, at its start, at the unwarmed frames' G-time (their own
+    /// prediction, else the warmed one plus [`UNWARMED_GPU_PRIOR`]): its
+    /// start and call come sooner by that lead's excess over its own. That
+    /// start passed, it is planned again, led so, for the first refresh it
+    /// can make: a refresh later on the glass, not a miss
+    /// ([`PaceCounts::unwarmed_replans`]). Started on its target, its GPU
+    /// would end the excess late, and E keeps no such spare. A present
+    /// deadline's frame keeps the deadline's target, led so only while that
+    /// start is ahead. The frame after an unwarmed one is led so from its
+    /// plan while its start allows, so a run of them is planned again once.
+    /// A warm frame after a warm one: two tests of a flag.
+    pub fn decide_with(
+        &mut self,
+        now_ns: u64,
+        work_ns: u64,
+        present_ns: Option<u64>,
+        warmth: Warmth,
     ) -> PaceDecision {
         if self.display.is_none_or(|display| display.period_ns == 0) {
             return PaceDecision::NoDisplay;
@@ -2520,6 +2633,13 @@ impl Pacer {
                     && (plan.after_idle || waited >= self.skip_due)),
             "a present deadline's frame starts at its solved start, its skip solved in"
         );
+        if self.after_unwarmed
+            && present_ns.is_none()
+            && self.plan_kind == PacePlan::GpuEnd
+            && !plan.led_unwarmed
+        {
+            plan = self.led_after_unwarmed(plan, now_ns, work_ns);
+        }
         self.plan = Some(plan);
         if now_ns < plan.start_ns {
             return PaceDecision::WaitUntil(plan.start_ns);
@@ -2530,7 +2650,25 @@ impl Pacer {
             return PaceDecision::WaitUntil(pending.call_ns);
         }
         // A wake inside the wait's own spin, or half the work, is on time.
-        let tolerance = (work_ns / 2).max(PACE_MAX_SPIN_NS);
+        let mut tolerance = (work_ns / 2).max(PACE_MAX_SPIN_NS);
+        let unwarmed = warmth == Warmth::Unwarmed && self.plan_kind == PacePlan::GpuEnd;
+        if unwarmed {
+            let led = self.led_unwarmed(plan, work_ns);
+            if led.reserve_ns <= plan.reserve_ns {
+                // Led so already, or no longer (for a measurement, at its
+                // start lead or the ceiling): as it is.
+                plan = led;
+            } else if present_ns.is_none() {
+                // Led longer, its start passed by the excess: planned again.
+                // Its submit is where the warm start puts it, so its GPU
+                // would end the excess late, past E's spare (E stops a step
+                // from the edge): a reserve miss that steps E up for every
+                // frame, the next frames queued a refresh deep behind it.
+                // A present deadline's frame keeps the deadline's target.
+                plan = led;
+                tolerance = 0;
+            }
+        }
         if now_ns > plan.start_ns.saturating_add(tolerance) {
             // The gate opened (or the host woke) too late for this refresh:
             // aim at the next one the frame can make, always ahead of now.
@@ -2545,6 +2683,7 @@ impl Pacer {
             // A plan a path change moved back is taken as it was before the
             // move while that start is on time: not a replan.
             if plan.moved_back > 0
+                && !unwarmed
                 && let Some(kept) = self.restored(plan, now_ns, work_ns, tolerance)
             {
                 plan = kept;
@@ -2561,6 +2700,7 @@ impl Pacer {
                         self.counts.replans += 1;
                         self.present_plan(now_ns, work_ns, present_ns).0
                     }
+                    None if unwarmed => self.unwarmed_replan(now_ns, work_ns),
                     None => self.plain_replan(now_ns, work_ns),
                 };
                 plan.replanned = true;
@@ -2588,6 +2728,9 @@ impl Pacer {
             self.window.floor(),
             self.grid.period_ns(),
         );
+        let unwarmed_start = warmth == Warmth::Unwarmed;
+        self.counts.unwarmed_starts += u64::from(unwarmed_start);
+        self.after_unwarmed = unwarmed_start;
         let pending = Pending {
             target_ns: plan.target_ns,
             glass_ns: self.glass.glass_ns,
@@ -2595,7 +2738,10 @@ impl Pacer {
             reserve_ns: plan.reserve_ns,
             on_grid: plan.on_grid,
             after_idle: plan.after_idle,
-            lead: plan.lead,
+            lead: Lead {
+                unwarmed: unwarmed_start,
+                ..plan.lead
+            },
             called: false,
         };
         self.pending = Some(pending);
@@ -2710,12 +2856,126 @@ impl Pacer {
     #[inline]
     fn plain_replan(&mut self, now_ns: u64, work_ns: u64) -> Plan {
         self.counts.replans += 1;
+        self.replan_at(now_ns, work_ns)
+    }
+
+    /// [`Self::plain_replan`] from `now_ns`, not counted.
+    #[inline]
+    fn replan_at(&mut self, now_ns: u64, work_ns: u64) -> Plan {
         let replan = self.plan_at(now_ns, work_ns);
         let checking = self.check.is_some_and(|check| !check.planned);
         if self.skip_due > 0 || checking || self.recheck_frames > 0 {
             return self.plain_moved(replan, now_ns, work_ns, checking);
         }
         replan
+    }
+
+    /// An unwarmed frame woken past its start as [`Self::led_unwarmed`]
+    /// leads it (F-841), planned again: from the wake moved on by that
+    /// lead's excess over the warmed one ([`Self::unwarmed_excess_ns`]),
+    /// so the first target the warm lead makes from there is the first the
+    /// unwarmed lead makes from the wake, and then led so. Counted with the
+    /// replans. Out of line: a warmed frame never comes here.
+    #[cold]
+    #[inline(never)]
+    fn unwarmed_replan(&mut self, now_ns: u64, work_ns: u64) -> Plan {
+        self.counts.replans += 1;
+        self.counts.unwarmed_replans += 1;
+        let from = now_ns.saturating_add(self.unwarmed_excess_ns());
+        let replan = self.replan_at(from, work_ns);
+        self.led_unwarmed(replan, work_ns)
+    }
+
+    /// How much longer the GPU-end plan leads an unwarmed frame than a
+    /// warmed one now, ns, off the after-idle edge (no write).
+    fn unwarmed_excess_ns(&self) -> u64 {
+        let (warm, _) = self.lead_of(false);
+        let unwarmed = self.unwarmed_prediction().map_or(warm, |gpu| {
+            let scheduled = self.reserve.scheduled(Some(gpu), false, self.fixed_lead_ns);
+            self.lead_from(scheduled, false).0
+        });
+        unwarmed.saturating_sub(warm).max(0).unsigned_abs()
+    }
+
+    /// `plan` led at the unwarmed frames' G-time
+    /// ([`Self::unwarmed_prediction`]) on its own target: its start and call
+    /// sooner by that lead's excess over its own, its G-time planned as the
+    /// prediction (F-841). It is kept as it is, marked led, when it is led
+    /// so already, led for a measurement (a rise check's frame at the
+    /// ceiling, a recheck's deep), led as long already (a frame after
+    /// idle's start lead, the ceiling), or there is no prediction yet. No
+    /// write. Out of line: a warmed frame never comes here.
+    #[cold]
+    #[inline(never)]
+    fn led_unwarmed(&self, plan: Plan, work_ns: u64) -> Plan {
+        if plan.led_unwarmed || plan.lead.measure.is_some() {
+            return plan;
+        }
+        let Some(gpu) = self.unwarmed_prediction() else {
+            return plan;
+        };
+        let cold = plan.after_idle && self.plan_kind != PacePlan::Call;
+        let scheduled = self.reserve.scheduled(Some(gpu), cold, self.fixed_lead_ns);
+        let (m, lead) = self.lead_from(scheduled, cold);
+        if m <= plan.reserve_ns {
+            return Plan {
+                led_unwarmed: true,
+                ..plan
+            };
+        }
+        let call_ns = add_signed(plan.target_ns, -m);
+        Plan {
+            start_ns: call_ns.saturating_sub(work_ns),
+            call_ns,
+            reserve_ns: m,
+            // A plan held (on a key since left, say) stays held, and one
+            // planned on a path since left stays that path's: the lead is
+            // longer, what its landing tells is not.
+            lead: Lead {
+                gpu_predicted_ns: Some(gpu.predicted_ns),
+                held: lead.held || plan.lead.held,
+                held_at_minimum: if plan.lead.held {
+                    plan.lead.held_at_minimum
+                } else {
+                    lead.held_at_minimum
+                },
+                left_path: plan.lead.left_path,
+                ..lead
+            },
+            led_unwarmed: true,
+            ..plan
+        }
+    }
+
+    /// `plan`, for the frame after an unwarmed one (F-841): led as
+    /// [`Self::led_unwarmed`] leads an unwarmed frame when its start, so
+    /// moved, has not passed, so a run of unwarmed frames is planned again
+    /// once, at its first; else as it is, to be judged at its start. No
+    /// write. Out of line: a warmed stream never comes here.
+    #[cold]
+    #[inline(never)]
+    fn led_after_unwarmed(&self, plan: Plan, now_ns: u64, work_ns: u64) -> Plan {
+        let led = self.led_unwarmed(plan, work_ns);
+        if now_ns <= led.start_ns { led } else { plan }
+    }
+
+    /// The G-time an unwarmed frame is planned with (F-841): the unwarmed
+    /// frames' own prediction once [`crate::GPU_KNOWN_MIN`] of them are
+    /// known, at least the warmed frames'; before that, the warmed frames'
+    /// plus [`UNWARMED_GPU_PRIOR`]. `None` with no prediction: the frame is
+    /// planned at its key's start, as any.
+    fn unwarmed_prediction(&self) -> Option<GpuPrediction> {
+        let warm = self.gpu_predicted?;
+        Some(match self.gpu_unwarmed_predicted {
+            Some(own) => GpuPrediction {
+                predicted_ns: own.predicted_ns.max(warm.predicted_ns),
+                recent_median_ns: own.recent_median_ns.max(warm.recent_median_ns),
+            },
+            None => GpuPrediction {
+                predicted_ns: warm.predicted_ns.saturating_add(UNWARMED_GPU_PRIOR_NS),
+                recent_median_ns: warm.recent_median_ns.saturating_add(UNWARMED_GPU_PRIOR_NS),
+            },
+        })
     }
 
     /// [`Self::plain_plan`]'s skip and ceiling, for `plan` (`checking`: a
@@ -3136,6 +3396,7 @@ impl Pacer {
             leaves_check: false,
             skip_moved: 0,
             moved_back: 0,
+            led_unwarmed: false,
         }
     }
 
@@ -3367,6 +3628,7 @@ impl Pacer {
             held_at_minimum,
             measure: None,
             left_path: false,
+            unwarmed: false,
         };
         if self.plan_kind != PacePlan::OneSided {
             return (lead_ns, lead);
@@ -4482,6 +4744,12 @@ mod tests {
         present_before: Option<Pacer>,
         /// The waits decided for a present deadline.
         present_waits: u64,
+        /// Frame by frame, whether frame `id`'s GPU work waits for the GPU
+        /// to wake (F-841): its G-time is `late_start` longer, and the
+        /// pacer is told so ([`Warmth::Unwarmed`]) unless `blind`.
+        unwarmed_of: Option<fn(u64) -> bool>,
+        late_start: u64,
+        blind: bool,
     }
 
     impl Sim {
@@ -4537,6 +4805,9 @@ mod tests {
                 present: None,
                 present_before: None,
                 present_waits: 0,
+                unwarmed_of: None,
+                late_start: 0,
+                blind: false,
             }
         }
 
@@ -4701,7 +4972,16 @@ mod tests {
                     pacer.plan = None;
                     pacer
                 });
-                match self.pacer.decide_for(self.now, self.work, self.present) {
+                let unwarmed = self.unwarmed_of.is_some_and(|of| of(self.frames));
+                let warmth = if unwarmed && !self.blind {
+                    Warmth::Unwarmed
+                } else {
+                    Warmth::Warm
+                };
+                match self
+                    .pacer
+                    .decide_with(self.now, self.work, self.present, warmth)
+                {
                     PaceDecision::Start(start) => {
                         decides = 0;
                         self.present_before = before;
@@ -4744,15 +5024,17 @@ mod tests {
                             self.gpu_queue.pop_front();
                             self.pacer.on_gpu_time(done, gpu);
                         }
-                        let lands_from = match self.gpu_time(id as usize) {
-                            Some(gpu) => {
-                                let end = submitted + gpu;
-                                self.gpu_queue.push_back((end, id, gpu));
-                                self.gpu_ends.push(end);
-                                end.max(call)
-                            }
-                            None => call,
-                        };
+                        let late_start = if unwarmed { self.late_start } else { 0 };
+                        let lands_from =
+                            match self.gpu_time(id as usize).map(|gpu| gpu + late_start) {
+                                Some(gpu) => {
+                                    let end = submitted + gpu;
+                                    self.gpu_queue.push_back((end, id, gpu));
+                                    self.gpu_ends.push(end);
+                                    end.max(call)
+                                }
+                                None => call,
+                            };
                         self.most_unread = self.most_unread.max(self.unread());
                         let glass = self.glass(id, &start, lands_from);
                         self.frame_glass.push(glass);
@@ -13520,6 +13802,248 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// F-841: every 16th frame of a steady GPU-end stream waits for the
+    /// GPU to wake, 0.9 ms (P0's late start). Told so, the pacer leads each
+    /// at the unwarmed frames' G-time: the prior's, then their own (about
+    /// 1.2 ms). Its excess over the warmed lead is past the start's
+    /// tolerance, so each is planned again for the next refresh, led so: a
+    /// refresh later on the glass, and no GPU miss. The warmed prediction
+    /// does not move, and the unwarmed frames' own ring learns their
+    /// G-time. The positive control: not told (`blind`), the same frames
+    /// land as GPU misses and none is planned again.
+    #[test]
+    fn an_unwarmed_frame_is_led_at_the_unwarmed_g_time_and_lands_no_gpu_miss() {
+        const fn every_16th(id: u64) -> bool {
+            id >= 2_000 && id.is_multiple_of(16)
+        }
+        for blind in [false, true] {
+            let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
+            sim.unwarmed_of = Some(every_16th);
+            sim.late_start = 900 * US;
+            sim.blind = blind;
+            sim.run(2_000);
+            let before = (sim.pacer.counts(), dell_entry(&sim).counts());
+            let (readings, frames) = (sim.readings.len(), sim.starts.len());
+            let warm = sim.pacer.gpu_prediction().expect("a prediction");
+            sim.run(1_600);
+            let (counts, entry) = (sim.pacer.counts(), dell_entry(&sim).counts());
+            let gpu_misses = sim.readings[readings..]
+                .iter()
+                .filter(|reading| reading.landing == Landing::GpuMiss)
+                .count();
+            // From the frame before the first unwarmed one.
+            let repeats = sim.glass_repeats(frames - 1);
+            let case = format!(
+                "blind {blind}: {gpu_misses} GPU misses, {repeats} repeats, {counts:?}, {entry:?}"
+            );
+            println!("F-841 {case}");
+            assert_eq!(sim.pacer.floor(), Some(1), "{case}");
+            assert_eq!(sim.pacer.gpu_prediction(), Some(warm), "{case}");
+            if blind {
+                assert_eq!(counts.unwarmed_starts, 0, "{case}");
+                assert!(gpu_misses >= 50, "{case}");
+                continue;
+            }
+            assert_eq!(
+                counts.unwarmed_starts - before.0.unwarmed_starts,
+                100,
+                "{case}"
+            );
+            assert_eq!(
+                counts.unwarmed_replans - before.0.unwarmed_replans,
+                100,
+                "{case}"
+            );
+            assert_eq!(gpu_misses, 0, "{case}");
+            assert_eq!(entry.gpu_misses, before.1.gpu_misses, "{case}");
+            assert_eq!(repeats, 100, "{case}: one refresh each");
+            let own = sim.pacer.gpu_unwarmed_predicted.expect("learned");
+            assert_eq!(own.predicted_ns, 1_200 * US, "{case}");
+        }
+    }
+
+    /// F-841: an unwarmed frame is planned at the warmed prediction plus
+    /// [`UNWARMED_GPU_PRIOR`] until [`crate::GPU_KNOWN_MIN`] unwarmed
+    /// G-times are known, then at their own prediction (at least the
+    /// warmed one), and so is the frame after it; the others keep the
+    /// warmed prediction throughout. A late start of only 0.2 ms still
+    /// plans each again: started on its target, its GPU would end 0.2 ms
+    /// late and E keeps no such spare (it lands a reserve miss, steps E up
+    /// and queues the next frames). Planned again, each lands on its
+    /// refresh, and E takes no step up.
+    #[test]
+    fn an_unwarmed_frame_takes_the_prior_until_its_own_g_times_are_known() {
+        const fn every_8th(id: u64) -> bool {
+            id >= 2_000 && id.is_multiple_of(8)
+        }
+        let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
+        sim.unwarmed_of = Some(every_8th);
+        sim.late_start = 200 * US;
+        sim.run(2_000);
+        let warm = sim.pacer.gpu_prediction().expect("a prediction");
+        let entry = dell_entry(&sim).counts();
+        let (readings, frames) = (sim.readings.len(), sim.starts.len());
+        let before = sim.pacer.counts();
+        sim.run(800);
+        let counts = sim.pacer.counts();
+        let planned: Vec<_> = (frames..sim.starts.len())
+            .filter(|&id| every_8th(id as u64))
+            .map(|id| sim.starts[id].gpu_predicted_ns)
+            .collect();
+        let prior = Some(warm + UNWARMED_GPU_PRIOR_NS);
+        let case = format!("{planned:?}, {counts:?}");
+        println!("F-841 {case}");
+        assert_eq!(sim.pacer.floor(), Some(1), "{case}");
+        assert_eq!(planned.len(), 100, "{case}");
+        // The G-time of the eighth reaches the pacer at the ninth's submit
+        // at the latest, so the ninth may still be planned on the prior.
+        assert!(planned[..8].iter().all(|&gpu| gpu == prior), "{case}");
+        assert!(
+            planned[9..].iter().all(|&gpu| gpu == Some(500 * US)),
+            "{case}"
+        );
+        assert!(
+            (frames..sim.starts.len())
+                .filter(|&id| id % 8 > 1)
+                .all(|id| sim.starts[id].gpu_predicted_ns == Some(warm)),
+            "{case}"
+        );
+        assert_eq!(
+            counts.unwarmed_replans - before.unwarmed_replans,
+            100,
+            "{case}"
+        );
+        assert_eq!(sim.glass_repeats(frames - 1), 100, "{case}");
+        assert!(
+            sim.readings[readings..]
+                .iter()
+                .all(|reading| reading.late == 1 && reading.landing == Landing::Clean),
+            "{case}"
+        );
+        let after = dell_entry(&sim).counts();
+        assert_eq!(after.steps_up, entry.steps_up, "{case}");
+        assert_eq!(after.reserve_misses, entry.reserve_misses, "{case}");
+    }
+
+    /// F-841: a run of 200 unwarmed frames is planned again once, at its
+    /// first: each after it is led for an unwarmed frame from its plan, so
+    /// its start is on time. One refresh repeats, no frame lands a GPU
+    /// miss, the frame after the run is led as the run was, and the next is
+    /// led warm again. The positive control: with no lead after an unwarmed
+    /// frame (`after_unwarmed` cleared before each decide), every one of
+    /// the run is planned again.
+    #[test]
+    fn a_run_of_unwarmed_frames_is_planned_again_once() {
+        const fn run(id: u64) -> bool {
+            id >= 2_000 && id < 2_200
+        }
+        for control in [false, true] {
+            let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
+            sim.unwarmed_of = Some(run);
+            sim.late_start = 900 * US;
+            sim.run(2_000);
+            let warm = sim.pacer.gpu_prediction();
+            let (readings, frames) = (sim.readings.len(), sim.starts.len());
+            let before = sim.pacer.counts();
+            if control {
+                while sim.frames < 2_400 {
+                    sim.pacer.after_unwarmed = false;
+                    sim.run(1);
+                }
+            } else {
+                sim.run(400);
+            }
+            let counts = sim.pacer.counts();
+            let replans = counts.unwarmed_replans - before.unwarmed_replans;
+            let gpu_misses = sim.readings[readings..]
+                .iter()
+                .filter(|reading| reading.landing == Landing::GpuMiss)
+                .count();
+            let repeats = sim.glass_repeats(frames - 1);
+            let case = format!(
+                "control {control}: {replans} planned again, {repeats} repeats, \
+                 {gpu_misses} GPU misses, {counts:?}"
+            );
+            println!("F-841 {case}");
+            assert_eq!(gpu_misses, 0, "{case}");
+            assert_eq!(sim.pacer.floor(), Some(1), "{case}");
+            if control {
+                assert_eq!(replans, 200, "{case}");
+                continue;
+            }
+            assert_eq!(replans, 1, "{case}");
+            assert_eq!(repeats, 1, "{case}");
+            let own = sim.pacer.gpu_unwarmed_predicted.map(|own| own.predicted_ns);
+            assert_eq!(own, Some(1_200 * US), "{case}");
+            assert_eq!(sim.starts[2_200].gpu_predicted_ns, own, "{case}");
+            assert_eq!(sim.starts[2_201].gpu_predicted_ns, warm, "{case}");
+            assert_eq!(sim.pacer.gpu_prediction(), warm, "{case}");
+        }
+    }
+
+    /// F-841: a stream never warmed (the pre-warm on, its hook never in
+    /// time) is planned as today's, whose G-time holds the late start: its
+    /// first G-times make the prediction, which the unwarmed frames' own
+    /// then follows, and once both are learned every frame is led as a
+    /// warmed stream of that G-time is, and lands on time.
+    #[test]
+    fn a_stream_never_warmed_is_planned_as_todays() {
+        let mut never = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
+        never.unwarmed_of = Some(|_| true);
+        never.late_start = 900 * US;
+        let mut today = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 1_200 * US);
+        never.run(3_000);
+        today.run(3_000);
+        let leads = |sim: &Sim| -> Vec<(i64, Option<u64>)> {
+            sim.starts[2_500..]
+                .iter()
+                .map(|start| (start.reserve_ns, start.gpu_predicted_ns))
+                .collect()
+        };
+        let case = format!(
+            "{:?} / {:?}, {:?}",
+            never.pacer.counts(),
+            today.pacer.counts(),
+            &leads(&never)[..4]
+        );
+        println!("F-841 {case}");
+        assert_eq!(never.pacer.gpu_prediction(), Some(1_200 * US), "{case}");
+        assert_eq!(leads(&never), leads(&today), "{case}");
+        assert_eq!(never.pacer.floor(), Some(1), "{case}");
+        assert!(
+            never.readings[2_000..]
+                .iter()
+                .all(|reading| reading.late == 1),
+            "{case}"
+        );
+    }
+
+    /// F-841: a present deadline's frame decided unwarmed at its start keeps
+    /// the deadline's target: led at the unwarmed G-time only while that
+    /// start is on time, and here it is not, so it starts as a warm one
+    /// would, on the same target, its G-time still the unwarmed frames'.
+    #[test]
+    fn a_present_deadlines_unwarmed_frame_keeps_its_target() {
+        let t = DELL.period_ns;
+        let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
+        sim.run(2_000);
+        let at = sim.now + 20 * t;
+        let start = sim.pacer.present_start(sim.now, WORK, at).expect("a start");
+        let mut warm = sim.pacer.clone();
+        let PaceDecision::Start(warmed) = warm.decide_for(start, WORK, Some(at)) else {
+            panic!("starts");
+        };
+        let PaceDecision::Start(unwarmed) =
+            sim.pacer
+                .decide_with(start, WORK, Some(at), Warmth::Unwarmed)
+        else {
+            panic!("starts");
+        };
+        assert_eq!(unwarmed, warmed);
+        assert!(sim.pacer.pending.expect("started").lead.unwarmed);
+        assert_eq!(sim.pacer.counts().unwarmed_replans, 0);
     }
 
     /// F-446: a present deadline holds no plan. Its decide drops a plan

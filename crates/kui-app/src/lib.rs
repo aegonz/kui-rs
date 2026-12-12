@@ -49,6 +49,7 @@ mod window;
 
 pub use drawing::{Drawable, Drawing};
 pub use kui_core::anim::MotionMode;
+pub use kui_frame::GpuPrewarm;
 pub use kui_host::app::app_events::AppEvent;
 pub use kui_host::app::host_calls::ProcessActivity;
 #[cfg(feature = "metrics")]

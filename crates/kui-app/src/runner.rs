@@ -122,6 +122,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use kui_core::phase::{Body, Config};
+use kui_frame::GpuPrewarm;
 use kui_frame::link_thread::LinkThread;
 use kui_host::app::app_events::AppEventSink;
 use kui_host::app::clipboard::{ClipboardService, SystemClipboardService};
@@ -222,6 +223,11 @@ pub struct WindowOptions {
     /// process's; the newest write wins. Stored only: the host acts on it
     /// from MT-26b.
     pub process_activity: ProcessActivity,
+    /// Whether the host wakes the GPU just before each frame the window's
+    /// pacer plans, so the frame's GPU work starts at once (F-841):
+    /// [`GpuPrewarm::On`] by default. [`GpuPrewarm::Off`] plans every frame
+    /// with the GPU's late start in it.
+    pub gpu_prewarm: GpuPrewarm,
 }
 
 impl Default for WindowOptions {
@@ -237,6 +243,7 @@ impl Default for WindowOptions {
             background: Color::rgb(0, 0, 0),
             clear_slot: None,
             process_activity: ProcessActivity::Off,
+            gpu_prewarm: GpuPrewarm::On,
         }
     }
 }
@@ -1647,6 +1654,7 @@ impl App {
             occluded,
             display,
             max_drawable_px,
+            gpu_prewarm: options.gpu_prewarm,
         })
         .with_activity_flags(appearance.reduce_motion, appearance.low_power);
         // The window's setup has run, so the route knows whether the app
@@ -3404,6 +3412,7 @@ mod tests {
             occluded: false,
             display: None,
             max_drawable_px: None,
+            gpu_prewarm: GpuPrewarm::default(),
         });
 
         for _ in 0..8 {
