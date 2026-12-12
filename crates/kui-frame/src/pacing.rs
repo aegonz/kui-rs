@@ -3646,28 +3646,7 @@ impl Pacer {
         self.judge(&frame, late, floor, landing, presented, check, held);
         let after = self.window.floor();
         if before.is_some() && after != before {
-            self.counts.floor_changes += 1;
-            self.floor_probed = false;
-            // Down, below the lowest trusted before this reading (the one
-            // before a lowering not yet confirmed, F-805): the reserve keeps
-            // judging against the leads read before. Read after the judge,
-            // which keeps that lowest when it lowers the path's: out of the
-            // steady reading's way.
-            let trusted = self.lowered_from.map_or(self.base, |(old, ..)| Some(old));
-            if after < before
-                && after
-                    .zip(trusted)
-                    .is_some_and(|(after, trusted)| after < trusted)
-            {
-                self.reserve.floor_lowered();
-            } else {
-                self.reserve.floor_moved();
-            }
-            // A rise read against the old floor, and a lead suspected
-            // there, go with it.
-            self.check.take_if(|check| Some(check.floor) != after);
-            self.suspect = None;
-            self.recheck_frames = 0;
+            self.floor_changed(before, after);
         }
         Some(PaceReading {
             late,
@@ -3956,17 +3935,10 @@ impl Pacer {
             }
         }
         let excess = late - floor;
-        // A lowest not yet confirmed counts its steady readings (F-805); a
-        // frame after idle or held by the guard neither counts nor ends the
-        // count.
-        if self.lowered_from.is_some() && !held && !frame.after_idle {
-            self.confirm_lowest(
-                excess == 0
-                    && landing == Landing::Clean
-                    && !first_after_skip
-                    && frame.lead.measure.is_none()
-                    && self.base == Some(floor),
-            );
+        // A lowest not yet confirmed counts its steady readings (F-805): the
+        // test stays here, the count out of line.
+        if self.lowered_from.is_some() {
+            self.confirm_lowest(frame, excess, landing, first_after_skip, floor, held);
         }
         if excess <= 0 {
             self.rise = None;
@@ -4022,7 +3994,10 @@ impl Pacer {
 
     /// The floor-rise rule's rise to `level`, read at `at` (rule 4). A lowest
     /// a reading lowered and nothing confirmed yet was read too low: the
-    /// lowest before it comes back (F-805).
+    /// lowest before it comes back (F-805). Out of line: a rise is no steady
+    /// reading.
+    #[cold]
+    #[inline(never)]
     fn raise_floor(&mut self, level: i64, at: u64) {
         self.restart_ladder();
         self.window.clear();
@@ -4054,16 +4029,37 @@ impl Pacer {
         self.counts.lowest_restores += 1;
     }
 
-    /// One steady reading at a lowest not yet confirmed (F-805, rule 4):
-    /// `counts`, it is one more of [`LOWEST_CONFIRM_READINGS`] in a row,
-    /// the last of which confirms it; else the count starts again. Out of
-    /// line: only while a lowering is unconfirmed.
+    /// One reading of `frame` at a lowest not yet confirmed (F-805, rule 4),
+    /// `excess` over the `floor`. A steady one at the floor, clean, not the
+    /// first judged after a skip (`first_after_skip`), not led deep, with
+    /// the floor at the lowest, is one more of [`LOWEST_CONFIRM_READINGS`] in
+    /// a row, the last of which confirms it; any other starts the count
+    /// again; a frame after idle, or one `held` by the guard, neither counts
+    /// nor ends the count. Out of line, its reading of the frame too: only
+    /// while a lowering is unconfirmed, and the steady reading's inlined code
+    /// stays as it was without F-805 (its steady-path read, 2026-12-11).
     #[cold]
     #[inline(never)]
-    fn confirm_lowest(&mut self, counts: bool) {
+    fn confirm_lowest(
+        &mut self,
+        frame: &Unread,
+        excess: i64,
+        landing: Landing,
+        first_after_skip: bool,
+        floor: i64,
+        held: bool,
+    ) {
+        if held || frame.after_idle {
+            return;
+        }
         let Some((old, recheck, readings)) = self.lowered_from else {
             return;
         };
+        let counts = excess == 0
+            && landing == Landing::Clean
+            && !first_after_skip
+            && frame.lead.measure.is_none()
+            && self.base == Some(floor);
         self.lowered_from = if !counts {
             Some((old, recheck, 0))
         } else if readings + 1 >= LOWEST_CONFIRM_READINGS {
@@ -4072,6 +4068,60 @@ impl Pacer {
         } else {
             Some((old, recheck, readings + 1))
         };
+    }
+
+    /// The floor window's floor moved from `before` to `after` on a reading
+    /// (rule 4). Out of line: the steady reading never moves the floor, and
+    /// F-805's lowering branch stays out of the steady reading's inlined code
+    /// (its steady-path read, 2026-12-11).
+    #[cold]
+    #[inline(never)]
+    fn floor_changed(&mut self, before: Option<i64>, after: Option<i64>) {
+        self.counts.floor_changes += 1;
+        self.floor_probed = false;
+        // Down, below the lowest trusted before this reading (the one before
+        // a lowering not yet confirmed, F-805): the reserve keeps judging
+        // against the leads read before. Read after the judge, which keeps
+        // that lowest when it lowers the path's.
+        let trusted = self.lowered_from.map_or(self.base, |(old, ..)| Some(old));
+        if after < before
+            && after
+                .zip(trusted)
+                .is_some_and(|(after, trusted)| after < trusted)
+        {
+            self.reserve.floor_lowered();
+        } else {
+            self.reserve.floor_moved();
+        }
+        // A rise read against the old floor, and a lead suspected there, go
+        // with it.
+        self.check.take_if(|check| Some(check.floor) != after);
+        self.suspect = None;
+        self.recheck_frames = 0;
+    }
+
+    /// A judged reading at the floor read the path lower than its lowest,
+    /// `kept` (rule 4). Out of line: the steady reading reads it no lower.
+    #[cold]
+    #[inline(never)]
+    fn read_lower(&mut self, kept: i64) {
+        // Read lower, and not yet confirmed (F-805): the lowest before comes
+        // back on a reading against this one until LOWEST_CONFIRM_READINGS
+        // confirm it. A second lowering before then keeps the first's
+        // lowest, and its count starts again.
+        self.lowered_from = Some(match self.lowered_from {
+            Some((old, recheck, _)) => (old, recheck, 0),
+            None => (kept, self.recheck, 0),
+        });
+        // A recheck drains one target, and the level under it can be one
+        // more: a rechecked lowest is rechecked again in its turn, done or
+        // not, its wait from the first again. Lone frames counted below the
+        // old lowest are not below this one (F-781): their count starts
+        // again. (A re-base raises the lowest: frames below the old one are
+        // below it too.)
+        self.recheck_at = None;
+        self.recheck = self.recheck.map(|_| Recheck::ARMED);
+        self.lone_below = None;
     }
 
     /// The probe rule (rule 4) for a judged reading at the floor, at `at`
@@ -4104,23 +4154,7 @@ impl Pacer {
             }
         };
         if let Some(kept) = self.base.filter(|&kept| base < kept) {
-            // Read lower, and not yet confirmed (F-805): the lowest before
-            // comes back on a reading against this one until
-            // LOWEST_CONFIRM_READINGS confirm it. A second lowering before
-            // then keeps the first's lowest, and its count starts again.
-            self.lowered_from = Some(match self.lowered_from {
-                Some((old, recheck, _)) => (old, recheck, 0),
-                None => (kept, self.recheck, 0),
-            });
-            // A recheck drains one target, and the level under it can be
-            // one more: a rechecked lowest is rechecked again in its turn,
-            // done or not, its wait from the first again. Lone frames
-            // counted below the old lowest are not below this one (F-781):
-            // their count starts again. (A re-base raises the lowest: frames
-            // below the old one are below it too.)
-            self.recheck_at = None;
-            self.recheck = self.recheck.map(|_| Recheck::ARMED);
-            self.lone_below = None;
+            self.read_lower(kept);
         }
         self.base = Some(base);
         if floor <= base {
