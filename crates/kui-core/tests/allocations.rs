@@ -1966,10 +1966,11 @@ impl Body for Fixed {
 }
 
 /// The window's root: a scroll port with an anchor in it, and a pop-up
-/// below the anchor.
+/// below the anchor unless `closed`.
 #[derive(Default)]
 struct MenuOwner {
     port: Option<NodeId>,
+    closed: bool,
 }
 
 impl Body for MenuOwner {
@@ -1994,9 +1995,10 @@ impl Body for MenuOwner {
                 .child_with(1, MountSpec::new(kind), [40.0_f32, 20.0], || Fixed)
                 .expect("the anchor");
             let spec = PopupSpec::new(Anchor::node(anchor), Place::new(Side::Below));
-            if let Some((_, mut content)) = kids
-                .portal(1, spec, MountSpec::new(kind), (), || ())
-                .expect("the pop-up")
+            if !self.closed
+                && let Some((_, mut content)) = kids
+                    .portal(1, spec, MountSpec::new(kind), (), || ())
+                    .expect("the pop-up")
             {
                 content
                     .child_with(1, MountSpec::new(kind), [100.0_f32, 60.0], || Fixed)
@@ -2016,7 +2018,7 @@ impl Body for MenuOwner {
     }
 }
 
-/// An open pop-up following its anchor through a scroll (1.3 P2a): each
+/// An open pop-up following its anchor through a scroll: each
 /// frame the port's Props scroll, and the anchor pass writes the pop-up's
 /// placement row and child offset in that frame. Warm, it allocates
 /// nothing, and the panel did follow.
@@ -2058,4 +2060,36 @@ fn a_pop_up_following_a_scroll_allocates_nothing() {
     // in the port at the window's top, 51 in the window.
     let placed = phases.popup_placed(popup).expect("open and placed");
     assert_eq!(placed.at.y, 51.0, "the panel followed");
+}
+
+/// A pop-up its owner's Build stops naming closes at once (the sweep
+/// unmounts its root and panel). Warm, a close frame allocates nothing;
+/// the opens between them are not counted.
+#[test]
+fn closing_a_pop_up_allocates_nothing() {
+    let mut phases = Phases::new(Config::default(), || {}, MenuOwner::default());
+    phases.set_viewport(800, 600, 1.0);
+    let mut delta = FrameDelta::new();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let root = phases.root();
+    let set = |phases: &mut Phases, delta: &mut FrameDelta, closed: bool| {
+        let mut lease = phases.lease();
+        lease.body_mut::<MenuOwner>(root).expect("the owner").closed = closed;
+        lease.dirty(root, LaneBits::from_bits(1 << BUILD));
+        phases.frame(false, delta);
+        delta.reset();
+    };
+    for _ in 0..8 {
+        set(&mut phases, &mut delta, true);
+        set(&mut phases, &mut delta, false);
+    }
+    let mut measured = 0;
+    for _ in 0..32 {
+        measured += allocations(|| set(&mut phases, &mut delta, true));
+        assert_eq!(phases.popups().open, 0, "closed");
+        set(&mut phases, &mut delta, false);
+        assert_eq!(phases.popups().open, 1, "open again");
+    }
+    assert_eq!(measured, 0, "32 close frames allocated {measured}");
 }

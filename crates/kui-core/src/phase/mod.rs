@@ -1802,6 +1802,11 @@ impl Tree {
         self.work.unmounted(&self.table, count);
         self.restructures += 1;
         self.mark_parent(parent, Change::Other);
+        // A pop-up's root unmounted by hand (a lease, its own handler): its
+        // entry goes with it. A close the core makes dropped it first.
+        if parent.is_none() && self.overlay.is_some() {
+            self.forget_popup(node);
+        }
         // Its walk met a pop-up's owner or anchor: their pop-ups close or
         // are dismissed now, with the walk done.
         if self.owes_popup_settle() {
@@ -3502,10 +3507,9 @@ impl Phases {
         self.lay_out(full, delta);
         // Pop-ups opened or re-declared: placed with layout done, so their
         // first Paint and Props know their side, and before the loops' and
-        // wakes' checks, which see their offsets.
-        if self.popups_fresh() {
-            self.place_opened(delta);
-        }
+        // wakes' checks, which see their offsets. A row written here is
+        // shown, as Props' are.
+        let placed = self.popups_fresh() && self.place_opened(delta);
         if self.tree.has_ambient()
             && (!self.layout.moved.is_empty()
                 || !self.layout.resized.is_empty()
@@ -3538,11 +3542,16 @@ impl Phases {
         } else {
             self.lanes(PAINT..=PROPS, full, delta)
         };
+        ran |= placed;
         // The anchor pass: open pop-ups follow an anchor that a scroll in
         // this Props, or layout, moved, in this frame, before the loops'
         // and wakes' checks.
         if self.popups_open() {
             ran |= self.follow_popups(full, delta);
+        }
+        // Pop-ups owed a dismissal are hidden in the frame that owes them.
+        if self.popups_owed() {
+            ran |= self.hide_owed(full, delta);
         }
         if self.tree.has_ambient() && self.tree.anim.table.needs_vis_sync(self.tree.offset_epoch) {
             ran |= self.sync_loop_visibility_after_props(delta);
@@ -3581,9 +3590,10 @@ impl Phases {
         } = &mut self.tree;
         let slots = self.text.as_deref_mut().map(|text| &mut text.slots);
         let published = paint.publish(delta, full, table, rects, self.layout.scale, slots);
-        // Props and publish are the frame's only writers into the delta,
-        // which comes in empty (the window resets it each frame): when
-        // neither ran, it changes nothing, and it is not asked.
+        // The lanes, the pop-ups' placement rows and publish are the
+        // frame's only writers into the delta, which comes in empty (the
+        // window resets it each frame): when none wrote, it changes
+        // nothing, and it is not asked.
         let shown = full || ((ran || published) && !delta.is_empty());
         if self.tree.semantics {
             self.pass(SEMANTICS, full, delta);
@@ -5334,7 +5344,7 @@ impl Phases {
             }
             self.levels[0].reset();
             self.run(lane, node, &mut *body);
-            if lane == BUILD && self.tree.overlay.is_some() {
+            if lane == BUILD && self.tree.declares_popups() {
                 self.after_owner_build(node);
             }
             let computed = self.memos.computed();

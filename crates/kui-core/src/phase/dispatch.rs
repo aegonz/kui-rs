@@ -1593,6 +1593,10 @@ impl Phases {
         pending.drain_arena(|input, arena| {
             user_active |= input.is_user_activity();
             self.one(input, arena, now);
+            // An anchor this input's handler unmounted: its pop-up hears it
+            // before the next input, which its inert root's captor would
+            // still get.
+            self.dismiss_owed(now);
         });
         if user_active {
             self.input.last_user_activity = Some(now);
@@ -1613,7 +1617,7 @@ impl Phases {
             self.input.armed =
                 self.input.gesture.is_some() || self.input.flags & INPUT_HAS_DEADLINES != 0;
         }
-        // An anchor a handler unmounted: its pop-up hears it now.
+        // An anchor a deadline's handler unmounted: its pop-up hears it now.
         self.dismiss_owed(now);
         debug_assert!(
             !self.input.asked.waits() && self.settled(),

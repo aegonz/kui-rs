@@ -62,6 +62,12 @@ pub enum PopupMutant {
     StickyOnRedeclare,
     /// The anchor pass marks the root's Measure when it places it.
     PlaceRemeasures,
+    /// The anchor pass delivers a dismissal it finds itself, inside the
+    /// frame, not at the next dispatch.
+    DismissFiredInFrame,
+    /// A pop-up owed a dismissal stays drawn until its dismissal unmounts
+    /// it (its placement row is not hidden).
+    OwedStaysDrawn,
 }
 
 #[cfg(feature = "mutants")]
@@ -81,6 +87,8 @@ pub(super) enum Planted {
     TierIgnored,
     StickyOnRedeclare,
     PlaceRemeasures,
+    DismissFiredInFrame,
+    OwedStaysDrawn,
 }
 
 impl Lease<'_> {

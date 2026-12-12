@@ -662,13 +662,19 @@ impl Kids<'_> {
     /// with other placement rules or another anchor is placed afresh; with
     /// another tier, hit rule or modal flag it mounts a new root.
     ///
-    /// The building node's Build must name its pop-ups each time it runs:
-    /// one it does not name closes when the Build ends, at once.
+    /// The building node's Build must name its pop-ups each time it runs,
+    /// each once: one it does not name closes when the Build ends, at once
+    /// (naming one twice stops a debug build). A pop-up named from the
+    /// content of another takes at least that one's tier. The root's own
+    /// Build must not reconcile its children, or each reconcile unmounts
+    /// what the other named. Its anchor must not be inside its own content:
+    /// placing the root moves such an anchor, and the pass never settles.
     ///
     /// # Errors
     ///
     /// As [`NodeTable::mount`], when it mounts; [`NodeError::PopupsFull`]
     /// past [`crate::overlay::MAX_POPUPS`] open (a debug build stops).
+    #[must_use = "a reconcile dropped at once names no child, so unmounts the pop-up's content"]
     pub fn portal<B: Body, P: PartialEq + Send + 'static>(
         &mut self,
         key: u64,
@@ -677,7 +683,7 @@ impl Kids<'_> {
         props: P,
         make: impl FnOnce() -> B,
     ) -> Result<Option<(NodeId, Kids<'_>)>, NodeError> {
-        let owner = self.building;
+        let (owner, host) = (self.building, self.parent);
         let props = match self.tree.name_popup(owner, key, spec) {
             Naming::Closed => return Ok(None),
             Naming::Kept(root) => match self.rebind::<B, P>(root, props, &mut Named::Kept) {
@@ -701,7 +707,7 @@ impl Kids<'_> {
         };
         let root = self
             .tree
-            .mount_popup(owner, key, spec, mount, Box::new(bound))?;
+            .mount_popup((owner, host), key, spec, mount, Box::new(bound))?;
         Ok(Some((root, self.portal_kids(root))))
     }
 
@@ -852,7 +858,7 @@ impl Kids<'_> {
     /// [`Named::Rebound`]). `Err(props)` when it is not a `B` bound to a
     /// `P`.
     ///
-    /// Always inlined into its one caller, `name`: it runs once per
+    /// Always inlined, into `name` and `portal`: in `name` it runs once per
     /// named child per re-run, and a call costs each child about 23
     /// instructions (`core/reconcile_10k_equal`, +16 % when the cursor
     /// lookup tipped it out of line).
