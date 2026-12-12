@@ -25,6 +25,17 @@ Bundled in [`crates/kui-text/fonts`](crates/kui-text/fonts):
 | IBM Plex Sans | `IBMPlexSans-Regular.ttf`, `IBMPlexSans-Italic.ttf` | SIL Open Font License 1.1 ([`IBMPlexSans-LICENSE.txt`](crates/kui-text/fonts/IBMPlexSans-LICENSE.txt)). Copyright © 2017 IBM Corp., Reserved Font Name "Plex". |
 | Tuffy | `Tuffy.ttf` | Public domain ([`Tuffy-LICENSE.txt`](crates/kui-text/fonts/Tuffy-LICENSE.txt)). |
 
+## Icons
+
+The icon fonts in [`crates/kui-icons/fonts`](crates/kui-icons/fonts) are
+subsets of Phosphor Icons' fonts in three weights, made by
+`tools/icons/subset.sh` from the upstream release. kui-icons carries the
+license text as `kui_icons::LICENSE`.
+
+| Path | Upstream | Version | License |
+|---|---|---|---|
+| [`crates/kui-icons`](crates/kui-icons) (`fonts/*.ttf`) | [Phosphor Icons](https://phosphoricons.com) (npm package `@phosphor-icons/web`) | 2.1.2 | MIT ([`LICENSE-phosphor.txt`](crates/kui-icons/LICENSE-phosphor.txt)). Copyright © 2020-2021 Phosphor Icons. |
+
 ## Locale data
 
 The locale fixtures in [`crates/kui-locale/testing`](crates/kui-locale/testing)

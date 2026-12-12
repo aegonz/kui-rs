@@ -11,12 +11,14 @@ From the bottom up. "Uses" names the KUI crates each one depends on.
 |---|---|---|
 | `kui-types` | Plain values: geometry, colour and the frame-path thread mark. | nothing |
 | `kui-locale` | Numbers in the user's locale: `Fixed`, the exact decimal every amount is held in. std only. | nothing |
+| `kui-sync` | Locks for data a UI thread shares with lower-priority threads: on Apple targets an `os_unfair_lock`, whose blocked waiter lends the holder its priority; elsewhere std's `Mutex`, which lends none yet. No dependency. | nothing |
 | `kui-records` | The data between the UI core and the renderer: draw records in the GPU's byte layout, colour words, handles, property rows and the frame delta. | types |
+| `kui-icons` | The icon set: a subset of Phosphor Icons (MIT, see `THIRD-PARTY.md`) in three weights, with a constant per icon. Theme crates and apps name icons by these constants; the widgets do not use it. | types |
 | `kui-text` | The text engine: the font library, shaping and line layout through cosmic-text, a per-thread engine with its shape cache, and glyph rasterization. | types |
 | `kui-frame` | When a window makes a frame: the frame scheduler, the demand vocabulary, the activity policy and the vsync sources. | nothing |
 | `kui-host` | The window host, which names nothing of a UI core: input vocabulary, OS services, the Metal layer, GPU completion and frame-timing records. | frame, types |
 | `kui-render` | The renderer: records drawn by vertex pulling from persistently mapped GPU slabs into a retained target. | records, types |
-| `kui-core` | The UI core: state cells, the inbox, the node table and handles, with each frame's work in proportion to what changed. | locale, records, text, types |
+| `kui-core` | The UI core: state cells, the inbox, the node table and handles, with each frame's work in proportion to what changed. | locale, records, sync, text, types |
 | `kui-widgets` | The component layer: the view builder and its containers, then the widgets, the theme and the elements. | core, records, text, types |
 | `kui-dashboard` | A snap grid of tiles: the grid model, its whole-pixel geometry and the tiles' state. | core, records, widgets |
 | `kui-theme-rubber` | Soft Rubber feel, Dark Titanium scheme and Persimmon palette. | core, widgets |
