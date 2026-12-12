@@ -245,11 +245,13 @@
 //!    or probe, nothing. A frame planned again for an unwarmed lead (F-841)
 //!    leaves the target before it empty too, and repeats come far more
 //!    often than skips (one a run of unwarmed frames); so may the frame
-//!    after an unwarmed or planned-again one, late for its own target after
-//!    that frame's longer lead or late call. Their own readings below the
-//!    lowest open a run [`REPEAT_GUARD_READINGS`] long, whatever a skip's
-//!    mark does (the frame's lead carries it), and a path that came back
-//!    read in one costs eleven readings' wait. A repeat drains the queue
+//!    right after it, whatever left its target empty (the repeat's longer
+//!    lead or late call, in the window run's misses). Their own readings
+//!    below the lowest open a run [`REPEAT_GUARD_READINGS`] long, whatever a
+//!    skip's mark does (the frame's lead carries it), and a path that came
+//!    back read in one costs eleven readings' wait. A stream slower than the
+//!    display whose frames are unwarmed is read as a warm one, bar its
+//!    repeats and their next frames. A repeat drains the queue
 //!    behind an older frame's late reading still to come, as a move does
 //!    (rule 7): that reading's skip leaves no second target empty. A frame
 //!    after idle, or after a target the stream itself left empty otherwise,
@@ -600,8 +602,9 @@
 //!    target) reaches the glass that many refreshes before its stamp, and,
 //!    while the lead still makes the shallower latch, so do the frames after
 //!    it until readings lower the floor; below the path's lowest, a guard
-//!    run's [`FLOOR_DROP_READINGS`] readings, a run a planned repeat opened
-//!    ([`REPEAT_GUARD_READINGS`], F-841), a run a lone frame opened
+//!    run's [`FLOOR_DROP_READINGS`] readings, a run a frame after a planned
+//!    repeat's gap opened ([`REPEAT_GUARD_READINGS`], F-841), a run a lone
+//!    frame opened
 //!    ([`LONE_GUARD_READINGS`], the lone frame's the first, F-806), or a lone
 //!    run's (F-781, rule 4). On the DELL's landing that is one frame, two
 //!    when a burst's next one lands shallow too; while a path back shallower
@@ -755,8 +758,10 @@ pub const LONE_DROP_SPAN: Duration = Duration::from_millis(3_500);
 pub const LONE_GUARD_READINGS: u32 = 5;
 
 /// Readings in a row below the path's lowest floor that lower the floor
-/// when the first is the frame's after a planned repeat: the guard's run
-/// the repeat opens (F-841, rule 4 in the module docs).
+/// when the first is the frame's after a planned repeat's gap (planned
+/// again for an unwarmed lead, or the frame right after it with a target
+/// empty before it): the guard's run it opens (F-841, rule 4 in the module
+/// docs).
 ///
 /// A frame whose GPU starts unwarmed, its longer lead past its start, is
 /// planned again for the next refresh and leaves the target before it
@@ -779,8 +784,9 @@ pub const LONE_GUARD_READINGS: u32 = 5;
 /// (F-807 reads the DELL's runs). Through the window run's misses too (its
 /// holds replayed, 128 replays), the floor stood at 1 for 0.084 % of the
 /// readings, 0.026 % with no unwarmed frames. A path that came back
-/// shallower, read in such a run, waits eleven frames after the repeat's
-/// first (rule 8): rare, as it needs the path to change on a repeat.
+/// shallower, read in such a run, waits eleven frames after the run's
+/// first (rule 8): rare, as it needs the path to change on a repeat or the
+/// frame after it.
 pub const REPEAT_GUARD_READINGS: u32 = 12;
 
 const _: () = assert!(
@@ -1417,12 +1423,11 @@ struct Lead {
     /// Started with its GPU unwarmed ([`Warmth::Unwarmed`]) on the GPU-end
     /// plan with no fixed lead: its G-time joins the unwarmed frames'.
     unwarmed: bool,
-    /// It follows a target F-841's unwarmed frames left empty: planned again
-    /// for an unwarmed lead, or right after an unwarmed or planned-again
-    /// frame with a target empty before it (that frame's longer lead or late
-    /// call made it late for its own). Its reading below the path's lowest
-    /// opens the shallow guard's run, [`REPEAT_GUARD_READINGS`] long (rule
-    /// 4).
+    /// It follows a target a planned repeat left empty (F-841): planned again
+    /// for an unwarmed lead, or the frame right after one with a target empty
+    /// before it, whatever left it (the repeat's longer lead or late call).
+    /// Its reading below the path's lowest opens the shallow guard's run,
+    /// [`REPEAT_GUARD_READINGS`] long (rule 4).
     unwarmed_gap: bool,
 }
 
@@ -1943,11 +1948,13 @@ pub struct Pacer {
     /// After a skip, readings are judged again from the frame with this
     /// target (the first planned after it) on.
     judge_from: Option<u64>,
-    /// The newest frame its acquire moved (rule 7): its target and the
-    /// targets it stepped over. A reading above the floor of a frame planned
-    /// before it skips only past those, which the move drained. A newer move
-    /// replaces it: a second miss's move drains that miss's own queue, so an
-    /// older reading still asks for the rest of its own.
+    /// The newest frame its acquire moved (rule 7), or planned again for an
+    /// unwarmed lead (F-841): its target and the targets it stepped over or
+    /// left empty. A reading above the floor of a frame planned before it
+    /// skips only past those, which the move drained. A newer move replaces
+    /// it: a second miss's move drains that miss's own queue, so an older
+    /// reading still asks for the rest of its own (a repeat replaces it so
+    /// too).
     moved: Option<(u64, u64)>,
     /// The frames moved on their acquire since a drawable last came in
     /// time.
@@ -1963,8 +1970,9 @@ pub struct Pacer {
     /// needs [`FLOOR_DROP_READINGS`] in all, its first held; one a lone
     /// frame opened (F-806) [`LONE_GUARD_READINGS`], the lone frame's the
     /// first, which went to the floor window at the lowest, held by nothing.
-    /// A run a planned repeat opened (F-841) needs
-    /// [`REPEAT_GUARD_READINGS`], its first held.
+    /// A run a frame after a planned repeat's gap opened (F-841,
+    /// [`Lead::unwarmed_gap`]) needs [`REPEAT_GUARD_READINGS`], its first
+    /// held.
     shallow: Option<(i64, u32)>,
     /// The run in `shallow` is one a lone frame opened that held no reading
     /// yet (F-806). Set by each run's opening, read only while one is open.
@@ -2070,6 +2078,10 @@ pub struct Pacer {
     /// next is led for one while its start allows
     /// ([`Pacer::led_after_unwarmed`]).
     after_unwarmed: bool,
+    /// The newest started frame was planned again for an unwarmed lead: the
+    /// next, if it leaves a target empty, is marked ([`Lead::unwarmed_gap`]).
+    /// Written only where it is read ([`Pacer::unwarmed_gap`]).
+    after_repeat: bool,
     /// The newest frame id a present call gave ([`Pacer::on_present_called`]).
     last_called_id: Option<u64>,
     /// The first frame id whose G-time joins [`Self::gpu`]: frames called
@@ -2149,6 +2161,7 @@ impl Pacer {
             unwarmed_run: 0,
             unwarmed_ids: 0,
             after_unwarmed: false,
+            after_repeat: false,
             last_called_id: None,
             gpu_from_id: 0,
             gpu_ref: None,
@@ -2811,10 +2824,10 @@ impl Pacer {
         self.plan = None;
         self.take_due(&plan);
         // Planned again for an unwarmed lead, it leaves a target empty, as a
-        // skip does, and so may the frame after an unwarmed or planned-again
-        // one: their readings are the shallow guard's (rule 4).
+        // skip does, and so may the frame right after it: their readings are
+        // the shallow guard's (rule 4).
         let repeated = plan.replanned && plan.led_unwarmed;
-        let gap = (repeated || self.after_unwarmed) && self.unwarmed_gap(plan.target_ns, repeated);
+        let gap = (repeated || self.after_repeat) && self.unwarmed_gap(plan.target_ns, repeated);
         self.last_target_ns = Some(plan.target_ns);
         if plan.lead.is_check()
             && let Some(check) = self.check.as_mut()
@@ -3052,20 +3065,24 @@ impl Pacer {
     }
 
     /// Whether the frame on `target_ns`, planned again for an unwarmed lead
-    /// (`repeated`) or right after an unwarmed or planned-again frame,
-    /// follows a target left empty (F-841, [`Lead::unwarmed_gap`]): one
-    /// planned again always does; the frame after does when that frame's
-    /// longer lead or late call left it late for its own target. A frame
-    /// planned again also drained the targets it left empty, as a frame its
-    /// acquire moved does (rule 7), of the queue behind a late reading still
-    /// to come of a frame planned before it, which then skips only past the
-    /// rest. Before, such a reading's skip left one more target empty after
+    /// (`repeated`) or right after one, follows a target left empty (F-841,
+    /// [`Lead::unwarmed_gap`]): one planned again always does; the frame
+    /// right after does when it leaves one empty too, whatever left it (the
+    /// repeat's longer lead or late call, in the window run's misses). Only
+    /// a repeat's next frame: a stream slower than the display whose frames
+    /// are unwarmed is read as a warm one is (rule 4), bar its repeats. A
+    /// frame planned again also drained the targets it left empty, as a
+    /// frame its acquire moved does (rule 7), of the queue behind a late
+    /// reading still to come of a frame planned before it, which then skips
+    /// only past the rest (it replaces a move's count, as a newer move
+    /// does). Before, such a reading's skip left one more target empty after
     /// the repeat had drained the queue, and the frame after it, behind a
     /// frame on time, could land shallow on the DELL, with only a skip's
-    /// guard run. Out of line: no steady frame comes here.
+    /// guard run. Out of line: only a repeat and its next frame come here.
     #[cold]
     #[inline(never)]
     fn unwarmed_gap(&mut self, target_ns: u64, repeated: bool) -> bool {
+        self.after_repeat = repeated;
         let period = self.grid.period_ns();
         let Some(last) = self.last_target_ns.filter(|_| period > 0) else {
             return repeated;
@@ -4210,22 +4227,23 @@ impl Pacer {
     /// lowest floor on the first frame judged after a skip or probe waits,
     /// and so does each reading below it after that one; the
     /// [`FLOOR_DROP_READINGS`]th in a row lowers the floor to the highest of
-    /// them. One on a frame after a target F-841's unwarmed frames left
-    /// empty ([`Lead::unwarmed_gap`]: planned again for an unwarmed lead, or
-    /// right after an unwarmed or planned-again frame) opens a run of
-    /// [`REPEAT_GUARD_READINGS`], with a skip's mark or without. A run a
-    /// lone frame held at the lowest opened (F-806) lowers it on the
-    /// [`LONE_GUARD_READINGS`]th, the lone frame's the first. A reading at the lowest floor or above, or a frame after
-    /// idle, ends the run: a landing of the display's, not the path's (a
-    /// lone frame's reading below the lowest lowers the floor only as the
+    /// them. One on a frame after a planned repeat's gap
+    /// ([`Lead::unwarmed_gap`]: planned again for an unwarmed lead, or the
+    /// frame right after it with a target empty before it) opens a run of
+    /// [`REPEAT_GUARD_READINGS`], with a skip's mark or without, in a stream
+    /// slower than the display too. A run a lone frame held at the lowest
+    /// opened (F-806) lowers it on the [`LONE_GUARD_READINGS`]th, the lone
+    /// frame's the first. A reading at the lowest floor or above, or a frame
+    /// after idle, ends the run: a landing of the display's, not the path's
+    /// (a lone frame's reading below the lowest lowers the floor only as the
     /// last of a lone run, [`LONE_DROP_READINGS`] over [`LONE_DROP_SPAN`],
     /// F-781). A run a recheck's drain opened, so ended, leaves the recheck
     /// inconclusive: a miss inside the run reads as a lone early landing
     /// does. A lone frame's run that held no reading yet ends quietly. A
     /// stream slower than the display (its frames at most
-    /// [`IDLE_GAP_PERIODS`] refreshes apart, after idle or not) opens no
-    /// run: a landing below the lowest there lowers the floor at once, as a
-    /// steady reading does (F-781's limit).
+    /// [`IDLE_GAP_PERIODS`] refreshes apart, after idle or not) opens no run
+    /// otherwise: a landing below the lowest there lowers the floor at once,
+    /// as a steady reading does (F-781's limit).
     fn shallow_guard(&mut self, frame: &Unread, late: i64, queued: bool) -> Option<i64> {
         let below = self.base.is_some_and(|base| late < base) && !frame.after_idle;
         if let Some((level, left)) = self.shallow {
@@ -4256,8 +4274,7 @@ impl Pacer {
             return None;
         }
         // The first frame judged after a skip or probe (a skip's mark still
-        // set), or one after a target F-841's unwarmed frames left empty: not
-        // queued.
+        // set), or one after a planned repeat's gap (F-841): not queued.
         if below && !queued && (frame.lead.unwarmed_gap || self.judge_from.is_some()) {
             let readings = if frame.lead.unwarmed_gap {
                 REPEAT_GUARD_READINGS
@@ -14232,12 +14249,12 @@ mod tests {
     /// come about every 16 frames too, and a repeat's frame keeps its own
     /// guard run whatever a skip's mark does (a repeat that spends a skip,
     /// or comes after a mark another frame took, or is moved on its
-    /// acquire), and a frame late for its target after an unwarmed one is
+    /// acquire), and a frame late for its target right after a repeat is
     /// guarded too. The floor stands at 1 for under 0.1 % of the readings
     /// (F-831's bar), as with no unwarmed frames. The positive control: the
     /// frames unmarked, over 1 %. On writing: none 79 of 301,479 readings
     /// (0.026 %), told 244 of 289,431 (0.084 %), unmarked 61,507 of 277,711
-    /// (22.1 %). Before the frame after an unwarmed one was marked, 358
+    /// (22.1 %). Before the frame right after a repeat was marked, 358
     /// (0.124 %); before a repeat drained the queue, 2,664 (0.93 %); with the
     /// repeat's mark on its target (the first draft), 6,556 (2.3 %). Printed
     /// with `--nocapture`.
@@ -14281,7 +14298,7 @@ mod tests {
     /// (rule 4): its lead is marked ([`Lead::unwarmed_gap`]), and a display that
     /// lands it a refresh shallow after the empty target does not drop the
     /// floor on it alone. It sets no skip's mark: the frames before it are
-    /// judged as any, and a path left meanwhile keeps its lowest.
+    /// judged as any.
     #[test]
     fn a_planned_unwarmed_repeat_arms_the_shallow_guard() {
         let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
@@ -14306,13 +14323,13 @@ mod tests {
         );
     }
 
-    /// F-841: the frame after an unwarmed one, late for its own target
-    /// (that frame's longer lead or late call held it), follows a target left
-    /// empty: marked ([`Lead::unwarmed_gap`]), its reading the shallow
-    /// guard's. One on its own target is not, nor is a frame a warm stream
-    /// leaves a target empty before (rule 4 reads it as it comes).
+    /// F-841: the frame right after a planned repeat, late for its own
+    /// target (the repeat's longer lead or late call held it), follows a
+    /// target left empty: marked ([`Lead::unwarmed_gap`]), its reading the
+    /// shallow guard's. One on its own target is not, nor is a frame a warm
+    /// stream leaves a target empty before (rule 4 reads it as it comes).
     #[test]
-    fn a_frame_late_after_an_unwarmed_one_is_marked() {
+    fn a_frame_late_after_a_repeat_is_marked() {
         fn started_from(sim: &mut Sim, mut now: u64) -> Pending {
             loop {
                 match sim.pacer.decide(now, WORK) {
@@ -14329,19 +14346,78 @@ mod tests {
         let t = DELL.period_ns;
         let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
         sim.run(2_000);
+        assert!(!sim.pacer.after_unwarmed, "a warm stream");
         let last = sim.pacer.last_target_ns.expect("a frame");
-        sim.pacer.after_unwarmed = true;
+        sim.pacer.after_repeat = true;
         let late = started_from(&mut sim, last + t);
         assert!(late.target_ns >= last + 2 * t, "late for its own");
         assert!(late.lead.unwarmed_gap);
-        sim.pacer.after_unwarmed = true;
+        assert!(!sim.pacer.after_repeat, "spent");
+        sim.pacer.after_repeat = true;
         let on_time = started_from(&mut sim, late.target_ns);
         assert_eq!(on_time.target_ns, late.target_ns + t);
         assert!(!on_time.lead.unwarmed_gap);
-        sim.pacer.after_unwarmed = false;
         let warm = started_from(&mut sim, on_time.target_ns + t);
         assert!(warm.target_ns >= on_time.target_ns + 2 * t);
         assert!(!warm.lead.unwarmed_gap);
+    }
+
+    /// F-841 on a stream slower than the display (every third refresh of
+    /// the DELL's path, not after idle) whose frames are all unwarmed, the
+    /// pacer told, with the DELL's shallow landings: only its repeats and
+    /// the frames right after them are marked, so the rest are read as a
+    /// warm stream's are (rule 4, F-781's limit: the floor at 1 on nearly
+    /// every frame either way), and the reserve reads all but a few of its
+    /// readings. Were every frame after an unwarmed one marked, a third of
+    /// the readings would wait in guard runs, read by neither the floor nor
+    /// the reserve (6,160 of 19,232 on 16 seeds, the floor at 1 on 3 % of
+    /// frames). On writing (4 seeds x 1,200 frames): warm 4,793 frames at
+    /// 1, told 4,726, 44 marked, 40 planned again, 24 of 4,808 readings
+    /// held. Printed with `--nocapture`.
+    #[test]
+    fn a_slow_unwarmed_stream_is_marked_only_at_its_repeats() {
+        let t = DELL.period_ns;
+        let mut arms = Vec::new();
+        for told in [false, true] {
+            let (mut below, mut marked, mut replans, mut off, mut readings) = (0, 0, 0, 0, 0);
+            for seed in 1..=4_u64 {
+                let mut sim = dell_path();
+                sim.seed = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed);
+                while sim.now < BASE + 2_000 * MS {
+                    sim.run(1);
+                }
+                if told {
+                    sim.unwarmed_of = Some(|_| true);
+                    sim.late_start = 900 * US;
+                }
+                sim.shallow = Some((250, 500));
+                let before = sim.pacer.counts();
+                let from = sim.readings.len();
+                for _ in 0..1_200 {
+                    sim.after_idle(2 * t);
+                    below += u64::from(sim.pacer.floor().unwrap_or(i64::MAX) < 2);
+                    marked += u64::from(sim.pacer.pending.is_some_and(|p| p.lead.unwarmed_gap));
+                }
+                replans += sim.pacer.counts().unwarmed_replans - before.unwarmed_replans;
+                readings += sim.readings.len() - from;
+                off += sim.readings[from..]
+                    .iter()
+                    .filter(|reading| reading.landing == Landing::Off)
+                    .count();
+            }
+            let case = format!(
+                "told {told}: {below} frames below 2, {marked} marked, {replans} planned again, \
+                 {off} of {readings} readings held"
+            );
+            println!("F-841 slow stream, {case}");
+            arms.push((below, marked, replans, off, readings, case));
+        }
+        let (warm, told) = (&arms[0], &arms[1]);
+        assert_eq!((warm.1, warm.2), (0, 0), "{}", warm.5);
+        assert!(told.2 > 0, "{}", told.5);
+        assert!(told.1 <= 2 * told.2, "{}", told.5);
+        assert!(told.3 * 50 < told.4, "{}", told.5);
+        assert!(told.0 * 10 >= warm.0 * 9, "{} / {}", told.5, warm.5);
     }
 
     /// F-841: a planned repeat's guard run, on the DELL's path at its lowest
