@@ -864,6 +864,11 @@ pub(crate) struct Layering {
     /// Per epoch: its highest absolute layer.
     pub(crate) max_layer: Vec<u32>,
     built: bool,
+    /// Earlier entries of their stretch the full pass checked an entry
+    /// against ([`Self::layer_stretch`]): a cost the layers do not show,
+    /// so a gate on the wrong kind of stretch still layers right (F-848).
+    #[cfg(test)]
+    stretch_checks: u64,
 }
 
 /// An entry as the passes read it ([`Layering::entry`]): its run's slot
@@ -2609,7 +2614,9 @@ impl Layering {
     /// union kept. Two copies of one loop (F-813): with the gate on every
     /// run, a 2k list's resize took about 1.9 % more instructions. Measured
     /// `#[inline]`: `#[inline(always)]` read 0.4 % and 0.7 % more on the two
-    /// list resize rows.
+    /// list resize rows. Part of the copies' gain rests on how the compiler
+    /// inlines them into the pass, so a toolchain update may move the list
+    /// rows by 0.5 to 1 % with no change here.
     #[inline]
     fn layer_stretch<const GATED: bool>(
         &mut self,
@@ -2639,6 +2646,10 @@ impl Layering {
                     }
                 }
                 if !GATED || bounds_tree::overlaps(&before, &foot) {
+                    #[cfg(test)]
+                    {
+                        self.stretch_checks += (at - e) as u64;
+                    }
                     for j in e..at {
                         if bounds_tree::overlaps(&tree.get(j - lo), &foot) {
                             best = best.max(self.after(j, at, &me, painter, runs));
@@ -3483,5 +3494,103 @@ mod tests {
         );
         assert_eq!(layering.epochs(), 2, "anchor: the barrier splits");
         assert_eq!(layering.layer, [0, 0, 0]);
+    }
+
+    /// Only a stretch of child groups is gated (F-770, F-813): the full
+    /// pass checks each run of one segment against every earlier run of
+    /// its stretch, and a child group against the earlier ones only when
+    /// it meets their union (F-848). Five runs of one segment side by side
+    /// and eight child groups in a column, none overlapping another: the
+    /// runs take the 10 checks of five entries, the groups none. Every
+    /// entry is layered at 0 however the gate is set; the gate swapped
+    /// checks 28 times (the groups' 28, the runs' none), no gate 38.
+    #[test]
+    fn only_a_stretch_of_child_groups_is_gated() {
+        use kui_records::{FrameDelta, KindId, PropId, RowKind, RowLocal};
+
+        const RUNS: u32 = 5;
+        const CHILDREN: u32 = 8;
+        const N: usize = CHILDREN as usize + 1;
+        let run = |row, bounds| RunInfo {
+            kind: KindId::Quad,
+            row,
+            bounds,
+            pad: 0.0,
+            flags: 0,
+            count: 1,
+            foot: EMPTY,
+            layer: 0,
+            group: 0,
+            container: u32::MAX,
+            stale: true,
+            exact: false,
+        };
+        // Row 0 the root container; rows 1 to 8 containers in it, a
+        // column 30 units apart.
+        let mut rows = Rows::new(N as u32);
+        let mut delta = FrameDelta::new();
+        delta.write_row(
+            PropId::new(0, 0).expect("row 0"),
+            RowLocal::new(None, RowKind::Affine),
+        );
+        for row in 1..=CHILDREN {
+            delta.write_row(
+                PropId::new(row, 0).expect("a small row"),
+                RowLocal::new(Some(RowIndex::ZERO), RowKind::Affine)
+                    .with_translation(0.0, 30.0 * row as f32),
+            );
+        }
+        rows.apply(&delta);
+        rows.resolve();
+        // Segment 0: five quads on row 0, 30 units apart, right of the
+        // column. Segments 1 to 8: a quad on each child row.
+        let mut runs: Vec<RunInfo> = (0..RUNS)
+            .map(|at| {
+                let left = 100.0 + 30.0 * at as f32;
+                run(0, [left, 0.0, left + 20.0, 20.0])
+            })
+            .chain((1..=CHILDREN).map(|row| run(row, [0.0, 0.0, 20.0, 20.0])))
+            .collect();
+        let painter: Vec<PRun> = (0..RUNS + CHILDREN)
+            .map(|p| PRun {
+                seg: p.saturating_sub(RUNS - 1),
+                run: p,
+                slot: 0,
+                first: p,
+                count: 1,
+                slim: true,
+            })
+            .collect();
+        let mut layering = Layering::default();
+        layering.update(
+            LayerInput {
+                changes: PainterChanges {
+                    structure: true,
+                    addresses: false,
+                    reset: true,
+                },
+                geometry: true,
+                painter: &painter,
+                runs: &mut runs,
+                vacated: None,
+                reshaped: None,
+            },
+            &rows,
+            N,
+        );
+        assert_eq!(
+            layering.entries.iter().filter(|&&e| e & GROUP != 0).count(),
+            CHILDREN as usize + 1,
+            "anchor: row 0's group in the root's, and a group a child row"
+        );
+        assert!(
+            layering.layer.iter().all(|&layer| layer == 0),
+            "nothing overlaps"
+        );
+        assert_eq!(
+            layering.stretch_checks,
+            u64::from(RUNS * (RUNS - 1) / 2),
+            "the segment's runs each checked against the earlier ones, the groups gated"
+        );
     }
 }
