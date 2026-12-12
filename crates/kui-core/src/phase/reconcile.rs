@@ -181,7 +181,7 @@ fn key_in(slots: &[Slot], node: NodeId) -> Option<u64> {
 }
 
 impl Keyed {
-    fn key(&self, node: NodeId) -> Option<u64> {
+    pub(super) fn key(&self, node: NodeId) -> Option<u64> {
         key_in(&self.slots, node)
     }
 
@@ -684,7 +684,7 @@ impl Kids<'_> {
         make: impl FnOnce() -> B,
     ) -> Result<Option<(NodeId, Kids<'_>)>, NodeError> {
         let (owner, host) = (self.building, self.parent);
-        let props = match self.tree.name_popup(owner, key, spec) {
+        let props = match self.tree.name_popup((owner, host), key, spec) {
             Naming::Closed => return Ok(None),
             Naming::Kept(root) => match self.rebind::<B, P>(root, props, &mut Named::Kept) {
                 Ok(()) => return Ok(Some((root, self.portal_kids(root)))),
