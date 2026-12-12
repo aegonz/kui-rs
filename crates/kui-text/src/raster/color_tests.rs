@@ -402,6 +402,7 @@ fn an_sbix_face_draws_through_the_rasterizer() {
     let (drawn, ink, _) = draw(&library, 'I', 20.0);
     assert_eq!(drawn, Err(ColorFailed), "a PNG that does not decode");
     assert_eq!(ink, Some([0, -600, 600, 0]), "anchor: its box at 20 px");
+    // The decode fails at either size; only the box tells the bound.
     let (drawn, ink, _) = draw(&library, 'I', 40.0);
     assert_eq!((drawn, ink), (Err(ColorFailed), None), "a box of 1200 px");
 
@@ -1038,7 +1039,9 @@ fn only_the_bitmap_face_s_glyphs_are_snapped_on_every_platform() {
             let layout = glyph.layout();
             if key.face_index() == bitmap {
                 snapped += 1;
-                off_pixel += usize::from(layout.x.fract() != 0.0);
+                // Its pen unsnapped: the drawing offset is the snap's.
+                let (_, bin) = cosmic_text::SubpixelBin::new(layout.x);
+                off_pixel += usize::from(bin as u8 != 0);
                 assert_eq!(
                     (key.x_bin(), x),
                     (0, layout.x.round() as i32),
@@ -1056,7 +1059,7 @@ fn only_the_bitmap_face_s_glyphs_are_snapped_on_every_platform() {
     assert_eq!(snapped, 2);
     assert!(
         off_pixel >= 1,
-        "anchor: a bitmap glyph's pen off a whole pixel"
+        "anchor: a bitmap glyph's pen off bin 0 before its snap"
     );
     plain_bins.sort_unstable();
     plain_bins.dedup();
