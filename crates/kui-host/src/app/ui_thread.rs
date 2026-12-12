@@ -602,4 +602,16 @@ mod tests {
             "the other thread's work counts: {process:?} against {thread:?} and {other:?}"
         );
     }
+
+    /// The thread's CPU time leaves out its waits: a raster thread's timed
+    /// colour decode (kui-text's `DecodeClock`, F-783) strikes a face by
+    /// what the decode cost, not by how long its thread waited to run.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_thread_cpu_time_leaves_out_a_sleep() {
+        let then = thread_cpu_time().expect("a CPU time");
+        std::thread::sleep(Duration::from_millis(50));
+        let slept = thread_cpu_time().expect("a CPU time") - then;
+        assert!(slept < Duration::from_millis(10), "{slept:?} while asleep");
+    }
 }

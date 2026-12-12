@@ -81,7 +81,7 @@ pub use numeric::{
 pub use prewarm::{
     DeclaredStyles, FontSpec, PRINTABLE_ASCII, PrewarmReport, SHAPE_PLAN_CACHE_LIMIT, StylePrewarm,
 };
-pub use raster::{FaceKey, GlyphRasterizer, RasterFont, RasterImage};
+pub use raster::{DecodeClock, FaceKey, GlyphRasterizer, RasterFont, RasterImage};
 pub use raster_faces::{RasterError, RasterFaces};
 pub use shape_cache::ShapeHandle;
 pub use style::{

@@ -27,6 +27,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kui_core::phase::Phases;
+use kui_host::app::ui_thread::thread_cpu_time;
 use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_records::GlyphKeyBits;
 use kui_render::{DeviceShared, Raster, RasterOut, RasterSource, RasterStop};
@@ -35,7 +36,9 @@ use kui_text::{FontLibrary, GlyphKey, GlyphRasterizer, RasterError, RasterFaces,
 use crate::drawing::Drawing;
 
 /// kui-text's rasters for the worker: one library's faces, a rasterizer
-/// and its image, all kept warm across keys.
+/// and its image, all kept warm across keys. The rasterizer times its
+/// large colour bitmap decodes by the worker thread's CPU time, the host's
+/// clock (F-783: kui-text's engine reads none).
 pub(crate) struct TextSource {
     faces: RasterFaces,
     rasterizer: GlyphRasterizer,
@@ -47,7 +50,7 @@ impl TextSource {
     pub(crate) fn new(fonts: &FontLibrary) -> Self {
         Self {
             faces: fonts.raster_faces(),
-            rasterizer: GlyphRasterizer::new(),
+            rasterizer: GlyphRasterizer::with_decode_clock(thread_cpu_time),
             image: RasterImage::new(),
         }
     }
@@ -210,6 +213,16 @@ mod tests {
 
     fn bits(key: GlyphKey) -> GlyphKeyBits {
         GlyphKeyBits::from_words(key.to_bits())
+    }
+
+    /// The worker's rasterizer times its large colour bitmap decodes by the
+    /// thread's CPU time (F-783), so a colour face whose decodes are slow
+    /// is spent; kui-text's own rasterizer times none.
+    #[test]
+    fn the_worker_s_rasterizer_times_its_colour_decodes() {
+        let fonts = plex_sans();
+        assert!(TextSource::new(&fonts).rasterizer.times_decodes());
+        assert!(!GlyphRasterizer::new().times_decodes(), "anchor");
     }
 
     /// A letter's coverage is kui-text's raster, its size and bearing

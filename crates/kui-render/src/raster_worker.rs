@@ -69,8 +69,9 @@ pub const CHUNK: usize = 32;
 /// caps takes about 150 ms to decode, and 32 of them held the worker about
 /// 4.8 s. One asked for in the same frame as slow ones, behind them, still
 /// waits for each of them in turn. kui-text's rasterizer stops decoding a
-/// face's colour bitmaps after a few slow decodes or more failed ones,
-/// which bounds what one hostile face costs a worker in all.
+/// face's colour bitmaps after a few slow decodes (timed by the thread CPU
+/// clock its source gives it) or more failed ones, which bounds what one
+/// hostile face costs a worker in all.
 ///
 /// 4 ms: a chunk of trusted rasters at text sizes (32 of about 2-20 µs)
 /// stays well under it, and a frame at 120 Hz is 8.3 ms. A chunk of large

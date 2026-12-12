@@ -5,7 +5,7 @@
 //! key names; it rasterizes with no engine and no lock.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cosmic_text::{CacheKey, CacheKeyFlags, SwashImage};
 use swash::FontRef;
@@ -358,8 +358,11 @@ struct ColorBitmaps {
     /// at nothing more; a face holds at most `SLOW_STRIKES +
     /// FAILED_STRIKES - 1` (spent, it decodes nothing more).
     struck: Vec<Strike>,
+    /// The caller's clock that times large decodes
+    /// ([`GlyphRasterizer::with_decode_clock`]); none, no decode is timed.
+    clock: Option<DecodeClock>,
     /// The decode time that strikes, when a test sets one other than
-    /// [`SLOW_DECODE`]; set, every decode is timed.
+    /// [`SLOW_DECODE`]; set, every decode the clock can time is timed.
     #[cfg(test)]
     slow_decode: Option<Duration>,
     /// Images decoded (or tried), for tests.
@@ -373,7 +376,9 @@ struct ColorBitmaps {
 /// A strike is what a decode cost for nothing or too much, counted by the
 /// face, in two bounds. A slow strike is a timed decode that takes
 /// [`SLOW_DECODE`] or more ([`TIMED_BYTES`]), drawn or not: each one counts
-/// toward this bound. A failed strike is an image whose decode fails in
+/// toward this bound. Only a rasterizer given a clock times a decode
+/// ([`GlyphRasterizer::with_decode_clock`]); one without counts failed
+/// strikes only. A failed strike is an image whose decode fails in
 /// less than that: it counts toward [`FAILED_STRIKES`]. An image that did
 /// not decode, fast or slow, is struck once: asked again, at another size,
 /// it fails at once, with no decode and no strike. A record refused before
@@ -412,16 +417,16 @@ struct Strike {
 }
 
 /// A timed colour bitmap decode that takes this much of its thread's CPU
-/// time strikes its face as slow ([`SLOW_STRIKES`]). A PNG at
-/// [`color_png`]'s caps (1 MiB) decodes in about 150 ms.
+/// time, as the caller's [`DecodeClock`] reads it, strikes its face as slow
+/// ([`SLOW_STRIKES`]). A PNG at [`color_png`]'s caps (1 MiB) decodes in
+/// about 150 ms.
 const SLOW_DECODE: Duration = Duration::from_millis(16);
 
 /// The PNG bytes from which a decode is timed ([`SLOW_DECODE`]), 32 KiB;
 /// an image of [`TIMED_TEXELS`] or more is timed too. A decode under both
 /// cannot take [`SLOW_DECODE`]: inflating costs about 150 ms a MiB of
 /// input at worst ([`color_png`]: empty blocks), about 5 ms for 32 KiB,
-/// and the image it fills is small. So a thread descheduled mid-decode
-/// cannot spend a face on the wall clock, and most glyphs read no clock:
+/// and the image it fills is small. So most glyphs read no clock:
 /// Apple Color Emoji's PNGs pass 32 KiB at its largest strike only (53 KB
 /// at most, 160 × 160), and its whole raster (find, decode, resample)
 /// takes 6 to 20 µs a glyph at 13 to 52 px.
@@ -431,26 +436,17 @@ const TIMED_BYTES: usize = 32 << 10;
 /// a large image's unfiltering and unpacking cost with its size.
 const TIMED_TEXELS: u64 = 256 * 256;
 
-/// This thread's CPU time, where the platform gives it (macOS): a timed
-/// decode counts its own work, not the time its thread waited to run.
-#[cfg(target_os = "macos")]
-fn thread_cpu() -> Option<Duration> {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `now` is a valid, writable timespec for the call.
-    let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
-    let secs = u64::try_from(now.tv_sec).ok()?;
-    let nanos = u32::try_from(now.tv_nsec).ok()?;
-    (read == 0).then(|| Duration::new(secs, nanos))
-}
-
-/// Elsewhere a timed decode reads the wall clock.
-#[cfg(not(target_os = "macos"))]
-fn thread_cpu() -> Option<Duration> {
-    None
-}
+/// The clock a raster thread's [`GlyphRasterizer`] times its large colour
+/// bitmap decodes by (F-783).
+///
+/// It reads the calling thread's CPU time (user and system), or `None`
+/// where it cannot be read, so a timed decode counts its own work, not the
+/// time its thread waited to run. It is the caller's, handed in by the
+/// host that runs the raster thread
+/// (`kui_host::app::ui_thread::thread_cpu_time`): the engine's own code
+/// reads no clock. A decode it gives no reading for, at its start or its
+/// end, is no slow strike: it strikes only by failing.
+pub type DecodeClock = fn() -> Option<Duration>;
 
 /// The bytes a rasterizer keeps between glyphs in each of its decoded and
 /// coverage images, and in the image it draws into: an RGBA image of the
@@ -824,10 +820,33 @@ pub struct GlyphRasterizer {
 }
 
 impl GlyphRasterizer {
-    /// A rasterizer with empty scaling caches.
+    /// A rasterizer with empty scaling caches, which times no decode.
+    ///
+    /// A face's colour bitmaps strike it only by failing; a raster thread's
+    /// rasterizer is [`Self::with_decode_clock`]'s.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A rasterizer with empty scaling caches that times its large colour
+    /// bitmap decodes by `clock` (F-783).
+    ///
+    /// `clock` reads the raster thread's CPU time: a decode that takes 16 ms
+    /// of it strikes its face as slow, and three such decodes spend the
+    /// face.
+    #[must_use]
+    pub fn with_decode_clock(clock: DecodeClock) -> Self {
+        let mut rasterizer = Self::default();
+        rasterizer.color.clock = Some(clock);
+        rasterizer
+    }
+
+    /// Whether this rasterizer times its large colour bitmap decodes: made
+    /// by [`Self::with_decode_clock`].
+    #[must_use]
+    pub fn times_decodes(&self) -> bool {
+        self.color.clock.is_some()
     }
 
     /// Rasterize the glyph `key` names from `font` into `out`, as
@@ -851,11 +870,11 @@ impl GlyphRasterizer {
     /// image of the resampler's kept size: a larger one, the last glyph's
     /// result, is given back before this glyph is drawn.
     ///
-    /// A face [`SLOW_STRIKES`] of whose images decoded slowly, or
-    /// [`FAILED_STRIKES`] of whose images did not decode, is spent for this
-    /// rasterizer: its colour bitmap glyphs fail with nothing decoded
-    /// (F-783), and an image that did not decode fails at once when asked
-    /// again.
+    /// A face [`SLOW_STRIKES`] of whose images decoded slowly (timed by
+    /// [`Self::with_decode_clock`]'s clock), or [`FAILED_STRIKES`] of whose
+    /// images did not decode, is spent for this rasterizer: its colour
+    /// bitmap glyphs fail with nothing decoded (F-783), and an image that
+    /// did not decode fails at once when asked again.
     ///
     /// # Errors
     ///
@@ -952,8 +971,12 @@ impl GlyphRasterizer {
             bytes.len() >= TIMED_BYTES || u64::from(image[0]) * u64::from(image[1]) >= TIMED_TEXELS;
         #[cfg(test)]
         let timed = timed || self.color.slow_decode.is_some();
-        // The thread's CPU time, or the wall clock where there is none.
-        let start = timed.then(|| thread_cpu().ok_or_else(Instant::now));
+        // The caller's clock, read for a timed decode only.
+        let start = self
+            .color
+            .clock
+            .filter(|_| timed)
+            .and_then(|clock| Some((clock, clock()?)));
         let decoded = &mut self.color.decoded;
         // KUI's own decode of the bytes its reader located: a PNG to the
         // size its header gave, a raw bitmap unpacked to its metrics' size.
@@ -961,10 +984,8 @@ impl GlyphRasterizer {
             None => color_png::decode(bytes, decoded) == Some(image),
             Some(raw) => unpack(bytes, image, raw, decoded),
         };
-        let took = start.map(|start| match start {
-            Ok(then) => thread_cpu().map_or(Duration::ZERO, |now| now.saturating_sub(then)),
-            Err(wall) => wall.elapsed(),
-        });
+        let took = start
+            .map(|(clock, then)| clock().map_or(Duration::ZERO, |now| now.saturating_sub(then)));
         if !decoded_ok {
             // A failure holds nothing to draw; a slow one counts as slow.
             decoded.clear();
