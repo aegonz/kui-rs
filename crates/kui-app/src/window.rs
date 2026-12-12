@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use kui_core::anim::MotionMode;
 use kui_core::cells::{Changes, Feed};
 use kui_core::host::HostJob;
-use kui_core::input::{self, Input, Pending, Point, Stamp, Text, TextInput, WheelPhase};
+use kui_core::input::{self, BlurCause, Input, Pending, Point, Stamp, Text, TextInput, WheelPhase};
 use kui_core::node::{NodeId, NodeTable};
 use kui_core::phase::{Body, Config, Lease, Phases};
 use kui_core::visits::Visits;
@@ -542,8 +542,13 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
         InputEvent::PointerCaptureLost { timestamp } => Input::Cancel {
             stamp: stamp(timestamp),
         },
+        // The host does not yet tell the window's own sheets and the app's
+        // panels apart from the rest: every loss counts as elsewhere, so a
+        // pop-up that stays open for its own sheet closes too often, never
+        // too rarely.
         InputEvent::WindowFocusLost { timestamp } => Input::Blur {
             stamp: stamp(timestamp),
+            cause: BlurCause::Elsewhere,
         },
         InputEvent::Command {
             command,

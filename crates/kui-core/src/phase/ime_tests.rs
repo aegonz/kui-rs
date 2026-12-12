@@ -10,8 +10,8 @@ use kui_types::{ImeMode, ImeSnapshot, Rect};
 use super::dispatch_tests::{As, PLAIN, Pad, Win, down, mv, stamp, up, wheel};
 use super::*;
 use crate::input::{
-    Command, EditDirection, EditUnit, ImeReplace, Input, Key, Modifiers, NamedKey, Point, Text,
-    TextCommand, TextEntry, TextEvent, TextInput, Utf16Range,
+    BlurCause, Command, EditDirection, EditUnit, ImeReplace, Input, Key, Modifiers, NamedKey,
+    Point, Text, TextCommand, TextEntry, TextEvent, TextInput, Utf16Range,
 };
 use crate::slots::At;
 
@@ -688,7 +688,10 @@ fn the_barrier_rises_at_an_unmark_the_ui_side_made() {
 
     let m = t.fresh(mark, "m");
     let start = t.seq;
-    let blur = Input::Blur { stamp: stamp() };
+    let blur = Input::Blur {
+        stamp: stamp(),
+        cause: BlurCause::Elsewhere,
+    };
     let mn = t.continues(mark, "mn", start);
     assert_eq!(
         t.w.send(&[m, blur, mn]),
@@ -699,7 +702,13 @@ fn the_barrier_rises_at_an_unmark_the_ui_side_made() {
     assert_eq!((published.barrier, published.seq), (start, t.seq));
     let foreign = published.foreign;
 
-    assert!(t.w.send(&[Input::Blur { stamp: stamp() }]).is_empty());
+    assert!(
+        t.w.send(&[Input::Blur {
+            stamp: stamp(),
+            cause: BlurCause::Elsewhere,
+        }])
+        .is_empty()
+    );
     assert_eq!(t.publish(), None, "nothing marked: no unmark, no change");
     let n = t.fresh(insert, "n");
     t.w.send(&[n]);
@@ -712,7 +721,13 @@ fn the_barrier_rises_at_an_unmark_the_ui_side_made() {
     let foreign = t.publish().unwrap().foreign;
     let escape = key(Key::Named(NamedKey::Escape));
     assert_eq!(
-        t.w.send(&[escape, Input::Blur { stamp: stamp() }]),
+        t.w.send(&[
+            escape,
+            Input::Blur {
+                stamp: stamp(),
+                cause: BlurCause::Elsewhere,
+            }
+        ]),
         ["a key Named(Escape) \"\"".to_owned()],
         "the field unmarked itself first: the blur has nothing to unmark"
     );
