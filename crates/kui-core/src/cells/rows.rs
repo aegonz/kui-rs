@@ -31,6 +31,20 @@
 //! cell's last other handle is dropped in that instant, the cell is freed
 //! on the UI thread, inside the drain: its values are dropped and its id is
 //! returned under the change set's lock.
+//!
+//! A `Latest`'s capture never waits for a writer stopped in the middle of a
+//! store, and it makes at most 64 tries (`latest::CAPTURE_TRIES`), each of
+//! which fails only when the writer finished a store during it (F-798e).
+//! After them the row keeps the last drain's value and its readers are not
+//! marked: the writer marks the cell after each store, so the next drain
+//! captures the newest one. A writer that finishes a store inside every try
+//! of every drain keeps the row on its old value for as long as it does so;
+//! only a writer storing flat out can. A build with the `counters` feature
+//! (and kui-core's own tests) counts these captures
+//! (`Rows::capped_captures`); no build that ships pays for the count, and
+//! the size pins and benches build without it (kui-core's ignored
+//! flat-out drain test, a test build, carries it). A cell's first read in a
+//! window has no earlier value to keep, so it tries until it reads one.
 
 use std::cell::Cell;
 use std::sync::{Arc, Weak};
@@ -47,6 +61,9 @@ pub struct Rows {
     rows: Box<[Row]>,
     /// The drain's list of ended subscriptions, reused.
     retired: Vec<Retired>,
+    /// Captures that kept the row's value (`Self::capped_captures`).
+    #[cfg(any(test, feature = "counters"))]
+    capped: u64,
 }
 
 #[derive(Default)]
@@ -61,25 +78,28 @@ struct Row {
 
 /// A cell's inner, as the drain refreshes its row.
 trait Capture: Send + Sync {
-    /// Refresh the row's `words` to the newest value.
-    fn capture(&self, words: &mut [u64; 4]);
+    /// Refresh the row's `words` to the newest value. `false` when the
+    /// writer finished a store during every try, leaving `words` as they
+    /// were.
+    fn capture(&self, words: &mut [u64; 4]) -> bool;
     /// Give up what the row holds: a `Shared`'s claim.
     fn release(&self, words: &[u64; 4]);
 }
 
 impl Capture for latest::Inner {
-    fn capture(&self, words: &mut [u64; 4]) {
-        *words = self.read();
+    fn capture(&self, words: &mut [u64; 4]) -> bool {
+        self.read_bounded_into(words)
     }
 
     fn release(&self, _: &[u64; 4]) {}
 }
 
 impl<T: Send + Sync + 'static> Capture for shared::Inner<T> {
-    fn capture(&self, words: &mut [u64; 4]) {
+    fn capture(&self, words: &mut [u64; 4]) -> bool {
         let mut held = words[0] as usize;
         shared::Inner::capture(self, &mut held);
         words[0] = held as u64;
+        true
     }
 
     fn release(&self, words: &[u64; 4]) {
@@ -102,14 +122,18 @@ impl Rows {
             set: changes.addr(),
             rows: (0..changes.capacity()).map(|_| Row::default()).collect(),
             retired: Vec::new(),
+            #[cfg(any(test, feature = "counters"))]
+            capped: 0,
         }
     }
 
     /// The window's drain: take its changed bits, refresh the row of each
     /// changed cell that has one, and report each changed id to `changed`
-    /// (to mark its readers). Then, when it took a change, release the rows
+    /// (to mark its readers), except a `Latest` whose capture kept its row
+    /// (see the module's notes). Then, when it took a change, release the rows
     /// and ids of the several-window cells whose subscriptions here ended.
-    /// Returns whether anything changed.
+    /// Returns whether it took a change bit (also when every cell it took
+    /// kept its row).
     #[inline]
     pub fn take(&mut self, changed: impl FnMut(CellId)) -> bool {
         // An idle window's frame reads one flag, inline.
@@ -121,11 +145,28 @@ impl Rows {
     #[inline(never)]
     fn take_changed(&mut self, mut changed: impl FnMut(CellId)) -> bool {
         let rows = &mut self.rows;
+        #[cfg(any(test, feature = "counters"))]
+        let capped = &mut self.capped;
         let any = self.changes.take(|id| {
             let row = &mut rows[id.index()];
             if let Some(weak) = row.cell.get_mut() {
                 match weak.upgrade() {
-                    Some(cell) => cell.capture(row.words.get_mut()),
+                    Some(cell) => {
+                        if !cell.capture(row.words.get_mut()) {
+                            // The row keeps the last drain's value, and its
+                            // readers stay as they are. The store that raced
+                            // the last try marks the cell after its publish,
+                            // and that mark comes after this take's swap of
+                            // the bit word (a mark before the swap would make
+                            // the publish visible to the try's first load),
+                            // so the next drain brings it.
+                            #[cfg(any(test, feature = "counters"))]
+                            {
+                                *capped += 1;
+                            }
+                            return;
+                        }
+                    }
                     None => *row = Row::default(),
                 }
             }
@@ -194,10 +235,26 @@ impl Rows {
     pub fn changes(&self) -> &Changes {
         &self.changes
     }
+
+    /// How many captures kept their row's value since the table was made:
+    /// each a `Latest` whose writer finished a store during every one of
+    /// the capture's 64 tries, so its readers saw the cell's last value for
+    /// one more drain (F-798e). A metric: only a writer storing flat out
+    /// raises it. With the `counters` feature (and in kui-core's own
+    /// tests) only, so `Phases` keeps its size in every build that ships.
+    /// Read today by kui-core's own tests only (the capped-capture test and
+    /// the flat-out drain test); no dashboard or bench reports it yet.
+    #[cfg(any(test, feature = "counters"))]
+    #[must_use]
+    pub const fn capped_captures(&self) -> u64 {
+        self.capped
+    }
 }
 
 impl Row {
-    /// A `Latest`'s first read in this window: its words now. Out of line,
+    /// A `Latest`'s first read in this window: its words now, which has no
+    /// earlier value to keep, so it makes as many tries as it takes (a try
+    /// fails only when the writer finished a store during it). Out of line,
     /// as a read's rare branch, so the loops that read rows keep no
     /// registers for it.
     #[cold]
@@ -247,9 +304,11 @@ impl Drop for Rows {
 
 impl std::fmt::Debug for Rows {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Rows")
-            .field("capacity", &self.rows.len())
-            .finish_non_exhaustive()
+        let mut f = f.debug_struct("Rows");
+        f.field("capacity", &self.rows.len());
+        #[cfg(any(test, feature = "counters"))]
+        f.field("capped_captures", &self.capped);
+        f.finish_non_exhaustive()
     }
 }
 
@@ -465,5 +524,223 @@ mod tests {
         let (ours, theirs) = (Changes::new(8, || {}), Changes::new(8, || {}));
         let (cell, _) = Latest::new(&theirs, 1_u8);
         let _ = Rows::new(&ours).latest(&cell);
+    }
+
+    /// A drain whose capture of a two-word `Latest` a store races in every
+    /// try (F-798e): the row keeps the last drain's value, the cell is not
+    /// reported, and the count goes up, while a one-word cell beside it is
+    /// captured. The racing stores marked the cell after them, so the next
+    /// drain brings the newest whole.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_capture_raced_in_every_try_keeps_its_row_until_the_next_drain() {
+        use std::rc::Rc;
+
+        use super::super::seqlock::hooks;
+
+        let changes = Changes::new(8, || {});
+        let (price, tick) = Latest::new(&changes, [1_u64, 1]);
+        let (size, mut size_tx) = Latest::new(&changes, 5_u64);
+        let mut rows = Rows::new(&changes);
+        assert_eq!((rows.latest(&price), rows.latest(&size)), ([1, 1], 5));
+        let tick = Rc::new(std::cell::RefCell::new(tick));
+        tick.borrow_mut().store([2, 2]);
+        size_tx.store(6);
+        let stores = Rc::new(Cell::new(2_u64));
+        {
+            let (tick, stores) = (Rc::clone(&tick), Rc::clone(&stores));
+            hooks::set_mid_read(Some(Box::new(move || {
+                let k = stores.get() + 1;
+                stores.set(k);
+                tick.borrow_mut().store([k, k]);
+            })));
+        }
+        let mut reported = Vec::new();
+        assert!(rows.take(|id| reported.push(id)));
+        hooks::set_mid_read(None);
+        assert_eq!(reported, [size.id()], "the capped cell is not reported");
+        assert_eq!(
+            stores.get(),
+            2 + u64::from(latest::CAPTURE_TRIES),
+            "a racing store in each try"
+        );
+        assert_eq!(
+            (rows.latest(&price), rows.latest(&size)),
+            ([1, 1], 6),
+            "the row keeps the last drain's value"
+        );
+        assert_eq!(rows.capped_captures(), 1, "the capped capture is counted");
+
+        reported.clear();
+        assert!(
+            rows.take(|id| reported.push(id)),
+            "the racing stores marked the cell"
+        );
+        assert_eq!(reported, [price.id()]);
+        let last = stores.get();
+        assert_eq!(rows.latest(&price), [last, last]);
+        assert_eq!(
+            rows.capped_captures(),
+            1,
+            "a capture that held is not counted"
+        );
+    }
+
+    /// A drain beside a writer that stores a four-word `Latest` flat out at
+    /// utility QoS while spinners at default QoS take every core (F-798e):
+    /// each drain's time, how many drains capped and the longest run of
+    /// capped drains in a row, every value whole and never older, and the
+    /// first drain once the writer stops brings its last store. Measured,
+    /// not bounded (opt-in, in release): `cargo test --release -p kui-core
+    /// --lib -- --ignored --nocapture --exact
+    /// cells::rows::tests::drains_beside_a_writer_storing_flat_out`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "a measurement: run alone, in release, with --ignored --nocapture"]
+    fn drains_beside_a_writer_storing_flat_out() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        const DRAINS: usize = 20_000;
+        assert!(
+            !std::hint::black_box(cfg!(debug_assertions)),
+            "a measurement: run the release build"
+        );
+        let changes = Changes::new(8, || {});
+        let (cell, mut tx) = Latest::new(&changes, [0_u64; 4]);
+        let mut rows = Rows::new(&changes);
+        assert_eq!(rows.latest(&cell), [0; 4]);
+        let spinners = std::thread::available_parallelism().map_or(8, usize::from);
+        let stop = Arc::new(AtomicBool::new(false));
+        let spinning: Vec<_> = (0..spinners)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    measure::set_qos(measure::DEFAULT);
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        let (ports, port) = std::sync::mpsc::channel();
+        let writer = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                measure::set_qos(measure::UTILITY);
+                ports.send(measure::this_thread()).unwrap();
+                let mut k = 0_u64;
+                while !stop.load(Ordering::Relaxed) {
+                    k += 1;
+                    tx.store([k; 4]);
+                }
+                k
+            })
+        };
+        let writer_thread = port.recv().unwrap();
+        measure::set_qos(measure::INTERACTIVE);
+        std::thread::sleep(Duration::from_millis(200));
+        let ui = measure::this_thread();
+        let (ui_base, writer_base) = (measure::priority(ui), measure::priority(writer_thread));
+        let mut times = Vec::with_capacity(DRAINS);
+        let (mut capped, mut run, mut longest, mut last) = (0_usize, 0_usize, 0_usize, 0_u64);
+        for _ in 0..DRAINS {
+            std::thread::sleep(Duration::from_micros(100));
+            let before = rows.capped_captures();
+            let start = Instant::now();
+            rows.take(|_| {});
+            times.push(start.elapsed());
+            let value = rows.latest(&cell);
+            assert!(
+                value.iter().all(|word| *word == value[0]),
+                "torn: {value:?}"
+            );
+            assert!(value[0] >= last, "went back: {} after {last}", value[0]);
+            last = value[0];
+            if rows.capped_captures() > before {
+                capped += 1;
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let stores = writer.join().unwrap();
+        for spinner in spinning {
+            spinner.join().unwrap();
+        }
+        rows.take(|_| {});
+        assert_eq!(
+            rows.latest(&cell),
+            [stores; 4],
+            "the first calm drain brings the last store"
+        );
+        times.sort_unstable();
+        let at = |per_mille: usize| times[(times.len() * per_mille / 1_000).min(times.len() - 1)];
+        println!(
+            "drains beside a 4-word writer storing flat out ({stores} stores) and {spinners} \
+             spinners at default QoS: release build, load {:.1}; UI thread base/current \
+             {ui_base:?}, the writer (utility QoS) {writer_base:?}",
+            measure::load()
+        );
+        println!(
+            "  drain: p50 {:?}, p99 {:?}, p99.9 {:?}, max {:?} ({DRAINS} drains); capped {capped}, \
+             longest run of capped drains {longest}; the calm drain brought the last store",
+            at(500),
+            at(990),
+            at(999),
+            times[times.len() - 1]
+        );
+    }
+
+    /// The calls [`drains_beside_a_writer_storing_flat_out`] measures with.
+    #[cfg(target_os = "macos")]
+    mod measure {
+        // SAFETY: the C library's and the kernel's calls, which every
+        // process links.
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+            fn mach_thread_self() -> u32;
+            fn thread_info(port: u32, flavor: u32, info: *mut i32, count: *mut u32) -> i32;
+            fn getloadavg(loads: *mut f64, count: i32) -> i32;
+        }
+
+        /// `QOS_CLASS_UTILITY`.
+        pub(super) const UTILITY: u32 = 0x11;
+        /// `QOS_CLASS_DEFAULT`.
+        pub(super) const DEFAULT: u32 = 0x15;
+        /// `QOS_CLASS_USER_INTERACTIVE`.
+        pub(super) const INTERACTIVE: u32 = 0x21;
+
+        /// Set the calling thread's QoS class.
+        pub(super) fn set_qos(class: u32) {
+            // SAFETY: sets the calling thread's own QoS class.
+            assert_eq!(unsafe { pthread_set_qos_class_self_np(class, 0) }, 0);
+        }
+
+        /// The calling thread's port.
+        pub(super) fn this_thread() -> u32 {
+            // SAFETY: names the calling thread; nothing is borrowed.
+            unsafe { mach_thread_self() }
+        }
+
+        /// A thread's base and current priority (`THREAD_EXTENDED_INFO`,
+        /// 28 words: base priority at 10, current at 9).
+        pub(super) fn priority(port: u32) -> (i32, i32) {
+            let (mut info, mut count) = ([0_i32; 28], 28_u32);
+            // SAFETY: `info` holds the 28 words asked for.
+            let status = unsafe { thread_info(port, 5, info.as_mut_ptr(), &raw mut count) };
+            assert_eq!(status, 0);
+            (info[10], info[9])
+        }
+
+        /// The one-minute load average.
+        pub(super) fn load() -> f64 {
+            let mut loads = [0.0_f64; 3];
+            // SAFETY: `loads` has room for the 3 samples asked for.
+            assert_eq!(unsafe { getloadavg(loads.as_mut_ptr(), 3) }, 3);
+            loads[0]
+        }
     }
 }

@@ -1,5 +1,6 @@
 //! loom models of the hand-offs between a writer thread and the UI thread:
-//! the sequence lock of [`Latest`], the claims and recycled slots of
+//! the sequence lock of [`Latest`] (two stores inside one read, and a
+//! drain's capped capture), the claims and recycled slots of
 //! [`Shared`] and its store's compare, the drain's capture into a window's
 //! cell rows, the window's changed bits ([`Changes`]) and the exposure
 //! that clears a waker's cover flag (`Changes::uncover`), the inbox (its
@@ -77,6 +78,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cells::Changes;
 use cells::latest::Latest;
 use cells::row_table::{AsideCounts, CHUNK, Capacity, LOOK, NO_ROW, PAGE, RowError, RowTable};
+use cells::seqlock::WordGroup;
 use cells::shared::Shared;
 use inbox::{Budget, Closed, Inbox, Never, Tail, TryPushError};
 use kui_types::host::{
@@ -139,6 +141,133 @@ fn latest_reads_are_whole_and_the_bit_brings_the_value() {
             assert!(summary && wakes.load(Ordering::SeqCst) >= 1);
         }
     });
+}
+
+/// Whether a three-word read is one store's words: `[k, k, k, 0]`.
+fn whole(words: [u64; 4]) -> bool {
+    words[..3].iter().all(|word| *word == words[0]) && words[3] == 0
+}
+
+/// The writer stores `[k; 3]` for k = 1, 2 into a three-word group while a
+/// reader reads it in tries of one, counting them, then with `read` and
+/// `try_read` (F-798e's double buffer). Each read is one store's words and
+/// never older than the read before; once the writer is quiet, the group
+/// holds the last store. In some interleaving both stores finish inside
+/// one try, the second writing the copy that try read (its words may mix
+/// two stores until the try re-checks `seq`), so the read retries. The
+/// witness below shows only that some read retried; that the two-store
+/// interleaving is explored is shown by the broken copies that must fail
+/// this model (word loads, word stores, the publish or the first `seq`
+/// load made `Relaxed`).
+#[test]
+fn a_read_two_stores_finish_inside_retries_and_is_whole() {
+    let most = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&most);
+    model_counted("two stores inside a read", move || {
+        let group = loom::sync::Arc::new(WordGroup::new(3, [0; 4]));
+        let reader = {
+            let (group, seen) = (loom::sync::Arc::clone(&group), std::sync::Arc::clone(&seen));
+            thread::spawn(move || {
+                let mut tries = 1;
+                let first = loop {
+                    if let Some(words) = group.read_within(1) {
+                        break words;
+                    }
+                    tries += 1;
+                };
+                seen.fetch_max(tries, Ordering::SeqCst);
+                let second = group.read();
+                let third = group.try_read().expect("a group made present stays so");
+                for words in [first, second, third] {
+                    assert!(whole(words), "torn: {words:?}");
+                }
+                assert!(
+                    first[0] <= second[0] && second[0] <= third[0],
+                    "a read went back"
+                );
+            })
+        };
+        group.write([1; 4]);
+        group.write([2; 4]);
+        reader.join().expect("reader");
+        assert_eq!(
+            group.read(),
+            [2, 2, 2, 0],
+            "the last store, once the writer is quiet"
+        );
+    });
+    assert!(
+        most.load(Ordering::SeqCst) >= 2,
+        "no read retried in any interleaving"
+    );
+}
+
+/// One drain of [`a_capped_capture_keeps_its_row_and_loses_no_store`]'s
+/// window: take the bits, then capture the cell if its bit was taken, as
+/// `Rows::take` does. `true` when the capture capped, leaving `row`.
+fn drain_capped(cell: &Latest<[u64; 3]>, row: &mut [u64; 4], changes: &Changes) -> bool {
+    let id = cell.id();
+    let mut taken = false;
+    changes.take(|bit| taken |= bit == id);
+    if !taken {
+        return false;
+    }
+    let mut words = *row;
+    if !cell.inner.read_bounded_into(&mut words) {
+        assert_eq!(words, *row, "a capped capture wrote the row");
+        return true;
+    }
+    assert!(whole(words), "torn: {words:?}");
+    assert!(words[0] >= row[0], "the capture went back");
+    *row = words;
+    false
+}
+
+/// A drain's capture with its tries capped (one try under the models)
+/// against a writer storing a three-word `Latest` twice (F-798e): a store
+/// that finishes inside the try caps the capture, and the row keeps its
+/// value. Every captured value is whole and never older, and once the
+/// writer is quiet one more drain leaves the row on the last store: the
+/// store that capped a capture marked the cell after it, so no store is
+/// lost. Across the interleavings some capture capped. The drain is a copy
+/// of `Rows::take`'s, since `rows.rs` is not compiled into these models
+/// (its early return, which skips the capped cell's readers, is the unit
+/// test `a_capture_raced_in_every_try_keeps_its_row_until_the_next_drain`),
+/// and the cell is made for one window.
+#[test]
+fn a_capped_capture_keeps_its_row_and_loses_no_store() {
+    let capped = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&capped);
+    model_counted("a capped capture", move || {
+        let (changes, _) = counted_changes();
+        let (cell, mut tx) = Latest::new(&changes, [0_u64; 3]);
+        let ui = {
+            let counter = std::sync::Arc::clone(&counter);
+            thread::spawn(move || {
+                let mut row = cell.inner.read();
+                assert!(whole(row), "torn: {row:?}");
+                for _ in 0..2 {
+                    if drain_capped(&cell, &mut row, &changes) {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                (cell, changes, row)
+            })
+        };
+        for k in 1..=2 {
+            tx.store([k; 3]);
+        }
+        let (cell, changes, mut row) = ui.join().expect("ui thread");
+        assert!(
+            !drain_capped(&cell, &mut row, &changes),
+            "a quiet writer races no try"
+        );
+        assert_eq!(row, [2, 2, 2, 0], "a capped capture lost a store");
+    });
+    assert!(
+        capped.load(Ordering::SeqCst) > 0,
+        "no interleaving capped a capture"
+    );
 }
 
 /// The writer publishes three times, so it recycles a slot, while a reader
