@@ -2827,7 +2827,11 @@ impl Pacer {
         // skip does, and so may the frame right after it: their readings are
         // the shallow guard's (rule 4).
         let repeated = plan.replanned && plan.led_unwarmed;
-        let gap = (repeated || self.after_repeat) && self.unwarmed_gap(plan.target_ns, repeated);
+        if repeated || self.after_repeat {
+            self.unwarmed_gap(&mut plan.lead, plan.target_ns, repeated);
+        }
+        self.after_unwarmed = unwarmed || repeated;
+        plan.lead.unwarmed = unwarmed;
         self.last_target_ns = Some(plan.target_ns);
         if plan.lead.is_check()
             && let Some(check) = self.check.as_mut()
@@ -2844,9 +2848,6 @@ impl Pacer {
             self.grid.period_ns(),
         );
         self.counts.unwarmed_starts += u64::from(warmth == Warmth::Unwarmed);
-        self.after_unwarmed = unwarmed || repeated;
-        plan.lead.unwarmed = unwarmed;
-        plan.lead.unwarmed_gap = gap;
         let pending = Pending {
             target_ns: plan.target_ns,
             glass_ns: self.glass.glass_ns,
@@ -3064,34 +3065,37 @@ impl Pacer {
         }
     }
 
-    /// Whether the frame on `target_ns`, planned again for an unwarmed lead
-    /// (`repeated`) or right after one, follows a target left empty (F-841,
-    /// [`Lead::unwarmed_gap`]): one planned again always does; the frame
-    /// right after does when it leaves one empty too, whatever left it (the
-    /// repeat's longer lead or late call, in the window run's misses). Only
-    /// a repeat's next frame: a stream slower than the display whose frames
-    /// are unwarmed is read as a warm one is (rule 4), bar its repeats. A
-    /// frame planned again also drained the targets it left empty, as a
-    /// frame its acquire moved does (rule 7), of the queue behind a late
-    /// reading still to come of a frame planned before it, which then skips
-    /// only past the rest (it replaces a move's count, as a newer move
-    /// does). Before, such a reading's skip left one more target empty after
-    /// the repeat had drained the queue, and the frame after it, behind a
-    /// frame on time, could land shallow on the DELL, with only a skip's
-    /// guard run. Out of line: only a repeat and its next frame come here.
+    /// Marks `lead` ([`Lead::unwarmed_gap`]) when the frame on `target_ns`,
+    /// planned again for an unwarmed lead (`repeated`) or right after one,
+    /// follows a target left empty (F-841): one planned again always does; the
+    /// frame right after does when it leaves one empty too, whatever left it
+    /// (the repeat's longer lead or late call, in the window run's misses).
+    /// Only a repeat's next frame: a stream slower than the display whose
+    /// frames are unwarmed is read as a warm one is (rule 4), bar its repeats.
+    /// A frame planned again also drained the targets it left empty, as a frame
+    /// its acquire moved does (rule 7), of the queue behind a late reading
+    /// still to come of a frame planned before it, which then skips only past
+    /// the rest (it replaces a move's count, as a newer move does). Before,
+    /// such a reading's skip left one more target empty after the repeat had
+    /// drained the queue, and the frame after it, behind a frame on time, could
+    /// land shallow on the DELL, with only a skip's guard run. Out of line, and
+    /// the mark set here: only a repeat and its next frame come here, and a
+    /// steady start carries no value across.
     #[cold]
     #[inline(never)]
-    fn unwarmed_gap(&mut self, target_ns: u64, repeated: bool) -> bool {
+    fn unwarmed_gap(&mut self, lead: &mut Lead, target_ns: u64, repeated: bool) {
         self.after_repeat = repeated;
         let period = self.grid.period_ns();
-        let Some(last) = self.last_target_ns.filter(|_| period > 0) else {
-            return repeated;
+        let empty = match self.last_target_ns.filter(|_| period > 0) {
+            Some(last) => {
+                ((target_ns.saturating_sub(last) + period / 2) / period).saturating_sub(1)
+            }
+            None => 0,
         };
-        let empty = ((target_ns.saturating_sub(last) + period / 2) / period).saturating_sub(1);
         if repeated && empty > 0 {
             self.moved = Some((target_ns, empty));
         }
-        repeated || empty > 0
+        lead.unwarmed_gap = repeated || empty > 0;
     }
 
     /// `plan`, for the frame after an unwarmed one (F-841): led as
