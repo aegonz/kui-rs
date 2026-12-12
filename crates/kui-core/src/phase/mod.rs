@@ -2989,7 +2989,7 @@ impl Phases {
     #[inline]
     fn wants_frame_base(&self) -> bool {
         self.semantics_owed()
-            || self.popups_owed()
+            || self.popups_want_frame()
             || !self.deferred.is_empty()
             || self.marks.wait()
             || (0..LANES as u8).any(|lane| !self.tree.work.is_empty(lane))
@@ -3545,13 +3545,19 @@ impl Phases {
         ran |= placed;
         // The anchor pass: open pop-ups follow an anchor that a scroll in
         // this Props, or layout, moved, in this frame, before the loops'
-        // and wakes' checks.
-        if self.popups_open() {
-            ran |= self.follow_popups(full, delta);
-        }
-        // Pop-ups owed a dismissal are hidden in the frame that owes them.
-        if self.popups_owed() {
-            ran |= self.hide_owed(full, delta);
+        // and wakes' checks. Pop-ups owed a dismissal are hidden in the
+        // frame that owes them, and fading ones take this frame's opacity.
+        // One load of the table's gate byte in a frame with none.
+        if self.popup_gates() != 0 {
+            if self.popups_open() {
+                ran |= self.follow_popups(full, delta);
+            }
+            if self.popups_owed() {
+                ran |= self.hide_owed(full, delta);
+            }
+            if self.popups_closing() {
+                ran |= self.fade_popups(full, delta);
+            }
         }
         if self.tree.has_ambient() && self.tree.anim.table.needs_vis_sync(self.tree.offset_epoch) {
             ran |= self.sync_loop_visibility_after_props(delta);

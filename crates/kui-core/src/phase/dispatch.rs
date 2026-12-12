@@ -1633,13 +1633,20 @@ impl Phases {
         self.ask_cursor();
     }
 
-    /// The pop-ups' dismissals owed ([`Self::deliver_dismissals`]), and
-    /// the focus their handlers asked for. One count in a window with a
-    /// pop-up table, one pointer test in one without.
+    /// The pop-ups' dismissals owed ([`Self::deliver_dismissals`]) and
+    /// their exits to settle ([`Self::settle_exits`]), and the focus their
+    /// handlers asked for. Two bits of one byte in a window with a pop-up
+    /// table, one pointer test in one without.
     #[inline]
     fn dismiss_owed(&mut self, now: Instant) {
         if self.popups_owed() {
             self.deliver_dismissals(Stamp::at(now), now);
+            if self.input.asked.waits() {
+                self.take_asked(Stamp::at(now), now);
+            }
+        }
+        if self.popups_closing() {
+            self.settle_exits(Stamp::at(now), now);
             if self.input.asked.waits() {
                 self.take_asked(Stamp::at(now), now);
             }
@@ -1884,6 +1891,10 @@ impl Phases {
     /// test. Call it after the frame's present, or before the next dispatch
     /// when it had none; a second call with nothing new does nothing.
     pub fn rehover(&mut self, now: Instant) {
+        if self.popups_closing() {
+            // A fade a frame drew to its end unmounts before the hit test.
+            self.settle_exits(Stamp::at(now), now);
+        }
         if self.input.asked.waits() {
             // A lease's ask: before the next dispatch, and for a window
             // that builds no frame (occluded).
@@ -2112,9 +2123,9 @@ impl Phases {
     /// Ask for a closed pop-up's focus to go back to `to`
     /// ([`Self::restore_focus`]): the weakest ask, so one already waiting
     /// (the app's, a handler's, or an earlier close's in the same batch)
-    /// stands.
-    pub(super) const fn ask_restore(&mut self, to: NodeId) {
-        if self.input.asked.waits() {
+    /// stands, unless `over` (a waiting restore gone stale).
+    pub(super) const fn ask_restore(&mut self, to: NodeId, over: bool) {
+        if self.input.asked.waits() && !(over && matches!(self.input.asked, Asked::Restore(_))) {
             return;
         }
         self.input.asked = Asked::Restore(to);
@@ -2935,6 +2946,38 @@ impl Phases {
         }
     }
 
+    /// A pop-up root turning inert for its exit gives up the input it
+    /// holds, as its unmount would ([`Self::check_live`]): a press or a
+    /// capture in it is cancelled (its node hears `Cancel`), a wheel
+    /// sequence latched in it is dropped, and a focus in it with no ask
+    /// waiting is cleared, the weakest ask, so a handler's still wins (a
+    /// composition ends with the focus). A held key's up still reaches its
+    /// node, and a deadline armed in it still fires.
+    pub(super) fn retire_root(&mut self, root: NodeId, stamp: Stamp, now: Instant) {
+        let tree = &self.tree;
+        let inside = |node: NodeId| tree.logically_in(node, root);
+        if self.input.press.is_some_and(inside) {
+            self.cancel(stamp, now);
+        } else if self.input.captor.is_some_and(inside) {
+            self.end_capture(stamp, now);
+        }
+        let tree = &self.tree;
+        if let Latch::To(node) | Latch::Begun { node, .. } = self.input.latch
+            && tree.logically_in(node, root)
+        {
+            self.input.latch = Latch::Dropped;
+        }
+        if self
+            .input
+            .focus
+            .is_some_and(|node| self.tree.logically_in(node, root))
+            && !self.input.asked.waits()
+        {
+            self.input.asked = Asked::Clear;
+            self.input.armed = true;
+        }
+    }
+
     /// A press whose target unmounted is cancelled; a captor that
     /// unmounted holds the pointer no longer; a focus that unmounted falls
     /// to the deepest live `FOCUSABLE` node on its last path, or to none.
@@ -3530,6 +3573,19 @@ impl Phases {
             && self.below_modal(node, None)
         {
             if from.is_none_or(|from| self.tree.table.contains(from)) {
+                return;
+            }
+            to = None;
+        }
+        // A fading pop-up takes no focus (a restore, a lease's ask, Tab):
+        // one count when none fades. A focus leaving a fading or gone node
+        // for one goes to none instead.
+        if let Some(node) = to
+            && self.tree.in_inert_root(node)
+        {
+            if from
+                .is_none_or(|from| self.tree.table.contains(from) && !self.tree.in_inert_root(from))
+            {
                 return;
             }
             to = None;

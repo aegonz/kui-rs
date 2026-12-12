@@ -684,6 +684,11 @@ impl Kids<'_> {
         make: impl FnOnce() -> B,
     ) -> Result<Option<(NodeId, Kids<'_>)>, NodeError> {
         let (owner, host) = (self.building, self.parent);
+        // Content of a fading pop-up declares nothing: it is not rebuilt
+        // for its exit, and a write that rebuilds it opens no submenu.
+        if self.tree.in_inert_root(host) {
+            return Ok(None);
+        }
         let props = match self.tree.name_popup((owner, host), key, spec) {
             Naming::Closed => return Ok(None),
             Naming::Kept(root) => match self.rebind::<B, P>(root, props, &mut Named::Kept) {
@@ -700,6 +705,12 @@ impl Kids<'_> {
             }
             Naming::New => props,
         };
+        // A full table makes room by ending its oldest fade at once, so a
+        // quick reopen is never refused for fades.
+        if let Some(old) = self.tree.evictable_popup() {
+            self.tree.forget_popup(old);
+            self.unmount_quiet(old);
+        }
         let bound = Bound {
             body: make(),
             props,
