@@ -30,7 +30,10 @@
 //! starts and another's settles, a hover's cross-fade adding or dropping a
 //! label run and a press moving a key's runs to its press row, either of
 //! which makes the store re-layer the window; drawn with `render`, each
-//! frame in its damaged rects); then the two floors (F-320): an empty
+//! frame in its damaged rects), and the 1,000-key hover's frame drawn whole
+//! after three drawn in their damaged rects
+//! (`render/key_hover_whole_after_rects_1k`, F-771: the first frame drawn
+//! whole after frames drawn in rects); then the two floors (F-320): an empty
 //! scene drawn whole, a frame's fixed cost, and the composite alone onto
 //! a drawable, nothing drawn into the target. Both are mostly wgpu's, so
 //! a wgpu or vendored-patch bump shows its cost on their rows. Then the
@@ -69,6 +72,10 @@ const WARMUP: u64 = 60;
 const FRAMES: u64 = 240;
 /// Measured ticks of [`FX_BURST_64`].
 const FX_FRAMES: u64 = 60;
+/// Unmeasured frames before each measured one of a workload drawn
+/// [`Drawn::WholeAfterRects`]: one that redraws whole, then three in their
+/// damaged rects.
+const LEAD: u64 = 4;
 
 /// The workloads: a name, its scene, the phase each frame runs, and how
 /// its frames are drawn (`render_full`, or `render`).
@@ -216,6 +223,12 @@ const RUNS: &[(&str, MakeGrid, Phase, Drawn)] = &[
         || Box::new(KeyScene::new(KeyStep::Press, 10_000)),
         Phase::Tick,
         Drawn::InRects,
+    ),
+    (
+        "render/key_hover_whole_after_rects_1k",
+        || Box::new(KeyScene::new(KeyStep::Hover, 1_000)),
+        Phase::Tick,
+        Drawn::WholeAfterRects,
     ),
     (
         "render/empty_full",
@@ -413,12 +426,30 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
     let shared = DeviceShared::new(&DeviceOptions::from_env())
         .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
     let mut run = SceneRun::with_grid(&shared, grid(), 0);
-    run.set_damaged(drawn != Drawn::Whole);
+    let lead = if drawn == Drawn::WholeAfterRects {
+        LEAD
+    } else {
+        0
+    };
+    run.set_damaged(!matches!(drawn, Drawn::Whole | Drawn::WholeAfterRects));
+    // A workload drawn whole after frames drawn in rects draws those first,
+    // unmeasured, each once the last has completed.
+    let lead_frames = |run: &mut SceneRun| {
+        if lead > 0 {
+            run.set_damaged(true);
+            for _ in 0..lead {
+                run.frame(phase);
+                run.wait();
+            }
+            run.set_damaged(false);
+        }
+    };
     // A planted regression reads the warm-up's frames (`ab-plant` only;
     // otherwise these calls are empty).
     let mut warmup = plant::Warmup::default();
     for _ in 0..WARMUP {
         run.wait();
+        lead_frames(&mut run);
         let mark = warmup.start();
         run.frame(phase);
         warmup.add(mark);
@@ -436,6 +467,7 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
         if frame > 0 {
             run.wait();
         }
+        lead_frames(&mut run);
         let before = Mark::start();
         run.frame(phase);
         plant.frame();
@@ -460,6 +492,12 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
             run.identical_frames() - identical,
             FRAMES,
             "{name}: every measured frame is IdenticalComposite"
+        );
+    } else if drawn == Drawn::WholeAfterRects {
+        assert_eq!(
+            run.partial_frames() - partial,
+            FRAMES * (lead - 1),
+            "{name}: all but the first of each measured frame's lead are drawn in their damaged rects"
         );
     }
     tally.into_run(name.to_owned(), TOOL.is_advisory(name))
@@ -732,6 +770,7 @@ mod tests {
         "render/key_hover_10k",
         "render/key_press_1k",
         "render/key_press_10k",
+        "render/key_hover_whole_after_rects_1k",
         "render/empty_full",
         "render/rows_1k_scroll_1",
         "render/rows_1k_scroll_subpx",

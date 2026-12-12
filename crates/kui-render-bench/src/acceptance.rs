@@ -382,6 +382,12 @@ pub enum Drawn {
     /// workload that measures a sub-pixel no-op checks, after its measured
     /// frames, that it still does ([`SceneRun::identical_frames`]).
     Identical,
+    /// With `render_full`, each measured frame after unmeasured frames drawn
+    /// with `render`: the first redraws whole (the measured frame before it
+    /// kept no picture), the others in their damaged rects, which they
+    /// check after the measured frames. The measured frame is the first
+    /// drawn whole after frames drawn in rects (F-771's deferred build).
+    WholeAfterRects,
 }
 
 /// One window drawing one grid scene.
