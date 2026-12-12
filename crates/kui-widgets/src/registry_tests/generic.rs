@@ -12,8 +12,8 @@ use kui_records::FrameDelta;
 
 use crate::catalog::{Shape, room};
 use crate::feel::{
-    Curve, Feel, Fill, Finish, Layer, Layout, Part, PopupMetrics, Recipe, Shade, StateLook, Sweep,
-    Transition,
+    Curve, Feel, Fill, Finish, Layer, Layout, Part, PopupMetrics, PopupMotion, Recipe, Shade,
+    StateLook,
 };
 use crate::look::{Theme, WidgetProps};
 use crate::panels;
@@ -167,10 +167,18 @@ fn shipped_themes_cover_catalog0() {
 }
 
 /// A feel's pop-up metrics are the ones it was given, its margin too;
-/// `fits` refuses a dim outside 0 to 1, a negative or infinite margin, an
-/// unbounded motion and an ink sweep.
+/// `fits` takes a motion at its bounds (the longest, the least scale, the
+/// longest slide) and refuses a dim outside 0 to 1, a negative or infinite
+/// margin, a motion over its bound or with a non-finite curve, and a scale
+/// or a slide past its bounds or not finite, on an enter or an exit. The
+/// bounds are the design's figures.
 #[test]
 fn popup_metrics_are_checked() {
+    const {
+        assert!(PopupMotion::MAX_MS == 250);
+        assert!(PopupMotion::MIN_SCALE.to_bits() == 0.97_f32.to_bits());
+        assert!(PopupMotion::MAX_SLIDE.to_bits() == 4.0_f32.to_bits());
+    };
     let given = probe::POPUP_METRICS;
     assert_eq!(probe::FEEL.popup_metrics(), given, "as given");
     assert!(
@@ -183,11 +191,83 @@ fn popup_metrics_are_checked() {
     });
     assert!(tight.fits(), "a zero margin fits");
     assert_eq!(tight.popup_metrics().margin, 0.0, "and is kept");
-    let ink = Transition {
-        sweep: Sweep::Ink,
+    let edge = PopupMotion {
+        ms: PopupMotion::MAX_MS,
+        scale: PopupMotion::MIN_SCALE,
+        slide: PopupMotion::MAX_SLIDE,
+        fade: true,
         ..given.enter
     };
-    for bad in [
+    let at_bounds = probe::FEEL.derive("at bounds").popup(PopupMetrics {
+        enter: edge,
+        exit: edge,
+        ..given
+    });
+    assert!(at_bounds.fits(), "a motion at its bounds fits");
+    let still = PopupMotion {
+        scale: 1.0,
+        slide: 0.0,
+        ..edge
+    };
+    let past = |motion: PopupMotion| {
+        [
+            PopupMetrics {
+                enter: motion,
+                ..given
+            },
+            PopupMetrics {
+                exit: motion,
+                ..given
+            },
+        ]
+    };
+    let motions = [
+        PopupMotion {
+            scale: PopupMotion::MIN_SCALE - 0.001,
+            ..still
+        },
+        PopupMotion {
+            scale: 1.001,
+            ..still
+        },
+        PopupMotion {
+            scale: f32::NAN,
+            ..still
+        },
+        PopupMotion {
+            scale: f32::INFINITY,
+            ..still
+        },
+        PopupMotion {
+            scale: f32::NEG_INFINITY,
+            ..still
+        },
+        PopupMotion {
+            slide: PopupMotion::MAX_SLIDE + 0.001,
+            ..still
+        },
+        PopupMotion {
+            slide: -0.001,
+            ..still
+        },
+        PopupMotion {
+            slide: f32::INFINITY,
+            ..still
+        },
+        PopupMotion {
+            slide: f32::NAN,
+            ..still
+        },
+        PopupMotion {
+            ms: PopupMotion::MAX_MS + 1,
+            ..still
+        },
+        PopupMotion {
+            curve: Curve::Bezier([0.0, f32::NAN, 1.0, 1.0]),
+            ..still
+        },
+    ];
+    for bad in motions.into_iter().flat_map(past).chain([
         PopupMetrics { dim: 1.5, ..given },
         PopupMetrics { dim: -0.1, ..given },
         PopupMetrics {
@@ -202,26 +282,7 @@ fn popup_metrics_are_checked() {
             margin: f32::INFINITY,
             ..given
         },
-        PopupMetrics {
-            enter: Transition {
-                ms: crate::feel::MOTION_MS + 1,
-                ..given.enter
-            },
-            ..given
-        },
-        PopupMetrics {
-            exit: Transition {
-                curve: Curve::Bezier([0.0, f32::NAN, 1.0, 1.0]),
-                ..given.exit
-            },
-            ..given
-        },
-        PopupMetrics {
-            enter: ink,
-            ..given
-        },
-        PopupMetrics { exit: ink, ..given },
-    ] {
+    ]) {
         assert!(
             !probe::FEEL.derive("bad").popup(bad).fits(),
             "{bad:?} is refused"
@@ -345,12 +406,14 @@ fn popup_metrics_follow_feel() {
     static FROM: Feel = probe::FEEL.derive("popup from");
     static SAME: Feel = probe::FEEL.derive("popup same");
     static TO: Feel = probe::FEEL.derive("popup to").popup(PopupMetrics {
-        enter: Transition {
+        enter: PopupMotion {
             ms: 200,
             curve: Curve::Ease,
-            sweep: Sweep::Flip,
+            scale: 1.0,
+            slide: 2.0,
+            fade: true,
         },
-        exit: Transition::INSTANT,
+        exit: PopupMotion::NONE,
         margin: 40.0,
         dim: 0.6,
     });

@@ -638,21 +638,16 @@ pub struct ScrollMetrics {
 /// Pop-ups are menus, pop-up lists, popovers, tooltips, sheets and toasts.
 /// The pop-up layer reads these metrics ([`crate::Look::popup_metrics`]);
 /// the body's look is the [`Part::POPOVER`] row, and these are not
-/// per-state recipe motions.
-///
-/// The layer reads a transition's sweep this way: [`Sweep::Flip`], no
-/// motion; [`Sweep::Scale`], the body scales up to its size from the
-/// layer's own start (a slide of a few points from the anchor's side is
-/// the layer's choice, not the theme's); [`Sweep::Fade`], the whole body
-/// fades (the layer mask is not read). [`Sweep::Ink`] means nothing for
-/// a pop-up, so [`Feel::fits`] refuses it.
+/// per-state recipe motions: a pop-up's enter and exit are
+/// [`PopupMotion`]s.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PopupMetrics {
     /// How a pop-up comes in. A menu, list or tooltip is opaque in its
-    /// first frame, so its enter is at most a small scale.
-    pub enter: Transition,
+    /// first frame: the layer drops this motion's fade for them, so theirs
+    /// is at most a small scale and slide.
+    pub enter: PopupMotion,
     /// How a pop-up goes out once dismissed.
-    pub exit: Transition,
+    pub exit: PopupMotion,
     /// The least distance from a pop-up's body to the window's edge, in
     /// points: the theme's own figure. A deep shadow's faint tail may be
     /// cut at the window's edge, as any pop-up drawn inside a window has
@@ -668,11 +663,69 @@ impl PopupMetrics {
     /// No motion, no margin and no dim: a feel's pop-up metrics until
     /// [`Feel::popup`] gives it others.
     pub const NONE: Self = Self {
-        enter: Transition::INSTANT,
-        exit: Transition::INSTANT,
+        enter: PopupMotion::NONE,
+        exit: PopupMotion::NONE,
         margin: 0.0,
         dim: 0.0,
     };
+}
+
+/// One pop-up motion, its enter or its exit: a small scale, a short slide
+/// and a fade, eased together.
+///
+/// An enter runs from these values to the pop-up at rest; an exit, from
+/// rest to them. The scale and the slide ride the pop-up's motion row, an
+/// affine as a press's is, so the body's records never change and its hits
+/// keep its resting place: while it moves, the drawn body is off its hit
+/// rect by at most the slide plus `1 - scale` of its length (3 % at the
+/// least scale). [`Feel::fits`] keeps a motion within [`Self::MAX_MS`],
+/// [`Self::MIN_SCALE`] and [`Self::MAX_SLIDE`].
+///
+/// The layer drops what a pop-up's kind and the motion mode leave out: an
+/// enter's fade for a menu, list or tooltip, the scale and the slide in
+/// Calm, all of it in Off. A motion of 0 ms, or one that changes nothing once that is
+/// dropped, runs no track: the pop-up shows, or goes, in its frame, and a
+/// modal's dim with it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopupMotion {
+    /// How long it takes, in milliseconds: at most [`Self::MAX_MS`].
+    pub ms: u16,
+    /// Its easing.
+    pub curve: Curve,
+    /// The body's scale at the motion's far end: [`Self::MIN_SCALE`] to 1
+    /// (none). It scales about the side the pop-up opens from; one with no
+    /// side (placed over its anchor, or centred) scales about its centre.
+    pub scale: f32,
+    /// How far the body sits from its resting place at the motion's far
+    /// end, in points, toward the side it opens from (its anchor's, or the
+    /// window's edge it hangs from): 0 (none) to [`Self::MAX_SLIDE`]. A
+    /// pop-up with no side does not slide.
+    pub slide: f32,
+    /// Whether its opacity eases too: from 0 on an enter, to 0 on an exit.
+    /// An exit without a fade leaves at its end, as it is.
+    pub fade: bool,
+}
+
+impl PopupMotion {
+    /// No motion: the pop-up shows, or goes, in its frame.
+    pub const NONE: Self = Self {
+        ms: 0,
+        curve: Curve::Linear,
+        scale: 1.0,
+        slide: 0.0,
+        fade: false,
+    };
+
+    /// The longest a pop-up motion may take, in milliseconds: short, since
+    /// its hits keep the resting place while it moves and a dismissed
+    /// pop-up stays mounted, taking nothing, through its exit.
+    pub const MAX_MS: u16 = 250;
+
+    /// The smallest scale a pop-up motion may reach.
+    pub const MIN_SCALE: f32 = 0.97;
+
+    /// The longest slide a pop-up motion may have, in points.
+    pub const MAX_SLIDE: f32 = 4.0;
 }
 
 /// What a press does to the chassis, through its row's affine: never a
@@ -1501,7 +1554,7 @@ impl Feel {
     }
 
     /// This feel with `metrics` for its pop-ups. [`Self::fits`] checks
-    /// them: bounded motion with no [`Sweep::Ink`], a finite margin of at
+    /// them: motion within [`PopupMotion`]'s bounds, a finite margin of at
     /// least 0 and a dim from 0 to 1.
     #[must_use]
     pub const fn popup(mut self, metrics: PopupMetrics) -> Self {
@@ -1658,8 +1711,9 @@ impl Feel {
     /// [`Part::READOUT`]) has a [`State::Refused`] look distinct from every
     /// other state in drawn layers or border in every finish, every
     /// transition stays within [`MOTION_MS`], press parameters are finite
-    /// and positive, every cue effect stays within the `WFX1` budgets, and
-    /// scrollbar metrics are finite and positive. Its catalog looks' rows
+    /// and positive, every cue effect stays within the `WFX1` budgets,
+    /// scrollbar metrics are finite and positive, and the pop-up metrics
+    /// keep [`Self::popup`]'s rules. Its catalog looks' rows
     /// are checked against their catalogs' specs the same way. Every
     /// required catalog-0 part has a row of the feel's own. A feel that does
     /// not fit is refused: a `const` / `static` feel asserted with `fits()`
@@ -1804,18 +1858,34 @@ const fn transition_fits(tr: Transition) -> bool {
         if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()))
 }
 
-/// Whether `popup` keeps the pop-up rules: bounded enter and exit with no
-/// ink sweep, a finite margin of at least 0 and a dim from 0 to 1.
+/// Whether `popup` keeps the pop-up rules: an enter and an exit that fit
+/// ([`popup_motion_fits`]), a finite margin of at least 0 and a dim from 0
+/// to 1.
 const fn popup_fits(popup: &PopupMetrics) -> bool {
-    transition_fits(popup.enter)
-        && transition_fits(popup.exit)
-        && !matches!(popup.enter.sweep, Sweep::Ink)
-        && !matches!(popup.exit.sweep, Sweep::Ink)
+    popup_motion_fits(popup.enter)
+        && popup_motion_fits(popup.exit)
         && popup.margin.is_finite()
         && popup.margin >= 0.0
         && popup.dim.is_finite()
         && popup.dim >= 0.0
         && popup.dim <= 1.0
+}
+
+/// Whether `motion` stays within [`PopupMotion::MAX_MS`] with finite
+/// Bézier coordinates, a scale from [`PopupMotion::MIN_SCALE`] to 1 and a
+/// slide from 0 to [`PopupMotion::MAX_SLIDE`] (the ranges leave out every
+/// non-finite value).
+const fn popup_motion_fits(motion: PopupMotion) -> bool {
+    motion.ms <= PopupMotion::MAX_MS
+        && transition_fits(Transition {
+            ms: motion.ms,
+            curve: motion.curve,
+            sweep: Sweep::Flip,
+        })
+        && motion.scale >= PopupMotion::MIN_SCALE
+        && motion.scale <= 1.0
+        && motion.slide >= 0.0
+        && motion.slide <= PopupMotion::MAX_SLIDE
 }
 
 /// How far the outer shadows of the pop-up bodies' rows in `recipes`

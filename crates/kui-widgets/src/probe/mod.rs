@@ -8,9 +8,7 @@ mod widgets;
 
 pub use scheme::{PALETTE, SCHEME};
 
-use crate::feel::{
-    Curve, Feel, Kernel, Part, PartRow, PopupMetrics, ScrollMetrics, Sweep, Transition,
-};
+use crate::feel::{Curve, Feel, Kernel, Part, PartRow, PopupMetrics, PopupMotion, ScrollMetrics};
 use crate::look::Theme;
 use crate::probe::kernel::{
     PROBE_BAY, PROBE_DECK, PROBE_FIELD_RING, PROBE_FLOAT, PROBE_KEY, PROBE_PRIMARY, PROBE_RAISED,
@@ -29,18 +27,22 @@ pub const SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
     min_thumb: 24.0,
 };
 
-/// Neutral probe pop-up metrics: a 100 ms linear scale in, a 60 ms fade
-/// out, a 6 pt margin and a 25 % dim.
+/// Neutral probe pop-up metrics: a 100 ms linear scale in from 97 %, a
+/// 60 ms fade out, a 6 pt margin and a 25 % dim.
 pub const POPUP_METRICS: PopupMetrics = PopupMetrics {
-    enter: Transition {
+    enter: PopupMotion {
         ms: 100,
         curve: Curve::Linear,
-        sweep: Sweep::Scale,
+        scale: 0.97,
+        slide: 0.0,
+        fade: false,
     },
-    exit: Transition {
+    exit: PopupMotion {
         ms: 60,
         curve: Curve::Linear,
-        sweep: Sweep::Fade(u8::MAX),
+        scale: 1.0,
+        slide: 0.0,
+        fade: true,
     },
     margin: 6.0,
     dim: 0.25,

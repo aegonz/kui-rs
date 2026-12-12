@@ -16,7 +16,7 @@ mod widgets;
 pub use panels::PANELS;
 pub use scheme::{DARK_TITANIUM, PERSIMMON, accent_row};
 
-use kui_widgets::feel::{Curve, Kernel, PartRow, PopupMetrics, ScrollMetrics, Sweep, Transition};
+use kui_widgets::feel::{Curve, Kernel, PartRow, PopupMetrics, PopupMotion, ScrollMetrics};
 use kui_widgets::{Feel, Part, Theme};
 
 use crate::kernel::{
@@ -46,19 +46,23 @@ pub const RUBBER_SCROLL_METRICS: ScrollMetrics = ScrollMetrics {
     min_thumb: 24.0,
 };
 
-/// Soft Rubber's pop-up metrics: a 120 ms ease-out scale in, an 80 ms fade
-/// out, 8 pt from the window's edge at least, and a 35 % dim behind a
+/// Soft Rubber's pop-up metrics: a 120 ms ease-out scale in from 97 %, an
+/// 80 ms fade out, 8 pt from the window's edge at least, and a 35 % dim behind a
 /// modal.
 pub const RUBBER_POPUP_METRICS: PopupMetrics = PopupMetrics {
-    enter: Transition {
+    enter: PopupMotion {
         ms: 120,
         curve: Curve::EaseOut,
-        sweep: Sweep::Scale,
+        scale: 0.97,
+        slide: 0.0,
+        fade: false,
     },
-    exit: Transition {
+    exit: PopupMotion {
         ms: 80,
         curve: Curve::Ease,
-        sweep: Sweep::Fade(u8::MAX),
+        scale: 1.0,
+        slide: 0.0,
+        fade: true,
     },
     margin: 8.0,
     dim: 0.35,
