@@ -746,6 +746,18 @@ impl DrawnWeight {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Scalers set up on this thread ([`scaler_for`]; tests).
+    static SCALERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Scalers set up on this thread so far ([`scaler_for`]; tests).
+#[cfg(test)]
+pub(crate) fn scalers_built() -> u64 {
+    SCALERS.with(std::cell::Cell::get)
+}
+
 /// The scaler `key` rasters with: its size, its hinting and, for a
 /// variable face, its weight, as cosmic-text sets them. A face with no
 /// weight axis is given no coordinates, where cosmic-text leaves those
@@ -759,6 +771,8 @@ fn scaler_for<'a>(
     font: &'a RasterFont,
     key: &CacheKey,
 ) -> Scaler<'a> {
+    #[cfg(test)]
+    SCALERS.with(|built| built.set(built.get() + 1));
     let face = font.as_swash();
     let weight_axis = face
         .variations()
@@ -1229,29 +1243,54 @@ impl GlyphRasterizer {
         (span[0] <= span[1]).then(|| [span[0] + offset.x, span[1] + offset.x])
     }
 
-    /// Scale the outline of the glyph `key` names, unhinted, into the
+    /// Scale the outline of each glyph `keys` name, unhinted, into the
     /// outline [`Self::band_extent`] and [`Self::ink_box`] scale into, and
-    /// keep nothing: its buffers grow to it now, not at a later measure.
-    /// Its subpixel bin and slant do not change how many points and verbs
-    /// it has, nor, unhinted, does its size for a TrueType outline. A CFF
-    /// outline drops a line whose ends round to one 1/64 px point, so it
-    /// can have fewer at a smaller size: scale it at a size no later
-    /// measure exceeds. A hinted measure ([`Self::ink_box`] below 1.5x, up
-    /// to 24 px) can differ by a point or two where the face's hinting
-    /// flips a point on or off the curve. Returns whether it scaled one:
-    /// not for a face with colour glyphs, whose glyphs
-    /// [`Self::band_extent`] never scales, nor for a face with no outline
-    /// tables or a glyph it does not hold.
+    /// keep nothing: its buffers grow to the largest now, not at a later
+    /// measure. A glyph's subpixel bin and slant do not change how many
+    /// points and verbs its outline has, nor, unhinted, does its size for
+    /// a TrueType outline. A CFF outline drops a line whose ends round to
+    /// one 1/64 px point, so it can have fewer at a smaller size: scale it
+    /// at a size no later measure exceeds. A hinted measure
+    /// ([`Self::ink_box`] below 1.5x, up to 24 px) can differ by a point
+    /// or two where the face's hinting flips a point on or off the curve.
+    /// Returns how many it scaled: none for a face with colour glyphs,
+    /// whose glyphs [`Self::band_extent`] never scales, or with no outline
+    /// tables, and not a glyph the face does not hold.
     ///
-    /// `font` must be the face `key` names.
-    pub(crate) fn warm_outline(&mut self, font: &RasterFont, key: GlyphKey) -> bool {
-        let mut key = key.cache_key(font.0.id());
+    /// The keys share one scaler, set up from the first: the face's cache
+    /// entry, its table parses and its variation coordinates once, not
+    /// once a glyph. Each outline is the one a scaler of its own scales,
+    /// to the bit: scaling one keeps nothing in the scaler. So the keys
+    /// must name one face, size and weight (a numeric table's characters
+    /// at one size); their glyphs and subpixel bins may differ.
+    ///
+    /// `font` must be the face the keys name.
+    pub(crate) fn warm_outlines(
+        &mut self,
+        font: &RasterFont,
+        keys: impl IntoIterator<Item = GlyphKey>,
+    ) -> u32 {
+        let mut keys = keys.into_iter();
+        let Some(first) = keys.next() else {
+            return 0;
+        };
+        let mut key = first.cache_key(font.0.id());
         key.flags.insert(CacheKeyFlags::DISABLE_HINTING);
         let mut scaler = scaler_for(&mut self.context, font, &key);
-        !scaler.has_color_outlines()
-            && !scaler.has_color_bitmaps()
-            && scaler.has_outlines()
-            && scaler.scale_outline_into(key.glyph_id, &mut self.outline)
+        if scaler.has_color_outlines() || scaler.has_color_bitmaps() || !scaler.has_outlines() {
+            return 0;
+        }
+        let mut scaled = u32::from(scaler.scale_outline_into(key.glyph_id, &mut self.outline));
+        for next in keys {
+            debug_assert!(
+                next.face_index() == first.face_index()
+                    && next.font_size().to_bits() == first.font_size().to_bits()
+                    && next.weight() == first.weight(),
+                "the keys share one scaler: {next:?} against {first:?}"
+            );
+            scaled += u32::from(scaler.scale_outline_into(next.glyph_id(), &mut self.outline));
+        }
+        scaled
     }
 
     /// Rasterize the glyph `key` names from `font` into `out`, as
@@ -1656,6 +1695,112 @@ mod tests {
             2,
             "lines closer than their text"
         );
+    }
+
+    /// Every bit of `outline`: its layers, points and verbs.
+    fn outline_bytes(outline: &Outline) -> Vec<u8> {
+        let mut bytes = vec![u8::from(outline.is_color())];
+        for count in [outline.len(), outline.points().len(), outline.verbs().len()] {
+            bytes.extend(u32::try_from(count).expect("small").to_le_bytes());
+        }
+        for point in outline.points() {
+            bytes.extend(point.x.to_bits().to_le_bytes());
+            bytes.extend(point.y.to_bits().to_le_bytes());
+        }
+        bytes.extend(outline.verbs().iter().map(|verb| *verb as u8));
+        bytes
+    }
+
+    /// The outline `key` names, scaled unhinted through a scaler of its
+    /// own, as the outline warm-up scaled each glyph before its glyphs
+    /// shared one: `None` where that scaled none.
+    fn scaled_alone(
+        rasterizer: &mut GlyphRasterizer,
+        font: &RasterFont,
+        key: GlyphKey,
+    ) -> Option<Vec<u8>> {
+        let mut key = key.cache_key(font.0.id());
+        key.flags.insert(CacheKeyFlags::DISABLE_HINTING);
+        let mut scaler = scaler_for(&mut rasterizer.context, font, &key);
+        (!scaler.has_color_outlines()
+            && !scaler.has_color_bitmaps()
+            && scaler.has_outlines()
+            && scaler.scale_outline_into(key.glyph_id, &mut rasterizer.outline))
+        .then(|| outline_bytes(&rasterizer.outline))
+    }
+
+    /// A numeric table's 19 characters, scaled through one scaler as its
+    /// landing's outline warm-up scales them (IBM Plex Sans, at the
+    /// warm-up's 1024 px), are each the outline a scaler of its own
+    /// scales, to the bit, the last of any number scaled before it; and
+    /// one scaler is set up for all of them, not one a character.
+    /// Control: the 19 outlines differ from one another, and a character
+    /// at another size differs, so the comparison sees a glyph or a size
+    /// changed.
+    #[test]
+    fn a_numeric_table_s_characters_share_one_scaler_to_the_bit() {
+        const SIZE: f32 = 1024.0;
+        let library = bundled()
+            .font_data(PLEX)
+            .font_data(TUFFY)
+            .default_family("IBM Plex Sans")
+            .build();
+        let mut engine = TextEngine::new(&library);
+        let style = TextStyle::default()
+            .font_family("IBM Plex Sans")
+            .font_size(13.0)
+            .numeric()
+            .max_lines(1);
+        engine.prewarm(&[crate::FontSpec::of(&style)]);
+        let id = engine.style(&style);
+        // The load-proof wait (F-419, F-510): no wall-clock bound.
+        let table = crate::numeric::table::wait_for_worker(
+            &library,
+            || {
+                engine.drain_numeric();
+                engine.numeric(id).copied()
+            },
+            "no numeric table landed",
+        );
+        let mut placed = [crate::GlyphPlace::default()];
+        let mut key_at = |byte: u8, size: f32| {
+            table.place(&[byte], size, &mut placed)?;
+            Some(table.locate(&placed[0], size, 1.0, 0.0).0)
+        };
+        let keys: Vec<GlyphKey> = crate::numeric::ALPHABET
+            .into_iter()
+            .filter_map(|byte| key_at(byte, SIZE))
+            .collect();
+        assert_eq!(keys.len(), 19, "anchor: the table accepts all 19");
+        let mut faces = library.raster_faces();
+        let font = faces.font(keys[0]).expect("the face opens");
+        let mut alone = GlyphRasterizer::new();
+        let outlines: Vec<Vec<u8>> = (keys.iter())
+            .map(|&key| scaled_alone(&mut alone, font, key).expect("each has an outline"))
+            .collect();
+
+        let mut shared = GlyphRasterizer::new();
+        for (at, key) in keys.iter().enumerate() {
+            let before = scalers_built();
+            let scaled = shared.warm_outlines(font, keys[..=at].iter().copied());
+            assert_eq!(
+                (scaled, scalers_built() - before),
+                (u32::try_from(at + 1).expect("small"), 1),
+                "each scaled, through one scaler"
+            );
+            assert!(
+                outline_bytes(&shared.outline) == outlines[at],
+                "{:?} (glyph {}), after {at} others through the same scaler",
+                char::from(crate::numeric::ALPHABET[at]),
+                key.glyph_id()
+            );
+        }
+
+        let distinct: std::collections::HashSet<&Vec<u8>> = outlines.iter().collect();
+        assert_eq!(distinct.len(), 19, "control: no two outlines alike");
+        let eight = key_at(b'8', SIZE / 2.0).expect("an 8");
+        let half = scaled_alone(&mut alone, font, eight).expect("an outline");
+        assert!(half != outlines[8], "control: another size differs");
     }
 }
 

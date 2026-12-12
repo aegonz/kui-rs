@@ -1388,6 +1388,30 @@ mod engine_tests {
         assert_eq!(engine.outlines_warmed(), PLEX_OUTLINES);
     }
 
+    /// A table's outline warm-up sets up one scaler for all of its
+    /// characters, not one a character.
+    #[test]
+    fn a_table_s_outline_warm_up_sets_up_one_scaler() {
+        let library = library();
+        let mut engine = TextEngine::new(&library);
+        let under = plex(13.0).numeric().max_lines(1).underline();
+        engine.prewarm(&[crate::FontSpec::of(&under)]);
+        let id = engine.style(&under);
+        land(&library, &mut engine, &[id]);
+        assert_eq!(engine.outlines_warmed(), PLEX_OUTLINES, "anchor: landed");
+        engine.unscale_numeric_outlines(id, false);
+        let before = crate::raster::scalers_built();
+        engine.warm_numeric_outlines_now();
+        assert_eq!(
+            (
+                engine.outlines_warmed(),
+                crate::raster::scalers_built() - before
+            ),
+            (2 * PLEX_OUTLINES, 1),
+            "each character again, through one scaler"
+        );
+    }
+
     /// What the outline warm-up of a table costs at the frame start it
     /// lands on (IBM Plex Sans, 19 outlines): on a rasterizer that has
     /// scaled nothing yet, so its outline buffers grow and its face is
