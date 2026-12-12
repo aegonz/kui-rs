@@ -1,13 +1,14 @@
 //! The save thread itself, in real time: when it saves, and its flush.
 
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::mpsc;
+use std::path::Path;
+use std::sync::{Arc, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{Prefs, TempDir, envelope_of, eventually, open, prefs, save, saved_size};
 use crate::fs::Op;
-use crate::saver::Outcome;
+use crate::saver::{Closed, Due, Job, Mode, Outcome, Tick, enlist};
 use crate::shim::{Call, Recorder};
 use crate::{Flushed, SaveError, Store, StoreOptions};
 
@@ -214,4 +215,78 @@ fn only_the_first_change_of_a_burst_wakes_the_thread() {
     assert_eq!(store.wakes(), 1);
     store.set(prefs("dim", 4));
     assert_eq!(store.wakes(), 2, "the first change after a save");
+}
+
+/// A store for the list's test: never due, nothing to save.
+struct Idle;
+
+impl Job for Idle {
+    fn due(&self, _: Tick, _: Mode) -> Due {
+        Due::Idle
+    }
+    fn save(&self) -> Outcome {
+        Outcome::Clean
+    }
+    fn unsaved(&self) -> Option<SaveError> {
+        None
+    }
+    fn dir(&self) -> &Path {
+        Path::new("")
+    }
+    fn file(&self) -> &Path {
+        Path::new("")
+    }
+    fn wants_flush(&self) -> bool {
+        false
+    }
+    fn carry_soon(&self) {}
+    fn backoff(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn try_close(&self, _: bool) -> Closed {
+        Closed::Yes
+    }
+}
+
+fn idle() -> Arc<dyn Job> {
+    Arc::new(Idle)
+}
+
+/// Whether `entry` is `job`'s.
+fn names(entry: &Weak<dyn Job>, job: &Arc<dyn Job>) -> bool {
+    std::ptr::addr_eq(entry.as_ptr(), Arc::as_ptr(job))
+}
+
+/// The save thread's list with no pass running (the thread parks while
+/// every store is clean): a store opened and closed again and again leaves
+/// one entry, not one per open, so the list neither grows nor reallocates;
+/// stores closed together all leave at the next open; the live stores stay
+/// listed, in their order.
+#[test]
+fn a_closed_stores_entry_leaves_the_list_at_the_next_open() {
+    let mut jobs: Vec<Weak<dyn Job>> = Vec::new();
+    let kept = idle();
+    enlist(&mut jobs, Arc::downgrade(&kept));
+    let mut reopened = idle();
+    enlist(&mut jobs, Arc::downgrade(&reopened));
+    let capacity = jobs.capacity();
+    for _ in 0..1_000 {
+        drop(reopened);
+        reopened = idle();
+        enlist(&mut jobs, Arc::downgrade(&reopened));
+        assert_eq!(jobs.len(), 2, "a closed store's entry stayed listed");
+    }
+    assert_eq!(jobs.capacity(), capacity, "the list grew with the opens");
+    assert!(names(&jobs[0], &kept) && names(&jobs[1], &reopened));
+
+    let together: Vec<Arc<dyn Job>> = (0..8).map(|_| idle()).collect();
+    for job in &together {
+        enlist(&mut jobs, Arc::downgrade(job));
+    }
+    assert_eq!(jobs.len(), 10);
+    drop(together);
+    let last = idle();
+    enlist(&mut jobs, Arc::downgrade(&last));
+    assert_eq!(jobs.len(), 3, "stores closed together stayed listed");
+    assert!(names(&jobs[0], &kept) && names(&jobs[1], &reopened) && names(&jobs[2], &last));
 }
