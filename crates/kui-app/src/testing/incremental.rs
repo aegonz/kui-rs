@@ -267,6 +267,9 @@ const UNKNOWN: Key = Key::MAX;
 const RETIRED: usize = 512;
 /// The frames a fresh window may take past its first to settle.
 const SETTLE: usize = 3;
+/// The states a window holds besides the panes' own: the world and its
+/// extra state.
+const BASE_STATES: usize = 2;
 const FREED_ROWS: usize = 4096;
 
 /// The world's off-thread cells, locals and phase locals.
@@ -588,6 +591,8 @@ impl fmt::Debug for ModelText {
         f.write_str("ModelText")
     }
 }
+
+pub mod portals;
 
 /// The layout both sides follow: the live leaf in its Measure and Place,
 /// the model from scratch. A root lays out as a flex row; any other leaf
@@ -1378,6 +1383,22 @@ pub enum Op {
         /// The first grey.
         seed: u8,
     },
+    /// Edit owner `owner`'s pop-up list ([`portals`]): its Build names the
+    /// list again.
+    Portal {
+        /// The owner.
+        owner: Key,
+        /// The edit.
+        edit: portals::Edit,
+    },
+    /// Write `value` into pane `pane`'s owned state through a lease, which
+    /// wakes the window: a new value builds the pane, an equal one nothing.
+    Owned {
+        /// The pane.
+        pane: Key,
+        /// Its value.
+        value: u8,
+    },
 }
 
 impl Op {
@@ -1396,6 +1417,7 @@ impl Op {
                 | Self::Fire { .. }
                 | Self::MemoInput { .. }
                 | Self::Palette { .. }
+                | Self::Owned { .. }
                 | Self::Full
         )
     }
@@ -1427,6 +1449,8 @@ impl Op {
             Self::MemoInput { .. } => "memo input",
             Self::Palette { .. } => "palette",
             Self::Full => "full",
+            Self::Portal { .. } => "portal",
+            Self::Owned { .. } => "owned",
         }
     }
 
@@ -1487,6 +1511,8 @@ impl Op {
                 side.palette(first, &palette_entries(count, seed));
             }
             Self::Full => side.full(),
+            Self::Portal { owner, edit } => side.portal(owner, edit),
+            Self::Owned { pane, value } => side.owned(pane, value),
         }
     }
 }
@@ -1542,6 +1568,10 @@ pub trait Verbs {
     fn palette(&mut self, first: u16, entries: &[PaletteEntry]);
     /// Make the next frame FULL.
     fn full(&mut self);
+    /// Edit owner `owner`'s pop-up list.
+    fn portal(&mut self, owner: Key, edit: portals::Edit);
+    /// Write `value` into pane `pane`'s owned state.
+    fn owned(&mut self, pane: Key, value: u8);
 }
 
 /// One node as both sides are compared.
@@ -2192,6 +2222,8 @@ pub struct Reference {
     /// The next frame is FULL ([`Op::Full`]): every node's Props runs, and
     /// it presents.
     full: bool,
+    /// The window's pop-up table ([`portals`]).
+    pops: portals::Pops,
 }
 
 /// What the model says a painting node's segment holds after a frame.
@@ -2293,6 +2325,7 @@ impl Reference {
         !self.deferred.is_empty()
             || !self.spun.is_empty()
             || self.events.iter().any(|queue| !queue.is_empty())
+            || self.pops.wants()
     }
 
     /// The events waiting in inbox `inbox`.
@@ -2446,7 +2479,7 @@ impl Reference {
                     children: node.children.clone(),
                     depth: node.depth,
                     kind: node.spec.kind,
-                    flags: node.spec.flags,
+                    flags: node.spec.flags | self.pop_flags(key),
                     reserve: node.spec.reserve,
                     rows: usize::from(node.spec.rows),
                     origin: node.spec.flags.contains(NodeFlags::ORIGIN),
@@ -2454,10 +2487,15 @@ impl Reference {
                 (key, projected)
             })
             .collect();
-        Projection {
+        let mut projection = Projection {
             roots: self.roots.clone(),
             nodes,
+        };
+        if self.pops.has_roots() {
+            projection.roots = self.pops.order().to_vec();
+            self.project_pops(&mut projection.nodes);
         }
+        projection
     }
 
     /// What each live node's last run in each lane saw: its read list's
@@ -2570,6 +2608,7 @@ impl Reference {
     /// run wait for the next frame, as does a spinning node's Build. Place
     /// lays the offsets out first. Returns the (key, lane) pairs that ran.
     fn frame(&mut self) -> BTreeSet<(Key, u8)> {
+        self.pops_begin();
         self.ingest();
         self.last_memo_changes = 0;
         // The window's own root, a table root, writes its origin row when
@@ -2628,6 +2667,7 @@ impl Reference {
             round += 1;
             self.rounds += 1;
         }
+        self.pops_measure();
         self.resize(start, &mut due, &runner);
         self.runner = runner;
         for lane in PLACE..LANES as u8 {
@@ -2635,13 +2675,17 @@ impl Reference {
                 self.place();
             }
             if lane == PAINT {
+                self.pops_place();
                 self.repaint_moves(&mut due);
             }
             let runs = take_lane(&mut due, lane);
             self.runs(lane, &runs, &mut due, &mut ran);
         }
+        self.pops_end();
+        ran.extend(self.pops.ran().iter().copied());
         let rows_removed = std::mem::take(&mut self.rows_removed);
-        self.rows_written = self.write_origin_rows() || rescaled || rows_removed;
+        self.rows_written =
+            self.write_origin_rows() || rescaled || rows_removed || self.pops.wrote();
         ran
     }
 
@@ -2752,6 +2796,7 @@ impl Reference {
             due.insert((key, PLACE));
         }
         self.runs(BUILD, &runs, due, ran);
+        self.pops_build(&runs);
     }
 
     /// A Measure pass: the runner's model over the nodes listed (and in
@@ -3638,8 +3683,20 @@ impl Reference {
     /// its subtree; its children last to first; the deepest `POINTER`
     /// node. The window's own root takes none.
     fn hit(&self, at: Point) -> Option<Key> {
+        let roots = if self.pops.has_roots() {
+            self.pops.order()
+        } else {
+            &self.roots
+        };
         for overlay in [true, false] {
-            for &root in self.roots.iter().rev() {
+            for &root in roots.iter().rev() {
+                // A pop-up's root is an overlay root, skipped while inert.
+                if self.pop_root(root) {
+                    if overlay && let Some(hit) = self.pop_hit(root, at) {
+                        return Some(hit);
+                    }
+                    continue;
+                }
                 if self.node(root).spec.flags.contains(NodeFlags::OVERLAY) == overlay
                     && let Some(target) = self.hit_under(root, Point::ZERO, at)
                 {
@@ -3963,6 +4020,7 @@ impl Verbs for Reference {
         });
         self.live.push(key);
         self.due.extend((0..LANES as u8).map(|lane| (key, lane)));
+        self.pops_mounted(key, parent, at, spec.kind.get());
     }
 
     fn unmount(&mut self, key: Key, removed: &mut Vec<Key>) {
@@ -4009,6 +4067,8 @@ impl Verbs for Reference {
         }
         let nodes = &self.nodes;
         self.live.retain(|&key| nodes[key as usize].is_some());
+        let gone = removed[start..].to_vec();
+        self.pops_unmounted(&gone);
     }
 
     fn move_to(&mut self, key: Key, at: Place) {
@@ -4023,6 +4083,9 @@ impl Verbs for Reference {
         siblings.insert(index, key);
         if *siblings != before {
             self.mark_parent(parent);
+        }
+        if parent.is_none() {
+            self.place_root(key, at);
         }
     }
 
@@ -4096,11 +4159,17 @@ impl Verbs for Reference {
     /// root's Measure, and a new scale every commit's miss.
     fn viewport(&mut self, screen: Screen) {
         let rescale = screen.halves != self.screen.halves;
-        if rescale || screen.root() != self.screen.root() {
+        let changed = rescale || screen.root() != self.screen.root();
+        if changed {
             self.roots_marked = true;
             self.rescale |= rescale;
         }
         self.screen = screen;
+        // `Phases::set_viewport` owes the pop-ups that close on a resize
+        // at once: the step's dispatch delivers them before its frame.
+        if changed {
+            self.pops_resized();
+        }
     }
 
     fn sidebar(&mut self, width: u16) {
@@ -4202,6 +4271,14 @@ impl Verbs for Reference {
     /// marked at the frame's start.
     fn full(&mut self) {
         self.full = true;
+    }
+
+    fn portal(&mut self, owner: Key, edit: portals::Edit) {
+        self.edit_portal(owner, edit);
+    }
+
+    fn owned(&mut self, pane: Key, value: u8) {
+        self.write_owned(pane, value);
     }
 }
 
@@ -4435,6 +4512,11 @@ struct Leaf {
     items: Vec<NodeId>,
     /// A painting text leaf's text width at its last Paint.
     painted: Painted,
+    /// An owner's pop-up list ([`portals`]), what its last Build named
+    /// open, and the refusals since the last look.
+    decls: Vec<portals::LiveDecl>,
+    opened: Vec<portals::Opened>,
+    refused: RefCell<Vec<String>>,
 }
 
 /// A text leaf's text width at its last Paint (`PaintCx::text_width_px`).
@@ -4468,6 +4550,9 @@ impl Leaf {
             seen: [const { RefCell::new(Vec::new()) }; LANES],
             alternate,
             turn: std::cell::Cell::new(false),
+            decls: Vec::new(),
+            opened: Vec::new(),
+            refused: RefCell::new(Vec::new()),
         }
     }
 
@@ -4514,6 +4599,11 @@ impl Body for Leaf {
         if self.spin > 0 {
             self.spin -= 1;
             cx.dirty(rd.node(), LaneBits::from_bits(1 << BUILD));
+        }
+        if self.kind == portals::OWNER_KIND {
+            let mut refused = Vec::new();
+            portals::name_decls(cx, &self.decls, &mut self.opened, &mut refused);
+            self.refused.get_mut().extend(refused);
         }
         if !self.root && rules::builder(self.kind) {
             let count = usize::from(rules::items(cx.constraints()));
@@ -4854,6 +4944,15 @@ impl Root {
             self.report.items += 1;
             return;
         }
+        // A pop-up's node is no model node: its key goes, unreported.
+        if matches!(node.kind.get(), portals::POP_ROOT_KIND | portals::PANE_KIND) {
+            if let Some(key) = self.keys.remove(&node.id)
+                && let Some(slot) = self.ids.get_mut(key as usize)
+            {
+                *slot = None;
+            }
+            return;
+        }
         let key = self.keys.remove(&node.id).unwrap_or(UNKNOWN);
         if let Some(slot) = self.ids.get_mut(key as usize) {
             *slot = None;
@@ -4908,6 +5007,18 @@ impl Root {
     fn listed(&mut self, parent: Key, key: Key) -> Option<&mut Vec<(Key, u64, MountSpec)>> {
         let list = self.lists.get_mut(&parent)?;
         list.iter().any(|entry| entry.0 == key).then_some(list)
+    }
+
+    /// [`Op::Portal`]: owner `owner`'s list edited, its Build marked.
+    fn portal(&mut self, cx: &mut BuildCx<'_>, owner: Key, edit: portals::Edit) {
+        let Some(leaf) = self.leaf(cx, owner, "portal") else {
+            return;
+        };
+        if let Err(error) = portals::edit_list(&mut leaf.decls, edit, &self.ids) {
+            self.report.refused.push(error);
+        }
+        let id = self.ids[owner as usize].expect("a leaf has an id");
+        cx.dirty(id, LaneBits::from_bits(1 << BUILD));
     }
 
     fn apply(&mut self, op: Op, world: StateId<World>, cx: &mut BuildCx<'_>) {
@@ -5010,6 +5121,7 @@ impl Root {
                     leaf.spin = frames;
                 }
             }
+            Op::Portal { owner, edit } => self.portal(cx, owner, edit),
             Op::Store { .. }
             | Op::Set { .. }
             | Op::Push { .. }
@@ -5020,6 +5132,7 @@ impl Root {
             | Op::Fire { .. }
             | Op::MemoInput { .. }
             | Op::Palette { .. }
+            | Op::Owned { .. }
             | Op::Full => {
                 self.report
                     .refused
@@ -5252,6 +5365,13 @@ struct Live {
     freed_rows: VecDeque<PropId>,
     /// The drawing side its frames built, from the first.
     tapped: Arc<Mutex<Tapped>>,
+    /// The pop-up nodes' keys registered ([`portals::sync`]).
+    pop_keys: BTreeSet<Key>,
+    /// Every pop-up node's id ever registered: the table may unmount one
+    /// after the present that laid it out.
+    pop_ids: BTreeSet<NodeId>,
+    /// Ops the live side could not apply at once.
+    refused: Vec<String>,
 }
 
 impl Live {
@@ -5332,6 +5452,9 @@ impl Live {
             retired: VecDeque::with_capacity(RETIRED),
             freed_rows: VecDeque::with_capacity(FREED_ROWS),
             tapped,
+            pop_keys: BTreeSet::new(),
+            pop_ids: BTreeSet::new(),
+            refused: Vec::new(),
         }
     }
 
@@ -5442,6 +5565,16 @@ impl Live {
                 self.harness.core_mut().ask_full();
                 self.harness.edit(|_| {});
             }
+            Op::Owned { pane, value } => {
+                let wrote = self.id_of(pane).is_some_and(|id| {
+                    self.harness
+                        .edit(|lease| portals::write_owned(lease, id, value))
+                });
+                if !wrote {
+                    self.refused
+                        .push(format!("owned {pane}: no pane with a state"));
+                }
+            }
             _ => self.queued.push(op),
         }
     }
@@ -5469,16 +5602,18 @@ impl Live {
             self.srcs = srcs;
             self.names = srcs.names();
         }
+        let (mut ran, refused) = portals::sync(self);
         let ids: Vec<(Key, NodeId)> = self.ids().collect();
         let mut lease = self.harness.core_mut().lease();
         let root = lease.root();
-        let report = std::mem::take(
+        let mut report = std::mem::take(
             &mut lease
                 .body_mut::<Root>(root)
                 .expect("the oracle's root")
                 .report,
         );
-        let mut ran = BTreeSet::new();
+        report.refused.extend(refused);
+        report.refused.append(&mut self.refused);
         for (key, id) in ids {
             if let Some(leaf) = lease.body_mut::<Leaf>(id) {
                 let bits = leaf.ran.replace(0);
@@ -5611,7 +5746,12 @@ impl Live {
         let keys = |ids: &[NodeId]| {
             let mut keys: Vec<Key> = ids
                 .iter()
-                .filter(|&&id| id != root && !is_item(self.nodes(), id))
+                .filter(|&&id| {
+                    id != root
+                        && !is_item(self.nodes(), id)
+                        && !portals::is_pop(self.nodes(), id)
+                        && !self.pop_ids.contains(&id)
+                })
                 .map(|&id| self.key_of(id))
                 .collect();
             keys.sort_unstable();
@@ -5719,6 +5859,12 @@ pub enum Check {
     /// A painting node that waits for no Paint draws, re-run now, other
     /// records than the painter holds (F-163).
     Recheck,
+    /// The window's pop-up counts (`Phases::popups`) are not the model's
+    /// table's ([`portals`]).
+    Popups,
+    /// The window's states are not the model's: their count, or a pane's
+    /// owned value.
+    States,
 }
 
 /// A run's shape.
@@ -5735,6 +5881,8 @@ pub struct Run {
     /// Checks not made (a control that trips one check on purpose
     /// ignores the others it trips).
     pub ignore: &'static [Check],
+    /// Pop-ups are drawn ([`portals`]).
+    pub portals: bool,
 }
 
 impl Run {
@@ -5745,6 +5893,7 @@ impl Run {
         fresh_every: 32,
         population: 192,
         ignore: &[],
+        portals: false,
     };
 
     /// The long run: 10^5 ops (an ignored test), from a seed of its own.
@@ -5763,6 +5912,22 @@ impl Run {
         ops: 4_000,
         fresh_every: 1,
         ..Self::SUITE
+    };
+
+    /// The pop-ups' run: the suite's draws with pop-ups among them, from
+    /// a seed of its own, a fresh comparison every eighth step.
+    pub const PORTALS: Self = Self {
+        seed: 0x4b55_495f_504f_5055,
+        fresh_every: 8,
+        portals: true,
+        ..Self::SUITE
+    };
+
+    /// A pop-up hunt: a fresh comparison every step.
+    pub const PORTAL_HUNT: Self = Self {
+        ops: 4_000,
+        fresh_every: 1,
+        ..Self::PORTALS
     };
 
     /// This run with `KUI_ORACLE_SEED` (decimal or 0x hex) and
@@ -5865,6 +6030,8 @@ pub struct Summary {
     pub shrink_steps: u64,
     /// Steps ending with a live `Stack` root that had a `POSITIONED` child (`F-430`).
     pub positioned_steps: u64,
+    /// What the pop-ups covered ([`Run::portals`]).
+    pub portals: portals::Cover,
 }
 
 impl Summary {
@@ -6145,7 +6312,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
             ));
         }
         let ran = reference.frame();
-        let quiet = quiet && !reference.charges_changed;
+        let quiet = quiet && !reference.charges_changed && !reference.pops.touched();
         check_runner(
             &mut reference,
             seen.step.visits,
@@ -6176,6 +6343,9 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
             ));
         }
         check_step(&reference, &live, seen.step.builds != 0, &mut failures);
+        if run.portals {
+            check_pops(&reference, &mut live, &mut failures);
+        }
         check_hits(
             &reference,
             &mut live,
@@ -6200,10 +6370,13 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
         // A fresh window runs what the live one deferred: the comparison
         // waits for a step with nothing deferred.
         fresh_owed |= summary.steps % run.fresh_every == 0;
-        if fresh_owed && reference.deferred.is_empty() {
+        // A pop-up owed or fading puts it off too: a fresh window
+        // declares the open ones only.
+        if fresh_owed && reference.deferred.is_empty() && reference.pops.settled() {
             fresh_owed = false;
             summary.fresh += 1;
-            check_fresh(&reference, &live, &mut failures);
+            let sets = check_fresh(&reference, &live, &mut failures);
+            reference.pops.count_fresh(sets);
         }
         failures.retain(|(check, _)| !run.ignore.contains(check));
         if !failures.is_empty() {
@@ -6224,6 +6397,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
     }
     summary.returns = reference.returns;
     summary.text_repaints = reference.text_repaints;
+    summary.portals = reference.pops.cover();
     Ok(summary)
 }
 
@@ -6281,7 +6455,10 @@ fn check_frames(
     );
     let shown = why.0 || why.1 || why.2 || why.3 || why.4;
     let want = (u64::from(woke), u64::from(woke && shown));
-    if (step.builds, step.frames) != want {
+    // A pop-up placed again may write the row it holds already: the frame
+    // may present or not.
+    let may = woke && reference.pops.may() && step.builds == want.0;
+    if (step.builds, step.frames) != want && !may {
         failures.push((
             Check::Frames,
             format!(
@@ -6450,10 +6627,11 @@ fn check_step(
     check_rows(nodes, &scanned, live, failures);
     // The window's own root is no model node: its rows and origin row are
     // not the model's. An item has no reserve.
+    let (pop_nodes, pop_rows) = reference.pops.count();
     let model = (
         reference.totals(),
-        reference.rows(),
-        reference.len() + reference.items_mounted(),
+        reference.rows() + pop_rows,
+        reference.len() + reference.items_mounted() + pop_nodes,
     );
     let own = nodes.node(live.harness.root()).map_or(0, |root| {
         root.rows().len() as u32 + u32::from(root.origin_row().is_some())
@@ -6495,6 +6673,9 @@ fn check_step(
                 reference.layout.get(&key).map(|laid| laid.c)
             ),
         ));
+    }
+    if let Some(failure) = reference.pop_rects_differ(&live.rects()) {
+        failures.push((Check::Layout, failure));
     }
     let outputs = reference.outputs();
     for ((key, lane), (fwd, seen)) in live.reads() {
@@ -6569,7 +6750,10 @@ fn check_hits(
 
 /// A fresh window built from the model, with its values, projects, reads
 /// and sees as the live one does.
-fn check_fresh(reference: &Reference, live: &Live, failures: &mut Vec<(Check, String)>) {
+/// A fresh window rebuilt from the model's ops, against the live one.
+/// Returns whether its pop-up roots were compared as a set (their opening
+/// order could not be replayed).
+fn check_fresh(reference: &Reference, live: &Live, failures: &mut Vec<(Check, String)>) -> bool {
     let mut fresh = Live::new(reference.values(), reference.screen);
     let ops = reference.rebuild();
     let want = u64::from(!ops.is_empty());
@@ -6583,7 +6767,15 @@ fn check_fresh(reference: &Reference, live: &Live, failures: &mut Vec<(Check, St
             format!("the fresh window's build: {:?}", seen.step),
         ));
     }
-    for refused in seen.report.refused {
+    let mut refusals = seen.report.refused;
+    // The open pop-ups open again, one a step, so each names its root in
+    // a frame of its own.
+    let (pops, faithful) = reference.replay_pops();
+    for op in pops {
+        fresh.apply(op);
+        refusals.extend(fresh.step().report.refused);
+    }
+    for refused in refusals {
         failures.push((Check::Fresh, format!("the fresh window refused: {refused}")));
     }
     // Builds past F-132's bounds wait for the next frame: a fresh nested
@@ -6594,7 +6786,28 @@ fn check_fresh(reference: &Reference, live: &Live, failures: &mut Vec<(Check, St
         }
         fresh.step();
     }
-    if let Some(difference) = fresh.project().first_difference(&live.project()) {
+    let (mut mine, mut theirs) = (fresh.project(), live.project());
+    // A fresh window declares the open pop-ups only: an owner of latched
+    // ones holds no flag there.
+    for owner in reference.stale_owners() {
+        if let Some(node) = theirs.nodes.get_mut(&owner) {
+            node.flags.remove(NodeFlags::POPUP_OWNER);
+        }
+    }
+    // A fresh window opens its pop-ups after every model root: the two
+    // kinds of root are compared apart, each in its order (the pop-ups'
+    // as a set when their opening order could not be replayed).
+    for projection in [&mut mine, &mut theirs] {
+        let (mut pops, base): (Vec<Key>, Vec<Key>) = projection
+            .roots
+            .iter()
+            .partition(|&&root| reference.holds_pop(root));
+        if !faithful {
+            pops.sort_unstable();
+        }
+        projection.roots = base.into_iter().chain(pops).collect();
+    }
+    if let Some(difference) = mine.first_difference(&theirs) {
         failures.push((Check::Fresh, format!("fresh against live: {difference}")));
     }
     let (fresh_rects, live_rects) = (fresh.rects(), live.rects());
@@ -6636,6 +6849,41 @@ fn check_fresh(reference: &Reference, live: &Live, failures: &mut Vec<(Check, St
                 fresh.len(),
                 live.len()
             ),
+        ));
+    }
+    !faithful
+}
+
+/// The window's pop-up table against the model's: its counts, and the
+/// states, each pane's owned value among them.
+fn check_pops(reference: &Reference, live: &mut Live, failures: &mut Vec<(Check, String)>) {
+    let stats = live.phases().popups();
+    let seen = (
+        stats.open,
+        stats.owed,
+        stats.latched,
+        stats.closing,
+        stats.latched_names,
+    );
+    let want = reference.pops.stats();
+    if seen != want || stats.refused != 0 {
+        failures.push((
+            Check::Popups,
+            format!("the window's pop-ups {stats:?}; the model's {want:?}"),
+        ));
+    }
+    let values = portals::owned_values(live);
+    let want: BTreeMap<Key, u64> = reference
+        .pops
+        .values()
+        .iter()
+        .map(|(&pane, &value)| (pane, u64::from(value)))
+        .collect();
+    let count = live.phases().state_count();
+    if values != want || count != BASE_STATES + want.len() {
+        failures.push((
+            Check::States,
+            format!("{count} states, owned {values:?}; the model's owned {want:?}"),
         ));
     }
 }
@@ -7200,6 +7448,12 @@ const DRAWS: &[(u64, Draw)] = &[
 fn draw(rng: &mut Rng, reference: &Reference, run: &Run) -> Op {
     let total: u64 = DRAWS.iter().map(|(weight, _)| weight).sum();
     loop {
+        if run.portals
+            && rng.chance(17)
+            && let Some(op) = portals::draw(rng, reference, run)
+        {
+            return op;
+        }
         let mut pick = rng.next() % total;
         let (_, kind) = DRAWS
             .iter()
@@ -7228,6 +7482,10 @@ fn draw_mount(rng: &mut Rng, reference: &Reference, run: &Run) -> Option<Op> {
     } else {
         Some(any_live(rng, reference))
     };
+    // An owner names its pop-ups as its only children.
+    if parent.is_some_and(|parent| reference.pops.owns(parent)) {
+        return None;
+    }
     let at = place(rng, reference.siblings(parent));
     let mut spec = spec(rng);
     // The rule sees the flags the node takes at mount (OVERLAY from its
