@@ -967,6 +967,15 @@ impl Event<'_> {
     }
 }
 
+/// A step through the Tab order ([`crate::phase::Lease::focus_step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Step {
+    /// To the next Tab stop, as Tab.
+    Next,
+    /// To the one before, as Shift-Tab.
+    Back,
+}
+
 /// What moved the key focus ([`Event::FocusGained`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FocusCause {

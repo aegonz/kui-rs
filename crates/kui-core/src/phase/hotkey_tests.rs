@@ -1939,7 +1939,7 @@ fn event_modifiers_reaches_hotkeys_direct_and_declining_requests_no_frame() {
 
 /// MT-D2 §6.4: `MODAL` and focus rules:
 /// - `MODAL` root mounted over focused field clears focus at next input (and `rehover()`),
-///   delivers `FocusLost`, saves `modal_opener`.
+///   delivers `FocusLost`.
 /// - Plain `'x'` reaches neither field nor non-`in_modal` row on `H`; preempt still fires.
 /// - `MODAL` root mounted mid-hold: release still reaches `H` (`Direct`).
 /// - `MODAL` root mounted while focused field holds a press: first repeat after mount types
@@ -2053,7 +2053,6 @@ fn modal_focus_clear_repeat_suppression_direct_releases_and_overlays() {
         None,
         "MODAL mount cleared outside focus before repeat"
     );
-    assert_eq!(r.phases.modal_opener(), Some(field), "the opener kept");
     assert!(*reverted.lock().unwrap(), "FocusLost reverted the field");
     assert!(
         log.iter().all(|rec| !rec.kind.starts_with("key:")),
@@ -2641,12 +2640,12 @@ fn a_typed_character_on_a_plain_focus_reaches_hotkeys_at_last_stop() {
     assert_eq!(up.last_key_up, Some(r.at(10)), "the release counts");
 }
 
-/// The opener a `MODAL` root's mount records (`Phases::modal_opener`): a
-/// sheet that asks for its own focus as it mounts takes over the focus its
-/// ask replaces (its check, at the next input, keeps it), and a later sheet
-/// that finds no focus records none, not the first sheet's opener.
+/// A sheet that asks for its own focus as it mounts takes it from the
+/// focus below (its check, at the next input, keeps it), and its unmount
+/// takes the focus with it: a hand-mounted `MODAL` root records no return
+/// target (a pop-up's root does, `popup_tests`).
 #[test]
-fn a_sheet_records_the_focus_it_takes_over_and_none_without_one() {
+fn a_sheet_takes_the_focus_it_asks_for_as_it_mounts() {
     let mut r = Rig::new();
     let root = r.root();
     let field = r.mount_child(
@@ -2675,11 +2674,6 @@ fn a_sheet_records_the_focus_it_takes_over_and_none_without_one() {
     r.phases.lease().focus(Some(inner));
     let log = r.dispatch(&[], 10);
     assert_eq!(r.phases.focused(), Some(inner));
-    assert_eq!(
-        r.phases.modal_opener(),
-        Some(field),
-        "the focus the sheet took over"
-    );
     let moves: Vec<_> = log
         .iter()
         .filter(|rec| rec.kind.starts_with("focus_"))
@@ -2689,7 +2683,7 @@ fn a_sheet_records_the_focus_it_takes_over_and_none_without_one() {
         moves,
         [("field", "focus_lost"), ("inner", "focus_gained:Program")]
     );
-    // The next input runs the sheet's check, which keeps that opener.
+    // The next input runs the sheet's check, which keeps it.
     let base = r.base;
     let q = |pressed, ms| {
         key_input(
@@ -2702,8 +2696,7 @@ fn a_sheet_records_the_focus_it_takes_over_and_none_without_one() {
         )
     };
     r.dispatch(&[q(true, 12), q(false, 13)], 13);
-    assert_eq!(r.phases.focused(), Some(inner));
-    assert_eq!(r.phases.modal_opener(), Some(field), "kept by the check");
+    assert_eq!(r.phases.focused(), Some(inner), "kept by the check");
 
     // The sheet closes, and its focus goes with it; a second sheet mounts
     // over no focus.
@@ -2718,9 +2711,49 @@ fn a_sheet_records_the_focus_it_takes_over_and_none_without_one() {
     r.frame();
     r.dispatch(&[q(true, 30), q(false, 31)], 31);
     assert_eq!(r.phases.focused(), None);
-    assert_eq!(
-        r.phases.modal_opener(),
-        None,
-        "no focus to take over: the first sheet's opener is not kept"
+}
+
+/// The modal trap holds for a fallback: a focus below a `MODAL` root that
+/// unmounts before the sheet's check falls to none, not to its focusable
+/// ancestor below the sheet, and not left on the gone node.
+#[test]
+fn a_gone_focus_under_a_sheet_falls_to_none() {
+    let mut r = Rig::new();
+    let root = r.root();
+    let field = r.mount_child(
+        root,
+        [0.0, 0.0, 200.0, 30.0],
+        spec_with(FOCUSABLE | POINTER),
+        Probe::container("field", Size::new(200.0, 30.0), Arc::clone(&r.log)),
     );
+    let inner = r.mount_child(
+        field,
+        [0.0, 0.0, 100.0, 30.0],
+        spec_with(FOCUSABLE | POINTER),
+        Probe::container("inner", Size::new(100.0, 30.0), Arc::clone(&r.log)),
+    );
+    r.frame();
+    r.phases.lease().focus(Some(inner));
+    r.dispatch(&[], 1);
+    assert_eq!(r.phases.focused(), Some(inner));
+
+    let _sheet = r.mount_root(
+        spec_with(MODAL | KEYS | POINTER),
+        Probe::container("sheet", Size::new(300.0, 200.0), Arc::clone(&r.log)),
+    );
+    r.phases.lease().unmount(inner).unwrap();
+    r.frame();
+    let base = r.base;
+    let q = |pressed, ms| {
+        key_input(
+            Key::Character('q'),
+            Some(KeyCode::KEY_Q),
+            pressed,
+            false,
+            Modifiers::NONE,
+            Stamp::at(base + Duration::from_millis(ms)),
+        )
+    };
+    r.dispatch(&[q(true, 10), q(false, 11)], 11);
+    assert_eq!(r.phases.focused(), None, "not the field below the sheet");
 }

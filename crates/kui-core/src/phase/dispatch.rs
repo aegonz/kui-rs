@@ -330,11 +330,12 @@ use super::overlay::Planted;
 use super::overlay::PopupMutant;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{
-    Button, Command, CursorIcon, Event, FocusCause, Handled, Input, Key, KeyCode, KeysDown,
-    Modifiers, NamedKey, Pass, Pending, Point, Stamp, TextCommand, WheelPhase,
+    BlurCause, Button, Command, CursorIcon, Event, FocusCause, Handled, Input, Key, KeyCode,
+    KeysDown, Modifiers, NamedKey, Pass, Pending, Point, Stamp, Step, TextCommand, WheelPhase,
 };
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
+use crate::overlay::Dismiss;
 use crate::visits::Visits;
 
 /// Nodes the hover chain and the scan's path hold before they allocate.
@@ -444,9 +445,10 @@ struct HeldKeys {
     fresh: Modifiers,
     last_key_up: Option<Instant>,
     last_menu_or_cmd: Option<Instant>,
-    /// The focus the last `MODAL` mount took over: cleared by its check,
-    /// or none when there was none to take ([`Phases::modal_opener`]).
-    modal_opener: Option<NodeId>,
+    /// The node the captor handed the capture to
+    /// ([`EventCx::pass_capture`]), taken as its event settles; cleared
+    /// when the capture ends or moves.
+    passed: Option<NodeId>,
     /// The nodes' deadlines ([`EventCx::arm_deadline`]), one a node, in
     /// the order each took its slot (a replace keeps it; a re-arm from
     /// the firing handler takes a new one, the fired entry being freed
@@ -490,7 +492,7 @@ impl HeldKeys {
             fresh: Modifiers::NONE,
             last_key_up: None,
             last_menu_or_cmd: None,
-            modal_opener: None,
+            passed: None,
             node_deadlines: [None; NODE_DEADLINES],
             node_deadlines_len: 0,
             node_deadlines_full: 0,
@@ -869,6 +871,11 @@ enum Asked {
     To(NodeId, FocusCause),
     /// No node focused.
     Clear,
+    /// A closed pop-up's focus back to this node, unless the focus moves
+    /// before it lands (a press focused a field outside), which drops it
+    /// ([`Phases::restore_focus`]). Kept to a node, so `Phases` keeps its
+    /// size.
+    Restore(NodeId),
 }
 
 impl Asked {
@@ -1483,7 +1490,7 @@ fn has_area(&[_, _, width, height]: &[f32; 4]) -> bool {
 /// layout, or it has no layout: it was mounted since and awaits its first
 /// layout (a modal opened in the same batch as the Tab), or it is hidden,
 /// which only the pick is tested for ([`Phases::tab`]).
-fn tab_stop(tree: &Tree, node: NodeId) -> bool {
+pub(super) fn tab_stop(tree: &Tree, node: NodeId) -> bool {
     let index = node.index() as usize;
     tree.entries[index].committed.is_none() || has_area(&tree.rects[index])
 }
@@ -1501,7 +1508,7 @@ fn tab_stop(tree: &Tree, node: NodeId) -> bool {
 /// reach it otherwise.
 #[cold]
 #[inline(never)]
-fn hidden(tree: &Tree, node: NodeId) -> bool {
+pub(super) fn hidden(tree: &Tree, node: NodeId) -> bool {
     for up in tree.table.ancestors(node) {
         let index = up.index() as usize;
         if tree.entries[index].committed.is_some() {
@@ -1566,7 +1573,7 @@ fn dominant(delta: Point) -> Point {
     }
 }
 
-fn has(table: &NodeTable, node: NodeId, flag: NodeFlags) -> bool {
+pub(super) fn has(table: &NodeTable, node: NodeId, flag: NodeFlags) -> bool {
     table
         .node(node)
         .is_some_and(|node| node.flags().contains(flag))
@@ -1632,7 +1639,7 @@ impl Phases {
     #[inline]
     fn dismiss_owed(&mut self, now: Instant) {
         if self.popups_owed() {
-            self.deliver_dismissals(now);
+            self.deliver_dismissals(Stamp::at(now), now);
             if self.input.asked.waits() {
                 self.take_asked(Stamp::at(now), now);
             }
@@ -1963,16 +1970,6 @@ impl Phases {
         self.tree.table.has_modal()
     }
 
-    /// The focused node the last [`NodeFlags::MODAL`] root's mount took
-    /// over, for the focus's return when that root closes: the focus its
-    /// check cleared, or the one a focus ask replaced before that check (a
-    /// sheet that asks for its own focus as it mounts); `None` when there
-    /// was none. One opener: a sheet over a sheet replaces the first one's.
-    #[must_use]
-    pub const fn modal_opener(&self) -> Option<NodeId> {
-        self.input.keys.modal_opener
-    }
-
     /// The target a hit at `at` finds now, on the last frame's layout (a
     /// hit test, counted; the hover chain is left as it is).
     pub fn hit(&mut self, at: Point) -> Option<NodeId> {
@@ -2088,11 +2085,13 @@ impl Phases {
     /// from another thread brings later), and a node it does not show
     /// loses the focus to its deepest shown `FOCUSABLE` ancestor, not back
     /// to the node that had it before the ask.
-    fn take_asked(&mut self, stamp: Stamp, now: Instant) {
-        if self.tree.table.modal_clear_owed() {
-            self.note_modal_opener();
-        }
-        match std::mem::replace(&mut self.input.asked, Asked::No) {
+    pub(super) fn take_asked(&mut self, stamp: Stamp, now: Instant) {
+        let asked = match std::mem::replace(&mut self.input.asked, Asked::No) {
+            // Still waiting, so the focus has not moved since the close.
+            Asked::Restore(to) => Asked::To(to, FocusCause::Program),
+            asked => asked,
+        };
+        match asked {
             Asked::To(node, by) if has(&self.tree.table, node, NodeFlags::FOCUSABLE) => {
                 let shown = self.tree.entries[node.index() as usize].committed.is_some()
                     || !hidden(&self.tree, node);
@@ -2108,6 +2107,28 @@ impl Phases {
             }
             Asked::Clear => self.set_focus(None, FocusCause::Program, stamp, now),
             _ => {}
+        }
+    }
+
+    /// Ask for a closed pop-up's focus to go back to `to`
+    /// ([`Self::restore_focus`]): the weakest ask, so one already waiting
+    /// (the app's, a handler's, or an earlier close's in the same batch)
+    /// stands.
+    pub(super) const fn ask_restore(&mut self, to: NodeId) {
+        if self.input.asked.waits() {
+            return;
+        }
+        self.input.asked = Asked::Restore(to);
+        self.input.armed = true;
+    }
+
+    /// The node a close's restore waits to give the focus to, if one does
+    /// ([`Self::open_focus`]: a pop-up opened as another closed takes over
+    /// its return target).
+    pub(super) const fn pending_restore(&self) -> Option<NodeId> {
+        match self.input.asked {
+            Asked::Restore(to) => Some(to),
+            _ => None,
         }
     }
 
@@ -2144,6 +2165,22 @@ impl Phases {
                 let first = self.input.buttons == 0;
                 self.input.swallow &= !bit;
                 self.input.buttons |= bit;
+                if self.popup_rules().contains(Dismiss::OUTSIDE_PRESS) {
+                    let target = match self.input.captor {
+                        Some(captor) => Some(captor),
+                        None => self.hit(at),
+                    };
+                    self.press_gate(at, target, stamp, now);
+                    // A Dismiss handler unmounted the captor: the down is
+                    // the page's.
+                    if self
+                        .input
+                        .captor
+                        .is_some_and(|captor| !self.tree.table.contains(captor))
+                    {
+                        self.end_capture(stamp, now);
+                    }
+                }
                 let event = Event::Down {
                     button,
                     at,
@@ -2209,7 +2246,7 @@ impl Phases {
                 self.cancel(stamp, now);
                 self.end_latch(stamp, now);
             }
-            Input::Blur { .. } => self.blur_input(stamp, now),
+            Input::Blur { cause, .. } => self.blur_input(cause, stamp, now),
             Input::Key { .. } => self.key_input(input, arena, stamp, now),
             Input::Text { input, entry, .. } => self.text_input(input, entry, arena, stamp, now),
             Input::Modifiers { modifiers, .. } => self.modifiers_input(modifiers, stamp, now),
@@ -2240,7 +2277,7 @@ impl Phases {
     /// and the owner's composition end. Out of line, like the key's and
     /// the text's arms, so the pointer's arms keep a small frame.
     #[inline(never)]
-    fn blur_input(&mut self, stamp: Stamp, now: Instant) {
+    fn blur_input(&mut self, cause: BlurCause, stamp: Stamp, now: Instant) {
         let reached = if self.input.buttons != 0 || self.input.captor.is_some() {
             self.cancel(stamp, now)
         } else {
@@ -2248,6 +2285,12 @@ impl Phases {
         };
         self.cancel_keys(reached, stamp, now);
         self.unmark_owner(stamp, now);
+        if self
+            .popup_rules()
+            .intersects(Dismiss::DEACTIVATE.with(Dismiss::KEY_ELSEWHERE))
+        {
+            self.blur_gate(cause, stamp, now);
+        }
     }
 
     /// A key input ([`Input::Key`]): modifier edges take the key route
@@ -2327,6 +2370,9 @@ impl Phases {
                 }
             }
             self.input.key_modality = true;
+            if self.popup_rules().contains(Dismiss::ANY_KEY) {
+                self.key_gate(stamp, now);
+            }
             let by = if !self.tree.table.has_hotkeys() {
                 self.key_route(&event, code, stamp, now)
             } else {
@@ -2729,6 +2775,35 @@ impl Phases {
         if out.release {
             self.end_capture(stamp, now);
         }
+        if self.input.captor.is_some()
+            && self.input.keys.passed.is_some()
+            && let Some(to) = self.input.keys.passed.take()
+            && self.input.buttons != 0
+            && self.tree.table.contains(to)
+        {
+            self.take_capture(to, stamp, now);
+        }
+    }
+
+    /// `from`'s handler hands the capture on to `to`
+    /// ([`EventCx::pass_capture`]): kept until the event settles.
+    pub(super) fn pass_capture_from(&mut self, from: NodeId, to: NodeId) -> bool {
+        if self.input.captor != Some(from) || !self.tree.table.contains(to) {
+            return false;
+        }
+        self.input.keys.passed = Some(to);
+        true
+    }
+
+    /// Ask for the focus to step from `from` by `step`
+    /// ([`super::Lease::focus_step`]): a key's move, visible.
+    pub(super) fn ask_step(&mut self, from: NodeId, step: Step) -> bool {
+        let Some(to) = self.tab_pick(Some(from), step == Step::Back) else {
+            return false;
+        };
+        self.input.asked = Asked::To(to, FocusCause::Keyboard);
+        self.input.armed = true;
+        true
     }
 
     /// `node`, mounted, asked for the capture with a button held. Out of
@@ -2747,6 +2822,7 @@ impl Phases {
             live = self.tree.table.contains(node);
         }
         if live && let Some(old) = self.input.captor.replace(node).filter(|&old| old != node) {
+            self.input.keys.passed = None;
             // Its up goes to the new captor: the press is over for it,
             // a later cancel of the press passes it over, and the press
             // is the new captor's (its gestures go on from there, a drag
@@ -2844,6 +2920,7 @@ impl Phases {
         if self.input.captor.take().is_none() {
             return;
         }
+        self.input.keys.passed = None;
         match self.input.pointer {
             Some(at) => self.hover(at, stamp, now),
             None => self.leave_all(stamp, now),
@@ -2853,7 +2930,7 @@ impl Phases {
     /// A press whose target unmounted is cancelled; a captor that
     /// unmounted holds the pointer no longer; a focus that unmounted falls
     /// to the deepest live `FOCUSABLE` node on its last path, or to none.
-    fn check_live(&mut self, stamp: Stamp, now: Instant) {
+    pub(super) fn check_live(&mut self, stamp: Stamp, now: Instant) {
         let table = &self.tree.table;
         if self.input.press.is_some_and(|node| !table.contains(node)) {
             self.cancel(stamp, now);
@@ -2906,39 +2983,22 @@ impl Phases {
 
     /// A [`NodeFlags::MODAL`] root mounted since the last focus check: if
     /// focus currently lies in a root below the topmost `MODAL` root, clear
-    /// it (`FocusCause::Program`) and keep it as the opener
-    /// ([`Self::modal_opener`]). With no focus the opener is none, so an
-    /// earlier sheet's is not kept; a focus the sheet took already keeps
-    /// the opener its ask recorded ([`Self::note_modal_opener`]).
+    /// it (`FocusCause::Program`). A pop-up keeps the focus it took from as
+    /// its return target ([`Self::restore_focus`]).
     #[cold]
     #[inline(never)]
     fn check_modal_focus(&mut self, stamp: Stamp, now: Instant) {
         self.tree.table.clear_modal_clear_owed();
-        match self.input.focus {
-            None => self.input.keys.modal_opener = None,
-            Some(focus) if self.below_modal(focus) => {
-                self.input.keys.modal_opener = Some(focus);
-                self.set_focus(None, FocusCause::Program, stamp, now);
-            }
-            Some(_) => {}
+        if let Some(focus) = self.input.focus
+            && self.below_modal(focus, None)
+        {
+            self.set_focus(None, FocusCause::Program, stamp, now);
         }
     }
 
-    /// A focus ask is taken while a [`NodeFlags::MODAL`] mount's check is
-    /// owed: the focus the ask replaces is the opener (none when there is
-    /// none), unless the focus is the sheet's already (an earlier ask's
-    /// move, whose opener stands).
-    #[cold]
-    #[inline(never)]
-    fn note_modal_opener(&mut self) {
-        let focus = self.input.focus;
-        if focus.is_none_or(|focus| self.below_modal(focus)) {
-            self.input.keys.modal_opener = focus;
-        }
-    }
-
-    /// Whether `node` lies in a root below the topmost `MODAL` root.
-    fn below_modal(&self, node: NodeId) -> bool {
+    /// Whether `node` lies in a root below the topmost `MODAL` root that is
+    /// not closing (inert) and not `past` (a modal pop-up closing).
+    pub(super) fn below_modal(&self, node: NodeId, past: Option<NodeId>) -> bool {
         let table = &self.tree.table;
         let Some(node_root) = table.ancestors(node).last() else {
             return false;
@@ -2951,7 +3011,11 @@ impl Phases {
             let Some(entry) = table.node(at) else {
                 return false;
             };
-            if entry.flags().contains(NodeFlags::MODAL) {
+            // A closing modal root (inert) holds nothing.
+            if entry.flags().contains(NodeFlags::MODAL)
+                && !entry.flags().contains(NodeFlags::INERT)
+                && Some(at) != past
+            {
                 return true;
             }
             root = entry.prev_sibling();
@@ -3059,8 +3123,9 @@ impl Phases {
         stamp: Stamp,
         now: Instant,
     ) {
-        let table = &self.tree.table;
-        if !target.is_some_and(|node| table.ancestors(node).any(|up| up == focused)) {
+        // Logical: a press in a pop-up the focus's subtree declared (a
+        // combo box's list) is inside it.
+        if !target.is_some_and(|node| self.tree.logically_in(node, focused)) {
             self.set_focus(None, FocusCause::Pointer, stamp, now);
         }
     }
@@ -3070,6 +3135,12 @@ impl Phases {
     /// until then by a hit test at its start, from its begun node after,
     /// or to the captor (see the module doc).
     fn wheel(&mut self, delta: Point, phase: WheelPhase, stamp: Stamp, now: Instant) {
+        // A blocking pop-up opened since the last wheel ends the sequence
+        // in progress, as a capture that begins does: a fling under a menu
+        // or a sheet stops. One pointer test in a window without pop-ups.
+        if self.blocking_opened() {
+            self.end_latch(stamp, now);
+        }
         // A sequence in progress goes on after the pointer leaves, at the
         // last place it had: the OS sends it to the window it began in.
         let held = matches!(self.input.latch, Latch::To(_) | Latch::Begun { .. })
@@ -3442,6 +3513,29 @@ impl Phases {
         if from == to {
             return;
         }
+        // The modal trap: while a `MODAL` root is up, nothing below the
+        // topmost one takes the focus. One count without one. A focus that
+        // unmounted, whose fallback is below, goes to none instead.
+        let mut to = to;
+        if let Some(node) = to
+            && self.tree.table.has_modal()
+            && self.below_modal(node, None)
+        {
+            if from.is_none_or(|from| self.tree.table.contains(from)) {
+                return;
+            }
+            to = None;
+        }
+        // The focus moves: a close's restore still waiting is dropped (a
+        // press focused a field outside the closed pop-up).
+        if matches!(self.input.asked, Asked::Restore(_)) {
+            self.input.asked = Asked::No;
+        }
+        if let (Some(from), Some(to)) = (from, to)
+            && self.popup_rules().contains(Dismiss::FOCUS_OUT)
+        {
+            self.focus_gate(from, to);
+        }
         if from.is_some() {
             self.unmark_owner(stamp, now);
         }
@@ -3747,7 +3841,9 @@ impl Phases {
         let mut root = table.roots().last();
         while let Some(node) = root {
             let entry = table.node(node)?;
-            if entry.flags().intersects(NodeFlags::KEYS | NodeFlags::MODAL) {
+            if entry.flags().intersects(NodeFlags::KEYS | NodeFlags::MODAL)
+                && !entry.flags().contains(NodeFlags::INERT)
+            {
                 return Some(node);
             }
             root = entry.prev_sibling();
@@ -3772,16 +3868,21 @@ impl Phases {
     /// first's less the hidden ones.
     #[inline(never)]
     fn tab(&mut self, back: bool, stamp: Stamp, now: Instant) {
+        let to = self.tab_pick(self.input.focus, back);
+        if to.is_some() {
+            self.set_focus(to, FocusCause::Keyboard, stamp, now);
+        }
+    }
+
+    /// Tab's pick from `focus` (see [`Self::tab`]).
+    fn tab_pick(&self, focus: Option<NodeId>, back: bool) -> Option<NodeId> {
         let table = &self.tree.table;
-        let focus = self.input.focus;
         let scope = match focus {
             Some(node) => table.ancestors(node).last(),
             None => Some(self.key_root().unwrap_or(self.root)),
         };
-        let Some(order) = scope.and_then(|root| table.preorder(root)) else {
-            return;
-        };
-        let mut to = if back {
+        let order = scope.and_then(|root| table.preorder(root))?;
+        let to = if back {
             let (mut last, mut before) = (None, None);
             let mut past = false;
             for node in order {
@@ -3821,11 +3922,9 @@ impl Phases {
             && self.tree.entries[node.index() as usize].committed.is_none()
             && hidden(&self.tree, node)
         {
-            to = self.tab_past_hidden(back);
+            return self.tab_past_hidden(focus, back);
         }
-        if to.is_some() {
-            self.set_focus(to, FocusCause::Keyboard, stamp, now);
-        }
+        to
     }
 
     /// Tab's second scan, when the first picked a hidden node: the same
@@ -3834,9 +3933,8 @@ impl Phases {
     /// so that loop stays as it was before hidden nodes were passed.
     #[cold]
     #[inline(never)]
-    fn tab_past_hidden(&self, back: bool) -> Option<NodeId> {
+    fn tab_past_hidden(&self, focus: Option<NodeId>, back: bool) -> Option<NodeId> {
         let table = &self.tree.table;
-        let focus = self.input.focus;
         let scope = match focus {
             Some(node) => table.ancestors(node).last(),
             None => Some(self.key_root().unwrap_or(self.root)),

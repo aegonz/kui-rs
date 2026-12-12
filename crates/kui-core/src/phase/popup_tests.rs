@@ -13,11 +13,15 @@ use kui_records::{DeltaCapacity, FrameDelta, RowIndex, RowKind, RowLocal};
 use super::overlay::Planted;
 use super::*;
 use crate::cells::Local;
-use crate::input::{Button, Event, Handled, Input, Modifiers, Pending, Point, Stamp};
+use crate::input::{
+    BlurCause, Button, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
+    Step, Text, WheelPhase,
+};
 use crate::layout::Constraints;
 use crate::node::{MountSpec, NodeFlags, NodeKind, SegmentSpec};
 use crate::overlay::{
-    Anchor, Dismiss, Edge, Hits, MAX_POPUPS, Place, PopupSpec, PopupStats, Side, Tier,
+    Anchor, Dismiss, Edge, Focus, Hits, MAX_POPUPS, Place, PopupSpec, PopupStats, Reason, Side,
+    Tier,
 };
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -43,11 +47,20 @@ struct Pop {
     /// Its declarer also declares, in the content it names, a pop-up of
     /// this tier beside its panel.
     inner: Option<Tier>,
+    /// That pop-up is declared in a node of its content, keyed 4, not
+    /// beside its panel.
+    wrap: bool,
     /// A press on its panel unmounts its anchor node.
     drops_anchor: bool,
     /// Its root's body tells the holder of a dismissal: the pop-up leaves
     /// the state.
     hears: bool,
+    /// Where the focus goes at its opening.
+    focus: Focus,
+    /// Its content names two more nodes after its panel, keyed 2 and 3.
+    second: bool,
+    /// Its root takes the keys with no focus ([`NodeFlags::KEYS`]).
+    keys: bool,
 }
 
 /// What a pop-up is anchored to.
@@ -57,6 +70,8 @@ enum Aim {
     Anchor,
     /// A point in the anchor node.
     Point([f32; 2]),
+    /// A rect in the anchor node (a table cell).
+    Rect([f32; 4]),
     /// The window.
     Window(Edge),
 }
@@ -74,8 +89,12 @@ impl Pop {
             modal: false,
             sub: None,
             inner: None,
+            wrap: false,
             drops_anchor: false,
             hears: true,
+            focus: Focus::Keep,
+            second: false,
+            keys: false,
         }
     }
 }
@@ -144,7 +163,7 @@ impl Body for Root {
             let props = HolderProps { anchor, st };
             holder = Some(
                 inner
-                    .child_with(3, MountSpec::new(HOLDER), props, || Holder { log: made })
+                    .child_with(3, holder_spec(), props, || Holder { log: made })
                     .expect("the holder"),
             );
         });
@@ -192,6 +211,7 @@ impl Body for Holder {
                 let anchor = match pop.aim {
                     Aim::Anchor => Anchor::node(node),
                     Aim::Point([x, y]) => Anchor::rect(node, [x, y, 0.0, 0.0]),
+                    Aim::Rect(rect) => Anchor::rect(node, rect),
                     Aim::Window(edge) => Anchor::Window(edge),
                 };
                 declare(kids, &log, (st, tick), pop, anchor);
@@ -213,6 +233,7 @@ fn declare(
         tier: pop.tier,
         hits: pop.hits,
         modal: pop.modal,
+        focus: pop.focus,
         dismiss: pop.dismiss,
         anchor,
         place: pop.place,
@@ -223,10 +244,15 @@ fn declare(
     };
     let made = Arc::clone(log);
     let key = pop.key;
-    match kids.portal(key, spec, MountSpec::new(HOST), host, || Host {
-        key,
-        log: made,
-    }) {
+    let mount = MountSpec {
+        flags: if pop.keys {
+            NodeFlags::KEYS
+        } else {
+            NodeFlags::NONE
+        },
+        ..MountSpec::new(HOST)
+    };
+    match kids.portal(key, spec, mount, host, || Host { key, log: made }) {
         Ok(Some((_, mut content))) => {
             let made = Arc::clone(log);
             let panel = Panel {
@@ -237,17 +263,47 @@ fn declare(
                 st: Some(st),
                 tick,
             };
+            let spec = if ACTS.with(std::cell::Cell::get).plain {
+                MountSpec {
+                    flags: NodeFlags::POINTER,
+                    ..MountSpec::new(LEAF)
+                }
+            } else {
+                leaf_spec()
+            };
             let panel = content
-                .child_with(1, leaf_spec(), panel, || Leaf::new("panel", &made))
+                .child_with(1, spec, panel, || Leaf::new("panel", &made))
                 .expect("the panel");
+            if pop.second {
+                for (key, name) in [(2, "second"), (3, "third")] {
+                    let made = Arc::clone(log);
+                    content
+                        .child_with(key, leaf_spec(), Panel::sized([40.0, 20.0]), || {
+                            Leaf::new(name, &made)
+                        })
+                        .expect("a node");
+                }
+            }
             if let Some(tier) = pop.inner {
                 let inner = Pop {
                     tier,
+                    modal: tier == Tier::Modal,
                     place: Place::new(Side::Right),
                     panel: [50.0, 50.0],
                     ..Pop::new(key + 200)
                 };
-                declare(&mut content, log, (st, tick), inner, Anchor::node(panel));
+                if pop.wrap {
+                    let made = Arc::clone(log);
+                    let wrap = content
+                        .child_with(4, leaf_spec(), Panel::sized([10.0, 10.0]), || {
+                            Leaf::new("wrap", &made)
+                        })
+                        .expect("the wrapper");
+                    let mut wrapped = content.nest(wrap);
+                    declare(&mut wrapped, log, (st, tick), inner, Anchor::node(panel));
+                } else {
+                    declare(&mut content, log, (st, tick), inner, Anchor::node(panel));
+                }
             }
         }
         Ok(None) => push(log, format!("latched {key}")),
@@ -269,9 +325,65 @@ fn port_spec() -> MountSpec {
 
 fn leaf_spec() -> MountSpec {
     MountSpec {
-        flags: NodeFlags::POINTER,
+        flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE | NodeFlags::CLICK_FOCUS,
         ..MountSpec::new(LEAF)
     }
+}
+
+thread_local! {
+    /// What the test's leaves do beyond logging their presses: per test,
+    /// since each runs on its own thread.
+    static ACTS: std::cell::Cell<Acts> = const { std::cell::Cell::new(Acts::NONE) };
+}
+
+/// What the leaves do beyond logging their presses, releases and hover.
+#[derive(Debug, Clone, Copy)]
+struct Acts {
+    /// Log key presses, wheels and moves too, and take them.
+    more: bool,
+    /// A panel's down dismisses its pop-up for this reason, logging
+    /// whether it closed one.
+    choose: Option<Reason>,
+    /// The anchor's down captures the pointer.
+    capture: bool,
+    /// The anchor's move, while it holds the capture, hands it to this
+    /// node.
+    pass: Option<NodeId>,
+    /// Pop-up panels take no focus (a list driven by its field).
+    plain: bool,
+    /// The holder is a field: `FOCUSABLE` and `BLUR_OUTSIDE`.
+    field: bool,
+}
+
+impl Acts {
+    const NONE: Self = Self {
+        more: false,
+        choose: None,
+        capture: false,
+        pass: None,
+        plain: false,
+        field: false,
+    };
+}
+
+fn holder_spec() -> MountSpec {
+    let field = ACTS.with(std::cell::Cell::get).field;
+    MountSpec {
+        flags: if field {
+            NodeFlags::FOCUSABLE | NodeFlags::BLUR_OUTSIDE
+        } else {
+            NodeFlags::NONE
+        },
+        ..MountSpec::new(HOLDER)
+    }
+}
+
+fn acts(change: impl FnOnce(&mut Acts)) {
+    ACTS.with(|cell| {
+        let mut acts = cell.get();
+        change(&mut acts);
+        cell.set(acts);
+    });
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -391,14 +503,34 @@ impl Body for Leaf {
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let acts = ACTS.with(std::cell::Cell::get);
         let what = match event {
             Event::Down { .. } => "down",
             Event::Up { .. } => "up",
             Event::Enter => "enter",
             Event::Leave => "leave",
+            Event::Key { pressed: true, .. } if acts.more => "key",
+            Event::Wheel { phase, .. } if acts.more => {
+                push(&self.log, format!("{} wheel {phase:?}", self.name));
+                return Handled::Yes;
+            }
+            Event::Move { .. } if acts.more => "move",
+            Event::Cancel if acts.more => "cancel",
             _ => return Handled::No,
         };
         push(&self.log, format!("{} {what}", self.name));
+        let down = matches!(event, Event::Down { .. });
+        if let (true, "panel", Some(reason)) = (down, self.name, acts.choose) {
+            let closed = cx.dismiss(reason);
+            push(&self.log, format!("panel chose {closed}"));
+        }
+        if down && self.name == "anchor" && acts.capture {
+            cx.capture();
+        }
+        if let (Event::Move { .. }, "anchor", Some(to)) = (event, self.name, acts.pass) {
+            let passed = cx.pass_capture(to);
+            push(&self.log, format!("anchor passed {passed}"));
+        }
         let drops = cx.props::<Panel>().and_then(|panel| panel.drops);
         if let (Event::Down { .. }, Some(node)) = (event, drops) {
             cx.lease().unmount(node).expect("the anchor unmounts");
@@ -413,7 +545,8 @@ struct HostProps {
     st: StateId<Ui>,
 }
 
-/// A pop-up's root body: its panel measured loose to the window, its
+/// A pop-up's root body: its content (its panel, and a second node when
+/// it names one) measured loose to the window, its
 /// motion row at rest, a dismissal logged and, when it hears, handed to
 /// the holder (the pop-up leaves the state).
 struct Host {
@@ -424,8 +557,10 @@ struct Host {
 impl Body for Host {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let max = cx.constraints().max;
-        if let Some(panel) = cx.first_child() {
-            cx.measure(panel, Constraints::loose(max));
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            cx.measure(at, Constraints::loose(max));
+            child = cx.next_sibling(at);
         }
         max
     }
@@ -530,6 +665,17 @@ impl Win {
         self.frame_with(false).shown
     }
 
+    /// A frame and the re-test after it, where a focus asked in the frame
+    /// lands.
+    fn settle(&mut self) {
+        self.frame();
+        self.phases.rehover(Instant::now());
+    }
+
+    fn focused(&self) -> Option<NodeId> {
+        self.phases.focused()
+    }
+
     fn edit(&mut self, write: impl FnOnce(&mut Ui, &mut Marks)) {
         let st = self.st;
         self.phases.lease().update(st, write);
@@ -580,6 +726,18 @@ impl Win {
             panic!("one pop-up root: {roots:?}");
         };
         root
+    }
+
+    /// The root of the pop-up keyed `key`.
+    fn root_of(&self, key: u64) -> NodeId {
+        self.popup_roots()
+            .into_iter()
+            .find(|&root| {
+                self.phases
+                    .body::<Host>(root)
+                    .is_some_and(|host| host.key == key)
+            })
+            .expect("a root with that key")
     }
 
     /// The keys of the pop-up roots, in root order.
@@ -1375,4 +1533,746 @@ fn following_measures_nothing() {
     assert_eq!(measured(false), 0);
     #[cfg(feature = "mutants")]
     assert!(measured(true) > 0, "planted: the root measured again");
+}
+
+// ---------------------------------------------------------------------------
+// Focus and the input rules
+// ---------------------------------------------------------------------------
+
+fn key(key: Key, pressed: bool) -> Input {
+    Input::Key {
+        key,
+        code: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+        text: Text::EMPTY,
+        command: None,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn press(key_: Key) -> [Input; 2] {
+    [key(key_, true), key(key_, false)]
+}
+
+fn click(at: Point) -> [Input; 2] {
+    [down(at.x, at.y), up(at.x, at.y)]
+}
+
+fn blur(cause: BlurCause) -> Input {
+    Input::Blur {
+        stamp: Stamp::at(Instant::now()),
+        cause,
+    }
+}
+
+fn wheel(phase: WheelPhase) -> Input {
+    Input::Wheel {
+        delta: Point::new(0.0, -4.0),
+        phase,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+/// A point inside `root`'s panel.
+fn in_panel(w: &Win, root: NodeId) -> Point {
+    let (at, _) = w.placed(root);
+    Point::new(at.x + 10.0, at.y + 10.0)
+}
+
+/// The anchor's middle, at `[20, 20]` in the port.
+const ON_ANCHOR: Point = Point::new(140.0, 130.0);
+
+/// Lines of `log` that start with `start`.
+fn lines(log: &[String], start: &str) -> Vec<String> {
+    log.iter()
+        .filter(|line| line.starts_with(start))
+        .cloned()
+        .collect()
+}
+
+/// A pop-up with [`Focus::Into`] takes the focus into its first Tab stop at
+/// its opening, once laid out, and keeps the focus it took as its return
+/// target; its close gives the focus back. [`Focus::Key`] takes the
+/// node with that key, and [`Focus::Keep`] leaves the focus.
+#[test]
+fn a_pop_up_takes_the_focus_in_and_gives_it_back() {
+    let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    assert_eq!(w.focused(), Some(anchor));
+    let into = |key, focus| Pop {
+        focus,
+        second: true,
+        ..Pop::new(key)
+    };
+    w.set_pops(vec![into(1, Focus::Into)]);
+    w.settle();
+    let panel = w.panel(w.only_root());
+    assert_eq!(w.focused(), Some(panel), "into its first Tab stop");
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.focused(), Some(anchor), "given back at its close");
+
+    w.set_pops(vec![into(2, Focus::Key(2))]);
+    w.settle();
+    let root = w.only_root();
+    let second = w
+        .phases
+        .nodes()
+        .children(root)
+        .and_then(|kids| kids.into_iter().nth(1));
+    assert!(
+        second.is_some() && w.focused() == second,
+        "into the keyed node"
+    );
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.focused(), Some(anchor));
+
+    w.set_pops(vec![into(3, Focus::Keep)]);
+    w.settle();
+    assert_eq!(w.focused(), Some(anchor), "kept");
+}
+
+/// A close gives the focus back only when the focus was inside the pop-up
+/// or nowhere: a press that focused a node outside keeps it, and a target
+/// that cannot take the focus falls back to the anchor.
+#[test]
+fn a_close_leaves_a_focus_that_moved_out() {
+    let pop = Pop {
+        focus: Focus::Into,
+        dismiss: Dismiss::OUTSIDE_PRESS,
+        ..Pop::new(1)
+    };
+    let other = Pop {
+        aim: Aim::Window(Edge::BottomRight),
+        ..Pop::new(2)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![other]);
+    w.set_pops(vec![other, pop]);
+    w.settle();
+    let (outside, menu) = (w.root_of(2), w.root_of(1));
+    assert_eq!(w.focused(), Some(w.panel(menu)));
+    // A press on the other pop-up's panel closes the menu and focuses that
+    // panel: the menu's close gives nothing back over it.
+    w.send(&click(in_panel(&w, outside)));
+    assert_eq!(
+        w.focused(),
+        Some(w.panel(outside)),
+        "the press's focus stands"
+    );
+    assert_eq!(w.stats().open, 1);
+}
+
+/// [`Dismiss::OUTSIDE_PRESS`]: a press outside a pop-up closes it before
+/// the down is delivered, and the down goes on to its target. Its panel,
+/// a pop-up it declared and its anchor are inside.
+#[test]
+fn a_press_outside_closes_a_pop_up_and_goes_on() {
+    let menu = Pop {
+        dismiss: Dismiss::OUTSIDE_PRESS,
+        sub: Some(Tier::Float),
+        ..Pop::new(1)
+    };
+    let other = Pop {
+        aim: Aim::Window(Edge::BottomRight),
+        ..Pop::new(2)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![menu, other]);
+    assert_eq!(w.stats().open, 3, "the menu, its submenu and the other");
+    let (menu_root, other_root, sub_root) = (w.root_of(1), w.root_of(2), w.root_of(101));
+    w.take();
+    for at in [in_panel(&w, menu_root), in_panel(&w, sub_root), ON_ANCHOR] {
+        w.send(&click(at));
+    }
+    assert!(
+        lines(&w.take(), "dismiss").is_empty(),
+        "each press was inside"
+    );
+    assert_eq!(w.stats().open, 3);
+    let at = in_panel(&w, other_root);
+    w.send(&[down(at.x, at.y)]);
+    let log = w.take();
+    let place = |line: &str| log.iter().position(|seen| seen == line);
+    let (closed, went_on) = (place("dismiss 1 OutsidePress"), place("panel down"));
+    assert!(
+        closed.is_some() && went_on.is_some() && closed < went_on,
+        "closed, then the down went on: {log:?}"
+    );
+    assert_eq!(w.keys(), [2], "the submenu went with its menu");
+}
+
+/// A pop-up anchored to a rect of a node (a table cell) counts only that
+/// rect as its anchor: a press on the node outside the rect closes it.
+#[test]
+fn a_press_beside_a_rect_anchor_closes_its_pop_up() {
+    let editor = Pop {
+        dismiss: Dismiss::OUTSIDE_PRESS,
+        aim: Aim::Rect([0.0, 0.0, 20.0, 20.0]),
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![editor]);
+    w.take();
+    w.send(&click(Point::new(125.0, 125.0)));
+    assert!(lines(&w.take(), "dismiss").is_empty(), "inside the rect");
+    w.send(&click(Point::new(150.0, 125.0)));
+    assert_eq!(lines(&w.take(), "dismiss"), ["dismiss 1 OutsidePress"]);
+}
+
+/// [`Dismiss::ANY_KEY`]: a fresh key press closes a tooltip before it is
+/// routed, and goes on to the focus.
+#[test]
+fn a_key_closes_a_tooltip_and_goes_on() {
+    acts(|acts| acts.more = true);
+    let tip = Pop {
+        tier: Tier::Tooltip,
+        dismiss: Dismiss::ANY_KEY,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![tip]);
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    w.take();
+    w.send(&press(Key::Character('a')));
+    assert_eq!(w.take(), ["dismiss 1 Key", "anchor key"]);
+    assert_eq!(w.stats().open, 0);
+}
+
+/// [`Dismiss::FOCUS_OUT`]: the focus leaving a pop-up for a node outside it
+/// closes it, with nothing given back; a move inside keeps it open.
+#[test]
+fn the_focus_leaving_a_pop_up_closes_it() {
+    let pop = Pop {
+        focus: Focus::Into,
+        dismiss: Dismiss::FOCUS_OUT,
+        second: true,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+    w.settle();
+    let root = w.only_root();
+    let second = w
+        .phases
+        .nodes()
+        .children(root)
+        .and_then(|kids| kids.into_iter().nth(1))
+        .expect("the second");
+    w.take();
+    w.phases.lease().focus(Some(second));
+    w.send(&[]);
+    assert_eq!(w.focused(), Some(second));
+    assert!(lines(&w.take(), "dismiss").is_empty(), "a move inside");
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    assert_eq!(lines(&w.take(), "dismiss"), ["dismiss 1 FocusOut"]);
+    assert_eq!(w.focused(), Some(anchor));
+}
+
+/// The window losing key: [`Dismiss::DEACTIVATE`] closes on any loss,
+/// [`Dismiss::KEY_ELSEWHERE`] only when key went to another app or window,
+/// not to the window's own sheet or an app panel.
+#[test]
+fn a_blur_closes_by_where_key_went() {
+    let menu = Pop {
+        dismiss: Dismiss::DEACTIVATE,
+        ..Pop::new(1)
+    };
+    let popover = Pop {
+        dismiss: Dismiss::KEY_ELSEWHERE,
+        ..Pop::new(2)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![menu, popover]);
+    w.take();
+    w.send(&[blur(BlurCause::OwnSheet)]);
+    assert_eq!(lines(&w.take(), "dismiss"), ["dismiss 1 Deactivate"]);
+    w.settle();
+    w.send(&[blur(BlurCause::OwnPanel)]);
+    assert!(
+        lines(&w.take(), "dismiss").is_empty(),
+        "key went to an app panel"
+    );
+    w.set_pops(vec![menu, popover]);
+    w.settle();
+    assert_eq!(w.stats().open, 2, "the menu again");
+    w.send(&[blur(BlurCause::Elsewhere)]);
+    let mut closed = lines(&w.take(), "dismiss");
+    closed.sort();
+    assert_eq!(closed, ["dismiss 1 Deactivate", "dismiss 2 Deactivate"]);
+}
+
+/// [`EventCx::dismiss`] from content closes the pop-up holding it after
+/// the input, and the focus the click put in it goes back; a modal
+/// pop-up's cancel is only a request, which closes nothing.
+#[test]
+fn content_closes_its_pop_up_and_a_modal_cancel_is_a_request() {
+    acts(|acts| acts.choose = Some(Reason::Chosen));
+    let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    w.set_pops(vec![Pop::new(1)]);
+    w.settle();
+    let root = w.only_root();
+    w.take();
+    w.send(&click(in_panel(&w, root)));
+    let log = w.take();
+    assert_eq!(lines(&log, "panel chose"), ["panel chose true"]);
+    assert_eq!(lines(&log, "dismiss"), ["dismiss 1 Chosen"]);
+    assert_eq!(w.focused(), Some(anchor), "the click's focus given back");
+
+    acts(|acts| acts.choose = Some(Reason::Cancel));
+    let sheet = Pop {
+        modal: true,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(2)
+    };
+    w.set_pops(vec![sheet]);
+    w.settle();
+    let root = w.only_root();
+    w.take();
+    w.send(&click(in_panel(&w, root)));
+    let log = w.take();
+    assert_eq!(lines(&log, "panel chose"), ["panel chose false"]);
+    assert!(lines(&log, "dismiss").is_empty());
+    assert_eq!(w.stats().open, 1);
+}
+
+/// A modal pop-up's opening closes the open floats ([`Reason::ModalOpened`],
+/// nothing given back) and takes the focus in; while it is up, a node
+/// below it cannot take the focus. Its close gives the focus back to the
+/// menu's own return target, the menu being gone.
+#[test]
+fn a_sheet_closes_the_menus_and_holds_the_focus() {
+    let menu = Pop {
+        focus: Focus::Into,
+        ..Pop::new(1)
+    };
+    let sheet = Pop {
+        modal: true,
+        focus: Focus::Into,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(2)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    w.set_pops(vec![menu]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.only_root())), "into the menu");
+    w.set_pops(vec![menu, sheet]);
+    w.settle();
+    w.take();
+    w.send(&[]);
+    assert_eq!(lines(&w.take(), "dismiss"), ["dismiss 1 ModalOpened"]);
+    let root = w.only_root();
+    assert_eq!(w.focused(), Some(w.panel(root)), "into the sheet");
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    assert_eq!(w.focused(), Some(w.panel(root)), "the trap holds");
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.focused(), Some(anchor), "the menu's return target");
+}
+
+/// With no focus, keys and Tab start in the last root that takes keys,
+/// passing over an inert one (a pop-up's root on its way out).
+#[test]
+fn an_inert_root_takes_no_keys() {
+    let pop = Pop {
+        keys: true,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+    let root = w.only_root();
+    w.send(&press(Key::Named(NamedKey::Tab)));
+    assert_eq!(
+        w.focused(),
+        Some(w.panel(root)),
+        "control: Tab starts in it"
+    );
+    w.phases.lease().focus(None);
+    w.send(&[]);
+    w.phases
+        .tree
+        .table
+        .set_core_flags(root, NodeFlags::INERT, true);
+    w.send(&press(Key::Named(NamedKey::Tab)));
+    assert_eq!(w.focused(), Some(w.anchor()), "the window's own first stop");
+}
+
+/// A blocking pop-up's opening ends the wheel sequence in progress, as a
+/// capture that begins does: the rest of a fling goes nowhere. A passing
+/// one leaves it running.
+#[test]
+fn a_menu_opening_ends_a_fling() {
+    acts(|acts| acts.more = true);
+    for hits in [Hits::Pass, Hits::Block] {
+        let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+        let (x, y) = (ON_ANCHOR.x, ON_ANCHOR.y);
+        w.send(&[mv(x, y), wheel(WheelPhase::Began)]);
+        w.take();
+        w.set_pops(vec![Pop {
+            hits,
+            aim: Aim::Window(Edge::Center),
+            ..Pop::new(1)
+        }]);
+        w.settle();
+        w.send(&[wheel(WheelPhase::Momentum)]);
+        let wheels = lines(&w.take(), "anchor wheel");
+        if hits == Hits::Block {
+            assert_eq!(wheels, ["anchor wheel Cancelled"], "ended");
+        } else {
+            assert_eq!(wheels, ["anchor wheel Momentum"], "running");
+        }
+    }
+}
+
+/// [`EventCx::pass_capture`]: the anchor's press, captured, handed to a
+/// pop-up's panel from a move: the panel gets the next moves and the up.
+#[test]
+fn a_captor_hands_its_press_to_a_pop_up() {
+    let mut w = Win::new(Some([20.0, 20.0]), vec![Pop::new(1)]);
+    let panel = w.panel(w.only_root());
+    acts(|acts| {
+        acts.more = true;
+        acts.capture = true;
+        acts.pass = Some(panel);
+    });
+    let (x, y) = (ON_ANCHOR.x, ON_ANCHOR.y);
+    w.send(&[mv(x, y), down(x, y)]);
+    w.take();
+    // One move a dispatch: a queue keeps only the last of its moves.
+    w.send(&[mv(x + 1.0, y)]);
+    w.send(&[mv(x + 2.0, y), up(x + 2.0, y)]);
+    let log: Vec<_> = w
+        .take()
+        .into_iter()
+        .filter(|line| !line.ends_with(" enter") && !line.ends_with(" leave"))
+        .collect();
+    assert_eq!(
+        log,
+        [
+            "anchor move",
+            "anchor passed true",
+            "anchor cancel",
+            "panel move",
+            "panel up"
+        ]
+    );
+}
+
+/// [`Lease::focus_step`]: a step through the Tab order from a node, in its
+/// root, either way, landing as a key's move.
+#[test]
+fn a_lease_steps_the_focus_from_a_node() {
+    let pop = Pop {
+        second: true,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+    let root = w.only_root();
+    let kids: Vec<_> = w
+        .phases
+        .nodes()
+        .children(root)
+        .expect("its content")
+        .into_iter()
+        .collect();
+    let [panel, second, third] = kids[..] else {
+        panic!("three nodes: {kids:?}");
+    };
+    assert!(w.phases.lease().focus_step(panel, Step::Next));
+    w.send(&[]);
+    assert_eq!(w.focused(), Some(second), "on");
+    assert!(w.phases.lease().focus_step(panel, Step::Back));
+    w.send(&[]);
+    assert_eq!(w.focused(), Some(third), "back, round the end");
+}
+
+/// A pop-up that keeps the focus (a tooltip) gives none back: with
+/// nothing focused, its close by a key or by its owner leaves the focus
+/// nowhere, not on its focusable anchor.
+#[test]
+fn a_pop_up_that_keeps_the_focus_gives_none() {
+    let tip = Pop {
+        tier: Tier::Tooltip,
+        dismiss: Dismiss::ANY_KEY,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![tip]);
+    w.send(&press(Key::Character('a')));
+    w.settle();
+    assert_eq!(w.stats().open, 0);
+    assert_eq!(w.focused(), None, "closed by a key");
+    w.set_pops(vec![tip]);
+    w.settle();
+    assert_eq!(w.stats().open, 1);
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.focused(), None, "closed by its owner");
+}
+
+/// A key that closes the pop-up holding the focus goes on to the focus
+/// given back, in the same input.
+#[test]
+fn a_key_that_closes_the_focused_pop_up_reaches_the_focus_given_back() {
+    acts(|acts| acts.more = true);
+    let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    w.set_pops(vec![Pop {
+        focus: Focus::Into,
+        dismiss: Dismiss::ANY_KEY,
+        ..Pop::new(1)
+    }]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.only_root())));
+    w.take();
+    w.send(&press(Key::Character('a')));
+    assert_eq!(w.take(), ["dismiss 1 Key", "anchor key"]);
+    assert_eq!(w.focused(), Some(anchor));
+}
+
+/// A sheet declared in a popover (a confirm) leaves the popover open
+/// under it; an alert closes a dropdown declared in an older sheet, whose
+/// tier was raised to the sheet's.
+#[test]
+fn a_modal_opening_closes_the_floats_it_is_not_in() {
+    let popover = Pop {
+        inner: Some(Tier::Modal),
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![popover]);
+    w.take();
+    w.send(&[]);
+    assert!(lines(&w.take(), "dismiss").is_empty(), "{:?}", w.keys());
+    assert_eq!(w.stats().open, 2, "the popover and its sheet");
+
+    let sheet = Pop {
+        modal: true,
+        tier: Tier::Modal,
+        aim: Aim::Window(Edge::Center),
+        inner: Some(Tier::Float),
+        ..Pop::new(2)
+    };
+    let alert = Pop {
+        modal: true,
+        tier: Tier::Modal,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(3)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![sheet]);
+    assert_eq!(w.stats().open, 2, "the sheet and its dropdown");
+    w.set_pops(vec![sheet, alert]);
+    w.settle();
+    w.take();
+    w.send(&[]);
+    assert_eq!(lines(&w.take(), "dismiss"), ["dismiss 202 ModalOpened"]);
+    assert_eq!(w.stats().open, 2, "the sheet and the alert");
+}
+
+/// A pop-up opened in the frame its predecessor closes (a menu swapped
+/// for another) takes over the predecessor's return target.
+#[test]
+fn a_swapped_menu_keeps_the_return_target() {
+    let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    w.set_pops(vec![Pop {
+        focus: Focus::Into,
+        ..Pop::new(1)
+    }]);
+    w.settle();
+    let next = Pop {
+        focus: Focus::Into,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(2)
+    };
+    w.set_pops(vec![next]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.only_root())), "into the second");
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.focused(), Some(anchor), "the first one's return target");
+}
+
+/// A restore is the weakest ask: the app's own focus ask in the same turn
+/// as the close stands.
+#[test]
+fn an_asked_focus_beats_a_restore() {
+    let other = Pop {
+        aim: Aim::Window(Edge::BottomRight),
+        ..Pop::new(2)
+    };
+    let menu = Pop {
+        focus: Focus::Into,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![other]);
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    w.set_pops(vec![other, menu]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.root_of(1))));
+    let field = w.panel(w.root_of(2));
+    w.phases.lease().focus(Some(field));
+    w.set_pops(vec![other]);
+    w.settle();
+    assert_eq!(w.focused(), Some(field));
+}
+
+/// A return target that can no longer take the focus gives way to the
+/// anchor.
+#[test]
+fn a_gone_return_target_falls_back_to_the_anchor() {
+    let other = Pop {
+        aim: Aim::Window(Edge::BottomRight),
+        ..Pop::new(2)
+    };
+    let menu = Pop {
+        focus: Focus::Into,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![other]);
+    let field = w.panel(w.root_of(2));
+    w.phases.lease().focus(Some(field));
+    w.send(&[]);
+    w.set_pops(vec![other, menu]);
+    w.settle();
+    w.set_pops(vec![menu]);
+    w.settle();
+    assert_eq!(
+        w.focused(),
+        Some(w.panel(w.only_root())),
+        "kept in the menu"
+    );
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.anchor()));
+}
+
+/// A pop-up re-declared with other rules is judged by the new ones.
+#[test]
+fn a_re_declared_rule_set_is_the_one_tested() {
+    let mut w = Win::new(Some([20.0, 20.0]), vec![Pop::new(1)]);
+    w.set_pops(vec![Pop {
+        dismiss: Dismiss::ANY_KEY,
+        ..Pop::new(1)
+    }]);
+    w.settle();
+    w.take();
+    w.send(&press(Key::Character('a')));
+    assert_eq!(lines(&w.take(), "dismiss"), ["dismiss 1 Key"]);
+}
+
+/// An alert over a sheet gives the focus back to the sheet, and the sheet
+/// to the page.
+#[test]
+fn an_alert_gives_the_focus_to_its_sheet_then_the_sheet_to_the_page() {
+    let modal = |key| Pop {
+        modal: true,
+        tier: Tier::Modal,
+        focus: Focus::Into,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(key)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    w.set_pops(vec![modal(1)]);
+    w.settle();
+    let sheet = w.panel(w.only_root());
+    assert_eq!(w.focused(), Some(sheet));
+    w.set_pops(vec![modal(1), modal(2)]);
+    w.settle();
+    assert_eq!(w.focused(), Some(w.panel(w.root_of(2))), "into the alert");
+    w.set_pops(vec![modal(1)]);
+    w.settle();
+    assert_eq!(w.focused(), Some(sheet), "back to the sheet");
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.focused(), Some(anchor), "back to the page");
+}
+
+/// A press in a list its field declared is inside the field: the field
+/// keeps the focus (`BLUR_OUTSIDE`).
+#[test]
+fn a_press_in_a_fields_list_keeps_the_field_focused() {
+    acts(|acts| {
+        acts.plain = true;
+        acts.field = true;
+    });
+    let mut w = Win::new(Some([20.0, 20.0]), vec![Pop::new(1)]);
+    let field = w.holder();
+    w.phases.lease().focus(Some(field));
+    w.send(&[]);
+    assert_eq!(w.focused(), Some(field));
+    w.send(&click(in_panel(&w, w.only_root())));
+    assert_eq!(w.focused(), Some(field), "inside, logically");
+    w.send(&click(Point::new(900.0, 700.0)));
+    assert_eq!(w.focused(), None, "control: a press outside blurs it");
+}
+
+/// A pop-up declared in a menu's content by the owner's Build (its host
+/// is the menu, its owner the holder) is inside the menu: a press in it
+/// leaves the menu open.
+#[test]
+fn a_press_in_a_pop_up_declared_in_a_menus_content_is_inside_it() {
+    let menu = Pop {
+        dismiss: Dismiss::OUTSIDE_PRESS,
+        inner: Some(Tier::Float),
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![menu]);
+    assert_eq!(w.stats().open, 2, "the menu and the one in it");
+    w.take();
+    w.send(&click(in_panel(&w, w.root_of(201))));
+    assert!(
+        lines(&w.take(), "dismiss").is_empty(),
+        "inside, by its host"
+    );
+    w.send(&click(Point::new(900.0, 700.0)));
+    assert_eq!(
+        lines(&w.take(), "dismiss 1"),
+        ["dismiss 1 OutsidePress"],
+        "control"
+    );
+}
+
+/// A pop-up named under another node than before takes that node as its
+/// host: once the node it was first declared in goes, a press in it is
+/// still inside its menu.
+#[test]
+fn a_pop_up_named_elsewhere_takes_its_new_host() {
+    let menu = Pop {
+        dismiss: Dismiss::OUTSIDE_PRESS,
+        inner: Some(Tier::Float),
+        wrap: true,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![menu]);
+    assert_eq!(w.stats().open, 2, "the menu and the one in it");
+    let inner = w.root_of(201);
+    w.set_pops(vec![Pop {
+        wrap: false,
+        ..menu
+    }]);
+    w.settle();
+    assert_eq!(w.root_of(201), inner, "the same pop-up, kept");
+    w.take();
+    w.send(&click(in_panel(&w, inner)));
+    assert!(
+        lines(&w.take(), "dismiss").is_empty(),
+        "inside, by its new host"
+    );
 }

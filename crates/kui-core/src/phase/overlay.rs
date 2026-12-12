@@ -27,8 +27,10 @@ use std::time::Instant;
 use super::lane::Lane;
 use super::memo::Memos;
 use super::state::{ErasedStateId, Freed, Owned, StateCx, StateId, States};
-use super::{Body, Lease, Phases, Rd, State, Tree};
+use super::{Body, EventCx, Lease, Phases, Rd, State, Tree};
+use crate::input::Step;
 use crate::node::{NodeFlags, NodeId};
+use crate::overlay::Reason;
 
 /// A planted pop-up layer bug (`mutants`), so the pop-up flows' tests can
 /// show that their checks catch it. Never planted outside them.
@@ -109,6 +111,38 @@ impl Lease<'_> {
     #[must_use]
     pub fn covered_epoch(&self) -> u32 {
         self.phases.covered_epoch()
+    }
+
+    /// Ask for the focus to step through the Tab order from `from`, in
+    /// `from`'s root, as Tab does there (a menu's Tab closes the menu and
+    /// steps on from its anchor). It lands with the input, as a key's
+    /// focus: visible. False when no node takes it.
+    pub fn focus_step(&mut self, from: NodeId, step: Step) -> bool {
+        self.phases.ask_step(from, step)
+    }
+}
+
+impl EventCx<'_> {
+    /// Close the innermost pop-up holding this node for `reason`: a menu
+    /// item chosen ([`Reason::Chosen`]), Escape in a pop-up's root body
+    /// ([`Reason::Cancel`]). It closes as a press outside it does: its root
+    /// turns inert and hears [`crate::input::Event::Dismiss`] after this
+    /// input, then unmounts. A modal pop-up's cancel is a request its body
+    /// hands on to its owner, which closes nothing here. False when no
+    /// open pop-up holds the node.
+    pub fn dismiss(&mut self, reason: Reason) -> bool {
+        let node = self.node();
+        self.lease().phases.dismiss_holding(node, reason)
+    }
+
+    /// Hand the pointer's capture from this node, its captor, to `to` (a
+    /// pop-up button's press, dragged into the list it opened): `to` gets
+    /// the moves and the up from the end of this event, and this node a
+    /// [`crate::input::Event::Cancel`], as when another node captures.
+    /// False when this node holds no capture or `to` is not mounted.
+    pub fn pass_capture(&mut self, to: NodeId) -> bool {
+        let node = self.node();
+        self.lease().phases.pass_capture_from(node, to)
     }
 }
 

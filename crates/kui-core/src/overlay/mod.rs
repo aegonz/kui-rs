@@ -26,6 +26,26 @@
 //! stops naming the pop-up. Until a Build of the owner skips it once, the
 //! pop-up stays closed even while the owner names it (the latch,
 //! [`PopupStats::latched`]).
+//!
+//! The input rules ([`Dismiss`]) close a pop-up at the input that breaks
+//! them, the same way, and so does
+//! [`crate::phase::EventCx::dismiss`]: a press outside it, a key, the
+//! focus leaving it, the window losing key. "Inside" is logical: a pop-up's
+//! root counts as inside the node it was declared in (its owner, or a node
+//! of another pop-up's content), so a press in a submenu is inside its
+//! menu and a click in a combo box's list, declared by its field, does not
+//! blur the field. A pop-up anchored in a pop-up is declared inside it, or
+//! a press in it is outside that one.
+//!
+//! **Focus.** A pop-up with [`Focus::Into`] takes the focus at its opening
+//! placement, once its content has a layout; the focus it took it from
+//! is its return target. When a pop-up closes with the focus inside it,
+//! or with no focus when it took one, the focus goes back to that target
+//! if it can still take it (mounted, focusable, laid out, not under a
+//! newer modal root), else to the anchor, else nowhere; a pop-up that
+//! keeps the focus ([`Focus::Keep`]) gives back nothing it did not take. A
+//! modal pop-up keeps the focus: while one is up, nothing below it can
+//! take it.
 
 mod place;
 #[cfg(all(test, not(loom)))]
@@ -58,6 +78,23 @@ pub enum Tier {
     Modal = 3,
     /// A tooltip: above everything.
     Tooltip = 4,
+}
+
+/// Where the focus goes when a pop-up opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Focus {
+    /// It stays where it is: a combo box's list (its field drives it), a
+    /// tooltip, a toast.
+    Keep,
+    /// Into the pop-up's first Tab stop, after its first layout: a menu, a
+    /// popover, a sheet.
+    Into,
+    /// Into the root's own child with this reconcile key, after its first
+    /// layout; its first Tab stop when no such node can take the focus.
+    /// Only the root's own children are searched (keys are a parent's
+    /// own), so a node inside the panel, such as a sheet's default button,
+    /// is not reached by its key.
+    Key(u64),
 }
 
 /// Whether a pop-up takes the pointer everywhere in the window.
@@ -141,9 +178,10 @@ impl Anchor {
 
 /// The rules a pop-up closes by on its own, as a set.
 ///
-/// The core acts on [`Self::ANCHOR_MOVE`] and [`Self::RESIZE`]; the input
-/// rules are not acted on yet. An anchor that goes closes every pop-up,
-/// whatever its set.
+/// The core acts on each but [`Self::CANCEL`], which the pop-up's root body
+/// keeps ([`crate::phase::EventCx::dismiss`] with [`Reason::Cancel`]), since
+/// content that handles Escape itself keeps it. An anchor that goes closes
+/// every pop-up, whatever its set.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Dismiss(u16);
 
@@ -156,20 +194,31 @@ impl Dismiss {
     pub const CANCEL: Self = Self(1 << 1);
     /// Any fresh key press, which goes on to the focus (a tooltip).
     pub const ANY_KEY: Self = Self(1 << 2);
-    /// The focus leaving it.
+    /// The focus leaving it for a node outside it.
     pub const FOCUS_OUT: Self = Self(1 << 3);
-    /// The window losing key.
+    /// The window losing key, wherever it went (a menu, a list, a
+    /// tooltip).
     pub const DEACTIVATE: Self = Self(1 << 4);
     /// Its anchor moving (a tooltip); without it, the pop-up follows.
     pub const ANCHOR_MOVE: Self = Self(1 << 5);
     /// A new viewport size or scale (a tooltip); without it, the pop-up is
     /// placed again.
     pub const RESIZE: Self = Self(1 << 6);
+    /// The window losing key to another app or window, not to its own
+    /// sheet or one of the app's panels ([`crate::input::BlurCause`]): a
+    /// popover, whose button may open a save panel as a sheet.
+    pub const KEY_ELSEWHERE: Self = Self(1 << 7);
 
     /// Whether every rule of `other` is in the set.
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    /// Whether a rule of `other` is in the set.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
     }
 
     /// The set with `other`'s rules too.
@@ -218,8 +267,11 @@ pub struct PopupSpec {
     /// Whether its root blocks the pointer outside its panel.
     pub hits: Hits,
     /// A sheet or an alert: its root is [`crate::node::NodeFlags::MODAL`]
-    /// (it takes [`Hits::Block`] and the keys).
+    /// (it takes [`Hits::Block`] and the keys). Its opening closes every
+    /// open [`Tier::Float`] pop-up ([`Reason::ModalOpened`]).
     pub modal: bool,
+    /// Where the focus goes at its opening.
+    pub focus: Focus,
     /// The rules it closes by.
     pub dismiss: Dismiss,
     /// What it is placed against.
@@ -230,13 +282,14 @@ pub struct PopupSpec {
 
 impl PopupSpec {
     /// A [`Tier::Float`] pop-up anchored at `anchor` with `place`'s rules:
-    /// passing hits, not modal, no dismissal rule.
+    /// passing hits, not modal, the focus kept, no dismissal rule.
     #[must_use]
     pub const fn new(anchor: Anchor, place: Place) -> Self {
         Self {
             tier: Tier::Float,
             hits: Hits::Pass,
             modal: false,
+            focus: Focus::Keep,
             dismiss: Dismiss::NONE,
             anchor,
             place,
