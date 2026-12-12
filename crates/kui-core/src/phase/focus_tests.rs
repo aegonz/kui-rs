@@ -10,8 +10,8 @@ use kui_types::ImeMode;
 use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
 use crate::input::{
-    Button, EditDirection, EditUnit, Input, Key, KeyCode, Modifiers, NamedKey, Point, Text,
-    TextCommand, TextEntry, TextInput, Utf16Range, WheelPhase,
+    BlurCause, Button, EditDirection, EditUnit, Input, Key, KeyCode, Modifiers, NamedKey, Point,
+    Text, TextCommand, TextEntry, TextInput, Utf16Range, WheelPhase,
 };
 
 const FOCUSABLE: NodeFlags = NodeFlags::FOCUSABLE;
@@ -190,7 +190,10 @@ fn the_window_losing_key_focus_cancels_the_keys_held() {
     click(&mut w, 10.0, 10.0);
     assert_eq!(w.phases.focused(), Some(button));
     let (space, enter) = (Key::Named(NamedKey::Space), Key::Named(NamedKey::Enter));
-    let blur = Input::Blur { stamp: stamp() };
+    let blur = Input::Blur {
+        stamp: stamp(),
+        cause: BlurCause::Elsewhere,
+    };
     let line = r#"button key Named(Space) "" @0 0"#;
     w.send(&[key_at(space, true, false), key_at(space, false, false)]);
     assert!(w.send(&[blur]).is_empty(), "released before the blur");
@@ -233,7 +236,10 @@ fn a_repeat_moves_no_hold_and_an_unhandled_press_ends_one() {
     click(&mut w, 10.0, 10.0);
     assert_eq!(w.phases.focused(), Some(button));
     let space = Key::Named(NamedKey::Space);
-    let blur = Input::Blur { stamp: stamp() };
+    let blur = Input::Blur {
+        stamp: stamp(),
+        cause: BlurCause::Elsewhere,
+    };
     w.send(&[key_at(space, true, false)]);
     click(&mut w, 210.0, 10.0);
     assert_eq!(w.phases.focused(), Some(other));
@@ -279,7 +285,13 @@ fn a_swallowed_repeat_is_no_keyboard_use() {
     w.frame();
     click(&mut w, 10.0, 10.0);
     let space = Key::Named(NamedKey::Space);
-    w.send(&[key_at(space, true, false), Input::Blur { stamp: stamp() }]);
+    w.send(&[
+        key_at(space, true, false),
+        Input::Blur {
+            stamp: stamp(),
+            cause: BlurCause::Elsewhere,
+        },
+    ]);
     click(&mut w, 10.0, 10.0);
     assert!(w.send(&[key_at(space, true, true)]).is_empty(), "swallowed");
     w.phases.lease().focus(Some(other));
@@ -313,7 +325,13 @@ fn the_keys_held_keep_to_their_list() {
     }
     w.send(&[key_at(keys[0], true, false), key_at(keys[8], true, false)]);
     assert_eq!(w.phases.keys_held(), (8, capacity), "no growth");
-    assert_eq!(w.send(&[Input::Blur { stamp: stamp() }]), ["button cancel"]);
+    assert_eq!(
+        w.send(&[Input::Blur {
+            stamp: stamp(),
+            cause: BlurCause::Elsewhere,
+        }]),
+        ["button cancel"]
+    );
     // 'b' was evicted before blur: its unrecorded release reaches no node
     // and leaves the 8 blurred entries intact.
     assert!(w.send(&[key_at(keys[1], false, false)]).is_empty());
@@ -373,7 +391,10 @@ fn a_key_let_go_under_another_name_ends_its_hold() {
     click(&mut w, 10.0, 10.0);
     assert_eq!(w.phases.focused(), Some(button));
     let (upper, lower) = (Key::Character('A'), Key::Character('a'));
-    let blur = Input::Blur { stamp: stamp() };
+    let blur = Input::Blur {
+        stamp: stamp(),
+        cause: BlurCause::Elsewhere,
+    };
     let lower_line = r#"button key Character('a') "" @0 0"#;
     w.send(&[key_on(upper, 0, true), key_on(lower, 0, false)]);
     assert_eq!(w.phases.keys_held().0, 0, "the release ended the hold");
@@ -417,7 +438,10 @@ fn two_keys_that_type_one_character_hold_apart() {
     w.send(&[key_on(one, 83, false)]);
     assert_eq!(w.phases.keys_held().0, 1, "the keypad's let go");
     assert_eq!(
-        w.send(&[Input::Blur { stamp: stamp() }]),
+        w.send(&[Input::Blur {
+            stamp: stamp(),
+            cause: BlurCause::Elsewhere,
+        }]),
         ["button cancel"],
         "the digit row's 1 still held"
     );
@@ -453,7 +477,10 @@ fn the_blur_cancels_each_node_holding_a_key() {
         if pointer {
             w.send(&[down(10.0, 10.0)]);
         }
-        let blur = w.send(&[Input::Blur { stamp: stamp() }]);
+        let blur = w.send(&[Input::Blur {
+            stamp: stamp(),
+            cause: BlurCause::Elsewhere,
+        }]);
         assert_eq!(
             blur,
             ["button cancel", "other cancel"],
@@ -786,7 +813,13 @@ fn a_keys_captor_holds_the_key_it_handled() {
     let press_and_release = [key_at(esc, true, false), key_at(esc, false, false)];
     assert_eq!(w.send(&press_and_release), [line, line]);
     assert_eq!(w.send(&[key_at(esc, true, false)]), [line]);
-    assert_eq!(w.send(&[Input::Blur { stamp: stamp() }]), ["grip cancel"]);
+    assert_eq!(
+        w.send(&[Input::Blur {
+            stamp: stamp(),
+            cause: BlurCause::Elsewhere,
+        }]),
+        ["grip cancel"]
+    );
     assert!(w.send(&[key_at(esc, false, false)]).is_empty());
 }
 

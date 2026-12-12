@@ -12,7 +12,7 @@ use kui_core::anim::{
     PerceptualQuantum, Spring, SpringConfig, Track,
 };
 use kui_core::cells::Local;
-use kui_core::input::{Input, Pending, Point, Stamp};
+use kui_core::input::{BlurCause, Input, Pending, Point, Stamp};
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
@@ -876,6 +876,7 @@ fn idle_timeout_is_off_by_default_and_opt_in_timeout_pauses_and_recovers() {
     });
     pending.push(Input::Blur {
         stamp: Stamp::at(t_synth),
+        cause: BlurCause::Elsewhere,
     });
     phases.dispatch(&mut pending, t_synth);
     assert!(!phases.wants_frame_at(t_synth));

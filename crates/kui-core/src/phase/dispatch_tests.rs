@@ -9,7 +9,9 @@ use std::time::Instant;
 use kui_records::DeltaCapacity;
 
 use super::*;
-use crate::input::{Button, CursorIcon, Input, Key, Modifiers, Pending, Point, Stamp, WheelPhase};
+use crate::input::{
+    BlurCause, Button, CursorIcon, Input, Key, Modifiers, Pending, Point, Stamp, WheelPhase,
+};
 
 pub(super) type Log = Arc<Mutex<Vec<String>>>;
 
@@ -700,9 +702,21 @@ fn focus_loss_with_a_button_down_cancels() {
     let root = w.root();
     w.add(root, "button", [0.0, 0.0, 100.0, 100.0], HANDLES);
     w.frame();
-    assert!(w.send(&[Input::Blur { stamp: stamp() }]).is_empty());
+    assert!(
+        w.send(&[Input::Blur {
+            stamp: stamp(),
+            cause: BlurCause::Elsewhere,
+        }])
+        .is_empty()
+    );
     w.send(&[down(10.0, 10.0)]);
-    assert_eq!(w.send(&[Input::Blur { stamp: stamp() }]), ["button cancel"]);
+    assert_eq!(
+        w.send(&[Input::Blur {
+            stamp: stamp(),
+            cause: BlurCause::Elsewhere,
+        }]),
+        ["button cancel"]
+    );
     assert!(w.send(&[up(10.0, 10.0)]).is_empty(), "swallowed");
 }
 

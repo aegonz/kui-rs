@@ -356,6 +356,20 @@ impl Text {
     }
 }
 
+/// Where key focus went when a window lost it ([`Input::Blur`]). The host
+/// knows when it shows one of the window's own sheets or one of the app's
+/// panels; anything else is [`Self::Elsewhere`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlurCause {
+    /// A sheet the window shows took key (a save panel shown as a sheet).
+    OwnSheet,
+    /// One of the app's panels took key (the colour or the font panel).
+    OwnPanel,
+    /// Anything else took key: another app, another window, a system
+    /// prompt from another process.
+    Elsewhere,
+}
+
 /// One input, as it arrived.
 #[derive(Debug, Clone, Copy, PartialEq)]
 // An explicit tag, its byte first: the dispatch loop reads it with one
@@ -419,6 +433,8 @@ pub enum Input {
     Blur {
         /// Its stamps.
         stamp: Stamp,
+        /// Where key went.
+        cause: BlurCause,
     },
     /// A key went down (`pressed`) or up.
     Key {
@@ -513,7 +529,7 @@ impl Input {
             | Self::Wheel { stamp, .. }
             | Self::Leave { stamp }
             | Self::Cancel { stamp }
-            | Self::Blur { stamp }
+            | Self::Blur { stamp, .. }
             | Self::Key { stamp, .. }
             | Self::Text { stamp, .. }
             | Self::Modifiers { stamp, .. }

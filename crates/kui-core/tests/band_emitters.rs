@@ -20,7 +20,7 @@ use kui_core::anim::{
 };
 use kui_core::band::{MAX_ONESHOT_LIFE_MS, MAX_WINDOW_EMITTERS, MAX_WINDOW_PARTICLES};
 use kui_core::cells::Local;
-use kui_core::input::{Input, Pending, Point, Stamp};
+use kui_core::input::{BlurCause, Input, Pending, Point, Stamp};
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
@@ -926,6 +926,7 @@ fn assert_opt_in_idle_pause_and_wake(
     });
     pending.push(Input::Blur {
         stamp: Stamp::at(t_synth),
+        cause: BlurCause::Elsewhere,
     });
     phases.dispatch(&mut pending, t_synth);
     assert!(!phases.wants_frame_at(t_synth));

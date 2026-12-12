@@ -15,8 +15,8 @@ use kui_types::{Command, CommandId, ImeSnapshotLocal, Rect, Size, Utf16Range};
 use super::dispatch::TextInputCx;
 use super::{Body, Config, EventCx, MeasureCx, Phases, PlaceCx, Rd, lane};
 use crate::input::{
-    Button, Event, Handled, Input, Key, KeyCode, KeysDown, Modifiers, NamedKey, Pass, Pending,
-    Point, Stamp, Text, TextEntry, TextInput,
+    BlurCause, Button, Event, Handled, Input, Key, KeyCode, KeysDown, Modifiers, NamedKey, Pass,
+    Pending, Point, Stamp, Text, TextEntry, TextInput,
 };
 use crate::layout::Constraints;
 use crate::node::{MountSpec, NodeFlags, NodeId, NodeKind};
@@ -1199,7 +1199,13 @@ fn keys_down_unhandled_excludes_modifiers_and_blur_empties_and_cancels() {
     assert_eq!(log[0].keys_down.len(), 1);
 
     // Blur drops Nobody entries and empties keys_down().
-    let blur_log = r.dispatch(&[Input::Blur { stamp: r.stamp(20) }], 20);
+    let blur_log = r.dispatch(
+        &[Input::Blur {
+            stamp: r.stamp(20),
+            cause: BlurCause::Elsewhere,
+        }],
+        20,
+    );
     assert!(blur_log.is_empty(), "Nobody entries get no Event::Cancel");
     let after = r.dispatch(
         &[key_input(
@@ -1240,7 +1246,13 @@ fn keys_down_unhandled_excludes_modifiers_and_blur_empties_and_cancels() {
         )],
         30,
     );
-    let blur_log = r.dispatch(&[Input::Blur { stamp: r.stamp(35) }], 35);
+    let blur_log = r.dispatch(
+        &[Input::Blur {
+            stamp: r.stamp(35),
+            cause: BlurCause::Elsewhere,
+        }],
+        35,
+    );
     assert_eq!(blur_log.len(), 1);
     assert_eq!(
         (

@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use kui_core::anim::{Curve, LoopSpec, LoopWave, MotionMode, PerceptualQuantum};
 use kui_core::cells::Local;
-use kui_core::input::{Button as PointerButton, Input, Modifiers, Pending, Point, Stamp};
+use kui_core::input::{
+    BlurCause, Button as PointerButton, Input, Modifiers, Pending, Point, Stamp,
+};
 use kui_core::layout::{Size, SizedBox};
 use kui_core::node::{CatalogId, MountSpec, NodeId, NodeKind};
 use kui_core::phase::{
@@ -752,6 +754,7 @@ fn occluded_stops_completely_resumes_frame_1_and_non_key_keeps_animating() {
         t_unfocused,
         &[Input::Blur {
             stamp: Stamp::at(t_unfocused),
+            cause: BlurCause::Elsewhere,
         }],
     );
     assert!(
