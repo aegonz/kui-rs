@@ -21,8 +21,8 @@ use crate::input::{
 use crate::layout::Constraints;
 use crate::node::{MountSpec, NodeFlags, NodeKind, SegmentSpec};
 use crate::overlay::{
-    Anchor, Dismiss, Edge, Focus, Hits, MAX_POPUPS, Place, PopupSpec, PopupStats, Reason, Side,
-    Tier,
+    Anchor, Dismiss, Edge, Focus, Hits, MAX_EXIT_MS, MAX_POPUPS, Place, PopupSpec, PopupStats,
+    Reason, Side, Tier,
 };
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -361,6 +361,9 @@ struct Acts {
     plain: bool,
     /// The holder is a field: `FOCUSABLE` and `BLUR_OUTSIDE`.
     field: bool,
+    /// A pop-up's root, hearing its dismissal, asks for the focus to go
+    /// to this node.
+    asks: Option<NodeId>,
 }
 
 impl Acts {
@@ -371,6 +374,7 @@ impl Acts {
         pass: None,
         plain: false,
         field: false,
+        asks: None,
     };
 }
 
@@ -591,6 +595,9 @@ impl Body for Host {
         match event {
             Event::Dismiss { reason } => {
                 push(&self.log, format!("dismiss {key} {reason:?}"));
+                if let Some(node) = ACTS.with(std::cell::Cell::get).asks {
+                    cx.lease().focus(Some(node));
+                }
                 if host.hears {
                     cx.lease().update(host.st, |ui, marks| {
                         ui.pops
@@ -2311,8 +2318,8 @@ fn after(start: Instant, ms: u64) -> Instant {
 
 /// A pop-up with an exit, closed: inert (a press on its panel reaches
 /// the page), frozen where it was, its row's opacity falling on sampled
-/// frames from the first one; the frame that draws 0 asks for no other,
-/// and the re-test after it unmounts the root.
+/// frames from the first one (not from the close); the frame that draws
+/// 0 asks for no other, and the re-test after it unmounts the root.
 #[test]
 fn a_pop_up_with_an_exit_fades_out_inert_then_unmounts() {
     let pop = Pop {
@@ -2332,24 +2339,35 @@ fn a_pop_up_with_an_exit_fades_out_inert_then_unmounts() {
     assert!(w.phases.wants_frame(), "its fade asks for a frame");
     w.send_at(&click(in_panel(&w, root)), start);
     assert!(lines(&w.take(), "panel").is_empty(), "inert: no hits");
-    w.frame_at(false, start);
+    // Its first frame comes 60 ms after the close: the fade starts there.
+    w.frame_at(false, after(start, 60));
     assert_eq!(w.row0(root), None, "drawn whole at its first frame");
     assert_eq!(w.popup_roots(), [root], "let go by its owner, still drawn");
     w.scroll(10.0);
-    w.frame_at(false, after(start, 50));
+    w.frame_at(false, after(start, 110));
     let opacity = w.row0_opacity(root).expect("written");
     assert!(opacity > 0.0 && opacity < 1.0, "half way: {opacity}");
     assert_eq!(w.row0(root), Some([at.x, at.y]), "frozen where it was");
     assert!(w.phases.wants_frame());
-    w.frame_at(false, after(start, 100));
+    w.frame_at(false, after(start, 160));
     assert_eq!(w.row0_opacity(root), Some(0.0), "its end drawn");
     assert!(w.phases.nodes().contains(root));
     assert!(!w.phases.wants_frame(), "no frame after its end");
-    w.phases.rehover(after(start, 100));
+    w.phases.rehover(after(start, 160));
     assert!(!w.phases.nodes().contains(root), "unmounted at the re-test");
     assert_eq!(w.stats(), PopupStats::default());
     w.frame();
     assert!(!w.phases.wants_frame());
+
+    // Let go by its owner, never owed: inert from its fade's start.
+    let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+    let root = w.only_root();
+    w.set_pops(vec![]);
+    w.frame_at(false, start);
+    assert_eq!(w.stats().closing, 1, "control: it fades");
+    w.take();
+    w.send_at(&click(in_panel(&w, root)), start);
+    assert!(lines(&w.take(), "panel").is_empty(), "swept: no hits");
 }
 
 /// With motion off, or the window covered, a pop-up with an exit unmounts
@@ -2378,6 +2396,39 @@ fn with_motion_off_or_covered_a_close_unmounts_at_once() {
         assert!(!w.phases.nodes().contains(root), "{case}: unmounted");
         assert_eq!(w.stats().closing, 0, "{case}");
     }
+
+    // Covered after its close, before its first frame, with no dispatch
+    // while covered: drawn to its end at the cover, never played at the
+    // uncovering.
+    let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+    let root = w.only_root();
+    w.send(&press(Key::Character('a')));
+    assert!(w.phases.popups_want_frame(), "control: its fade asks");
+    w.phases.set_occluded(true);
+    assert!(!w.phases.popups_want_frame(), "ended at the cover");
+    w.phases.set_occluded(false);
+    w.frame_at(true, Instant::now());
+    assert_eq!(w.row0_opacity(root), Some(0.0), "the uncovering draws 0");
+    w.phases.rehover(Instant::now());
+    assert!(!w.phases.nodes().contains(root));
+}
+
+/// An exit longer than [`MAX_EXIT_MS`] ends there.
+#[test]
+fn an_exit_ends_at_its_longest() {
+    let pop = Pop {
+        exit: 1000,
+        dismiss: Dismiss::ANY_KEY,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+    let root = w.only_root();
+    let start = Instant::now();
+    w.send_at(&press(Key::Character('a')), start);
+    w.frame_at(false, start);
+    w.frame_at(false, after(start, u64::from(MAX_EXIT_MS)));
+    assert_eq!(w.row0_opacity(root), Some(0.0), "its end drawn");
+    assert!(!w.phases.wants_frame());
 }
 
 /// An unsampled frame draws a fade at its end, so frames with no clock
@@ -2442,12 +2493,125 @@ fn a_fading_pop_up_gives_up_the_focus_and_the_press() {
     w.settle();
     let root = w.only_root();
     assert_eq!(w.focused(), Some(w.panel(root)));
+    let at = in_panel(&w, root);
+    w.send(&[down(at.x, at.y)]);
+    w.take();
     let start = Instant::now();
     w.set_pops(vec![]);
     w.frame_at(false, start);
     w.phases.rehover(start);
     assert!(w.phases.nodes().contains(root), "fading");
     assert_eq!(w.focused(), None, "given up");
+    let log = w.take();
+    assert!(log.contains(&"panel cancel".to_owned()), "{log:?}");
+    w.send(&[up(at.x, at.y)]);
+    let log = w.take();
+    assert!(!log.contains(&"panel up".to_owned()), "no release: {log:?}");
+
+    // Closed by its own panel's down, delivered after that input: a key
+    // next in the same batch finds the focus gone.
+    let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+    w.settle();
+    let root = w.only_root();
+    assert_eq!(w.focused(), Some(w.panel(root)));
+    acts(|acts| acts.choose = Some(Reason::Chosen));
+    let at = in_panel(&w, root);
+    let [key_down, key_up] = press(Key::Character('b'));
+    w.take();
+    w.send(&[down(at.x, at.y), key_down, key_up]);
+    assert_eq!(w.stats().closing, 1, "control: it fades");
+    let log = w.take();
+    assert!(log.contains(&"panel chose true".to_owned()), "{log:?}");
+    assert!(!log.contains(&"panel key".to_owned()), "{log:?}");
+    assert_eq!(w.focused(), None);
+}
+
+/// A press outside a fading pop-up that focuses a field there keeps it:
+/// the pop-up's focus, with nothing to go back to, goes to none only if
+/// it is still in the pop-up when the asks are taken.
+#[test]
+fn a_press_outside_on_a_field_keeps_its_focus_while_a_pop_up_fades() {
+    let pop = Pop {
+        focus: Focus::Into,
+        dismiss: Dismiss::OUTSIDE_PRESS,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(1)
+    };
+    for exit in [0, 100] {
+        let mut w = Win::new(Some([20.0, 20.0]), vec![Pop { exit, ..pop }]);
+        w.settle();
+        let root = w.only_root();
+        assert_eq!(w.focused(), Some(w.panel(root)), "control: into it");
+        w.send(&click(ON_ANCHOR));
+        assert_eq!(
+            w.stats().closing,
+            u8::from(exit > 0),
+            "control: exit {exit}"
+        );
+        assert_eq!(w.focused(), Some(w.anchor()), "exit {exit}: the field");
+    }
+}
+
+/// A focus an ask left in a fading pop-up (one that moved nothing) goes
+/// to none before the key that closed it is routed: a Tab then moves in
+/// the page, never into the fading content.
+#[test]
+fn a_tab_that_closes_a_pop_up_moves_in_the_page() {
+    let pop = Pop {
+        exit: 100,
+        focus: Focus::Into,
+        dismiss: Dismiss::ANY_KEY,
+        aim: Aim::Window(Edge::Center),
+        second: true,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+    w.settle();
+    let root = w.only_root();
+    assert_eq!(w.focused(), Some(w.panel(root)), "control: into it");
+    // Its close's handler asks for a node that takes no focus (the
+    // window's root): an ask that waits and moves nothing.
+    let page = w.phases.root();
+    acts(|acts| acts.asks = Some(page));
+    w.send(&press(Key::Named(NamedKey::Tab)));
+    assert_eq!(w.stats().closing, 1, "control: it fades");
+    assert_eq!(w.focused(), Some(w.anchor()), "the page's first stop");
+}
+
+/// A node of a fading pop-up handed the capture of a press begun outside
+/// it (the press goes with it) hears `Cancel` and lets the pointer go:
+/// the release fires nothing.
+#[test]
+fn a_captor_in_a_fading_pop_up_hears_cancel() {
+    let pop = Pop {
+        exit: 100,
+        dismiss: Dismiss::ANY_KEY,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+    let panel = w.panel(w.only_root());
+    acts(|acts| {
+        acts.more = true;
+        acts.capture = true;
+        acts.pass = Some(panel);
+    });
+    let (x, y) = (ON_ANCHOR.x, ON_ANCHOR.y);
+    w.send(&[mv(x, y), down(x, y)]);
+    w.send(&[mv(x + 1.0, y)]);
+    assert!(
+        w.take().contains(&"anchor passed true".to_owned()),
+        "control: the panel holds it"
+    );
+    w.send(&press(Key::Character('a')));
+    assert_eq!(w.stats().closing, 1, "control: it fades");
+    let log = w.take();
+    assert!(log.contains(&"panel cancel".to_owned()), "{log:?}");
+    w.send(&[mv(x + 2.0, y), up(x + 2.0, y)]);
+    let log = w.take();
+    assert!(
+        !log.contains(&"panel move".to_owned()) && !log.contains(&"panel up".to_owned()),
+        "let go: {log:?}"
+    );
 }
 
 /// A fading pop-up takes no focus: a lease's ask into it is refused, and
@@ -2501,9 +2665,11 @@ fn the_page_under_a_fading_pop_up_is_hovered_again() {
         aim: Aim::Window(Edge::Center),
         ..Pop::new(2)
     };
+    // It does not hear its close: nothing else changes in the frame.
     let over = Pop {
         exit: 100,
         dismiss: Dismiss::ANY_KEY,
+        hears: false,
         ..under
     };
     let over = Pop { key: 1, ..over };
@@ -2511,6 +2677,8 @@ fn the_page_under_a_fading_pop_up_is_hovered_again() {
     assert_eq!(w.keys(), [2, 1], "the closing one on top");
     let start = Instant::now();
     w.send_at(&[mv(500.0, 400.0)], start);
+    // A re-test now, so the next sees only what the close changed.
+    w.phases.rehover(start);
     assert_eq!(lines(&w.take(), "panel"), ["panel enter"]);
     w.send_at(&press(Key::Character('a')), start);
     w.frame_at(false, start);
@@ -2520,6 +2688,26 @@ fn the_page_under_a_fading_pop_up_is_hovered_again() {
         ["panel leave", "panel enter"],
         "the one under it now"
     );
+    assert_eq!(w.stats().closing, 1);
+
+    // Over the page alone, so nothing else open moves in the frame: the
+    // page's node under the pointer.
+    let cover = Pop {
+        aim: Aim::Window(Edge::Center),
+        panel: [1000.0, 800.0],
+        exit: 100,
+        dismiss: Dismiss::ANY_KEY,
+        hears: false,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![cover]);
+    w.send_at(&[mv(ON_ANCHOR.x, ON_ANCHOR.y)], start);
+    w.phases.rehover(start);
+    assert_eq!(lines(&w.take(), "panel"), ["panel enter"], "control");
+    w.send_at(&press(Key::Character('a')), start);
+    w.frame_at(false, start);
+    w.phases.rehover(start);
+    assert_eq!(lines(&w.take(), "anchor"), ["anchor enter"]);
     assert_eq!(w.stats().closing, 1);
 }
 
@@ -2554,6 +2742,27 @@ fn a_pop_up_named_again_while_it_fades_opens_afresh() {
     }
     assert_eq!(w.stats().refused, 0);
     assert!(w.popup_roots().len() <= MAX_POPUPS);
+
+    // A closing one its owner still names is never taken: it would open
+    // again.
+    let closer = Pop {
+        exit: 200,
+        dismiss: Dismiss::ANY_KEY,
+        hears: false,
+        ..Pop::new(2)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![closer, tip]);
+    let start = Instant::now();
+    w.send_at(&press(Key::Character('a')), start);
+    assert_eq!((w.stats().open, w.stats().closing), (1, 1));
+    for ms in 1..22 {
+        w.set_pops(vec![closer]);
+        w.frame_at(false, after(start, ms));
+        w.set_pops(vec![closer, tip]);
+        w.frame_at(false, after(start, ms));
+        assert_eq!(w.stats().open, 1, "the tip only: {ms}");
+    }
+    assert_eq!(w.stats().refused, 0);
 }
 
 /// A pop-up whose owner still names it after its close stays closed: it
@@ -2599,6 +2808,14 @@ fn a_fading_pop_up_takes_its_submenu_and_declares_none() {
         (w.stats().open, w.stats().closing),
         (0, 2),
         "swept: both fade"
+    );
+    // Its panel rebuilt names its submenu, whose entry exits: no new one.
+    w.tick();
+    w.frame_at(false, Instant::now());
+    assert_eq!(
+        (w.stats().open, w.stats().closing),
+        (0, 2),
+        "the fading content opens none"
     );
 
     let mut w = Win::new(Some([20.0, 20.0]), vec![menu]);
@@ -2804,7 +3021,11 @@ fn a_wheel_latched_in_a_fading_pop_up_goes_nowhere() {
     );
     w.send(&press(Key::Character('a')));
     assert_eq!(w.stats().closing, 1);
-    w.take();
+    assert_eq!(
+        lines(&w.take(), "panel wheel"),
+        ["panel wheel Cancelled"],
+        "its sequence ends"
+    );
     w.send(&[wheel(WheelPhase::Momentum)]);
     assert!(lines(&w.take(), "panel wheel").is_empty(), "dropped");
 }

@@ -3326,6 +3326,9 @@ impl Phases {
                 let Tree { anim, paint, .. } = &mut self.tree;
                 anim.table.snap_palette_fades(paint);
             }
+            if occluded && self.popups_closing() {
+                self.end_fades();
+            }
             self.tree.sync_anim_flags();
         }
     }
