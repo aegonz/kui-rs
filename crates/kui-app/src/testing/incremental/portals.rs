@@ -1073,7 +1073,7 @@ impl Pops {
     fn exit_of(&self, i: usize) -> Option<Move> {
         let e = &self.list[i];
         let (exit, from) = (e.pop.exit(), e.drawn);
-        if !moves(exit) || !e.placed || e.hid || from.opacity <= 0.0 {
+        if !moves(exit) || !e.placed || e.hid || from.shown()[0] == 0 {
             return None;
         }
         let to = Pose {
