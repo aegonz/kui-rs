@@ -663,8 +663,10 @@ impl Kids<'_> {
     /// another tier, hit rule or modal flag it mounts a new root.
     ///
     /// The building node's Build must name its pop-ups each time it runs,
-    /// each once: one it does not name closes when the Build ends, at once
-    /// (naming one twice stops a debug build). A pop-up named from the
+    /// each once: one it does not name closes when the Build ends, at once,
+    /// or fading out over its [`crate::overlay::PopupSpec::exit`], its
+    /// root inert (naming one twice stops a debug build). The content of a
+    /// fading pop-up declares none. A pop-up named from the
     /// content of another takes at least that one's tier. The root's own
     /// Build must not reconcile its children, or each reconcile unmounts
     /// what the other named. Its anchor must not be inside its own content:
@@ -686,7 +688,7 @@ impl Kids<'_> {
         let (owner, host) = (self.building, self.parent);
         // Content of a fading pop-up declares nothing: it is not rebuilt
         // for its exit, and a write that rebuilds it opens no submenu.
-        if self.tree.in_inert_root(host) {
+        if self.tree.in_fading_root(host) {
             return Ok(None);
         }
         let props = match self.tree.name_popup((owner, host), key, spec) {

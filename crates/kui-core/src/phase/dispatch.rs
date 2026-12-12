@@ -876,6 +876,12 @@ enum Asked {
     /// ([`Phases::restore_focus`]). Kept to a node, so `Phases` keeps its
     /// size.
     Restore(NodeId),
+    /// A fading pop-up's focus to none ([`Phases::retire_root`]): the
+    /// weakest ask, which any other replaces. It moves nothing itself:
+    /// once taken, as after any ask, a focus still in a fading pop-up goes
+    /// to none ([`Phases::take_asked`]), so one a press moved outside
+    /// stays.
+    Retire,
 }
 
 impl Asked {
@@ -1635,10 +1641,13 @@ impl Phases {
 
     /// The pop-ups' dismissals owed ([`Self::deliver_dismissals`]) and
     /// their exits to settle ([`Self::settle_exits`]), and the focus their
-    /// handlers asked for. Two bits of one byte in a window with a pop-up
-    /// table, one pointer test in one without.
+    /// handlers asked for. One load and one test of the table's gate byte
+    /// in a window with a pop-up table, one pointer test in one without.
     #[inline]
     fn dismiss_owed(&mut self, now: Instant) {
+        if !self.popups_settle() {
+            return;
+        }
         if self.popups_owed() {
             self.deliver_dismissals(Stamp::at(now), now);
             if self.input.asked.waits() {
@@ -1892,7 +1901,10 @@ impl Phases {
     /// when it had none; a second call with nothing new does nothing.
     pub fn rehover(&mut self, now: Instant) {
         if self.popups_closing() {
-            // A fade a frame drew to its end unmounts before the hit test.
+            // A fade a frame drew to its end unmounts before the hit test,
+            // the hit indexes kept against the last frame first (once a
+            // frame).
+            self.keep_hits();
             self.settle_exits(Stamp::at(now), now);
         }
         if self.input.asked.waits() {
@@ -2097,15 +2109,29 @@ impl Phases {
     /// loses the focus to its deepest shown `FOCUSABLE` ancestor, not back
     /// to the node that had it before the ask.
     pub(super) fn take_asked(&mut self, stamp: Stamp, now: Instant) {
-        // Nothing asked returns at once, the common case.
-        let (node, by) = match std::mem::replace(&mut self.input.asked, Asked::No) {
-            Asked::No => return,
+        // Nothing asked returns at once, the common case: a focus in a
+        // fading pop-up always has an ask waiting, its retire's at least.
+        let ask = match std::mem::replace(&mut self.input.asked, Asked::No) {
+            Asked::No => {
+                debug_assert!(
+                    !self
+                        .input
+                        .focus
+                        .is_some_and(|node| self.tree.in_fading_root(node)),
+                    "a focus in a fading pop-up with no ask waiting"
+                );
+                return;
+            }
             Asked::Clear => return self.set_focus(None, FocusCause::Program, stamp, now),
-            Asked::To(node, by) => (node, by),
+            Asked::To(node, by) => Some((node, by)),
             // Still waiting, so the focus has not moved since the close.
-            Asked::Restore(node) => (node, FocusCause::Program),
+            Asked::Restore(node) => Some((node, FocusCause::Program)),
+            // It moves nothing itself; the check below does.
+            Asked::Retire => None,
         };
-        if has(&self.tree.table, node, NodeFlags::FOCUSABLE) {
+        if let Some((node, by)) = ask
+            && has(&self.tree.table, node, NodeFlags::FOCUSABLE)
+        {
             let shown = self.tree.entries[node.index() as usize].committed.is_some()
                 || !hidden(&self.tree, node);
             if shown || self.wants_frame() {
@@ -2118,14 +2144,30 @@ impl Phases {
                 }
             }
         }
+        // A focus in a fading pop-up (one an ask that moved nothing left
+        // there, or its retire's) goes to none: keys never reach its
+        // content. One count when none fades.
+        if self
+            .input
+            .focus
+            .is_some_and(|node| self.tree.in_fading_root(node))
+        {
+            self.set_focus(None, FocusCause::Program, stamp, now);
+        }
     }
 
     /// Ask for a closed pop-up's focus to go back to `to`
     /// ([`Self::restore_focus`]): the weakest ask, so one already waiting
     /// (the app's, a handler's, or an earlier close's in the same batch)
-    /// stands, unless `over` (a waiting restore gone stale).
+    /// stands, unless `over` (a waiting restore gone stale); a waiting
+    /// [`Asked::Retire`] is weaker still.
     pub(super) const fn ask_restore(&mut self, to: NodeId, over: bool) {
-        if self.input.asked.waits() && !(over && matches!(self.input.asked, Asked::Restore(_))) {
+        let weaker = match self.input.asked {
+            Asked::No | Asked::Retire => true,
+            Asked::Restore(_) => over,
+            Asked::To(..) | Asked::Clear => false,
+        };
+        if !weaker {
             return;
         }
         self.input.asked = Asked::Restore(to);
@@ -2948,24 +2990,25 @@ impl Phases {
 
     /// A pop-up root turning inert for its exit gives up the input it
     /// holds, as its unmount would ([`Self::check_live`]): a press or a
-    /// capture in it is cancelled (its node hears `Cancel`), a wheel
-    /// sequence latched in it is dropped, and a focus in it with no ask
-    /// waiting is cleared, the weakest ask, so a handler's still wins (a
-    /// composition ends with the focus). A held key's up still reaches its
-    /// node, and a deadline armed in it still fires.
+    /// capture in it is cancelled (its captor, else its pressed node, hears
+    /// `Cancel`; a capture taken carries its press with it), a wheel
+    /// sequence latched in it ends (its node hears `Cancelled`), and a
+    /// focus in it goes to none when the asks are next taken
+    /// ([`Asked::Retire`]), so a handler's ask, a restore and a press that
+    /// focuses a node outside all win (a composition ends with the focus).
+    /// A held key's up still reaches its node, and a deadline armed in it
+    /// still fires.
     pub(super) fn retire_root(&mut self, root: NodeId, stamp: Stamp, now: Instant) {
         let tree = &self.tree;
         let inside = |node: NodeId| tree.logically_in(node, root);
-        if self.input.press.is_some_and(inside) {
+        if self.input.press.is_some_and(inside) || self.input.captor.is_some_and(inside) {
             self.cancel(stamp, now);
-        } else if self.input.captor.is_some_and(inside) {
-            self.end_capture(stamp, now);
         }
         let tree = &self.tree;
         if let Latch::To(node) | Latch::Begun { node, .. } = self.input.latch
             && tree.logically_in(node, root)
         {
-            self.input.latch = Latch::Dropped;
+            self.end_latch(stamp, now);
         }
         if self
             .input
@@ -2973,7 +3016,7 @@ impl Phases {
             .is_some_and(|node| self.tree.logically_in(node, root))
             && !self.input.asked.waits()
         {
-            self.input.asked = Asked::Clear;
+            self.input.asked = Asked::Retire;
             self.input.armed = true;
         }
     }
@@ -3581,17 +3624,18 @@ impl Phases {
         // one count when none fades. A focus leaving a fading or gone node
         // for one goes to none instead.
         if let Some(node) = to
-            && self.tree.in_inert_root(node)
+            && self.tree.in_fading_root(node)
         {
-            if from
-                .is_none_or(|from| self.tree.table.contains(from) && !self.tree.in_inert_root(from))
-            {
+            if from.is_none_or(|from| {
+                self.tree.table.contains(from) && !self.tree.in_fading_root(from)
+            }) {
                 return;
             }
             to = None;
         }
         // The focus moves: a close's restore still waiting is dropped (a
-        // press focused a field outside the closed pop-up).
+        // press focused a field outside the closed pop-up). A waiting
+        // retire stays: it moves nothing once taken ([`Asked::Retire`]).
         if matches!(self.input.asked, Asked::Restore(_)) {
             self.input.asked = Asked::No;
         }

@@ -43,7 +43,7 @@
 //! dispatch or re-test unmounts it. The pop-ups declared in its content
 //! close with it. With no exit, motion off, or the window covered, it
 //! unmounts at its close; a remount, an unmount by hand and its owner's
-//! unmount never fade.
+//! unmount never fade. Covering the window ends every fade.
 //!
 //! **Input rules.** A rule an input breaks (a press outside, a fresh key,
 //! the window losing key) is tested at that input, before it is delivered,
@@ -280,14 +280,17 @@ impl Popups {
         })
     }
 
-    /// The oldest fading entry's root, when the table is full.
+    /// The first exiting entry's root, in open order, when the table is
+    /// full. A closing one is never taken: it is the latch of a pop-up its
+    /// owner still names, which would open again, so a table full of
+    /// those refuses a new one, as a table full of latched ones does.
     fn evictable(&self) -> Option<NodeId> {
         if self.list.len() < MAX_POPUPS {
             return None;
         }
         self.list
             .iter()
-            .find(|popup| popup.life.fading())
+            .find(|popup| popup.life == Life::Exiting)
             .and_then(|popup| popup.root)
     }
 
@@ -598,7 +601,9 @@ impl Tree {
     }
 
     /// Whether pop-up `j` is open and declared in `root`'s tree (its host
-    /// lies logically in it).
+    /// lies logically in it). One only anchored there, declared elsewhere,
+    /// stays open while `root` fades, and is dismissed
+    /// ([`Reason::AnchorGone`]) to its owner when `root` unmounts.
     fn hosted_open(&self, j: usize, root: NodeId) -> bool {
         self.popups().is_some_and(|popups| {
             let popup = &popups.list[j];
@@ -608,16 +613,20 @@ impl Tree {
         })
     }
 
-    /// Whether `node` lies in an inert root (a pop-up closing or fading):
-    /// no focus lands there and no portal declared there opens. One count
-    /// when no pop-up fades; the walk otherwise.
-    pub(super) fn in_inert_root(&self, node: NodeId) -> bool {
-        self.popups().is_some_and(|popups| popups.closing > 0)
-            && has(
-                &self.table,
-                self.table.ancestors(node).last().unwrap_or(node),
-                NodeFlags::INERT,
-            )
+    /// Whether `node` lies in a fading pop-up's root ([`Life::fading`]):
+    /// no focus stays or lands there and no portal declared there opens.
+    /// One count when no pop-up fades; the walks otherwise. Every pop-up
+    /// hosted in a fading root closes with it, so its own root is enough.
+    pub(super) fn in_fading_root(&self, node: NodeId) -> bool {
+        self.popups().is_some_and(|popups| {
+            popups.closing > 0 && {
+                let top = self.table.ancestors(node).last().unwrap_or(node);
+                popups
+                    .list
+                    .iter()
+                    .any(|popup| popup.life.fading() && popup.root == Some(top))
+            }
+        })
     }
 
     /// An unmount's walk met a gone node with `flags` among
@@ -975,6 +984,14 @@ impl Phases {
         self.popup_gates() & (GATE_FADING | GATE_FADED) != 0
     }
 
+    /// Whether a dismissal is owed or a pop-up fades: the dispatch's gate
+    /// ([`Self::popups_owed`], [`Self::popups_closing`]), one load and one
+    /// test.
+    #[inline]
+    pub(super) fn popups_settle(&self) -> bool {
+        self.popup_gates() & (GATE_OWED | GATE_FADING | GATE_FADED) != 0
+    }
+
     /// After `owner`'s Build, in a window whose table holds an entry: when
     /// it declares pop-ups, the ones its Build did not name close (the
     /// sweep). One flag test for a node that declares none.
@@ -1211,8 +1228,9 @@ impl Phases {
     /// Each pop-up owed a dismissal is hidden by its placement row
     /// (opacity 0) in the frame that owes it: gone from the picture a
     /// frame before its dismissal unmounts it, and never drawn unplaced (a
-    /// pop-up whose anchor was gone at its opening). A FULL frame writes
-    /// the row again. Returns whether it wrote one. The row hides the
+    /// pop-up whose anchor was gone at its opening). One that will fade
+    /// ([`Self::fade_popups`]) stays drawn until its fade starts. A FULL
+    /// frame writes the row again. Returns whether it wrote one. The row hides the
     /// root's content, which hangs from it; the root's own records hang
     /// from its origin row, so a root's body draws its panel as content,
     /// never itself.
@@ -1301,7 +1319,10 @@ impl Phases {
             {
                 self.start_fade(i, Life::Closing, true);
                 self.retire_root(root, stamp, now);
-                self.deliver_held(root, &Event::Dismiss { reason }, None, stamp, now);
+                // A handler of the retire's events may unmount it by hand.
+                if self.tree.table.contains(root) {
+                    self.deliver_held(root, &Event::Dismiss { reason }, None, stamp, now);
+                }
                 continue;
             }
             let Some(popups) = self.tree.popups_mut() else {
@@ -1424,14 +1445,14 @@ impl Phases {
     }
 
     /// At a dispatch's start and a re-test: each fading root not yet
-    /// retired gives up its input ([`Self::retire_root`]); each whose fade a
-    /// frame drew to its end unmounts, quietly (its close was heard and
+    /// retired gives up its input ([`Self::retire_root`]); each whose fade
+    /// a frame drew to its end unmounts, quietly (its close was heard and
     /// its focus given back): a closing one is latched, an exiting one's
-    /// entry goes. In a covered window every fade ends here.
+    /// entry goes. A covered window's fades were drawn to their end at
+    /// the cover ([`Self::end_fades`]), and none starts while covered.
     #[cold]
     #[inline(never)]
     pub(super) fn settle_exits(&mut self, stamp: Stamp, now: Instant) {
-        let covered = self.tree.is_occluded();
         // Searched afresh each time: a handler of the cancel may change the
         // table.
         loop {
@@ -1458,7 +1479,7 @@ impl Phases {
             let Some(i) = popups
                 .list
                 .iter()
-                .position(|popup| popup.life.fading() && (popup.fade.done || covered))
+                .position(|popup| popup.life.fading() && popup.fade.done)
             else {
                 return;
             };
@@ -1544,6 +1565,24 @@ impl Phases {
             popups.recount();
         }
         wrote
+    }
+
+    /// The window turned covered: every fade is drawn to its end at once
+    /// (no frame is built while covered), so none asks for a frame and the
+    /// uncovering FULL frame draws each at 0; the next dispatch or re-test
+    /// unmounts them ([`Self::settle_exits`]).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn end_fades(&mut self) {
+        let Some(popups) = self.tree.popups_mut() else {
+            return;
+        };
+        for popup in &mut popups.list {
+            if popup.life.fading() {
+                popup.fade.done = true;
+            }
+        }
+        popups.recount();
     }
 
     /// The input rules of the open pop-ups, together: none in a window
@@ -1735,14 +1774,14 @@ impl Phases {
                 && tree.entries[node.index() as usize].committed.is_some()
                 && !tree.logically_in(node, root)
                 && !self.below_modal(node, Some(root))
-                && !tree.in_inert_root(node)
+                && !tree.in_fading_root(node)
         };
         // A restore waiting for a target in this pop-up, or in another
         // fading one, is stale: an inner pop-up's close asked for a node of
         // this one.
         let stale = self
             .pending_restore()
-            .is_some_and(|node| tree.logically_in(node, root) || tree.in_inert_root(node));
+            .is_some_and(|node| tree.logically_in(node, root) || tree.in_fading_root(node));
         if let Some(to) = ret
             .filter(|&node| takes(node))
             .or_else(|| anchor.filter(|&node| takes(node)))
