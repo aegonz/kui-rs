@@ -298,9 +298,25 @@ impl NodeFlags {
     /// the core, never by a mount or [`NodeTable::set_flags`], which keep
     /// it as it is ([`Self::CORE_SET`]).
     pub const OWNS_STATE: Self = Self(1 << 20);
+    /// A pop-up root dismissed and not yet gone: hit tests skip it, so it
+    /// takes no pointer input while its dismissal waits for its delivery
+    /// ([`crate::overlay`]). Set by the core ([`Self::CORE_SET`]).
+    pub const INERT: Self = Self(1 << 21);
+    /// The node declared a pop-up that is still in the window's table
+    /// ([`crate::phase::Kids::portal`]): the end of its Build closes the
+    /// ones it did not name, and its unmount closes them all. Set by the
+    /// core ([`Self::CORE_SET`]).
+    pub const POPUP_OWNER: Self = Self(1 << 24);
+    /// An open pop-up is anchored to the node: its unmount dismisses that
+    /// pop-up. Set by the core ([`Self::CORE_SET`]).
+    pub const POPUP_ANCHOR: Self = Self(1 << 25);
     /// The flags only the core sets: a mount's spec and
     /// [`NodeTable::set_flags`] leave them as they are.
-    pub const CORE_SET: Self = Self(Self::OWNS_STATE.0);
+    pub const CORE_SET: Self =
+        Self(Self::OWNS_STATE.0 | Self::INERT.0 | Self::POPUP_OWNER.0 | Self::POPUP_ANCHOR.0);
+    /// The core-set flags an unmount's walk acts on, one test a gone node.
+    pub(crate) const GONE_HOOKS: Self =
+        Self(Self::OWNS_STATE.0 | Self::POPUP_OWNER.0 | Self::POPUP_ANCHOR.0);
 
     /// The bits `bits`.
     #[must_use]
@@ -500,6 +516,9 @@ pub enum NodeError {
     /// or [`NodeTable::set_flags`] attempted to clear [`NodeFlags::POINTER`]
     /// on a mounted [`NodeFlags::MODAL`] root.
     ModalWithoutPointer,
+    /// The window holds as many pop-ups as it can
+    /// ([`crate::overlay::MAX_POPUPS`]): a new one is refused.
+    PopupsFull,
 }
 
 impl fmt::Display for NodeError {
@@ -531,6 +550,7 @@ impl fmt::Display for NodeError {
             Self::ModalWithoutPointer => f.write_str(
                 "a MODAL root must carry POINTER to block pointer input to layers below it",
             ),
+            Self::PopupsFull => f.write_str("the window holds as many pop-ups as it can"),
         }
     }
 }
@@ -716,8 +736,35 @@ impl NodeTable {
         at: At,
         spec: MountSpec,
     ) -> Result<NodeId, NodeError> {
+        self.mount_at_depth(parent, at, spec, 0)
+    }
+
+    /// A pop-up's root: a table root at build depth `depth`, its owner's
+    /// plus one, so its content sits in the work lists where the owner's
+    /// own children would ([`crate::phase::Kids::portal`]). As
+    /// [`Self::mount`] otherwise.
+    pub(crate) fn mount_popup_root(
+        &mut self,
+        depth: u16,
+        at: At,
+        spec: MountSpec,
+    ) -> Result<NodeId, NodeError> {
+        self.mount_at_depth(None, at, spec, depth)
+    }
+
+    /// [`Self::mount`], a root taking `root_depth`. Always inlined, so a
+    /// plain mount's code is what it was.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn mount_at_depth(
+        &mut self,
+        parent: Option<NodeId>,
+        at: At,
+        spec: MountSpec,
+        root_depth: u16,
+    ) -> Result<NodeId, NodeError> {
         let (parent, depth) = match parent {
-            None => (NIL, 0),
+            None => (NIL, root_depth),
             Some(parent) => {
                 let parent = self.index_of(parent).ok_or(NodeError::StaleParent)?;
                 let depth = self.depth[parent as usize]
@@ -1054,10 +1101,24 @@ impl NodeTable {
     /// Give `id` [`NodeFlags::OWNS_STATE`]: its init made states
     /// ([`crate::phase::Body::init`]). False when it is not mounted.
     pub(crate) fn set_owns_state(&mut self, id: NodeId) -> bool {
+        self.set_core_flags(id, NodeFlags::OWNS_STATE, true)
+    }
+
+    /// Set (`on`) or clear `flags`, core-set ones ([`NodeFlags::CORE_SET`]),
+    /// on `id`. False when it is not mounted.
+    pub(crate) fn set_core_flags(&mut self, id: NodeId, flags: NodeFlags, on: bool) -> bool {
+        debug_assert!(
+            NodeFlags::CORE_SET.contains(flags),
+            "{flags:?} is not the core's own"
+        );
         let Some(index) = self.index_of(id) else {
             return false;
         };
-        self.flags[index as usize].insert(NodeFlags::OWNS_STATE);
+        if on {
+            self.flags[index as usize].insert(flags);
+        } else {
+            self.flags[index as usize].remove(flags);
+        }
         true
     }
 
@@ -1530,7 +1591,10 @@ impl<'a> NodeRef<'a> {
             .id_of_linked(self.table.parent[self.index as usize])
     }
 
-    /// Its depth: 0 for a root.
+    /// Its build depth: the key the Build, Measure and Place work lists
+    /// order it by. 0 for a base root; a pop-up's root takes its owner's
+    /// plus one ([`crate::phase::Kids::portal`]), and a child its parent's
+    /// plus one.
     #[must_use]
     pub fn depth(self) -> u16 {
         self.table.depth[self.index as usize]

@@ -120,6 +120,7 @@ mod list;
 mod measure;
 mod memo;
 mod overlay;
+mod popups;
 mod reconcile;
 mod state;
 mod text;
@@ -1333,6 +1334,33 @@ impl Tree {
         body: Box<dyn Body>,
     ) -> Result<NodeId, NodeError> {
         let node = self.table.mount(parent, at, spec)?;
+        Ok(self.mounted(node, parent, spec, body))
+    }
+
+    /// A pop-up's root at build depth `depth` ([`Kids::portal`]), as
+    /// [`Self::mount`] mounts a root otherwise.
+    fn mount_popup_root(
+        &mut self,
+        depth: u16,
+        at: At,
+        spec: MountSpec,
+        body: Box<dyn Body>,
+    ) -> Result<NodeId, NodeError> {
+        let node = self.table.mount_popup_root(depth, at, spec)?;
+        Ok(self.mounted(node, None, spec, body))
+    }
+
+    /// The tree's side of a mount the table made. Always inlined, so a
+    /// plain mount's code is what it was.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn mounted(
+        &mut self,
+        node: NodeId,
+        parent: Option<NodeId>,
+        spec: MountSpec,
+        body: Box<dyn Body>,
+    ) -> NodeId {
         self.paint.mount(node, &self.table);
         self.work.mounted = true;
         let index = node.index() as usize;
@@ -1423,7 +1451,7 @@ impl Tree {
             let change = if last { Change::Append } else { Change::Other };
             self.mark_parent(parent, change);
         }
-        Ok(node)
+        node
     }
 
     /// A child of `parent` came, went or moved (`change`): its Measure and
@@ -1695,7 +1723,7 @@ impl Tree {
         edges: &mut Edges,
         visits: &mut Visits,
         gone: &mut Vec<NodeId>,
-        text: Option<&mut text::WindowText>,
+        mut text: Option<&mut text::WindowText>,
         node: NodeId,
         mut removed: impl FnMut(Unmounted),
     ) -> Result<u32, NodeError> {
@@ -1739,7 +1767,7 @@ impl Tree {
         } = self;
         let count = table.unmount(node, |node| {
             gone.push(node.id);
-            Self::gone_owner(overlay, bodies, node.flags, node.id.index() as usize);
+            Self::gone_hooks(overlay, bodies, node.flags, node.id.index() as usize);
             if paint.unmount(&node) {
                 unmount_wake(wakes, anim_state, node.id);
             }
@@ -1763,7 +1791,7 @@ impl Tree {
             self.boxes.release(node.index() as usize);
             self.hits.gone(node);
         }
-        if let Some(text) = text {
+        if let Some(text) = text.as_deref_mut() {
             text.on_unmount(gone);
         }
         if self.has_anim_or_band() {
@@ -1774,6 +1802,11 @@ impl Tree {
         self.work.unmounted(&self.table, count);
         self.restructures += 1;
         self.mark_parent(parent, Change::Other);
+        // Its walk met a pop-up's owner or anchor: their pop-ups close or
+        // are dismissed now, with the walk done.
+        if self.owes_popup_settle() {
+            self.settle_popups(edges, visits, gone, text);
+        }
         Ok(count)
     }
 
@@ -2646,6 +2679,9 @@ impl Phases {
             self.tree.anim.on_scale_change(scale);
             self.tree.sync_anim_flags();
         }
+        if self.popups_open() {
+            self.resize_popups();
+        }
         self.mark_roots();
     }
 
@@ -2948,6 +2984,7 @@ impl Phases {
     #[inline]
     fn wants_frame_base(&self) -> bool {
         self.semantics_owed()
+            || self.popups_owed()
             || !self.deferred.is_empty()
             || self.marks.wait()
             || (0..LANES as u8).any(|lane| !self.tree.work.is_empty(lane))
@@ -3463,6 +3500,12 @@ impl Phases {
         self.keep_hits();
         self.begin(full);
         self.lay_out(full, delta);
+        // Pop-ups opened or re-declared: placed with layout done, so their
+        // first Paint and Props know their side, and before the loops' and
+        // wakes' checks, which see their offsets.
+        if self.popups_fresh() {
+            self.place_opened(delta);
+        }
         if self.tree.has_ambient()
             && (!self.layout.moved.is_empty()
                 || !self.layout.resized.is_empty()
@@ -3495,6 +3538,12 @@ impl Phases {
         } else {
             self.lanes(PAINT..=PROPS, full, delta)
         };
+        // The anchor pass: open pop-ups follow an anchor that a scroll in
+        // this Props, or layout, moved, in this frame, before the loops'
+        // and wakes' checks.
+        if self.popups_open() {
+            ran |= self.follow_popups(full, delta);
+        }
         if self.tree.has_ambient() && self.tree.anim.table.needs_vis_sync(self.tree.offset_epoch) {
             ran |= self.sync_loop_visibility_after_props(delta);
         }
@@ -5285,6 +5334,9 @@ impl Phases {
             }
             self.levels[0].reset();
             self.run(lane, node, &mut *body);
+            if lane == BUILD && self.tree.overlay.is_some() {
+                self.after_owner_build(node);
+            }
             let computed = self.memos.computed();
             if computed {
                 self.memo_commits();
@@ -6701,6 +6753,8 @@ mod memo_tests;
 mod overflow_tests;
 #[cfg(all(test, not(loom)))]
 mod owned_tests;
+#[cfg(all(test, not(loom)))]
+mod popup_tests;
 #[cfg(all(test, not(loom)))]
 mod tests;
 #[cfg(all(test, not(loom)))]

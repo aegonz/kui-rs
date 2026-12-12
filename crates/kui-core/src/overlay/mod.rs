@@ -1,12 +1,277 @@
 //! Pop-ups drawn in the window, above its content: menus, pop-up lists,
 //! popovers, tooltips, sheets and toasts (the pop-up foundation, 1.3).
 //!
-//! This module lands one PR at a time. Today it holds [`place`], the pure
-//! placement beside an anchor (P2p); the overlay core that calls it, its
-//! roots, tiers and dismissal come with P2a.
+//! A view declares a pop-up from its Build as it names a child
+//! ([`crate::phase::Kids::portal`]). The pop-up is not a layout child: it
+//! is a table root of its own in the overlay band, owned by the declaring
+//! node and kept by key among that node's pop-ups, so opening it measures
+//! only the pop-up. Its root takes the owner's build depth plus one, so its
+//! content builds after its owner in a frame. The core places its panel
+//! beside its [`Anchor`] ([`place`]) after layout in the frame it opens,
+//! and again after Props whenever the anchor, the panel or the window
+//! moved, with one row write and the root's child offset (so hits follow
+//! in the same frame). A Build of the owner that does not name it closes
+//! it, and so does the owner's unmount.
+//!
+//! **Dismissal.** The core finds some reasons to close a pop-up itself
+//! ([`Reason`]): its anchor gone, moved (for a pop-up with
+//! [`Dismiss::ANCHOR_MOVE`]) or a new viewport (with [`Dismiss::RESIZE`]).
+//! Found inside a frame, the root turns inert at once
+//! ([`crate::node::NodeFlags::INERT`]: hit tests skip it) and the window
+//! asks for a dispatch ([`crate::phase::Phases::wants_frame`]), where
+//! [`crate::input::Event::Dismiss`] goes to the root ([`crate::input::Pass::Direct`])
+//! and the root unmounts. The owner's state stays the one source of truth:
+//! the root's body hands the reason on to the owner, whose next Build
+//! stops naming the pop-up. Until a Build of the owner skips it once, the
+//! pop-up stays closed even while the owner names it (the latch,
+//! [`PopupStats::latched`]).
 
 mod place;
 #[cfg(all(test, not(loom)))]
 mod place_tests;
 
+use kui_types::Point;
+
+use crate::node::NodeId;
+
 pub use place::{Place, Side, place};
+
+/// The most pop-ups a window holds at once; one more is refused
+/// ([`crate::node::NodeError::PopupsFull`]).
+pub const MAX_POPUPS: usize = 16;
+
+/// A pop-up's band in the stack, bottom to top.
+///
+/// A pop-up declared inside another takes the higher of its own tier and that one's, so a submenu
+/// sits above its menu and a list opened in a sheet above the sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Tier {
+    /// Menus, pop-up lists, popovers, date pickers.
+    Float = 1,
+    /// The toasts.
+    Notice = 2,
+    /// Sheets and alerts.
+    Modal = 3,
+    /// A tooltip: above everything.
+    Tooltip = 4,
+}
+
+/// Whether a pop-up takes the pointer everywhere in the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Hits {
+    /// Its root takes every hit outside its panel too
+    /// ([`crate::node::NodeFlags::POINTER`]): an invisible scrim, so the
+    /// page under a menu or a sheet gets no press, hover or wheel.
+    Block,
+    /// Only its panel takes hits; outside it, the page behaves as usual.
+    Pass,
+}
+
+/// A window edge, corner or its centre: where a pop-up anchored to the
+/// window sits ([`Anchor::Window`]), inside the margin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Edge {
+    /// The top edge's middle: a sheet.
+    Top,
+    /// The bottom edge's middle.
+    Bottom,
+    /// The left edge's middle.
+    Left,
+    /// The right edge's middle.
+    Right,
+    /// The top-left corner.
+    TopLeft,
+    /// The top-right corner: toasts.
+    TopRight,
+    /// The bottom-left corner.
+    BottomLeft,
+    /// The bottom-right corner.
+    BottomRight,
+    /// The window's centre: an alert.
+    Center,
+}
+
+/// What a pop-up is placed against.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Anchor {
+    /// A node's rect, or a rect in its own units (a text caret, a table
+    /// cell, a click point as a zero-size rect): `[x, y, width, height]`.
+    /// The node need not be the owner.
+    Node {
+        /// The node.
+        node: NodeId,
+        /// A rect in the node's units, or `None` for the node's own.
+        rect: Option<[f32; 4]>,
+    },
+    /// A window edge, corner or its centre. The placement's side,
+    /// alignment and flip come from the edge; its gap and margin are used.
+    Window(Edge),
+}
+
+impl Anchor {
+    /// `node`'s rect.
+    #[must_use]
+    pub const fn node(node: NodeId) -> Self {
+        Self::Node { node, rect: None }
+    }
+
+    /// `rect` in `node`'s units.
+    #[must_use]
+    pub const fn rect(node: NodeId, rect: [f32; 4]) -> Self {
+        Self::Node {
+            node,
+            rect: Some(rect),
+        }
+    }
+
+    /// The anchor's node, when it has one.
+    #[must_use]
+    pub const fn anchor_node(self) -> Option<NodeId> {
+        match self {
+            Self::Node { node, .. } => Some(node),
+            Self::Window(_) => None,
+        }
+    }
+}
+
+/// The rules a pop-up closes by on its own, as a set. The core acts on
+/// [`Self::ANCHOR_MOVE`] and [`Self::RESIZE`] today; an anchor that goes
+/// closes every pop-up, whatever its set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Dismiss(u16);
+
+impl Dismiss {
+    /// No rule.
+    pub const NONE: Self = Self(0);
+    /// A press outside the pop-up.
+    pub const OUTSIDE_PRESS: Self = Self(1);
+    /// Escape, or ⌘., while it holds the focus.
+    pub const CANCEL: Self = Self(1 << 1);
+    /// Any fresh key press, which goes on to the focus (a tooltip).
+    pub const ANY_KEY: Self = Self(1 << 2);
+    /// The focus leaving it.
+    pub const FOCUS_OUT: Self = Self(1 << 3);
+    /// The window losing key.
+    pub const DEACTIVATE: Self = Self(1 << 4);
+    /// Its anchor moving (a tooltip); without it, the pop-up follows.
+    pub const ANCHOR_MOVE: Self = Self(1 << 5);
+    /// A new viewport size or scale (a tooltip); without it, the pop-up is
+    /// placed again.
+    pub const RESIZE: Self = Self(1 << 6);
+
+    /// Whether every rule of `other` is in the set.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The set with `other`'s rules too.
+    #[must_use]
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// Why a pop-up closed ([`crate::input::Event::Dismiss`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Reason {
+    /// A press outside it.
+    OutsidePress,
+    /// Escape, or ⌘..
+    Cancel,
+    /// A key press (light dismiss).
+    Key,
+    /// The focus left it.
+    FocusOut,
+    /// The window lost key.
+    Deactivate,
+    /// Its anchor moved ([`Dismiss::ANCHOR_MOVE`]).
+    AnchorMoved,
+    /// Its anchor unmounted, was hidden or scrolled out of its clip.
+    AnchorGone,
+    /// A new viewport ([`Dismiss::RESIZE`]).
+    Resize,
+    /// Its time ran out.
+    Timeout,
+    /// An item of it was chosen.
+    Chosen,
+    /// A modal pop-up opened over it.
+    ModalOpened,
+}
+
+/// What a pop-up is ([`crate::phase::Kids::portal`]): its tier, how it
+/// takes hits, whether it is modal, what closes it, and where it goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopupSpec {
+    /// Its tier, raised to the tier of the pop-up it is declared in.
+    pub tier: Tier,
+    /// Whether its root blocks the pointer outside its panel.
+    pub hits: Hits,
+    /// A sheet or an alert: its root is [`crate::node::NodeFlags::MODAL`]
+    /// (it takes [`Hits::Block`] and the keys).
+    pub modal: bool,
+    /// The rules it closes by.
+    pub dismiss: Dismiss,
+    /// What it is placed against.
+    pub anchor: Anchor,
+    /// How it is placed.
+    pub place: Place,
+}
+
+impl PopupSpec {
+    /// A [`Tier::Float`] pop-up anchored at `anchor` with `place`'s rules:
+    /// passing hits, not modal, no dismissal rule.
+    #[must_use]
+    pub const fn new(anchor: Anchor, place: Place) -> Self {
+        Self {
+            tier: Tier::Float,
+            hits: Hits::Pass,
+            modal: false,
+            dismiss: Dismiss::NONE,
+            anchor,
+            place,
+        }
+    }
+}
+
+/// Where the core placed a pop-up's panel, for its body.
+///
+/// The corner, the side it took (an arrow, the side its motion opens
+/// from), and where the anchor's middle lies along the panel's cross axis,
+/// so an arrow keeps pointing at the anchor after the panel shifted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placed {
+    /// The panel's top-left corner in the window, in points, on the
+    /// device grid.
+    pub at: Point,
+    /// The side of the anchor it took ([`place`]).
+    pub side: Side,
+    /// The anchor's middle on the panel's cross axis (across a
+    /// [`Side::Below`], [`Side::Above`] or [`Side::Over`] panel, down a
+    /// [`Side::Right`] or [`Side::Left`] one), in points from the panel's
+    /// start edge on that axis: outside `0..` the panel's extent when the
+    /// panel shifted past the anchor. A window anchor's is its point's.
+    pub anchor_mid: f32,
+}
+
+/// The window's pop-ups, counted ([`crate::phase::Phases::popups`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct PopupStats {
+    /// Open: mounted and not dismissed.
+    pub open: u8,
+    /// Dismissed inside a frame, inert, their dismissal waiting for the
+    /// next dispatch.
+    pub owed: u8,
+    /// Dismissed and gone, kept closed while their owners still name them.
+    pub latched: u8,
+    /// Every time an owner's Build named a dismissed pop-up, which stayed
+    /// closed (the latch): a test's check that an owner heard its
+    /// dismissal, which returns it to steady state.
+    pub latched_names: u32,
+    /// New pop-ups refused because the window held
+    /// [`MAX_POPUPS`] ([`crate::node::NodeError::PopupsFull`]).
+    pub refused: u32,
+}

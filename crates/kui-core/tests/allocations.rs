@@ -24,6 +24,7 @@ use kui_core::layout::{
 use kui_core::node::{
     LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec,
 };
+use kui_core::overlay::{Anchor, Place, PopupSpec, Side};
 use kui_core::phase::{
     BUILD, Body, BuildCx, Config, InitCx, MEASURE, MeasureCx, Memo, Owned, PAINT, PROPS, PaintCx,
     Phases, Rd, StateId, TextConfig, lane,
@@ -1916,4 +1917,145 @@ fn input_with_a_deadline_held_allocates_nothing_once_warm() {
         "1,000 KeyRouteDeadlineLoad frames allocated {measured}"
     );
     assert_eq!(load.held(), held, "the deadline stays held: none fired");
+}
+
+/// A scroll port whose Props scroll its content by `scroll`: its row and
+/// its child offset.
+struct ScrollPort {
+    scroll: f32,
+}
+
+impl Body for ScrollPort {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let room = Size::new(400.0, 400.0);
+        if let Some(child) = cx.first_child() {
+            cx.measure(child, Constraints::loose(room));
+        }
+        room
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut kui_core::phase::PlaceCx<'_>) {
+        if let Some(child) = cx.first_child() {
+            cx.place(child, 50.0, 50.0);
+        }
+    }
+
+    fn props(&mut self, _rd: &Rd<'_, lane::Props>, cx: &mut kui_core::phase::PropsCx<'_>) {
+        if let Some(row) = cx.row(0) {
+            let parent = cx
+                .origin_row()
+                .and_then(|origin| kui_records::RowIndex::new(origin.index()).ok());
+            cx.delta().write_row(
+                row,
+                kui_records::RowLocal::new(parent, kui_records::RowKind::Scroll)
+                    .with_translation(0.0, -self.scroll),
+            );
+        }
+        cx.set_child_offset(0.0, -self.scroll);
+    }
+}
+
+/// A node of its props' size.
+struct Fixed;
+
+impl Body for Fixed {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        let [width, height] = *rd.props::<[f32; 2]>();
+        Size::new(width, height)
+    }
+}
+
+/// The window's root: a scroll port with an anchor in it, and a pop-up
+/// below the anchor.
+#[derive(Default)]
+struct MenuOwner {
+    port: Option<NodeId>,
+}
+
+impl Body for MenuOwner {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let kind = NodeKind::new(1);
+        let port_spec = MountSpec {
+            rows: 1,
+            ..MountSpec::new(kind)
+                .segment(SegmentSpec {
+                    overlay: false,
+                    root: true,
+                })
+                .child_row(0)
+        };
+        let mut port = None;
+        cx.children(|kids| {
+            let at = kids
+                .child_with(1, port_spec, (), || ScrollPort { scroll: 0.0 })
+                .expect("the port");
+            let anchor = kids
+                .nest(at)
+                .child_with(1, MountSpec::new(kind), [40.0_f32, 20.0], || Fixed)
+                .expect("the anchor");
+            let spec = PopupSpec::new(Anchor::node(anchor), Place::new(Side::Below));
+            if let Some((_, mut content)) = kids
+                .portal(1, spec, MountSpec::new(kind), (), || ())
+                .expect("the pop-up")
+            {
+                content
+                    .child_with(1, MountSpec::new(kind), [100.0_f32, 60.0], || Fixed)
+                    .expect("the panel");
+            }
+            port = Some(at);
+        });
+        self.port = port;
+    }
+
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let max = cx.constraints().max;
+        if let Some(port) = cx.first_child() {
+            cx.measure(port, Constraints::loose(max));
+        }
+        max
+    }
+}
+
+/// An open pop-up following its anchor through a scroll (1.3 P2a): each
+/// frame the port's Props scroll, and the anchor pass writes the pop-up's
+/// placement row and child offset in that frame. Warm, it allocates
+/// nothing, and the panel did follow.
+#[test]
+fn a_pop_up_following_a_scroll_allocates_nothing() {
+    let mut phases = Phases::new(Config::default(), || {}, MenuOwner::default());
+    phases.set_viewport(800, 600, 1.0);
+    let mut delta = FrameDelta::new();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let root = phases.root();
+    let port = phases
+        .body::<MenuOwner>(root)
+        .and_then(|owner| owner.port)
+        .expect("the port");
+    let popup = phases
+        .nodes()
+        .roots()
+        .iter()
+        .nth(1)
+        .expect("the pop-up root");
+    let scroll = |phases: &mut Phases, delta: &mut FrameDelta, k: u32| {
+        let mut lease = phases.lease();
+        lease.body_mut::<ScrollPort>(port).expect("the port").scroll = (k % 20) as f32;
+        lease.dirty(port, LaneBits::from_bits(1 << PROPS));
+        phases.frame(false, delta);
+        delta.reset();
+    };
+    for k in 1..16 {
+        scroll(&mut phases, &mut delta, k);
+    }
+    let measured = allocations(|| {
+        for k in 16..200 {
+            scroll(&mut phases, &mut delta, k);
+        }
+    });
+    assert_eq!(measured, 0, "184 follow frames allocated {measured}");
+    // The last scroll was 199 % 20 = 19 points: the anchor's bottom at 70
+    // in the port at the window's top, 51 in the window.
+    let placed = phases.popup_placed(popup).expect("open and placed");
+    assert_eq!(placed.at.y, 51.0, "the panel followed");
 }
