@@ -223,9 +223,10 @@ pub struct WindowOptions {
     /// process's; the newest write wins. Stored only: the host acts on it
     /// from MT-26b.
     pub process_activity: ProcessActivity,
-    /// Whether the host wakes the GPU just before each frame the window's
-    /// pacer plans, so the frame's GPU work starts at once (F-841):
-    /// [`GpuPrewarm::On`] by default. [`GpuPrewarm::Off`] plans every frame
+    /// Whether the host may wake the GPU just before each frame the
+    /// window's pacer plans, so the frame's GPU work starts at once
+    /// (F-841): [`GpuPrewarm::On`] by default. Stored for the host's wake,
+    /// which is still to come: until it lands, both values plan every frame
     /// with the GPU's late start in it.
     pub gpu_prewarm: GpuPrewarm,
 }
