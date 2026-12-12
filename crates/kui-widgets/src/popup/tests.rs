@@ -126,3 +126,22 @@ fn the_feel_gives_the_motions_and_the_margin_and_the_opaque_kinds_no_enter_fade(
         );
     }
 }
+
+#[test]
+fn a_modal_kind_takes_the_feels_dim_and_the_others_none() {
+    let st = state();
+    let on = Action::<Menu, (), Dismissed>::on(st, closed);
+    let anchor = super::Anchor::Window(super::Edge::Top);
+    for modal in [Popup::sheet(on), Popup::alert(on)] {
+        assert_eq!(modal.spec(&METRICS).dim.to_bits(), METRICS.dim.to_bits());
+    }
+    for other in [
+        Popup::menu(anchor, on),
+        Popup::popover(anchor, on),
+        Popup::list(anchor, on),
+        Popup::tooltip(anchor, on),
+        Popup::toasts(super::Edge::Top, on),
+    ] {
+        assert_eq!(other.spec(&METRICS).dim.to_bits(), 0.0_f32.to_bits());
+    }
+}

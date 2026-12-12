@@ -470,6 +470,66 @@ impl<'k> Ui<'k> {
     /// call's site and `state`'s generation, so an opening after a close
     /// mounts fresh beside the one still leaving. A pop-up this view stops
     /// declaring (its state closed) leaves with its exit.
+    ///
+    /// - The view reads `state` tracked ([`Self::read`]): one that copies
+    ///   it untracked never sees it open.
+    /// - Its content is stacked in its panel at the panel's origin: two
+    ///   children overlap unless a column or row holds them.
+    /// - Its panel draws nothing: the content brings its own surface.
+    /// - It is kept among the pop-ups of this view's node, not among its
+    ///   parent's children. A call reached for several states, as in each
+    ///   row of a list, keys each by its own id ([`PopupNode::key`]), in a
+    ///   row's own container too; without one, the rows' pop-ups at one
+    ///   generation are one pop-up.
+    ///
+    /// Its `on_dismiss`, made with
+    /// [`Action::new`](kui_core::phase::Action::new), closes the opening it
+    /// was asked for and never a newer one ([`PopupState::dismissed`]):
+    ///
+    /// ```
+    /// use kui_core::cells::Local;
+    /// use kui_core::phase::{Action, ActionCx, Marks, StateId};
+    /// use kui_text::StyleId;
+    /// use kui_widgets::popup::Anchor;
+    /// use kui_widgets::{Button, Dismissed, Popup, PopupState, Ui};
+    ///
+    /// kui_core::state! {
+    ///     struct Page {
+    ///         menu: Local<PopupState>,
+    ///     }
+    /// }
+    ///
+    /// fn toggle(page: &mut Page, marks: &mut Marks) {
+    ///     page.menu.edit(marks, PopupState::toggle);
+    /// }
+    ///
+    /// fn pick(page: &mut Page, marks: &mut Marks) {
+    ///     page.menu.edit(marks, PopupState::close);
+    /// }
+    ///
+    /// fn dismissed(cx: &mut ActionCx<'_>, st: StateId<Page>, (): (), heard: Dismissed) {
+    ///     cx.update(st, |page, marks| {
+    ///         page.menu.edit(marks, |menu| {
+    ///             menu.dismissed(heard.generation);
+    ///         });
+    ///     });
+    /// }
+    ///
+    /// fn view(ui: &mut Ui<'_>, st: StateId<Page>, style: StyleId) {
+    ///     let menu = *ui.read(&ui.state(st).menu);
+    ///     let Some(anchor) = ui.add(Button::labeled("Edit", style, Action::on(st, toggle)))
+    ///     else {
+    ///         return;
+    ///     };
+    ///     let popup = Popup::menu(Anchor::node(anchor), Action::new(st, (), dismissed));
+    ///     ui.popup(&menu, popup).show(|ui| {
+    ///         ui.column().show(|ui| {
+    ///             ui.add(Button::labeled("Cut", style, Action::on(st, pick)));
+    ///             ui.add(Button::labeled("Copy", style, Action::on(st, pick)));
+    ///         });
+    ///     });
+    /// }
+    /// ```
     #[inline(always)]
     #[track_caller]
     pub fn popup<S, M>(
@@ -480,24 +540,33 @@ impl<'k> Ui<'k> {
         PopupNode {
             ui: self,
             at: Location::caller(),
+            id: None,
             open: state.is_open().then_some(state.generation()),
             popup,
         }
     }
 
     /// The pop-up root of `popup` at generation `generation`, named at
-    /// `at`, and its panel with `children` in it: the root's spec under the
-    /// look's pop-up metrics, `KEYS` when it takes the focus. `None` when
-    /// it is latched closed, declared in a leaving pop-up, or refused.
+    /// `at` with id `id`, and its panel with `children` in it: the root's
+    /// spec under the look's pop-up metrics, `KEYS` when it takes the
+    /// focus. `None` when it is latched closed, declared in a leaving
+    /// pop-up, or refused. A debug build stops when this builder declared
+    /// it already.
     #[inline(never)]
     fn show_popup<S: Send + 'static, M: Copy + PartialEq + Send + 'static>(
         &mut self,
         at: &'static Location<'static>,
-        generation: u32,
+        (id, generation): (Option<u64>, u32),
         popup: &Popup<S, M>,
         children: impl FnOnce(&mut Ui<'_>),
     ) -> Option<NodeId> {
-        let key = self.key_at(at, Some(u64::from(generation)));
+        let key = key::popup(self.seed, at, id, generation);
+        #[cfg(debug_assertions)]
+        assert!(
+            key::seen::first(self.depth, key),
+            "the pop-up at {at} was declared twice under one parent: key each declaration by \
+             its own id (`PopupNode::key`)"
+        );
         self.last = (key, Some(at));
         let metrics = self.look.popup_metrics_or_none(self.rd);
         let spec = popup.spec(&metrics);
@@ -737,19 +806,30 @@ struct Site {
 pub struct PopupNode<'u, 'k, S, M> {
     ui: &'u mut Ui<'k>,
     at: &'static Location<'static>,
+    /// The id it is keyed by ([`Self::key`]).
+    id: Option<u64>,
     /// Its state's generation while it is open.
     open: Option<u32>,
     popup: Popup<S, M>,
 }
 
 impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static> PopupNode<'_, '_, S, M> {
+    /// Keyed by `id` too, beside its call site and its state's generation:
+    /// a call reached for several states in one view, as in each row of a
+    /// list, gives each its own id ([`Ui::popup`]).
+    #[inline]
+    pub const fn key(mut self, id: u64) -> Self {
+        self.id = Some(id);
+        self
+    }
+
     /// Its content, named by `children` in its panel, while its state is
     /// open. Its root; `None` when its state is closed, or it is latched
     /// closed, declared in a leaving pop-up, or refused.
     pub fn show(self, children: impl FnOnce(&mut Ui<'_>)) -> Option<NodeId> {
         let generation = self.open?;
         self.ui
-            .show_popup(self.at, generation, &self.popup, children)
+            .show_popup(self.at, (self.id, generation), &self.popup, children)
     }
 
     /// Its content, one widget or component ([`Self::show`]).

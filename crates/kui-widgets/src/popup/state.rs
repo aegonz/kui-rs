@@ -44,7 +44,9 @@ impl PopupState {
         self.generation
     }
 
-    /// Open it: from closed, a new generation; open already, nothing.
+    /// Open it: from closed, a new generation; open already, nothing. A
+    /// state its owner kept open past a dismissal (its pop-up latched
+    /// closed) is open already: close it first to open it again.
     pub const fn open(&mut self) {
         if !self.open {
             self.open = true;

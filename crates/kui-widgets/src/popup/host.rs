@@ -54,9 +54,9 @@ impl<S, M: PartialEq> PartialEq for HostProps<S, M> {
 /// margin; no row written (the core draws its placement, enter and exit);
 /// a press on itself, the scrim, swallowed, and closing it when its rules
 /// hold [`Dismiss::OUTSIDE_PRESS`]; a cancel the content left unhandled
-/// closing it ([`Dismiss::CANCEL`]), or, modal, only asking; Tab, in a
-/// menu, closing it and stepping on from its anchor; its dismissal fired
-/// as its `on_dismiss`.
+/// closing it ([`Dismiss::CANCEL`]), or, modal, only asking; Tab or
+/// Shift-Tab, in a menu, closing it and stepping on from its anchor; its
+/// dismissal fired as its `on_dismiss`. A held key's repeats ask nothing.
 pub(crate) struct HostBody<S, M>(PhantomData<fn() -> (S, M)>);
 
 impl<S, M> HostBody<S, M> {
@@ -82,61 +82,80 @@ impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static> Body for HostBody<
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        // The event first: one the host has no arm for (a pointer move over
+        // the scrim) leaves before its props are read.
+        let ask = match *event {
+            Event::Dismiss { reason } => Ask::Heard(reason),
+            // A press that missed the panel, on the scrim.
+            Event::Down { .. } => Ask::Press,
+            Event::Key {
+                key: Key::Named(NamedKey::Escape),
+                pressed: true,
+                repeat: false,
+                ..
+            } => Ask::Cancel,
+            Event::Key {
+                key: Key::Named(NamedKey::Tab),
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if modifiers.is_empty() => Ask::Tab(Step::Next),
+            Event::Key {
+                key: Key::Named(NamedKey::Tab),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+                ..
+            } => Ask::Tab(Step::Back),
+            _ => return Handled::No,
+        };
         let Some(&props) = cx.props::<HostProps<S, M>>() else {
             return Handled::No;
         };
         let generation = props.generation;
-        match *event {
-            Event::Dismiss { reason } => {
+        match ask {
+            Ask::Heard(reason) => {
                 cx.lease()
                     .fire(&props.on_dismiss, Dismissed { reason, generation });
-                Handled::Yes
             }
-            // A press that missed the panel, on the scrim.
-            Event::Down { .. } => {
+            Ask::Press => {
                 if props.rules.contains(Dismiss::OUTSIDE_PRESS) {
                     cx.dismiss(Reason::OutsidePress);
                 }
-                Handled::Yes
             }
-            Event::Key {
-                key: Key::Named(NamedKey::Escape),
-                pressed: true,
-                ..
-            } if props.rules.contains(Dismiss::CANCEL) => {
-                if props.modal {
-                    cx.lease().fire(
-                        &props.on_dismiss,
-                        Dismissed {
-                            reason: Reason::Cancel,
-                            generation,
-                        },
-                    );
-                } else {
-                    cx.dismiss(Reason::Cancel);
-                }
-                Handled::Yes
+            Ask::Cancel if !props.rules.contains(Dismiss::CANCEL) => return Handled::No,
+            Ask::Cancel if props.modal => {
+                let reason = Reason::Cancel;
+                cx.lease()
+                    .fire(&props.on_dismiss, Dismissed { reason, generation });
             }
-            Event::Key {
-                key: Key::Named(NamedKey::Tab),
-                pressed: true,
-                modifiers,
-                ..
-            } if props.tab_steps => {
+            Ask::Cancel => {
+                cx.dismiss(Reason::Cancel);
+            }
+            Ask::Tab(_) if !props.tab_steps => return Handled::No,
+            Ask::Tab(step) => {
                 cx.dismiss(Reason::Key);
                 if let Some(anchor) = props.anchor {
-                    let step = if modifiers.contains(Modifiers::SHIFT) {
-                        Step::Back
-                    } else {
-                        Step::Next
-                    };
                     cx.lease().focus_step(anchor, step);
                 }
-                Handled::Yes
             }
-            _ => Handled::No,
         }
+        Handled::Yes
     }
+}
+
+/// What an event asks of a pop-up's root ([`HostBody`]).
+#[derive(Clone, Copy)]
+enum Ask {
+    /// Its dismissal, heard from the core.
+    Heard(Reason),
+    /// A press on its scrim.
+    Press,
+    /// Escape.
+    Cancel,
+    /// Tab, stepping on from its anchor.
+    Tab(Step),
 }
 
 /// A pop-up's panel, its root's first child: its content stacked at its
