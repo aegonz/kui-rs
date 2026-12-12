@@ -355,6 +355,17 @@ impl Tree {
             return Naming::New;
         };
         let pass = popups.pass;
+        // Its host may be another pop-up's content, mounted again since: at
+        // another tier, which raises this one's, or after it at the same
+        // tier, which put that root above this one (the list is in mount
+        // order, and a mount ends its tier's run).
+        let host_at = self
+            .table
+            .ancestors(host)
+            .last()
+            .and_then(|root| popups.by_root(root));
+        let raised = host_at.map_or(spec.tier, |j| popups.list[j].tier.max(spec.tier));
+        let under = host_at.is_some_and(|j| j > i && popups.list[j].tier == popups.list[i].tier);
         let popup = &mut popups.list[i];
         // Each owner's Build ends in its sweep, which moves the pass on: an
         // entry seen in this pass was named, or mounted, in this Build.
@@ -377,7 +388,15 @@ impl Tree {
             self.sync_anchor(old.anchor);
             return Naming::New;
         }
-        if old.tier != spec.tier || old.hits != spec.hits || old.modal != spec.modal {
+        // A submenu whose menu was mounted again mounts again too, when it
+        // would sit under that menu otherwise: at the tier the menu raises
+        // it to now, after the menu in that tier's run.
+        if old.tier != spec.tier
+            || popup.tier != raised
+            || under
+            || old.hits != spec.hits
+            || old.modal != spec.modal
+        {
             popups.list.remove(i);
             popups.recount();
             self.sync_anchor(old.anchor);

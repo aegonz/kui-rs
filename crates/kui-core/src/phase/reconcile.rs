@@ -660,7 +660,10 @@ impl Kids<'_> {
     /// window less the margins) and places it at its origin; the core
     /// places the root's content beside the anchor. A pop-up named again
     /// with other placement rules or another anchor is placed afresh; with
-    /// another tier, hit rule or modal flag it mounts a new root.
+    /// another tier (its own, or the one a pop-up it is declared in raises
+    /// it to), hit rule or modal flag it mounts a new root, as it does when
+    /// the pop-up it is declared in mounted a new root after it on its
+    /// tier, so it never sits under that one.
     ///
     /// The building node's Build must name its pop-ups each time it runs,
     /// each once: one it does not name closes when the Build ends, at once,

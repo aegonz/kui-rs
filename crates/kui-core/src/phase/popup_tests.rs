@@ -51,6 +51,8 @@ struct Pop {
     /// That pop-up is declared in a node of its content, keyed 4, not
     /// beside its panel.
     wrap: bool,
+    /// That pop-up is anchored to this window edge, not to its panel.
+    inner_edge: Option<Edge>,
     /// A press on its panel unmounts its anchor node.
     drops_anchor: bool,
     /// Its root's body tells the holder of a dismissal: the pop-up leaves
@@ -94,6 +96,7 @@ impl Pop {
             sub: None,
             inner: None,
             wrap: false,
+            inner_edge: None,
             drops_anchor: false,
             hears: true,
             focus: Focus::Keep,
@@ -292,6 +295,7 @@ fn declare(
                 }
             }
             if let Some(tier) = pop.inner {
+                let at = pop.inner_edge.map_or(Anchor::node(panel), Anchor::Window);
                 let inner = Pop {
                     tier,
                     modal: tier == Tier::Modal,
@@ -308,9 +312,9 @@ fn declare(
                         })
                         .expect("the wrapper");
                     let mut wrapped = content.nest(wrap);
-                    declare(&mut wrapped, log, (st, tick), inner, Anchor::node(panel));
+                    declare(&mut wrapped, log, (st, tick), inner, at);
                 } else {
-                    declare(&mut content, log, (st, tick), inner, Anchor::node(panel));
+                    declare(&mut content, log, (st, tick), inner, at);
                 }
             }
         }
@@ -1425,6 +1429,56 @@ fn a_pop_up_inside_another_takes_its_tier() {
     inner.inner = Some(Tier::Float);
     let win = Win::new(Some([50.0, 50.0]), vec![inner, Pop::new(2)]);
     assert_eq!(win.keys(), [2, 1, 201], "declared in the notice's content");
+}
+
+/// A pop-up declared in another's content follows that one's tier: when
+/// the other is mounted again at another tier, one anchored outside it
+/// (here, to the window) is mounted again too, in its new tier's run, so
+/// it never sits under the pop-up it is in.
+#[test]
+fn a_pop_up_inside_another_follows_its_new_tier() {
+    let menu = Pop {
+        inner: Some(Tier::Float),
+        inner_edge: Some(Edge::Center),
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([50.0, 50.0]), vec![menu, Pop::new(2)]);
+    assert_eq!(w.keys(), [1, 201, 2], "one tier");
+    let inner = w.root_of(201);
+    w.set_pops(vec![
+        Pop {
+            tier: Tier::Notice,
+            ..menu
+        },
+        Pop::new(2),
+    ]);
+    w.settle();
+    assert_eq!(w.stats().open, 3, "none dismissed");
+    assert_eq!(w.keys(), [2, 1, 201], "both above the float");
+    assert_ne!(w.root_of(201), inner, "mounted again");
+}
+
+/// A pop-up declared in another's content stays above it: when the other
+/// mounts a new root at the same tier (another hit rule), which ends that
+/// tier's run, it mounts again after it.
+#[test]
+fn a_pop_up_inside_another_stays_above_its_new_root() {
+    let menu = Pop {
+        inner: Some(Tier::Float),
+        inner_edge: Some(Edge::Center),
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([50.0, 50.0]), vec![menu]);
+    assert_eq!(w.keys(), [1, 201]);
+    let inner = w.root_of(201);
+    w.set_pops(vec![Pop {
+        hits: Hits::Block,
+        ..menu
+    }]);
+    w.settle();
+    assert_eq!(w.stats().open, 2, "none dismissed");
+    assert_eq!(w.keys(), [1, 201], "the inner one above its menu");
+    assert_ne!(w.root_of(201), inner, "mounted again");
 }
 
 /// A modal pop-up's root blocks the pointer and takes the keys; named
