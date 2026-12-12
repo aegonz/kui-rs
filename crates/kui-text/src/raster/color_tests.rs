@@ -524,7 +524,7 @@ fn a_face_sixteen_of_whose_images_do_not_decode_is_spent() {
 fn slow_decodes_spend_a_face() {
     let library = struck_library();
     let mut engine = TextEngine::new(&library);
-    let mut rasterizer = GlyphRasterizer::new();
+    let mut rasterizer = GlyphRasterizer::with_decode_clock(thread_cpu);
     rasterizer.color.slow_decode = Some(Duration::ZERO);
     for strike in 1..=3 {
         assert_eq!(
@@ -548,7 +548,7 @@ fn slow_decodes_spend_a_face() {
 fn slow_failing_decodes_spend_a_face_at_three() {
     let library = struck_library();
     let mut engine = TextEngine::new(&library);
-    let mut rasterizer = GlyphRasterizer::new();
+    let mut rasterizer = GlyphRasterizer::with_decode_clock(thread_cpu);
     rasterizer.color.slow_decode = Some(Duration::ZERO);
     let mut draw =
         |rasterizer: &mut GlyphRasterizer, ch| draw_with(&mut engine, rasterizer, ch, 20.0);
@@ -578,7 +578,7 @@ fn slow_failing_decodes_spend_a_face_at_three() {
 fn slow_and_failed_strikes_count_apart() {
     let library = struck_library();
     let mut engine = TextEngine::new(&library);
-    let mut rasterizer = GlyphRasterizer::new();
+    let mut rasterizer = GlyphRasterizer::with_decode_clock(thread_cpu);
     let mut draw =
         |rasterizer: &mut GlyphRasterizer, ch| draw_with(&mut engine, rasterizer, ch, 20.0);
     rasterizer.color.slow_decode = Some(Duration::ZERO);
@@ -620,7 +620,7 @@ fn a_long_png_s_slow_decodes_spend_its_face_at_the_real_threshold() {
     });
     let library = bundled().font_data(file).default_family("Tuffy").build();
     let mut engine = TextEngine::new(&library);
-    let mut rasterizer = GlyphRasterizer::new();
+    let mut rasterizer = GlyphRasterizer::with_decode_clock(thread_cpu);
     for strike in 1..=3 {
         assert_eq!(
             draw_with(&mut engine, &mut rasterizer, 'A', 20.0),
@@ -660,7 +660,7 @@ fn a_long_png_s_slow_failures_spend_its_face_at_the_real_threshold() {
     });
     let library = bundled().font_data(file).default_family("Tuffy").build();
     let mut engine = TextEngine::new(&library);
-    let mut rasterizer = GlyphRasterizer::new();
+    let mut rasterizer = GlyphRasterizer::with_decode_clock(thread_cpu);
     let mut draw =
         |rasterizer: &mut GlyphRasterizer, ch| draw_with(&mut engine, rasterizer, ch, 20.0);
     assert_eq!(draw(&mut rasterizer, 'A'), Ok(true), "anchor: drawn");
@@ -689,7 +689,7 @@ fn a_long_png_s_slow_failures_spend_its_face_at_the_real_threshold() {
 fn a_face_that_draws_fast_never_strikes() {
     let library = struck_library();
     let mut engine = TextEngine::new(&library);
-    let mut rasterizer = GlyphRasterizer::new();
+    let mut rasterizer = GlyphRasterizer::with_decode_clock(thread_cpu);
     for _ in 0..300 {
         assert_eq!(draw_with(&mut engine, &mut rasterizer, 'A', 20.0), Ok(true));
     }
@@ -717,7 +717,7 @@ fn a_spent_face_s_glyph_with_no_image_draws_nothing() {
         .default_family("Tuffy")
         .build();
     let mut engine = TextEngine::new(&library);
-    let mut rasterizer = GlyphRasterizer::new();
+    let mut rasterizer = GlyphRasterizer::with_decode_clock(thread_cpu);
     // Every decode slow: the three failures spend the face.
     rasterizer.color.slow_decode = Some(Duration::ZERO);
     let mut draw = |ch| draw_with(&mut engine, &mut rasterizer, ch, 20.0);
@@ -730,20 +730,67 @@ fn a_spent_face_s_glyph_with_no_image_draws_nothing() {
     assert_eq!(rasterizer.color.struck.len(), 3, "anchor: spent");
 }
 
-/// The thread CPU clock counts this thread's work, not its waits.
+/// This thread's CPU time, as the host reads it for a raster thread
+/// (`kui_host::app::ui_thread::thread_cpu_time`, whose own test holds that
+/// it leaves out waits): the clock a timed test hands its rasterizer, and
+/// the CPU time a bounded corpus case reads.
 #[cfg(target_os = "macos")]
+pub(super) fn thread_cpu() -> Option<Duration> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec for the call.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
+    let secs = u64::try_from(now.tv_sec).ok()?;
+    let nanos = u32::try_from(now.tv_nsec).ok()?;
+    (read == 0).then(|| Duration::new(secs, nanos))
+}
+
+/// Elsewhere, the wall clock since the first read.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn thread_cpu() -> Option<Duration> {
+    static FROM: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    Some(FROM.get_or_init(std::time::Instant::now).elapsed())
+}
+
+/// A rasterizer with no clock times no decode (F-783): with every timed
+/// decode slow, a face's colour bitmaps draw on and nothing strikes, while
+/// one given a clock is spent at the third.
 #[test]
-fn the_thread_cpu_clock_counts_work_not_waits() {
-    let then = thread_cpu().expect("macOS gives it");
-    std::thread::sleep(Duration::from_millis(50));
-    let slept = thread_cpu().expect("macOS gives it").saturating_sub(then);
-    assert!(slept < Duration::from_millis(10), "{slept:?} while asleep");
-    let (then, wall) = (thread_cpu().expect("macOS gives it"), Instant::now());
-    let mut spin = 0_u64;
-    while thread_cpu().expect("macOS gives it").saturating_sub(then) < Duration::from_millis(20) {
-        spin = std::hint::black_box(spin.wrapping_add(1));
-        assert!(wall.elapsed() < Duration::from_secs(10), "it never moved");
+fn a_rasterizer_with_no_clock_times_nothing() {
+    let library = struck_library();
+    let mut engine = TextEngine::new(&library);
+    let mut rasterizer = GlyphRasterizer::new();
+    rasterizer.color.slow_decode = Some(Duration::ZERO);
+    for _ in 0..4 {
+        assert_eq!(draw_with(&mut engine, &mut rasterizer, 'A', 20.0), Ok(true));
     }
+    assert!(rasterizer.color.struck.is_empty(), "nothing timed");
+    let mut timed = GlyphRasterizer::with_decode_clock(thread_cpu);
+    timed.color.slow_decode = Some(Duration::ZERO);
+    for _ in 0..3 {
+        assert_eq!(draw_with(&mut engine, &mut timed, 'A', 20.0), Ok(true));
+    }
+    assert_eq!(
+        draw_with(&mut engine, &mut timed, 'A', 20.0),
+        Err(ColorFailed),
+        "anchor: a clock spends it"
+    );
+}
+
+/// A clock that gives no reading times nothing (a host with no thread
+/// CPU clock): its decodes strike only by failing.
+#[test]
+fn a_clock_with_no_reading_times_nothing() {
+    let library = struck_library();
+    let mut engine = TextEngine::new(&library);
+    let mut rasterizer = GlyphRasterizer::with_decode_clock(|| None);
+    rasterizer.color.slow_decode = Some(Duration::ZERO);
+    for _ in 0..4 {
+        assert_eq!(draw_with(&mut engine, &mut rasterizer, 'A', 20.0), Ok(true));
+    }
+    assert!(rasterizer.color.struck.is_empty());
 }
 
 /// One rasterizer handed faces of two libraries keeps their facts apart:

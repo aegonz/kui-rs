@@ -39,7 +39,7 @@ use swash::scale::image::Content;
 
 use super::cbdt_corpus::cbdt_png_face;
 use super::color_tests::{
-    cbdt_tables, font_file, small_image, tables_of, texels, tuffy_glyph, tuffy_sbix,
+    cbdt_tables, font_file, small_image, tables_of, texels, thread_cpu, tuffy_glyph, tuffy_sbix,
 };
 use super::*;
 use crate::color_glyph::MAX_SIDE;
@@ -579,7 +579,8 @@ pub(super) fn run(file: Vec<u8>, ask: Ask) -> Ended<Glyph> {
                 GlyphKey::of(warm.library_tag(), warm.face_index(), &cache)
             }
         };
-        let mut rasterizer = GlyphRasterizer::new();
+        // Timed as the raster worker's is (F-783).
+        let mut rasterizer = GlyphRasterizer::with_decode_clock(thread_cpu);
         let mut out = RasterImage::new();
         let _ = rasterizer.rasterize_key(&font, warm, &mut out);
         let _ = rasterizer.ink_box(&font, warm);

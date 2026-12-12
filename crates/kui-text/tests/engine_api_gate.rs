@@ -87,6 +87,8 @@ const ENGINE_FORBIDDEN: &[&str] = &[
     "atomic::",
     "Instant",
     "SystemTime",
+    "clock_gettime",
+    "mach_absolute_time",
 ];
 
 #[test]
@@ -258,13 +260,15 @@ static ONCE: OnceLock<u8> = OnceLock::new();
 static LAZY: LazyLock<u8> = LazyLock::new(|| 0);
 use std::time::Instant as Clock;
 use std::sync::atomic::*;
+let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
+let ticks = unsafe { mach_absolute_time() };
 // a Mutex in a comment
 #[cfg(test)]
 mod tests {
     fn helper(system: &Mutex<u8>) {}
 }
 ";
-    assert_eq!(forbidden_lines(source).len(), 8);
+    assert_eq!(forbidden_lines(source).len(), 10);
 }
 
 #[test]
