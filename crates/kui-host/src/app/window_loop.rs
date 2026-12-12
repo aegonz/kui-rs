@@ -2569,6 +2569,7 @@ mod tests {
             done.push(FrameGpuCost {
                 frame_id,
                 cost: gpu,
+                late_start: None,
             });
             done
         };
@@ -4270,6 +4271,7 @@ mod tests {
         done.push(FrameGpuCost {
             frame_id: 1,
             cost: Duration::from_micros(450),
+            late_start: None,
         });
         rig.window_loop.presenter.gpu_done = done;
         rig.paced_frame(1.0);

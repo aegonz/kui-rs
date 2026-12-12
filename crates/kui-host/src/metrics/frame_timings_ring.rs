@@ -63,7 +63,10 @@ impl FrameTimingsRing {
         let mut state = self.state.lock();
         for done in gpu_done {
             let gpu_ns = u64::try_from(done.cost.as_nanos()).unwrap_or(u64::MAX);
-            let _ = Self::amend_gpu_locked(&mut state, capacity, done.frame_id, gpu_ns);
+            let late_ns = done
+                .late_start
+                .map(|late| u32::try_from(late.as_nanos()).unwrap_or(u32::MAX));
+            let _ = Self::amend_gpu_locked(&mut state, capacity, done.frame_id, gpu_ns, late_ns);
         }
         let index = (state.committed % capacity) as usize;
         state.records[index] = record;
@@ -75,12 +78,16 @@ impl FrameTimingsRing {
         capacity: u64,
         frame_id: u64,
         gpu_cost_ns: u64,
+        late_start_ns: Option<u32>,
     ) -> Option<FrameTimings> {
         let scan = state.committed.min(capacity).min(AMEND_SCAN as u64);
         for back in 1..=scan {
             let index = ((state.committed - back) % capacity) as usize;
             if state.records[index].frame_id == frame_id {
                 state.records[index].gpu_cost_ns = Some(gpu_cost_ns);
+                if late_start_ns.is_some() {
+                    state.records[index].gpu_late_start_ns = late_start_ns;
+                }
                 return Some(state.records[index]);
             }
         }
@@ -131,7 +138,7 @@ impl FrameTimingsRing {
     pub fn amend_gpu(&self, frame_id: u64, gpu_cost_ns: u64) -> Option<FrameTimings> {
         let capacity = self.capacity as u64;
         let mut state = self.state.lock();
-        Self::amend_gpu_locked(&mut state, capacity, frame_id, gpu_cost_ns)
+        Self::amend_gpu_locked(&mut state, capacity, frame_id, gpu_cost_ns, None)
     }
 
     /// Append the newest `max` records to `out`, oldest first. `out` is
@@ -340,10 +347,12 @@ mod tests {
                 FrameGpuCost {
                     frame_id: 1,
                     cost: Duration::from_micros(320),
+                    late_start: None,
                 },
                 FrameGpuCost {
                     frame_id: 2,
                     cost: Duration::from_micros(410),
+                    late_start: Some(Duration::from_micros(270)),
                 },
             ],
         );
@@ -353,6 +362,19 @@ mod tests {
         assert_eq!(out[0].gpu_cost_ns, Some(320_000));
         assert_eq!(out[1].gpu_cost_ns, Some(410_000));
         assert_eq!(out[2].gpu_cost_ns, None);
+        assert_eq!(
+            [0, 1, 2].map(|at| out[at].gpu_late_start_ns),
+            [None, Some(270_000), None],
+            "a late start is amended with its frame's cost, and only where read"
+        );
+        // A cost amended alone keeps the late start already read.
+        assert!(ring.amend_gpu(2, 415_000).is_some());
+        out.clear();
+        ring.latest(8, &mut out);
+        assert_eq!(
+            (out[1].gpu_cost_ns, out[1].gpu_late_start_ns),
+            (Some(415_000), Some(270_000))
+        );
     }
 
     #[test]
@@ -363,6 +385,7 @@ mod tests {
         let done = [FrameGpuCost {
             frame_id: 9_998,
             cost: Duration::from_micros(420),
+            late_start: None,
         }];
         let before = crate::alloc_counter::thread_snapshot();
         for frame_id in 0..10_000 {

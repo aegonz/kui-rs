@@ -581,6 +581,86 @@ fn the_frame_end_is_the_raw_frames_own_command_buffer() {
     assert_eq!(rig.ring.frame_end_misses(), 0, "no frame missed");
 }
 
+/// F-841 D6, headless: with kui-host's `metrics` feature, a frame-end
+/// frame's cost carries its late start, its own buffer's `GPUStartTime`
+/// less the submit's return (0 when the GPU started first), and the ring
+/// counts it, over [`super::LATE_START_OVER`] or not; without the feature
+/// none is read, so a frame pays no extra `GPUStartTime` read.
+#[cfg(feature = "wgpu-frame-end")]
+#[test]
+fn a_frame_end_cost_carries_its_late_start_with_metrics_only() {
+    let _device_lock = METAL_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut rig) = Rig::new(GpuEndSource::FrameEnd, false) else {
+        return;
+    };
+    // Each frame's expected late start, by frame id.
+    let mut expected = Vec::with_capacity(FRAMES);
+    let mut read = Vec::with_capacity(FRAMES);
+    for frame in 0..FRAMES {
+        let (commands, frame_buffer) = rig.frame(0, false);
+        rig.ring.before_submit();
+        rig.queue.submit(std::iter::once(commands));
+        let submitted = GpuCompletion::submit_returned();
+        rig.ring.commit_after_submit(Some(frame as u64), submitted);
+        let _ = rig.ring.after_present_call();
+        read.extend(rig.ring.done().costs().iter().copied());
+        wait_completed(&frame_buffer);
+        expected.push(Duration::from_nanos(
+            times(&frame_buffer).0.saturating_sub(submitted),
+        ));
+    }
+    rig.finish();
+    assert!(
+        read.len() >= FRAMES - 1,
+        "{} costs read of {FRAMES}",
+        read.len()
+    );
+    let late_starts = rig.ring.late_starts();
+    if cfg!(feature = "metrics") {
+        let wrong: Vec<_> = read
+            .iter()
+            .filter(|cost| cost.late_start != Some(expected[cost.frame_id as usize]))
+            .map(|cost| {
+                (
+                    cost.frame_id,
+                    cost.late_start,
+                    expected[cost.frame_id as usize],
+                )
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "(frame, read, its buffer's start - submit): {wrong:?}"
+        );
+        assert!(
+            read.iter()
+                .all(|cost| cost.late_start.is_some_and(|late| late <= cost.cost))
+        );
+        let over = read
+            .iter()
+            .filter(|cost| {
+                cost.late_start
+                    .is_some_and(|late| late > super::LATE_START_OVER)
+            })
+            .count() as u64;
+        assert_eq!(
+            late_starts,
+            super::GpuLateStarts {
+                read: read.len() as u64,
+                over
+            }
+        );
+    } else {
+        assert!(
+            read.iter().all(|cost| cost.late_start.is_none()),
+            "{read:?}"
+        );
+        assert_eq!(late_starts, super::GpuLateStarts::default());
+    }
+}
+
 /// Without the patched wgpu-core (feature `wgpu-frame-end` off), a
 /// [`GpuEndSource::FrameEnd`] ring measures nothing: no sentinel, no
 /// sample, and each frame counted as a miss.
