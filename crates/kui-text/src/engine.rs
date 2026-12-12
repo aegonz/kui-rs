@@ -129,8 +129,8 @@ fn new_numeric_cuts(list: &mut Vec<NumericCuts>, style: StyleId, held: [u32; 3])
 /// later paint whose figure shows a character no frame showed before.
 /// Each is scaled unhinted, at 1024 px, past any figure's size, so one
 /// scale a character covers the unhinted extents its figures measure at
-/// every size and scale
-/// ([`GlyphRasterizer::warm_outline`](crate::raster::GlyphRasterizer::warm_outline)).
+/// every size and scale, and all of them through one scaler
+/// ([`GlyphRasterizer::warm_outlines`](crate::raster::GlyphRasterizer::warm_outlines)).
 /// Nothing is kept, and a table not landed, or scaled before, scales
 /// nothing. The table's face is open: a table lands for a style prewarm
 /// declared, which shaped its sample in that face.
@@ -155,12 +155,12 @@ fn scale_numeric_outlines(
         "a landed numeric table's face is open"
     );
     let mut placed = [GlyphPlace::default()];
-    for byte in ALPHABET {
-        if table.place(&[byte], SIZE, &mut placed).is_some() {
-            let (glyph, _) = table.locate(&placed[0], SIZE, 1.0, 0.0);
-            bounds.warm_outline(glyph, faces);
-        }
-    }
+    // One face, size and weight: the characters share one scaler.
+    let glyphs = ALPHABET.into_iter().filter_map(|byte| {
+        table.place(&[byte], SIZE, &mut placed)?;
+        Some(table.locate(&placed[0], SIZE, 1.0, 0.0).0)
+    });
+    bounds.warm_outlines(table.face_index(), glyphs, faces);
 }
 
 /// A decorated text's lines ([`TextEngine::decorated`]).

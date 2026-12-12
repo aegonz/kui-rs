@@ -80,7 +80,7 @@ pub(crate) struct GlyphBounds {
     pub(crate) bands_measured: u64,
     /// Times the extents' map was full and started again.
     pub(crate) band_clears: u64,
-    /// Outlines scaled ahead of their measure ([`Self::warm_outline`]):
+    /// Outlines scaled ahead of their measure ([`Self::warm_outlines`]):
     /// one per glyph scaled.
     pub(crate) outlines_warmed: u64,
     /// The cut list being built, kept for the next one: a cut list is
@@ -312,15 +312,24 @@ impl GlyphBounds {
         measured
     }
 
-    /// Scale `key`'s outline once, unhinted, and keep nothing: the
-    /// rasterizer's outline buffers grow to it now, not at a later miss,
-    /// a box's or an extent's ([`GlyphRasterizer::warm_outline`]). A glyph
-    /// whose face is not in `faces` scales nothing.
-    pub(crate) fn warm_outline(&mut self, key: GlyphKey, faces: &[(u16, RasterFont)]) {
-        if let Ok(at) = faces.binary_search_by_key(&key.face_index(), |(face, _)| *face)
-            && self.rasterizer.warm_outline(&faces[at].1, key)
-        {
-            self.outlines_warmed += 1;
+    /// Scale the outline of each glyph `keys` name, glyphs of the face
+    /// `face` at one size and weight, once, unhinted, through one scaler,
+    /// and keep nothing: the rasterizer's outline buffers grow to the
+    /// largest now, not at a later miss, a box's or an extent's
+    /// ([`GlyphRasterizer::warm_outlines`]). A face not in `faces` scales
+    /// nothing.
+    pub(crate) fn warm_outlines(
+        &mut self,
+        face: u16,
+        keys: impl IntoIterator<Item = GlyphKey>,
+        faces: &[(u16, RasterFont)],
+    ) {
+        if let Ok(at) = faces.binary_search_by_key(&face, |(held, _)| *held) {
+            let keys = keys.into_iter().inspect(|key| {
+                debug_assert_eq!(key.face_index(), face, "a key of the face named");
+            });
+            let scaled = self.rasterizer.warm_outlines(&faces[at].1, keys);
+            self.outlines_warmed += u64::from(scaled);
         }
     }
 
