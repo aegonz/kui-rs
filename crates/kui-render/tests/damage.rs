@@ -3250,3 +3250,92 @@ fn waiting_lists_then_a_mode_switch_draw_what_a_full_redraw_does() {
         assert_eq!(pair.differing(), 0, "{mode:?}");
     }
 }
+
+/// Segment `index` (key `index`) as a column at `index`'s place: a first
+/// run of `first` quads, then a line and a quad by turns, `runs` runs in
+/// all (a quad after a line starts a run), every box in `color`.
+fn write_column(delta: &mut FrameDelta, index: u32, runs: u32, first: u32, color: Color) {
+    let x = 10.0 + 45.0 * index as f32;
+    let mut segment = delta.begin_segment(header(index));
+    let quads: Vec<QuadRec> = (0..first)
+        .map(|at| {
+            let y = 4.0 + 10.0 * at as f32;
+            literal([x, y, x + 8.0, y + 8.0], color, 0)
+        })
+        .collect();
+    segment.push(&quads);
+    for at in 1..runs {
+        let y = 4.0 + 10.0 * (first + at) as f32;
+        if at % 2 == 1 {
+            let line = LineRec::new(
+                [x + 12.0, y],
+                [x + 30.0, y + 6.0],
+                2.0,
+                Paint::Literal(color),
+                RowIndex::ZERO,
+            );
+            segment.push(&[line]);
+        } else {
+            segment.push(&[literal([x + 12.0, y, x + 30.0, y + 6.0], color, 0)]);
+        }
+    }
+    segment.finish();
+}
+
+/// One frame of two deltas: segment 1 two runs longer, which the store
+/// splices into its painter list, then segment 3's first run a quad longer
+/// (its records move, its runs stay), whose addresses it reads at their
+/// moved place (F-771). Drawn in its damaged rects and then whole, the
+/// picture equals a fresh window's fed the scene in one delta.
+#[test]
+fn a_splice_and_a_later_address_change_equal_a_fresh_window() {
+    let shared = common::shared();
+    let mut pair = Pair::new(config(CLEAR));
+    let scene = |delta: &mut FrameDelta, runs: [u32; 5], first: [u32; 5]| {
+        delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+        for index in 0..5u32 {
+            let color = if index % 2 == 0 { RED } else { BLUE };
+            let at = index as usize;
+            write_column(delta, index, runs[at], first[at], color);
+        }
+    };
+    let mut delta = FrameDelta::new();
+    scene(&mut delta, [3; 5], [2; 5]);
+    pair.apply(&delta);
+    assert_eq!(pair.render().outcome, Outcome::Full);
+    let rebuilds = pair.damaged.counters().store.rebuilds;
+    #[cfg(feature = "metrics")]
+    let splices = pair.damaged.counters().store.splices;
+    delta.reset();
+    write_column(&mut delta, 1, 5, 2, BLUE);
+    pair.apply(&delta);
+    delta.reset();
+    write_column(&mut delta, 3, 3, 3, BLUE);
+    pair.apply(&delta);
+    let report = pair.render();
+    assert!(matches!(report.outcome, Outcome::Damaged(_)), "{report:?}");
+    assert_eq!(
+        pair.damaged.counters().store.rebuilds,
+        rebuilds,
+        "anchor: spliced, not walked"
+    );
+    #[cfg(feature = "metrics")]
+    assert_eq!(pair.damaged.counters().store.splices, splices + 1);
+    let mut fresh = WindowRenderer::new(&shared, config(CLEAR));
+    delta.reset();
+    scene(&mut delta, [3, 5, 3, 3, 3], [2, 2, 2, 3, 2]);
+    fresh.apply(&delta);
+    assert_eq!(fresh.render_full(&pair.b).outcome, Outcome::Full);
+    let picture = |pair: &Pair| pair.a.read_pixels(&shared);
+    let fresh_picture = pair.b.read_pixels(&shared);
+    assert_eq!(
+        differing(&picture(&pair), &fresh_picture),
+        0,
+        "drawn in rects"
+    );
+    while !pair.damaged.poll_completion() {
+        std::thread::yield_now();
+    }
+    pair.damaged.render_full(&pair.a);
+    assert_eq!(differing(&picture(&pair), &fresh_picture), 0, "drawn whole");
+}
