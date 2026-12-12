@@ -9,7 +9,7 @@ use swash::scale::image::Content;
 use super::*;
 use crate::color_glyph::MAX_SIDE;
 use crate::color_glyph::tests::{png_header, record, table_of};
-use crate::library::tests::{TUFFY, bundled};
+use crate::library::tests::{PLEX, TUFFY, bundled};
 use crate::{FontLibrary, TextEngine, TextStyle};
 
 /// An OpenType file of `tables`, sorted by tag as readers search them.
@@ -310,8 +310,10 @@ pub(super) fn texels(out: &RasterImage) -> Vec<[u8; 4]> {
 /// mirrors it, placed by its own origin; a `dupe` is placed by its
 /// target's; a 16-bit PNG draws as 8 (KUI decodes every depth the PNG
 /// spec allows). A header-only PNG fails, counted, at its decode but has
-/// its box (the box needs none); a `jpg ` and a `dupe` of a `flip` fail
-/// and have none. A glyph with no record draws its outline.
+/// its box (the box needs none), unless that box is past [`MAX_SIDE`] at
+/// the drawn size (600 px drawn twice its strike's size); a `jpg ` and a
+/// `dupe` of a `flip` fail and have none. A glyph with no record draws
+/// its outline.
 #[test]
 fn an_sbix_face_draws_through_the_rasterizer() {
     let file = font_file(&{
@@ -348,6 +350,7 @@ fn an_sbix_face_draws_through_the_rasterizer() {
                     'G',
                     record([5, 5], b"dupe", &tuffy_glyph('A').to_be_bytes()),
                 ),
+                ('I', record([0, 0], b"png ", &png_header(600, 600, 8))),
             ]),
         ));
         tables
@@ -395,6 +398,12 @@ fn an_sbix_face_draws_through_the_rasterizer() {
         let (drawn, ink, _) = draw(&library, ch, 20.0);
         assert_eq!((drawn, ink), (Err(ColorFailed), None), "{ch}");
     }
+
+    let (drawn, ink, _) = draw(&library, 'I', 20.0);
+    assert_eq!(drawn, Err(ColorFailed), "a PNG that does not decode");
+    assert_eq!(ink, Some([0, -600, 600, 0]), "anchor: its box at 20 px");
+    let (drawn, ink, _) = draw(&library, 'I', 40.0);
+    assert_eq!((drawn, ink), (Err(ColorFailed), None), "a box of 1200 px");
 
     let (drawn, ink, out) = draw(&library, 'H', 20.0);
     assert_eq!(drawn, Ok(true));
@@ -910,7 +919,8 @@ pub(super) fn small_image(format: u16, w: u8, h: u8, data: &[u8]) -> Vec<u8> {
 /// PNG draws in colour; a raw bitmap in a 32-bit strike and a PNG in an
 /// 8-bit one fail, counted, with no box. A PNG past [`MAX_SIDE`] is
 /// refused at its header, before any decode, even where its box would be
-/// drawable.
+/// drawable; one within it is refused, with no box, where its box at the
+/// drawn size is past [`MAX_SIDE`].
 #[test]
 fn a_cbdt_face_draws_through_the_rasterizer() {
     let ramp: Vec<u8> = [0, 85, 170, 255].repeat(4);
@@ -926,6 +936,7 @@ fn a_cbdt_face_draws_through_the_rasterizer() {
             17,
             small_image(17, 255, 1, &red_blue(MAX_SIDE + 1, 1)),
         ),
+        (20, 32, 'F', 17, small_image(17, 255, 1, &red_blue(600, 1))),
     ]);
     let mut tables = tables_of(TUFFY);
     tables.push((*b"CBLC", cblc));
@@ -965,6 +976,109 @@ fn a_cbdt_face_draws_through_the_rasterizer() {
     // 1025 × 1 at 20 ppem drawn at 10 px is a box of 513 × 1.
     let (drawn, ink, _) = draw(&library, 'E', 10.0);
     assert_eq!((drawn, ink), (Err(ColorFailed), None), "past MAX_SIDE");
+    // 600 × 1 at 20 ppem draws at 20 px, and is a box of 1200 × 2 at 40.
+    let (drawn, ink, _) = draw(&library, 'F', 20.0);
+    assert_eq!(drawn, Ok(true));
+    assert_eq!(ink.map(|[left, _, right, _]| right - left), Some(600));
+    let (drawn, ink, _) = draw(&library, 'F', 40.0);
+    assert_eq!(
+        (drawn, ink),
+        (Err(ColorFailed), None),
+        "a box past MAX_SIDE"
+    );
+}
+
+/// IBM Plex Sans, plain, and a synthetic sbix Tuffy (one 20 ppem strike,
+/// a PNG for 'ɐ'), which only fallback reaches: U+0250 is in Tuffy and
+/// not in Plex.
+fn plain_and_bitmap_library() -> FontLibrary {
+    let file = font_file(&{
+        let mut tables = tables_of(TUFFY);
+        tables.push((
+            *b"sbix",
+            tuffy_sbix(&[('ɐ', record([0, 0], b"png ", &red_blue(4, 4)))]),
+        ));
+        tables
+    });
+    bundled()
+        .font_data(PLEX)
+        .font_data(file)
+        .default_family("IBM Plex Sans")
+        .build()
+}
+
+/// The face index `engine` shapes `text`'s first glyph from.
+fn face_of(engine: &mut TextEngine, text: &str, style: &TextStyle) -> u16 {
+    let shaped = engine.shape_style(text, style, None, 1.0).clone();
+    let (key, _) = shaped.glyph_runs()[0].located().next().expect("a glyph");
+    key.face_index()
+}
+
+/// In a line that mixes a plain face and a colour bitmap face, only the
+/// bitmap face's glyphs go on whole pixels (x bin 0, at the pen's nearest
+/// pixel); the plain glyphs keep their subpixel bins. On every platform
+/// (the Apple Color Emoji case is macOS-only).
+#[test]
+fn only_the_bitmap_face_s_glyphs_are_snapped_on_every_platform() {
+    let library = plain_and_bitmap_library();
+    let mut engine = TextEngine::new(&library);
+    let style = TextStyle::default().font_size(13.3);
+    let bitmap = face_of(&mut engine, "ɐ", &style);
+    assert_ne!(
+        bitmap,
+        face_of(&mut engine, "a", &style),
+        "anchor: 'ɐ' falls back to the bitmap face"
+    );
+    let shaped = engine
+        .shape_style("aaaaɐaaaaɐaaaa", &style, None, 1.0)
+        .clone();
+    let (mut snapped, mut off_pixel, mut plain_bins) = (0, 0, Vec::new());
+    for run in shaped.glyph_runs() {
+        for (glyph, (key, [x, _])) in run.glyphs().iter().zip(run.located()) {
+            let layout = glyph.layout();
+            if key.face_index() == bitmap {
+                snapped += 1;
+                off_pixel += usize::from(layout.x.fract() != 0.0);
+                assert_eq!(
+                    (key.x_bin(), x),
+                    (0, layout.x.round() as i32),
+                    "{}",
+                    layout.x
+                );
+            } else {
+                let pen = layout.font_size.mul_add(layout.x_offset, layout.x);
+                let (whole, bin) = cosmic_text::SubpixelBin::new(pen);
+                assert_eq!((key.x_bin(), x), (bin as u32, whole), "{pen}");
+                plain_bins.push(bin as u8);
+            }
+        }
+    }
+    assert_eq!(snapped, 2);
+    assert!(
+        off_pixel >= 1,
+        "anchor: a bitmap glyph's pen off a whole pixel"
+    );
+    plain_bins.sort_unstable();
+    plain_bins.dedup();
+    assert!(plain_bins.len() >= 2, "anchor: {plain_bins:?}");
+}
+
+/// Only the displayed lines mark a shape as having colour faces: a colour
+/// bitmap glyph on a line `max_lines` hides leaves it on the plain
+/// pipeline. On every platform (the Apple Color Emoji case is
+/// macOS-only).
+#[test]
+fn a_hidden_line_s_colour_glyph_leaves_the_shape_plain_on_every_platform() {
+    let library = plain_and_bitmap_library();
+    let mut engine = TextEngine::new(&library);
+    for (lines, colour) in [(1, false), (2, true)] {
+        let shaped = engine
+            .shape_style("ab\nɐ", &TextStyle::default().max_lines(lines), None, 1.0)
+            .clone();
+        assert_eq!(shaped.glyph_runs().len(), 2, "anchor: both lines shaped");
+        assert_eq!(shaped.displayed_runs().len(), lines as usize);
+        assert_eq!(shaped.has_color_faces(), colour, "{lines} lines");
+    }
 }
 
 #[cfg(target_os = "macos")]

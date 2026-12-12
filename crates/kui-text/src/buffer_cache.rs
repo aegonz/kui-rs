@@ -104,7 +104,9 @@ impl PositionedGlyph {
     /// raster serves every position and none is drawn up to ¾ px left of
     /// its pen. The pen moves through the glyph's drawing offset alone;
     /// its advance and its x (carets, hit tests) stay. The engine that
-    /// shapes the glyph calls this once, when the shape is made.
+    /// shapes the glyph calls this once, when the shape is made. A glyph
+    /// whose offset the move would make infinite (a subnormal size) keeps
+    /// its offset.
     pub(crate) fn snap_to_pixel(&mut self) {
         let size = self.glyph.font_size;
         if size == 0.0 || !size.is_finite() {
@@ -113,7 +115,10 @@ impl PositionedGlyph {
         let pen = size.mul_add(self.glyph.x_offset, self.glyph.x);
         // `physical` adds `x + size × x_offset` back: the whole pixel, to
         // well inside the ⅛ px that rounds to bin 0.
-        self.glyph.x_offset = (pen.round() - self.glyph.x) / size;
+        let offset = (pen.round() - self.glyph.x) / size;
+        if offset.is_finite() {
+            self.glyph.x_offset = offset;
+        }
     }
 
     /// Set the weight its key carries: the weight its face draws
@@ -283,8 +288,8 @@ pub struct ShapedText {
     /// The box the displayed glyphs raster into ([`Self::ink`]); set by
     /// the engine that made the shape, `None` from a shape made outside one.
     pub(crate) ink: Option<[i32; 4]>,
-    /// Some glyph comes from a colour face ([`Self::has_color_faces`]);
-    /// set by the engine that made the shape.
+    /// Some displayed glyph comes from a colour face
+    /// ([`Self::has_color_faces`]); set by the engine that made the shape.
     pub(crate) color_faces: bool,
     /// What an engine's shape cache needs to share this shape across widths.
     pub(crate) fit: FitInfo,
@@ -511,11 +516,12 @@ impl ShapedText {
         self.ink
     }
 
-    /// Whether some glyph of the shape comes from a colour face (colour
-    /// bitmaps or colour outlines), so its raster may be RGBA: a text verb
-    /// draws such a shape on the renderer's colour glyph pipeline, any
-    /// other on the plain one. Set by the engine that made the shape; a
-    /// field read.
+    /// Whether some displayed glyph ([`Self::displayed_runs`]) comes from a
+    /// colour face (colour bitmaps or colour outlines), so its raster may
+    /// be RGBA: a text verb draws such a shape on the renderer's colour
+    /// glyph pipeline, any other on the plain one. A glyph on a line
+    /// `max_lines` hides does not count. Set by the engine that made the
+    /// shape; a field read.
     #[must_use]
     pub const fn has_color_faces(&self) -> bool {
         self.color_faces
@@ -627,6 +633,33 @@ mod tests {
             }
         }
         assert!(checked >= 5 * 4 * 200, "{checked}");
+    }
+
+    /// At a subnormal size the snap's quotient overflows (a 0.3 px move
+    /// over 1e-40 px is past `f32::MAX`): the glyph keeps its drawing
+    /// offset, finite, and still locates.
+    #[test]
+    fn a_subnormal_size_keeps_its_offset() {
+        let mut fonts = crate::library::tests::tuffy().font_system();
+        let shaped = ShapedText::from_buffer(&TextBuffer::new(
+            &mut fonts,
+            "A",
+            &TextStyle::default(),
+            None,
+        ));
+        let run = &shaped.glyph_runs[0];
+        for size in [1e-40_f32, -1e-40, f32::from_bits(1)] {
+            for x in [0.3_f32, -0.7, 12.6] {
+                let mut moved = run.glyphs[0].clone();
+                moved.glyph.font_size = size;
+                moved.glyph.x = x;
+                moved.glyph.x_offset = 0.0;
+                moved.snap_to_pixel();
+                assert_eq!(moved.glyph.x_offset, 0.0, "{size} px at {x}");
+                let (_, at) = moved.locate(run.line_y, run.tag);
+                assert_eq!(at[0], x.floor() as i32, "{size} px at {x}");
+            }
+        }
     }
 
     /// A shape wider than [`crate::MAX_EXACT_PX`] fits no width a key

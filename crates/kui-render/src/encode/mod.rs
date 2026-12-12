@@ -100,9 +100,10 @@ pub const DIRECT_MIN: u32 = 4096;
 /// colour one as full. Plain text drawn by the colour pipeline costs more
 /// GPU time: +21.6 % on the 2,000 glyph labels' normal path (about 17.6 ns
 /// a glyph), +0.4 % turned and +5.7 % for the labels over quads (a quiet
-/// window, 8 rounds, 2026-12-08). That is the price plain text pays inside
-/// an emoji layer: a plain block there stays in the colour draw unless it
-/// holds `SLIM_MIN` records.
+/// window, 8 rounds, 2026-12-08, on wgpu 30.0.2; not read again since KUI
+/// moved to wgpu 31: the merge checks count instructions, not GPU time).
+/// That is the price plain text pays inside an emoji layer: a plain block
+/// there stays in the colour draw unless it holds `SLIM_MIN` records.
 ///
 /// Glyphs keep 1,024 (5 rounds, 2026-12-10; builds held, the machine not
 /// quiet: load 3 to 25, WindowServer 41 to 51 %). 2,000 labels, an emoji
