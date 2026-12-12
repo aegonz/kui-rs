@@ -898,10 +898,17 @@ struct Shared<R> {
     /// models).
     #[cfg(all(test, loom))]
     ui_asides_capped: std::sync::atomic::AtomicUsize,
-    /// The bulk asides for a single-row write begun (their first look at a
-    /// count up; the unit tests wait on it).
+    /// The looks bulk asides for a single-row write made at `single_served`,
+    /// the first of each aside its start (the hand-off test waits on them).
     #[cfg(all(test, not(loom)))]
-    asides_begun: std::sync::atomic::AtomicUsize,
+    aside_looks: std::sync::atomic::AtomicUsize,
+    /// Let a page's or batch's aside for a single-row write end only at a
+    /// hand-off or once the count is down, past [`SINGLE_ASIDE`] and
+    /// [`SINGLE_ASIDE_WALL`] (the hand-off test: on a loaded machine either
+    /// bound can end the aside before the counted call gets the lock). Read
+    /// once a `lock_bulk` call.
+    #[cfg(all(test, not(loom)))]
+    aside_unbounded: AtomicBool,
     /// Taken dirty bits whose slot had no fresh row (a loom model's
     /// positive control).
     #[cfg(all(test, loom))]
@@ -1054,6 +1061,10 @@ impl<R> Shared<R> {
         let (mut yields, mut served) = (0_u32, None);
         #[cfg(not(loom))]
         let mut began = None;
+        #[cfg(all(test, not(loom)))]
+        let bounded = !self.aside_unbounded.load(Ordering::Relaxed);
+        #[cfg(not(all(test, not(loom))))]
+        let bounded = true;
         #[cfg(all(test, loom))]
         let mut ui_yields = 0;
         loop {
@@ -1072,9 +1083,7 @@ impl<R> Shared<R> {
             // The first look's count is the one a hand-off moves.
             let now = self.single_served.load(Ordering::Acquire);
             #[cfg(all(test, not(loom)))]
-            if served.is_none() {
-                self.asides_begun.fetch_add(1, Ordering::AcqRel);
-            }
+            self.aside_looks.fetch_add(1, Ordering::AcqRel);
             if *served.get_or_insert(now) != now {
                 #[cfg(test)]
                 self.handed_off.fetch_add(1, Ordering::Relaxed);
@@ -1083,7 +1092,7 @@ impl<R> Shared<R> {
                     .fetch_add(1, Ordering::Relaxed);
                 break;
             }
-            if yields == SINGLE_ASIDE {
+            if yields == SINGLE_ASIDE && bounded {
                 #[cfg(test)]
                 self.gave_up.fetch_add(1, Ordering::Relaxed);
                 break;
@@ -1091,7 +1100,7 @@ impl<R> Shared<R> {
             #[cfg(not(loom))]
             {
                 let at = std::time::Instant::now();
-                if at - *began.get_or_insert(at) >= SINGLE_ASIDE_WALL {
+                if at - *began.get_or_insert(at) >= SINGLE_ASIDE_WALL && bounded {
                     #[cfg(test)]
                     self.timed_out.fetch_add(1, Ordering::Relaxed);
                     break;
@@ -1339,7 +1348,9 @@ impl<R: Copy + PartialEq + Send> RowTable<R> {
             #[cfg(all(test, loom))]
             ui_asides_capped: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, not(loom)))]
-            asides_begun: std::sync::atomic::AtomicUsize::new(0),
+            aside_looks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(all(test, not(loom)))]
+            aside_unbounded: AtomicBool::new(false),
             #[cfg(all(test, loom))]
             stale_bits: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, loom))]
@@ -4161,17 +4172,21 @@ mod tests {
 
     /// A bulk holder's aside ends at a counted single-row call's hand-off
     /// only once that call holds the lock, not when it counts in: with the
-    /// count held up by hand, an extend stands aside; the test holds the
-    /// table's lock and starts an `upsert`, which counts in and blocks. No
-    /// hand-off shows while the test holds the lock; once it lets go, the
-    /// upsert's hand-off ends the aside. A trial whose aside gave up before
-    /// the upsert got the lock (its yields can run out in a few hundred
-    /// microseconds) shows no hand-off and runs again (20 at most; one must
-    /// show it). The check while the test holds the lock is a 20 µs sample:
-    /// a hand-off at the count-in that the extend's thread, off its core,
-    /// sees only later passes that trial.
+    /// count held up by hand, an extend stands aside, its aside unbounded
+    /// (`aside_unbounded`: on a loaded machine its yields or its wall could
+    /// end it before the hand-off); the test holds the table's lock and
+    /// starts an `upsert`, which counts in and blocks. While the test holds
+    /// the lock, the aside looks at `single_served` `LOOKS` (16) more times
+    /// after the count-in and sees no hand-off; once the test lets go, the
+    /// upsert's hand-off ends the aside. Each step waits on the last (no
+    /// timed trials), so a loaded machine slows the test and cannot fail it.
+    /// (A hand-off moved at the count-in still passes if its writer is off
+    /// its core between the two for all 16 looks: two adjacent steps.)
     #[test]
     fn a_hand_off_waits_for_the_counted_call_to_hold_the_lock() {
+        /// The aside's looks after the count-in that must see no hand-off,
+        /// a yield apart.
+        const LOOKS: usize = 16;
         let wait_for = |what: &str, done: &dyn Fn() -> bool| {
             let start = std::time::Instant::now();
             while !done() {
@@ -4182,65 +4197,54 @@ mod tests {
                 std::hint::spin_loop();
             }
         };
-        let mut handed = 0;
-        for _ in 0..20 {
-            let (changes, _) = counted();
-            let RowTable {
-                tx,
-                feed: _feed,
-                worker: _worker,
-                ..
-            } = table(&changes, PAGE as u32 + 1, 2);
-            let single = tx.insert((0, 0)).unwrap();
-            tx.shared.single_waiting.fetch_add(1, Ordering::Release);
-            let held = tx.shared.lock_now();
-            // Started first, so its spawn falls outside the aside's few
-            // hundred microseconds of yields.
-            let go = Arc::new(AtomicBool::new(false));
-            let writer = {
-                let (tx, go) = (tx.clone(), Arc::clone(&go));
-                std::thread::spawn(move || {
-                    while !go.load(Ordering::Acquire) {
-                        std::hint::spin_loop();
-                    }
-                    tx.upsert(single, (0, 1)).unwrap();
-                })
-            };
-            let loader = {
-                let tx = tx.clone();
-                std::thread::spawn(move || {
-                    let rows: Vec<Row> = (0..PAGE as u32).map(|k| (k, 1)).collect();
-                    tx.extend(&rows, &mut Vec::new()).unwrap();
-                })
-            };
-            wait_for("the extend's aside", &|| {
-                tx.shared.asides_begun.load(Ordering::Acquire) > 0
-            });
-            go.store(true, Ordering::Release);
-            wait_for("the upsert's count-in", &|| {
-                tx.shared.counted_in.load(Ordering::Relaxed) > 0
-            });
-            let start = std::time::Instant::now();
-            while start.elapsed() < std::time::Duration::from_micros(20) {
-                assert_eq!(
-                    tx.shared.handed_off.load(Ordering::Relaxed),
-                    0,
-                    "a hand-off before the counted call held the lock"
-                );
-            }
-            drop(held);
-            writer.join().unwrap();
-            tx.shared.single_waiting.fetch_sub(1, Ordering::Release);
-            loader.join().unwrap();
-            handed += tx.shared.handed_off.load(Ordering::Relaxed);
-            if handed > 0 {
-                break;
-            }
-        }
-        assert!(
-            handed > 0,
-            "no trial's aside ended at the upsert's hand-off"
+        let (changes, _) = counted();
+        let RowTable {
+            tx,
+            feed: _feed,
+            worker: _worker,
+            ..
+        } = table(&changes, PAGE as u32 + 1, 2);
+        let single = tx.insert((0, 0)).unwrap();
+        tx.shared.aside_unbounded.store(true, Ordering::Relaxed);
+        // Counted out as it drops, a failed assert's unwinding included, so
+        // no unbounded aside outlives the test.
+        let count = Waiting::count_in(&tx.shared.single_waiting);
+        let held = tx.shared.lock_now();
+        let loader = {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let rows: Vec<Row> = (0..PAGE as u32).map(|k| (k, 1)).collect();
+                tx.extend(&rows, &mut Vec::new()).unwrap();
+            })
+        };
+        wait_for("the extend's aside", &|| {
+            tx.shared.aside_looks.load(Ordering::Acquire) > 0
+        });
+        let writer = {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                tx.upsert(single, (0, 1)).unwrap();
+            })
+        };
+        wait_for("the upsert's count-in", &|| {
+            tx.shared.counted_in.load(Ordering::Relaxed) > 0
+        });
+        let handed = || tx.shared.handed_off.load(Ordering::Relaxed);
+        let looks = tx.shared.aside_looks.load(Ordering::Acquire);
+        wait_for("the aside's looks after the count-in", &|| {
+            tx.shared.aside_looks.load(Ordering::Acquire) >= looks + LOOKS || handed() > 0
+        });
+        assert_eq!(
+            handed(),
+            0,
+            "a hand-off before the counted call held the lock"
         );
+        drop(held);
+        wait_for("the upsert's hand-off", &|| handed() > 0);
+        drop(count);
+        writer.join().unwrap();
+        loader.join().unwrap();
+        assert_eq!(handed(), 1, "the aside ended at the upsert's hand-off");
     }
 
     /// A single-row write whose `try_lock` wins while another is counted in
