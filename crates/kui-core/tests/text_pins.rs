@@ -448,7 +448,7 @@ impl Body for Churn {
 /// The same window with the words unpinned shapes them again (control).
 #[test]
 fn pinned_words_drawn_after_the_cache_churned_shape_nothing() {
-    let words = ["Bid", "Ask", "Last", "—"];
+    let words = ["Name", "Size", "Date", "—"];
     for pin in [true, false] {
         let (mut phases, style) = window();
         let mut pinner = Pinner::new(&words, &[200.0], 1, style);
