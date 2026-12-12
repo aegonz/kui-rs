@@ -278,7 +278,16 @@ pub struct PopupSpec {
     pub anchor: Anchor,
     /// How it is placed.
     pub place: Place,
+    /// Its exit, in milliseconds, at most [`MAX_EXIT_MS`]: closed, it
+    /// stays mounted and inert for this long while its panel fades out,
+    /// then unmounts. 0 unmounts it at its close, as does
+    /// [`crate::anim::MotionMode::Off`] or a covered window at the close.
+    /// Not a re-declare: a changed exit applies at the next close.
+    pub exit: u16,
 }
+
+/// The longest exit a pop-up keeps ([`PopupSpec::exit`]).
+pub const MAX_EXIT_MS: u16 = 250;
 
 impl PopupSpec {
     /// A [`Tier::Float`] pop-up anchored at `anchor` with `place`'s rules:
@@ -293,6 +302,7 @@ impl PopupSpec {
             dismiss: Dismiss::NONE,
             anchor,
             place,
+            exit: 0,
         }
     }
 }
@@ -329,6 +339,9 @@ pub struct PopupStats {
     pub owed: u8,
     /// Dismissed and gone, kept closed while their owners still name them.
     pub latched: u8,
+    /// Closed and fading out: mounted, inert, unmounted at their exit's
+    /// end ([`PopupSpec::exit`]).
+    pub closing: u8,
     /// Every time an owner's Build named a dismissed pop-up, which stayed
     /// closed (the latch), since the window began: the namings in the
     /// frame that dismissed it, before its owner could hear, are counted
