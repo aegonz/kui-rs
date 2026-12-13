@@ -48,15 +48,37 @@ use kui_host::app::host_seam::{HostFuture, HostHandle};
 use kui_host::app::identity::AppIdentity;
 use kui_types::host::HostError;
 
+use crate::session::LastLaunch;
+
 /// What the app scope's closure works with, on the main thread before the
 /// first window ([`crate::run_scoped`]).
 pub struct LaunchCx<'a> {
     host: &'a HostHandle,
+    last_launch: LastLaunch,
 }
 
 impl<'a> LaunchCx<'a> {
     pub(crate) const fn new(host: &'a HostHandle) -> Self {
-        Self { host }
+        Self {
+            host,
+            last_launch: LastLaunch::Off,
+        }
+    }
+
+    /// How the run's session found the last launch's restore.
+    pub(crate) const fn with_last_launch(mut self, last_launch: LastLaunch) -> Self {
+        self.last_launch = last_launch;
+        self
+    }
+
+    /// How the last launch's restore of the window's session ended, as
+    /// this run read it before the scope: [`LastLaunch::DiedRestoring`]
+    /// when it died while restoring (this launch opens at the defaults,
+    /// and the session it left is set aside), [`LastLaunch::Off`] when the
+    /// run has no session ([`crate::WindowOptions::session`]).
+    #[must_use]
+    pub const fn last_launch(&self) -> LastLaunch {
+        self.last_launch
     }
 
     /// The host handle, for requests that belong to no window: clone it

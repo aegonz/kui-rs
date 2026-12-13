@@ -56,6 +56,7 @@ mod glyphs;
 mod persist;
 mod runner;
 mod scope;
+mod session;
 mod wall;
 mod window;
 
@@ -72,6 +73,7 @@ pub use kui_host::window::{SystemAppearance, SystemColorScheme};
 pub use persist::PERSIST_FLUSH_BOUND;
 pub use runner::{OpenError, RendererCapacity, RunError, WindowOptions, run, run_scoped};
 pub use scope::{ExitCx, ExitReason, LaunchCx};
+pub use session::{LastLaunch, SessionOptions};
 pub use wall::SystemWall;
 #[cfg(feature = "metrics")]
 pub use window::{

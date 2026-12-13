@@ -113,7 +113,8 @@
 //!   view state, kept in one kui-persist store. It depends on exactly
 //!   [`SESSION_DIRECT`] and reaches no KUI crate but kui-persist, no GPU,
 //!   window or objc2 crate, no async runtime and no `libc`: the app layer
-//!   reads the displays and applies what it resolves.
+//!   reads the displays and applies what it resolves. Only the app depends
+//!   on it ([`SESSION_DEPENDANTS`]), through its `session` feature.
 //! - **The async edge** (k-design §6, R8, R10; ADR-049 lane K): `kui-tokio`
 //!   is the one crate that reaches tokio. The core, the host, the frame
 //!   clock, the app, the widgets, the dashboard, the looks, the leaves and
@@ -504,9 +505,10 @@ const RENDERERS: &[(&str, &[&str])] = &[
             // graph turns it on): the clock's zone data, prewarmed at start.
             "kui-time",
             // Through kui-app, when its `session` is on (this every-feature
-            // graph turns it on): the stores' exit flush. The bench turns it
-            // on nowhere.
+            // graph turns it on): the stores' exit flush, and the window's
+            // placement. The bench turns it on nowhere.
             "kui-persist",
+            "kui-session",
             "kui-types",
             // The glyph read's raster source (F-351): it needs kui-text and
             // kui-render, which may not reach each other, so it lives above
@@ -2308,18 +2310,30 @@ fn persist_offences(graph: &Graph) -> Vec<String> {
 /// `package (kind)`. kui-persist's own development dependency on itself
 /// (its tests build with its `testing` feature) is not a dependant.
 fn persist_dependants_outside(metadata: &Value, graph: &Graph) -> Vec<String> {
+    dependants_outside(metadata, graph, "kui-persist", PERSIST_DEPENDANTS)
+}
+
+/// Each workspace member of `metadata` that names `krate` as a dependency
+/// of any kind and is not in `allowed`: `package (kind)`. `krate`'s own
+/// development dependency on itself is not a dependant.
+fn dependants_outside(
+    metadata: &Value,
+    graph: &Graph,
+    krate: &str,
+    allowed: &[&str],
+) -> Vec<String> {
     let mut found = Vec::new();
     for package in metadata["packages"].as_array().expect("packages") {
         let name = package["name"].as_str().expect("name");
         let id = package["id"].as_str().expect("id");
         if graph.members.get(name).map(String::as_str) != Some(id)
-            || PERSIST_DEPENDANTS.contains(&name)
-            || name == "kui-persist"
+            || allowed.contains(&name)
+            || name == krate
         {
             continue;
         }
         for dep in package["dependencies"].as_array().expect("dependencies") {
-            if dep["name"].as_str() == Some("kui-persist") {
+            if dep["name"].as_str() == Some(krate) {
                 let kind = dep["kind"].as_str().unwrap_or("normal");
                 found.push(format!("{name} ({kind})"));
             }
@@ -2408,11 +2422,11 @@ fn app_tree(extra: &[&str]) -> BTreeSet<String> {
         .collect()
 }
 
-/// kui-app reaches kui-persist only through its `session` feature (design
-/// 1.12 §8, its two arms): its default build reaches none, so an app that
-/// keeps no store builds none. The controls: the default walk does reach
-/// kui-app's own dependencies, and `--features session` reaches
-/// kui-persist.
+/// kui-app reaches kui-persist and kui-session only through its `session`
+/// feature (design 1.12 §8, its two arms; §3.7 for the session): its
+/// default build reaches neither, so an app that keeps no store builds
+/// none. The controls: the default walk does reach kui-app's own
+/// dependencies, and `--features session` reaches both.
 #[test]
 fn kui_app_reaches_kui_persist_only_through_session() {
     let default = app_tree(&[]);
@@ -2420,13 +2434,51 @@ fn kui_app_reaches_kui_persist_only_through_session() {
         default.contains("kui-host") && default.contains("winit"),
         "control: the walk reaches kui-app's own dependencies: {default:?}"
     );
+    for store in ["kui-persist", "kui-session"] {
+        assert!(
+            !default.contains(store),
+            "kui-app's default build reaches {store}: keep its edge optional, behind `session`"
+        );
+    }
+    let session = app_tree(&["--features", "session"]);
+    for store in ["kui-persist", "kui-session"] {
+        assert!(
+            session.contains(store),
+            "control: kui-app --features session reaches {store}"
+        );
+    }
+}
+
+/// The workspace crates that may depend on `kui-session`, as any kind of
+/// dependency: the app, which reads the displays and applies the
+/// placement (design 1.12 §3.7).
+const SESSION_DEPENDANTS: &[&str] = &["kui-app"];
+
+/// Only the app depends on kui-session. The control: a planted
+/// dev-dependency on it from a crate outside the list is found.
+#[test]
+fn only_the_app_depends_on_kui_session() {
+    let graph = graph();
+    let outside = dependants_outside(metadata(), graph, "kui-session", SESSION_DEPENDANTS);
     assert!(
-        !default.contains("kui-persist"),
-        "kui-app's default build reaches kui-persist: keep its edge optional, behind `session`"
+        outside.is_empty(),
+        "only {SESSION_DEPENDANTS:?} may depend on kui-session: {outside:?}"
     );
-    assert!(
-        app_tree(&["--features", "session"]).contains("kui-persist"),
-        "control: kui-app --features session reaches kui-persist"
+    let mut planted = metadata().clone();
+    let reference = planted["packages"]
+        .as_array_mut()
+        .expect("packages")
+        .iter_mut()
+        .find(|p| p["name"] == "kui-reference")
+        .expect("kui-reference in metadata");
+    reference["dependencies"]
+        .as_array_mut()
+        .expect("dependencies")
+        .push(serde_json::json!({ "name": "kui-session", "kind": "dev" }));
+    assert_eq!(
+        dependants_outside(&planted, graph, "kui-session", SESSION_DEPENDANTS),
+        ["kui-reference (dev)"],
+        "a planted dev-dependency on kui-session was not found"
     );
 }
 

@@ -649,6 +649,9 @@ where
     retry: RetryBackoff,
     /// A frame was presented: a later failure is not a first frame's.
     presented_any: bool,
+    /// Runs once, as the first frame's present call returns
+    /// ([`Self::with_first_present`]); taken there.
+    first_present: Option<Box<dyn FnOnce() + Send>>,
     next_frame_id: u64,
     cost_join: StageCostJoin,
     presented: PresentedTimes,
@@ -736,6 +739,7 @@ where
             armed: None,
             retry: RetryBackoff::default(),
             presented_any: false,
+            first_present: None,
             next_frame_id: 1,
             cost_join: StageCostJoin::new(),
             presented: PresentedTimes::new(),
@@ -816,6 +820,37 @@ where
     /// or by the most recent [`WindowEvent::DisplayChanged`].
     pub const fn max_drawable_px(&self) -> Option<(u32, u32)> {
         self.max_drawable_px
+    }
+
+    /// Run `hook` once, on the UI thread, as the window's first frame's
+    /// present call returns: the runner's sign that the restored state
+    /// is on screen (design 1.12 §3.7, the restore marker). Its check is
+    /// the first-present branch the loop already takes; past the first
+    /// present the hook is gone and the branch is never taken again.
+    #[must_use]
+    pub fn with_first_present(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+        self.first_present = Some(Box::new(hook));
+        self
+    }
+
+    /// A frame was presented: the first runs the hook. The check is the
+    /// one branch on a flag the loop keeps anyway.
+    #[inline]
+    fn mark_presented(&mut self) {
+        if !self.presented_any {
+            self.first_presented();
+        }
+        self.presented_any = true;
+    }
+
+    /// The first present: runs the hook, once. Out of line, as it runs at
+    /// most once per window.
+    #[cold]
+    #[inline(never)]
+    fn first_presented(&mut self) {
+        if let Some(hook) = self.first_present.take() {
+            hook();
+        }
     }
 
     /// Seed the loop's opening OS motion and power flags (`F-219`): no
@@ -2056,7 +2091,7 @@ where
         // A present succeeded: the screen is current, so a retry still owed
         // is moot and the failure run is over (H-3).
         self.retry.reset();
-        self.presented_any = true;
+        self.mark_presented();
         let called = presentation.present_called;
         let render_cost = RenderCost {
             render: called.saturating_duration_since(acquired),
@@ -5078,6 +5113,40 @@ mod tests {
         rig.fire_armed();
         rig.settle();
         assert_eq!(rig.presented().len(), 1, "the retry presented");
+    }
+
+    /// The first-present hook runs once, at the first frame that is
+    /// presented: not at a frame refused before it, and not again.
+    #[test]
+    fn the_first_present_hook_runs_once_at_the_first_present() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let runs = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&runs);
+        let mut rig = Rig::with(false, None, |window_loop| {
+            window_loop.with_first_present(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        rig.window_loop.presenter.fail.push(SlotOutcome::Occluded);
+        rig.settle();
+        assert!(rig.presented().is_empty());
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "ran before a present");
+        rig.clock.advance(PERIOD);
+        rig.tick();
+        rig.settle();
+        rig.fire_armed();
+        rig.settle();
+        assert_eq!(rig.presented().len(), 1);
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the first present");
+        for _ in 0..3 {
+            rig.clock.advance(PERIOD);
+            rig.pointer(10.0);
+            rig.tick();
+            rig.settle();
+        }
+        assert!(rig.presented().len() > 1, "{:?}", rig.presented());
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "it ran again");
     }
 
     /// An acquire refused as occluded before the window's first present is

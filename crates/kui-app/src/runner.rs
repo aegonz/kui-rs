@@ -171,6 +171,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use crate::drawing::{Drawing, clear_colour};
 use crate::glyphs::{self, GlyphWorker};
 use crate::scope::{ExitCx, ExitReason, LaunchCx};
+use crate::session::{OpenPlacement, RunSession, SessionOptions};
 use crate::window::{CoreWindow, SetupCx, Viewport, renderer_config};
 
 /// What [`run`] opens.
@@ -231,6 +232,14 @@ pub struct WindowOptions {
     /// window opens; it has an effect only where the GPU is driven through
     /// Metal.
     pub gpu_prewarm: GpuPrewarm,
+    /// The window's session (design 1.12 §3.7): `Some` opens it where it
+    /// was last, and records where it goes, in `session.json` in KUI's own
+    /// subfolder of the app's data folder; `None` (the default) opens it at
+    /// its default placement and records nothing. It needs kui-app's
+    /// `session` feature on macOS (else the run warns once and opens at the
+    /// default placement), and `KUI_SESSION=off` turns it off for a run.
+    /// A second instance of the app opens at the default placement.
+    pub session: Option<SessionOptions>,
 }
 
 impl Default for WindowOptions {
@@ -247,6 +256,7 @@ impl Default for WindowOptions {
             clear_slot: None,
             process_activity: ProcessActivity::Off,
             gpu_prewarm: GpuPrewarm::default(),
+            session: None,
         }
     }
 }
@@ -648,7 +658,17 @@ where
     // Before the scope, which may open the first store and so make the
     // stores' save thread.
     crate::persist::install_thread_hook();
-    let scope = Arc::new(scope(&mut LaunchCx::new(&handle)));
+    // The window's session: one synchronous read, no retry, before the
+    // scope, which is told how the last launch's restore ended (design
+    // 1.12 §3.7, step 1).
+    let (session, last_launch) = RunSession::launch(
+        options.session.as_ref(),
+        handle.identity().data_dir(),
+        options.resizable,
+    );
+    let scope = Arc::new(scope(
+        &mut LaunchCx::new(&handle).with_last_launch(last_launch),
+    ));
     let for_root = Arc::clone(&scope);
     let mut app = App {
         proxy: event_loop.create_proxy(),
@@ -678,6 +698,8 @@ where
         exit_by: None,
         signals,
         open: None,
+        session,
+        opened: false,
         result: Ok(()),
     };
     // The app event route's Apple Events (a link with one of the app's
@@ -722,6 +744,10 @@ enum Notice {
     /// The menu bar's Quit, the OS's quit request ([`QuitRequests`]) or a
     /// quit signal ([`SignalQuit`]), and why.
     Quit(ExitReason),
+    /// The window's first frame presented (the window loop's
+    /// first-present hook): the session's restore is on screen. Sent only
+    /// when the run has a session.
+    FirstFrame,
 }
 
 /// Wakes the main thread to make a window's host calls: through its text
@@ -821,6 +847,12 @@ struct App {
     /// ends an exit that hangs; dropped once the loop has run.
     signals: Option<SignalQuit>,
     open: Option<Open>,
+    /// The window's session (design 1.12 §3.7): read before the app's
+    /// scope, applied as the window opens, finished at its first frame;
+    /// `None` when the run has none.
+    session: Option<RunSession>,
+    /// The window opened (the session's marker at exit).
+    opened: bool,
     result: Result<(), RunError>,
 }
 
@@ -1110,6 +1142,10 @@ struct Open {
     text: Option<TextViewRef>,
     /// Numbers the window's text inputs, shared with the text view's host.
     numbers: Rc<TextNumbers>,
+    /// The window's part of the session: its restore frame, its
+    /// notifications' observer, what it last recorded (`None` with no
+    /// session).
+    placement: Option<OpenPlacement>,
 }
 
 /// Numbers a window's text inputs as the main thread sends them, from 1,
@@ -1577,13 +1613,32 @@ impl App {
         clippy::too_many_lines,
         reason = "one ordered bring-up: the text view goes over winit's view before the surface's layer"
     )]
-    fn open(&self, event_loop: &ActiveEventLoop, make: MakeCore) -> Result<Open, OpenError> {
+    fn open(
+        &self,
+        event_loop: &ActiveEventLoop,
+        make: MakeCore,
+        mut session: Option<&mut RunSession>,
+    ) -> Result<Open, OpenError> {
         let options = &self.options;
+        // The session's placement, resolved against the screens connected
+        // now; the attributes as they are without one (design 1.12 §3.7,
+        // steps 2 to 4).
+        let (attributes, opening) = match session.as_deref_mut() {
+            Some(session) => {
+                session.opening(self.attributes.clone(), options.min_size, options.max_size)
+            }
+            None => (self.attributes.clone(), None),
+        };
         let window = Arc::new(
             event_loop
-                .create_window(self.attributes.clone())
+                .create_window(attributes)
                 .map_err(|error| OpenError::Window(Box::new(error)))?,
         );
+        // Hidden still: the frame AppKit gave seeds the restore frame, and a
+        // saved zoom is made now (steps 5 and 6).
+        let mut placement = session
+            .as_deref_mut()
+            .and_then(|session| session.made(&window, opening.as_ref()));
         let scale = window.scale_factor();
         let appearance = SystemAppearance::for_window(&window);
         let wake = WakeSlot::new();
@@ -1717,6 +1772,17 @@ impl App {
             Some(prewarm) => window_loop.with_prewarm(prewarm),
             None => window_loop,
         };
+        // The session's restore is on screen at the first present: one
+        // proxy send, once (step 9). No session, no hook.
+        let window_loop = match &session {
+            Some(_) => {
+                let first = self.proxy.clone();
+                window_loop.with_first_present(move || {
+                    let _ = first.send_event(Notice::FirstFrame);
+                })
+            }
+            None => window_loop,
+        };
         // The window's setup has run, so the route knows whether the app
         // takes app events: the ones held since launch go down the channel
         // now, before the UI thread starts, so the window handles them
@@ -1768,6 +1834,9 @@ impl App {
         });
         window.set_visible(true);
         window.focus_window();
+        if let (Some(session), Some(placement)) = (session.as_deref(), placement.as_mut()) {
+            session.shown(&window, placement);
+        }
         let mut open = Open {
             translator,
             window,
@@ -1786,6 +1855,7 @@ impl App {
             _glyphs: glyphs,
             text,
             numbers,
+            placement,
         };
         // A change between the read above and the observer's registration
         // posted no notification the observer saw: read the flags once more
@@ -1800,7 +1870,14 @@ impl App {
     fn close(&mut self, event_loop: &ActiveEventLoop, wait: Duration) {
         // The exit has begun: app events from here on are dropped.
         self.host.app_events().close();
-        if let Some(open) = self.open.take() {
+        if let Some(mut open) = self.open.take() {
+            // A close that no request began (the UI thread ended or died):
+            // the session's last capture, before the window hides.
+            if open.closing.is_none()
+                && let (Some(session), Some(placement)) = (&mut self.session, &mut open.placement)
+            {
+                session.before_hide(&open.window, placement);
+            }
             let by = open.closing.unwrap_or_else(|| Instant::now() + wait);
             self.exit_by.get_or_insert(by);
             if let Some(text) = &open.text {
@@ -1935,7 +2012,8 @@ fn host_event(
 }
 
 /// Start ending the run, once: mark `begun` (from then on the window takes
-/// no new sheet: `MainWindow::closing`), then hide the window with `hide`,
+/// no new sheet: `MainWindow::closing`), take what the window shows with
+/// `capture` (the session's last placement), then hide it with `hide`,
 /// ask its UI thread to end, and set `closing` to the instant the main
 /// thread gives up waiting for it, [`UI_THREAD_EXIT_TIMEOUT`] after
 /// `now()`. The UI thread's exit notice then ends the run, or
@@ -1947,6 +2025,7 @@ fn begin_close<W: ?Sized>(
     begun: &Cell<bool>,
     thread: &UiThreadHandle,
     window: &W,
+    capture: impl FnOnce(&W),
     hide: impl FnOnce(&W),
     now: impl FnOnce() -> Instant,
 ) -> bool {
@@ -1954,6 +2033,7 @@ fn begin_close<W: ?Sized>(
         return false;
     }
     begun.set(true);
+    capture(window);
     hide(window);
     thread.request_shutdown();
     *closing = Some(now() + UI_THREAD_EXIT_TIMEOUT);
@@ -1964,12 +2044,27 @@ impl Open {
     /// The close button, the menu's Quit or the OS's quit request: end the
     /// run ([`begin_close`]). The window takes no new sheet from here on
     /// (`close_begun`, set before the hide), even while the app is hidden.
-    fn request_close(&mut self) {
+    /// The session's last capture is taken first, before the hide
+    /// (design 1.12 §3.7).
+    fn request_close(&mut self, session: Option<&mut RunSession>) {
+        let Self {
+            closing,
+            close_begun,
+            thread,
+            window,
+            placement,
+            ..
+        } = self;
         begin_close(
-            &mut self.closing,
-            &self.close_begun,
-            &self.thread,
-            &*self.window,
+            closing,
+            close_begun,
+            thread,
+            &**window,
+            |window: &Window| {
+                if let (Some(session), Some(placement)) = (session, placement.as_mut()) {
+                    session.before_hide(window, placement);
+                }
+            },
             |window: &Window| window.set_visible(false),
             Instant::now,
         );
@@ -2121,8 +2216,14 @@ impl ApplicationHandler<Notice> for App {
                  will end the process inside `run`"
             );
         }
-        match self.open(event_loop, make) {
-            Ok(open) => self.open = Some(open),
+        let mut session = self.session.take();
+        let opened = self.open(event_loop, make, session.as_mut());
+        self.session = session;
+        match opened {
+            Ok(open) => {
+                self.open = Some(open);
+                self.opened = true;
+            }
             Err(error) => {
                 self.result = Err(RunError::Open(error));
                 self.ending.not_opened();
@@ -2143,6 +2244,7 @@ impl ApplicationHandler<Notice> for App {
             clock,
             ending,
             host,
+            session,
             ..
         } = self;
         let Some(open) = open else {
@@ -2175,6 +2277,16 @@ impl ApplicationHandler<Notice> for App {
             crate::persist::save_soon();
         }
         open.forward(&event);
+        // The session reads the frame once, at the turn's end.
+        if matches!(
+            event,
+            WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+        ) && let Some(placement) = &mut open.placement
+        {
+            placement.frame_changed();
+        }
         // The close button asks (`CloseRequested`); a window closed without
         // asking (`-[NSWindow close]`, by AppleScript or accessibility) is
         // only `Destroyed`. Either ends the run.
@@ -2182,7 +2294,7 @@ impl ApplicationHandler<Notice> for App {
             ending.record(ExitReason::WindowClosed);
             host.app_events().close();
             end_sheets(host, &open.calls);
-            open.request_close();
+            open.request_close(session.as_mut());
         }
     }
 
@@ -2195,17 +2307,25 @@ impl ApplicationHandler<Notice> for App {
         if open.presentation == WindowPresentation::Fullscreen {
             open.follow_presentation();
         }
+        // The session's turn: its notifications, a saved full screen's
+        // entry, and a capture when the frame moved (design 1.12 §3.7).
+        let session_wake = match (&mut self.session, &mut open.placement) {
+            (Some(session), Some(placement)) if open.closing.is_none() => {
+                session.turn(&open.window, placement)
+            }
+            _ => None,
+        };
         // Events waiting in the outbox are sent at the next turn.
         let waits = open.outbox.waits();
         if open.closing.is_none() && !waits {
-            event_loop.set_control_flow(WinitFlow::Wait);
+            event_loop.set_control_flow(session_wake.map_or(WinitFlow::Wait, WinitFlow::WaitUntil));
             return;
         }
         let now = Instant::now();
         let retry = waits.then(|| now + OUTBOX_RETRY);
         match open.closing {
             Some(at) if now >= at => self.close(event_loop, Duration::ZERO),
-            closing => match closing.into_iter().chain(retry).min() {
+            closing => match closing.into_iter().chain(retry).chain(session_wake).min() {
                 Some(at) => event_loop.set_control_flow(WinitFlow::WaitUntil(at)),
                 None => event_loop.set_control_flow(WinitFlow::Wait),
             },
@@ -2224,13 +2344,21 @@ impl ApplicationHandler<Notice> for App {
                     open.follow_system_preferences();
                 }
             }
+            // Ignored once the close has begun (step 9).
+            Notice::FirstFrame => {
+                if let (Some(session), Some(open)) = (&mut self.session, &mut self.open)
+                    && open.closing.is_none()
+                {
+                    session.first_frame(&open.window, open.placement.as_mut());
+                }
+            }
             Notice::Quit(reason) => {
                 self.ending.record(reason);
                 self.host.app_events().close();
                 match &mut self.open {
                     Some(open) => {
                         end_sheets(&self.host, &open.calls);
-                        open.request_close();
+                        open.request_close(self.session.as_mut());
                     }
                     None => event_loop.exit(),
                 }
@@ -2265,6 +2393,15 @@ impl ApplicationHandler<Notice> for App {
         // still up, and the worker drains, within what the close left of
         // the exit's one budget.
         self.close(event_loop, UI_THREAD_EXIT_TIMEOUT);
+        // The session's marker: removed, or kept when the launch died
+        // while restoring; the run's flush below saves the placement.
+        if let Some(session) = &self.session {
+            session.at_exit(
+                self.opened,
+                self.ending.clean,
+                self.ending.reason == Some(ExitReason::Died),
+            );
+        }
         let left = drain_budget(self.exit_by, Instant::now());
         end_run(&self.host, self.exit.take(), self.ending, left, terminating);
     }
@@ -2332,7 +2469,7 @@ mod exit_flush_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::sync::mpsc;
     use std::thread::{self, ThreadId};
 
@@ -3315,22 +3452,37 @@ mod tests {
         let window = Arc::new(DropProbe(dropped_tx));
         let hides = Cell::new(0);
         let begun = Cell::new(false);
+        let steps = RefCell::new(Vec::new());
+        let capture = |_: &DropProbe| steps.borrow_mut().push("capture");
         let hide = |_: &DropProbe| {
             assert!(begun.get(), "marked closing before the hide");
             hides.set(hides.get() + 1);
+            steps.borrow_mut().push("hide");
         };
         let (mut closing, now) = (None, Instant::now());
-        let started = begin_close(&mut closing, &begun, &handle, &*window, hide, || now);
+        let started = begin_close(
+            &mut closing,
+            &begun,
+            &handle,
+            &*window,
+            capture,
+            hide,
+            || now,
+        );
         assert!(started);
         assert_eq!(closing, Some(now + UI_THREAD_EXIT_TIMEOUT));
         assert_eq!(hides.get(), 1, "hidden at once");
         assert!(begun.get(), "marked closing");
+        // The session's last capture is taken while the window still shows.
+        assert_eq!(*steps.borrow(), ["capture", "hide"], "the capture's place");
         let again = || unreachable!("a close asked again reads no clock");
+        let no_capture = |_: &DropProbe| unreachable!("a close asked again captures nothing");
         assert!(!begin_close(
             &mut closing,
             &begun,
             &handle,
             &*window,
+            no_capture,
             hide,
             again
         ));

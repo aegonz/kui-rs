@@ -1408,6 +1408,7 @@ dependencies = [
  "kui-persist",
  "kui-records",
  "kui-render",
+ "kui-session",
  "kui-text",
  "kui-theme-rubber",
  "kui-time",

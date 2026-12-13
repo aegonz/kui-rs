@@ -13,7 +13,11 @@
 //! input), so the list held all three as found when the check landed.
 //! Security joined with the Keychain seam (B6, `app/services/keychain.rs`),
 //! UniformTypeIdentifiers with the panels (`app/services/panels.rs`:
-//! the `UTType` class, looked up at run time).
+//! the `UTType` class, looked up at run time). ColorSync joined with
+//! window placement (`window/placement.rs`, design 1.12 §3.7, S1b): a
+//! display's UUID, `CGDisplayCreateUUIDFromDisplayID`, which CoreGraphics'
+//! headers declare and only ColorSync exports (its `.tbd` in the SDK); no
+//! binding package has it.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -23,6 +27,7 @@ const REVIEWED: &[&str] = &[
     "AppKit",
     "AudioToolbox",
     "Carbon",
+    "ColorSync",
     "Security",
     "UniformTypeIdentifiers",
 ];
