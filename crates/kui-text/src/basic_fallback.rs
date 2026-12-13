@@ -14,11 +14,13 @@
 //! A tab and a hidden character start no walk: a tab draws as the face's
 //! space, and one of harfrust's default-ignorables (a subset of Unicode's)
 //! the face lacks is hidden in it with no advance, as harfrust hides it.
-//! Nor does a space character or U+2011 the face lacks (F-740): it takes
-//! harfrust's stand-in, the face's space glyph at harfrust's width for that
-//! space, or U+2010's glyph. Advances, ascent and descent are read at the
-//! instance the face was opened at, as Advanced shaping reads them: a bold
-//! label in a variable face drew 700 outlines on 400 advances.
+//! Nor does a space character or U+2011 the face lacks (F-740), when the
+//! face has its stand-in's glyph: it takes harfrust's stand-in, the face's
+//! space glyph at harfrust's width for that space, or U+2010's glyph;
+//! without the stand-in's glyph it walks, as under Advanced shaping.
+//! Advances, ascent and descent are read at the instance the face was
+//! opened at, as Advanced shaping reads them: a bold label in a variable
+//! face drew 700 outlines on 400 advances.
 //!
 //! Basic shaping maps one character at a time, so it still differs where
 //! harfrust's normalizer decomposes a character the face lacks into ones it
@@ -29,9 +31,19 @@
 //! under Basic shaping), on a default-ignorable character the face has (a
 //! soft hyphen draws under Basic shaping), on a combining mark alone
 //! (harfrust zeroes its advance), on a mirrored character in a right-to-left
-//! run, on kerning and every other GSUB or GPOS feature, and on a variable
-//! face with no `HVAR` table, whose advances Basic shaping reads at the
-//! default instance.
+//! run, on kerning and every other GSUB or GPOS feature, on AAT `trak`
+//! tracking (harfrust adds a face's track-0 value at its 12 pt fallback
+//! size when the face has `trak` and `STAT`) and `morx`/`kerx`, and on a
+//! variable face with no `HVAR` table (Skia, `.ThonburiUI`), whose
+//! advances Basic shaping reads at the default instance.
+//!
+//! The stand-in and instance checks need the system's faces (`.SF NS`,
+//! Apple SD Gothic Neo), so they run on macOS only. Not compared: a face
+//! that varies its ascent or descent with weight (none compared does, so
+//! ascent and descent at an instance are equal by construction, the same
+//! reading, not by test), a stand-in whose width reads a glyph's advance
+//! at a variable face's other instances, and a weight asked past an axis
+//! end.
 
 use cosmic_text::{Attrs, AttrsList, CacheKeyFlags, Family, ShapeLine, Shaping, Weight};
 
@@ -147,7 +159,10 @@ fn last_glyph(
 /// them from a common family, Arial Unicode MS), two faces in one word (`⌘`
 /// from `.SF NS`, `⟳` from Apple Symbols, in the walk's last stage), the
 /// family's for a tab, a word joiner, a space character and U+2011 (F-740:
-/// the last two walked where the family lacks them), an upright fallback
+/// walked where the family lacks them; the families here have U+2011, so
+/// its stand-in is compared by
+/// `a_missing_space_character_takes_the_faces_space_under_both_shapings`),
+/// an upright fallback
 /// face faked italic for an italic style, and in a library with no face for a
 /// character, the missing glyph in the family's face under both. The
 /// strings have one glyph per character under either shaping; where Basic
@@ -350,12 +365,14 @@ const KERN_FREE: [&str; 2] = ["minimum", "MINIMUM"];
 /// Each printable ASCII character, shaped alone (no kerning can apply), and
 /// each of [`KERN_FREE`]'s words draw the same glyphs with the same
 /// advances, ascent and descent under Basic shaping as under Advanced
-/// shaping, at every weight: a variable
-/// face's at the weight asked (F-740: Basic shaping read the default
-/// instance's, so a bold `.SF NS` label drew 700 outlines on 400 advances),
-/// and a static face's too (Basic shaping multiplied by the reciprocal of
-/// the units per em where Advanced shaping divides by them, a bit off). The
-/// control: in `.SF NS` most characters' advances at 700 differ from 400's.
+/// shaping, at every weight: a variable face's at the weight asked (F-740:
+/// Basic shaping read the default instance's, so a bold `.SF NS` label
+/// drew 700 outlines on 400 advances), and a static face's too (Basic
+/// shaping multiplied by the reciprocal of the units per em where Advanced
+/// shaping divides by them, a bit off). The control: in `.SF NS` most
+/// characters' advances at 700 differ from 400's. `.SF NS` has `trak` and
+/// `STAT`, which Basic shaping does not read; it passes because its 12 pt
+/// track-0 value is 0.
 #[test]
 fn basic_shaping_reads_advances_at_the_faces_instance() {
     let characters: Vec<String> = ('!'..='~').map(String::from).collect();
