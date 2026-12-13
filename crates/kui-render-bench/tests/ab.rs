@@ -28,7 +28,12 @@ fn check(runs: &[WorkloadRun], names: &[&str]) {
             240
         };
         assert_eq!((run.frames, run.published), (frames, frames), "{run:?}");
-        assert!(!run.advisory, "{run:?}");
+        // The busy band tick alone reports without gating (F-867).
+        assert_eq!(
+            run.advisory,
+            run.workload == "render/band_tick_busy",
+            "{run:?}"
+        );
         // wgpu allocates on every frame that submits (38 times today): a count
         // of zero would mean the process counter is not counting. Sub-pixel
         // scroll workloads stay on the same whole device pixel and return
@@ -187,7 +192,11 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          render/rows_1k_scroll_1\nrender/rows_1k_scroll_subpx\nrender/rows_1k_pan_pane\n\
          render/rows_1k_whole\nrender/rows_4k_scroll_1\nrender/rows_4k_scroll_subpx\n\
          render/rows_4k_pan_pane\nrender/rows_4k_whole\nrender/composite_only\n\
-         render/band_tick\nrender/band_tick_busy\nfx/burst_64\n"
+         render/band_tick\n\
+         render/band_tick_busy (advisory: back to back, its staging ring waits on the GPU and \
+         its polls, staged writes and submits do the work of whichever earlier submissions \
+         completed (F-867); render/band_tick gates the in-place route of the same scene)\n\
+         fx/burst_64\n"
     );
     let _gpu = GPU
         .lock()
