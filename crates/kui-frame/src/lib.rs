@@ -108,9 +108,9 @@ pub use pacing::{
     FLOOR_SPAN, GLASS_SLEW_DIV, GRID_MAX_GAP_PERIODS, GRID_SAMPLES, GpuPrewarm, HELD_DRAWABLE_WAIT,
     LADDER_PROBES, LEAST_RANK_ADAPTIVE_MAX_HZ, LEAST_RANK_FIXED_MAX_HZ, LONE_DROP_READINGS,
     LONE_DROP_SPAN, LONE_GUARD_READINGS, LOWEST_CONFIRM_READINGS, MOVES_IN_A_ROW, PACE_MAX_SPIN,
-    PROBE_FIRST_GAP, PaceCounts, PaceDecision, PaceDisplay, PacePlan, PaceReading, PaceStart,
-    Pacer, PresentedGrid, RECHECK_FIRST_GAP, RECHECK_MAX_GAP, RefreshKind, UNREAD_SLOTS,
-    UNWARMED_GPU_PRIOR, Warmth,
+    PREWARM_FIRST_GAP, PREWARM_MAX_GAP, PREWARM_TRIP_REPEATS, PREWARM_TRIP_SPAN, PROBE_FIRST_GAP,
+    PaceCounts, PaceDecision, PaceDisplay, PacePlan, PaceReading, PaceStart, Pacer, PresentedGrid,
+    RECHECK_FIRST_GAP, RECHECK_MAX_GAP, RefreshKind, UNREAD_SLOTS, UNWARMED_GPU_PRIOR, Warmth,
 };
 pub use presented::{PRESENTED_RING_CAPACITY, PresentedEntry, PresentedReader, PresentedRing};
 pub use presented_join::{
