@@ -16029,7 +16029,7 @@ mod tests {
                 sim.pacer.set_prewarm(true, sim.now);
             }
             sim.run(12_000);
-            while sim.pacer.counts().prewarm_offs == 0 {
+            while sim.pacer.counts().prewarm_offs == 0 && *taken < 2 * PREWARM_RING as u64 {
                 *taken += 1;
                 sim.pacer.prewarm_repeat(sim.now + *taken * MS);
             }
