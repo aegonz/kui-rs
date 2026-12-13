@@ -509,8 +509,8 @@
 //!    G-time, and planned again for a later refresh when that lead is past
 //!    its start ([`Pacer::decide_with`]), a refresh repeated on the glass.
 //!    When those repeats, with unwarmed frames read as GPU misses, come
-//!    more than one in [`PREWARM_TRIP_SHARE`] of the frames within
-//!    [`PREWARM_TRIP_SPAN`] (F-831's bar for frames lost, and
+//!    more than one in [`PREWARM_TRIP_SHARE`] of the frames planned with it
+//!    on within [`PREWARM_TRIP_SPAN`] (F-831's bar for frames lost, and
 //!    [`PREWARM_TRIP_REPEATS`] at the least), the pacer switches it off
 //!    ([`Pacer::prewarm`], F-856), moves the warmed prediction to the
 //!    unwarmed one, and switches it on again [`PREWARM_FIRST_GAP`] later,
@@ -935,18 +935,21 @@ pub const PREWARM_TRIP_REPEATS: usize = 4;
 
 /// The share of the frames the pre-warm's repeats may cost before the
 /// pacer switches it off (F-856): more than one counted repeat in this many
-/// frames planned within [`PREWARM_TRIP_SPAN`] trips it.
+/// frames planned with it on within [`PREWARM_TRIP_SPAN`] trips it.
 ///
 /// F-831's bar, 0.1 %, the frames a window may lose: about 7.2 repeats a
 /// minute at 120 Hz and 9.9 at 165 Hz, counted from the frames the window
-/// planned in the span (its frame ids), not from a refresh rate. Switched
+/// planned in the span (its frame ids), not from a refresh rate. The frames
+/// planned while a trip holds it off are not counted: none could repeat
+/// (manager ruling 2026-12-13 (A)). Switched
 /// off, every frame is led the GPU's late start (0.9 ms in the pricing
 /// run's model); a pre-warm whose repeats stay under the bar keeps that
 /// lead. Judged at a repeat, the span ends on it: the share counts the ones
 /// before it, so a steady stream at the bar is not tripped by the count
 /// taking both ends. One warmed frame in 32 trips it at its fourth repeat
 /// in a window's first minute, and later at the share's count (about 9 at
-/// 120 Hz and 11 at 165 Hz, 2 to 3 s); a steady one unwarmed frame in
+/// 120 Hz and 11 at 165 Hz, 2 to 3 s) when it was on through the span; a
+/// steady one unwarmed frame in
 /// 1,024 stays on. Repeats that come at random are judged at each: a
 /// stream at the bar trips within a few, one at half of it about every
 /// 8 minutes, for a first gap. Set by the manager's ruling (2026-12-13) to
@@ -964,9 +967,9 @@ pub const PREWARM_TRIP_SPAN: Duration = Duration::from_mins(1);
 /// wait, up to [`PREWARM_MAX_GAP`]; a re-arm that lasts the span starts it
 /// from here again. The repeats counted before a trip stay counted through
 /// it, so after the shorter waits a re-arm that fails trips again at its
-/// first repeat. After the waits near the span, those have left it, and the
-/// frames planned in the wait count in the share: it takes the share's
-/// count. Back on, the warmed prediction still holds the G-times of the
+/// first repeat or so. After the waits near the span, those have left it,
+/// and it takes four: the frames planned in a wait do not count in the
+/// share. Back on, the warmed prediction still holds the G-times of the
 /// frames that slept, so the unwarmed frames' excess over it is learned
 /// short at first, and some of them land as GPU misses until it is
 /// learned again: counted, they end a failing re-arm as its repeats do.
@@ -975,9 +978,8 @@ pub const PREWARM_FIRST_GAP: Duration = Duration::from_secs(4);
 /// The longest the pre-warm stays off (F-856).
 ///
 /// As [`RECHECK_MAX_GAP`] caps a recheck's wait: a pre-warm that mostly
-/// misses then costs the share's count of repeats every 64 s and a few
-/// (about 9 at 120 Hz and 11 at 165 Hz: F-831's bar, the wait's frames
-/// counted), and only while frames run. One that never warms is never
+/// misses then costs four repeats every 64 s and a few, and only while
+/// frames run. One that never warms is never
 /// switched off: a run of unwarmed frames is planned again once, at its
 /// first, so it costs one repeat, and power.
 pub const PREWARM_MAX_GAP: Duration = Duration::from_secs(64);
@@ -1338,7 +1340,7 @@ pub struct PaceCounts {
     /// or path, a stream's first ones (F-841 ruling (d)).
     pub unwarmed_prior_starts: u64,
     /// Times the pre-warm was switched off for its repeats (F-856, more than
-    /// one in [`PREWARM_TRIP_SHARE`] of the frames within
+    /// one in [`PREWARM_TRIP_SHARE`] of the frames planned with it on within
     /// [`PREWARM_TRIP_SPAN`]). Each re-arms on its own ([`Pacer::prewarm`]).
     pub prewarm_offs: u64,
     /// Of those, the ones within [`PREWARM_TRIP_SPAN`] of a re-arm: each
@@ -2053,47 +2055,92 @@ fn add_signed(at: u64, by: i64) -> u64 {
 /// ([`Pacer::set_prewarm`]).
 #[derive(Clone, Copy, Debug, Default)]
 struct PrewarmGate {
-    /// The newest counted repeats: each one's instant and the newest frame
-    /// id called then (the frames planned are counted by their ids). The
-    /// slot `next` names the oldest once `held` is full.
-    repeats: [(u64, u64); PREWARM_RING],
+    /// The newest counted repeats. The slot `next` names the oldest once
+    /// `held` is full.
+    repeats: [PrewarmMark; PREWARM_RING],
     next: u8,
     /// Repeats counted since the host's switch came on, up to the ring's.
     held: u8,
-    /// The instant and frame id the counting started from, the host's
-    /// switch on (or its first on while on): the frames before the oldest
+    /// Where the counting started, the host's switch on (or its first on
+    /// while on, a trip's wait not running): the frames before the oldest
     /// repeat held are counted from it. `None`: from the window's first
     /// frame.
-    since: Option<(u64, u64)>,
+    since: Option<PrewarmMark>,
+    /// The frames planned while a trip held the pre-warm off, so far: the
+    /// frames are counted on, not by their ids alone (manager ruling
+    /// 2026-12-13 (A)). Each wait's are read at the first repeat after it.
+    off_frames: u64,
+    /// The instant and the frame id (not less `off_frames`) a trip's wait
+    /// started from, until the first repeat after it reads its frames.
+    off_from: Option<(u64, u64)>,
     /// The doublings of [`PREWARM_FIRST_GAP`] the newest trip waited.
     doublings: u8,
     /// When the pre-warm comes back after the newest trip: the re-arm.
     rearm_ns: Option<u64>,
 }
 
+/// A point the gate counts from (F-856): a counted repeat, or the host's
+/// switch on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PrewarmMark {
+    at_ns: u64,
+    /// The newest frame id called then, less the frames a trip held the
+    /// pre-warm off for before it ([`PrewarmGate::off_frames`]).
+    frame: u64,
+    /// How long a trip's wait held the pre-warm off from here: the trip
+    /// this repeat made, or the wait still running at the host's on. 0 for
+    /// none.
+    wait_ns: u64,
+}
+
 impl PrewarmGate {
     /// The held repeat `back` from the newest (0).
-    fn nth(&self, back: usize) -> (u64, u64) {
+    fn nth(&self, back: usize) -> PrewarmMark {
         self.repeats[(usize::from(self.next) + PREWARM_RING - 1 - back) % PREWARM_RING]
     }
 
-    /// Whether the repeats held, the newest at `at_ns` with the newest frame
-    /// id `frame` called then, trip the gate: [`PREWARM_TRIP_REPEATS`] or
-    /// more within [`PREWARM_TRIP_SPAN`] of it, and those before it more
-    /// than one in [`PREWARM_TRIP_SHARE`] of the frames planned in the span
-    /// (the span ends on this one: counted too, a steady stream at the bar
-    /// would trip). The frames: the ids called from the span's start,
-    /// whose id is read between the repeat before the span (or the host's
-    /// switch on) and the oldest within it, as their instants fall; with
-    /// neither before the span, from the switch on, or from the window's
-    /// first frame. The ids are read as spread evenly over the instants: a
-    /// window that idled there is counted more frames in the span, up to
-    /// what one at its full rate plans. A ring full within the span trips.
+    /// The newest held repeat, to write.
+    fn newest(&mut self) -> &mut PrewarmMark {
+        &mut self.repeats[(usize::from(self.next) + PREWARM_RING - 1) % PREWARM_RING]
+    }
+
+    /// The frames planned on up to `frame`, a frame id called at `at_ns`:
+    /// a trip's wait before it, not yet read, is read here, its frames as
+    /// their instants fall between its start and `at_ns`.
+    fn on_frame(&mut self, at_ns: u64, frame: u64) -> u64 {
+        if let Some((off_ns, off_frame)) = self.off_from.take() {
+            let wait = self
+                .rearm_ns
+                .map_or(0, |rearm| rearm.saturating_sub(off_ns));
+            let span = at_ns.saturating_sub(off_ns);
+            let frames = frame.saturating_sub(off_frame);
+            self.off_frames += if span == 0 {
+                frames
+            } else {
+                (u128::from(frames) * u128::from(wait.min(span)) / u128::from(span)) as u64
+            };
+        }
+        frame.saturating_sub(self.off_frames)
+    }
+
+    /// Whether the repeats held, the newest at `at_ns` with `frame` planned
+    /// on then ([`Self::on_frame`]), trip the gate: [`PREWARM_TRIP_REPEATS`]
+    /// or more within [`PREWARM_TRIP_SPAN`] of it, and those before it more
+    /// than one in [`PREWARM_TRIP_SHARE`] of the frames planned on in the
+    /// span (the span ends on this one: counted too, a steady stream at the
+    /// bar would trip). The frames: those planned on from the span's start,
+    /// read between the repeat before the span (or the host's switch on)
+    /// and the oldest within it, as their instants fall, the wait after
+    /// the one before cut out (no frame is planned on there); with neither
+    /// before the span, from the switch on, or from the window's first
+    /// frame. They are read as spread evenly over the instants: a window
+    /// that idled there is counted more frames in the span, up to what one
+    /// at its full rate plans. A ring full within the span trips.
     fn over_share(&self, at_ns: u64, frame: u64) -> bool {
         let start = at_ns.saturating_sub(PREWARM_TRIP_SPAN_NS);
         let held = usize::from(self.held);
         let in_span = (0..held)
-            .take_while(|&back| self.nth(back).0 >= start)
+            .take_while(|&back| self.nth(back).at_ns >= start)
             .count();
         if in_span < PREWARM_TRIP_REPEATS {
             return false;
@@ -2101,20 +2148,25 @@ impl PrewarmGate {
         if in_span == PREWARM_RING {
             return true;
         }
-        let (oldest_ns, oldest_frame) = self.nth(in_span - 1);
+        let oldest = self.nth(in_span - 1);
         let before = if in_span < held {
             Some(self.nth(in_span))
         } else {
             self.since
         };
         let from = match before {
-            Some((before_ns, before_frame)) if before_ns < start => {
-                let frames = u128::from(oldest_frame.saturating_sub(before_frame));
-                let into = u128::from(start - before_ns);
-                let span = u128::from(oldest_ns - before_ns);
-                before_frame.saturating_add((frames * into / span) as u64)
+            Some(before) if before.at_ns < start => {
+                let on = (oldest.at_ns - before.at_ns).saturating_sub(before.wait_ns);
+                let into = (start - before.at_ns).saturating_sub(before.wait_ns);
+                let frames = u128::from(oldest.frame.saturating_sub(before.frame));
+                let read = if on == 0 {
+                    0
+                } else {
+                    (frames * u128::from(into) / u128::from(on)) as u64
+                };
+                before.frame.saturating_add(read)
             }
-            Some((_, since_frame)) => since_frame,
+            Some(before) => before.frame,
             None => 0,
         };
         (in_span as u64 - 1) * PREWARM_TRIP_SHARE > frame.saturating_sub(from)
@@ -2893,7 +2945,8 @@ impl Pacer {
     ///
     /// Off for [`PREWARM_FIRST_GAP`] once the repeats its unwarmed frames
     /// cost come more than one in [`PREWARM_TRIP_SHARE`] of the frames
-    /// within [`PREWARM_TRIP_SPAN`], [`PREWARM_TRIP_REPEATS`] at the least
+    /// planned with it on within [`PREWARM_TRIP_SPAN`],
+    /// [`PREWARM_TRIP_REPEATS`] at the least
     /// ([`Self::decide_with`]); then on again by itself, the wait doubled up
     /// to [`PREWARM_MAX_GAP`] when it trips again within the span. Off for
     /// as long as the host's switch is ([`Self::set_prewarm`]). While off,
@@ -2934,10 +2987,33 @@ impl Pacer {
             }
         } else if self.prewarm_from_ns == u64::MAX {
             self.prewarm_from_ns = self.prewarm_gate.rearm_ns.unwrap_or(0);
-            self.prewarm_gate.since = Some((now_ns, self.last_called_id.unwrap_or(0)));
-        } else if self.prewarm_gate.since.is_none() {
-            self.prewarm_gate.since = Some((now_ns, self.last_called_id.unwrap_or(0)));
+            self.prewarm_counted_from(now_ns);
+        } else if self.prewarm_gate.since.is_none() && self.prewarm(now_ns) {
+            let called = self.last_called_id.unwrap_or(0);
+            let gate = &mut self.prewarm_gate;
+            let frame = gate.on_frame(now_ns, called);
+            gate.since = Some(PrewarmMark {
+                at_ns: now_ns,
+                frame,
+                wait_ns: 0,
+            });
         }
+    }
+
+    /// The gate counts from `now_ns` (F-856): the host's switch on, the
+    /// repeats before it dropped at its off. A trip's wait still running is
+    /// cut out from here; one that ended while the switch was off, and its
+    /// frames, are before the count.
+    fn prewarm_counted_from(&mut self, now_ns: u64) {
+        let called = self.last_called_id.unwrap_or(0);
+        let wait_ns = self.prewarm_from_ns.saturating_sub(now_ns);
+        let gate = &mut self.prewarm_gate;
+        gate.off_from = (wait_ns > 0).then_some((now_ns, called));
+        gate.since = Some(PrewarmMark {
+            at_ns: now_ns,
+            frame: called.saturating_sub(gate.off_frames),
+            wait_ns,
+        });
     }
 
     /// What to do at `now_ns`, for a frame whose work from its start to
@@ -3326,13 +3402,15 @@ impl Pacer {
     /// One repeat the pre-warm's unwarmed frames cost, at `at_ns` (F-856):
     /// an unwarmed frame planned again for its longer lead, or read as a GPU
     /// miss. More than one in [`PREWARM_TRIP_SHARE`] of the frames planned
-    /// within [`PREWARM_TRIP_SPAN`], [`PREWARM_TRIP_REPEATS`] at the least
+    /// with it on within [`PREWARM_TRIP_SPAN`], [`PREWARM_TRIP_REPEATS`] at
+    /// the least
     /// ([`PrewarmGate::over_share`]), switch the pre-warm off
     /// ([`Self::prewarm`]) until the re-arm: [`PREWARM_FIRST_GAP`] later,
     /// doubled for a trip within the span of the re-arm before it, up to
-    /// [`PREWARM_MAX_GAP`]. The repeats stay counted through the trip. One
-    /// while it is off (a frame the host armed before the trip, read later)
-    /// counts nothing. Out of line: a warmed stream never comes here.
+    /// [`PREWARM_MAX_GAP`]. The repeats stay counted through the trip; the
+    /// frames of its wait do not count in the share. One while it is off (a
+    /// frame the host armed before the trip, read later) counts nothing. Out
+    /// of line: a warmed stream never comes here.
     #[cold]
     #[inline(never)]
     fn prewarm_repeat(&mut self, at_ns: u64) {
@@ -3343,10 +3421,15 @@ impl Pacer {
         if at_ns < self.prewarm_from_ns {
             return;
         }
-        let frame = self.last_called_id.unwrap_or(0);
+        let called = self.last_called_id.unwrap_or(0);
         let gate = &mut self.prewarm_gate;
+        let frame = gate.on_frame(at_ns, called);
         let slot = usize::from(gate.next);
-        gate.repeats[slot] = (at_ns, frame);
+        gate.repeats[slot] = PrewarmMark {
+            at_ns,
+            frame,
+            wait_ns: 0,
+        };
         gate.next = ((slot + 1) % PREWARM_RING) as u8;
         gate.held = gate.held.saturating_add(1).min(PREWARM_RING as u8);
         if !gate.over_share(at_ns, frame) {
@@ -3360,8 +3443,11 @@ impl Pacer {
         } else {
             0
         };
-        let rearm = at_ns.saturating_add(PREWARM_FIRST_GAP_NS << gate.doublings);
+        let wait = PREWARM_FIRST_GAP_NS << gate.doublings;
+        let rearm = at_ns.saturating_add(wait);
         gate.rearm_ns = Some(rearm);
+        gate.newest().wait_ns = wait;
+        gate.off_from = Some((at_ns, called));
         self.prewarm_from_ns = rearm;
         self.counts.prewarm_offs += 1;
         self.counts.prewarm_failed_rearms += u64::from(failed);
@@ -15642,14 +15728,13 @@ mod tests {
     /// told warm), and switches it on 4 s later; each trip within a minute
     /// of its re-arm doubles the wait, up to 64 s. The repeats stay counted
     /// through a trip, so a failed re-arm trips at its first while those
-    /// before are within the span; the frames of the waits count in the
-    /// share too, so after the long ones it takes the share's count (after
-    /// the 64 s wait, 11). Over three minutes: 6 trips, five repeats a trip
-    /// at most on average (on writing, 27: about 4, 1, 1, 2, 7 and 11), and
+    /// before are within the span (the frames of the waits do not count in
+    /// the share); after the 64 s wait none is, and it takes four. Over
+    /// three minutes: 6 trips, the repeats counted a trip printed, and
     /// every repeat on the glass one the gate counted. Back on, the warmed
     /// prediction still holds the G-times of the frames that slept, so the
     /// unwarmed frames' excess is learned short for a while and some land
-    /// as GPU misses (on writing, 4 of the 27; F-871): counted, they end the
+    /// as GPU misses (F-871): counted, they end the
     /// re-arm as the repeats do. The positive control, the gate held open:
     /// a repeat at every warmed frame. And the pre-warm switched off by the
     /// host from the start: the plan before it. Printed with `--nocapture`.
@@ -15672,13 +15757,19 @@ mod tests {
             }
             let (frames, readings, begin) = (sim.starts.len(), sim.readings.len(), sim.now);
             let mut doublings = Vec::new();
-            let mut offs = 0;
+            let mut per_trip = Vec::new();
+            let (mut offs, mut next) = (0, sim.pacer.prewarm_gate.next);
             while sim.now < begin + 180_000 * MS {
                 sim.run(1);
                 let counts = sim.pacer.counts();
                 if counts.prewarm_offs > offs {
                     offs = counts.prewarm_offs;
-                    doublings.push(sim.pacer.prewarm_gate.doublings);
+                    let gate = sim.pacer.prewarm_gate;
+                    doublings.push(gate.doublings);
+                    per_trip.push(
+                        (usize::from(gate.next) + PREWARM_RING - usize::from(next)) % PREWARM_RING,
+                    );
+                    next = gate.next;
                 }
             }
             let counts = sim.pacer.counts();
@@ -15688,19 +15779,23 @@ mod tests {
                 .filter(|reading| reading.landing == Landing::GpuMiss)
                 .count() as u64;
             let case = format!(
-                "{name}: {repeats} repeats, {gpu_misses} GPU misses, trips {doublings:?}, {counts:?}"
+                "{name}: {repeats} repeats, {gpu_misses} GPU misses, trips {doublings:?}, \
+                 counted a trip {per_trip:?}, {counts:?}"
             );
             println!("F-856 {case}");
-            arms.push((repeats, gpu_misses, counts, doublings, case));
+            arms.push((repeats, gpu_misses, counts, doublings, case, per_trip));
         }
         let (gated, open, off) = (&arms[0], &arms[1], &arms[2]);
         assert_eq!(gated.3, [0, 1, 2, 3, 4, 4], "{}", gated.4);
+        // The first trip and the one after the 64 s wait: four each.
+        assert_eq!(gated.5[0], PREWARM_TRIP_REPEATS, "{}", gated.4);
+        assert_eq!(gated.5[5], PREWARM_TRIP_REPEATS, "{}", gated.4);
         assert_eq!(gated.2.prewarm_offs, 6, "{}", gated.4);
         assert_eq!(gated.2.prewarm_failed_rearms, 5, "{}", gated.4);
         // Every GPU miss is an unwarmed frame's, counted. That alone would
         // admit one on the way off (a frame armed before the trip, read
         // after); the equality and the bound below hold it: every repeat on
-        // the glass counted, five a trip at most on average.
+        // the glass counted, four a trip at most on average.
         assert_eq!(gated.1, gated.2.unwarmed_gpu_misses, "{}", gated.4);
         assert_eq!(
             gated.0,
@@ -15708,12 +15803,55 @@ mod tests {
             "{}",
             gated.4
         );
-        assert!(gated.0 <= 5 * gated.2.prewarm_offs, "{}", gated.4);
+        assert!(gated.0 <= 4 * gated.2.prewarm_offs, "{}", gated.4);
         assert_eq!((off.0, off.1), (0, 0), "{}", off.4);
         assert!(open.0 >= 10 * gated.0, "{} / {}", open.4, gated.4);
         assert_eq!(open.2.prewarm_offs, 0, "{}", open.4);
         assert_eq!(off.2.prewarm_offs, 0, "{}", off.4);
         assert_eq!(off.2.unwarmed_starts, 0, "{}", off.4);
+    }
+
+    /// F-856, manager ruling 2026-12-13 (A): a pre-warm that mostly misses
+    /// (one warmed frame in 32), held at the 64 s wait, trips at four repeats
+    /// a cycle on both displays: the frames planned in the wait do not count
+    /// in the share. Counted, the wait's frames would be the span's and the
+    /// re-arm would take the share's count (9 on the panel, 11 on the DELL).
+    #[test]
+    fn a_failing_prewarm_at_the_cap_trips_at_four_a_cycle() {
+        for display in [PANEL, DELL] {
+            let mut sim = Sim::gpu_end(display, 1, 850 * US as i64, 600 * US, 300 * US);
+            sim.unwarmed_of = Some(warm_one_in_32);
+            sim.late_start = 900 * US;
+            sim.pacer.set_prewarm(true, sim.now);
+            sim.run(2_000);
+            let begin = sim.now;
+            let (mut offs, mut next) = (0, sim.pacer.prewarm_gate.next);
+            let mut trips = Vec::new();
+            while sim.now < begin + 480_000 * MS {
+                sim.run(1);
+                if sim.pacer.counts().prewarm_offs > offs {
+                    offs = sim.pacer.counts().prewarm_offs;
+                    let gate = sim.pacer.prewarm_gate;
+                    let counted =
+                        (usize::from(gate.next) + PREWARM_RING - usize::from(next)) % PREWARM_RING;
+                    trips.push((gate.doublings, counted));
+                    next = gate.next;
+                }
+            }
+            // A trip after a 64 s wait: the one before it at the cap.
+            let at_cap: Vec<_> = trips
+                .windows(2)
+                .filter(|pair| pair[0].0 == PREWARM_DOUBLINGS)
+                .map(|pair| pair[1].1)
+                .collect();
+            assert!(at_cap.len() >= 3, "{display:?}: {trips:?}");
+            assert!(
+                at_cap
+                    .iter()
+                    .all(|&counted| counted == PREWARM_TRIP_REPEATS),
+                "{display:?}: {trips:?}"
+            );
+        }
     }
 
     /// F-856: a pre-warm that misses under one frame in
@@ -15746,93 +15884,202 @@ mod tests {
         }
     }
 
+    /// A gate holding `marks` (instant in ms, frame, wait in ms), the oldest
+    /// first, counting from `since` (F-856's unit tests).
+    fn gate_of(since: Option<(u64, u64, u64)>, marks: &[(u64, u64, u64)]) -> PrewarmGate {
+        let mark = |(at_ms, frame, wait_ms): (u64, u64, u64)| PrewarmMark {
+            at_ns: at_ms * MS,
+            frame,
+            wait_ns: wait_ms * MS,
+        };
+        let mut gate = PrewarmGate {
+            since: since.map(mark),
+            ..PrewarmGate::default()
+        };
+        for &held in marks {
+            gate.repeats[usize::from(gate.next)] = mark(held);
+            gate.next = ((usize::from(gate.next) + 1) % PREWARM_RING) as u8;
+            gate.held = (gate.held + 1).min(PREWARM_RING as u8);
+        }
+        gate
+    }
+
     /// F-856: the frames a span planned are counted from the id read at its
     /// start, between the repeat before it and the oldest within it as their
     /// instants fall; from the host's switch on when that came within the
     /// span; from the window's first frame with nothing before. Four repeats
     /// within the span, the three before the newest against 3,000 frames:
     /// the span from 40 s, between a repeat at 20 s (frame 0) and the oldest
-    /// within it at 60 s (frame 4,000), starts at frame 2,000.
+    /// within it at 60 s (frame 4,000), starts at frame 2,000. A trip's wait
+    /// after the repeat before is cut out of the reading (manager ruling
+    /// 2026-12-13 (A)): no frame is planned on there.
     #[test]
     fn the_frames_a_span_planned_are_counted_from_its_start() {
-        let gate = |before: Option<(u64, u64)>, since: Option<(u64, u64)>, newest: u64| {
-            let mut gate = PrewarmGate {
-                since,
-                ..PrewarmGate::default()
-            };
-            let repeats = [(60, 4_000), (70, 4_200), (80, 4_400), (100, newest)];
-            for (at_s, frame) in before.into_iter().chain(repeats) {
-                gate.repeats[usize::from(gate.next)] = (at_s * 1_000 * MS, frame);
-                gate.next += 1;
-                gate.held += 1;
-            }
-            gate.over_share(100_000 * MS, newest)
+        let s = 1_000;
+        let at = |newest: u64| {
+            [
+                (60 * s, 4_000, 0),
+                (70 * s, 4_200, 0),
+                (80 * s, 4_400, 0),
+                (100 * s, newest, 0),
+            ]
         };
-        let before = Some((20, 0));
+        let gate =
+            |before: Option<(u64, u64, u64)>, since: Option<(u64, u64, u64)>, newest: u64| {
+                let marks: Vec<_> = before.into_iter().chain(at(newest)).collect();
+                gate_of(since, &marks).over_share(100 * s * MS, newest)
+            };
+        let before = Some((20 * s, 0, 0));
         // From frame 2,000: 2,999 frames trip, 3,000 do not (more than one
         // in 1,000 is the bar). Read at the oldest within (4,000) or the
         // repeat before (0), these would go the other way.
         assert!(gate(before, None, 4_999));
         assert!(!gate(before, None, 5_000));
         // The switch on within the span: from its frame.
-        assert!(gate(None, Some((50 * 1_000 * MS, 2_500)), 5_499));
-        assert!(!gate(None, Some((50 * 1_000 * MS, 2_500)), 5_500));
+        assert!(gate(None, Some((50 * s, 2_500, 0)), 5_499));
+        assert!(!gate(None, Some((50 * s, 2_500, 0)), 5_500));
         // Before the span, as a repeat before it is.
-        assert!(gate(None, Some((20 * 1_000 * MS, 0)), 4_999));
-        assert!(!gate(None, Some((20 * 1_000 * MS, 0)), 5_000));
+        assert!(gate(None, Some((20 * s, 0, 0)), 4_999));
+        assert!(!gate(None, Some((20 * s, 0, 0)), 5_000));
         // Nothing before: from the window's first frame.
         assert!(gate(None, None, 2_999) && !gate(None, None, 3_000));
+        // The repeat before tripped a wait of 30 s: of the 40 s to the oldest,
+        // 10 are on, and the span's start (20 s in) falls in the wait, so it
+        // starts at that repeat's frame: 2,999 trip, 3,000 do not. Read over
+        // the whole 40 s, it would start at frame 2,000.
+        assert!(gate(Some((20 * s, 0, 30 * s)), None, 2_999));
+        assert!(!gate(Some((20 * s, 0, 30 * s)), None, 3_000));
+        // A wait of 10 s: 30 s on, the start 10 s into them: frame 1,333.
+        assert!(gate(Some((20 * s, 0, 10 * s)), None, 4_332));
+        assert!(!gate(Some((20 * s, 0, 10 * s)), None, 4_333));
+        // A wait still running at the host's on, alike.
+        assert!(gate(None, Some((20 * s, 0, 30 * s)), 2_999));
+        assert!(!gate(None, Some((20 * s, 0, 30 * s)), 3_000));
         // Three within the span trip nothing, however few the frames.
-        let mut gate = PrewarmGate::default();
-        for at_s in [80, 90, 100] {
-            gate.repeats[usize::from(gate.next)] = (at_s * 1_000 * MS, 1);
-            gate.next += 1;
-            gate.held += 1;
-        }
-        assert!(!gate.over_share(100_000 * MS, 1));
+        let three = gate_of(None, &[(80 * s, 1, 0), (90 * s, 1, 0), (100 * s, 1, 0)]);
+        assert!(!three.over_share(100 * s * MS, 1));
         // A ring full within the span trips, however many the frames.
-        let mut gate = PrewarmGate::default();
-        for at in 0..PREWARM_RING as u64 {
-            gate.repeats[usize::from(gate.next)] = (at * MS, 1_000_000);
-            gate.next = ((usize::from(gate.next) + 1) % PREWARM_RING) as u8;
-            gate.held += 1;
-        }
-        assert!(gate.over_share((PREWARM_RING as u64 - 1) * MS, 1_000_000));
+        let full: Vec<_> = (0..PREWARM_RING as u64)
+            .map(|at| (at, 1_000_000, 0))
+            .collect();
+        assert!(gate_of(None, &full).over_share((PREWARM_RING as u64 - 1) * MS, 1_000_000));
         // A ring that wrapped: the repeat before the span read from it. 36
         // old ones (one a second from 1 s, frame 10 a second), then four
         // within the span from 40 s: from frame 360 at 36 s to 1,000 at 70
         // s, the span starts at frame 435; 3,434 frames trip, 3,435 do not.
         let wrapped = |newest: u64| {
-            let mut gate = PrewarmGate::default();
-            let old = (1..=36).map(|at_s| (at_s, at_s * 10));
-            let within = [(70, 1_000), (80, 1_500), (90, 2_000), (100, newest)];
-            for (at_s, frame) in old.chain(within) {
-                gate.repeats[usize::from(gate.next)] = (at_s * 1_000 * MS, frame);
-                gate.next = ((usize::from(gate.next) + 1) % PREWARM_RING) as u8;
-                gate.held = (gate.held + 1).min(PREWARM_RING as u8);
-            }
-            gate.over_share(100_000 * MS, newest)
+            let old = (1..=36).map(|at_s| (at_s * s, at_s * 10, 0));
+            let within = [
+                (70 * s, 1_000, 0),
+                (80 * s, 1_500, 0),
+                (90 * s, 2_000, 0),
+                (100 * s, newest, 0),
+            ];
+            let marks: Vec<_> = old.chain(within).collect();
+            gate_of(None, &marks).over_share(100 * s * MS, newest)
         };
         assert!(wrapped(3_434) && !wrapped(3_435));
         // Instants out of order (a reading's behind a later plan's) and ids
         // below the span's start (read from a switch on at frame 50,000):
         // no overflow; no frames, the floor trips.
-        let mut gate = PrewarmGate {
-            since: Some((0, 50_000)),
-            ..PrewarmGate::default()
-        };
-        for (at_ms, frame) in [
-            (20_000, 9_000),
-            (60_000, 4_000),
-            (60_500, 4_100),
-            (60_400, 4_200),
-            (60_600, 10),
-        ] {
-            gate.repeats[usize::from(gate.next)] = (at_ms * MS, frame);
-            gate.next += 1;
-            gate.held += 1;
+        let disordered = gate_of(
+            Some((0, 50_000, 0)),
+            &[
+                (20_000, 9_000, 0),
+                (60_000, 4_000, 0),
+                (60_500, 4_100, 0),
+                (60_400, 4_200, 0),
+                (60_600, 10, 0),
+            ],
+        );
+        assert!(disordered.over_share(60_600 * MS, 10));
+        // A wait longer than to the oldest: nothing on between, no division.
+        let all_wait = gate_of(
+            Some((0, 0, 100 * s)),
+            &[
+                (60 * s, 10, 0),
+                (61 * s, 10, 0),
+                (62 * s, 10, 0),
+                (63 * s, 10, 0),
+            ],
+        );
+        assert!(all_wait.over_share(63 * s * MS, 10));
+    }
+
+    /// F-856, manager ruling 2026-12-13 (A): the frames planned while a
+    /// trip holds the pre-warm off do not count in the share. A trip's wait
+    /// is read at the first repeat after it, its frames as their instants
+    /// fall; the host's on within a wait cuts out the rest of it from there,
+    /// and one after it, none.
+    #[test]
+    fn a_trips_wait_is_cut_out_of_the_frames_counted() {
+        let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
+        sim.pacer.set_prewarm(true, sim.now);
+        sim.run(2_000);
+        for at in 0..PREWARM_TRIP_REPEATS as u64 {
+            sim.pacer.prewarm_repeat(sim.now + at * MS);
         }
-        assert!(gate.over_share(60_600 * MS, 10));
+        let rearm = sim.pacer.prewarm_gate.rearm_ns.expect("a trip");
+        let (trip_ns, trip_frame) = sim.pacer.prewarm_gate.off_from.expect("its wait");
+        assert_eq!(sim.pacer.prewarm_gate.nth(0).wait_ns, rearm - trip_ns);
+        // Past the span after the wait: the repeat trips nothing.
+        while sim.now < rearm + PREWARM_TRIP_SPAN_NS + MS {
+            sim.run(1);
+        }
+        let called = sim.pacer.last_called_id.expect("frames");
+        sim.pacer.prewarm_repeat(sim.now);
+        let gate = sim.pacer.prewarm_gate;
+        let read = (called - trip_frame) as u128 * u128::from(rearm - trip_ns)
+            / u128::from(sim.now - trip_ns);
+        assert_eq!(gate.off_frames, read as u64);
+        assert!(gate.off_frames > 600, "{}", gate.off_frames);
+        assert_eq!(gate.nth(0).frame, called - gate.off_frames);
+        assert_eq!(gate.off_from, None);
+        // The host's off and on within a wait: counted from the on, the
+        // rest of the wait cut out from there.
+        let mut at = 0;
+        while sim.pacer.counts().prewarm_offs == 1 && at < 2 * PREWARM_RING as u64 {
+            at += 1;
+            sim.pacer.prewarm_repeat(sim.now + at * MS);
+        }
+        assert_eq!(sim.pacer.counts().prewarm_offs, 2);
+        let rearm = sim.pacer.prewarm_gate.rearm_ns.expect("a trip");
+        sim.pacer.set_prewarm(false, rearm - 1_000 * MS);
+        sim.pacer.set_prewarm(true, rearm - 1_000 * MS);
+        let called = sim.pacer.last_called_id.expect("frames");
+        let gate = sim.pacer.prewarm_gate;
+        assert_eq!(gate.off_from, Some((rearm - 1_000 * MS, called)));
+        assert_eq!(gate.since.map(|since| since.wait_ns), Some(1_000 * MS));
+        // After the wait, none.
+        sim.pacer.set_prewarm(false, rearm + MS);
+        sim.pacer.set_prewarm(true, rearm + MS);
+        let gate = sim.pacer.prewarm_gate;
+        assert_eq!(gate.off_from, None);
+        assert_eq!(gate.since.map(|since| since.wait_ns), Some(0));
+        // A window the host has not switched yet: its first on, while a
+        // trip's wait runs, starts nothing; after it, the counting starts
+        // and the wait is read.
+        let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
+        sim.run(2_000);
+        for at in 0..PREWARM_TRIP_REPEATS as u64 {
+            sim.pacer.prewarm_repeat(sim.now + at * MS);
+        }
+        let rearm = sim.pacer.prewarm_gate.rearm_ns.expect("a trip");
+        sim.pacer.set_prewarm(true, rearm - MS);
+        assert_eq!(sim.pacer.prewarm_gate.since, None);
+        assert!(sim.pacer.prewarm_gate.off_from.is_some());
+        while sim.now < rearm + 1_000 * MS {
+            sim.run(1);
+        }
+        sim.pacer.set_prewarm(true, sim.now);
+        let gate = sim.pacer.prewarm_gate;
+        assert_eq!(gate.off_from, None);
+        assert!(gate.off_frames > 600, "{}", gate.off_frames);
+        let called = sim.pacer.last_called_id.expect("frames");
+        assert_eq!(
+            gate.since.map(|since| since.frame),
+            Some(called - gate.off_frames)
+        );
     }
 
     /// F-856: the host's switch holds the pre-warm off whatever the gate
