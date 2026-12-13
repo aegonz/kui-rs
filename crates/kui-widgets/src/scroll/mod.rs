@@ -128,6 +128,14 @@ pub struct Shown {
 /// `Paint` reads only [`Self::bar_extent`], and the position
 /// ([`Self::shown`]) is read in `Props`.
 pub trait ScrollModel: Send + 'static {
+    /// Whether the port measures its content with its own bounded size as
+    /// the min along each scrolling axis (the max stays unbounded there):
+    /// a virtual list's body reads the viewport from the constraints its
+    /// Build last committed ([`kui_core::phase::BuildCx::constraints`]), so
+    /// a resize builds the rows it brings into view in the same frame.
+    /// `false` for [`ScrollState`], whose content is measured from zero.
+    const VIEWPORT_MIN: bool = false;
+
     /// The extent the scrollbar sizes its tracks and thumbs on: the port's
     /// placed extent for [`ScrollState`]; a virtual list's whole length,
     /// not the rows it has placed.

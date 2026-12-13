@@ -39,6 +39,7 @@ use kui_widgets::ab::{
     BuilderLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, ReleaseEaseLoad,
     RoomPaintLoad, SchemeFadeLoad, SchemeFadeStep, ThemeLoad, ThemeStep,
 };
+use kui_widgets::list::ab::{ListLoad, ListStep};
 
 use super::cells::measure;
 use super::compare::WorkloadRun;
@@ -79,6 +80,22 @@ const DECLARED: &[(&str, DeclaredArm)] = &[
 /// ([`RoomPaintLoad`]).
 const ROOM_PAINT: &str = "widgets/room_paint_switch";
 
+/// The virtual list's rows (design 1.5 §6.1): a scroll inside a step, a
+/// step, a jump and a fling, at three counts whose visits are equal
+/// ([`ListLoad`]).
+const LISTS: &[(&str, ListStep, u32)] = &[
+    ("list/scroll_in_window_1k", ListStep::InWindow, 1_000),
+    ("list/scroll_in_window_100k", ListStep::InWindow, 100_000),
+    ("list/scroll_in_window_10m", ListStep::InWindow, 10_000_000),
+    ("list/step_1k", ListStep::Step, 1_000),
+    ("list/step_100k", ListStep::Step, 100_000),
+    ("list/step_10m", ListStep::Step, 10_000_000),
+    ("list/jump_1k", ListStep::Jump, 1_000),
+    ("list/jump_100k", ListStep::Jump, 100_000),
+    ("list/jump_10m", ListStep::Jump, 10_000_000),
+    ("list/fling_100k", ListStep::Fling, 100_000),
+];
+
 /// The workloads, in report order: a slice, as [`super::cells::NAMES`]
 /// explains.
 pub const NAMES: &[&str] = &[
@@ -94,6 +111,16 @@ pub const NAMES: &[&str] = &[
     DECLARED[1].0,
     DECLARED[2].0,
     ROOM_PAINT,
+    LISTS[0].0,
+    LISTS[1].0,
+    LISTS[2].0,
+    LISTS[3].0,
+    LISTS[4].0,
+    LISTS[5].0,
+    LISTS[6].0,
+    LISTS[7].0,
+    LISTS[8].0,
+    LISTS[9].0,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -141,6 +168,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
             black_box(load.frame());
         });
     }
+    if let Some(&(_, step, count)) = LISTS.iter().find(|workload| workload.0 == name) {
+        let mut load = ListLoad::new(step, count);
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
     if name == FEEL_SWITCH_PARTS {
         let mut load = FeelSwitchPartsLoad::new();
         return measure(name, advisory, |_| {
@@ -172,7 +205,7 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
 
 #[cfg(test)]
 mod tests {
-    use super::{DECLARED, NAMES, THEMES};
+    use super::{DECLARED, LISTS, NAMES, THEMES};
 
     /// Every theme and declared-part row is listed in [`NAMES`] exactly
     /// once, as `cells`' tables are.
@@ -182,6 +215,7 @@ mod tests {
             .iter()
             .map(|w| w.0)
             .chain(DECLARED.iter().map(|w| w.0))
+            .chain(LISTS.iter().map(|w| w.0))
         {
             let listed = NAMES.iter().filter(|&&listed| listed == name).count();
             assert_eq!(listed, 1, "{name} is listed {listed} times in NAMES");
