@@ -176,6 +176,12 @@ objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-featu
     "NSPanel",
     "NSOpenPanel",
     "NSSavePanel",
+    # Window placement (kui-host `window/placement.rs`, design 1.12 §3.7):
+    # a screen's `CGDirectDisplayID` (an edge to objc2-core-graphics, which
+    # kui-host's tests already turn on), and `setRestorable:`. Features
+    # only: no new package.
+    "objc2-core-graphics",
+    "NSWindowRestoration",
 ] }
 objc2-quartz-core-03 = { package = "objc2-quartz-core", version = "0.3.2", default-features = false, features = [
     "std",
@@ -238,6 +244,9 @@ objc2-core-foundation-03 = { package = "objc2-core-foundation", version = "0.3.2
     # `app/locale_source.rs`), which kui-locale's fold table is generated
     # from and checked against. Feature only: no new package.
     "CFLocale",
+    # A display's UUID as text (kui-host `window/placement.rs`, design 1.12
+    # §3.7: `CFUUIDCreateString`). Feature only: no new package.
+    "CFUUID",
 ] }
 # K7a (S-05): `CGDisplayIsBuiltin`, a safe binding in this version. The
 # package is already in Cargo.lock (wgpu-hal, arboard); the `libc` feature

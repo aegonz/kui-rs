@@ -1,6 +1,8 @@
 //! Window identity, its display, its presentation and the OS color scheme.
 //!
-//! Also the system's chrome over a full-screen window and (macOS) the text
+//! Also the window's placement ([`placement`]: the screens, its frame,
+//! and the notifications that tell its restore frame), the system's
+//! chrome over a full-screen window and (macOS) the text
 //! view that routes the window's keys through the text system, with the
 //! wake the UI thread reaches it by, and the rules by which that view
 //! answers the menu bar ([`menu_actions`]).
@@ -12,6 +14,7 @@ pub mod id;
 #[cfg(target_os = "macos")]
 pub mod main_wake;
 pub mod menu_actions;
+pub mod placement;
 pub mod presentation;
 #[cfg(target_os = "macos")]
 pub mod secure_input;

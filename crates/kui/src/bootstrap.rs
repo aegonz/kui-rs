@@ -273,6 +273,7 @@ impl App {
             clear_slot: self.clear_slot,
             process_activity: self.process_activity,
             gpu_prewarm: self.gpu_prewarm,
+            session: None,
         }
     }
 

@@ -110,8 +110,12 @@ objc2-metal-03 = { workspace = true, features = [
 # The pasteboard's read and write times (`tests/pasteboard_read.rs`), on a
 # pasteboard of the test's own; arboard builds these parts of the same
 # package.
+# The `placement_recorder` example finds the zoom button it clicks
+# (`standardWindowButton:`).
 objc2-app-kit-03 = { workspace = true, features = [
     "objc2-core-graphics",
+    "NSButton",
+    "NSControl",
     "NSPasteboard",
     "NSPasteboardItem",
 ] }
