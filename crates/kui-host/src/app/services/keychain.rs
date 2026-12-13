@@ -94,7 +94,10 @@ struct AppNames {
 /// The app's names, read once: the app's identity's id and name
 /// (`crate::app::identity`, F-717), so the service a request leaves out is
 /// the id the app's data folder is named after, never a second copy that
-/// could drift.
+/// could drift. The process's identity, read directly: only the system
+/// executor (`ProcessExecutor::system`) runs this service, and the
+/// identity it carries is the process's. A headless or test executor runs
+/// its own services (the fake host a memory keychain), never this one.
 fn app() -> &'static AppNames {
     static APP: OnceLock<AppNames> = OnceLock::new();
     APP.get_or_init(|| {

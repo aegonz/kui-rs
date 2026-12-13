@@ -1348,6 +1348,14 @@ impl Harness {
         &self.host
     }
 
+    /// The app's identity in this harness: its fake host's, a scratch one
+    /// ([`AppIdentity::scratch`](kui_host::app::identity::AppIdentity::scratch)).
+    /// Its data folder is a path under the temporary folder that the
+    /// harness never reads or makes: a harness run touches no app data.
+    pub fn identity(&self) -> &kui_host::app::identity::AppIdentity {
+        self.host.identity()
+    }
+
     /// The requests the window started and the fake host holds, taken out,
     /// beside [`Self::take_host_calls`]: answer each
     /// ([`HostJob::answer`]), or drop it, which answers `Lost`.

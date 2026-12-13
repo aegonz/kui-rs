@@ -591,15 +591,21 @@ fn a_launch_that_died_while_restoring_starts_from_defaults() {
     fs::write(file("session.json.bak"), session_json(&a_session())).expect("plant");
     fs::write(file(MARKER), b"").expect("the last launch's marker");
 
-    let session = open(dir.path(), options()).expect("open");
-    assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
-    assert!(
-        matches!(session.opened, Opened::Defaulted(_)),
-        "{:?}",
-        session.opened
+    let opens = kui_persist::opens_on_this_thread();
+    let mut session = open(dir.path(), options()).expect("open");
+    assert_eq!(
+        kui_persist::opens_on_this_thread() - opens,
+        1,
+        "the store was opened again to set the session aside"
     );
+    assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
+    // What the one open loaded, set aside since: the value is the default.
+    assert_eq!(session.opened, Opened::Loaded);
     assert_eq!(session.store.read(Clone::clone), SessionFile::default());
     assert!(file("session.json.bad").exists() && file("session.json.bak.bad").exists());
+    assert!(!file("session.json").exists() && !file("session.json.bak").exists());
+    assert!(session.marker.is_none(), "made by the open");
+    session.arm();
     let marker = session.marker.expect("this launch's marker");
     assert_eq!(fs::read(file(MARKER)).expect("marker"), b"defaults\n");
     #[cfg(unix)]
@@ -618,20 +624,22 @@ fn a_launch_that_died_while_restoring_starts_from_defaults() {
     assert!(!file(MARKER).exists());
     drop(session.store);
 
-    let session = open(dir.path(), options()).expect("open again");
+    let mut session = open(dir.path(), options()).expect("open again");
     assert_eq!(session.last_launch, LastLaunch::Restored);
     assert_eq!(session.opened, Opened::Loaded);
     assert_eq!(
         session.store.read(|f| f.window("main").map(|w| w.epoch)),
         Some(4)
     );
+    assert!(!file(MARKER).exists(), "made by the open");
+    session.arm();
     assert_eq!(fs::read(file(MARKER)).expect("marker"), b"restoring\n");
     session.marker.expect("a marker").finish().expect("finish");
 }
 
 /// Two launches that die while restoring, one after the other: the session
 /// the first set aside stays set aside, since the second started from the
-/// defaults and its own state is removed, not set aside over it.
+/// defaults and its own state goes to `.discarded`, not over it.
 #[test]
 fn two_launches_that_died_keep_the_session_set_aside() {
     let dir = TempDir::new("twice");
@@ -641,19 +649,26 @@ fn two_launches_that_died_keep_the_session_set_aside() {
     fs::write(file("session.json"), &original).expect("plant");
     fs::write(file(MARKER), b"restoring\n").expect("the last launch's marker");
 
-    let session = open(dir.path(), options()).expect("open");
+    let mut session = open(dir.path(), options()).expect("open");
     assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
+    session.arm();
     session.store.update(|f| f.window_mut("main").epoch = 9);
     assert_eq!(session.store.flush(Duration::from_secs(10)), Flushed::Saved);
     // This launch dies too: its marker stays.
     drop(session);
     assert!(file(MARKER).exists());
 
-    let session = open(dir.path(), options()).expect("open after two");
+    let mut session = open(dir.path(), options()).expect("open after two");
     assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
     assert_eq!(session.store.read(Clone::clone), SessionFile::default());
     assert_eq!(fs::read(file("session.json.bad")).expect("kept"), original);
     assert!(!file("session.json").exists());
+    let discarded: Value = serde_json::from_slice(
+        &fs::read(file("session.json.discarded")).expect("moved, not deleted"),
+    )
+    .expect("JSON");
+    assert_eq!(discarded["data"]["windows"]["main"]["epoch"], 9);
+    session.arm();
     session.marker.expect("a marker").finish().expect("finish");
 }
 
@@ -666,10 +681,14 @@ fn a_session_that_cannot_be_set_aside_is_not_used() {
     let file = |name: &str| dir.path().join(name);
     fs::write(file("session.json"), session_json(&a_session())).expect("plant");
     fs::write(file(MARKER), b"").expect("the last launch's marker");
-    let session = open(dir.path(), options()).expect("open");
+    let mut session = open(dir.path(), options()).expect("open");
     assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
     assert_eq!(session.store.read(Clone::clone), SessionFile::default());
     assert!(file("session.json").exists(), "the rename was refused");
+    assert_eq!(fs::read(file(MARKER)).expect("kept"), b"", "kept as found");
+    session.arm();
+    // The file still holds the session that died: not one to discard.
+    assert_eq!(fs::read(file(MARKER)).expect("marker"), b"restoring\n");
     session.marker.expect("a marker").finish().expect("finish");
     drop(session.store);
 
@@ -678,10 +697,59 @@ fn a_session_that_cannot_be_set_aside_is_not_used() {
     let file = |name: &str| dir.path().join(name);
     fs::write(file("session.json.bak"), session_json(&a_session())).expect("plant");
     fs::write(file(MARKER), b"").expect("the last launch's marker");
-    let session = open(dir.path(), options()).expect("open");
+    let mut session = open(dir.path(), options()).expect("open");
     assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
     assert_eq!(session.store.read(Clone::clone), SessionFile::default());
     assert!(file("session.json.bak.bad").exists() && !file("session.json.bak").exists());
+    session.arm();
+    session.marker.expect("a marker").finish().expect("finish");
+}
+
+/// A launch whose session could not be set aside keeps the marker as it
+/// found it: if it dies, before it arms or after (its default unsaved or
+/// saved), the next launch is told the last one died and tries again, so
+/// the session that died is never restored, and never moved to
+/// `.discarded` (the marker says the file holds a loaded session).
+#[test]
+fn a_session_that_cannot_be_set_aside_keeps_the_marker() {
+    let dir = TempDir::new("stuck-marker");
+    fs::create_dir_all(dir.path().join("session.json.bad/in")).expect("a folder in the way");
+    let file = |name: &str| dir.path().join(name);
+    let original = session_json(&a_session());
+    fs::write(file("session.json"), &original).expect("plant");
+    fs::write(file(MARKER), b"restoring\n").expect("the last launch's marker");
+
+    let session = open(dir.path(), options()).expect("open");
+    assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
+    assert_eq!(
+        fs::read(file(MARKER)).ok().as_deref(),
+        Some(&b"restoring\n"[..]),
+        "removed though its session was not put away"
+    );
+    // Dies before it arms.
+    drop(session);
+
+    let mut session = open(dir.path(), options()).expect("open after one");
+    assert_eq!(
+        session.last_launch,
+        LastLaunch::DiedRestoring,
+        "the session that died was restored"
+    );
+    assert_eq!(session.store.read(Clone::clone), SessionFile::default());
+    session.arm();
+    assert_eq!(fs::read(file(MARKER)).expect("marker"), b"restoring\n");
+    // Dies after it arms (its store saves the default on the way out).
+    drop(session);
+
+    let mut session = open(dir.path(), options()).expect("open after two");
+    assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
+    assert_eq!(session.store.read(Clone::clone), SessionFile::default());
+    let kept = ["session.json", "session.json.bak", "session.json.bak.bad"]
+        .iter()
+        .any(|name| fs::read(file(name)).is_ok_and(|bytes| bytes == original));
+    assert!(kept, "the session that died is gone");
+    assert!(!file("session.json.discarded").exists());
+    session.arm();
     session.marker.expect("a marker").finish().expect("finish");
 }
 
@@ -704,13 +772,19 @@ fn a_second_instance_leaves_the_marker() {
         .expect("the lock file");
     other.try_lock().expect("take the lock as another instance");
 
-    let session = open(dir.path(), options()).expect("open");
+    let mut session = open(dir.path(), options()).expect("open");
     assert_eq!(
         session.store.access(),
         Access::ReadOnly(ReadOnly::OtherInstance)
     );
     assert_eq!(session.last_launch, LastLaunch::Restored);
+    session.arm();
     assert!(session.marker.is_none());
+    assert_eq!(
+        fs::read(file(MARKER)).expect("marker"),
+        b"",
+        "left as it was"
+    );
     assert_eq!(session.opened, Opened::Loaded);
     assert!(file(MARKER).exists() && file("session.json").exists());
     assert!(!file("session.json.bad").exists());
@@ -732,7 +806,7 @@ fn an_unlocked_store_makes_its_marker_and_acts_on_none() {
     fs::write(file("session.json"), &original).expect("plant");
     fs::write(file(MARKER), b"").expect("a marker this launch did not make");
 
-    let session = open(dir.path(), options()).expect("open");
+    let mut session = open(dir.path(), options()).expect("open");
     assert!(
         matches!(session.store.access(), Access::Unlocked(_)),
         "{:?}",
@@ -743,8 +817,68 @@ fn an_unlocked_store_makes_its_marker_and_acts_on_none() {
     assert_ne!(session.store.read(Clone::clone), SessionFile::default());
     assert_eq!(fs::read(file("session.json")).expect("in place"), original);
     assert!(!file("session.json.bad").exists());
+    assert_eq!(fs::read(file(MARKER)).expect("marker"), b"", "not acted on");
+    session.arm();
     let marker = session.marker.expect("this launch's marker");
     assert_eq!(fs::read(file(MARKER)).expect("marker"), b"restoring\n");
     marker.finish().expect("finish");
     assert!(!file(MARKER).exists());
+}
+
+/// The open reads the last marker but makes none: a launch that dies
+/// between the open and [`crate::Session::arm`] (in the app's own launch
+/// code) leaves no marker, and the next launch restores. `arm` makes the
+/// marker once.
+#[test]
+fn the_open_does_not_arm_the_marker() {
+    let dir = TempDir::new("unarmed");
+    fs::create_dir_all(dir.path()).expect("the folder");
+    let file = |name: &str| dir.path().join(name);
+    fs::write(file("session.json"), session_json(&a_session())).expect("plant");
+
+    let session = open(dir.path(), options()).expect("open");
+    assert_eq!(session.last_launch, LastLaunch::Restored);
+    assert!(session.marker.is_none() && !file(MARKER).exists());
+    // This launch dies before it arms.
+    drop(session);
+
+    let mut session = open(dir.path(), options()).expect("open again");
+    assert_eq!(session.last_launch, LastLaunch::Restored);
+    assert_eq!(session.opened, Opened::Loaded);
+    assert!(file("session.json").exists() && !file("session.json.bad").exists());
+    session.arm();
+    let marker = session.marker.take().expect("this launch's marker");
+    fs::remove_file(file(MARKER)).expect("gone");
+    session.arm();
+    assert!(
+        session.marker.is_none() && !file(MARKER).exists(),
+        "armed twice"
+    );
+    marker.finish().expect("finish");
+}
+
+/// A launch that finds a marker removes it once acted on: if it then
+/// dies before it arms (it restored nothing), the next launch is not told
+/// the last one died, and the session set aside before stays.
+#[test]
+fn a_launch_that_dies_before_it_arms_is_not_blamed() {
+    let dir = TempDir::new("died-unarmed");
+    fs::create_dir_all(dir.path()).expect("the folder");
+    let file = |name: &str| dir.path().join(name);
+    let original = session_json(&a_session());
+    fs::write(file("session.json"), &original).expect("plant");
+    fs::write(file(MARKER), b"restoring\n").expect("the last launch's marker");
+
+    let session = open(dir.path(), options()).expect("open");
+    assert_eq!(session.last_launch, LastLaunch::DiedRestoring);
+    assert!(!file(MARKER).exists(), "the marker acted on stays");
+    // Dies before it arms.
+    drop(session);
+
+    let mut session = open(dir.path(), options()).expect("open after");
+    assert_eq!(session.last_launch, LastLaunch::Restored);
+    assert_eq!(session.store.read(Clone::clone), SessionFile::default());
+    assert_eq!(fs::read(file("session.json.bad")).expect("kept"), original);
+    session.arm();
+    session.marker.expect("a marker").finish().expect("finish");
 }

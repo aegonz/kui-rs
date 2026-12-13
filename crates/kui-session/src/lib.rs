@@ -45,9 +45,10 @@
 //!
 //! # A launch that dies while restoring
 //!
-//! [`open`] makes a marker, `session.restoring`, which the app layer
-//! removes ([`LaunchMarker::finish`]) once the window's first frame has
-//! presented with its restored state. A launch that finds the marker
+//! [`Session::arm`] makes a marker, `session.restoring`, just before the
+//! session's state is first applied; the app layer removes it
+//! ([`LaunchMarker::finish`]) once the window's first frame has presented
+//! with its restored state. A launch that finds the marker
 //! still there knows the last one died while restoring: it sets that
 //! session aside and starts from the defaults, so a saved state that
 //! crashes the app costs one launch, not every launch. The app layer also
@@ -68,28 +69,8 @@ mod placement;
 mod tests;
 
 pub use file::{SessionFile, WindowSession};
-pub use launch::{LastLaunch, LaunchMarker, MARKER, Session, open};
+pub use launch::{LastLaunch, LaunchMarker, MARKER, Session, open, open_with_pull};
 pub use placement::{
     DisplaySetKey, Matched, Placements, Rect, Resolved, SavedDisplay, SavedPlacement, ScreenFacts,
     Size, WindowState, resolve,
 };
-
-/// A window's session settings: the role it is saved under, and the
-/// app's epoch for its remembered values.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionOptions {
-    /// The window's role in the session: `"main"` by default.
-    pub role: String,
-    /// Bumped by the app when it changes what a remembered key means:
-    /// values saved under another epoch are dropped.
-    pub epoch: u32,
-}
-
-impl Default for SessionOptions {
-    fn default() -> Self {
-        Self {
-            role: "main".to_owned(),
-            epoch: 0,
-        }
-    }
-}

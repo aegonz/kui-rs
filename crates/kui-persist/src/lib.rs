@@ -148,6 +148,9 @@ use serde::de::DeserializeOwned;
 #[cfg(feature = "testing")]
 pub use saver::save_thread_passes;
 pub use saver::{flush_all, save_all_soon, set_thread_hook};
+#[doc(hidden)]
+#[cfg(feature = "testing")]
+pub use store::opens_on_this_thread;
 
 /// Runs `f`, catching a panic. The panic's payload is forgotten, not
 /// dropped: a payload whose own `Drop` panicked would abort.
@@ -157,8 +160,8 @@ pub(crate) fn caught<R>(f: impl FnOnce() -> R) -> Option<R> {
         .ok()
 }
 pub use store::{
-    Access, Durability, Flushed, OpenError, Opened, Pull, ReadOnly, SaveError, Store, StoreOptions,
-    Why,
+    Access, AsideError, Durability, Flushed, OpenError, Opened, Pull, ReadOnly, SaveError, Store,
+    StoreOptions, Why,
 };
 
 /// A type kept in a [`Store`]: its file's name, its schema's version, and

@@ -1,6 +1,7 @@
 //! The crate's tests: each makes its own folder under the system's
 //! temporary folder and removes it when done.
 
+mod aside;
 mod envelope;
 mod kill;
 mod load;

@@ -48,6 +48,14 @@ impl Paths {
         }
     }
 
+    /// `<NAME>.json.discarded` and `<NAME>.json.bak.discarded`: where
+    /// [`crate::Store::discard`] puts the files away, kept until the next
+    /// discard. Made when asked for: almost no open needs them.
+    pub(crate) fn discarded(&self) -> (PathBuf, PathBuf) {
+        let file = |suffix: &str| self.dir.join(format!("{}.json{suffix}", self.name));
+        (file(".discarded"), file(".bak.discarded"))
+    }
+
     /// Gives the temporary files this process's own names
     /// (`<NAME>.json.<pid>.tmp`, `<NAME>.json.bak.<pid>.tmp`), for a store
     /// that writes without the folder's lock: a second such writer then
