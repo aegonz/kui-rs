@@ -352,7 +352,9 @@ struct SceneCounts {
     light: u32,
     worked: u32,
     /// Frames whose painter list was sorted again while it held effects:
-    /// the frames that can move a barrier among the runs.
+    /// a subset of the frames that can move a barrier among the runs (a
+    /// write in place that changes a run count or turns a run into an
+    /// effect can too, with no sort).
     sorted: u32,
     /// Frames whose effect count changed (an effect came or went).
     changed: u32,
@@ -476,9 +478,10 @@ fn stepwise_scene(seed: u64, effects: bool) -> SceneCounts {
 /// frames that layer (920 and 915 of 1,264 with this seed). The frames
 /// that can move a barrier in the painter list must be many: 40 frames
 /// that sorted the list while it held effects (94 with this seed) and 10
-/// frames whose effects came or went (13). A red here may be F-789 (a run keeping an offset a
-/// child group that left gave it) as well as F-782 (a barrier keeping a
-/// run's layer after a sort): the failing frame's edit tells them apart.
+/// frames whose effects came or went (13). A red here may be F-789 (a run
+/// keeping an offset a child group that left gave it) as well as F-782 (a
+/// barrier keeping a run's layer after a sort): the failing frame's edit
+/// tells them apart.
 #[test]
 fn stepwise_layers_equal_layers_from_scratch() {
     let counts = stepwise_scene(0x2545_f491_4f6c_dd1d, true);
@@ -495,7 +498,9 @@ fn stepwise_layers_equal_layers_from_scratch() {
 /// barrier starts a new epoch), the shape of an app that records none. A
 /// change in a long group walks more of it, so the changes alone drive one
 /// in five of the frames that layer at least (310 and 311 of 1,294 with
-/// this seed).
+/// this seed, a margin of about a quarter): a red here after a change to
+/// what a walk costs asks for a new count, not a fix, when the layers
+/// still equal a fresh build's.
 #[test]
 fn stepwise_layers_equal_layers_from_scratch_without_effects() {
     let counts = stepwise_scene(0x9e37_79b9_7f4a_7c15, false);

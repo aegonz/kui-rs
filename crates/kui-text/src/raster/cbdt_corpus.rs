@@ -2,9 +2,10 @@
 //! format, image records of every format, raw coverage at every depth,
 //! and the strikes and offsets a malformed CBLC can give, each held to the
 //! outcome F-772's design wrote before KUI located a CBDT image of its
-//! own, through [`super::color_corpus`]'s bounded harness. Then the differential test:
-//! on every fixture swash's colour bitmap path survives, KUI's reader and
-//! decode give swash's pixels and placement exactly.
+//! own, through [`super::color_corpus`]'s bounded harness. Then the
+//! differential test: on every fixture swash's colour bitmap path
+//! survives, KUI's reader and decode give swash's pixels and placement
+//! exactly.
 //!
 //! Its broken copies, each failing the tests named: format 4's search
 //! skipping an entry (`sparse_index_formats_draw_and_miss_exactly`, and
@@ -1117,10 +1118,44 @@ fn a_colour_outline_s_box_gives_its_image_back() {
     let key = crate::GlyphKey::of(tag, (word >> 16) as u16, &key);
     let mut rasterizer = GlyphRasterizer::new();
     let [left, top, right, bottom] = rasterizer.ink_box(&font, key).expect("a box");
+    // The image drawn into is the box's size, so a box past the kept size
+    // grew it past that.
     let drawn = (right - left) as usize * (bottom - top) as usize * 4;
     assert!(
         drawn > KEEP_IMAGE_BYTES,
         "anchor: a hero size's RGBA, {drawn} bytes"
+    );
+    assert!(
+        rasterizer.image.0.data.capacity() <= KEEP_IMAGE_BYTES,
+        "{}",
+        rasterizer.image.0.data.capacity()
+    );
+}
+
+/// As [`a_colour_outline_s_box_gives_its_image_back`], for a bitmap
+/// face's glyph that no strike holds: `ink_box` measures its outline by
+/// drawing it, and gives back what the image holds past
+/// [`KEEP_IMAGE_BYTES`] once the box is read.
+#[test]
+fn a_bitmap_face_s_outline_box_gives_its_image_back() {
+    // The one strike holds `B`: `A` is drawn from its outline.
+    let (shaped, font) = shaped_face(cbdt_png_face('B', &rgba8(4, 3, tile)));
+    let [tag, word, ..] = shaped.to_bits();
+    let mut key = shaped.cache_key(font.0.id());
+    key.font_size_bits = 1000.0f32.to_bits();
+    let key = crate::GlyphKey::of(tag, (word >> 16) as u16, &key);
+    let mut rasterizer = GlyphRasterizer::new();
+    assert_eq!(
+        rasterizer.color.class(&font),
+        ColorClass::Bitmap,
+        "anchor: a bitmap face"
+    );
+    let [left, top, right, bottom] = rasterizer.ink_box(&font, key).expect("a box");
+    // At least a byte a pixel, in an image of the box's size.
+    let drawn = (right - left) as usize * (bottom - top) as usize;
+    assert!(
+        drawn > KEEP_IMAGE_BYTES,
+        "anchor: a hero size's outline, {drawn} pixels"
     );
     assert!(
         rasterizer.image.0.data.capacity() <= KEEP_IMAGE_BYTES,
