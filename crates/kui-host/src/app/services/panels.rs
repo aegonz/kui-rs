@@ -42,8 +42,9 @@ use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kui_types::host::{HostError, HostJob, HostReply, HostRequest, Ticket};
 
@@ -178,6 +179,31 @@ pub fn focus_losses() -> FocusLosses {
     }
 }
 
+static SHEET_KEY_TRACE: OnceLock<bool> = OnceLock::new();
+
+/// Whether the sheet-key trace is on: `KUI_TRACE_SHEET_KEY` set, read
+/// once. It writes one stderr line per step of a sheet's hold on key (made,
+/// entered, begun, taken out; a window's focus change and its tag), in the
+/// order they ran on the main thread, for a window run's record. Off by
+/// default: a load per step.
+#[doc(hidden)]
+#[inline]
+pub fn sheet_key_trace_on() -> bool {
+    *SHEET_KEY_TRACE.get_or_init(|| std::env::var_os("KUI_TRACE_SHEET_KEY").is_some())
+}
+
+/// One sheet-key trace line ([`sheet_key_trace_on`]): the wall clock in
+/// milliseconds (to line up with a check's record), then `what`.
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn sheet_key_trace(what: std::fmt::Arguments<'_>) {
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    eprintln!("kui-sheet-key unix_ms={unix_ms} {what}");
+}
+
 /// Count a loss of key the executor tagged with `cause`.
 pub(crate) fn count_focus_loss(cause: FocusLossCause) {
     let count = match cause {
@@ -306,6 +332,9 @@ impl Sheets {
             return;
         }
         let started = Instant::now();
+        if sheet_key_trace_on() {
+            sheet_key_trace(format_args!("make window={:?}", job.window));
+        }
         let panel = match self.panels.make(&job.request, parent) {
             Ok(panel) => panel,
             Err(error) => {
@@ -319,6 +348,9 @@ impl Sheets {
         // parent's loss of key, which winit delivers inside the show when
         // AppKit sends it there (the executor's pass is not inside winit's
         // handler, so nothing queues it).
+        if sheet_key_trace_on() {
+            sheet_key_trace(format_args!("enter window={:?} {ticket:?}", job.window));
+        }
         self.live.borrow_mut().push(Live {
             window: job.window,
             ticket,
@@ -341,6 +373,9 @@ impl Sheets {
             return;
         }
         let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        if sheet_key_trace_on() {
+            sheet_key_trace(format_args!("begun {ticket:?} us={micros}"));
+        }
         let first = keep_show_time(micros);
         tracing::debug!(?ticket, first, micros, "a panel showed");
     }
@@ -388,8 +423,7 @@ impl Sheets {
         self.end_where(|_| true)
     }
 
-    /// How many panels show (tests).
-    #[cfg(test)]
+    /// How many panels show (tests, and the sheet-key trace).
     pub(crate) fn len(&self) -> usize {
         self.live.borrow().len()
     }
@@ -408,6 +442,9 @@ impl Sheets {
     fn take(&self, ticket: Ticket) -> Option<Live> {
         let mut live = self.live.borrow_mut();
         let at = live.iter().position(|entry| entry.ticket == ticket)?;
+        if sheet_key_trace_on() {
+            sheet_key_trace(format_args!("take {ticket:?}"));
+        }
         Some(live.remove(at))
     }
 
@@ -425,6 +462,9 @@ impl Sheets {
             ended
         };
         let count = ended.len();
+        if sheet_key_trace_on() {
+            sheet_key_trace(format_args!("end n={count}"));
+        }
         let mut panels = Vec::with_capacity(count);
         for Live { job, panel, .. } in ended {
             guarded("a closed panel's answer", || {
@@ -608,11 +648,18 @@ mod appkit {
                 }
             });
             let panel = self.kind.panel();
+            let trace = super::sheet_key_trace_on();
+            if trace {
+                key_trace("begin", self.sheet_on.as_deref(), panel);
+            }
             match &self.sheet_on {
                 Some(window) => {
                     panel.beginSheetModalForWindow_completionHandler(window, &completion)
                 }
                 None => panel.beginWithCompletionHandler(&completion),
+            }
+            if trace {
+                key_trace("began", self.sheet_on.as_deref(), panel);
             }
         }
 
@@ -644,6 +691,26 @@ mod appkit {
                 panel.orderOut(None);
             }
         }
+    }
+
+    /// A sheet-key trace line at `step`: whether the app is active, whether
+    /// `window` (the sheet's parent) and `panel` are key, and the key
+    /// window's class.
+    #[cold]
+    #[inline(never)]
+    fn key_trace(step: &str, window: Option<&NSWindow>, panel: &NSWindow) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let key = app.keyWindow();
+        super::sheet_key_trace(format_args!(
+            "{step} app_active={} window_key={:?} panel_key={} key={:?}",
+            app.isActive(),
+            window.map(NSWindow::isKeyWindow),
+            panel.isKeyWindow(),
+            key.as_deref().map(|key| key.class().name()),
+        ));
     }
 
     /// Whether `sheet` waits in `window`'s sheet queue: among its sheets

@@ -56,6 +56,7 @@ pub use crate::app::scripted_panels::ScriptedPanels;
 #[doc(hidden)]
 pub use crate::app::services::panels::{
     FocusLosses, PanelEnds, PanelShowTimes, focus_losses, panel_ends, panel_show_times,
+    sheet_key_trace, sheet_key_trace_on,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use fake::{FakeHost, Seen};
@@ -660,6 +661,13 @@ impl ProcessExecutor {
                 *cause = FocusLossCause::OwnSheet;
             }
             count_focus_loss(*cause);
+            if sheet_key_trace_on() {
+                sheet_key_trace(format_args!(
+                    "tag window={window} cause={cause:?} in_pass={} showing={}",
+                    self.draining.get(),
+                    self.sheets.len()
+                ));
+            }
         }
     }
 

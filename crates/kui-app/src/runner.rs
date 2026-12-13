@@ -2120,6 +2120,14 @@ impl ApplicationHandler<Notice> for App {
             return;
         };
         open.make_calls();
+        if let WindowEvent::Focused(focused) = &event
+            && kui_host::app::host_seam::sheet_key_trace_on()
+        {
+            kui_host::app::host_seam::sheet_key_trace(format_args!(
+                "focused={focused} window={}",
+                open.calls.host_id()
+            ));
+        }
         // The translator first, while the OS event is current: it stamps
         // the input and keeps the modifiers, the cursor and the scale.
         let translated = open.translator.translate(&event, &mut clock.borrow_mut());
