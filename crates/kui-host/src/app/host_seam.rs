@@ -21,6 +21,7 @@
 //! place of both executors in tests, the Keychain's fake
 //! (`MemoryKeychain`) and the panels' (`ScriptedPanels`).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -74,6 +75,10 @@ pub struct HostSeam {
     /// before it runs.
     main: Arc<dyn ImeWake>,
     worker: HostWorker,
+    /// The app's identity as this executor's code reads it: the process's
+    /// for the system executor, a scratch one for a headless or test
+    /// executor ([`AppIdentity::scratch`]).
+    identity: Cow<'static, AppIdentity>,
 }
 
 impl std::fmt::Debug for HostSeam {
@@ -86,12 +91,13 @@ impl std::fmt::Debug for HostSeam {
 }
 
 impl HostSeam {
-    fn new(main: Arc<dyn ImeWake>, worker: RunWorker) -> Self {
+    fn new(main: Arc<dyn ImeWake>, worker: RunWorker, identity: Cow<'static, AppIdentity>) -> Self {
         Self {
             unsupported: false,
             process: JobQueue::default(),
             main,
             worker: HostWorker::new(worker),
+            identity,
         }
     }
 
@@ -278,7 +284,8 @@ impl std::fmt::Debug for ProcessExecutor {
 impl ProcessExecutor {
     /// The system executor, on this thread's run loop (the main thread's
     /// in an app; the runner makes it before the event loop runs): main
-    /// jobs run the system services, worker jobs the worker's.
+    /// jobs run the system services, worker jobs the worker's. It carries
+    /// the process's identity ([`identity`]).
     #[cfg(target_os = "macos")]
     #[must_use]
     pub fn system() -> Rc<Self> {
@@ -286,21 +293,34 @@ impl ProcessExecutor {
             Box::new(crate::app::services::run_main),
             Box::new(crate::app::services::run_worker),
             Box::new(crate::app::services::panels::AppKitPanels),
+            Cow::Borrowed(identity()),
         )
     }
 
     /// An executor whose run-loop source sits on this thread's run loop, in
     /// its common modes; its callback runs [`Self::drain`]. Main jobs run
     /// with `run`, worker jobs with `worker`; a panel request answers
-    /// `Unsupported` (the system executor shows AppKit's).
+    /// `Unsupported` (the system executor shows AppKit's). It carries a
+    /// scratch identity ([`AppIdentity::scratch`]): its services are the
+    /// caller's, as in a test.
     #[cfg(target_os = "macos")]
     #[must_use]
     pub fn on_this_thread(run: RunMain, worker: RunWorker) -> Rc<Self> {
-        Self::on_this_thread_with(run, worker, Box::new(NoPanels))
+        Self::on_this_thread_with(
+            run,
+            worker,
+            Box::new(NoPanels),
+            Cow::Owned(AppIdentity::scratch()),
+        )
     }
 
     #[cfg(target_os = "macos")]
-    fn on_this_thread_with(run: RunMain, worker: RunWorker, panels: Box<dyn Panels>) -> Rc<Self> {
+    fn on_this_thread_with(
+        run: RunMain,
+        worker: RunWorker,
+        panels: Box<dyn Panels>,
+        identity: Cow<'static, AppIdentity>,
+    ) -> Rc<Self> {
         Rc::new_cyclic(|this: &Weak<Self>| {
             let this = this.clone();
             // The callback holds the executor weakly: the executor owns the
@@ -311,14 +331,14 @@ impl ProcessExecutor {
                 }
             });
             let wake: Arc<dyn ImeWake> = source.wake();
-            Self::make(wake, run, worker, panels, Some(source))
+            Self::make(wake, run, worker, panels, identity, Some(source))
         })
     }
 
     /// An executor with no services, for a host that has none (off macOS):
     /// a [`HostHandle`]'s request answers `Unsupported` as it is asked, and
     /// nothing ever runs or wakes. (A window's cell routes through
-    /// [`NoServices`] there.)
+    /// [`NoServices`] there.) It carries the process's identity.
     #[must_use]
     pub fn unsupported() -> Rc<Self> {
         let mut this = Self::make(
@@ -326,6 +346,7 @@ impl ProcessExecutor {
             Box::new(|job: HostJob| drop(job)),
             Box::new(|job: HostJob| drop(job)),
             Box::new(NoPanels),
+            Cow::Borrowed(identity()),
             #[cfg(target_os = "macos")]
             None,
         );
@@ -337,7 +358,8 @@ impl ProcessExecutor {
 
     /// An executor woken through `wake`, whose passes the caller runs
     /// ([`Self::drain`]): for headless tests. A panel request answers
-    /// `Unsupported`.
+    /// `Unsupported`. It carries a scratch identity
+    /// ([`AppIdentity::scratch`]), so nothing reads the app's data folder.
     #[must_use]
     pub fn with_wake(wake: Arc<dyn ImeWake>, run: RunMain, worker: RunWorker) -> Rc<Self> {
         Self::with_panels(wake, run, worker, Box::new(NoPanels))
@@ -355,6 +377,7 @@ impl ProcessExecutor {
             run,
             worker,
             panels,
+            Cow::Owned(AppIdentity::scratch()),
             #[cfg(target_os = "macos")]
             None,
         ))
@@ -365,11 +388,12 @@ impl ProcessExecutor {
         run: RunMain,
         worker: RunWorker,
         panels: Box<dyn Panels>,
+        identity: Cow<'static, AppIdentity>,
         #[cfg(target_os = "macos")] source: Option<crate::window::main_wake::MainWakeSource>,
     ) -> Self {
         Self {
             app_events: AppEvents::new(Arc::clone(&wake)),
-            seam: Arc::new(HostSeam::new(wake, worker)),
+            seam: Arc::new(HostSeam::new(wake, worker, identity)),
             windows: RefCell::new(Vec::new()),
             run,
             sheets: Sheets::new(panels),
@@ -849,10 +873,12 @@ impl HostHandle {
     }
 
     /// The app's identity: its id, its name and its data folder (F-717),
-    /// read once per process. Asks nothing of the executors.
+    /// as its executor carries it: the process's for the system executor
+    /// (read once per process), a scratch one for a headless or test
+    /// executor ([`AppIdentity::scratch`]). Asks nothing of the executors.
     #[must_use]
-    pub fn identity(&self) -> &'static AppIdentity {
-        identity()
+    pub fn identity(&self) -> &AppIdentity {
+        &self.seam.identity
     }
 }
 
@@ -1021,6 +1047,7 @@ mod fake {
     use parking_lot::Mutex;
 
     use crate::app::host_calls::{HostCallCell, JobRoute};
+    use crate::app::identity::AppIdentity;
     use crate::app::memory_keychain::MemoryKeychain;
     use crate::app::scripted_panels::ScriptedPanels;
 
@@ -1095,6 +1122,8 @@ mod fake {
         keychain: MemoryKeychain,
         /// The picks the running mode answers panels with.
         panels: ScriptedPanels,
+        /// Its identity, made at the first read: a scratch one.
+        identity: std::sync::OnceLock<AppIdentity>,
     }
 
     #[derive(Debug, Default)]
@@ -1132,6 +1161,13 @@ mod fake {
         /// call it.
         pub fn with_ran<R>(&self, f: impl FnOnce(&[HostJob]) -> R) -> R {
             f(&self.inner.lock().ran)
+        }
+
+        /// The app's identity as this fake host carries it: a scratch one
+        /// ([`AppIdentity::scratch`]), whose data folder no harness run
+        /// reads or makes.
+        pub fn identity(&self) -> &AppIdentity {
+            self.identity.get_or_init(AppIdentity::scratch)
         }
 
         /// The memory keychain its running mode answers Keychain requests
@@ -2865,5 +2901,46 @@ mod seam_tests {
         route.push(AppEvent::OpenUrl("kuiproof://late".to_owned()));
         assert_eq!(log_of(&log).len(), 4, "closed with the executor");
         assert_eq!(wakes.count(), 2, "and wakes no one");
+    }
+
+    /// The executor carries the identity (F-717, P2 ruling (a)): the
+    /// system executor the process's, every other one a scratch identity
+    /// of its own, never the process's data folder; a handle reads its
+    /// executor's.
+    #[test]
+    fn each_executor_carries_its_identity() {
+        let log = Log::default();
+        let (headless, _wakes) = executor(&log);
+        let scratch = headless.handle().identity().clone();
+        let process = identity();
+        assert!(
+            scratch.id().starts_with("dev.kui.test."),
+            "a headless executor carries the app's own identity: {}",
+            scratch.id()
+        );
+        let dir = scratch.data_dir().expect("a scratch data folder");
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+        assert_ne!(scratch.data_dir(), process.data_dir());
+        assert_eq!(headless.handle().identity(), &scratch, "one per executor");
+        let other =
+            ProcessExecutor::with_wake(Arc::new(Wakes::default()), Box::new(drop), Box::new(drop));
+        assert_ne!(other.handle().identity().data_dir(), scratch.data_dir());
+        assert!(std::ptr::eq(
+            ProcessExecutor::unsupported().handle().identity(),
+            process
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(std::ptr::eq(
+                ProcessExecutor::system().handle().identity(),
+                process
+            ));
+            let custom = ProcessExecutor::on_this_thread(Box::new(drop), Box::new(drop));
+            assert_ne!(custom.handle().identity().data_dir(), process.data_dir());
+        }
+        let fake = FakeHost::new();
+        assert!(std::ptr::eq(fake.identity(), fake.identity()), "made once");
+        assert!(fake.identity().id().starts_with("dev.kui.test."));
+        assert_ne!(fake.identity().data_dir(), process.data_dir());
     }
 }

@@ -68,16 +68,19 @@ impl<'a> LaunchCx<'a> {
         self.host
     }
 
-    /// The app's identity: its id, its name, and its data folder.
+    /// The app's identity: its id, its name, and its data folder, as the
+    /// run's executor carries it ([`HostHandle::identity`]).
     ///
     /// The id is the bundle's, or `dev.kui.<binary>`; the data folder
     /// ([`AppIdentity::data_dir`]) is where the app's kui-persist stores
     /// belong. Open them here, in the scope, or later: the run gives the
     /// stores' save thread its scheduling class just before the scope
     /// runs, and a store opened before the run leaves the thread at its
-    /// default class.
+    /// default class. A headless run's is a scratch identity
+    /// ([`AppIdentity::scratch`]), whose folder is under the temporary
+    /// folder.
     #[must_use]
-    pub fn identity(&self) -> &'static AppIdentity {
+    pub fn identity(&self) -> &'a AppIdentity {
         self.host.identity()
     }
 }
@@ -375,6 +378,33 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         executor.drain();
         assert_eq!(ran.get(), 0, "nothing ran on the main side");
+        assert!(executor.stop_worker(Duration::from_secs(1)));
+    }
+
+    /// The launch scope's identity is its handle's: a headless executor's
+    /// scratch one, never the process's.
+    #[test]
+    fn the_launch_scope_carries_the_handle_s_identity() {
+        let executor: Rc<ProcessExecutor> = ProcessExecutor::with_wake(
+            Arc::new(Wakes::default()),
+            Box::new(|job: HostJob| {
+                job.answer(Ok(HostReply::Done));
+            }),
+            Box::new(|job: HostJob| {
+                job.answer(Ok(HostReply::Done));
+            }),
+        );
+        let handle = executor.handle();
+        let cx = LaunchCx::new(&handle);
+        assert!(std::ptr::eq(cx.identity(), handle.identity()));
+        assert!(cx.identity().id().starts_with("dev.kui.test."));
+        assert_ne!(
+            cx.identity(),
+            kui_host::app::identity::identity(),
+            "the process's identity"
+        );
+        executor.stop_main();
+        executor.drain();
         assert!(executor.stop_worker(Duration::from_secs(1)));
     }
 }

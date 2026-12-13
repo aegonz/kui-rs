@@ -121,6 +121,48 @@ impl fmt::Display for SaveError {
 
 impl std::error::Error for SaveError {}
 
+/// Why [`Store::set_aside`] or [`Store::discard`] refused, or stopped part
+/// way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AsideError {
+    /// The store does not hold its folder: it is read-only, or it writes
+    /// without the folder's lock, where its files may be another
+    /// instance's. Nothing was moved.
+    NotHeld(Access),
+    /// The value has a change not yet saved. Nothing was moved.
+    Unsaved,
+    /// The folder's lock was lost ([`SaveError::LockLost`]). Nothing was
+    /// moved.
+    LockLost,
+    /// The file system refused a rename, or the folder's lock file could
+    /// not be made. The `.bak` may be moved and the file not; the file, the
+    /// value and what the store knows of the file still agree.
+    Io(io::ErrorKind),
+}
+
+impl fmt::Display for AsideError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotHeld(_) => f.write_str("the store does not hold its folder"),
+            Self::Unsaved => f.write_str("the store has a change not yet saved"),
+            Self::LockLost => SaveError::LockLost.fmt(f),
+            Self::Io(kind) => write!(f, "the files could not be moved: {kind}"),
+        }
+    }
+}
+
+impl std::error::Error for AsideError {}
+
+/// What [`Store::set_aside`] and [`Store::discard`] do with the files.
+#[derive(Clone, Copy)]
+enum Away {
+    /// Rename them to `.bad` and `.bak.bad`.
+    Aside,
+    /// Rename them to `.discarded` and `.bak.discarded`.
+    Discard,
+}
+
 /// A store's pull: run on the save thread, under the store's lock, just
 /// before each save, to bring in state kept elsewhere (a hand-off slot).
 ///
@@ -392,6 +434,22 @@ fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    /// The stores this thread asked to open.
+    static OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many stores this thread has asked to open.
+///
+/// [`Store::open`] and [`Store::open_with_pull`], refused ones included,
+/// for tests that prove a caller opens a store once. Built with the
+/// `testing` feature only.
+#[cfg(any(test, feature = "testing"))]
+pub fn opens_on_this_thread() -> u64 {
+    OPENS.with(std::cell::Cell::get)
+}
+
 /// How many times an open loads a file that another process writes
 /// meanwhile before it opens the store read-only.
 const LOADS: u32 = 3;
@@ -429,6 +487,8 @@ impl<T: Persisted> Store<T> {
         options: StoreOptions,
         pull: Option<Pull<T>>,
     ) -> Result<(Self, Opened), OpenError> {
+        #[cfg(any(test, feature = "testing"))]
+        OPENS.with(|opens| opens.set(opens.get() + 1));
         check_schema::<T>()?;
         let dir = fs::make_folder(dir).map_err(OpenError::Folder)?;
         let (registration, lock, dir) = registry::register(&dir, T::NAME)
@@ -590,6 +650,38 @@ impl<T: Persisted> Store<T> {
             self.shared.changed()
         };
         self.wake_if(wake);
+    }
+
+    /// Sets the store's file and its `.bak` aside, as `<NAME>.json.bad` and
+    /// `<NAME>.json.bak.bad` (over older ones), and starts the value over
+    /// from its default, as if the store had opened on no file. For a
+    /// state that must not be loaded again (it crashed the app), kept for
+    /// a person to look at.
+    ///
+    /// Done under the folder's lock and the store's own: no save runs
+    /// meanwhile, and the store knows the file is gone, so its next save
+    /// writes a whole new file (with no `.bak`) even when the value equals
+    /// the one set aside, and a lock file replaced later is not read as
+    /// another instance's work. Only a store that holds its folder
+    /// ([`Access::Writer`]) with nothing unsaved does this; otherwise
+    /// nothing moves ([`AsideError`]). The `.bak` moves first, then the
+    /// file, so a refusal leaves the file where the value says it is. The
+    /// renames are not synced here: the folder's sync is owed to the next
+    /// flush (the run's exit flush at the latest).
+    ///
+    /// Meant for launch, before the value is used: it holds the store's
+    /// lock across the folder check and the renames, so a `read`, `set` or
+    /// `touch` on another thread waits for them.
+    pub fn set_aside(&self) -> Result<(), AsideError> {
+        self.shared.put_away(Away::Aside)
+    }
+
+    /// As [`set_aside`](Self::set_aside), but the file and its `.bak` go
+    /// to `<NAME>.json.discarded` and `<NAME>.json.bak.discarded` (over
+    /// older ones), so `.bad` files set aside before stay as they are, and
+    /// nothing is deleted.
+    pub fn discard(&self) -> Result<(), AsideError> {
+        self.shared.put_away(Away::Discard)
     }
 
     /// Saves the latest change now and waits for it, at most `within`
@@ -794,6 +886,73 @@ impl<T: Persisted> Shared<T> {
 
     fn set_error(&self, error: Option<SaveError>) {
         *lock(&self.error) = error;
+    }
+
+    /// [`Store::set_aside`] and [`Store::discard`]: the io lock, then the
+    /// value's, as a save takes them.
+    fn put_away(&self, away: Away) -> Result<(), AsideError> {
+        if self.access != Access::Writer {
+            return Err(AsideError::NotHeld(self.access));
+        }
+        // Made before the locks: a `Default` is the app's code.
+        let fresh = T::default();
+        let mut io = lock(&self.io);
+        let mut held = lock(&self.value);
+        if self.mark.load(Ordering::Acquire) & DIRTY != 0 {
+            return Err(AsideError::Unsaved);
+        }
+        let lost = |error| match error {
+            SaveError::Io(kind) => AsideError::Io(kind),
+            _ => AsideError::LockLost,
+        };
+        registry::check_lock(&self.paths.dir).map_err(lost)?;
+        // As a save: until the file it leaves is recorded, a relock leaves
+        // this store out; then the record is "no file" once it is gone.
+        let saving = Saving::begin(&self.track, &self.paths.main);
+        if self.lock_lost.load(Ordering::Acquire) {
+            saving.finish(false);
+            return Err(AsideError::LockLost);
+        }
+        let paths = &self.paths;
+        let discarded;
+        let (main_to, bak_to) = match away {
+            Away::Aside => (&paths.bad, &paths.bak_bad),
+            Away::Discard => {
+                discarded = paths.discarded();
+                (&discarded.0, &discarded.1)
+            }
+        };
+        let gone = |file: &Path, to: &Path| match fs::rename(file, to) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(AsideError::Io(e.kind())),
+            _ => Ok(()),
+        };
+        // The `.bak` first: a refusal of either leaves the file, and so
+        // the value and what the store knows of the file, as they were.
+        let moved = gone(&paths.bak, bak_to).and_then(|()| gone(&paths.main, main_to));
+        if moved.is_ok() {
+            // The file is gone: no save may be skipped as equal to it, and
+            // what the load left pending was about it or its `.bak`. The
+            // renames' folder sync is owed to the next flush.
+            io.last_data = None;
+            io.pending = Pending::default();
+            saver::owe(&paths.dir, None);
+        }
+        // Records the file gone (or, if it could not be moved, as it was).
+        saving.finish(false);
+        moved?;
+        let old = mem::replace(&mut held.value, fresh);
+        held.torn = None;
+        io.blocked = None;
+        io.failures = 0;
+        io.failed_seq = 0;
+        io.failed_at = 0;
+        // Under the io lock, as a save sets it: a save's error cannot land
+        // between this and the reset above.
+        self.set_error(None);
+        drop(held);
+        drop(io);
+        drop(old);
+        Ok(())
     }
 
     /// No save is tried for `seq` until the value changes.

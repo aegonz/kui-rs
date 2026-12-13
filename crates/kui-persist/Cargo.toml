@@ -14,7 +14,8 @@ publish.workspace = true
 workspace = true
 
 [features]
-# `save_thread_passes()`, for tests that count the save thread's wakes.
+# `save_thread_passes()`, for tests that count the save thread's wakes, and
+# `opens_on_this_thread()`, for tests that count a caller's opens.
 testing = []
 
 # std, serde and serde_json only: kui-core's `tests/dependency_gate.rs` holds

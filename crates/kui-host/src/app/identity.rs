@@ -4,9 +4,16 @@
 //! data folder. Read once per process, on any thread ([`identity`]); every
 //! reader (the Keychain's default service, the stores' folder) gets the
 //! same answer.
+//!
+//! The executor carries it: the system executor carries the process's
+//! (`ProcessExecutor::system`), and a headless or test executor (and the
+//! fake host) a scratch one ([`AppIdentity::scratch`]), whose data folder
+//! is a fresh path under the temporary folder, so a test never reads or
+//! writes the app's real data.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The app's identity ([`identity`], `HostHandle::identity`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +24,37 @@ pub struct AppIdentity {
 }
 
 impl AppIdentity {
+    /// An identity for a headless run or a test: id
+    /// `dev.kui.test.<binary>`, named after the binary, with a data folder
+    /// of its own under the system's temporary folder, a new one at each
+    /// call. Nothing makes that folder here; a store opened in it makes
+    /// it, as in the app's real one. Its name carries the process id, the
+    /// time of the process's first scratch identity and a count, so a
+    /// folder left by an earlier process (with the same id) is never used
+    /// again.
+    #[must_use]
+    pub fn scratch() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        static STARTED: OnceLock<u128> = OnceLock::new();
+        let started = *STARTED.get_or_init(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos())
+        });
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let binary = binary();
+        let id = format!("dev.kui.test.{binary}");
+        let base = std::env::temp_dir().join(format!(
+            "kui-scratch-{}-{started:x}-{n}",
+            std::process::id()
+        ));
+        Self {
+            data_dir: data_dir_in(Some(base), &id),
+            id,
+            name: binary,
+        }
+    }
+
     /// The id: the bundle's identifier, or `dev.kui.<binary name>`.
     ///
     /// The bundle's is its `CFBundleIdentifier`; a run with no bundle
@@ -201,5 +239,21 @@ mod tests {
             dir.display()
         );
         assert!(std::ptr::eq(identity, super::identity()), "read once");
+    }
+
+    /// A scratch identity: a test id, the binary's name, and a data folder
+    /// of its own under the temporary folder, new at each call and not
+    /// made; never the app's own.
+    #[test]
+    fn a_scratch_identity_keeps_its_data_under_the_temporary_folder() {
+        let (one, two) = (AppIdentity::scratch(), AppIdentity::scratch());
+        assert_eq!(one.id(), format!("dev.kui.test.{}", binary()));
+        assert_eq!(one.name(), binary());
+        let dir = one.data_dir().expect("a data folder");
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+        assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some(one.id()));
+        assert!(!dir.exists(), "made: {}", dir.display());
+        assert_ne!(one.data_dir(), two.data_dir());
+        assert_ne!(one.data_dir(), identity().data_dir());
     }
 }

@@ -22,3 +22,8 @@ kui-persist = { path = "../kui-persist" }
 # The session's types, and the entry-by-entry load.
 serde.workspace = true
 serde_json.workspace = true
+
+# The crate's own tests only (the dependency gate reads normal
+# dependencies): `opens_on_this_thread()`, to prove one open.
+[dev-dependencies]
+kui-persist = { path = "../kui-persist", features = ["testing"] }

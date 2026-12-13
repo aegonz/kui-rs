@@ -17,7 +17,7 @@ use crate::{Access, Flushed, OpenError, Opened, ReadOnly, SaveError, Store, Stor
 /// Holds the folder's lock the way another process would: its own open
 /// file description, locked (flock locks belong to the description, so a
 /// second description in this process is refused as another process is).
-fn hold_lock(dir: &TempDir) -> File {
+pub(super) fn hold_lock(dir: &TempDir) -> File {
     fs::create_dir_all(dir.path()).expect("make the folder");
     let file = OpenOptions::new()
         .read(true)
