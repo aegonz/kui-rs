@@ -43,7 +43,7 @@ use crate::app::host_worker::HostWorker;
 use crate::app::identity::{AppIdentity, identity};
 use crate::app::ime_slot::ImeWake;
 use crate::app::job_queue::JobQueue;
-use crate::app::services::panels::{NoPanels, Panels, Sheets, count_focus_loss};
+use crate::app::services::panels::{NoPanels, Panels, Sheets, count_focus_gain, count_focus_loss};
 use crate::event::WindowEvent;
 use crate::input::{FocusLossCause, InputEvent};
 use crate::window::WindowId;
@@ -651,23 +651,28 @@ impl ProcessExecutor {
     /// A loss to another app then is tagged `OwnSheet` too, which ends in
     /// the same state as the sheet taking key first, unless the sheet never
     /// shows. A free-standing panel is not the window's: the cause stays as
-    /// the translator wrote it. Each loss is counted ([`focus_losses`]).
-    /// Any other event is left as is. Main thread, on each event the
-    /// translator gives: a discriminant test or two for any other event.
+    /// the translator wrote it. Each loss is counted ([`focus_losses`]),
+    /// and each gain of key (for a window check's wait for key). Any other
+    /// event is left as is. Main thread, on each event the translator
+    /// gives: a discriminant test or two for any other event.
     #[inline]
     pub fn tag_focus_loss(&self, window: u64, event: &mut WindowEvent) {
-        if let WindowEvent::Input(InputEvent::WindowFocusLost { cause, .. }) = event {
-            if self.sheets.shows_on(window) {
-                *cause = FocusLossCause::OwnSheet;
+        match event {
+            WindowEvent::Input(InputEvent::WindowFocusLost { cause, .. }) => {
+                if self.sheets.shows_on(window) {
+                    *cause = FocusLossCause::OwnSheet;
+                }
+                count_focus_loss(*cause);
+                if sheet_key_trace_on() {
+                    sheet_key_trace(format_args!(
+                        "tag window={window} cause={cause:?} in_pass={} showing={}",
+                        self.draining.get(),
+                        self.sheets.len()
+                    ));
+                }
             }
-            count_focus_loss(*cause);
-            if sheet_key_trace_on() {
-                sheet_key_trace(format_args!(
-                    "tag window={window} cause={cause:?} in_pass={} showing={}",
-                    self.draining.get(),
-                    self.sheets.len()
-                ));
-            }
+            WindowEvent::Input(InputEvent::WindowFocusGained { .. }) => count_focus_gain(),
+            _ => {}
         }
     }
 
