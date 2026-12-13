@@ -1,13 +1,13 @@
 //! Pop-ups declared through `kui_widgets::Ui::popup` in a window: the
-//! outside press, the cancel, Tab in a menu, the reopen, a late dismissal,
-//! one call's pop-ups in two rows and the motion mode, each through the
-//! harness's input.
+//! outside press, the cancel, the window's loss of key, Tab in a menu, the
+//! reopen, a late dismissal, one call's pop-ups in two rows and the motion
+//! mode, each through the harness's input.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kui_app::testing::{Env, Harness, KeyCode, KeyEdge, Modifiers};
+use kui_app::testing::{BlurCause, Env, Harness, KeyCode, KeyEdge, Modifiers};
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
 use kui_core::input::NamedKey;
@@ -386,6 +386,31 @@ fn a_press_on_the_page_closes_a_menu_unheard_and_a_popover_heard() {
         assert!(!open.is_open(), "{kind:?}: closed");
         assert_eq!(heard, Some(Reason::OutsidePress), "{kind:?}");
         assert_eq!(pressed, presses, "{kind:?}: the page's press");
+        w.settle();
+    }
+}
+
+/// Key lost to the window's own sheet (a save panel its popover's button
+/// opened) closes a menu and keeps a popover; key lost elsewhere closes
+/// the popover too. Each hears `Deactivate`.
+#[test]
+fn key_lost_to_the_windows_own_sheet_keeps_only_a_popover() {
+    for (kind, kept) in [(Kind::Menu, false), (Kind::Popover, true)] {
+        let mut w = Window::new(kind);
+        let (toggle, _) = w.buttons();
+        w.click(toggle);
+        assert!(w.page().0.is_open(), "{kind:?}: opened");
+        w.harness.blur_to(BlurCause::OwnSheet);
+        w.harness.steps(1);
+        let (open, _, heard) = w.page();
+        assert_eq!(open.is_open(), kept, "{kind:?}: its own sheet took key");
+        if kept {
+            assert_eq!(heard, None, "{kind:?}");
+            w.harness.blur();
+            w.harness.steps(1);
+            assert!(!w.page().0.is_open(), "{kind:?}: key went elsewhere");
+        }
+        assert_eq!(w.page().2, Some(Reason::Deactivate), "{kind:?}");
         w.settle();
     }
 }

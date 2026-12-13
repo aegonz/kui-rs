@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use kui_core::cells::{Latest, LatestTx, Shared, SharedTx, Words};
 use kui_core::host::{HostJob, HostOutbox};
-use kui_core::input::{KeyCode, Modifiers as CoreModifiers, NamedKey};
+use kui_core::input::{BlurCause, KeyCode, Modifiers as CoreModifiers, NamedKey};
 use kui_core::node::{LaneBits, NodeId};
 use kui_core::phase::{Body, Config, Lease};
 use kui_core::time::{FrameInstant, WallAnchor, WallSource};
@@ -29,8 +29,8 @@ use kui_host::event::{
 use kui_host::graphics::surface::{DrawablePresented, Presentation, SurfaceFrame};
 use kui_host::graphics::{FrameGpuCost, GpuCostSample};
 use kui_host::input::{
-    EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, MouseButton, PhysicalKey,
-    PointerGestureEvent, PointerSignalEvent, ScrollDelta,
+    EventTimestamp, FocusLossCause, InputEvent, Key, KeyText, KeyboardEvent, Modifiers,
+    MouseButton, PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta,
 };
 use kui_host::window::{SystemAppearance, SystemColorScheme};
 use kui_records::FrameDelta;
@@ -1229,10 +1229,25 @@ impl Harness {
         }));
     }
 
-    /// Send a window blur (`InputEvent::WindowFocusLost`) stamped at `self.now()`.
+    /// Send a window blur (`InputEvent::WindowFocusLost`) stamped at
+    /// `self.now()`, key gone elsewhere (another app or window).
     pub fn blur(&self) {
+        self.blur_to(BlurCause::Elsewhere);
+    }
+
+    /// Send a window blur stamped at `self.now()`, key gone where `cause`
+    /// says: the window's own sheet (the host's tag), one of the app's
+    /// panels (`OwnPanel`, which no host reports yet, F-840) or elsewhere
+    /// (the default).
+    pub fn blur_to(&self, cause: BlurCause) {
         let now = self.now();
+        let cause = match cause {
+            BlurCause::OwnSheet => FocusLossCause::OwnSheet,
+            BlurCause::OwnPanel => FocusLossCause::OwnPanel,
+            BlurCause::Elsewhere => FocusLossCause::Elsewhere,
+        };
         self.send(WindowEvent::Input(InputEvent::WindowFocusLost {
+            cause,
             timestamp: EventTimestamp::new(now, now, 0),
         }));
     }

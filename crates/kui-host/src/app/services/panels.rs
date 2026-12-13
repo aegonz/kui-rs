@@ -48,6 +48,7 @@ use std::time::Instant;
 use kui_types::host::{HostError, HostJob, HostReply, HostRequest, Ticket};
 
 use crate::app::host_seam::{MainWindow, drop_payload};
+use crate::input::FocusLossCause;
 
 /// The main thread's time to make and show a panel, in microseconds, for
 /// the window check's record (host-seam note §4 (e)); 0 until a panel has
@@ -149,6 +150,41 @@ pub fn panel_ends() -> PanelEnds {
         queued,
         queued_left,
     }
+}
+
+/// A window's losses of key focus the process executor tagged
+/// (`ProcessExecutor::tag_focus_loss`), for the window check's record: to
+/// the window's own sheet, or with any other cause.
+///
+/// Counts since the process started, read from any thread: a relaxed add
+/// on each loss of key, off every frame path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FocusLosses {
+    /// Tagged `OwnSheet`: the window's sheet was in the table.
+    pub own_sheet: u64,
+    /// Any other cause (`Elsewhere`).
+    pub other: u64,
+}
+
+static LOST_TO_SHEET: AtomicU64 = AtomicU64::new(0);
+static LOST_OTHER: AtomicU64 = AtomicU64::new(0);
+
+/// The losses of key tagged so far ([`FocusLosses`]): relaxed loads.
+#[must_use]
+pub fn focus_losses() -> FocusLosses {
+    FocusLosses {
+        own_sheet: LOST_TO_SHEET.load(Ordering::Relaxed),
+        other: LOST_OTHER.load(Ordering::Relaxed),
+    }
+}
+
+/// Count a loss of key the executor tagged with `cause`.
+pub(crate) fn count_focus_loss(cause: FocusLossCause) {
+    let count = match cause {
+        FocusLossCause::OwnSheet => &LOST_TO_SHEET,
+        FocusLossCause::OwnPanel | FocusLossCause::Elsewhere => &LOST_OTHER,
+    };
+    add(count, 1);
 }
 
 /// Count `n` sheets a window's close ended: before it hid, or (`hidden`)
@@ -279,7 +315,10 @@ impl Sheets {
         };
         let ticket = job.ticket;
         // In the table before it shows: a completion that runs inside the
-        // show (a panel that cannot show) finds its entry.
+        // show (a panel that cannot show) finds its entry; so does the
+        // parent's loss of key, which winit delivers inside the show when
+        // AppKit sends it there (the executor's pass is not inside winit's
+        // handler, so nothing queues it).
         self.live.borrow_mut().push(Live {
             window: job.window,
             ticket,
@@ -355,8 +394,10 @@ impl Sheets {
         self.live.borrow().len()
     }
 
-    /// Whether a sheet shows on `window`.
-    fn shows_on(&self, window: u64) -> bool {
+    /// Whether the table holds a sheet for `window`: from before it is
+    /// begun (shown, or queued behind a sheet going) until its completion
+    /// runs, or its cancel or a close takes it out.
+    pub(crate) fn shows_on(&self, window: u64) -> bool {
         self.live
             .borrow()
             .iter()
@@ -878,6 +919,8 @@ mod tests {
     use super::*;
     use crate::app::host_calls::{HostCallCell, HostCallSink, JobRoute};
     use crate::app::host_seam::{HostFuture, ProcessExecutor};
+    use crate::event::WindowEvent as HostEvent;
+    use crate::input::{EventTimestamp, FocusLossCause, InputEvent};
     use crate::window::WindowId;
 
     struct Quiet;
@@ -1367,6 +1410,96 @@ mod tests {
         assert_eq!(executor.sheets_showing(), 0);
         held.complete(0, Outcome::Cancelled);
         assert_eq!(log_of(&log), [Err(HostError::Busy)], "nothing more");
+    }
+
+    /// The cause the executor tags a focus loss of `window` with, from the
+    /// translator's `Elsewhere`.
+    fn lost(executor: &ProcessExecutor, window: &HostCallCell) -> FocusLossCause {
+        let mut event = HostEvent::Input(InputEvent::WindowFocusLost {
+            cause: FocusLossCause::Elsewhere,
+            timestamp: EventTimestamp::now(),
+        });
+        executor.tag_focus_loss(window.host_id(), &mut event);
+        match event {
+            HostEvent::Input(InputEvent::WindowFocusLost { cause, .. }) => cause,
+            other => panic!("a focus loss, not {other:?}"),
+        }
+    }
+
+    /// A window's loss of key focus while its sheet shows went to that
+    /// sheet: tagged `OwnSheet` from the show until its completion or its
+    /// cancel takes it out. Another window's loss, a loss while only a
+    /// free-standing panel shows, and any other event keep what the
+    /// translator wrote. Each loss is counted by its cause, nothing else.
+    /// (Only this test tags, so the counts' growth is its own.)
+    #[test]
+    fn a_loss_of_key_to_the_windows_own_sheet_is_tagged() {
+        let before = focus_losses();
+        let (executor, held, _wakes) = executor();
+        let cell = served(&executor);
+        let other = served(&executor);
+        assert_eq!(
+            lost(&executor, &cell),
+            FocusLossCause::Elsewhere,
+            "no panel"
+        );
+        let free = executor.handle().request(OpenPanel::files());
+        executor.drain();
+        assert_eq!(held.0.borrow().shown[0].0, None, "free-standing");
+        assert_eq!(
+            lost(&executor, &cell),
+            FocusLossCause::Elsewhere,
+            "a free-standing panel is not the window's"
+        );
+        let log = Log::default();
+        cell.hand_off(&mut vec![job(&log, OpenPanel::files(), None)]);
+        executor.drain();
+        assert_eq!(held.0.borrow().shown[1].0, Some(cell.host_id()), "a sheet");
+        assert_eq!(lost(&executor, &cell), FocusLossCause::OwnSheet);
+        assert_eq!(
+            lost(&executor, &other),
+            FocusLossCause::Elsewhere,
+            "another window's loss"
+        );
+        let mut gained = HostEvent::Input(InputEvent::WindowFocusGained {
+            timestamp: EventTimestamp::now(),
+        });
+        executor.tag_focus_loss(cell.host_id(), &mut gained);
+        assert!(
+            matches!(
+                gained,
+                HostEvent::Input(InputEvent::WindowFocusGained { .. })
+            ),
+            "{gained:?}"
+        );
+        held.complete(1, Outcome::Cancelled);
+        assert_eq!(
+            lost(&executor, &cell),
+            FocusLossCause::Elsewhere,
+            "its completion ran"
+        );
+        let panel = job(&log, SavePanel::new(), None);
+        let cancel = panel.request.cancel_of(panel.ticket);
+        cell.hand_off(&mut vec![panel]);
+        executor.drain();
+        assert_eq!(lost(&executor, &cell), FocusLossCause::OwnSheet);
+        cell.hand_off(&mut vec![HostJob::new(cancel, None)]);
+        executor.drain();
+        assert_eq!(
+            lost(&executor, &cell),
+            FocusLossCause::Elsewhere,
+            "its cancel took it out"
+        );
+        drop(free);
+        let after = focus_losses();
+        assert_eq!(
+            (
+                after.own_sheet - before.own_sheet,
+                after.other - before.other
+            ),
+            (2, 5),
+            "seven losses, two to the sheet; the gain is not one"
+        );
     }
 
     /// A handle's panel shows free-standing and answers its future; a

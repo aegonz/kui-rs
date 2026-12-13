@@ -41,9 +41,9 @@ use kui_host::event::{
     WheelSequenceKind, WindowEvent,
 };
 use kui_host::input::{
-    EventTimestamp, InputEvent, Key, KeyText, KeyboardEvent, Modifiers, MouseButton, NamedKey,
-    PhysicalKey, PhysicalKeyCode, PointerGestureEvent, PointerSignalEvent, ScrollDelta, TextEntry,
-    TextInputEvent,
+    EventTimestamp, FocusLossCause, InputEvent, Key, KeyText, KeyboardEvent, Modifiers,
+    MouseButton, NamedKey, PhysicalKey, PhysicalKeyCode, PointerGestureEvent, PointerSignalEvent,
+    ScrollDelta, TextEntry, TextInputEvent,
 };
 use kui_host::window::WindowId;
 use kui_records::Paint as Fill;
@@ -965,6 +965,7 @@ fn the_host_events_reach_the_board() {
         timestamp: timestamp(now),
     }));
     harness.send(WindowEvent::Input(InputEvent::WindowFocusLost {
+        cause: FocusLossCause::Elsewhere,
         timestamp: timestamp(now),
     }));
     let step = harness.steps(2);
@@ -1020,6 +1021,7 @@ fn a_key_let_go_under_another_name_holds_nothing_at_the_focus_loss() {
             timestamp: timestamp(now),
         }));
         harness.send(WindowEvent::Input(InputEvent::WindowFocusLost {
+            cause: FocusLossCause::Elsewhere,
             timestamp: timestamp(now),
         }));
         harness.steps(2);

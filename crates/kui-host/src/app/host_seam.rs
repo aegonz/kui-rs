@@ -43,7 +43,9 @@ use crate::app::host_worker::HostWorker;
 use crate::app::identity::{AppIdentity, identity};
 use crate::app::ime_slot::ImeWake;
 use crate::app::job_queue::JobQueue;
-use crate::app::services::panels::{NoPanels, Panels, Sheets};
+use crate::app::services::panels::{NoPanels, Panels, Sheets, count_focus_loss};
+use crate::event::WindowEvent;
+use crate::input::{FocusLossCause, InputEvent};
 use crate::window::WindowId;
 
 #[cfg(any(test, feature = "testing"))]
@@ -52,7 +54,9 @@ pub use crate::app::memory_keychain::MemoryKeychain;
 pub use crate::app::scripted_panels::ScriptedPanels;
 /// The panels' main-thread times and ends, for a window check's record.
 #[doc(hidden)]
-pub use crate::app::services::panels::{PanelEnds, PanelShowTimes, panel_ends, panel_show_times};
+pub use crate::app::services::panels::{
+    FocusLosses, PanelEnds, PanelShowTimes, focus_losses, panel_ends, panel_show_times,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use fake::{FakeHost, Seen};
 
@@ -634,6 +638,29 @@ impl ProcessExecutor {
         let ended = self.sheets.end_window(window);
         crate::app::services::panels::count_close(ended, hidden);
         ended
+    }
+
+    /// Tag `event`, translated from the OS event of the window of host id
+    /// `window`, with what only this executor knows: a loss of key focus
+    /// while one of the window's sheets is in the live-sheet table is taken
+    /// to be that sheet taking key ([`FocusLossCause::OwnSheet`]). A window
+    /// whose sheet shows is not key (the sheet is). It can be key with an
+    /// entry for a moment: before its sheet shows, with a sheet queued
+    /// behind one going, or back from the Dock before its sheet takes key.
+    /// A loss to another app then is tagged `OwnSheet` too, which ends in
+    /// the same state as the sheet taking key first, unless the sheet never
+    /// shows. A free-standing panel is not the window's: the cause stays as
+    /// the translator wrote it. Each loss is counted ([`focus_losses`]).
+    /// Any other event is left as is. Main thread, on each event the
+    /// translator gives: a discriminant test or two for any other event.
+    #[inline]
+    pub fn tag_focus_loss(&self, window: u64, event: &mut WindowEvent) {
+        if let WindowEvent::Input(InputEvent::WindowFocusLost { cause, .. }) = event {
+            if self.sheets.shows_on(window) {
+                *cause = FocusLossCause::OwnSheet;
+            }
+            count_focus_loss(*cause);
+        }
     }
 
     /// How many panels show (tests).

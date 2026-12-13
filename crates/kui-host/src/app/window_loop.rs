@@ -2189,7 +2189,7 @@ mod tests {
     use crate::app::stub_core::StubCore;
     use crate::event::{WindowEventTx, create_window_channel};
     use crate::graphics::{GpuCostSample, GpuDone};
-    use crate::input::EventTimestamp;
+    use crate::input::{EventTimestamp, FocusLossCause};
 
     const PERIOD: Duration = Duration::from_micros(8_333);
 
@@ -3335,6 +3335,7 @@ mod tests {
             let now = rig.clock.now();
             rig.events
                 .send(WindowEvent::Input(InputEvent::WindowFocusLost {
+                    cause: FocusLossCause::Elsewhere,
                     timestamp: EventTimestamp::new(now, now, 0),
                 }))
                 .expect("queued");

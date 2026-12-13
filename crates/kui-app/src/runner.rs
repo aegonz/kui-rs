@@ -2123,7 +2123,10 @@ impl ApplicationHandler<Notice> for App {
         // The translator first, while the OS event is current: it stamps
         // the input and keeps the modifiers, the cursor and the scale.
         let translated = open.translator.translate(&event, &mut clock.borrow_mut());
-        for input in translated {
+        for mut input in translated {
+            // A loss of key to the window's own sheet: the host's table
+            // knows it, the translator does not.
+            host.tag_focus_loss(open.calls.host_id(), &mut input);
             open.send(input);
         }
         if let (WindowEvent::Focused(focused), Some(text)) = (&event, &open.text) {
