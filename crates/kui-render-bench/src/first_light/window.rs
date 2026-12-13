@@ -104,8 +104,8 @@ use std::time::{Duration, Instant};
 use kui_frame::link_thread::{LinkControl, LinkHandle, LinkThread};
 use kui_frame::timings::{FrameStage, FrameTimings, stamp_ns, timing_epoch};
 use kui_frame::{
-    ControlFlow, Landing, LinkSink, LinkTick, PaceDisplay, PacePlan, PaceReading, PaceStart, Pacer,
-    ReserveCounts, ReserveEntry, ReserveKey, ReserveReport, SlotOutcome,
+    ControlFlow, GpuPrewarm, Landing, LinkSink, LinkTick, PaceDisplay, PacePlan, PaceReading,
+    PaceStart, Pacer, ReserveCounts, ReserveEntry, ReserveKey, ReserveReport, SlotOutcome,
 };
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::ui_thread::{
@@ -992,6 +992,9 @@ impl App {
             occluded: true,
             display: Some(display),
             max_drawable_px: target.max_drawable_px,
+            // The window's default: stored only until the host's wake reads
+            // it (F-841's hook PR).
+            gpu_prewarm: GpuPrewarm::default(),
         });
         let thread = with_arms(window_loop, args)
             .spawn(UiThread {
