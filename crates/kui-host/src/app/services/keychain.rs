@@ -32,15 +32,13 @@
 //! The service a request leaves out is the app's own: its bundle id, or
 //! `dev.kui.<binary name>` in a run with no bundle.
 
-use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
 use kui_types::host::{HostError, HostJob, HostReply, HostRequest, KeychainOp, Secret};
 use objc2_core_foundation_03::{CFBoolean, CFData, CFDictionary, CFRetained, CFString, CFType};
-use objc2_foundation_03::{NSBundle, NSProcessInfo, NSString};
 
-use crate::ns_string::utf8_of;
+use crate::app::identity::identity;
 
 /// Security's status codes (`SecBase.h`).
 type OsStatus = i32;
@@ -93,57 +91,19 @@ struct AppNames {
     label: String,
 }
 
-/// The app's names, read once: the bundle's id and name, or, with no
-/// bundle, `dev.kui.<binary name>` and the process's name, else the
-/// binary's. Each is read checked ([`utf8_of`], F-767): a name with no UTF-8
-/// form is passed over, as an empty one is, so the label is never empty.
-///
-/// F-717: the app's identity (1.12's `identity()`, host-seam note §5) must
-/// name the same service; once it lands, this reads it instead of keeping
-/// a second copy that could drift.
+/// The app's names, read once: the app's identity's id and name
+/// (`crate::app::identity`, F-717), so the service a request leaves out is
+/// the id the app's data folder is named after, never a second copy that
+/// could drift.
 fn app() -> &'static AppNames {
     static APP: OnceLock<AppNames> = OnceLock::new();
     APP.get_or_init(|| {
-        // `NSBundle` and `NSProcessInfo` are thread-safe: no hop to the
-        // main thread.
-        let bundle = NSBundle::mainBundle();
-        let binary = std::env::current_exe()
-            .ok()
-            .and_then(|path| file_name(&path))
-            .unwrap_or_else(|| "app".to_owned());
-        let service = bundle
-            .bundleIdentifier()
-            .and_then(|id| {
-                let read = utf8_of(&id, str::to_owned);
-                if read.is_none() && id.length() > 0 {
-                    // Once (the names are read once): the service falls back
-                    // and differs from the bundle's. No value is logged.
-                    tracing::warn!(
-                        "bundle identifier has no UTF-8 form; Keychain service falls back"
-                    );
-                }
-                read
-            })
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| format!("dev.kui.{binary}"));
-        let label = ["CFBundleDisplayName", "CFBundleName"]
-            .into_iter()
-            .filter_map(|key| bundle.objectForInfoDictionaryKey(&NSString::from_str(key)))
-            .filter_map(|value| value.downcast::<NSString>().ok())
-            .filter_map(|name| utf8_of(&name, str::to_owned))
-            .find(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| {
-                utf8_of(&NSProcessInfo::processInfo().processName(), str::to_owned)
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or_else(|| binary.clone())
-            });
-        AppNames { service, label }
+        let identity = identity();
+        AppNames {
+            service: identity.id().to_owned(),
+            label: identity.name().to_owned(),
+        }
     })
-}
-
-/// A path's last part, as text.
-fn file_name(path: &Path) -> Option<String> {
-    path.file_name()?.to_str().map(str::to_owned)
 }
 
 /// `op` on the item it names, in `app`'s service when it names none.
@@ -317,12 +277,16 @@ mod tests {
     }
 
     /// The app's service with no bundle: `dev.kui.<binary name>`; its label
-    /// is never empty.
+    /// is never empty. Both are the app's identity's (F-717), the id the
+    /// data folder is named after.
     #[test]
     fn an_unbundled_test_names_its_service_after_its_binary() {
         let app = app();
         assert!(app.service.starts_with("dev.kui."), "{}", app.service);
         assert!(!app.label.trim().is_empty());
+        let identity = crate::app::identity::identity();
+        assert_eq!(app.service, identity.id());
+        assert_eq!(app.label, identity.name());
     }
 
     /// In the real login keychain, under a service of its own: a store, a

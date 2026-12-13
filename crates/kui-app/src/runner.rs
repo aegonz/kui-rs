@@ -643,6 +643,9 @@ where
         );
     }
     let handle = host.handle();
+    // Before the scope, which may open the first store and so make the
+    // stores' save thread.
+    crate::persist::install_thread_hook();
     let scope = Arc::new(scope(&mut LaunchCx::new(&handle)));
     let for_root = Arc::clone(&scope);
     let mut app = App {
@@ -936,7 +939,8 @@ const WORKER_DRAIN_FLOOR: Duration = Duration::from_millis(100);
 /// (the close's bound; with no close recorded, a whole
 /// [`UI_THREAD_EXIT_TIMEOUT`] from `now`), and never less than
 /// [`WORKER_DRAIN_FLOOR`]. The exit so takes at most the close's bound,
-/// plus the hook, plus the floor when the worker still has work.
+/// plus the hook, plus the floor when the worker still has work, plus,
+/// with the `session` feature, the stores' flush (`PERSIST_FLUSH_BOUND`).
 fn drain_budget(exit_by: Option<Instant>, now: Instant) -> Duration {
     exit_by
         .unwrap_or(now + UI_THREAD_EXIT_TIMEOUT)
@@ -953,6 +957,11 @@ fn drain_budget(exit_by: Option<Instant>, now: Instant) -> Duration {
 /// ([`drain_budget`], read before the hook: its own time is not counted),
 /// and stops; past it, what still waits answers `Lost`, and a job still
 /// running is detached.
+///
+/// With kui-app's `session` feature, between the hook and the worker's
+/// stop, every kui-persist store is flushed, within `PERSIST_FLUSH_BOUND`
+/// ([`crate::persist::flush_at_exit`]), whether the hook returned or
+/// panicked.
 ///
 /// A panic in the hook still stops the worker, then goes on unwinding;
 /// inside AppKit's `terminate:` (`terminating`) it is logged instead, as
@@ -972,6 +981,11 @@ fn end_run(
             hook(&mut ExitCx::new(ending.reason(), &handle, ending.clean));
         }))
     });
+    // Every store in the process, once, on every route: after the close
+    // handlers and the hook, whether it returned, panicked or was none, and
+    // whether the close was clean, and before the worker stops. Bounded, and
+    // it takes no store's lock (design 1.12 §3.6).
+    crate::persist::flush_at_exit();
     let _ = host.stop_worker(left);
     if let Some(Err(panic)) = hooked {
         if !terminating {
@@ -2115,6 +2129,11 @@ impl ApplicationHandler<Notice> for App {
         if let (WindowEvent::Focused(focused), Some(text)) = (&event, &open.text) {
             text.focus_changed(*focused);
         }
+        // Losing the keyboard or being covered starts the stores' pending
+        // saves now (design 1.12 §3.5).
+        if crate::persist::saves_soon(&event) {
+            crate::persist::save_soon();
+        }
         open.forward(&event);
         // The close button asks (`CloseRequested`); a window closed without
         // asking (`-[NSWindow close]`, by AppleScript or accessibility) is
@@ -2243,6 +2262,9 @@ fn renderer(options: &WindowOptions) -> WindowConfig {
     };
     renderer_config(&options.config, base)
 }
+
+#[cfg(all(test, feature = "session"))]
+mod exit_flush_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3545,7 +3567,7 @@ mod tests {
 
     /// An executor that answers every main job `Done` when a pass runs it
     /// (no test runs one) and every worker job `Done` on its thread.
-    fn exit_executor() -> Rc<ProcessExecutor> {
+    pub(super) fn exit_executor() -> Rc<ProcessExecutor> {
         ProcessExecutor::with_wake(
             Arc::new(NoWake),
             Box::new(|job: kui_types::host::HostJob| {

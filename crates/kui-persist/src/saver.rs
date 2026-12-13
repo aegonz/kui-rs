@@ -404,8 +404,9 @@ pub fn save_all_soon() {
 /// `update` cannot hold it past `within`.
 ///
 /// A process calls it before it exits (KUI's app layer does, at every end
-/// of a run): the save thread is never joined, so a change still unsaved
-/// when `main` returns, a dropped store's included, is lost.
+/// of a run, with kui-app's `session` feature): the save thread is never
+/// joined, so a change still unsaved when `main` returns, a dropped store's
+/// included, is lost.
 ///
 /// [`Flushed::Clean`] at once when nothing is unsaved; [`Flushed::Saved`]
 /// when it wrote or made earlier saves durable; [`Flushed::Failed`] with the

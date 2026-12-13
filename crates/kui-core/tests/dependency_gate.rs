@@ -105,7 +105,9 @@
 //!   reaches no KUI crate, no GPU, window or objc2 crate
 //!   ([`gpu_or_window`]), no async runtime ([`RUNTIME_CRATES`]) and no
 //!   `libc`. Only the session crate, the app and the facade depend on it
-//!   ([`PERSIST_DEPENDANTS`]), as any kind of dependency.
+//!   ([`PERSIST_DEPENDANTS`]), as any kind of dependency. The app reaches
+//!   it only through its `session` feature: its default build reaches no
+//!   kui-persist.
 //! - **The session** (`kui-session`, roadmap 1.12): window placement and
 //!   view state, kept in one kui-persist store. It depends on exactly
 //!   [`SESSION_DIRECT`] and reaches no KUI crate but kui-persist, no GPU,
@@ -472,6 +474,10 @@ const RENDERERS: &[(&str, &[&str])] = &[
             // Through kui-app, when its `clock` is on (this every-feature
             // graph turns it on): the clock's zone data, prewarmed at start.
             "kui-time",
+            // Through kui-app, when its `session` is on (this every-feature
+            // graph turns it on): the stores' exit flush. The bench turns it
+            // on nowhere.
+            "kui-persist",
             "kui-types",
             // The glyph read's raster source (F-351): it needs kui-text and
             // kui-render, which may not reach each other, so it lives above
@@ -2216,6 +2222,61 @@ fn kui_persist_is_a_serde_leaf_only_the_session_app_and_facade_use() {
         persist_dependants_outside(&planted, graph),
         ["kui-reference (dev)"],
         "a planted dev-dependency on kui-persist was not found"
+    );
+}
+
+/// The packages `kui-app`'s normal build reaches with `extra` cargo
+/// arguments (`cargo tree`, offline).
+fn app_tree(extra: &[&str]) -> BTreeSet<String> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let output = Command::new(&cargo)
+        .args([
+            "tree",
+            "--offline",
+            "--manifest-path",
+            manifest.to_str().expect("utf-8 manifest path"),
+            "-p",
+            "kui-app",
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+        ])
+        .args(extra)
+        .output()
+        .expect("run cargo tree on kui-app");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// kui-app reaches kui-persist only through its `session` feature (design
+/// 1.12 §8, its two arms): its default build reaches none, so an app that
+/// keeps no store builds none. The controls: the default walk does reach
+/// kui-app's own dependencies, and `--features session` reaches
+/// kui-persist.
+#[test]
+fn kui_app_reaches_kui_persist_only_through_session() {
+    let default = app_tree(&[]);
+    assert!(
+        default.contains("kui-host") && default.contains("winit"),
+        "control: the walk reaches kui-app's own dependencies: {default:?}"
+    );
+    assert!(
+        !default.contains("kui-persist"),
+        "kui-app's default build reaches kui-persist: keep its edge optional, behind `session`"
+    );
+    assert!(
+        app_tree(&["--features", "session"]).contains("kui-persist"),
+        "control: kui-app --features session reaches kui-persist"
     );
 }
 

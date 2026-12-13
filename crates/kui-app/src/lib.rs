@@ -18,7 +18,18 @@
 //! and an exit hook that gets it as the run ends ([`LaunchCx`],
 //! [`ExitCx`]). The OS's app events (a link with one of the app's URL
 //! schemes, files to open) reach the window's handlers
-//! ([`SetupCx::on_app_event`], [`AppEvent`]), a launch's included.
+//! ([`SetupCx::on_app_event`], [`AppEvent`]), a launch's included. The
+//! app's identity ([`AppIdentity`]: its id, its name, its data folder)
+//! comes from [`LaunchCx::identity`].
+//!
+//! With the `session` feature, every kui-persist store in the process is
+//! flushed at the end of a run, on every quit route KUI sees, after the
+//! window's close handlers and the exit hook and within
+//! `PERSIST_FLUSH_BOUND` (500 ms); its pending saves start at once when the
+//! window loses the keyboard or is covered. An app opens its stores in its
+//! scope or later. Without the feature kui-app reaches no kui-persist, and
+//! an app that keeps stores of its own calls `kui_persist::flush_all`
+//! itself before it exits.
 //!
 //! With the `testing` feature, the `testing` module steps a `CoreWindow`
 //! headless through kui-host's real window loop on a scripted clock, at
@@ -42,6 +53,7 @@ static TEST_ALLOCATOR: kui_counters::alloc::Counting = kui_counters::alloc::Coun
 
 mod drawing;
 mod glyphs;
+mod persist;
 mod runner;
 mod scope;
 mod wall;
@@ -52,9 +64,12 @@ pub use kui_core::anim::MotionMode;
 pub use kui_frame::GpuPrewarm;
 pub use kui_host::app::app_events::AppEvent;
 pub use kui_host::app::host_calls::ProcessActivity;
+pub use kui_host::app::identity::AppIdentity;
 #[cfg(feature = "metrics")]
 pub use kui_host::metrics::window_timings::WindowTimings;
 pub use kui_host::window::{SystemAppearance, SystemColorScheme};
+#[cfg(feature = "session")]
+pub use persist::PERSIST_FLUSH_BOUND;
 pub use runner::{OpenError, RendererCapacity, RunError, WindowOptions, run, run_scoped};
 pub use scope::{ExitCx, ExitReason, LaunchCx};
 pub use wall::SystemWall;
