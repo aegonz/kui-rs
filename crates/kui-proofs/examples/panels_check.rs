@@ -23,6 +23,7 @@
 //! file `KUI_PANELS_RECORD` names, appended to one line per step: `t_ms`
 //! (since the process started), `unix_ms`, `frames` (the window's presents
 //! so far) and what happened: `start pid=<pid> arm=<arm>`, `setup`,
+//! `waiting-key` and `key gained ms=<ms>` (the sheet arms, below),
 //! `replaced <n> tick=<tick>` (the twice arm's second also `gap=<ticks>
 //! gap_ms=<ms>`), `open answered n=<picks>`, `save answered some=<bool>`,
 //! `<panel> failed <error>`, `grid ...`, `idle ...`, `free ...`,
@@ -42,14 +43,25 @@
 //! found queued behind another) and `queued_left` (of those, ones
 //! `cancel:` left queued, which the end ended through their window).
 //!
+//! **Key first** (the sheet arms: pick, twice, close, idle): the window's
+//! title says to click it, and the arm writes `waiting-key`, then asks its
+//! first sheet only once the window has gained key (kui-host's
+//! `focus_losses().gained`), writing `key gained ms=<ms waited>`; the
+//! feed and the idle read start then too. An app launched from a process
+//! in the background is not made active (macOS's cooperative activation),
+//! so an unattended run needs a click on the window at the `waiting-key`
+//! line. With no key in 30 s the arm asks no sheet and ends
+//! `inconclusive` (3), whatever else it read.
+//!
 //! **`losses`** (kui-host's `focus_losses`, read on the main thread after
 //! the run): `own_sheet` (the window's losses of key the host tagged as
-//! taken by its own sheet, B-pop1) and `other`. The window takes key before
-//! its first sheet shows, so every arm but free fails with `own_sheet=0`
-//! (the runner did not tag the loss, or tagged it for another window; a
-//! run where the window never had key, the owner having clicked away
-//! first, fails too: repeat it). The free arm fails with `own_sheet` above
-//! 0: a free-standing panel is not the window's.
+//! taken by its own sheet, B-pop1), `other` and `gained`. The window has
+//! key as its first sheet shows (key first), so every arm but free fails
+//! with `own_sheet=0` (the runner did not tag the loss, or tagged it for
+//! another window; a run where the window lost key before its sheet
+//! showed, the owner having clicked away, fails too: repeat it). The free
+//! arm fails with `own_sheet` above 0: a free-standing panel is not the
+//! window's.
 //!
 //! The pick, twice and close arms feed the window at 240 Hz (a bar moves),
 //! so frames run at the display's rate throughout; the idle and free arms
@@ -108,8 +120,8 @@
 //!    pointer on the sheet; after ten seconds pick a file (or quit: the
 //!    read needs no pick, so the arm also runs unattended, `kill -TERM`
 //!    once the `idle frames=` line is written). The read is fixed: from
-//!    setup + 1 s (`idle read from`, after the sheet's attach) to setup +
-//!    6 s, on a thread of its own, the window may present at most
+//!    key + 1 s (`idle read from`, after the sheet's attach) to key + 6 s,
+//!    on a thread of its own, the window may present at most
 //!    [`IDLE_FRAMES_ALLOWED`] frames and wake at most [`IDLE_WAKES_ALLOWED`]
 //!    times (pre-registered: a late attach event, the key-window change, a
 //!    stray pointer or modifier event; a steady stream from a sheet would
@@ -126,7 +138,7 @@
 //!
 //! **The unattended read** (bar 6, "pacing back on time"): in the feed
 //! arms, a `grid` line reads 2 s of frame records after each phase: `show`
-//! (from setup: the first sheet's show), `replace` (each replacement),
+//! (from key: the first sheet's show), `replace` (each replacement),
 //! `ended` (each answer): `grid phase=<p> done=<bool> frames=<n>
 //! period_us=<µs> off_grid=<m>`, where `off_grid` counts the frames whose
 //! target is not one period after the one before: 0 when the pacer is on
@@ -196,11 +208,16 @@ const FEED: Duration = Duration::from_micros(4_167);
 /// The free arm asks its first panel this long after setup, once the
 /// window has opened in front.
 const FREE_AFTER: Duration = Duration::from_millis(500);
-/// The idle arm's read starts this long after setup, past the sheet's
-/// attach.
+/// The idle arm's read starts this long after key (its sheet's ask), past
+/// the sheet's attach.
 const IDLE_FROM: Duration = Duration::from_secs(1);
-/// The idle arm's read ends this long after setup: a fixed 5 s read.
+/// The idle arm's read ends this long after key: a fixed 5 s read.
 const IDLE_UNTIL: Duration = Duration::from_secs(6);
+/// How long a sheet arm waits for the window to gain key before its first
+/// sheet: past it, the arm is inconclusive.
+const KEY_WAIT: Duration = Duration::from_secs(30);
+/// How often the wait for key reads the host's count.
+const KEY_POLL: Duration = Duration::from_millis(5);
 /// The idle arm's pre-registered allowance: frames presented over the
 /// read.
 const IDLE_FRAMES_ALLOWED: u64 = 2;
@@ -219,6 +236,8 @@ static STARTED: OnceLock<Instant> = OnceLock::new();
 static COUNTS: OnceLock<Arc<WindowCounts>> = OnceLock::new();
 /// The idle arm's sheet was answered (picked, or refused).
 static IDLE_ANSWERED: AtomicBool = AtomicBool::new(false);
+/// A sheet arm's window never gained key within [`KEY_WAIT`].
+static KEY_NEVER: AtomicBool = AtomicBool::new(false);
 /// The twice arm's orphan read: the ends 1 s after the second replace.
 static TWICE_READ: OnceLock<PanelEnds> = OnceLock::new();
 /// The twice arm's gap (`KUI_PANELS_TWICE_GAP`), once read.
@@ -269,6 +288,16 @@ impl Arm {
             Self::Close => "close",
             Self::Idle => "idle",
             Self::Free => "free",
+        }
+    }
+
+    /// The window's title: the sheet arms ask for a click (key first).
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Free => "kui: panels check",
+            Self::Pick | Self::Twice | Self::Close | Self::Idle => {
+                "kui: panels check: click this window"
+            }
         }
     }
 
@@ -514,7 +543,7 @@ fn arm_grid(check: &mut Check, phase: &'static str) {
 }
 
 /// The idle arm's read, on a thread of its own: the window's frames and
-/// wakes from setup + 1 s to setup + 6 s, with the sheet up throughout.
+/// wakes from key + 1 s to key + 6 s, with the sheet up throughout.
 fn idle_read(counts: &WindowCounts) {
     thread::sleep(IDLE_FROM);
     let from = Instant::now();
@@ -801,8 +830,8 @@ fn verdict(arm: Arm, error: Option<String>) -> ExitCode {
     record(&format!("ends {}", ends()));
     let losses = focus_losses();
     record(&format!(
-        "losses own_sheet={} other={}",
-        losses.own_sheet, losses.other
+        "losses own_sheet={} other={} gained={}",
+        losses.own_sheet, losses.other, losses.gained
     ));
     let marks = MARKS.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let mut fails = FAILS.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -856,7 +885,14 @@ fn verdict(arm: Arm, error: Option<String>) -> ExitCode {
             Some(_) => {}
         }
     }
-    let (word, code, why) = if !fails.is_empty() {
+    let (word, code, why) = if KEY_NEVER.load(Ordering::Relaxed) {
+        // No sheet was asked: nothing else the arm read applies.
+        (
+            "inconclusive",
+            3,
+            "the window never gained key: click it at the waiting-key line".to_owned(),
+        )
+    } else if !fails.is_empty() {
         ("fail", 1, fails.join("; "))
     } else if !unsure.is_empty() {
         ("inconclusive", 3, unsure.join("; "))
@@ -870,9 +906,48 @@ fn verdict(arm: Arm, error: Option<String>) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// The window's setup: the panels' calls, the feed (the feed arms), the
-/// frame probe's grid, the first sheet, the close handler, and the idle
-/// and free arms' threads.
+/// The window gained key (a sheet arm): ask the first sheet.
+fn on_key(check: &mut Check, marks: &mut Marks, _: &mut u64) {
+    let Some(cue) = check.arm.get_mut().first_cue() else {
+        return;
+    };
+    arm_grid(check, "show");
+    let panel = OpenPanel::files().titled(cue);
+    if let Err(refused) = check
+        .open
+        .get_mut()
+        .try_start(&mut check.picked, marks, panel)
+    {
+        record(&format!("open refused {refused:?}"));
+    }
+}
+
+/// A sheet arm's wait for key, on a thread of its own: once the window has
+/// gained key, `key` asks the first sheet and `then` starts what follows
+/// it (the feed, the idle read); with no key in [`KEY_WAIT`], neither.
+fn wait_for_key(key: impl FnOnce(), then: impl FnOnce()) {
+    let from = Instant::now();
+    record("waiting-key");
+    while focus_losses().gained == 0 {
+        if from.elapsed() >= KEY_WAIT {
+            KEY_NEVER.store(true, Ordering::Relaxed);
+            unsure(format!(
+                "the window never gained key in {} s: no sheet asked",
+                KEY_WAIT.as_secs()
+            ));
+            return;
+        }
+        thread::sleep(KEY_POLL);
+    }
+    record(&format!("key gained ms={}", from.elapsed().as_millis()));
+    key();
+    then();
+}
+
+/// The window's setup: the panels' calls, the frame probe's grid, the close
+/// handler; for a sheet arm, the wait for key, which asks the first sheet
+/// and starts the feed (the feed arms) or the idle read; the free arm's
+/// thread.
 fn setup(cx: &mut SetupCx<'_>, scope: &Arc<Scope>, arm: Arm, feed_stop: Arc<AtomicBool>) -> Bar {
     let counts = cx.counts();
     let _ = COUNTS.set(Arc::clone(&counts));
@@ -915,19 +990,15 @@ fn setup(cx: &mut SetupCx<'_>, scope: &Arc<Scope>, arm: Arm, feed_stop: Arc<Atom
                 .frame(timings);
         })),
     });
-    if let Some(cue) = arm.first_cue() {
-        let panel = OpenPanel::files().titled(cue);
-        let started = cx.update(st, |check, marks| {
-            arm_grid(check, "show");
-            check
-                .open
-                .get_mut()
-                .try_start(&mut check.picked, marks, panel)
-        });
-        if let Some(Err(refused)) = started {
-            record(&format!("open refused {refused:?}"));
-        }
-    }
+    let (key_inbox, key) = Inbox::new(
+        cx.changes(),
+        1,
+        Tail(|tail: &mut u64, new: &mut u64| {
+            *tail = *new;
+            true
+        }),
+    );
+    cx.own_inbox(key_inbox, st, on_key);
     cx.on_close(move |lease| {
         let (pending, ready) = lease.state(st).map_or((false, false), |check| {
             let picked = check.picked.get(lease);
@@ -939,29 +1010,36 @@ fn setup(cx: &mut SetupCx<'_>, scope: &Arc<Scope>, arm: Arm, feed_stop: Arc<Atom
             show_times()
         ));
     });
-    if arm.fed() {
-        thread::Builder::new()
-            .name("panels-feed".to_owned())
-            .spawn(move || {
-                let mut tick = 0_u64;
-                while !feed_stop.load(Ordering::Relaxed) {
-                    tick += 1;
-                    if feed.try_push(tick).is_err() {
-                        return;
-                    }
-                    thread::sleep(FEED);
-                }
-            })
-            .expect("the feed thread");
-    } else {
-        drop(feed);
-    }
-    if arm == Arm::Idle {
+    if arm.first_cue().is_some() {
+        let fed = arm.fed();
+        let idle = arm == Arm::Idle;
         let counts = Arc::clone(&counts);
         thread::Builder::new()
-            .name("panels-idle".to_owned())
-            .spawn(move || idle_read(&counts))
-            .expect("the idle thread");
+            .name("panels-key".to_owned())
+            .spawn(move || {
+                wait_for_key(
+                    || {
+                        let _ = key.try_push(1);
+                    },
+                    || {
+                        if idle {
+                            idle_read(&counts);
+                        } else if fed {
+                            let mut tick = 0_u64;
+                            while !feed_stop.load(Ordering::Relaxed) {
+                                tick += 1;
+                                if feed.try_push(tick).is_err() {
+                                    return;
+                                }
+                                thread::sleep(FEED);
+                            }
+                        }
+                    },
+                );
+            })
+            .expect("the key thread");
+    } else {
+        drop((key, feed, feed_stop));
     }
     if arm == Arm::Free {
         let scope = Arc::clone(scope);
@@ -1004,7 +1082,7 @@ fn main() -> ExitCode {
         twice_gap()
     ));
     let options = WindowOptions {
-        title: "kui: panels check".to_owned(),
+        title: arm.title().to_owned(),
         size: Size::new(640.0, 420.0),
         background: Color::rgb(24, 24, 28),
         ..WindowOptions::default()

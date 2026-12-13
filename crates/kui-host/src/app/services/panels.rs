@@ -153,22 +153,26 @@ pub fn panel_ends() -> PanelEnds {
     }
 }
 
-/// A window's losses of key focus the process executor tagged
-/// (`ProcessExecutor::tag_focus_loss`), for the window check's record: to
-/// the window's own sheet, or with any other cause.
+/// A window's losses and gains of key focus, as the process executor saw
+/// them (`ProcessExecutor::tag_focus_loss`), for the window check's record.
 ///
-/// Counts since the process started, read from any thread: a relaxed add
-/// on each loss of key, off every frame path.
+/// A loss is tagged to the window's own sheet, or with any other cause; the
+/// check waits for a gain before its first sheet. Counts since the process
+/// started, read from any thread: a relaxed add on each loss or gain of
+/// key, off every frame path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FocusLosses {
     /// Tagged `OwnSheet`: the window's sheet was in the table.
     pub own_sheet: u64,
     /// Any other cause (`Elsewhere`).
     pub other: u64,
+    /// Gains of key (`WindowFocusGained`).
+    pub gained: u64,
 }
 
 static LOST_TO_SHEET: AtomicU64 = AtomicU64::new(0);
 static LOST_OTHER: AtomicU64 = AtomicU64::new(0);
+static GAINED: AtomicU64 = AtomicU64::new(0);
 
 /// The losses of key tagged so far ([`FocusLosses`]): relaxed loads.
 #[must_use]
@@ -176,6 +180,7 @@ pub fn focus_losses() -> FocusLosses {
     FocusLosses {
         own_sheet: LOST_TO_SHEET.load(Ordering::Relaxed),
         other: LOST_OTHER.load(Ordering::Relaxed),
+        gained: GAINED.load(Ordering::Relaxed),
     }
 }
 
@@ -202,6 +207,11 @@ pub fn sheet_key_trace(what: std::fmt::Arguments<'_>) {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
     eprintln!("kui-sheet-key unix_ms={unix_ms} {what}");
+}
+
+/// Count a gain of key the executor saw.
+pub(crate) fn count_focus_gain() {
+    add(&GAINED, 1);
 }
 
 /// Count a loss of key the executor tagged with `cause`.
@@ -1562,10 +1572,11 @@ mod tests {
         assert_eq!(
             (
                 after.own_sheet - before.own_sheet,
-                after.other - before.other
+                after.other - before.other,
+                after.gained - before.gained
             ),
-            (2, 5),
-            "seven losses, two to the sheet; the gain is not one"
+            (2, 5, 1),
+            "seven losses, two to the sheet; the gain is counted apart"
         );
     }
 
