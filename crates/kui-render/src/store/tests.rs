@@ -1754,9 +1754,11 @@ fn a_row_change_is_a_window_of_its_own_length() {
     assert_eq!(painter_state(&store), before, "the list is as it was");
 }
 
-/// More segments changed in one render than the splice notes: the list is
-/// walked, and equals a walk. The run table has room for every count, so
-/// no compaction walks it instead.
+/// More segments changed in one render than the splice's reserve holds,
+/// in a list long enough that an eighth of it is past the reserve (one run
+/// a segment, as a grid of quads has): the list is walked, and equals a
+/// walk. The run table has room for every count, so no compaction walks
+/// it instead.
 #[test]
 fn more_windows_than_the_reserve_walk_the_list() {
     let mut store = Store::new(StoreConfig {
@@ -1765,15 +1767,19 @@ fn more_windows_than_the_reserve_walk_the_list() {
     });
     let reserve = store.noted.capacity() as u32;
     let mut delta = FrameDelta::new();
-    for index in 0..reserve + 2 {
-        write_shaped(&mut delta, index, Layer::Base, u64::from(index), 2, 0.0);
+    for index in 0..8 * reserve + 88 {
+        write_shaped(&mut delta, index, Layer::Base, u64::from(index), 1, 0.0);
     }
     apply(&mut store, &delta, idle(0));
     store.refresh();
+    assert_eq!(
+        store.note_limit, reserve as usize,
+        "anchor: the reserve holds"
+    );
     let (rebuilds, compactions) = (store.stats().rebuilds, store.stats().compactions);
     delta.reset();
     for index in 0..=reserve {
-        write_shaped(&mut delta, index, Layer::Base, u64::from(index), 3, 0.0);
+        write_shaped(&mut delta, index, Layer::Base, u64::from(index), 2, 0.0);
     }
     apply(&mut store, &delta, idle(1));
     assert!(store.noted_overflow, "anchor: the reserve overflowed");
@@ -1833,5 +1839,44 @@ fn a_noted_segment_removed_or_moved_to_the_overlay_walks_the_list() {
         );
         store.layered();
         equals_a_walk(&mut store, &format!("removed {removed}"));
+    }
+}
+
+/// A render that changes more than an eighth of the list's segments walks
+/// it, a splice of that many windows costing about as much as the walk or
+/// more; one that changes an eighth splices them. Either equals a walk.
+#[test]
+fn more_windows_than_an_eighth_of_the_list_walk_it() {
+    let mut store = Store::new(StoreConfig {
+        runs: 1024,
+        ..config(1 << 12, u64::MAX)
+    });
+    let mut delta = FrameDelta::new();
+    for index in 0..80 {
+        write_shaped(&mut delta, index, Layer::Base, u64::from(index), 2, 0.0);
+    }
+    apply(&mut store, &delta, idle(0));
+    store.refresh();
+    assert_eq!(store.note_limit, 10, "anchor: an eighth of 80");
+    for (frame, changed, runs) in [(1, 10, 3), (2, 11, 2)] {
+        let rebuilds = store.stats().rebuilds;
+        delta.reset();
+        // Every eighth segment, and past ten the second one.
+        for at in 0..changed {
+            let index = if at < 10 { 8 * at } else { 1 };
+            let runs = if index == 1 { 3 } else { runs };
+            write_shaped(&mut delta, index, Layer::Base, u64::from(index), runs, 0.0);
+        }
+        apply(&mut store, &delta, idle(frame));
+        let changes = store.refresh();
+        assert!(changes.structure, "{changed} changed: {changes:?}");
+        if changed <= 10 {
+            assert_eq!(store.windows().map(<[Window]>::len), Some(10));
+            assert_eq!(store.stats().rebuilds, rebuilds, "spliced");
+        } else {
+            assert_eq!(store.windows(), None);
+            assert_eq!(store.stats().rebuilds, rebuilds + 1, "walked");
+        }
+        equals_a_walk(&mut store, &format!("{changed} changed"));
     }
 }

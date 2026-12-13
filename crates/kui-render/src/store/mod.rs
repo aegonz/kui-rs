@@ -196,6 +196,24 @@ pub(crate) const fn changes_capacity(runs: usize) -> usize {
     if noted > 64 { noted } else { 64 }
 }
 
+/// The most windows a refresh splices into a list of `segments` sorted
+/// segments, with `reserve` noted at most: an eighth of them, and at least
+/// [`SPLICE_MIN`]. Past it the list is walked: a window costs more than a
+/// walk does a segment (refilled and its entries read again, where a walk
+/// writes each segment once), so on 10,000 one-quad segments a splice of
+/// every segment ran 6.8 % more instructions a frame than the walk, one
+/// of a quarter 0.9 % more, and one of an eighth 1.8 % fewer: the two
+/// cost the same near a fifth (F-771's worst case).
+const fn splice_limit(segments: usize, reserve: usize) -> usize {
+    let part = segments / 8;
+    let limit = if part > SPLICE_MIN { part } else { SPLICE_MIN };
+    if limit < reserve { limit } else { reserve }
+}
+
+/// The windows a refresh splices into a list of any length: at these few
+/// the splice and the walk both cost microseconds.
+const SPLICE_MIN: usize = 8;
+
 /// A segment whose painter entries a refresh spliced in place, without a
 /// walk of the list ([`Store::refresh`], F-771): a write changed its run
 /// count, or a kept run's row or kind (then `old_len == new_len`).
@@ -463,7 +481,8 @@ pub struct StoreStats {
     pub rekey_fallbacks: u64,
     /// Painter-list walks: a sort, a run-table compaction, or more
     /// segments changed (a run count, or a kept run's row or kind) in one
-    /// render than a splice notes.
+    /// render than a splice takes (an eighth of the list, at least 8, at
+    /// most the reserve).
     pub rebuilds: u64,
     /// Segments whose entries a refresh spliced into the painter list
     /// instead of walking it (F-771); 0 without the `metrics` feature.
@@ -758,9 +777,13 @@ pub(crate) struct Store {
     /// The segments written since the last [`Self::refresh`] whose run
     /// count changed, or a kept run's row or kind: the refresh splices
     /// their entries instead of walking the list (F-771). Reserved as
-    /// `reshaped` is; past it, `noted_overflow`, and the list is walked.
+    /// `reshaped` is, and held to `note_limit`; past it,
+    /// `noted_overflow`, and the list is walked.
     noted: Vec<u32>,
     noted_overflow: bool,
+    /// [`splice_limit`] for the list as the last walk left it: the list
+    /// changes length only by a sort, which walks it.
+    note_limit: usize,
     /// A write changed a segment's run count since the last refresh: its
     /// entries name new run slots.
     recounted: bool,
@@ -832,6 +855,7 @@ impl Store {
             readdressed_overflow: false,
             noted: Vec::with_capacity(changes_capacity(runs)),
             noted_overflow: false,
+            note_limit: splice_limit(0, changes_capacity(runs)),
             recounted: false,
             windows: Vec::with_capacity(changes_capacity(runs)),
             compactions_seen: 0,
@@ -2084,7 +2108,7 @@ impl Store {
     /// Note the segment at `index` for the refresh's splice.
     #[inline]
     fn note_window(&mut self, index: usize) {
-        if self.noted.len() < self.noted.capacity() {
+        if self.noted.len() < self.note_limit {
             self.noted.push(index as u32);
         } else {
             self.noted_overflow = true;
@@ -2696,7 +2720,8 @@ impl Store {
             self.sort();
         }
         // A compaction renumbered every run, and past the noted segments
-        // the splice does not know which changed: both walk the list.
+        // the splice does not know which changed (or would cost more than
+        // the walk): both walk the list.
         self.painter_dirty |=
             self.noted_overflow || self.table.compactions != self.compactions_seen;
         if self.painter_dirty {
@@ -3160,6 +3185,7 @@ impl Store {
     fn rebuild(&mut self) {
         self.painter_dirty = false;
         self.compactions_seen = self.table.compactions;
+        self.note_limit = splice_limit(self.order.len(), self.noted.capacity());
         self.stats.rebuilds += 1;
         self.painter.clear();
         let mut full = 0u32;
