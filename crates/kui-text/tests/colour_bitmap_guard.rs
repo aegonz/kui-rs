@@ -20,9 +20,12 @@ const SWASH_BITMAP: &[&str] = &[
     // Both bitmap sources take one, however `Source` is named.
     "StrikeWith",
     // swash's public strike proxy, which `color_strikes` and
-    // `alpha_strikes` wrap: its strike count comes from the table.
+    // `alpha_strikes` wrap: its strike count comes from the table. Its
+    // two strike readers by name: swash's other `materialize_` calls
+    // (font and glyph metrics) are not its bitmap path.
     "BitmapStrike",
-    "materialize_",
+    "materialize_alpha",
+    "materialize_color",
 ];
 
 /// cosmic-text's rasterizer, which no workspace crate's product source
@@ -383,19 +386,25 @@ fn no_crate_rasters_through_cosmic_text() {
     let mut found = Vec::new();
     let mut scanned = 0;
     for entry in std::fs::read_dir(crates).expect("the crates folder") {
-        let src = entry.expect("an entry").path().join("src");
+        let path = entry.expect("an entry").path();
+        let src = path.join("src");
         if src.is_dir() {
-            found.extend(offences(&src, COSMIC_RASTER));
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            let named = |hit: String| format!("{name}: {hit}");
+            found.extend(offences(&src, COSMIC_RASTER).into_iter().map(named));
             // No crate reaches swash's bitmap path either (only kui-text
             // depends on swash today).
-            found.extend(offences(&src, SWASH_BITMAP));
+            found.extend(offences(&src, SWASH_BITMAP).into_iter().map(named));
             scanned += 1;
         }
     }
     assert!(scanned > 10, "only {scanned} crates found");
     assert!(
         found.is_empty(),
-        "cosmic-text's rasterizer in product source:\n{}",
+        "cosmic-text's rasterizer or swash's bitmap path in a crate's product \
+         source:\n{}",
         found.join("\n")
     );
 }

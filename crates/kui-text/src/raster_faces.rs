@@ -22,9 +22,10 @@ pub enum RasterError {
     /// A colour bitmap glyph KUI cannot draw, counted and drawn as
     /// nothing: an sbix or CBDT record it does not read (an sbix graphic
     /// type, a `dupe` or `flip` past one level, an index subtable or image
-    /// format KUI does not read, a raw 32-bit CBDT bitmap), a record that
-    /// runs past its table or holds fewer bytes than its bitmap, an image
-    /// whose side is past 1024 px, a PNG longer than its size allows (at
+    /// format KUI does not read, a raw 32-bit CBDT bitmap, a PNG in a
+    /// strike of 1 to 8 bits a pixel), a record that runs past its table
+    /// or holds fewer bytes than its bitmap, an image, or the box it draws
+    /// into, past 1024 px on a side, a PNG longer than its size allows (at
     /// most 1 MiB), or a PNG that does not decode to its header's size.
     ColorFailed,
 }

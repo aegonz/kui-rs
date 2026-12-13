@@ -1,8 +1,8 @@
-//! F-772's malformed-font corpus, CBDT part: index subtables of every format, image records of every
-//! format, raw coverage at every depth, and the strikes and offsets a
-//! malformed CBLC can give, each held to the outcome F-772's design wrote
-//! before KUI located a CBDT image of its own, through
-//! [`super::color_corpus`]'s bounded harness. Then the differential test:
+//! F-772's malformed-font corpus, CBDT part: index subtables of every
+//! format, image records of every format, raw coverage at every depth,
+//! and the strikes and offsets a malformed CBLC can give, each held to the
+//! outcome F-772's design wrote before KUI located a CBDT image of its
+//! own, through [`super::color_corpus`]'s bounded harness. Then the differential test:
 //! on every fixture swash's colour bitmap path survives, KUI's reader and
 //! decode give swash's pixels and placement exactly.
 //!
@@ -1104,25 +1104,24 @@ fn a_large_colour_glyph_s_buffers_are_given_back() {
 }
 
 /// `ink_box` measures a colour outline (a COLR glyph) by drawing it into
-/// the rasterizer's own image, and gives that image back first, as
-/// `rasterize` does: measured at 1000 px, then at 20 px, the image keeps
-/// at most [`KEEP_IMAGE_BYTES`].
+/// the rasterizer's own image, and gives back what that image holds past
+/// [`KEEP_IMAGE_BYTES`] once the box is read: measured at 1000 px, a box
+/// whose RGBA is past that, the image keeps at most that before any other
+/// glyph is measured.
 #[test]
 fn a_colour_outline_s_box_gives_its_image_back() {
     let (shaped, font) = shaped_face(super::color_tests::tuffy_with_colr());
     let [tag, word, ..] = shaped.to_bits();
-    let key = |size: f32| {
-        let mut key = shaped.cache_key(font.0.id());
-        key.font_size_bits = size.to_bits();
-        crate::GlyphKey::of(tag, (word >> 16) as u16, &key)
-    };
+    let mut key = shaped.cache_key(font.0.id());
+    key.font_size_bits = 1000.0f32.to_bits();
+    let key = crate::GlyphKey::of(tag, (word >> 16) as u16, &key);
     let mut rasterizer = GlyphRasterizer::new();
-    assert!(rasterizer.ink_box(&font, key(1000.0)).is_some());
+    let [left, top, right, bottom] = rasterizer.ink_box(&font, key).expect("a box");
+    let drawn = (right - left) as usize * (bottom - top) as usize * 4;
     assert!(
-        rasterizer.image.0.data.capacity() > KEEP_IMAGE_BYTES,
-        "a hero size grows it"
+        drawn > KEEP_IMAGE_BYTES,
+        "anchor: a hero size's RGBA, {drawn} bytes"
     );
-    assert!(rasterizer.ink_box(&font, key(20.0)).is_some());
     assert!(
         rasterizer.image.0.data.capacity() <= KEEP_IMAGE_BYTES,
         "{}",
