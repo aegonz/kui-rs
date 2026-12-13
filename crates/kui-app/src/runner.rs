@@ -1009,6 +1009,9 @@ struct MainJobs {
     clipboard: Option<Arc<dyn ClipboardService>>,
     /// Set as the window's close begins (`Open::close_begun`).
     close_begun: Rc<Cell<bool>>,
+    /// The window's channel, for the loss of key the host sends.
+    outbox: Rc<Outbox>,
+    clock: Rc<RefCell<EventClock>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1037,6 +1040,19 @@ impl MainWindow for MainJobs {
     /// no new sheet.
     fn closing(&self) -> bool {
         self.close_begun.get()
+    }
+
+    /// The window's last sheet left with key elsewhere: the loss of key it
+    /// missed goes down its channel behind its input, stamped at its
+    /// receipt. Main thread, outside any borrow of the clock (in a sheet's
+    /// completion or the executor's pass).
+    fn send_focus_lost(&self) {
+        let timestamp = self.clock.borrow_mut().receipt();
+        self.outbox
+            .send(HostEvent::Input(InputEvent::WindowFocusLost {
+                cause: kui_host::input::FocusLossCause::Elsewhere,
+                timestamp,
+            }));
     }
 }
 
@@ -1726,6 +1742,8 @@ impl App {
             calls: Arc::clone(&calls),
             clipboard: self.clipboard.clone(),
             close_begun: Rc::clone(&close_begun),
+            outbox: Rc::clone(&outbox),
+            clock: Rc::clone(&self.clock),
         }));
         let spawned = window_loop.spawn(UiThread {
             name: format!("kui-ui-{}", u64::from(window.id())),
@@ -2568,6 +2586,58 @@ mod tests {
             repeat: false,
             timestamp: now(),
         })
+    }
+
+    /// The host's loss of key (a window's sheet left with key away from it
+    /// and the window) goes down the window's channel as `Elsewhere`,
+    /// behind the loss of key the window heard as its sheet took key: a
+    /// full channel keeps it waiting there, not dropped. It is stamped at
+    /// its receipt, never before the stamp ahead of it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_hosts_loss_of_key_waits_behind_the_input() {
+        use kui_host::input::FocusLossCause;
+        let (events, mut rx, room) = full_channel();
+        let (calls, _) = HostCallCell::counting(HostWindowId::next());
+        let clock = Rc::new(RefCell::new(EventClock::new()));
+        let jobs = MainJobs {
+            window: Weak::new(),
+            calls,
+            clipboard: None,
+            close_begun: Rc::new(Cell::new(false)),
+            outbox: Rc::new(Outbox::new(events)),
+            clock: Rc::clone(&clock),
+        };
+        let timestamp = clock.borrow_mut().receipt();
+        let heard = HostEvent::Input(InputEvent::WindowFocusLost {
+            cause: FocusLossCause::OwnSheet,
+            timestamp,
+        });
+        assert!(jobs.outbox.send(heard), "refused, it waits");
+        jobs.send_focus_lost();
+        let mut got = Vec::new();
+        while jobs.outbox.flush() {
+            got.push(rx.try_recv().expect("a filler or a sent event"));
+        }
+        while let Ok(event) = rx.try_recv() {
+            got.push(event);
+        }
+        let got = got.split_off(room);
+        let [
+            HostEvent::Input(InputEvent::WindowFocusLost {
+                cause: FocusLossCause::OwnSheet,
+                timestamp: first,
+            }),
+            HostEvent::Input(InputEvent::WindowFocusLost {
+                cause: FocusLossCause::Elsewhere,
+                timestamp: sent,
+            }),
+        ] = got.as_slice()
+        else {
+            panic!("the heard loss, then the sent one: {got:?}");
+        };
+        assert_eq!(sent.instant, sent.received, "stamped at its receipt");
+        assert!(sent.instant >= first.instant, "never before the one ahead");
     }
 
     /// A menu's command is kept as a key is: one the full channel refuses

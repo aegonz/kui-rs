@@ -185,6 +185,13 @@ pub trait MainWindow {
     fn closing(&self) -> bool {
         false
     }
+    /// Send the window a loss of key focus with cause
+    /// [`FocusLossCause::Elsewhere`], stamped at its receipt, in order with
+    /// its input: its sheet left the live-sheet table with key away from
+    /// it and from the window, so the loss the window heard, which went to
+    /// that sheet, was not the last. Nothing by default (no window to send
+    /// to).
+    fn send_focus_lost(&self) {}
 }
 
 /// What runs one main job: the system services in an app, a recorder in
@@ -643,7 +650,7 @@ impl ProcessExecutor {
                 Some(found)
             }
         };
-        self.sheets.show(job, parent.as_deref());
+        self.sheets.show(job, parent.as_ref());
     }
 
     /// The window of host id `window` closes: before it hides, its panels
@@ -674,9 +681,11 @@ impl ProcessExecutor {
     /// behind one going, or back from the Dock before its sheet takes key.
     /// A loss to another app then is tagged `OwnSheet` too, which ends in
     /// the same state as the sheet taking key first, unless the sheet never
-    /// shows. A free-standing panel is not the window's: the cause stays as
-    /// the translator wrote it. Each loss is counted ([`focus_losses`]),
-    /// and each gain of key (for a window check's wait for key). Any other
+    /// shows; when its completion then runs with key elsewhere, the window
+    /// is sent the loss again as `Elsewhere` ([`MainWindow::send_focus_lost`]).
+    /// A free-standing panel is not the window's: the cause stays as the
+    /// translator wrote it. Each loss is counted ([`focus_losses`]), and
+    /// each gain of key (for a window check's wait for key). Any other
     /// event is left as is. Main thread, on each event the translator
     /// gives: a discriminant test or two for any other event.
     #[inline]

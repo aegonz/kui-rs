@@ -41,7 +41,7 @@
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -157,9 +157,10 @@ pub fn panel_ends() -> PanelEnds {
 /// them (`ProcessExecutor::tag_focus_loss`), for the window check's record.
 ///
 /// A loss is tagged to the window's own sheet, or with any other cause; the
-/// check waits for a gain before its first sheet. Counts since the process
-/// started, read from any thread: a relaxed add on each loss or gain of
-/// key, off every frame path.
+/// host sends one itself as a window's last sheet leaves with key
+/// elsewhere; the check waits for a gain before its first sheet. Counts
+/// since the process started, read from any thread: a relaxed add on each
+/// loss or gain of key, off every frame path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FocusLosses {
     /// Tagged `OwnSheet`: the window's sheet was in the table.
@@ -168,20 +169,25 @@ pub struct FocusLosses {
     pub other: u64,
     /// Gains of key (`WindowFocusGained`).
     pub gained: u64,
+    /// Sent by the host (`MainWindow::send_focus_lost`), in neither count
+    /// above: the window's last sheet left with key elsewhere.
+    pub sent: u64,
 }
 
 static LOST_TO_SHEET: AtomicU64 = AtomicU64::new(0);
 static LOST_OTHER: AtomicU64 = AtomicU64::new(0);
 static GAINED: AtomicU64 = AtomicU64::new(0);
+static LOST_SENT: AtomicU64 = AtomicU64::new(0);
 
-/// The losses tagged and the gains of key so far ([`FocusLosses`]):
-/// relaxed loads.
+/// The losses tagged and sent and the gains of key so far
+/// ([`FocusLosses`]): relaxed loads.
 #[must_use]
 pub fn focus_losses() -> FocusLosses {
     FocusLosses {
         own_sheet: LOST_TO_SHEET.load(Ordering::Relaxed),
         other: LOST_OTHER.load(Ordering::Relaxed),
         gained: GAINED.load(Ordering::Relaxed),
+        sent: LOST_SENT.load(Ordering::Relaxed),
     }
 }
 
@@ -189,10 +195,10 @@ static SHEET_KEY_TRACE: OnceLock<bool> = OnceLock::new();
 
 /// Whether the sheet-key trace is on: `KUI_TRACE_SHEET_KEY` set, read
 /// once. It writes one stderr line per step of a sheet's hold on key (made,
-/// entered, begun, taken out; a window's focus change and its tag), in the
-/// order they ran on the main thread, for a window run's record. Off by
-/// default: a load per step. On, a panel's show time counts the lines
-/// written inside its show.
+/// entered, begun, taken out, where key is as it leaves; a window's focus
+/// change and its tag), in the order they ran on the main thread, for a
+/// window run's record. Off by default: a load per step. On, a panel's show
+/// time counts the lines written inside its show.
 #[doc(hidden)]
 #[inline]
 pub fn sheet_key_trace_on() -> bool {
@@ -265,6 +271,13 @@ pub(crate) trait Panel {
     fn begin(&self, done: Done);
     /// End it as the user's Cancel would: its `done` runs, if it has not.
     fn end(&self);
+    /// Whether key focus is away from the window this sheet shows on, from
+    /// the sheet and from the sheets on it: asked as the sheet leaves the
+    /// table ([`left`]), before a cancel ends it. `false` for a
+    /// free-standing panel, and by default.
+    fn key_elsewhere(&self) -> bool {
+        false
+    }
 }
 
 /// What makes panels: AppKit's in an app, a stand-in in tests.
@@ -303,6 +316,9 @@ impl Panels for NoPanels {
 struct Live {
     /// The asking window's host id; `None` for a free-standing panel.
     window: Option<u64>,
+    /// The asking window, which the table does not keep alive; `None` for
+    /// a free-standing panel.
+    parent: Option<Weak<dyn MainWindow>>,
     ticket: Ticket,
     panel: Rc<dyn Panel>,
     /// Its sink waits for the answer; dropped unanswered, it answers
@@ -334,7 +350,7 @@ impl Sheets {
     /// answers `Busy`; a panel that cannot be made answers why. Its answer
     /// comes from its completion ([`Self::finish`]), or `Lost` from a
     /// close.
-    pub(crate) fn show(self: &Rc<Self>, job: HostJob, parent: Option<&dyn MainWindow>) {
+    pub(crate) fn show(self: &Rc<Self>, job: HostJob, parent: Option<&Rc<dyn MainWindow>>) {
         if let Err(error) = job.request.check() {
             super::answer(job, Err(error));
             return;
@@ -347,7 +363,7 @@ impl Sheets {
         if sheet_key_trace_on() {
             sheet_key_trace(format_args!("make window={:?}", job.window));
         }
-        let panel = match self.panels.make(&job.request, parent) {
+        let panel = match self.panels.make(&job.request, parent.map(Rc::as_ref)) {
             Ok(panel) => panel,
             Err(error) => {
                 super::answer(job, Err(error));
@@ -365,6 +381,7 @@ impl Sheets {
         }
         self.live.borrow_mut().push(Live {
             window: job.window,
+            parent: parent.map(Rc::downgrade),
             ticket,
             panel: Rc::clone(&panel),
             job,
@@ -400,13 +417,18 @@ impl Sheets {
     /// and the requester reads `Lost` (the conversion's own guard).
     pub(crate) fn finish(&self, ticket: Ticket, outcome: Outcome) {
         guarded("a panel's completion", || {
-            let Some(Live { job, panel, .. }) = self.take(ticket) else {
+            let Some(Live {
+                parent, job, panel, ..
+            }) = self.take(ticket)
+            else {
                 add(&SETTLED, 1);
                 return;
             };
             let result = reply(&job.request, outcome);
             super::answer(job, result);
+            let away_from = away(parent.as_ref(), &*panel);
             drop(panel);
+            left(away_from);
         });
     }
 
@@ -414,13 +436,26 @@ impl Sheets {
     /// unanswered (its requester has gone) and end the panel, whose
     /// completion then finds nothing. Returns whether `ticket` was showing.
     pub(crate) fn cancel(&self, ticket: Ticket) -> bool {
-        let Some(Live { mut job, panel, .. }) = self.take(ticket) else {
+        let Some(Live {
+            parent,
+            mut job,
+            panel,
+            ..
+        }) = self.take(ticket)
+        else {
             return false;
         };
         job.forget();
         drop(job);
         add(&ENDED, 1);
+        // Where key is, read before the end: after it, AppKit is moving key
+        // off the sheet.
+        let mut away_from = None;
+        guarded("a cancelled sheet's key read", || {
+            away_from = away(parent.as_ref(), &*panel);
+        });
         guarded("a cancelled panel's end", || panel.end());
+        guarded("a cancelled sheet's leaving", || left(away_from));
         true
     }
 
@@ -525,6 +560,28 @@ fn guarded(what: &'static str, f: impl FnOnce()) {
     }
 }
 
+/// The window of `sheet`, a sheet on `parent` (`None`: a free-standing
+/// panel) leaving the table by its completion or a cancel, when key focus
+/// is away from both ([`Panel::key_elsewhere`]); `None` otherwise, and once
+/// the window has gone.
+fn away(parent: Option<&Weak<dyn MainWindow>>, sheet: &dyn Panel) -> Option<Rc<dyn MainWindow>> {
+    let parent = parent.and_then(Weak::upgrade)?;
+    sheet.key_elsewhere().then_some(parent)
+}
+
+/// A sheet left the table, the window's only one (a second answers
+/// `Busy`), with key focus away ([`away`]): the window's last loss of key
+/// went to that sheet and none came after it (key left the app, or went
+/// to another window, from the sheet). The window is sent one
+/// ([`MainWindow::send_focus_lost`]), so what it kept open for its sheet
+/// closes. A close sends nothing (its window goes).
+fn left(away: Option<Rc<dyn MainWindow>>) {
+    if let Some(window) = away {
+        window.send_focus_lost();
+        add(&LOST_SENT, 1);
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) use appkit::AppKitPanels;
 
@@ -596,6 +653,63 @@ mod appkit {
                 _ => return Err(HostError::Unsupported),
             };
             Ok(Rc::new(AppKitPanel { kind, sheet_on }))
+        }
+    }
+
+    /// Which window holds key focus as a sheet leaves, against the window
+    /// it shows on.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Holder {
+        /// The window itself: it hears its own loss of key.
+        Window,
+        /// The sheet, or a sheet on the window or on the sheet (a save
+        /// panel's "Replace?" alert): its sheets'.
+        Sheet,
+        /// Any other window.
+        Other,
+    }
+
+    /// How many sheet parents [`holder`] climbs: a sheet on a sheet on a
+    /// panel is as deep as AppKit's panels go.
+    const SHEET_DEPTH: usize = 4;
+
+    /// Which window `key` is to the sheet `sheet` on `window` ([`Holder`]):
+    /// the sheet itself counts whatever its `sheetParent` reads (AppKit may
+    /// detach it before its completion runs).
+    fn holder(key: &NSWindow, window: &NSWindow, sheet: &NSWindow) -> Holder {
+        if std::ptr::eq(key, window) {
+            return Holder::Window;
+        }
+        if std::ptr::eq(key, sheet) {
+            return Holder::Sheet;
+        }
+        let mut up = key.sheetParent();
+        for _ in 0..SHEET_DEPTH {
+            let Some(parent) = up else {
+                break;
+            };
+            if std::ptr::eq(&*parent, window) || std::ptr::eq(&*parent, sheet) {
+                return Holder::Sheet;
+            }
+            up = parent.sheetParent();
+        }
+        Holder::Other
+    }
+
+    /// Whether key focus is away from a sheet's window and its sheets, from
+    /// whether the app is `active` and which window holds key (`None`: no
+    /// key window). The window itself never is: it hears its own loss. Its
+    /// sheets are while the app is not active; any other window always is.
+    /// No key window is away only while the app is not active: in an
+    /// active app it is a moment between two windows, key coming back, so
+    /// a panel that takes key without activating the app (Spotlight's)
+    /// counts as not away: by policy, the window's popover then stays, as
+    /// it would after the user finished the sheet.
+    pub(super) const fn key_away(active: bool, holder: Option<Holder>) -> bool {
+        match holder {
+            Some(Holder::Window) => false,
+            Some(Holder::Sheet) | None => !active,
+            Some(Holder::Other) => true,
         }
     }
 
@@ -702,6 +816,32 @@ mod appkit {
                 window.endSheet_returnCode(panel, NSModalResponseCancel);
                 panel.orderOut(None);
             }
+        }
+
+        /// AppKit's key window and the app's activity ([`key_away`]), read
+        /// once as the sheet leaves; a sheet-key trace line has what it
+        /// read, the key window by class.
+        fn key_elsewhere(&self) -> bool {
+            let Some(window) = self.sheet_on.as_deref() else {
+                return false;
+            };
+            let Some(mtm) = MainThreadMarker::new() else {
+                return false;
+            };
+            let app = NSApplication::sharedApplication(mtm);
+            let active = app.isActive();
+            let key = app.keyWindow();
+            let holder = key
+                .as_deref()
+                .map(|key| holder(key, window, self.kind.panel()));
+            let away = key_away(active, holder);
+            if super::sheet_key_trace_on() {
+                super::sheet_key_trace(format_args!(
+                    "left app_active={active} holder={holder:?} key={:?} away={away}",
+                    key.as_deref().map(|key| key.class().name()),
+                ));
+            }
+            away
         }
     }
 
@@ -980,6 +1120,28 @@ mod appkit {
                 );
             }
         }
+
+        /// Key focus is away from a sheet's window when another window
+        /// holds it, or when the app is not active and the window itself
+        /// does not; never while the window holds it (it hears its own
+        /// loss), nor while its sheets or no window hold it in an active
+        /// app (key on its way back).
+        #[test]
+        fn key_is_away_when_the_app_or_another_window_has_it() {
+            let rows = [
+                ((false, None), true, "the app in the background"),
+                ((false, Some(Holder::Window)), false, "the window itself"),
+                ((false, Some(Holder::Sheet)), true, "inactive, a sheet"),
+                ((false, Some(Holder::Other)), true, "inactive, another"),
+                ((true, Some(Holder::Other)), true, "another window key"),
+                ((true, Some(Holder::Window)), false, "the window key"),
+                ((true, Some(Holder::Sheet)), false, "its sheet key"),
+                ((true, None), false, "no key window yet"),
+            ];
+            for ((active, holder), away, row) in rows {
+                assert_eq!(key_away(active, holder), away, "{row}");
+            }
+        }
     }
 }
 
@@ -1026,6 +1188,11 @@ mod tests {
         shown: Vec<(Option<u64>, Option<Done>)>,
         /// How many panels were ended.
         ended: u32,
+        /// What each panel reports for [`Panel::key_elsewhere`].
+        elsewhere: bool,
+        /// An end moves key (`elsewhere` flips): as AppKit moves it off a
+        /// sheet as the sheet ends.
+        flips: bool,
     }
 
     /// Panels that show nothing: each holds its completion for the test
@@ -1048,7 +1215,15 @@ mod tests {
         }
 
         fn end(&self) {
-            self.shelf.borrow_mut().ended += 1;
+            let mut shelf = self.shelf.borrow_mut();
+            shelf.ended += 1;
+            if shelf.flips {
+                shelf.elsewhere = !shelf.elsewhere;
+            }
+        }
+
+        fn key_elsewhere(&self) -> bool {
+            self.shelf.borrow().elsewhere
         }
     }
 
@@ -1075,6 +1250,16 @@ mod tests {
         fn ended(&self) -> u32 {
             self.0.borrow().ended
         }
+
+        /// Where the panels report key focus to be from now on.
+        fn key_elsewhere(&self, elsewhere: bool) {
+            self.0.borrow_mut().elsewhere = elsewhere;
+        }
+
+        /// Whether an end moves key from now on.
+        fn flip_key_on_end(&self, flips: bool) {
+            self.0.borrow_mut().flips = flips;
+        }
     }
 
     /// Panels whose completion runs at once, as AppKit may run it: inside
@@ -1084,12 +1269,15 @@ mod tests {
     struct AtOnce {
         fails: Option<i64>,
         ended: Rc<Cell<u32>>,
+        /// What each panel reports for [`Panel::key_elsewhere`].
+        elsewhere: bool,
     }
 
     struct AtOncePanel {
         fails: Option<i64>,
         done: Cell<Option<Done>>,
         ended: Rc<Cell<u32>>,
+        elsewhere: bool,
     }
 
     impl Panel for AtOncePanel {
@@ -1106,6 +1294,10 @@ mod tests {
                 done(Outcome::Cancelled);
             }
         }
+
+        fn key_elsewhere(&self) -> bool {
+            self.elsewhere
+        }
     }
 
     impl Panels for AtOnce {
@@ -1118,11 +1310,21 @@ mod tests {
                 fails: self.fails,
                 done: Cell::new(None),
                 ended: Rc::clone(&self.ended),
+                elsewhere: self.elsewhere,
             }))
         }
     }
 
-    struct Parent(HostCallCell);
+    /// The losses of key sent to a [`Parent`], and how many answers
+    /// `log` held at each.
+    #[derive(Default)]
+    struct Key {
+        sent: Cell<u32>,
+        log: RefCell<Option<Log>>,
+        answers: RefCell<Vec<usize>>,
+    }
+
+    struct Parent(HostCallCell, Rc<Key>);
 
     impl MainWindow for Parent {
         fn cell(&self) -> &HostCallCell {
@@ -1130,10 +1332,25 @@ mod tests {
         }
 
         fn make_calls(&self) {}
+
+        fn send_focus_lost(&self) {
+            let key = &self.1;
+            key.sent.set(key.sent.get() + 1);
+            if let Some(log) = key.log.borrow().as_ref() {
+                key.answers.borrow_mut().push(log.lock().unwrap().len());
+            }
+        }
     }
 
-    fn parent() -> Parent {
-        Parent(HostCallCell::new(WindowId::next(), Arc::new(Quiet)))
+    fn parent() -> Rc<dyn MainWindow> {
+        keyed().0
+    }
+
+    /// A parent, and the losses of key sent to it.
+    fn keyed() -> (Rc<dyn MainWindow>, Rc<Key>) {
+        let key = Rc::new(Key::default());
+        let cell = HostCallCell::new(WindowId::next(), Arc::new(Quiet));
+        (Rc::new(Parent(cell, Rc::clone(&key))), key)
     }
 
     fn job(log: &Log, request: impl Into<HostRequest>, window: Option<u64>) -> HostJob {
@@ -1369,6 +1586,102 @@ mod tests {
         sheets.show(job, None);
         held.complete(0, Outcome::Picked(Vec::new()));
         assert_eq!(sheets.len(), 0);
+    }
+
+    /// A window's sheet that leaves with key focus away from the window
+    /// and its sheets (the app in the background, or another window key)
+    /// sends the window the loss of key it missed: its last went to the
+    /// sheet. A cancel sends one from where key was before its end (AppKit
+    /// moves key off the sheet as it ends); a completion sends one after
+    /// its answer, also when it runs inside the show (a sheet that cannot
+    /// show). Nothing is sent while key is on the window or its sheets, for
+    /// a free-standing panel, at a close, or once the window has gone, and
+    /// only what is sent is counted. Through the executor, the window it
+    /// found is the one sent to. (Only this test sends, so the count's
+    /// growth is its own.)
+    #[test]
+    fn a_sheet_that_leaves_with_key_elsewhere_sends_a_loss() {
+        let before = focus_losses().sent;
+        let (sheets, held, log) = rig();
+        let (window, key) = keyed();
+        *key.log.borrow_mut() = Some(Arc::clone(&log));
+        let id = window.cell().host_id();
+        held.key_elsewhere(true);
+        held.flip_key_on_end(true);
+        let panel = job(&log, OpenPanel::files(), Some(id));
+        let ticket = panel.ticket;
+        sheets.show(panel, Some(&window));
+        assert_eq!(key.sent.get(), 0, "nothing while it shows");
+        assert!(sheets.cancel(ticket));
+        assert_eq!(key.sent.get(), 1, "cancelled in the background");
+        let panel = job(&log, OpenPanel::files(), Some(id));
+        let ticket = panel.ticket;
+        sheets.show(panel, Some(&window));
+        assert!(sheets.cancel(ticket));
+        assert_eq!(
+            key.sent.get(),
+            1,
+            "cancelled in the foreground, key moving as it ends"
+        );
+        held.flip_key_on_end(false);
+        sheets.show(job(&log, SavePanel::new(), Some(id)), Some(&window));
+        held.complete(2, Outcome::Cancelled);
+        assert_eq!(key.sent.get(), 2, "completed in the background");
+        assert_eq!(
+            *key.answers.borrow(),
+            [0, 1],
+            "a cancel answers nothing; a completion's answer goes first"
+        );
+        held.key_elsewhere(false);
+        sheets.show(job(&log, OpenPanel::files(), Some(id)), Some(&window));
+        held.complete(3, Outcome::Picked(vec![PathBuf::from("/tmp/a.csv")]));
+        assert_eq!(key.sent.get(), 2, "key on the window or its sheet");
+        held.key_elsewhere(true);
+        sheets.show(job(&log, OpenPanel::files(), None), None);
+        held.complete(4, Outcome::Cancelled);
+        assert_eq!(key.sent.get(), 2, "a free-standing panel");
+        sheets.show(job(&log, OpenPanel::files(), Some(id)), Some(&window));
+        assert_eq!(sheets.end_window(id), 1);
+        held.complete(5, Outcome::Cancelled);
+        assert_eq!(key.sent.get(), 2, "a close");
+        let panel = job(&log, OpenPanel::files(), Some(id));
+        let ticket = panel.ticket;
+        sheets.show(panel, Some(&window));
+        drop(window);
+        assert!(sheets.cancel(ticket));
+        assert_eq!(key.sent.get(), 2, "the window gone");
+        assert_eq!(sheets.len(), 0);
+
+        let (window, key) = keyed();
+        let id = window.cell().host_id();
+        for (elsewhere, sent) in [(true, 1), (false, 1)] {
+            let failing = Sheets::new(Box::new(AtOnce {
+                fails: Some(-2),
+                elsewhere,
+                ..AtOnce::default()
+            }));
+            failing.show(job(&log, OpenPanel::files(), Some(id)), Some(&window));
+            assert_eq!(key.sent.get(), sent, "it could not show, {elsewhere}");
+        }
+
+        let (executor, served, _wakes) = executor();
+        let key = Rc::new(Key::default());
+        let cell = HostCallCell::new(WindowId::next(), Arc::new(Quiet))
+            .with_route(Arc::clone(executor.seam()) as Arc<dyn JobRoute>);
+        let window: Rc<dyn MainWindow> = Rc::new(Parent(cell, Rc::clone(&key)));
+        executor.add(Rc::clone(&window));
+        served.key_elsewhere(true);
+        let panel = job(&log, OpenPanel::files(), None);
+        let cancel = panel.request.cancel_of(panel.ticket);
+        window.cell().hand_off(&mut vec![panel]);
+        executor.drain();
+        assert_eq!(executor.sheets_showing(), 1);
+        window
+            .cell()
+            .hand_off(&mut vec![HostJob::new(cancel, None)]);
+        executor.drain();
+        assert_eq!(key.sent.get(), 1, "through the executor");
+        assert_eq!(focus_losses().sent - before, 4, "only what is sent");
     }
 
     /// A show that panics never leaves an entry behind: it answers `Lost`.
