@@ -13,7 +13,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use kui_app::{
-    ProcessActivity, RendererCapacity, RunError, SetupCx, SystemColorScheme, WindowOptions,
+    GpuPrewarm, ProcessActivity, RendererCapacity, RunError, SetupCx, SystemColorScheme,
+    WindowOptions,
 };
 use kui_core::phase::Config;
 use kui_text::{FontLibrary, FontLibraryBuilder, StyleId, SystemFonts, TextStyle};
@@ -255,6 +256,9 @@ impl App {
             background: self.theme.layer_background(),
             clear_slot: self.clear_slot,
             process_activity: self.process_activity,
+            // The window's default (F-841): the switch is stored only until
+            // the host's wake reads it, so an app has nothing to set yet.
+            gpu_prewarm: GpuPrewarm::On,
         }
     }
 
@@ -420,6 +424,10 @@ mod tests {
             (defaults.min_size, defaults.max_size),
             (window.min_size, window.max_size),
             "no size limits when the app sets none"
+        );
+        assert_eq!(
+            defaults.gpu_prewarm, window.gpu_prewarm,
+            "the window's GPU pre-warm (F-841)"
         );
     }
 
