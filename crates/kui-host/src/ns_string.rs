@@ -260,7 +260,7 @@ pub(crate) fn of_units(units: &[u16]) -> Retained<NSString> {
 #[cfg(test)]
 pub(crate) mod testing {
     use std::fmt::Write as _;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use objc2_06::rc::Retained;
     use objc2_06::runtime::AnyObject;
@@ -337,8 +337,10 @@ pub(crate) mod testing {
     }
 
     /// The events at `level` and above `run` raised on this thread, each
-    /// as its fields, ` name=value` apiece.
+    /// as its fields, ` name=value` apiece. No line is missed for another
+    /// thread having reached it first ([`hold_interest`]).
     pub(crate) fn logged(level: tracing::Level, run: impl FnOnce()) -> Vec<String> {
+        hold_interest();
         let lines = Arc::new(Mutex::new(Vec::new()));
         let keep = Keep {
             level,
@@ -346,6 +348,67 @@ pub(crate) mod testing {
         };
         tracing::subscriber::with_default(keep, run);
         std::mem::take(&mut *lines.lock().expect("no panic held it"))
+    }
+
+    /// Make a capture see each line its thread reaches, whichever thread
+    /// reached the line first (F-866). A test that reaches a line a
+    /// capturing test also reaches must call this first: [`logged`] does,
+    /// and so do the app event tests' route and the host seam tests'
+    /// executor.
+    ///
+    /// tracing works out once, when a thread first reaches a log line,
+    /// whether any subscriber wants it, and keeps the answer. While at most
+    /// one subscriber is registered (a lone capture), it asks only the
+    /// reaching thread's own subscriber, and takes no lock. So a line
+    /// another test reaches first, with nothing capturing on its thread,
+    /// can be kept as "never" after a capture here worked every line out
+    /// afresh, and the capture misses it.
+    ///
+    /// Two subscribers that take nothing are registered for good, so the
+    /// count of registered subscribers never falls to one. tracing then
+    /// asks every registered subscriber, under the lock it registers a
+    /// subscriber under: a capture already registered is asked, and one
+    /// registered later works every line out again after. What is left is
+    /// a test that does not call this, first reaching a shared line before
+    /// any test has, and stalled through another test's whole capture set
+    /// up: far rarer, and none of the tests that share app event lines.
+    pub(crate) fn hold_interest() {
+        static HELD: OnceLock<[tracing::Dispatch; 2]> = OnceLock::new();
+        HELD.get_or_init(|| [tracing::Dispatch::new(Deaf), tracing::Dispatch::new(Deaf)]);
+    }
+
+    /// A subscriber that takes nothing ([`hold_interest`]).
+    struct Deaf;
+
+    impl tracing::Subscriber for Deaf {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::never()
+        }
+
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::OFF)
+        }
+
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            false
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, _: &tracing::Event<'_>) {}
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
     }
 
     /// Whether the line `line` holds the field `name` empty.
@@ -403,6 +466,25 @@ mod tests {
     use objc2_foundation_03::{NSMutableString, NSString};
 
     use super::{STACK_UNITS, lossy_of, of_units as units, utf8_of};
+
+    /// A line another thread reaches first, with nothing capturing there,
+    /// while this thread's capture is the only subscriber, is still
+    /// captured here (F-866): its interest is not kept from the other
+    /// thread's answer alone. Run alone, a capture with no held interest
+    /// misses it.
+    #[test]
+    fn a_line_another_thread_reaches_first_is_still_captured() {
+        fn line(n: u32) {
+            tracing::warn!(n, "reached on two threads");
+        }
+        let lines = super::testing::logged(tracing::Level::WARN, || {
+            std::thread::spawn(|| line(1))
+                .join()
+                .expect("the thread ran");
+            line(2);
+        });
+        assert_eq!(lines, [" message=reached on two threads n=2"]);
+    }
 
     /// `units` read lossy: its text, the text's UTF-16 length and the
     /// string's own.

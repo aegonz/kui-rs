@@ -1512,8 +1512,13 @@ mod seam_tests {
     }
 
     /// An executor with a counting wake whose main jobs are logged and
-    /// answered `Done`; its worker answers `Unsupported`.
+    /// answered `Done`; its worker answers `Unsupported`. On macOS it first
+    /// holds every log line's interest, as its app event route reaches
+    /// lines the app event tests capture
+    /// ([`crate::ns_string::testing::hold_interest`], F-866).
     fn executor(log: &Log) -> (Rc<ProcessExecutor>, Arc<Wakes>) {
+        #[cfg(target_os = "macos")]
+        crate::ns_string::testing::hold_interest();
         let wakes = Arc::new(Wakes::default());
         let log = Rc::clone(log);
         let executor = ProcessExecutor::with_wake(

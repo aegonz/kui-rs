@@ -831,7 +831,12 @@ mod tests {
 
     type Seen = std::rc::Rc<RefCell<Vec<AppEvent>>>;
 
+    /// A route. On macOS it first holds every log line's interest
+    /// ([`crate::ns_string::testing::hold_interest`]), so a line this test
+    /// reaches first is not missed by a sibling's capture (F-866).
     fn route() -> (AppEvents, Arc<Wakes>) {
+        #[cfg(target_os = "macos")]
+        crate::ns_string::testing::hold_interest();
         let wakes = Arc::new(Wakes::default());
         (
             AppEvents::new(Arc::clone(&wakes) as Arc<dyn ImeWake>),
@@ -1140,16 +1145,11 @@ mod tests {
 
         /// `run` twice, on the sink's record it is given: its lines at WARN;
         /// then its lines at every level, and what the sink received then.
-        ///
-        /// It runs once before, with nothing capturing. tracing caches each
-        /// log line's interest, and a line another test reaches first, with
-        /// no subscriber, while a capture's subscriber is being made can keep
-        /// "never" and be skipped. Once this thread has registered every
-        /// line `run` reaches, making the capture's subscriber recomputes
-        /// them all.
+        /// Every line is caught though the sibling tests reach the same
+        /// lines at the same time ([`route`],
+        /// [`crate::ns_string::testing::hold_interest`]; F-866).
         fn logged_twice(run: fn(&Seen)) -> (Vec<String>, Vec<String>, Vec<AppEvent>) {
             use crate::ns_string::testing::logged;
-            run(&Seen::default());
             let warned = logged(tracing::Level::WARN, || run(&Seen::default()));
             let seen = Seen::default();
             let all = logged(tracing::Level::TRACE, || run(&seen));
