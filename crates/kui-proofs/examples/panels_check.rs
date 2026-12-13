@@ -26,7 +26,7 @@
 //! `replaced <n> tick=<tick>` (the twice arm's second also `gap=<ticks>
 //! gap_ms=<ms>`), `open answered n=<picks>`, `save answered some=<bool>`,
 //! `<panel> failed <error>`, `grid ...`, `idle ...`, `free ...`,
-//! `close pending=<bool>`, `exit ...`, `ends ...`,
+//! `close pending=<bool>`, `exit ...`, `ends ...`, `losses ...`,
 //! `verdict pass|fail|eye|inconclusive`.
 //! Each answer line carries `show_us=<µs>` (the main thread's time for the
 //! latest panel shown: its make and show) and `first_show_us=<µs>` (the
@@ -41,6 +41,15 @@
 //! has run since; `unsettled = ended - settled`), `queued` (sheets an end
 //! found queued behind another) and `queued_left` (of those, ones
 //! `cancel:` left queued, which the end ended through their window).
+//!
+//! **`losses`** (kui-host's `focus_losses`, read on the main thread after
+//! the run): `own_sheet` (the window's losses of key the host tagged as
+//! taken by its own sheet, B-pop1) and `other`. The window takes key before
+//! its first sheet shows, so every arm but free fails with `own_sheet=0`
+//! (the runner did not tag the loss, or tagged it for another window; a
+//! run where the window never had key, the owner having clicked away
+//! first, fails too: repeat it). The free arm fails with `own_sheet` above
+//! 0: a free-standing panel is not the window's.
 //!
 //! The pick, twice and close arms feed the window at 240 Hz (a bar moves),
 //! so frames run at the display's rate throughout; the idle and free arms
@@ -145,7 +154,9 @@ use kui_core::inbox::{Inbox, Tail};
 use kui_core::phase::{Body, Marks, PaintCx, Rd, StateId, Untracked, lane};
 use kui_core::remote::{Remote, Reply};
 use kui_frame::timings::FrameTimings;
-use kui_host::app::host_seam::{HostFuture, HostHandle, PanelEnds, panel_ends, panel_show_times};
+use kui_host::app::host_seam::{
+    HostFuture, HostHandle, PanelEnds, focus_losses, panel_ends, panel_show_times,
+};
 use kui_records::Paint;
 use kui_types::{Color, Size};
 
@@ -788,6 +799,11 @@ fn on_exit(scope: &Scope, cx: &mut ExitCx<'_>) {
 fn verdict(arm: Arm, error: Option<String>) -> ExitCode {
     let read = panel_ends();
     record(&format!("ends {}", ends()));
+    let losses = focus_losses();
+    record(&format!(
+        "losses own_sheet={} other={}",
+        losses.own_sheet, losses.other
+    ));
     let marks = MARKS.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let mut fails = FAILS.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let mut unsure = UNSURE
@@ -814,6 +830,21 @@ fn verdict(arm: Arm, error: Option<String>) -> ExitCode {
             "close: the sheet must answer Lost and end before the window hides \
              (at_close=1 after_hide=0 at_removal=0; got {} {} {})",
             read.at_close, read.after_hide, read.at_removal
+        ));
+    }
+    if arm == Arm::Free {
+        if losses.own_sheet != 0 {
+            fails.push(format!(
+                "free: a loss of key was tagged as the window's own sheet's \
+                 (own_sheet={})",
+                losses.own_sheet
+            ));
+        }
+    } else if losses.own_sheet == 0 {
+        fails.push(format!(
+            "the window's loss of key to its sheet was not tagged \
+             (own_sheet=0 other={})",
+            losses.other
         ));
     }
     if arm == Arm::Twice {

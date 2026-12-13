@@ -23,7 +23,7 @@ use kui_host::app::wake::{WakeReason, WakeSlot};
 use kui_host::app::window_loop::{BuildOutcome, FrameContext, UiCore};
 use kui_host::event::{PointerMomentumPhase, WheelSequenceId, WheelSequenceKind, WindowEvent};
 use kui_host::input::{
-    EventTimestamp, InputEvent, KeyboardEvent, MouseButton, PointerGestureEvent,
+    EventTimestamp, FocusLossCause, InputEvent, KeyboardEvent, MouseButton, PointerGestureEvent,
     PointerSignalEvent, ScrollDelta, TextInputEvent,
 };
 use kui_host::window::{SystemAppearance, SystemColorScheme};
@@ -493,6 +493,18 @@ fn wheel(event: &WindowEvent) -> Option<Input> {
     }
 }
 
+/// Where key went when the window lost it, in kui-core's vocabulary. The
+/// host tags a loss to the window's own sheet; the app's panels are not
+/// told apart yet (F-840), so a pop-up that stays open for them closes
+/// too often, never too rarely.
+const fn blur_cause(cause: FocusLossCause) -> BlurCause {
+    match cause {
+        FocusLossCause::OwnSheet => BlurCause::OwnSheet,
+        FocusLossCause::OwnPanel => BlurCause::OwnPanel,
+        FocusLossCause::Elsewhere => BlurCause::Elsewhere,
+    }
+}
+
 /// Push the pointer or key input `event` carries into `pending`, in
 /// kui-core's vocabulary; false for any other event (the wheel's are
 /// [`wheel`]'s).
@@ -542,13 +554,9 @@ fn translate(event: &InputEvent, pending: &mut Pending) -> bool {
         InputEvent::PointerCaptureLost { timestamp } => Input::Cancel {
             stamp: stamp(timestamp),
         },
-        // The host does not yet tell the window's own sheets and the app's
-        // panels apart from the rest: every loss counts as elsewhere, so a
-        // pop-up that stays open for its own sheet closes too often, never
-        // too rarely.
-        InputEvent::WindowFocusLost { timestamp } => Input::Blur {
+        InputEvent::WindowFocusLost { cause, timestamp } => Input::Blur {
             stamp: stamp(timestamp),
-            cause: BlurCause::Elsewhere,
+            cause: blur_cause(*cause),
         },
         InputEvent::Command {
             command,
@@ -2450,6 +2458,28 @@ mod tests {
             device_lost,
             awaiting_resync,
             ..FrameReport::default()
+        }
+    }
+
+    /// A focus loss reaches the core as a blur with the same cause and
+    /// the host's stamps.
+    #[test]
+    fn translate_keeps_a_focus_loss_s_cause() {
+        let os = Instant::now();
+        let received = os + Duration::from_millis(1);
+        let timestamp = EventTimestamp::new(os, received, 0);
+        let stamp = Stamp { os, received };
+        for (cause, blur) in [
+            (FocusLossCause::OwnSheet, BlurCause::OwnSheet),
+            (FocusLossCause::OwnPanel, BlurCause::OwnPanel),
+            (FocusLossCause::Elsewhere, BlurCause::Elsewhere),
+        ] {
+            let mut pending = Pending::new();
+            let lost = InputEvent::WindowFocusLost { cause, timestamp };
+            assert!(translate(&lost, &mut pending), "{cause:?}");
+            let mut got = Vec::new();
+            pending.drain(|input, _| got.push(*input));
+            assert_eq!(got, [Input::Blur { stamp, cause: blur }], "{cause:?}");
         }
     }
 

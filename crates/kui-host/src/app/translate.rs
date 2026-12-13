@@ -16,7 +16,10 @@
 //! - `KeyboardInput` → `Keyboard` `Pressed` (with its repeat flag and the
 //!   text it typed) or `Released`;
 //! - `ModifiersChanged` → `Keyboard` `ModifiersChanged`;
-//! - `Focused` → `WindowFocusGained` or `WindowFocusLost`;
+//! - `Focused` → `WindowFocusGained` or `WindowFocusLost`, the loss's
+//!   cause `Elsewhere`: the translator knows no sheets, and the process
+//!   executor, which keeps the live-sheet table, tags a loss to the
+//!   window's own sheet (`ProcessExecutor::tag_focus_loss`);
 //! - `MouseWheel` → `PointerSignal` or `WheelSequence` (below).
 //!
 //! Each of those is one `WindowEvent::Input`, except the wheel's and a
@@ -157,9 +160,9 @@ use crate::event::{
     WheelSequenceKind, WindowEvent as HostEvent,
 };
 use crate::input::{
-    EventTimestamp, InputEvent, Key, KeyNote, KeyNotes, KeyText, KeyboardEvent, Modifiers,
-    NamedKey, PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta, TextEntry,
-    TextInputEvent,
+    EventTimestamp, FocusLossCause, InputEvent, Key, KeyNote, KeyNotes, KeyText, KeyboardEvent,
+    Modifiers, NamedKey, PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta,
+    TextEntry, TextInputEvent,
 };
 
 /// The host events one winit event stands for, in order (module doc):
@@ -424,7 +427,10 @@ impl InputTranslator {
                 let timestamp = clock.receipt();
                 // A key held now is released in the window that took key.
                 self.owe_release(timestamp);
-                Some(InputEvent::WindowFocusLost { timestamp })
+                Some(InputEvent::WindowFocusLost {
+                    cause: FocusLossCause::Elsewhere,
+                    timestamp,
+                })
             }
             // Not reached by a test (winit's size writer has private fields);
             // the setter it calls is tested.
@@ -1074,8 +1080,10 @@ mod tests {
         ));
         assert!(matches!(
             translator.input(&WindowEvent::Focused(false), &mut clock).map(|(input, _)| input),
-            Some(InputEvent::WindowFocusLost { timestamp })
-                if timestamp.instant == timestamp.received
+            Some(InputEvent::WindowFocusLost {
+                cause: FocusLossCause::Elsewhere,
+                timestamp,
+            }) if timestamp.instant == timestamp.received
         ));
     }
 

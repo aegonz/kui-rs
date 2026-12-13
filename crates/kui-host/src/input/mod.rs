@@ -11,7 +11,9 @@ pub mod mouse;
 pub mod text;
 
 pub use cursor::CursorStyle;
-pub use event::{EventTimestamp, InputEvent, PointerGestureEvent, PointerSignalEvent};
+pub use event::{
+    EventTimestamp, FocusLossCause, InputEvent, PointerGestureEvent, PointerSignalEvent,
+};
 pub use keyboard::{
     Key, KeyText, KeyboardEvent, Modifiers, NamedKey, PhysicalKey, PhysicalKeyCode,
 };

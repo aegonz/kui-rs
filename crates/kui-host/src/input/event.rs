@@ -1,8 +1,9 @@
 //! The input vocabulary the host delivers to a window: the event
 //! timestamp and the input, pointer-signal and pointer-gesture events.
 //!
-//! It names no element or other UI item. The enums are
-//! `#[non_exhaustive]`: the vocabulary grows by addition.
+//! It names no element or other UI item. The event enums are
+//! `#[non_exhaustive]`: the vocabulary grows by addition. A focus loss's
+//! cause ([`FocusLossCause`]) is exhaustive, so its readers map each one.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -244,7 +245,11 @@ pub enum InputEvent {
     WindowFocusGained { timestamp: EventTimestamp },
 
     /// OS window lost focus.
-    WindowFocusLost { timestamp: EventTimestamp },
+    WindowFocusLost {
+        /// Where key focus went, as far as the host knows.
+        cause: FocusLossCause,
+        timestamp: EventTimestamp,
+    },
 
     /// One or more files were dropped onto the window from outside the
     /// app (e.g. dragged from Finder / Explorer).
@@ -333,12 +338,33 @@ impl InputEvent {
             | Self::Keyboard { timestamp, .. }
             | Self::Text { timestamp, .. }
             | Self::WindowFocusGained { timestamp }
-            | Self::WindowFocusLost { timestamp }
+            | Self::WindowFocusLost { timestamp, .. }
             | Self::FileDropped { timestamp, .. }
             | Self::Command { timestamp, .. }
             | Self::MenuTook { timestamp } => *timestamp,
         }
     }
+}
+
+/// Where key focus went when a window lost it
+/// ([`InputEvent::WindowFocusLost`]).
+///
+/// The host knows when one of the window's own sheets takes key (its
+/// live-sheet table); anything else is [`Self::Elsewhere`], so a reader
+/// that keeps something open for its own sheet closes it too often, never
+/// too rarely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FocusLossCause {
+    /// A sheet the window shows took key (a save panel shown as a sheet).
+    OwnSheet,
+    /// One of the app's panels took key (the colour or the font panel).
+    /// Nothing reports it yet (F-840).
+    OwnPanel,
+    /// Anything else took key: another app, another window, a system
+    /// prompt from another process, or a free-standing panel (whether key
+    /// went to it the host cannot tell: the window may have been key
+    /// again since it showed).
+    Elsewhere,
 }
 
 /// Pointer-signal events: stateless, discrete samples from wheel or
@@ -519,6 +545,7 @@ mod tests {
             timestamp: EventTimestamp::now(),
         };
         let _ = InputEvent::WindowFocusLost {
+            cause: FocusLossCause::Elsewhere,
             timestamp: EventTimestamp::now(),
         };
     }
