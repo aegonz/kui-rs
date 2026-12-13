@@ -6784,6 +6784,8 @@ mod dispatch_tests;
 #[cfg(all(test, not(loom)))]
 mod dry_tests;
 #[cfg(all(test, not(loom)))]
+mod focus_read_tests;
+#[cfg(all(test, not(loom)))]
 mod focus_tests;
 #[cfg(all(test, not(loom)))]
 mod gesture_tests;
