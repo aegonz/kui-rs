@@ -332,6 +332,13 @@ pub const TOOL: Tool = Tool {
             "its ten shapes a frame walk the host's fallback faces, which differ \
              by machine; perfcheck holds its allocations",
         ),
+        (
+            "render/band_tick_busy",
+            "back to back, its staging ring waits on the GPU and its polls, \
+             staged writes and submits do the work of whichever earlier \
+             submissions completed (F-867); render/band_tick gates the in-place \
+             route of the same scene",
+        ),
     ],
     run,
 };
@@ -798,9 +805,10 @@ mod tests {
         assert_eq!(names(), REPORT_ORDER);
     }
 
-    /// The shaping resizes alone are advisory, and they are workloads.
+    /// The shaping resizes and the busy band tick (F-867) alone are
+    /// advisory, and they are workloads.
     #[test]
-    fn the_shaping_resizes_alone_are_advisory() {
+    fn the_shaping_resizes_and_the_busy_band_tick_alone_are_advisory() {
         let advisory = [
             "core/layout_text_resize_1k",
             "core/layout_text_resize_cut_1k",
@@ -808,6 +816,7 @@ mod tests {
             "core/layout_text_resize_bold_1k",
             "core/layout_text_tofu_resize_1k",
             "core/layout_text_tofu_basic_resize_1k",
+            "render/band_tick_busy",
         ];
         assert_eq!(
             TOOL.advisory
