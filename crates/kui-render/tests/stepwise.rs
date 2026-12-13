@@ -970,6 +970,9 @@ struct Board {
     live: Vec<bool>,
     flat: Vec<bool>,
     low: Vec<bool>,
+    /// Per key: an effect in place of its line (1) or after its records
+    /// (2), a barrier either way; 0 for none.
+    fx: Vec<u8>,
     /// Whether the keys paint their plates on the content row.
     plates: bool,
     /// The content's scroll, its viewport's right edge, and the hairs'
@@ -997,6 +1000,7 @@ impl Board {
             live: vec![true; keys],
             flat: vec![false; keys],
             low: vec![false; keys],
+            fx: vec![0; keys],
             plates: true,
             scroll: 0.0,
             view: 156.0,
@@ -1077,17 +1081,24 @@ impl Board {
         };
         segment.push(&[QuadRec::new(plate.0, fill(30), plate.1)]);
         segment.push(&[QuadRec::new([0.0, 0.0, w, h], fill(90), key)]);
-        segment.push(&[LineRec::new(
-            [1.0, h / 2.0],
-            [w - 4.0, h / 2.0],
-            1.5,
-            fill(220),
-            chassis,
-        )]);
+        if self.fx[index] == 1 {
+            segment.push(&[EffectRec::new([1.0, 1.0, w - 1.0, h - 1.0], 0, 0, chassis)]);
+        } else {
+            segment.push(&[LineRec::new(
+                [1.0, h / 2.0],
+                [w - 4.0, h / 2.0],
+                1.5,
+                fill(220),
+                chassis,
+            )]);
+        }
         if self.rim[index] {
             let on = if self.low[index] { chassis } else { key };
             segment
                 .push(&[QuadRec::new([0.0, 0.0, w, h], fill(160), on).with_border(fill(250), 1.0)]);
+        }
+        if self.fx[index] == 2 {
+            segment.push(&[EffectRec::new([0.0, 0.0, w, h], 0, 0, key)]);
         }
         segment.finish();
     }
@@ -1404,15 +1415,16 @@ fn stepwise_layers_of_a_key_board_equal_layers_from_scratch() {
             layered += 1;
             light += u32::from(report.groups_visited * 10 < whole.groups_visited);
         }
-        // A cut visits every group twice, as a fresh build does, but those
-        // it keeps whole (F-764 A2); one with a fallback (a reset carries
-        // nothing by design) is counted apart. A cut carries nearly every
-        // child group: the content's and the scroll's alone would not reach
-        // a share of the keys'.
-        if report.groups_visited + report.groups_kept == whole.groups_visited {
+        // A cut visits every group for the layers, as a fresh build does,
+        // but those it keeps whole (F-764 A2), and its visits for the
+        // absolute layers are apart (F-771 step 3); one with a fallback (a
+        // reset carries nothing by design) is counted apart. A cut carries
+        // nearly every child group: the content's and the scroll's alone
+        // would not reach a share of the keys'.
+        let groups = whole.groups_visited - scratch.groups_rebased();
+        if report.groups_visited - stepwise.groups_rebased() + report.groups_kept == groups {
             if report.layer_fallbacks == 0 {
                 cuts += 1;
-                let groups = whole.groups_visited / 2;
                 carrying += u32::from(report.entries_carried * 10 >= groups * 8);
                 // And keeps nearly every group whole (F-764 A2): a key's
                 // edit leaves the other keys' groups as they were.
@@ -2270,11 +2282,12 @@ fn carry_case(what: &str) {
         &case.before.to(&case.after),
         what,
     );
-    // A cut visits every group twice, as a fresh build does, but those it
-    // keeps whole (F-764 A2).
+    // A cut visits every group for the layers, as a fresh build does, but
+    // those it keeps whole (F-764 A2); its visits for the absolute layers
+    // are apart (F-771 step 3).
     assert_eq!(
-        report.groups_visited + report.groups_kept,
-        whole.groups_visited,
+        report.groups_visited - stepwise.groups_rebased() + report.groups_kept,
+        whole.groups_visited - scratch.groups_rebased(),
         "{what}: not a cut: {:?} against {:?}",
         work(&report),
         work(&whole)
@@ -2420,8 +2433,8 @@ fn a_cut_past_the_quarter_layers_whole_and_carries_nothing() {
         "past the quarter",
     );
     assert_eq!(
-        report.groups_visited + report.groups_kept,
-        whole.groups_visited,
+        report.groups_visited - stepwise.groups_rebased() + report.groups_kept,
+        whole.groups_visited - scratch.groups_rebased(),
         "not a cut"
     );
     assert!(
@@ -2588,6 +2601,7 @@ fn a_structural_key_edit_layers_the_same_on_a_board_forty_times_larger() {
     ];
     let mut writes: Vec<Vec<u32>> = Vec::new();
     let mut layered: Vec<Vec<u32>> = Vec::new();
+    let mut rebased_all: Vec<Vec<u32>> = Vec::new();
     for keys in [100usize, 1_000, 4_000] {
         let shared = common::shared();
         let mut board = Board::grid(keys);
@@ -2598,6 +2612,7 @@ fn a_structural_key_edit_layers_the_same_on_a_board_forty_times_larger() {
         let mut delta = FrameDelta::new();
         let mut these = Vec::new();
         let mut visits = Vec::new();
+        let mut bases = Vec::new();
         for (what, index) in edits {
             delta.reset();
             match what {
@@ -2618,7 +2633,10 @@ fn a_structural_key_edit_layers_the_same_on_a_board_forty_times_larger() {
             }
             window.apply(&delta);
             let report = window.render_full(&target);
-            let groups = (report.groups_visited + report.groups_kept) / 2;
+            // The visits for the absolute layers (F-771 step 3), and the
+            // groups of the cut: those layered and those kept whole.
+            let rebased = window.groups_rebased();
+            let groups = report.groups_visited - rebased + report.groups_kept;
             assert!(
                 report.layer_fallbacks == 0
                     && report.entries_carried * 10 >= groups * 9
@@ -2631,10 +2649,12 @@ fn a_structural_key_edit_layers_the_same_on_a_board_forty_times_larger() {
             );
             these.push(report.layer_writes);
             // The groups layered: the visits but the absolute pass's.
-            visits.push(report.groups_visited - groups);
+            visits.push(report.groups_visited - rebased);
+            bases.push(rebased);
         }
         writes.push(these);
         layered.push(visits);
+        rebased_all.push(bases);
     }
     assert!(
         layered.windows(2).all(|pair| pair[0] == pair[1]),
@@ -2644,6 +2664,426 @@ fn a_structural_key_edit_layers_the_same_on_a_board_forty_times_larger() {
         writes.windows(2).all(|pair| pair[0] == pair[1]),
         "the layer writes grow with the board: {writes:?}"
     );
+    // A cut brings the absolute layers up to date from the groups it
+    // changed, not the board's (F-771 step 3): a rim or a flattened row
+    // whose groups keep their size rebases as many groups on every board.
+    // A group the cut layers is rebased whole, each child visited, and a
+    // rim edit layers the content's group that holds the key: for key 95
+    // the last of them (keys 86 on, after the hairs' last segment), which
+    // grows with the board and which the cut walks already. A sort walks
+    // the list: the order edit, the removal and the key written back
+    // rebase every group.
+    for edit in [0, 1, 2, 7, 8] {
+        assert!(
+            rebased_all
+                .windows(2)
+                .all(|pair| pair[0][edit] == pair[1][edit]),
+            "edit {edit}: the groups rebased grow with the board: {rebased_all:?}"
+        );
+    }
+    // The rim of key 95 rebases the keys of its content group, and as many
+    // groups besides on every board.
+    let past = |bases: &[u32], keys: usize| i64::from(bases[3]) - keys as i64;
+    assert!(
+        rebased_all
+            .windows(2)
+            .zip([[100, 1_000], [1_000, 4_000]])
+            .all(|(pair, [a, b])| past(&pair[0], a) == past(&pair[1], b)),
+        "the rim of key 95 rebases more than its content group's keys: {rebased_all:?}"
+    );
+}
+
+/// F-771 step 3, T1: the hover's shape. Each frame one key gains its rim
+/// and another loses it, so the entries between them move by one and back,
+/// on a scattered board whose keys overlap. The cut brings the absolute
+/// layers up to date from the groups it changed, and they and the pixels
+/// equal a fresh window's every frame. Without the keys' plates in the
+/// content's groups those groups are kept, and a cut rebases under a tenth
+/// of the groups a fresh build does; with them a key's edit layers its
+/// content group whole, and the cut rebases its children, still fewer
+/// groups than a fresh build. Groups kept whole and not rebased hold
+/// nonzero bases (the hairs under the content raise its groups): a base
+/// the cut did not carry would read 0.
+#[test]
+fn cancelling_rim_edits_rebase_from_the_changed_groups_as_from_scratch() {
+    for plates in [false, true] {
+        let shared = common::shared();
+        let mut rng = Rng(0x0771_0003);
+        let mut board = Board::scattered(300, &mut rng);
+        board.plates = plates;
+        let mut stepwise = WindowRenderer::new(&shared, board.config());
+        let mut scratch = WindowRenderer::new(&shared, board.config());
+        let (target_a, target_b) = (
+            RetainedTarget::new(&shared, WIDTH, HEIGHT),
+            RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        );
+        let targets = [&target_a, &target_b];
+        step_both(
+            &shared,
+            [&mut stepwise, &mut scratch],
+            targets,
+            &board.full(),
+            "the full frame",
+        );
+        let mut delta = FrameDelta::new();
+        let (mut light, mut based, mut fewer) = (0u32, 0u32, 0u32);
+        for frame in 1..=40 {
+            delta.reset();
+            // One key without a rim gains it, one with a rim loses it.
+            let gain = loop {
+                let index = rng.below(300) as usize;
+                if !board.rim[index] {
+                    break index;
+                }
+            };
+            let lose = loop {
+                let index = rng.below(300) as usize;
+                if board.rim[index] && index != gain {
+                    break index;
+                }
+            };
+            for (index, rim) in [(gain, true), (lose, false)] {
+                board.rim[index] = rim;
+                board.write_key(&mut delta, index);
+            }
+            step_both(
+                &shared,
+                [&mut stepwise, &mut scratch],
+                targets,
+                &delta,
+                &format!("plates {plates}, frame {frame}"),
+            );
+            light += u32::from(stepwise.groups_rebased() * 10 < scratch.groups_rebased());
+            based += u32::from(stepwise.kept_groups_based() > 0);
+            fewer += u32::from(stepwise.groups_rebased() < scratch.groups_rebased());
+        }
+        eprintln!(
+            "plates {plates}: {light} of 40 cuts rebased under a tenth of the groups; {based} \
+             kept a group with a nonzero base, not rebased; {fewer} rebased fewer groups than \
+             a fresh build"
+        );
+        assert_eq!(
+            fewer, 40,
+            "plates {plates}: a cut computed the layers whole"
+        );
+        assert!(
+            based >= 36,
+            "plates {plates}: {based} of 40 cuts kept a group with a nonzero base"
+        );
+        if !plates {
+            assert!(
+                light >= 32,
+                "{light} of 40 cuts rebased under a tenth of the groups"
+            );
+        }
+    }
+}
+
+/// F-771 step 3: a cut that lowers the top layer sizes the draw buckets
+/// as a fresh build does. On a grid of 100 keys, none over another, one
+/// key keeps a rim. First key 0, which the first hair crosses: its rim,
+/// and the hair over it, are the highest entries. The frames that drop the
+/// rim and give it back are cuts from the changed groups, which only raise
+/// each epoch's highest layer; the lists' build computes it exactly first,
+/// so the buckets fall and rise as a fresh build's (and the drop lowers
+/// them, a positive control). Then the last key, after every hair in
+/// painter's order: its rim alone is the highest entry (the content's
+/// stretches between the hairs stack on one another through their shared
+/// viewport, so a rim in an earlier stretch, under no hair, sets no top),
+/// and its drop lowers the top with no other layer changing, which only
+/// the cut can tell the build.
+#[test]
+fn a_cut_that_lowers_the_top_layer_sizes_the_buckets_as_from_scratch() {
+    let shared = common::shared();
+    let mut board = Board::grid(100);
+    for index in 1..100 {
+        board.rim[index] = false;
+    }
+    let mut stepwise = WindowRenderer::new(&shared, board.config());
+    let mut scratch = WindowRenderer::new(&shared, board.config());
+    let (target_a, target_b) = (
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    );
+    let targets = [&target_a, &target_b];
+    step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &board.full(),
+        "the full frame",
+    );
+    let mut delta = FrameDelta::new();
+    for rimmed in [0, 99] {
+        if rimmed != 0 {
+            delta.reset();
+            board.rim[0] = false;
+            board.rim[rimmed] = true;
+            board.write_key(&mut delta, 0);
+            board.write_key(&mut delta, rimmed);
+            step_both(
+                &shared,
+                [&mut stepwise, &mut scratch],
+                targets,
+                &delta,
+                "the rim moved to the last key",
+            );
+        }
+        let top = scratch.buckets_built();
+        for frame in 1..=4 {
+            delta.reset();
+            board.rim[rimmed] = frame % 2 == 0;
+            board.write_key(&mut delta, rimmed);
+            let what = format!("key {rimmed}'s rim, frame {frame}");
+            step_both(
+                &shared,
+                [&mut stepwise, &mut scratch],
+                targets,
+                &delta,
+                &what,
+            );
+            assert!(
+                stepwise.groups_rebased() < scratch.groups_rebased(),
+                "{what}: the cut rebased every group"
+            );
+            assert_eq!(
+                stepwise.buckets_built(),
+                scratch.buckets_built(),
+                "{what}: the buckets differ from a fresh build's"
+            );
+            if frame % 2 == 1 {
+                assert!(
+                    scratch.buckets_built() < top,
+                    "{what}: dropping the rim lowered no layer"
+                );
+            } else {
+                assert_eq!(scratch.buckets_built(), top, "{what}");
+            }
+        }
+    }
+}
+
+/// F-771 step 3: windows that grow or shrink together. On a grid of 100
+/// keys, each frame gives two or three keys a rim, then takes them back:
+/// the entries between two such windows move by the sum of the windows
+/// before them, so the splice moves them last first when they grow (first
+/// first when they shrink), or one stretch overwrites the next before it
+/// moves. Then frames that mix the two: the first keys of a frame gain
+/// their rims and the later ones lose theirs, and the next frame takes it
+/// all back, so one splice moves stretches up and down, whatever the
+/// list's length does. Every cut rebases from the groups it changed, and
+/// layers and pixels equal a fresh window's.
+#[test]
+fn rims_added_or_dropped_together_splice_as_from_scratch() {
+    let shared = common::shared();
+    let mut board = Board::grid(100);
+    let mut stepwise = WindowRenderer::new(&shared, board.config());
+    let mut scratch = WindowRenderer::new(&shared, board.config());
+    let (target_a, target_b) = (
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    );
+    let targets = [&target_a, &target_b];
+    step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &board.full(),
+        "the full frame",
+    );
+    let mut delta = FrameDelta::new();
+    for frame in 1..=20 {
+        // Keys one past a multiple of 3 have no rim.
+        let first = 3 * (frame % 10) + 1;
+        let keys = if frame % 2 == 0 {
+            vec![first, first + 30]
+        } else {
+            vec![first, first + 30, first + 60]
+        };
+        for rim in [true, false] {
+            delta.reset();
+            for &index in &keys {
+                board.rim[index] = rim;
+                board.write_key(&mut delta, index);
+            }
+            let what = format!("frame {frame}: keys {keys:?}, rims {rim}");
+            step_both(
+                &shared,
+                [&mut stepwise, &mut scratch],
+                targets,
+                &delta,
+                &what,
+            );
+            assert!(
+                stepwise.groups_rebased() < scratch.groups_rebased(),
+                "{what}: the cut computed the layers whole"
+            );
+        }
+    }
+    // The mixes: of a frame's keys, in painter's order, the first few gain
+    // their rims (keys one past a multiple of 3) and the later ones lose
+    // theirs (multiples of 3), then all the reverse.
+    for frame in 1..=20 {
+        let (gaining, losing) = [(1, 2), (2, 3), (3, 3), (3, 1), (2, 4)][frame % 5];
+        let first = 3 * (frame % 10);
+        let keys: Vec<(usize, bool)> = (0..gaining + losing)
+            .map(|at| {
+                let gains = at < gaining;
+                (first + 12 * at + usize::from(gains), gains)
+            })
+            .collect();
+        for back in [false, true] {
+            delta.reset();
+            for &(index, gains) in &keys {
+                assert_eq!(board.rim[index], gains == back, "key {index}'s rim");
+                board.rim[index] = gains != back;
+                board.write_key(&mut delta, index);
+            }
+            let what = format!("mix {frame}: keys {keys:?}, taken back {back}");
+            step_both(
+                &shared,
+                [&mut stepwise, &mut scratch],
+                targets,
+                &delta,
+                &what,
+            );
+            assert!(
+                stepwise.groups_rebased() < scratch.groups_rebased(),
+                "{what}: the cut computed the layers whole"
+            );
+        }
+    }
+}
+
+/// F-771 step 3: barriers and epochs. On a grid of 100 keys with an effect
+/// after key 50's records (a barrier: two epochs), only keys 0 and 60 keep
+/// their rims, each its epoch's highest entry (key 0 under the first hair).
+/// Dropping and giving back either rim is a cut that rebases from the
+/// groups it changed, and sizes each epoch's buckets as a fresh build does
+/// (each drop lowers them, a positive control). An effect added after a
+/// key's records or in place of its line, and each taken away, changes the
+/// barriers: those cuts compute the layers whole. Layers and pixels equal a
+/// fresh window's on every frame.
+#[test]
+fn a_cut_rebases_per_epoch_and_one_whose_barriers_change_computes_the_layers_whole() {
+    let shared = common::shared();
+    let mut board = Board::grid(100);
+    for index in 0..100 {
+        board.rim[index] = index == 0 || index == 60;
+    }
+    board.fx[50] = 2;
+    let mut stepwise = WindowRenderer::new(&shared, board.config());
+    let mut scratch = WindowRenderer::new(&shared, board.config());
+    let (target_a, target_b) = (
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    );
+    let targets = [&target_a, &target_b];
+    let [_, whole] = step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &board.full(),
+        "the full frame",
+    );
+    assert_eq!(whole.effect_barriers, 1, "one barrier, two epochs");
+    let top = scratch.buckets_built();
+    let mut delta = FrameDelta::new();
+    // (key, its rim, its effect, whether the cut rebases from the groups it
+    // changed)
+    let frames = [
+        (60, false, 0, true),
+        (60, true, 0, true),
+        (0, false, 0, true),
+        (0, true, 0, true),
+        (20, false, 2, false),
+        (30, false, 1, false),
+        (20, false, 0, false),
+        (30, false, 0, false),
+        (0, false, 0, true),
+    ];
+    for (frame, (index, rim, fx, rebases)) in frames.into_iter().enumerate() {
+        delta.reset();
+        board.rim[index] = rim;
+        board.fx[index] = fx;
+        board.write_key(&mut delta, index);
+        let what = format!("frame {frame}: key {index}, rim {rim}, effect {fx}");
+        step_both(
+            &shared,
+            [&mut stepwise, &mut scratch],
+            targets,
+            &delta,
+            &what,
+        );
+        let (rebased, fresh) = (stepwise.groups_rebased(), scratch.groups_rebased());
+        if rebases {
+            assert!(rebased < fresh, "{what}: the cut computed the layers whole");
+        } else {
+            assert_eq!(
+                rebased, fresh,
+                "{what}: a cut whose barriers changed rebased"
+            );
+        }
+        assert_eq!(
+            stepwise.buckets_built(),
+            scratch.buckets_built(),
+            "{what}: the buckets differ from a fresh build's"
+        );
+        if frame < 4 {
+            let lower = !rim;
+            assert_eq!(
+                scratch.buckets_built() < top,
+                lower,
+                "{what}: the drop of a rim lowers its epoch's top layer"
+            );
+        }
+    }
+}
+
+/// F-771 step 3: a window that keeps its length. On a scattered board of
+/// 300 keys with their plates on the content row, each frame moves one
+/// rim between its key's row and its chassis's: the key's segment keeps
+/// its entries, and the plate's run in the content's group keeps its
+/// identity and its layer in the window's place. Every cut rebases from
+/// the groups it changed, and layers and pixels equal a fresh window's.
+#[test]
+fn a_rim_moved_between_rows_keeps_its_windows_layers_as_from_scratch() {
+    let shared = common::shared();
+    let mut rng = Rng(0x0771_0005);
+    let mut board = Board::scattered(300, &mut rng);
+    let mut stepwise = WindowRenderer::new(&shared, board.config());
+    let mut scratch = WindowRenderer::new(&shared, board.config());
+    let (target_a, target_b) = (
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+        RetainedTarget::new(&shared, WIDTH, HEIGHT),
+    );
+    let targets = [&target_a, &target_b];
+    step_both(
+        &shared,
+        [&mut stepwise, &mut scratch],
+        targets,
+        &board.full(),
+        "the full frame",
+    );
+    let mut delta = FrameDelta::new();
+    for frame in 1..=30 {
+        delta.reset();
+        let index = 3 * rng.below(100) as usize;
+        board.low[index] = !board.low[index];
+        board.write_key(&mut delta, index);
+        let what = format!("frame {frame}: key {index}");
+        step_both(
+            &shared,
+            [&mut stepwise, &mut scratch],
+            targets,
+            &delta,
+            &what,
+        );
+        assert!(
+            stepwise.groups_rebased() < scratch.groups_rebased(),
+            "{what}: the cut computed the layers whole"
+        );
+    }
 }
 
 /// A cut in the frame a plain row of `P` (an opacity row, no container)
@@ -2704,8 +3144,8 @@ fn a_run_on_a_moved_plain_row_in_a_cut_layers_as_from_scratch() {
         "plain row moved in a cut",
     );
     assert_eq!(
-        report.groups_visited + report.groups_kept,
-        whole.groups_visited,
+        report.groups_visited - stepwise.groups_rebased() + report.groups_kept,
+        whole.groups_visited - scratch.groups_rebased(),
         "not a cut"
     );
 }
@@ -2768,8 +3208,8 @@ fn a_reused_child_beside_a_rewritten_run_of_p_layers_as_from_scratch() {
         "reused beside a rewrite",
     );
     assert_eq!(
-        report.groups_visited + report.groups_kept,
-        whole.groups_visited,
+        report.groups_visited - stepwise.groups_rebased() + report.groups_kept,
+        whole.groups_visited - scratch.groups_rebased(),
         "not a cut"
     );
     assert!(

@@ -2090,6 +2090,33 @@ impl WindowRenderer {
         self.encoder.layers().to_vec()
     }
 
+    /// Of the last frame's [`FrameReport::groups_visited`], the visits for
+    /// the bases and absolute layers: every group on a frame that computed
+    /// them whole, else the groups whose base may have moved (F-771 step
+    /// 3). For tests: a cut's visits for the layers, with its kept groups,
+    /// are a fresh build's.
+    #[cfg(feature = "testing")]
+    pub fn groups_rebased(&self) -> u32 {
+        self.encoder.groups_rebased()
+    }
+
+    /// Container groups the last structural frame kept whole, not rebased
+    /// by it or by a frame since, whose base is not 0: such a group keeps
+    /// its base from the cut before (F-771 step 3), and tests check they
+    /// meet one. For tests.
+    #[cfg(feature = "testing")]
+    pub fn kept_groups_based(&self) -> u32 {
+        self.encoder.kept_based()
+    }
+
+    /// The draw buckets the last list build sized, per epoch its highest
+    /// layer's worth. For tests: a frame that lowers the top layer sizes
+    /// them as a fresh build does (F-771 step 3).
+    #[cfg(feature = "testing")]
+    pub fn buckets_built(&self) -> usize {
+        self.encoder.buckets_built()
+    }
+
     /// Whether the main draw lists wait for a build: a frame drawn in
     /// damaged rects or not drawn leaves them waiting after a structural,
     /// layer or unpatched address change, and the next frame drawn whole
