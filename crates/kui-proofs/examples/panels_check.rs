@@ -59,13 +59,17 @@
 //!
 //! **`losses`** (kui-host's `focus_losses`, read on the main thread after
 //! the run): `own_sheet` (the window's losses of key the host tagged as
-//! taken by its own sheet, B-pop1), `other` and `gained`. The window has
-//! key as its first sheet shows (key first), so every arm but free fails
+//! taken by its own sheet, B-pop1), `other`, `gained` and `sent`. The window
+//! has key as its first sheet shows (key first), so every arm but free fails
 //! with `own_sheet=0` (the runner did not tag the loss, or tagged it for
 //! another window; a run where the window lost key before its sheet
 //! showed, the owner having clicked away, fails too: repeat it). The free
 //! arm fails with `own_sheet` above 0: a free-standing panel is not the
-//! window's.
+//! window's. `sent` counts the losses the host sent as a window's sheet
+//! left with key away from it and the window (F-876): every arm fails with
+//! `sent` above 0, since each sheet ends in the foreground (picked,
+//! cancelled, or closed with its window), unless the owner switched apps
+//! while one showed: repeat it then.
 //!
 //! The pick, twice and close arms feed the window at 240 Hz (a bar moves),
 //! so frames run at the display's rate throughout; the idle and free arms
@@ -836,8 +840,8 @@ fn verdict(arm: Arm, error: Option<String>) -> ExitCode {
     record(&format!("ends {}", ends()));
     let losses = focus_losses();
     record(&format!(
-        "losses own_sheet={} other={} gained={}",
-        losses.own_sheet, losses.other, losses.gained
+        "losses own_sheet={} other={} gained={} sent={}",
+        losses.own_sheet, losses.other, losses.gained, losses.sent
     ));
     let marks = MARKS.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let mut fails = FAILS.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -881,6 +885,14 @@ fn verdict(arm: Arm, error: Option<String>) -> ExitCode {
             "the window's loss of key to its sheet was not tagged \
              (own_sheet=0 other={})",
             losses.other
+        ));
+    }
+    if losses.sent != 0 {
+        fails.push(format!(
+            "a sheet left with key away from its window (sent={}): AppKit's \
+             key read is wrong, or the owner switched apps while a sheet \
+             showed (repeat without)",
+            losses.sent
         ));
     }
     if arm == Arm::Twice {
