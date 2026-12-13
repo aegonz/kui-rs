@@ -1268,4 +1268,94 @@ pub(crate) mod tests {
             cut / (shaped + cut) * 100.0
         );
     }
+
+    /// What a first paint's glyph misses cost (F-860): the shape miss's
+    /// box pass ([`GlyphBounds::ink_of`]) and the underline's cut pass over
+    /// a text, on a rasterizer that has measured this face and size before
+    /// (its scale context holds the face and its hinting, as an engine's
+    /// does once it has drawn them). Each row: its misses, the scalers a
+    /// pass sets up, and the median of 1001 passes. A row forgets, before
+    /// each pass, either every key and extent the maps hold (a first
+    /// paint) or one key's box and extents among held ones (a text that
+    /// gains one new glyph). IBM Plex Sans, underlined: C1's 25-character
+    /// reference row at 1x and 2x, one of `core/layout_text_decorated_1k`'s
+    /// names, and the reference row 40 times over (1,039 glyphs, few
+    /// distinct keys), as a first paint and with one new key. Timed, so
+    /// ignored by default; run in release:
+    /// `cargo test --release -p kui-text --lib what_a_first_paint_s_misses_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timed"]
+    fn what_a_first_paint_s_misses_cost() {
+        use std::time::Instant;
+        let library = three_faces();
+        let long = ["Ag gy fjord quay 1,234.56"; 40].join(" ");
+        for (text, size, scale, all) in [
+            ("Ag gy fjord quay 1,234.56", 13.0, 1.0, true),
+            ("Ag gy fjord quay 1,234.56", 13.0, 2.0, true),
+            ("Display 503", 13.0, 1.0, true),
+            (long.as_str(), 13.0, 1.0, true),
+            (long.as_str(), 13.0, 1.0, false),
+        ] {
+            let mut engine = TextEngine::new(&library);
+            let style = TextStyle::default()
+                .font_family("IBM Plex Sans")
+                .font_size(size)
+                .underline();
+            let (band, pad) = underline_band(&mut engine, &style, scale);
+            let shaped = engine.shape_style(text, &style, None, scale).clone();
+            let fonts = Fonts::of(&engine);
+            let mut bounds = GlyphBounds::new();
+            let pass = |bounds: &mut GlyphBounds| {
+                std::hint::black_box(bounds.ink_of(std::hint::black_box(&shaped), &fonts.0));
+                std::hint::black_box(bounds.underline_cuts(&shaped, band, pad, &fonts.0));
+            };
+            pass(&mut bounds);
+            // The one new key: a glyph past the middle that cuts the
+            // underline, so both passes miss it.
+            let keys: Vec<GlyphKey> = (shaped.displayed_runs().iter())
+                .flat_map(|run| run.located().map(|(key, _)| key))
+                .collect();
+            let new = (keys[keys.len() / 2..].iter().copied())
+                .find(|key| bounds.bands.keys().any(|band| band.0 == *key))
+                .expect("a glyph that cuts the underline");
+            let forget = |bounds: &mut GlyphBounds| {
+                if all {
+                    bounds.boxes.clear();
+                    bounds.bands.clear();
+                } else {
+                    bounds.boxes.remove(&new);
+                    bounds.bands.retain(|band, _| band.0 != new);
+                }
+            };
+            forget(&mut bounds);
+            let (boxes, extents) = (bounds.measured, bounds.bands_measured);
+            let before = crate::raster::scalers_built();
+            pass(&mut bounds);
+            let scalers = crate::raster::scalers_built() - before;
+            let misses = (bounds.measured - boxes, bounds.bands_measured - extents);
+            let ns = median(
+                (0..1001)
+                    .map(|_| {
+                        forget(&mut bounds);
+                        let start = Instant::now();
+                        pass(&mut bounds);
+                        start.elapsed().as_nanos() as f64
+                    })
+                    .collect(),
+            );
+            let row = if all {
+                "first paint"
+            } else {
+                "first paint, one new key"
+            };
+            let shown: String = text.chars().take(25).collect();
+            eprintln!(
+                "{row} {shown:?} ({} glyphs) at {size} px x {scale}: {} box misses, {} extent \
+                 misses, {scalers} scalers a pass; a pass {ns:.0} ns",
+                keys.len(),
+                misses.0,
+                misses.1
+            );
+        }
+    }
 }
