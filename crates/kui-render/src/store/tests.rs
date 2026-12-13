@@ -1755,10 +1755,14 @@ fn a_row_change_is_a_window_of_its_own_length() {
 }
 
 /// More segments changed in one render than the splice notes: the list is
-/// walked, and equals a walk.
+/// walked, and equals a walk. The run table has room for every count, so
+/// no compaction walks it instead.
 #[test]
 fn more_windows_than_the_reserve_walk_the_list() {
-    let mut store = Store::new(config(1 << 12, u64::MAX));
+    let mut store = Store::new(StoreConfig {
+        runs: 1024,
+        ..config(1 << 12, u64::MAX)
+    });
     let reserve = store.noted.capacity() as u32;
     let mut delta = FrameDelta::new();
     for index in 0..reserve + 2 {
@@ -1766,13 +1770,18 @@ fn more_windows_than_the_reserve_walk_the_list() {
     }
     apply(&mut store, &delta, idle(0));
     store.refresh();
-    let rebuilds = store.stats().rebuilds;
+    let (rebuilds, compactions) = (store.stats().rebuilds, store.stats().compactions);
     delta.reset();
-    for index in 0..reserve + 1 {
+    for index in 0..=reserve {
         write_shaped(&mut delta, index, Layer::Base, u64::from(index), 3, 0.0);
     }
     apply(&mut store, &delta, idle(1));
     assert!(store.noted_overflow, "anchor: the reserve overflowed");
+    assert_eq!(
+        store.stats().compactions,
+        compactions,
+        "anchor: no compaction"
+    );
     let changes = store.refresh();
     assert!(changes.structure && changes.addresses, "{changes:?}");
     assert_eq!(store.windows(), None);
