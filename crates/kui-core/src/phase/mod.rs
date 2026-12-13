@@ -114,6 +114,7 @@ mod commands;
 mod cx;
 mod dispatch;
 mod edges;
+mod focus_read;
 mod hit;
 mod host;
 mod list;
@@ -902,6 +903,14 @@ pub(crate) struct Tree {
     /// The cold pop-up and owned-state side ([`overlay::Overlay`]), made at
     /// its first use.
     overlay: Option<Box<overlay::Overlay>>,
+    /// The node with key focus. Dispatch moves it, in one place
+    /// (`Phases::set_focus`); a Build reads where it is
+    /// ([`BuildCx::focused_child`]).
+    focus: Option<NodeId>,
+    /// A Build read the focused child once in this window, so each focus
+    /// move checks the readers. Never cleared: a window with no reader
+    /// pays one test a move.
+    reads_focus: bool,
     /// Semantics runs each frame ([`Phases::set_semantics`]), so a mount
     /// marks it too.
     semantics: bool,
@@ -2339,6 +2348,13 @@ pub struct Phases {
     host: crate::host::WindowOutbox,
 }
 
+// The size a release build runs with, which lays out the frame's loads.
+// The tests' pin (`tests/support/phases_size.rs`) counts each id's debug
+// tag, so a growth that only a release build has stops here. The crate's
+// own tests are left out: their build carries the overflow counters too.
+#[cfg(not(any(test, debug_assertions, feature = "mutants", feature = "counters")))]
+const _: () = assert!(size_of::<Phases>() == 3600);
+
 /// Zero-sized placeholder mounted at the root node by [`Phases::unrooted`]
 /// until [`Unrooted::root`] installs the real body.
 struct NoRoot;
@@ -2464,6 +2480,8 @@ impl Phases {
             hits: hit::Hits::new(config.hit_index),
             keyed: reconcile::Keyed::default(),
             overlay: None,
+            focus: None,
+            reads_focus: false,
             semantics: false,
             semantics_stale: true,
             #[cfg(feature = "mutants")]

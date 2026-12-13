@@ -242,7 +242,7 @@ fn pack(node: NodeId) -> u64 {
 impl Phases {
     /// The focused node when it takes text.
     pub(super) fn text_owner(&self) -> Option<NodeId> {
-        self.input
+        self.tree
             .focus
             .filter(|&node| has(&self.tree.table, node, NodeFlags::TEXT_INPUT))
     }
@@ -390,7 +390,7 @@ impl Phases {
         stamp: Stamp,
         now: Instant,
     ) -> Handled {
-        debug_assert_eq!(self.input.focus, Some(owner));
+        debug_assert_eq!(self.tree.focus, Some(owner));
         self.ensure_focus_origins();
         let handled = match self.input.focus_path.first() {
             Some(&hop) => self.deliver(hop, event, stamp, now, false).0,
@@ -541,7 +541,7 @@ impl Phases {
     /// is not the one last published, its rects are published again.
     #[inline]
     pub(in crate::phase) fn text_after_frame(&mut self) {
-        if self.input.focus.is_some()
+        if self.tree.focus.is_some()
             && (!self.layout.moved.is_empty() || self.tree.offset_epoch != self.input.offset_epoch)
         {
             self.input.flags |= super::INPUT_FOCUS_ORIGINS_STALE;

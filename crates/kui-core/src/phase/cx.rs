@@ -722,6 +722,30 @@ impl BuildCx<'_> {
         self.tree.boxes.committed_inner(i, entry.committed)
     }
 
+    /// The child of this node the key focus is in, for a Build that keeps
+    /// the focused child (a list that keeps its focused row mounted while
+    /// the row is scrolled out of view).
+    ///
+    /// The path is the focus's logical one: a focus inside a pop-up counts
+    /// as inside the node that declared the pop-up, as a press inside it
+    /// does for [`NodeFlags::BLUR_OUTSIDE`](crate::node::NodeFlags::BLUR_OUTSIDE).
+    /// So a row whose pop-up (a menu it opened) holds the focus answers as
+    /// the focused child, and a node whose own pop-up holds the focus
+    /// answers that pop-up's root. So the answer is not always one of this
+    /// node's children: a pop-up this node declares for one of its rows
+    /// (not the row itself) counts inside this node, and answers its root,
+    /// not the row. `None` with no focus, with the focus on this node itself
+    /// or outside it, and with a focus that unmounted, until dispatch moves
+    /// it on to a live node.
+    ///
+    /// Tracked: this Build runs again, next frame, when a focus move
+    /// changes the answer, and only then: a move between nodes inside the
+    /// same child runs nothing. A Build that never reads pays nothing; a
+    /// window where none ever read pays one test a move.
+    pub fn focused_child(&mut self) -> Option<NodeId> {
+        self.tree.read_focus(self.node)
+    }
+
     /// Mount a node with `body` under `parent` (a root when `None`) at
     /// `at`. It runs Build to Props this frame, after this call (Paint only
     /// when `spec` declares a segment), and Semantics while it is on; the

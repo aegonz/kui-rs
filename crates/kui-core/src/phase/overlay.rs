@@ -149,12 +149,16 @@ impl EventCx<'_> {
     }
 }
 
-/// The window's cold pop-up and owned-state side, made at its first use
-/// and kept, so a window that never uses it pays one pointer.
+/// The window's cold side: its pop-ups, its owned states and the
+/// readers of its focus. Made at its first use and kept, so a window that
+/// never uses it pays one pointer.
 #[derive(Debug, Default)]
 pub(crate) struct Overlay {
     /// The pop-ups its nodes declared ([`super::Kids::portal`]).
     pub(super) popups: super::popups::Popups,
+    /// The Builds that read the focused child, with their answers
+    /// ([`super::BuildCx::focused_child`]).
+    pub(super) focus: super::focus_read::FocusReads,
     /// The states of nodes unmounted and not yet removed
     /// ([`Phases::free_owned`]). Its room is reserved at each init for
     /// every owned state alive ([`Self::live`]), so no unmount, of any
