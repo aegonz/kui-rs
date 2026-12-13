@@ -1,8 +1,9 @@
 //! Layering driven by what changed: frames of row moves and in-place
 //! reshapes, layered from the changes alone, leave the layers that a window
 //! layering every frame from scratch computes, and draw its pixels, on a
-//! mixed scene (effects reshaped in place and reparented rows among
-//! them; an effect reshaped in place, then its row moved) and on a board
+//! mixed scene with and without effects (effects reshaped in place and
+//! reparented rows among them; an effect reshaped in place, then its row
+//! moved) and on a board
 //! of the key rows' shape (a group per key); and a move or a reshape walks
 //! no more of a scene ten times larger, nor visits more of its groups.
 //! Needs the Metal adapter; never skipped.
@@ -123,6 +124,9 @@ fn line(rng: &mut Rng, on: u32) -> LineRec {
 
 /// The app side: every segment's stretches, keys and liveness, the rows.
 struct Scene {
+    /// Whether one stretch in twelve is an effect; without, the scene's
+    /// groups run long (no barrier starts a new epoch).
+    effects: bool,
     /// The reparent edits made of rows 5, 6 and 7.
     reparented: [u32; 3],
     segments: Vec<Vec<Stretch>>,
@@ -133,8 +137,9 @@ struct Scene {
 }
 
 impl Scene {
-    fn new(rng: &mut Rng) -> Self {
+    fn new(rng: &mut Rng, effects: bool) -> Self {
         let mut scene = Self {
+            effects,
             segments: vec![Vec::new(); SEGMENTS],
             keys: vec![0; SEGMENTS],
             generations: vec![0; SEGMENTS],
@@ -148,9 +153,9 @@ impl Scene {
         scene
     }
 
-    /// New content on random rows: a structural change. One stretch in
-    /// twelve is an effect, on the scroll (row 1) or a transform inside it
-    /// (3 and 7).
+    /// New content on random rows: a structural change. With `effects`,
+    /// one stretch in twelve is an effect, on the scroll (row 1) or a
+    /// transform inside it (3 and 7); without, it is quads.
     fn refill(&mut self, rng: &mut Rng, index: usize) {
         let stretches = 1 + rng.below(3) as usize;
         self.segments[index] = (0..stretches)
@@ -158,7 +163,7 @@ impl Scene {
                 let on = rng.below(self.rows.len() as u64) as u32;
                 let count = 1 + rng.below(3) as usize;
                 match rng.below(12) {
-                    0 => {
+                    0 if self.effects => {
                         let on = [1, 3, 7][rng.below(3) as usize];
                         Stretch::Effect(effect(rng, on))
                     }
@@ -338,20 +343,55 @@ impl Scene {
     }
 }
 
+/// What a run of [`stepwise_scene`] counted.
+struct SceneCounts {
+    /// Frames that layered, those that walked under a quarter of a fresh
+    /// build's entries, and those that walked and layered under a quarter
+    /// of its work.
+    layered: u32,
+    light: u32,
+    worked: u32,
+    /// Frames whose painter list was sorted again while it held effects:
+    /// the frames that can move a barrier among the runs.
+    sorted: u32,
+    /// Frames whose effect count changed (an effect came or went).
+    changed: u32,
+    /// The most effects any frame held.
+    most_effects: u32,
+    reparented: [u32; 3],
+}
+
+impl SceneCounts {
+    /// The changes alone drive one in `share` of the frames that layer at
+    /// least (the positive control that the stepwise path runs), and rows
+    /// 5, 6 and 7 were each reparented.
+    fn assert_stepwise(&self, share: u32) {
+        let Self {
+            layered,
+            light,
+            worked,
+            ..
+        } = *self;
+        assert!(light * share > layered, "{light} of {layered}");
+        assert!(worked * share > layered, "{worked} of {layered}");
+        assert!(
+            self.reparented.iter().all(|&edits| edits > 0),
+            "rows 5, 6 and 7 reparented {:?} times",
+            self.reparented
+        );
+    }
+}
+
 /// A window layering from the changes, and a window layering everything
-/// again every frame, fed the same frames (an eighth of them two deltas
-/// before one render): the same layers every frame, and the same pixels
-/// every [`CHECK_EVERY`] frames, with effects (barriers) reshaped in place
-/// and rows reparented among the edits. The changes alone must drive a
-/// third of the frames that layer at least (the positive control that the
-/// stepwise path runs), and the frames that can move a barrier in the
-/// painter list must be many: 300 structural frames holding effects (725
-/// with this seed) and 10 frames whose effects came or went (14).
-#[test]
-fn stepwise_layers_equal_layers_from_scratch() {
+/// again every frame, fed the same frames of the random scene from `seed`
+/// (an eighth of them two deltas before one render): the same layers every
+/// frame, and the same pixels every [`CHECK_EVERY`] frames, with rows
+/// reparented among the edits, and with `effects`, effects (barriers)
+/// reshaped in place.
+fn stepwise_scene(seed: u64, effects: bool) -> SceneCounts {
     let shared = common::shared();
-    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-    let mut scene = Scene::new(&mut rng);
+    let mut rng = Rng(seed);
+    let mut scene = Scene::new(&mut rng, effects);
     let mut stepwise = WindowRenderer::new(&shared, config());
     let mut scratch = WindowRenderer::new(&shared, config());
     let (target_a, target_b) = (
@@ -361,13 +401,19 @@ fn stepwise_layers_equal_layers_from_scratch() {
     let full = scene.full();
     stepwise.apply(&full);
     scratch.apply(&full);
-    stepwise.render_full(&target_a);
+    let first = stepwise.render_full(&target_a);
     scratch.render_full(&target_b);
     let mut delta = FrameDelta::new();
-    let (mut light, mut worked, mut layered) = (0u32, 0u32, 0u32);
-    // Structural frames holding effects, and frames whose effects came or
-    // went: the frames that move a barrier in the painter list.
-    let (mut structural, mut changed, mut effects) = (0u32, 0u32, 0u32);
+    let mut counts = SceneCounts {
+        layered: 0,
+        light: 0,
+        worked: 0,
+        sorted: 0,
+        changed: 0,
+        most_effects: first.effect_barriers,
+        reparented: [0; 3],
+    };
+    let mut effects = first.effect_barriers;
     for frame in 1..=FRAMES {
         if rng.below(8) == 0 {
             // Two deltas before one render.
@@ -381,6 +427,7 @@ fn stepwise_layers_equal_layers_from_scratch() {
         // Layered again from nothing: the mode switch drops the layering.
         scratch.set_encode_mode(EncodeMode::PerRun);
         scratch.set_encode_mode(EncodeMode::Layered);
+        let sorts = stepwise.counters().store.sorts;
         let report = stepwise.render_full(&target_a);
         let whole = scratch.render_full(&target_b);
         assert_eq!(
@@ -389,17 +436,19 @@ fn stepwise_layers_equal_layers_from_scratch() {
             "frame {frame}: the layers differ"
         );
         if report.footprint_writes + report.layer_writes > 0 {
-            layered += 1;
-            light += u32::from(report.entries_walked < whole.entries_walked / 4);
+            counts.layered += 1;
+            counts.light += u32::from(report.entries_walked < whole.entries_walked / 4);
             // The walk and the offsets computed (a marked pass's work,
             // which the walk leaves out).
-            worked += u32::from(
+            counts.worked += u32::from(
                 report.entries_walked + report.layer_writes
                     < (whole.entries_walked + whole.layer_writes) / 4,
             );
         }
-        structural += u32::from(report.lists_built && report.effect_barriers > 0);
-        changed += u32::from(report.effect_barriers != effects);
+        let sorted = stepwise.counters().store.sorts > sorts;
+        counts.sorted += u32::from(sorted && report.effect_barriers > 0);
+        counts.changed += u32::from(report.effect_barriers != effects);
+        counts.most_effects = counts.most_effects.max(report.effect_barriers);
         effects = report.effect_barriers;
         if frame % CHECK_EVERY == 0 {
             let (a, b) = (target_a.read_pixels(&shared), target_b.read_pixels(&shared));
@@ -407,22 +456,51 @@ fn stepwise_layers_equal_layers_from_scratch() {
             assert_eq!(differing(&a, &b), 0, "frame {frame}: the pixels differ");
         }
     }
+    counts.reparented = scene.reparented;
     eprintln!(
-        "{light} of {layered} layering frames walked under a quarter of the entries; \
-         {structural} structural frames held effects, {changed} changed their count"
+        "effects {effects}: {} of {} layering frames walked under a quarter of the entries, \
+         {} walked and layered under a quarter of a fresh build's; {} frames sorted the \
+         list with effects in it, {} changed their effect count (at most {})",
+        counts.light,
+        counts.layered,
+        counts.worked,
+        counts.sorted,
+        counts.changed,
+        counts.most_effects,
+        effects = scene.effects,
     );
-    eprintln!("{worked} of {layered} walked and layered under a quarter of a fresh build's");
-    assert!(light * 3 > layered, "{light} of {layered}");
-    assert!(worked * 3 > layered, "{worked} of {layered}");
+    counts
+}
+
+/// [`stepwise_scene`] with effects; the changes alone drive a third of the
+/// frames that layer (920 and 915 of 1,264 with this seed). The frames
+/// that can move a barrier in the painter list must be many: 40 frames
+/// that sorted the list while it held effects (94 with this seed) and 10
+/// frames whose effects came or went (13). A red here may be F-789 (a run keeping an offset a
+/// child group that left gave it) as well as F-782 (a barrier keeping a
+/// run's layer after a sort): the failing frame's edit tells them apart.
+#[test]
+fn stepwise_layers_equal_layers_from_scratch() {
+    let counts = stepwise_scene(0x2545_f491_4f6c_dd1d, true);
+    counts.assert_stepwise(3);
     assert!(
-        scene.reparented.iter().all(|&edits| edits > 0),
-        "rows 5, 6 and 7 reparented {:?} times",
-        scene.reparented
+        counts.sorted >= 40 && counts.changed >= 10,
+        "{} frames sorted with effects, {} changed their count",
+        counts.sorted,
+        counts.changed
     );
-    assert!(
-        structural >= 300 && changed >= 10,
-        "{structural} structural frames held effects, {changed} changed their count"
-    );
+}
+
+/// [`stepwise_scene`] without effects: the scene's groups run long (no
+/// barrier starts a new epoch), the shape of an app that records none. A
+/// change in a long group walks more of it, so the changes alone drive one
+/// in five of the frames that layer at least (310 and 311 of 1,294 with
+/// this seed).
+#[test]
+fn stepwise_layers_equal_layers_from_scratch_without_effects() {
+    let counts = stepwise_scene(0x9e37_79b9_7f4a_7c15, false);
+    counts.assert_stepwise(5);
+    assert_eq!(counts.most_effects, 0, "anchor: no effect drawn");
 }
 
 /// Apply `delta` to both windows, layer `scratch` again from nothing, and
