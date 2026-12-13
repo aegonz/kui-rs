@@ -20,11 +20,20 @@
 //! 8 B in both (3632 -> 3640, 3648 -> 3656). The menu words' app box takes
 //! 8 B of `Marks` in both, its flags byte and the input serial their padding
 //! (run-time menu titles, the one move for the app box: 3640 -> 3648,
-//! 3656 -> 3664).
+//! 3656 -> 3664). The key focus moves from the input state into the
+//! tree, its one field, where a Build's read of the focused child finds
+//! it, with the one bit that read keeps (a host move waits in the pop-up
+//! table's gate byte): the input state gives back 8 B and the tree takes
+//! 16 B in the default build, 8 B under the mutants feature, whose test
+//! bits leave the tree less padding (3648 -> 3656, 3664 -> 3664). A
+//! release build's ids carry no tag: there the focus and its bit fill the
+//! tree's padding and `Phases` keeps its size, 3600 B, which the crate
+//! pins itself (a const check beside `Phases`), as the frame's loads are
+//! laid out by it.
 
 /// `size_of::<Phases>()` with neither the `mutants` nor the `counters`
 /// feature.
-pub const PHASES_BYTES: usize = 3648;
+pub const PHASES_BYTES: usize = 3656;
 
 /// `size_of::<Phases>()` with the `mutants` feature alone.
 pub const PHASES_BYTES_MUTANTS: usize = 3664;

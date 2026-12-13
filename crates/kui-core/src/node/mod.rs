@@ -310,10 +310,21 @@ impl NodeFlags {
     /// An open pop-up is anchored to the node: its unmount dismisses that
     /// pop-up. Set by the core ([`Self::CORE_SET`]).
     pub const POPUP_ANCHOR: Self = Self(1 << 25);
+    /// The node's Build read which child holds the key focus
+    /// ([`crate::phase::BuildCx::focused_child`]): a focus move that
+    /// changes that answer runs its Build again. Set by the read and
+    /// cleared with that mark, never at a Build's start, so a Build that
+    /// never reads pays nothing. Set by the core ([`Self::CORE_SET`]).
+    pub const READS_FOCUS: Self = Self(1 << 26);
     /// The flags only the core sets: a mount's spec and
     /// [`NodeTable::set_flags`] leave them as they are.
-    pub const CORE_SET: Self =
-        Self(Self::OWNS_STATE.0 | Self::INERT.0 | Self::POPUP_OWNER.0 | Self::POPUP_ANCHOR.0);
+    pub const CORE_SET: Self = Self(
+        Self::OWNS_STATE.0
+            | Self::INERT.0
+            | Self::POPUP_OWNER.0
+            | Self::POPUP_ANCHOR.0
+            | Self::READS_FOCUS.0,
+    );
     /// The core-set flags an unmount's walk acts on, one test a gone node.
     pub(crate) const GONE_HOOKS: Self =
         Self(Self::OWNS_STATE.0 | Self::POPUP_OWNER.0 | Self::POPUP_ANCHOR.0);

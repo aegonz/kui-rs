@@ -283,6 +283,12 @@ const GATE_ENTERING: u8 = 1 << 5;
 /// An entry's motion ended unseen, and its end row is owed to the next
 /// frame: set once the window shows.
 const GATE_SNAPPED: u8 = 1 << 6;
+/// An open entry was named in another node than before while a Build
+/// reads the focused child: the readers' answers are compared at the
+/// re-test after the frame ([`Tree::focus_moved`]). [`Popups::recount`]
+/// keeps it; only a compare clears it. The two tests of the whole byte
+/// (the occlusion's and the anchor pass's) see it and find nothing for it.
+const GATE_HOST_MOVED: u8 = 1 << 7;
 
 /// An unmount's walk met a [`NodeFlags::POPUP_OWNER`].
 const ORPHANED: u8 = 1;
@@ -380,7 +386,8 @@ impl Popups {
             }
         }
         (self.open, self.fresh, self.owed, self.closing) = (open, fresh, owed, closing);
-        (self.gates, self.rules) = (gates, rules);
+        // A host move waits for its compare whatever the counts are now.
+        (self.gates, self.rules) = (gates | (self.gates & GATE_HOST_MOVED), rules);
     }
 
     /// Whether an open or owed pop-up is anchored to `node`. A fading one
@@ -452,6 +459,15 @@ impl Tree {
             .map(|overlay| &mut overlay.popups)
     }
 
+    /// The focus readers' compare ran: a host move no longer waits for it
+    /// ([`GATE_HOST_MOVED`]).
+    #[inline]
+    pub(super) fn host_moves_compared(&mut self) {
+        if let Some(popups) = self.popups_mut() {
+            popups.gates &= !GATE_HOST_MOVED;
+        }
+    }
+
     /// `owner`'s pop-up `key`, named by its Build with `spec` in `host`'s
     /// children (see [`Self::mount_popup`]).
     pub(super) fn name_popup(
@@ -516,8 +532,15 @@ impl Tree {
             return Naming::Remount(root);
         }
         // Named in another node than before (its declaring node remounted,
-        // or the Build moved it): inside that one now ([`Self::logically_in`]).
-        popup.host = host;
+        // or the Build moved it): inside that one now ([`Self::logically_in`]),
+        // which moves the answers of the focus's readers when it holds the
+        // focus (compared at the re-test after the frame).
+        if popup.host != host {
+            popup.host = host;
+            if self.reads_focus {
+                popups.gates |= GATE_HOST_MOVED;
+            }
+        }
         if old.place != spec.place || old.anchor != spec.anchor {
             popup.spec = spec;
             // The side it took was chosen by the old rules: placed afresh,
@@ -667,6 +690,13 @@ impl Tree {
         Ok(root)
     }
 
+    /// The node that declared the pop-up `root` is the root of, or `None`
+    /// when `root` roots no pop-up.
+    pub(super) fn popup_host(&self, root: NodeId) -> Option<NodeId> {
+        self.popups()
+            .and_then(|popups| popups.by_root(root).map(|i| popups.list[i].host))
+    }
+
     /// Whether `node` lies in `root`'s tree, logically: a pop-up's root
     /// counts as inside the node it was declared in (its host: the owner,
     /// or a node of another pop-up's content; not its anchor), so a node
@@ -687,10 +717,7 @@ impl Tree {
                 }
                 top = up;
             }
-            let Some(host) = self
-                .popups()
-                .and_then(|popups| popups.by_root(top).map(|i| popups.list[i].host))
-            else {
+            let Some(host) = self.popup_host(top) else {
                 return false;
             };
             at = host;
@@ -1173,6 +1200,24 @@ impl Phases {
     #[inline]
     pub(super) fn popups_closing(&self) -> bool {
         self.popup_gates() & (GATE_FADING | GATE_FADED) != 0
+    }
+
+    /// Whether the re-test owes the table work ([`Self::rehover`]'s cold
+    /// half): a fade to settle, or a host move to compare. Enters and owed
+    /// end rows are in the mask only to keep it one run of bits, a single
+    /// test; the cold half finds nothing for them.
+    #[inline]
+    pub(super) fn popups_rehover(&self) -> bool {
+        self.popup_gates()
+            & (GATE_FADING | GATE_FADED | GATE_ENTERING | GATE_SNAPPED | GATE_HOST_MOVED)
+            != 0
+    }
+
+    /// Whether a pop-up was named in another node since the focus readers'
+    /// last compare ([`GATE_HOST_MOVED`]).
+    #[inline]
+    pub(super) fn popup_host_moved(&self) -> bool {
+        self.popup_gates() & GATE_HOST_MOVED != 0
     }
 
     /// Whether a dismissal is owed or a pop-up fades: the dispatch's gate

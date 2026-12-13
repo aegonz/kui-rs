@@ -338,8 +338,9 @@ use crate::node::{NodeFlags, NodeId, NodeTable};
 use crate::overlay::Dismiss;
 use crate::visits::Visits;
 
-/// Nodes the hover chain and the scan's path hold before they allocate.
-const DEPTH: usize = 64;
+/// Nodes the hover chain, the scan's path and the focus readers' move chain
+/// hold before they allocate.
+pub(super) const DEPTH: usize = 64;
 /// Keys held at once: the list never grows past them ([`Phases::key_input`]).
 const KEYS_HELD: usize = 8;
 /// Nodes that may hold a deadline at once ([`EventCx::arm_deadline`]): a
@@ -935,8 +936,6 @@ pub(super) struct InputState {
     restructures: u64,
     /// The tree's child-offset epoch at that keep.
     offset_epoch: u64,
-    /// The node with key focus.
-    focus: Option<NodeId>,
     /// The frame count's low byte when a program's ask put the focus on a
     /// hidden node: the re-tests before the next frame see the same byte
     /// and leave it there. A byte, so `Phases` keeps its size: the re-test
@@ -1021,7 +1020,6 @@ impl InputState {
             kept: 0,
             restructures: 0,
             offset_epoch: 0,
-            focus: None,
             trusted: None,
             focus_path: Vec::with_capacity(DEPTH),
             asked: Asked::No,
@@ -1912,14 +1910,10 @@ impl Phases {
     /// test. Call it after the frame's present, or before the next dispatch
     /// when it had none; a second call with nothing new does nothing.
     pub fn rehover(&mut self, now: Instant) {
-        if self.popups_closing() {
-            // A fade a frame drew to its end unmounts before the hit test,
-            // the hit indexes kept against the last frame first (once a
-            // frame).
-            self.keep_hits();
-            self.settle_exits(Stamp::at(now), now);
-        }
-        if self.input.asked.waits() {
+        // One test of the table's gate byte, as before the focus readers.
+        if self.popups_rehover() {
+            self.rehover_popups(now);
+        } else if self.input.asked.waits() {
             // A lease's ask: before the next dispatch, and for a window
             // that builds no frame (occluded).
             self.take_asked(Stamp::at(now), now);
@@ -1981,10 +1975,33 @@ impl Phases {
         self.input.hover.iter().map(|hop| hop.node)
     }
 
+    /// [`Self::rehover`]'s start with pop-ups that fade or a host move to
+    /// compare ([`Self::popups_rehover`]), in its order: a fade a frame
+    /// drew to its end unmounts before the hit test, the hit indexes kept
+    /// against the last frame first (once a frame); a lease's ask lands;
+    /// then a pop-up holding the focus that the frame named in another
+    /// node moves its readers' answers. Only here: a re-test follows every
+    /// frame, before any dispatch reads a Build's result.
+    #[cold]
+    #[inline(never)]
+    fn rehover_popups(&mut self, now: Instant) {
+        if self.popups_closing() {
+            self.keep_hits();
+            self.settle_exits(Stamp::at(now), now);
+        }
+        if self.input.asked.waits() {
+            self.take_asked(Stamp::at(now), now);
+        }
+        // The ask's own move compared already when it moved the focus.
+        if self.popup_host_moved() {
+            self.tree.focus_moved();
+        }
+    }
+
     /// The node with key focus. It can be stale until the next input or
     /// [`Self::rehover`] runs its fallback, and hidden until that re-test.
     pub const fn focused(&self) -> Option<NodeId> {
-        self.input.focus
+        self.tree.focus
     }
 
     /// The mounted [`NodeFlags::HOTKEYS`] node, if any.
@@ -2127,7 +2144,7 @@ impl Phases {
             Asked::No => {
                 debug_assert!(
                     !self
-                        .input
+                        .tree
                         .focus
                         .is_some_and(|node| self.tree.in_fading_root(node)),
                     "a focus in a fading pop-up with no ask waiting"
@@ -2149,7 +2166,7 @@ impl Phases {
             if shown || self.wants_frame() {
                 // Trust is for a move: an ask for the focus itself, once
                 // hidden, does not renew it.
-                let moves = self.input.focus != Some(node);
+                let moves = self.tree.focus != Some(node);
                 self.set_focus(Some(node), by, stamp, now);
                 if !shown && moves {
                     self.input.trusted = Some(self.number as u8);
@@ -2160,7 +2177,7 @@ impl Phases {
         // there, or its retire's) goes to none: keys never reach its
         // content. One count when none fades.
         if self
-            .input
+            .tree
             .focus
             .is_some_and(|node| self.tree.in_fading_root(node))
         {
@@ -2530,7 +2547,7 @@ impl Phases {
         if self.key_captor() == Some(holder) {
             return true;
         }
-        match self.input.focus {
+        match self.tree.focus {
             Some(focus) => {
                 focus == holder
                     || (has(&self.tree.table, holder, NodeFlags::KEYS)
@@ -2563,7 +2580,7 @@ impl Phases {
         stamp: Stamp,
         now: Instant,
     ) {
-        let cached = if self.input.focus == Some(holder) {
+        let cached = if self.tree.focus == Some(holder) {
             self.ensure_focus_origins();
             self.input
                 .focus_path
@@ -3023,7 +3040,7 @@ impl Phases {
             self.end_latch(stamp, now);
         }
         if self
-            .input
+            .tree
             .focus
             .is_some_and(|node| self.tree.logically_in(node, root))
             && !self.input.asked.waits()
@@ -3044,7 +3061,7 @@ impl Phases {
             self.end_capture(stamp, now);
         }
         let table = &self.tree.table;
-        if self.input.focus.is_some_and(|node| !table.contains(node)) {
+        if self.tree.focus.is_some_and(|node| !table.contains(node)) {
             let to = self
                 .input
                 .focus_path
@@ -3072,9 +3089,9 @@ impl Phases {
         }
     }
 
-    /// Refresh the cached `INPUT_FOCUS_TAKES_TEXT` flag from `self.input.focus`.
+    /// Refresh the cached `INPUT_FOCUS_TAKES_TEXT` flag from `self.tree.focus`.
     pub(super) fn sync_focus_takes_text(&mut self) {
-        let takes = self.input.focus.is_some_and(|focus| {
+        let takes = self.tree.focus.is_some_and(|focus| {
             self.tree.table.node(focus).is_some_and(|node| {
                 node.flags()
                     .intersects(NodeFlags::TEXT_ENTRY | NodeFlags::TEXT_INPUT)
@@ -3095,7 +3112,7 @@ impl Phases {
     #[inline(never)]
     fn check_modal_focus(&mut self, stamp: Stamp, now: Instant) {
         self.tree.table.clear_modal_clear_owed();
-        if let Some(focus) = self.input.focus
+        if let Some(focus) = self.tree.focus
             && self.below_modal(focus, None)
         {
             self.set_focus(None, FocusCause::Program, stamp, now);
@@ -3159,7 +3176,7 @@ impl Phases {
             self.end_latch(stamp, now);
         }
         let tree = &self.tree;
-        let Some(focus) = self.input.focus else {
+        let Some(focus) = self.tree.focus else {
             return;
         };
         if tree.entries[focus.index() as usize].committed.is_some() {
@@ -3204,7 +3221,7 @@ impl Phases {
         });
         if to.is_some() {
             self.set_focus(to, FocusCause::Pointer, stamp, now);
-        } else if let Some(focused) = self.input.focus
+        } else if let Some(focused) = self.tree.focus
             && has(table, focused, NodeFlags::BLUR_OUTSIDE)
             && matches!(
                 event,
@@ -3615,7 +3632,7 @@ impl Phases {
     /// moved `by`, visible by its rule (see [`Event::FocusGained`]); then
     /// the text owner is followed (`ime`).
     fn set_focus(&mut self, to: Option<NodeId>, by: FocusCause, stamp: Stamp, now: Instant) {
-        let from = self.input.focus;
+        let from = self.tree.focus;
         if from == to {
             return;
         }
@@ -3666,7 +3683,12 @@ impl Phases {
         };
         // A focus event's handler cannot ask, through its lease either.
         let asked = self.input.asked;
-        self.input.focus = to;
+        self.tree.focus = to;
+        // The Builds that read the focused child, before any handler runs
+        // (`BuildCx::focused_child`): one test with none.
+        if self.tree.reads_focus {
+            self.tree.focus_moved();
+        }
         // The Edit menu follows the focused field's report (design 1.12 §3.3).
         self.marks.commands.focus_moved();
         // The focus events below read the new focus's text flags
@@ -3879,7 +3901,7 @@ impl Phases {
         stamp: Stamp,
         now: Instant,
     ) -> Option<NodeId> {
-        if self.input.focus.is_some() {
+        if self.tree.focus.is_some() {
             self.keys_along(0, heard, event, code, stamp, now)
         } else if let Some(node) = self
             .key_root()
@@ -3988,7 +4010,7 @@ impl Phases {
     /// first's less the hidden ones.
     #[inline(never)]
     fn tab(&mut self, back: bool, stamp: Stamp, now: Instant) {
-        let to = self.tab_pick(self.input.focus, back);
+        let to = self.tab_pick(self.tree.focus, back);
         if to.is_some() {
             self.set_focus(to, FocusCause::Keyboard, stamp, now);
         }
@@ -4269,7 +4291,11 @@ impl Phases {
 
     /// [`Self::deliver_plain`], noting first when `event` reaches the text
     /// owner (`ime`'s `text_reached`).
-    #[inline]
+    #[allow(
+        clippy::inline_always,
+        reason = "one caller, the latched wheel's delivery: a call there costs each scroll event"
+    )]
+    #[inline(always)]
     fn deliver(
         &mut self,
         hop: Hop,
