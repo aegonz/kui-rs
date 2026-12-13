@@ -36,7 +36,7 @@
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::decoration::{end_run, into_pieces, merge_run};
-use crate::raster::{GlyphRasterizer, RasterFont};
+use crate::raster::{GlyphRasterizer, OutlineRun, RasterFont, face_of};
 use crate::{GlyphKey, ShapedText};
 
 /// The glyph keys an engine's [`GlyphBounds`] holds before it starts
@@ -129,29 +129,68 @@ impl GlyphBounds {
     /// whose face is not there draws nothing: a raster thread finds no face
     /// for it either.
     ///
-    /// Keys the map holds cost one hash lookup each and no allocation.
+    /// Keys the map holds cost one hash lookup each and no allocation. A
+    /// miss sets up a scaler that measures it and every later miss of the
+    /// pass that shares its face, size, weight and hinting, across held
+    /// glyphs and lines, until a miss it does not serve (F-860): so a
+    /// first paint sets up one scaler for each face and size, not one a
+    /// glyph.
     pub(crate) fn ink_of(
         &mut self,
         shaped: &ShapedText,
         faces: &[(u16, RasterFont)],
     ) -> Option<[i32; 4]> {
+        let lines = (shaped.displayed_runs().iter()).map(crate::GlyphRun::located);
+        self.ink_over(lines, faces)
+    }
+
+    /// [`Self::ink_of`] over `lines`, each its glyphs' keys and whole-pixel
+    /// positions. Nested loops, so a held glyph costs what it did before
+    /// runs (F-860): the open run is only read on a miss.
+    fn ink_over<L: IntoIterator<Item = (GlyphKey, [i32; 2])>>(
+        &mut self,
+        lines: impl IntoIterator<Item = L>,
+        faces: &[(u16, RasterFont)],
+    ) -> Option<[i32; 4]> {
+        let rasterizer = &mut self.rasterizer;
+        let mut boxes = Kept {
+            map: &mut self.boxes,
+            capacity: self.capacity,
+            clears: &mut self.clears,
+            counted: &mut self.measured,
+        };
+        // The open run: it measures each later miss it serves, past held
+        // glyphs and across lines. Every path that asks the rasterizer
+        // for something else sets it again after, so the loan it holds is
+        // dead there. That needs OutlineRun (and swash's Scaler) to have
+        // no Drop: one would make each `run = ..` a borrow error.
+        let mut run: Option<OutlineRun<'_>> = None;
         let mut ink: Option<[i32; 4]> = None;
-        for run in shaped.displayed_runs() {
-            for (key, [x, y]) in run.located() {
-                let held = match self.boxes.get(&key) {
+        for line in lines {
+            for (key, at) in line {
+                let held = match boxes.map.get(&key) {
                     Some(held) => *held,
-                    None => self.measure(key, faces),
+                    None => match &mut run {
+                        Some(open) if open.serves(key) => boxes.keep(key, open.ink_box(key)),
+                        _ => match face_of(faces, key) {
+                            // No face: it draws nothing, and the run stays.
+                            None => boxes.keep(key, None),
+                            Some(font) if rasterizer.outlines_alone(font) => {
+                                let mut open = rasterizer.box_run(font, key);
+                                let measured = boxes.keep(key, open.ink_box(key));
+                                run = Some(open);
+                                measured
+                            }
+                            // A face with colour glyphs: a key at a time.
+                            Some(font) => {
+                                let measured = boxes.keep(key, rasterizer.ink_box(font, key));
+                                run = None;
+                                measured
+                            }
+                        },
+                    },
                 };
-                let Some([left, top, right, bottom]) = held else {
-                    continue;
-                };
-                let glyph = [
-                    x.saturating_add(left),
-                    y.saturating_add(top),
-                    x.saturating_add(right),
-                    y.saturating_add(bottom),
-                ];
-                ink = Some(ink.map_or(glyph, |held| union(held, glyph)));
+                ink = grown(ink, held, at);
             }
         }
         ink
@@ -195,6 +234,12 @@ impl GlyphBounds {
     }
 
     /// The cut pass: with `PIECES`, each run's cuts turned into its pieces.
+    /// A missed extent sets up a scaler that measures it and every later
+    /// missed extent of the pass that shares its face, size and weight,
+    /// past held glyphs and across lines, until a miss it does not serve
+    /// (F-860). The engine makes the box pass ([`Self::ink_of`]) on a shape
+    /// miss first, so the boxes are held unless the map started again
+    /// since; a box missed here is measured alone, and ends the run.
     fn cut_list<const PIECES: bool>(
         &mut self,
         shaped: &ShapedText,
@@ -205,19 +250,66 @@ impl GlyphBounds {
         self.hold_band_extents();
         let mut list = std::mem::take(&mut self.cuts);
         list.clear();
-        for run in shaped.displayed_runs() {
+        let rasterizer = &mut self.rasterizer;
+        let mut boxes = Kept {
+            map: &mut self.boxes,
+            capacity: self.capacity,
+            clears: &mut self.clears,
+            counted: &mut self.measured,
+        };
+        let mut bands = Kept {
+            map: &mut self.bands,
+            capacity: self.band_capacity,
+            clears: &mut self.band_clears,
+            counted: &mut self.bands_measured,
+        };
+        // The open run, as in `ink_over`.
+        let mut run: Option<OutlineRun<'_>> = None;
+        for line in shaped.displayed_runs() {
             let start = list.len();
-            let baseline = run.baseline() as f32;
+            let baseline = line.baseline() as f32;
             let rows = [baseline + band[0], baseline + band[1]];
-            for (key, [x, y]) in run.located() {
-                if let Some([x0, x1]) = self.cut_extent(key, y, rows, faces) {
+            for (key, [x, y]) in line.located() {
+                let held = match boxes.map.get(&key) {
+                    Some(held) => *held,
+                    None => {
+                        let measured =
+                            face_of(faces, key).and_then(|font| rasterizer.ink_box(font, key));
+                        run = None;
+                        boxes.keep(key, measured)
+                    }
+                };
+                let Some(asked) = reaching(held, key, y, rows) else {
+                    continue;
+                };
+                let extent = match bands.map.get(&asked) {
+                    Some(held) => *held,
+                    None => {
+                        let (lo, hi) = (f32::from_bits(asked.1), f32::from_bits(asked.2));
+                        match &mut run {
+                            Some(open) if open.serves(key) => {
+                                bands.keep(asked, open.band_extent(key, lo, hi))
+                            }
+                            _ => match face_of(faces, key) {
+                                None => bands.keep(asked, None),
+                                Some(font) => {
+                                    let mut open = rasterizer.band_run(font, key);
+                                    let measured = bands.keep(asked, open.band_extent(key, lo, hi));
+                                    run = Some(open);
+                                    measured
+                                }
+                            },
+                        }
+                    }
+                };
+                if let Some([x0, x1]) = extent {
                     let x = x as f32;
                     list.push([x + x0 - pad, x + x1 + pad]);
                 }
             }
             merge_run(&mut list, start);
             if PIECES {
-                into_pieces(&mut list, start, run.extent());
+                into_pieces(&mut list, start, line.extent());
             }
             end_run(&mut list);
         }
@@ -248,42 +340,53 @@ impl GlyphBounds {
         &mut self,
         key: GlyphKey,
         y: i32,
-        [top, bottom]: [f32; 2],
+        rows: [f32; 2],
         faces: &[(u16, RasterFont)],
     ) -> Option<[f32; 2]> {
-        let held = match self.boxes.get(&key) {
-            Some(held) => *held,
-            None => self.measure(key, faces),
-        };
-        let [_, ink_top, _, ink_bottom] = held?;
-        if (y + ink_bottom + 1) as f32 <= top || (y + ink_top - 1) as f32 >= bottom {
-            return None;
-        }
-        // The rows in the outline's frame: up from the glyph's own
-        // baseline row.
-        let y = y as f32;
-        let band = (key, (y - bottom).to_bits(), (y - top).to_bits());
+        let band = self.reach(key, y, rows, faces)?;
         match self.bands.get(&band) {
             Some(held) => *held,
             None => self.measure_band(band, faces),
         }
     }
 
+    /// The extent's key, `key` and the rows `[top, bottom)` in its
+    /// outline's frame, when the glyph's box, grown by a pixel up and
+    /// down, reaches the rows from its baseline on device row `y`
+    /// ([`Self::cut_extent`]); `None` when it does not, or draws nothing.
+    /// A held box costs a hash lookup; a miss measures it and keeps it.
+    #[inline]
+    fn reach(
+        &mut self,
+        key: GlyphKey,
+        y: i32,
+        rows: [f32; 2],
+        faces: &[(u16, RasterFont)],
+    ) -> Option<BandKey> {
+        let held = match self.boxes.get(&key) {
+            Some(held) => *held,
+            None => self.measure(key, faces),
+        };
+        reaching(held, key, y, rows)
+    }
+
     /// Measure `key` and keep its box, clearing the map first when it is
     /// full.
     #[cold]
     fn measure(&mut self, key: GlyphKey, faces: &[(u16, RasterFont)]) -> Option<[i32; 4]> {
-        let measured = faces
-            .binary_search_by_key(&key.face_index(), |(face, _)| *face)
-            .ok()
-            .and_then(|at| self.rasterizer.ink_box(&faces[at].1, key));
+        let measured = face_of(faces, key).and_then(|font| self.rasterizer.ink_box(font, key));
+        self.keep_box(key, measured);
+        measured
+    }
+
+    /// Keep `key`'s measured box, clearing the map first when it is full.
+    fn keep_box(&mut self, key: GlyphKey, measured: Option<[i32; 4]>) {
         if self.boxes.len() >= self.capacity {
             self.boxes.clear();
             self.clears += 1;
         }
         self.boxes.insert(key, measured);
         self.measured += 1;
-        measured
     }
 
     /// Scale the extent `band` names from its glyph's outline and keep it,
@@ -292,24 +395,22 @@ impl GlyphBounds {
     #[cold]
     fn measure_band(&mut self, band: BandKey, faces: &[(u16, RasterFont)]) -> Option<[f32; 2]> {
         let (key, lo, hi) = band;
-        let measured = faces
-            .binary_search_by_key(&key.face_index(), |(face, _)| *face)
-            .ok()
-            .and_then(|at| {
-                (self.rasterizer).band_extent(
-                    &faces[at].1,
-                    key,
-                    f32::from_bits(lo),
-                    f32::from_bits(hi),
-                )
-            });
+        let measured = face_of(faces, key).and_then(|font| {
+            (self.rasterizer).band_extent(font, key, f32::from_bits(lo), f32::from_bits(hi))
+        });
+        self.keep_band(band, measured);
+        measured
+    }
+
+    /// Keep the extent `band` names, clearing the extents first when they
+    /// are full.
+    fn keep_band(&mut self, band: BandKey, measured: Option<[f32; 2]>) {
         if self.bands.len() >= self.band_capacity {
             self.bands.clear();
             self.band_clears += 1;
         }
         self.bands.insert(band, measured);
         self.bands_measured += 1;
-        measured
     }
 
     /// Scale the outline of each glyph `keys` name, glyphs of the face
@@ -343,6 +444,71 @@ impl GlyphBounds {
     #[cfg(test)]
     pub(crate) fn bands_room(&self) -> usize {
         self.bands.capacity()
+    }
+}
+
+/// `ink` grown by the box `held` of a glyph at `[x, y]`: unchanged when the
+/// glyph draws nothing.
+#[inline]
+fn grown(ink: Option<[i32; 4]>, held: Option<[i32; 4]>, [x, y]: [i32; 2]) -> Option<[i32; 4]> {
+    let Some([left, top, right, bottom]) = held else {
+        return ink;
+    };
+    let glyph = [
+        x.saturating_add(left),
+        y.saturating_add(top),
+        x.saturating_add(right),
+        y.saturating_add(bottom),
+    ];
+    Some(ink.map_or(glyph, |held| union(held, glyph)))
+}
+
+/// The band key of the glyph `key` whose box is `held` and whose baseline
+/// is on device row `y`, when its box, grown by a pixel up and down,
+/// reaches the rows `[top, bottom)` ([`GlyphBounds::cut_extent`]): `key`
+/// and the rows in its outline's frame. `None` when it does not reach
+/// them, or draws nothing.
+#[inline]
+fn reaching(
+    held: Option<[i32; 4]>,
+    key: GlyphKey,
+    y: i32,
+    [top, bottom]: [f32; 2],
+) -> Option<BandKey> {
+    let [_, ink_top, _, ink_bottom] = held?;
+    if (y + ink_bottom + 1) as f32 <= top || (y + ink_top - 1) as f32 >= bottom {
+        return None;
+    }
+    // The rows in the outline's frame: up from the glyph's own baseline
+    // row.
+    let y = y as f32;
+    Some((key, (y - bottom).to_bits(), (y - top).to_bits()))
+}
+
+/// One of a [`GlyphBounds`]'s maps and its counts, borrowed apart from its
+/// rasterizer, so a run of misses keeps what it measures through the
+/// run's scaler (F-860).
+struct Kept<'a, K, V> {
+    map: &'a mut FxHashMap<K, V>,
+    capacity: usize,
+    clears: &'a mut u64,
+    counted: &'a mut u64,
+}
+
+impl<K: Eq + std::hash::Hash, V: Copy> Kept<'_, K, V> {
+    /// Keep `measured` for `key`, clearing the map first when it is full,
+    /// and give it back. Cold and out of line: every miss arm of a pass
+    /// calls it, so the loop keeps its hits together.
+    #[cold]
+    #[inline(never)]
+    fn keep(&mut self, key: K, measured: V) -> V {
+        if self.map.len() >= self.capacity {
+            self.map.clear();
+            *self.clears += 1;
+        }
+        self.map.insert(key, measured);
+        *self.counted += 1;
+        measured
     }
 }
 
@@ -1266,6 +1432,252 @@ pub(crate) mod tests {
             shaped / 1_000.0,
             cut / 1_000.0,
             cut / (shaped + cut) * 100.0
+        );
+    }
+
+    /// The distinct keys `shaped` displays.
+    fn distinct(shaped: &ShapedText) -> usize {
+        (shaped.displayed_runs().iter())
+            .flat_map(|run| run.located().map(|(key, _)| key))
+            .collect::<rustc_hash::FxHashSet<GlyphKey>>()
+            .len()
+    }
+
+    /// A first paint measures its misses through a scaler a run of keys
+    /// sharing a face, a size, a weight and hinting, across its lines
+    /// (F-860): two lines of one face, whose descenders share no glyph (so
+    /// the second line's are misses too), set up one scaler for their boxes
+    /// and one for their cuts, and a second pass none. The boxes and cuts are
+    /// those measured a key at a time: the shape's ink is the ink its
+    /// glyphs draw, and each extent held is the one its key measures alone.
+    #[test]
+    fn a_first_paint_measures_its_misses_through_a_scaler_a_run() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let style = TextStyle::default()
+            .font_family("IBM Plex Sans")
+            .font_size(13.0)
+            .max_lines(3)
+            .underline();
+        let (band, pad) = underline_band(&mut engine, &style, 1.0);
+        let shaped = engine
+            .shape_style("gjgjgj pqpqpq", &style, Some(60), 1.0)
+            .clone();
+        let runs = shaped.displayed_runs();
+        assert_eq!(runs.len(), 2, "anchor: two lines");
+        let glyphs = |run: &crate::GlyphRun| -> rustc_hash::FxHashSet<u16> {
+            run.located().map(|(key, _)| key.glyph_id()).collect()
+        };
+        assert!(
+            glyphs(&runs[0]).is_disjoint(&glyphs(&runs[1])),
+            "anchor: the second line's glyphs are not the first's"
+        );
+        let misses = distinct(&shaped);
+        assert!(misses >= 4, "anchor: {misses} misses");
+        let fonts = Fonts::of(&engine);
+
+        let mut bounds = GlyphBounds::new();
+        let before = crate::raster::scalers_built();
+        let ink = bounds.ink_of(&shaped, &fonts.0);
+        assert_eq!(
+            crate::raster::scalers_built() - before,
+            1,
+            "one scaler for the boxes"
+        );
+        assert_eq!(bounds.measured, misses as u64, "each miss measured once");
+        assert_eq!(ink, drawn_ink(&fonts, shaped.displayed_runs()).0);
+        assert_eq!(ink, shaped.ink(), "the engine's own");
+
+        let before = crate::raster::scalers_built();
+        let cuts = bounds.underline_cuts(&shaped, band, pad, &fonts.0);
+        assert_eq!(
+            crate::raster::scalers_built() - before,
+            1,
+            "one scaler for the cuts"
+        );
+        let lines_cut = (cuts.split(|cut| *cut == [f32::INFINITY; 2]))
+            .filter(|line| !line.is_empty())
+            .count();
+        assert!(lines_cut >= 2, "anchor: cuts on two lines: {cuts:?}");
+        let before = crate::raster::scalers_built();
+        assert_eq!(bounds.ink_of(&shaped, &fonts.0), ink);
+        assert_eq!(bounds.underline_cuts(&shaped, band, pad, &fonts.0), cuts);
+        assert_eq!(crate::raster::scalers_built() - before, 0, "all held");
+
+        let mut alone = GlyphRasterizer::new();
+        assert!(bounds.bands.len() >= 4, "anchor: extents held");
+        for (&(key, lo, hi), held) in &bounds.bands {
+            let font = fonts.for_key(key).expect("its face");
+            let one = alone.band_extent(font, key, f32::from_bits(lo), f32::from_bits(hi));
+            let bits =
+                |extent: Option<[f32; 2]>| extent.map(|[x0, x1]| [x0.to_bits(), x1.to_bits()]);
+            assert_eq!(bits(*held), bits(one), "{key:?}");
+        }
+        let mut cold = GlyphBounds::new();
+        cold.ink_of(&shaped, &fonts.0);
+        let pieces = cold.underline_pieces(&shaped, band, pad, &fonts.0);
+        assert_eq!(cold.underline_pieces(&shaped, band, pad, &fonts.0), pieces);
+        assert!(
+            pieces.len() > shaped.displayed_runs().len(),
+            "anchor: pieces besides the run ends"
+        );
+    }
+
+    /// A pass's misses go through a scaler a run (F-860): a miss sets one
+    /// up, and it measures every later miss that shares its face, size,
+    /// weight and hinting, past held glyphs, until a miss it does not
+    /// serve. Here six runs: a font change, a size change and a hinting
+    /// change split them, two are runs of one, and neither a held glyph
+    /// nor a key whose face is missing (which sets up none) ends the
+    /// first.
+    /// Each box kept is the one its key measures alone.
+    #[test]
+    fn a_pass_measures_a_run_of_misses_through_one_scaler() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let segments = crate::raster::tests::run_segments(&mut engine);
+        let fonts = Fonts::of(&engine);
+        let lacked = {
+            let key = segments[0][0];
+            let font = fonts.for_key(key).expect("its face");
+            GlyphKey::of(key.library_tag(), u16::MAX, &key.cache_key(font.0.id()))
+        };
+        let mut keys: Vec<GlyphKey> = segments.concat();
+        keys.insert(2, lacked);
+        let mut bounds = GlyphBounds::new();
+        bounds.ink_over([std::iter::once((keys[1], [0, 0]))], &fonts.0);
+        assert_eq!(
+            bounds.measured, 1,
+            "anchor: the first run's second key held"
+        );
+        let before = crate::raster::scalers_built();
+        bounds.ink_over([keys.iter().map(|&key| (key, [0, 0]))], &fonts.0);
+        assert_eq!(crate::raster::scalers_built() - before, 6, "a scaler a run");
+        assert_eq!(bounds.measured, keys.len() as u64, "each measured once");
+        let mut alone = GlyphRasterizer::new();
+        for key in &keys {
+            let one = fonts
+                .for_key(*key)
+                .and_then(|font| alone.ink_box(font, *key));
+            assert_eq!(bounds.boxes[key], one, "{key:?}");
+        }
+        assert!(
+            bounds.boxes.values().flatten().count() > 10,
+            "anchor: boxes"
+        );
+    }
+
+    /// A cut pass's band run ends at a missed extent it does not serve:
+    /// here a glyph of a fallback face (Tuffy has no `ȷ`, a dotless j with
+    /// a descender; IBM Plex Sans has). The cuts are those each glyph cuts
+    /// alone, through [`GlyphBounds::cut_extent`] on maps of their own,
+    /// line by line; the pass sets up a scaler for each run of one face,
+    /// fewer than it measures extents.
+    #[test]
+    fn a_cut_pass_s_run_ends_at_another_face() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let style = TextStyle::default().font_size(13.0).underline();
+        let (band, pad) = underline_band(&mut engine, &style, 1.0);
+        let shaped = (engine.shape_style("gjpq ȷ gjpq ȷȷ", &style, None, 1.0)).clone();
+        let fonts = Fonts::of(&engine);
+        let mut bounds = GlyphBounds::new();
+        bounds.ink_of(&shaped, &fonts.0);
+        let before = crate::raster::scalers_built();
+        let cuts = bounds.underline_cuts(&shaped, band, pad, &fonts.0);
+        let scalers = crate::raster::scalers_built() - before;
+        let faces: rustc_hash::FxHashSet<u16> = (bounds.bands.keys())
+            .map(|band| band.0.face_index())
+            .collect();
+        assert!(faces.len() >= 2, "anchor: extents of two faces");
+        assert!(
+            (2..bounds.bands_measured).contains(&scalers),
+            "{scalers} scalers for {} extents",
+            bounds.bands_measured
+        );
+
+        let mut alone = GlyphBounds::new();
+        let mut want = Vec::new();
+        for run in shaped.displayed_runs() {
+            let start = want.len();
+            let baseline = run.baseline() as f32;
+            let rows = [baseline + band[0], baseline + band[1]];
+            for (key, [x, y]) in run.located() {
+                if let Some([x0, x1]) = alone.cut_extent(key, y, rows, &fonts.0) {
+                    let x = x as f32;
+                    want.push([x + x0 - pad, x + x1 + pad]);
+                }
+            }
+            crate::decoration::merge_run(&mut want, start);
+            crate::decoration::end_run(&mut want);
+        }
+        assert!(want.len() > 2, "anchor: cuts {want:?}");
+        assert_eq!(&cuts[..], &want[..]);
+    }
+
+    /// A face with colour glyphs takes no run: each of its misses is
+    /// measured alone ([`GlyphRasterizer::ink_box`]), through a scaler of
+    /// its own.
+    #[test]
+    fn a_colour_face_s_misses_are_measured_each_alone() {
+        let colour = crate::library::tests::bundled()
+            .font_data(crate::raster::color_tests::tuffy_with_colr())
+            .default_family("Tuffy")
+            .build();
+        let mut engine = TextEngine::new(&colour);
+        let keys = crate::raster::tests::keys_of(
+            &mut engine,
+            "AB",
+            &TextStyle::default().font_size(13.0),
+            1.0,
+        );
+        assert_eq!(keys.len(), 2, "anchor: one face");
+        let fonts = Fonts::of(&engine);
+        let mut bounds = GlyphBounds::new();
+        let before = crate::raster::scalers_built();
+        bounds.ink_over([keys.iter().map(|&key| (key, [0, 0]))], &fonts.0);
+        assert_eq!(crate::raster::scalers_built() - before, 2, "a scaler a key");
+        let mut alone = GlyphRasterizer::new();
+        for key in &keys {
+            let font = fonts.for_key(*key).expect("its face");
+            assert_eq!(bounds.boxes[key], alone.ink_box(font, *key), "{key:?}");
+            assert!(bounds.boxes[key].is_some(), "anchor: colour ink");
+        }
+    }
+
+    /// A pass's runs hold through a map too small for them, which starts
+    /// again as they keep: the shape's ink is the ink its glyphs draw, and
+    /// a cut pass on a small extents map cuts as one on a full map does.
+    #[test]
+    fn a_run_keeps_through_a_map_that_starts_again() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let style = TextStyle::default()
+            .font_family("IBM Plex Sans")
+            .font_size(13.0)
+            .underline();
+        let (band, pad) = underline_band(&mut engine, &style, 1.0);
+        let shaped = engine.shape_style(&inky()[2], &style, None, 1.0).clone();
+        let fonts = Fonts::of(&engine);
+        let misses = distinct(&shaped);
+        assert!(misses > 64, "anchor: {misses} misses");
+
+        let mut small = GlyphBounds::with_capacities(4, 2);
+        let before = crate::raster::scalers_built();
+        let ink = small.ink_of(&shaped, &fonts.0);
+        assert_eq!(crate::raster::scalers_built() - before, 1, "one run");
+        assert_eq!(ink, drawn_ink(&fonts, shaped.displayed_runs()).0);
+        assert!(small.clears > 0, "anchor: the map started again");
+
+        let mut full = GlyphBounds::new();
+        full.ink_of(&shaped, &fonts.0);
+        let cuts = full.underline_cuts(&shaped, band, pad, &fonts.0);
+        assert!(cuts.len() > 4, "anchor: cuts {cuts:?}");
+        assert_eq!(small.underline_cuts(&shaped, band, pad, &fonts.0), cuts);
+        assert!(small.band_clears > 0, "anchor: the extents started again");
+        assert!(
+            small.measured > misses as u64,
+            "anchor: boxes measured again"
         );
     }
 
