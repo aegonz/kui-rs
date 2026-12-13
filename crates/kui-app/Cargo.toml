@@ -28,6 +28,14 @@ metrics = ["kui-host/metrics"]
 # clock's first frame parses nothing. Off by default; the facade's `clock`
 # turns it on.
 clock = ["dep:kui-time"]
+# kui-persist's stores at the run's edges (design 1.12 §3.5-3.6): every
+# store in the process is flushed at the end of a run, on every quit route
+# KUI sees, within `PERSIST_FLUSH_BOUND`; pending saves start at once when
+# the window loses the keyboard or is covered; the save thread runs at
+# user-initiated QoS. Off, kui-app reaches no kui-persist, and an app that
+# opens kui-persist stores itself must call `kui_persist::flush_all` before
+# it exits. Window placement and view state (kui-session) join it later.
+session = ["dep:kui-persist"]
 
 [dependencies]
 kui-core.workspace = true
@@ -54,10 +62,14 @@ kui-text.workspace = true
 bytemuck = { workspace = true, optional = true }
 # The clock's zone data, prewarmed at start (`clock`).
 kui-time = { workspace = true, optional = true }
+# The exit flush and the early saves (`session`).
+kui-persist = { path = "../kui-persist", optional = true }
 
 [dev-dependencies]
-# The tests run the harness.
-kui-app = { path = ".", features = ["testing"] }
+# The tests run the harness, and the exit flush (`session`).
+kui-app = { path = ".", features = ["testing", "session"] }
+# The exit flush's tests keep values of their own in kui-persist stores.
+serde.workspace = true
 # The floors wait for the numeric worker on its load-proof wait
 # (`kui_text::testing::wait_for_numeric_worker`, F-510).
 kui-text = { workspace = true, features = ["testing", "counters"] }

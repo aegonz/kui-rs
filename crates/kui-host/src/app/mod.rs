@@ -10,7 +10,8 @@
 //! and how the view fires them ([`menu_fire`], a dev switch), the OS's
 //! quit requests ([`quit`]) and the quit signals ([`signals`]), the app
 //! event route (links with the app's URL schemes and opened files:
-//! [`app_events`]), the event clock, the input translator
+//! [`app_events`]), the app's identity and data folder ([`identity`]),
+//! the event clock, the input translator
 //! ([`translate`]), the text client's snapshot slot ([`ime_slot`]) and
 //! its answers on the main thread ([`ime_overlay`]), and vsync-source
 //! selection.
@@ -28,6 +29,7 @@ pub mod headless;
 pub mod host_calls;
 pub mod host_seam;
 mod host_worker;
+pub mod identity;
 pub mod ime_overlay;
 pub mod ime_slot;
 mod job_queue;

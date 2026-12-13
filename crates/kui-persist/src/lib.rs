@@ -80,9 +80,13 @@
 //! change unsaved, the save thread saves it at once and then frees the
 //! store's name; the drop itself does no file work.
 //!
-//! A process calls [`flush_all`] before it exits (KUI's app layer does, at
-//! every end of a run): the save thread is never joined, so a change still
-//! unsaved when `main` returns, a dropped store's included, is lost.
+//! A process calls [`flush_all`] before it exits: the save thread is never
+//! joined, so a change still unsaved when `main` returns, a dropped store's
+//! included, is lost. KUI's app layer does it at every end of a run, within
+//! 500 ms, **with kui-app's `session` feature** (which also starts pending
+//! saves when the window loses the keyboard or is covered, and gives the
+//! save thread its scheduling class). An app built on kui-app without that
+//! feature that keeps stores of its own calls `flush_all` itself.
 //!
 //! # One writer
 //!

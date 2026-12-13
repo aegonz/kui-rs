@@ -40,6 +40,7 @@ use parking_lot::Mutex;
 use crate::app::app_events::AppEvents;
 use crate::app::host_calls::{HostCallCell, JobRoute, RUNAWAY_HAND_OFF};
 use crate::app::host_worker::HostWorker;
+use crate::app::identity::{AppIdentity, identity};
 use crate::app::ime_slot::ImeWake;
 use crate::app::job_queue::JobQueue;
 use crate::app::services::panels::{NoPanels, Panels, Sheets};
@@ -805,6 +806,13 @@ impl HostHandle {
             HostRequest::from_ask(request),
             Some(Box::new(LogSink)),
         ));
+    }
+
+    /// The app's identity: its id, its name and its data folder (F-717),
+    /// read once per process. Asks nothing of the executors.
+    #[must_use]
+    pub fn identity(&self) -> &'static AppIdentity {
+        identity()
     }
 }
 

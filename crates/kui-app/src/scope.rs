@@ -6,13 +6,19 @@
 //! once the window has closed, on every quit route KUI sees.
 //!
 //! - **[`LaunchCx`]** is what the scope closure works with: the host
-//!   handle, for requests that belong to no window. Store it in the scope
-//!   to ask from a task later.
+//!   handle, for requests that belong to no window (store it in the scope
+//!   to ask from a task later), and the app's identity, whose data folder
+//!   is where the app's kui-persist stores belong.
 //! - **[`ExitCx`]** is the exit hook's: why the run ends ([`ExitReason`]),
 //!   whether every window's close handlers finished first
 //!   ([`ExitCx::closed_cleanly`]), and a bounded wait for one worker
 //!   request ([`ExitCx::wait`]), such as storing a refreshed token in the
 //!   Keychain.
+//! - **The stores' exit flush** (kui-app's `session` feature): after the
+//!   hook, whether it returned or panicked, KUI saves every kui-persist
+//!   store in the process and makes it durable, within
+//!   `PERSIST_FLUSH_BOUND` (500 ms), taking no store's lock. A hook needs
+//!   no flush of its own: a change it makes to a store is saved then.
 //!
 //! **What the scope holds:** data and handles that are `Send + Sync` (the
 //! host handle, a store, a tokio runtime's `Handle`), never app logic,
@@ -39,6 +45,7 @@ use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use kui_host::app::host_seam::{HostFuture, HostHandle};
+use kui_host::app::identity::AppIdentity;
 use kui_types::host::HostError;
 
 /// What the app scope's closure works with, on the main thread before the
@@ -59,6 +66,19 @@ impl<'a> LaunchCx<'a> {
     #[must_use]
     pub const fn host(&self) -> &HostHandle {
         self.host
+    }
+
+    /// The app's identity: its id, its name, and its data folder.
+    ///
+    /// The id is the bundle's, or `dev.kui.<binary>`; the data folder
+    /// ([`AppIdentity::data_dir`]) is where the app's kui-persist stores
+    /// belong. Open them here, in the scope, or later: the run gives the
+    /// stores' save thread its scheduling class just before the scope
+    /// runs, and a store opened before the run leaves the thread at its
+    /// default class.
+    #[must_use]
+    pub fn identity(&self) -> &'static AppIdentity {
+        self.host.identity()
     }
 }
 
@@ -113,8 +133,10 @@ pub enum ExitReason {
 /// thread request still queued has answered `Lost`, and a new one answers
 /// `Closed` (the main thread is the one exiting). The host worker still
 /// runs: a hook may ask it for work and wait ([`Self::wait`]). After the
-/// hook it serves what it has queued, within what is left of the exit's
-/// budget (and at least 100 ms when it still has work), and stops.
+/// hook, kui-persist's stores are flushed (with kui-app's `session`
+/// feature, within 500 ms); then the worker serves what it has queued,
+/// within what is left of the exit's budget (and at least 100 ms when it
+/// still has work), and stops.
 pub struct ExitCx<'a> {
     reason: ExitReason,
     host: &'a HostHandle,
