@@ -37,6 +37,16 @@
 //! spin that is due before the spin's end ends the spin at it, so another
 //! window's earlier deadline fires on time.
 //!
+//! A window may register a [`FrameStartHook`] (F-841: the GPU pre-warm).
+//! When its loop arms a deadline as a paced frame's start
+//! ([`LinkControl::arm_frame_start`]), the first pass that finds that start
+//! [`PREWARM_MAX_LEAD`] or less ahead calls the hook once, with the registry
+//! unlocked, and services again before it parks: a park wake, or the pass
+//! before the spin tail, which the hook's lead always covers. A pass calls
+//! one hook, the earliest marked start's; another window's comes on the
+//! next pass. While a hook runs nothing fires, so a deadline that comes due
+//! then fires late by the hook's duration.
+//!
 //! Commands are asynchronous: a [`LinkHandle`] records one and returns, and
 //! the thread applies it on its next pass. A disarm does not wake the thread
 //! (see [`LinkControl::disarm_deadline`]): a window that goes idle drops its
@@ -65,6 +75,51 @@ pub use cf_loop::LinkRunLoop;
 
 /// How long before a due instant the link thread stops parking and spins.
 pub const SPIN_TAIL: Duration = Duration::from_micros(200);
+
+/// How far ahead of a marked frame start the link thread runs the window's
+/// [`FrameStartHook`] (F-841 D2).
+///
+/// It runs at the first pass that finds the start
+/// ([`LinkControl::arm_frame_start`]) this near. No pass is scheduled for
+/// it: a thread parked toward the start wakes for the pass before its spin
+/// tail, which finds the start at most [`SPIN_TAIL`] ahead (later by the
+/// timer's stretch), so the hook runs on that pass, or on a timed wait's
+/// wake this near before it. On the thread, 400 marks a run under load
+/// (three runs) read the hook's lead at 182 to 187 µs at the 10th
+/// percentile and 206 to 221 µs at the median, with one hook in 1,200
+/// past its start. With 1 ms here, a fifth ran on an earlier wake, 0.8 to
+/// 1 ms ahead: at the edge of the GPU's awake time after its last work
+/// (1 to 2 ms, the F-822 probe), so their frames could find it asleep.
+/// 400 µs keeps the hook to the spin tail's pass (manager ruling
+/// 2026-12-13); F-841 P2 reads how many hooks then come past their start.
+pub const PREWARM_MAX_LEAD: Duration = Duration::from_micros(400);
+
+/// The least lead to a marked frame start a [`FrameStartHook`] commits its
+/// work with (F-841 D2, R3).
+///
+/// Nearer the start it counts the frame unwarmed. At most [`SPIN_TAIL`],
+/// so the pass before the spin, the last that can
+/// find the start ahead, leaves enough. Provisional, as [`PREWARM_MAX_LEAD`]
+/// is.
+pub const PREWARM_MIN_LEAD: Duration = Duration::from_micros(50);
+
+/// How soon another window's deadline is due for a pass to put it before
+/// a [`FrameStartHook`] (F-841, manager ruling 2026-12-13).
+///
+/// Nothing fires while a hook runs, so a hook run just before another
+/// window's start would make that start late by the hook's commit. The
+/// hook then runs on a pass after that deadline fires, with less lead; a
+/// deadline due at or after the hook's own start delays nothing (the hook
+/// could only run past its start). Pre-registered for F-841 P2, which
+/// reads a delayed hook among the short leads and past starts the hook
+/// counts.
+pub const HOOK_DEFER: Duration = Duration::from_micros(100);
+
+const _: () = assert!(
+    PREWARM_MIN_LEAD.as_nanos() <= SPIN_TAIL.as_nanos()
+        && SPIN_TAIL.as_nanos() <= PREWARM_MAX_LEAD.as_nanos(),
+    "the pass before the spin finds a marked start within the hook's leads"
+);
 
 /// The timer leeway a new thread allows for, as a fraction of a timed wait:
 /// the most that was measured on macOS.
@@ -107,6 +162,21 @@ pub trait LinkControl: Send {
     fn disarm_deadline(&self);
     /// The display's refresh period changed.
     fn set_period(&self, period: Duration);
+}
+
+/// What a window runs on the link thread just before its paced frames
+/// start (F-841: the GPU pre-warm), registered with
+/// [`LinkThread::register_with_hook`].
+pub trait FrameStartHook: Send + Sync {
+    /// Paced frame `frame`'s start, marked by
+    /// [`LinkControl::arm_frame_start`], is `lead_ns` ahead: at most
+    /// [`PREWARM_MAX_LEAD`], and 0 or less when the first pass to find it
+    /// came at or past it. Called once per mark (a later mark of the same
+    /// frame, for a start planned again, calls it again), on the link
+    /// thread with the registry unlocked. It must return quickly: nothing
+    /// fires while it runs. It may use a [`LinkHandle`]: a command it
+    /// issues is applied on the next pass.
+    fn before_start(&self, frame: u64, lead_ns: i64);
 }
 
 /// A link thread. [`LinkThread::global`] is the process-wide one.
@@ -159,8 +229,23 @@ struct Entry {
     sink: Arc<dyn LinkSink>,
     want_running: bool,
     deadline: Option<Instant>,
+    /// The paced frame `deadline` was armed as the start of, and that
+    /// start, while its hook has not run for it
+    /// ([`LinkControl::arm_frame_start`]); only with a hook. It outlives
+    /// the deadline's fire, so a start that fired on the pass another
+    /// entry's hook ran still runs its own on the next (late: counted past
+    /// its start).
+    mark: Option<(u64, Instant)>,
+    hook: Option<Arc<dyn FrameStartHook>>,
     period: Option<Duration>,
     removed: bool,
+}
+
+/// A hook due on this pass: `hook` for frame `frame`, whose start is `at`.
+struct HookDue {
+    hook: Arc<dyn FrameStartHook>,
+    frame: u64,
+    at: Instant,
 }
 
 impl LinkThread {
@@ -192,6 +277,26 @@ impl LinkThread {
 
     /// Drive `source` from this thread, and fire armed deadlines into `sink`.
     pub fn register(&self, source: Box<dyn VsyncSource>, sink: Arc<dyn LinkSink>) -> LinkHandle {
+        self.register_entry(source, sink, None)
+    }
+
+    /// [`Self::register`], and run `hook` just before each marked frame
+    /// start ([`FrameStartHook`]).
+    pub fn register_with_hook(
+        &self,
+        source: Box<dyn VsyncSource>,
+        sink: Arc<dyn LinkSink>,
+        hook: Arc<dyn FrameStartHook>,
+    ) -> LinkHandle {
+        self.register_entry(source, sink, Some(hook))
+    }
+
+    fn register_entry(
+        &self,
+        source: Box<dyn VsyncSource>,
+        sink: Arc<dyn LinkSink>,
+        hook: Option<Arc<dyn FrameStartHook>>,
+    ) -> LinkHandle {
         let mut state = lock(&self.shared.state);
         let id = state.next_id;
         state.next_id += 1;
@@ -201,6 +306,8 @@ impl LinkThread {
             sink,
             want_running: false,
             deadline: None,
+            mark: None,
+            hook,
             period: None,
             removed: false,
         });
@@ -259,12 +366,47 @@ impl LinkControl for LinkHandle {
     /// end to `at`, under the registry lock (see `Shared::spin_end`), so the
     /// spin ends at it. Between spins it touches no atomic.
     fn arm_deadline(&self, at: Instant) {
+        self.arm(at, None);
+    }
+
+    /// With a hook ([`LinkThread::register_with_hook`]), marks `at` as
+    /// `frame`'s start, so the hook runs once just before it; with none,
+    /// only arms the deadline.
+    fn arm_frame_start(&self, at: Instant, frame: u64) {
+        self.arm(at, Some(frame));
+    }
+
+    /// Takes the registry lock without waking the thread. The thread fires
+    /// a deadline only from a pass under that lock, so a disarm that takes
+    /// the lock first always prevents the fire. A disarm makes nothing due
+    /// sooner: a thread parked toward the deadline wakes once, when its
+    /// timed wait ends, and finds nothing to fire. A mark goes with it.
+    fn disarm_deadline(&self) {
+        self.apply(|entry| {
+            entry.deadline = None;
+            entry.mark = None;
+        });
+    }
+
+    fn set_period(&self, period: Duration) {
+        self.update(|entry| entry.period = Some(period));
+    }
+}
+
+impl LinkHandle {
+    /// Arm `at`, as frame `mark`'s start when it is one's (and the entry
+    /// has a hook): [`LinkControl::arm_deadline`] and
+    /// [`LinkControl::arm_frame_start`].
+    fn arm(&self, at: Instant, mark: Option<u64>) {
         let shared = &*self.shared;
         {
             let mut guard = lock(&shared.state);
             let state = &mut *guard;
             if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == self.id) {
                 entry.deadline = Some(at);
+                entry.mark = mark
+                    .filter(|_| entry.hook.is_some())
+                    .map(|frame| (frame, at));
                 if let Some(end) = state.spin_end {
                     let nanos = shared.nanos(at);
                     if nanos < end {
@@ -275,19 +417,6 @@ impl LinkControl for LinkHandle {
             }
         }
         shared.changed.notify_one();
-    }
-
-    /// Takes the registry lock without waking the thread. The thread fires
-    /// a deadline only from a pass under that lock, so a disarm that takes
-    /// the lock first always prevents the fire. A disarm makes nothing due
-    /// sooner: a thread parked toward the deadline wakes once, when its
-    /// timed wait ends, and finds nothing to fire.
-    fn disarm_deadline(&self) {
-        self.apply(|entry| entry.deadline = None);
-    }
-
-    fn set_period(&self, period: Duration) {
-        self.update(|entry| entry.period = Some(period));
     }
 }
 
@@ -347,17 +476,42 @@ fn run(shared: &Shared) {
             state = lock(&shared.state);
             continue;
         }
-        let earliest = service(&mut state, Instant::now());
+        let (earliest, hook) = service(&mut state, Instant::now());
+        if let Some(due) = hook {
+            // Unlocked, then a new pass: what was armed meanwhile, and the
+            // next window's hook, before any park.
+            drop(state);
+            due.run(Instant::now());
+            state = lock(&shared.state);
+            continue;
+        }
         state = park(shared, state, earliest, &mut stretch);
     }
 }
 
+impl HookDue {
+    /// Run the hook, its lead read at `now`; dropping the hook's clone
+    /// here may drop the last one, on this thread.
+    fn run(self, now: Instant) {
+        let lead_ns = if self.at >= now {
+            i64::try_from((self.at - now).as_nanos()).unwrap_or(i64::MAX)
+        } else {
+            i64::try_from((now - self.at).as_nanos()).map_or(i64::MIN, |late| -late)
+        };
+        self.hook.before_start(self.frame, lead_ns);
+    }
+}
+
 /// Apply pending commands, deliver due ticks and deadlines, and return the
-/// earliest instant anything is due next. `run` has already taken out the
+/// earliest instant anything is due next, and the hook due on this pass:
+/// the earliest marked start [`PREWARM_MAX_LEAD`] or less ahead (or one
+/// fired on this pass), its mark taken. `run` has already taken out the
 /// removed entries.
-fn service(state: &mut State, now: Instant) -> Option<Instant> {
+fn service(state: &mut State, now: Instant) -> (Option<Instant>, Option<HookDue>) {
     let mut earliest = None;
-    for entry in &mut state.entries {
+    // The entry whose marked start comes first among those due a hook.
+    let mut marked: Option<(Instant, usize)> = None;
+    for (index, entry) in state.entries.iter_mut().enumerate() {
         if let Some(period) = entry.period.take() {
             entry.source.set_period(period);
         }
@@ -370,6 +524,12 @@ fn service(state: &mut State, now: Instant) -> Option<Instant> {
             entry.source.poll(now);
         }
         earliest = earlier(earliest, entry.source.next_deadline());
+        if let Some((_, at)) = entry.mark
+            && at <= now + PREWARM_MAX_LEAD
+            && marked.is_none_or(|(first, _)| at < first)
+        {
+            marked = Some((at, index));
+        }
         match entry.deadline {
             Some(at) if at <= now => {
                 entry.deadline = None;
@@ -378,7 +538,30 @@ fn service(state: &mut State, now: Instant) -> Option<Instant> {
             pending => earliest = earlier(earliest, pending),
         }
     }
-    earliest
+    // Another entry's deadline due within HOOK_DEFER, and before the
+    // hook's start, comes first: the hook waits for a pass after it
+    // (F-841, manager ruling 2026-12-13). One due at or after the start
+    // would only make the hook run past it.
+    let defer = |index: usize, at: Instant| {
+        at > now
+            && state.entries.iter().enumerate().any(|(other, entry)| {
+                other != index
+                    && entry
+                        .deadline
+                        .is_some_and(|due| due <= now + HOOK_DEFER && due < at)
+            })
+    };
+    let hook = marked
+        .filter(|&(at, index)| !defer(index, at))
+        .and_then(|(at, index)| {
+            let entry = &mut state.entries[index];
+            Some(HookDue {
+                frame: entry.mark.take()?.0,
+                hook: Arc::clone(entry.hook.as_ref()?),
+                at,
+            })
+        });
+    (earliest, hook)
 }
 
 /// Wait toward `earliest` (or until a registry change).
@@ -994,6 +1177,274 @@ mod tests {
             "shutting the thread down stops a running source"
         );
         drop(handle);
+    }
+
+    /// The frame-start hooks' calls: (frame, lead).
+    #[derive(Default)]
+    struct Hooks(Mutex<Vec<(u64, i64)>>);
+
+    // Runs on the link thread, where a panic aborts the test binary.
+    impl FrameStartHook for Hooks {
+        fn before_start(&self, frame: u64, lead_ns: i64) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((frame, lead_ns));
+        }
+    }
+
+    impl Hooks {
+        fn calls(&self) -> Vec<(u64, i64)> {
+            self.0.lock().expect("calls").clone()
+        }
+    }
+
+    /// A registry with one hooked entry per hook, serviced by hand.
+    fn hooked_state(log: &Arc<Log>, hooks: &[&Arc<Hooks>]) -> State {
+        let mut state = State::default();
+        for (id, hook) in (0..).zip(hooks) {
+            state.entries.push(Entry {
+                id,
+                source: idle_source(log),
+                sink: log.clone(),
+                want_running: false,
+                deadline: None,
+                mark: None,
+                hook: Some(Arc::clone(*hook) as Arc<dyn FrameStartHook>),
+                period: None,
+                removed: false,
+            });
+        }
+        state
+    }
+
+    fn mark(state: &mut State, index: usize, at: Instant, frame: u64) {
+        let entry = &mut state.entries[index];
+        entry.deadline = Some(at);
+        entry.mark = Some((frame, at));
+    }
+
+    /// A pass calls a marked start's hook once it is the hook's lead or
+    /// less ahead, never before, and once per mark.
+    #[test]
+    fn a_marked_start_is_due_its_hook_once_within_the_lead() {
+        let log = Arc::new(Log::default());
+        let hooks = Arc::new(Hooks::default());
+        let mut state = hooked_state(&log, &[&hooks]);
+        let now = Instant::now();
+        let start = now + PREWARM_MAX_LEAD * 3;
+        mark(&mut state, 0, start, 7);
+        let (earliest, due) = service(&mut state, now);
+        assert_eq!(earliest, Some(start));
+        assert!(due.is_none(), "a start further ahead than the lead waits");
+        let near = start - PREWARM_MAX_LEAD;
+        let (_, due) = service(&mut state, near);
+        let due = due.expect("a start the lead ahead is due its hook");
+        assert_eq!((due.frame, due.at), (7, start));
+        due.run(near);
+        assert_eq!(hooks.calls(), [(7, ns(PREWARM_MAX_LEAD))]);
+        assert!(service(&mut state, near).1.is_none(), "once per mark");
+        assert_eq!(
+            state.entries[0].deadline,
+            Some(start),
+            "the deadline stays armed"
+        );
+        assert_eq!(log.deadline_count(), 0);
+    }
+
+    /// Another entry's deadline due within [`HOOK_DEFER`] comes before a
+    /// hook: the pass fires nothing early and runs no hook; the pass after
+    /// that deadline fired runs it, with the lead left. A deadline further
+    /// off delays no hook, nor does one due at or after the hook's own
+    /// start, or any once that start has come.
+    #[test]
+    fn a_hook_waits_for_another_entrys_deadline_due_within_the_defer() {
+        let log = Arc::new(Log::default());
+        let (hooks, other) = (Arc::new(Hooks::default()), Arc::new(Hooks::default()));
+        let mut state = hooked_state(&log, &[&hooks, &other]);
+        let now = Instant::now();
+        let start = now + Duration::from_micros(300);
+        mark(&mut state, 0, start, 5);
+        state.entries[1].deadline = Some(now + HOOK_DEFER);
+        let (_, due) = service(&mut state, now);
+        assert!(due.is_none(), "another deadline due within the defer first");
+        let fired = now + HOOK_DEFER;
+        let (_, due) = service(&mut state, fired);
+        assert_eq!(log.deadline_count(), 1, "the other deadline fired");
+        due.expect("the hook after it").run(fired);
+        assert_eq!(hooks.calls(), [(5, ns(Duration::from_micros(200)))]);
+        mark(&mut state, 0, fired + Duration::from_micros(300), 6);
+        state.entries[1].deadline = Some(fired + HOOK_DEFER + Duration::from_micros(1));
+        let (_, due) = service(&mut state, fired);
+        assert_eq!(
+            due.map(|due| due.frame),
+            Some(6),
+            "a deadline past the defer delays no hook"
+        );
+        let soon = fired + Duration::from_micros(50);
+        mark(&mut state, 0, soon, 7);
+        state.entries[1].deadline = Some(soon);
+        let (_, due) = service(&mut state, fired);
+        assert_eq!(
+            due.map(|due| due.frame),
+            Some(7),
+            "a deadline due at the hook's own start delays no hook"
+        );
+        mark(&mut state, 0, fired, 8);
+        state.entries[1].deadline = Some(fired + Duration::from_micros(1));
+        let (_, due) = service(&mut state, fired);
+        assert_eq!(
+            due.map(|due| due.frame),
+            Some(8),
+            "a hook whose start has come is not delayed"
+        );
+    }
+
+    /// Two marked starts that fire on one pass: the earlier's hook runs on
+    /// it, the other's on the next, each with no lead left.
+    #[test]
+    fn two_marks_fired_on_one_pass_each_run_their_hook() {
+        let log = Arc::new(Log::default());
+        let (first, second) = (Arc::new(Hooks::default()), Arc::new(Hooks::default()));
+        let mut state = hooked_state(&log, &[&first, &second]);
+        let now = Instant::now();
+        mark(&mut state, 0, now, 1);
+        mark(&mut state, 1, now + Duration::from_micros(5), 2);
+        let late = now + Duration::from_micros(10);
+        let (_, due) = service(&mut state, late);
+        assert_eq!(log.deadline_count(), 2, "both deadlines fired");
+        due.expect("the earlier mark's hook").run(late);
+        let (_, due) = service(&mut state, late);
+        due.expect("the other mark's hook, a pass later").run(late);
+        assert!(service(&mut state, late).1.is_none(), "once per mark");
+        assert_eq!(first.calls(), [(1, -10_000)]);
+        assert_eq!(second.calls(), [(2, -5_000)]);
+    }
+
+    /// A mark first found as its deadline fires still runs the hook, with
+    /// no lead left, after the fire.
+    #[test]
+    fn a_mark_found_at_its_fire_runs_the_hook_with_no_lead() {
+        let log = Arc::new(Log::default());
+        let hooks = Arc::new(Hooks::default());
+        let mut state = hooked_state(&log, &[&hooks]);
+        let now = Instant::now();
+        mark(&mut state, 0, now, 3);
+        let late = now + Duration::from_micros(10);
+        let (earliest, due) = service(&mut state, late);
+        assert_eq!(earliest, None);
+        assert_eq!(log.deadline_count(), 1, "the deadline fired");
+        due.expect("the fired mark's hook").run(late);
+        assert_eq!(hooks.calls(), [(3, -10_000)]);
+    }
+
+    /// Of two windows' marks due on one pass, the earlier start's hook runs
+    /// first and the other's on the next pass.
+    #[test]
+    fn two_marks_due_together_run_each_hook_once_earliest_first() {
+        let log = Arc::new(Log::default());
+        let (first, second) = (Arc::new(Hooks::default()), Arc::new(Hooks::default()));
+        let mut state = hooked_state(&log, &[&second, &first]);
+        let now = Instant::now();
+        mark(&mut state, 0, now + Duration::from_micros(350), 1);
+        mark(&mut state, 1, now + Duration::from_micros(250), 2);
+        for _ in 0..3 {
+            if let (_, Some(due)) = service(&mut state, now) {
+                due.run(now);
+            }
+        }
+        assert_eq!(first.calls(), [(2, 250_000)]);
+        assert_eq!(second.calls(), [(1, 350_000)]);
+    }
+
+    /// An unmarked deadline (one armed plain over a mark too), or a mark on
+    /// an entry with no hook, runs no hook; marking it on the thread arms
+    /// the deadline all the same.
+    #[test]
+    fn only_a_marked_start_on_a_hooked_entry_runs_a_hook() {
+        let thread = LinkThread::spawn("kui-link-test-unmarked");
+        let log = Arc::new(Log::default());
+        let hooks = Arc::new(Hooks::default());
+        let hooked = thread.register_with_hook(idle_source(&log), log.clone(), hooks.clone());
+        let plain = thread.register(idle_source(&log), log.clone());
+        hooked.arm_frame_start(Instant::now() + Duration::from_millis(60), 8);
+        hooked.arm_deadline(Instant::now() + Duration::from_millis(2));
+        plain.arm_frame_start(Instant::now() + Duration::from_millis(2), 9);
+        log.wait_deadlines(2, Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(log.deadline_count(), 2);
+        assert_eq!(hooks.calls(), []);
+        assert!(
+            lock(&thread.shared.state)
+                .entries
+                .iter()
+                .all(|entry| entry.mark.is_none()),
+            "a hookless entry keeps no mark"
+        );
+    }
+
+    /// On the thread: each mark runs the hook once, a mark replaced before
+    /// its hook ran runs none, and a start marked again runs it again.
+    #[test]
+    fn each_mark_runs_the_hook_once_on_the_thread() {
+        let thread = LinkThread::spawn("kui-link-test-hook");
+        let log = Arc::new(Log::default());
+        let hooks = Arc::new(Hooks::default());
+        let handle = thread.register_with_hook(idle_source(&log), log.clone(), hooks.clone());
+        handle.arm_frame_start(Instant::now() + Duration::from_millis(60), 4);
+        handle.arm_frame_start(Instant::now() + Duration::from_millis(10), 5);
+        log.wait_deadlines(1, Duration::from_secs(2));
+        handle.arm_frame_start(Instant::now() + Duration::from_millis(10), 5);
+        log.wait_deadlines(2, Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+        let frames: Vec<u64> = hooks.calls().iter().map(|&(frame, _)| frame).collect();
+        assert_eq!(frames, [5, 5], "{:?}", hooks.calls());
+        assert!(
+            hooks
+                .calls()
+                .iter()
+                .all(|&(_, lead)| lead <= ns(PREWARM_MAX_LEAD)),
+            "{:?}",
+            hooks.calls()
+        );
+    }
+
+    /// The hook's lead on a thread of its own, 400 starts marked 3 to 9 ms
+    /// ahead (F-841: D3's constant and the warm keep read it, pre-registered
+    /// for P2). A measurement, run by hand with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn the_hooks_lead_on_the_thread() {
+        let thread = LinkThread::spawn("kui-link-test-lead");
+        let log = Arc::new(Log::default());
+        let hooks = Arc::new(Hooks::default());
+        let handle = thread.register_with_hook(idle_source(&log), log.clone(), hooks.clone());
+        let marks = 400_u64;
+        for frame in 1..=marks {
+            let ahead = Duration::from_micros(3_000 + (frame * 7_919) % 6_000);
+            handle.arm_frame_start(Instant::now() + ahead, frame);
+            log.wait_deadlines(
+                usize::try_from(frame).expect("small"),
+                Duration::from_secs(2),
+            );
+        }
+        let mut leads: Vec<i64> = hooks.calls().iter().map(|&(_, lead)| lead).collect();
+        leads.sort_unstable();
+        let at = |share: f64| leads[((leads.len() - 1) as f64 * share).round() as usize];
+        eprintln!(
+            "hook lead ns: n {} min {} p10 {} p50 {} p90 {} p99 {} max {}",
+            leads.len(),
+            leads[0],
+            at(0.1),
+            at(0.5),
+            at(0.9),
+            at(0.99),
+            leads[leads.len() - 1]
+        );
+    }
+
+    fn ns(duration: Duration) -> i64 {
+        i64::try_from(duration.as_nanos()).expect("a short duration")
     }
 }
 

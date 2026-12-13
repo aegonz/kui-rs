@@ -123,7 +123,7 @@ use std::time::{Duration, Instant};
 
 use kui_core::phase::{Body, Config};
 use kui_frame::GpuPrewarm;
-use kui_frame::link_thread::LinkThread;
+use kui_frame::link_thread::{LinkHandle, LinkThread};
 use kui_host::app::app_events::AppEventSink;
 use kui_host::app::clipboard::{ClipboardService, SystemClipboardService};
 use kui_host::app::event_clock::{EventClock, OsInputKind};
@@ -148,6 +148,7 @@ use kui_host::event::{
     QueueWaker, TrySendError, WindowEvent as HostEvent, WindowEventTx, WindowGeometry,
     create_window_channel,
 };
+use kui_host::graphics::prewarm::WindowPrewarm;
 use kui_host::graphics::{DeviceAccess, SurfaceOptions, WindowSurface};
 use kui_host::input::{InputEvent, KeyTime, TextEntry, TextFrom, TextInputEvent};
 use kui_host::window::WindowId as HostWindowId;
@@ -1629,7 +1630,12 @@ impl App {
         // The window shows after the loop starts, before its first frame:
         // it gets the view's display link, not a hidden window's grid.
         let source = window_vsync_source(&window, period, Arc::clone(&wake) as _, true);
-        let link = LinkThread::global().register(source, Arc::clone(&wake) as _);
+        let (link, prewarm) = register_link(
+            source,
+            Arc::clone(&wake),
+            options.gpu_prewarm,
+            self.shared.queue(),
+        );
         let first = viewport(window.inner_size(), scale);
         let mut drawing = Drawing::with_max_size(&self.shared, renderer, first, max_drawable_px);
         glyphs::wire(&mut drawing, &wake);
@@ -1690,6 +1696,10 @@ impl App {
             gpu_prewarm: options.gpu_prewarm,
         })
         .with_activity_flags(appearance.reduce_motion, appearance.low_power);
+        let window_loop = match prewarm {
+            Some(prewarm) => window_loop.with_prewarm(prewarm),
+            None => window_loop,
+        };
         // The window's setup has run, so the route knows whether the app
         // takes app events: the ones held since launch go down the channel
         // now, before the UI thread starts, so the window handles them
@@ -2239,6 +2249,30 @@ impl ApplicationHandler<Notice> for App {
         let left = drain_budget(self.exit_by, Instant::now());
         end_run(&self.host, self.exit.take(), self.ending, left, terminating);
     }
+}
+
+/// The window's link, and its GPU pre-warm when it has one (F-841): a hook
+/// on the link that wakes the GPU just before each paced frame, unless the
+/// window opted out ([`GpuPrewarm::Off`]) or the queue is not Metal.
+fn register_link(
+    source: Box<dyn kui_frame::VsyncSource>,
+    wake: Arc<WakeSlot>,
+    gpu_prewarm: GpuPrewarm,
+    queue: &wgpu::Queue,
+) -> (LinkHandle, Option<WindowPrewarm>) {
+    #[cfg(target_os = "macos")]
+    if gpu_prewarm == GpuPrewarm::On
+        && let Some((prewarm, hook)) = kui_host::graphics::prewarm::metal_prewarm(
+            queue,
+            kui_host::graphics::prewarm::PrewarmWork::Fill,
+        )
+    {
+        let link = LinkThread::global().register_with_hook(source, wake, hook);
+        return (link, Some(prewarm));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (gpu_prewarm, queue);
+    (LinkThread::global().register(source, wake), None)
 }
 
 /// Build `WindowLoop` from `parts`, handing any timings hub attached via
