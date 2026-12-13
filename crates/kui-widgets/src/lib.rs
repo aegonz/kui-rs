@@ -106,6 +106,7 @@ pub mod fx;
 mod key;
 mod keymap;
 mod label;
+pub mod list;
 mod look;
 #[cfg(feature = "metrics")]
 pub mod metrics;

@@ -75,8 +75,29 @@ impl<A: ScrollAt> Body for ScrollPortBody<A> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let port = rd.props::<ScrollPort<A>>();
         let c = cx.constraints();
+        // A virtual list's body takes the viewport as its min on the
+        // scrolling axis (`ScrollModel::VIEWPORT_MIN`); compiled out for a
+        // plain scroll.
+        let fill = |scrolls: bool, max: f32| {
+            if A::Model::VIEWPORT_MIN && scrolls && max.is_finite() {
+                max
+            } else {
+                0.0
+            }
+        };
+        // Under an unbounded size it has no viewport to realize rows for.
+        if A::Model::VIEWPORT_MIN
+            && cfg!(debug_assertions)
+            && ((port.axes.scrolls_x() && !c.max.width.is_finite())
+                || (port.axes.scrolls_y() && !c.max.height.is_finite()))
+        {
+            unbounded_list();
+        }
         let inner = Constraints {
-            min: Size::ZERO,
+            min: Size::new(
+                fill(port.axes.scrolls_x(), c.max.width),
+                fill(port.axes.scrolls_y(), c.max.height),
+            ),
             max: Size::new(
                 if port.axes.scrolls_x() {
                     f32::INFINITY
@@ -155,5 +176,20 @@ impl<A: ScrollAt> Body for ScrollPortBody<A> {
             cx.delta().write_row(scroll_id, row);
         }
         cx.set_child_offset(tx, ty);
+    }
+}
+
+/// A virtual list measured under an unbounded size on its scrolling axis
+/// (an auto track asked for its intrinsic size): it realizes its overscan
+/// rows only. Said once, in debug builds.
+#[cold]
+#[inline(never)]
+fn unbounded_list() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "kui-widgets: a virtual list is measured with an unbounded height, so it shows only \
+             its overscan rows; give it a bounded one (a flex share or a fixed size)"
+        );
     }
 }

@@ -177,6 +177,9 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          widgets/feel_switch_parts\n\
          widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
          widgets/declared_part_paint_1k_lent\nwidgets/room_paint_switch\n\
+         list/scroll_in_window_1k\nlist/scroll_in_window_100k\nlist/scroll_in_window_10m\n\
+         list/step_1k\nlist/step_100k\nlist/step_10m\n\
+         list/jump_1k\nlist/jump_100k\nlist/jump_10m\nlist/fling_100k\n\
          table/tick_256x50\ntable/tick_256x50_actions\ntable/tick_256x50_alerts\ntable/arrow\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
          render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
