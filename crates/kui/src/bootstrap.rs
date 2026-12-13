@@ -74,14 +74,16 @@ pub struct App {
     /// The bar [`Self::menu_bar`] set; `None` keeps `config`'s.
     menu_bar: Option<&'static CheckedBar>,
     process_activity: ProcessActivity,
+    gpu_prewarm: GpuPrewarm,
     /// The catalogs [`Self::catalog`] registered, in order.
     catalogs: Vec<&'static Catalog>,
 }
 
 impl App {
     /// A window on `theme`: its background, clear colour, palette and
-    /// text. Its title, size, size limits, resizability, menu bar and
-    /// process activity start as [`WindowOptions::default`]'s.
+    /// text. Its title, size, size limits, resizability, menu bar,
+    /// process activity and GPU pre-warm start as
+    /// [`WindowOptions::default`]'s.
     pub fn new(theme: Theme) -> Self {
         let WindowOptions {
             title,
@@ -91,11 +93,13 @@ impl App {
             resizable,
             config,
             process_activity,
+            gpu_prewarm,
             ..
         } = WindowOptions::default();
         Self {
             menu_bar: None,
             process_activity,
+            gpu_prewarm,
             theme,
             title,
             size,
@@ -226,6 +230,19 @@ impl App {
         self
     }
 
+    /// Whether the host wakes the GPU just before each frame the window's
+    /// pacer plans, so the frame's GPU work starts at once (F-841):
+    /// [`GpuPrewarm::On`] unless set. On, the pacer switches it off for a
+    /// while on its own when the frames it misses cost repeats (F-856);
+    /// [`GpuPrewarm::Off`] never wakes it, and plans every frame with the
+    /// GPU's late start in it. The default's power cost is still to be
+    /// measured (F-841 P5). Until the host's wake lands, the window only
+    /// stores it.
+    pub const fn gpu_prewarm(mut self, prewarm: GpuPrewarm) -> Self {
+        self.gpu_prewarm = prewarm;
+        self
+    }
+
     /// The id of the app's style `i` ([`Self::styles`]).
     #[must_use]
     pub const fn style_id(i: u16) -> StyleId {
@@ -256,9 +273,7 @@ impl App {
             background: self.theme.layer_background(),
             clear_slot: self.clear_slot,
             process_activity: self.process_activity,
-            // The window's default (F-841): the switch is stored only until
-            // the host's wake reads it, so an app has nothing to set yet.
-            gpu_prewarm: GpuPrewarm::On,
+            gpu_prewarm: self.gpu_prewarm,
         }
     }
 
@@ -370,7 +385,7 @@ fn system_fonts() -> Arc<FontLibrary> {
 mod tests {
     use std::sync::Arc;
 
-    use kui_app::{ProcessActivity, RendererCapacity, WindowOptions};
+    use kui_app::{GpuPrewarm, ProcessActivity, RendererCapacity, WindowOptions};
     use kui_core::phase::Config;
     use kui_text::{FontLibraryBuilder, TextStyle};
     use kui_types::{CheckedBar, CommandId, Item, Menu, Size, assert_bar};
@@ -448,10 +463,16 @@ mod tests {
             .fonts(no_fonts())
             .menu_bar(&BAR)
             .process_activity(ProcessActivity::LatencyCritical)
+            .gpu_prewarm(GpuPrewarm::Off)
             .config(Config::default())
             .options();
         assert_eq!(*options.config.menu_bar, BAR, "the app's bar");
         assert_eq!(options.process_activity, ProcessActivity::LatencyCritical);
+        assert_eq!(
+            options.gpu_prewarm,
+            GpuPrewarm::Off,
+            "the app's pre-warm (F-841)"
+        );
         let config = Config {
             menu_bar: &BAR,
             ..Config::default()
@@ -471,6 +492,7 @@ mod tests {
         let defaults = App::new(THEME).fonts(no_fonts()).options();
         assert_eq!(*defaults.config.menu_bar, CheckedBar::STANDARD);
         assert_eq!(defaults.process_activity, ProcessActivity::Off);
+        assert_eq!(defaults.gpu_prewarm, GpuPrewarm::On);
     }
 
     /// A1: the app's size limits reach the window's options as given (the

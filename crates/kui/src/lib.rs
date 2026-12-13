@@ -96,7 +96,7 @@
 //!     _: (Keymap, KeymapRow, KeymapState, KeymapStatus, Legend, ModText, Tone),
 //!     _: (Scroll, ScrollAxes, ScrollState, Spacer, Surface, Text, Toggle, Token, Tracks),
 //!     _: (Button, Label, TextField<Lens<Counter, FieldState>>),
-//!     _: (Remote<u64, String>, Failure<String>, ProcessActivity),
+//!     _: (Remote<u64, String>, Failure<String>, ProcessActivity, GpuPrewarm),
 //!     _: (Popup<Counter, ()>, PopupState, Dismissed, PopupNode<'_, '_, Counter, ()>, popup::Reason),
 //! ) {
 //! }
@@ -327,9 +327,9 @@ pub mod prelude {
     pub use kui_app::{
         AppEvent, AppEventCx, AppearanceCx, RunError, SystemAppearance, SystemColorScheme, Viewport,
     };
-    // Whether the process stays out of App Nap (kui-host's, through
-    // kui-app).
-    pub use kui_app::ProcessActivity;
+    // Whether the process stays out of App Nap, and whether the host wakes
+    // the GPU before each planned frame (kui-host's, through kui-app).
+    pub use kui_app::{GpuPrewarm, ProcessActivity};
     // The cells an app's state is made of (kui-core).
     pub use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx, Words};
     // The window's state, its fields that are not cells, and its updates
