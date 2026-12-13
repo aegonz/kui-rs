@@ -810,6 +810,189 @@ fn skew_of(key: &CacheKey) -> Option<Transform> {
         .then(|| Transform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0)))
 }
 
+/// The box the outline of `key` rasters into, as [`GlyphRasterizer::ink_box`]
+/// gives it for a face of outlines alone, through `scaler` (set up for
+/// `key`'s face, size, weight and hinting): what `rasterize` does short of
+/// drawing, the outline as scaled and slanted, its bounds moved by the
+/// subpixel offset and rounded out to whole pixels (y up). Scaling an
+/// outline keeps nothing in the scaler, so one scaler serves every key it
+/// was set up for (F-860).
+fn outline_box(scaler: &mut Scaler<'_>, outline: &mut Outline, key: &CacheKey) -> Option<[i32; 4]> {
+    if !scaler.has_outlines() || !scaler.scale_outline_into(key.glyph_id, outline) {
+        return None;
+    }
+    if let Some(skew) = skew_of(key) {
+        outline.transform(&skew);
+    }
+    let bounds = zeno::bounds(outline.path(), Fill::NonZero, None);
+    let offset = offset_of(key);
+    let (left, bottom) = (
+        (bounds.min.x + offset.x).floor(),
+        (bounds.min.y + offset.y).floor(),
+    );
+    let (right, top) = (
+        (bounds.max.x + offset.x).ceil(),
+        (bounds.max.y + offset.y).ceil(),
+    );
+    let (width, height) = ((right - left) as u32, (top - bottom) as u32);
+    box_of(swash::zeno::Placement {
+        left: left as i32,
+        top: (bottom + height as f32) as i32,
+        width,
+        height,
+    })
+}
+
+/// The x-extent [`GlyphRasterizer::band_extent`] gives `key` within the
+/// rows `[lo, hi]`, through `scaler` (set up for `key`'s face, size and
+/// weight, unhinted; `key` carries the no-hinting flag). Like
+/// [`outline_box`], it keeps nothing in the scaler (F-860).
+fn outline_band(
+    scaler: &mut Scaler<'_>,
+    outline: &mut Outline,
+    key: &CacheKey,
+    lo: f32,
+    hi: f32,
+) -> Option<[f32; 2]> {
+    // Each curve is flattened into this many lines: at text sizes the
+    // chord strays a few hundredths of a pixel from the curve.
+    const STEPS: u16 = 16;
+    if scaler.has_color_outlines()
+        || scaler.has_color_bitmaps()
+        || !scaler.has_outlines()
+        || !scaler.scale_outline_into(key.glyph_id, outline)
+    {
+        return None;
+    }
+    if let Some(skew) = skew_of(key) {
+        outline.transform(&skew);
+    }
+    let offset = offset_of(key);
+    let (lo, hi) = (lo - offset.y, hi - offset.y);
+    let mut span = [f32::INFINITY, f32::NEG_INFINITY];
+    let mut take = |from: Vector, to: Vector| {
+        if (from.y < lo && to.y < lo) || (from.y > hi && to.y > hi) {
+            return;
+        }
+        let (enter, leave) = if from.y == to.y {
+            (0.0, 1.0)
+        } else {
+            let rise = to.y - from.y;
+            let (at_lo, at_hi) = ((lo - from.y) / rise, (hi - from.y) / rise);
+            (at_lo.min(at_hi).max(0.0), at_lo.max(at_hi).min(1.0))
+        };
+        if enter <= leave {
+            for along in [enter, leave] {
+                let x = from.x + (to.x - from.x) * along;
+                span = [span[0].min(x), span[1].max(x)];
+            }
+        }
+    };
+    let (mut start, mut at) = (Vector::ZERO, Vector::ZERO);
+    for command in outline.path().commands() {
+        match command {
+            Command::MoveTo(point) => (start, at) = (point, point),
+            Command::LineTo(point) => {
+                take(at, point);
+                at = point;
+            }
+            Command::QuadTo(control, end) => {
+                let mut last = at;
+                for step in 1..=STEPS {
+                    let along = f32::from(step) / f32::from(STEPS);
+                    let rest = 1.0 - along;
+                    let point =
+                        at * (rest * rest) + control * (2.0 * rest * along) + end * (along * along);
+                    take(last, point);
+                    last = point;
+                }
+                at = end;
+            }
+            Command::CurveTo(first, second, end) => {
+                let mut last = at;
+                for step in 1..=STEPS {
+                    let along = f32::from(step) / f32::from(STEPS);
+                    let rest = 1.0 - along;
+                    let point = at * (rest * rest * rest)
+                        + first * (3.0 * rest * rest * along)
+                        + second * (3.0 * rest * along * along)
+                        + end * (along * along * along);
+                    take(last, point);
+                    last = point;
+                }
+                at = end;
+            }
+            Command::Close => {
+                take(at, start);
+                at = start;
+            }
+        }
+    }
+    (span[0] <= span[1]).then(|| [span[0] + offset.x, span[1] + offset.x])
+}
+
+/// The face `key` names in `faces` (sorted by face index, as the engine
+/// keeps them).
+pub(crate) fn face_of(faces: &[(u16, RasterFont)], key: GlyphKey) -> Option<&RasterFont> {
+    (faces.binary_search_by_key(&key.face_index(), |(face, _)| *face))
+        .ok()
+        .map(|at| &faces[at].1)
+}
+
+/// `key` with no hinting.
+fn unhinted(mut key: CacheKey) -> CacheKey {
+    key.flags.insert(CacheKeyFlags::DISABLE_HINTING);
+    key
+}
+
+/// One scaler measuring a run of glyph keys (F-860), from
+/// [`GlyphRasterizer::box_run`] or [`GlyphRasterizer::band_run`]: what a
+/// scaler is set up from ([`scaler_for`]) is a key's face, size, weight
+/// and hinting, and scaling an outline keeps nothing in the scaler, so
+/// each key it serves measures the same to the bit as through a scaler of
+/// its own. Its glyph, subpixel bins and slant are applied per key.
+pub(crate) struct OutlineRun<'a> {
+    scaler: Scaler<'a>,
+    outline: &'a mut Outline,
+    id: fontdb::ID,
+    /// The key it was set up for.
+    lead: GlyphKey,
+    /// Whether it measures boxes, hinted as their keys say (else band
+    /// extents, unhinted).
+    hinted: bool,
+}
+
+impl OutlineRun<'_> {
+    /// Whether it measures `key` as a scaler of its own would: `key`
+    /// shares its face, size and weight, and, for boxes, hinting.
+    #[inline]
+    pub(crate) fn serves(&self, key: GlyphKey) -> bool {
+        let hinting = |key: GlyphKey| key.flags().contains(CacheKeyFlags::DISABLE_HINTING);
+        let lead = self.lead;
+        lead.face_index() == key.face_index()
+            && lead.font_size().to_bits() == key.font_size().to_bits()
+            && lead.weight() == key.weight()
+            && (!self.hinted || hinting(lead) == hinting(key))
+    }
+
+    /// [`GlyphRasterizer::ink_box`] of `key`, a key it serves, from a box
+    /// run. Out of line: a pass's loop calls it on a miss only.
+    #[inline(never)]
+    pub(crate) fn ink_box(&mut self, key: GlyphKey) -> Option<[i32; 4]> {
+        debug_assert!(self.hinted && self.serves(key), "a box run's key");
+        outline_box(&mut self.scaler, self.outline, &key.cache_key(self.id))
+    }
+
+    /// [`GlyphRasterizer::band_extent`] of `key`, a key it serves, from a
+    /// band run. Out of line, as [`Self::ink_box`].
+    #[inline(never)]
+    pub(crate) fn band_extent(&mut self, key: GlyphKey, lo: f32, hi: f32) -> Option<[f32; 2]> {
+        debug_assert!(!self.hinted && self.serves(key), "a band run's key");
+        let key = unhinted(key.cache_key(self.id));
+        outline_band(&mut self.scaler, self.outline, &key, lo, hi)
+    }
+}
+
 /// Rasterizes glyphs with no `FontSystem`: one per raster thread.
 ///
 /// It is handed to [`crate::RasterFaces::rasterize`] with each glyph key.
@@ -1122,32 +1305,7 @@ impl GlyphRasterizer {
             give_back(&mut self.image.0.data);
             return ink;
         }
-        // What `rasterize` does for a face of outlines alone, short of
-        // drawing: the outline as scaled and slanted, its bounds moved by
-        // the subpixel offset and rounded out to whole pixels (y up).
-        if !scaler.has_outlines() || !scaler.scale_outline_into(key.glyph_id, &mut self.outline) {
-            return None;
-        }
-        if let Some(skew) = skew_of(&key) {
-            self.outline.transform(&skew);
-        }
-        let bounds = zeno::bounds(self.outline.path(), Fill::NonZero, None);
-        let offset = offset_of(&key);
-        let (left, bottom) = (
-            (bounds.min.x + offset.x).floor(),
-            (bounds.min.y + offset.y).floor(),
-        );
-        let (right, top) = (
-            (bounds.max.x + offset.x).ceil(),
-            (bounds.max.y + offset.y).ceil(),
-        );
-        let (width, height) = ((right - left) as u32, (top - bottom) as u32);
-        box_of(swash::zeno::Placement {
-            left: left as i32,
-            top: (bottom + height as f32) as i32,
-            width,
-            height,
-        })
+        outline_box(&mut scaler, &mut self.outline, &key)
     }
 
     /// The x-extent of the glyph `key` names, in pixels from its
@@ -1168,85 +1326,59 @@ impl GlyphRasterizer {
         lo: f32,
         hi: f32,
     ) -> Option<[f32; 2]> {
-        // Each curve is flattened into this many lines: at text sizes the
-        // chord strays a few hundredths of a pixel from the curve.
-        const STEPS: u16 = 16;
-        let mut key = key.cache_key(font.0.id());
-        key.flags.insert(CacheKeyFlags::DISABLE_HINTING);
+        let key = unhinted(key.cache_key(font.0.id()));
         let mut scaler = scaler_for(&mut self.context, font, &key);
-        if scaler.has_color_outlines()
-            || scaler.has_color_bitmaps()
-            || !scaler.has_outlines()
-            || !scaler.scale_outline_into(key.glyph_id, &mut self.outline)
+        outline_band(&mut scaler, &mut self.outline, &key, lo, hi)
+    }
+
+    /// Whether `font` has outline glyphs alone, no colour ones: a face
+    /// [`Self::box_run`] measures.
+    pub(crate) fn outlines_alone(&mut self, font: &RasterFont) -> bool {
+        self.color.class(font) == ColorClass::None
+    }
+
+    /// A run measuring boxes ([`Self::ink_box`]) through one scaler, set
+    /// up for `key` (F-860): it serves every key that shares its face,
+    /// size, weight and hinting ([`OutlineRun::serves`]), so the misses
+    /// of a first paint set up one scaler for each face and size instead
+    /// of one a glyph. `font` must be the face `key` names, with outline
+    /// glyphs alone ([`Self::outlines_alone`]): [`Self::ink_box`] measures
+    /// a face with colour glyphs a key at a time.
+    #[inline(never)]
+    pub(crate) fn box_run<'a>(&'a mut self, font: &'a RasterFont, key: GlyphKey) -> OutlineRun<'a> {
+        #[cfg(debug_assertions)]
         {
-            return None;
+            let alone = self.outlines_alone(font);
+            debug_assert!(alone, "a face of outlines alone");
         }
-        if let Some(skew) = skew_of(&key) {
-            self.outline.transform(&skew);
+        let id = font.0.id();
+        OutlineRun {
+            scaler: scaler_for(&mut self.context, font, &key.cache_key(id)),
+            outline: &mut self.outline,
+            id,
+            lead: key,
+            hinted: true,
         }
-        let offset = offset_of(&key);
-        let (lo, hi) = (lo - offset.y, hi - offset.y);
-        let mut span = [f32::INFINITY, f32::NEG_INFINITY];
-        let mut take = |from: Vector, to: Vector| {
-            if (from.y < lo && to.y < lo) || (from.y > hi && to.y > hi) {
-                return;
-            }
-            let (enter, leave) = if from.y == to.y {
-                (0.0, 1.0)
-            } else {
-                let rise = to.y - from.y;
-                let (at_lo, at_hi) = ((lo - from.y) / rise, (hi - from.y) / rise);
-                (at_lo.min(at_hi).max(0.0), at_lo.max(at_hi).min(1.0))
-            };
-            if enter <= leave {
-                for along in [enter, leave] {
-                    let x = from.x + (to.x - from.x) * along;
-                    span = [span[0].min(x), span[1].max(x)];
-                }
-            }
-        };
-        let (mut start, mut at) = (Vector::ZERO, Vector::ZERO);
-        for command in self.outline.path().commands() {
-            match command {
-                Command::MoveTo(point) => (start, at) = (point, point),
-                Command::LineTo(point) => {
-                    take(at, point);
-                    at = point;
-                }
-                Command::QuadTo(control, end) => {
-                    let mut last = at;
-                    for step in 1..=STEPS {
-                        let along = f32::from(step) / f32::from(STEPS);
-                        let rest = 1.0 - along;
-                        let point = at * (rest * rest)
-                            + control * (2.0 * rest * along)
-                            + end * (along * along);
-                        take(last, point);
-                        last = point;
-                    }
-                    at = end;
-                }
-                Command::CurveTo(first, second, end) => {
-                    let mut last = at;
-                    for step in 1..=STEPS {
-                        let along = f32::from(step) / f32::from(STEPS);
-                        let rest = 1.0 - along;
-                        let point = at * (rest * rest * rest)
-                            + first * (3.0 * rest * rest * along)
-                            + second * (3.0 * rest * along * along)
-                            + end * (along * along * along);
-                        take(last, point);
-                        last = point;
-                    }
-                    at = end;
-                }
-                Command::Close => {
-                    take(at, start);
-                    at = start;
-                }
-            }
+    }
+
+    /// A run measuring band extents ([`Self::band_extent`]) through one
+    /// scaler, set up for `key` unhinted: it serves every key that shares
+    /// its face, size and weight, hinted or not. A face with colour glyphs
+    /// has no extents, as [`Self::band_extent`] gives it none.
+    #[inline(never)]
+    pub(crate) fn band_run<'a>(
+        &'a mut self,
+        font: &'a RasterFont,
+        key: GlyphKey,
+    ) -> OutlineRun<'a> {
+        let id = font.0.id();
+        OutlineRun {
+            scaler: scaler_for(&mut self.context, font, &unhinted(key.cache_key(id))),
+            outline: &mut self.outline,
+            id,
+            lead: key,
+            hinted: false,
         }
-        (span[0] <= span[1]).then(|| [span[0] + offset.x, span[1] + offset.x])
     }
 
     /// Scale the outline of each glyph `keys` name, unhinted, into the
@@ -1325,8 +1457,8 @@ impl GlyphRasterizer {
 }
 
 #[cfg(test)]
-mod tests {
-    use cosmic_text::{FontSystem, SwashCache};
+pub(crate) mod tests {
+    use cosmic_text::{FontSystem, SubpixelBin, SwashCache};
 
     use super::*;
     use crate::library::tests::{PLEX, PLEX_ITALIC, TUFFY, bundled};
@@ -1853,6 +1985,264 @@ mod tests {
         let (keys, font) = located(&colour, "AB");
         assert_eq!(keys.len(), 2, "anchor: one face");
         assert_eq!(rasterizer.warm_outlines(&font, keys), 0, "colour");
+    }
+
+    /// The displayed keys of `text` in `style` at `scale`, in order.
+    pub(crate) fn keys_of(
+        engine: &mut TextEngine,
+        text: &str,
+        style: &TextStyle,
+        scale: f32,
+    ) -> Vec<GlyphKey> {
+        let shaped = engine.shape_style(text, style, None, scale).clone();
+        (shaped.displayed_runs().iter())
+            .flat_map(|run| run.located().map(|(key, _)| key))
+            .collect()
+    }
+
+    /// `keys` with hinting set as `hinted` says.
+    pub(crate) fn hinted(keys: &[GlyphKey], hinted: bool) -> Vec<GlyphKey> {
+        (keys.iter())
+            .map(|key| {
+                let mut flags = key.flags();
+                flags.set(CacheKeyFlags::DISABLE_HINTING, !hinted);
+                key.with_flags(flags)
+            })
+            .collect()
+    }
+
+    /// Rows to cut glyphs at: below, across and above the baseline.
+    pub(crate) const ROWS: [(f32, f32); 3] = [(-4.0, -1.0), (-1.5, 2.5), (2.0, 6.0)];
+
+    /// The keys F-860's run tests measure, as runs: IBM Plex Sans 13 px
+    /// `gjpq`, Tuffy 13 px `Wy@`, IBM Plex Sans 13 px `A` (a run of one
+    /// between two other faces and sizes), IBM Plex Sans 9 px `AǺg` hinted,
+    /// the same unhinted (hinting moves `Ǻ`'s box by pixels at 9 px), and
+    /// Tuffy 13 px `%` (a run of one). The engine holds their faces.
+    pub(crate) fn run_segments(engine: &mut TextEngine) -> [Vec<GlyphKey>; 6] {
+        let plex = TextStyle::default().font_family("IBM Plex Sans");
+        let tuffy = TextStyle::default();
+        let plex_13 = keys_of(engine, "gjpq", &plex.font_size(13.0), 1.0);
+        let tuffy_13 = keys_of(engine, "Wy@", &tuffy.font_size(13.0), 1.0);
+        let one = keys_of(engine, "A", &plex.font_size(13.0), 1.0);
+        let plex_9 = keys_of(engine, "AǺg", &plex.font_size(9.0), 1.0);
+        let last = keys_of(engine, "%", &tuffy.font_size(13.0), 1.0);
+        assert_eq!(
+            (
+                plex_13.len(),
+                tuffy_13.len(),
+                one.len(),
+                plex_9.len(),
+                last.len()
+            ),
+            (4, 3, 1, 3, 1),
+            "anchor: a key a character"
+        );
+        [
+            hinted(&plex_13, true),
+            hinted(&tuffy_13, true),
+            hinted(&one, true),
+            hinted(&plex_9, true),
+            hinted(&plex_9, false),
+            hinted(&last, true),
+        ]
+    }
+
+    /// An outline run (F-860) measures each key it serves as the key's
+    /// own scaler would, to the bit: boxes hinted as their keys say, band
+    /// extents unhinted, through the one scaler it set up. A box run
+    /// serves keys of its face, size, weight and hinting; a band run
+    /// serves both hintings. The fixtures hold no variable face, so a
+    /// weight is checked only as a key the run does not serve.
+    #[test]
+    fn an_outline_run_measures_each_key_it_serves_as_alone() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let segments = run_segments(&mut engine);
+        let mut alone = GlyphRasterizer::new();
+        let mut runs = GlyphRasterizer::new();
+        let bits = |extent: Option<[f32; 2]>| extent.map(|[x0, x1]| [x0.to_bits(), x1.to_bits()]);
+        let (mut boxed, mut cut) = (0, 0);
+        for keys in &segments {
+            let font = engine.font_of(keys[0]).expect("its face").clone();
+            assert!(runs.outlines_alone(&font), "anchor: outlines alone");
+            // Each key alone first: those set up scalers of their own.
+            // Every key is cut at every row.
+            let asked: Vec<(GlyphKey, f32, f32)> = (keys.iter())
+                .flat_map(|&key| ROWS.iter().map(move |&(lo, hi)| (key, lo, hi)))
+                .collect();
+            let want_boxes: Vec<_> = keys.iter().map(|&key| alone.ink_box(&font, key)).collect();
+            let want_extents: Vec<_> = (asked.iter())
+                .map(|&(key, lo, hi)| bits(alone.band_extent(&font, key, lo, hi)))
+                .collect();
+            let before = scalers_built();
+            let mut run = runs.box_run(&font, keys[0]);
+            for (&key, want) in keys.iter().zip(&want_boxes) {
+                assert!(run.serves(key), "{key:?}");
+                let ours = run.ink_box(key);
+                assert_eq!(ours, *want, "{key:?}");
+                boxed += usize::from(ours.is_some());
+            }
+            assert_eq!(scalers_built() - before, 1, "one scaler a box run");
+            let before = scalers_built();
+            let mut run = runs.band_run(&font, keys[0]);
+            for (&(key, lo, hi), want) in asked.iter().zip(&want_extents) {
+                let ours = run.band_extent(key, lo, hi);
+                assert_eq!(bits(ours), *want, "{key:?} at {lo}..{hi}");
+                cut += usize::from(ours.is_some());
+            }
+            assert_eq!(scalers_built() - before, 1, "one scaler a band run");
+        }
+        assert!(
+            boxed > 10 && cut > 3,
+            "anchor: {boxed} boxes, {cut} extents"
+        );
+
+        let [plex_13, tuffy_13, _, plex_9, plain_9, _] = &segments;
+        let font = engine.font_of(plex_9[0]).expect("its face").clone();
+        let hinted_9: Vec<_> = plex_9
+            .iter()
+            .map(|&key| alone.ink_box(&font, key))
+            .collect();
+        let unhinted_9: Vec<_> = plain_9
+            .iter()
+            .map(|&key| alone.ink_box(&font, key))
+            .collect();
+        assert_ne!(hinted_9, unhinted_9, "anchor: hinting moves a 9 px box");
+        // And an extent the band runs above measure (each key at each
+        // row): a band run set up hinted would measure it moved.
+        let hinted_extent = |key: GlyphKey, lo: f32, hi: f32| {
+            let mut fresh = GlyphRasterizer::new();
+            let key = key.cache_key(font.0.id());
+            let mut scaler = scaler_for(&mut fresh.context, &font, &key);
+            bits(outline_band(&mut scaler, &mut fresh.outline, &key, lo, hi))
+        };
+        let moved = (plex_9.iter()).any(|&key| {
+            (ROWS.iter()).any(|&(lo, hi)| {
+                hinted_extent(key, lo, hi) != bits(alone.band_extent(&font, key, lo, hi))
+            })
+        });
+        assert!(
+            moved,
+            "anchor: hinting moves a 9 px extent the run measures"
+        );
+        let heavier = {
+            let mut key = plex_13[1].cache_key(font.0.id());
+            key.font_weight = fontdb::Weight(plex_13[1].weight() + 300);
+            GlyphKey::of(plex_13[1].library_tag(), plex_13[1].face_index(), &key)
+        };
+        assert_ne!(
+            heavier.weight(),
+            plex_13[1].weight(),
+            "anchor: another weight"
+        );
+        let run = runs.box_run(&font, plex_13[0]);
+        let serves: Vec<bool> = [tuffy_13[0], plex_9[0], hinted(plex_13, false)[1], heavier]
+            .into_iter()
+            .map(|key| run.serves(key))
+            .collect();
+        assert_eq!(serves, [false; 4], "a font, a size, hinting, a weight");
+        let run = runs.band_run(&font, plex_9[0]);
+        assert!(run.serves(plain_9[1]), "a band run serves both hintings");
+        assert!(
+            !run.serves(plex_13[0]) && !run.serves(tuffy_13[0]),
+            "a size, a font"
+        );
+    }
+
+    /// A run measures each key at the key's own subpixel bin and slant,
+    /// never its lead's (F-860): IBM Plex Sans 13 px `gjpq` at each x bin,
+    /// upright and slanted, through one box run and one band run, each
+    /// equal to the key measured alone.
+    #[test]
+    fn a_run_measures_each_key_at_its_own_bin_and_slant() {
+        let library = three_faces();
+        let mut engine = TextEngine::new(&library);
+        let segments = run_segments(&mut engine);
+        let mut alone = GlyphRasterizer::new();
+        let mut runs = GlyphRasterizer::new();
+        let bits = |extent: Option<[f32; 2]>| extent.map(|[x0, x1]| [x0.to_bits(), x1.to_bits()]);
+        let font = engine.font_of(segments[0][0]).expect("its face").clone();
+        let id = font.0.id();
+        let mut variants = Vec::new();
+        for &key in &segments[0] {
+            for x_bin in [
+                SubpixelBin::Zero,
+                SubpixelBin::One,
+                SubpixelBin::Two,
+                SubpixelBin::Three,
+            ] {
+                for slanted in [false, true] {
+                    let mut cache = key.cache_key(id);
+                    cache.x_bin = x_bin;
+                    cache.flags.set(CacheKeyFlags::FAKE_ITALIC, slanted);
+                    variants.push(GlyphKey::of(key.library_tag(), key.face_index(), &cache));
+                }
+            }
+        }
+        let (lo, hi) = ROWS[2];
+        let variant_boxes: Vec<_> = (variants.iter())
+            .map(|&key| alone.ink_box(&font, key))
+            .collect();
+        let variant_extents: Vec<_> = (variants.iter())
+            .map(|&key| bits(alone.band_extent(&font, key, lo, hi)))
+            .collect();
+        // Each key's eight: bins 0 to 3, each upright then slanted.
+        assert!(
+            (variant_boxes.chunks(8)).any(|of| of[0] != of[2] || of[0] != of[4] || of[0] != of[6]),
+            "anchor: a bin moves a box"
+        );
+        assert!(
+            (variant_boxes.chunks(8)).any(|of| of[0] != of[1]),
+            "anchor: the slant moves a box"
+        );
+        assert!(
+            (variant_extents.chunks(8)).any(|of| of[0] != of[1] && of[0].is_some()),
+            "anchor: the slant moves an extent"
+        );
+        let before = scalers_built();
+        let mut run = runs.box_run(&font, variants[0]);
+        for (&key, want) in variants.iter().zip(&variant_boxes) {
+            assert!(run.serves(key), "{key:?}");
+            assert_eq!(run.ink_box(key), *want, "{key:?}");
+        }
+        let mut run = runs.band_run(&font, variants[0]);
+        for (&key, want) in variants.iter().zip(&variant_extents) {
+            assert!(run.serves(key), "{key:?}");
+            assert_eq!(bits(run.band_extent(key, lo, hi)), *want, "{key:?}");
+        }
+        assert_eq!(scalers_built() - before, 2, "a scaler a run");
+    }
+
+    /// A face with colour glyphs is not measured in box runs
+    /// ([`GlyphRasterizer::ink_box`] measures it a key at a time). A band
+    /// run over it gives no extent, as each key alone gives none. The face
+    /// here has COLR glyphs; a bitmap face (CBDT, sbix) takes the same
+    /// branch, by its colour class.
+    #[test]
+    fn a_colour_face_takes_no_box_run_and_cuts_nothing() {
+        let colour = bundled()
+            .font_data(super::color_tests::tuffy_with_colr())
+            .default_family("Tuffy")
+            .build();
+        let mut engine = TextEngine::new(&colour);
+        let keys = keys_of(
+            &mut engine,
+            "AB",
+            &TextStyle::default().font_size(13.0),
+            1.0,
+        );
+        assert_eq!(keys.len(), 2, "anchor: one face");
+        let font = engine.font_of(keys[0]).expect("its face").clone();
+        let mut rasterizer = GlyphRasterizer::new();
+        assert!(!rasterizer.outlines_alone(&font));
+        let before = scalers_built();
+        let mut run = rasterizer.band_run(&font, keys[0]);
+        let extents: Vec<_> = keys
+            .iter()
+            .map(|&key| run.band_extent(key, -4.0, 6.0))
+            .collect();
+        assert_eq!((scalers_built() - before, extents), (1, vec![None; 2]));
     }
 }
 
