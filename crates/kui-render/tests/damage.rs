@@ -3047,17 +3047,34 @@ fn lists_that_wait_are_not_patched() {
         (before.order_patches, before.order_relayouts),
         "no patch tried"
     );
-    // The frame drawn whole changes addresses too: had the waiting exact
-    // build been made, its patch would have failed and built, so the build
-    // is not counted as one that waited.
+    // The frame drawn whole changes addresses too. The address change in
+    // rects asked for room (F-855): had the build been made then, this
+    // frame's change would have patched it, so the build is one that
+    // waited.
     delta.reset();
     write_quads(&mut delta, 0, &quads[..1]);
     pair.apply(&delta);
     let report = built_whole(&mut pair, "an address change on waiting lists");
     #[cfg(feature = "metrics")]
-    assert!(!report.lists_built_deferred, "{report:?}");
+    assert!(report.lists_built_deferred, "{report:?}");
     #[cfg(not(feature = "metrics"))]
     let _ = report;
+}
+
+/// A structural change drawn in rects, then the first address change on a
+/// frame drawn whole: that frame asks for room and builds with it, a build
+/// of its own (had the exact build been made when asked for, its patch
+/// would have failed on it and built).
+#[test]
+fn the_first_address_change_drawn_whole_builds_its_own_lists_with_room() {
+    let mut pair = left_exact(None, 1);
+    let mut delta = FrameDelta::new();
+    write_quads(&mut delta, 0, &room_column());
+    pair.apply(&delta);
+    let report = built_whole(&mut pair, "an address change drawn whole");
+    assert!(report.spare_slots > 0, "built with room: {report:?}");
+    #[cfg(feature = "metrics")]
+    assert!(!report.lists_built_deferred, "{report:?}");
 }
 
 /// Five quads in a column: segment 0's in the tests of lists with room.
@@ -3178,6 +3195,168 @@ fn a_structural_change_after_a_failed_patch_builds_exactly() {
     write_quad(&mut delta, 2, [40.0, 150.0, 60.0, 170.0], RED);
     left_waiting(&mut pair, &delta, true, "segment 2 added");
     let report = built_whole(&mut pair, "a structural change after a failed patch");
+    assert_eq!(report.spare_slots, 0, "built exactly: {report:?}");
+}
+
+/// Segment 0 four quads of [`room_column`], segment 1 `ones` quads in a
+/// row, drawn whole (the lists built exactly, `direct_min` set first);
+/// then segment 2 added on a frame drawn in rects: an exact build waits.
+fn left_exact(direct_min: Option<u32>, ones: u32) -> Pair {
+    let mut pair = Pair::new(config(CLEAR));
+    if let Some(direct_min) = direct_min {
+        pair.damaged.set_direct_min(direct_min);
+    }
+    let row: Vec<QuadRec> = (0..ones)
+        .map(|at| {
+            let left = 40.0 + 22.0 * at as f32;
+            literal([left, 10.0, left + 20.0, 30.0], BLUE, 0)
+        })
+        .collect();
+    let mut delta = FrameDelta::new();
+    delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    write_quads(&mut delta, 0, &room_column()[..4]);
+    write_quads(&mut delta, 1, &row);
+    pair.apply(&delta);
+    let report = pair.render();
+    assert!(
+        report.outcome == Outcome::Full && report.lists_built && report.spare_slots == 0,
+        "built exactly: {report:?}"
+    );
+    delta.reset();
+    write_quad(&mut delta, 2, [40.0, 150.0, 60.0, 170.0], RED);
+    left_waiting(&mut pair, &delta, true, "segment 2 added");
+    pair
+}
+
+/// A structural change, then an address change, on frames drawn in rects:
+/// the exact build that waits takes the room the address change's patch
+/// would have asked for on it, so the next frame drawn whole builds the
+/// lists with spare slots once and a later address change drawn in rects
+/// patches them, where an exact build would fail that patch and build
+/// again (F-855).
+#[test]
+fn an_address_change_on_lists_waiting_for_an_exact_build_asks_for_room() {
+    let mut pair = left_exact(None, 1);
+    let builds = pair.damaged.counters().encode.list_builds;
+    let quads = room_column();
+    let mut delta = FrameDelta::new();
+    write_quads(&mut delta, 0, &quads);
+    left_waiting(&mut pair, &delta, true, "segment 0 a quad longer");
+    let report = built_whole(&mut pair, "a structural, then an address change");
+    assert!(report.spare_slots > 0, "built with room: {report:?}");
+    // Built once, and once more by `built_whole`'s own check.
+    let builds = builds + 2;
+    assert_eq!(pair.damaged.counters().encode.list_builds, builds);
+    delta.reset();
+    write_quads(&mut delta, 0, &quads[..4]);
+    pair.apply(&delta);
+    let report = pair.render();
+    assert!(
+        matches!(report.outcome, Outcome::Damaged(_)) && report.lists_patched,
+        "the next address change patched: {report:?}"
+    );
+    assert!(!pair.damaged.lists_waiting());
+    assert_eq!(pair.damaged.counters().encode.list_builds, builds);
+    assert_eq!(pair.differing(), 0);
+}
+
+/// An address change that slack cannot take (its segment holds
+/// `direct_min` records of its kind) on lists waiting for an exact build
+/// leaves the build exact, as its failed patch would have.
+#[test]
+fn an_address_change_past_the_direct_minimum_on_waiting_lists_builds_exactly() {
+    // Segment 1's four quads stay ordered, so a build with slack would
+    // keep a spare slot.
+    let mut pair = left_exact(Some(5), 4);
+    let mut delta = FrameDelta::new();
+    write_quads(&mut delta, 0, &room_column());
+    left_waiting(&mut pair, &delta, true, "segment 0 at the direct minimum");
+    let report = built_whole(&mut pair, "an address change slack cannot take");
+    assert_eq!(report.spare_slots, 0, "built exactly: {report:?}");
+}
+
+/// A wish for room is kept: an address change that slack cannot take,
+/// after one that asked for room, on lists waiting for an exact build,
+/// leaves the build with spans, which the next address change patches.
+#[test]
+fn a_wish_for_room_outlasts_a_later_address_change_slack_cannot_take() {
+    // Segment 1's five quads stay ordered until they reach the direct
+    // minimum, six.
+    let mut pair = left_exact(Some(6), 5);
+    let mut delta = FrameDelta::new();
+    write_quads(&mut delta, 0, &room_column());
+    left_waiting(&mut pair, &delta, true, "segment 0 a quad longer");
+    delta.reset();
+    let row: Vec<QuadRec> = (0..6)
+        .map(|at| {
+            let left = 40.0 + 22.0 * at as f32;
+            literal([left, 10.0, left + 20.0, 30.0], BLUE, 0)
+        })
+        .collect();
+    write_quads(&mut delta, 1, &row);
+    left_waiting(&mut pair, &delta, true, "segment 1 at the direct minimum");
+    built_whole(&mut pair, "a wish for room, then one slack cannot take");
+    // Built with spans (its six ordered records, their slack shared out by
+    // sub-list and rounded down, keep no spare slot): the next address
+    // change in rects patches them, where exact lists would fail the patch
+    // and wait.
+    delta.reset();
+    write_quads(&mut delta, 0, &room_column()[..4]);
+    pair.apply(&delta);
+    let report = pair.render();
+    assert!(
+        matches!(report.outcome, Outcome::Damaged(_)) && report.lists_patched,
+        "built with spans, so patched: {report:?}"
+    );
+    assert!(!pair.damaged.lists_waiting());
+    assert_eq!(pair.differing(), 0);
+}
+
+/// Address changes past what the store notes, on lists waiting for an
+/// exact build: no verdict is read, so the build stays exact, as a patch
+/// past the notes builds. 80 one-quad segments off the target (the
+/// notes hold 64 with these runs), each a quad longer on a frame not
+/// drawn.
+#[test]
+fn address_changes_past_the_notes_on_waiting_lists_build_exactly() {
+    const SEGMENTS: u32 = 80;
+    let config = WindowConfig {
+        max_runs: 1024,
+        ..config(CLEAR)
+    };
+    let off = |index: u32, quads: u32| -> Vec<QuadRec> {
+        let x = 300.0 + 4.0 * index as f32;
+        (0..quads)
+            .map(|at| {
+                literal(
+                    [x, 10.0 + 2.0 * at as f32, x + 1.0, 11.0 + 2.0 * at as f32],
+                    RED,
+                    0,
+                )
+            })
+            .collect()
+    };
+    let mut delta = FrameDelta::new();
+    delta.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    write_quad(&mut delta, 0, [10.0, 10.0, 30.0, 30.0], BLUE);
+    for index in 1..=SEGMENTS {
+        write_quads(&mut delta, index, &off(index, 1));
+    }
+    let mut pair = lists_built_from(config, &delta);
+    delta.reset();
+    write_quad(&mut delta, SEGMENTS + 1, [40.0, 10.0, 60.0, 30.0], RED);
+    left_waiting(&mut pair, &delta, true, "a segment added");
+    delta.reset();
+    for index in 1..=SEGMENTS {
+        write_quads(&mut delta, index, &off(index, 2));
+    }
+    left_waiting(
+        &mut pair,
+        &delta,
+        false,
+        "80 segments a quad longer, off the target",
+    );
+    let report = built_whole(&mut pair, "address changes past the notes");
     assert_eq!(report.spare_slots, 0, "built exactly: {report:?}");
 }
 
