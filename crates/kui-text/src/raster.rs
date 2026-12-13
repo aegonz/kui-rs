@@ -186,10 +186,12 @@ fn box_of(placement: swash::zeno::Placement) -> Option<[i32; 4]> {
 
 /// A colour glyph KUI could not draw, as [`crate::RasterError::ColorFailed`]
 /// lists (an sbix record of a type it does not read, a `dupe` or `flip`
-/// past one level, a CBDT record or index subtable it does not read, a
-/// record past its table or shorter than its bitmap, a side past
-/// [`MAX_SIDE`](crate::color_glyph::MAX_SIDE), a PNG past its length cap or that does not decode to its
-/// header's size): counted by the raster thread, drawn as nothing.
+/// past one level, a CBDT record or index subtable it does not read, a PNG
+/// in a CBDT strike of 1 to 8 bits a pixel, a record past its table or
+/// shorter than its bitmap, an image or the box it draws into past
+/// [`MAX_SIDE`](crate::color_glyph::MAX_SIDE) on a side, a PNG past its
+/// length cap or that does not decode to its header's size): counted by
+/// the raster thread, drawn as nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ColorFailed;
 
@@ -451,8 +453,9 @@ pub type DecodeClock = fn() -> Option<Duration>;
 /// The bytes a rasterizer keeps between glyphs in each of its decoded and
 /// coverage images, and in the image it draws into: an RGBA image of the
 /// resampler's kept size ([`KEEP_TEXELS`]), past Apple Color Emoji's
-/// largest strike. A larger image gives the rest back once drawn (the
-/// image drawn into, before the next glyph is).
+/// largest strike. A larger image gives the rest back once drawn: the
+/// image a glyph is drawn into before the next glyph is, the one a box is
+/// measured in once its box is read.
 const KEEP_IMAGE_BYTES: usize = KEEP_TEXELS * 4;
 
 /// Clear `bytes` and give back their capacity past [`KEEP_IMAGE_BYTES`],
@@ -1097,24 +1100,27 @@ impl GlyphRasterizer {
                 None => {}
             }
             let mut image = std::mem::take(&mut self.image);
-            let drawn = self.rasterize(font, key, &mut image);
-            self.image = image;
-            return match drawn {
-                Ok(true) => box_of(self.image.0.placement),
+            let ink = match self.rasterize(font, key, &mut image) {
+                Ok(true) => box_of(image.0.placement),
                 Ok(false) | Err(ColorFailed) => None,
             };
+            give_back(&mut image.0.data);
+            self.image = image;
+            return ink;
         }
         let mut scaler = scaler_for(&mut self.context, font, &key);
         if class == ColorClass::Outline {
             // The box only: drawn, not straightened. The image drawn into
-            // keeps at most what `rasterize` keeps (a COLR glyph measured at
-            // a hero size would hold its RGBA for the engine's life).
-            give_back(&mut self.image.0.data);
-            return if render(&mut scaler, &key, &mut self.image) {
+            // gives back what it holds past the kept size once the box is
+            // read (a COLR glyph measured at a hero size would hold its
+            // RGBA until the next colour glyph is measured).
+            let ink = if render(&mut scaler, &key, &mut self.image) {
                 box_of(self.image.0.placement)
             } else {
                 None
             };
+            give_back(&mut self.image.0.data);
+            return ink;
         }
         // What `rasterize` does for a face of outlines alone, short of
         // drawing: the outline as scaled and slanted, its bounds moved by
