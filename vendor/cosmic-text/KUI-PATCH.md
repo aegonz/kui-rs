@@ -273,16 +273,16 @@ shows it. Not compared either: a stand-in whose width reads a glyph's
 advance at a variable face's other instances, and a weight asked past an
 axis end. Still different, besides kerning, every other GSUB or GPOS
 feature and AAT `morx` and `kerx`: AAT `trak` tracking (harfrust adds a
-face's track-0 value at its 12 pt fallback size to each glyph when the
-face has `trak` and `STAT`: 0 in `.SF NS`, which is why it compares equal,
-+92 units of 2048 in `.SF NS Rounded`), and the clusters F-713 names: a
-singleton canonical decomposition other than the two quads' (KELVIN SIGN
-to `K`, OHM SIGN to `Ω`, U+037E to `;`, U+0387 to `·`, a CJK compatibility
-ideograph to its unified one) draws the face's glyph for it under Advanced
-shaping and walks under Basic; a combining mark alone takes no advance
-under Advanced shaping (harfrust zeroes a mark's width by its `GDEF`
-class) and its `hmtx` advance under Basic; a mirrored character in a
-right-to-left run (a parenthesis) is swapped for its mirror by harfrust
+face's track-0 value at its 12 pt fallback size to each grapheme's first
+glyph when the face has `trak` and `STAT`: 0 in `.SF NS`, which is why it
+compares equal, +92 units of 2048 in `.SF NS Rounded`), and the clusters
+F-713 names: a singleton canonical decomposition other than the two quads'
+(KELVIN SIGN to `K`, OHM SIGN to `Ω`, U+037E to `;`, U+0387 to `·`, a CJK
+compatibility ideograph to its unified one) draws the face's glyph for it
+under Advanced shaping and walks under Basic; a combining mark alone takes
+no advance under Advanced shaping (harfrust zeroes a mark's width by its
+`GDEF` class) and its `hmtx` advance under Basic; a mirrored character in
+a right-to-left run (a parenthesis) is swapped for its mirror by harfrust
 when the face has the mirror's glyph (else through `rtlm`), and drawn as
 is under Basic; and a variable face with no `HVAR` table (on macOS, Skia
 at every asked weight, and `.ThonburiUI`) varies its advances through
