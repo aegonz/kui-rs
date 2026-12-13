@@ -11,6 +11,14 @@
 //! and one with fat LTO, so a helper called twice without a scope would
 //! stop one build and match by position in another.
 //!
+//! A pop-up's key is the one exception: it is kept among its owner's
+//! pop-ups, across every container the owner's view names, so one call
+//! reached in many containers (each row of a list) must still give many
+//! keys. Without an id it folds the node it is declared in, by that node's
+//! slot and generation: a value of the run, not of the source, but the
+//! same for as long as that node lives. A container that remounts names
+//! its pop-up afresh, as it does its children.
+//!
 //! The file name is the path rustc was given, so two crates with a file
 //! of one path, each naming a node at the same line and column under one
 //! parent in one scope, share a key by construction: a debug build stops
@@ -31,9 +39,13 @@
 
 use std::panic::Location;
 
-/// Tags that keep a site's input apart from an explicit key's.
+use kui_core::node::NodeId;
+
+/// Tags that keep a site's input apart from an explicit key's, and both
+/// from a pop-up's declaring node.
 const SITE: u64 = 0x5155_e5be_7a1f_0c01;
 const EXPLICIT: u64 = 0x2b6f_93d4_0e8c_51a7;
+const DECLARED_IN: u64 = 0x7c1d_a6e2_39f4_b80d;
 
 /// One step of the mix: `h` takes in `word`.
 #[inline]
@@ -99,13 +111,36 @@ pub(crate) fn explicit(seed: u64, at: &Location<'_>, key: u64) -> u64 {
 }
 
 /// The key of a pop-up declared at call site `at` in a scope seeded
-/// `seed`, at generation `generation`, with the id `id` it was keyed by:
-/// [`explicit`]'s key with the generation for its key when it has no id.
+/// `seed`, in the node `parent`, at generation `generation`: with the id
+/// `id` it was keyed by, [`explicit`]'s key, wherever it is declared;
+/// without one, the site's key with `parent`'s slot and generation. The
+/// generation is mixed in last.
 #[inline(always)]
-pub(crate) fn popup(seed: u64, at: &Location<'_>, id: Option<u64>, generation: u32) -> u64 {
-    let site = site(seed, at);
+pub(crate) fn popup(
+    seed: u64,
+    at: &Location<'_>,
+    id: Option<u64>,
+    parent: NodeId,
+    generation: u32,
+) -> u64 {
+    popup_in(
+        site(seed, at),
+        id,
+        parent.index(),
+        parent.generation(),
+        generation,
+    )
+}
+
+/// [`popup`]'s key from the site's key `site`: the declaring node is its
+/// slot `slot` and its generation `node_generation`.
+#[inline(always)]
+fn popup_in(site: u64, id: Option<u64>, slot: u32, node_generation: u32, generation: u32) -> u64 {
     let site = match id {
-        None => site,
+        None => finish(absorb(
+            absorb(site, DECLARED_IN),
+            u64::from(slot) << 32 | u64::from(node_generation),
+        )),
         Some(id) => with_key(site, id),
     };
     with_key(site, u64::from(generation))
@@ -221,5 +256,33 @@ mod tests {
             key_at(0, "src/a.rs", 10, 5, Some(1)),
             key_at(0, "src/a.rs", 10, 5, Some(2))
         );
+    }
+
+    /// A pop-up's key. Without an id it changes with the declaring node's
+    /// slot, with that node's generation (a new node in a freed slot while
+    /// the old one's pop-up still leaves), with the state's generation and
+    /// with the site; it is not a keyed one's at the same site, id 0 too.
+    /// With an id it is the explicit key with the state's generation, the
+    /// same in any node, and changes with the id and the generation.
+    #[test]
+    fn a_pop_ups_key_folds_its_node_unless_it_has_an_id() {
+        let site = key_at(0, "src/a.rs", 10, 5, None);
+        let bare = popup_in(site, None, 3, 1, 1);
+        let others = [
+            popup_in(site, None, 4, 1, 1),
+            popup_in(site, None, 3, 2, 1),
+            popup_in(site, None, 3, 1, 2),
+            popup_in(key_at(0, "src/a.rs", 11, 5, None), None, 3, 1, 1),
+            popup_in(site, Some(0), 3, 1, 1),
+            popup_in(site, None, 1, 3, 1),
+        ];
+        for (i, other) in others.iter().enumerate() {
+            assert_ne!(bare, *other, "input {i}");
+        }
+        let keyed = popup_in(site, Some(7), 3, 1, 1);
+        assert_eq!(keyed, popup_in(site, Some(7), 9, 4, 1), "any node");
+        assert_eq!(keyed, with_key(key_at(0, "src/a.rs", 10, 5, Some(7)), 1));
+        assert_ne!(keyed, popup_in(site, Some(8), 3, 1, 1));
+        assert_ne!(keyed, popup_in(site, Some(7), 3, 1, 2));
     }
 }

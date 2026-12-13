@@ -467,20 +467,35 @@ impl<'k> Ui<'k> {
     /// Declare `popup` while `state` is open, its content named by
     /// [`PopupNode::show`] or [`PopupNode::add`]: a root of its own in the
     /// window's overlay band, owned by this view's node and keyed by this
-    /// call's site and `state`'s generation, so an opening after a close
-    /// mounts fresh beside the one still leaving. A pop-up this view stops
-    /// declaring (its state closed) leaves with its exit.
+    /// call's site, the container it is declared in and `state`'s
+    /// generation, so an opening after a close mounts fresh beside the one
+    /// still leaving. A pop-up this view stops declaring (its state closed)
+    /// leaves with its exit.
     ///
     /// - The view reads `state` tracked ([`Self::read`]): one that copies
     ///   it untracked never sees it open.
     /// - Its content is stacked in its panel at the panel's origin: two
     ///   children overlap unless a column or row holds them.
     /// - Its panel draws nothing: the content brings its own surface.
-    /// - It is kept among the pop-ups of this view's node, not among its
-    ///   parent's children. A call reached for several states, as in each
-    ///   row of a list, keys each by its own id ([`PopupNode::key`]), in a
-    ///   row's own container too; without one, the rows' pop-ups at one
-    ///   generation are one pop-up.
+    /// - It is kept among the pop-ups of this view's node, by the
+    ///   container it is declared in: a call reached in each row of a list,
+    ///   each row its own container, declares one pop-up a row. A call
+    ///   reached twice in one container keys each by its own id
+    ///   ([`PopupNode::key`]), as does a pop-up that must stay open while
+    ///   its declaration moves to another container: an id stands for the
+    ///   container. A container that remounts declares its pop-up afresh.
+    /// - So a pop-up with no id follows its container's node, not the
+    ///   row's data: rows keyed by position keep their nodes when the data
+    ///   reorders, and an open pop-up then leaves one row and enters on
+    ///   another, giving back a focus inside it. Key each row's container
+    ///   by the row's identity, or the pop-up by an id.
+    /// - A dismissed pop-up stays closed, by its key, while the view goes
+    ///   on declaring it: one with no id whose container remounts has a new
+    ///   key, so it opens again unless its state was closed first; one with
+    ///   an id stays closed.
+    /// - One with an id stays open across a move only while its anchor
+    ///   does: a container replaced under its key by one of another type
+    ///   unmounts first, and with it the anchor, which dismisses it.
     ///
     /// Its `on_dismiss`, made with
     /// [`Action::new`](kui_core::phase::Action::new), closes the opening it
@@ -560,11 +575,11 @@ impl<'k> Ui<'k> {
         popup: &Popup<S, M>,
         children: impl FnOnce(&mut Ui<'_>),
     ) -> Option<NodeId> {
-        let key = key::popup(self.seed, at, id, generation);
+        let key = key::popup(self.seed, at, id, self.kids.parent(), generation);
         #[cfg(debug_assertions)]
         assert!(
             key::seen::first(self.depth, key),
-            "the pop-up at {at} was declared twice under one parent: key each declaration by \
+            "the pop-up at {at} was declared twice in one container: key each declaration by \
              its own id (`PopupNode::key`)"
         );
         self.last = (key, Some(at));
@@ -814,9 +829,12 @@ pub struct PopupNode<'u, 'k, S, M> {
 }
 
 impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static> PopupNode<'_, '_, S, M> {
-    /// Keyed by `id` too, beside its call site and its state's generation:
-    /// a call reached for several states in one view, as in each row of a
-    /// list, gives each its own id ([`Ui::popup`]).
+    /// Keyed by `id` beside its call site and its state's generation, in
+    /// place of the container it is declared in: a call reached twice in
+    /// one container gives each its own id, and a pop-up keyed by an id
+    /// stays open when its declaration moves to another container
+    /// ([`Ui::popup`]). The ids are the app's, unique among the view's
+    /// pop-ups at one site.
     #[inline]
     pub const fn key(mut self, id: u64) -> Self {
         self.id = Some(id);
