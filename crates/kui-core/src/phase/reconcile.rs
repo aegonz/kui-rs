@@ -727,6 +727,13 @@ impl Kids<'_> {
         Ok(Some((root, self.portal_kids(root))))
     }
 
+    /// The node whose children this reconcile names: the node a pop-up
+    /// named here ([`Self::portal`]) is declared in.
+    #[must_use]
+    pub const fn parent(&self) -> NodeId {
+        self.parent
+    }
+
     /// The reconcile of a pop-up root's content, at the next index depth.
     fn portal_kids(&mut self, root: NodeId) -> Kids<'_> {
         Kids {
