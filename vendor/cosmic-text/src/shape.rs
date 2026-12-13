@@ -522,8 +522,9 @@ fn shape_skip(
     // family's, and only for a named family. The scripts are found as `shape_run` finds them.
     // A tab and a hidden character start no walk, as under Advanced shaping: a tab is mapped as a
     // space (`basic_glyph`), and one of harfrust's default-ignorables (a subset of Unicode's)
-    // the face lacks is hidden. Nor does a space character or U+2011 the face lacks (F-740): it
-    // takes harfrust's stand-in (`font::stand_in`).
+    // the face lacks is hidden. Nor does a space character or U+2011 the face lacks (F-740) when
+    // the face has its stand-in's glyph: it takes harfrust's stand-in (`font::stand_in`);
+    // otherwise it walks, as under Advanced shaping.
     let mut scripts = {
         let mut scripts = mem::take(&mut font_system.shape_buffer.scripts);
         scripts.clear();

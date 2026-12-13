@@ -266,17 +266,26 @@ walked to `.SF NS` at 400 and 700; U+2011 walked to a face whose stand-in
 draws it. A static face's advances move by at most one bit (Basic shaping
 multiplied by the reciprocal of the units per em); its ascent and descent
 now come from the reading Advanced shaping uses, which swash's
-default-instance values already equal on the faces compared. Still
-different, besides kerning and every other GSUB or GPOS feature and the
-clusters F-713 names: a singleton canonical decomposition other than the
-two quads' (KELVIN SIGN to `K`, OHM SIGN to `Ω`, U+037E to `;`, U+0387 to
-`·`, a CJK compatibility ideograph to its unified one) draws the face's
-glyph for it under Advanced shaping and walks under Basic; a combining
-mark alone takes no advance under Advanced shaping (harfrust zeroes a
-mark's width by its `GDEF` class) and its `hmtx` advance under Basic; a
-mirrored character in a right-to-left run (a parenthesis) is mirrored by
-harfrust when the face has no `rtlm` feature and drawn as is under Basic;
-and a variable face with no `HVAR` table varies its advances through
+default-instance values already equal on the faces compared. At another
+instance the two readings are the same code, so ascent and descent agree
+by construction: no face compared varies them with weight, so no test
+shows it. Not compared either: a stand-in whose width reads a glyph's
+advance at a variable face's other instances, and a weight asked past an
+axis end. Still different, besides kerning, every other GSUB or GPOS
+feature and AAT `morx` and `kerx`: AAT `trak` tracking (harfrust adds a
+face's track-0 value at its 12 pt fallback size to each glyph when the
+face has `trak` and `STAT`: 0 in `.SF NS`, which is why it compares equal,
++92 units of 2048 in `.SF NS Rounded`), and the clusters F-713 names: a
+singleton canonical decomposition other than the two quads' (KELVIN SIGN
+to `K`, OHM SIGN to `Ω`, U+037E to `;`, U+0387 to `·`, a CJK compatibility
+ideograph to its unified one) draws the face's glyph for it under Advanced
+shaping and walks under Basic; a combining mark alone takes no advance
+under Advanced shaping (harfrust zeroes a mark's width by its `GDEF`
+class) and its `hmtx` advance under Basic; a mirrored character in a
+right-to-left run (a parenthesis) is swapped for its mirror by harfrust
+when the face has the mirror's glyph (else through `rtlm`), and drawn as
+is under Basic; and a variable face with no `HVAR` table (on macOS, Skia
+at every asked weight, and `.ThonburiUI`) varies its advances through
 `gvar`'s phantom points, which harfrust reads and Basic shaping does not.
 
 What it costs, per run and per face that draws (the run's, and each face
@@ -292,8 +301,11 @@ FIGURE SPACE in a face with no digits). Nothing allocates. Measured
 against the patch before it (the A/B timing check, 106 rows):
 `core/layout_text_tofu_basic_resize_1k`, whose Basic shapes walk the host's
 faces, fell from 19.7 M to 11.5 M instructions a frame (-41.7 %, 908 to
-646 µs), the static-face resize rows 0.09 to 0.11 %, and every other row
-moved under 0.01 %.
+646 µs), the static-face resize rows -0.09 to -0.11 %, and every other row
+moved under 0.01 %. That row's faces (IBM Plex Sans Regular, Apple
+Symbols) are static, so it reads no `HVAR`: the gain is the lazy per-face
+read and swash's metrics dropped, and the per-glyph `HVAR` delta at an
+instance other than the default one is not priced yet.
 
 ## The change (F-772): no colour bitmap source
 
