@@ -1481,8 +1481,9 @@ impl Lists {
 
     /// How lists that cannot take the changes `changed` are built again:
     /// with spans, unless an entry's segment holds `direct_min` records of
-    /// its kind (or the entry is past the painter list).
-    fn rebuild(painter: &[PRun], changed: &[u32], direct_min: u32) -> Patch {
+    /// its kind (or the entry is past the painter list). Exact lists take
+    /// no change, so this is what a patch of them returns.
+    pub(super) fn rebuild(painter: &[PRun], changed: &[u32], direct_min: u32) -> Patch {
         let mut segment = (u32::MAX, [0u32; S]);
         let exact = changed.iter().any(|&index| {
             (index as usize) >= painter.len()

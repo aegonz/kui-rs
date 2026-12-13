@@ -11,7 +11,10 @@
 //!   changed, lists that are current are patched in place where they have
 //!   room (counted `order_patches`), on any frame; lists with no room wait
 //!   for a build with slack, or an exact one when slack would not help
-//!   (counted `order_relayouts`). Theme, scroll and tick frames build
+//!   (counted `order_relayouts`). Lists that wait for a build are not
+//!   patched; an address change on lists that wait for an exact build asks
+//!   for a build with slack instead, as its failed patch would have, unless
+//!   slack would not help (F-855). Theme, scroll and tick frames build
 //!   nothing.
 //! - **The order ring** ([`Encoder::ring_write`]): rebuilt lists go to one
 //!   of three regions of the ring slab, each tagged with the last
@@ -332,7 +335,8 @@ pub(crate) struct Encoder {
     /// build (a frame's report still reads their counts).
     stale: bool,
     /// The build the stale lists wait for is with spans and slack: a
-    /// failed patch asked for room.
+    /// failed patch asked for room, or an address change would have on
+    /// the exact lists they wait for.
     stale_spans: bool,
     /// The last build was with spans: a ring growth builds the same way.
     spans: bool,
@@ -559,6 +563,19 @@ impl Encoder {
                 // for, this frame's patch would have failed on it and built
                 // again: the build is this frame's own too.
                 self.marked = changes.addresses && !self.stale_spans;
+            }
+            if changes.addresses && !self.stale_spans {
+                // A patch of the exact lists that wait would have failed (no
+                // exact list has room) and asked for a build with slack,
+                // unless slack would not help: the build that waits takes
+                // the room, so the next such frame patches the built lists
+                // instead of building them again (F-855). A wish for room
+                // already made is kept; while the answer is exact, each such
+                // frame asks again (at most the store's notes, read as a
+                // patch of exact lists reads them).
+                self.stale_spans = store.readdressed().is_some_and(|changed| {
+                    Lists::rebuild(store.painter(), changed, self.direct_min) == Patch::Spans
+                });
             }
             return prepared;
         }
