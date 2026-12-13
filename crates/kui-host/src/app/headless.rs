@@ -330,6 +330,32 @@ where
         self.window_loop.activity()
     }
 
+    /// Give the loop a GPU pre-warm whose hook never runs (F-841): the
+    /// headless link runs no hook, so every frame the loop arms one for
+    /// starts unwarmed. The forced-miss control with no window: the
+    /// pacer's side of a pre-warm that never warms
+    /// ([`crate::graphics::prewarm::WindowPrewarm::never_warming`]).
+    #[must_use]
+    pub fn with_never_warming_prewarm(mut self) -> Self {
+        self.window_loop = self
+            .window_loop
+            .with_prewarm(crate::graphics::prewarm::WindowPrewarm::never_warming());
+        self
+    }
+
+    /// Deadlines the loop armed as a paced frame's start
+    /// ([`LinkControl::arm_frame_start`]): with a pre-warm, each start it
+    /// marked for the hook.
+    pub fn marks(&self) -> u64 {
+        self.link.lock().marks
+    }
+
+    /// What the loop's pre-warm counted (`metrics`).
+    #[cfg(feature = "metrics")]
+    pub fn prewarm_counts(&self) -> crate::graphics::prewarm::PrewarmCounts {
+        self.window_loop.prewarm_counts()
+    }
+
     /// Record the loop's frames and wakes in `timings` (`metrics`).
     #[cfg(feature = "metrics")]
     #[must_use]
@@ -719,6 +745,8 @@ struct LinkLog {
     running: bool,
     armed: Option<Instant>,
     arms: u64,
+    /// Arms as a paced frame's start.
+    marks: u64,
     /// Every call the loop made on its link: each is a message to a real
     /// window's link thread, under its lock.
     calls: u64,
@@ -745,6 +773,15 @@ impl LinkControl for HeadlessLink {
         let mut log = self.0.lock();
         log.armed = Some(at);
         log.arms += 1;
+        log.calls += 1;
+    }
+
+    /// Armed as any deadline (a link thread with no hook), and counted.
+    fn arm_frame_start(&self, at: Instant, _frame: u64) {
+        let mut log = self.0.lock();
+        log.armed = Some(at);
+        log.arms += 1;
+        log.marks += 1;
         log.calls += 1;
     }
 
@@ -1072,6 +1109,9 @@ mod tests {
 
     use super::*;
     use crate::app::window_loop::{BuildOutcome, FrameContext};
+    use crate::graphics::prewarm::HOOK_LEAD;
+    #[cfg(feature = "metrics")]
+    use crate::graphics::prewarm::Unwarmed;
 
     const PERIOD: Duration = Duration::from_micros(8_333);
 
@@ -2711,5 +2751,132 @@ mod tests {
         let after = wake_defer::counts();
         assert_eq!(after.direct_on_ui - before.direct_on_ui, sends as u64);
         assert_eq!(after.deferred, before.deferred);
+    }
+
+    /// A pointer move each refresh for `refreshes` refreshes.
+    fn move_each_refresh(headless: &mut HeadlessLoop, refreshes: u16) {
+        for x in 0..refreshes {
+            headless.next_refresh();
+            headless.pointer_move(f32::from(x), 0.0);
+            headless.run_refresh();
+        }
+    }
+
+    /// Refreshes with no input: the loop goes idle.
+    fn idle(headless: &mut HeadlessLoop, refreshes: u16) {
+        for _ in 0..refreshes {
+            headless.next_refresh();
+            headless.run_refresh();
+        }
+    }
+
+    fn pace_counts(headless: &HeadlessLoop) -> kui_frame::PaceCounts {
+        headless.window_loop.pacer().counts()
+    }
+
+    /// With no pre-warm (the default, and the `host/` rows' loop), every
+    /// frame is told warm (F-841); its starts are still marked, which a
+    /// link with no hook only arms.
+    #[test]
+    fn a_loop_with_no_prewarm_starts_every_frame_warm() {
+        let mut headless = paced_loop();
+        move_each_refresh(&mut headless, 64);
+        assert!(headless.marks() >= 32, "{}", headless.marks());
+        assert_eq!(pace_counts(&headless).unwarmed_starts, 0);
+        #[cfg(feature = "metrics")]
+        assert_eq!(
+            headless.prewarm_counts(),
+            crate::graphics::prewarm::PrewarmCounts::default()
+        );
+    }
+
+    /// A pre-warm whose hook never runs: each paced frame's start is marked
+    /// on the link, and its frames start unwarmed (the pacer's side of a
+    /// hook that never warms). Idle, nothing is marked.
+    #[test]
+    fn a_prewarm_that_never_warms_marks_each_start_and_starts_unwarmed() {
+        let mut headless = paced_loop().with_never_warming_prewarm();
+        move_each_refresh(&mut headless, 64);
+        let (marks, counts) = (headless.marks(), pace_counts(&headless));
+        assert!(marks >= 32, "{marks} marks");
+        assert!(counts.unwarmed_starts >= 32, "{counts:?}");
+        #[cfg(feature = "metrics")]
+        {
+            let prewarm = headless.prewarm_counts();
+            assert_eq!(
+                prewarm.unwarmed.get(Unwarmed::LostToFrame)
+                    + prewarm.unwarmed.get(Unwarmed::NoMark),
+                counts.unwarmed_starts,
+                "{prewarm:?}"
+            );
+            assert_eq!(prewarm.start_waits, 0, "{prewarm:?}");
+        }
+        idle(&mut headless, 32);
+        let after = headless.marks();
+        idle(&mut headless, 64);
+        assert_eq!(headless.marks(), after, "an idle window marks nothing");
+    }
+
+    /// Low Power Mode switches the pre-warm off, at the start and at run
+    /// time: no start is marked and frames are told warm.
+    #[test]
+    fn low_power_mode_switches_the_prewarm_off() {
+        let mut headless = paced_loop()
+            .with_never_warming_prewarm()
+            .with_activity_flags(false, true);
+        move_each_refresh(&mut headless, 64);
+        assert_eq!(headless.marks(), 0);
+        assert_eq!(pace_counts(&headless).unwarmed_starts, 0);
+        let mut headless = paced_loop().with_never_warming_prewarm();
+        move_each_refresh(&mut headless, 32);
+        assert!(headless.marks() > 0);
+        headless.send(WindowEvent::SystemPreferencesChanged {
+            reduce_motion: false,
+            low_power: true,
+        });
+        move_each_refresh(&mut headless, 2);
+        let (marks, unwarmed) = (headless.marks(), pace_counts(&headless).unwarmed_starts);
+        move_each_refresh(&mut headless, 64);
+        assert_eq!(headless.marks(), marks, "marked in Low Power Mode");
+        assert_eq!(pace_counts(&headless).unwarmed_starts, unwarmed);
+    }
+
+    /// The previous frame predicted still on the GPU the hook's lead
+    /// (`HOOK_LEAD`) before a frame's start leaves it unmarked and told warm
+    /// (F-841 D3): a G-time of nearly the period (each frame leaves the
+    /// GPU 250 us before the next one's start, inside `HOOK_LEAD`),
+    /// predicted while the pre-warm is off (Low Power Mode), then the
+    /// pre-warm switched on.
+    /// Frames one period apart are skipped; one the pacer starts a period
+    /// later finds the GPU idle and is marked. Without D3 every frame is
+    /// marked: with a G-time this long the pacer's unwarmed frames repeat
+    /// their cost and switch the pre-warm off within a few frames.
+    #[test]
+    fn a_frame_after_one_still_on_the_gpu_is_not_prewarmed() {
+        let gpu = PERIOD - HOOK_LEAD + Duration::from_micros(50);
+        let mut headless = HeadlessLoop::paced_with_core(PERIOD, gpu, |_| StubCore::new())
+            .with_never_warming_prewarm()
+            .with_activity_flags(false, true);
+        move_each_refresh(&mut headless, 32);
+        assert!(headless.window_loop.pacer().gpu_prediction().is_some());
+        let marks = headless.marks();
+        headless.send(WindowEvent::SystemPreferencesChanged {
+            reduce_motion: false,
+            low_power: false,
+        });
+        move_each_refresh(&mut headless, 4);
+        let counts = pace_counts(&headless);
+        assert_eq!(counts.unwarmed_starts, 0, "{counts:?}");
+        assert_eq!(
+            headless.marks(),
+            marks,
+            "frames a period apart are not marked"
+        );
+        #[cfg(feature = "metrics")]
+        assert!(
+            headless.prewarm_counts().busy_skips >= 3,
+            "{:?}",
+            headless.prewarm_counts()
+        );
     }
 }
