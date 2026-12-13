@@ -252,6 +252,11 @@ pub(crate) struct LayeringInput<'a> {
     pub(crate) reshaped: Option<&'a [(u32, u32)]>,
     /// A run's shape changed or a footprint was vacated since then.
     pub(crate) geometry: bool,
+    /// The last refresh's splices of the painter list, in painter's order
+    /// (none when it changed no entry's index); `None` when it walked the
+    /// list, so no entry's index relates to the last list's. One refresh
+    /// runs between two layerings ([`crate::encode::Encoder::prepare`]).
+    pub(crate) windows: Option<&'a [Window]>,
 }
 
 /// One kept run in painter's order, as the encode reads it.
@@ -790,6 +795,10 @@ pub(crate) struct Store {
     /// The last refresh's windows, in painter's order; empty when it
     /// walked the list instead, or spliced nothing.
     windows: Vec<Window>,
+    /// The last refresh walked the list (a sort, a compaction, or past the
+    /// noted segments): its entries' indices are unrelated to the last
+    /// list's (F-771 step 3).
+    walked: bool,
     /// The run-table compactions the painter list has seen: a compaction
     /// renumbers every run, so the list is walked again.
     compactions_seen: u64,
@@ -858,6 +867,7 @@ impl Store {
             note_limit: splice_limit(0, changes_capacity(runs)),
             recounted: false,
             windows: Vec::with_capacity(changes_capacity(runs)),
+            walked: false,
             compactions_seen: 0,
             geometry_dirty: false,
             reset_since: false,
@@ -2716,6 +2726,7 @@ impl Store {
         self.readdressed.clear();
         self.readdressed_overflow = false;
         self.windows.clear();
+        self.walked = false;
         if self.order_dirty {
             self.sort();
         }
@@ -2726,6 +2737,7 @@ impl Store {
             self.noted_overflow || self.table.compactions != self.compactions_seen;
         if self.painter_dirty {
             self.rebuild();
+            self.walked = true;
             changes.structure = true;
             changes.addresses = true;
         } else {
@@ -3043,6 +3055,7 @@ impl Store {
             vacated: (!self.vacated_overflow).then_some(self.vacated.as_slice()),
             reshaped: (!self.reshaped_overflow).then_some(self.reshaped.as_slice()),
             geometry: self.geometry_dirty,
+            windows: (!self.walked).then_some(self.windows.as_slice()),
         }
     }
 

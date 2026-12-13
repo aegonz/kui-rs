@@ -409,6 +409,13 @@ impl Lists {
         self.ordered_instances() - self.held
     }
 
+    /// The buckets the last build sized from the epochs' highest layers
+    /// ([`Self::buckets`]). For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) fn buckets_built(&self) -> usize {
+        self.unit_count.len()
+    }
+
     /// Split buckets between the slim and full pipelines by `split` from
     /// the next build on.
     #[cfg(feature = "testing")]

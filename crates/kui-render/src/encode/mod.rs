@@ -348,6 +348,10 @@ pub(crate) struct Encoder {
     /// waited for a frame drawn whole (`metrics`).
     #[cfg(feature = "metrics")]
     marked: bool,
+    /// The last update's visits for the bases and absolute layers
+    /// ([`LayerReport::rebased`]). For tests.
+    #[cfg(feature = "testing")]
+    rebased: u32,
     mode: EncodeMode,
     /// The frame's order list, padded to 16 bytes when shorter.
     pad: [u32; 4],
@@ -385,6 +389,8 @@ impl Encoder {
             deferred: false,
             #[cfg(feature = "metrics")]
             marked: false,
+            #[cfg(feature = "testing")]
+            rebased: 0,
             mode: EncodeMode::Layered,
             pad: [0; 4],
             damage: damage::Damage::new(max_rows as usize),
@@ -463,6 +469,9 @@ impl Encoder {
     /// when it can, and draws run by run for now.
     fn build(&mut self, painter: &[PRun], any_full: bool, may_grow: bool, spans: bool) {
         self.spans = spans;
+        // Each epoch's highest layer exact, as the buckets are sized from it
+        // (F-771 step 3).
+        self.layering.exact_max();
         let built = self.lists.build(
             painter,
             &self.layering.layer,
@@ -513,6 +522,10 @@ impl Encoder {
         {
             self.marked = false;
         }
+        #[cfg(feature = "testing")]
+        {
+            self.rebased = 0;
+        }
         if self.mode == EncodeMode::PerRun {
             store.layered();
             if changes.structure || changes.addresses || self.stale {
@@ -535,11 +548,16 @@ impl Encoder {
                 runs: input.runs,
                 vacated: input.vacated,
                 reshaped: input.reshaped,
+                windows: input.windows,
             },
             rows,
             self.max_rows,
         );
         store.layered();
+        #[cfg(feature = "testing")]
+        {
+            self.rebased = prepared.layers.rebased;
+        }
         self.stats.footprint_writes += u64::from(prepared.layers.footprints);
         self.stats.layer_writes += u64::from(prepared.layers.layers);
         self.stats.entries_carried += u64::from(prepared.layers.carried);
@@ -670,6 +688,26 @@ impl Encoder {
     #[cfg(feature = "testing")]
     pub(crate) fn layers(&self) -> &[u32] {
         &self.layering.layer
+    }
+
+    /// The last update's visits for the bases and absolute layers. For
+    /// tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn groups_rebased(&self) -> u32 {
+        self.rebased
+    }
+
+    /// Groups the last cut kept whole, not rebased by it or by an update
+    /// since, whose base is not 0. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) fn kept_based(&self) -> u32 {
+        self.layering.kept_based()
+    }
+
+    /// The buckets the lists' last build sized. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) fn buckets_built(&self) -> usize {
+        self.lists.buckets_built()
     }
 
     /// Whether the lists wait for a build. For tests.

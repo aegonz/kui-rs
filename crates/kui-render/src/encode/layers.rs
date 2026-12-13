@@ -61,10 +61,13 @@
 //! carried and its container's entry unchanged, is kept whole: it takes
 //! that group's tree and offsets and is not layered, unless a child's
 //! change seeds it, when it takes an incremental visit (F-764 A2). The
-//! cut itself, the absolute layers and the encoder's lists still walk
-//! every entry. A frame whose changes overflow the store's lists, or
-//! vacate more than the layering checks one by one, layers every group
-//! whole.
+//! absolute layers move with the store's splices of the painter list, and
+//! only the groups the cut changed are rebased; a cut whose list the store
+//! walked, or whose barriers changed, computes them whole (F-771 step 3).
+//! The cut itself, the epochs' highest layers and the encoder's lists
+//! still walk every entry. A frame whose changes overflow the store's
+//! lists, or vacate more than the layering checks one by one, layers every
+//! group whole.
 //!
 //! **Frames without a structural change.** Any other frame
 //! is driven by what changed, and walks only what that touches: its seeds
@@ -88,7 +91,7 @@ use kui_records::{RowIndex, RowKind, RowLocal, Run};
 use crate::bounds_tree::{self, Bounds, BoundsTree, EMPTY};
 use crate::kinds::DRAWN;
 use crate::store::{
-    BARRIER, NO_CONTAINER, PRun, PainterChanges, Rows, RunInfo, compose, map_box, viewport,
+    BARRIER, NO_CONTAINER, PRun, PainterChanges, Rows, RunInfo, Window, compose, map_box, viewport,
 };
 
 const S: usize = DRAWN.len();
@@ -668,6 +671,10 @@ pub(crate) struct LayerReport {
     /// Groups a cut kept whole from the last and did not visit (F-764 A2,
     /// [`Layering::keep`]): no child of theirs changed its entry.
     pub(crate) kept: u32,
+    /// Of [`Self::groups`], the visits for the bases and absolute layers:
+    /// every group on an update that computes them whole, else the groups
+    /// whose base may have moved (F-771 step 3).
+    pub(crate) rebased: u32,
     /// Fallbacks to layering whole (F-764 A1's tail): an update with every
     /// group layered whole (a reset, the first, or more footprints vacated
     /// or groups left than it checks one by one), a non-structural update
@@ -692,6 +699,9 @@ pub(crate) struct LayerInput<'a> {
     /// shape changed in place; `None` when more segments did than the
     /// store keeps.
     pub(crate) reshaped: Option<&'a [(u32, u32)]>,
+    /// The store's splices of the painter list since the last update, in
+    /// painter's order; `None` when it walked the list.
+    pub(crate) windows: Option<&'a [Window]>,
 }
 
 /// The painter entries of one row, in painter order
@@ -786,6 +796,11 @@ pub(crate) struct Layering {
     /// on structural frames so non-incremental updates refresh their cached
     /// footprints without scanning the whole painter list.
     barriers: Vec<u32>,
+    /// Each barrier's identity ([`run_id`]), in painter's order, and the
+    /// last cut's: a cut whose barriers kept theirs keeps its epochs, and
+    /// each barrier's place holds a barrier (F-771 step 3).
+    barrier_ids: Vec<u64>,
+    old_barrier_ids: Vec<u64>,
     /// The last cut's groups and entry offsets, kept to the next cut
     /// (F-764 A1). There a child group found under its key, with the same
     /// container, the same parent (key and container) and an opening run
@@ -857,12 +872,24 @@ pub(crate) struct Layering {
     parents: Vec<u64>,
     /// The structural update in progress keeps groups ([`Self::keep`]).
     cutting: bool,
+    /// The cut in progress brings the bases and absolute layers up to date
+    /// from the groups it changes ([`Self::can_rebase`], F-771 step 3): the
+    /// groups it layers are rebased whole, the kept ones it visits by the
+    /// entries they wrote.
+    rebasing: bool,
     /// Child-group entries the last cut carried ([`LayerReport::carried`]).
     cut_carried: u32,
     /// Per painter index: its absolute layer (barriers: 0).
     pub(crate) layer: Vec<u32>,
-    /// Per epoch: its highest absolute layer.
+    /// Per epoch: its highest absolute layer, or higher while `max_rough`.
     pub(crate) max_layer: Vec<u32>,
+    /// An update from the changed groups only raised `max_layer`: the lists'
+    /// next build computes it exactly first ([`Self::exact_max`]).
+    max_rough: bool,
+    /// Per group, as bits: the last cut, or an update since, rebased it.
+    /// For tests ([`Self::kept_based`]).
+    #[cfg(feature = "testing")]
+    visited: Vec<u64>,
     built: bool,
     /// Earlier entries of their stretch the full pass checked an entry
     /// against ([`Self::layer_stretch`]): a cost the layers do not show,
@@ -992,6 +1019,7 @@ impl Layering {
             runs,
             vacated,
             reshaped,
+            windows,
         } = input;
         let rows_moved = self.containers.update(rows, max_rows);
         let mut report = LayerReport::default();
@@ -1045,6 +1073,7 @@ impl Layering {
                 // A cut keeps groups whole unless it layers every group
                 // whole (F-764 A2).
                 self.cutting = structure && !full;
+                self.rebasing = self.cutting && self.can_rebase(windows, painter.len());
                 if self.cutting {
                     report.carried = self.cut_carried;
                     self.confirm_keep();
@@ -1065,12 +1094,191 @@ impl Layering {
                 for &p in &self.barriers {
                     self.barrier_footprint(p as usize, painter, runs, false, &mut report);
                 }
-                report.groups += self.groups.len() as u32;
-                report.walked += painter.len() as u32;
-                report.changed = self.absolute(painter) || structure;
+                if self.rebasing {
+                    self.rebasing = false;
+                    #[cfg(feature = "testing")]
+                    {
+                        self.visited.clear();
+                        self.visited.resize(self.groups.len().div_ceil(64), 0);
+                    }
+                    self.splice_layers(windows.unwrap_or_default(), painter.len());
+                    let before = report.groups;
+                    report.changed = self.absolute_incremental(&mut report) || structure;
+                    report.rebased = report.groups - before;
+                    // A window that shrank may have dropped an epoch's
+                    // highest entry without a layer changing, which the
+                    // rebase above, marking it rough when one did, misses.
+                    self.max_rough = true;
+                } else {
+                    report.groups += self.groups.len() as u32;
+                    report.walked += painter.len() as u32;
+                    report.rebased = self.groups.len() as u32;
+                    report.changed = self.absolute(painter) || structure;
+                }
+                debug_assert!(self.rebase.iter().all(|&bits| bits == 0), "bases left");
+                debug_assert!(
+                    self.seed_count.iter().all(|&n| n == 0)
+                        && self.whole.iter().all(|&whole| !whole)
+                        && self.touched_at.iter().all(|&range| range == (0, 0)),
+                    "per-group state left"
+                );
+                debug_assert!(self.absolute_holds(painter), "absolute layers differ");
             }
         }
         report
+    }
+
+    /// Whether the cut in progress can bring the bases and absolute layers
+    /// up to date from the groups it changes (F-771 step 3), or computes
+    /// them whole: the store spliced its painter list (a walk leaves no
+    /// entry's index related to the last list's, so no layer can move with
+    /// it), and every barrier kept its identity (the epochs, and with them
+    /// `max_layer`'s length, stay; no barrier's place held a run). The
+    /// splices must explain the list: the windows in painter's order,
+    /// apart, each where the shift before it puts it, ending in the last
+    /// list, and the new length their sum. A list they do not explain is a
+    /// bug in the store: a debug build panics on it, and only a release
+    /// build falls back to computing the layers whole.
+    fn can_rebase(&self, windows: Option<&[Window]>, len: usize) -> bool {
+        let Some(windows) = windows else {
+            return false;
+        };
+        let (mut shift, mut end) = (0i64, 0u64);
+        let mut fits = true;
+        for window in windows {
+            let (start, old_len) = (u64::from(window.old_start), u64::from(window.old_len));
+            fits &= start >= end && i64::from(window.new_start) == start as i64 + shift;
+            end = start + old_len;
+            shift += i64::from(window.new_len) - i64::from(window.old_len);
+        }
+        fits &= end <= self.layer.len() as u64 && self.layer.len() as i64 + shift == len as i64;
+        debug_assert!(fits, "a painter list the splices do not explain");
+        fits && self.barrier_ids == self.old_barrier_ids
+    }
+
+    /// The absolute layers moved with the store's splices of the painter
+    /// list into a list of `len` entries (F-771 step 3): each stretch
+    /// between windows, with the next window's first entries up to its old
+    /// count, keeps the layers of the entries in its places, moved by the
+    /// shift the windows before it make. A run's identity is its segment
+    /// and its place there ([`run_id`]), so a group kept whole finds each
+    /// of its runs' layers where it left them. A window's entries past its
+    /// old count start at 0: their runs are new to their groups, which the
+    /// cut layers and rebases whole. Moved in place, and only the stretches
+    /// whose shift is not 0 (a hover's two windows a few keys apart move
+    /// the entries between them): downward front to back, upward back to
+    /// front, so no stretch is written over before it moves. The windows
+    /// are in order and agree with the list ([`Self::can_rebase`]).
+    fn splice_layers(&mut self, windows: &[Window], len: usize) {
+        let old = self.layer.len();
+        if len > old {
+            self.layer.resize(len, 0);
+        }
+        let layer = &mut self.layer;
+        let kept = |window: &Window| window.old_len.min(window.new_len) as usize;
+        // A stretch: the entries from `from` to `to`, moved by `shift`.
+        let mut move_by = |from: usize, to: usize, shift: i64| {
+            if shift != 0 && to > from {
+                layer.copy_within(from..to, (from as i64 + shift) as usize);
+            }
+        };
+        let (mut from, mut shift) = (0, 0i64);
+        for window in windows {
+            let to = window.old_start as usize + kept(window);
+            if shift < 0 {
+                move_by(from, to, shift);
+            }
+            from = (window.old_start + window.old_len) as usize;
+            shift += i64::from(window.new_len) - i64::from(window.old_len);
+        }
+        // The list's tail: the last downward stretch, or the first upward.
+        move_by(from, old, shift);
+        for (at, window) in windows.iter().enumerate().rev() {
+            shift -= i64::from(window.new_len) - i64::from(window.old_len);
+            let from = at.checked_sub(1).map_or(0, |before| {
+                (windows[before].old_start + windows[before].old_len) as usize
+            });
+            if shift > 0 {
+                move_by(from, window.old_start as usize + kept(window), shift);
+            }
+        }
+        for window in windows {
+            let start = window.new_start as usize + kept(window);
+            self.layer[start..(window.new_start + window.new_len) as usize].fill(0);
+        }
+        self.layer.truncate(len);
+    }
+
+    /// Each epoch's highest absolute layer, computed exactly when an update
+    /// from the changed groups only raised it (F-771 step 3): the lists'
+    /// build reads it. One pass over the layers, an epoch's entries at a
+    /// time between the barriers (a barrier's layer is 0); the barriers'
+    /// indices are the last cut's, and only a cut moves an entry.
+    pub(crate) fn exact_max(&mut self) {
+        if !self.max_rough {
+            return;
+        }
+        self.max_rough = false;
+        debug_assert_eq!(self.max_layer.len(), self.barriers.len() + 1);
+        let mut from = 0;
+        for (epoch, &barrier) in self.barriers.iter().enumerate() {
+            let to = barrier as usize;
+            self.max_layer[epoch] = self.layer[from..to].iter().copied().max().unwrap_or(0);
+            from = to + 1;
+        }
+        let last = self.barriers.len();
+        self.max_layer[last] = self.layer[from..].iter().copied().max().unwrap_or(0);
+    }
+
+    /// Groups the last cut kept whole, not rebased by it or by an update
+    /// since, whose base is not 0. For tests: F-771 step 3's positive
+    /// control (such a group holds the base it carried; one not carried
+    /// reads 0).
+    #[cfg(feature = "testing")]
+    pub(crate) fn kept_based(&self) -> u32 {
+        let set = |bits: &[u64], g: usize| g / 64 < bits.len() && bit(bits, g);
+        (0..self.groups.len())
+            .filter(|&g| set(&self.keep, g) && !set(&self.visited, g))
+            .filter(|&g| self.groups[g].base != 0)
+            .count() as u32
+    }
+
+    /// The bases and absolute layers hold what [`Self::absolute`] computes
+    /// from the offsets, and each epoch's highest layer is its entries'
+    /// highest, or at least that while marked rough (a debug check, F-771
+    /// step 3). Parents come before their children, so each base is checked
+    /// against its parent's, checked already. Allocates nothing: the
+    /// allocation tests run with it.
+    fn absolute_holds(&self, painter: &[PRun]) -> bool {
+        let bases = self.groups.iter().all(|group| {
+            let base = if group.parent == NO_GROUP {
+                0
+            } else {
+                self.groups[group.parent as usize].base + self.off[group.at as usize]
+            };
+            group.base == base
+        });
+        let top_holds = |epoch: usize, top: u32| {
+            let most = self.max_layer[epoch];
+            most == top || (self.max_rough && most > top)
+        };
+        // The epoch the walk is in, and its highest layer so far.
+        let (mut epoch, mut top) = (0, 0);
+        bases
+            && self.layer.len() == painter.len()
+            && self.max_layer.len() == self.barriers.len() + 1
+            && painter.iter().enumerate().all(|(p, entry)| {
+                if entry.slot == BARRIER {
+                    let holds = self.layer[p] == 0 && top_holds(epoch, top);
+                    (epoch, top) = (epoch + 1, 0);
+                    return holds;
+                }
+                let group = &self.groups[self.group_of[p] as usize];
+                let layer = (group.base + self.off[self.pos_of[p] as usize]).max(0) as u32;
+                top = top.max(layer);
+                self.layer[p] == layer && group.epoch as usize == epoch
+            })
+            && top_holds(epoch, top)
     }
 
     /// Drop from [`Self::keep`] each group whose container changed its
@@ -1125,6 +1333,13 @@ impl Layering {
             }
             report.groups += 1;
             self.layer_group(g, painter, runs, false, true, report);
+            if self.rebasing {
+                // Every entry's offset written (F-771 step 3): a fresh
+                // group whose base equals its stored one still has its
+                // layers to write.
+                self.whole[g] = true;
+                set_bit(&mut self.rebase, g);
+            }
         }
     }
 
@@ -1152,8 +1367,10 @@ impl Layering {
 
     /// A kept group a child seeded on a cut ([`Self::settle`]): visited as
     /// in an incremental update, its tree, offsets and profile the last
-    /// cut's, its seeds the children whose entry changed; then its
-    /// per-group state is cleared, as the cut's absolute pass does not.
+    /// cut's, its seeds the children whose entry changed. A rebasing cut
+    /// rebases it by the entries it wrote ([`Self::absolute_incremental`]
+    /// clears its per-group state); otherwise its state is cleared here, as
+    /// the whole absolute pass does not.
     fn layer_kept(
         &mut self,
         g: usize,
@@ -1164,6 +1381,10 @@ impl Layering {
         self.stepwise = true;
         self.layer_group_incremental(g, painter, runs, report);
         self.stepwise = false;
+        if self.rebasing {
+            set_bit(&mut self.rebase, g);
+            return;
+        }
         self.seed_count[g] = 0;
         self.touched_at[g] = (0, 0);
         self.whole[g] = false;
@@ -1242,8 +1463,11 @@ impl Layering {
             self.layer_group_incremental(g, painter, runs, report);
         }
         debug_assert!(self.work.iter().all(|&bits| bits == 0), "work left");
+        let before = report.groups;
         report.changed = self.absolute_incremental(report);
+        report.rebased = report.groups - before;
         debug_assert!(self.rebase.iter().all(|&bits| bits == 0), "bases left");
+        debug_assert!(self.absolute_holds(painter), "absolute layers differ");
         debug_assert!(
             self.seed_count.iter().all(|&n| n == 0)
                 && self.whole.iter().all(|&whole| !whole)
@@ -1579,6 +1803,8 @@ impl Layering {
         std::mem::swap(&mut self.entries, &mut self.old_entries);
         std::mem::swap(&mut self.ids, &mut self.old_ids);
         std::mem::swap(&mut self.trees, &mut self.old_trees);
+        std::mem::swap(&mut self.barrier_ids, &mut self.old_barrier_ids);
+        self.barrier_ids.clear();
         self.groups.clear();
         self.carry.clear();
         self.clean.clear();
@@ -1601,6 +1827,7 @@ impl Layering {
             }
             if entry.slot == BARRIER {
                 self.barriers.push(p as u32);
+                self.barrier_ids.push(run_id(entry.seg, p - seg_first));
                 self.stack.clear();
                 epoch += 1;
                 continue;
@@ -1822,15 +2049,18 @@ impl Layering {
             next = o as usize + 1;
             let o = o as usize;
             set_bit(&mut self.taken, o);
-            let (foot, top, bot, profile_at) = {
+            let (foot, top, bot, profile_at, base) = {
                 let old = &self.old_groups[o];
-                (old.foot, old.top, old.bot, old.profile_at)
+                (old.foot, old.top, old.bot, old.profile_at, old.base)
             };
             let group = &mut self.groups[g];
             group.foot = foot;
             group.top = top;
             group.bot = bot;
             group.profile_at = profile_at;
+            // A group kept whole and not rebased keeps its base (F-771
+            // step 3); one layered is rebased whole whatever it holds.
+            group.base = base;
             self.cut_carried += u32::from(group.parent != NO_GROUP);
             if !self.keep_whole(g, o) {
                 self.take_tree(g, o);
@@ -1987,8 +2217,9 @@ impl Layering {
     /// child there would be measured against the old one, as soundly) and
     /// the left keys (a run that left changes the identities). The epoch
     /// is not tested: a barrier added or removed before a group moves its
-    /// base, which the absolute pass computes again, never its offsets, so
-    /// an effect window that opens keeps the groups past it.
+    /// base, never its offsets, so an effect window that opens keeps the
+    /// groups past it; such a cut computes the bases and absolute layers
+    /// whole ([`Self::can_rebase`]).
     fn keep_whole(&mut self, g: usize, o: usize) -> bool {
         let (group, old) = (self.groups[g], self.old_groups[o]);
         let (lo, hi) = (group.first as usize, group.end as usize);
@@ -2665,11 +2896,12 @@ impl Layering {
         }
     }
 
-    /// After an incremental update: the bases of groups whose offset in
-    /// their parent changed, and the absolute layers of the runs whose
-    /// offset or group base changed; whether any run's changed. An epoch's
-    /// highest layer only rises here (a stale high one adds empty lists),
-    /// and is computed again on the next structural update. Visits the
+    /// After an incremental update, or a cut that rebases from the groups
+    /// it changed (F-771 step 3): the bases of groups whose offset in their
+    /// parent changed, and the absolute layers of the runs whose offset or
+    /// group base changed; whether any run's changed. An epoch's highest
+    /// layer only rises here, and the lists' next build computes it exactly
+    /// first ([`Self::exact_max`]). Visits the
     /// groups the update visited and, from the first up, each child whose
     /// entry its parent wrote (a touched entry, or every entry of a group
     /// layered whole or whose base changed): a base moves only with its
@@ -2682,6 +2914,8 @@ impl Layering {
         while let Some(g) = take_next(&mut self.rebase, from, groups) {
             from = g + 1;
             report.groups += 1;
+            #[cfg(feature = "testing")]
+            set_bit(&mut self.visited, g);
             let group = self.groups[g];
             let base = if group.parent == NO_GROUP {
                 0
@@ -2723,12 +2957,21 @@ impl Layering {
             self.touched_at[g] = (0, 0);
             self.whole[g] = false;
         }
+        // A layer that fell may have been its epoch's highest. A cut marks
+        // it whatever changed here: an entry it dropped may have been too.
+        self.max_rough |= changed;
         changed
     }
 
     /// Each group's base and each run's absolute layer; whether any run's
     /// changed.
     fn absolute(&mut self, painter: &[PRun]) -> bool {
+        #[cfg(feature = "testing")]
+        {
+            self.visited.clear();
+            self.visited
+                .resize(self.groups.len().div_ceil(64), u64::MAX);
+        }
         for g in 0..self.groups.len() {
             let group = self.groups[g];
             self.groups[g].base = if group.parent == NO_GROUP {
@@ -2741,6 +2984,7 @@ impl Layering {
         self.layer.resize(painter.len(), 0);
         self.max_layer.clear();
         self.max_layer.push(0);
+        self.max_rough = false;
         for (p, entry) in painter.iter().enumerate() {
             if entry.slot == BARRIER {
                 // A barrier's layer is 0: a structural frame can put it in
@@ -2808,6 +3052,79 @@ mod tests {
         assert_eq!(
             smallest_scale(&[[f32::NAN, 0.0], [0.0, 1.0], [0.0, 0.0]]),
             0.0
+        );
+    }
+
+    /// The list `windows` make of `old`, copied stretch by stretch into a
+    /// new one: the reference [`Layering::splice_layers`] moves in place.
+    fn spliced(old: &[u32], windows: &[Window]) -> Vec<u32> {
+        let (mut out, mut from) = (Vec::new(), 0);
+        for window in windows {
+            let kept = window.old_len.min(window.new_len);
+            out.extend(&old[from..(window.old_start + kept) as usize]);
+            out.resize(out.len() + (window.new_len - kept) as usize, 0);
+            from = (window.old_start + window.old_len) as usize;
+        }
+        out.extend(&old[from..]);
+        out
+    }
+
+    /// F-771 step 3: random windows, empty ones, adjacent ones, ones at
+    /// either end of the list, growing and shrinking in any mix, move the
+    /// layers in place as a copy into a new list does. The mixes must hold
+    /// stretches that move down and up in one splice, next to another of
+    /// their own sign, under a net shift of either sign: an order chosen by
+    /// the net shift writes one of those over before it moves.
+    #[test]
+    fn a_splice_in_place_equals_a_copy_into_a_new_list() {
+        let mut state = 0x0771_0007_u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n) as u32
+        };
+        // Stretches that move up beside another that does, in a list that
+        // gets no longer, and down beside another in one that gets no
+        // shorter.
+        let (mut up_in_shorter, mut down_in_longer) = (0u32, 0u32);
+        for case in 0..4_000 {
+            let mut layering = Layering::default();
+            let mut windows = Vec::new();
+            let (mut old_at, mut new_at) = (0u32, 0u32);
+            let mut shifts = Vec::new();
+            for seg in 0..below(8) {
+                // Entries no window holds: none a third of the time.
+                let gap = below(3) * (1 + below(4));
+                (old_at, new_at) = (old_at + gap, new_at + gap);
+                let (old_len, new_len) = (below(5), below(5));
+                windows.push(Window {
+                    seg,
+                    old_start: old_at,
+                    old_len,
+                    new_start: new_at,
+                    new_len,
+                });
+                (old_at, new_at) = (old_at + old_len, new_at + new_len);
+                shifts.push(i64::from(new_at) - i64::from(old_at));
+            }
+            let tail = below(3) * below(6);
+            let (old_len, new_len) = (old_at + tail, new_at + tail);
+            let net = shifts.last().copied().unwrap_or(0);
+            up_in_shorter +=
+                u32::from(net <= 0 && shifts.windows(2).any(|pair| pair[0] > 0 && pair[1] > 0));
+            down_in_longer +=
+                u32::from(net >= 0 && shifts.windows(2).any(|pair| pair[0] < 0 && pair[1] < 0));
+            // No layer is 0 or repeats, so an entry lost or left shows.
+            layering.layer = (1..=old_len).collect();
+            let copied = spliced(&layering.layer, &windows);
+            assert_eq!(copied.len(), new_len as usize, "case {case}");
+            layering.splice_layers(&windows, new_len as usize);
+            assert_eq!(layering.layer, copied, "case {case}: {windows:?}");
+        }
+        assert!(
+            up_in_shorter > 100 && down_in_longer > 100,
+            "too few mixed splices: {up_in_shorter} and {down_in_longer}"
         );
     }
 
@@ -3365,6 +3682,7 @@ mod tests {
                 runs: &mut runs,
                 vacated: None,
                 reshaped: None,
+                windows: None,
             },
             &rows,
             N,
@@ -3406,6 +3724,7 @@ mod tests {
                 runs: &mut runs,
                 vacated: Some(&[]),
                 reshaped: Some(&[]),
+                windows: None,
             },
             &rows,
             N,
@@ -3463,6 +3782,7 @@ mod tests {
             runs: &mut [],
             vacated: None,
             reshaped: None,
+            windows: None,
         };
         let mut rows = Rows::new(N as u32);
         rows.resolve();
@@ -3574,6 +3894,7 @@ mod tests {
                 runs: &mut runs,
                 vacated: None,
                 reshaped: None,
+                windows: None,
             },
             &rows,
             N,
