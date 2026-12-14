@@ -1003,6 +1003,7 @@ where
     fn slot_step(&mut self, now: Instant, held: &mut HeldWakes) -> Iteration {
         match self.scheduler.step(now) {
             Decision::Produce(produce) => {
+                self.start_unpaced();
                 held.open();
                 self.produce(&produce, now, None, held);
                 Iteration::Again
@@ -1446,6 +1447,18 @@ where
     fn start_prewarm(&mut self, warmth: Warmth, busy: bool) {
         if self.prewarm.is_some() {
             self.start_prewarmed(warmth, busy);
+        }
+    }
+
+    /// [`Self::start_prewarm`] for a frame on the scheduler's slots, which
+    /// no decide told anything (F-884): one armed while the window was
+    /// paced, its display since gone to one with no period, has started for
+    /// the hook too, so the hook commits nothing among its buffers.
+    #[inline]
+    fn start_unpaced(&mut self) {
+        if self.prewarm.is_some() {
+            self.went_cold = false;
+            self.start_prewarmed(Warmth::Warm, false);
         }
     }
 
@@ -3757,6 +3770,59 @@ mod tests {
         #[cfg(feature = "metrics")]
         assert_eq!(rig.window_loop.prewarm_counts().wait_timeouts, 1);
         latch(&rig).release(frame, true);
+    }
+
+    /// F-884: a frame armed while its window was paced and started on the
+    /// scheduler's slots (the window moved to a display with no period) has
+    /// started for the hook too: a hook that comes during the frame claims
+    /// nothing. One the hook was committing as it started waits for that
+    /// commit before its first buffer.
+    #[test]
+    fn a_frame_on_the_slots_starts_for_the_hook_too() {
+        for committing in [false, true] {
+            let mut rig = prewarmed();
+            let frame = rig.window_loop.next_frame_id;
+            assert!(latch(&rig).armed(frame), "armed while paced");
+            if committing {
+                assert!(latch(&rig).claim(frame));
+            }
+            // No arm of the next frame's, so the latch still names this one.
+            let now = stamp_ns(rig.clock.now());
+            rig.window_loop.pacer.set_prewarm(false, now);
+            let unknown = PaceDisplay {
+                period_ns: 0,
+                ..DELL
+            };
+            let presented = rig.presented().len();
+            send_settled(&mut rig, display(unknown));
+            rig.pointer(20.0);
+            rig.settle();
+            for _ in 0..4 {
+                if rig.presented().len() > presented {
+                    break;
+                }
+                rig.clock.advance(PERIOD);
+                rig.tick();
+                rig.settle();
+            }
+            assert_eq!(rig.presented().len(), presented + 1, "the frame ran");
+            assert_eq!(
+                rig.window_loop.presenter.calls.last(),
+                Some(&None),
+                "on the slots"
+            );
+            assert!(latch(&rig).started(frame), "and started for the hook");
+            assert!(!latch(&rig).claim(frame));
+            #[cfg(feature = "metrics")]
+            {
+                let counts = rig.window_loop.prewarm_counts();
+                assert_eq!(
+                    (counts.start_waits, counts.wait_timeouts),
+                    (u64::from(committing), u64::from(committing)),
+                    "{counts:?}"
+                );
+            }
+        }
     }
 
     /// F-841: the pacer's wait is armed as the next frame's start only
