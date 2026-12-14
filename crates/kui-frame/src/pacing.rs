@@ -1284,9 +1284,9 @@ pub struct PaceReading {
 ///
 /// How the frame was planned, and where its path's lowest floor and that
 /// floor's recheck stood as the reading found them, before it moved them
-/// (rule 4). With the readings' lateness and presented times it is enough
-/// to run the lone-frame rule again over a recorded stream with other
-/// constants (F-807).
+/// (rule 4). With each reading's lateness and presented time it says which
+/// branch of the lone-frame rule a lone reading took, so that rule can be
+/// run again over a recorded stream with other constants (F-807).
 #[cfg(feature = "metrics")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReadingContext {
@@ -1301,6 +1301,11 @@ pub struct ReadingContext {
     /// Where the recheck of that lowest stood; `None` with none, and for a
     /// frame planned on a path since left.
     pub recheck: Option<RecheckState>,
+    /// While that lowest is one a reading lowered and none has confirmed
+    /// yet: the lowest it stands in for, which a reading against it brings
+    /// back, and where that one's recheck stood at the lowering. `None` for
+    /// a frame planned on a path since left.
+    pub unconfirmed: Option<(i64, Option<RecheckState>)>,
 }
 
 /// What a frame's call lead was planned for ([`ReadingContext::lead`]): the
@@ -1312,12 +1317,14 @@ pub enum LeadCause {
     Check,
     /// One of a recheck's three frames, led deep.
     Recheck,
-    /// Started with its GPU unwarmed ([`Warmth::Unwarmed`]): led at the
-    /// unwarmed frames' G-time, bar a present deadline's, which keeps the
-    /// lead it had.
+    /// Started with its GPU unwarmed ([`Warmth::Unwarmed`]) while the pacer
+    /// leads such frames: at their G-time where that is longer than the
+    /// lead it had. A frame for a present deadline, and one led as long
+    /// already, kept theirs.
     Unwarmed,
     /// After idle, on a plan that leads such a frame apart (all but
-    /// [`PacePlan::Call`]).
+    /// [`PacePlan::Call`]): the plan as it stands at the reading, so a frame
+    /// in flight through a [`Pacer::set_plan`] is named by the new one.
     AfterIdle,
     /// None of those: the steady frame's lead.
     #[default]
@@ -1384,10 +1391,10 @@ pub struct PaceCounts {
     /// one with no lead to step from (none was the learned one) included,
     /// so this can exceed the reserve's own count of proven misses.
     pub rise_checks_proven: u64,
-    /// Of those, checks dropped before a frame was called for them, at the
-    /// start of one that came after idle or that left the check a second
-    /// time (rule 4). Not those that went with a plan, path or display
-    /// change, or whose own frame gave no verdict.
+    /// Of the rise checks, those dropped before a frame was called for them,
+    /// at the start of one that came after idle or that left the check a
+    /// second time (rule 4). Not those that went with a floor, plan, path or
+    /// display change, or whose own frame gave no verdict.
     #[cfg(feature = "metrics")]
     pub rise_checks_dropped: u64,
     /// Readings above the floor.
@@ -4598,20 +4605,26 @@ impl Pacer {
             None if frame.after_idle && self.plan_kind != PacePlan::Call => LeadCause::AfterIdle,
             None => LeadCause::Warm,
         };
-        let (lowest, recheck) = if frame.lead.left_path {
-            (None, None)
-        } else {
-            (self.base, self.recheck)
-        };
-        ReadingContext {
+        let found = ReadingContext {
             after_idle: frame.after_idle,
             lead,
-            lowest,
-            recheck: recheck.map(|recheck| match recheck {
-                Recheck::Armed { once, .. } => RecheckState::Armed { last: once },
-                Recheck::Running { once, .. } => RecheckState::Running { last: once },
-                Recheck::Done => RecheckState::Done,
-            }),
+            ..ReadingContext::default()
+        };
+        if frame.lead.left_path {
+            return found;
+        }
+        let state = |recheck| match recheck {
+            Recheck::Armed { once, .. } => RecheckState::Armed { last: once },
+            Recheck::Running { once, .. } => RecheckState::Running { last: once },
+            Recheck::Done => RecheckState::Done,
+        };
+        ReadingContext {
+            lowest: self.base,
+            recheck: self.recheck.map(state),
+            unconfirmed: self
+                .lowered_from
+                .map(|(before, recheck, _)| (before, recheck.map(state))),
+            ..found
         }
     }
 
@@ -18304,13 +18317,7 @@ mod tests {
         /// it, on the call-lead plan as any frame is.
         #[test]
         fn a_frame_after_a_rest_is_read_as_after_idle() {
-            let mut call = dell(600 * US);
-            call.run(300);
-            call.deliver(call.now + 100 * MS);
-            for (name, mut sim, lead) in [
-                ("GPU end", settled(), LeadCause::AfterIdle),
-                ("call", call, LeadCause::Warm),
-            ] {
+            let check = |name: &str, mut sim: Sim, lead| {
                 let from = sim.readings.len();
                 sim.run(6);
                 sim.deliver(sim.now + 100 * MS);
@@ -18321,7 +18328,12 @@ mod tests {
                 let mut expected = vec![(false, LeadCause::Warm); 6];
                 expected[0] = (true, lead);
                 assert_eq!(read, expected, "{name}");
-            }
+            };
+            check("GPU end", settled(), LeadCause::AfterIdle);
+            let mut call = dell(600 * US);
+            call.run(300);
+            call.deliver(call.now + 100 * MS);
+            check("call", call, LeadCause::Warm);
         }
 
         /// The lowest floor is the one the reading found, not the one it
@@ -18423,6 +18435,60 @@ mod tests {
             );
         }
 
+        /// From a lowering to its end, the readings find the lowest before
+        /// it and where that one's recheck stood. A real one, its path back
+        /// a refresh shallower after the recheck was done, until enough
+        /// steady readings confirm it; a false one, until a reading brings
+        /// the lowest back.
+        #[test]
+        fn a_reading_says_what_a_lowering_would_give_back() {
+            type Found = (
+                Option<i64>,
+                Option<RecheckState>,
+                Option<(i64, Option<RecheckState>)>,
+            );
+            fn found(sim: &Sim, from: usize) -> Vec<Found> {
+                let mut found: Vec<Found> = sim.readings[from..]
+                    .iter()
+                    .map(|reading| reading.context)
+                    .map(|context| (context.lowest, context.recheck, context.unconfirmed))
+                    .collect();
+                found.dedup();
+                found
+            }
+            let armed = Some(RecheckState::Armed { last: false });
+            let done = Some(RecheckState::Done);
+
+            let mut sim = a_rechecked_lowest();
+            sim.deadline -= DELL.period_ns;
+            sim.run(200);
+            let from = sim.readings.len();
+            sim.after_idle(1_000 * MS);
+            sim.run(40);
+            assert_eq!(
+                found(&sim, from),
+                [
+                    (Some(2), done, None),
+                    (Some(1), armed, Some((2, done))),
+                    (Some(1), armed, None),
+                ],
+                "confirmed"
+            );
+
+            let mut sim = a_false_lowest();
+            let from = sim.readings.len();
+            sim.after_idle(600 * MS);
+            sim.run(40);
+            assert_eq!(
+                found(&sim, from),
+                [
+                    (Some(1), None, Some((2, None))),
+                    (Some(2), Some(RecheckState::Armed { last: true }), None),
+                ],
+                "brought back"
+            );
+        }
+
         /// A frame in flight as the window leaves its path is read against
         /// no lowest floor: the one standing is the new path's. The path
         /// back, its own frames are read against its own again.
@@ -18437,8 +18503,18 @@ mod tests {
                 sim.run(1);
                 sim.pacer.set_path(path);
                 let (_, id, glass) = sim.queue.pop_front().expect("a frame in flight");
+                // As if a lowering on the path come to had not settled yet.
+                let lowered = sim.pacer.lowered_from.replace((3, None, 0));
                 let left = sim.pacer.on_reading(id, glass).expect("a reading");
-                assert_eq!((left.context.lowest, left.context.recheck), (None, None));
+                sim.pacer.lowered_from = lowered;
+                assert_eq!(
+                    left.context,
+                    ReadingContext {
+                        after_idle: left.context.after_idle,
+                        lead: left.context.lead,
+                        ..ReadingContext::default()
+                    }
+                );
                 sim.deliver(sim.now + 100 * MS);
             }
             assert_eq!(sim.pacer.base, Some(2), "the path's own again");
