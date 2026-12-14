@@ -12,6 +12,8 @@
 use std::ops::{Add, Sub};
 use std::time::{Duration, Instant};
 
+use crate::anim::MotionMode;
+
 /// An instant on the frame clock: when a frame is expected on the glass.
 ///
 /// Ordered; a [`Duration`] added moves it later, at most 292 years (an
@@ -122,6 +124,9 @@ pub(crate) struct PaintTime {
     pub(crate) wall_ns: Option<i64>,
     /// Bumped by each zone-changed fact ([`crate::phase::Phases::zone_changed`]).
     pub(crate) zone_epoch: u32,
+    /// The window's effective motion mode
+    /// ([`crate::phase::PaintCx::motion_mode`]).
+    pub(crate) motion: MotionMode,
 }
 
 impl PaintTime {
@@ -133,6 +138,7 @@ impl PaintTime {
             made: (base, 0),
             wall_ns: None,
             zone_epoch: 0,
+            motion: MotionMode::Full,
         }
     }
 
