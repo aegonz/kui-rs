@@ -233,7 +233,8 @@ impl Visits {
         self.overflows += count;
     }
 
-    /// One input dispatched.
+    /// One input dispatched. Counted in every build and never reset: the
+    /// app undo hub tells one input's edits from the next's by it.
     #[inline]
     pub const fn dispatch(&mut self) {
         self.dispatches += 1;

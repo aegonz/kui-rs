@@ -17,7 +17,7 @@ use kui_core::phase::{Body, Config, EventCx, Lease, Marks};
 use kui_core::slots::At;
 use kui_core::undo::{Outcome, TextUndo, UndoEdit, UndoLimits};
 use kui_frame::COVERED_INGEST_PERIOD;
-use kui_host::app::host_calls::HostCallCell;
+use kui_host::app::host_calls::{HostCall, HostCallCell};
 use kui_host::app::window_loop::UiCore;
 use kui_host::event::WindowEvent;
 use kui_host::window::WindowId;
@@ -218,6 +218,38 @@ fn menu_follows_history() {
     harness.run_until(covered + 2 * COVERED_INGEST_PERIOD);
     assert_eq!(menu(&calls), pair(Some("Rename"), None), "covered");
     assert_eq!(harness.presents(), presents, "no frame while covered");
+}
+
+/// The Edit menu's Undo and Redo, with no node to handle them, run the
+/// group their titles name, and a held chord's repeats the ones before it.
+/// With nothing left a press beeps, and a repeat does not.
+#[test]
+fn the_menus_command_runs_the_group_it_names() {
+    let (mut harness, calls) = attached();
+    harness.edit(|lease| {
+        for name in ["Move", "Sort", "Merge"] {
+            lease.undo_push(Named(name));
+        }
+    });
+    harness.steps(4);
+    assert_eq!(menu(&calls), pair(Some("Merge"), None), "the pushes");
+    let mut send = |command, repeat| {
+        drop(calls.take());
+        harness.command_repeat(command, repeat);
+        harness.steps(2);
+        let beeped = calls.take().in_order().any(|call| call == HostCall::Beep);
+        (menu(&calls), beeped)
+    };
+    let (undo, redo) = (Command::Undo, Command::Redo);
+    assert_eq!(
+        send(undo, false),
+        (pair(Some("Sort"), Some("Merge")), false)
+    );
+    assert_eq!(send(undo, true), (pair(Some("Move"), Some("Sort")), false));
+    assert_eq!(send(undo, true), (pair(None, Some("Move")), false));
+    assert_eq!(send(undo, true), (pair(None, Some("Move")), false));
+    assert_eq!(send(undo, false), (pair(None, Some("Move")), true));
+    assert_eq!(send(redo, false), (pair(Some("Move"), Some("Sort")), false));
 }
 
 /// A step that changes no history, report or focus copies no title: the

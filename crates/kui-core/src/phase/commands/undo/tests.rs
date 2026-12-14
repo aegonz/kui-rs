@@ -161,7 +161,9 @@ fn change(phases: &mut Phases, doc: StateId<Doc>, tag: &str, slot: usize, to: i3
 /// One dispatched input, marked as the key route's `one()` marks it; the
 /// hub's books are checked after it.
 fn input<R>(phases: &mut Phases, during: impl FnOnce(&mut Phases) -> R) -> R {
-    phases.marks.commands.begin_input();
+    phases.visits.dispatch();
+    let serial = phases.visits.dispatches() as u32;
+    phases.marks.commands.begin_input(serial);
     let out = during(phases);
     phases.marks.commands.end_input();
     if let Some(app) = phases.marks.commands.app.as_deref() {
