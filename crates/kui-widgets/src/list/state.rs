@@ -468,8 +468,9 @@ impl ListState {
     /// not given) pins `key` = `position`. Pin a key again to give it its
     /// new position after rows move: Build names a pinned row only while
     /// the list's key at its position is still `key`, so a stale pin drops
-    /// its row rather than show another item under it. Returns `false`
-    /// when [`PINS`] other keys are pinned already.
+    /// its row rather than show another item under it. The row the key
+    /// focus is in needs no pin, unless the rows can move under it. Returns
+    /// `false` when [`PINS`] other keys are pinned already.
     pub fn pin(&mut self, marks: &mut Marks, key: u64, position: u32) -> bool {
         let pins = *self.pins.current();
         if let Some(i) = pins.keys().iter().position(|&k| k == key) {
