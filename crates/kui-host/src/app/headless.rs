@@ -73,6 +73,7 @@ use super::stub_core::StubCore;
 use super::wake::{WakeReason, WakeSlot};
 use super::window_loop::{Iteration, Present, UiCore, WindowLoop, WindowLoopParts};
 use crate::event::{QueueWaker, WindowEvent, WindowEventTx, create_window_channel};
+use crate::graphics::prewarm::{PrewarmLatch, WindowPrewarm};
 use crate::graphics::surface::{DrawablePresented, Presentation};
 use crate::graphics::{FrameGpuCost, GpuCostSample};
 use crate::input::{EventTimestamp, InputEvent};
@@ -140,6 +141,22 @@ impl HeadlessLoop<StubCore> {
         Self::paced_with_core(period, gpu, |_| StubCore::new().without_pace_notes())
     }
 
+    /// [`Self::paced`] with a GPU pre-warm (F-841) that warms every frame:
+    /// the link runs its hook as a start is marked, with a buffer always
+    /// ready, so each frame is told warm at its start. No GPU work is done.
+    /// What runs of the product is its latch and the loop's side of it.
+    pub fn paced_prewarmed(period: Duration, gpu: Duration) -> Self {
+        let latch = Arc::new(PrewarmLatch::new());
+        let display = display(period, RefreshKind::Adaptive);
+        let mut headless = Self::build(period, Some((display, gpu)), Some(&latch), |_| {
+            StubCore::new().without_pace_notes()
+        });
+        headless.window_loop = headless
+            .window_loop
+            .with_prewarm(WindowPrewarm::with_latch(latch));
+        headless
+    }
+
     /// [`Self::refresh`], counting the frames the stub saw presented.
     /// Returns the frames presented.
     ///
@@ -167,7 +184,7 @@ where
     /// window signals it). The clock stands at its first vsync; the loop
     /// has not run.
     pub fn with_core(period: Duration, make: impl FnOnce(&Arc<WakeSlot>) -> U) -> Self {
-        Self::build(period, None, make)
+        Self::build(period, None, None, make)
     }
 
     /// [`HeadlessLoop::paced`] on the core `make` returns.
@@ -188,19 +205,17 @@ where
         gpu: Duration,
         make: impl FnOnce(&Arc<WakeSlot>) -> U,
     ) -> Self {
-        let display = PaceDisplay {
-            id: 1,
-            period_ns: u64::try_from(period.as_nanos()).unwrap_or(u64::MAX),
-            kind,
-        };
-        Self::build(period, Some((display, gpu)), make)
+        let display = display(period, kind);
+        Self::build(period, Some((display, gpu)), None, make)
     }
 
     /// A loop paced on `paced`'s display, its frames taking its GPU time,
-    /// or on the scheduler's slots with no GPU time.
+    /// or on the scheduler's slots with no GPU time. Its link commits each
+    /// marked start on `latch`, if one is given.
     fn build(
         period: Duration,
         paced: Option<(PaceDisplay, Duration)>,
+        latch: Option<&Arc<PrewarmLatch>>,
         make: impl FnOnce(&Arc<WakeSlot>) -> U,
     ) -> Self {
         // The pacer's stamps count from the timing epoch: take it before
@@ -214,6 +229,14 @@ where
         let wake = WakeSlot::with_origin(origin);
         let (events, events_rx) = create_window_channel(Arc::clone(&wake) as Arc<dyn QueueWaker>);
         let core = make(&wake);
+        let control = HeadlessLink(Arc::clone(&link));
+        let control: Box<dyn LinkControl> = match latch {
+            None => Box::new(control),
+            Some(latch) => Box::new(WarmingLink {
+                link: control,
+                latch: Arc::clone(latch),
+            }),
+        };
         let window_loop = WindowLoop::with_clock(
             WindowLoopParts {
                 core,
@@ -225,14 +248,15 @@ where
                 ),
                 wake,
                 events: events_rx,
-                link: Box::new(HeadlessLink(Arc::clone(&link))),
+                link: control,
                 period,
                 occluded: false,
                 // Paced on the display; unpaced, the scheduler's slots.
                 display: paced.map(|(display, _)| display),
                 max_drawable_px: None,
                 // On, for the loops given a pre-warm
-                // ([`Self::with_never_warming_prewarm`]); with none it does
+                // ([`Self::with_never_warming_prewarm`],
+                // [`HeadlessLoop::paced_prewarmed`]); with none it does
                 // nothing.
                 gpu_prewarm: kui_frame::GpuPrewarm::On,
             },
@@ -351,6 +375,12 @@ where
     /// marked for the hook.
     pub fn marks(&self) -> u64 {
         self.link.lock().marks
+    }
+
+    /// The marked starts the link's hook committed for
+    /// ([`HeadlessLoop::paced_prewarmed`]).
+    pub fn warmed(&self) -> u64 {
+        self.link.lock().warmed
     }
 
     /// What the loop's pre-warm counted (`metrics`).
@@ -724,6 +754,15 @@ where
     }
 }
 
+/// A display of `kind` refreshing every `period`.
+fn display(period: Duration, kind: RefreshKind) -> PaceDisplay {
+    PaceDisplay {
+        id: 1,
+        period_ns: u64::try_from(period.as_nanos()).unwrap_or(u64::MAX),
+        kind,
+    }
+}
+
 /// The first whole second of the process clock at or after `now`, read
 /// from std's `Debug` of an `Instant` (`Instant { tv_sec: .., tv_nsec: ..
 /// }` on Unix), the only place std shows an instant's nanoseconds; `now`
@@ -750,6 +789,8 @@ struct LinkLog {
     arms: u64,
     /// Arms as a paced frame's start.
     marks: u64,
+    /// Marked starts the hook committed for.
+    warmed: u64,
     /// Every call the loop made on its link: each is a message to a real
     /// window's link thread, under its lock.
     calls: u64,
@@ -796,6 +837,43 @@ impl LinkControl for HeadlessLink {
 
     fn set_period(&self, _period: Duration) {
         self.0.lock().calls += 1;
+    }
+}
+
+/// [`HeadlessLink`] with a pre-warm's hook, run as a start is marked: its
+/// commit has ended before the loop goes on. A type of its own, so a loop
+/// with no pre-warm runs none of it.
+struct WarmingLink {
+    link: HeadlessLink,
+    latch: Arc<PrewarmLatch>,
+}
+
+impl LinkControl for WarmingLink {
+    fn start(&self) {
+        self.link.start();
+    }
+
+    fn stop(&self) {
+        self.link.stop();
+    }
+
+    fn arm_deadline(&self, at: Instant) {
+        self.link.arm_deadline(at);
+    }
+
+    fn arm_frame_start(&self, at: Instant, start: u64) {
+        self.link.arm_frame_start(at, start);
+        if self.latch.commit(start, || true) {
+            self.link.0.lock().warmed += 1;
+        }
+    }
+
+    fn disarm_deadline(&self) {
+        self.link.disarm_deadline();
+    }
+
+    fn set_period(&self, period: Duration) {
+        self.link.set_period(period);
     }
 }
 
@@ -2818,6 +2896,30 @@ mod tests {
         let after = headless.marks();
         idle(&mut headless, 64);
         assert_eq!(headless.marks(), after, "an idle window marks nothing");
+    }
+
+    /// A pre-warm whose hook commits as each start is marked: one commit a
+    /// frame, and once warm every frame starts warm, waits for nothing and
+    /// repeats nothing.
+    #[test]
+    fn a_prewarm_that_warms_each_start_starts_every_frame_warm() {
+        let mut headless = HeadlessLoop::paced_prewarmed(PERIOD, GPU);
+        move_each_refresh(&mut headless, 64);
+        let (marks, warmed) = (headless.marks(), headless.warmed());
+        let unwarmed = pace_counts(&headless).unwarmed_starts;
+        move_each_refresh(&mut headless, 64);
+        assert_eq!(headless.marks() - marks, 64);
+        assert_eq!(headless.warmed() - warmed, 64);
+        assert_eq!(pace_counts(&headless).unwarmed_starts, unwarmed);
+        #[cfg(feature = "metrics")]
+        {
+            let counts = headless.prewarm_counts();
+            assert_eq!(counts.start_waits, 0, "{counts:?}");
+        }
+        idle(&mut headless, 32);
+        let after = headless.warmed();
+        idle(&mut headless, 64);
+        assert_eq!(headless.warmed(), after, "an idle window warms nothing");
     }
 
     /// Low Power Mode switches the pre-warm off, at the start and at run
