@@ -134,7 +134,8 @@ fn the_binary_lists_and_measures_the_render_workloads() {
     assert_eq!(
         String::from_utf8_lossy(&list.stdout),
         "host/idle_tick\nhost/pointer_frame\nhost/paced_idle\nhost/paced_parked\n\
-         host/paced_frame\nhost/pointer_frame_deferring\nhost/paced_frame_deferring\n\
+         host/paced_frame\nhost/paced_prewarmed\nhost/pointer_frame_deferring\n\
+         host/paced_frame_deferring\n\
          core/cell_store\ncore/cell_store_equal\n\
          core/rows_1k_none\ncore/rows_1k_1pct\ncore/rows_1k_all\ncore/rows_4k_none\n\
          core/rows_4k_1pct\ncore/rows_4k_all\n\
@@ -518,6 +519,7 @@ fn the_host_workloads_allocate_nothing_once_warm() {
             "host/paced_idle",
             "host/paced_parked",
             "host/paced_frame",
+            "host/paced_prewarmed",
             "host/pointer_frame_deferring",
             "host/paced_frame_deferring"
         ]

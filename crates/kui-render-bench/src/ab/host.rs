@@ -53,6 +53,13 @@
 //!   reading, read by the pacer (the floor, the lead, the reserve). The
 //!   pacer's startup probes run in the warm-up: each measured move is one
 //!   frame.
+//! - `host/paced_prewarmed`: `host/paced_frame` with a GPU pre-warm
+//!   (F-841) whose hook commits as each start is marked
+//!   ([`HeadlessLoop::paced_prewarmed`]): the loop's side of the pre-warm
+//!   and its latch, each frame armed, planned, marked, told warm and
+//!   started, and the hook's two exchanges on the latch, run on this
+//!   thread. No buffer is encoded or committed: Metal's part is judged in a
+//!   window. Outside the measured span the row checks one commit a frame.
 //! - `host/pointer_frame_deferring` and `host/paced_frame_deferring`: the
 //!   two frame rows with the UI thread's held wakes on (F-497,
 //!   `kui_types::wake_defer`), as every app with a kui-tokio outbox runs:
@@ -112,6 +119,7 @@ pub const NAMES: &[&str] = &[
     "host/paced_idle",
     "host/paced_parked",
     "host/paced_frame",
+    "host/paced_prewarmed",
     "host/pointer_frame_deferring",
     "host/paced_frame_deferring",
 ];
@@ -126,7 +134,7 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         "host/idle_tick" => (false, false),
         "host/pointer_frame" | "host/pointer_frame_deferring" => (true, false),
         "host/paced_idle" | "host/paced_parked" => (false, true),
-        "host/paced_frame" | "host/paced_frame_deferring" => (true, true),
+        "host/paced_frame" | "host/paced_prewarmed" | "host/paced_frame_deferring" => (true, true),
         _ => panic!("no host workload is named {name}"),
     };
     let deferring = name.ends_with("_deferring");
@@ -135,7 +143,10 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         wake_defer::set_off(false);
     }
     let scopes = wake_defer::counts().scopes;
-    let mut headless = if paced {
+    let prewarmed = name == "host/paced_prewarmed";
+    let mut headless = if prewarmed {
+        HeadlessLoop::paced_prewarmed(PERIOD, GPU)
+    } else if paced {
         HeadlessLoop::paced(PERIOD, GPU)
     } else {
         HeadlessLoop::new(PERIOD)
@@ -154,6 +165,7 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
         refresh(&mut headless);
     }
     let parked = wake.map(|wake| parked_on(&headless, wake));
+    let warmed = headless.warmed();
     let mut published = 0;
     let before = Mark::start();
     for _ in 0..FRAMES {
@@ -175,6 +187,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
             headless.link_calls() - calls
         );
     }
+    // A pre-warmed row whose frames start unwarmed would time another path.
+    assert_eq!(
+        headless.warmed() - warmed,
+        if prewarmed { FRAMES } else { 0 },
+        "{name}: one commit a frame with a pre-warm, none without"
+    );
     // Outside the measured span, and from the name rather than the
     // tuple: a paced row that ran unpaced would read as a large gain and
     // pass.

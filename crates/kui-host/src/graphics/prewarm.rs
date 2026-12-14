@@ -314,6 +314,14 @@ impl WindowPrewarm {
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn never_warming() -> Self {
+        Self::with_latch(Arc::new(PrewarmLatch::new()))
+    }
+
+    /// A pre-warm with a buffer always ready, whose hook is the caller's to
+    /// play on `latch` (`testing`): the headless loop's warming link.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn with_latch(latch: Arc<PrewarmLatch>) -> Self {
         struct Always;
         impl PrewarmFeed for Always {
             fn fill(&mut self) -> bool {
@@ -325,7 +333,7 @@ impl WindowPrewarm {
             #[cfg(feature = "metrics")]
             fn set_forced_miss(&self, _warm_one_in: u64) {}
         }
-        Self::new(Arc::new(PrewarmLatch::new()), Box::new(Always))
+        Self::new(latch, Box::new(Always))
     }
 
     /// At the frame's end: arm `frame`, the next one, its buffer filled

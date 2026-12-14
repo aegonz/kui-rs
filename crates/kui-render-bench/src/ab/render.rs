@@ -683,6 +683,7 @@ mod tests {
         "host/paced_idle",
         "host/paced_parked",
         "host/paced_frame",
+        "host/paced_prewarmed",
         "host/pointer_frame_deferring",
         "host/paced_frame_deferring",
         "core/cell_store",
