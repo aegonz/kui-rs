@@ -39,6 +39,9 @@
 //! - With the `table` feature, `kui::table` (kui-table): reactive painted
 //!   tables with fixed columns, sticky headers, nested scroll state, and
 //!   zero-allocation ticks. Off by default.
+//! - With the `data` feature, `kui::data` (kui-data): a worker thread that
+//!   sorts, filters and totals a large row set off the UI thread and hands
+//!   the UI an order and its inverse. Off by default.
 //! - With the `clock` feature (on by default), `kui::time` (kui-time): a
 //!   zone's UTC offset cached between its transitions and a time of day
 //!   written as ASCII into a fixed buffer, for a clock or a time column;
@@ -290,6 +293,8 @@ pub use kui_app as app;
 pub use kui_audio as audio;
 pub use kui_core as core;
 pub use kui_dashboard as dashboard;
+#[cfg(feature = "data")]
+pub use kui_data as data;
 pub use kui_records as records;
 #[cfg(feature = "table")]
 pub use kui_table as table;

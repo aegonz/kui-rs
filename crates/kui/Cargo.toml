@@ -37,6 +37,10 @@ tonic = ["tokio", "kui-tokio?/tonic"]
 # KUI's reactive painted table widget, as `kui::table` (kui-table, MT-12).
 # Off by default, as `tokio` is; `kui-reference` turns it on.
 table = ["dep:kui-table"]
+# KUI's data worker, as `kui::data` (kui-data: sorts, filters and totals a
+# large row set on its own thread and hands the UI an order and its
+# inverse). Off by default, as `table` is.
+data = ["dep:kui-data"]
 # Reserved, empty until `kui-actions` (MT-27) lands behind it.
 actions = []
 # KUI's audio cue engine, as `kui::audio` (kui-audio: lock-free ring, 32-voice
@@ -53,6 +57,7 @@ kui-app.workspace = true
 kui-audio = { workspace = true, optional = true }
 kui-core.workspace = true
 kui-dashboard.workspace = true
+kui-data = { workspace = true, optional = true }
 kui-records.workspace = true
 kui-table = { workspace = true, optional = true }
 kui-text.workspace = true

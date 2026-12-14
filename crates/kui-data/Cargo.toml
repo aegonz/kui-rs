@@ -1,0 +1,57 @@
+[package]
+name = "kui-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "KUI's data worker: sorts, filters and totals a large row set off the UI thread and hands the UI an order and its inverse"
+license.workspace = true
+repository.workspace = true
+keywords = ["gui", "table", "sort", "kui"]
+categories = ["gui", "algorithms"]
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The timing frames (the `ab` module) and the test-only reads and drivers
+# (`testing`). Off by default; kui-data's own tests and benches and
+# kui-render-bench turn it on.
+testing = []
+
+# The direct dependencies are held to an exact list by kui-core's
+# `tests/dependency_gate.rs` (`DATA_DIRECT`): no widget, window, GPU or host
+# crate, and no async runtime.
+[dependencies]
+# The row table the worker mirrors and frees keys of, and the inbox its
+# publications go through.
+kui-core.workspace = true
+# The query slot's lock, which a blocked UI handler lends its priority.
+kui-sync.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# pthread QoS for the worker thread (utility), as kui-tokio and kui-text set
+# their threads'. The version they already use.
+libc = "0.2.186"
+
+# Only the tests and benches that run outside loom use these. The loom model
+# (`tests/loom_link.rs`) includes `src/sync.rs` and `src/link.rs` by path
+# and names none of them.
+[target.'cfg(not(loom))'.dev-dependencies]
+criterion.workspace = true
+# The counting allocator: allocations by thread.
+kui-counters.workspace = true
+kui-perf-schema.workspace = true
+# The `testing` feature for this crate's own tests and benches.
+kui-data = { path = ".", features = ["testing"] }
+
+# The loom model of the wake (`tests/loom_link.rs`), which only a
+# `RUSTFLAGS="--cfg loom"` build compiles. The version kui-core's and
+# kui-tokio's models use, so the lock file gains no package.
+[target.'cfg(loom)'.dev-dependencies]
+loom = { version = "=0.7.2", features = ["checkpoint"] }
+
+# The data worker's perfcheck rows (`data/*`).
+[[bench]]
+name = "data"
+harness = false
