@@ -137,6 +137,9 @@
 //!   `kui-host`'s `metrics` asks for it: no dependency edge and no other
 //!   feature, so a build without the host's metrics compiles the held path
 //!   with no counting, through any feature unification.
+//! - **The pacer's reading context** (F-807): `kui-frame`'s `metrics` (what
+//!   each reading was read with) enables nothing, and only `kui-host`'s
+//!   `metrics` asks for it, for the same reason.
 //!
 //! Each line has a control: a walk that found nothing would fail it rather
 //! than pass.
@@ -2020,8 +2023,8 @@ fn kui_tokio_takes_tonic_only_under_its_feature() {
 /// a dependency edge on `krate` that lists it, a feature that enables it
 /// (`krate/feature`, `krate?/feature`, or one of `krate`'s own features
 /// naming it), or one of `krate`'s targets whose required-features name it.
-/// kui-tokio's `readings` (S2), kui-types' `metrics` (F-584) and the
-/// facade's `tonic` (F-616) are read with it. A renamed dependency's edge is
+/// kui-tokio's `readings` (S2), kui-types' `metrics` (F-584), kui-frame's
+/// `metrics` (F-807) and the facade's `tonic` (F-616) are read with it. A renamed dependency's edge is
 /// matched by its package's name, but a feature names it by its alias
 /// (`alias/feature`), which this misses; no member renames a KUI crate.
 fn feature_asks(metadata: &Value, krate: &str, feature: &str) -> Vec<(String, String)> {
@@ -2106,6 +2109,30 @@ fn only_the_hosts_metrics_counts_held_wakes_by_exit() {
         feature_asks(metadata(), "kui-types", "metrics"),
         [("kui-host".to_owned(), "feature metrics".to_owned())],
         "only kui-host's `metrics` may ask for kui-types' `metrics`"
+    );
+}
+
+/// kui-frame's `metrics` (what each of the pacer's readings was read with,
+/// F-807) is asked for only by kui-host's `metrics`. The controls: kui-frame
+/// declares the feature with nothing behind it, and kui-host's `metrics`
+/// does ask, so a reading that found neither fails here.
+#[test]
+fn only_the_hosts_metrics_asks_for_the_pacers_reading_context() {
+    let package = metadata()["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .find(|p| p["name"].as_str() == Some("kui-frame"))
+        .expect("kui-frame in metadata");
+    assert_eq!(
+        package["features"]["metrics"].as_array().map(Vec::len),
+        Some(0),
+        "control: kui-frame declares `metrics`, enabling nothing"
+    );
+    assert_eq!(
+        feature_asks(metadata(), "kui-frame", "metrics"),
+        [("kui-host".to_owned(), "feature metrics".to_owned())],
+        "only kui-host's `metrics` may ask for kui-frame's `metrics`"
     );
 }
 

@@ -19,7 +19,9 @@ workspace = true
 testing = []
 # What each of the pacer's readings was read with (`PaceReading::context`)
 # and the rise checks it dropped, for a recorded run read offline. With it
-# off neither has a field or code. Its tests run only with it on.
+# off neither has a field or code. Asked for only by kui-host's `metrics`
+# (kui-core's dependency gate). Its tests need it:
+# `cargo test -p kui-frame --features metrics`.
 metrics = []
 
 [dependencies]
