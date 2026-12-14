@@ -48,10 +48,14 @@
 //! first sheet only once the window has gained key (kui-host's
 //! `focus_losses().gained`), writing `key gained ms=<ms waited>`; the
 //! feed and the idle read start then too. An app launched from a process
-//! in the background is not made active (macOS's cooperative activation),
-//! so an unattended run needs a click on the window at the `waiting-key`
-//! line. With no key in 30 s the arm asks no sheet and ends
-//! `inconclusive` (3), whatever else it read.
+//! in the background is not made active (macOS's cooperative activation):
+//! an unattended run starts the binary from an app bundle with `open`,
+//! which makes it active, or needs a click on the window at the
+//! `waiting-key` line. With no key in 30 s the arm asks no sheet, and an arm
+//! that ends before its window gained key is `inconclusive` (3), whatever
+//! else it read but the run's own error (`fail`, 1). The gain is counted
+//! where the loss is tagged, so a runner that no longer passes its events
+//! there reads as no key in every run, clicked or not.
 //!
 //! **`losses`** (kui-host's `focus_losses`, read on the main thread after
 //! the run): `own_sheet` (the window's losses of key the host tagged as
@@ -236,8 +240,8 @@ static STARTED: OnceLock<Instant> = OnceLock::new();
 static COUNTS: OnceLock<Arc<WindowCounts>> = OnceLock::new();
 /// The idle arm's sheet was answered (picked, or refused).
 static IDLE_ANSWERED: AtomicBool = AtomicBool::new(false);
-/// A sheet arm's window never gained key within [`KEY_WAIT`].
-static KEY_NEVER: AtomicBool = AtomicBool::new(false);
+/// A sheet arm's window gained key, and its first sheet was asked for.
+static KEY_GAINED: AtomicBool = AtomicBool::new(false);
 /// The twice arm's orphan read: the ends 1 s after the second replace.
 static TWICE_READ: OnceLock<PanelEnds> = OnceLock::new();
 /// The twice arm's gap (`KUI_PANELS_TWICE_GAP`), once read.
@@ -375,14 +379,15 @@ fn record(what: &str) {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
     let frames = COUNTS.get().map_or(0, |counts| counts.frames());
-    let line = format!("t_ms={t_ms} unix_ms={unix_ms} frames={frames} {what}");
-    eprintln!("panels_check: {line}");
+    let line = format!("t_ms={t_ms} unix_ms={unix_ms} frames={frames} {what}\n");
+    eprint!("panels_check: {line}");
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
         .append(true)
         .open(record_path())
     {
-        let _ = writeln!(file, "{line}");
+        // One write: the threads' lines never mix.
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -824,7 +829,8 @@ fn on_exit(scope: &Scope, cx: &mut ExitCx<'_>) {
 /// The arm's verdict, from what it saw and how the panels were ended (and
 /// the run's error, if it returned one): written as the record's last
 /// line, and returned as the exit code (fail 1, inconclusive 3, eye 2,
-/// pass 0, in that order of precedence).
+/// pass 0, in that order of precedence; a sheet arm that ended before its
+/// window gained key is inconclusive ahead of any fail but the error).
 fn verdict(arm: Arm, error: Option<String>) -> ExitCode {
     let read = panel_ends();
     record(&format!("ends {}", ends()));
@@ -840,6 +846,7 @@ fn verdict(arm: Arm, error: Option<String>) -> ExitCode {
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let mut eye = None;
+    let errored = error.is_some();
     if let Some(error) = error {
         fails.insert(0, format!("error={error}"));
     }
@@ -885,12 +892,16 @@ fn verdict(arm: Arm, error: Option<String>) -> ExitCode {
             Some(_) => {}
         }
     }
-    let (word, code, why) = if KEY_NEVER.load(Ordering::Relaxed) {
+    let keyless = arm.first_cue().is_some() && !KEY_GAINED.load(Ordering::Relaxed);
+    let (word, code, why) = if keyless && !errored {
         // No sheet was asked: nothing else the arm read applies.
         (
             "inconclusive",
             3,
-            "the window never gained key: click it at the waiting-key line".to_owned(),
+            "the arm ended before a gain of key was counted: launch it with `open` \
+             or click its window; if it had key, the runner no longer passes its \
+             events to tag_focus_loss"
+                .to_owned(),
         )
     } else if !fails.is_empty() {
         ("fail", 1, fails.join("; "))
@@ -930,15 +941,15 @@ fn wait_for_key(key: impl FnOnce(), then: impl FnOnce()) {
     record("waiting-key");
     while focus_losses().gained == 0 {
         if from.elapsed() >= KEY_WAIT {
-            KEY_NEVER.store(true, Ordering::Relaxed);
             unsure(format!(
-                "the window never gained key in {} s: no sheet asked",
+                "no gain of key counted in {} s: no sheet asked",
                 KEY_WAIT.as_secs()
             ));
             return;
         }
         thread::sleep(KEY_POLL);
     }
+    KEY_GAINED.store(true, Ordering::Relaxed);
     record(&format!("key gained ms={}", from.elapsed().as_millis()));
     key();
     then();
@@ -1010,8 +1021,10 @@ fn setup(cx: &mut SetupCx<'_>, scope: &Arc<Scope>, arm: Arm, feed_stop: Arc<Atom
             show_times()
         ));
     });
+    // Before the threads, whose lines follow it.
+    record("setup");
     if arm.first_cue().is_some() {
-        let fed = arm.fed();
+        let moving = arm.fed();
         let idle = arm == Arm::Idle;
         let counts = Arc::clone(&counts);
         thread::Builder::new()
@@ -1019,12 +1032,14 @@ fn setup(cx: &mut SetupCx<'_>, scope: &Arc<Scope>, arm: Arm, feed_stop: Arc<Atom
             .spawn(move || {
                 wait_for_key(
                     || {
-                        let _ = key.try_push(1);
+                        if key.try_push(1).is_err() {
+                            record("the window closed as it gained key: no sheet asked");
+                        }
                     },
                     || {
                         if idle {
                             idle_read(&counts);
-                        } else if fed {
+                        } else if moving {
                             let mut tick = 0_u64;
                             while !feed_stop.load(Ordering::Relaxed) {
                                 tick += 1;
@@ -1048,7 +1063,6 @@ fn setup(cx: &mut SetupCx<'_>, scope: &Arc<Scope>, arm: Arm, feed_stop: Arc<Atom
             .spawn(move || free_panels(&scope))
             .expect("the free thread");
     }
-    record("setup");
     Bar { st }
 }
 
