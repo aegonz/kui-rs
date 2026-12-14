@@ -8,9 +8,9 @@
 //! y up, and each read flips with the main display's height, as winit does
 //! (`flip_window_screen_coordinates`).
 //!
-//! Everything that asks AppKit runs on the main thread: each call takes a
-//! `MainThreadMarker`, or a window, which only the main thread holds. The
-//! UI thread never calls here (host-seam rule 1).
+//! Everything that asks AppKit runs on the main thread: each call checks
+//! that it does, and answers nothing elsewhere. The UI thread never calls
+//! here (host-seam rule 1).
 
 /// A rectangle in global points, y down from the top of the main display.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -42,7 +42,7 @@ impl Frame {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostScreen {
     /// Its `CGDirectDisplayID`: stable while it stays connected, reused
-    /// across reconnections, so never kept.
+    /// across reconnections, so never kept. 0 when AppKit gives none.
     pub id: u32,
     /// Its UUID (`CGDisplayCreateUUIDFromDisplayID`), upper-case and
     /// hyphenated; `None` when the system has none.
@@ -55,19 +55,32 @@ pub struct HostScreen {
     pub name: String,
     /// Its backing scale factor.
     pub scale: f64,
-    /// Its visible frame: below the menu bar, beside the Dock.
+    /// Its whole frame: two screens never share one, so it names the screen
+    /// a window is on ([`HostWindow::screen`]) until the displays are
+    /// rearranged.
+    pub frame: Frame,
+    /// Its visible frame: below the menu bar, beside the Dock. While a
+    /// window is in full screen on it, that Space's, which has neither.
     pub visible: Frame,
     /// Whether it is the main display (`CGMainDisplayID`).
     pub main: bool,
 }
 
-/// What a placement notification told: which, and the window's frame when
-/// it was posted.
+/// A window as AppKit has it now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostWindow {
+    /// Its outer frame.
+    pub frame: Frame,
+    /// `-isZoomed`.
+    pub zoomed: bool,
+    /// The whole frame of the screen it is on ([`HostScreen::frame`]);
+    /// `None` while it is on none.
+    pub screen: Option<Frame>,
+}
+
+/// A placement notification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlacementEvent {
-    /// `NSWindowWillMoveNotification`: a move is about to start (a drag
-    /// of the title bar; AppKit may post it for its own moves too).
-    WillMove,
     /// `NSWindowWillStartLiveResizeNotification`.
     WillStartLiveResize,
     /// `NSWindowDidEndLiveResizeNotification`: after the final size change.
@@ -83,25 +96,15 @@ pub enum PlacementEvent {
     ScreensChanged,
 }
 
-/// A notification, with the window's frame read in the notification's
-/// block, at the moment AppKit posted it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PlacementRecord {
-    pub event: PlacementEvent,
-    /// The window's outer frame then; `None` if it could not be read.
-    pub frame: Option<Frame>,
-}
-
 /// The frame a window goes back to from a zoom or full screen: its
 /// restore frame (design 1.12 §3.7, rule R1, AppKit's own).
 ///
 /// It is the last frame seen while the window was neither zoomed nor in
-/// full screen. Frames are seen on winit's `Moved` and `Resized`, and at
-/// the end of a live resize; each main-loop turn that saw one settles with
-/// one `-isZoomed` read: a zoomed window's frame is not kept. AppKit runs
-/// a zoom's whole animation inside one turn, so a turn's end never sees a
-/// frame on the way to a zoom (recorded on macOS 27 with the
-/// `placement_recorder` example). From `WillEnterFullScreen` until
+/// full screen. The frame is read once at the end of a main-loop turn in
+/// which it may have changed, with `-isZoomed`: a zoomed window's frame is
+/// not kept. AppKit runs a zoom's whole animation inside one turn, so a
+/// turn's end never sees a frame on the way to a zoom (recorded on macOS 27
+/// with the `placement_recorder` example). From `WillEnterFullScreen` until
 /// `DidExitFullScreen`, or until a failed entry thaws it, nothing is seen.
 /// It is seeded at open with the frame AppKit gave, before a restored zoom.
 ///
@@ -133,8 +136,8 @@ impl RestoreTracker {
     }
 
     /// A notification, in the order AppKit posted it.
-    pub fn note(&mut self, record: &PlacementRecord) {
-        match record.event {
+    pub fn note(&mut self, event: PlacementEvent) {
+        match event {
             PlacementEvent::WillEnterFullScreen => {
                 self.frozen = true;
                 self.seen = None;
@@ -142,17 +145,12 @@ impl RestoreTracker {
             PlacementEvent::DidEnterFullScreen => self.entered = true,
             PlacementEvent::DidExitFullScreen => self.thaw(),
             PlacementEvent::WillStartLiveResize => self.live = true,
-            PlacementEvent::DidEndLiveResize => {
-                self.live = false;
-                if let Some(frame) = record.frame {
-                    self.frame(frame);
-                }
-            }
-            PlacementEvent::WillMove | PlacementEvent::ScreensChanged => {}
+            PlacementEvent::DidEndLiveResize => self.live = false,
+            PlacementEvent::ScreensChanged => {}
         }
     }
 
-    /// The window's frame, read on `Moved` or `Resized`.
+    /// The window's frame, read at the turn's end.
     pub fn frame(&mut self, frame: Frame) {
         if !self.frozen {
             self.seen = Some(frame);
@@ -174,9 +172,11 @@ impl RestoreTracker {
 
     /// The window is out of full screen: it left, or its entry failed
     /// (winit reads no full screen, and no `DidEnterFullScreen` came).
+    /// So is a live resize AppKit began for the entry.
     pub fn thaw(&mut self) {
         self.frozen = false;
         self.entered = false;
+        self.live = false;
         self.seen = None;
     }
 
@@ -206,9 +206,7 @@ impl RestoreTracker {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{
-    PlacementObserver, connected_screens, display_id, is_zoomed, outer_frame, title_bar_inset,
-};
+pub use macos::{PlacementObserver, connected_screens, title_bar_inset, window_now};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -218,7 +216,7 @@ mod macos {
 
     use block2_06::RcBlock;
     use objc2_06::MainThreadMarker;
-    use objc2_06::rc::{Retained, Weak};
+    use objc2_06::rc::Retained;
     use objc2_06::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
     use objc2_app_kit_03::{NSScreen, NSView, NSWindow, NSWindowStyleMask};
     use objc2_core_foundation_03::{CFRetained, CFUUID};
@@ -227,11 +225,12 @@ mod macos {
         CGMainDisplayID,
     };
     use objc2_foundation_03::{
-        NSNotification, NSNotificationCenter, NSNotificationName, NSPoint, NSRect, NSSize,
+        NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSPoint, NSRect,
+        NSSize, ns_string,
     };
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    use super::{Frame, HostScreen, PlacementEvent, PlacementRecord};
+    use super::{Frame, HostScreen, HostWindow, PlacementEvent};
     use crate::ns_string::utf8_of;
 
     // ColorSync exports the display's UUID (`CGDisplayCreateUUIDFromDisplayID`,
@@ -282,18 +281,32 @@ mod macos {
             .collect()
     }
 
+    /// The display `screen` shows on, by its `CGDirectDisplayID`, as winit
+    /// reads it: `-[NSScreen CGDirectDisplayID]` came with macOS 26, above
+    /// KUI's floor (`tests/macos_floor.rs` refuses it). It builds a
+    /// dictionary, so it is asked once for each reading of the screens.
+    fn display_id(screen: &NSScreen) -> Option<u32> {
+        let number = screen
+            .deviceDescription()
+            .objectForKey(ns_string!("NSScreenNumber"))?;
+        Some(number.downcast_ref::<NSNumber>()?.unsignedIntValue())
+    }
+
     fn screen_facts(screen: &NSScreen, main: u32, main_height: f64) -> HostScreen {
-        let id = screen.CGDirectDisplayID();
+        // A screen with no number has no UUID and no EDID numbers, and is
+        // matched by its name.
+        let id = display_id(screen);
         HostScreen {
-            id,
-            uuid: uuid_of(id),
-            vendor: CGDisplayVendorNumber(id),
-            model: CGDisplayModelNumber(id),
-            serial: CGDisplaySerialNumber(id),
+            id: id.unwrap_or(0),
+            uuid: id.and_then(uuid_of),
+            vendor: id.map_or(0, CGDisplayVendorNumber),
+            model: id.map_or(0, CGDisplayModelNumber),
+            serial: id.map_or(0, CGDisplaySerialNumber),
             name: utf8_of(&screen.localizedName(), str::to_owned).unwrap_or_default(),
             scale: screen.backingScaleFactor(),
+            frame: flipped(screen.frame(), main_height),
             visible: flipped(screen.visibleFrame(), main_height),
-            main: id == main,
+            main: id == Some(main),
         }
     }
 
@@ -339,26 +352,26 @@ mod macos {
         view.window()
     }
 
-    /// `window`'s outer frame (one `-frame`), y down.
-    pub fn outer_frame(window: &winit::window::Window) -> Option<Frame> {
-        Some(flipped(ns_window(window)?.frame(), main_height()))
+    /// `window` now: its frame, its zoom and its screen, in one lookup.
+    /// `-isZoomed` is asked straight: winit's reading swaps the style mask
+    /// of a window that is not titled and resizable, posting resizes of its
+    /// own. `None` off the main thread, or for a window that is not an
+    /// AppKit window.
+    pub fn window_now(window: &winit::window::Window) -> Option<HostWindow> {
+        let window = ns_window(window)?;
+        let height = main_height();
+        Some(HostWindow {
+            frame: flipped(window.frame(), height),
+            zoomed: window.isZoomed(),
+            screen: window
+                .screen()
+                .map(|screen| flipped(screen.frame(), height)),
+        })
     }
 
-    /// The display `window` is on (`-screen`), by its `CGDirectDisplayID`.
-    pub fn display_id(window: &winit::window::Window) -> Option<u32> {
-        Some(ns_window(window)?.screen()?.CGDirectDisplayID())
-    }
-
-    /// Whether `window` is zoomed (`-isZoomed`, asked straight: winit's
-    /// reading swaps the style mask of a window that is not titled and
-    /// resizable, posting resizes of its own).
-    pub fn is_zoomed(window: &winit::window::Window) -> Option<bool> {
-        Some(ns_window(window)?.isZoomed())
-    }
-
-    /// The records the blocks push, in the order AppKit posted them; read
-    /// and written on the main thread only.
-    type Queue = Rc<RefCell<Vec<PlacementRecord>>>;
+    /// The notifications the blocks push, in the order AppKit posted them;
+    /// read and written on the main thread only.
+    type Queue = Rc<RefCell<Vec<PlacementEvent>>>;
 
     /// Watches one window's placement notifications, and the display set's.
     ///
@@ -366,9 +379,9 @@ mod macos {
     /// restorable (`setRestorable: NO`: KUI restores its own windows,
     /// AppKit's state restoration does not). Each notification's block
     /// runs at once, on the posting thread (no queue: AppKit posts these on
-    /// the main thread), so its record is in order with winit's own events
-    /// and holds the frame of that moment. Dropping it, on the main
-    /// thread, stops watching.
+    /// the main thread), so it is in order with winit's own events. One
+    /// posted on another thread is passed over. Dropping the observer, on
+    /// the main thread, stops watching.
     pub struct PlacementObserver {
         queue: Queue,
         observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
@@ -390,7 +403,7 @@ mod macos {
                 NSApplicationDidChangeScreenParametersNotification,
                 NSWindowDidEndLiveResizeNotification, NSWindowDidEnterFullScreenNotification,
                 NSWindowDidExitFullScreenNotification, NSWindowWillEnterFullScreenNotification,
-                NSWindowWillMoveNotification, NSWindowWillStartLiveResizeNotification,
+                NSWindowWillStartLiveResizeNotification,
             };
 
             let ns_window = ns_window(window)?;
@@ -398,9 +411,8 @@ mod macos {
             let queue = Queue::default();
             let center = NSNotificationCenter::defaultCenter();
             // SAFETY: AppKit's notification names are immutable statics.
-            let window_names: [(&NSNotificationName, PlacementEvent); 6] = unsafe {
+            let window_names: [(&NSNotificationName, PlacementEvent); 5] = unsafe {
                 [
-                    (NSWindowWillMoveNotification, PlacementEvent::WillMove),
                     (
                         NSWindowWillStartLiveResizeNotification,
                         PlacementEvent::WillStartLiveResize,
@@ -433,22 +445,21 @@ mod macos {
             let mut observers = Vec::with_capacity(window_names.len() + 1);
             for (name, event, object) in watched {
                 let queue = Rc::clone(&queue);
-                // Weak: the center keeps the block until this observer
-                // drops, and the window must not outlive its winit window.
-                let read = Weak::from_retained(&ns_window);
                 let block = RcBlock::new(move |_: NonNull<NSNotification>| {
-                    let height = main_height();
-                    let frame = read.load().map(|window| flipped(window.frame(), height));
-                    // The queue is borrowed only for a push or a take, never
-                    // across an AppKit call, so this borrow is always free.
-                    if let Ok(mut queue) = queue.try_borrow_mut() {
-                        queue.push(PlacementRecord { event, frame });
+                    if MainThreadMarker::new().is_none() {
+                        return;
+                    }
+                    // Borrowed only for a push or a take, neither of which
+                    // calls AppKit, so it is always free.
+                    match queue.try_borrow_mut() {
+                        Ok(mut queue) => queue.push(event),
+                        Err(_) => tracing::error!(?event, "a placement notification was dropped"),
                     }
                 });
                 // SAFETY: `object` is the window (or none, for the
                 // application's notification); with no queue the block runs
-                // on the posting thread, the main thread for these
-                // notifications, where its `Rc` and the window are used.
+                // on the posting thread, and it touches its `Rc` on the main
+                // thread only, where the observer is also made and dropped.
                 // The center copies the block.
                 observers.push(unsafe {
                     center.addObserverForName_object_queue_usingBlock(
@@ -462,10 +473,10 @@ mod macos {
             Some(Self { queue, observers })
         }
 
-        /// Moves the records made since the last take into `into`, oldest
+        /// Moves the notifications since the last take into `into`, oldest
         /// first. With `into` kept by the caller, no allocation once both
         /// have grown to a burst's size.
-        pub fn take(&self, into: &mut Vec<PlacementRecord>) {
+        pub fn take(&self, into: &mut Vec<PlacementEvent>) {
             into.append(&mut self.queue.borrow_mut());
         }
     }
@@ -483,14 +494,7 @@ mod macos {
 
 #[cfg(test)]
 mod tests {
-    use super::{Frame, PlacementEvent, PlacementRecord, RestoreTracker};
-
-    fn note(tracker: &mut RestoreTracker, event: PlacementEvent, frame: Frame) {
-        tracker.note(&PlacementRecord {
-            event,
-            frame: Some(frame),
-        });
-    }
+    use super::{Frame, PlacementEvent, RestoreTracker};
 
     const SEED: Frame = Frame::new(100.0, 80.0, 900.0, 628.0);
     const ZOOMED: Frame = Frame::new(0.0, 25.0, 1512.0, 920.0);
@@ -518,7 +522,6 @@ mod tests {
         tracker.frame(ZOOMED);
         assert!(!tracker.settle(true));
         let dragged = Frame::new(150.0, 145.0, 1512.0, 920.0);
-        note(&mut tracker, PlacementEvent::WillMove, ZOOMED);
         tracker.frame(dragged);
         assert!(tracker.settle(false));
         assert_eq!(tracker.restore(), dragged);
@@ -529,7 +532,7 @@ mod tests {
     #[test]
     fn a_failed_full_screen_entry_thaws() {
         let mut tracker = RestoreTracker::seeded(SEED);
-        note(&mut tracker, PlacementEvent::WillEnterFullScreen, SEED);
+        tracker.note(PlacementEvent::WillEnterFullScreen);
         tracker.frame(ZOOMED);
         assert!(!tracker.settle(false), "a frame seen while frozen");
         assert!(tracker.frozen() && !tracker.full_screen());
@@ -545,30 +548,31 @@ mod tests {
     #[test]
     fn full_screen_holds_the_restore_frame_until_it_exits() {
         let mut tracker = RestoreTracker::seeded(SEED);
-        note(&mut tracker, PlacementEvent::WillEnterFullScreen, SEED);
+        tracker.note(PlacementEvent::WillEnterFullScreen);
         tracker.frame(ZOOMED);
-        note(&mut tracker, PlacementEvent::DidEnterFullScreen, ZOOMED);
+        tracker.note(PlacementEvent::DidEnterFullScreen);
         assert!(tracker.full_screen());
         assert!(!tracker.settle(false));
-        note(&mut tracker, PlacementEvent::DidExitFullScreen, SEED);
+        tracker.note(PlacementEvent::DidExitFullScreen);
         assert!(!tracker.frozen() && !tracker.full_screen());
         tracker.frame(SEED);
         assert!(!tracker.settle(false), "the same frame");
         assert_eq!(tracker.restore(), SEED);
     }
 
-    /// A live resize's frames count once it ends, with the frame of its
-    /// end.
+    /// A live resize ends with its notification, and with a full-screen
+    /// entry that failed (AppKit resizes the window live for one).
     #[test]
-    fn a_live_resize_is_kept_at_its_end() {
+    fn a_live_resize_ends() {
         let mut tracker = RestoreTracker::seeded(SEED);
-        note(&mut tracker, PlacementEvent::WillStartLiveResize, SEED);
+        tracker.note(PlacementEvent::WillStartLiveResize);
         assert!(tracker.live());
-        let wider = Frame::new(0.0, 80.0, 1000.0, 628.0);
-        note(&mut tracker, PlacementEvent::DidEndLiveResize, wider);
+        tracker.note(PlacementEvent::DidEndLiveResize);
         assert!(!tracker.live());
-        assert!(tracker.settle(false));
-        assert_eq!(tracker.restore(), wider);
+        tracker.note(PlacementEvent::WillEnterFullScreen);
+        tracker.note(PlacementEvent::WillStartLiveResize);
+        tracker.thaw();
+        assert!(!tracker.live(), "still live after the failed entry");
     }
 
     /// The content of a titled window is its outer frame less the title

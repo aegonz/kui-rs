@@ -23,7 +23,7 @@
 //! # Placement
 //!
 //! A window's placement is kept per *display set*, the displays connected
-//! when it was recorded ([`DisplaySetKey`]): at most four sets, the newest
+//! when it was recorded ([`DisplaySetKey`]): at most eight sets, the newest
 //! kept, so a laptop that undocks and docks again puts the window back on
 //! its external display. A placement ([`SavedPlacement`]) holds the
 //! window's outer frame in points, relative to its display's visible frame

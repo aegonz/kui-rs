@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
-use kui_host::window::placement::{Frame, HostScreen, PlacementEvent, PlacementRecord};
+use kui_host::window::placement::{Frame, HostScreen, HostWindow, PlacementEvent};
 use kui_session::{
     DisplaySetKey, Matched, Placements, Rect, SavedPlacement, ScreenFacts, Size, WindowState,
 };
@@ -43,7 +43,8 @@ impl Drop for TempDir {
     }
 }
 
-/// A screen: `id`, its UUID, its visible frame.
+/// A screen: `id`, its UUID, its visible frame, which has a menu bar 25
+/// points tall above it.
 fn screen(id: u32, uuid: &str, visible: Frame, main: bool) -> HostScreen {
     HostScreen {
         id,
@@ -53,6 +54,7 @@ fn screen(id: u32, uuid: &str, visible: Frame, main: bool) -> HostScreen {
         serial: 0,
         name: format!("Display {id}"),
         scale: 2.0,
+        frame: Frame::new(visible.x, visible.y - 25.0, visible.w, visible.h + 25.0),
         visible,
         main,
     }
@@ -69,11 +71,12 @@ struct FakeHost {
     display: Cell<Option<u32>>,
     zoomed: Cell<bool>,
     full_screen: Cell<bool>,
-    records: RefCell<Vec<PlacementRecord>>,
+    events: RefCell<Vec<PlacementEvent>>,
     zooms: Cell<u32>,
     /// What a zoom does to the window, as AppKit's: the frame it takes.
     zoom_to: Cell<Option<Frame>>,
-    entries: Cell<u32>,
+    /// The full-screen toggles that reach AppKit.
+    toggles: Cell<u32>,
 }
 
 impl FakeHost {
@@ -85,19 +88,24 @@ impl FakeHost {
             display: Cell::new(Some(1)),
             zoomed: Cell::new(false),
             full_screen: Cell::new(false),
-            records: RefCell::new(Vec::new()),
+            events: RefCell::new(Vec::new()),
             zooms: Cell::new(0),
             zoom_to: Cell::new(None),
-            entries: Cell::new(0),
+            toggles: Cell::new(0),
         }
     }
 
     fn post(&self, event: PlacementEvent) {
-        self.records.borrow_mut().push(PlacementRecord {
-            event,
-            frame: self.frame.get(),
-        });
+        self.events.borrow_mut().push(event);
     }
+}
+
+/// Two displays, A and B on its right, and a window at `frame` on B.
+fn on_b(frame: Frame) -> FakeHost {
+    let host = FakeHost::on_a(frame);
+    *host.screens.borrow_mut() = vec![screen(1, "A", A, true), screen(2, "B", B, false)];
+    host.display.set(Some(2));
+    host
 }
 
 impl PlacementHost for FakeHost {
@@ -109,16 +117,14 @@ impl PlacementHost for FakeHost {
         Some(INSET)
     }
 
-    fn frame(&self) -> Option<Frame> {
-        self.frame.get()
-    }
-
-    fn display(&self) -> Option<u32> {
-        self.display.get()
-    }
-
-    fn zoomed(&self) -> bool {
-        self.zoomed.get()
+    fn window(&self) -> Option<HostWindow> {
+        let screens = self.screens.borrow();
+        let mut on = screens.iter().filter(|s| Some(s.id) == self.display.get());
+        Some(HostWindow {
+            frame: self.frame.get()?,
+            zoomed: self.zoomed.get(),
+            screen: on.next().map(|screen| screen.frame),
+        })
     }
 
     fn full_screen(&self) -> bool {
@@ -133,12 +139,16 @@ impl PlacementHost for FakeHost {
         }
     }
 
-    fn enter_full_screen(&self) {
-        self.entries.set(self.entries.get() + 1);
+    /// As winit: a request for the state it holds is dropped, else its
+    /// state changes and AppKit is sent a toggle, whatever it then does.
+    fn set_full_screen(&self, on: bool) {
+        if on != self.full_screen.replace(on) {
+            self.toggles.set(self.toggles.get() + 1);
+        }
     }
 
-    fn take(&self, into: &mut Vec<PlacementRecord>) {
-        into.append(&mut self.records.borrow_mut());
+    fn take(&self, into: &mut Vec<PlacementEvent>) {
+        into.append(&mut self.events.borrow_mut());
     }
 }
 
@@ -202,33 +212,23 @@ const fn rect(frame: Frame) -> Rect {
 /// while restoring.
 #[test]
 fn the_marker_at_exit_is_kept_only_for_a_launch_that_died_restoring() {
-    // (armed, restored, opened, clean, died)
+    // (armed, restored, clean)
     let cases = [
+        ((false, false, false), AtExit::Finish, "nothing armed"),
         (
-            (false, false, false, false, true),
+            (true, true, false),
             AtExit::Finish,
-            "nothing armed",
+            "restored, then a death",
         ),
-        ((true, true, true, false, true), AtExit::Finish, "restored"),
         (
-            (true, false, false, false, false),
+            (true, false, false),
             AtExit::Keep,
-            "an open error",
+            "an open error, a death or a detach",
         ),
-        ((true, false, true, false, true), AtExit::Keep, "a death"),
-        ((true, false, true, false, false), AtExit::Keep, "a detach"),
-        (
-            (true, false, true, true, false),
-            AtExit::Finish,
-            "a clean quit",
-        ),
+        ((true, false, true), AtExit::Finish, "a clean quit"),
     ];
-    for ((armed, restored, opened, clean, died), want, case) in cases {
-        assert_eq!(
-            marker_at_exit(armed, restored, opened, clean, died),
-            want,
-            "{case}"
-        );
+    for ((armed, restored, clean), want, case) in cases {
+        assert_eq!(marker_at_exit(armed, restored, clean), want, "{case}");
     }
 }
 
@@ -303,10 +303,7 @@ fn the_opening_size_keeps_inside_the_limits() {
 #[test]
 fn a_move_off_a_vanished_display_keeps_the_old_sets_placement() {
     let dir = TempDir::new("vanished");
-    let on_b = Frame::new(1700.0, 100.0, 900.0, 628.0);
-    let host = FakeHost::on_a(on_b);
-    *host.screens.borrow_mut() = vec![screen(1, "A", A, true), screen(2, "B", B, false)];
-    host.display.set(Some(2));
+    let host = on_b(Frame::new(1700.0, 100.0, 900.0, 628.0));
     let (mut run, _) = open(dir.path());
     let mut part = showing(&mut run, &host);
     moved(
@@ -397,7 +394,7 @@ fn save_full_screen(dir: &Path) {
     host.post(PlacementEvent::DidEnterFullScreen);
     part.frame_changed();
     let _ = run.settle(&host, &mut part);
-    run.at_exit(true, true, false);
+    run.at_exit(true);
     run.flush();
     let state = saved(&run, &host.screens.borrow()).map(|saved| saved.2);
     assert_eq!(state, Some(WindowState::FullScreen));
@@ -420,7 +417,7 @@ fn a_saved_full_screen_finishes_the_marker_once_entered() {
     let mut part = run.after_create(&host, Some(&opening)).expect("saving");
     run.first_frame(&host, Some(&mut part));
     assert_eq!(
-        host.entries.get(),
+        host.toggles.get(),
         1,
         "full screen asked at the first frame"
     );
@@ -441,8 +438,8 @@ fn a_saved_full_screen_finishes_the_marker_once_entered() {
     assert!(!marker.exists(), "not finished once entered");
 }
 
-/// A saved full screen whose entry fails is asked once more after half
-/// a second; after a second failure the window stays a window and the
+/// A saved full screen whose entry fails is asked once more after a
+/// wait; after a second failure the window stays a window and the
 /// marker is finished.
 #[test]
 fn a_failed_full_screen_entry_is_retried_once() {
@@ -457,18 +454,20 @@ fn a_failed_full_screen_entry_is_retried_once() {
     run.first_frame(&host, Some(&mut part));
     // The entry starts and fails: winit reads no full screen.
     host.post(PlacementEvent::WillEnterFullScreen);
+    host.full_screen.set(false);
     let retry = run.settle(&host, &mut part).expect("a retry owed");
-    assert_eq!(host.entries.get(), 1);
+    assert_eq!(host.toggles.get(), 1);
     std::thread::sleep(retry.saturating_duration_since(std::time::Instant::now()));
     let _ = run.settle(&host, &mut part);
-    assert_eq!(host.entries.get(), 2, "asked again once");
+    assert_eq!(host.toggles.get(), 2, "asked again once");
     run.flush();
     assert!(marker.exists(), "finished before the retry's end");
     host.post(PlacementEvent::WillEnterFullScreen);
+    host.full_screen.set(false);
     assert_eq!(run.settle(&host, &mut part), None, "no third try");
     run.flush();
     assert!(!marker.exists(), "kept after the retry failed");
-    assert_eq!(host.entries.get(), 2);
+    assert_eq!(host.toggles.get(), 2);
 }
 
 /// A saved zoom is made once the window is made, before it shows, after
@@ -485,7 +484,7 @@ fn a_saved_zoom_is_made_while_hidden() {
         let mut part = showing(&mut run, &host);
         host.zoomed.set(true);
         moved(&mut run, &host, &mut part, zoomed);
-        run.at_exit(true, true, false);
+        run.at_exit(true);
         run.flush();
         let state = saved(&run, &host.screens.borrow()).map(|saved| saved.2);
         assert_eq!(state, Some(WindowState::Zoomed));
@@ -579,6 +578,381 @@ fn a_live_resize_writes_at_its_end() {
     );
 }
 
+/// A saved full screen that AppKit never acts on (no notification at all):
+/// asked twice, then the marker is finished, and the window is saved as
+/// the ordinary one it is.
+#[test]
+fn a_full_screen_entry_that_never_starts_leaves_a_normal_window() {
+    let dir = TempDir::new("full-screen-ignored");
+    save_full_screen(dir.path());
+    let normal = Frame::new(100.0, 100.0, 900.0, 628.0);
+    let host = FakeHost::on_a(normal);
+    let (mut run, _) = open(dir.path());
+    let opening = run.resolve(&host, None, None).expect("a placement");
+    let mut part = run.after_create(&host, Some(&opening)).expect("saving");
+    run.first_frame(&host, Some(&mut part));
+    while let Some(wake) = run.settle(&host, &mut part) {
+        std::thread::sleep(wake.saturating_duration_since(std::time::Instant::now()));
+    }
+    assert_eq!(host.toggles.get(), 2, "asked once more");
+    // winit may hold full screen for an entry that was ignored.
+    host.full_screen.set(true);
+    moved(&mut run, &host, &mut part, F1);
+    run.flush();
+    assert!(!dir.path().join(kui_session::MARKER).exists());
+    let state = saved(&run, &host.screens.borrow()).map(|saved| saved.2);
+    assert_eq!(state, Some(WindowState::Normal), "saved as full screen");
+}
+
+/// A window in full screen when the run ends opens again behind the same
+/// restore frame, on the same spot of its display: half off the edge stays
+/// half off. In full screen a display's visible frame is that Space's,
+/// taller, and on one with no camera housing it starts at the display's
+/// top.
+#[test]
+fn a_restore_frame_from_full_screen_is_not_moved() {
+    let half_off = Frame::new(1300.0, 125.0, 900.0, 628.0);
+    for in_space in [
+        Frame::new(0.0, 25.0, 1512.0, 980.0),
+        Frame::new(0.0, 0.0, 1512.0, 945.0),
+    ] {
+        let dir = TempDir::new("full-screen-visible");
+        let host = FakeHost::on_a(Frame::new(100.0, 100.0, 900.0, 628.0));
+        let (mut run, _) = open(dir.path());
+        let mut part = showing(&mut run, &host);
+        moved(&mut run, &host, &mut part, half_off);
+
+        host.post(PlacementEvent::WillEnterFullScreen);
+        host.full_screen.set(true);
+        moved(&mut run, &host, &mut part, A);
+        host.screens.borrow_mut()[0].visible = in_space;
+        host.post(PlacementEvent::ScreensChanged);
+        let _ = run.settle(&host, &mut part);
+        host.post(PlacementEvent::DidEnterFullScreen);
+        let _ = run.settle(&host, &mut part);
+        run.before_hide(&host, &mut part);
+        run.at_exit(true);
+        run.flush();
+        drop(run);
+
+        let host = FakeHost::on_a(half_off);
+        let (mut run, _) = open(dir.path());
+        let opening = run.resolve(&host, None, None).expect("a placement");
+        assert!(opening.full_screen);
+        assert_eq!(opening.outer, half_off, "moved, from {in_space:?}");
+    }
+}
+
+/// A display unplugged while the window is in full screen on it: on the
+/// display left, the restore frame is at the place it had on the one that
+/// is gone.
+#[test]
+fn a_restore_frame_follows_the_window_to_another_display() {
+    let dir = TempDir::new("undocked");
+    let host = on_b(Frame::new(1700.0, 100.0, 900.0, 628.0));
+    let (mut run, _) = open(dir.path());
+    let mut part = showing(&mut run, &host);
+    let normal = Frame::new(1720.0, 100.0, 900.0, 628.0);
+    moved(&mut run, &host, &mut part, normal);
+    host.post(PlacementEvent::WillEnterFullScreen);
+    host.full_screen.set(true);
+    moved(&mut run, &host, &mut part, B);
+    host.post(PlacementEvent::DidEnterFullScreen);
+    let _ = run.settle(&host, &mut part);
+
+    *host.screens.borrow_mut() = vec![screen(1, "A", A, true)];
+    host.display.set(Some(1));
+    host.post(PlacementEvent::ScreensChanged);
+    moved(&mut run, &host, &mut part, A);
+    run.flush();
+    let alone = placement(&run, &host.screens.borrow()).expect("the placement on A alone");
+    assert_eq!(alone.state, WindowState::FullScreen);
+    assert_eq!(
+        (alone.restore.x, alone.restore.y),
+        (normal.x - B.x, normal.y - B.y),
+        "not where it was on the display that is gone"
+    );
+}
+
+/// Displays rearranged while the window is in full screen on one of them:
+/// its restore frame, saved against the display as a normal window sees
+/// it, is where it was on it.
+#[test]
+fn a_display_moved_in_full_screen_keeps_the_restore_frame() {
+    let dir = TempDir::new("moved-full-screen");
+    let host = on_b(Frame::new(1700.0, 100.0, 900.0, 628.0));
+    let (mut run, _) = open(dir.path());
+    let mut part = showing(&mut run, &host);
+    let normal = Frame::new(1720.0, 100.0, 900.0, 628.0);
+    moved(&mut run, &host, &mut part, normal);
+    host.post(PlacementEvent::WillEnterFullScreen);
+    host.full_screen.set(true);
+    moved(&mut run, &host, &mut part, B);
+    host.post(PlacementEvent::DidEnterFullScreen);
+    let _ = run.settle(&host, &mut part);
+
+    // B on A's left, with the visible frame of the Space: the whole of it.
+    let left = Frame::new(-1920.0, B.y, B.w, B.h);
+    let mut b = screen(2, "B", left, false);
+    b.visible = b.frame;
+    *host.screens.borrow_mut() = vec![screen(1, "A", A, true), b];
+    host.post(PlacementEvent::ScreensChanged);
+    moved(&mut run, &host, &mut part, left);
+    run.flush();
+    let on = placement(&run, &host.screens.borrow()).expect("the placement");
+    assert_eq!(on.state, WindowState::FullScreen);
+    assert_eq!(
+        (on.restore.x, on.restore.y),
+        (normal.x - B.x, normal.y - B.y),
+        "the restore frame moved on its display"
+    );
+    assert_eq!(
+        (on.display.visible.w, on.display.visible.h),
+        (B.w, B.h),
+        "the visible frame saved is the full-screen Space's"
+    );
+}
+
+/// A zoomed window goes back to the frame AppKit holds, wherever its
+/// display's visible frame has moved since (the Dock at another edge), and
+/// also when the window opened on no screen.
+#[test]
+fn a_zoomed_windows_restore_frame_stands() {
+    let normal = Frame::new(300.0, 125.0, 900.0, 628.0);
+    for on_a_screen in [true, false] {
+        let dir = TempDir::new("zoomed");
+        let host = FakeHost::on_a(normal);
+        if !on_a_screen {
+            host.display.set(None);
+        }
+        let (mut run, _) = open(dir.path());
+        let mut part = showing(&mut run, &host);
+        host.display.set(Some(1));
+        host.zoomed.set(true);
+        moved(&mut run, &host, &mut part, A);
+
+        let beside_the_dock = Frame::new(80.0, 25.0, 1432.0, 957.0);
+        host.screens.borrow_mut()[0].visible = beside_the_dock;
+        host.post(PlacementEvent::ScreensChanged);
+        moved(&mut run, &host, &mut part, beside_the_dock);
+        run.flush();
+        let on = placement(&run, &host.screens.borrow()).expect("the placement");
+        assert_eq!(on.state, WindowState::Zoomed);
+        assert_eq!(
+            (on.restore.x, on.restore.y, on.restore.w),
+            (normal.x - 80.0, normal.y - 25.0, normal.w),
+            "not the frame it goes back to (on a screen: {on_a_screen})"
+        );
+    }
+}
+
+/// A display connected while the window stands still is recorded: a run
+/// that dies before the window next moves opens where it was with the new
+/// set, not where an older run left it.
+#[test]
+fn a_new_display_set_is_recorded_without_a_move() {
+    let dir = TempDir::new("connected");
+    let host = FakeHost::on_a(F1);
+    let (mut run, _) = open(dir.path());
+    let mut part = showing(&mut run, &host);
+    let both = vec![screen(1, "A", A, true), screen(2, "B", B, false)];
+    host.screens.borrow_mut().clone_from(&both);
+    host.post(PlacementEvent::ScreensChanged);
+    let _ = run.settle(&host, &mut part);
+    run.flush();
+    let on = saved(&run, &both).expect("the new set's placement");
+    assert_eq!(on.0, "A");
+}
+
+/// Displays rearranged: AppKit may move the window in one turn and tell of
+/// the change in the next. The frame is never saved against the display's
+/// old place.
+#[test]
+fn a_move_before_the_rearrangement_is_told_keeps_its_place() {
+    let dir = TempDir::new("rearranged");
+    let host = on_b(Frame::new(1700.0, 100.0, 900.0, 628.0));
+    let (mut run, _) = open(dir.path());
+    let mut part = showing(&mut run, &host);
+    let nudged = Frame::new(1720.0, 100.0, 900.0, 628.0);
+    moved(&mut run, &host, &mut part, nudged);
+    // B goes from A's right to its left, and the window with it, 30 points
+    // further from its edge.
+    let left = Frame::new(-1920.0, B.y, B.w, B.h);
+    *host.screens.borrow_mut() = vec![screen(1, "A", A, true), screen(2, "B", left, false)];
+    let with_it = Frame::new(nudged.x - B.x + left.x + 30.0, 100.0, 900.0, 628.0);
+    moved(&mut run, &host, &mut part, with_it);
+    run.flush();
+    let on = saved(&run, &host.screens.borrow()).expect("saved");
+    assert_eq!(
+        (on.0.as_str(), on.1.x),
+        ("B", nudged.x - B.x + 30.0),
+        "not its place on the display as it is now"
+    );
+}
+
+/// A placement the save thread has not taken yet is not lost when the
+/// display set changes: both sets keep their last.
+#[test]
+fn a_change_of_displays_keeps_the_placement_before_it() {
+    let dir = TempDir::new("both-sets");
+    let host = on_b(Frame::new(1700.0, 100.0, 900.0, 628.0));
+    let both = host.screens.borrow().clone();
+    let (mut run, _) = open(dir.path());
+    let mut part = showing(&mut run, &host);
+    // The first frame's save is done: the next pull is this test's.
+    run.flush();
+    moved(
+        &mut run,
+        &host,
+        &mut part,
+        Frame::new(1720.0, 100.0, 900.0, 628.0),
+    );
+    *host.screens.borrow_mut() = vec![screen(1, "A", A, true)];
+    host.display.set(Some(1));
+    moved(&mut run, &host, &mut part, F1);
+    run.flush();
+    let on = saved(&run, &both).expect("the old set's placement");
+    assert_eq!((on.0.as_str(), on.1.x), ("B", 1720.0 - B.x));
+    assert!(saved(&run, &host.screens.borrow()).is_some());
+}
+
+/// The close takes one last capture: a move whose turn has not ended, and
+/// a live resize that has not.
+#[test]
+fn the_close_saves_the_frame_the_window_has() {
+    let dir = TempDir::new("before-hide");
+    let host = FakeHost::on_a(Frame::new(100.0, 100.0, 900.0, 628.0));
+    let (mut run, _) = open(dir.path());
+    let mut part = showing(&mut run, &host);
+    host.frame.set(Some(F1));
+    part.frame_changed();
+    run.before_hide(&host, &mut part);
+    run.flush();
+    let on = saved(&run, &host.screens.borrow()).expect("saved");
+    assert_eq!((on.1.x, on.1.y), (F1.x - A.x, F1.y - A.y));
+
+    host.post(PlacementEvent::WillStartLiveResize);
+    let wider = Frame::new(F1.x, F1.y, 1000.0, 628.0);
+    moved(&mut run, &host, &mut part, wider);
+    run.before_hide(&host, &mut part);
+    run.flush();
+    let on = saved(&run, &host.screens.borrow()).expect("saved");
+    assert_eq!(on.1.w, 1000.0, "the resize was lost");
+}
+
+/// A second instance (another holds the folder's lock) opens at its
+/// default placement, makes no marker and no window part, and writes
+/// nothing.
+#[test]
+fn a_second_instance_restores_and_writes_nothing() {
+    let dir = TempDir::new("second");
+    {
+        let host = FakeHost::on_a(Frame::new(100.0, 100.0, 900.0, 628.0));
+        let (mut run, _) = open(dir.path());
+        let mut part = showing(&mut run, &host);
+        moved(&mut run, &host, &mut part, F1);
+        run.at_exit(true);
+        run.flush();
+    }
+    let other = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.path().join(".kui-persist.lock"))
+        .expect("the folder's lock");
+    other.try_lock().expect("the lock is free");
+    let file = dir.path().join("session.json");
+    let before = fs::read(&file).expect("saved");
+    let host = FakeHost::on_a(F3);
+    let (mut run, _) = open(dir.path());
+    assert!(!run.saves());
+    assert_eq!(run.resolve(&host, None, None), None, "restored a placement");
+    assert!(run.after_create(&host, None).is_none(), "it would capture");
+    run.first_frame(&host, None);
+    run.at_exit(true);
+    run.flush();
+    assert!(!dir.path().join(kui_session::MARKER).exists());
+    assert_eq!(fs::read(&file).expect("saved"), before);
+}
+
+/// A run that ends badly before its first frame keeps its marker, and the
+/// next launch reads that it died restoring.
+#[test]
+fn an_unclean_exit_before_the_first_frame_keeps_the_marker() {
+    let dir = TempDir::new("unclean");
+    let host = FakeHost::on_a(F1);
+    {
+        let (mut run, _) = open(dir.path());
+        assert_eq!(run.resolve(&host, None, None), None);
+        let _part = run.after_create(&host, None).expect("saving");
+        run.at_exit(false);
+        run.flush();
+    }
+    assert!(dir.path().join(kui_session::MARKER).exists(), "removed");
+    let (_run, last) = open(dir.path());
+    assert_eq!(last, LastLaunch::DiedRestoring);
+}
+
+/// A marker that could not be removed at the first frame is removed at the
+/// exit, so the next launch does not read that this one died.
+#[cfg(unix)]
+#[test]
+fn a_marker_that_stayed_is_removed_at_the_exit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("marker-stayed");
+    let marker = dir.path().join(kui_session::MARKER);
+    let allow = |mode| {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).expect("the mode");
+    };
+    let host = FakeHost::on_a(F1);
+    let (mut run, _) = open(dir.path());
+    assert_eq!(run.resolve(&host, None, None), None);
+    let mut part = run.after_create(&host, None).expect("saving");
+    assert!(marker.exists());
+    // Nothing can be removed from the folder.
+    allow(0o500);
+    run.first_frame(&host, Some(&mut part));
+    run.flush();
+    allow(0o700);
+    assert!(marker.exists(), "the folder was still writable");
+    run.at_exit(true);
+    assert!(!marker.exists(), "the marker was given up");
+}
+
+/// Values remembered under another epoch are dropped at launch, not taken
+/// for this one's; this epoch's are kept, one written before the first
+/// capture too.
+#[test]
+fn another_epoch_drops_the_remembered_values() {
+    let dir = TempDir::new("epoch");
+    let host = FakeHost::on_a(F1);
+    let remember = |run: &SessionRun, name: &str| {
+        run.edit(|file| {
+            let remember = &mut file.window_mut("main").remember;
+            remember.insert(name.to_owned(), 0.28.into());
+        });
+    };
+    for (epoch, to, want) in [(1, F3, 1), (1, F1, 2), (2, F3, 1)] {
+        let options = SessionOptions {
+            epoch,
+            ..SessionOptions::default()
+        };
+        let (run, _) = SessionRun::open_in(dir.path(), &options, true);
+        let mut run = run.expect("the session opens");
+        let _ = run.resolve(&host, None, None);
+        let mut part = run.after_create(&host, None).expect("saving");
+        remember(&run, "early");
+        run.first_frame(&host, Some(&mut part));
+        moved(&mut run, &host, &mut part, to);
+        run.flush();
+        let kept = run.read(|file| file.window("main").map(|window| window.remember.len()));
+        assert_eq!(kept, Some(want), "at epoch {epoch}");
+        remember(&run, "late");
+        run.at_exit(true);
+        run.flush();
+    }
+}
+
 /// What a step of a recording left saved: the display's UUID, the frame
 /// and the restore frame in global points, and the state.
 type Saved = (String, Frame, Frame, WindowState);
@@ -605,12 +979,11 @@ impl Recording {
         let screens = self.header["screens"].as_array().expect("screens");
         let one = |s: &Value| {
             let id = display_of(&s["id"]);
-            screen(
-                id,
-                &id.to_string(),
-                frame_of(&s["visible"]),
-                s["main"] == true,
-            )
+            let visible = frame_of(&s["visible"]);
+            HostScreen {
+                frame: frame_of(&s["frame"]),
+                ..screen(id, &id.to_string(), visible, s["main"] == true)
+            }
         };
         screens.iter().map(one).collect()
     }
@@ -634,10 +1007,7 @@ impl Recording {
                     left.push((done, self.saved_now(&run)));
                 }
             } else if let Some(note) = line["note"].as_str() {
-                host.records.borrow_mut().push(PlacementRecord {
-                    event: event_of(note),
-                    frame: Some(frame_of(&line["frame"])),
-                });
+                host.post(event_of(note));
             } else if let Some(event) = line["event"].as_str() {
                 if matches!(event, "Moved" | "Resized" | "ScaleFactorChanged") {
                     part.frame_changed();
@@ -707,7 +1077,6 @@ fn frame_of(frame: &Value) -> Frame {
 
 fn event_of(name: &str) -> PlacementEvent {
     match name {
-        "WillMove" => PlacementEvent::WillMove,
         "WillStartLiveResize" => PlacementEvent::WillStartLiveResize,
         "DidEndLiveResize" => PlacementEvent::DidEndLiveResize,
         "WillEnterFullScreen" => PlacementEvent::WillEnterFullScreen,
@@ -857,7 +1226,7 @@ fn restore_crash_guard_child() {
         }
         other => panic!("no step {other:?}"),
     }
-    run.at_exit(true, true, false);
+    run.at_exit(true);
     run.flush();
 }
 

@@ -325,12 +325,14 @@ fn display_set_placement() {
     );
 }
 
-/// At most four display sets are kept: recording a fifth drops the one
+/// At most eight display sets are kept: recording a ninth drops the one
 /// whose placement is oldest, and a set recorded again is the newest.
 #[test]
-fn four_display_sets_the_newest_kept() {
+fn eight_display_sets_the_newest_kept() {
     let mut placements = Placements::default();
-    let sets: Vec<Vec<ScreenFacts>> = (0..5)
+    let most = u32::try_from(Placements::MAX_SETS).expect("a small number");
+    assert_eq!(most, 8);
+    let sets: Vec<Vec<ScreenFacts>> = (0..=most)
         .map(|n| {
             vec![
                 laptop(),
@@ -339,25 +341,25 @@ fn four_display_sets_the_newest_kept() {
         })
         .collect();
     let frame = rect(1600.0, 100.0, 800.0, 600.0);
-    for set in &sets[..4] {
+    for set in &sets[..Placements::MAX_SETS] {
         placements.record(
             DisplaySetKey::of(set),
             SavedPlacement::capture(&set[1], frame, frame, WindowState::Normal),
         );
     }
-    // The first set again, then a fifth: the second set goes.
-    for set in [&sets[0], &sets[4]] {
+    // The first set again, then one more: the second set goes.
+    let newest = &sets[Placements::MAX_SETS];
+    for set in [&sets[0], newest] {
         placements.record(
             DisplaySetKey::of(set),
             SavedPlacement::capture(&set[1], frame, frame, WindowState::Normal),
         );
     }
-    let kept: Vec<bool> = sets
-        .iter()
-        .map(|set| placements.sets.contains_key(&DisplaySetKey::of(set)))
+    let gone: Vec<usize> = (0..sets.len())
+        .filter(|&n| !placements.sets.contains_key(&DisplaySetKey::of(&sets[n])))
         .collect();
-    assert_eq!(kept, [true, false, true, true, true]);
-    assert_eq!(placements.last, Some(DisplaySetKey::of(&sets[4])));
+    assert_eq!(gone, [1]);
+    assert_eq!(placements.last, Some(DisplaySetKey::of(newest)));
 }
 
 /// A frame that cannot be a window's (huge, or not a number in an edited

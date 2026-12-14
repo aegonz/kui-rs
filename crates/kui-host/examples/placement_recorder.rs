@@ -6,13 +6,12 @@
 //! cargo run -p kui-host --example placement_recorder -- <out.jsonl> [--displays | --manual]
 //! ```
 //!
-//! Each line is one JSON object, in order: a placement notification's
-//! record (with the frame its block read when AppKit posted it, and, when
-//! the screens changed, the screens as they are then), each
-//! winit window event with the frame, zoom and full-screen state read
-//! when it is handled, the end of each main-loop turn that had either,
-//! and each step of the drive. Records are taken at each window event and
-//! at each turn's end, where the runner takes them.
+//! Each line is one JSON object, in order: a placement notification (and,
+//! when the screens changed, the screens as they are then), each winit
+//! window event with the frame, zoom and full-screen state read when it is
+//! handled, the end of each main-loop turn that had either, and each step
+//! of the drive. Notifications are taken at each window event and at each
+//! turn's end, where the runner takes them.
 //!
 //! By default a driver thread works the window as a person would, with
 //! synthesized mouse events (which need the launching app's permission to
@@ -83,8 +82,7 @@ mod recorder {
     use std::time::{Duration, Instant};
 
     use kui_host::window::placement::{
-        self, Frame, PlacementEvent, PlacementObserver, PlacementRecord, display_id, is_zoomed,
-        outer_frame,
+        self, Frame, HostScreen, PlacementEvent, PlacementObserver, window_now,
     };
     use objc2_06::MainThreadMarker;
     use objc2_06::rc::Retained;
@@ -218,7 +216,8 @@ mod recorder {
             started: Instant::now(),
             window: None,
             observer: None,
-            records: Vec::new(),
+            events: Vec::new(),
+            screens: Vec::new(),
             snap: Arc::clone(&snap),
             displays,
             busy: false,
@@ -241,29 +240,18 @@ mod recorder {
         started: Instant,
         window: Option<Window>,
         observer: Option<PlacementObserver>,
-        records: Vec<PlacementRecord>,
+        events: Vec<PlacementEvent>,
+        /// The screens as last read.
+        screens: Vec<HostScreen>,
         snap: Arc<Mutex<Snap>>,
         /// Only the drags between displays and the tile.
         displays: bool,
-        /// This turn had a record or a window event.
+        /// This turn had a notification or a window event.
         busy: bool,
     }
 
     fn frame(frame: Option<Frame>) -> Value {
         frame.map_or(Value::Null, |f| json!([f.x, f.y, f.w, f.h]))
-    }
-
-    /// The displays as AppKit has them now (main thread).
-    fn screens() -> Vec<Value> {
-        placement::connected_screens()
-            .into_iter()
-            .map(|s| {
-                json!({
-                    "id": s.id, "uuid": s.uuid.is_some(), "scale": s.scale,
-                    "visible": frame(Some(s.visible)), "main": s.main,
-                })
-            })
-            .collect()
     }
 
     /// `window`'s AppKit window (main thread).
@@ -372,45 +360,52 @@ mod recorder {
             let Some(window) = &self.window else {
                 return Value::Null;
             };
+            let now = window_now(window);
+            let on = now.and_then(|now| now.screen);
+            let display = self.screens.iter().find(|screen| Some(screen.frame) == on);
             json!({
-                "frame": frame(outer_frame(window)),
-                "zoomed": is_zoomed(window),
+                "frame": frame(now.map(|now| now.frame)),
+                "zoomed": now.map(|now| now.zoomed),
                 "full_screen": window.fullscreen().is_some(),
-                "display": display_id(window),
+                "display": display.map(|screen| screen.id),
             })
         }
 
-        /// The notifications' records since the last take, in order.
+        /// The notifications since the last take, in order.
         fn take(&mut self) {
             if let Some(observer) = &self.observer {
-                observer.take(&mut self.records);
+                observer.take(&mut self.events);
             }
-            let records = std::mem::take(&mut self.records);
-            for record in &records {
+            for event in std::mem::take(&mut self.events) {
                 self.busy = true;
-                if record.event == PlacementEvent::WillStartLiveResize {
+                if event == PlacementEvent::WillStartLiveResize {
                     self.snap.lock().expect("snap").live_resizes += 1;
                 }
-                if record.event == PlacementEvent::ScreensChanged {
-                    self.publish_screens();
-                }
-                self.line(json!({
-                    "kind": "note",
-                    "event": format!("{:?}", record.event),
-                    "frame": frame(record.frame),
-                }));
-                if record.event == PlacementEvent::ScreensChanged {
-                    self.line(json!({"kind": "screens", "screens": screens()}));
+                self.line(json!({"kind": "note", "event": format!("{event:?}")}));
+                if event == PlacementEvent::ScreensChanged {
+                    self.read_screens();
+                    let screens = self.screens_line();
+                    self.line(json!({"kind": "screens", "screens": screens}));
                 }
             }
-            self.records = records;
-            self.records.clear();
         }
 
-        fn publish_screens(&self) {
-            let screens = placement::connected_screens();
+        /// The screens as AppKit has them now, for the lines and the driver.
+        fn read_screens(&mut self) {
+            self.screens = placement::connected_screens();
             self.snap.lock().expect("snap").screens =
-                screens.iter().map(|screen| screen.visible).collect();
+                self.screens.iter().map(|screen| screen.visible).collect();
+        }
+
+        fn screens_line(&self) -> Vec<Value> {
+            let line = |s: &HostScreen| {
+                json!({
+                    "id": s.id, "uuid": s.uuid.is_some(), "scale": s.scale,
+                    "frame": frame(Some(s.frame)), "visible": frame(Some(s.visible)),
+                    "main": s.main,
+                })
+            };
+            self.screens.iter().map(line).collect()
         }
 
         /// The state the driver reads.
@@ -418,7 +413,7 @@ mod recorder {
             let Some(window) = &self.window else {
                 return;
             };
-            let (frame, button) = (outer_frame(window), zoom_button(window));
+            let (now, button) = (window_now(window), zoom_button(window));
             let ns_window = ns_window(window);
             let key = ns_window.as_ref().is_some_and(|w| w.isKeyWindow());
             let full_screen =
@@ -426,7 +421,7 @@ mod recorder {
             let active = MainThreadMarker::new()
                 .is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
             let mut snap = self.snap.lock().expect("snap");
-            snap.frame = frame;
+            snap.frame = now.map(|now| now.frame);
             snap.zoom_button = button;
             snap.key = key;
             snap.active = active;
@@ -460,14 +455,14 @@ mod recorder {
             self.observer = PlacementObserver::for_window(&window);
             self.window = Some(window);
             self.snap.lock().expect("snap").inset = inset;
-            self.publish_screens();
+            self.read_screens();
             self.publish();
-            let state = self.state();
+            let (screens, state) = (self.screens_line(), self.state());
             self.line(json!({
                 "kind": "open", "macos": command("sw_vers", &["-productVersion"]),
                 "double_click": command("defaults", &["read", "-g", "AppleActionOnDoubleClick"]),
                 "post_access": CGPreflightPostEventAccess(),
-                "displays_only": self.displays, "inset": inset, "screens": screens(),
+                "displays_only": self.displays, "inset": inset, "screens": screens,
                 "state": state,
             }));
         }
@@ -525,7 +520,7 @@ mod recorder {
             }
             if let Cue::Look(number, at) = cue {
                 self.publish();
-                self.publish_screens();
+                self.read_screens();
                 let hit = match (&self.window, at) {
                     (Some(window), Some(at)) => hit(window, at),
                     _ => Hit::Unknown,
@@ -539,7 +534,11 @@ mod recorder {
             let mut said = None;
             let line = match &cue {
                 Cue::WaitingKey => {
-                    let held = self.window.as_ref().and_then(outer_frame);
+                    let held = self
+                        .window
+                        .as_ref()
+                        .and_then(window_now)
+                        .map(|now| now.frame);
                     let middle = held.map(|f| (f.x + f.w / 2.0, f.y + f.h / 2.0));
                     let hit = match (&self.window, middle) {
                         (Some(window), Some(at)) => hit(window, at),
@@ -608,7 +607,7 @@ mod recorder {
 
     /// winit's `set_outer_position`, by `(dx, dy)` points from the frame.
     fn move_by(window: &Window, dx: f64, dy: f64) {
-        if let Some(f) = outer_frame(window) {
+        if let Some(f) = window_now(window).map(|now| now.frame) {
             window.set_outer_position(LogicalPosition::new(f.x + dx, f.y + dy));
         }
     }

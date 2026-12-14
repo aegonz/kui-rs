@@ -44,7 +44,8 @@ impl Default for SessionOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LastLaunch {
-    /// It finished, or there was nothing to restore.
+    /// It finished, or there was nothing to restore. Also what a second
+    /// instance of the app reads, which restores nothing itself.
     Restored,
     /// It died while restoring: this launch starts from the defaults, and
     /// the session it left is set aside (`session.json.bad`).
@@ -76,33 +77,19 @@ pub(crate) enum AtExit {
 /// What becomes of the marker at exit, by how the run went: `armed` (a
 /// marker was made, just before the placement was applied), `restored`
 /// (the first frame presented with the placement, and a saved full screen
-/// was entered), `opened` (the window opened), `clean` (every UI thread
-/// returned within its bound) and `died` (a UI thread died).
+/// was entered) and `clean` (the window opened, and its UI thread returned
+/// within its bound and did not die).
 ///
-/// Finished when nothing was armed, once restored, or when the window
-/// opened and its UI thread returned cleanly with no death (a quit before
-/// a covered window's first frame). Kept when the window did not open
-/// after the placement was applied, or its UI thread died, panicked or was
-/// detached before the restore was done.
+/// Kept when the launch went wrong between the two: the window did not
+/// open, or its UI thread died, panicked or was detached. Finished
+/// otherwise, a quit before a covered window's first frame included.
 #[cfg(feature = "session")]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "the exit table's five facts, named at its one caller and in its test's table"
-)]
-pub(crate) const fn marker_at_exit(
-    armed: bool,
-    restored: bool,
-    opened: bool,
-    clean: bool,
-    died: bool,
-) -> AtExit {
-    if !armed || restored {
-        return AtExit::Finish;
+pub(crate) const fn marker_at_exit(armed: bool, restored: bool, clean: bool) -> AtExit {
+    if armed && !restored && !clean {
+        AtExit::Keep
+    } else {
+        AtExit::Finish
     }
-    if !opened || died || !clean {
-        return AtExit::Keep;
-    }
-    AtExit::Finish
 }
 
 #[cfg(all(feature = "session", test))]
@@ -122,7 +109,7 @@ mod run {
     use std::time::{Duration, Instant};
 
     use kui_host::window::placement::{
-        Frame, HostScreen, PlacementEvent, PlacementRecord, RestoreTracker,
+        Frame, HostScreen, HostWindow, PlacementEvent, RestoreTracker,
     };
     use kui_persist::{Access, Durability, Pull, StoreOptions};
     use kui_session::{
@@ -139,20 +126,19 @@ mod run {
         fn screens(&self) -> Vec<HostScreen>;
         /// A decorated window's title-bar height.
         fn inset(&self, resizable: bool) -> Option<f64>;
-        /// The window's outer frame, y down.
-        fn frame(&self) -> Option<Frame>;
-        /// The display the window is on.
-        fn display(&self) -> Option<u32>;
-        /// `-isZoomed`.
-        fn zoomed(&self) -> bool;
-        /// winit's full-screen state.
+        /// The window's frame, zoom and screen now.
+        fn window(&self) -> Option<HostWindow>;
+        /// winit's full-screen state: set from a request on, entered or
+        /// not, and from an entry's start; unset once left or failed.
         fn full_screen(&self) -> bool;
         /// Zoom the window (winit's `set_maximized(true)`).
         fn zoom(&self);
-        /// Enter full screen on the window's display.
-        fn enter_full_screen(&self);
+        /// Ask winit for full screen, or for a window. winit drops a
+        /// request for the state it holds ([`Self::full_screen`]); else it
+        /// takes the state and sends AppKit the one toggle there is.
+        fn set_full_screen(&self, on: bool);
         /// The placement notifications since the last take, in order.
-        fn take(&self, into: &mut Vec<PlacementRecord>);
+        fn take(&self, into: &mut Vec<PlacementEvent>);
     }
 
     /// The session's options: view state that changes often, saved in
@@ -168,15 +154,22 @@ mod run {
     /// A full-screen entry that has not started this long after the
     /// request failed.
     const ENTRY_START: Duration = Duration::from_secs(1);
-    /// A failed full-screen entry is asked once more after this.
-    const ENTRY_RETRY: Duration = Duration::from_millis(500);
+    /// A failed full-screen entry is asked once more after this. Longer
+    /// than the move to another Space as an app launches from a full-screen
+    /// one, in which every entry fails. That it takes a second is winit's
+    /// own finding (0.30.13, its comment in
+    /// `windowDidFailToEnterFullScreen:`), not AppKit's documentation, and
+    /// was not measured here.
+    const ENTRY_RETRY: Duration = Duration::from_millis(1_200);
 
     /// What the main thread hands the save thread, under its own lock: the
     /// newest placement, and the marker to finish. The pull takes it under
     /// the store's lock; the main thread never holds both.
     #[derive(Debug, Default)]
     struct Slot {
-        placement: Option<(DisplaySetKey, SavedPlacement)>,
+        /// Oldest first: the newest is written in place, the ones before
+        /// it are other display sets' last, until the pull records them.
+        placements: Vec<(DisplaySetKey, SavedPlacement)>,
         /// A placement the pull has not recorded.
         changed: bool,
         marker: Option<LaunchMarker>,
@@ -189,23 +182,34 @@ mod run {
     }
 
     /// The pull: on the save thread, under the store's lock, before each
-    /// save. Records the newest placement, and finishes the marker once
-    /// asked (a one-off file removal, after the first frame).
+    /// save. Records the newest placements, and finishes the marker once
+    /// asked: a one-off file removal just after the first frame, outside
+    /// the slot's lock.
     fn pull(slot: Arc<Mutex<Slot>>, role: String, epoch: u32) -> Pull<SessionFile> {
         Box::new(move |file: &mut SessionFile| {
-            let mut slot = lock(&slot);
-            if std::mem::take(&mut slot.changed)
-                && let Some((key, placement)) = &slot.placement
-            {
-                let window = file.window_mut(&role);
-                window.epoch = epoch;
-                window.placements.record(key.clone(), placement.clone());
-            }
-            if slot.finish
-                && let Some(marker) = slot.marker.take()
+            let marker = {
+                let mut slot = lock(&slot);
+                if std::mem::take(&mut slot.changed) {
+                    let window = file.window_mut(&role);
+                    window.epoch = epoch;
+                    for (key, placement) in &slot.placements {
+                        window.placements.record(key.clone(), placement.clone());
+                    }
+                    let older = slot.placements.len().saturating_sub(1);
+                    slot.placements.drain(..older);
+                }
+                if slot.finish {
+                    slot.marker.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(marker) = marker
                 && let Err(error) = marker.finish()
             {
                 tracing::warn!(%error, "the session's launch marker could not be removed");
+                // The next save tries again, or the exit.
+                lock(&slot).marker = Some(marker);
             }
         })
     }
@@ -303,13 +307,23 @@ mod run {
     }
 
     /// A placement as last captured: a capture equal to it writes nothing.
+    /// The frames are global, on a screen whose visible frame is `visible`
+    /// in the reading of the screens numbered `generation`.
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Captured {
-        display: u32,
         generation: u64,
+        visible: Frame,
         frame: Frame,
         restore: Frame,
         state: WindowState,
+    }
+
+    /// The screen the restore frame was settled on, as it was then: its
+    /// whole frame and its visible one.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Home {
+        screen: Frame,
+        visible: Frame,
     }
 
     /// A full-screen entry the launch asked for (a saved full screen).
@@ -325,20 +339,22 @@ mod run {
     #[derive(Debug)]
     pub(crate) struct WindowPlacement {
         tracker: RestoreTracker,
-        /// The observer's records, taken each turn (kept: no allocation
-        /// once grown to a burst's size).
-        records: Vec<PlacementRecord>,
-        /// The display the placement was last keyed on.
-        display: Option<u32>,
-        /// A frame was seen since the last turn's end.
+        /// The notifications taken each turn (kept: no allocation once
+        /// grown to a burst's size).
+        events: Vec<PlacementEvent>,
+        /// The whole frame of the screen the window was last on.
+        screen: Option<Frame>,
+        home: Option<Home>,
+        /// The placement may have changed since the last turn's end.
         dirty: bool,
         /// Captures write from the first frame on (after a saved full
         /// screen, once it is entered).
         capturing: bool,
         last: Option<Captured>,
-        /// The display and screen generation the slot's placement was last
-        /// written for: an equal one is written in place.
-        written: Option<(u32, u64)>,
+        /// The reading of the screens and the visible frame the slot's
+        /// newest placement was written for: the next for both is written
+        /// in place.
+        written: Option<(u64, Frame)>,
         /// A zoom was asked at open.
         zoom_asked: bool,
         /// A full screen is entered at the first frame.
@@ -366,6 +382,7 @@ mod run {
         session: kui_session::Session,
         slot: Arc<Mutex<Slot>>,
         role: String,
+        epoch: u32,
         /// The store saves (not another instance's, read only).
         writes: bool,
         resizable: bool,
@@ -378,8 +395,8 @@ mod run {
         screens: Vec<HostScreen>,
         facts: Vec<ScreenFacts>,
         key: DisplaySetKey,
-        /// Counts the screen reads: a placement keyed on an older read is
-        /// written whole.
+        /// Counts the readings of the screens that differed: a placement
+        /// keyed on an older one is written whole.
         generation: u64,
         /// The display set changed: read the screens before the next key.
         stale: bool,
@@ -400,8 +417,8 @@ mod run {
     }
 
     impl SessionRun {
-        /// Step 1, in `run_scoped` before the app's scope: one synchronous
-        /// read of `<data>/kui/session.json`, no retry. `None`, with
+        /// In `run_scoped` before the app's scope: one synchronous read of
+        /// `<data>/kui/session.json`, no retry. `None`, with
         /// [`LastLaunch::Off`], when the session does not run or cannot be
         /// read (logged; the window opens at its default placement).
         pub(crate) fn launch(
@@ -446,6 +463,7 @@ mod run {
                         session,
                         slot,
                         role: options.role.clone(),
+                        epoch: options.epoch,
                         writes,
                         resizable,
                         read: started.elapsed(),
@@ -485,17 +503,32 @@ mod run {
             self.session.store.read(read)
         }
 
+        /// Changes the session as the store holds it.
+        #[cfg(test)]
+        pub(crate) fn edit(&self, edit: impl FnOnce(&mut SessionFile)) {
+            self.session.store.update(edit);
+        }
+
         fn refresh_screens(&mut self, host: &dyn PlacementHost) {
-            self.screens = host.screens();
+            self.stale = false;
+            let screens = host.screens();
+            if screens == self.screens {
+                return;
+            }
+            self.screens = screens;
             self.facts = self.screens.iter().map(facts).collect();
             self.key = DisplaySetKey::of(&self.facts);
             self.generation += 1;
-            self.stale = false;
         }
 
-        /// Steps 2 to 4, in `resumed` before the window is made: make the
-        /// launch's marker, read the screens and the inset, and resolve
-        /// the saved placement. `None` opens the window at its default
+        /// Whether this run's session saves (not another instance's).
+        pub(crate) const fn saves(&self) -> bool {
+            self.writes
+        }
+
+        /// In `resumed` before the window is made: make the launch's
+        /// marker, read the screens and the inset, and resolve the saved
+        /// placement. `None` opens the window at its default
         /// placement: nothing saved for the role, a launch after one that
         /// died restoring, or another instance's session (read only).
         pub(crate) fn resolve(
@@ -513,6 +546,7 @@ mod run {
             if let Some(marker) = self.session.marker.take() {
                 lock(&self.slot).marker = Some(marker);
             }
+            self.drop_another_epoch();
             self.refresh_screens(host);
             self.inset = host.inset(self.resizable).unwrap_or(0.0);
             let min_outer = min.map_or(
@@ -539,10 +573,26 @@ mod run {
             ))
         }
 
-        /// Steps 5 and 6, once the window is made (hidden): read the frame
-        /// AppKit gave, seed the restore frame with it, and zoom a window
-        /// saved zoomed (the observer sees the zoom). `None` for a session
-        /// that does not save.
+        /// Values the app remembered under another epoch have another
+        /// meaning: dropped, before this run's are written. The placement
+        /// stays.
+        fn drop_another_epoch(&self) {
+            let another = self.session.store.read(|file| {
+                (file.window(&self.role)).is_some_and(|window| window.epoch != self.epoch)
+            });
+            if another {
+                self.session.store.update(|file| {
+                    let window = file.window_mut(&self.role);
+                    window.remember.clear();
+                    window.epoch = self.epoch;
+                });
+            }
+        }
+
+        /// Once the window is made (hidden): read the frame AppKit gave,
+        /// seed the restore frame with it, and zoom a window saved zoomed
+        /// (the observer sees the zoom). `None` for a session that does not
+        /// save.
         pub(crate) fn after_create(
             &mut self,
             host: &dyn PlacementHost,
@@ -551,8 +601,7 @@ mod run {
             if !self.writes {
                 return None;
             }
-            let frame = host.frame()?;
-            let display = host.display();
+            let HostWindow { frame, screen, .. } = host.window()?;
             if let Some(opening) = opening {
                 let off = (frame.x - opening.outer.x).abs() + (frame.y - opening.outer.y).abs();
                 if off > 0.5 || (self.resizable && frame != opening.outer) {
@@ -565,10 +614,19 @@ mod run {
             }
             let zoom_asked = opening.is_some_and(|opening| opening.zoom);
             let full_screen_asked = opening.is_some_and(|opening| opening.full_screen);
+            let home = screen.and_then(|on| {
+                let index = self.index_of(on)?;
+                let visible = self.screens[index].visible;
+                Some(Home {
+                    screen: on,
+                    visible,
+                })
+            });
             let mut part = WindowPlacement {
                 tracker: RestoreTracker::seeded(frame),
-                records: Vec::new(),
-                display,
+                events: Vec::new(),
+                screen,
+                home,
                 dirty: false,
                 capturing: false,
                 last: None,
@@ -580,7 +638,7 @@ mod run {
             if zoom_asked {
                 host.zoom();
             }
-            // The zoom's records, so the seed stands.
+            // The zoom's notifications, so the seed stands.
             self.take(host, &mut part);
             self.applied = self
                 .applying
@@ -589,19 +647,18 @@ mod run {
             Some(part)
         }
 
-        /// Step 8, once the window shows: a zoom asked at open that
-        /// AppKit did not keep is made now (logged: it resizes around the
-        /// first frame).
+        /// Once the window shows: a zoom asked at open that AppKit did not
+        /// keep is made now (logged: it resizes around the first frame).
         pub(crate) fn shown(&self, host: &dyn PlacementHost, part: &WindowPlacement) {
-            if part.zoom_asked && !host.zoomed() {
+            if part.zoom_asked && !host.window().is_some_and(|window| window.zoomed) {
                 tracing::warn!("the window's restored zoom was made again after it showed");
                 host.zoom();
             }
         }
 
-        /// Steps 10 and 11, at the window's first present: enter a saved
-        /// full screen (the marker then finishes once it is entered), or
-        /// finish the marker now; captures start with it.
+        /// At the window's first present: enter a saved full screen (the
+        /// marker then finishes once it is entered), or finish the marker
+        /// now; captures start with it.
         pub(crate) fn first_frame(
             &mut self,
             host: &dyn PlacementHost,
@@ -618,7 +675,8 @@ mod run {
             );
             match part {
                 Some(part) if part.full_screen_asked => {
-                    host.enter_full_screen();
+                    // Nothing, when the person was faster.
+                    host.set_full_screen(true);
                     part.entering = Some(Entering::Asked {
                         at: Instant::now(),
                         retried: false,
@@ -636,34 +694,43 @@ mod run {
             self.finish_marker();
         }
 
-        /// The pull removes the marker at its next save.
+        /// The pull removes the marker, in a save asked for now: before a
+        /// kill could blame this launch, and before a person's first drag
+        /// could wait behind the removal.
         fn finish_marker(&self) {
             if !self.armed {
                 return;
             }
             lock(&self.slot).finish = true;
             self.session.store.touch();
+            crate::persist::save_soon();
         }
 
-        /// The observer's records since the last turn, into the tracker.
+        /// The observer's notifications since the last turn, into the
+        /// tracker. Each but the start of something may leave the window or
+        /// its screen as it was not: the frame is read again.
         fn take(&mut self, host: &dyn PlacementHost, part: &mut WindowPlacement) {
-            host.take(&mut part.records);
-            for record in &part.records {
-                part.tracker.note(record);
-                match record.event {
-                    PlacementEvent::ScreensChanged => self.stale = true,
+            host.take(&mut part.events);
+            for &event in &part.events {
+                part.tracker.note(event);
+                match event {
+                    PlacementEvent::ScreensChanged => {
+                        self.stale = true;
+                        part.dirty = true;
+                    }
                     PlacementEvent::DidEndLiveResize
                     | PlacementEvent::DidEnterFullScreen
                     | PlacementEvent::DidExitFullScreen => part.dirty = true,
-                    _ => {}
+                    PlacementEvent::WillStartLiveResize | PlacementEvent::WillEnterFullScreen => {}
                 }
             }
-            part.records.clear();
+            part.events.clear();
         }
 
-        /// The end of a main-loop turn: take the observer's records, follow
-        /// a full-screen entry the launch asked for, and capture when a
-        /// frame was seen. When to wake for a retry, if one is owed.
+        /// The end of a main-loop turn: take the observer's notifications,
+        /// follow a full-screen entry the launch asked for, and capture
+        /// when the placement may have changed. When to wake for a retry,
+        /// if one is owed.
         pub(crate) fn settle(
             &mut self,
             host: &dyn PlacementHost,
@@ -694,16 +761,16 @@ mod run {
             host: &dyn PlacementHost,
             part: &mut WindowPlacement,
         ) -> Option<Instant> {
+            let entering = part.entering?;
             let now = Instant::now();
-            match part.entering? {
+            match entering {
                 _ if part.tracker.full_screen() => {
                     self.restored(part);
                     None
                 }
+                // On its way, by this launch or by the person.
+                _ if part.tracker.frozen() => None,
                 Entering::Asked { at, retried } => {
-                    if part.tracker.frozen() {
-                        return None;
-                    }
                     if now < at + ENTRY_START {
                         return Some(at + ENTRY_START);
                     }
@@ -714,7 +781,11 @@ mod run {
                     }
                 }
                 Entering::Retry { at } if now >= at => {
-                    host.enter_full_screen();
+                    // winit holds full screen from the first request on,
+                    // also when AppKit never acted on it: then only the
+                    // other state reaches AppKit, as the same toggle, and
+                    // winit follows the entry by AppKit's notifications.
+                    host.set_full_screen(!host.full_screen());
                     part.entering = Some(Entering::Asked {
                         at: now,
                         retried: true,
@@ -739,50 +810,84 @@ mod run {
             }
         }
 
-        /// One capture (§3): the frame and the zoom read once, the restore
-        /// frame settled, the screens read again when the display or the
-        /// set changed, and the placement written to the slot when it
-        /// differs from the last.
+        /// The screen whose whole frame is `on`, in the last reading.
+        fn index_of(&self, on: Frame) -> Option<usize> {
+            self.screens.iter().position(|screen| screen.frame == on)
+        }
+
+        /// One capture: the window read once, the restore frame settled,
+        /// the screens read again when the window's or the set changed, and
+        /// the placement written to the slot when it differs from the last.
+        ///
+        /// Both frames are saved against the visible frame of the window's
+        /// screen. In full screen that is the one the screen had when the
+        /// window was last normal, not the full-screen Space's (a screen
+        /// of the same size is taken for the same one, moved). A restore
+        /// frame from another screen, as after a display was unplugged in
+        /// full screen, goes to the same place on this one.
         fn capture(&mut self, host: &dyn PlacementHost, part: &mut WindowPlacement) {
-            let Some(frame) = host.frame() else {
+            let Some(window) = host.window() else {
                 return;
             };
+            let frame = window.frame;
             part.tracker.frame(frame);
-            let zoomed = self.resizable && host.zoomed();
+            let zoomed = self.resizable && window.zoomed;
             part.tracker.settle(zoomed);
+            let Some(on) = window.screen else {
+                return;
+            };
+            // A window AppKit moved before it told of the change is on a
+            // screen of another frame, too: the old reading is not used.
+            if part.screen != Some(on) || self.stale {
+                self.refresh_screens(host);
+                part.screen = Some(on);
+            }
+            let Some(index) = self.index_of(on) else {
+                return;
+            };
+            let held = part.tracker.frozen();
+            let visible = match part.r#home {
+                Some(home) if held && (home.screen.w, home.screen.h) == (on.w, on.h) => Frame {
+                    x: home.visible.x - home.screen.x + on.x,
+                    y: home.visible.y - home.screen.y + on.y,
+                    ..home.visible
+                },
+                _ => self.screens[index].visible,
+            };
+            if !held && !zoomed {
+                part.r#home = Some(Home {
+                    screen: on,
+                    visible,
+                });
+            }
             if !part.capturing || !self.writes {
                 return;
             }
-            let display = host.display();
-            if display != part.display || self.stale {
-                self.refresh_screens(host);
-                part.display = display;
-            }
-            let Some(display) = display else {
-                return;
-            };
-            let Some(index) = self.screens.iter().position(|screen| screen.id == display) else {
-                return;
-            };
-            // winit's state, set as a transition starts: the full-screen
-            // frames come before AppKit's `DidEnterFullScreen`, and a run
-            // that dies between them must not leave a normal window the
-            // size of the screen.
-            let state = if host.full_screen() {
+            // Full screen from its start to its end: the full-screen frames
+            // come before AppKit's `DidEnterFullScreen`, and a run that dies
+            // between them must not leave a normal window the size of the
+            // screen.
+            let state = if held && host.full_screen() {
                 WindowState::FullScreen
             } else if zoomed {
                 WindowState::Zoomed
             } else {
                 WindowState::Normal
             };
-            let restore = if self.resizable {
-                part.tracker.restore()
-            } else {
-                frame
+            let restore = part.tracker.restore();
+            let restore = match part.r#home {
+                // It opens normal, at its frame.
+                _ if !self.resizable => frame,
+                Some(home) if home.screen != on => Frame {
+                    x: restore.x - home.visible.x + visible.x,
+                    y: restore.y - home.visible.y + visible.y,
+                    ..restore
+                },
+                _ => restore,
             };
             let captured = Captured {
-                display,
                 generation: self.generation,
+                visible,
                 frame,
                 restore,
                 state,
@@ -791,26 +896,23 @@ mod run {
                 return;
             }
             part.last = Some(captured);
-            let visible = self.screens[index].visible;
+            let written = Some((self.generation, visible));
             {
                 let mut slot = lock(&self.slot);
-                match &mut slot.placement {
-                    Some((_, placement)) if part.written == Some((display, self.generation)) => {
+                match slot.placements.last_mut() {
+                    Some((_, placement)) if part.written == written => {
                         placement.frame = relative(frame, visible);
                         placement.restore = relative(restore, visible);
                         placement.state = state;
                     }
                     _ => {
-                        slot.placement = Some((
-                            self.key.clone(),
-                            SavedPlacement::capture(
-                                &self.facts[index],
-                                rect(frame),
-                                rect(restore),
-                                state,
-                            ),
-                        ));
-                        part.written = Some((display, self.generation));
+                        let mut on = self.facts[index].clone();
+                        on.visible = rect(visible);
+                        let placement =
+                            SavedPlacement::capture(&on, rect(frame), rect(restore), state);
+                        slot.placements.retain(|(key, _)| *key != self.key);
+                        slot.placements.push((self.key.clone(), placement));
+                        part.written = written;
                     }
                 }
                 slot.changed = true;
@@ -818,25 +920,26 @@ mod run {
             self.session.store.touch();
         }
 
-        /// Before the window hides at the close's start: one capture, with
-        /// the zoom read, so the frame it closed at is kept.
+        /// The close's start, before the window hides: the last capture,
+        /// also in the middle of a live resize (the window closes at the
+        /// frame it has).
         pub(crate) fn before_hide(&mut self, host: &dyn PlacementHost, part: &mut WindowPlacement) {
             self.take(host, part);
-            if !part.tracker.live() {
-                part.dirty = false;
-                self.capture(host, part);
-            }
+            part.dirty = false;
+            self.capture(host, part);
         }
 
         /// At exit, before the run's last steps: the marker is removed
         /// here, on the main thread (the run is ending), or kept
         /// ([`super::marker_at_exit`]). The run's flush then saves the
         /// placement.
-        pub(crate) fn at_exit(&self, opened: bool, clean: bool, died: bool) {
-            let mut slot = lock(&self.slot);
-            let restored = slot.finish;
-            if super::marker_at_exit(self.armed, restored, opened, clean, died) == AtExit::Finish
-                && let Some(marker) = slot.marker.take()
+        pub(crate) fn at_exit(&self, clean: bool) {
+            let (restored, marker) = {
+                let mut slot = lock(&self.slot);
+                (slot.finish, slot.marker.take())
+            };
+            if super::marker_at_exit(self.armed, restored, clean) == AtExit::Finish
+                && let Some(marker) = marker
                 && let Err(error) = marker.finish()
             {
                 tracing::warn!(%error, "the session's launch marker could not be removed");
@@ -860,7 +963,7 @@ mod appkit {
     use std::time::Instant;
 
     use kui_host::window::placement::{
-        self, Frame, HostScreen, PlacementObserver, PlacementRecord,
+        self, HostScreen, HostWindow, PlacementEvent, PlacementObserver,
     };
     use winit::dpi::{LogicalPosition, LogicalSize};
     use winit::window::{Fullscreen, Window, WindowAttributes};
@@ -883,16 +986,8 @@ mod appkit {
             placement::title_bar_inset(resizable)
         }
 
-        fn frame(&self) -> Option<Frame> {
-            placement::outer_frame(self.window?)
-        }
-
-        fn display(&self) -> Option<u32> {
-            placement::display_id(self.window?)
-        }
-
-        fn zoomed(&self) -> bool {
-            self.window.and_then(placement::is_zoomed).unwrap_or(false)
+        fn window(&self) -> Option<HostWindow> {
+            placement::window_now(self.window?)
         }
 
         fn full_screen(&self) -> bool {
@@ -906,13 +1001,13 @@ mod appkit {
             }
         }
 
-        fn enter_full_screen(&self) {
+        fn set_full_screen(&self, on: bool) {
             if let Some(window) = self.window {
-                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
             }
         }
 
-        fn take(&self, into: &mut Vec<PlacementRecord>) {
+        fn take(&self, into: &mut Vec<PlacementEvent>) {
             if let Some(observer) = self.observer {
                 observer.take(into);
             }
@@ -952,7 +1047,7 @@ mod appkit {
     }
 
     impl RunSession {
-        /// Step 1 ([`SessionRun::launch`]).
+        /// [`SessionRun::launch`].
         pub(crate) fn launch(
             options: Option<&SessionOptions>,
             data_dir: Option<&Path>,
@@ -962,8 +1057,8 @@ mod appkit {
             (run.map(Self), last)
         }
 
-        /// Steps 2 to 4: `attributes` at the saved placement, and what the
-        /// window opens with.
+        /// `attributes` at the saved placement, and what the window opens
+        /// with.
         pub(crate) fn opening(
             &mut self,
             attributes: WindowAttributes,
@@ -986,13 +1081,16 @@ mod appkit {
             (attributes, Some(opening))
         }
 
-        /// Steps 5 and 6, the window made and hidden: the observer, then the
-        /// seed and a saved zoom.
+        /// The window made and hidden: the observer, then the seed and a
+        /// saved zoom. `None` for a session that does not save.
         pub(crate) fn made(
             &mut self,
             window: &Window,
             opening: Option<&Opening>,
         ) -> Option<OpenPlacement> {
+            if !self.0.saves() {
+                return None;
+            }
             let observer = PlacementObserver::for_window(window);
             let host = AppKitPlacement {
                 window: Some(window),
@@ -1002,13 +1100,13 @@ mod appkit {
             Some(OpenPlacement { part, observer })
         }
 
-        /// Step 8, the window shown.
+        /// The window shown.
         pub(crate) fn shown(&self, window: &Window, open: &mut OpenPlacement) {
             let (host, part) = open.host(window);
             self.0.shown(&host, part);
         }
 
-        /// Steps 10 and 11, at `Notice::FirstFrame`.
+        /// At `Notice::FirstFrame`.
         pub(crate) fn first_frame(&mut self, window: &Window, open: Option<&mut OpenPlacement>) {
             match open {
                 Some(open) => {
@@ -1042,8 +1140,8 @@ mod appkit {
         }
 
         /// At exit, before the run's last steps.
-        pub(crate) fn at_exit(&self, opened: bool, clean: bool, died: bool) {
-            self.0.at_exit(opened, clean, died);
+        pub(crate) fn at_exit(&self, clean: bool) {
+            self.0.at_exit(clean);
         }
     }
 }
@@ -1122,7 +1220,7 @@ mod standin {
             match *self {}
         }
 
-        pub(crate) fn at_exit(&self, _: bool, _: bool, _: bool) {
+        pub(crate) fn at_exit(&self, _: bool) {
             match *self {}
         }
     }

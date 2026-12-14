@@ -660,7 +660,7 @@ where
     crate::persist::install_thread_hook();
     // The window's session: one synchronous read, no retry, before the
     // scope, which is told how the last launch's restore ended (design
-    // 1.12 §3.7, step 1).
+    // 1.12 §3.7).
     let (session, last_launch) = RunSession::launch(
         options.session.as_ref(),
         handle.identity().data_dir(),
@@ -699,7 +699,6 @@ where
         signals,
         open: None,
         session,
-        opened: false,
         result: Ok(()),
     };
     // The app event route's Apple Events (a link with one of the app's
@@ -851,8 +850,6 @@ struct App {
     /// scope, applied as the window opens, finished at its first frame;
     /// `None` when the run has none.
     session: Option<RunSession>,
-    /// The window opened (the session's marker at exit).
-    opened: bool,
     result: Result<(), RunError>,
 }
 
@@ -1621,8 +1618,7 @@ impl App {
     ) -> Result<Open, OpenError> {
         let options = &self.options;
         // The session's placement, resolved against the screens connected
-        // now; the attributes as they are without one (design 1.12 §3.7,
-        // steps 2 to 4).
+        // now; the attributes as they are without one (design 1.12 §3.7).
         let (attributes, opening) = match session.as_deref_mut() {
             Some(session) => {
                 session.opening(self.attributes.clone(), options.min_size, options.max_size)
@@ -1635,7 +1631,7 @@ impl App {
                 .map_err(|error| OpenError::Window(Box::new(error)))?,
         );
         // Hidden still: the frame AppKit gave seeds the restore frame, and a
-        // saved zoom is made now (steps 5 and 6).
+        // saved zoom is made now.
         let mut placement = session
             .as_deref_mut()
             .and_then(|session| session.made(&window, opening.as_ref()));
@@ -1773,7 +1769,7 @@ impl App {
             None => window_loop,
         };
         // The session's restore is on screen at the first present: one
-        // proxy send, once (step 9). No session, no hook.
+        // proxy send, once. No session, no hook.
         let window_loop = match &session {
             Some(_) => {
                 let first = self.proxy.clone();
@@ -2220,10 +2216,7 @@ impl ApplicationHandler<Notice> for App {
         let opened = self.open(event_loop, make, session.as_mut());
         self.session = session;
         match opened {
-            Ok(open) => {
-                self.open = Some(open);
-                self.opened = true;
-            }
+            Ok(open) => self.open = Some(open),
             Err(error) => {
                 self.result = Err(RunError::Open(error));
                 self.ending.not_opened();
@@ -2344,7 +2337,7 @@ impl ApplicationHandler<Notice> for App {
                     open.follow_system_preferences();
                 }
             }
-            // Ignored once the close has begun (step 9).
+            // Ignored once the close has begun.
             Notice::FirstFrame => {
                 if let (Some(session), Some(open)) = (&mut self.session, &mut self.open)
                     && open.closing.is_none()
@@ -2396,11 +2389,8 @@ impl ApplicationHandler<Notice> for App {
         // The session's marker: removed, or kept when the launch died
         // while restoring; the run's flush below saves the placement.
         if let Some(session) = &self.session {
-            session.at_exit(
-                self.opened,
-                self.ending.clean,
-                self.ending.reason == Some(ExitReason::Died),
-            );
+            let died = self.ending.reason == Some(ExitReason::Died);
+            session.at_exit(self.ending.clean && !died);
         }
         let left = drain_budget(self.exit_by, Instant::now());
         end_run(&self.host, self.exit.take(), self.ending, left, terminating);
