@@ -3,11 +3,12 @@
 //! orders test 57 replays). macOS only; opens one empty window.
 //!
 //! ```text
-//! cargo run -p kui-host --example placement_recorder -- <out.jsonl> [--manual]
+//! cargo run -p kui-host --example placement_recorder -- <out.jsonl> [--displays | --manual]
 //! ```
 //!
 //! Each line is one JSON object, in order: a placement notification's
-//! record (with the frame its block read when AppKit posted it), each
+//! record (with the frame its block read when AppKit posted it, and, when
+//! the screens changed, the screens as they are then), each
 //! winit window event with the frame, zoom and full-screen state read
 //! when it is handled, the end of each main-loop turn that had either,
 //! and each step of the drive. Records are taken at each window event and
@@ -18,10 +19,18 @@
 //! post events, checked first and logged): a zoom by the zoom button
 //! (Option-click) and by a double click on the title bar, a full-screen
 //! round trip by the button and by winit, a drag, a live resize from the
-//! left edge, a drag of a zoomed window, a tile by a drag to the screen's
-//! edge, a move to another display, and a programmatic move. The pointer
-//! moves on its own meanwhile: do not touch the mouse or trackpad. It
-//! takes about a minute and closes the window at the end.
+//! left edge, a drag of a zoomed window, a drag to another display and
+//! back, a tile by a drag to the screen's edge and a drag out of it, and a
+//! programmatic move. The pointer moves on its own meanwhile: do not touch
+//! the mouse or trackpad. It takes about a minute and closes the window at
+//! the end. With `--displays` it does only the drags to the other display
+//! and back, with a full-screen round trip there, and the tile, in about
+//! half a minute.
+//!
+//! A drag jumps over the points that are on no display (displays that
+//! touch at a corner). macOS may not take a posted drag as one to tile by:
+//! when the window keeps its size, the step is tried once more with the
+//! Option key on the drag, then logged as `tile-did-not-tile`.
 //!
 //! Posted events land on whatever window is under the pointer, so none is
 //! posted unless the window is this one's. First the window is ordered in
@@ -40,12 +49,12 @@
 //! would hit this window (`+[NSWindow windowNumberAtPoint:
 //! belowWindowWithWindowNumber:]`: the window list alone does not say, as
 //! the Dock's clear window covers the whole screen). A move to another
-//! display also checks that its target is in that display's visible frame,
-//! and that the window ended there. Any check that fails stops the drive:
-//! an `abort-step` line with the step and the reason (the window that
-//! would be hit, its owner and layer), the pointer back where it was, and
-//! the window closed. So does a file named `<out.jsonl>.stop`, or 180 s
-//! gone, before the next press.
+//! display and the one back also check that the target is in that
+//! display's visible frame, and that the window ended there. Any check
+//! that fails stops the drive: an `abort-step` line with the step and the
+//! reason (the window that would be hit, its owner and layer), the pointer
+//! back where it was, and the window closed. So does a file named
+//! `<out.jsonl>.stop`, or 180 s gone, before the next press.
 //!
 //! With `--manual` nothing is driven: a person does the actions, and keys
 //! in the window help: `z` zooms or unzooms (winit's `set_maximized`),
@@ -68,7 +77,7 @@ mod recorder {
     use std::fs::File;
     use std::io::{BufWriter, Write};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::sleep;
     use std::time::{Duration, Instant};
@@ -163,6 +172,10 @@ mod recorder {
     /// The left button is down by a posted press.
     static DOWN: AtomicBool = AtomicBool::new(false);
 
+    /// The presses posted so far: the number of the press that an event of
+    /// the left button belongs to.
+    static PRESSES: AtomicI64 = AtomicI64::new(0);
+
     /// A panic that ends the process during a press lets the button go
     /// first.
     fn release_on_panic() {
@@ -192,7 +205,9 @@ mod recorder {
         let path = args
             .next()
             .unwrap_or_else(|| "placement-events.jsonl".to_owned());
-        let manual = args.any(|arg| arg == "--manual");
+        let mode = args.next().unwrap_or_default();
+        let (manual, displays) = (mode == "--manual", mode == "--displays");
+        assert!(manual || displays || mode.is_empty(), "unknown: {mode}");
         let out = BufWriter::new(File::create(&path).expect("create the output file"));
         let event_loop = EventLoop::<Cue>::with_user_event()
             .build()
@@ -205,6 +220,7 @@ mod recorder {
             observer: None,
             records: Vec::new(),
             snap: Arc::clone(&snap),
+            displays,
             busy: false,
         };
         if !manual {
@@ -212,7 +228,7 @@ mod recorder {
             let stop_file = PathBuf::from(format!("{path}.stop"));
             std::thread::Builder::new()
                 .name("placement-driver".to_owned())
-                .spawn(move || drive(&proxy, &snap, &stop_file))
+                .spawn(move || drive(&proxy, &snap, &stop_file, displays))
                 .expect("the driver thread");
         }
         event_loop.run_app(&mut app).expect("run");
@@ -227,12 +243,27 @@ mod recorder {
         observer: Option<PlacementObserver>,
         records: Vec<PlacementRecord>,
         snap: Arc<Mutex<Snap>>,
+        /// Only the drags between displays and the tile.
+        displays: bool,
         /// This turn had a record or a window event.
         busy: bool,
     }
 
     fn frame(frame: Option<Frame>) -> Value {
         frame.map_or(Value::Null, |f| json!([f.x, f.y, f.w, f.h]))
+    }
+
+    /// The displays as AppKit has them now (main thread).
+    fn screens() -> Vec<Value> {
+        placement::connected_screens()
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "id": s.id, "uuid": s.uuid.is_some(), "scale": s.scale,
+                    "visible": frame(Some(s.visible)), "main": s.main,
+                })
+            })
+            .collect()
     }
 
     /// `window`'s AppKit window (main thread).
@@ -368,6 +399,9 @@ mod recorder {
                     "event": format!("{:?}", record.event),
                     "frame": frame(record.frame),
                 }));
+                if record.event == PlacementEvent::ScreensChanged {
+                    self.line(json!({"kind": "screens", "screens": screens()}));
+                }
             }
             self.records = records;
             self.records.clear();
@@ -413,20 +447,15 @@ mod recorder {
             if self.window.is_some() {
                 return;
             }
-            let screens: Vec<Value> = placement::connected_screens()
-                .into_iter()
-                .map(|s| {
-                    json!({
-                        "id": s.id, "uuid": s.uuid.is_some(), "scale": s.scale,
-                        "visible": frame(Some(s.visible)), "main": s.main,
-                    })
-                })
-                .collect();
             let inset = placement::title_bar_inset(true).expect("the main thread");
-            let attributes = Window::default_attributes()
+            let mut attributes = Window::default_attributes()
                 .with_title("placement recorder")
                 .with_inner_size(winit::dpi::LogicalSize::new(900.0, 600.0))
                 .with_resizable(true);
+            if self.displays {
+                // On the main display, whichever display is in use.
+                attributes = attributes.with_position(LogicalPosition::new(200.0, 130.0));
+            }
             let window = event_loop.create_window(attributes).expect("a window");
             self.observer = PlacementObserver::for_window(&window);
             self.window = Some(window);
@@ -438,7 +467,8 @@ mod recorder {
                 "kind": "open", "macos": command("sw_vers", &["-productVersion"]),
                 "double_click": command("defaults", &["read", "-g", "AppleActionOnDoubleClick"]),
                 "post_access": CGPreflightPostEventAccess(),
-                "inset": inset, "screens": screens, "state": state,
+                "displays_only": self.displays, "inset": inset, "screens": screens(),
+                "state": state,
             }));
         }
 
@@ -783,7 +813,7 @@ mod recorder {
         CGEvent::location(CGEvent::new(None).as_deref())
     }
 
-    fn drive(proxy: &EventLoopProxy<Cue>, snap: &Mutex<Snap>, stop_file: &Path) {
+    fn drive(proxy: &EventLoopProxy<Cue>, snap: &Mutex<Snap>, stop_file: &Path, displays: bool) {
         let mut driver = Driver {
             proxy,
             snap,
@@ -799,6 +829,17 @@ mod recorder {
             driver.parked = pointer();
         } else {
             driver.step("no-post-access");
+        }
+        if displays {
+            if synthesized {
+                if driven_displays(&driver).is_none() {
+                    return;
+                }
+                driver.park();
+            }
+            driver.step("end");
+            driver.cue(Cue::Close);
+            return;
         }
         if synthesized && driven_first(&driver).is_none() {
             return;
@@ -846,8 +887,8 @@ mod recorder {
         Some(())
     }
 
-    /// Full screen by the button, the drags, the live resize, the tile and
-    /// the other display. `None` once a step was refused (the drive has
+    /// Full screen by the button, the drags, the live resize, the other
+    /// display and the tile. `None` once a step was refused (the drive has
     /// stopped).
     fn driven_then(driver: &Driver<'_>) -> Option<()> {
         let aim = driver.target("full-screen-button", |snap| snap.zoom_button)?;
@@ -858,14 +899,22 @@ mod recorder {
         sleep(SETTLE * 2);
 
         let aim = driver.target("drag", title_bar)?;
-        drag(&aim, by(&aim, 120.0, 80.0), Duration::ZERO);
+        drag(
+            &aim,
+            &Drag::to(by(&aim, 120.0, 80.0)),
+            &driver.read().screens,
+        );
         sleep(SETTLE);
 
         let before = driver.read().live_resizes;
         let aim = driver.target("resize-left-edge", |snap| {
             snap.frame.map(|f| (f.x + 1.0, f.y + f.h / 2.0))
         })?;
-        drag(&aim, by(&aim, -100.0, 0.0), Duration::ZERO);
+        drag(
+            &aim,
+            &Drag::to(by(&aim, -100.0, 0.0)),
+            &driver.read().screens,
+        );
         sleep(SETTLE);
         if driver.read().live_resizes == before {
             driver.step("resize-left-edge-no-live-resize");
@@ -875,51 +924,123 @@ mod recorder {
         driver.cue(Cue::Zoom(true));
         sleep(SETTLE);
         let aim = driver.target("zoom-then-drag-press", title_bar)?;
-        drag(&aim, by(&aim, 150.0, 120.0), Duration::ZERO);
+        drag(
+            &aim,
+            &Drag::to(by(&aim, 150.0, 120.0)),
+            &driver.read().screens,
+        );
         sleep(SETTLE);
 
-        let aim = driver.target("tile-left-by-drag", title_bar)?;
+        driven_displays(driver)
+    }
+
+    /// A drag to another display, a full-screen round trip there, and a
+    /// drag back, then a tile on the first one by a drag to its left edge
+    /// and a drag out of it. `None` once a step was
+    /// refused (the drive has stopped).
+    fn driven_displays(driver: &Driver<'_>) -> Option<()> {
         let snap = driver.read();
-        let Some(screen) = snap.frame.and_then(|f| on(&snap, f)) else {
+        let here = snap.frame.and_then(|f| on(&snap, f));
+        let there = here.and_then(|here| snap.screens.iter().copied().find(|s| *s != here));
+        if let (Some(here), Some(there)) = (here, there) {
+            let to = (there.x + there.w / 2.0, there.y + 60.0);
+            let from = drag_onto(driver, "drag-to-other-display", there, to)?;
+            driver.step("full-screen-on-other-display");
+            driver.cue(Cue::FullScreen(true));
+            sleep(SETTLE * 2);
+            driver.step("exit-full-screen-on-other-display");
+            driver.cue(Cue::FullScreen(false));
+            sleep(SETTLE * 2);
+            drag_onto(driver, "drag-back", here, from)?;
+        } else {
+            driver.step("no-other-display");
+        }
+        tile(driver)
+    }
+
+    /// Step `name`: a drag by the title bar to `to` on the display `there`.
+    /// Where it pressed; `None` when it was refused, or the window did not
+    /// end there (the drive has stopped).
+    fn drag_onto(
+        driver: &Driver<'_>,
+        name: &'static str,
+        there: Frame,
+        to: (f64, f64),
+    ) -> Option<(f64, f64)> {
+        let aim = driver.target(name, title_bar)?;
+        // The displays as read just now, not as they were before the step.
+        let Snap { screens, inset, .. } = driver.read();
+        if !screens.contains(&there) || !inside(there, to) {
+            driver.stop(name, "the target is not in the display's visible frame");
+            return None;
+        }
+        let still = Drag {
+            hold: Duration::from_millis(300),
+            ..Drag::to(to)
+        };
+        // Not so near the menu bar that the window is held below it.
+        let clear: Vec<Frame> = screens
+            .iter()
+            .map(|s| Frame::new(s.x, s.y + inset, s.w, s.h - inset))
+            .collect();
+        drag(&aim, &still, &clear);
+        sleep(SETTLE);
+        let snap = driver.read();
+        if snap.frame.and_then(|f| on(&snap, f)) != Some(there) {
+            driver.stop(name, "the window did not end there");
+            return None;
+        }
+        Some(aim.0)
+    }
+
+    /// A tile by a drag against the left edge of the window's display, then
+    /// a drag out of it. When the window keeps its size it is not tiled: a
+    /// second drag holds Option, which tiles from anywhere on the display.
+    fn tile(driver: &Driver<'_>) -> Option<()> {
+        let snap = driver.read();
+        let Some((before, screen)) = snap.frame.and_then(|f| Some((f, on(&snap, f)?))) else {
             driver.stop("tile-left-by-drag", "the window is on no display");
             return None;
         };
-        drag(
-            &aim,
-            (screen.x + 1.0, screen.y + screen.h / 2.0),
-            Duration::from_millis(1_500),
-        );
-        sleep(SETTLE);
-        let aim = driver.target("drag-out-of-tile", title_bar)?;
-        drag(&aim, by(&aim, 200.0, 150.0), Duration::ZERO);
-        sleep(SETTLE);
-
-        let snap = driver.read();
-        let other = snap.frame.and_then(|f| {
-            let here = on(&snap, f)?;
-            snap.screens.iter().copied().find(|screen| *screen != here)
-        });
-        if let Some(there) = other {
-            let name = "drag-to-other-display";
+        let middle = screen.y + screen.h / 2.0;
+        for (name, option) in [
+            ("tile-left-by-drag", false),
+            ("tile-left-by-option-drag", true),
+        ] {
             let aim = driver.target(name, title_bar)?;
-            let to = (there.x + there.w / 2.0, there.y + 60.0);
-            // The display as read just now, not as it was before the step.
-            if !driver.read().screens.contains(&there) || !inside(there, to) {
-                driver.stop(name, "the target is not in the display's visible frame");
-                return None;
-            }
-            drag(&aim, to, Duration::from_millis(300));
+            let pushed = if option {
+                Drag {
+                    hold: Duration::from_millis(1_500),
+                    flags: CGEventFlags::MaskAlternate,
+                    ..Drag::to((screen.x + screen.w / 4.0, middle))
+                }
+            } else {
+                Drag {
+                    hold: Duration::from_millis(1_500),
+                    push: -3,
+                    ..Drag::to((screen.x, middle))
+                }
+            };
+            drag(&aim, &pushed, &driver.read().screens);
             sleep(SETTLE);
-            let snap = driver.read();
-            if snap.frame.and_then(|f| on(&snap, f)) != Some(there) {
-                driver.stop(name, "the window did not end there");
-                return None;
+            if driver.read().frame.is_some_and(|f| resized(before, f)) {
+                let aim = driver.target("drag-out-of-tile", title_bar)?;
+                drag(
+                    &aim,
+                    &Drag::to(by(&aim, 200.0, 150.0)),
+                    &driver.read().screens,
+                );
+                sleep(SETTLE);
+                return Some(());
             }
-            let back = driver.target("drag-back", title_bar)?;
-            drag(&back, aim.0, Duration::from_millis(300));
-            sleep(SETTLE);
         }
+        driver.step("tile-did-not-tile");
         Some(())
+    }
+
+    /// A tile changes the window's size; a drag alone does not.
+    fn resized(before: Frame, now: Frame) -> bool {
+        (before.w - now.w).abs() > 1.0 || (before.h - now.h).abs() > 1.0
     }
 
     /// The visible frame of the screen holding `frame`'s centre.
@@ -931,26 +1052,56 @@ mod recorder {
             .find(|s| cx >= s.x && cx < s.x + s.w && cy >= s.y - 40.0 && cy < s.y + s.h)
     }
 
-    /// A point in the middle of the title bar.
+    /// A point on the title bar, in the middle of the part that one
+    /// display shows (the widest part, if two do).
     fn title_bar(snap: &Snap) -> Option<(f64, f64)> {
         let f = snap.frame?;
-        Some((f.x + f.w / 2.0, f.y + (snap.inset / 2.0).max(6.0)))
+        let y = f.y + (snap.inset / 2.0).max(6.0);
+        let (left, right) = snap
+            .screens
+            .iter()
+            .filter(|s| y >= s.y && y < s.y + s.h)
+            .map(|s| (f.x.max(s.x), (f.x + f.w).min(s.x + s.w)))
+            .filter(|(left, right)| left < right)
+            .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))?;
+        Some((f64::midpoint(left, right), y))
     }
 
-    /// Posts a mouse event. An event that could not be made is tried
-    /// again, so a press is not left without its release.
+    /// Posts a mouse event.
     fn post_mouse(kind: CGEventType, at: CGPoint, flags: CGEventFlags, clicks: i64) {
+        post_moved(kind, at, flags, clicks, (0, 0));
+    }
+
+    /// Posts a mouse event that says the pointer moved by `moved` points.
+    /// The events of one press carry its number, as a device's do: a
+    /// window drag can be dropped without it. An event that could not be
+    /// made is tried again, so a press is not left without its release.
+    fn post_moved(
+        kind: CGEventType,
+        at: CGPoint,
+        flags: CGEventFlags,
+        clicks: i64,
+        moved: (i64, i64),
+    ) {
         let make = |_| CGEvent::new_mouse_event(None, kind, at, CGMouseButton::Left);
         let Some(event) = (0..3).find_map(make) else {
             return;
         };
-        if clicks > 0 {
-            CGEvent::set_integer_value_field(
-                Some(&event),
-                CGEventField::MouseEventClickState,
-                clicks,
+        let set = |field, value| CGEvent::set_integer_value_field(Some(&event), field, value);
+        if kind == CGEventType::LeftMouseDown {
+            PRESSES.fetch_add(1, Ordering::SeqCst);
+        }
+        if kind != CGEventType::MouseMoved {
+            set(
+                CGEventField::MouseEventNumber,
+                PRESSES.load(Ordering::SeqCst),
             );
         }
+        if clicks > 0 {
+            set(CGEventField::MouseEventClickState, clicks);
+        }
+        set(CGEventField::MouseEventDeltaX, moved.0);
+        set(CGEventField::MouseEventDeltaY, moved.1);
         CGEvent::set_flags(Some(&event), flags);
         if kind == CGEventType::LeftMouseDown {
             DOWN.store(true, Ordering::SeqCst);
@@ -977,21 +1128,81 @@ mod recorder {
         post_mouse(CGEventType::LeftMouseUp, point(aim.0), flags, clicks);
     }
 
-    /// A press at `aim`, a drag to `to` over about half a second, held
-    /// there for `hold`, and a release.
-    fn drag(aim: &Aim, to: (f64, f64), hold: Duration) {
-        const STEPS: u32 = 30;
-        let (none, from) = (CGEventFlags::empty(), aim.0);
-        post_mouse(CGEventType::LeftMouseDown, point(from), none, 1);
-        sleep(Duration::from_millis(150));
-        for i in 1..=STEPS {
-            let t = f64::from(i) / f64::from(STEPS);
-            let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-            post_mouse(CGEventType::LeftMouseDragged, point(at), none, 1);
-            sleep(Duration::from_millis(16));
+    /// Where a drag goes and how it ends.
+    struct Drag {
+        to: (f64, f64),
+        /// Held there this long before the release, moving up and down a
+        /// point, as a hand does.
+        hold: Duration,
+        /// While held, each event says the pointer moved this far sideways,
+        /// too: a hand pushing it against the screen's edge.
+        push: i64,
+        /// The keys held from the first move to the release.
+        flags: CGEventFlags,
+    }
+
+    impl Drag {
+        fn to(to: (f64, f64)) -> Self {
+            Self {
+                to,
+                hold: Duration::ZERO,
+                push: 0,
+                flags: CGEventFlags::empty(),
+            }
         }
-        sleep(hold + Duration::from_millis(100));
-        post_mouse(CGEventType::LeftMouseUp, point(to), none, 1);
+    }
+
+    /// The time between two drag events.
+    const TICK: Duration = Duration::from_millis(16);
+
+    /// The points of a drag, about half a second of them: a straight line,
+    /// less the points outside every visible frame. The last is `to`.
+    fn path(from: (f64, f64), to: (f64, f64), screens: &[Frame]) -> Vec<(f64, f64)> {
+        const STEPS: u32 = 30;
+        let at = |i| {
+            let t = f64::from(i) / f64::from(STEPS);
+            (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)
+        };
+        (1..STEPS)
+            .map(at)
+            .filter(|&p| screens.iter().any(|&screen| inside(screen, p)))
+            .chain([to])
+            .collect()
+    }
+
+    /// A press at `aim`, a drag, and a release. One press and one release,
+    /// whatever lies between.
+    fn drag(aim: &Aim, how: &Drag, screens: &[Frame]) {
+        let mut last = aim.0;
+        let mut to = |at: (f64, f64), push: i64| {
+            let moved = (
+                (at.0.round() - last.0.round()) as i64 + push,
+                (at.1.round() - last.1.round()) as i64,
+            );
+            post_moved(
+                CGEventType::LeftMouseDragged,
+                point(at),
+                how.flags,
+                1,
+                moved,
+            );
+            last = at;
+            sleep(TICK);
+        };
+        let none = CGEventFlags::empty();
+        post_mouse(CGEventType::LeftMouseDown, point(aim.0), none, 1);
+        sleep(Duration::from_millis(150));
+        for at in path(aim.0, how.to, screens) {
+            to(at, 0);
+        }
+        let until = Instant::now() + how.hold;
+        let mut down = false;
+        while Instant::now() < until {
+            down = !down;
+            to((how.to.0, how.to.1 + f64::from(u8::from(down))), how.push);
+        }
+        sleep(Duration::from_millis(100));
+        post_mouse(CGEventType::LeftMouseUp, point(last), how.flags, 1);
     }
 
     #[cfg(test)]
@@ -1070,6 +1281,47 @@ mod recorder {
             assert_eq!(at(-449.0, 100.0), Some(main));
             assert_eq!(at(-1500.0, -390.0), Some(left));
             assert_eq!(at(3000.0, 100.0), None);
+        }
+
+        /// A drag between displays that touch at a corner goes through no
+        /// point that is on neither, and ends at its target.
+        #[test]
+        fn a_drag_jumps_over_what_is_on_no_display() {
+            let main = Frame::new(0.0, 33.0, 1512.0, 890.0);
+            let above = Frame::new(1512.0, -1080.0, 1920.0, 1080.0);
+            let (from, to) = ((650.0, 116.0), (2472.0, -1020.0));
+            let there = path(from, to, &[main, above]);
+            assert_eq!(there.last(), Some(&to));
+            for &at in &there {
+                assert!(inside(main, at) || inside(above, at), "{at:?}");
+            }
+            assert!(there.iter().any(|&at| inside(main, at)));
+            assert!(there.len() < 30, "nothing was left out");
+            assert_eq!(path(from, (770.0, 196.0), &[main, above]).len(), 30);
+        }
+
+        /// The title bar is pressed where a display shows it: a window half
+        /// off the left edge is pressed in the half that is left.
+        #[test]
+        fn the_title_bar_is_pressed_where_it_shows() {
+            let main = Frame::new(0.0, 33.0, 1512.0, 890.0);
+            let at = |frame| {
+                title_bar(&Snap {
+                    frame: Some(frame),
+                    inset: 32.0,
+                    screens: vec![main],
+                    ..Snap::default()
+                })
+            };
+            assert_eq!(
+                at(Frame::new(200.0, 98.0, 900.0, 632.0)),
+                Some((650.0, 114.0))
+            );
+            assert_eq!(
+                at(Frame::new(-452.0, 462.0, 900.0, 632.0)),
+                Some((224.0, 478.0))
+            );
+            assert_eq!(at(Frame::new(-900.0, 462.0, 900.0, 632.0)), None);
         }
     }
 }
