@@ -1252,8 +1252,9 @@ pub enum GpuPrewarm {
     Off,
 }
 
-/// One reading of a tracked frame, as the pacer read it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One reading of a tracked frame, as the pacer read it. The default is one
+/// on time at floor 0 that the reserve did not read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PaceReading {
     /// Refreshes after its target the frame reached the glass.
     pub late: i64,
@@ -1274,6 +1275,73 @@ pub struct PaceReading {
     /// Its GPU end as the judge read it: its submit's return
     /// ([`Pacer::on_present_called`]) plus `gpu_ns`, on the stamp clock.
     pub gpu_end_ns: Option<u64>,
+    /// What the pacer read it with.
+    #[cfg(feature = "metrics")]
+    pub context: ReadingContext,
+}
+
+/// What the pacer read a frame with ([`PaceReading::context`]).
+///
+/// How the frame was planned, and where its path's lowest floor and that
+/// floor's recheck stood as the reading found them, before it moved them
+/// (rule 4). With the readings' lateness and presented times it is enough
+/// to run the lone-frame rule again over a recorded stream with other
+/// constants (F-807).
+#[cfg(feature = "metrics")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadingContext {
+    /// Planned after idle: no queue was in front of it.
+    pub after_idle: bool,
+    /// What its call lead was planned for.
+    pub lead: LeadCause,
+    /// The lowest floor read on its path. `None` until that path's startup
+    /// probes end, and for a frame planned on a path the window has since
+    /// left, which no floor reads.
+    pub lowest: Option<i64>,
+    /// Where the recheck of that lowest stood; `None` with none, and for a
+    /// frame planned on a path since left.
+    pub recheck: Option<RecheckState>,
+}
+
+/// What a frame's call lead was planned for ([`ReadingContext::lead`]): the
+/// first of these that holds.
+#[cfg(feature = "metrics")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeadCause {
+    /// A floor rise's check: called at the ceiling.
+    Check,
+    /// One of a recheck's three frames, led deep.
+    Recheck,
+    /// Started with its GPU unwarmed ([`Warmth::Unwarmed`]): led at the
+    /// unwarmed frames' G-time, bar a present deadline's, which keeps the
+    /// lead it had.
+    Unwarmed,
+    /// After idle, on a plan that leads such a frame apart (all but
+    /// [`PacePlan::Call`]).
+    AfterIdle,
+    /// None of those: the steady frame's lead.
+    #[default]
+    Warm,
+}
+
+/// Where the recheck of a path's lowest floor stands
+/// ([`ReadingContext::recheck`], rule 4).
+#[cfg(feature = "metrics")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecheckState {
+    /// Waiting until it is due.
+    Armed {
+        /// Read unchanged once already, or armed for one only: reading the
+        /// path unchanged, it ends the rechecks.
+        last: bool,
+    },
+    /// Its frames are in flight.
+    Running {
+        /// As it was armed.
+        last: bool,
+    },
+    /// Ended: no more until something arms it again.
+    Done,
 }
 
 /// The pacer's counts since it was made.
@@ -1316,6 +1384,12 @@ pub struct PaceCounts {
     /// one with no lead to step from (none was the learned one) included,
     /// so this can exceed the reserve's own count of proven misses.
     pub rise_checks_proven: u64,
+    /// Of those, checks dropped before a frame was called for them, at the
+    /// start of one that came after idle or that left the check a second
+    /// time (rule 4). Not those that went with a plan, path or display
+    /// change, or whose own frame gave no verdict.
+    #[cfg(feature = "metrics")]
+    pub rise_checks_dropped: u64,
     /// Readings above the floor.
     pub late_readings: u64,
     /// Plans given up because the gate or the wake came too late for them
@@ -3798,6 +3872,10 @@ impl Pacer {
         if let Some(check) = self.check.filter(|check| !check.planned) {
             if plan.after_idle || (plan.leaves_check && check.left) {
                 self.check = None;
+                #[cfg(feature = "metrics")]
+                {
+                    self.counts.rise_checks_dropped += 1;
+                }
             } else if plan.leaves_check {
                 self.check = Some(RiseCheck {
                     left: true,
@@ -4504,6 +4582,36 @@ impl Pacer {
             gpu_end_ns: frame
                 .gpu_ns
                 .map(|gpu| frame.submitted_ns.saturating_add(gpu)),
+            #[cfg(feature = "metrics")]
+            context: self.reading_context(frame),
+        }
+    }
+
+    /// What `frame`'s reading finds ([`ReadingContext`]), asked before the
+    /// reading moves the lowest floor or its recheck.
+    #[cfg(feature = "metrics")]
+    fn reading_context(&self, frame: &Unread) -> ReadingContext {
+        let lead = match frame.lead.measure {
+            Some(Measure::Check) => LeadCause::Check,
+            Some(Measure::Recheck) => LeadCause::Recheck,
+            None if frame.lead.unwarmed => LeadCause::Unwarmed,
+            None if frame.after_idle && self.plan_kind != PacePlan::Call => LeadCause::AfterIdle,
+            None => LeadCause::Warm,
+        };
+        let (lowest, recheck) = if frame.lead.left_path {
+            (None, None)
+        } else {
+            (self.base, self.recheck)
+        };
+        ReadingContext {
+            after_idle: frame.after_idle,
+            lead,
+            lowest,
+            recheck: recheck.map(|recheck| match recheck {
+                Recheck::Armed { once, .. } => RecheckState::Armed { last: once },
+                Recheck::Running { once, .. } => RecheckState::Running { last: once },
+                Recheck::Done => RecheckState::Done,
+            }),
         }
     }
 
@@ -4564,6 +4672,8 @@ impl Pacer {
         if self.floor_left {
             self.start_path_floor();
         }
+        #[cfg(feature = "metrics")]
+        let context = self.reading_context(&frame);
         let before = self.window.floor();
         // A frame planned before a skip that is still draining was queued
         // behind a late one: late for a reason m cannot fix, so the
@@ -4659,6 +4769,8 @@ impl Pacer {
             gpu_end_ns: frame
                 .gpu_ns
                 .map(|gpu| frame.submitted_ns.saturating_add(gpu)),
+            #[cfg(feature = "metrics")]
+            context,
         })
     }
 
@@ -6439,6 +6551,11 @@ mod tests {
         sim.deliver(sim.now + 75 * MS);
         let after = sim.pacer.counts();
         assert!(sim.pacer.check.is_none());
+        #[cfg(feature = "metrics")]
+        assert_eq!(
+            (counts.rise_checks_dropped, after.rise_checks_dropped),
+            (0, 1)
+        );
         assert_eq!(after.floor_rises, counts.floor_rises, "{after:?}");
         assert_eq!((after.rise_checks_deep, after.rise_checks_kept), (0, 0));
         assert_eq!(sim.pacer.floor(), Some(1));
@@ -17571,6 +17688,13 @@ mod tests {
             let pending = again.pending.expect("started");
             assert!(!pending.after_idle && !pending.lead.is_check(), "{name}");
             assert!(again.check.is_none(), "{name}: crossing again, dropped");
+            // Neither leaving it once nor calling its frame drops it.
+            #[cfg(feature = "metrics")]
+            assert_eq!(
+                [&called, &on_time, &again].map(|pacer| pacer.counts().rise_checks_dropped),
+                [0, 0, 1],
+                "{name}"
+            );
         }
     }
 
@@ -18153,5 +18277,178 @@ mod tests {
             .expect("a reading");
         assert_eq!((reading.late, reading.floor), (2, 2));
         assert!(!sim.pacer.reserve().descent_held(), "m may descend");
+    }
+
+    /// What a reading hands out of the pacer it found
+    /// ([`PaceReading::context`]).
+    #[cfg(feature = "metrics")]
+    mod context {
+        use super::*;
+
+        /// The `context` of `sim`'s newest reading.
+        fn newest(sim: &Sim) -> ReadingContext {
+            sim.readings.last().expect("a reading").context
+        }
+
+        /// A light window at 165 Hz on the GPU-end plan, its frames all
+        /// read.
+        fn settled() -> Sim {
+            let mut sim = Sim::gpu_end(DELL, 1, 850 * US as i64, 600 * US, 300 * US);
+            sim.run(300);
+            sim.deliver(sim.now + 100 * MS);
+            sim
+        }
+
+        /// A frame after a rest is read as planned after idle, the frames
+        /// before and after it are not; on the GPU-end plan it is led for
+        /// it, on the call-lead plan as any frame is.
+        #[test]
+        fn a_frame_after_a_rest_is_read_as_after_idle() {
+            let mut call = dell(600 * US);
+            call.run(300);
+            call.deliver(call.now + 100 * MS);
+            for (name, mut sim, lead) in [
+                ("GPU end", settled(), LeadCause::AfterIdle),
+                ("call", call, LeadCause::Warm),
+            ] {
+                let from = sim.readings.len();
+                sim.run(6);
+                sim.deliver(sim.now + 100 * MS);
+                let read: Vec<(bool, LeadCause)> = sim.readings[from..]
+                    .iter()
+                    .map(|reading| (reading.context.after_idle, reading.context.lead))
+                    .collect();
+                let mut expected = vec![(false, LeadCause::Warm); 6];
+                expected[0] = (true, lead);
+                assert_eq!(read, expected, "{name}");
+            }
+        }
+
+        /// The lowest floor is the one the reading found, not the one it
+        /// leaves: the reading that lowers it from 2 to 1 says 2, the next
+        /// says 1. None before the startup probes end.
+        #[test]
+        fn a_reading_says_the_lowest_floor_it_found() {
+            let mut sim = a_recheck_due(true);
+            assert_eq!(sim.readings[0].context.lowest, None, "at startup");
+            assert_eq!(newest(&sim).lowest, Some(2));
+            sim.stop = Some(|pacer| pacer.base == Some(1));
+            sim.run(100);
+            assert!(sim.stopped, "lowered");
+            assert_eq!(newest(&sim).lowest, Some(2), "the one that lowers it");
+            sim.stop = None;
+            sim.stopped = false;
+            let next = sim.readings.len();
+            assert!(sim.run_until(10, |sim| sim.readings.len() > next));
+            assert_eq!(sim.readings[next].context.lowest, Some(1), "the next");
+        }
+
+        /// A frame called for one of the pacer's measurements, or with its
+        /// GPU asleep, says so, after idle or not.
+        #[test]
+        fn a_reading_says_what_its_lead_was_planned_for() {
+            let mut sim = with_a_check();
+            let (id, start) = call_the_check(&mut sim);
+            let check = sim
+                .pacer
+                .on_reading(id, Some(start.target_ns + DELL.period_ns));
+            assert_eq!(check.expect("a reading").context.lead, LeadCause::Check);
+
+            let mut sim = a_recheck_due(false);
+            // The next frame's reading: each frame has one, in order, but
+            // the first few, read before the grid had an anchor.
+            let first = (sim.frames - sim.unjudged) as usize;
+            sim.run(8);
+            sim.deliver(sim.now + 100 * MS);
+            let leads: Vec<LeadCause> = sim.readings[first..]
+                .iter()
+                .map(|reading| reading.context.lead)
+                .collect();
+            let mut expected = vec![LeadCause::Warm; 8];
+            expected[..3].fill(LeadCause::Recheck);
+            assert_eq!(leads, expected);
+
+            // Frame 303 in a stream, 304 after a rest.
+            const fn unwarmed(id: u64) -> bool {
+                id == 303 || id == 304
+            }
+            let mut sim = settled();
+            sim.unwarmed_of = Some(unwarmed);
+            sim.armed = true;
+            sim.late_start = MS;
+            assert_eq!(sim.frames, 300);
+            let mut read = Vec::new();
+            for frames in [4, 1] {
+                sim.run(frames);
+                sim.deliver(sim.now + 100 * MS);
+                let context = newest(&sim);
+                read.push((context.after_idle, context.lead));
+            }
+            assert_eq!(
+                read,
+                [(false, LeadCause::Unwarmed), (true, LeadCause::Unwarmed)]
+            );
+        }
+
+        /// A lowest the ladder set is rechecked until two rechecks read the
+        /// path unchanged: the readings find each state in turn.
+        #[test]
+        fn a_reading_says_where_the_recheck_stood() {
+            let mut sim = dell(600 * US);
+            sim.run(200);
+            sim.deadline += DELL.period_ns;
+            assert!(sim.run_until(20_000, |sim| sim.pacer.recheck == Some(Recheck::Done)));
+            assert_eq!(
+                newest(&sim).recheck,
+                Some(RecheckState::Running { last: true }),
+                "the reading that ends them"
+            );
+            sim.run(1);
+            let mut states: Vec<Option<RecheckState>> = sim
+                .readings
+                .iter()
+                .map(|reading| reading.context.recheck)
+                .collect();
+            states.dedup();
+            assert_eq!(
+                states,
+                [
+                    None,
+                    Some(RecheckState::Armed { last: false }),
+                    Some(RecheckState::Running { last: false }),
+                    Some(RecheckState::Armed { last: true }),
+                    Some(RecheckState::Running { last: true }),
+                    Some(RecheckState::Done),
+                ]
+            );
+        }
+
+        /// A frame in flight as the window leaves its path is read against
+        /// no lowest floor: the one standing is the new path's. The path
+        /// back, its own frames are read against its own again.
+        #[test]
+        fn a_frame_of_a_path_since_left_finds_no_lowest() {
+            let full_screen = PacePath {
+                full_screen: true,
+                ..PacePath::WINDOWED
+            };
+            let mut sim = a_rechecked_lowest();
+            for path in [full_screen, PacePath::WINDOWED] {
+                sim.run(1);
+                sim.pacer.set_path(path);
+                let (_, id, glass) = sim.queue.pop_front().expect("a frame in flight");
+                let left = sim.pacer.on_reading(id, glass).expect("a reading");
+                assert_eq!((left.context.lowest, left.context.recheck), (None, None));
+                sim.deliver(sim.now + 100 * MS);
+            }
+            assert_eq!(sim.pacer.base, Some(2), "the path's own again");
+            sim.run(2);
+            sim.deliver(sim.now + 100 * MS);
+            let back = newest(&sim);
+            assert_eq!(
+                (back.lowest, back.recheck),
+                (Some(2), Some(RecheckState::Done))
+            );
+        }
     }
 }

@@ -45,8 +45,9 @@ wgpu-frame-end = []
 # Frame-timing records, input-latency histograms and input-stamp counts;
 # and where each held task wake went out, by the loop's exit
 # (`kui_types::wake_defer::exits`, F-584), with the check that each frame
-# the loop builds ends once.
-metrics = ["kui-types/metrics"]
+# the loop builds ends once; and what each of the pacer's readings was read
+# with (`kui_frame::PaceReading::context`, F-807).
+metrics = ["kui-types/metrics", "kui-frame/metrics"]
 # The host's live devtools switch: the vsync-source override
 # (`KUI_FORCE_VSYNC`).
 devtools = []

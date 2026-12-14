@@ -541,10 +541,11 @@ pub struct PresentedOutcome {
 }
 
 /// How [`ReserveController::observe`] read one outcome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Landing {
     /// The loop is off for it: not exact, no display depth, no key yet, or
     /// a stamp missing.
+    #[default]
     Off,
     /// It landed on the refresh it aimed at, or earlier.
     Clean,

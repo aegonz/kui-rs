@@ -3102,10 +3102,10 @@ mod tests {
         });
         let reading = PaceReading {
             late: 1,
-            floor: 0,
             landing: Landing::GpuMiss,
             gpu_ns: Some(1_234_000),
             gpu_end_ns: Some(5_000_000),
+            ..PaceReading::default()
         };
         core.paced(Some(1), &pacer, Some(reading));
         assert_eq!(core.reserve, None, "read only at the loop's end");

@@ -973,8 +973,7 @@ mod tests {
             late,
             floor,
             landing: crate::Landing::Clean,
-            gpu_ns: None,
-            gpu_end_ns: None,
+            ..crate::PaceReading::default()
         };
         assert_eq!(
             PaceSample::read(&reading(3, 2)),
