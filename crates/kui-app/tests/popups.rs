@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kui_app::SetupCx;
 use kui_app::testing::{Env, Harness, KeyCode, KeyEdge, Modifiers};
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
@@ -194,7 +193,7 @@ impl Window {
             let mut rows = written.lock().expect("the rows");
             rows.extend(delta.rows().iter().map(|write| (write.id, write.row)));
         };
-        let root = |cx: &mut SetupCx<'_>| {
+        let root = |cx: &mut kui_app::SetupCx<'_>| {
             let themes = kui_theme_rubber::THEME.install(cx);
             let st = cx.insert_state(|c| Page {
                 open: c.local(PopupState::new()),
