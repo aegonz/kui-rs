@@ -1303,8 +1303,9 @@ pub struct ReadingContext {
     pub recheck: Option<RecheckState>,
     /// While that lowest is one a reading lowered and none has confirmed
     /// yet: the lowest it stands in for, which a reading against it brings
-    /// back, and where that one's recheck stood at the lowering. `None` for
-    /// a frame planned on a path since left.
+    /// back, and where that one's recheck stood then. Lowered again before
+    /// either, it is still the first lowering's. `None` for a frame planned
+    /// on a path since left.
     pub unconfirmed: Option<(i64, Option<RecheckState>)>,
 }
 
