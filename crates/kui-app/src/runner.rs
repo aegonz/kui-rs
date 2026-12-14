@@ -226,9 +226,10 @@ pub struct WindowOptions {
     pub process_activity: ProcessActivity,
     /// Whether the host may wake the GPU just before each frame the
     /// window's pacer plans, so the frame's GPU work starts at once
-    /// (F-841): [`GpuPrewarm::On`] by default. Stored for the host's wake,
-    /// which is still to come: until it lands, both values plan every frame
-    /// with the GPU's late start in it.
+    /// (F-841): [`GpuPrewarm::Off`] by default, which wakes nothing and
+    /// plans every frame with the GPU's late start in it. Read when the
+    /// window opens; it has an effect only where the GPU is driven through
+    /// Metal.
     pub gpu_prewarm: GpuPrewarm,
 }
 
@@ -245,7 +246,7 @@ impl Default for WindowOptions {
             background: Color::rgb(0, 0, 0),
             clear_slot: None,
             process_activity: ProcessActivity::Off,
-            gpu_prewarm: GpuPrewarm::On,
+            gpu_prewarm: GpuPrewarm::default(),
         }
     }
 }
@@ -2252,8 +2253,8 @@ impl ApplicationHandler<Notice> for App {
 }
 
 /// The window's link, and its GPU pre-warm when it has one (F-841): a hook
-/// on the link that wakes the GPU just before each paced frame, unless the
-/// window opted out ([`GpuPrewarm::Off`]) or the queue is not Metal.
+/// on the link that wakes the GPU just before each paced frame, when the
+/// window asks for it ([`GpuPrewarm::On`]) and the queue is Metal.
 fn register_link(
     source: Box<dyn kui_frame::VsyncSource>,
     wake: Arc<WakeSlot>,

@@ -1231,21 +1231,24 @@ pub enum Warmth {
 }
 
 /// Whether a window wakes the GPU just before each frame its pacer plans
-/// (F-841): on by default.
+/// (F-841): off by default.
 ///
-/// The wake is the host's, still to come: it is to run only for a frame the
-/// pacer planned, never for an unpaced or covered window, and to stay off at
-/// run time where the GPU or the system's power setting does not allow it.
-/// Until then the window loop only stores it. The pacer's side is ready:
-/// [`Pacer::set_prewarm`] takes this switch, and [`Pacer::prewarm`] says per
-/// planned frame whether to wake the GPU (off for a while when its unwarmed
-/// frames cost repeats, F-856).
+/// On, the host wakes it only for a frame the pacer planned, never for an
+/// unpaced or covered window, and not at run time where the GPU or the
+/// system's power setting does not allow it. [`Pacer::set_prewarm`] takes
+/// this switch, and [`Pacer::prewarm`] says per planned frame whether to
+/// wake the GPU (off for a while when its unwarmed frames cost repeats,
+/// F-856).
+///
+/// Off until its gain in a presenting window is read, and until a wake
+/// committed for a start the frame has since left is never taken for its
+/// new one (F-877); then the default turns on (F-878).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GpuPrewarm {
     /// Wake the GPU ahead of each planned frame.
-    #[default]
     On,
     /// Never: every frame is planned with the GPU's late start in it.
+    #[default]
     Off,
 }
 
