@@ -111,6 +111,7 @@
 
 mod action;
 mod commands;
+mod controls;
 mod cx;
 mod dispatch;
 mod edges;
@@ -1901,7 +1902,8 @@ impl Tree {
     }
 
     #[inline]
-    const fn set_motion_mode_inline(&mut self, mode: MotionMode) {
+    fn set_motion_mode_inline(&mut self, mode: MotionMode) {
+        self.paint.scratch.time.motion = mode;
         let bits = match mode {
             MotionMode::Full => 0,
             MotionMode::Calm => 1,
