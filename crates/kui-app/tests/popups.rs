@@ -3,8 +3,11 @@
 //! one call's pop-ups in two rows and the motion mode, each through the
 //! harness's input.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kui_app::SetupCx;
 use kui_app::testing::{Env, Harness, KeyCode, KeyEdge, Modifiers};
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
@@ -12,7 +15,9 @@ use kui_core::input::NamedKey;
 use kui_core::layout::Size;
 use kui_core::node::{NodeFlags, NodeId};
 use kui_core::phase::{Action, ActionCx, Config, Marks, Phases, StateId};
+use kui_records::{FrameDelta, PropId, RowLocal};
 use kui_text::StyleId;
+use kui_theme_rubber::RUBBER_POPUP_METRICS;
 use kui_widgets::popup::{Anchor, Reason};
 use kui_widgets::{Button, Component, Dismissed, Popup, PopupState, Spacer, Ui};
 
@@ -167,6 +172,8 @@ const PANEL: [f32; 2] = [200.0, 80.0];
 struct Window {
     harness: Harness,
     st: StateId<Page>,
+    /// Each row as the window's frames last wrote it.
+    rows: Arc<Mutex<HashMap<PropId, RowLocal>>>,
 }
 
 impl Window {
@@ -181,7 +188,13 @@ impl Window {
         let fonts = kui_app::testing::shared_font_library();
         let cfg = Config::default().with_text(kui_core::phase::TextConfig::new(fonts, declared));
         let mut made = None;
-        let harness = Harness::with_root(Env::PANEL, cfg, |cx| {
+        let rows = Arc::new(Mutex::new(HashMap::new()));
+        let written = Arc::clone(&rows);
+        let tap = move |delta: &FrameDelta| {
+            let mut rows = written.lock().expect("the rows");
+            rows.extend(delta.rows().iter().map(|write| (write.id, write.row)));
+        };
+        let root = |cx: &mut SetupCx<'_>| {
             let themes = kui_theme_rubber::THEME.install(cx);
             let st = cx.insert_state(|c| Page {
                 open: c.local(PopupState::new()),
@@ -192,10 +205,12 @@ impl Window {
             });
             made = Some(st);
             themes.root(PageView { st, style, kind })
-        });
+        };
+        let harness = Harness::tapped_with_root(Env::PANEL, cfg, root, tap);
         let mut window = Self {
             harness,
             st: made.expect("the page"),
+            rows,
         };
         window.harness.steps(2);
         window
@@ -300,6 +315,15 @@ impl Window {
     /// The pop-up roots mounted, fading ones too.
     fn roots(&self) -> Vec<NodeId> {
         self.phases().nodes().roots().iter().skip(1).collect()
+    }
+
+    /// How `root`'s placement row last drew its pop-up: its scale and its
+    /// opacity.
+    fn drawn(&self, root: NodeId) -> (f32, f32) {
+        let entry = self.phases().nodes().node(root).expect("mounted");
+        let id = entry.rows().get(0).expect("its placement row");
+        let row = self.rows.lock().expect("the rows")[&id];
+        (row.affine[0][0], row.opacity)
     }
 
     /// The two rows' generations ([`Kind::Rows`]).
@@ -670,4 +694,40 @@ fn with_motion_off_a_closed_pop_up_unmounts_at_once() {
     assert_eq!(w.roots().len(), 1);
     w.write(|page, marks| page.open.edit(marks, PopupState::close));
     assert!(w.roots().is_empty());
+}
+
+/// Calm keeps a pop-up's fades and drops its scale. The theme's enter only
+/// scales, so under Calm the pop-up is drawn at rest from its first frame
+/// and its enter plays none; its exit only fades, so it plays as under
+/// Full, the pop-up mounted until its end.
+#[test]
+fn calm_drops_a_pop_ups_scale_and_keeps_its_fade() {
+    let (enter, exit) = (RUBBER_POPUP_METRICS.enter, RUBBER_POPUP_METRICS.exit);
+    assert!(enter.scale < 1.0 && !enter.fade, "the enter only scales");
+    assert!(exit.scale == 1.0 && exit.fade, "the exit only fades");
+    for (mode, scales) in [(MotionMode::Full, true), (MotionMode::Calm, false)] {
+        let mut w = Window::new(Kind::List);
+        w.harness.core_mut().phases_mut().set_motion_mode(mode);
+        w.write(|page, marks| page.open.edit(marks, PopupState::open));
+        let root = w.roots()[0];
+        let (scale, opacity) = w.drawn(root);
+        assert_eq!(scale < 1.0, scales, "{mode:?}: first drawn at {scale}");
+        assert_eq!(opacity, 1.0, "{mode:?}: no fade in");
+        let frames = w.harness.steps(30).frames;
+        assert_eq!(frames > 0, scales, "{mode:?}: {frames} enter frames");
+        assert_eq!(w.drawn(root), (1.0, 1.0), "{mode:?}: at rest");
+        w.write(|page, marks| page.open.edit(marks, PopupState::close));
+        let mut fade = vec![1.0];
+        while w.roots() == [root] {
+            let (scale, opacity) = w.drawn(root);
+            assert_eq!(scale, 1.0, "{mode:?}: the exit does not scale");
+            fade.push(opacity);
+            assert!(fade.len() < 60, "{mode:?}: it never left: {fade:?}");
+            w.harness.steps(1);
+        }
+        assert!(
+            fade.len() > 4 && fade.windows(2).all(|pair| pair[1] < pair[0]),
+            "{mode:?}: it fades out over its frames: {fade:?}"
+        );
+    }
 }
