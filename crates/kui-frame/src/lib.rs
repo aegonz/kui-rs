@@ -113,6 +113,8 @@ pub use pacing::{
     PaceReading, PaceStart, Pacer, PresentedGrid, RECHECK_FIRST_GAP, RECHECK_MAX_GAP, RefreshKind,
     UNREAD_SLOTS, UNWARMED_GPU_PRIOR, Warmth,
 };
+#[cfg(feature = "metrics")]
+pub use pacing::{LeadCause, ReadingContext, RecheckState};
 pub use presented::{PRESENTED_RING_CAPACITY, PresentedEntry, PresentedReader, PresentedRing};
 pub use presented_join::{
     DEPTH_WINDOW, DisplayDepth, MAX_DEPTH, MIN_DEPTH, MIN_DEPTH_SAMPLES, PRESENTED_JOIN_CAPACITY,

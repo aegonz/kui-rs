@@ -17,6 +17,10 @@ workspace = true
 # ManualClock, ScriptedLink and LinkScript for deterministic tests. The
 # crate's own tests enable it through the self dev-dependency below.
 testing = []
+# What each of the pacer's readings was read with (`PaceReading::context`)
+# and the rise checks it dropped, for a recorded run read offline. With it
+# off neither has a field or code. Its tests run only with it on.
+metrics = []
 
 [dependencies]
 serde.workspace = true
