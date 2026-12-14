@@ -1,4 +1,4 @@
-//! The session's steps without a window (design 1.12 §3.7, tests 56, 58
+//! The session's steps without a window (design 1.12 §3.7, tests 56 to 58
 //! and 67): a fake [`PlacementHost`] stands in for AppKit. Launches that
 //! end, or die, are child processes of this test binary.
 
@@ -13,6 +13,7 @@ use kui_host::window::placement::{Frame, HostScreen, PlacementEvent, PlacementRe
 use kui_session::{
     DisplaySetKey, Matched, Placements, Rect, SavedPlacement, ScreenFacts, Size, WindowState,
 };
+use serde_json::Value;
 
 use super::{
     AtExit, LastLaunch, PlacementHost, SessionOptions, SessionRun, WindowPlacement, marker_at_exit,
@@ -161,15 +162,18 @@ fn moved(run: &mut SessionRun, host: &FakeHost, part: &mut WindowPlacement, fram
     let _ = run.settle(host, part);
 }
 
-/// The role's placement for the display set `screens`, in global points.
-fn saved(run: &SessionRun, screens: &[HostScreen]) -> Option<(String, Rect, WindowState)> {
+/// The role's placement for the display set `screens`.
+fn placement(run: &SessionRun, screens: &[HostScreen]) -> Option<SavedPlacement> {
     let facts: Vec<ScreenFacts> = screens.iter().map(facts).collect();
     let key = DisplaySetKey::of(&facts);
-    run.read(|file| {
-        let placement = file.window("main")?.placements.sets.get(&key)?.clone();
-        let uuid = placement.display.uuid.clone().unwrap_or_default();
-        Some((uuid, placement.frame, placement.state))
-    })
+    run.read(|file| file.window("main")?.placements.sets.get(&key).cloned())
+}
+
+/// Its display's UUID, its frame (relative to the display) and its state.
+fn saved(run: &SessionRun, screens: &[HostScreen]) -> Option<(String, Rect, WindowState)> {
+    let placement = placement(run, screens)?;
+    let uuid = placement.display.uuid.unwrap_or_default();
+    Some((uuid, placement.frame, placement.state))
 }
 
 fn facts(screen: &HostScreen) -> ScreenFacts {
@@ -572,6 +576,233 @@ fn a_live_resize_writes_at_its_end() {
             h: 628.0
         },
         "the resize's end was not written"
+    );
+}
+
+/// What a step of a recording left saved: the display's UUID, the frame
+/// and the restore frame in global points, and the state.
+type Saved = (String, Frame, Frame, WindowState);
+
+/// A recording of what the main thread saw (`tests/data`): its header
+/// (the screens and the window's first frame), then its lines in order.
+struct Recording {
+    header: Value,
+    lines: Vec<Value>,
+}
+
+impl Recording {
+    fn parse(text: &str) -> Self {
+        let mut lines = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON line"));
+        Self {
+            header: lines.next().expect("a header"),
+            lines: lines.collect(),
+        }
+    }
+
+    fn screens(&self) -> Vec<HostScreen> {
+        let screens = self.header["screens"].as_array().expect("screens");
+        let one = |s: &Value| {
+            let id = display_of(&s["id"]);
+            screen(
+                id,
+                &id.to_string(),
+                frame_of(&s["visible"]),
+                s["main"] == true,
+            )
+        };
+        screens.iter().map(one).collect()
+    }
+
+    /// Runs the session over the recording as the runner does: winit's
+    /// moves, resizes and scale changes mark the frame, and at each turn's
+    /// end the session takes the turn's notifications and reads the window
+    /// as it was then. A run can die at any turn, so a capture that says
+    /// the window is normal must hold its normal frame at each one. What
+    /// each step left saved.
+    fn replay(&self, dir: &Path) -> Vec<(String, Saved)> {
+        let host = FakeHost::on_a(frame_of(&self.header["frame"]));
+        *host.screens.borrow_mut() = self.screens();
+        let (mut run, _) = open(dir);
+        let mut part = showing(&mut run, &host);
+        let mut left = Vec::new();
+        let mut step = None;
+        for line in &self.lines {
+            if let Some(next) = line["step"].as_str() {
+                if let Some(done) = step.replace(next.to_owned()) {
+                    left.push((done, self.saved_now(&run)));
+                }
+            } else if let Some(note) = line["note"].as_str() {
+                host.records.borrow_mut().push(PlacementRecord {
+                    event: event_of(note),
+                    frame: Some(frame_of(&line["frame"])),
+                });
+            } else if let Some(event) = line["event"].as_str() {
+                if matches!(event, "Moved" | "Resized" | "ScaleFactorChanged") {
+                    part.frame_changed();
+                }
+            } else {
+                host.display.set(Some(display_of(&line["turn"])));
+                host.frame.set(Some(frame_of(&line["frame"])));
+                host.zoomed.set(line["zoomed"] == true);
+                host.full_screen.set(line["full_screen"] == true);
+                let _ = run.settle(&host, &mut part);
+                if let Some((frame, restore, WindowState::Normal)) = part.captured() {
+                    assert_eq!(
+                        frame, restore,
+                        "a transition's frame saved, {step:?}: {line}"
+                    );
+                }
+            }
+        }
+        left.push((step.expect("a step"), self.saved_now(&run)));
+        left
+    }
+
+    fn saved_now(&self, run: &SessionRun) -> Saved {
+        run.flush();
+        let screens = self.screens();
+        let placement = placement(run, &screens).expect("a placement");
+        let uuid = placement.display.uuid.expect("a UUID");
+        let on = screens
+            .iter()
+            .find(|screen| screen.uuid.as_ref() == Some(&uuid))
+            .expect("a connected display");
+        let global = |r: Rect| Frame::new(r.x + on.visible.x, r.y + on.visible.y, r.w, r.h);
+        let (frame, restore) = (global(placement.frame), global(placement.restore));
+        (uuid, frame, restore, placement.state)
+    }
+
+    /// The restore frame after each step if every move and resize that
+    /// reads as neither zoomed nor held were kept: the rule this recording
+    /// must show to be wrong.
+    fn kept_at_each_event(&self) -> Vec<(String, Frame)> {
+        let mut restore = frame_of(&self.header["frame"]);
+        let mut left: Vec<(String, Frame)> = Vec::new();
+        for line in &self.lines {
+            if let Some(step) = line["step"].as_str() {
+                left.push((step.to_owned(), restore));
+            } else if matches!(line["event"].as_str(), Some("Moved" | "Resized"))
+                && line["zoomed"] == false
+            {
+                restore = frame_of(&line["frame"]);
+                if let Some(last) = left.last_mut() {
+                    last.1 = restore;
+                }
+            }
+        }
+        left
+    }
+}
+
+fn display_of(id: &Value) -> u32 {
+    u32::try_from(id.as_u64().expect("a display id")).expect("a display id")
+}
+
+fn frame_of(frame: &Value) -> Frame {
+    let at = |i: usize| frame[i].as_f64().expect("a number");
+    Frame::new(at(0), at(1), at(2), at(3))
+}
+
+fn event_of(name: &str) -> PlacementEvent {
+    match name {
+        "WillMove" => PlacementEvent::WillMove,
+        "WillStartLiveResize" => PlacementEvent::WillStartLiveResize,
+        "DidEndLiveResize" => PlacementEvent::DidEndLiveResize,
+        "WillEnterFullScreen" => PlacementEvent::WillEnterFullScreen,
+        "DidEnterFullScreen" => PlacementEvent::DidEnterFullScreen,
+        "DidExitFullScreen" => PlacementEvent::DidExitFullScreen,
+        "ScreensChanged" => PlacementEvent::ScreensChanged,
+        _ => panic!("an unknown notification: {name}"),
+    }
+}
+
+/// Test 57: the orders AppKit and winit really send, recorded on macOS,
+/// for zooms (by the button, a double click and winit), full screen (by
+/// winit and the button), a drag, a live resize, and a drag of a zoomed
+/// window: after each step the restore frame is the last normal frame,
+/// never one a transition passed through.
+#[test]
+fn restore_frame_ignores_transitions() {
+    use WindowState::{FullScreen, Normal, Zoomed};
+    let recording = Recording::parse(include_str!("../../tests/data/placement-recorded.jsonl"));
+    let opened = Frame::new(306.0, 98.0, 900.0, 632.0);
+    let zoomed = Frame::new(0.0, 33.0, 1512.0, 889.0);
+    let full = Frame::new(0.0, 33.0, 1512.0, 949.0);
+    let dragged = Frame::new(425.0, 177.0, 900.0, 632.0);
+    let resized = Frame::new(328.0, 177.0, 997.0, 632.0);
+    // A zoomed window dragged is normal, at the size it had.
+    let unzoomed = |x, y| Frame::new(x, y, 1512.0, 889.0);
+    let normal = |frame| (frame, frame, Normal);
+    let wanted = [
+        ("key", normal(opened)),
+        ("zoom-button", (zoomed, opened, Zoomed)),
+        ("unzoom-button", normal(opened)),
+        ("dblclick-title", (zoomed, opened, Zoomed)),
+        ("dblclick-title-again", normal(opened)),
+        ("zoom-winit", (zoomed, opened, Zoomed)),
+        ("unzoom-winit", normal(opened)),
+        ("full-screen-winit", (full, opened, FullScreen)),
+        ("exit-full-screen-winit", normal(opened)),
+        ("full-screen-button", (full, opened, FullScreen)),
+        ("exit-full-screen-after-button", normal(opened)),
+        ("drag", normal(dragged)),
+        ("resize-left-edge", normal(resized)),
+        ("zoom-then-drag", (zoomed, resized, Zoomed)),
+        ("zoom-then-drag-press", normal(unzoomed(155.0, 93.0))),
+        ("tile-left-by-drag", normal(unzoomed(-755.0, 462.0))),
+        ("drag-out-of-tile", normal(unzoomed(-556.0, 611.0))),
+        ("move-winit", normal(unzoomed(-516.0, 611.0))),
+        ("end", normal(unzoomed(-516.0, 611.0))),
+    ];
+    let dir = TempDir::new("recorded");
+    let left = recording.replay(dir.path());
+    assert_eq!(left.len(), wanted.len(), "the recording's steps");
+    for ((step, left), (name, (frame, restore, state))) in left.into_iter().zip(wanted) {
+        assert_eq!(step, name);
+        assert_eq!(left, ("1".to_owned(), frame, restore, state), "{step}");
+    }
+
+    // The recording can tell: a rule that keeps each frame as it comes is
+    // wrong at every transition made by AppKit's own loop and at each
+    // entry of full screen.
+    let naive = recording.kept_at_each_event();
+    let wrong: Vec<&str> = naive
+        .iter()
+        .zip(wanted)
+        .filter(|((_, kept), (_, (_, restore, _)))| kept != restore)
+        .map(|((step, _), _)| step.as_str())
+        .collect();
+    assert_eq!(
+        wrong,
+        [
+            "zoom-button",
+            "dblclick-title",
+            "full-screen-winit",
+            "full-screen-button",
+        ],
+        "the steps the recording tells the rules apart at"
+    );
+}
+
+/// Test 57, a drag to another display and back: the placement is keyed on
+/// the display the window ended on. WRITTEN BY HAND, as the recording was
+/// made with one display (its header says so).
+#[test]
+fn a_drag_to_another_display_is_saved_on_it_by_hand() {
+    let recording = Recording::parse(include_str!("../../tests/data/placement-by-hand.jsonl"));
+    assert_eq!(recording.header["by_hand"], true);
+    let dir = TempDir::new("by-hand");
+    let there = Frame::new(2022.0, 46.0, 900.0, 632.0);
+    let back = Frame::new(310.0, 100.0, 900.0, 632.0);
+    let normal = |uuid: &str, frame| (uuid.to_owned(), frame, frame, WindowState::Normal);
+    assert_eq!(
+        recording.replay(dir.path()),
+        [
+            ("drag-to-other-display".to_owned(), normal("2", there)),
+            ("drag-back".to_owned(), normal("1", back)),
+        ]
     );
 }
 

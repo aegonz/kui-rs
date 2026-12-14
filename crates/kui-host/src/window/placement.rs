@@ -98,10 +98,12 @@ pub struct PlacementRecord {
 /// It is the last frame seen while the window was neither zoomed nor in
 /// full screen. Frames are seen on winit's `Moved` and `Resized`, and at
 /// the end of a live resize; each main-loop turn that saw one settles with
-/// one `-isZoomed` read: a zoomed window's frame is not kept. From
-/// `WillEnterFullScreen` until `DidExitFullScreen`, or until a failed
-/// entry thaws it, nothing is seen. It is seeded at open with the frame
-/// AppKit gave, before a restored zoom.
+/// one `-isZoomed` read: a zoomed window's frame is not kept. AppKit runs
+/// a zoom's whole animation inside one turn, so a turn's end never sees a
+/// frame on the way to a zoom (recorded on macOS 27 with the
+/// `placement_recorder` example). From `WillEnterFullScreen` until
+/// `DidExitFullScreen`, or until a failed entry thaws it, nothing is seen.
+/// It is seeded at open with the frame AppKit gave, before a restored zoom.
 ///
 /// A zoom made while in full screen is not restored.
 #[derive(Clone, Copy, Debug, PartialEq)]

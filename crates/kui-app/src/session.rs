@@ -347,6 +347,12 @@ mod run {
     }
 
     impl WindowPlacement {
+        /// The last capture: the frame, the restore frame and the state.
+        #[cfg(test)]
+        pub(crate) fn captured(&self) -> Option<(Frame, Frame, WindowState)> {
+            self.last.map(|last| (last.frame, last.restore, last.state))
+        }
+
         /// The window's frame moved or resized (winit's `Moved`,
         /// `Resized`, a display or scale change): read at the turn's end.
         pub(crate) const fn frame_changed(&mut self) {
@@ -646,9 +652,9 @@ mod run {
                 part.tracker.note(record);
                 match record.event {
                     PlacementEvent::ScreensChanged => self.stale = true,
-                    PlacementEvent::DidEndLiveResize | PlacementEvent::DidExitFullScreen => {
-                        part.dirty = true;
-                    }
+                    PlacementEvent::DidEndLiveResize
+                    | PlacementEvent::DidEnterFullScreen
+                    | PlacementEvent::DidExitFullScreen => part.dirty = true,
                     _ => {}
                 }
             }
@@ -758,7 +764,11 @@ mod run {
             let Some(index) = self.screens.iter().position(|screen| screen.id == display) else {
                 return;
             };
-            let state = if part.tracker.full_screen() {
+            // winit's state, set as a transition starts: the full-screen
+            // frames come before AppKit's `DidEnterFullScreen`, and a run
+            // that dies between them must not leave a normal window the
+            // size of the screen.
+            let state = if host.full_screen() {
                 WindowState::FullScreen
             } else if zoomed {
                 WindowState::Zoomed
