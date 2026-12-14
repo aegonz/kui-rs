@@ -23,6 +23,8 @@ use std::collections::BTreeSet;
 use kui_locale::samples::{self, Civil, Style};
 use kui_locale::{CurrencyFacts, Fixed, NumberStyle, RawFacts, StyleFacts};
 use objc2_06::rc::{Retained, autoreleasepool};
+use objc2_06::runtime::NSObjectProtocol;
+use objc2_06::sel;
 use objc2_core_foundation_03::{
     CFMutableString, CFNumberFormatter, CFString, CFStringCompareFlags,
 };
@@ -180,7 +182,7 @@ impl Reader {
             grouping: text_of(&decimal.groupingSeparator()),
             currency_decimal: text_of(&currency.currencyDecimalSeparator()),
             currency_grouping: text_of(&currency.currencyGroupingSeparator()),
-            minimum_grouping_digits: small(decimal.minimumGroupingDigits().max(0).cast_unsigned()),
+            minimum_grouping_digits: minimum_grouping_digits(&decimal),
             digits: std::array::from_fn(|digit| {
                 let number = NSNumber::new_u64(digit as u64);
                 (plain.stringFromNumber(&number)).map_or_else(String::new, |s| text_of(&s))
@@ -556,6 +558,32 @@ fn currency_info(code: &str) -> Option<(u8, f64)> {
     known.then(|| (u8::try_from(digits).unwrap_or(0), increment))
 }
 
+/// How many digits a number's first group needs before the locale groups
+/// at all: 2 in Spanish, which writes 1234 and 12.345.
+///
+/// The formatter says it since macOS 15. On macOS 14, KUI's floor, the
+/// message would end the process, so it is read from what the formatter
+/// writes.
+fn minimum_grouping_digits(decimal: &NSNumberFormatter) -> u8 {
+    if decimal.respondsToSelector(sel!(minimumGroupingDigits)) {
+        small(decimal.minimumGroupingDigits().max(0).cast_unsigned())
+    } else {
+        written_minimum_grouping(decimal)
+    }
+}
+
+/// [`minimum_grouping_digits`] from the texts of 1000, 10000 and 100000
+/// (for groups of three): the first that has a separator. 1 when none has.
+fn written_minimum_grouping(decimal: &NSNumberFormatter) -> u8 {
+    let separator = text_of(&decimal.groupingSeparator());
+    let size = u32::from(small(decimal.groupingSize())).min(9);
+    let grouped = |minimum: &u8| {
+        let number = NSNumber::new_u64(10_u64.pow(size + u32::from(*minimum) - 1));
+        (decimal.stringFromNumber(&number)).is_some_and(|s| text_of(&s).contains(&separator))
+    };
+    (1..=3).find(grouped).unwrap_or(1)
+}
+
 /// A count the OS gives as a word, held in a byte (they are below 10).
 fn small(n: usize) -> u8 {
     u8::try_from(n).unwrap_or(u8::MAX)
@@ -574,6 +602,30 @@ fn strings(list: &NSArray<NSString>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On macOS 14 the minimum grouping is read from what the formatter
+    /// writes: the same as its own answer, where it has one, in the
+    /// fixtures' locales and others that group from five digits.
+    #[test]
+    fn the_minimum_grouping_is_the_one_written() {
+        let read = |id: &str| {
+            autoreleasepool(|_| {
+                let decimal = Reader::new(Some(id)).numbers(NumberStyle::Decimal);
+                (
+                    minimum_grouping_digits(&decimal),
+                    written_minimum_grouping(&decimal),
+                )
+            })
+        };
+        let ids = "ar_EG de_AT de_CH de_DE en_DE en_GB en_IN en_US es_ES fi_FI fr_CA fr_FR it_IT \
+                   ja_JP pl_PL pt_BR pt_PT sv_SE th_TH tr_TR zh_CN";
+        for id in ids.split_whitespace() {
+            let (own, written) = read(id);
+            assert_eq!(written, own, "{id}");
+        }
+        assert_eq!(read("es_ES").1, 2, "1234 and 12.345");
+        assert_eq!(read("en_US").1, 1, "1,234");
+    }
 
     /// A spot check of the read on known locales: the marks, the grouping
     /// sizes, the currency and its digits, a name, a pattern, the first
