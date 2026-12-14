@@ -12,7 +12,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use cosmic_text::FontSystem as CosmicFontSystem;
+use kui_types::icon::IconSet;
 
+use crate::icons;
 use crate::library::FontLibrary;
 use crate::qos;
 
@@ -152,7 +154,8 @@ pub struct LibraryBuild {
     pub curate: Duration,
     /// Host faces the scan found.
     pub system_faces: usize,
-    /// Faces the library holds: the host faces kept and the bundled ones.
+    /// Faces the library holds: the host faces kept, the bundled ones and
+    /// the icon sets'.
     pub faces: usize,
     /// The building thread's name: [`FONTS_THREAD`] for
     /// [`FontLibraryBuilder::spawn`].
@@ -170,6 +173,7 @@ pub struct LibraryBuild {
 pub struct FontLibraryBuilder {
     system: SystemFonts,
     fonts: Vec<fontdb::Source>,
+    icon_sets: Vec<&'static IconSet>,
     app_families: Vec<String>,
     default_family: Option<String>,
     locale: Option<String>,
@@ -200,6 +204,25 @@ impl FontLibraryBuilder {
         self
     }
 
+    /// Add icon sets. Each weight's face loads for rasters and for
+    /// [`FontLibrary::icon`], and never for text, so no character falls
+    /// back to an icon. A set given twice (the same `static`) is one set.
+    ///
+    /// Give each weight a static face of its own: a variable face is drawn
+    /// at weight 400 in every slot.
+    ///
+    /// The build panics, naming the set, when a set cannot draw its icons
+    /// ([`Self::build`] lists the cases).
+    #[must_use]
+    pub fn icon_sets(mut self, sets: &[&'static IconSet]) -> Self {
+        for &set in sets {
+            if !self.icon_sets.iter().any(|held| std::ptr::eq(*held, set)) {
+                self.icon_sets.push(set);
+            }
+        }
+        self
+    }
+
     /// Point every generic family (sans-serif, serif, monospace, cursive,
     /// fantasy) at `family`, so text with no family and any family no face
     /// names resolve to it: with no system fonts, the only fallback.
@@ -220,8 +243,30 @@ impl FontLibraryBuilder {
     }
 
     /// The library, built on the calling thread. In debug builds, asserts
-    /// it holds a face: cosmic-text panics at the first shape against an
-    /// empty database.
+    /// it holds a face text can shape with: cosmic-text panics at the first
+    /// shape against an empty database.
+    ///
+    /// # Panics
+    ///
+    /// When an icon set ([`Self::icon_sets`]) cannot draw its icons,
+    /// naming the set, and the weight where one face is at fault:
+    ///
+    /// - two different sets share an id, or there are more than 255 sets;
+    /// - a set has no face;
+    /// - a face's data is not one font with a family name and a PostScript
+    ///   name, or the font does not open or has no outlines;
+    /// - a face carries a colour table (`COLR`, `sbix`, `CBDT`, `CBLC` or
+    ///   `SVG `): an icon is drawn in one ink;
+    /// - a face lacks one of the set's code points, or its glyph's outline
+    ///   does not read or reaches past 16-bit units (a glyph with no
+    ///   contour is an icon with no ink);
+    /// - a face has no `head` or `hhea` table, or fewer than 16 units per
+    ///   em;
+    /// - a face's `hhea` ascent less its `hhea` descent is not its units
+    ///   per em, so the em square would not be the box an icon is centred
+    ///   by;
+    /// - two faces of one set differ in units per em or ascent, so a
+    ///   change of weight would move the icon.
     #[must_use]
     pub fn build(self) -> FontLibrary {
         let started = Instant::now();
@@ -256,6 +301,7 @@ impl FontLibraryBuilder {
             !db.is_empty(),
             "FontLibrary: no face loaded; cosmic-text would panic at the first shape"
         );
+        let icon_faces = icons::load(&mut db, &self.icon_sets);
         let locale = self
             .locale
             .or(host_locale)
@@ -270,7 +316,10 @@ impl FontLibraryBuilder {
             thread_name: std::thread::current().name().map(Box::from),
             user_initiated: qos::current_thread_is_user_initiated(),
         };
-        FontLibrary::from_parts(db, locale, build)
+        let mut library = FontLibrary::from_parts(db, locale, build, &icon_faces);
+        // The icon tables are part of the build.
+        library.build.elapsed = started.elapsed();
+        library
     }
 
     /// Build the library on a new [`FONTS_THREAD`] thread at user-initiated
@@ -636,7 +685,7 @@ mod tests {
         let mut db = all.db.clone();
         curate_keeping(&mut db, &[CURATED_FALLBACK_FAMILIES], &[], None);
         let fallback_only =
-            FontLibrary::from_parts(db, "en-US".to_owned(), all.build_info().clone());
+            FontLibrary::from_parts(db, "en-US".to_owned(), all.build_info().clone(), &[]);
         assert!(fallback_only.face_count() < curated.face_count());
         assert_eq!(symbol_faces(&fallback_only, LOST_SYMBOLS), vec![None, None]);
     }

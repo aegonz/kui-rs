@@ -6,6 +6,9 @@
 //! legacy `kern`, a `kerx` or an `fvar`. There are no outlines: shaping
 //! needs none.
 //!
+//! [`IconFace`] writes the one face with outlines (`glyf`, `loca`): the
+//! test icon set's, whose glyphs an icon table maps and measures.
+//!
 //! Every face maps the price alphabet `0123456789.,-+%:() ` to glyphs 1 to
 //! 19 in that order, with proportional digits, and carries ten tabular
 //! digits (20 to 29) that `tnum` substitutes. The faces:
@@ -414,8 +417,8 @@ impl Font {
             (*b"hhea", self.hhea()),
             (*b"maxp", self.maxp()),
             (*b"hmtx", self.hmtx()),
-            (*b"cmap", self.cmap_table()),
-            (*b"name", self.name()),
+            (*b"cmap", cmap4(&self.cmap)),
+            (*b"name", names(self.family)),
             (*b"post", post()),
             (*b"OS/2", os2()),
             (*b"GDEF", self.gdef()),
@@ -488,78 +491,6 @@ impl Font {
             .collect()
     }
 
-    fn cmap_table(&self) -> Vec<u8> {
-        let mut map = self.cmap.clone();
-        map.sort_unstable();
-        let mut ends = Vec::new();
-        let mut starts = Vec::new();
-        let mut deltas = Vec::new();
-        for (code, gid) in &map {
-            ends.push(*code);
-            starts.push(*code);
-            deltas.push(gid.wrapping_sub(*code));
-        }
-        ends.push(0xFFFF);
-        starts.push(0xFFFF);
-        deltas.push(1);
-        let segments = ends.len() as u16;
-        let search = 2 * (1_u16 << segments.ilog2());
-        let mut subtable = [
-            u16(4),
-            u16(0), // length, set below
-            u16(0), // language
-            u16(segments * 2),
-            u16(search),
-            u16((search / 2).trailing_zeros() as u16),
-            u16(segments * 2 - search),
-        ]
-        .concat();
-        subtable.extend(ends.iter().flat_map(|v| u16(*v)));
-        subtable.extend(u16(0));
-        subtable.extend(starts.iter().flat_map(|v| u16(*v)));
-        subtable.extend(deltas.iter().flat_map(|v| u16(*v)));
-        subtable.extend((0..segments).flat_map(|_| u16(0)));
-        let length = subtable.len() as u16;
-        subtable[2..4].copy_from_slice(&length.to_be_bytes());
-        [u16(0), u16(1), u16(3), u16(1), u32(12), subtable].concat()
-    }
-
-    fn name(&self) -> Vec<u8> {
-        let postscript: String = self.family.chars().filter(|c| *c != ' ').collect();
-        let full = format!("{} Regular", self.family);
-        let names: [(u16, &str); 4] = [
-            (1, self.family),
-            (2, "Regular"),
-            (4, &full),
-            (6, &postscript),
-        ];
-        let mut strings = Vec::new();
-        let mut records = Vec::new();
-        for (id, text) in names {
-            let encoded: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
-            records.extend(
-                [
-                    u16(3),
-                    u16(1),
-                    u16(0x0409),
-                    u16(id),
-                    u16(encoded.len() as u16),
-                    u16(strings.len() as u16),
-                ]
-                .concat(),
-            );
-            strings.extend(encoded);
-        }
-        [
-            u16(0),
-            u16(names.len() as u16),
-            u16(6 + 12 * names.len() as u16),
-            records,
-            strings,
-        ]
-        .concat()
-    }
-
     fn gdef(&self) -> Vec<u8> {
         let mut ranges: Vec<(u16, u16, u16)> = Vec::new();
         for (gid, class) in self.classes.iter().enumerate() {
@@ -575,6 +506,241 @@ impl Font {
             class_def.extend([u16(start), u16(end), u16(class)].concat());
         }
         [u16(1), u16(0), u16(12), u16(0), u16(0), u16(0), class_def].concat()
+    }
+}
+
+/// A `cmap` table of `map`, (code, glyph) pairs, in format 4.
+fn cmap4(map: &[(u16, u16)]) -> Vec<u8> {
+    let mut map = map.to_vec();
+    map.sort_unstable();
+    let mut ends = Vec::new();
+    let mut starts = Vec::new();
+    let mut deltas = Vec::new();
+    for (code, gid) in &map {
+        ends.push(*code);
+        starts.push(*code);
+        deltas.push(gid.wrapping_sub(*code));
+    }
+    ends.push(0xFFFF);
+    starts.push(0xFFFF);
+    deltas.push(1);
+    let segments = ends.len() as u16;
+    let search = 2 * (1_u16 << segments.ilog2());
+    let mut subtable = [
+        u16(4),
+        u16(0), // length, set below
+        u16(0), // language
+        u16(segments * 2),
+        u16(search),
+        u16((search / 2).trailing_zeros() as u16),
+        u16(segments * 2 - search),
+    ]
+    .concat();
+    subtable.extend(ends.iter().flat_map(|v| u16(*v)));
+    subtable.extend(u16(0));
+    subtable.extend(starts.iter().flat_map(|v| u16(*v)));
+    subtable.extend(deltas.iter().flat_map(|v| u16(*v)));
+    subtable.extend((0..segments).flat_map(|_| u16(0)));
+    let length = subtable.len() as u16;
+    subtable[2..4].copy_from_slice(&length.to_be_bytes());
+    [u16(0), u16(1), u16(3), u16(1), u32(12), subtable].concat()
+}
+
+/// A `name` table for the Regular face of `family`.
+fn names(family: &str) -> Vec<u8> {
+    let postscript: String = family.chars().filter(|c| *c != ' ').collect();
+    let full = format!("{} Regular", family);
+    let names: [(u16, &str); 4] = [(1, family), (2, "Regular"), (4, &full), (6, &postscript)];
+    let mut strings = Vec::new();
+    let mut records = Vec::new();
+    for (id, text) in names {
+        let encoded: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        records.extend(
+            [
+                u16(3),
+                u16(1),
+                u16(0x0409),
+                u16(id),
+                u16(encoded.len() as u16),
+                u16(strings.len() as u16),
+            ]
+            .concat(),
+        );
+        strings.extend(encoded);
+    }
+    [
+        u16(0),
+        u16(names.len() as u16),
+        u16(6 + 12 * names.len() as u16),
+        records,
+        strings,
+    ]
+    .concat()
+}
+
+/// The units per em of the test icon face, as of the icon fonts it
+/// stands in for.
+pub const ICON_UPEM: u16 = 1_024;
+
+/// A point of an icon's outline, in font units, y up.
+pub type Point = (i16, i16);
+
+/// The test icon face's glyphs from glyph 1, each one contour of straight
+/// lines (none: no ink), at the code points U+E000 up.
+///
+/// - 0, a square inside the em.
+/// - 1, a triangle whose corners fall between the pixels of every step.
+/// - 2, a square that reaches past the em on all four sides.
+/// - 3, nothing.
+pub const ICON_OUTLINES: [&[Point]; 4] = [
+    &[(128, 64), (128, 832), (896, 832), (896, 64)],
+    &[(101, 3), (507, 901), (919, 77)],
+    &[(-3, -67), (-3, 963), (1_027, 963), (1_027, -67)],
+    &[],
+];
+
+/// An icon face: [`ICON_OUTLINES`] in a TrueType font whose every glyph
+/// header says the whole em, not the ink (the icon fonts KUI ships are as
+/// loose on the left, top and bottom).
+#[derive(Clone)]
+pub struct IconFace {
+    pub family: &'static str,
+    pub upem: u16,
+    pub ascent: i16,
+    pub descent: i16,
+    /// The glyph each code point from U+E000 up maps to.
+    pub glyphs: Vec<u16>,
+    /// Extra tables, as written.
+    pub extra: Vec<([u8; 4], Vec<u8>)>,
+}
+
+impl Default for IconFace {
+    fn default() -> Self {
+        Self {
+            family: "KUI Test Icons",
+            upem: ICON_UPEM,
+            ascent: 960,
+            descent: -64,
+            glyphs: vec![1, 2, 3, 4],
+            extra: Vec::new(),
+        }
+    }
+}
+
+impl IconFace {
+    /// The font file.
+    pub fn build(&self) -> Vec<u8> {
+        let glyphs = ICON_OUTLINES.len() as u16 + 1;
+        // `.notdef` is empty, as glyph 4 is.
+        let mut glyf = Vec::new();
+        let mut loca = u32(0);
+        for outline in std::iter::once(&[][..]).chain(ICON_OUTLINES) {
+            glyf.extend(self.simple_glyph(outline));
+            loca.extend(u32(glyf.len() as u32));
+        }
+        let mut map: Vec<(u16, u16)> = (0xE000..).zip(self.glyphs.iter().copied()).collect();
+        // A character text can ask for, so a font system that still holds
+        // the face would find it drawing one.
+        map.push((0x2603, 1));
+        let em = [0, self.descent, self.upem as i16, self.ascent];
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
+            (
+                *b"head",
+                [
+                    u32(0x0001_0000),
+                    u32(0x0001_0000),
+                    u32(0), // checksumAdjustment, set by `sfnt`
+                    u32(0x5F0F_3CF5),
+                    u16(0),
+                    u16(self.upem),
+                    vec![0; 16], // created, modified
+                    em.iter().flat_map(|edge| i16(*edge)).collect(),
+                    u16(0), // macStyle
+                    u16(8), // lowestRecPPEM
+                    i16(2), // fontDirectionHint
+                    i16(1), // indexToLocFormat: long offsets
+                    i16(0), // glyphDataFormat
+                ]
+                .concat(),
+            ),
+            (
+                *b"hhea",
+                [
+                    u32(0x0001_0000),
+                    i16(self.ascent),
+                    i16(self.descent),
+                    i16(0), // lineGap
+                    u16(self.upem),
+                    i16(0),
+                    i16(0),
+                    i16(self.upem as i16), // the bearings and extent
+                    i16(1),
+                    i16(0),
+                    i16(0), // the caret
+                    vec![0; 8],
+                    i16(0), // metricDataFormat
+                    u16(glyphs),
+                ]
+                .concat(),
+            ),
+            (
+                *b"maxp",
+                [
+                    u32(0x0001_0000),
+                    u16(glyphs),
+                    u16(4), // maxPoints
+                    u16(1), // maxContours
+                    u16(0),
+                    u16(0), // no composite
+                    u16(1), // maxZones
+                    vec![0; 16],
+                ]
+                .concat(),
+            ),
+            (
+                *b"hmtx",
+                (0..glyphs)
+                    .flat_map(|_| [u16(self.upem), i16(0)].concat())
+                    .collect(),
+            ),
+            (*b"cmap", cmap4(&map)),
+            (*b"name", names(self.family)),
+            (*b"post", post()),
+            (*b"OS/2", os2()),
+            (*b"glyf", glyf),
+            (*b"loca", loca),
+        ];
+        tables.extend(self.extra.iter().cloned());
+        sfnt(tables)
+    }
+
+    /// A `glyf` entry of one contour through `points`, padded to 4 bytes,
+    /// its header box the em's; none for no point.
+    fn simple_glyph(&self, points: &[Point]) -> Vec<u8> {
+        if points.is_empty() {
+            return Vec::new();
+        }
+        let deltas = |axis: fn(&Point) -> i16| -> Vec<u8> {
+            let mut from = 0;
+            (points.iter().map(axis))
+                .flat_map(|at| i16(at - std::mem::replace(&mut from, at)))
+                .collect()
+        };
+        let mut glyph = [
+            i16(1), // one contour
+            i16(0),
+            i16(self.descent),
+            i16(self.upem as i16),
+            i16(self.ascent),
+            u16(points.len() as u16 - 1), // its last point
+            u16(0),                       // no instruction
+            vec![1; points.len()],        // on the curve, two-byte deltas
+            deltas(|point| point.0),
+            deltas(|point| point.1),
+        ]
+        .concat();
+        glyph.resize(glyph.len().next_multiple_of(4), 0);
+        glyph
     }
 }
 

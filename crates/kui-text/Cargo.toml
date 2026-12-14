@@ -61,6 +61,10 @@ unicode-script = "0.5.8"
 # BidiInfo on left-to-right text (F-788) to BidiInfo's own levels. The version
 # cosmic-text already pulls in, with its Unicode tables.
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
+# The icon set KUI ships, whose every icon the icon tables are tested over.
+# A leaf over kui-types, so this crate still reaches no other KUI crate
+# outside its tests.
+kui-icons.workspace = true
 # The table the shape cache had before its own (F-353): the control its
 # no-rehash timing must see rehash.
 hashbrown.workspace = true

@@ -983,6 +983,15 @@ impl OutlineRun<'_> {
         outline_box(&mut self.scaler, self.outline, &key.cache_key(self.id))
     }
 
+    /// Whether the outline of `key`, a key it serves, scales: false for a
+    /// glyph the face does not hold or whose outline does not read, true
+    /// for one with no contour. [`Self::ink_box`] gives none of them a box.
+    #[cold]
+    pub(crate) fn scales(&mut self, key: GlyphKey) -> bool {
+        debug_assert!(self.serves(key), "a key the run serves");
+        self.scaler.scale_outline_into(key.glyph_id(), self.outline)
+    }
+
     /// [`GlyphRasterizer::band_extent`] of `key`, a key it serves, from a
     /// band run. Out of line, as [`Self::ink_box`].
     #[inline(never)]

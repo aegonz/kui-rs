@@ -62,6 +62,26 @@ impl GlyphKey {
         ])
     }
 
+    /// An icon's key: `glyph` of the face at `face`, `px` whole device
+    /// pixels to the em, drawn `y_bin` quarter pixels above its origin's
+    /// row, for the library tagged `tag`.
+    ///
+    /// Coverage (variant 0), its x on a whole pixel (bin 0), never hinted:
+    /// hinting would move an icon's strokes off the box measured from its
+    /// outline, and a key with no raster flag is hinted. The weight is 400
+    /// whatever the face's own: an icon's stroke weight is its face.
+    #[inline]
+    pub(crate) const fn outline(tag: u32, face: u16, glyph: u16, px: u16, y_bin: u32) -> Self {
+        Self([
+            tag,
+            (face as u32) << 16 | glyph as u32,
+            (px as f32).to_bits(),
+            (y_bin & 3) << Y_BIN_SHIFT
+                | CacheKeyFlags::DISABLE_HINTING.bits() << FLAGS_SHIFT
+                | (fontdb::Weight::NORMAL.0 as u32) << WEIGHT_SHIFT,
+        ])
+    }
+
     /// The key's words, which [`Self::from_bits`] takes back.
     #[must_use]
     pub const fn to_bits(self) -> [u32; 4] {
@@ -111,6 +131,7 @@ impl GlyphKey {
     /// axis, whatever weight was asked; for a variable face, the asked
     /// weight clamped to its `wght` axis, rounded outward to a whole weight
     /// (past a fractional axis end it can read up to 1 beyond the axis).
+    /// An icon's key ([`crate::FontLibrary::icon`]) says 400 in every face.
     #[must_use]
     pub const fn weight(self) -> u16 {
         (self.0[3] >> WEIGHT_SHIFT) as u16
@@ -123,8 +144,9 @@ impl GlyphKey {
         (self.0[3] >> X_BIN_SHIFT) & 3
     }
 
-    /// The y subpixel bin: always 0 for a shaped glyph, whose y is a whole
-    /// pixel before binning.
+    /// The y subpixel bin, quarter pixels up: always 0 for a shaped glyph,
+    /// whose y is a whole pixel before binning; for an icon, where its
+    /// baseline falls between pixels ([`crate::FontLibrary::icon`]).
     #[must_use]
     pub const fn y_bin(self) -> u32 {
         (self.0[3] >> Y_BIN_SHIFT) & 3
@@ -225,6 +247,22 @@ mod tests {
         assert_eq!(marked.variant(), 0xf);
         assert_eq!(marked.with_variant(0), key);
         assert_eq!(GlyphKey::from_bits(marked.to_bits()), Some(marked));
+    }
+
+    /// An icon's key is coverage on a whole x pixel, unhinted, at weight
+    /// 400, and its words come back.
+    #[test]
+    fn icon_key_unhinted() {
+        let key = GlyphKey::outline(7, 0xfffe, 0xbeef, 24, 3);
+        assert_eq!(key.flags(), CacheKeyFlags::DISABLE_HINTING);
+        assert_eq!((key.x_bin(), key.y_bin(), key.variant()), (0, 3, 0));
+        assert_eq!((key.library_tag(), key.face_index()), (7, 0xfffe));
+        assert_eq!((key.glyph_id(), key.font_size()), (0xbeef, 24.0));
+        assert_eq!(key.weight(), 400);
+        assert_eq!(GlyphKey::from_bits(key.to_bits()), Some(key));
+        // Control: a small key with no flag is one cosmic-text hints.
+        let plain = key.with_flags(CacheKeyFlags::empty());
+        assert_ne!(plain, key);
     }
 
     /// Words no key has are refused: tag 0, the face index no table
