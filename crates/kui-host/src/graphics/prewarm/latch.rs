@@ -241,6 +241,12 @@ pub enum StartMark {
     /// The start, armed plain: the frame keeps the pre-warm committed for
     /// the start it left, less than [`KEEP_WARM`] before this one.
     Kept,
+    /// A wake at this instant, the start the frame left, and not at its new
+    /// one: the hook is committing for it now, and the frame can be armed
+    /// again only once that has ended. The link thread runs the hook and
+    /// then fires its deadlines, so the wake comes after the commit, and the
+    /// start is planned again then.
+    Rewake(Instant),
 }
 
 /// How a frame found its pre-warm when it started ([`StartMarks::start`]).
@@ -335,7 +341,9 @@ impl StartMarks {
     /// start is marked unless the GPU is `busy` with the previous frame
     /// where the hook would commit. A frame not armed is armed here if a
     /// pre-warm is `wanted` and a buffer is ready (`fill`), and one whose
-    /// commit was for a start too long before this one is armed again.
+    /// commit was for a start too long before this one is armed again: at
+    /// once where the commit has ended, and after a wake where it has not
+    /// ([`StartMark::Rewake`]).
     #[inline]
     pub fn plan(
         &mut self,
@@ -418,10 +426,11 @@ impl StartMarks {
                 }
             }
         }
+        let kept = at < given + KEEP_WARM;
         match phase {
-            // Under way, for the start given: planned again once it ended.
-            phase::COMMITTING => StartMark::Plain,
-            phase::WARMED if at < given + KEEP_WARM => StartMark::Kept,
+            phase::COMMITTING if kept => StartMark::Plain,
+            phase::COMMITTING => StartMark::Rewake(given),
+            phase::WARMED if kept => StartMark::Kept,
             // Committed or missed for a start that has gone. Its buffer is
             // filled first. One not ready is the hook's to count.
             _ => {
@@ -746,7 +755,8 @@ mod tests {
     /// it again whatever the hook did, an armed start that moves takes a
     /// new one, and so does a frame committed or missed for a start that
     /// has gone. A commit under way, or for a start less than
-    /// [`KEEP_WARM`] before the new one, keeps its own.
+    /// [`KEEP_WARM`] before the new one, keeps its own: a start past that
+    /// asks for a wake once the commit has ended.
     #[test]
     fn each_start_is_given_a_ticket_of_its_own() {
         let (mut marks, at) = new();
@@ -758,11 +768,12 @@ mod tests {
         assert!(!latch.claim(first), "the start left");
         assert!(latch.claim(first + 1));
         let late = near + KEEP_WARM;
-        assert_eq!(plan(&mut marks, late), StartMark::Plain, "under way");
+        let kept = late - Duration::from_nanos(1);
+        assert_eq!(plan(&mut marks, late), StartMark::Rewake(near), "under way");
+        assert_eq!(plan(&mut marks, kept), StartMark::Plain, "and covered");
         assert_eq!(plan(&mut marks, near), StartMark::Marked(first + 1));
         latch.release(first + 1, true);
         assert_eq!(plan(&mut marks, near), StartMark::Marked(first + 1));
-        let kept = late - Duration::from_nanos(1);
         assert_eq!(plan(&mut marks, kept), StartMark::Kept);
         assert_eq!(plan(&mut marks, late), StartMark::Marked(first + 2));
         assert_eq!(marks.told(late), Told::Unwarmed, "armed again");

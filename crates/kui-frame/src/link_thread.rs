@@ -1410,6 +1410,48 @@ mod tests {
         );
     }
 
+    /// A hook that has entered and not returned until told to.
+    struct HeldHook {
+        entered: AtomicBool,
+        leave: AtomicBool,
+    }
+
+    // Runs on the link thread, where a panic aborts the test binary.
+    impl FrameStartHook for HeldHook {
+        fn before_start(&self, _start: u64, _lead_ns: i64) {
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.leave.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+
+    /// F-877: a deadline armed while a hook runs, already due, fires only
+    /// once the hook has returned: a window whose start moved during its
+    /// hook's commit asks for this wake to mark the new start after it.
+    #[test]
+    fn a_deadline_armed_during_a_hook_fires_after_it() {
+        let thread = LinkThread::spawn("kui-link-test-held-hook");
+        let log = Arc::new(Log::default());
+        let hook = Arc::new(HeldHook {
+            entered: AtomicBool::new(false),
+            leave: AtomicBool::new(false),
+        });
+        let handle = thread.register_with_hook(idle_source(&log), log.clone(), hook.clone());
+        let start = Instant::now() + Duration::from_millis(5);
+        handle.arm_frame_start(start, 1);
+        let entered = wait_until(|| hook.entered.load(Ordering::SeqCst));
+        handle.arm_deadline(start);
+        std::thread::sleep(Duration::from_millis(20));
+        let during = log.deadline_count();
+        // Let go before any assert: the thread's drop waits for the hook.
+        hook.leave.store(true, Ordering::SeqCst);
+        assert!(entered, "the hook ran");
+        assert_eq!(during, 0, "held back by the hook");
+        let fired = log.wait_deadlines(1, Duration::from_secs(2));
+        assert_eq!(fired.len(), 1, "and fired after it");
+    }
+
     /// The hook's lead on a thread of its own, 400 starts marked 3 to 9 ms
     /// ahead (F-841: D3's constant and the warm keep read it, pre-registered
     /// for P2). A measurement, run by hand with `--ignored --nocapture`.

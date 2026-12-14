@@ -193,6 +193,10 @@ pub struct PrewarmCounts {
     /// Marked starts that moved once the hook had claimed or missed them:
     /// the commit is the old start's. The frame thread's.
     pub moves_lost: u64,
+    /// Wakes asked for at a start that moved while its commit was under way
+    /// ([`StartMark::Rewake`]), so the new start can be marked after it: the
+    /// frame thread's.
+    pub rewakes: u64,
     /// Frames that waited for a commit that ended without warming (no
     /// buffer): told warm, started cold; the frame thread's. A wait that
     /// gave up is counted in [`Self::wait_timeouts`].
@@ -231,6 +235,7 @@ impl std::ops::Add for PrewarmCounts {
             kept_warm: self.kept_warm + other.kept_warm,
             starts_moved: self.starts_moved + other.starts_moved,
             moves_lost: self.moves_lost + other.moves_lost,
+            rewakes: self.rewakes + other.rewakes,
             waited_cold: self.waited_cold + other.waited_cold,
             hooks: self.hooks + other.hooks,
             hook_total_ns: self.hook_total_ns.saturating_add(other.hook_total_ns),
