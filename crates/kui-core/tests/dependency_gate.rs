@@ -127,7 +127,7 @@
 //!   on the producer's wake) is asked for by nothing but its own readings
 //!   test's required-features: no dependency edge, no feature of any
 //!   package, and no other target (S2); `kui-proofs` does not enable it.
-//! - **The data worker** (`kui-data`, D-2): sorts, filters and totals a
+//! - **The data worker** (`kui-data`): sorts, filters and totals a
 //!   row set on its own thread. Among KUI crates it reaches only the core's
 //!   closure ([`DATA_ALLOWED`]), no GPU or window crate, no async runtime
 //!   ([`NO_RUNTIME`]) and no `futures-*` crate ([`NO_FUTURES`]), and
