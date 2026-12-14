@@ -123,6 +123,9 @@ objc2-core-graphics-03 = { workspace = true, features = [
     "CGEvent",
     "CGEventTypes",
     "CGRemoteOperation",
+    # `placement_recorder` names the window that keeps it from a click
+    # (`CGWindowListCopyWindowInfo`).
+    "CGWindow",
 ] }
 # winit's own AppKit line (objc2 0.5, AppKit 0.2): `tests/menu_view.rs`
 # reads the keys the text view forwards as winit 0.30 does, through it
