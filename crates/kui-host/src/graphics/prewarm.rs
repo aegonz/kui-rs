@@ -191,11 +191,12 @@ pub struct PrewarmCounts {
     /// start's hook claims nothing (F-877): the frame thread's.
     pub starts_moved: u64,
     /// Marked starts that moved once the hook had claimed or missed them:
-    /// the commit is the old start's. The frame thread's.
+    /// the commit is the old start's. One planned again at several wakes
+    /// counts once. The frame thread's.
     pub moves_lost: u64,
-    /// Wakes asked for at a start that moved while its commit was under way
-    /// ([`StartMark::Rewake`]), so the new start can be marked after it: the
-    /// frame thread's.
+    /// Those of [`Self::moves_lost`] whose commit was under way and did not
+    /// cover the new start: a wake was asked for at the old one, to mark the
+    /// new one after the commit ([`StartMark::Rewake`]).
     pub rewakes: u64,
     /// Frames that waited for a commit that ended without warming (no
     /// buffer): told warm, started cold; the frame thread's. A wait that
@@ -273,10 +274,11 @@ pub trait PrewarmFeed: Send {
     /// Make sure a buffer waits for the next commit, encoding one if the
     /// last was committed; `false` when none could be made. Reads the
     /// finished pre-warms on the way. It never waits for the hook: while
-    /// one holds what the two share, `false` (F-883).
+    /// one is committing, `false` (F-883).
     fn fill(&mut self) -> bool;
 
-    /// What the feed and the hook counted.
+    /// What the feed and the hook counted: a readout's, which may wait for
+    /// a commit under way.
     fn counts(&self) -> PrewarmCounts;
 
     /// Make the hook commit only for frames whose number `warm_one_in`
@@ -409,8 +411,9 @@ impl WindowPrewarm {
     pub fn counts(&self) -> PrewarmCounts {
         #[cfg(feature = "metrics")]
         let moves = PrewarmCounts {
-            starts_moved: self.marks.moves.0,
-            moves_lost: self.marks.moves.1,
+            starts_moved: self.marks.moves.won,
+            moves_lost: self.marks.moves.lost,
+            rewakes: self.marks.moves.rewakes,
             ..PrewarmCounts::default()
         };
         #[cfg(not(feature = "metrics"))]
@@ -451,7 +454,6 @@ mod metal {
     };
 
     use std::sync::Arc;
-    #[cfg(feature = "metrics")]
     use std::sync::atomic::{AtomicU64, Ordering};
     #[cfg(feature = "metrics")]
     use std::time::Instant;
@@ -768,13 +770,13 @@ mod metal {
     }
 
     /// What the hook and the feed pass each other: the buffer for the next
-    /// commit, the slot, and the last finished pre-warm. Behind a lock that
-    /// the latch keeps uncontended: the feed fills it before the loop arms
-    /// a frame (at a frame's end, a start planned again, or an idle park),
-    /// and the hook commits only for a start it claimed, which a frame
-    /// waits for before its first submit; a hook running for a start the
-    /// loop has left fails its claim before it locks. A frame that gave up
-    /// that wait can find it held ([`PrewarmFeeder::fill`]).
+    /// commit, the slot, and the last finished pre-warm. Behind a lock the
+    /// hook takes only to commit, for a start it claimed, so the latch keeps
+    /// it uncontended: the feed fills it before the loop arms a frame (at a
+    /// frame's end, a start planned again, or an idle park), and a frame
+    /// waits for a commit under way before its first submit. Only a frame
+    /// that did not wait one out, or gave up, can find it held at its end
+    /// ([`PrewarmFeeder::fill`]).
     #[derive(Default)]
     struct Cell {
         buffer: Option<PrewarmBuffer>,
@@ -816,6 +818,9 @@ mod metal {
     pub struct PrewarmHook {
         latch: Arc<PrewarmLatch>,
         cell: Mutex<Cell>,
+        /// Its misses, by [`Unwarmed`] cause: beside the cell, so a miss
+        /// never holds that against the frame thread's fill.
+        missed: [AtomicU64; Unwarmed::ALL.len()],
         /// [`WindowPrewarm::set_forced_miss`]'s `warm_one_in`.
         #[cfg(feature = "metrics")]
         forced_miss: AtomicU64,
@@ -861,8 +866,17 @@ mod metal {
         /// Armed `ticket` goes without a commit, for `cause`, counted once.
         fn miss(&self, ticket: u64, cause: Unwarmed) {
             if self.latch.miss(ticket) {
-                self.cell.lock().slot.note_unwarmed(cause);
+                self.missed[cause.index()].fetch_add(1, Ordering::Relaxed);
             }
+        }
+
+        /// What the slot and the hook counted.
+        fn counts(&self) -> PrewarmCounts {
+            let mut counts = self.cell.lock().slot.counts();
+            for (count, missed) in counts.unwarmed.0.iter_mut().zip(&self.missed) {
+                *count += missed.load(Ordering::Relaxed);
+            }
+            counts
         }
     }
 
@@ -876,13 +890,13 @@ mod metal {
     }
 
     impl PrewarmFeed for PrewarmFeeder {
-        /// A frame that gave up on a commit that does not end
-        /// ([`super::COMMIT_WAIT_MAX`]) comes here at its end with the hook
-        /// still holding the cell: a blocking lock would then hold the
-        /// frame thread for as long as that commit, so a held cell is no
-        /// buffer (F-883). Otherwise the hook holds it only to count a
-        /// miss: the buffer it did not take is still there, and a frame
-        /// armed again after one is armed whatever this says.
+        /// A held cell is a commit under way, for a frame that gave up its
+        /// wait ([`super::COMMIT_WAIT_MAX`]) or built nothing to present: a
+        /// blocking lock would hold the frame thread for as long as that
+        /// commit, so it is no buffer, and the next frame is armed at its
+        /// start if at all (F-883). In every other call the hook is done
+        /// with the cell: a frame planned again, or parked, is armed again
+        /// only once its commit was released, after the lock.
         fn fill(&mut self) -> bool {
             let (finished, ready) = {
                 let Some(mut cell) = self.hook.cell.try_lock() else {
@@ -916,7 +930,7 @@ mod metal {
         }
 
         fn counts(&self) -> PrewarmCounts {
-            self.counts + self.hook.cell.lock().slot.counts()
+            self.counts + self.hook.counts()
         }
 
         #[cfg(feature = "metrics")]
@@ -940,6 +954,7 @@ mod metal {
         let hook = Arc::new(PrewarmHook {
             latch: Arc::clone(&latch),
             cell: Mutex::new(Cell::default()),
+            missed: std::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(feature = "metrics")]
             forced_miss: AtomicU64::new(0),
         });

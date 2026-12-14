@@ -1426,9 +1426,10 @@ mod tests {
         }
     }
 
-    /// F-877: a deadline armed while a hook runs, already due, fires only
-    /// once the hook has returned: a window whose start moved during its
-    /// hook's commit asks for this wake to mark the new start after it.
+    /// A deadline armed while a hook runs fires only once the hook has
+    /// returned, though it is due already. A window whose start moved during
+    /// its hook's commit relies on it (F-877): it asks for a wake at the
+    /// start it left, to mark the new one after the commit.
     #[test]
     fn a_deadline_armed_during_a_hook_fires_after_it() {
         let thread = LinkThread::spawn("kui-link-test-held-hook");
@@ -1438,18 +1439,22 @@ mod tests {
             leave: AtomicBool::new(false),
         });
         let handle = thread.register_with_hook(idle_source(&log), log.clone(), hook.clone());
-        let start = Instant::now() + Duration::from_millis(5);
-        handle.arm_frame_start(start, 1);
+        handle.arm_frame_start(Instant::now() + Duration::from_millis(5), 1);
         let entered = wait_until(|| hook.entered.load(Ordering::SeqCst));
-        handle.arm_deadline(start);
+        // On a loaded machine the thread's pass can come past the start, and
+        // fires that before it runs the hook.
+        let before = log.deadline_count();
+        let due = Instant::now();
+        handle.arm_deadline(due);
         std::thread::sleep(Duration::from_millis(20));
         let during = log.deadline_count();
         // Let go before any assert: the thread's drop waits for the hook.
         hook.leave.store(true, Ordering::SeqCst);
         assert!(entered, "the hook ran");
-        assert_eq!(during, 0, "held back by the hook");
-        let fired = log.wait_deadlines(1, Duration::from_secs(2));
-        assert_eq!(fired.len(), 1, "and fired after it");
+        assert_eq!(during, before, "held back by the hook");
+        let fired = log.wait_deadlines(before + 1, Duration::from_secs(2));
+        let last = fired.last().map(|&(at, _)| at);
+        assert_eq!(last, Some(due), "and fired after it");
     }
 
     /// The hook's lead on a thread of its own, 400 starts marked 3 to 9 ms

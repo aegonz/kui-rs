@@ -1198,8 +1198,9 @@ where
         match self.start_mark(at) {
             StartMark::Marked(ticket) => self.arm(at, Some(ticket)),
             StartMark::Plain | StartMark::Kept => self.arm(at, None),
-            // The decide at that wake still says `at`, and marks it then. It
-            // may have come already: the link fires it on its next pass.
+            // The decide at that wake still says `at`, and marks it then.
+            // It may be past already: the link fires it on its next pass,
+            // after the hook.
             StartMark::Rewake(old) => self.arm(old, None),
         }
     }
@@ -1316,7 +1317,6 @@ where
                 self.kept_counted = Some((frame, at));
                 self.prewarm_counts.kept_warm += 1;
             }
-            self.prewarm_counts.rewakes += u64::from(matches!(mark, StartMark::Rewake(_)));
         }
         mark
     }
@@ -1366,10 +1366,13 @@ where
     /// [`Self::start_prewarm`] for a frame on the scheduler's slots, which
     /// no decide told anything (F-884): one armed while the window was
     /// paced, its display since gone to one with no period, has started for
-    /// the hook too, so the hook commits nothing among its buffers.
+    /// the hook too, so the hook commits nothing among its buffers. It is
+    /// taken back first: no start is marked on the slots, so going without
+    /// a pre-warm there is nothing to count.
     #[inline]
     fn start_unpaced(&mut self) {
-        if self.prewarm.is_some() {
+        if let Some(prewarm) = &self.prewarm {
+            prewarm.disarm();
             self.went_cold = false;
             self.start_prewarmed(Warmth::Warm, false);
         }
@@ -1408,12 +1411,13 @@ where
                     Unwarmed::NoMark
                 });
             }
-            // Committed for a start it left (`Told::Gone`): it started from
-            // an instant not its marked start.
-            Started::Warmed if self.went_cold => {
-                self.prewarm_counts.unwarmed.note(Unwarmed::NoMark);
-            }
             _ => {}
+        }
+        // Committed for a start it left (`Told::Gone`): it started from an
+        // instant not its marked start.
+        #[cfg(feature = "metrics")]
+        if self.went_cold && matches!(started, Started::Committing | Started::Warmed) {
+            self.prewarm_counts.unwarmed.note(Unwarmed::NoMark);
         }
     }
 
@@ -1475,15 +1479,15 @@ where
     /// when it started has ended (F-841 D8), or the wait gave up after
     /// [`COMMIT_WAIT_MAX`](crate::graphics::prewarm::COMMIT_WAIT_MAX). The
     /// build almost always covered it. A commit that did not warm, or one
-    /// not waited out, leaves the frame unwarmed for D3; counted
-    /// (`metrics`).
+    /// not waited out, leaves the frame unwarmed for D3, counted
+    /// (`metrics`), and so does one for a start it left long before.
     #[inline]
     fn wait_prewarm_commit(&mut self) {
         if std::mem::take(&mut self.commit_wait)
             && let Some(prewarm) = &self.prewarm
         {
             let ended = prewarm.wait_ended();
-            self.starting_unwarmed = ended != Some(true);
+            self.starting_unwarmed = self.went_cold || ended != Some(true);
             #[cfg(feature = "metrics")]
             match ended {
                 None => self.prewarm_counts.wait_timeouts += 1,
@@ -3494,7 +3498,8 @@ mod tests {
         #[cfg(feature = "metrics")]
         {
             let counts = rig.window_loop.prewarm_counts();
-            assert_eq!(counts.rewakes, 2, "asked twice: {counts:?}");
+            assert_eq!(counts.moves_lost, 1, "planned three times: {counts:?}");
+            assert_eq!(counts.rewakes, 1, "armed once: {counts:?}");
             assert_eq!(counts.starts_moved, 1, "to the far start: {counts:?}");
         }
     }
@@ -3511,11 +3516,41 @@ mod tests {
         let moved = start + KEEP_WARM - Duration::from_nanos(1);
         assert_eq!(rig.window_loop.start_mark(moved), StartMark::Plain);
         assert_eq!(marks(&rig).given(), Some(start), "its start");
-        latch(&rig).release(ticket, true);
-        assert_eq!(decide(&mut rig, moved), (Warmth::Warm, false));
         let gone = start + KEEP_WARM;
-        assert_eq!(decide(&mut rig, gone), (Warmth::Unwarmed, false), "gone");
-        assert!(rig.window_loop.went_cold);
+        for under_way in [true, false] {
+            if !under_way {
+                latch(&rig).release(ticket, true);
+            }
+            assert_eq!(decide(&mut rig, moved), (Warmth::Warm, false));
+            let late = decide(&mut rig, gone);
+            assert_eq!(late, (Warmth::Unwarmed, false), "gone, {under_way}");
+            assert!(rig.window_loop.went_cold);
+        }
+    }
+
+    /// A frame started past what its commit covers, the commit still under
+    /// way, waits for its end and reads unwarmed for D3 all the same.
+    #[test]
+    fn a_frame_gone_past_a_commit_under_way_starts_unwarmed() {
+        let mut rig = prewarmed();
+        let start = rig.link.lock().armed.expect("its start is armed");
+        let ticket = ticket(&rig);
+        assert!(latch(&rig).claim(ticket));
+        let late = decide(&mut rig, start + KEEP_WARM);
+        assert_eq!(late, (Warmth::Unwarmed, false));
+        #[cfg(feature = "metrics")]
+        let before = rig.window_loop.prewarm_counts();
+        rig.window_loop.start_prewarm(Warmth::Unwarmed, false);
+        assert!(rig.window_loop.commit_wait, "before its first submit");
+        latch(&rig).release(ticket, true);
+        rig.window_loop.wait_prewarm_commit();
+        assert!(rig.window_loop.starting_unwarmed);
+        #[cfg(feature = "metrics")]
+        {
+            let counts = rig.window_loop.prewarm_counts();
+            let no_mark = before.unwarmed.get(Unwarmed::NoMark) + 1;
+            assert_eq!(counts.unwarmed.get(Unwarmed::NoMark), no_mark, "{counts:?}");
+        }
     }
 
     /// F-841 D6: an idle park drops the link's mark of a frame the hook
@@ -3792,6 +3827,45 @@ mod tests {
         latch(&rig).release(ticket, true);
     }
 
+    /// The window's next frame, on a display with no period: on the
+    /// scheduler's slots.
+    fn slot_frame(rig: &mut Rig, x: f32) {
+        let presented = rig.presented().len();
+        rig.pointer(x);
+        rig.settle();
+        for _ in 0..4 {
+            if rig.presented().len() > presented {
+                break;
+            }
+            rig.clock.advance(PERIOD);
+            rig.tick();
+            rig.settle();
+        }
+        assert_eq!(rig.presented().len(), presented + 1, "the frame ran");
+        let call = rig.window_loop.presenter.calls.last();
+        assert_eq!(call, Some(&None), "on the slots");
+    }
+
+    /// F-884: frames on the slots, armed at each one's end while the
+    /// pre-warm is on, are told nothing and count nowhere: no start is
+    /// marked there.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn frames_on_the_slots_are_not_counted_unwarmed() {
+        let mut rig = prewarmed();
+        let unknown = PaceDisplay {
+            period_ns: 0,
+            ..DELL
+        };
+        send_settled(&mut rig, display(unknown));
+        let before = rig.window_loop.prewarm_counts();
+        for x in [20.0, 30.0, 40.0] {
+            assert!(marks(&rig).pending(), "armed");
+            slot_frame(&mut rig, x);
+        }
+        assert_eq!(rig.window_loop.prewarm_counts().unwarmed, before.unwarmed);
+    }
+
     /// F-884: a frame armed while its window was paced and started on the
     /// scheduler's slots (the window moved to a display with no period) has
     /// started for the hook too: a hook that comes during the frame claims
@@ -3813,25 +3887,9 @@ mod tests {
                 period_ns: 0,
                 ..DELL
             };
-            let presented = rig.presented().len();
             send_settled(&mut rig, display(unknown));
-            rig.pointer(20.0);
-            rig.settle();
-            for _ in 0..4 {
-                if rig.presented().len() > presented {
-                    break;
-                }
-                rig.clock.advance(PERIOD);
-                rig.tick();
-                rig.settle();
-            }
-            assert_eq!(rig.presented().len(), presented + 1, "the frame ran");
-            assert_eq!(
-                rig.window_loop.presenter.calls.last(),
-                Some(&None),
-                "on the slots"
-            );
-            assert!(latch(&rig).started(ticket), "and started for the hook");
+            slot_frame(&mut rig, 20.0);
+            assert!(latch(&rig).started(ticket), "started for the hook");
             assert!(!latch(&rig).claim(ticket));
             #[cfg(feature = "metrics")]
             {
