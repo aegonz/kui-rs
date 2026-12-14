@@ -323,9 +323,15 @@ impl StartMarks {
     pub fn arm(&mut self, frame: u64) {
         self.ticket = (self.ticket + 1).max(frame << MOVE_BITS);
         self.given = None;
-        self.latch
-            .word
-            .store(word(self.ticket, phase::ARMED), Ordering::Release);
+        let armed = word(self.ticket, phase::ARMED);
+        #[cfg(not(all(test, loom)))]
+        self.latch.word.store(armed, Ordering::Release);
+        // A late release's swap that found the older word comes before this
+        // store in the word's one order: nothing lies between what a swap
+        // read and what it wrote. loom does not know that of a plain store,
+        // and could read the release's word after it.
+        #[cfg(all(test, loom))]
+        self.latch.word.swap(armed, Ordering::Release);
     }
 
     /// Give the ticket out for the start `at`.
@@ -555,6 +561,12 @@ impl StartMarks {
     #[cfg(test)]
     pub(crate) fn armed(&self) -> bool {
         matches!(self.phase(), phase::ARMED..=phase::MISSED)
+    }
+
+    /// Whether the hook committed for it, and no more (the models).
+    #[cfg(all(test, loom))]
+    pub(crate) fn warmed(&self) -> bool {
+        self.phase() == phase::WARMED
     }
 
     /// Whether it is armed and the hook has yet to come for it (tests).
