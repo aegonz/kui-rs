@@ -39,6 +39,7 @@
 //! ([`panel_ends`]).
 
 use std::cell::RefCell;
+use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -206,7 +207,9 @@ pub fn sheet_key_trace_on() -> bool {
 }
 
 /// One sheet-key trace line ([`sheet_key_trace_on`]): the wall clock in
-/// milliseconds (to line up with a check's record), then `what`.
+/// milliseconds (to line up with a check's record), then `what`. A line
+/// stderr refuses is lost: the trace runs inside AppKit's calls, where a
+/// panic must not start.
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
@@ -214,7 +217,8 @@ pub fn sheet_key_trace(what: std::fmt::Arguments<'_>) {
     let unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
-    eprintln!("kui-sheet-key unix_ms={unix_ms} {what}");
+    let line = format!("kui-sheet-key unix_ms={unix_ms} {what}\n");
+    let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
 /// Count a gain of key the executor saw.
@@ -487,12 +491,15 @@ impl Sheets {
 
     /// The entry of `ticket`, out of the table, the borrow released.
     fn take(&self, ticket: Ticket) -> Option<Live> {
-        let mut live = self.live.borrow_mut();
-        let at = live.iter().position(|entry| entry.ticket == ticket)?;
+        let entry = {
+            let mut live = self.live.borrow_mut();
+            let at = live.iter().position(|entry| entry.ticket == ticket)?;
+            live.remove(at)
+        };
         if sheet_key_trace_on() {
             sheet_key_trace(format_args!("take {ticket:?}"));
         }
-        Some(live.remove(at))
+        Some(entry)
     }
 
     /// Take out every entry `ends` picks; answer each `Lost`, then end
