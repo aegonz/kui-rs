@@ -33,18 +33,18 @@
 //! through its frame-start hook ([`kui_frame::link_thread::FrameStartHook`]),
 //! just before each paced frame its loop armed. [`PrewarmLatch`] is the one
 //! word the two threads hand each frame's pre-warm over with, so it commits
-//! before the frame's first buffer or not at all, and once a frame at most.
-//! [`WindowPrewarm`] is the loop's side; on Metal, `metal_prewarm` makes it
-//! with the hook to register on the window's link.
+//! before the frame's first buffer or not at all, and for the start it was
+//! marked for (F-877). [`WindowPrewarm`] is the loop's side; on Metal,
+//! `metal_prewarm` makes it with the hook to register on the window's link.
 
 use std::sync::Arc;
-use std::time::Duration;
-
-use kui_frame::link_thread::PREWARM_MAX_LEAD;
+use std::time::{Duration, Instant};
 
 mod latch;
 
-pub use latch::{PrewarmLatch, Started};
+pub use latch::{
+    GPU_AWAKE_MIN, KEEP_WARM, PrewarmLatch, StartMark, StartMarks, Started, Told, ticket_frame,
+};
 
 /// How long a frame that started while its pre-warm was being committed
 /// waits for the commit before its first submit (F-841 D8): a hang guard.
@@ -72,30 +72,9 @@ pub const COMMIT_WAIT_MAX: Duration = Duration::from_micros(500);
 /// nothing (one Metal call on the link thread). A skipped frame's GPU is
 /// idle at most this long before its start (and the prediction's error),
 /// well inside [`GPU_AWAKE_MIN`], whatever lead the hook would have had.
-pub const HOOK_LEAD: Duration = Duration::from_micros(300);
-
-/// The least time the GPU stays awake after its last work: F-822's probe
-/// read an idle step between 1 and 2 ms (a frame 1 ms after the last
-/// started 0.07 ms late, one 2 ms after 0.32 ms). A lower bound.
-pub const GPU_AWAKE_MIN: Duration = Duration::from_millis(1);
-
-/// How long after the GPU last had work a frame's start still counts as
-/// warm (F-841, manager ruling 2026-12-13): [`GPU_AWAKE_MIN`] less the
-/// hook's longest lead ([`PREWARM_MAX_LEAD`]).
 ///
-/// A warmed frame whose start moves later than the start its pre-warm was
-/// committed for by less than this keeps it, not armed again: the commit
-/// came at most [`PREWARM_MAX_LEAD`] before the old start, so the new one
-/// is less than [`GPU_AWAKE_MIN`] after it. Past this, a pre-warm committed
-/// for a start the frame left counts for nothing at its decide, and a
-/// frame starting this long after the window's previous frame is
-/// predicted to leave the GPU is told unwarmed. The frame's start to its
-/// first submit comes out of the same span, as it does out of a fresh
-/// pre-warm's, so a frame kept, or told warm at its decide, with a long
-/// build can find the GPU asleep: kept frames are counted
-/// ([`PrewarmCounts::kept_warm`]), and P2 reads late starts against the
-/// build.
-pub const KEEP_WARM: Duration = GPU_AWAKE_MIN.saturating_sub(PREWARM_MAX_LEAD);
+/// [`PREWARM_MAX_LEAD`]: kui_frame::link_thread::PREWARM_MAX_LEAD
+pub const HOOK_LEAD: Duration = Duration::from_micros(300);
 
 /// Why a planned frame went without a pre-warm (F-841 D6). A frame not
 /// warmed starts late on an idle GPU, so each cause is counted, by the
@@ -208,6 +187,12 @@ pub struct PrewarmCounts {
     /// Warmed frames whose start moved later by less than [`KEEP_WARM`]
     /// and kept their pre-warm: the frame thread's.
     pub kept_warm: u64,
+    /// Marked starts that moved before the hook claimed them, so the old
+    /// start's hook claims nothing (F-877): the frame thread's.
+    pub starts_moved: u64,
+    /// Marked starts that moved once the hook had claimed or missed them:
+    /// the commit is the old start's. The frame thread's.
+    pub moves_lost: u64,
     /// Frames that waited for a commit that ended without warming (no
     /// buffer): told warm, started cold; the frame thread's. A wait that
     /// gave up is counted in [`Self::wait_timeouts`].
@@ -244,6 +229,8 @@ impl std::ops::Add for PrewarmCounts {
             claimed_late: self.claimed_late + other.claimed_late,
             wait_timeouts: self.wait_timeouts + other.wait_timeouts,
             kept_warm: self.kept_warm + other.kept_warm,
+            starts_moved: self.starts_moved + other.starts_moved,
+            moves_lost: self.moves_lost + other.moves_lost,
             waited_cold: self.waited_cold + other.waited_cold,
             hooks: self.hooks + other.hooks,
             hook_total_ns: self.hook_total_ns.saturating_add(other.hook_total_ns),
@@ -294,10 +281,11 @@ pub trait PrewarmFeed: Send {
     fn set_forced_miss(&self, warm_one_in: u64);
 }
 
-/// A window's GPU pre-warm, as its loop drives it (F-841): the latch it
-/// shares with its link thread's hook, and the feed that encodes buffers.
+/// A window's GPU pre-warm, as its loop drives it (F-841): its side of the
+/// latch it shares with its link thread's hook, and the feed that encodes
+/// buffers.
 pub struct WindowPrewarm {
-    latch: Arc<PrewarmLatch>,
+    marks: StartMarks,
     feed: Box<dyn PrewarmFeed>,
     /// How long a frame waits for a commit under way: [`COMMIT_WAIT_MAX`].
     wait_max: Duration,
@@ -308,7 +296,7 @@ impl WindowPrewarm {
     #[must_use]
     pub fn new(latch: Arc<PrewarmLatch>, feed: Box<dyn PrewarmFeed>) -> Self {
         Self {
-            latch,
+            marks: StartMarks::new(latch),
             feed,
             wait_max: COMMIT_WAIT_MAX,
         }
@@ -335,16 +323,63 @@ impl WindowPrewarm {
         Self::new(Arc::new(PrewarmLatch::new()), Box::new(Always))
     }
 
-    /// The latch.
-    #[must_use]
-    pub fn latch(&self) -> &PrewarmLatch {
-        &self.latch
+    /// At the frame's end: arm `frame`, the next one, its buffer filled
+    /// first. Whether a buffer was ready; with none it is not armed.
+    pub fn arm(&mut self, frame: u64) -> bool {
+        let ready = self.feed.fill();
+        if ready {
+            self.marks.arm(frame);
+        }
+        ready
     }
 
-    /// The latch, to hand another thread (tests).
+    /// See [`StartMarks::plan`].
+    #[inline]
+    pub fn plan(
+        &mut self,
+        frame: u64,
+        at: Instant,
+        wanted: impl FnOnce() -> bool,
+        busy: impl FnOnce() -> bool,
+    ) -> StartMark {
+        let Self { marks, feed, .. } = self;
+        marks.plan(frame, at, wanted, || feed.fill(), busy)
+    }
+
+    /// See [`StartMarks::told`].
+    #[inline]
+    #[must_use]
+    pub fn told(&self, now: Instant) -> Told {
+        self.marks.told(now)
+    }
+
+    /// See [`StartMarks::disarm`].
+    pub fn disarm(&self) -> bool {
+        self.marks.disarm()
+    }
+
+    /// See [`StartMarks::park`].
+    #[inline]
+    pub fn park(&mut self, frame: u64, wanted: impl FnOnce() -> bool) {
+        let Self { marks, feed, .. } = self;
+        marks.park(frame, wanted, || feed.fill());
+    }
+
+    /// See [`StartMarks::start`].
+    pub fn start(&self) -> Started {
+        self.marks.start()
+    }
+
+    /// See [`StartMarks::wait_ended`], at most [`COMMIT_WAIT_MAX`].
+    #[must_use]
+    pub fn wait_ended(&self) -> Option<bool> {
+        self.marks.wait_ended(self.wait_max)
+    }
+
+    /// The loop's side of the latch (tests, which play the hook).
     #[cfg(test)]
-    pub(crate) fn shared_latch(&self) -> Arc<PrewarmLatch> {
-        Arc::clone(&self.latch)
+    pub(crate) const fn marks(&self) -> &StartMarks {
+        &self.marks
     }
 
     /// Wait up to `wait_max` for a commit under way rather than
@@ -355,21 +390,19 @@ impl WindowPrewarm {
         self.wait_max = wait_max;
     }
 
-    /// See [`PrewarmLatch::wait_committed`], at most [`COMMIT_WAIT_MAX`].
-    #[must_use]
-    pub fn wait_committed(&self, frame: u64) -> Option<bool> {
-        self.latch.wait_committed(frame, self.wait_max)
-    }
-
-    /// See [`PrewarmFeed::fill`].
-    pub fn fill(&mut self) -> bool {
-        self.feed.fill()
-    }
-
-    /// See [`PrewarmFeed::counts`].
+    /// What the feed and the hook counted ([`PrewarmFeed::counts`]), and
+    /// the starts that moved (`metrics`).
     #[must_use]
     pub fn counts(&self) -> PrewarmCounts {
-        self.feed.counts()
+        #[cfg(feature = "metrics")]
+        let moves = PrewarmCounts {
+            starts_moved: self.marks.moves.0,
+            moves_lost: self.marks.moves.1,
+            ..PrewarmCounts::default()
+        };
+        #[cfg(not(feature = "metrics"))]
+        let moves = PrewarmCounts::default();
+        self.feed.counts() + moves
     }
 
     /// A measurement arm (F-841 P2's forced-miss control): the hook
@@ -413,6 +446,8 @@ mod metal {
     use kui_frame::link_thread::{FrameStartHook, PREWARM_MIN_LEAD};
     use parking_lot::Mutex;
 
+    #[cfg(feature = "metrics")]
+    use super::ticket_frame;
     use super::{PrewarmCounts, PrewarmFeed, PrewarmLatch, PrewarmWork, Unwarmed, WindowPrewarm};
 
     type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
@@ -723,10 +758,10 @@ mod metal {
     /// commit, the slot, and the last finished pre-warm. Behind a lock that
     /// the latch keeps uncontended: the feed fills it before the loop arms
     /// a frame (at a frame's end, a start planned again, or an idle park),
-    /// and the hook commits
-    /// only a frame it claimed, which a frame waits for before its first
-    /// submit; a hook running for a frame the loop has left fails its
-    /// claim before it locks.
+    /// and the hook commits only for a start it claimed, which a frame
+    /// waits for before its first submit; a hook running for a start the
+    /// loop has left fails its claim before it locks. A frame that gave up
+    /// that wait can find it held ([`PrewarmFeeder::fill`]).
     #[derive(Default)]
     struct Cell {
         buffer: Option<PrewarmBuffer>,
@@ -736,6 +771,30 @@ mod metal {
         /// second place spares the link thread a release should a commit
         /// ever find the first taken.
         finished: [Option<FinishedPrewarm>; 2],
+    }
+
+    impl Cell {
+        /// Commit the buffer that waits. Whether the GPU is awake for it:
+        /// not with no buffer, which is counted.
+        fn commit(&mut self) -> bool {
+            let Some(buffer) = self.buffer.take() else {
+                self.slot.note_unwarmed(Unwarmed::NoBuffer);
+                return false;
+            };
+            match self.slot.commit(buffer) {
+                // Kept for the feed, which releases it off this thread; were
+                // both places taken, it goes here.
+                Ok(finished) => {
+                    if let Some(free) = self.finished.iter_mut().find(|kept| kept.is_none()) {
+                        *free = finished;
+                    }
+                }
+                // The cap: the last pre-warm is still on the GPU, so the GPU
+                // is awake; the buffer waits for the next frame.
+                Err(buffer) => self.buffer = Some(buffer),
+            }
+            true
+        }
     }
 
     /// The link thread's half (F-841 D2, D8): a window's frame-start hook,
@@ -750,84 +809,45 @@ mod metal {
     }
 
     impl FrameStartHook for PrewarmHook {
-        /// Claims armed `frame` and commits its buffer, `lead_ns` before its
-        /// start; nearer than [`PREWARM_MIN_LEAD`] or past it, the frame
-        /// goes without one and the cause is counted.
-        fn before_start(&self, frame: u64, lead_ns: i64) {
+        /// Claims the start its mark's `ticket` names, `lead_ns` ahead, and
+        /// commits a buffer for it. Nearer than [`PREWARM_MIN_LEAD`] or past
+        /// it, the frame goes without one and the cause is counted. A ticket
+        /// the loop has left does neither.
+        fn before_start(&self, ticket: u64, lead_ns: i64) {
             #[cfg(feature = "metrics")]
             {
                 let warm_one_in = self.forced_miss.load(Ordering::Relaxed);
-                if warm_one_in != 0 && !frame.is_multiple_of(warm_one_in) {
-                    self.miss(frame, Unwarmed::Forced);
+                if warm_one_in != 0 && !ticket_frame(ticket).is_multiple_of(warm_one_in) {
+                    self.miss(ticket, Unwarmed::Forced);
                     return;
                 }
             }
             if lead_ns <= 0 {
-                self.miss(frame, Unwarmed::PastStart);
+                self.miss(ticket, Unwarmed::PastStart);
                 return;
             }
             if Duration::from_nanos(lead_ns.unsigned_abs()) < PREWARM_MIN_LEAD {
-                self.miss(frame, Unwarmed::ShortLead);
+                self.miss(ticket, Unwarmed::ShortLead);
                 return;
             }
             #[cfg(feature = "metrics")]
             let called = Instant::now();
-            if !self.latch.claim(frame) {
-                return;
-            }
-            // Released cold if the commit unwinds, so the frame's wait ends.
-            let mut release = Release {
-                latch: &self.latch,
-                frame,
-                warm: false,
-            };
-            let mut cell = self.cell.lock();
-            let cell = &mut *cell;
-            release.warm = match cell.buffer.take() {
-                None => {
-                    cell.slot.note_unwarmed(Unwarmed::NoBuffer);
-                    false
-                }
-                Some(buffer) => match cell.slot.commit(buffer) {
-                    Ok(finished) => {
-                        // Kept for the feed, which releases it off this
-                        // thread; were both places taken, it goes here.
-                        if let Some(free) = cell.finished.iter_mut().find(|kept| kept.is_none()) {
-                            *free = finished;
-                        }
-                        true
-                    }
-                    // The cap: the last pre-warm is still on the GPU, so
-                    // the GPU is awake; the buffer waits for the next frame.
-                    Err(buffer) => {
-                        cell.buffer = Some(buffer);
-                        true
-                    }
-                },
-            };
-            #[cfg(feature = "metrics")]
-            cell.slot.note_hook(called.elapsed());
-        }
-    }
-
-    /// A claimed frame's release, on every way out of the hook, unwinding
-    /// included.
-    struct Release<'a> {
-        latch: &'a PrewarmLatch,
-        frame: u64,
-        warm: bool,
-    }
-
-    impl Drop for Release<'_> {
-        fn drop(&mut self) {
-            self.latch.release(self.frame, self.warm);
+            self.latch.commit(ticket, || {
+                let mut cell = self.cell.lock();
+                let warm = cell.commit();
+                #[cfg(feature = "metrics")]
+                cell.slot.note_hook(called.elapsed());
+                // The cell goes here, before the release: the next fill
+                // finds it free.
+                warm
+            });
         }
     }
 
     impl PrewarmHook {
-        /// Armed `frame` goes without a commit, for `cause`, counted once.
-        fn miss(&self, frame: u64, cause: Unwarmed) {
-            if self.latch.miss(frame) {
+        /// Armed `ticket` goes without a commit, for `cause`, counted once.
+        fn miss(&self, ticket: u64, cause: Unwarmed) {
+            if self.latch.miss(ticket) {
                 self.cell.lock().slot.note_unwarmed(cause);
             }
         }
@@ -992,10 +1012,20 @@ mod metal {
         /// frames the share leaves out.
         #[test]
         fn the_hook_commits_an_armed_frame_within_its_leads_only() {
-            use kui_frame::Warmth;
+            use std::time::Instant;
+
             use kui_frame::link_thread::{FrameStartHook, PREWARM_MIN_LEAD};
 
-            use super::super::{Started, Unwarmed};
+            use super::super::{StartMark, Started, Told, Unwarmed, WindowPrewarm};
+
+            /// `frame` armed, its start marked: the ticket.
+            fn marked(prewarm: &mut WindowPrewarm, frame: u64, at: Instant) -> u64 {
+                assert!(prewarm.arm(frame), "a buffer");
+                match prewarm.plan(frame, at, || true, || false) {
+                    StartMark::Marked(ticket) => ticket,
+                    mark => panic!("{mark:?}"),
+                }
+            }
 
             let _device_lock = METAL_DEVICE
                 .lock()
@@ -1007,15 +1037,14 @@ mod metal {
                 super::metal_prewarm(&queue, PrewarmWork::Fill).expect("a pre-warm");
             let least = i64::try_from(PREWARM_MIN_LEAD.as_nanos()).expect("a short lead");
             let within = least * 4;
-            let latch = prewarm.shared_latch();
-            assert!(prewarm.fill(), "a buffer");
-            latch.arm(1);
-            hook.before_start(1, least - 1);
-            hook.before_start(1, within);
-            assert_eq!(latch.warmth(1), Warmth::Unwarmed, "missed, and left so");
-            latch.arm(2);
-            hook.before_start(2, 0);
-            hook.before_start(3, within);
+            let at = Instant::now();
+            let first = marked(&mut prewarm, 1, at);
+            hook.before_start(first, least - 1);
+            hook.before_start(first, within);
+            assert_eq!(prewarm.told(at), Told::Unwarmed, "missed, and left so");
+            let second = marked(&mut prewarm, 2, at);
+            hook.before_start(second, 0);
+            hook.before_start(second + 1, within);
             let counts = prewarm.counts();
             assert_eq!(
                 (
@@ -1026,25 +1055,31 @@ mod metal {
                 (1, 1, 0),
                 "{counts:?}"
             );
-            latch.arm(3);
-            hook.before_start(3, within);
-            assert_eq!(latch.start(3), Started::Warmed);
+            let third = marked(&mut prewarm, 3, at);
+            hook.before_start(third, within);
+            assert_eq!(prewarm.start(), Started::Warmed);
             assert_eq!(prewarm.counts().committed, 1);
-            assert!(prewarm.fill(), "a new buffer after the commit");
             gpu_wait::until("the pre-warm completes", || !hook.cell.lock().slot.busy());
             #[cfg(feature = "metrics")]
             {
                 prewarm.set_forced_miss(2);
-                latch.arm(5);
-                hook.before_start(5, within);
-                assert_eq!(latch.warmth(5), Warmth::Unwarmed, "forced");
-                latch.arm(6);
-                hook.before_start(6, within);
-                assert_eq!(latch.warmth(6), Warmth::Warm, "the share's frame");
+                let forced = marked(&mut prewarm, 5, at);
+                hook.before_start(forced, within);
+                assert_eq!(prewarm.told(at), Told::Unwarmed, "forced");
+                // Planned again, the frame is missed again: the share is of
+                // frames, whatever tickets one takes.
+                let later = at + Duration::from_millis(1);
+                let again = prewarm.plan(5, later, || true, || false);
+                assert_eq!(again, StartMark::Marked(forced + 1));
+                hook.before_start(forced + 1, within);
+                assert_eq!(prewarm.told(later), Told::Unwarmed, "forced again");
+                let warmed = marked(&mut prewarm, 6, at);
+                hook.before_start(warmed, within);
+                assert_eq!(prewarm.told(at), Told::Warm, "the share's frame");
                 let counts = prewarm.counts();
                 assert_eq!(
                     (counts.unwarmed.get(Unwarmed::Forced), counts.committed),
-                    (1, 2),
+                    (2, 2),
                     "{counts:?}"
                 );
             }
@@ -1070,7 +1105,7 @@ mod metal {
             let held = hook.cell.lock();
             let (filled, told) = mpsc::channel();
             let frame = std::thread::spawn(move || {
-                let _ = filled.send(prewarm.fill());
+                let _ = filled.send(prewarm.arm(1));
                 prewarm
             });
             let told = told.recv_timeout(Duration::from_secs(10));
@@ -1078,7 +1113,8 @@ mod metal {
             drop(held);
             let mut prewarm = frame.join().expect("the frame thread");
             assert_eq!(told, Ok(false), "no buffer, and no wait");
-            assert!(prewarm.fill(), "the cell free again");
+            assert!(!prewarm.marks().armed(), "so not armed");
+            assert!(prewarm.arm(1), "the cell free again");
             assert!(hook.cell.lock().buffer.is_some());
         }
 
