@@ -1,4 +1,6 @@
-//! The thumb drag: one grip per scrolling axis under [`super::ScrollBar`].
+//! The scrollbar's grips: one per scrolling axis under
+//! [`super::ScrollBar`], which drags the thumb and pages toward a press on
+//! the track.
 //!
 //! The bar is the port's size, so it carries no `POINTER`: it would take
 //! every click meant for the content under it. Each scrolling axis gets a
@@ -22,10 +24,18 @@
 //!
 //! A primary down on the thumb takes the pointer and keeps where on the
 //! thumb it went down; each move puts the thumb back under that point
-//! through [`ScrollAt::set_fraction`]. A down on the track beside the thumb
-//! moves nothing yet (track clicks come with keyboard scrolling, in 1.8),
-//! but the grip keeps its press (the down, the up, and the click, drag
-//! start or long press it makes) from the page.
+//! through [`ScrollAt::set_fraction`].
+//!
+//! A down on the track beside the thumb moves a page toward it, as macOS
+//! does by default (a down past the track's ends moves nothing), and takes
+//! the pointer: held, it pages again after
+//! 500 ms and then each 50 ms, until the thumb is at the pointer. A pointer
+//! that moves on past the thumb, the way the press went, starts it again.
+//! With Option the thumb's middle comes to the press, which goes on as a
+//! drag. The press ends at the up or a cancel, when a page moves nothing,
+//! and when the bar is gone or hidden; then nothing is armed, so a still
+//! window wakes for nothing. Either way the grip keeps its press (the down,
+//! the up, and the click, drag start or long press it makes) from the page.
 //!
 //! A handler reads the model as it stands through the lease: the extent the
 //! last frame placed, and the position as the last write left it (a wheel
@@ -33,8 +43,9 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::time::{Duration, Instant};
 
-use kui_core::input::{Button, Event, Handled, Point};
+use kui_core::input::{Button, Event, Handled, Modifiers, Point};
 use kui_core::layout::{Axis, Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve};
 use kui_core::phase::{Body, EventCx, Lease, MeasureCx, PlaceCx, PropsCx, Rd, StateId, lane};
@@ -44,7 +55,15 @@ use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
 use crate::non_negative;
 
-use super::{BarAxis, BarGeometry, ScrollAt, ScrollAxes, ScrollModel, ScrollState, bars};
+use super::{
+    BarAxis, BarGeometry, ScrollAt, ScrollAxes, ScrollKey, ScrollModel, ScrollState, ScrollStep,
+    bars, scroll_step,
+};
+
+/// How long a press on the track is held before it pages again.
+const FIRST_REPEAT: Duration = Duration::from_millis(500);
+/// And between the pages after that.
+const REPEAT: Duration = Duration::from_millis(50);
 
 /// Props of a [`ScrollGripSlotBody`] and of the [`ScrollGripBody`] it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,7 +192,19 @@ impl<A: ScrollAt> Body for ScrollGripSlotBody<A> {
     }
 }
 
-/// The `POINTER` strip along one axis's track that drags its thumb.
+/// A held press on the track beside the thumb.
+#[derive(Debug, Clone, Copy)]
+struct TrackPress {
+    /// Where the pointer is along the axis.
+    at: f32,
+    /// Which way it pages: the side of the thumb it went down on.
+    forward: bool,
+    /// The thumb reached the pointer, so no deadline is armed.
+    waits: bool,
+}
+
+/// The `POINTER` strip along one axis's track that drags its thumb and
+/// pages toward a press beside it.
 pub struct ScrollGripBody<A: ScrollAt = StateId<ScrollState>> {
     /// The metrics its last `Measure` read: a handler has no `Rd` to read
     /// them through.
@@ -181,6 +212,8 @@ pub struct ScrollGripBody<A: ScrollAt = StateId<ScrollState>> {
     /// While a drag holds the pointer: where on the thumb, along the axis,
     /// the press went down.
     grab: Option<f32>,
+    /// While a press on the track beside the thumb holds the pointer.
+    track: Option<TrackPress>,
     _addr: PhantomData<fn() -> A>,
 }
 
@@ -189,6 +222,7 @@ impl<A: ScrollAt> ScrollGripBody<A> {
         Self {
             metrics: Cell::new(None),
             grab: None,
+            track: None,
             _addr: PhantomData,
         }
     }
@@ -204,6 +238,147 @@ impl<A: ScrollAt> ScrollGripBody<A> {
         let fraction = model.shown(lease, grip.axes).fraction[grip.axis.xy_index()];
         Some((geometry, fraction))
     }
+
+    /// Put the thumb's `grab` point at `along`.
+    #[inline]
+    fn drag_to(&self, cx: &mut EventCx<'_>, grip: &ScrollGrip<A>, grab: f32, along: f32) {
+        if let Some((g, _)) = self.thumb(cx.lease(), grip)
+            && g.travel > 0.0
+        {
+            let to = along - grab - track_start(&g, grip.axis);
+            let f = f64::from(to) / f64::from(g.travel);
+            let (state, axis) = (grip.state, grip.axis.axis());
+            cx.lease().update(state.state(), |root, marks| {
+                state.set_fraction(root, marks, axis, f);
+            });
+        }
+    }
+
+    /// A primary down at `along`, on the track beside `thumb` (its length):
+    /// jump there with Option, else page toward it.
+    #[cold]
+    #[inline(never)]
+    fn track_down(
+        &mut self,
+        cx: &mut EventCx<'_>,
+        grip: &ScrollGrip<A>,
+        (along, forward, thumb): (f32, bool, f32),
+        modifiers: Modifiers,
+    ) {
+        if modifiers == Modifiers::ALT {
+            let grab = 0.5 * thumb;
+            self.drag_to(cx, grip, grab, along);
+            self.grab = Some(grab);
+            cx.capture();
+        } else if page(cx, grip, forward) {
+            cx.capture();
+            // Refused (the window holds all it can): the press waits as at
+            // the thumb, and a move past the thumb tries again.
+            let armed = cx.arm_deadline(Some(cx.now() + FIRST_REPEAT));
+            self.track = Some(TrackPress {
+                at: along,
+                forward,
+                waits: !armed,
+            });
+        }
+    }
+
+    /// The pointer of a held track press moved to `along`: one that stopped
+    /// at the thumb starts again when the pointer is past it.
+    #[cold]
+    #[inline(never)]
+    fn track_move(&mut self, cx: &mut EventCx<'_>, grip: &ScrollGrip<A>, along: f32) -> Handled {
+        let Some(press) = self.track.as_mut() else {
+            return Handled::No;
+        };
+        press.at = along;
+        let press = *press;
+        if press.waits {
+            match self.beyond(cx, grip, press) {
+                Some(true) => {
+                    let armed = cx.arm_deadline(Some(cx.now() + REPEAT));
+                    self.track = Some(TrackPress {
+                        waits: !armed,
+                        ..press
+                    });
+                }
+                Some(false) => {}
+                // The bar went while it waited: the press is over, even if
+                // the bar comes back.
+                None => self.track = None,
+            }
+        }
+        Handled::Yes
+    }
+
+    /// Whether `press` is past the thumb, the way it pages. `None` when the
+    /// bar is gone (a hidden scroll places a zero extent, so it has none).
+    fn beyond(
+        &self,
+        cx: &mut EventCx<'_>,
+        grip: &ScrollGrip<A>,
+        press: TrackPress,
+    ) -> Option<bool> {
+        let (g, fraction) = self.thumb(cx.lease(), grip)?;
+        let start = track_start(&g, grip.axis) + fraction * g.travel;
+        Some(if press.forward {
+            press.at >= start + g.thumb
+        } else {
+            press.at < start
+        })
+    }
+
+    /// The deadline armed for `fired` came due: page again, or stop.
+    #[cold]
+    #[inline(never)]
+    fn track_beat(&mut self, cx: &mut EventCx<'_>, grip: &ScrollGrip<A>, fired: Instant) {
+        let Some(press) = self.track else {
+            return;
+        };
+        let pages = match self.beyond(cx, grip, press) {
+            Some(true) => page(cx, grip, press.forward),
+            Some(false) => {
+                self.track = Some(TrackPress {
+                    waits: true,
+                    ..press
+                });
+                return;
+            }
+            None => false,
+        };
+        if pages {
+            // From the instant that fired, so the beat is even. After a
+            // stall of a beat or more, a whole beat from now: the missed
+            // pages are skipped, never paged at once.
+            let now = cx.now();
+            let next = if fired + REPEAT > now {
+                fired + REPEAT
+            } else {
+                now + REPEAT
+            };
+            let _ = cx.arm_deadline(Some(next));
+        } else {
+            self.track = None;
+        }
+    }
+
+    /// The press ended: no drag, no page, nothing armed.
+    fn end_press(&mut self, cx: &mut EventCx<'_>) {
+        self.grab = None;
+        if self.track.take().is_some() {
+            let _ = cx.arm_deadline(None);
+        }
+    }
+}
+
+/// Move `grip`'s scroll a page. Returns whether it moved.
+fn page<A: ScrollAt>(cx: &mut EventCx<'_>, grip: &ScrollGrip<A>, forward: bool) -> bool {
+    let to = ScrollKey {
+        axis: grip.axis.axis(),
+        forward,
+        step: ScrollStep::Page,
+    };
+    scroll_step(cx.lease(), grip.state, grip.axes, to)
 }
 
 /// Where the track starts along `axis`, in the bar's (and the grip's)
@@ -238,45 +413,51 @@ impl<A: ScrollAt> Body for ScrollGripBody<A> {
             Event::Down {
                 button: Button::Primary,
                 at,
+                modifiers,
                 ..
             } => {
                 let Some((g, fraction)) = self.thumb(cx.lease(), grip) else {
                     return Handled::No;
                 };
                 let along = grip.axis.along(at);
-                let start = track_start(&g, grip.axis) + fraction * g.travel;
+                let track = track_start(&g, grip.axis);
+                let start = track + fraction * g.travel;
                 if along >= start && along < start + g.thumb {
                     self.grab = Some(along - start);
                     cx.capture();
+                } else if along >= track && along < track + g.travel + g.thumb {
+                    let press = (along, along >= start, g.thumb);
+                    self.track_down(cx, grip, press, modifiers);
                 }
+                // Past the track (its end margins, the corner between two
+                // bars) a press moves nothing, as past a scroller's slot.
                 Handled::Yes
             }
             Event::Move { at } => {
+                let along = grip.axis.along(at);
                 let Some(grab) = self.grab else {
-                    return Handled::No;
+                    if self.track.is_none() {
+                        return Handled::No;
+                    }
+                    return self.track_move(cx, grip, along);
                 };
-                if let Some((g, _)) = self.thumb(cx.lease(), grip)
-                    && g.travel > 0.0
-                {
-                    let to = grip.axis.along(at) - grab - track_start(&g, grip.axis);
-                    let f = f64::from(to) / f64::from(g.travel);
-                    let (state, axis) = (grip.state, grip.axis.axis());
-                    cx.lease().update(state.state(), |root, marks| {
-                        state.set_fraction(root, marks, axis, f);
-                    });
-                }
+                self.drag_to(cx, grip, grab, along);
                 Handled::Yes
             }
             Event::Up {
                 button: Button::Primary,
                 ..
             } => {
-                self.grab = None;
+                self.end_press(cx);
                 Handled::Yes
             }
             Event::Cancel => {
-                self.grab = None;
+                self.end_press(cx);
                 Handled::No
+            }
+            Event::Deadline { at } => {
+                self.track_beat(cx, grip, at);
+                Handled::Yes
             }
             // The strip's presses are the grip's: none bubbles to a
             // container that would start its own drag from them.

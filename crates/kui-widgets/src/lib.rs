@@ -272,8 +272,8 @@ pub use readout::{
 };
 pub use scroll::{
     Placed, Scroll, ScrollAt, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody,
-    ScrollGripBody, ScrollGripSlotBody, ScrollModel, ScrollPortBody, ScrollReads, ScrollState,
-    Shown, chassis_inset,
+    ScrollGripBody, ScrollGripSlotBody, ScrollKey, ScrollModel, ScrollPortBody, ScrollReads,
+    ScrollState, ScrollStep, ScrollSteps, Shown, chassis_inset, scroll_key, scroll_step,
 };
 pub use segmented::{
     BoolSource, CUSTOM_INDEX, CopyCell, CountSource, CustomSeg, GroupSegmentBody, Hint, HintBody,

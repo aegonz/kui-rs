@@ -6,9 +6,9 @@
 //! sharing one model ([`ScrollModel`]; [`ScrollState`] for a plain scroll):
 //! - **`ScrollFrame`** ([`ScrollFrameBody`]): non-root segment holding
 //!   `POINTER | SCROLLS_X/Y`. Paints the optional [`Elevation`] chassis,
-//!   handles [`kui_core::input::Event::Wheel`], and insets its port (and bar)
-//!   inside the chassis rim and rounded corners so content never draws over
-//!   the chassis border.
+//!   handles [`kui_core::input::Event::Wheel`] and the keys that scroll
+//!   ([`scroll_key`]), and insets its port (and bar) inside the chassis rim
+//!   and rounded corners so content never draws over the chassis border.
 //! - **`ScrollPort`** ([`ScrollPortBody`]): segment root with `rows: 1` and
 //!   `.child_row(0)`, mounted under fixed key `0`. Measures/places the app's
 //!   children, publishes [`ScrollExtent`] into `ScrollState`, emits the
@@ -22,7 +22,8 @@
 //!   on top of opaque content without scrolling or being clipped by the port.
 //! - **The grips** ([`ScrollGripSlotBody`], [`ScrollGripBody`]): under the bar,
 //!   one `POINTER` strip per scrolling axis along its track, which drags the
-//!   thumb through [`ScrollAt::set_fraction`]. A grip takes presses only
+//!   thumb through [`ScrollAt::set_fraction`] and pages toward a press
+//!   beside it. A grip takes presses only
 //!   while its bar shows; otherwise the content under the strip takes them.
 //!
 //! Because [`ScrollBarBody::paint`] reads [`ScrollModel::bar_extent`] and
@@ -36,6 +37,7 @@
 mod bar;
 mod frame;
 mod grip;
+mod keys;
 mod port;
 
 use kui_core::cells::Local;
@@ -50,6 +52,7 @@ use crate::surface::Elevation;
 pub use bar::ScrollBarBody;
 pub use frame::ScrollFrameBody;
 pub use grip::{ScrollGripBody, ScrollGripSlotBody};
+pub use keys::{ScrollKey, ScrollStep, ScrollSteps, scroll_key, scroll_step};
 pub use port::ScrollPortBody;
 
 pub(crate) use bar::ScrollBar;
@@ -160,6 +163,17 @@ pub trait ScrollModel: Send + 'static {
     /// clamped. The thumb drag calls it. A fraction that is not finite
     /// moves nothing.
     fn set_fraction(&mut self, marks: &mut Marks, axis: Axis, f: f64);
+
+    /// How far a line and a page go along `axis`, for the keys and a press
+    /// on the scrollbar's track: by default [`ScrollSteps::of`] the viewport; a
+    /// virtual list's are whole rows.
+    fn steps<R: ScrollReads>(&self, r: &R, axis: Axis) -> ScrollSteps {
+        let viewport = self.bar_extent(r).viewport;
+        ScrollSteps::of(match axis {
+            Axis::Row => viewport.width,
+            Axis::Column => viewport.height,
+        })
+    }
 }
 
 /// Address of a scroll's model inside a window state [`Self::S`]: either a
@@ -185,10 +199,10 @@ pub trait ScrollAt: Copy + PartialEq + Send + 'static {
     /// Mutably borrow the model from `state`.
     fn get_mut(self, state: &mut Self::S) -> &mut Self::Model;
 
-    /// The move the wheel (and later the keys) makes: by default the
-    /// model's [`ScrollModel::scroll_by`]. A container whose scroll moves
-    /// other state beside the model (a table that re-keys its slots)
-    /// overrides it, since it reaches the whole root state.
+    /// The move the wheel, the keys and a press on the track make: by
+    /// default the model's [`ScrollModel::scroll_by`]. A container whose
+    /// scroll moves other state beside the model (a table that re-keys its
+    /// slots) overrides it, since it reaches the whole root state.
     fn scroll_by(
         self,
         root: &mut Self::S,
@@ -211,6 +225,13 @@ pub trait ScrollAt: Copy + PartialEq + Send + 'static {
     /// beside the model).
     fn place(self, root: &mut Self::S, marks: &mut Marks, placed: Placed) {
         self.get_mut(root).place(marks, placed);
+    }
+
+    /// How far a line and a page go: by default the model's
+    /// [`ScrollModel::steps`]; overridden by a container whose model does
+    /// not know the height of its rows.
+    fn steps<R: ScrollReads>(self, root: &Self::S, r: &R, axis: Axis) -> ScrollSteps {
+        self.get(root).steps(r, axis)
     }
 }
 
@@ -720,6 +741,12 @@ pub struct Scroll<A: ScrollAt = StateId<ScrollState>> {
     pub chassis: Option<Elevation>,
     /// Whether to mount the foreground scrollbar overlay (defaults to `false`).
     pub scrollbar: bool,
+    /// Whether the keys scroll it (defaults to `true`): see
+    /// [`Self::scroll_keys`].
+    pub scroll_keys: bool,
+    /// Whether it takes the key focus itself (defaults to `false`): see
+    /// [`Self::focusable`].
+    pub focusable: bool,
 }
 
 impl<A: ScrollAt> Scroll<A> {
@@ -732,6 +759,8 @@ impl<A: ScrollAt> Scroll<A> {
             axes: ScrollAxes::Vertical,
             chassis: None,
             scrollbar: false,
+            scroll_keys: true,
+            focusable: false,
         }
     }
 
@@ -775,11 +804,39 @@ impl<A: ScrollAt> Scroll<A> {
         self
     }
 
+    /// Whether a key that nothing inside took scrolls it ([`scroll_key`]):
+    /// the arrows, Page Up and Page Down, Space, Home and End. On by
+    /// default. While a field has the focus only Page Up and Page Down do.
+    /// At its end a fresh press goes on to the scroll or the page around
+    /// it, and with nothing left to move, to the app's last-stop hotkeys
+    /// (Space as a hotkey fires at the page's end). Off, every key passes:
+    /// for content with keys of its own.
+    #[must_use]
+    pub const fn scroll_keys(mut self, on: bool) -> Self {
+        self.scroll_keys = on;
+        self
+    }
+
+    /// Whether the scroll takes the key focus itself, for content with
+    /// nothing in it to focus: Tab stops on it, a primary press that
+    /// nothing inside took focuses it, and so does
+    /// [`Lease::focus`] on the node it was named with. Off by default, so
+    /// a scroll hears keys only from a focus inside it. A node inside that
+    /// takes the focus on a click must answer its own press, or the frame
+    /// takes the focus from it in the same input.
+    #[must_use]
+    pub const fn focusable(mut self, on: bool) -> Self {
+        self.focusable = on;
+        self
+    }
+
     pub(crate) const fn frame_props(&self) -> ScrollFrame<A> {
         ScrollFrame {
             state: self.state,
             axes: self.axes,
             chassis: self.chassis,
+            scroll_keys: self.scroll_keys,
+            focusable: self.focusable,
         }
     }
 

@@ -2105,6 +2105,51 @@ fn opted_in_page_home_end_and_side_keys_move_the_cursor() {
     );
 }
 
+/// A key from a focus inside a row is the table's: its cursor moves, and the
+/// scroll the rows are in does not take the key on its way up.
+#[test]
+fn a_key_from_inside_a_row_moves_the_cursor() {
+    let (mut phases, st, _, mut delta) = mount_keyed(
+        64,
+        32,
+        (0..30_u32).map(|i| Slot::rung(2 * i, 2 * i + 1, Cell::Empty)),
+        (400, 220),
+        NavKeys::ARROWS | NavKeys::PAGE,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let slot = nodes_of::<SlotBody>(&phases)[0];
+    let t0 = Instant::now();
+    click_point(&mut phases, Point::new(50.0, 30.0), t0); // selects key 0
+    let flags = phases.nodes().node(slot).expect("mounted").flags();
+    let mut lease = phases.lease();
+    let focusable = flags | NodeFlags::FOCUSABLE;
+    lease.set_flags(slot, focusable).expect("mounted");
+    lease.focus(Some(slot));
+    delta.reset();
+    phases.frame(false, &mut delta);
+    phases.rehover(Instant::now());
+    assert_eq!(phases.focused(), Some(slot));
+    for (key, want) in [(NamedKey::ArrowDown, 2), (NamedKey::PageDown, 20)] {
+        let at = Instant::now();
+        for pressed in [true, false] {
+            send_key(
+                &mut phases,
+                Key::Named(key),
+                pressed,
+                false,
+                Modifiers::NONE,
+                at,
+            );
+        }
+        delta.reset();
+        phases.frame(false, &mut delta);
+        let lease = phases.lease();
+        let cursor = lease.state(st).expect("shelf").table.cursor(&lease);
+        assert_eq!(cursor.key, Some(want), "{key:?}");
+    }
+}
+
 /// MT-14 test 6: with `NavKeys::ARROWS` only, focused table takes unmodified
 /// Up/Down (with repeats) while Home, End, Page, Side, letters, Space,
 /// modified arrows, and Enter bubble to ancestor `KEYS` node; `.enter(true)`

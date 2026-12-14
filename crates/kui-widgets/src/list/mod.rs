@@ -87,6 +87,12 @@ pub struct List<A: ListAt = StateId<ListState>> {
     pub chassis: Option<Elevation>,
     /// Whether to show the scrollbar (`false` by default).
     pub scrollbar: bool,
+    /// Whether the keys scroll it (`true` by default): see
+    /// [`Scroll::scroll_keys`].
+    pub scroll_keys: bool,
+    /// Whether it takes the key focus itself (`false` by default): see
+    /// [`Scroll::focusable`].
+    pub focusable: bool,
 }
 
 impl<A: ListAt> List<A> {
@@ -97,6 +103,8 @@ impl<A: ListAt> List<A> {
             state,
             chassis: None,
             scrollbar: false,
+            scroll_keys: true,
+            focusable: false,
         }
     }
 
@@ -113,6 +121,22 @@ impl<A: ListAt> List<A> {
         self.scrollbar = show;
         self
     }
+
+    /// Whether the keys nothing in a row took scroll the list, by whole
+    /// rows ([`Scroll::scroll_keys`]). Off for rows with keys of their own,
+    /// such as a cursor the arrows move.
+    #[must_use]
+    pub const fn scroll_keys(mut self, on: bool) -> Self {
+        self.scroll_keys = on;
+        self
+    }
+
+    /// Whether the list takes the key focus itself ([`Scroll::focusable`]).
+    #[must_use]
+    pub const fn focusable(mut self, on: bool) -> Self {
+        self.focusable = on;
+        self
+    }
 }
 
 impl<'k> Ui<'k> {
@@ -120,7 +144,11 @@ impl<'k> Ui<'k> {
     /// mounted with [`ListRowsNode::show`].
     #[inline]
     pub fn list<A: ListAt>(&mut self, list: List<A>) -> ListNode<'_, 'k, A> {
-        let node = self.scroll(list.state).scrollbar(list.scrollbar);
+        let node = self
+            .scroll(list.state)
+            .scrollbar(list.scrollbar)
+            .scroll_keys(list.scroll_keys)
+            .focusable(list.focusable);
         let node = match list.chassis {
             Some(elevation) => node.chassis(elevation),
             None => node,

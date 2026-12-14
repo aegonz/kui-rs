@@ -1405,6 +1405,22 @@ impl<A: ScrollAt> Node<'_, '_, Scroll<A>> {
         self.parent = self.parent.scrollbar(show);
         self
     }
+
+    /// Whether the keys nothing inside took scroll it
+    /// ([`Scroll::scroll_keys`]); on by default.
+    #[inline]
+    pub const fn scroll_keys(mut self, on: bool) -> Self {
+        self.parent = self.parent.scroll_keys(on);
+        self
+    }
+
+    /// Whether the scroll takes the key focus itself
+    /// ([`Scroll::focusable`]); off by default.
+    #[inline]
+    pub const fn focusable(mut self, on: bool) -> Self {
+        self.parent = self.parent.focusable(on);
+        self
+    }
 }
 
 /// [`Ui::own`] found no `S`: out of line, so the lookup stays small.

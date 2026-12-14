@@ -10,7 +10,8 @@ use std::time::Instant;
 
 use kui_core::cells::Local;
 use kui_core::input::{
-    Button as Pointer, CursorIcon, Input, Modifiers, Pending, Point, Stamp, WheelPhase,
+    Button as Pointer, CursorIcon, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
+    WheelPhase,
 };
 use kui_core::layout::{Axis, Constraints, EdgeInsets, Size, SizedBox};
 use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
@@ -32,7 +33,8 @@ use kui_widgets::{
     Button, ButtonBody, Component, Elevation, Feel, FeelId, Finish, Label, Palette, PaletteId,
     Part, Placed, Root, Scheme, SchemeId, ScrollAt, ScrollAxes, ScrollBarBody, ScrollExtent,
     ScrollFrameBody, ScrollGripBody, ScrollGripSlotBody, ScrollModel, ScrollPortBody, ScrollReads,
-    ScrollState, Shown, Theme, Themes, Toggle, ToggleBody, Token, Ui, Widget,
+    ScrollState, ScrollSteps, Shown, Theme, Themes, Toggle, ToggleBody, Token, Ui, Widget,
+    scroll_key, scroll_step,
 };
 
 const THEME: Theme = kui_widgets::probe::THEME;
@@ -3551,6 +3553,7 @@ fn a_press_on_the_strip_reaches_no_gesture_taking_ancestor() {
     );
 
     // On the strip, the thumb's and the track's: none does.
+    let mut moved = Vec::new();
     for at in [thumb, track] {
         long_press(&mut phases, &mut pending, &mut delta, at);
         assert_eq!(
@@ -3566,13 +3569,16 @@ fn a_press_on_the_strip_reaches_no_gesture_taking_ancestor() {
             [1, 1, 1],
             "the strip's drag start is the grip's"
         );
+        moved.push(offset_of(&mut phases, scroll_st)[1]);
     }
-    // The thumb's drag moved it: 20 of the travel's 102 points.
-    let [_, y] = offset_of(&mut phases, scroll_st);
+    // The thumb's drag moved it: 20 of the travel's 102 points. The track's
+    // presses paged on from there.
+    let [y, paged] = moved[..] else { panic!() };
     assert!(
         (y - 20.0 * 420.0 / 102.0).abs() < 0.01,
         "the thumb dragged: {y}"
     );
+    assert!(paged > y, "the track paged: {paged}");
 }
 
 #[test]
@@ -3666,8 +3672,8 @@ fn the_thumb_drag_moves_the_offset_by_the_pointers_travel() {
         "a secondary press does not drag"
     );
 
-    // A press on the track below the thumb moves nothing yet (track clicks
-    // are 1.8's), and no drag follows it.
+    // A press on the track below the thumb pages once (a page of 140 points
+    // keeps an eighth, 17.5, in view), and no drag follows it.
     send_inputs(
         &mut phases,
         &mut pending,
@@ -3676,9 +3682,11 @@ fn the_thumb_drag_moves_the_offset_by_the_pointers_travel() {
     );
     assert_eq!(
         offset_of(&mut phases, scroll_st),
-        [0.0, 0.0],
-        "a press on the track beside the thumb moves nothing"
+        [0.0, 122.5],
+        "a press on the track beside the thumb pages"
     );
+    ScrollState::set_offset(&mut phases.lease(), scroll_st, 0.0, 0.0);
+    step_frame(&mut phases, &mut delta, false);
 
     // The OS taking the pointer ends a drag.
     send_inputs(
@@ -3845,6 +3853,14 @@ impl ScrollAt for RowsAt {
         root.calls.get_mut()[2] += 1;
         root.place(marks, placed);
     }
+
+    // Its own steps, not the model's: a page of three rows.
+    fn steps<R: ScrollReads>(self, _root: &RowModel, _r: &R, _axis: Axis) -> ScrollSteps {
+        ScrollSteps {
+            line: MODEL_PITCH,
+            page: 3.0 * MODEL_PITCH,
+        }
+    }
 }
 
 fn calls_of(phases: &mut Phases, st: StateId<RowModel>) -> [u32; 3] {
@@ -3964,6 +3980,26 @@ fn a_scroll_shows_and_moves_through_its_model() {
     );
     assert_eq!(phases.child_offset(port), [0.0, -460.0]);
     assert!((rows.get(thumb_row).affine[2][1] - thumb_at(460.0)).abs() < 1e-4);
+
+    // A press on the track and a key make the address's steps (a page of
+    // three rows: RowsAt overrides `steps`; the model's would be six)
+    // through its scroll_by too.
+    let below = at(130.0);
+    send_inputs(
+        &mut phases,
+        &mut pending,
+        &mut delta,
+        &[move_to(below), down(below), up(below)],
+    );
+    assert_eq!(row_of(&mut phases, st), 26);
+    assert_eq!(calls_of(&mut phases, st)[0], 3, "the track's press");
+    let page_up = scroll_key(Key::Named(NamedKey::PageUp), Modifiers::NONE);
+    let axes = ScrollAxes::Vertical;
+    let mut lease = phases.lease();
+    let page_up = page_up.expect("it scrolls");
+    assert!(scroll_step(&mut lease, RowsAt(st), axes, page_up));
+    assert_eq!(row_of(&mut phases, st), 23);
+    assert_eq!(calls_of(&mut phases, st)[0], 4, "a key's step");
 }
 
 #[test]
