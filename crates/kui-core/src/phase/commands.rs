@@ -52,9 +52,6 @@ const RUNNING: u8 = 1 << 3;
 /// [`CommandBits::flags`]: a call was refused during this run and warned
 /// of.
 const WARNED: u8 = 1 << 4;
-/// [`CommandBits::flags`]: a dispatched input runs; its pushes join one
-/// group, by [`CommandBits::input`].
-const INPUT: u8 = 1 << 5;
 
 /// The window's app-level state, behind one box in its menu words
 /// (`CommandBits`): its run-time menu titles and its app undo hub. Made at
@@ -81,17 +78,18 @@ pub(crate) struct CommandBits {
     /// The window's app state: its run-time menu titles and its undo hub.
     /// Made at the first write that needs it, kept for the window's life.
     app: Option<Box<WindowApp>>,
-    /// The window's input serial: the app undo hub's group key, moved once
-    /// per dispatched input. Kept here, in the words' padding, so the size
-    /// of `Phases` moves once, with the titles.
+    /// The dispatched input in progress, by its place in the window's
+    /// count of them, or 0 outside any: the app undo hub's group key. Kept
+    /// here, in the words' padding, so the size of `Phases` moves once,
+    /// with the titles.
     input: u32,
     /// Changed since the window last took them. Set at first, so the
     /// window's first hand-over carries them whatever ran before it.
     dirty: bool,
     /// What the app box holds that changed since the window last took it
     /// ([`TITLES`], [`UNDO`], [`DROPS`]) and the hub's state ([`RUNNING`],
-    /// [`WARNED`], [`INPUT`]), read inline, so a step that changed nothing
-    /// reads no box.
+    /// [`WARNED`]), read inline, so a step that changed nothing reads no
+    /// box.
     flags: u8,
 }
 

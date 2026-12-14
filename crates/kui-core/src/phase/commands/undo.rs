@@ -18,14 +18,14 @@
 //! queue's back (last in, first out across types); Redo applies a group
 //! oldest edit first.
 //!
-//! **Groups.** One input's pushes form one group: the window's input
-//! serial (`CommandBits::input`, moved once per dispatched input) keys the
-//! open group, and a push in another input, or outside any input, opens a
-//! new one. Undo and Redo seal the open group first. Each group takes the
-//! next stamp of the window's one sequence, which a text field's new
-//! history groups take too ([`EventCx::undo_stamp`]), so the tier whose
-//! newest group is newer answers Undo ([`undo_tier`](EventCx::undo_tier)).
-//! Every new change moves the window's epoch and drops the hub's redo list.
+//! **Groups.** One input's pushes form one group: the dispatched input's
+//! serial (`CommandBits::input`, 0 outside any input) keys the open group,
+//! and a push in another input, or outside any input, opens a new one. Undo
+//! and Redo seal the open group first. Each group takes the next stamp of
+//! the window's one sequence, which a text field's new history groups take
+//! too ([`EventCx::undo_stamp`]), so the tier whose newest group is newer
+//! answers Undo ([`undo_tier`](EventCx::undo_tier)). Every new change moves
+//! the window's epoch and drops the hub's redo list.
 //!
 //! **Limits.** At most [`UndoLimits::groups`] groups and
 //! [`UndoLimits::heap_bytes`] bytes, over the undo and redo lists
@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 
 use kui_types::{Command, MenuText};
 
-use super::{CommandBits, DROPS, INPUT, RUNNING, UNDO, WARNED};
+use super::{CommandBits, DROPS, RUNNING, UNDO, WARNED};
 use crate::node::NodeId;
 use crate::phase::{EventCx, Lease, Marks, Phases};
 use crate::undo::{DynEdit, GroupId, Outcome, TextUndo, Tier, UndoEdit, UndoLimits, UndoState};
@@ -961,27 +961,21 @@ fn tier(
 }
 
 impl CommandBits {
-    /// A dispatched input starts: the serial moves, so its pushes form one
-    /// group. Two inline stores, no box read. The dispatch's per-input
-    /// step (`one()`) calls it before the input's handlers, and
-    /// [`Self::end_input`] after them.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the dispatch's per-input step, one(), calls it")
-    )]
-    pub(crate) const fn begin_input(&mut self) {
-        self.input = self.input.wrapping_add(1);
-        self.flags |= INPUT;
+    /// A dispatched input's delivery starts: until [`Self::end_input`] its
+    /// pushes form one group, keyed by `serial`, the window's count of
+    /// inputs dispatched, so no new count is kept. One inline store, no
+    /// box read. (The count's low 32 bits are 0 once in 2^32 inputs; that
+    /// input's pushes are then a group each.)
+    #[inline]
+    pub(crate) const fn begin_input(&mut self, serial: u32) {
+        self.input = serial;
     }
 
-    /// The input ends: a push before the next one (an ingest's apply, a
-    /// deadline outside an input) is a group of its own.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the dispatch's per-input step, one(), calls it")
-    )]
+    /// The input is over, its dismissals too: a push before the next one
+    /// (an ingest's apply, a deadline) is a group of its own.
+    #[inline]
     pub(crate) const fn end_input(&mut self) {
-        self.flags &= !INPUT;
+        self.input = 0;
     }
 
     /// While the hub runs a group, `what` is refused: warned of once a run
@@ -1022,7 +1016,7 @@ impl CommandBits {
         if self.refused("undo_push") {
             return GroupId::NONE;
         }
-        let serial = (self.flags & INPUT != 0).then_some(self.input);
+        let serial = (self.input != 0).then_some(self.input);
         let app = self.app.get_or_insert_default();
         let (group, deferred) = app.undo.push(edit, into, serial, now());
         self.mark_undo(deferred);

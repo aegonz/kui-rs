@@ -276,15 +276,19 @@
 //! hears it as the command first; when the focus does not handle it, its
 //! ancestors with `KEYS` hear it as the command, as the Command-A key goes
 //! on to them. If that captor's handler takes the text away from the
-//! focus, the rest of the key route hears it as the command. A command no
-//! node handles owes the host one beep ([`Phases::take_beep`]), however
-//! many there were, as does a node's ask ([`Lease::beep`]): a field that
-//! owns a Copy with nothing selected handles it, so it goes no further,
-//! and beeps. A Paste carries the text the host read from the pasteboard
-//! before it sent it, and a Cut's or a Copy's text goes to the host
-//! through the lease ([`Lease::write_clipboard`], taken with
-//! [`Phases::take_clipboard`]): the pasteboard is the host's alone, so
-//! the thread that builds frames never waits on it.
+//! focus, the rest of the key route hears it as the command. An Undo or a
+//! Redo no node handles runs the newest group of the window's app undo hub
+//! ([`Lease::undo_push`]), a held chord's repeats one group each; a text
+//! field handles them only while its own typing is the newer change
+//! ([`EventCx::undo_tier`]). A command nothing answers owes the host one
+//! beep ([`Phases::take_beep`]), however many there were, as does a node's
+//! ask ([`Lease::beep`]): a field that owns a Copy with nothing selected
+//! handles it, so it goes no further, and beeps. A Paste carries the text
+//! the host read from the pasteboard before it sent it, and a Cut's or a
+//! Copy's text goes to the host through the lease
+//! ([`Lease::write_clipboard`], taken with [`Phases::take_clipboard`]):
+//! the pasteboard is the host's alone, so the thread that builds frames
+//! never waits on it.
 //!
 //! **Text input.** Text and editing commands from the host's text system
 //! ([`Input::Text`]) go to the focused node when it has
@@ -1608,6 +1612,9 @@ impl Phases {
             // before the next input, which its inert root's captor would
             // still get.
             self.dismiss_owed(now);
+            // After the dismissals: what they push is this input's, as is
+            // what a pop-up pushes as its fade ends here.
+            self.marks.commands.end_input();
         });
         if user_active {
             self.input.last_user_activity = Some(now);
@@ -2030,7 +2037,9 @@ impl Phases {
     }
 
     /// One input, then the focus asked for during it; its text is in
-    /// `arena`, the queue's whole text.
+    /// `arena`, the queue's whole text. The undo edits pushed from its
+    /// delivery on are one group; a deadline that fires before it is not
+    /// the input's, so neither is what it pushes.
     fn one(&mut self, input: &Input, arena: &str, now: Instant) {
         debug_assert!(self.settled(), "a focus ask, a press or a deadline unarmed");
         self.visits.dispatch();
@@ -2038,7 +2047,12 @@ impl Phases {
         self.check_live(stamp, now);
         if self.input.armed {
             self.fire_due(stamp.os, now);
+            // A pop-up a deadline's handler dismissed hears it now: it is
+            // no more this input's than the deadline is.
+            self.dismiss_owed(now);
         }
+        let serial = self.visits.dispatches() as u32;
+        self.marks.commands.begin_input(serial);
         self.deliver_input(input, arena, stamp, now);
         if self.input.armed {
             self.take_asked(stamp, now);
@@ -2698,10 +2712,12 @@ impl Phases {
 
     /// `command` along the key route: Preempt to `H` (when `hotkeys_preempt`),
     /// then the route (Select All to a text owner, else `key_route`), then
-    /// LastStop to `H` before the beep. One no node handles owes the host a
-    /// beep, unless it is a held chord's repeat. A command leaves the key
-    /// modality as it was, shortcut or click in the menu; a focus its
-    /// handler takes is the keyboard's ([`Event::cause`]).
+    /// LastStop to `H`. An Undo or a Redo no node handles runs the window's
+    /// app undo hub, for a held chord's repeat too ([`Self::app_undo`]).
+    /// One that nothing answers owes the host a beep, unless it is a
+    /// repeat. A command leaves the key modality as it was, shortcut or
+    /// click in the menu; a focus its handler takes is the keyboard's
+    /// ([`Event::cause`]).
     fn route_command(
         &mut self,
         command: Command,
@@ -2731,7 +2747,7 @@ impl Phases {
                     .then_some(h)
             })
         };
-        if by.is_none() && !repeat {
+        if by.is_none() && !self.app_undo(command) && !repeat {
             self.input.flags |= INPUT_BEEP;
         }
     }
