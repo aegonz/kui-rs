@@ -49,6 +49,8 @@
 //!   answers secure, with bullets in its window, so the host holds secure
 //!   event input and limits the input sources.
 
+mod undo;
+
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -71,7 +73,9 @@ use kui_core::phase::{
     PlaceCx, PropsCx, Rd, State as CoreState, StateCx, StateId, TextInputCx, lane,
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
-use kui_text::edit::{Applied, Edit, EditBuffer, PlainLine, Selection, grapheme_starts};
+use kui_text::edit::{
+    Applied, Composition, Edit, EditBuffer, PlainLine, Selection, grapheme_starts,
+};
 use kui_text::{ShapedText, StyleId, TextEngine, TextOverflow};
 use kui_types::Rect;
 
@@ -81,6 +85,8 @@ use crate::look::{WidgetInput, WidgetProps};
 use crate::text::Text;
 use crate::theme::Token;
 use crate::widget::Widget;
+
+pub(crate) use undo::Typing;
 
 /// Paint's lane bit, to mark on transient hover/focus changes.
 const PAINT_LANE: LaneBits = LaneBits::from_bits(1 << PAINT);
@@ -546,6 +552,44 @@ fn tracked(v: &mut FieldValue, f: impl FnOnce(&mut FieldValue) -> Applied) -> (A
         || applied.marked
         || canonical_scroll(v.scroll_x).to_bits() != before_scroll;
     (applied, changed)
+}
+
+/// What a user's edit did ([`TextFieldBody::tell`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct Edited {
+    /// The text changed.
+    text: bool,
+    /// It is typing, which an Undo would reverse ([`typed`]).
+    typed: bool,
+}
+
+impl Edited {
+    /// This edit and `next`, of one input.
+    const fn then(self, next: Self) -> Self {
+        Self {
+            text: self.text || next.text,
+            typed: self.typed || next.typed,
+        }
+    }
+}
+
+/// Whether an edit that did `applied` is typing an Undo would reverse. A
+/// composition is typing once it commits, not at its steps, and one that
+/// was cancelled never was; but one that took the place of other text (a
+/// selection, a range its step named: `lost`) has changed that, and no
+/// cancel brings it back. `composing`: one is open now.
+const fn typed(applied: &Applied, lost: bool, composing: bool) -> bool {
+    lost || match applied.composition {
+        Composition::None => applied.text && !composing,
+        Composition::Started | Composition::Cancelled => false,
+        // Committed or restarted elsewhere: some of it stays as typed.
+        _ => true,
+    }
+}
+
+/// The bytes of `buffer`'s text outside its open composition.
+fn settled_len(buffer: &EditBuffer) -> usize {
+    buffer.text().len() - buffer.marked().map_or(0, |marked| marked.len())
 }
 
 mod sealed {
@@ -1120,6 +1164,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Widget
             first_click_hold: false,
             has_entry_snapshot: false,
             entry_committed: false,
+            typing: Typing::default(),
             entry_snapshot: String::new(),
             stops_cache: CaretStopCache::new(),
             scratch_text: String::new(),
@@ -1545,6 +1590,8 @@ pub struct TextFieldBody<Src, OnChg = (), OnSub = ()> {
     /// Set on bare Enter commit in entry mode so the subsequent `FocusLost`
     /// does not revert the committed text.
     entry_committed: bool,
+    /// What the user typed since the field took the focus, for Undo.
+    typing: Typing,
     /// Reusable buffer storing the field's text at focus gain in entry mode.
     entry_snapshot: String,
     stops_cache: CaretStopCache,
@@ -1591,7 +1638,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     /// actually changed, and recompute horizontal auto-scroll against the live
     /// text engine. `host`: the edit is an insert or a mark the host's text
     /// system sent, which counts one in a password field's answer even when
-    /// it changed nothing.
+    /// it changed nothing. A user's edit is told on with [`Self::tell`].
     fn apply_edit_and_scroll(
         &mut self,
         cx: &mut EventCx<'_>,
@@ -1600,7 +1647,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         insets: EdgeInsets,
         edit: Edit<'_>,
         host: bool,
-    ) -> Applied
+    ) -> Edited
     where
         Src: FieldSource,
     {
@@ -1610,11 +1657,15 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         let inner_w = (clip_x1 - clip_x0).max(0.0);
         let edit = if self.secure { one_word(edit) } else { edit };
 
-        let applied = source
+        let (applied, typed) = source
             .update(cx.lease(), |field, marks| {
-                field
-                    .value
-                    .edit_if(marks, |v| tracked(v, |v| v.apply(edit)))
+                field.value.edit_if(marks, |v| {
+                    let before = settled_len(v.buffer());
+                    let (applied, changed) = tracked(v, |v| v.apply(edit));
+                    let lost = settled_len(v.buffer()) < before;
+                    let composing = v.buffer().marked().is_some();
+                    ((applied, typed(&applied, lost, composing)), changed)
+                })
             })
             .unwrap_or_default();
         if host && !applied.text {
@@ -1632,7 +1683,26 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                 self.refresh_answer(field.get(lease));
             }
         }
-        applied
+        Edited {
+            text: applied.text,
+            typed,
+        }
+    }
+
+    /// Tell the app of a user's edit (`on_change`, when the text changed),
+    /// and give the typing its place in the window's undo order.
+    fn tell(&mut self, cx: &mut EventCx<'_>, on_change: OnChg, edited: Edited)
+    where
+        OnChg: FieldAction,
+    {
+        if edited.text && on_change.is_configured() {
+            self.typing
+                .told(cx, edited.typed, |lease| on_change.fire(lease));
+        } else if edited.text {
+            self.typing.untold(cx, edited.typed);
+        } else if edited.typed {
+            self.typing.kept(cx);
+        }
     }
 
     /// A password field's answer's text part, from `value` now ([`answer_text`]);
@@ -1775,7 +1845,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     )]
     fn pointer_select(
         &mut self,
-        lease: &mut Lease<'_>,
+        cx: &mut EventCx<'_>,
         source: Src,
         style: StyleId,
         size: Size,
@@ -1785,6 +1855,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     ) where
         Src: FieldSource,
     {
+        let lease = cx.lease();
         let scale = lease.scale();
         let [clip_x0, _, clip_x1, _] = inner_clip_rect(size, insets, scale);
         let inner_w = (clip_x1 - clip_x0).max(0.0);
@@ -1833,6 +1904,10 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                     self.refresh_answer(field.get(lease));
                 }
             }
+        }
+        if marked {
+            // The composition the click ended stays in the text, as typed.
+            self.typing.kept(cx);
         }
     }
 
@@ -1903,10 +1978,8 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
             return Handled::Yes;
         }
         if let Some(edit) = resolve_command_edit(key, modifiers, command) {
-            let applied = self.apply_edit_and_scroll(cx, source, style, insets, edit, false);
-            if applied.text {
-                on_change.fire(cx.lease());
-            }
+            let edited = self.apply_edit_and_scroll(cx, source, style, insets, edit, false);
+            self.tell(cx, on_change, edited);
             Handled::Yes
         } else if key == Key::Named(NamedKey::Enter) && modifiers.is_empty() {
             if entry {
@@ -1926,7 +1999,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                 Handled::Yes
             } else if on_submit.is_configured() {
                 if !repeat {
-                    on_submit.fire(cx.lease());
+                    self.typing.told(cx, false, |lease| on_submit.fire(lease));
                 }
                 Handled::Yes
             } else {
@@ -1937,7 +2010,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
             && !modifiers.contains(Modifiers::CONTROL)
             && text.chars().all(|c| !c.is_control())
         {
-            let applied = self.apply_edit_and_scroll(
+            let edited = self.apply_edit_and_scroll(
                 cx,
                 source,
                 style,
@@ -1948,9 +2021,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                 },
                 false,
             );
-            if applied.text {
-                on_change.fire(cx.lease());
-            }
+            self.tell(cx, on_change, edited);
             Handled::Yes
         } else {
             Handled::No
@@ -1958,10 +2029,9 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     }
 
     /// Handle a menu's command while the field is enabled: Select All as
-    /// its Command-A key; Undo and Redo taken with no history yet, so they
-    /// never reach an ancestor (a dashboard's root would undo its layout
-    /// while the user types); and Cut, Copy and Paste on the pasteboard
-    /// ([`Self::handle_clipboard`]). A plain field has no `TEXT_INPUT`, so
+    /// its Command-A key, and Cut, Copy and Paste on the pasteboard
+    /// ([`Self::handle_clipboard`]); Undo and Redo are [`Typing`]'s, as the
+    /// field's `event` takes them. A plain field has no `TEXT_INPUT`, so
     /// Select All comes as this command; a password field has it and gets
     /// the text command instead ([`Self::handle_text`]), and one it does not
     /// handle goes on to its ancestors as this command, as its Command-A key
@@ -1994,7 +2064,6 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                 }
                 Handled::Yes
             }
-            Command::Undo | Command::Redo => Handled::Yes,
             Command::Cut | Command::Copy | Command::Paste => {
                 self.handle_clipboard(
                     cx, source, style, insets, on_change, command, text, repeat, max_bytes,
@@ -2044,10 +2113,8 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         let Some(edit) = edit else {
             return Handled::No;
         };
-        let applied = self.apply_edit_and_scroll(cx, source, style, insets, edit, host);
-        if applied.text {
-            on_change.fire(cx.lease());
-        }
+        let edited = self.apply_edit_and_scroll(cx, source, style, insets, edit, host);
+        self.tell(cx, on_change, edited);
         Handled::Yes
     }
 
@@ -2125,7 +2192,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                 return;
             }
         }
-        let mut changed = false;
+        let mut edited = Edited::default();
         if command != Command::Copy {
             // A composition commits as typed, with the caret at its end:
             // the input method's selection inside it (a clause it was
@@ -2142,18 +2209,15 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                 anchor: end,
                 head: end,
             });
-            changed |= self
-                .apply_edit_and_scroll(cx, source, style, insets, commit, false)
-                .text;
+            edited = self.apply_edit_and_scroll(cx, source, style, insets, commit, false);
         }
         if command == Command::Paste {
             let paste = Edit::Insert {
                 text,
                 replace: None,
             };
-            changed |= self
-                .apply_edit_and_scroll(cx, source, style, insets, paste, false)
-                .text;
+            let pasted = self.apply_edit_and_scroll(cx, source, style, insets, paste, false);
+            edited = edited.then(pasted);
         } else {
             self.scratch_text.clear();
             {
@@ -2173,15 +2237,12 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                         dir: EditDirection::Backward,
                         unit: EditUnit::Grapheme,
                     };
-                    changed |= self
-                        .apply_edit_and_scroll(cx, source, style, insets, delete, false)
-                        .text;
+                    let cut = self.apply_edit_and_scroll(cx, source, style, insets, delete, false);
+                    edited = edited.then(cut);
                 }
             }
         }
-        if changed {
-            on_change.fire(cx.lease());
-        }
+        self.tell(cx, on_change, edited);
     }
 }
 
@@ -2496,6 +2557,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 Handled::No
             }
             Event::FocusGained { by, .. } => {
+                debug_assert!(self.typing.is_empty(), "the blur settled it");
                 self.focused = true;
                 self.entry_committed = false;
                 if enabled && entry {
@@ -2538,6 +2600,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                     }
                 }
                 self.entry_committed = false;
+                self.typing.settled(cx);
                 Handled::No
             }
             Event::Cancel => {
@@ -2566,7 +2629,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                     self.dragging = true;
                     self.first_click_hold = false;
                     self.pointer_select(
-                        cx.lease(),
+                        cx,
                         source,
                         style,
                         size,
@@ -2584,7 +2647,7 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
             Event::Move { at } => {
                 self.over = inside(at, size);
                 if self.dragging && enabled {
-                    self.pointer_select(cx.lease(), source, style, size, insets, at.x, true);
+                    self.pointer_select(cx, source, style, size, insets, at.x, true);
                     Handled::Yes
                 } else {
                     Handled::No
@@ -2622,6 +2685,19 @@ impl<Src: FieldSource, OnChg: FieldAction, OnSub: FieldAction> Body
                 cx, source, style, insets, entry, on_change, on_submit, key, repeat, modifiers,
                 text, command,
             ),
+            // A field disabled while it has the focus keeps it, and what was
+            // typed: the Edit menu still names the typing.
+            Event::Command {
+                command: command @ (Command::Undo | Command::Redo),
+                repeat,
+                ..
+            } => {
+                let lease = cx.lease();
+                let composing = source
+                    .get(lease)
+                    .is_some_and(|state| state.get(lease).buffer().marked().is_some());
+                self.typing.command(cx, command, repeat, composing)
+            }
             Event::Command {
                 command,
                 text,

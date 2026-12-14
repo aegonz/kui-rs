@@ -1094,13 +1094,13 @@ fn assert_menu_select_all(
     assert_eq!(primary_sel(phases, st), all, "as its Command-A key");
 }
 
-/// A menu's Undo and Redo stop at the focused field, which has no history
-/// yet, so the root (a dashboard's, which would undo its layout) never
-/// hears them; so do Cut, Copy and Paste, which the field
-/// answers on the pasteboard even when it can do nothing: with no
-/// selection Cut and Copy beep and copy nothing, and so does a Paste with
-/// no text, and the root hears none of them. An app's command goes on to
-/// the root; with a root that takes no keys, nothing answers it: one beep.
+/// A menu's Undo and Redo go on to the root from a field nothing was typed
+/// in. Cut, Copy and Paste stop at the focused field, which answers them on
+/// the pasteboard even when it can do nothing: with no selection Cut and
+/// Copy beep and copy nothing, and so does a Paste with no text, and the
+/// root hears none of them. An app's command goes on to the root; with a
+/// root that takes no keys, nothing answers it: one beep. (What a field
+/// does with Undo and Redo once typed in: `tests/field_undo.rs`.)
 fn assert_menu_commands_at_the_field(
     phases: &mut Phases,
     pending: &mut Pending,
@@ -1113,11 +1113,11 @@ fn assert_menu_commands_at_the_field(
     };
     let undo_redo = [command(Command::Undo), command(Command::Redo)];
     send_inputs(phases, pending, delta, &undo_redo);
-    assert_eq!(bubbled(phases), 6, "the field answered them");
+    assert_eq!(bubbled(phases), 8, "nothing typed: the root answered them");
     let empty = paste(phases, pending, "");
     let clipboard = [command(Command::Cut), command(Command::Copy), empty];
     send_inputs(phases, pending, delta, &clipboard);
-    assert_eq!(bubbled(phases), 6, "the field answered them too");
+    assert_eq!(bubbled(phases), 8, "the field answered them");
     assert!(phases.take_beep(), "nothing selected, nothing to paste");
     assert_eq!(phases.take_clipboard(), None, "nothing copied");
     assert_eq!(secondary_text(phases, st), "hello");
@@ -1127,7 +1127,7 @@ fn assert_menu_commands_at_the_field(
         delta,
         &[command(Command::App(CommandId(7)))],
     );
-    assert_eq!(bubbled(phases), 7, "the control: an app's command bubbles");
+    assert_eq!(bubbled(phases), 9, "the control: an app's command bubbles");
     assert!(!phases.take_beep(), "the root answered it");
     {
         let mut lease = phases.lease();
@@ -1382,6 +1382,30 @@ fn primary_marked(phases: &mut Phases, st: StateId<FormState>) -> bool {
     let lease = phases.lease();
     let value = lease.state(st).unwrap().primary.get(&lease);
     value.buffer().marked().is_some()
+}
+
+/// An Undo and a Redo stop at a field the user typed in, with a beep for
+/// each press, so an ancestor that undoes something of its own (a
+/// dashboard's layout) does not while the user types; they go on to it
+/// from a field nothing was typed in.
+#[test]
+fn a_typed_in_field_keeps_undo_and_redo_from_its_ancestors() {
+    let (mut phases, st, mut pending, mut delta) = bounded_form(DEFAULT_FIELD_MAX_BYTES);
+    let (p, d) = (&mut pending, &mut delta);
+    let both = [command(Command::Undo), command(Command::Redo)];
+    send_inputs(&mut phases, p, d, &both);
+    assert_eq!(bubbled(&mut phases, st), 2, "nothing typed");
+    assert!(!phases.take_beep(), "the root answered");
+    type_str(&mut phases, p, d, "a");
+    for command in both {
+        send_inputs(&mut phases, p, d, &[command]);
+        assert!(phases.take_beep(), "{command:?}");
+    }
+    let held = [repeated(Command::Undo), repeated(Command::Redo)];
+    send_inputs(&mut phases, p, d, &held);
+    assert!(!phases.take_beep(), "a held chord's repeats are silent");
+    assert_eq!(bubbled(&mut phases, st), 2, "kept");
+    assert_eq!(primary_text(&mut phases, st), "a");
 }
 
 /// A Cut, then a Paste whose host read the pasteboard before the cut
