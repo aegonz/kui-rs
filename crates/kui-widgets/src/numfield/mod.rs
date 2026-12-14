@@ -60,7 +60,7 @@ use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 use kui_text::{GlyphPlace, NumericStatus, StyleId, TextEngine, TextOverflow, TextShaping};
 
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
-use crate::field::MIN_FIELD_HEIGHT;
+use crate::field::{MIN_FIELD_HEIGHT, Typing};
 use crate::kinds;
 use crate::look::{Look, WidgetInput, WidgetProps};
 use crate::segmented::BoolSource;
@@ -1179,6 +1179,7 @@ where
             focus_press: None,
             first_click_hold: false,
             entry_committed: false,
+            typing: Typing::default(),
             hover_stepper: None,
             stepper_hold: None,
             last_shown_scroll: None,
@@ -1473,6 +1474,9 @@ pub struct NumFieldBody<Src, Stp = Option<Steps>, OnCom = (), Blk = bool, Stl = 
     focus_press: Option<Instant>,
     first_click_hold: bool,
     entry_committed: bool,
+    /// What the user typed or stepped since the field took the focus, for
+    /// Undo: a revert takes it back.
+    typing: Typing,
     hover_stepper: Option<StepDir>,
     stepper_hold: Option<StepperHold>,
     /// The scroll offset Paint last wrote, and the source it wrote it to: a
@@ -1686,11 +1690,19 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         if entry {
             // Entry mode: a step edits the draft as typing does; only Enter
             // commits, and Escape or a blur reverts it.
-            let _ = source.update(cx.lease(), |field, marks| {
-                field
-                    .value
-                    .edit_if(marks, |v| ((), v.step_draft(next, steps, clamp)));
-            });
+            let drafts = source
+                .update(cx.lease(), |field, marks| {
+                    field.value.edit_if(marks, |v| {
+                        let changed = v.step_draft(next, steps, clamp);
+                        (v.dirty.then_some(changed), changed)
+                    })
+                })
+                .flatten();
+            match drafts {
+                Some(true) => self.typing.edited(cx),
+                Some(false) => {}
+                None => self.typing.settled(cx),
+            }
             self.sync_scroll_after_event(cx.lease(), source, style, layout, scale);
             return;
         }
@@ -1699,7 +1711,7 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         // leaves `next` equal to `live`, so it fires nothing; a draft the
         // step throws away (no number, off the grid, out of range) fires
         // only if the value moved.
-        let commits = source
+        let (commits, dropped) = source
             .update(cx.lease(), |field, marks| {
                 field.value.edit_if(marks, |v| {
                     debug_assert!(
@@ -1707,14 +1719,18 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
                         "a clean field's live value is its committed value"
                     );
                     let commits = valid || v.live != next;
+                    let dropped = v.dirty && !commits;
                     let changed = v.commit_clean(next);
-                    (commits, changed)
+                    ((commits, dropped), changed)
                 })
             })
-            .unwrap_or(false);
+            .unwrap_or_default();
         self.sync_scroll_after_event(cx.lease(), source, style, layout, scale);
         if commits {
-            on_commit.fire(cx.lease(), next);
+            self.typing
+                .told(cx, true, |lease| on_commit.fire(lease, next));
+        } else if dropped {
+            self.typing.settled(cx);
         }
     }
 
@@ -1744,24 +1760,27 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
                 let sel = v.selection.clamp_to(&v.draft);
                 let handled = apply_num_command(&mut v.draft, &mut v.selection, sel, cmd);
                 if !handled {
-                    return (false, false);
+                    return (None, false);
                 }
-                if v.draft != before.draft {
+                let edited = v.draft != before.draft;
+                if edited {
                     v.dirty = true;
                     v.error = validate_draft(v.draft.as_str(), steps, clamp).err();
                     if v.draft.is_empty() {
                         v.scroll_x = 0.0;
                     }
                 }
-                (true, *v != before)
+                (Some(edited), *v != before)
             })
         });
-        if result == Some(true) {
-            self.sync_scroll_after_event(cx.lease(), source, style, layout, scale);
-            true
-        } else {
-            false
+        let Some(Some(edited)) = result else {
+            return false;
+        };
+        if edited {
+            self.typing.edited(cx);
         }
+        self.sync_scroll_after_event(cx.lease(), source, style, layout, scale);
+        true
     }
 
     #[expect(
@@ -1800,6 +1819,7 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
             })
             .unwrap_or(false);
         if inserted {
+            self.typing.edited(cx);
             self.sync_scroll_after_event(cx.lease(), source, style, layout, scale);
         }
         inserted
@@ -1878,7 +1898,8 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
                             });
                             self.sync_scroll_after_event(cx.lease(), source, style, layout, scale);
                             self.entry_committed = true;
-                            on_commit.fire(cx.lease(), committed);
+                            self.typing
+                                .told(cx, false, |lease| on_commit.fire(lease, committed));
                             if leave_on_commit {
                                 cx.lease().focus(None);
                             }
@@ -1906,6 +1927,7 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
                     let _ = source.update(cx.lease(), |field, marks| {
                         field.value.edit_if(marks, |v| ((), v.revert_to_live()));
                     });
+                    self.typing.settled(cx);
                     cx.lease().focus(None);
                 }
                 return Handled::Yes;
@@ -1922,6 +1944,7 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
                     let _ = source.update(cx.lease(), |field, marks| {
                         field.value.edit_if(marks, |v| ((), v.revert_to_live()));
                     });
+                    self.typing.settled(cx);
                 }
                 return Handled::Yes;
             }
@@ -1952,7 +1975,7 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "command handler routes SelectAll, Undo/Redo, and Cut/Copy/Paste"
+        reason = "command handler routes SelectAll and Cut/Copy/Paste"
     )]
     fn handle_command(
         &mut self,
@@ -1983,7 +2006,6 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
                 );
                 Handled::Yes
             }
-            Command::Undo | Command::Redo => Handled::Yes,
             Command::Copy | Command::Cut => {
                 let selected = {
                     let lease = cx.lease();
@@ -2575,6 +2597,7 @@ where
                 Handled::No
             }
             Event::FocusGained { by, .. } => {
+                debug_assert!(self.typing.is_empty(), "the blur settled it");
                 self.focused = true;
                 self.entry_committed = false;
                 if enabled && select_on_focus {
@@ -2611,6 +2634,7 @@ where
                     });
                 }
                 self.entry_committed = false;
+                self.typing.settled(cx);
                 Handled::No
             }
             Event::Cancel => {
@@ -2786,6 +2810,13 @@ where
                 text,
                 command,
             ),
+            // Disabled too: it keeps the focus and the draft, which the Edit
+            // menu still names.
+            Event::Command {
+                command: command @ (Command::Undo | Command::Redo),
+                repeat,
+                ..
+            } => self.typing.command(cx, command, repeat, false),
             Event::Command {
                 command,
                 text,
