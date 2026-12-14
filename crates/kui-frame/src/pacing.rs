@@ -1234,15 +1234,15 @@ pub enum Warmth {
 /// (F-841): off by default.
 ///
 /// On, the host wakes it only for a frame the pacer planned, never for an
-/// unpaced or covered window, and not at run time where the GPU or the
-/// system's power setting does not allow it. [`Pacer::set_prewarm`] takes
-/// this switch, and [`Pacer::prewarm`] says per planned frame whether to
-/// wake the GPU (off for a while when its unwarmed frames cost repeats,
-/// F-856).
+/// unpaced or covered window. It has no effect where the GPU queue is not
+/// Metal, and is off in Low Power Mode. [`Pacer::set_prewarm`] takes this
+/// switch, and [`Pacer::prewarm`] says per planned frame whether to wake
+/// the GPU (off for a while when its unwarmed frames cost repeats, F-856).
 ///
-/// Off until its gain in a presenting window is read, and until a wake
-/// committed for a start the frame has since left is never taken for its
-/// new one (F-877); then the default turns on (F-878).
+/// Off by default until its gain in a presenting window is read and a
+/// known fault is fixed: while on, a frame planned again can be told warm
+/// for a wake committed for its old start (F-877). The default may then
+/// turn on (F-878).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GpuPrewarm {
     /// Wake the GPU ahead of each planned frame.
@@ -2978,8 +2978,8 @@ impl Pacer {
     }
 
     /// The host's switch for the pre-warm (F-856), at `now_ns`: the
-    /// window's [`GpuPrewarm`], the system's power setting, the GPU's
-    /// support; set when one changes, and at the window's start. Off,
+    /// window's [`GpuPrewarm`], whether it has a pre-warm, the system's power
+    /// setting; set when one changes, and at the window's start. Off,
     /// [`Self::prewarm`] stays off until it is on again, and the repeats
     /// counted are dropped; on, it follows the repeats again, counted from
     /// `now_ns`, a trip's wait still running. On while on, the counting
