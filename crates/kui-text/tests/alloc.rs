@@ -1,5 +1,6 @@
 //! Copying a text style allocates nothing, and neither does a hit in an
-//! owned engine's shape cache, nor reading and placing a numeric table.
+//! owned engine's shape cache, nor reading and placing a numeric table, nor
+//! finding an icon.
 //!
 //! This binary installs its own counting allocator: `kui-text` cannot reach
 //! `kui`'s `alloc_counter`, and a test binary may have one global
@@ -10,7 +11,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 
+use kui_icons::PHOSPHOR;
 use kui_text::{FontLibrary, FontSpec, GlyphPlace, SystemFonts, TextEngine, TextStyle};
+use kui_types::icon::{IconId, IconWeight};
 
 #[path = "support/otf.rs"]
 mod otf;
@@ -281,6 +284,34 @@ fn place_allocates_nothing() {
         "allocations in 10,000 changed prices read, placed and located"
     );
     assert_eq!(engine.shape_invocations(), shapes, "and no shape");
+}
+
+/// An icon's key and box are read from a table: no allocation at any size,
+/// nor for an icon the library lacks.
+#[test]
+fn an_icon_lookup_allocates_nothing() {
+    let before = allocations();
+    let library = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(TUFFY)
+        .default_family("Tuffy")
+        .icon_sets(&[&PHOSPHOR])
+        .build();
+    assert!(allocations() - before > 0, "control: the build allocates");
+    let before = allocations();
+    let mut found = 0_usize;
+    for em in 1..=64 {
+        for index in 0..=PHOSPHOR.codes.len() as u16 {
+            let id = IconId {
+                set: PHOSPHOR.id,
+                index,
+            };
+            let icon = library.icon(black_box(id), IconWeight::Bold, black_box(em));
+            found += usize::from(black_box(icon).is_some());
+        }
+    }
+    assert_eq!(allocations() - before, 0, "allocations in 16,448 lookups");
+    assert_eq!(found, 64 * PHOSPHOR.codes.len(), "all but the one past it");
 }
 
 /// What a shape miss costs by kind, through an engine: allocations per

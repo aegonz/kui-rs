@@ -28,12 +28,14 @@
 
 use std::time::{Duration, Instant};
 
+use kui_types::icon::{IconId, IconWeight};
 use rustc_hash::FxHashSet;
 
 use crate::color_glyph::ColorClass;
 use crate::engine::{StyleId, TextEngine};
 use crate::family::FontFamily;
 use crate::glyph_key::GlyphKey;
+use crate::icons::icon_em_px;
 use crate::library::FontLibrary;
 use crate::raster::FaceKey;
 use crate::style::{FontStyle, FontWeight, TextShaping, TextStyle};
@@ -325,16 +327,41 @@ impl PrewarmReport {
 /// The text styles an app declares, in order: what every window's engine
 /// registers before anything else ([`TextEngine::prepared`]), so the id
 /// [`Self::declare`] returns names one style in every window.
+///
+/// It also lists the icons whose rasters a window makes before its first
+/// frame ([`Self::prewarm_icon`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeclaredStyles {
     styles: Vec<TextStyle>,
+    icons: Vec<PrewarmIcon>,
+}
+
+/// An icon to raster before the first frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PrewarmIcon {
+    id: IconId,
+    weight: IconWeight,
+    /// Its em in logical points.
+    points: f32,
 }
 
 impl DeclaredStyles {
     /// No style declared.
     #[must_use]
     pub const fn new() -> Self {
-        Self { styles: Vec::new() }
+        Self {
+            styles: Vec::new(),
+            icons: Vec::new(),
+        }
+    }
+
+    /// Raster icon `id` in `weight`, `points` logical points to the em,
+    /// before each window's first frame, at the window's scale
+    /// ([`TextEngine::prewarm_glyphs`]), so the first paint of it waits on
+    /// no raster. It declares no style, and an icon the window's library
+    /// lacks is left out.
+    pub fn prewarm_icon(&mut self, id: IconId, weight: IconWeight, points: f32) {
+        self.icons.push(PrewarmIcon { id, weight, points });
     }
 
     /// Declare `style` and return its id: an equal style's id when one was
@@ -414,6 +441,12 @@ impl TextEngine {
         }
         let report = engine.prewarm(&declared.specs());
         engine.declared = declared.styles.len() as u32;
+        engine.prewarm_icons = (declared.icons.iter())
+            .filter_map(|icon| {
+                let held = library.unsized_icon(icon.id, icon.weight)?;
+                Some((held, icon.points))
+            })
+            .collect();
         engine.prewarm_decorations();
         (engine, report)
     }
@@ -424,8 +457,10 @@ impl TextEngine {
     /// each style [`Self::prepared`] declared, at `scale`,
     /// in each of the four x subpixel bins, each key once (with those
     /// `out` holds already): what a glyph cache rasters before the first
-    /// frame. An engine with no declared style appends nothing, nor does a
-    /// `scale` that gives a style no positive finite size.
+    /// frame. Then the keys of the icons [`DeclaredStyles::prewarm_icon`]
+    /// named, at the same scale ([`icon_em_px`]). An engine with no
+    /// declared style appends no character's key, nor does a `scale` that
+    /// gives a style (or an icon) no positive finite size.
     ///
     /// The keys come from a template, not a shape: each character's glyph
     /// in the face the style's prewarm resolved (its cmap glyph; a
@@ -450,10 +485,10 @@ impl TextEngine {
     /// from a thread that does not own the engine.
     pub fn prewarm_glyphs(&mut self, scale: f32, out: &mut Vec<GlyphKey>) {
         self.check_owner();
-        if self.declared == 0 {
+        if self.declared == 0 && self.prewarm_icons.is_empty() {
             return;
         }
-        let held: FxHashSet<GlyphKey> = out.iter().copied().collect();
+        let mut held: FxHashSet<GlyphKey> = out.iter().copied().collect();
         // Each template once, with the specs of the styles that share it.
         let mut templates: Vec<(TemplateKey, Vec<FontSpec>)> = Vec::new();
         for id in self.declared_ids() {
@@ -484,6 +519,18 @@ impl TextEngine {
                         out.push(key);
                     }
                 }
+            }
+        }
+        // No character is drawn from an icon's face, so no key above is
+        // one of these. Two sizes can round to one.
+        for &(icon, points) in &self.prewarm_icons {
+            let px = icon_em_px(points, scale);
+            if px == 0 {
+                continue;
+            }
+            let (key, _) = icon.at(px);
+            if held.insert(key) {
+                out.push(key);
             }
         }
     }
@@ -1168,6 +1215,7 @@ mod tests {
         let limit = u16::MAX as usize + 1;
         let mut declared = DeclaredStyles {
             styles: vec![TextStyle::default(); limit],
+            icons: Vec::new(),
         };
         assert_eq!(declared.ids().len(), limit);
         assert_eq!(declared.ids().last().map(StyleId::index), Some(limit - 1));

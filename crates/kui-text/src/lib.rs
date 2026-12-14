@@ -11,6 +11,11 @@
 //! each engine prewarms the styles the app declares
 //! ([`TextEngine::prewarm`]) before its first frame.
 //!
+//! A library also holds icon sets ([`FontLibraryBuilder::icon_sets`]):
+//! outline faces whose glyphs are placed from a table
+//! ([`FontLibrary::icon`]), never shaped, and which text never falls back
+//! to.
+//!
 //! It must never depend on a KUI crate but `kui-types` (not the core,
 //! kui-frame or the renderer), wgpu, winit or a window. The GPU side of
 //! text (the glyph atlas, glyph uploads and text vertices) is the
@@ -41,6 +46,7 @@ mod family;
 mod font_match_scans;
 mod glyph_bounds;
 mod glyph_key;
+mod icons;
 mod library;
 mod match_ledger;
 #[cfg(test)]
@@ -74,6 +80,7 @@ pub use engine::{Decorated, LineBox, NumericStatus, StyleId, TextEngine};
 pub use family::FontFamily;
 pub use font_match_scans::FontMatchScans;
 pub use glyph_key::GlyphKey;
+pub use icons::{IconGlyph, icon_em_px};
 pub use library::{FamilyStatus, FontLibrary};
 pub use numeric::{
     ALPHABET, FailClosed, GlyphPlace, NUMERIC_THREAD, NumericFace, ProofCost, ProofDigest,

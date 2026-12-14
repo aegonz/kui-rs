@@ -394,6 +394,9 @@ pub struct TextEngine {
     /// How many styles [`Self::prepared`] registered first: the declared
     /// styles are ids `0..declared`.
     pub(crate) declared: u32,
+    /// The icons [`Self::prewarm_glyphs`] gives beside the declared
+    /// styles' glyphs, each with its em in points.
+    pub(crate) prewarm_icons: Vec<(crate::icons::UnsizedIcon, f32)>,
     undeclared_scans: u32,
     /// Lookups of a style id past the table ([`Self::unknown_styles`]).
     /// A `Cell`: the engine is not `Sync`, and `&self` lookups count too.
@@ -455,6 +458,7 @@ impl TextEngine {
             primaries: Vec::new(),
             prewarmed: false,
             declared: 0,
+            prewarm_icons: Vec::new(),
             undeclared_scans: 0,
             unknown_styles: Cell::new(0),
             wrapping_numeric_styles: 0,

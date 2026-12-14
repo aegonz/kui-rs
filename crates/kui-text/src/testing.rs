@@ -2,6 +2,8 @@
 //! Plex Sans face (SIL Open Font License, `fonts/IBMPlexSans-LICENSE.txt`)
 //! and a library of it alone.
 //!
+//! [`TEST_ICONS`] is a small icon set of KUI's own.
+//!
 //! A library from [`plex_sans`] loads no host font
 //! ([`SystemFonts::None`]), so text shapes the same on every machine. The
 //! face has `GDEF`, `GPOS` and `GSUB` tables and no `morx` or `kern`, so
@@ -12,6 +14,9 @@
 
 use std::sync::{Arc, Barrier};
 
+use kui_types::catalog::CatalogId;
+use kui_types::icon::IconSet;
+
 use crate::{FontLibrary, SystemFonts};
 
 /// IBM Plex Sans Regular, the face's bytes.
@@ -19,6 +24,25 @@ pub const PLEX_SANS: &[u8] = include_bytes!("../fonts/IBMPlexSans-Regular.ttf");
 
 /// The face's family name.
 pub const PLEX_SANS_FAMILY: &str = "IBM Plex Sans";
+
+/// An icon set of four simple shapes in the Regular weight alone, for
+/// tests that need a set of known boxes or one other than an app's.
+///
+/// In order: a square inside the em, a triangle whose corners fall between
+/// pixels, a square that reaches past the em on every side, and an icon
+/// with no ink. Its em is 1,024 units, 960 above the baseline. The face is
+/// written by this crate's test font writer (`tests/support/otf.rs`).
+pub static TEST_ICONS: IconSet = IconSet {
+    id: CatalogId::TEST,
+    name: "KUI test icons",
+    faces: [
+        Some(include_bytes!("../fonts/KuiTestIcons.ttf")),
+        None,
+        None,
+    ],
+    codes: &[0xE000, 0xE001, 0xE002, 0xE003],
+    licence: "Test data of KUI's own, under KUI's licence.",
+};
 
 /// A library of IBM Plex Sans alone, its default family, with no host
 /// font. Building one parses the face; a test process builds one and

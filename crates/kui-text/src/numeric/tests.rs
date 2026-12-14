@@ -23,7 +23,7 @@ use crate::text_buffer::text_style_to_attrs;
 use crate::{FontLibrary, ShapedText, TextBuffer, TextEngine, TextStyle};
 
 #[path = "../../tests/support/otf.rs"]
-mod otf;
+pub(crate) mod otf;
 
 use otf::Face;
 

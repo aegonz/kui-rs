@@ -1702,6 +1702,7 @@ dependencies = [
  "fontdb",
  "hashbrown 0.17.0",
  "kui-counters",
+ "kui-icons",
  "kui-types",
  "libc",
  "parking_lot",
