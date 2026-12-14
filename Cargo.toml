@@ -177,10 +177,9 @@ objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-featu
     "NSOpenPanel",
     "NSSavePanel",
     # Window placement (kui-host `window/placement.rs`, design 1.12 §3.7):
-    # a screen's `CGDirectDisplayID` (an edge to objc2-core-graphics, which
-    # kui-host's tests already turn on), and `setRestorable:`. Features
-    # only: no new package.
-    "objc2-core-graphics",
+    # a screen's display number (`deviceDescription`), and
+    # `setRestorable:`. Features only: no new package.
+    "NSGraphics",
     "NSWindowRestoration",
 ] }
 objc2-quartz-core-03 = { package = "objc2-quartz-core", version = "0.3.2", default-features = false, features = [

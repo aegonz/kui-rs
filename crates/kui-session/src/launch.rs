@@ -75,8 +75,9 @@ pub struct LaunchMarker {
 }
 
 impl LaunchMarker {
-    /// The restore is done: removes the marker.
-    pub fn finish(self) -> io::Result<()> {
+    /// The restore is done: removes the marker. After an error it may
+    /// still be there, and can be asked again.
+    pub fn finish(&self) -> io::Result<()> {
         match fs::remove_file(&self.path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),

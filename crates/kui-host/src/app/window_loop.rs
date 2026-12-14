@@ -840,7 +840,6 @@ where
         if !self.presented_any {
             self.first_presented();
         }
-        self.presented_any = true;
     }
 
     /// The first present: runs the hook, once. Out of line, as it runs at
@@ -848,6 +847,7 @@ where
     #[cold]
     #[inline(never)]
     fn first_presented(&mut self) {
+        self.presented_any = true;
         if let Some(hook) = self.first_present.take() {
             hook();
         }

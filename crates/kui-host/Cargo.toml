@@ -174,6 +174,11 @@ name = "menu_view"
 harness = false
 required-features = ["testing"]
 
+# The connected screens' facts as AppKit gives them (no window).
+[[test]]
+name = "screens"
+harness = false
+
 # The run-time menu titles as the text view shows them at a menu open, and
 # never on a chord's path (its counts, `menu_titles::counts`, are a testing
 # hook).
