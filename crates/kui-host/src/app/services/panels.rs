@@ -196,10 +196,10 @@ static SHEET_KEY_TRACE: OnceLock<bool> = OnceLock::new();
 
 /// Whether the sheet-key trace is on: `KUI_TRACE_SHEET_KEY` set, read
 /// once. It writes one stderr line per step of a sheet's hold on key (made,
-/// entered, begun, taken out, where key is as it leaves; a window's focus
-/// change and its tag), in the order they ran on the main thread, for a
-/// window run's record. Off by default: a load per step. On, a panel's show
-/// time counts the lines written inside its show.
+/// entered, begun, taken out, where key is as it leaves, the loss sent for
+/// it; a window's focus change and its tag), in the order they ran on the
+/// main thread, for a window run's record. Off by default: a load per step.
+/// On, a panel's show time counts the lines written inside its show.
 #[doc(hidden)]
 #[inline]
 pub fn sheet_key_trace_on() -> bool {
@@ -428,9 +428,12 @@ impl Sheets {
                 add(&SETTLED, 1);
                 return;
             };
-            let result = reply(&job.request, outcome);
-            super::answer(job, result);
+            // Where key is, read first, as AppKit's block finds it.
             let away_from = away(parent.as_ref(), &*panel);
+            guarded("a panel's answer", || {
+                let result = reply(&job.request, outcome);
+                super::answer(job, result);
+            });
             drop(panel);
             left(away_from);
         });
@@ -452,14 +455,13 @@ impl Sheets {
         job.forget();
         drop(job);
         add(&ENDED, 1);
-        // Where key is, read before the end: after it, AppKit is moving key
-        // off the sheet.
-        let mut away_from = None;
-        guarded("a cancelled sheet's key read", || {
-            away_from = away(parent.as_ref(), &*panel);
+        // Both before the end. After it, AppKit is moving key off the sheet,
+        // so a read would be too late; and if the end gives the window key,
+        // that gain must come after the loss sent here, never before it.
+        guarded("a cancelled sheet's leaving", || {
+            left(away(parent.as_ref(), &*panel));
         });
         guarded("a cancelled panel's end", || panel.end());
-        guarded("a cancelled sheet's leaving", || left(away_from));
         true
     }
 
@@ -584,6 +586,9 @@ fn away(parent: Option<&Weak<dyn MainWindow>>, sheet: &dyn Panel) -> Option<Rc<d
 /// closes. A close sends nothing (its window goes).
 fn left(away: Option<Rc<dyn MainWindow>>) {
     if let Some(window) = away {
+        if sheet_key_trace_on() {
+            sheet_key_trace(format_args!("sent window={}", window.cell().host_id()));
+        }
         window.send_focus_lost();
         add(&LOST_SENT, 1);
     }
@@ -682,7 +687,8 @@ mod appkit {
 
     /// Which window `key` is to the sheet `sheet` on `window` ([`Holder`]):
     /// the sheet itself counts whatever its `sheetParent` reads (AppKit may
-    /// detach it before its completion runs).
+    /// detach it before its completion runs). A child window of the panel
+    /// that is no sheet counts as another window.
     fn holder(key: &NSWindow, window: &NSWindow, sheet: &NSWindow) -> Holder {
         if std::ptr::eq(key, window) {
             return Holder::Window;
@@ -695,7 +701,8 @@ mod appkit {
             let Some(parent) = up else {
                 break;
             };
-            if std::ptr::eq(&*parent, window) || std::ptr::eq(&*parent, sheet) {
+            let above: &NSWindow = &parent;
+            if std::ptr::eq(above, window) || std::ptr::eq(above, sheet) {
                 return Holder::Sheet;
             }
             up = parent.sheetParent();
@@ -826,8 +833,10 @@ mod appkit {
         }
 
         /// AppKit's key window and the app's activity ([`key_away`]), read
-        /// once as the sheet leaves; a sheet-key trace line has what it
-        /// read, the key window by class.
+        /// once as the sheet leaves. The window is asked itself first: it
+        /// must never be sent a loss while it is key, also while the app's
+        /// key window does not name it yet. A sheet-key trace line has what
+        /// was read, the key window by class.
         fn key_elsewhere(&self) -> bool {
             let Some(window) = self.sheet_on.as_deref() else {
                 return false;
@@ -838,13 +847,18 @@ mod appkit {
             let app = NSApplication::sharedApplication(mtm);
             let active = app.isActive();
             let key = app.keyWindow();
-            let holder = key
-                .as_deref()
-                .map(|key| holder(key, window, self.kind.panel()));
+            let window_key = window.isKeyWindow();
+            let holder = if window_key {
+                Some(Holder::Window)
+            } else {
+                key.as_deref()
+                    .map(|key| holder(key, window, self.kind.panel()))
+            };
             let away = key_away(active, holder);
             if super::sheet_key_trace_on() {
                 super::sheet_key_trace(format_args!(
-                    "left app_active={active} holder={holder:?} key={:?} away={away}",
+                    "left app_active={active} window_key={window_key} holder={holder:?} \
+                     key={:?} away={away}",
                     key.as_deref().map(|key| key.class().name()),
                 ));
             }
@@ -1222,10 +1236,10 @@ mod tests {
         }
 
         fn end(&self) {
-            let mut shelf = self.shelf.borrow_mut();
-            shelf.ended += 1;
-            if shelf.flips {
-                shelf.elsewhere = !shelf.elsewhere;
+            let mut seen = self.shelf.borrow_mut();
+            seen.ended += 1;
+            if seen.flips {
+                seen.elsewhere = !seen.elsewhere;
             }
         }
 
@@ -1322,13 +1336,13 @@ mod tests {
         }
     }
 
-    /// The losses of key sent to a [`Parent`], and how many answers
-    /// `log` held at each.
+    /// The losses of key sent to a [`Parent`], and how many answers and
+    /// ended panels `watch` held at each.
     #[derive(Default)]
     struct Key {
         sent: Cell<u32>,
-        log: RefCell<Option<Log>>,
-        answers: RefCell<Vec<usize>>,
+        watch: RefCell<Option<(Log, Held)>>,
+        seen: RefCell<Vec<(usize, u32)>>,
     }
 
     struct Parent(HostCallCell, Rc<Key>);
@@ -1343,8 +1357,9 @@ mod tests {
         fn send_focus_lost(&self) {
             let key = &self.1;
             key.sent.set(key.sent.get() + 1);
-            if let Some(log) = key.log.borrow().as_ref() {
-                key.answers.borrow_mut().push(log.lock().unwrap().len());
+            if let Some((log, held)) = key.watch.borrow().as_ref() {
+                let answers = log.lock().unwrap().len();
+                key.seen.borrow_mut().push((answers, held.ended()));
             }
         }
     }
@@ -1598,8 +1613,9 @@ mod tests {
     /// A window's sheet that leaves with key focus away from the window
     /// and its sheets (the app in the background, or another window key)
     /// sends the window the loss of key it missed: its last went to the
-    /// sheet. A cancel sends one from where key was before its end (AppKit
-    /// moves key off the sheet as it ends); a completion sends one after
+    /// sheet. A cancel sends one before its end, from where key is then
+    /// (AppKit moves key off the sheet as it ends, and a gain the end gives
+    /// the window must come after the loss); a completion sends one after
     /// its answer, also when it runs inside the show (a sheet that cannot
     /// show). Nothing is sent while key is on the window or its sheets, for
     /// a free-standing panel, at a close, or once the window has gone, and
@@ -1611,7 +1627,7 @@ mod tests {
         let before = focus_losses().sent;
         let (sheets, held, log) = rig();
         let (window, key) = keyed();
-        *key.log.borrow_mut() = Some(Arc::clone(&log));
+        *key.watch.borrow_mut() = Some((Arc::clone(&log), held.clone()));
         let id = window.cell().host_id();
         held.key_elsewhere(true);
         held.flip_key_on_end(true);
@@ -1635,9 +1651,10 @@ mod tests {
         held.complete(2, Outcome::Cancelled);
         assert_eq!(key.sent.get(), 2, "completed in the background");
         assert_eq!(
-            *key.answers.borrow(),
-            [0, 1],
-            "a cancel answers nothing; a completion's answer goes first"
+            *key.seen.borrow(),
+            [(0, 0), (1, 2)],
+            "a cancel answers nothing and sends before its end; a \
+             completion's answer goes first (two panels ended by then)"
         );
         held.key_elsewhere(false);
         sheets.show(job(&log, OpenPanel::files(), Some(id)), Some(&window));
