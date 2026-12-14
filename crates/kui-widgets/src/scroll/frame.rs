@@ -1,8 +1,9 @@
-//! [`ScrollFrame`]: outer chassis and wheel-handling node of [`super::Scroll`].
+//! [`ScrollFrame`]: the outer node of [`super::Scroll`], which draws the
+//! chassis and takes the wheel and the keys.
 
 use std::marker::PhantomData;
 
-use kui_core::input::{Event, Handled, Point};
+use kui_core::input::{Button, Event, Handled, Key, Modifiers, NamedKey, Point};
 use kui_core::layout::{Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 use kui_core::phase::{Body, EventCx, MeasureCx, PaintCx, PlaceCx, Rd, StateId, lane};
@@ -13,7 +14,7 @@ use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
 use crate::surface::Elevation;
 
-use super::{ScrollAt, ScrollAxes, ScrollState, chassis_inset};
+use super::{ScrollAt, ScrollAxes, ScrollState, chassis_inset, scroll_key, scroll_step};
 
 /// Largest quad cap of any optional chassis [`Elevation`].
 const CHASSIS_MAX_CAP: u32 = {
@@ -42,6 +43,8 @@ pub(crate) struct ScrollFrame<A: ScrollAt = StateId<ScrollState>> {
     pub(crate) state: A,
     pub(crate) axes: ScrollAxes,
     pub(crate) chassis: Option<Elevation>,
+    pub(crate) scroll_keys: bool,
+    pub(crate) focusable: bool,
 }
 
 impl<A: ScrollAt> ScrollFrame<A> {
@@ -52,6 +55,12 @@ impl<A: ScrollAt> ScrollFrame<A> {
         }
         if self.axes.scrolls_y() {
             flags |= NodeFlags::SCROLLS_Y;
+        }
+        if self.scroll_keys {
+            flags |= NodeFlags::KEYS;
+        }
+        if self.focusable {
+            flags |= NodeFlags::FOCUSABLE;
         }
         MountSpec {
             flags,
@@ -68,7 +77,8 @@ impl<A: ScrollAt> ScrollFrame<A> {
 ///
 /// Paints the optional [`Elevation`] chassis, insets the inner
 /// [`super::ScrollPortBody`] and optional [`super::ScrollBarBody`] inside the
-/// chassis rim and corners, and handles wheel/trackpad scrolling.
+/// chassis rim and corners, and handles wheel/trackpad scrolling and the
+/// keys that scroll.
 pub struct ScrollFrameBody<A: ScrollAt = StateId<ScrollState>>(PhantomData<fn() -> A>);
 
 impl<A: ScrollAt> ScrollFrameBody<A> {
@@ -107,6 +117,25 @@ fn frame_inset<A: ScrollAt, L: lane::Lane>(rd: &Rd<'_, L>) -> f32 {
         let recipe = frame.look.recipe(rd, elevation.part(), Finish::Neutral);
         chassis_inset(recipe)
     })
+}
+
+/// Scroll by `key`, unless it is a focused field's: while one is edited only
+/// Page Up and Page Down scroll what it is in.
+#[cold]
+#[inline(never)]
+fn key_down<A: ScrollAt>(
+    cx: &mut EventCx<'_>,
+    (state, axes): (A, ScrollAxes),
+    key: Key,
+    modifiers: Modifiers,
+) -> Handled {
+    let pages = matches!(key, Key::Named(NamedKey::PageUp | NamedKey::PageDown));
+    if cx.focus_takes_text() && !pages {
+        return Handled::No;
+    }
+    let moved =
+        scroll_key(key, modifiers).is_some_and(|to| scroll_step(cx.lease(), state, axes, to));
+    if moved { Handled::Yes } else { Handled::No }
 }
 
 impl<A: ScrollAt> Body for ScrollFrameBody<A> {
@@ -161,6 +190,7 @@ impl<A: ScrollAt> Body for ScrollFrameBody<A> {
             return Handled::No;
         };
         let (state, axes) = (frame.state, frame.axes);
+        let (scroll_keys, focusable) = (frame.scroll_keys, frame.focusable);
         match *event {
             Event::Wheel { delta, .. } => {
                 if delta == Point::ZERO {
@@ -193,6 +223,20 @@ impl<A: ScrollAt> Body for ScrollFrameBody<A> {
                 } else {
                     Handled::Yes
                 }
+            }
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if scroll_keys => key_down(cx, (state, axes), key, modifiers),
+            // A press that nothing inside took: the content's.
+            Event::Down {
+                button: Button::Primary,
+                ..
+            } if focusable => {
+                cx.focus();
+                Handled::Yes
             }
             _ => Handled::No,
         }

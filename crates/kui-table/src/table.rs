@@ -605,8 +605,11 @@ where
             scrollbar: table.scrollbar,
         });
         let mut rows_node = None;
+        // Its keys are the table's own: the cursor's, from a focused
+        // control in a cell too.
         ui.scroll(TableScroll(table.source.table))
             .vertical()
+            .scroll_keys(false)
             .scrollbar(table.scrollbar)
             .show(|ui| {
                 rows_node = ui.add(RowsNode {

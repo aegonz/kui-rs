@@ -10,7 +10,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use kui_core::cells::Local;
-use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp, WheelPhase};
+use kui_core::input::{
+    Button as Pointer, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text as InputText,
+    WheelPhase,
+};
 use kui_core::layout::{Size, SizedBox};
 use kui_core::node::NodeId;
 use kui_core::phase::{
@@ -24,8 +27,9 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::feel::Recipe;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
-    Button, Component, Elevation, Feel, FeelId, Finish, Label, Lay, Palette, PaletteId, Part,
-    Scheme, SchemeId, ScrollBarBody, ScrollPortBody, ScrollState, Theme, Themes, Toggle, Token, Ui,
+    Button, ButtonBody, Component, Elevation, Feel, FeelId, Finish, Label, Lay, Palette, PaletteId,
+    Part, Scheme, SchemeId, ScrollBarBody, ScrollPortBody, ScrollState, Theme, Themes, Toggle,
+    Token, Ui,
 };
 
 #[global_allocator]
@@ -168,6 +172,19 @@ fn up(at: Point) -> Input {
         button: Pointer::Primary,
         at,
         modifiers: Modifiers::NONE,
+        stamp: Stamp::at(Instant::now()),
+    }
+}
+
+fn press(named: NamedKey, repeat: bool) -> Input {
+    Input::Key {
+        key: Key::Named(named),
+        code: None,
+        pressed: true,
+        repeat,
+        modifiers: Modifiers::NONE,
+        text: InputText::EMPTY,
+        command: None,
         stamp: Stamp::at(Instant::now()),
     }
 }
@@ -352,6 +369,33 @@ fn steady_1k_label_scroll_rehover_and_theme_switches_allocate_nothing() {
     ] {
         let (allocs, _) = allocations(|| rig.send(&inputs));
         assert_eq!(allocs, 0, "{name} allocated");
+        assert!(rig.delta.segments().is_empty(), "{name} wrote segments");
+    }
+
+    // Keys that nothing inside took, pressed and repeated: a scroll frame.
+    let button = find_node::<ButtonBody<Action<AppState, ()>>>(&rig.phases);
+    rig.phases.lease().focus(Some(button));
+    rig.send(&[]);
+    for (name, named, repeat) in [
+        ("a page down", NamedKey::PageDown, false),
+        ("its repeat", NamedKey::PageDown, true),
+        ("a line up", NamedKey::ArrowUp, false),
+        ("the top", NamedKey::Home, false),
+        ("a line down", NamedKey::ArrowDown, false),
+    ] {
+        let (allocs, v) = allocations(|| rig.send(&[press(named, repeat)]));
+        assert_eq!(allocs, 0, "{name} allocated");
+        assert_eq!(
+            [
+                v.lane(BUILD),
+                v.lane(MEASURE),
+                v.lane(PLACE),
+                v.lane(PAINT),
+                v.lane(PROPS),
+            ],
+            [0, 0, 0, 0, 1],
+            "{name}"
+        );
         assert!(rig.delta.segments().is_empty(), "{name} wrote segments");
     }
 

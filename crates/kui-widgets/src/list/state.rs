@@ -25,7 +25,9 @@ use kui_core::layout::{Axis, Size};
 use kui_core::phase::{Lease, Lens, Marks, State, StateCx, StateId};
 use kui_types::SCROLL_LAYER_RING_PT;
 
-use crate::scroll::{Placed, ScrollAt, ScrollAxes, ScrollExtent, ScrollModel, ScrollReads, Shown};
+use crate::scroll::{
+    Placed, ScrollAt, ScrollAxes, ScrollExtent, ScrollModel, ScrollReads, ScrollSteps, Shown,
+};
 
 /// Rows the window moves by: `first` changes once per `STEP` rows.
 pub const STEP: u32 = 4;
@@ -599,6 +601,29 @@ impl ScrollModel for ListState {
             fraction: [0.0, fraction],
             scale,
             viewport: extent.viewport,
+        }
+    }
+
+    /// A line is a row. A page is the whole rows that fit less one, so a
+    /// list that starts a row at its top goes on starting one, and a row
+    /// of the page before stays in view. Rows that do not fit the viewport
+    /// with their pitch are paged through as a plain scroll's content is.
+    fn steps<R: ScrollReads>(&self, r: &R, _axis: Axis) -> ScrollSteps {
+        let Placed { extent, scale, .. } = *r.local(&self.placed);
+        let (pitch, gap) = (*r.local(&self.pitch), *r.local(&self.gap));
+        let pitch = snap_pitch(pitch, scale);
+        let length = extent.viewport.height;
+        // A thousandth of a row forgives the division's rounding. Whole rows
+        // only while a pitch fits: a row that fits with its gap left out
+        // would step past the gap's share of the next row.
+        let fit = ((length + gap) / pitch + 1e-3).floor();
+        if fit >= 1.0 && pitch <= length + 1e-3 {
+            ScrollSteps {
+                line: pitch,
+                page: (fit - 1.0).max(1.0) * pitch,
+            }
+        } else {
+            ScrollSteps::of(length)
         }
     }
 
