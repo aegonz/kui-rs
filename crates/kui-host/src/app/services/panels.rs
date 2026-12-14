@@ -174,7 +174,8 @@ static LOST_TO_SHEET: AtomicU64 = AtomicU64::new(0);
 static LOST_OTHER: AtomicU64 = AtomicU64::new(0);
 static GAINED: AtomicU64 = AtomicU64::new(0);
 
-/// The losses of key tagged so far ([`FocusLosses`]): relaxed loads.
+/// The losses tagged and the gains of key so far ([`FocusLosses`]):
+/// relaxed loads.
 #[must_use]
 pub fn focus_losses() -> FocusLosses {
     FocusLosses {
@@ -190,7 +191,8 @@ static SHEET_KEY_TRACE: OnceLock<bool> = OnceLock::new();
 /// once. It writes one stderr line per step of a sheet's hold on key (made,
 /// entered, begun, taken out; a window's focus change and its tag), in the
 /// order they ran on the main thread, for a window run's record. Off by
-/// default: a load per step.
+/// default: a load per step. On, a panel's show time counts the lines
+/// written inside its show.
 #[doc(hidden)]
 #[inline]
 pub fn sheet_key_trace_on() -> bool {
