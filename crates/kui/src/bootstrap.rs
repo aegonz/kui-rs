@@ -232,12 +232,11 @@ impl App {
 
     /// Whether the host wakes the GPU just before each frame the window's
     /// pacer plans, so the frame's GPU work starts at once (F-841):
-    /// [`GpuPrewarm::On`] unless set. On, the pacer switches it off for a
-    /// while on its own when the frames it misses cost repeats (F-856);
-    /// [`GpuPrewarm::Off`] never wakes it, and plans every frame with the
-    /// GPU's late start in it. The default's power cost is still to be
-    /// measured (F-841 P5). Until the host's wake lands, the window only
-    /// stores it.
+    /// [`GpuPrewarm::Off`] unless set, which never wakes it and plans every
+    /// frame with the GPU's late start in it. On, the pacer switches it off
+    /// for a while on its own when the frames it misses cost repeats
+    /// (F-856), and the host leaves it off in Low Power Mode; its power cost
+    /// is still to be measured (F-841 P5).
     pub const fn gpu_prewarm(mut self, prewarm: GpuPrewarm) -> Self {
         self.gpu_prewarm = prewarm;
         self
@@ -463,14 +462,14 @@ mod tests {
             .fonts(no_fonts())
             .menu_bar(&BAR)
             .process_activity(ProcessActivity::LatencyCritical)
-            .gpu_prewarm(GpuPrewarm::Off)
+            .gpu_prewarm(GpuPrewarm::On)
             .config(Config::default())
             .options();
         assert_eq!(*options.config.menu_bar, BAR, "the app's bar");
         assert_eq!(options.process_activity, ProcessActivity::LatencyCritical);
         assert_eq!(
             options.gpu_prewarm,
-            GpuPrewarm::Off,
+            GpuPrewarm::On,
             "the app's pre-warm (F-841)"
         );
         let config = Config {
@@ -492,7 +491,7 @@ mod tests {
         let defaults = App::new(THEME).fonts(no_fonts()).options();
         assert_eq!(*defaults.config.menu_bar, CheckedBar::STANDARD);
         assert_eq!(defaults.process_activity, ProcessActivity::Off);
-        assert_eq!(defaults.gpu_prewarm, GpuPrewarm::On);
+        assert_eq!(defaults.gpu_prewarm, GpuPrewarm::Off);
     }
 
     /// A1: the app's size limits reach the window's options as given (the

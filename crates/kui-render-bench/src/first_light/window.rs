@@ -992,8 +992,8 @@ impl App {
             occluded: true,
             display: Some(display),
             max_drawable_px: target.max_drawable_px,
-            // The window's default: stored only until the host's wake reads
-            // it (F-841's hook PR).
+            // The window's default (off, F-841); first light gives its loop
+            // no pre-warm.
             gpu_prewarm: GpuPrewarm::default(),
         });
         let thread = with_arms(window_loop, args)

@@ -231,7 +231,10 @@ where
                 // Paced on the display; unpaced, the scheduler's slots.
                 display: paced.map(|(display, _)| display),
                 max_drawable_px: None,
-                gpu_prewarm: kui_frame::GpuPrewarm::default(),
+                // On, for the loops given a pre-warm
+                // ([`Self::with_never_warming_prewarm`]); with none it does
+                // nothing.
+                gpu_prewarm: kui_frame::GpuPrewarm::On,
             },
             Box::new(SharedClock {
                 clock: Arc::clone(&clock),

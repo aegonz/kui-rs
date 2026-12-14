@@ -530,7 +530,7 @@ pub struct WindowLoopParts<U, P> {
     /// when known; updated by [`WindowEvent::DisplayChanged`].
     pub max_drawable_px: Option<(u32, u32)>,
     /// Whether the host may wake the GPU just before each paced frame
-    /// (F-841): [`GpuPrewarm::On`] by default. Off, the loop never arms a
+    /// (F-841): [`GpuPrewarm::Off`] by default. Off, the loop never arms a
     /// pre-warm given by [`WindowLoop::with_prewarm`], and tells its pacer
     /// every frame is warm.
     pub gpu_prewarm: GpuPrewarm,
@@ -3083,16 +3083,47 @@ mod tests {
         assert_eq!(rig.window_loop.core().events(), 1, "the move was taken");
     }
 
+    /// `window_loop` with its window's pre-warm switched on (off is the
+    /// default, F-841), and given one whose hook never runs.
+    fn never_warming(
+        mut window_loop: WindowLoop<StubCore, FakePresenter>,
+    ) -> WindowLoop<StubCore, FakePresenter> {
+        window_loop.gpu_prewarm = GpuPrewarm::On;
+        window_loop.with_prewarm(WindowPrewarm::never_warming())
+    }
+
     /// A paced rig whose window has a pre-warm whose hook never runs: the
     /// tests play the hook on its latch.
     fn prewarmed() -> Rig {
-        let mut rig = Rig::with(false, Some(DELL), |window_loop| {
-            window_loop.with_prewarm(WindowPrewarm::never_warming())
-        });
+        let mut rig = Rig::with(false, Some(DELL), never_warming);
         rig.settle();
         rig.pointer(10.0);
         rig.settle();
         rig
+    }
+
+    /// F-841: a window left at its default has its pre-warm off. Given one
+    /// all the same, its loop arms no frame, marks no start and tells every
+    /// frame warm. The same window asking for it (the control) arms and
+    /// marks its next frame, told unwarmed.
+    #[test]
+    fn a_window_that_does_not_ask_for_the_prewarm_arms_no_frame() {
+        let mut off = Rig::with(false, Some(DELL), |window_loop| {
+            window_loop.with_prewarm(WindowPrewarm::never_warming())
+        });
+        off.settle();
+        off.pointer(10.0);
+        off.settle();
+        let on = prewarmed();
+        for (rig, asks) in [(&off, false), (&on, true)] {
+            let frame = rig.window_loop.next_frame_id;
+            assert!(frame > 1, "a frame ran");
+            assert_eq!(rig.window_loop.gpu_prewarm() == GpuPrewarm::On, asks);
+            assert_eq!(latch(rig).armed(frame), asks, "armed");
+            assert_eq!(rig.link.lock().start, asks.then_some(frame), "marked");
+            let warmth = if asks { Warmth::Unwarmed } else { Warmth::Warm };
+            assert_eq!(rig.window_loop.warmth(), warmth);
+        }
     }
 
     fn latch(rig: &Rig) -> &crate::graphics::prewarm::PrewarmLatch {
@@ -3437,9 +3468,7 @@ mod tests {
     #[test]
     fn a_frame_not_presented_arms_the_next_frames_prewarm() {
         for fail in [None, Some(SlotOutcome::AcquireTimeout)] {
-            let mut rig = Rig::with(false, Some(DELL), |window_loop| {
-                window_loop.with_prewarm(WindowPrewarm::never_warming())
-            });
+            let mut rig = Rig::with(false, Some(DELL), never_warming);
             match fail {
                 None => rig.window_loop.core_mut().set_clean(true),
                 Some(outcome) => rig.window_loop.presenter.fail = vec![outcome],
