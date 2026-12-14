@@ -3581,6 +3581,27 @@ mod tests {
             .expect("the submitted index completes");
     }
 
+    /// F-841: a window left at its default gets a plain link, with no
+    /// pre-warm built and no hook on it; one that asks (the control) gets a
+    /// pre-warm. Needs a device, not a window.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_window_that_asks_gets_a_prewarm() {
+        let Ok(shared) = DeviceShared::new(&DeviceOptions::default()) else {
+            return;
+        };
+        let built = |gpu_prewarm| {
+            let wake = WakeSlot::new();
+            let sink = Arc::clone(&wake) as _;
+            let source = kui_frame::DeadlineGrid::new(Duration::from_millis(16), sink);
+            let (_link, prewarm) =
+                register_link(Box::new(source), wake, gpu_prewarm, shared.queue());
+            prewarm.is_some()
+        };
+        assert!(!built(WindowOptions::default().gpu_prewarm), "by default");
+        assert!(built(GpuPrewarm::On), "asked for");
+    }
+
     /// Wakes nothing: an executor whose passes a test runs itself.
     struct NoWake;
 

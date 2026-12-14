@@ -3159,6 +3159,7 @@ mod tests {
             assert!(frame > 1, "a frame ran");
             assert_eq!(rig.window_loop.gpu_prewarm() == GpuPrewarm::On, asks);
             assert_eq!(latch(rig).armed(frame), asks, "armed");
+            assert!(rig.link.lock().armed.is_some(), "its start is armed");
             assert_eq!(rig.link.lock().start, asks.then_some(frame), "marked");
             let warmth = if asks { Warmth::Unwarmed } else { Warmth::Warm };
             assert_eq!(rig.window_loop.warmth(), warmth);
