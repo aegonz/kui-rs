@@ -25,11 +25,19 @@
 //!
 //! Rows are keyed by identity ([`ListRowsNode::keys`]; the position by
 //! default), so a row's owned state follows it and is dropped when it
-//! leaves the window: a focused field in a row loses its focus when the
-//! row scrolls out, until the focused row's own pin (F-861). The rows that
-//! leave go before the window is named, so a step in either direction
-//! moves no kept row. A pinned row ([`ListState::pin`]) stays realized out
-//! of the window, at the position it is pinned at, clipped by the port.
+//! leaves the window. The rows that leave go before the window is named,
+//! so a step in either direction moves no kept row.
+//!
+//! Two kinds of rows stay realized out of the window, at their position,
+//! clipped by the port: a pinned one ([`ListState::pin`]), and the row the
+//! key focus is in, so a focused field keeps its focus and its caret
+//! through a scroll away and back. A row whose own pop-up holds the focus
+//! counts ([`BuildCx::focused_child`]). The focused row is let go when the
+//! focus leaves it. Rows are named in the order of their positions, the
+//! kept ones too, so Tab goes on from a kept row to the rows on its side of
+//! the window. When the rows move and the focused row's new place is out of
+//! the window, the row is dropped unless its key is pinned there: the list
+//! asks for a position's key, never for a key's position.
 //!
 //! A list needs a bounded height: under an unbounded one (an auto track)
 //! it realizes only its overscan rows, and a debug build says so once.
@@ -259,7 +267,7 @@ impl<T: Copy + PartialEq + Send + 'static> Component for Row<T> {
 }
 
 /// Name row `position` under `key`: one call site for every row, so a row
-/// that leaves the window pinned keeps its node.
+/// kept out of the window keeps its node.
 fn name_row<T: Copy + PartialEq + Send + 'static>(
     ui: &mut Ui<'_>,
     key: u64,
@@ -289,7 +297,48 @@ pub(crate) struct Named {
     node: Option<NodeId>,
 }
 
-/// The list's body: names the window's rows (and the pinned ones), sizes
+/// A kept row's key and position.
+type KeptRow = (u64, u32);
+
+/// The rows a Build keeps out of the window, in the order of their
+/// positions: the pinned ones and the focused one.
+#[derive(Default)]
+struct Kept {
+    rows: [KeptRow; PINS + 1],
+    len: usize,
+}
+
+impl Kept {
+    fn rows(&self) -> &[KeptRow] {
+        &self.rows[..self.len]
+    }
+
+    /// Whether `position` is kept.
+    fn holds(&self, position: u32) -> bool {
+        self.rows().iter().any(|row| row.1 == position)
+    }
+
+    /// Keep `key` at `position`, once.
+    fn insert(&mut self, key: u64, position: u32) {
+        if self.holds(position) {
+            return;
+        }
+        debug_assert!(self.len < self.rows.len(), "the pins and the focused row");
+        let at = self.rows().partition_point(|row| row.1 < position);
+        self.rows.copy_within(at..self.len, at + 1);
+        self.rows[at] = (key, position);
+        self.len += 1;
+    }
+
+    /// The rows before a window that starts at `start`, and the ones past
+    /// it: no kept row is in the window.
+    fn split(&self, start: u32) -> (&[KeptRow], &[KeptRow]) {
+        let at = self.rows().partition_point(|row| row.1 < start);
+        self.rows().split_at(at)
+    }
+}
+
+/// The list's body: names the window's rows (and the kept ones), sizes
 /// itself over the rows past the base, and places each at its position.
 pub struct ListBody<A, T> {
     /// Each row the last Build named, in order.
@@ -324,39 +373,55 @@ impl<A: ListAt, T: Copy + PartialEq + Send + 'static> Body for ListBody<A, T> {
             let (v, o) = sizing(vh, pitch);
             window(first, count, v, o)
         });
+        // The row the key focus is in, by its node: tracked, so a focus
+        // that leaves it runs this Build, which lets it go.
+        let focused = cx.focused_child();
         let (view, arg, keys) = (rows.view, rows.arg, rows.keys);
         let key_at = |position: u32| keys.map_or(u64::from(position), |keys| keys(position, arg));
-        // The rows that leave go first, so the kept rows meet the
-        // reconcile at its cursor, in order: a forward step then looks no
-        // key up and moves no row. A row leaves when its position is out
-        // of the window and still holds its key (so the key is nowhere
-        // else: keys differ between rows), and it is not pinned. A row past
-        // the count, or one whose key moved, is left to the reconcile.
+        // The rows kept out of the window, in the order of their positions:
+        // the pinned ones and the focused one, each while its position is
+        // out of the window, in the rows, and still holds its key.
+        let mut kept = Kept::default();
+        let held = |key: u64, position: u32| {
+            !realized.contains(&position) && position < count && key_at(position) == key
+        };
+        for (key, position) in pins.rows() {
+            if held(key, position) {
+                kept.insert(key, position);
+            }
+        }
+        if focused.is_some()
+            && let Some(n) = self.last.iter().find(|n| n.node == focused)
+            && held(n.key, n.position)
+        {
+            kept.insert(n.key, n.position);
+        }
+        // The rows that leave go first, so the rows that stay meet the
+        // reconcile in order: no step moves a row, and a forward one with
+        // no row kept past the window looks no key up. A row leaves when
+        // its position is out of the window and still holds its key (so
+        // the key is nowhere else: keys differ between rows), and it is
+        // not kept. A row past the count, or one whose key moved, is left
+        // to the reconcile.
         for n in &self.last {
             if let Some(node) = n.node
-                && !realized.contains(&n.position)
-                && n.position < count
-                && !pins.keys().contains(&n.key)
-                && key_at(n.position) == n.key
+                && held(n.key, n.position)
+                && !kept.holds(n.position)
             {
                 let _ = cx.unmount(node, |_| {});
             }
         }
+        // Room for the kept rows too, so the first one grows nothing later.
+        self.named.reserve(realized.len() + PINS + 1);
         let mut ui = Ui::new(cx.kids(), rd, props.look);
-        for position in realized.clone() {
-            self.named
-                .push(name_row(&mut ui, key_at(position), position, arg, view));
-        }
-        // A pinned row out of the window, at the position it is pinned at,
-        // while that position is in the rows and still holds its key.
-        for (key, position) in pins.rows() {
-            if realized.contains(&position)
-                || position >= count
-                || key_at(position) != key
-                || self.named.iter().any(|n| n.key == key)
-            {
-                continue;
-            }
+        let (before, after) = kept.split(realized.start);
+        let window = realized.map(|position| (key_at(position), position));
+        for (key, position) in before
+            .iter()
+            .copied()
+            .chain(window)
+            .chain(after.iter().copied())
+        {
             self.named.push(name_row(&mut ui, key, position, arg, view));
         }
     }

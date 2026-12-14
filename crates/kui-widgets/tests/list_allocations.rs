@@ -184,6 +184,36 @@ fn step_allocates_nothing() {
     }
 }
 
+/// Rows kept above and below the window: a step allocates and builds what it
+/// does without them, the first steps that keep them included.
+#[test]
+fn a_step_beside_kept_rows_costs_what_a_step_does() {
+    let step = PITCH * STEP as f32;
+    let mut runs = Vec::new();
+    for kept in [false, true] {
+        let mut board = Board::new(10_000);
+        for _ in 0..4 {
+            board.scroll(step);
+            board.scroll(-step);
+        }
+        if kept {
+            board.phases.lease().update(board.list, |st, m| {
+                for p in [4_000, 6_000] {
+                    assert!(st.pin(m, u64::from(p), p));
+                }
+            });
+            board.frame();
+        }
+        runs.push(counted(|| {
+            let forward = board.scroll(step);
+            let back = board.scroll(-step);
+            [forward, back]
+        }));
+    }
+    assert_eq!(runs[0].0, allowed(2, u64::from(STEP)));
+    assert_eq!(runs[0], runs[1], "with rows kept on both sides");
+}
+
 #[test]
 fn jump_allocates_nothing() {
     for count in [1_000_u32, 100_000, 10_000_000] {

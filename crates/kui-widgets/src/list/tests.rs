@@ -976,8 +976,10 @@ fn a_step_moves_no_kept_row() {
     // A window of more than 32 rows has a hit index over them. A step that
     // moved its kept rows would shift the index for each, one leaf a place
     // (F-187); one that drops and adds rows only rebuilds it.
+    // The same with a row kept on each side of the window.
+    let step = PITCH * STEP as f32;
     let mut leaves = Vec::new();
-    for dy in [PITCH * STEP as f32, -PITCH * STEP as f32] {
+    for (dy, kept) in [(step, false), (-step, false), (step, true), (-step, true)] {
         let start = ListPos {
             row: 500,
             within: 0.0,
@@ -985,6 +987,12 @@ fn a_step_moves_no_kept_row() {
         let mut h = mount_with(1_000, start, false, false, 1.0);
         h.phases.set_viewport(VIEW.0, VIEW.1 * 4, 1.0);
         h.frame();
+        if kept {
+            h.write(|st, m| assert!(st.pin(m, 300, 300) && st.pin(m, 700, 700)));
+            let rows = h.realized();
+            let ends = (rows.first().map(|r| r.0), rows.last().map(|r| r.0));
+            assert_eq!(ends, (Some(300), Some(700)), "in the order of positions");
+        }
         assert!(h.realized().len() > 32, "the rows are indexed");
         h.assert_hits(55.0, "before the step");
         let v = h.write(|st, m| {
@@ -994,16 +1002,15 @@ fn a_step_moves_no_kept_row() {
         h.assert_hits(55.0, "after the step");
         leaves.push(v.index_leaves());
     }
-    eprintln!(
-        "index leaves written: forward {}, back {}",
-        leaves[0], leaves[1]
-    );
+    eprintln!("index leaves written, forward and back, then beside kept rows: {leaves:?}");
     assert!(
         leaves[0] <= leaves[1],
         "a forward step wrote {} index leaves, a backward one {}",
         leaves[0],
         leaves[1]
     );
+    // Beside the kept rows a step rebuilds an index two rows longer.
+    assert!(leaves[2] <= leaves[0] + 2 && leaves[3] <= leaves[1] + 2);
 }
 
 // --- The bench's frames (`ab.rs`): each checks its own visits. ---
@@ -1027,10 +1034,4 @@ fn ab_list_frames_hold_their_checks() {
     for _ in 0..1_500 {
         let _ = load.frame();
     }
-}
-
-#[test]
-#[ignore = "F-861: the focused row's pin needs a tracked focus read in Build (lane A)"]
-fn focused_row_pinned() {
-    unimplemented!("F-861: pin the row holding the focus while it is out of the window");
 }
