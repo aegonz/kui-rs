@@ -156,7 +156,7 @@ use kui_types::wake_defer;
 use super::rest_drawables::RestDrawables;
 use super::wake::{WakeReason, WakeSlot};
 use crate::event::{CoalescedWindowEventDrain, TryRecvError, WindowEvent, WindowEventRx};
-use crate::graphics::prewarm::{HOOK_LEAD, KEEP_WARM, Started, WindowPrewarm};
+use crate::graphics::prewarm::{HOOK_LEAD, KEEP_WARM, StartMark, Started, Told, WindowPrewarm};
 #[cfg(feature = "metrics")]
 use crate::graphics::prewarm::{PrewarmCounts, Unwarmed};
 use crate::graphics::surface::{DrawablePresented, Presentation, SurfaceFrame, WindowSurface};
@@ -643,8 +643,9 @@ where
     clock: Box<dyn Clock>,
     scheduler: FrameScheduler,
     activity: ActivityState,
-    /// The deadline armed on the link, and the paced frame it is the start
-    /// of, if it is one's ([`LinkControl::arm_frame_start`]).
+    /// The deadline armed on the link, and the name of the paced frame's
+    /// start it is, if it is one's ([`LinkControl::arm_frame_start`]): with
+    /// a pre-warm, its ticket.
     armed: Option<(Instant, Option<u64>)>,
     retry: RetryBackoff,
     /// A frame was presented: a later failure is not a first frame's.
@@ -671,10 +672,6 @@ where
     /// The pacer's pre-warm switch as the loop last set it
     /// ([`Pacer::set_prewarm`], [`Self::sync_prewarm`]).
     prewarm_allowed: bool,
-    /// The last frame marked as a start on the link, and that start
-    /// ([`Self::start_mark`]): kept once the hook is done with it, as the
-    /// start its commit was for ([`Self::warm_gone`], [`KEEP_WARM`]).
-    marked: Option<(u64, Instant)>,
     /// The last paced frame's submit, on the stamp clock, and whether
     /// that frame started without a pre-warm (F-841 D3).
     last_submit_ns: u64,
@@ -684,15 +681,20 @@ where
     starting_unwarmed: bool,
     /// The last decide told the next frame unwarmed though its pre-warm was
     /// committed: for a start it left [`KEEP_WARM`] or more before
-    /// ([`Self::warm_gone`]).
+    /// ([`Told::Gone`]).
     went_cold: bool,
+    /// The next frame's start was marked, as it was last planned
+    /// (`metrics`): started unwarmed, it was lost to the frame, and not for
+    /// want of a mark.
+    #[cfg(feature = "metrics")]
+    start_marked: bool,
     /// The frame and start last counted kept warm (`metrics`), so a kept
     /// start is counted once however often it is planned again.
     #[cfg(feature = "metrics")]
     kept_counted: Option<(u64, Instant)>,
-    /// A frame whose pre-warm the hook was committing when it started: its
-    /// first submit waits for the commit (F-841 D8).
-    commit_wait: Option<u64>,
+    /// The hook was committing the last frame's pre-warm when it started:
+    /// its first submit waits for the commit (F-841 D8).
+    commit_wait: bool,
     /// The frame thread's pre-warm counts (F-841 D6).
     #[cfg(feature = "metrics")]
     prewarm_counts: PrewarmCounts,
@@ -751,14 +753,15 @@ where
             prewarm: None,
             // The pacer's switch starts on.
             prewarm_allowed: true,
-            marked: None,
             last_submit_ns: 0,
             last_submit_unwarmed: false,
             starting_unwarmed: false,
             went_cold: false,
             #[cfg(feature = "metrics")]
+            start_marked: false,
+            #[cfg(feature = "metrics")]
             kept_counted: None,
-            commit_wait: None,
+            commit_wait: false,
             #[cfg(feature = "metrics")]
             prewarm_counts: PrewarmCounts::default(),
             #[cfg(feature = "metrics")]
@@ -1076,7 +1079,7 @@ where
         let work_ns = u64::try_from(work.as_nanos()).unwrap_or(u64::MAX);
         // One conversion of `now` for the decide and the pre-warm's reads.
         let now_ns = stamp_ns(now);
-        let (warmth, busy) = self.decide_warmth(now_ns);
+        let (warmth, busy) = self.decide_warmth(now, now_ns);
         match self.pacer.decide_with(now_ns, work_ns, present_ns, warmth) {
             PaceDecision::Start(start) => {
                 self.start_prewarm(warmth, busy);
@@ -1202,18 +1205,19 @@ where
         &self.pacer
     }
 
-    /// How the next frame reaches the GPU, for the pacer's decide at
-    /// `now_ns` (F-841): unwarmed while its pre-warm is armed and not
-    /// committed, or committed for a start it left [`KEEP_WARM`] or more
-    /// before ([`Self::warm_gone`]); warm otherwise, and with no pre-warm
-    /// (the GPU's late start then in its G-time). Such a frame is told warm
-    /// while the window's previous frame is predicted to have left the GPU
-    /// less than [`KEEP_WARM`] before (D3: the GPU is awake), and the second
-    /// value says so: started now, its pre-warm is skipped. Its build, start
-    /// to first submit, comes out of that span, as out of a pre-warm's
-    /// ([`KEEP_WARM`]). While the pacer holds the pre-warm off (a trip,
-    /// F-856), an armed frame is disarmed and told warm: the pacer planned
-    /// it so.
+    /// How the next frame reaches the GPU, for the pacer's decide at `now`
+    /// (`now_ns` on the stamp clock; F-841): unwarmed while its pre-warm is
+    /// armed and not committed, or committed for a start it left
+    /// [`KEEP_WARM`] or more before ([`Told::Gone`]: a start that fired with
+    /// nothing to do, then a wake that was not a start); warm otherwise, and
+    /// with no pre-warm (the GPU's late start then in its G-time). Such a
+    /// frame is told warm while the window's previous frame is predicted to
+    /// have left the GPU less than [`KEEP_WARM`] before (D3: the GPU is
+    /// awake), and the second value says so: started now, its pre-warm is
+    /// skipped. Its build, start to first submit, comes out of that span,
+    /// as out of a pre-warm's ([`KEEP_WARM`]). While the pacer holds the
+    /// pre-warm off (a trip, F-856), an armed frame is disarmed and told
+    /// warm: the pacer planned it so.
     ///
     /// A window with no pre-warm, the default, only tests for one here, as
     /// in [`Self::wait_start`], [`Self::start_prewarm`] and
@@ -1222,23 +1226,23 @@ where
     /// [`Self::cool_prewarm`]'s inlined, [`Self::wait`] was too big to be
     /// inlined in turn, a cost at every park.
     #[inline]
-    fn decide_warmth(&mut self, now_ns: u64) -> (Warmth, bool) {
+    fn decide_warmth(&mut self, now: Instant, now_ns: u64) -> (Warmth, bool) {
         if self.prewarm.is_none() {
             return (Warmth::Warm, false);
         }
-        self.decide_prewarmed(now_ns)
+        self.decide_prewarmed(now, now_ns)
     }
 
     /// [`Self::decide_warmth`] with a pre-warm.
     #[inline(never)]
-    fn decide_prewarmed(&mut self, now_ns: u64) -> (Warmth, bool) {
+    fn decide_prewarmed(&mut self, now: Instant, now_ns: u64) -> (Warmth, bool) {
         self.went_cold = false;
-        let mut gone = false;
-        if self.warmth() == Warmth::Warm {
-            if !self.warm_gone(now_ns) {
-                return (Warmth::Warm, false);
-            }
-            gone = true;
+        let told = match &self.prewarm {
+            Some(prewarm) => prewarm.told(now),
+            None => Told::Warm,
+        };
+        if told == Told::Warm {
+            return (Warmth::Warm, false);
         }
         if !self.pacer.prewarm(now_ns) {
             self.disarm_prewarm();
@@ -1247,28 +1251,9 @@ where
         if self.gpu_busy_at(now_ns, KEEP_WARM) {
             (Warmth::Warm, true)
         } else {
-            self.went_cold = gone;
+            self.went_cold = told == Told::Gone;
             (Warmth::Unwarmed, false)
         }
-    }
-
-    /// Whether the next frame's pre-warm was committed for a start that
-    /// is [`KEEP_WARM`] or more before `now_ns`, or for one the loop no
-    /// longer knows, so the GPU may have gone back to sleep (F-841): a
-    /// start that fired with nothing to do, then a wake that was not a
-    /// start. No load while the frame's marked start is that recent.
-    #[inline]
-    fn warm_gone(&self, now_ns: u64) -> bool {
-        let frame = self.next_frame_id;
-        let keep_ns = u64::try_from(KEEP_WARM.as_nanos()).unwrap_or(u64::MAX);
-        let recent = self.marked.is_some_and(|(marked, at)| {
-            marked == frame && now_ns < stamp_ns(at).saturating_add(keep_ns)
-        });
-        !recent
-            && self
-                .prewarm
-                .as_ref()
-                .is_some_and(|prewarm| prewarm.latch().warmed(frame))
     }
 
     /// Whether the window's previous frame is predicted still on the GPU
@@ -1280,133 +1265,66 @@ where
     /// after its last work.
     #[inline]
     fn gpu_busy_at(&self, at_ns: u64, within: Duration) -> bool {
-        let within_ns = u64::try_from(within.as_nanos()).unwrap_or(u64::MAX);
-        let gpu = if self.last_submit_unwarmed && self.pacer.prewarm(at_ns) {
-            self.pacer.unwarmed_gpu_prediction()
-        } else {
-            self.pacer.gpu_prediction()
-        };
-        gpu.is_some_and(|gpu_ns| {
-            self.last_submit_ns
-                .saturating_add(gpu_ns)
-                .saturating_add(within_ns)
-                >= at_ns
-        })
+        let last = (self.last_submit_ns, self.last_submit_unwarmed);
+        gpu_busy(&self.pacer, last, at_ns, within)
     }
 
-    /// How the next frame reaches the GPU
-    /// ([`PrewarmLatch::warmth`](crate::graphics::prewarm::PrewarmLatch::warmth)).
-    #[inline]
+    /// How the next frame reaches the GPU, the GPU's own state aside
+    /// (tests).
+    #[cfg(test)]
     fn warmth(&self) -> Warmth {
-        self.prewarm.as_ref().map_or(Warmth::Warm, |prewarm| {
-            prewarm.latch().warmth(self.next_frame_id)
-        })
+        let now = self.clock.now();
+        match self.prewarm.as_ref().map(|prewarm| prewarm.told(now)) {
+            Some(Told::Unwarmed) => Warmth::Unwarmed,
+            _ => Warmth::Warm,
+        }
     }
 
-    /// The frame whose start `at` is, to mark on the link (F-841 D1), in a
-    /// window with a pre-warm ([`Self::arm_prewarmed_start`]). Marked only
-    /// while the frame's pre-warm is armed, or can be: one not armed at its
-    /// frame's end is armed here when the pacer wants a pre-warm at `at`
-    /// ([`Self::mark_unarmed`]). A start marked anew arms
-    /// again a pre-warm committed or missed for an earlier start of the
-    /// same frame, unless it was committed for a start this one is later
-    /// than by less than [`KEEP_WARM`] (kept, not marked); one under way
-    /// keeps the start it is for (not marked). Not marked while the
+    /// The ticket to mark the next frame's start `at` with on the link
+    /// (F-841 D1, F-877), in a window with a pre-warm
+    /// ([`Self::arm_prewarmed_start`]); `None` to arm it plain
+    /// ([`StartMarks::plan`](crate::graphics::prewarm::StartMarks::plan)).
+    ///
+    /// Plain while the pacer holds the pre-warm off then, while a commit
+    /// under way is for the start the frame left, when the frame keeps the
+    /// one committed for it (less than [`KEEP_WARM`] earlier), and while the
     /// window's previous frame is predicted still on the GPU [`HOOK_LEAD`]
     /// before `at` (D3): the GPU is awake, and the frame stays armed, to be
     /// told warm at its decide if the GPU is awake then.
     #[inline]
     fn start_mark(&mut self, at: Instant) -> Option<u64> {
         let frame = self.next_frame_id;
-        let prewarm = self.prewarm.as_ref()?;
-        let latch = prewarm.latch();
-        if !latch.armed(frame) {
-            return self.mark_unarmed(frame, at);
-        }
-        if self.marked == Some((frame, at)) {
-            return Some(frame);
-        }
-        if self.gpu_busy_at(stamp_ns(at), HOOK_LEAD) {
-            // Armed plain, the link drops its mark: a frame the hook has
-            // not claimed starts with none.
-            if latch.pending(frame) {
-                self.marked = None;
+        let last = (self.last_submit_ns, self.last_submit_unwarmed);
+        let Self { prewarm, pacer, .. } = self;
+        let mark = prewarm.as_mut()?.plan(
+            frame,
+            at,
+            || pacer.prewarm(stamp_ns(at)),
+            || gpu_busy(pacer, last, stamp_ns(at), HOOK_LEAD),
+        );
+        #[cfg(feature = "metrics")]
+        {
+            self.start_marked = matches!(mark, StartMark::Marked(_));
+            if mark == StartMark::Kept && self.kept_counted != Some((frame, at)) {
+                self.kept_counted = Some((frame, at));
+                self.prewarm_counts.kept_warm += 1;
             }
-            return None;
         }
-        if self.marked.is_some_and(|(marked, _)| marked == frame) && latch.committing(frame) {
-            // Its commit, under way, is for the marked start: the keep and
-            // the decide reckon from that one, not from `at`, which is
-            // armed plain and marked when planned again. Read before
-            // `spent`: a commit that ends in between reads spent, and is
-            // reckoned from the marked start there too.
-            return None;
-        }
-        if latch.spent(frame) {
-            if let Some((marked, old)) = self.marked
-                && marked == frame
-                && latch.warmed(frame)
-                && at < old + KEEP_WARM
-            {
-                // Left marked as the start it was committed for: the keep
-                // is reckoned from it, and counted once a start.
-                #[cfg(feature = "metrics")]
-                if self.kept_counted != Some((frame, at)) {
-                    self.kept_counted = Some((frame, at));
-                    self.prewarm_counts.kept_warm += 1;
-                }
-                return None;
-            }
-            self.arm_again(frame);
-        }
-        self.marked = Some((frame, at));
-        Some(frame)
-    }
-
-    /// [`Self::start_mark`] for a frame not armed at its frame's end: the
-    /// pacer held the pre-warm off then (a trip, the host's switch), no
-    /// buffer was ready, or the window parked and retired it. Armed now,
-    /// its buffer filled first, when the pacer wants a pre-warm at `at`,
-    /// and marked unless the GPU is busy then (D3). A mark left from
-    /// before it was disarmed goes either way.
-    #[cold]
-    fn mark_unarmed(&mut self, frame: u64, at: Instant) -> Option<u64> {
-        self.marked = None;
-        let at_ns = stamp_ns(at);
-        if !self.pacer.prewarm(at_ns) {
-            return None;
-        }
-        let prewarm = self.prewarm.as_mut()?;
-        if !prewarm.fill() {
-            return None;
-        }
-        prewarm.latch().arm(frame);
-        if self.gpu_busy_at(at_ns, HOOK_LEAD) {
-            return None;
-        }
-        self.marked = Some((frame, at));
-        Some(frame)
-    }
-
-    /// Arm `frame`'s spent pre-warm again, its buffer filled first (F-841
-    /// D8).
-    #[cold]
-    fn arm_again(&mut self, frame: u64) {
-        if let Some(prewarm) = &mut self.prewarm {
-            prewarm.fill();
-            prewarm.latch().rearm(frame);
+        match mark {
+            StartMark::Marked(ticket) => Some(ticket),
+            StartMark::Plain | StartMark::Kept => None,
         }
     }
 
-    /// Frame `frame`'s pre-warm skipped as it starts: the window's previous
+    /// The next frame's pre-warm skipped as it starts: the window's previous
     /// frame is predicted still on the GPU (F-841 D3), so it was told warm;
     /// counted (`metrics`) when it was armed and the hook had not missed
     /// it.
-    fn skip_busy(&mut self, frame: u64) {
+    fn skip_busy(&mut self) {
         let Some(prewarm) = &self.prewarm else {
             return;
         };
-        let skipped = prewarm.latch().disarm(frame);
+        let skipped = prewarm.disarm();
         #[cfg(feature = "metrics")]
         {
             self.prewarm_counts.busy_skips += u64::from(skipped);
@@ -1416,22 +1334,12 @@ where
     }
 
     /// The next frame's pre-warm is not wanted any more (F-856's gate, or
-    /// the host's switch): it is told warm from here. The link's mark of
-    /// its start goes too (armed plain), so a hook that takes it cannot
-    /// claim the frame armed again for a new start
-    /// ([`Self::mark_unarmed`]); a start that has come is left, its mark
-    /// taken, so as not to fire it again.
+    /// the host's switch): it is told warm from here. A mark of its start
+    /// left on the link does nothing: its ticket is not armed again.
     #[cold]
-    fn disarm_prewarm(&mut self) {
-        let frame = self.next_frame_id;
+    fn disarm_prewarm(&self) {
         if let Some(prewarm) = &self.prewarm {
-            prewarm.latch().disarm(frame);
-        }
-        if let Some((at, Some(marked))) = self.armed
-            && marked == frame
-            && at > self.clock.now()
-        {
-            self.arm(at, None);
+            prewarm.disarm();
         }
     }
 
@@ -1465,18 +1373,17 @@ where
     /// [`Self::start_prewarm`] with a pre-warm.
     #[inline(never)]
     fn start_prewarmed(&mut self, warmth: Warmth, busy: bool) {
-        let frame = self.next_frame_id;
         if busy {
-            self.skip_busy(frame);
+            self.skip_busy();
         }
         let Some(prewarm) = &self.prewarm else {
             return;
         };
-        let started = prewarm.latch().start(frame);
+        let started = prewarm.start();
         self.starting_unwarmed = self.went_cold || matches!(started, Started::Unwarmed { .. });
         // Only this frame's commit is waited for: a frame that started
         // mid-commit and built clean leaves nothing to the next.
-        self.commit_wait = matches!(started, Started::Committing).then_some(frame);
+        self.commit_wait = matches!(started, Started::Committing);
         #[cfg(feature = "metrics")]
         if warmth == Warmth::Unwarmed
             && !self.went_cold
@@ -1490,14 +1397,13 @@ where
         match started {
             Started::Committing => self.prewarm_counts.start_waits += 1,
             Started::Unwarmed { counted: false } => {
-                let marked = self.marked.is_some_and(|(marked, _)| marked == frame);
-                self.prewarm_counts.unwarmed.note(if marked {
+                self.prewarm_counts.unwarmed.note(if self.start_marked {
                     Unwarmed::LostToFrame
                 } else {
                     Unwarmed::NoMark
                 });
             }
-            // Committed for a start it left (`warm_gone`): it started from
+            // Committed for a start it left (`Told::Gone`): it started from
             // an instant not its marked start.
             Started::Warmed if self.went_cold => {
                 self.prewarm_counts.unwarmed.note(Unwarmed::NoMark);
@@ -1548,12 +1454,16 @@ where
         {
             return;
         }
-        if prewarm.fill() {
-            prewarm.latch().arm(self.next_frame_id);
-        } else {
-            #[cfg(feature = "metrics")]
-            self.prewarm_counts.unwarmed.note(Unwarmed::NoBuffer);
+        let armed = prewarm.arm(self.next_frame_id);
+        #[cfg(feature = "metrics")]
+        {
+            self.start_marked = false;
+            if !armed {
+                self.prewarm_counts.unwarmed.note(Unwarmed::NoBuffer);
+            }
         }
+        #[cfg(not(feature = "metrics"))]
+        let _ = armed;
     }
 
     /// Before the frame's first buffer: the pre-warm's commit under way
@@ -1564,8 +1474,10 @@ where
     /// (`metrics`).
     #[inline]
     fn wait_prewarm_commit(&mut self) {
-        if let (Some(frame), Some(prewarm)) = (self.commit_wait.take(), &self.prewarm) {
-            let ended = prewarm.wait_committed(frame);
+        if std::mem::take(&mut self.commit_wait)
+            && let Some(prewarm) = &self.prewarm
+        {
+            let ended = prewarm.wait_ended();
             self.starting_unwarmed = ended != Some(true);
             #[cfg(feature = "metrics")]
             match ended {
@@ -1585,43 +1497,26 @@ where
         }
     }
 
-    /// [`Self::cool_prewarm`] with a pre-warm: one load when no start is
-    /// marked and it is neither committed nor missed.
+    /// [`Self::cool_prewarm`] with a pre-warm: one load when it is neither
+    /// committed nor missed, and otherwise the frame is armed again while
+    /// the pacer wants a pre-warm, or told warm from here
+    /// ([`StartMarks::park`](crate::graphics::prewarm::StartMarks::park)).
     #[inline(never)]
     fn cool_prewarmed(&mut self) {
-        if let Some(prewarm) = &self.prewarm
-            && (self.marked.is_some() || prewarm.latch().spent(self.next_frame_id))
-        {
-            self.cool_spent();
-        }
-    }
-
-    /// [`Self::cool_prewarm`]'s work: a spent next frame is armed again
-    /// while the pacer wants a pre-warm, its buffer filled first; otherwise
-    /// it is told warm from here, nothing armed. One whose commit is under
-    /// way keeps its marked start, so the commit, ended later, is reckoned
-    /// from it ([`Self::warm_gone`]); an armed one's mark goes with the
-    /// link's, which the park dropped, and so does another frame's.
-    #[cold]
-    fn cool_spent(&mut self) {
         let frame = self.next_frame_id;
-        let Some(prewarm) = &mut self.prewarm else {
-            return;
-        };
-        let latch = prewarm.latch();
-        if !latch.spent(frame) {
-            self.marked = self
-                .marked
-                .filter(|&(marked, _)| marked == frame && latch.committing(frame));
-            return;
+        let Self {
+            prewarm,
+            pacer,
+            clock,
+            ..
+        } = self;
+        if let Some(prewarm) = prewarm {
+            prewarm.park(frame, || pacer.prewarm(stamp_ns(clock.now())));
         }
-        self.marked = None;
-        let wanted = self.pacer.prewarm(stamp_ns(self.clock.now()));
-        if wanted {
-            prewarm.fill();
-            prewarm.latch().rearm(frame);
-        } else {
-            prewarm.latch().retire(frame);
+        // The park dropped the link's mark.
+        #[cfg(feature = "metrics")]
+        {
+            self.start_marked = false;
         }
     }
 
@@ -2361,6 +2256,21 @@ const UNMEASURED_GPU_COST: Duration = Duration::from_micros(500);
 /// (`rest_drawables`).
 const REST_CONFIGURE_ALLOWANCE: Duration = Duration::from_micros(250);
 
+/// Whether the window's previous frame, `last` its submit on the stamp
+/// clock and whether it started without a pre-warm, is predicted still on
+/// the GPU `within` before `at_ns` ([`WindowLoop::gpu_busy_at`]).
+#[inline]
+fn gpu_busy(pacer: &Pacer, last: (u64, bool), at_ns: u64, within: Duration) -> bool {
+    let (submit_ns, unwarmed) = last;
+    let within_ns = u64::try_from(within.as_nanos()).unwrap_or(u64::MAX);
+    let gpu = if unwarmed && pacer.prewarm(at_ns) {
+        pacer.unwarmed_gpu_prediction()
+    } else {
+        pacer.gpu_prediction()
+    };
+    gpu.is_some_and(|gpu_ns| submit_ns.saturating_add(gpu_ns).saturating_add(within_ns) >= at_ns)
+}
+
 /// Where the late latch takes a presented frame's GPU term g from
 /// (G-time), by the sample at its present.
 /// - A fresh ring: the frame's own measured GPU time, which arrives one to
@@ -2771,6 +2681,7 @@ mod tests {
     use super::*;
     use crate::app::stub_core::StubCore;
     use crate::event::{WindowEventTx, create_window_channel};
+    use crate::graphics::prewarm::{PrewarmLatch, StartMarks, ticket_frame};
     use crate::graphics::{GpuCostSample, GpuDone};
     use crate::input::{EventTimestamp, FocusLossCause};
 
@@ -2802,7 +2713,8 @@ mod tests {
         starts: u32,
         stops: u32,
         armed: Option<Instant>,
-        /// The paced frame the armed deadline is the start of, if any.
+        /// What names the armed deadline as a paced frame's start, if it is
+        /// one's: the ticket, with a pre-warm.
         start: Option<u64>,
         /// Arms of either kind.
         arms: u32,
@@ -2872,17 +2784,17 @@ mod tests {
         gpu_done_now: GpuDone,
         /// Each present's submit, in present order (beside `presented`).
         submits: Vec<Instant>,
-        /// A pre-warm latch, and the frame whose commit had ended last at
-        /// each acquire (F-841 D8).
-        committed_at_acquire: Option<(Arc<crate::graphics::prewarm::PrewarmLatch>, Vec<u64>)>,
+        /// A pre-warm latch and a ticket, and whether that one's commit had
+        /// ended at each acquire (F-841 D8).
+        ended_at_acquire: Option<(Arc<PrewarmLatch>, u64, Vec<bool>)>,
     }
 
     impl Present for FakePresenter {
         type Target = ();
 
         fn acquire(&mut self) -> Result<(), SlotOutcome> {
-            if let Some((latch, seen)) = &mut self.committed_at_acquire {
-                seen.push(latch.last_committed());
+            if let Some((latch, ticket, seen)) = &mut self.ended_at_acquire {
+                seen.push(latch.ended_warm(*ticket));
             }
             if self.slow_acquires > 0 {
                 self.slow_acquires -= 1;
@@ -3005,7 +2917,7 @@ mod tests {
                         gpu_done: GpuDone::EMPTY,
                         gpu_done_now: GpuDone::EMPTY,
                         submits: Vec::new(),
-                        committed_at_acquire: None,
+                        ended_at_acquire: None,
                     },
                     wake: Arc::clone(&wake),
                     events: events_rx,
@@ -3206,20 +3118,43 @@ mod tests {
             let frame = rig.window_loop.next_frame_id;
             assert!(frame > 1, "a frame ran");
             assert_eq!(rig.window_loop.gpu_prewarm() == GpuPrewarm::On, asks);
-            assert_eq!(latch(rig).armed(frame), asks, "armed");
+            assert_eq!(marks(rig).armed(), asks, "armed");
             assert!(rig.link.lock().armed.is_some(), "its start is armed");
-            assert_eq!(rig.link.lock().start, asks.then_some(frame), "marked");
+            let start = rig.link.lock().start;
+            assert_eq!(start, asks.then(|| ticket(rig)), "marked");
+            assert_eq!(start.map(ticket_frame), asks.then_some(frame));
             let warmth = if asks { Warmth::Unwarmed } else { Warmth::Warm };
             assert_eq!(rig.window_loop.warmth(), warmth);
         }
     }
 
-    fn latch(rig: &Rig) -> &crate::graphics::prewarm::PrewarmLatch {
+    /// The loop's side of the rig's latch.
+    fn marks(rig: &Rig) -> &StartMarks {
         rig.window_loop
             .prewarm
             .as_ref()
             .expect("a pre-warm")
-            .latch()
+            .marks()
+    }
+
+    /// The latch, on which the tests play the hook.
+    fn latch(rig: &Rig) -> &PrewarmLatch {
+        marks(rig).latch()
+    }
+
+    /// The ticket the next frame's start is marked with.
+    fn ticket(rig: &Rig) -> u64 {
+        marks(rig).ticket()
+    }
+
+    /// The hook's commit for the start the latch names, from end to end.
+    fn commit(rig: &Rig) {
+        assert!(latch(rig).commit(ticket(rig), || true), "claimed");
+    }
+
+    /// What the next frame's decide is told at `now`.
+    fn decide(rig: &mut Rig, now: Instant) -> (Warmth, bool) {
+        rig.window_loop.decide_warmth(now, stamp_ns(now))
     }
 
     /// F-841 D8: after a paced frame's call the next frame's pre-warm is
@@ -3232,16 +3167,12 @@ mod tests {
     #[test]
     fn a_committed_prewarm_is_armed_again_for_a_new_start_or_after_idle() {
         let mut rig = prewarmed();
-        let frame = rig.window_loop.next_frame_id;
         let start = rig.link.lock().armed.expect("its start is armed");
-        assert_eq!(rig.link.lock().start, Some(frame), "marked");
+        let first = ticket(&rig);
+        assert_eq!(rig.link.lock().start, Some(first), "marked");
         assert_eq!(rig.window_loop.warmth(), Warmth::Unwarmed);
-        let commit = |rig: &Rig| {
-            assert!(latch(rig).claim(frame));
-            latch(rig).release(frame, true);
-            assert_eq!(rig.window_loop.warmth(), Warmth::Warm);
-        };
         commit(&rig);
+        assert_eq!(rig.window_loop.warmth(), Warmth::Warm);
         rig.window_loop.wait_start(start);
         assert_eq!(rig.window_loop.warmth(), Warmth::Warm, "the same start");
         let kept = start + KEEP_WARM - Duration::from_micros(1);
@@ -3259,8 +3190,10 @@ mod tests {
         );
         rig.window_loop.wait_start(start + KEEP_WARM);
         assert_eq!(rig.window_loop.warmth(), Warmth::Unwarmed, "a new start");
-        assert_eq!(rig.link.lock().start, Some(frame));
+        assert!(ticket(&rig) > first, "with a ticket of its own");
+        assert_eq!(rig.link.lock().start, Some(ticket(&rig)));
         commit(&rig);
+        assert_eq!(rig.window_loop.warmth(), Warmth::Warm);
         rig.window_loop.disarm();
         assert_eq!(rig.window_loop.warmth(), Warmth::Unwarmed, "after idle");
     }
@@ -3272,11 +3205,6 @@ mod tests {
     #[test]
     fn a_prewarm_cools_after_its_start_fired_with_nothing_to_do() {
         let mut rig = prewarmed();
-        let frame = rig.window_loop.next_frame_id;
-        let commit = |rig: &Rig| {
-            assert!(latch(rig).claim(frame));
-            latch(rig).release(frame, true);
-        };
         commit(&rig);
         rig.window_loop.armed = None;
         rig.window_loop.disarm();
@@ -3286,7 +3214,7 @@ mod tests {
         rig.window_loop.pacer.set_prewarm(false, now);
         rig.window_loop.disarm();
         assert_eq!(rig.window_loop.warmth(), Warmth::Warm, "told warm");
-        assert!(!latch(&rig).armed(frame), "nothing armed");
+        assert!(!marks(&rig).armed(), "nothing armed");
     }
 
     /// F-841: a pre-warm committed for a start that fired with nothing to
@@ -3302,35 +3230,29 @@ mod tests {
         for id in 1_000..1_064 {
             rig.window_loop.pacer.on_gpu_time(id, 4_000_000);
         }
-        let frame = rig.window_loop.next_frame_id;
         let start = rig.link.lock().armed.expect("its start is armed");
-        assert!(latch(&rig).claim(frame));
-        latch(&rig).release(frame, true);
-        let recent = stamp_ns(start + KEEP_WARM - Duration::from_micros(1));
-        let gone = stamp_ns(start + KEEP_WARM);
-        assert_eq!(rig.window_loop.decide_warmth(recent), (Warmth::Warm, false));
+        commit(&rig);
+        let recent = start + KEEP_WARM - Duration::from_micros(1);
+        let gone = start + KEEP_WARM;
+        assert_eq!(decide(&mut rig, recent), (Warmth::Warm, false));
         assert!(!rig.window_loop.went_cold);
-        rig.window_loop.last_submit_ns = gone;
+        rig.window_loop.last_submit_ns = stamp_ns(gone);
         assert_eq!(
-            rig.window_loop.decide_warmth(gone),
+            decide(&mut rig, gone),
             (Warmth::Warm, true),
             "the GPU awake"
         );
         // The previous frame long off the GPU.
         rig.window_loop.last_submit_ns = stamp_ns(start);
         let later = start + Duration::from_secs(1);
-        assert_eq!(
-            rig.window_loop.decide_warmth(stamp_ns(later)),
-            (Warmth::Unwarmed, false)
-        );
+        assert_eq!(decide(&mut rig, later), (Warmth::Unwarmed, false));
         assert!(rig.window_loop.went_cold);
-        assert_eq!(rig.window_loop.start_mark(later), Some(frame), "marked");
+        let marked = rig.window_loop.start_mark(later);
+        assert_eq!(marked, Some(ticket(&rig)), "marked");
         assert_eq!(rig.window_loop.warmth(), Warmth::Unwarmed, "armed again");
-        assert!(latch(&rig).claim(frame));
-        latch(&rig).release(frame, true);
+        commit(&rig);
         assert_eq!(
-            rig.window_loop
-                .decide_warmth(stamp_ns(later + Duration::from_secs(1))),
+            decide(&mut rig, later + Duration::from_secs(1)),
             (Warmth::Unwarmed, false)
         );
         rig.window_loop.start_prewarm(Warmth::Unwarmed, false);
@@ -3350,40 +3272,38 @@ mod tests {
     #[test]
     fn a_frame_not_armed_at_its_frames_end_is_armed_at_its_start() {
         let mut rig = prewarmed();
-        let frame = rig.window_loop.next_frame_id;
         let start = rig.link.lock().armed.expect("its start is armed");
-        latch(&rig).disarm(frame);
-        rig.window_loop.marked = None;
+        assert!(marks(&rig).disarm());
         let now = stamp_ns(rig.clock.now());
         rig.window_loop.pacer.set_prewarm(false, now);
         let later = start + Duration::from_micros(50);
         assert_eq!(rig.window_loop.start_mark(later), None, "not wanted");
-        assert!(!latch(&rig).armed(frame));
+        assert!(!marks(&rig).armed());
         rig.window_loop.pacer.set_prewarm(true, now);
-        assert_eq!(rig.window_loop.start_mark(later), Some(frame), "marked");
-        assert!(latch(&rig).armed(frame), "and armed");
+        let marked = rig.window_loop.start_mark(later);
+        assert_eq!(marked, Some(ticket(&rig)), "marked");
+        assert!(marks(&rig).armed(), "and armed");
         assert_eq!(rig.window_loop.warmth(), Warmth::Unwarmed);
     }
 
     /// F-841 D3, D6: a frame the hook had not claimed, planned again to a
-    /// start inside the previous frame's busy span, is armed plain, and
-    /// its mark goes: started unwarmed, it is counted with no mark, not as
-    /// lost to the frame.
+    /// start inside the previous frame's busy span, is armed plain: started
+    /// unwarmed, it is counted with no mark, not as lost to the frame. Its
+    /// ticket is still the old start's, whose hook may be on its way.
     #[test]
-    fn a_marked_frame_planned_into_the_busy_span_drops_its_mark() {
+    fn a_marked_frame_planned_into_the_busy_span_is_armed_plain() {
         let mut rig = prewarmed();
         #[cfg(feature = "metrics")]
         let before = rig.window_loop.prewarm_counts();
         for id in 1_000..1_064 {
             rig.window_loop.pacer.on_gpu_time(id, 8_000_000);
         }
-        let frame = rig.window_loop.next_frame_id;
         let start = rig.link.lock().armed.expect("its start is armed");
-        assert_eq!(rig.window_loop.marked, Some((frame, start)));
+        assert_eq!(marks(&rig).given(), Some(start));
         rig.window_loop.last_submit_ns = stamp_ns(start);
         let inside = start + Duration::from_millis(1);
         assert_eq!(rig.window_loop.start_mark(inside), None);
-        assert_eq!(rig.window_loop.marked, None, "the mark went");
+        assert_eq!(marks(&rig).given(), Some(start), "the ticket's still");
         rig.window_loop.start_prewarm(Warmth::Unwarmed, false);
         #[cfg(feature = "metrics")]
         {
@@ -3401,25 +3321,113 @@ mod tests {
         }
     }
 
-    /// F-841 D8: a pre-warm committed with no start the loop knows of (its
-    /// mark dropped while the hook was taking it) counts for nothing at a
-    /// decide, and a start marked for it arms it again.
-    #[test]
-    fn a_spent_frame_with_no_known_mark_is_armed_again_at_its_start() {
+    /// A [`prewarmed`] rig whose GPU takes 8 ms a frame, its last frame's
+    /// long done at the next one's start, which is marked.
+    fn marked_far_off() -> (Rig, Instant) {
         let mut rig = prewarmed();
-        let frame = rig.window_loop.next_frame_id;
-        let start = rig.link.lock().armed.expect("its start is armed");
-        assert!(latch(&rig).claim(frame));
-        latch(&rig).release(frame, true);
-        rig.window_loop.marked = None;
-        assert_ne!(
-            rig.window_loop.decide_warmth(stamp_ns(start)),
-            (Warmth::Warm, false),
-            "not reckoned warm"
-        );
-        let later = start + Duration::from_micros(50);
-        assert_eq!(rig.window_loop.start_mark(later), Some(frame), "marked");
-        assert_eq!(rig.window_loop.warmth(), Warmth::Unwarmed, "armed again");
+        for id in 1_000..1_064 {
+            rig.window_loop.pacer.on_gpu_time(id, 8_000_000);
+        }
+        rig.window_loop.last_submit_ns = 0;
+        let start = rig.clock.now() + Duration::from_millis(100);
+        rig.window_loop.wait_start(start);
+        assert_eq!(rig.link.lock().start, Some(ticket(&rig)), "marked");
+        (rig, start)
+    }
+
+    /// F-877: the hook of a start the frame has left finds its ticket gone,
+    /// whichever way the frame left it, and the new start's hook warms the
+    /// frame. The link had taken the old start's mark before the loop moved
+    /// on, and runs its hook after.
+    #[test]
+    fn a_hook_for_a_start_the_frame_left_claims_nothing() {
+        type Leave = fn(&mut Rig, Instant);
+        let ways: [(&str, Leave); 5] = [
+            ("planned again", |_, _| {}),
+            ("into the busy span, then past it", |rig, start| {
+                rig.window_loop.last_submit_ns = stamp_ns(start);
+                let inside = start + Duration::from_millis(1);
+                assert_eq!(rig.window_loop.start_mark(inside), None);
+                rig.window_loop.last_submit_ns = 0;
+            }),
+            ("the pre-warm switched off and on", |rig, _| {
+                rig.window_loop.disarm_prewarm();
+                assert_eq!(rig.window_loop.warmth(), Warmth::Warm);
+            }),
+            ("an idle park", |rig, _| rig.window_loop.disarm()),
+            ("the same start again, and its first hook", |rig, start| {
+                let owed = start - Duration::from_micros(500);
+                rig.window_loop.arm(owed, None);
+                rig.window_loop.wait_start(start);
+                assert_eq!(rig.link.lock().start, Some(ticket(rig)));
+                commit(rig);
+            }),
+        ];
+        for (way, leave) in ways {
+            let (mut rig, start) = marked_far_off();
+            let left = ticket(&rig);
+            assert_eq!(rig.link.lock().start, Some(left), "{way}: marked");
+            leave(&mut rig, start);
+            let moved = start + Duration::from_millis(20);
+            rig.window_loop.wait_start(moved);
+            let now = ticket(&rig);
+            assert!(now > left, "{way}: a ticket of its own");
+            let log = rig.link.lock();
+            assert_eq!((log.armed, log.start), (Some(moved), Some(now)), "{way}");
+            drop(log);
+            assert!(!latch(&rig).commit(left, || panic!("{way}: committed")));
+            assert!(!latch(&rig).miss(left), "{way}: nor missed");
+            assert_eq!(
+                decide(&mut rig, moved),
+                (Warmth::Unwarmed, false),
+                "{way}: armed for the new start"
+            );
+            commit(&rig);
+            assert_eq!(decide(&mut rig, moved), (Warmth::Warm, false), "{way}");
+        }
+    }
+
+    /// F-877: a hook that claims its start before the loop moves it, or
+    /// while the link's mark of it is gone, has committed for that start,
+    /// and the loop reckons it from there: gone [`KEEP_WARM`] later, though
+    /// the frame was planned for a start in between.
+    #[test]
+    fn a_commit_is_reckoned_from_the_start_its_hook_was_given() {
+        type Leave = fn(&mut Rig, Instant);
+        let ways: [(&str, Leave); 3] = [
+            ("planned again", |rig, start| {
+                commit(rig);
+                assert_eq!(rig.window_loop.start_mark(start + KEEP_WARM / 2), None);
+            }),
+            ("into the busy span", |rig, start| {
+                rig.window_loop.last_submit_ns = stamp_ns(start);
+                let inside = start + Duration::from_millis(1);
+                assert_eq!(rig.window_loop.start_mark(inside), None);
+                rig.window_loop.last_submit_ns = 0;
+                commit(rig);
+            }),
+            ("an idle park", |rig, _| {
+                rig.window_loop.disarm();
+                commit(rig);
+            }),
+        ];
+        for (way, leave) in ways {
+            let (mut rig, start) = marked_far_off();
+            leave(&mut rig, start);
+            let gone = start + KEEP_WARM;
+            assert_eq!(
+                decide(&mut rig, gone - Duration::from_nanos(1)),
+                (Warmth::Warm, false),
+                "{way}"
+            );
+            assert_eq!(decide(&mut rig, gone), (Warmth::Unwarmed, false), "{way}");
+            assert!(rig.window_loop.went_cold, "{way}");
+            let left = ticket(&rig);
+            let marked = rig.window_loop.start_mark(gone);
+            assert_eq!(marked, Some(ticket(&rig)), "{way}: marked");
+            assert!(ticket(&rig) > left, "{way}: armed again");
+            assert_eq!(rig.window_loop.warmth(), Warmth::Unwarmed, "{way}");
+        }
     }
 
     /// F-841 D8: a park with nothing due while the hook is committing
@@ -3428,13 +3436,13 @@ mod tests {
     #[test]
     fn a_commit_ending_after_an_idle_park_is_reckoned_from_its_start() {
         let mut rig = prewarmed();
-        let frame = rig.window_loop.next_frame_id;
         let start = rig.link.lock().armed.expect("its start is armed");
-        assert!(latch(&rig).claim(frame));
+        let ticket = ticket(&rig);
+        assert!(latch(&rig).claim(ticket));
         rig.window_loop.disarm();
-        latch(&rig).release(frame, true);
+        latch(&rig).release(ticket, true);
         assert_eq!(
-            rig.window_loop.decide_warmth(stamp_ns(start) + 1),
+            decide(&mut rig, start + Duration::from_nanos(1)),
             (Warmth::Warm, false)
         );
     }
@@ -3446,34 +3454,29 @@ mod tests {
     #[test]
     fn a_commit_under_way_is_reckoned_from_the_start_it_is_for() {
         let mut rig = prewarmed();
-        let frame = rig.window_loop.next_frame_id;
         let start = rig.link.lock().armed.expect("its start is armed");
-        assert!(latch(&rig).claim(frame));
+        let ticket = ticket(&rig);
+        assert!(latch(&rig).claim(ticket));
         let moved = start + KEEP_WARM;
         assert_eq!(rig.window_loop.start_mark(moved), None, "armed plain");
-        assert_eq!(rig.window_loop.marked, Some((frame, start)), "its start");
-        latch(&rig).release(frame, true);
-        assert_eq!(
-            rig.window_loop.decide_warmth(stamp_ns(moved)),
-            (Warmth::Unwarmed, false),
-            "gone"
-        );
+        assert_eq!(marks(&rig).given(), Some(start), "its start");
+        latch(&rig).release(ticket, true);
+        assert_eq!(decide(&mut rig, moved), (Warmth::Unwarmed, false), "gone");
         assert!(rig.window_loop.went_cold);
     }
 
     /// F-841 D6: an idle park drops the link's mark of a frame the hook
-    /// has not claimed, and the loop's with it: started with no wait, the
-    /// frame is counted with no mark, not as lost to the frame.
+    /// has not claimed: started with no wait, the frame is counted with no
+    /// mark, not as lost to the frame.
     #[test]
     fn an_idle_park_drops_the_mark_of_a_frame_not_claimed() {
         let mut rig = prewarmed();
-        let frame = rig.window_loop.next_frame_id;
-        assert!(rig.window_loop.marked.is_some(), "marked");
+        assert!(rig.link.lock().start.is_some(), "marked");
         #[cfg(feature = "metrics")]
         let before = rig.window_loop.prewarm_counts();
         rig.window_loop.disarm();
-        assert_eq!(rig.window_loop.marked, None, "the mark went");
-        assert!(latch(&rig).pending(frame), "still armed");
+        assert_eq!(rig.link.lock().start, None, "the mark went");
+        assert!(marks(&rig).pending(), "still armed");
         rig.window_loop.start_prewarm(Warmth::Unwarmed, false);
         #[cfg(feature = "metrics")]
         {
@@ -3492,46 +3495,21 @@ mod tests {
     }
 
     /// F-841 D3: a frame armed at a start inside the previous frame's busy
-    /// span is not marked, and a mark left from before it was disarmed
-    /// goes.
+    /// span is not marked: its new ticket is given out for no start.
     #[test]
-    fn a_frame_armed_at_a_busy_start_keeps_no_old_mark() {
+    fn a_frame_armed_at_a_busy_start_is_not_marked() {
         let mut rig = prewarmed();
         for id in 1_000..1_064 {
             rig.window_loop.pacer.on_gpu_time(id, 8_000_000);
         }
-        let frame = rig.window_loop.next_frame_id;
         let start = rig.link.lock().armed.expect("its start is armed");
-        assert_eq!(rig.window_loop.marked, Some((frame, start)));
-        latch(&rig).disarm(frame);
+        assert_eq!(marks(&rig).given(), Some(start));
+        assert!(marks(&rig).disarm());
         rig.window_loop.last_submit_ns = stamp_ns(start);
         let inside = start + Duration::from_millis(1);
         assert_eq!(rig.window_loop.start_mark(inside), None, "busy");
-        assert!(latch(&rig).pending(frame), "armed");
-        assert_eq!(rig.window_loop.marked, None, "no old mark");
-    }
-
-    /// F-841 D8: a pre-warm switched off drops the link's mark of its
-    /// frame's start, armed plain, so no hook can claim the frame armed
-    /// again for a new start; a start that has come is not armed again.
-    #[test]
-    fn a_prewarm_switched_off_drops_its_start_mark() {
-        let mut rig = prewarmed();
-        let frame = rig.window_loop.next_frame_id;
-        let start = rig.link.lock().armed.expect("its start is armed");
-        assert_eq!(rig.link.lock().start, Some(frame), "marked");
-        assert!(start > rig.clock.now(), "to come");
-        rig.window_loop.disarm_prewarm();
-        assert!(!latch(&rig).armed(frame), "disarmed");
-        assert_eq!(rig.link.lock().armed, Some(start), "still due");
-        assert_eq!(rig.link.lock().start, None, "armed plain");
-        // A start that has come is left: its mark taken, not fired again.
-        latch(&rig).arm(frame);
-        rig.window_loop.arm(start, Some(frame));
-        let arms = rig.link.lock().arms;
-        rig.clock.advance(start - rig.clock.now());
-        rig.window_loop.disarm_prewarm();
-        assert_eq!(rig.link.lock().arms, arms, "not armed again");
+        assert!(marks(&rig).pending(), "armed");
+        assert_eq!(marks(&rig).given(), None, "for no start");
     }
 
     /// F-841 D8: a frame that started mid-commit and built clean leaves no
@@ -3539,15 +3517,16 @@ mod tests {
     #[test]
     fn a_clean_frame_leaves_no_commit_wait_to_the_next() {
         let mut rig = prewarmed();
-        let frame = rig.window_loop.next_frame_id;
-        assert!(latch(&rig).claim(frame));
+        let ticket = ticket(&rig);
+        assert!(latch(&rig).claim(ticket));
         rig.window_loop.start_prewarm(Warmth::Warm, false);
-        assert_eq!(rig.window_loop.commit_wait, Some(frame));
+        assert!(rig.window_loop.commit_wait);
         rig.window_loop.next_frame_id += 1;
-        latch(&rig).arm(frame + 1);
+        let now = rig.clock.now();
+        rig.window_loop.arm_prewarm(None, now);
         rig.window_loop.start_prewarm(Warmth::Unwarmed, false);
-        assert_eq!(rig.window_loop.commit_wait, None);
-        latch(&rig).release(frame, true);
+        assert!(!rig.window_loop.commit_wait);
+        latch(&rig).release(ticket, true);
     }
 
     /// F-841: a frame that does not present (a clean build, a failed
@@ -3566,10 +3545,8 @@ mod tests {
             assert_eq!(rig.window_loop.core().built(), 1, "{fail:?}");
             assert!(rig.presented().is_empty(), "{fail:?}");
             assert_eq!(rig.window_loop.next_frame_id, first + 1, "{fail:?}");
-            assert!(
-                latch(&rig).armed(first + 1),
-                "{fail:?}: the next frame armed"
-            );
+            assert!(marks(&rig).armed(), "{fail:?}: the next frame armed");
+            assert_eq!(ticket_frame(ticket(&rig)), first + 1, "{fail:?}");
         }
     }
 
@@ -3579,12 +3556,11 @@ mod tests {
     #[test]
     fn an_armed_frame_is_told_warm_while_the_pacer_holds_the_prewarm_off() {
         let mut rig = prewarmed();
-        let frame = rig.window_loop.next_frame_id;
         assert_eq!(rig.window_loop.warmth(), Warmth::Unwarmed, "armed");
-        let now = stamp_ns(rig.clock.now());
-        rig.window_loop.pacer.set_prewarm(false, now);
-        assert_eq!(rig.window_loop.decide_warmth(now), (Warmth::Warm, false));
-        assert!(!latch(&rig).armed(frame), "disarmed");
+        let now = rig.clock.now();
+        rig.window_loop.pacer.set_prewarm(false, stamp_ns(now));
+        assert_eq!(decide(&mut rig, now), (Warmth::Warm, false));
+        assert!(!marks(&rig).armed(), "disarmed");
         #[cfg(feature = "metrics")]
         assert_eq!(rig.window_loop.prewarm_counts().busy_skips, 0);
     }
@@ -3603,7 +3579,6 @@ mod tests {
         }
         let gpu = rig.window_loop.pacer.gpu_prediction().expect("a G-time");
         let lead = u64::try_from(HOOK_LEAD.as_nanos()).expect("a short lead");
-        let frame = rig.window_loop.next_frame_id;
         let start = rig.link.lock().armed.expect("its start is armed");
         assert_eq!(rig.window_loop.warmth(), Warmth::Unwarmed, "armed");
         // The previous frame submitted at the armed start: its busy span
@@ -3622,24 +3597,15 @@ mod tests {
             Warmth::Unwarmed,
             "left armed for a later start"
         );
+        let marked = rig.window_loop.start_mark(past);
+        assert_eq!(marked, Some(ticket(&rig)), "past the busy span: marked");
+        assert_eq!(decide(&mut rig, asleep), (Warmth::Unwarmed, false));
         assert_eq!(
-            rig.window_loop.start_mark(past),
-            Some(frame),
-            "past the busy span: marked"
-        );
-        assert_eq!(
-            rig.window_loop.decide_warmth(stamp_ns(asleep)),
-            (Warmth::Unwarmed, false)
-        );
-        assert_eq!(
-            rig.window_loop.decide_warmth(stamp_ns(past)),
+            decide(&mut rig, past),
             (Warmth::Warm, true),
             "awake past the hook's lead"
         );
-        assert_eq!(
-            rig.window_loop.decide_warmth(stamp_ns(inside)),
-            (Warmth::Warm, true)
-        );
+        assert_eq!(decide(&mut rig, inside), (Warmth::Warm, true));
         assert_eq!(
             rig.window_loop.warmth(),
             Warmth::Unwarmed,
@@ -3696,29 +3662,25 @@ mod tests {
     #[test]
     fn a_frame_starting_mid_commit_waits_for_the_commit() {
         let mut rig = prewarmed();
-        let frame = rig.window_loop.next_frame_id;
-        let shared = rig
-            .window_loop
-            .prewarm
-            .as_ref()
-            .expect("a pre-warm")
-            .shared_latch();
-        rig.window_loop.presenter.committed_at_acquire = Some((Arc::clone(&shared), Vec::new()));
+        let ticket = ticket(&rig);
+        let shared = Arc::clone(marks(&rig).latch());
+        rig.window_loop.presenter.ended_at_acquire =
+            Some((Arc::clone(&shared), ticket, Vec::new()));
         rig.window_loop
             .prewarm
             .as_mut()
             .expect("a pre-warm")
             .set_wait_max(Duration::from_secs(10));
-        assert!(shared.claim(frame));
+        assert!(shared.claim(ticket));
         // Released once the frame has started on it, so the frame waits.
         let releaser = {
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || {
                 let give_up = Instant::now() + Duration::from_secs(10);
-                while !shared.started(frame) && Instant::now() < give_up {
+                while !shared.started(ticket) && Instant::now() < give_up {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                shared.release(frame, true);
+                shared.release(ticket, true);
             })
         };
         let presented = rig.presented().len();
@@ -3731,15 +3693,15 @@ mod tests {
         }
         releaser.join().expect("the releaser");
         assert_eq!(rig.presented().len(), presented + 1, "the frame ran");
-        let (_, seen) = rig
+        let (_, _, seen) = rig
             .window_loop
             .presenter
-            .committed_at_acquire
+            .ended_at_acquire
             .as_ref()
             .expect("watched");
         assert_eq!(
             seen.first(),
-            Some(&frame),
+            Some(&true),
             "its acquire came after the commit"
         );
         #[cfg(feature = "metrics")]
@@ -3755,8 +3717,8 @@ mod tests {
     #[test]
     fn a_frame_gives_up_on_a_commit_that_does_not_end() {
         let mut rig = prewarmed();
-        let frame = rig.window_loop.next_frame_id;
-        assert!(latch(&rig).claim(frame));
+        let ticket = ticket(&rig);
+        assert!(latch(&rig).claim(ticket));
         let presented = rig.presented().len();
         for _ in 0..4 {
             if rig.presented().len() > presented {
@@ -3769,7 +3731,7 @@ mod tests {
         assert!(rig.window_loop.last_submit_unwarmed, "unwarmed for D3");
         #[cfg(feature = "metrics")]
         assert_eq!(rig.window_loop.prewarm_counts().wait_timeouts, 1);
-        latch(&rig).release(frame, true);
+        latch(&rig).release(ticket, true);
     }
 
     /// F-884: a frame armed while its window was paced and started on the
@@ -3781,10 +3743,10 @@ mod tests {
     fn a_frame_on_the_slots_starts_for_the_hook_too() {
         for committing in [false, true] {
             let mut rig = prewarmed();
-            let frame = rig.window_loop.next_frame_id;
-            assert!(latch(&rig).armed(frame), "armed while paced");
+            let ticket = ticket(&rig);
+            assert!(marks(&rig).armed(), "armed while paced");
             if committing {
-                assert!(latch(&rig).claim(frame));
+                assert!(latch(&rig).claim(ticket));
             }
             // No arm of the next frame's, so the latch still names this one.
             let now = stamp_ns(rig.clock.now());
@@ -3811,8 +3773,8 @@ mod tests {
                 Some(&None),
                 "on the slots"
             );
-            assert!(latch(&rig).started(frame), "and started for the hook");
-            assert!(!latch(&rig).claim(frame));
+            assert!(latch(&rig).started(ticket), "and started for the hook");
+            assert!(!latch(&rig).claim(ticket));
             #[cfg(feature = "metrics")]
             {
                 let counts = rig.window_loop.prewarm_counts();
@@ -5835,7 +5797,7 @@ mod tests {
             gpu_done: GpuDone::EMPTY,
             gpu_done_now: GpuDone::EMPTY,
             submits: Vec::new(),
-            committed_at_acquire: None,
+            ended_at_acquire: None,
         }
     }
 
@@ -6402,7 +6364,7 @@ mod tests {
             gpu_done: GpuDone::EMPTY,
             gpu_done_now: GpuDone::EMPTY,
             submits: Vec::new(),
-            committed_at_acquire: None,
+            ended_at_acquire: None,
         }
     }
 

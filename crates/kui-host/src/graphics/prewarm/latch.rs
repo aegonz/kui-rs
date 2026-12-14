@@ -1,37 +1,249 @@
 //! The word a window's frame thread and its link thread's hook hand each
-//! paced frame's pre-warm over with (F-841 D8).
+//! paced frame's pre-warm over with (F-841 D8), and the frame thread's side
+//! of it.
+//!
+//! **A ticket names a start.** A frame's start can move after the link
+//! thread took its mark and before the hook claims it. A hook that claimed
+//! by frame would commit for the start the frame left, and the loop would
+//! reckon that commit from the new one: told warm, its GPU asleep (F-877).
+//! So the word holds a ticket. The loop takes a new one for each arming and
+//! for each move of an armed start, gives it out for one start only, and
+//! the link's mark carries it to the hook. A hook whose ticket the word no
+//! longer holds claims and misses nothing.
+//!
+//! **Protocol.** The loop alone changes the ticket ([`StartMarks`]):
+//!
+//! - It arms a ticket with a store, when the hook has nothing left to do
+//!   with the one before: that one's frame started, or the hook committed
+//!   or missed it, or the loop took it back.
+//! - It moves an armed start to a new ticket with a compare-and-swap. Lost,
+//!   the hook claimed or missed the old one first, and the loop keeps the
+//!   start it gave that one out for.
+//! - It swaps the frame's start in, and reads what the hook had done. A
+//!   commit still under way is waited for on the word, before the frame's
+//!   first submit.
+//!
+//! The hook claims an armed ticket with a compare-and-swap, commits, and
+//! releases it with another ([`PrewarmLatch::commit`]), so a frame that
+//! started first is never committed for after, and a ticket is committed
+//! for once at most. Whenever the word says that a ticket is being, or was,
+//! committed for, [`StartMarks`] holds the start that commit is for.
+//!
+//! loom models the protocol (`tests/loom_prewarm.rs`), with this source
+//! included by path; under `cfg(all(test, loom))` it takes loom's atomics
+//! and `Arc`, and [`StartMarks::wait_ended`] reads no clock.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use kui_frame::Warmth;
+#[cfg(all(test, loom))]
+use loom::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+#[cfg(not(all(test, loom)))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
-/// The phases of one frame's pre-warm in a [`PrewarmLatch`]'s word, below
-/// the frame's number.
+use kui_frame::link_thread::PREWARM_MAX_LEAD;
+
+/// The least time the GPU stays awake after its last work: F-822's probe
+/// read an idle step between 1 and 2 ms (a frame 1 ms after the last
+/// started 0.07 ms late, one 2 ms after 0.32 ms). A lower bound.
+pub const GPU_AWAKE_MIN: Duration = Duration::from_millis(1);
+
+/// How long after the GPU last had work a frame's start still counts as
+/// warm (F-841, manager ruling 2026-12-13): [`GPU_AWAKE_MIN`] less the
+/// hook's longest lead ([`PREWARM_MAX_LEAD`]).
+///
+/// A warmed frame whose start moves later than the start its pre-warm was
+/// committed for by less than this keeps it, not armed again: the commit
+/// came at most [`PREWARM_MAX_LEAD`] before the old start, so the new one
+/// is less than [`GPU_AWAKE_MIN`] after it. Past this, a pre-warm committed
+/// for a start the frame left counts for nothing at its decide, and a
+/// frame starting this long after the window's previous frame is
+/// predicted to leave the GPU is told unwarmed. The frame's start to its
+/// first submit comes out of the same span, as it does out of a fresh
+/// pre-warm's, so a frame kept, or told warm at its decide, with a long
+/// build can find the GPU asleep: kept frames are counted
+/// ([`PrewarmCounts::kept_warm`](super::PrewarmCounts::kept_warm)), and P2
+/// reads late starts against the build.
+pub const KEEP_WARM: Duration = GPU_AWAKE_MIN.saturating_sub(PREWARM_MAX_LEAD);
+
+/// The phases of one ticket, in the word's low bits. They fill
+/// [`BITS`](phase::BITS): there is no ninth.
 mod phase {
-    /// No frame armed (or the frame was disarmed).
+    /// Nothing armed (none yet, or the loop took it back).
     pub const IDLE: u64 = 0;
     /// Armed: the hook may claim it.
     pub const ARMED: u64 = 1;
     /// Claimed by the hook, its commit under way.
     pub const COMMITTING: u64 = 2;
-    /// Committed (or found the GPU still busy with the last pre-warm).
+    /// Committed (or the hook found the last pre-warm still on the GPU).
     pub const WARMED: u64 = 3;
-    /// The hook found it and did not commit (too near or past its start, no
+    /// The hook came and did not commit (too near or past its start, no
     /// buffer, forced), and counted why.
     pub const MISSED: u64 = 4;
-    /// The frame started.
+    /// Its frame started.
     pub const STARTED: u64 = 5;
+    /// Its frame started during the commit, which has ended: it warmed.
+    pub const ENDED_WARM: u64 = 6;
+    /// The same, and it did not (no buffer).
+    pub const ENDED_COLD: u64 = 7;
     pub const BITS: u32 = 3;
     pub const MASK: u64 = (1 << BITS) - 1;
 }
 
-/// The latch's word for `frame` in `state` (a [`phase`]).
-const fn word(frame: u64, state: u64) -> u64 {
-    (frame << phase::BITS) | state
+/// The bits of a ticket under its frame's number: 65,536 armings and moves
+/// of one frame before its tickets run into the next frame's, which is
+/// armed past them then ([`StartMarks::arm`]). The frame has the 45 left.
+const MOVE_BITS: u32 = 16;
+
+/// The frame `ticket` was armed for.
+#[must_use]
+pub const fn ticket_frame(ticket: u64) -> u64 {
+    ticket >> MOVE_BITS
 }
 
-/// How a frame found its pre-warm when it started ([`PrewarmLatch::start`]).
+/// The latch's word for `ticket` in `state` (a [`phase`]).
+const fn word(ticket: u64, state: u64) -> u64 {
+    (ticket << phase::BITS) | state
+}
+
+/// The word the frame thread and the hook share (module doc), and the
+/// hook's side of it. The frame thread's is [`StartMarks`].
+#[derive(Debug, Default)]
+pub struct PrewarmLatch {
+    word: AtomicU64,
+}
+
+impl PrewarmLatch {
+    /// A latch with nothing armed.
+    #[cfg(not(all(test, loom)))]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            word: AtomicU64::new(phase::IDLE),
+        }
+    }
+
+    /// `from` to `to`, words both, or the word found instead.
+    fn swap(&self, from: u64, to: u64) -> Result<(), u64> {
+        self.word
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .map(drop)
+    }
+
+    fn swap_phase(&self, ticket: u64, from: u64, to: u64) -> bool {
+        self.swap(word(ticket, from), word(ticket, to)).is_ok()
+    }
+
+    /// Hook: claim `ticket`, run `commit` (which says whether it warmed),
+    /// and release it on every way out, unwinding included. Whether it was
+    /// claimed: not when its frame started, its start moved, it was taken
+    /// back, or the hook had come for it already.
+    ///
+    /// `commit` lets go of what it shares with the frame thread before it
+    /// returns: released, the frame goes on.
+    pub fn commit(&self, ticket: u64, commit: impl FnOnce() -> bool) -> bool {
+        /// Released cold if the commit unwinds, so the frame's wait ends.
+        struct Release<'a> {
+            latch: &'a PrewarmLatch,
+            ticket: u64,
+            warm: bool,
+        }
+
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.latch.release(self.ticket, self.warm);
+            }
+        }
+
+        if !self.claim(ticket) {
+            return false;
+        }
+        let mut release = Release {
+            latch: self,
+            ticket,
+            warm: false,
+        };
+        release.warm = commit();
+        true
+    }
+
+    /// Hook: armed `ticket` goes without a commit (too near or past its
+    /// start, or forced). Whether it was armed, so the cause is counted
+    /// once.
+    pub fn miss(&self, ticket: u64) -> bool {
+        self.swap_phase(ticket, phase::ARMED, phase::MISSED)
+    }
+
+    /// [`Self::commit`]'s claim. After it the loop neither moves nor takes
+    /// back the ticket.
+    pub(crate) fn claim(&self, ticket: u64) -> bool {
+        self.swap_phase(ticket, phase::ARMED, phase::COMMITTING)
+    }
+
+    /// [`Self::commit`]'s release: the commit for claimed `ticket` ended,
+    /// `warm` (committed, or the last pre-warm still on the GPU) or not (no
+    /// buffer). A frame that started meanwhile waits for this. One that gave
+    /// up waiting and armed another ticket is left alone.
+    pub(crate) fn release(&self, ticket: u64, warm: bool) {
+        let (ended, under_a_frame) = if warm {
+            (phase::WARMED, phase::ENDED_WARM)
+        } else {
+            (phase::MISSED, phase::ENDED_COLD)
+        };
+        if !self.swap_phase(ticket, phase::COMMITTING, ended) {
+            self.swap_phase(ticket, phase::STARTED, under_a_frame);
+        }
+    }
+
+    /// Whether `ticket`'s frame started, its commit under way or none
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn started(&self, ticket: u64) -> bool {
+        self.word.load(Ordering::Acquire) == word(ticket, phase::STARTED)
+    }
+
+    /// Whether `ticket`'s commit ended, warm, after its frame started
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn ended_warm(&self, ticket: u64) -> bool {
+        self.word.load(Ordering::Acquire) == word(ticket, phase::ENDED_WARM)
+    }
+}
+
+/// How the next frame reaches the GPU, as its decide is told
+/// ([`StartMarks::told`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Told {
+    /// Its pre-warm was committed for a start less than [`KEEP_WARM`]
+    /// before, or is being committed now; or nothing is armed for it, and
+    /// the pacer planned it so.
+    Warm,
+    /// Its pre-warm was committed for a start [`KEEP_WARM`] or more before:
+    /// the GPU may have gone back to sleep.
+    Gone,
+    /// Armed, and not committed for.
+    Unwarmed,
+}
+
+/// What the loop arms on its link for the next frame's start
+/// ([`StartMarks::plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartMark {
+    /// The start, marked with this ticket: the hook is to run for it.
+    Marked(u64),
+    /// The start, armed plain.
+    Plain,
+    /// The start, armed plain: the frame keeps the pre-warm committed for
+    /// the start it left, less than [`KEEP_WARM`] before this one.
+    Kept,
+}
+
+/// How a frame found its pre-warm when it started ([`StartMarks::start`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Started {
     /// Not armed for it (the pacer said no, or the window has none): told
@@ -39,7 +251,7 @@ pub enum Started {
     NotArmed,
     /// Committed for it: warm.
     Warmed,
-    /// Its commit is under way: warm once [`PrewarmLatch::wait_committed`]
+    /// Its commit is under way: warm once [`StartMarks::wait_ended`]
     /// returns, before the frame's first submit.
     Committing,
     /// Armed and not committed: unwarmed; `counted` when the hook found it
@@ -50,144 +262,240 @@ pub enum Started {
     },
 }
 
-/// The word a window's frame thread and its link thread's hook hand each
-/// paced frame's pre-warm over with (F-841 D8).
+/// The frame thread's side of a [`PrewarmLatch`]: the ticket it holds and
+/// the start that ticket was given out for (module doc).
 ///
-/// It holds the frame's number and its phase, beside the number of the
-/// last frame whose commit ended.
-///
-/// The frame thread arms frame `k` after the previous frame's present call
-/// ([`Self::arm`]), reads it at each decide with a load ([`Self::warmth`]),
-/// and swaps in its start once the pacer starts it ([`Self::start`]). The
-/// hook claims an armed frame with a compare-and-swap ([`Self::claim`]), so
-/// a frame that started first is never committed after, and a frame is
-/// committed once at most. Every transition names its frame, so a hook
-/// that runs for a frame the loop has left does nothing.
-#[derive(Debug, Default)]
-pub struct PrewarmLatch {
-    word: AtomicU64,
-    /// The frame whose commit ended last, shifted up one bit, with whether
-    /// it warmed in the low bit; 0 for none (frames number from 1). A
-    /// frame armed again lowers it below itself ([`Self::rearm`]), so its
-    /// next commit is waited for anew.
-    done: AtomicU64,
+/// Between [`Self::arm`] and [`Self::start`] the ticket is the next
+/// frame's.
+#[derive(Debug)]
+pub struct StartMarks {
+    latch: Arc<PrewarmLatch>,
+    /// The word's ticket: this side is its only writer.
+    ticket: u64,
+    /// The start the ticket was given out for, `None` until it is. It stays
+    /// for as long as the ticket does, whatever becomes of the link's mark:
+    /// a hook that took the mark was given this start.
+    given: Option<Instant>,
+    /// Armed starts that moved to a new ticket, and those the hook claimed
+    /// or missed first (`metrics`).
+    #[cfg(feature = "metrics")]
+    pub(super) moves: (u64, u64),
 }
 
-impl PrewarmLatch {
-    /// A latch with no frame armed.
+impl StartMarks {
+    /// The frame thread's side of `latch`, which is new.
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(latch: Arc<PrewarmLatch>) -> Self {
         Self {
-            word: AtomicU64::new(phase::IDLE),
-            done: AtomicU64::new(0),
+            latch,
+            ticket: 0,
+            given: None,
+            #[cfg(feature = "metrics")]
+            moves: (0, 0),
         }
     }
 
-    fn of(&self, frame: u64) -> Option<u64> {
-        let now = self.word.load(Ordering::Acquire);
-        (now >> phase::BITS == frame).then_some(now & phase::MASK)
+    /// The ticket's phase: one load.
+    #[inline]
+    fn phase(&self) -> u64 {
+        let now = self.latch.word.load(Ordering::Acquire);
+        // Read as warm, a ticket lost would go unseen.
+        debug_assert_eq!(
+            now >> phase::BITS,
+            self.ticket,
+            "only the loop changes the ticket"
+        );
+        now & phase::MASK
     }
 
-    fn swap_phase(&self, frame: u64, from: u64, to: u64) -> bool {
-        self.word
-            .compare_exchange(
-                word(frame, from),
-                word(frame, to),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+    /// Arm `frame`'s pre-warm, its buffer filled first, with a ticket
+    /// nobody holds. The hook is done with the one before.
+    ///
+    /// A plain store: a hook that comes late for an older ticket fails
+    /// against the new word, and one that releases late (its frame gave up
+    /// waiting for it) does too.
+    pub fn arm(&mut self, frame: u64) {
+        self.ticket = (self.ticket + 1).max(frame << MOVE_BITS);
+        self.given = None;
+        self.latch
+            .word
+            .store(word(self.ticket, phase::ARMED), Ordering::Release);
     }
 
-    /// Frame thread: arm `frame`, whose buffer is ready, for the hook. A
-    /// plain store: `frame` is new to the hook, which can hold no claim of
-    /// it, and a claim of an earlier frame fails against the new word.
-    pub fn arm(&self, frame: u64) {
-        self.word
-            .store(word(frame, phase::ARMED), Ordering::Release);
+    /// Give the ticket out for the start `at`.
+    const fn give(&mut self, at: Instant) -> StartMark {
+        self.given = Some(at);
+        StartMark::Marked(self.ticket)
     }
 
-    /// Frame thread: whether `frame` was armed (in any phase before its
-    /// start), so its start is marked on the link.
-    #[must_use]
-    pub fn armed(&self, frame: u64) -> bool {
-        self.of(frame).is_some_and(|phase| {
-            matches!(
-                phase,
-                phase::ARMED | phase::COMMITTING | phase::WARMED | phase::MISSED
-            )
-        })
+    /// The next frame, `frame`, starts at `at`: what to arm on the link.
+    ///
+    /// The start the ticket was given out for is marked with it again,
+    /// whatever the hook did: it finds nothing more to do. Otherwise the
+    /// start is marked unless the GPU is `busy` with the previous frame
+    /// where the hook would commit. A frame not armed is armed here if a
+    /// pre-warm is `wanted` and a buffer is ready (`fill`), and one whose
+    /// commit was for a start too long before this one is armed again.
+    #[inline]
+    pub fn plan(
+        &mut self,
+        frame: u64,
+        at: Instant,
+        wanted: impl FnOnce() -> bool,
+        fill: impl FnOnce() -> bool,
+        busy: impl FnOnce() -> bool,
+    ) -> StartMark {
+        let phase = self.phase();
+        if !matches!(phase, phase::ARMED..=phase::MISSED) {
+            return self.plan_unarmed(frame, at, wanted, fill, busy);
+        }
+        if self.given == Some(at) {
+            return StartMark::Marked(self.ticket);
+        }
+        if busy() {
+            return StartMark::Plain;
+        }
+        match self.given {
+            // The arming's first start: nobody else holds its ticket.
+            None => self.give(at),
+            Some(given) => self.replan(frame, phase, given, at, fill),
+        }
     }
 
-    /// Frame thread, at a decide: armed and not committed reads
-    /// [`Warmth::Unwarmed`]; anything else [`Warmth::Warm`] (committed or
-    /// committing, not armed, another frame's word). One load.
+    /// [`Self::plan`] for a frame not armed at its frame's end: the pacer
+    /// held the pre-warm off then (a trip, the host's switch), no buffer
+    /// was ready, or the window parked and took it back.
+    #[cold]
+    fn plan_unarmed(
+        &mut self,
+        frame: u64,
+        at: Instant,
+        wanted: impl FnOnce() -> bool,
+        fill: impl FnOnce() -> bool,
+        busy: impl FnOnce() -> bool,
+    ) -> StartMark {
+        if !wanted() || !fill() {
+            return StartMark::Plain;
+        }
+        self.arm(frame);
+        if busy() {
+            return StartMark::Plain;
+        }
+        self.give(at)
+    }
+
+    /// [`Self::plan`] for a start that moved from `given` to `at`.
+    #[cold]
+    fn replan(
+        &mut self,
+        frame: u64,
+        mut phase: u64,
+        given: Instant,
+        at: Instant,
+        fill: impl FnOnce() -> bool,
+    ) -> StartMark {
+        if phase == phase::ARMED {
+            let moved = self.latch.swap(
+                word(self.ticket, phase::ARMED),
+                word(self.ticket + 1, phase::ARMED),
+            );
+            match moved {
+                Ok(()) => {
+                    self.ticket += 1;
+                    #[cfg(feature = "metrics")]
+                    {
+                        self.moves.0 += 1;
+                    }
+                    return self.give(at);
+                }
+                // The hook was first: the ticket is the old start's still.
+                Err(now) => {
+                    #[cfg(feature = "metrics")]
+                    {
+                        self.moves.1 += 1;
+                    }
+                    phase = now & phase::MASK;
+                }
+            }
+        }
+        match phase {
+            // Under way, for the start given: planned again once it ended.
+            phase::COMMITTING => StartMark::Plain,
+            phase::WARMED if at < given + KEEP_WARM => StartMark::Kept,
+            // Committed or missed for a start that has gone. Its buffer is
+            // filled first. One not ready is the hook's to count.
+            _ => {
+                fill();
+                self.arm(frame);
+                self.give(at)
+            }
+        }
+    }
+
+    /// What the next frame's decide at `now` is told.
     #[inline]
     #[must_use]
-    pub fn warmth(&self, frame: u64) -> Warmth {
-        match self.of(frame) {
-            Some(phase::ARMED | phase::MISSED) => Warmth::Unwarmed,
-            _ => Warmth::Warm,
+    pub fn told(&self, now: Instant) -> Told {
+        match self.phase() {
+            phase::ARMED | phase::MISSED => Told::Unwarmed,
+            phase::WARMED if self.given.is_none_or(|given| now >= given + KEEP_WARM) => Told::Gone,
+            _ => Told::Warm,
         }
     }
 
-    /// Frame thread: `frame`'s pre-warm is not wanted any more (the pacer
-    /// switched it off, or the GPU is busy with the previous frame): told
-    /// warm from here. Whether it was armed and not claimed or missed, so
-    /// a cause the hook counted is not counted again.
-    pub fn disarm(&self, frame: u64) -> bool {
-        self.swap_phase(frame, phase::ARMED, phase::IDLE) || {
-            self.swap_phase(frame, phase::MISSED, phase::IDLE);
-            false
+    /// The next frame's pre-warm is not wanted any more (the pacer switched
+    /// it off, or the GPU is busy with the previous frame): told warm from
+    /// here, and no hook claims it. Whether it was armed, and neither
+    /// claimed nor missed, so a cause the hook counted is not counted
+    /// again.
+    pub fn disarm(&self) -> bool {
+        self.latch
+            .swap_phase(self.ticket, phase::ARMED, phase::IDLE)
+            || {
+                self.latch
+                    .swap_phase(self.ticket, phase::MISSED, phase::IDLE);
+                false
+            }
+    }
+
+    /// The window parked with nothing due: a pre-warm committed or missed
+    /// for a start that did not come has gone cold. `frame` is armed again
+    /// where one is `wanted`, its buffer filled first (`fill`), and is told
+    /// warm from here where none is. One not claimed stays armed, and one
+    /// whose commit is under way is left to end.
+    #[inline]
+    pub fn park(&mut self, frame: u64, wanted: impl FnOnce() -> bool, fill: impl FnOnce() -> bool) {
+        let phase = self.phase();
+        if matches!(phase, phase::WARMED | phase::MISSED) {
+            self.cool(frame, phase, wanted, fill);
         }
     }
 
-    /// Frame thread: `frame`'s pre-warm was committed for a start that has
-    /// gone (the window parked with nothing due, or the pre-warm was
-    /// switched off): told warm from here, nothing armed.
-    pub fn retire(&self, frame: u64) {
-        if !self.disarm(frame) {
-            self.swap_phase(frame, phase::WARMED, phase::IDLE);
+    /// [`Self::park`] with the frame's pre-warm spent.
+    #[cold]
+    fn cool(
+        &mut self,
+        frame: u64,
+        phase: u64,
+        wanted: impl FnOnce() -> bool,
+        fill: impl FnOnce() -> bool,
+    ) {
+        if wanted() {
+            fill();
+            self.arm(frame);
+        } else {
+            self.latch.swap_phase(self.ticket, phase, phase::IDLE);
         }
     }
 
-    /// Frame thread: whether `frame`'s pre-warm was committed or missed
-    /// (the hook is done with it), so a new start arms it again.
-    #[must_use]
-    pub fn spent(&self, frame: u64) -> bool {
-        matches!(self.of(frame), Some(phase::WARMED | phase::MISSED))
-    }
-
-    /// Frame thread: whether `frame`'s pre-warm was committed.
-    #[must_use]
-    pub fn warmed(&self, frame: u64) -> bool {
-        self.of(frame) == Some(phase::WARMED)
-    }
-
-    /// Frame thread: `frame`'s start was planned again (marked anew), or
-    /// the window went idle before it: a pre-warm committed or missed for
-    /// the old start no longer covers it, so it is armed again for the
-    /// hook, its buffer ready (the caller filled it first). Whether it was.
-    pub fn rearm(&self, frame: u64) -> bool {
-        if !self.spent(frame) {
-            return false;
-        }
-        // The hook is done with `frame` in either phase: its next commit
-        // of it is waited for anew (D8).
-        self.done.store((frame - 1) << 1, Ordering::Release);
-        self.swap_phase(frame, phase::WARMED, phase::ARMED)
-            || self.swap_phase(frame, phase::MISSED, phase::ARMED)
-    }
-
-    /// Frame thread, when the pacer starts `frame`: how it found its
-    /// pre-warm. After this the hook can no longer claim it.
-    pub fn start(&self, frame: u64) -> Started {
+    /// The pacer started the next frame: how it found its pre-warm. After
+    /// this the hook can no longer claim it.
+    pub fn start(&self) -> Started {
         let old = self
+            .latch
             .word
-            .swap(word(frame, phase::STARTED), Ordering::AcqRel);
-        if old >> phase::BITS != frame {
-            return Started::NotArmed;
-        }
+            .swap(word(self.ticket, phase::STARTED), Ordering::AcqRel);
+        debug_assert_eq!(old >> phase::BITS, self.ticket);
         match old & phase::MASK {
             phase::WARMED => Started::Warmed,
             phase::COMMITTING => Started::Committing,
@@ -197,265 +505,406 @@ impl PrewarmLatch {
         }
     }
 
-    /// Frame thread, after [`Self::start`] said [`Started::Committing`] and
-    /// before the frame's first submit: wait until the hook's commit of
-    /// `frame` has ended (one Metal call), at most `bound` past its spins
-    /// ([`COMMIT_WAIT_MAX`] in a window). Whether it warmed, or `None` when
-    /// the wait gave up.
-    pub fn wait_committed(&self, frame: u64, bound: Duration) -> Option<bool> {
-        let mut spins = 0_u32;
-        let mut until = None;
+    /// After [`Self::start`] said [`Started::Committing`] and before the
+    /// frame's first submit: wait until the hook's commit has ended (one
+    /// Metal call), at most `bound` past its spins
+    /// ([`COMMIT_WAIT_MAX`](super::COMMIT_WAIT_MAX) in a window). Whether it
+    /// warmed, or `None` when the wait gave up.
+    #[must_use]
+    pub fn wait_ended(&self, bound: Duration) -> Option<bool> {
+        let mut turns = Turns::new(bound);
         loop {
-            let done = self.done.load(Ordering::Acquire);
-            if done >> 1 >= frame {
-                return Some(done >> 1 > frame || done & 1 == 1);
+            match self.phase() {
+                phase::ENDED_WARM => return Some(true),
+                phase::ENDED_COLD => return Some(false),
+                _ if turns.next() => {}
+                _ => return None,
             }
-            if spins < 1024 {
-                spins += 1;
-                std::hint::spin_loop();
-                continue;
-            }
-            let now = Instant::now();
-            if *until.get_or_insert(now + bound) <= now {
-                return None;
-            }
-            std::thread::yield_now();
         }
     }
 
-    /// The frame whose commit ended last (tests).
-    #[cfg(test)]
-    pub(crate) fn last_committed(&self) -> u64 {
-        self.done.load(Ordering::Acquire) >> 1
-    }
-
-    /// Whether `frame` has started (tests).
-    #[cfg(test)]
-    pub(crate) fn started(&self, frame: u64) -> bool {
-        self.of(frame) == Some(phase::STARTED)
-    }
-
-    /// Frame thread: whether `frame` is armed and not claimed, so the
-    /// hook has yet to run for it.
+    /// The latch, for its hook's side.
     #[must_use]
-    pub fn pending(&self, frame: u64) -> bool {
-        self.of(frame) == Some(phase::ARMED)
+    pub const fn latch(&self) -> &Arc<PrewarmLatch> {
+        &self.latch
     }
 
-    /// Frame thread: whether the hook claimed `frame` and its commit has
-    /// not ended.
-    #[must_use]
-    pub fn committing(&self, frame: u64) -> bool {
-        self.of(frame) == Some(phase::COMMITTING)
+    /// The ticket (tests, which play the hook).
+    #[cfg(test)]
+    pub(crate) const fn ticket(&self) -> u64 {
+        self.ticket
     }
 
-    /// Hook: claim armed `frame` for its commit. `false` when it is not
-    /// armed: started, planned again, disarmed, or another frame.
-    pub fn claim(&self, frame: u64) -> bool {
-        self.swap_phase(frame, phase::ARMED, phase::COMMITTING)
+    /// The start the ticket was given out for (tests).
+    #[cfg(test)]
+    pub(crate) const fn given(&self) -> Option<Instant> {
+        self.given
     }
 
-    /// Hook: the commit of claimed `frame` ended, `warm` (committed, or the
-    /// last pre-warm still on the GPU) or not (no buffer). A release that
-    /// comes after a later frame's (a wait that gave up) lowers nothing.
-    pub fn release(&self, frame: u64, warm: bool) {
-        self.done
-            .fetch_max((frame << 1) | u64::from(warm), Ordering::AcqRel);
-        let to = if warm { phase::WARMED } else { phase::MISSED };
-        self.swap_phase(frame, phase::COMMITTING, to);
+    /// Whether the next frame is armed, whatever the hook did with it
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn armed(&self) -> bool {
+        matches!(self.phase(), phase::ARMED..=phase::MISSED)
     }
 
-    /// Hook: armed `frame` goes without a commit (too near or past its
-    /// start, or forced). Whether it was armed, so the cause is counted
-    /// once.
-    pub fn miss(&self, frame: u64) -> bool {
-        self.swap_phase(frame, phase::ARMED, phase::MISSED)
+    /// Whether it is armed and the hook has yet to come for it (tests).
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> bool {
+        self.phase() == phase::ARMED
+    }
+}
+
+/// The turns of [`StartMarks::wait_ended`]: 1,024 spins, then yields until
+/// the bound.
+#[cfg(not(all(test, loom)))]
+struct Turns {
+    bound: Duration,
+    spins: u32,
+    until: Option<Instant>,
+}
+
+#[cfg(not(all(test, loom)))]
+impl Turns {
+    const fn new(bound: Duration) -> Self {
+        Self {
+            bound,
+            spins: 0,
+            until: None,
+        }
+    }
+
+    /// Whether to look again.
+    fn next(&mut self) -> bool {
+        if self.spins < 1024 {
+            self.spins += 1;
+            std::hint::spin_loop();
+            return true;
+        }
+        let now = Instant::now();
+        if *self.until.get_or_insert(now + self.bound) <= now {
+            return false;
+        }
+        std::thread::yield_now();
+        true
+    }
+}
+
+/// The same for a model, which has no clock: a bound of zero gives up at
+/// the first turn, any other never.
+#[cfg(all(test, loom))]
+struct Turns(Duration);
+
+#[cfg(all(test, loom))]
+impl Turns {
+    const fn new(bound: Duration) -> Self {
+        Self(bound)
+    }
+
+    fn next(&mut self) -> bool {
+        loom::thread::yield_now();
+        !self.0.is_zero()
     }
 }
 
 #[cfg(all(test, not(loom)))]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Barrier};
-    use std::time::{Duration, Instant};
-
-    use kui_frame::Warmth;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
 
     use super::super::COMMIT_WAIT_MAX;
-    use super::{PrewarmLatch, Started};
+    use super::*;
 
-    /// An armed frame reads unwarmed until the hook claims it; claimed and
-    /// committed, it reads warm and starts warmed. Another frame's word
-    /// reads warm and starts not armed.
-    #[test]
-    fn an_armed_frame_reads_unwarmed_until_the_hook_claims_it() {
-        let latch = PrewarmLatch::new();
-        assert_eq!(latch.warmth(1), Warmth::Warm, "nothing armed");
-        latch.arm(5);
-        assert!(latch.armed(5) && !latch.armed(6));
-        assert_eq!(latch.warmth(5), Warmth::Unwarmed);
-        assert_eq!(latch.warmth(6), Warmth::Warm, "another frame's word");
-        assert!(latch.claim(5));
-        assert_eq!(latch.warmth(5), Warmth::Warm, "committing reads warm");
-        assert!(!latch.claim(5), "claimed once");
-        latch.release(5, true);
-        assert_eq!(latch.warmth(5), Warmth::Warm);
-        assert_eq!(latch.start(5), Started::Warmed);
-        assert!(
-            !latch.claim(5) && !latch.miss(5),
-            "started: the hook does nothing"
-        );
-        assert_eq!(latch.start(6), Started::NotArmed);
+    /// A frame thread's side with nothing armed, and a start for it.
+    fn new() -> (StartMarks, Instant) {
+        let marks = StartMarks::new(Arc::new(PrewarmLatch::new()));
+        (marks, Instant::now())
     }
 
-    /// A frame that starts before the hook claims it is never committed
+    /// `marks` with `frame` armed and its start `at` given out. The ticket.
+    fn marked(marks: &mut StartMarks, frame: u64, at: Instant) -> u64 {
+        marks.arm(frame);
+        let mark = marks.plan(frame, at, || true, || true, || false);
+        let StartMark::Marked(ticket) = mark else {
+            panic!("{mark:?}");
+        };
+        assert_eq!(ticket_frame(ticket), frame);
+        ticket
+    }
+
+    /// The start planned at `at`, the pre-warm wanted, a buffer ready and
+    /// the GPU idle.
+    fn plan(marks: &mut StartMarks, at: Instant) -> StartMark {
+        let frame = ticket_frame(marks.ticket());
+        marks.plan(frame, at, || true, || true, || false)
+    }
+
+    /// An armed frame reads unwarmed until the hook claims it; claimed and
+    /// committed, it reads warm for [`KEEP_WARM`] after its start, then
+    /// gone, and starts warmed. Nothing armed reads warm.
+    #[test]
+    fn an_armed_frame_reads_unwarmed_until_the_hook_claims_it() {
+        let (mut marks, at) = new();
+        assert_eq!(marks.told(at), Told::Warm, "nothing armed");
+        assert_eq!(marks.start(), Started::NotArmed);
+        let ticket = marked(&mut marks, 5, at);
+        assert!(marks.armed());
+        assert_eq!(marks.told(at), Told::Unwarmed);
+        let latch = Arc::clone(marks.latch());
+        assert!(latch.claim(ticket));
+        assert_eq!(marks.told(at), Told::Warm, "committing reads warm");
+        assert!(!latch.claim(ticket), "claimed once");
+        latch.release(ticket, true);
+        assert_eq!(
+            marks.told(at + KEEP_WARM - Duration::from_nanos(1)),
+            Told::Warm
+        );
+        assert_eq!(marks.told(at + KEEP_WARM), Told::Gone);
+        assert_eq!(marks.start(), Started::Warmed);
+        assert!(!marks.armed());
+        assert!(
+            !latch.claim(ticket) && !latch.miss(ticket),
+            "started: the hook does nothing"
+        );
+    }
+
+    /// A frame that starts before the hook claims it is never committed for
     /// after; a hook for a frame the loop has left does nothing.
     #[test]
     fn a_frame_that_starts_first_is_never_claimed_after() {
-        let latch = PrewarmLatch::new();
-        latch.arm(3);
-        assert_eq!(latch.start(3), Started::Unwarmed { counted: false });
-        assert!(!latch.claim(3));
-        assert!(!latch.miss(3));
-        latch.arm(4);
-        assert!(!latch.claim(3), "a stale hook");
-        assert_eq!(latch.warmth(4), Warmth::Unwarmed);
+        let (mut marks, at) = new();
+        let stale = marked(&mut marks, 3, at);
+        assert_eq!(marks.start(), Started::Unwarmed { counted: false });
+        let latch = Arc::clone(marks.latch());
+        assert!(!latch.commit(stale, || panic!("committed")));
+        assert!(!latch.miss(stale));
+        marked(&mut marks, 4, at);
+        assert!(!latch.claim(stale) && !latch.miss(stale), "a stale hook");
+        assert_eq!(marks.told(at), Told::Unwarmed);
     }
 
     /// The hook's miss is counted once and reads unwarmed; a frame whose
-    /// claimed commit made nothing reads the same, counted.
+    /// commit made nothing reads the same, counted.
     #[test]
     fn a_missed_frame_is_counted_once_and_reads_unwarmed() {
-        let latch = PrewarmLatch::new();
-        latch.arm(2);
-        assert!(latch.miss(2));
-        assert!(!latch.miss(2), "once");
-        assert!(!latch.claim(2), "a missed frame is not claimed");
-        assert_eq!(latch.warmth(2), Warmth::Unwarmed);
-        assert_eq!(latch.start(2), Started::Unwarmed { counted: true });
-        latch.arm(3);
-        assert!(latch.claim(3));
-        latch.release(3, false);
-        assert_eq!(latch.warmth(3), Warmth::Unwarmed);
-        assert_eq!(latch.start(3), Started::Unwarmed { counted: true });
+        let (mut marks, at) = new();
+        let latch = Arc::clone(marks.latch());
+        let ticket = marked(&mut marks, 2, at);
+        assert!(latch.miss(ticket));
+        assert!(!latch.miss(ticket), "once");
+        assert!(!latch.claim(ticket), "a missed frame is not claimed");
+        assert_eq!(marks.told(at), Told::Unwarmed);
+        assert_eq!(marks.start(), Started::Unwarmed { counted: true });
+        let ticket = marked(&mut marks, 3, at);
+        assert!(latch.commit(ticket, || false), "claimed");
+        assert_eq!(marks.told(at), Told::Unwarmed);
+        assert_eq!(marks.start(), Started::Unwarmed { counted: true });
+    }
+
+    /// A commit that unwinds is released cold, so a frame that waits for it
+    /// goes on.
+    #[test]
+    fn a_commit_that_unwinds_is_released_cold() {
+        let (mut marks, at) = new();
+        let ticket = marked(&mut marks, 2, at);
+        let latch = Arc::clone(marks.latch());
+        let hook = std::thread::spawn(move || {
+            latch.commit(ticket, || std::panic::resume_unwind(Box::new(())))
+        });
+        assert!(hook.join().is_err());
+        assert_eq!(marks.start(), Started::Unwarmed { counted: true });
     }
 
     /// Disarmed, an armed or missed frame reads warm and starts not armed;
     /// a committing or committed one stays warm.
     #[test]
     fn a_disarmed_frame_is_told_warm() {
-        let latch = PrewarmLatch::new();
-        latch.arm(4);
-        assert!(latch.disarm(4));
-        assert_eq!(latch.warmth(4), Warmth::Warm);
-        assert!(!latch.claim(4) && !latch.armed(4));
-        assert_eq!(latch.start(4), Started::NotArmed);
-        latch.arm(5);
-        assert!(latch.miss(5));
+        let (mut marks, at) = new();
+        let latch = Arc::clone(marks.latch());
+        let ticket = marked(&mut marks, 4, at);
+        assert!(marks.disarm());
+        assert_eq!(marks.told(at), Told::Warm);
+        assert!(!latch.claim(ticket) && !marks.armed());
+        assert_eq!(marks.start(), Started::NotArmed);
+        let ticket = marked(&mut marks, 5, at);
+        assert!(latch.miss(ticket));
         assert!(
-            !latch.disarm(5),
+            !marks.disarm(),
             "a missed frame too, its cause counted once"
         );
-        assert_eq!(latch.warmth(5), Warmth::Warm);
-        assert_eq!(latch.start(5), Started::NotArmed);
-        latch.arm(6);
-        assert!(latch.claim(6));
-        assert!(!latch.disarm(6), "a commit under way is left to end");
-        latch.release(6, true);
-        assert!(!latch.disarm(6));
-        assert_eq!(latch.start(6), Started::Warmed);
+        assert_eq!(marks.told(at), Told::Warm);
+        assert_eq!(marks.start(), Started::NotArmed);
+        let ticket = marked(&mut marks, 6, at);
+        assert!(latch.claim(ticket));
+        assert!(!marks.disarm(), "a commit under way is left to end");
+        latch.release(ticket, true);
+        assert!(!marks.disarm());
+        assert_eq!(marks.start(), Started::Warmed);
     }
 
-    /// Armed again, a committed or missed frame reads unwarmed and can be
-    /// claimed again; an armed or committing one is left as it is.
+    /// One start, one ticket: the start it was given out for is marked with
+    /// it again whatever the hook did, an armed start that moves takes a
+    /// new one, and so does a frame committed or missed for a start that
+    /// has gone. A commit under way, or for a start less than
+    /// [`KEEP_WARM`] before the new one, keeps its own.
     #[test]
-    fn a_committed_or_missed_frame_can_be_armed_again() {
-        let latch = PrewarmLatch::new();
-        latch.arm(2);
-        assert!(!latch.rearm(2), "already armed");
-        assert!(latch.claim(2));
-        assert!(!latch.rearm(2), "committing");
-        latch.release(2, true);
-        assert!(latch.rearm(2));
-        assert_eq!(latch.warmth(2), Warmth::Unwarmed);
-        assert!(latch.miss(2));
-        assert!(latch.rearm(2));
-        assert!(latch.claim(2), "claimed again");
-        assert!(!latch.rearm(3), "another frame");
+    fn each_start_is_given_a_ticket_of_its_own() {
+        let (mut marks, at) = new();
+        let latch = Arc::clone(marks.latch());
+        let first = marked(&mut marks, 7, at);
+        assert_eq!(plan(&mut marks, at), StartMark::Marked(first));
+        let near = at + Duration::from_nanos(1);
+        assert_eq!(plan(&mut marks, near), StartMark::Marked(first + 1));
+        assert!(!latch.claim(first), "the start left");
+        assert!(latch.claim(first + 1));
+        let late = near + KEEP_WARM;
+        assert_eq!(plan(&mut marks, late), StartMark::Plain, "under way");
+        assert_eq!(plan(&mut marks, near), StartMark::Marked(first + 1));
+        latch.release(first + 1, true);
+        assert_eq!(plan(&mut marks, near), StartMark::Marked(first + 1));
+        let kept = late - Duration::from_nanos(1);
+        assert_eq!(plan(&mut marks, kept), StartMark::Kept);
+        assert_eq!(plan(&mut marks, late), StartMark::Marked(first + 2));
+        assert_eq!(marks.told(late), Told::Unwarmed, "armed again");
+        assert!(latch.miss(first + 2));
+        assert_eq!(plan(&mut marks, late), StartMark::Marked(first + 2));
+        assert_eq!(marks.told(late), Told::Unwarmed, "left missed");
+        assert_eq!(plan(&mut marks, kept), StartMark::Marked(first + 3));
+        assert!(latch.claim(first + 3), "armed again");
+    }
+
+    /// A start that comes with nothing armed arms the frame where a
+    /// pre-warm is wanted and a buffer ready; a busy GPU leaves it armed
+    /// and its ticket given out for nothing. What is not needed is not
+    /// asked: an armed frame fills nothing, and the same start asks for
+    /// nothing at all.
+    #[test]
+    fn an_unarmed_frame_is_armed_at_its_start() {
+        let (mut marks, at) = new();
+        let no = || -> bool { panic!("asked") };
+        assert_eq!(marks.plan(1, at, || false, no, no), StartMark::Plain);
+        assert_eq!(marks.plan(1, at, || true, || false, no), StartMark::Plain);
+        assert!(!marks.armed());
+        let busy = marks.plan(1, at, || true, || true, || true);
+        assert_eq!(busy, StartMark::Plain);
+        assert!(marks.pending());
+        assert_eq!(marks.given(), None);
+        let marked = marks.plan(1, at, no, no, || false);
+        assert_eq!(marked, StartMark::Marked(marks.ticket()));
+        assert_eq!(marks.plan(1, at, no, no, no), marked);
+        let later = at + KEEP_WARM;
+        assert_eq!(marks.plan(1, later, no, no, || true), StartMark::Plain);
+        assert_eq!(marks.given(), Some(at), "the ticket is still that one's");
+    }
+
+    /// The tickets of a frame whose starts move past the bits it has under
+    /// its number run into the next frame's, which is armed past them:
+    /// none is ever given out twice.
+    #[test]
+    fn a_ticket_is_never_given_out_twice() {
+        let (mut marks, at) = new();
+        let mut last = marked(&mut marks, 1, at);
+        for step in 1..=(1 << MOVE_BITS) + 1 {
+            let mark = plan(&mut marks, at + Duration::from_nanos(step));
+            assert_eq!(mark, StartMark::Marked(last + 1));
+            last += 1;
+        }
+        assert_eq!(ticket_frame(last), 2, "past its own");
+        marks.start();
+        marks.arm(2);
+        assert_eq!(marks.ticket(), last + 1);
+        marks.start();
+        marks.arm(3);
+        assert_eq!(marks.ticket(), 3 << MOVE_BITS, "its own again");
+    }
+
+    /// Parked, a committed or missed frame is armed again with a ticket
+    /// given out for nothing, its buffer filled first, or told warm where
+    /// no pre-warm is wanted; an armed or committing one is left as it is.
+    #[test]
+    fn a_parked_frame_is_armed_again_once_spent() {
+        let no = || -> bool { panic!("asked") };
+        for (warm, wanted) in [(true, true), (true, false), (false, true), (false, false)] {
+            let (mut marks, at) = new();
+            let latch = Arc::clone(marks.latch());
+            let ticket = marked(&mut marks, 2, at);
+            marks.park(2, no, no);
+            assert!(marks.pending() && marks.given() == Some(at));
+            assert!(latch.claim(ticket));
+            marks.park(2, no, no);
+            latch.release(ticket, warm);
+            let mut filled = false;
+            marks.park(
+                2,
+                || wanted,
+                || {
+                    filled = true;
+                    assert!(!latch.claim(ticket + 1), "armed before its fill");
+                    true
+                },
+            );
+            assert_eq!((marks.pending(), filled), (wanted, wanted));
+            if wanted {
+                assert_eq!((marks.ticket(), marks.given()), (ticket + 1, None));
+            } else {
+                assert_eq!(marks.told(at), Told::Warm);
+                assert_eq!(marks.start(), Started::NotArmed);
+            }
+        }
     }
 
     /// A frame armed again after its commit waits for its next commit, not
     /// the first one's end: the wait gives up after its bound while the
     /// second commit is under way, and reads it once it ends. A commit
-    /// that ended without warming reads cold.
+    /// that ended without warming reads cold, and one released after its
+    /// frame gave up and the next was armed changes nothing.
     #[test]
     fn a_frame_armed_again_waits_for_its_next_commit() {
-        let latch = PrewarmLatch::new();
-        latch.arm(2);
-        assert!(latch.claim(2));
-        latch.release(2, true);
-        assert_eq!(latch.wait_committed(2, COMMIT_WAIT_MAX), Some(true));
-        assert!(latch.rearm(2));
-        assert!(latch.claim(2), "claimed again");
-        assert_eq!(latch.start(2), Started::Committing);
+        let (mut marks, at) = new();
+        let latch = Arc::clone(marks.latch());
+        let ticket = marked(&mut marks, 2, at);
+        assert!(latch.commit(ticket, || true));
+        let later = at + KEEP_WARM;
+        assert_eq!(plan(&mut marks, later), StartMark::Marked(ticket + 1));
+        assert!(latch.claim(ticket + 1), "claimed again");
+        assert_eq!(marks.start(), Started::Committing);
         let waited = Instant::now();
         assert_eq!(
-            latch.wait_committed(2, COMMIT_WAIT_MAX),
+            marks.wait_ended(COMMIT_WAIT_MAX),
             None,
             "the second commit is under way"
         );
         assert!(waited.elapsed() >= COMMIT_WAIT_MAX);
-        latch.release(2, true);
-        assert_eq!(latch.wait_committed(2, COMMIT_WAIT_MAX), Some(true));
-        latch.arm(3);
-        assert!(latch.claim(3));
-        assert_eq!(latch.start(3), Started::Committing);
-        latch.release(3, false);
-        assert_eq!(
-            latch.wait_committed(3, COMMIT_WAIT_MAX),
-            Some(false),
-            "ended cold"
-        );
-        latch.release(2, true);
-        assert_eq!(latch.last_committed(), 3, "a late release lowers nothing");
-    }
-
-    /// Retired, a committed, missed or armed frame reads warm and starts
-    /// not armed.
-    #[test]
-    fn a_retired_frame_is_told_warm() {
-        let latch = PrewarmLatch::new();
-        for (frame, end) in [(2, Some(true)), (3, Some(false)), (4, None)] {
-            latch.arm(frame);
-            match end {
-                Some(true) => {
-                    assert!(latch.claim(frame));
-                    latch.release(frame, true);
-                    assert!(latch.warmed(frame));
-                }
-                Some(false) => assert!(latch.miss(frame)),
-                None => {}
-            }
-            latch.retire(frame);
-            assert_eq!(latch.warmth(frame), Warmth::Warm, "frame {frame}");
-            assert!(!latch.armed(frame) && !latch.spent(frame), "frame {frame}");
-            assert_eq!(latch.start(frame), Started::NotArmed, "frame {frame}");
-        }
+        latch.release(ticket + 1, true);
+        assert_eq!(marks.wait_ended(COMMIT_WAIT_MAX), Some(true));
+        let ticket = marked(&mut marks, 3, at);
+        assert!(latch.claim(ticket));
+        assert_eq!(marks.start(), Started::Committing);
+        latch.release(ticket, false);
+        assert_eq!(marks.wait_ended(COMMIT_WAIT_MAX), Some(false), "ended cold");
+        let ticket = marked(&mut marks, 4, at);
+        assert!(latch.claim(ticket));
+        assert_eq!(marks.start(), Started::Committing);
+        assert_eq!(marks.wait_ended(Duration::ZERO), None, "gave up");
+        marks.arm(5);
+        latch.release(ticket, true);
+        assert!(marks.pending(), "a late release");
+        assert_eq!(marks.told(at), Told::Unwarmed);
     }
 
     /// Both orders, raced: the hook claims and commits while the frame
     /// starts. Claimed, the frame starts committing (and waits for the
     /// commit's end before it goes on) or warmed; not claimed, it starts
-    /// unwarmed and the hook never commits it after.
+    /// unwarmed and the hook never commits for it after.
     #[test]
     fn a_frame_and_its_hook_race_to_one_outcome() {
         const FRAMES: u64 = 2_000;
-        let latch = Arc::new(PrewarmLatch::new());
+        let (mut marks, at) = new();
         let barrier = Arc::new(Barrier::new(2));
         let committed = Arc::new(AtomicBool::new(false));
         let hook = {
             let (latch, barrier, committed) = (
-                Arc::clone(&latch),
+                Arc::clone(marks.latch()),
                 Arc::clone(&barrier),
                 Arc::clone(&committed),
             );
@@ -463,11 +912,10 @@ mod tests {
                 let mut claims = 0_u64;
                 for frame in 1..=FRAMES {
                     barrier.wait();
-                    if latch.claim(frame) {
-                        claims += 1;
+                    claims += u64::from(latch.commit(frame << MOVE_BITS, || {
                         committed.store(true, Ordering::SeqCst);
-                        latch.release(frame, true);
-                    }
+                        true
+                    }));
                     barrier.wait();
                 }
                 claims
@@ -476,14 +924,14 @@ mod tests {
         let mut outcomes = [0_u64; 3];
         for frame in 1..=FRAMES {
             committed.store(false, Ordering::SeqCst);
-            latch.arm(frame);
+            assert_eq!(marked(&mut marks, frame, at), frame << MOVE_BITS);
             barrier.wait();
-            let started = latch.start(frame);
+            let started = marks.start();
             match started {
                 Started::Committing => {
                     // A loaded machine can hold the hook's thread longer
                     // than a window's bound.
-                    let ended = latch.wait_committed(frame, Duration::from_secs(10));
+                    let ended = marks.wait_ended(Duration::from_secs(10));
                     assert_eq!(ended, Some(true), "frame {frame}'s commit ends");
                     assert!(
                         committed.load(Ordering::SeqCst),
