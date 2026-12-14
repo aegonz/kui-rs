@@ -545,7 +545,8 @@ impl PrewarmLatch {
 pub trait PrewarmFeed: Send {
     /// Make sure a buffer waits for the next commit, encoding one if the
     /// last was committed; `false` when none could be made. Reads the
-    /// finished pre-warms on the way.
+    /// finished pre-warms on the way. It never waits for the hook: while
+    /// one holds what the two share, `false` (F-883).
     fn fill(&mut self) -> bool;
 
     /// What the feed and the hook counted.
@@ -1107,9 +1108,18 @@ mod metal {
     }
 
     impl PrewarmFeed for PrewarmFeeder {
+        /// A frame that gave up on a commit that does not end
+        /// ([`super::COMMIT_WAIT_MAX`]) comes here at its end with the hook
+        /// still holding the cell: a blocking lock would then hold the
+        /// frame thread for as long as that commit, so a held cell is no
+        /// buffer (F-883). Otherwise the hook holds it only to count a
+        /// miss: the buffer it did not take is still there, and a frame
+        /// armed again after one is armed whatever this says.
         fn fill(&mut self) -> bool {
             let (finished, ready) = {
-                let mut cell = self.hook.cell.lock();
+                let Some(mut cell) = self.hook.cell.try_lock() else {
+                    return false;
+                };
                 let cell = &mut *cell;
                 let [first, second] = &mut cell.finished;
                 let first = first.take().or_else(|| cell.slot.take_finished());
@@ -1130,7 +1140,10 @@ mod metal {
             let Some(buffer) = self.encoder.encode() else {
                 return false;
             };
-            self.hook.cell.lock().buffer.get_or_insert(buffer);
+            let Some(mut cell) = self.hook.cell.try_lock() else {
+                return false;
+            };
+            cell.buffer.get_or_insert(buffer);
             true
         }
 
@@ -1301,6 +1314,37 @@ mod metal {
                 );
             }
             gpu_wait::device_idle(&device, "the pre-warms complete");
+        }
+
+        /// F-883: a fill never waits for the hook. While the hook holds the
+        /// cell (a commit that does not end, which the frame gave up on), it
+        /// says there is no buffer; the cell free again, it makes one.
+        #[test]
+        fn a_fill_does_not_wait_for_a_hook_that_does_not_return() {
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            let _device_lock = METAL_DEVICE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some((_device, queue)) = metal() else {
+                return;
+            };
+            let (mut prewarm, hook) =
+                super::metal_prewarm(&queue, PrewarmWork::Fill).expect("a pre-warm");
+            let held = hook.cell.lock();
+            let (filled, told) = mpsc::channel();
+            let frame = std::thread::spawn(move || {
+                let _ = filled.send(prewarm.fill());
+                prewarm
+            });
+            let told = told.recv_timeout(Duration::from_secs(10));
+            // Freed first, so a fill that waited ends.
+            drop(held);
+            let mut prewarm = frame.join().expect("the frame thread");
+            assert_eq!(told, Ok(false), "no buffer, and no wait");
+            assert!(prewarm.fill(), "the cell free again");
+            assert!(hook.cell.lock().buffer.is_some());
         }
 
         /// A fill pre-warm is encoded and left uncommitted, then committed
