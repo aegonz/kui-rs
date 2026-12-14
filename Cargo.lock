@@ -1379,6 +1379,7 @@ dependencies = [
  "kui-audio",
  "kui-core",
  "kui-dashboard",
+ "kui-data",
  "kui-records",
  "kui-table",
  "kui-text",
@@ -1473,6 +1474,20 @@ dependencies = [
  "kui-records",
  "kui-types",
  "kui-widgets",
+]
+
+[[package]]
+name = "kui-data"
+version = "1.0.0-alpha.1"
+dependencies = [
+ "criterion",
+ "kui-core",
+ "kui-counters",
+ "kui-data",
+ "kui-perf-schema",
+ "kui-sync",
+ "libc",
+ "loom",
 ]
 
 [[package]]
@@ -1643,6 +1658,7 @@ dependencies = [
  "kui-app",
  "kui-core",
  "kui-counters",
+ "kui-data",
  "kui-frame",
  "kui-host",
  "kui-perf-schema",

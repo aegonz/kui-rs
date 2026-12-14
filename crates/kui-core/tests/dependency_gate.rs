@@ -81,7 +81,8 @@
 //!   ([`RENDERERS`]): `kui-render` only `kui-records` and `kui-types`; the
 //!   renderer bench also the crates the timing check steps (the core with
 //!   its text engine, the host and its frame crate, the widgets whose theme
-//!   switches it measures, the table whose tick it measures), the counters
+//!   switches it measures, the table whose tick it measures, the data
+//!   worker whose steps it measures), the counters
 //!   and the perf schema, and no other
 //!   KUI crate, through any feature, but `kui-app` behind
 //!   `first-light-glyphs` alone (the glyph read's raster source), with
@@ -126,6 +127,11 @@
 //!   on the producer's wake) is asked for by nothing but its own readings
 //!   test's required-features: no dependency edge, no feature of any
 //!   package, and no other target (S2); `kui-proofs` does not enable it.
+//! - **The data worker** (`kui-data`, D-2): sorts, filters and totals a
+//!   row set on its own thread. Among KUI crates it reaches only the core's
+//!   closure ([`DATA_ALLOWED`]), no GPU or window crate, no async runtime
+//!   ([`NO_RUNTIME`]) and no `futures-*` crate ([`NO_FUTURES`]), and
+//!   depends on exactly [`DATA_DIRECT`].
 //! - **The held-wake exits** (F-584): `kui-types`' `metrics` (the count of
 //!   each held task wake by the way it went out) enables nothing, and only
 //!   `kui-host`'s `metrics` asks for it: no dependency edge and no other
@@ -253,6 +259,7 @@ const RUNTIME_CRATES: &[&str] = &["kui-tokio", "tokio", "tokio-util", "mio"];
 /// renderer. The app owns its runtime; KUI's frame path never sees one.
 const NO_RUNTIME: &[&str] = &[
     "kui-core",
+    "kui-data",
     "kui-host",
     "kui-app",
     "kui-audio",
@@ -278,6 +285,7 @@ const NO_RUNTIME: &[&str] = &[
 /// graph follows, so they are held to the runtime ban alone.
 const NO_FUTURES: &[&str] = &[
     "kui-core",
+    "kui-data",
     "kui-widgets",
     "kui-dashboard",
     "kui-table",
@@ -317,15 +325,33 @@ const TOKIO_DIRECT: &[&str] = &[
     "tracing",
 ];
 
+/// The KUI crates `kui-data`'s closure may reach: the core and the crates
+/// the core may reach, as [`TOKIO_ALLOWED`].
+const DATA_ALLOWED: &[&str] = &[
+    "kui-core",
+    "kui-locale",
+    "kui-records",
+    "kui-sync",
+    "kui-text",
+    "kui-types",
+];
+
+/// `kui-data`'s direct normal dependencies: exactly these (the row table
+/// and the inbox; the query slot's priority-lending lock; libc on macOS,
+/// for the worker thread's QoS). A change here is a review of the data
+/// worker's line.
+const DATA_DIRECT: &[&str] = &["kui-core", "kui-sync", "libc"];
+
 /// The facade's direct normal dependencies under all features (including the
 /// default-on `default-theme` and `clock` features and the optional `audio`,
-/// `table` and `tokio`): exactly these, all KUI crates, since it only
-/// re-exports them.
+/// `data`, `table` and `tokio`): exactly these, all KUI crates, since it
+/// only re-exports them.
 const FACADE_DIRECT: &[&str] = &[
     "kui-app",
     "kui-audio",
     "kui-core",
     "kui-dashboard",
+    "kui-data",
     "kui-records",
     "kui-table",
     "kui-text",
@@ -337,9 +363,9 @@ const FACADE_DIRECT: &[&str] = &[
 ];
 
 /// The facade's direct normal dependencies in its default build: every one
-/// of [`FACADE_DIRECT`] but `kui-tokio`, `kui-audio` and `kui-table`, which
-/// only the `tokio`, `audio` and `table` features bring (k-design R8,
-/// ruling 5). `kui-time` is here while `clock` is on
+/// of [`FACADE_DIRECT`] but `kui-tokio`, `kui-audio`, `kui-table` and
+/// `kui-data`, which only the `tokio`, `audio`, `table` and `data` features
+/// bring (k-design R8, ruling 5). `kui-time` is here while `clock` is on
 /// by default (MT-8).
 const FACADE_DIRECT_DEFAULT: &[&str] = &[
     "kui-app",
@@ -494,6 +520,10 @@ const RENDERERS: &[(&str, &[&str])] = &[
             // The `table/` workload's frames (`kui_table::ab`): the bench
             // measures the table's tick, which kui-render does not reach.
             "kui-table",
+            // The `data/` workloads' frames (`kui_data::ab`): the bench
+            // measures the data worker's steps, which kui-render does not
+            // reach.
+            "kui-data",
         ],
     ),
 ];
@@ -1068,7 +1098,8 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
     let with_default = tree_for(&[]);
     assert_eq!(
         with_default, default_listed,
-        "control: kui default features must include kui-theme-rubber, and no kui-tokio, kui-audio or kui-table"
+        "control: kui default features must include kui-theme-rubber, and no kui-tokio, \
+         kui-audio, kui-table or kui-data"
     );
     let mut default_plus_tokio = default_listed.clone();
     default_plus_tokio.insert("kui-tokio".to_owned());
@@ -1097,10 +1128,17 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
         with_table, default_plus_table,
         "kui --features table must add kui-table, and nothing else, to its default build"
     );
-    let with_all_optional = tree_for(&["--features", "tokio,audio,table"]);
+    let mut default_plus_data = default_listed.clone();
+    default_plus_data.insert("kui-data".to_owned());
+    let with_data = tree_for(&["--features", "data"]);
+    assert_eq!(
+        with_data, default_plus_data,
+        "kui --features data must add kui-data, and nothing else, to its default build"
+    );
+    let with_all_optional = tree_for(&["--features", "tokio,audio,table,data"]);
     assert_eq!(
         with_all_optional, listed,
-        "kui --features tokio,audio,table must equal the full FACADE_DIRECT set"
+        "kui --features tokio,audio,table,data must equal the full FACADE_DIRECT set"
     );
     assert!(
         tree(true, &["--features", "tonic"]).contains("tonic")
@@ -1897,6 +1935,43 @@ fn kui_tokio_depends_on_exactly_its_list() {
         "kui-tokio's normal dependencies changed. Check each added crate against the \
          async edge's line (no GPU, window, host or app crate, and nothing that runs on \
          the frame path), then update TOKIO_DIRECT in this file"
+    );
+}
+
+/// The data worker reaches the core and the core's closure, and no other
+/// KUI crate and no GPU or window crate. The control: it reaches the core
+/// and the lock crate, so a walk that found nothing fails here.
+#[test]
+fn kui_data_reaches_only_the_core_closure() {
+    let graph = graph();
+    let names = reached(graph, "kui-data");
+    for needed in ["kui-core", "kui-sync"] {
+        assert!(
+            names.contains(needed),
+            "kui-data reaches no {needed}: {names:?}"
+        );
+    }
+    let gpu = names.iter().filter(|name| gpu_or_window(name)).cloned();
+    let offenders: Vec<String> = kui_outside(graph, &names, DATA_ALLOWED)
+        .into_iter()
+        .chain(gpu)
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "kui-data reaches crates it must never depend on (normal dependencies, \
+         transitively): {offenders:?}"
+    );
+}
+
+#[test]
+fn kui_data_depends_on_exactly_its_list() {
+    let direct = direct(graph(), "kui-data");
+    let listed: BTreeSet<String> = DATA_DIRECT.iter().map(|&n| n.to_owned()).collect();
+    assert_eq!(
+        direct, listed,
+        "kui-data's normal dependencies changed. Check each added crate against the \
+         data worker's line (no widget, window, GPU, host or app crate, and no async \
+         runtime), then update DATA_DIRECT in this file"
     );
 }
 

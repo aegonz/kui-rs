@@ -181,6 +181,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          list/step_1k\nlist/step_100k\nlist/step_10m\n\
          list/jump_1k\nlist/jump_100k\nlist/jump_10m\nlist/fling_100k\n\
          table/tick_256x50\ntable/tick_256x50_actions\ntable/tick_256x50_alerts\ntable/arrow\n\
+         data/resort_100k\ndata/merge_ticks_300_100k\ndata/burst_3000_1m\ndata/totals_only_1m\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
          render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
          render/list_2k_resize\nrender/list_2k_move\nrender/list_2k_reshape\n\
@@ -374,6 +375,45 @@ fn the_table_workload_allocates_nothing_once_warm() {
         assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
         assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
         // Only a render run reads a span.
+        assert_eq!(
+            (run.span_process_instructions, run.span_thread_instructions),
+            (0, 0),
+            "{run:?}"
+        );
+    }
+}
+
+/// The data worker's workloads, measured through the binary as the gate
+/// does: warm, a re-sort, a merge of ticks, a burst and totals-only ticks,
+/// each with the order's rebuild and a box's fill, allocate nothing, and
+/// every measured frame publishes.
+#[test]
+fn the_data_workloads_allocate_nothing_once_warm() {
+    let exe = env!("CARGO_BIN_EXE_kui-render-bench");
+    let output = Command::new(exe)
+        .args(["ab", "run", "--workload", "data/"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runs: Vec<WorkloadRun> = serde_json::from_slice(&output.stdout).unwrap();
+    let measured: Vec<&str> = runs.iter().map(|run| run.workload.as_str()).collect();
+    assert_eq!(
+        measured,
+        [
+            "data/resort_100k",
+            "data/merge_ticks_300_100k",
+            "data/burst_3000_1m",
+            "data/totals_only_1m"
+        ]
+    );
+    for run in &runs {
+        assert!(run.frames > 0 && run.published == run.frames, "{run:?}");
+        assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
+        assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
         assert_eq!(
             (run.span_process_instructions, run.span_thread_instructions),
             (0, 0),

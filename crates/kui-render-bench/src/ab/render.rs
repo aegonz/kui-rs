@@ -53,7 +53,7 @@ use kui_render::{DeviceOptions, DeviceShared};
 
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
-use super::{Tool, cells, host, plant, table, widgets};
+use super::{Tool, cells, data, host, plant, table, widgets};
 use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
 use crate::scenes::composite::{BandTick, BurstTick, CompositeOnly};
@@ -349,6 +349,7 @@ fn names() -> Vec<String> {
         .chain(cells::NAMES)
         .chain(widgets::NAMES)
         .chain(table::NAMES)
+        .chain(data::NAMES)
         .copied()
         .chain(RUNS.iter().map(|(name, _, _, _)| *name))
         .chain([COMPOSITE_ONLY, BAND_TICK, BAND_TICK_BUSY, FX_BURST_64])
@@ -383,6 +384,11 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .copied()
         .filter(|name| selects(selectors, name))
         .map(|name| table::run_one(name, TOOL.is_advisory(name)));
+    let data = data::NAMES
+        .iter()
+        .copied()
+        .filter(|name| selects(selectors, name))
+        .map(|name| data::run_one(name, TOOL.is_advisory(name)));
     let render = RUNS
         .iter()
         .copied()
@@ -401,6 +407,7 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
     host.chain(cells)
         .chain(widgets)
         .chain(table)
+        .chain(data)
         .chain(render)
         .chain(composite)
         .chain(band_tick)
@@ -769,6 +776,10 @@ mod tests {
         "table/tick_256x50_actions",
         "table/tick_256x50_alerts",
         "table/arrow",
+        "data/resort_100k",
+        "data/merge_ticks_300_100k",
+        "data/burst_3000_1m",
+        "data/totals_only_1m",
         "render/rrect_tick",
         "render/lines_tick",
         "render/quads_145k_churn",

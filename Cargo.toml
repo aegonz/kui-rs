@@ -21,6 +21,7 @@ kui-audio = { path = "crates/kui-audio" }
 kui-counters = { path = "crates/kui-counters" }
 kui-core = { path = "crates/kui-core" }
 kui-dashboard = { path = "crates/kui-dashboard" }
+kui-data = { path = "crates/kui-data" }
 kui-frame = { path = "crates/kui-frame" }
 kui-host = { path = "crates/kui-host" }
 kui-icons = { path = "crates/kui-icons" }
