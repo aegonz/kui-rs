@@ -21,7 +21,8 @@
 //!   start it gave that one out for.
 //! - It swaps the frame's start in, and reads what the hook had done. A
 //!   commit still under way is waited for on the word, before the frame's
-//!   first submit.
+//!   first submit. A frame that builds nothing to present submits nothing,
+//!   and waits for nothing.
 //!
 //! The hook claims an armed ticket with a compare-and-swap, commits, and
 //! releases it with another ([`PrewarmLatch::commit`]), so a frame that
@@ -147,7 +148,8 @@ impl PrewarmLatch {
     /// `commit` lets go of what it shares with the frame thread before it
     /// returns: released, the frame goes on.
     pub fn commit(&self, ticket: u64, commit: impl FnOnce() -> bool) -> bool {
-        /// Released cold if the commit unwinds, so the frame's wait ends.
+        /// Released cold if the commit unwinds, so the frame's wait ends
+        /// (the link thread aborts on a panic; a test's hook need not).
         struct Release<'a> {
             latch: &'a PrewarmLatch,
             ticket: u64,
@@ -200,6 +202,12 @@ impl PrewarmLatch {
         }
     }
 
+    /// Whether the word is still `ticket`'s (the models).
+    #[cfg(all(test, loom))]
+    pub(crate) fn holds(&self, ticket: u64) -> bool {
+        self.word.load(Ordering::Acquire) >> phase::BITS == ticket
+    }
+
     /// Whether `ticket`'s frame started, its commit under way or none
     /// (tests).
     #[cfg(test)]
@@ -219,12 +227,13 @@ impl PrewarmLatch {
 /// ([`StartMarks::told`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Told {
-    /// Its pre-warm was committed for a start less than [`KEEP_WARM`]
-    /// before, or is being committed now; or nothing is armed for it, and
-    /// the pacer planned it so.
+    /// Its pre-warm was committed, or is being committed now, for a start
+    /// less than [`KEEP_WARM`] before; or nothing is armed for it, and the
+    /// pacer planned it so.
     Warm,
-    /// Its pre-warm was committed for a start [`KEEP_WARM`] or more before:
-    /// the GPU may have gone back to sleep.
+    /// Its pre-warm was for a start [`KEEP_WARM`] or more before: the GPU
+    /// may have gone back to sleep, also where the hook has yet to say that
+    /// its commit ended.
     Gone,
     /// Armed, and not committed for.
     Unwarmed,
@@ -243,9 +252,9 @@ pub enum StartMark {
     Kept,
     /// A wake at this instant, the start the frame left, and not at its new
     /// one: the hook is committing for it now, and the frame can be armed
-    /// again only once that has ended. The link thread runs the hook and
-    /// then fires its deadlines, so the wake comes after the commit, and the
-    /// start is planned again then.
+    /// again only once that has ended. The link thread runs the hook, so
+    /// what is armed meanwhile fires on a pass after it: the wake comes once
+    /// the commit has ended, and the start is planned again then.
     Rewake(Instant),
 }
 
@@ -282,10 +291,42 @@ pub struct StartMarks {
     /// for as long as the ticket does, whatever becomes of the link's mark:
     /// a hook that took the mark was given this start.
     given: Option<Instant>,
-    /// Armed starts that moved to a new ticket, and those the hook claimed
-    /// or missed first (`metrics`).
+    /// The marked starts that moved (`metrics`).
     #[cfg(feature = "metrics")]
-    pub(super) moves: (u64, u64),
+    pub(super) moves: Moves,
+}
+
+/// What became of the marked starts that moved (`metrics`).
+#[cfg(feature = "metrics")]
+#[derive(Debug)]
+pub(super) struct Moves {
+    /// Moved to a new ticket: the old start's hook finds nothing to do.
+    pub(super) won: u64,
+    /// The hook had claimed or missed the old start first.
+    pub(super) lost: u64,
+    /// Those of [`Self::lost`] that asked for a wake after the commit under
+    /// way ([`StartMark::Rewake`]).
+    pub(super) rewakes: u64,
+    /// The last one lost, by the ticket it kept and its new start: planned
+    /// again at every wake, it counts once.
+    last: Option<(u64, Instant)>,
+}
+
+#[cfg(feature = "metrics")]
+impl Moves {
+    const NONE: Self = Self {
+        won: 0,
+        lost: 0,
+        rewakes: 0,
+        last: None,
+    };
+
+    fn lose(&mut self, ticket: u64, at: Instant, rewake: bool) {
+        if self.last.replace((ticket, at)) != Some((ticket, at)) {
+            self.lost += 1;
+            self.rewakes += u64::from(rewake);
+        }
+    }
 }
 
 impl StartMarks {
@@ -297,29 +338,33 @@ impl StartMarks {
             ticket: 0,
             given: None,
             #[cfg(feature = "metrics")]
-            moves: (0, 0),
+            moves: Moves::NONE,
         }
     }
 
     /// The ticket's phase: one load.
     #[inline]
     fn phase(&self) -> u64 {
-        let now = self.latch.word.load(Ordering::Acquire);
-        // Read as warm, a ticket lost would go unseen.
-        debug_assert_eq!(
-            now >> phase::BITS,
-            self.ticket,
-            "only the loop changes the ticket"
-        );
-        now & phase::MASK
+        self.own(self.latch.word.load(Ordering::Acquire))
+    }
+
+    /// The phase of `word`, which holds this side's ticket: only the loop
+    /// changes it. Read as warm, a ticket lost would go unseen, so debug
+    /// builds check it, and the models, which run optimized.
+    #[inline]
+    fn own(&self, word: u64) -> u64 {
+        if cfg!(any(debug_assertions, all(test, loom))) {
+            assert_eq!(word >> phase::BITS, self.ticket, "the loop's ticket");
+        }
+        word & phase::MASK
     }
 
     /// Arm `frame`'s pre-warm, its buffer filled first, with a ticket
-    /// nobody holds. The hook is done with the one before.
+    /// nobody holds.
     ///
     /// A plain store: a hook that comes late for an older ticket fails
-    /// against the new word, and one that releases late (its frame gave up
-    /// waiting for it) does too.
+    /// against the new word, and so does one that releases late, its frame
+    /// having built nothing, or given up its wait.
     pub fn arm(&mut self, frame: u64) {
         self.ticket = (self.ticket + 1).max(frame << MOVE_BITS);
         self.given = None;
@@ -346,10 +391,10 @@ impl StartMarks {
     /// whatever the hook did: it finds nothing more to do. Otherwise the
     /// start is marked unless the GPU is `busy` with the previous frame
     /// where the hook would commit. A frame not armed is armed here if a
-    /// pre-warm is `wanted` and a buffer is ready (`fill`), and one whose
-    /// commit was for a start too long before this one is armed again: at
-    /// once where the commit has ended, and after a wake where it has not
-    /// ([`StartMark::Rewake`]).
+    /// pre-warm is `wanted` and a buffer is ready (`fill`). One whose
+    /// commit was for a start too long before this one is armed again while
+    /// one is wanted: at once where the commit has ended, and after a wake
+    /// where it has not ([`StartMark::Rewake`]).
     #[inline]
     pub fn plan(
         &mut self,
@@ -372,7 +417,7 @@ impl StartMarks {
         match self.given {
             // The arming's first start: nobody else holds its ticket.
             None => self.give(at),
-            Some(given) => self.replan(frame, phase, given, at, fill),
+            Some(given) => self.replan(frame, phase, given, at, wanted, fill),
         }
     }
 
@@ -406,6 +451,7 @@ impl StartMarks {
         mut phase: u64,
         given: Instant,
         at: Instant,
+        wanted: impl FnOnce() -> bool,
         fill: impl FnOnce() -> bool,
     ) -> StartMark {
         if phase == phase::ARMED {
@@ -418,31 +464,30 @@ impl StartMarks {
                     self.ticket += 1;
                     #[cfg(feature = "metrics")]
                     {
-                        self.moves.0 += 1;
+                        self.moves.won += 1;
                     }
                     return self.give(at);
                 }
                 // The hook was first: the ticket is the old start's still.
-                Err(now) => {
-                    #[cfg(feature = "metrics")]
-                    {
-                        self.moves.1 += 1;
-                    }
-                    phase = now & phase::MASK;
-                }
+                Err(now) => phase = self.own(now),
             }
         }
-        let kept = at < given + KEEP_WARM;
+        let (kept, wanted) = (at < given + KEEP_WARM, wanted());
+        let rewake = phase == phase::COMMITTING && !kept && wanted;
+        #[cfg(feature = "metrics")]
+        self.moves.lose(self.ticket, at, rewake);
         match phase {
-            phase::COMMITTING if kept => StartMark::Plain,
-            phase::COMMITTING => StartMark::Rewake(given),
+            _ if rewake => StartMark::Rewake(given),
+            phase::COMMITTING => StartMark::Plain,
             phase::WARMED if kept => StartMark::Kept,
-            // Committed or missed for a start that has gone. Its buffer is
-            // filled first. One not ready is the hook's to count.
+            // Committed or missed for a start that has gone.
             _ => {
-                fill();
-                self.arm(frame);
-                self.give(at)
+                self.cool(frame, phase, || wanted, fill);
+                if wanted {
+                    self.give(at)
+                } else {
+                    StartMark::Plain
+                }
             }
         }
     }
@@ -453,7 +498,11 @@ impl StartMarks {
     pub fn told(&self, now: Instant) -> Told {
         match self.phase() {
             phase::ARMED | phase::MISSED => Told::Unwarmed,
-            phase::WARMED if self.given.is_none_or(|given| now >= given + KEEP_WARM) => Told::Gone,
+            phase::COMMITTING | phase::WARMED
+                if self.given.is_none_or(|given| now >= given + KEEP_WARM) =>
+            {
+                Told::Gone
+            }
             _ => Told::Warm,
         }
     }
@@ -486,7 +535,10 @@ impl StartMarks {
         }
     }
 
-    /// [`Self::park`] with the frame's pre-warm spent.
+    /// The frame's pre-warm is spent, committed (`phase` WARMED) or missed
+    /// for a start that did not come: `frame` is armed again if one is
+    /// `wanted`, its buffer filled first (one not ready is the hook's to
+    /// count), and told warm from here if not.
     #[cold]
     fn cool(
         &mut self,
@@ -510,8 +562,7 @@ impl StartMarks {
             .latch
             .word
             .swap(word(self.ticket, phase::STARTED), Ordering::AcqRel);
-        debug_assert_eq!(old >> phase::BITS, self.ticket);
-        match old & phase::MASK {
+        match self.own(old) {
             phase::WARMED => Started::Warmed,
             phase::COMMITTING => Started::Committing,
             phase::ARMED => Started::Unwarmed { counted: false },
@@ -673,14 +724,16 @@ mod tests {
         assert_eq!(marks.told(at), Told::Unwarmed);
         let latch = Arc::clone(marks.latch());
         assert!(latch.claim(ticket));
-        assert_eq!(marks.told(at), Told::Warm, "committing reads warm");
-        assert!(!latch.claim(ticket), "claimed once");
-        latch.release(ticket, true);
-        assert_eq!(
-            marks.told(at + KEEP_WARM - Duration::from_nanos(1)),
-            Told::Warm
-        );
-        assert_eq!(marks.told(at + KEEP_WARM), Told::Gone);
+        for committing in [true, false] {
+            assert_eq!(marks.told(at), Told::Warm);
+            let last = at + KEEP_WARM - Duration::from_nanos(1);
+            assert_eq!(marks.told(last), Told::Warm, "{committing}");
+            assert_eq!(marks.told(at + KEEP_WARM), Told::Gone, "{committing}");
+            if committing {
+                assert!(!latch.claim(ticket), "claimed once");
+                latch.release(ticket, true);
+            }
+        }
         assert_eq!(marks.start(), Started::Warmed);
         assert!(!marks.armed());
         assert!(
@@ -794,6 +847,63 @@ mod tests {
         assert_eq!(marks.told(late), Told::Unwarmed, "left missed");
         assert_eq!(plan(&mut marks, kept), StartMark::Marked(first + 3));
         assert!(latch.claim(first + 3), "armed again");
+    }
+
+    /// With no pre-warm wanted any more, a start that moves past what its
+    /// commit covers is armed plain, nothing filled: no wake is asked for
+    /// while the commit is under way, and once it has ended, or where the
+    /// hook missed, the frame is told warm from there. A start the commit
+    /// covers keeps it.
+    #[test]
+    fn a_start_that_moves_with_no_prewarm_wanted_is_armed_plain() {
+        let no = || -> bool { panic!("asked") };
+        for warm in [true, false] {
+            let (mut marks, at) = new();
+            let latch = Arc::clone(marks.latch());
+            let ticket = marked(&mut marks, 2, at);
+            let gone = at + KEEP_WARM;
+            let off = |marks: &mut StartMarks, at| marks.plan(2, at, || false, no, || false);
+            assert!(latch.claim(ticket));
+            assert_eq!(off(&mut marks, gone), StartMark::Plain, "under way");
+            latch.release(ticket, warm);
+            if warm {
+                let near = gone - Duration::from_nanos(1);
+                assert_eq!(off(&mut marks, near), StartMark::Kept);
+            }
+            assert_eq!(off(&mut marks, gone), StartMark::Plain);
+            assert_eq!(marks.told(gone), Told::Warm);
+            assert_eq!(marks.start(), Started::NotArmed);
+        }
+    }
+
+    /// Each start that moved is counted once, however often it is planned
+    /// again: won, its old ticket's hook came too late, or lost to the
+    /// hook, with a wake asked for or not.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_start_that_moves_is_counted_once() {
+        let (mut marks, at) = new();
+        let latch = Arc::clone(marks.latch());
+        let first = marked(&mut marks, 2, at);
+        let counts = |marks: &StartMarks| (marks.moves.won, marks.moves.lost, marks.moves.rewakes);
+        let near = at + Duration::from_nanos(1);
+        plan(&mut marks, near);
+        assert_eq!(counts(&marks), (1, 0, 0));
+        assert!(latch.claim(first + 1));
+        for _ in 0..3 {
+            plan(&mut marks, near + KEEP_WARM / 2);
+        }
+        assert_eq!(counts(&marks), (1, 1, 0), "covered");
+        for _ in 0..3 {
+            plan(&mut marks, near + KEEP_WARM);
+        }
+        assert_eq!(counts(&marks), (1, 2, 1), "a wake asked for");
+        latch.release(first + 1, true);
+        plan(&mut marks, near + KEEP_WARM);
+        assert_eq!(counts(&marks), (1, 2, 1), "armed after it");
+        assert!(latch.miss(first + 2));
+        plan(&mut marks, near + KEEP_WARM * 2);
+        assert_eq!(counts(&marks), (1, 3, 1), "missed for the start it left");
     }
 
     /// A start that comes with nothing armed arms the frame where a

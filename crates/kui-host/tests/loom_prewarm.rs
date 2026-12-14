@@ -13,12 +13,15 @@
 //! fails the model. The models have no clock: a start is a number of steps,
 //! and a pass of the link comes at the step the model gives it.
 //!
-//! What must hold of every frame: told warm, its pre-warm was committed for
-//! a start less than `KEEP_WARM` before, or its commit was still under way
-//! at the decide and the frame waited for it. A frame whose new start's hook
-//! came in time is told warm ([`warm_at_new`]): told unwarmed it would
-//! repeat. Each model counts what its executions reached, and fails if it
-//! never reached the race it is for.
+//! What must hold of every frame: told warm and started warm, its pre-warm
+//! was committed for a start less than `KEEP_WARM` before, and no commit for
+//! it comes after its submit. A frame whose new start's hook came in time is
+//! told warm ([`warm_at_new`]): told unwarmed it would repeat. Each model
+//! counts what its executions reached, and fails if it never reached the
+//! race it is for.
+//!
+//! Not modelled: a frame that starts mid-commit and builds nothing to
+//! present, which waits for no commit.
 //!
 //! The crate compiles only under `cfg(loom)`. It includes the shipped
 //! source by path, so `cfg(all(test, loom))` holds in it and it takes
@@ -65,9 +68,17 @@ fn at(step: u32) -> Instant {
 /// What the executions of one model reached, counted outside loom.
 #[derive(Debug, Default)]
 struct Seen {
-    /// A claim or a miss refused: its ticket was not the word's, or its
-    /// frame had started.
-    refused: Count,
+    /// A claim or a miss refused for a ticket the loop had left.
+    stale: Count,
+    /// One refused for the loop's ticket: its frame had started or been
+    /// taken back, or a hook had come for it.
+    late: Count,
+    /// A miss that landed.
+    missed: Count,
+    /// A frame taken back before its hook came.
+    disarmed: Count,
+    /// A fill refused: the hook held the buffer.
+    held: Count,
     /// A plan that found its commit under way, and asked for a wake at the
     /// old start.
     rewake: Count,
@@ -77,6 +88,8 @@ struct Seen {
     under_way: Count,
     /// Told that its commit was for a start too long gone.
     gone: Count,
+    /// Started with nothing armed for it.
+    unarmed: Count,
     /// Told unwarmed.
     unwarmed: Count,
     /// Frames that started mid-commit and waited for its end.
@@ -136,10 +149,16 @@ impl Link {
         };
         let Some((ticket, start)) = due else { return };
         let done = if start <= at(now) {
-            self.latch.miss(ticket)
+            let missed = self.latch.miss(ticket);
+            if missed {
+                note(&self.seen.missed);
+            }
+            missed
         } else {
             self.latch.commit(ticket, || {
-                let ready = std::mem::take(&mut *self.buffer.lock().unwrap());
+                // Held until the commit is done, as the shipped hook does.
+                let mut buffer = self.buffer.lock().unwrap();
+                let ready = std::mem::take(&mut *buffer);
                 if ready {
                     self.submit(Work::Prewarm(start));
                 }
@@ -147,8 +166,22 @@ impl Link {
             })
         };
         if !done {
-            note(&self.seen.refused);
+            note(if self.latch.holds(ticket) {
+                &self.seen.late
+            } else {
+                &self.seen.stale
+            });
         }
+    }
+
+    /// The feed's fill: it never waits for the hook.
+    fn fill(&self) -> bool {
+        let Ok(mut buffer) = self.buffer.try_lock() else {
+            note(&self.seen.held);
+            return false;
+        };
+        *buffer = true;
+        true
     }
 
     /// Put `work` on the queue. The work before it.
@@ -169,6 +202,11 @@ struct Window {
     marks: StartMarks,
     link: Arc<Link>,
     frame: u64,
+    /// Whether the pacer wants a pre-warm.
+    wanted: bool,
+    /// Whether a frame may start with nothing armed for it: the pre-warm
+    /// off, or its fill refused.
+    may_go_unarmed: bool,
 }
 
 impl Window {
@@ -188,6 +226,8 @@ impl Window {
             marks: StartMarks::new(latch),
             link,
             frame: 0,
+            wanted: true,
+            may_go_unarmed: false,
         };
         window.end_frame();
         window.plan(OLD);
@@ -197,19 +237,30 @@ impl Window {
     /// The frame's end: the next one is armed, its buffer filled first.
     fn end_frame(&mut self) {
         self.frame += 1;
-        *self.link.buffer.lock().unwrap() = true;
-        self.marks.arm(self.frame);
+        if self.link.fill() {
+            self.marks.arm(self.frame);
+        }
+    }
+
+    /// The pre-warm goes off.
+    fn switch_off(&mut self) {
+        self.wanted = false;
+        if self.marks.disarm() {
+            note(&self.link.seen.disarmed);
+        }
     }
 
     /// The next frame starts at `start`, the GPU `busy` with the last one
     /// there or not.
     fn wait_start(&mut self, start: u32, busy: bool) -> StartMark {
-        let Self { marks, link, frame } = self;
-        let fill = || {
-            *link.buffer.lock().unwrap() = true;
-            true
-        };
-        let plan = marks.plan(*frame, at(start), || true, fill, || busy);
+        let Self {
+            marks,
+            link,
+            frame,
+            wanted,
+            ..
+        } = self;
+        let plan = marks.plan(*frame, at(start), || *wanted, || link.fill(), || busy);
         *link.mark.lock().unwrap() = match plan {
             StartMark::Marked(ticket) => Some((ticket, at(start))),
             StartMark::Plain | StartMark::Kept | StartMark::Rewake(_) => None,
@@ -232,15 +283,14 @@ impl Window {
     /// The loop parks with nothing due.
     fn park(&mut self) {
         self.owed();
-        let Self { marks, link, frame } = self;
-        marks.park(
-            *frame,
-            || true,
-            || {
-                *link.buffer.lock().unwrap() = true;
-                true
-            },
-        );
+        let Self {
+            marks,
+            link,
+            frame,
+            wanted,
+            ..
+        } = self;
+        marks.park(*frame, || *wanted, || link.fill());
     }
 
     /// The frame is decided and started at `now`: what must hold of it.
@@ -267,7 +317,13 @@ impl Window {
                 ended
             }
             Started::Unwarmed { .. } => Some(false),
-            Started::NotArmed => panic!("a frame not armed"),
+            Started::NotArmed => {
+                assert!(self.may_go_unarmed, "a frame not armed");
+                assert_eq!(told, Told::Warm, "nothing armed");
+                note(&seen.unarmed);
+                self.link.submit(Work::Frame);
+                return told;
+            }
         };
         let last = self.link.submit(Work::Frame);
         match told {
@@ -275,16 +331,12 @@ impl Window {
                 let Some(Work::Prewarm(start)) = last else {
                     panic!("told warm with nothing committed");
                 };
-                if ended {
-                    note(&seen.ended);
-                    assert!(
-                        at(now) < start + KEEP_WARM,
-                        "told warm {:?} after the start it was committed for",
-                        at(now) - start
-                    );
-                } else {
-                    note(&seen.under_way);
-                }
+                assert!(
+                    at(now) < start + KEEP_WARM,
+                    "told warm {:?} after the start it was committed for",
+                    at(now) - start
+                );
+                note(if ended { &seen.ended } else { &seen.under_way });
             }
             // Under way at the decide, and it came to nothing.
             Told::Warm => {
@@ -359,7 +411,7 @@ fn a_start_moves_as_its_hook_runs() {
         link.join().unwrap();
     });
     reached!(
-        seen, refused, rewake, ended, under_way, gone, unwarmed, waited
+        seen, stale, late, rewake, ended, under_way, gone, unwarmed, waited
     );
 }
 
@@ -367,7 +419,7 @@ fn a_start_moves_as_its_hook_runs() {
 #[test]
 fn a_moved_start_is_warm() {
     let seen = warm_at_new(&[OLD - LEAD], |window| window.plan(NEW));
-    reached!(seen, refused, rewake, ended);
+    reached!(seen, stale, rewake, ended);
 }
 
 /// The old hook comes at its start, too late: its miss is not the new
@@ -375,7 +427,7 @@ fn a_moved_start_is_warm() {
 #[test]
 fn a_late_hook_misses_only_its_own_start() {
     let seen = warm_at_new(&[OLD], |window| window.plan(NEW));
-    reached!(seen, refused, ended);
+    reached!(seen, stale, missed, ended);
 }
 
 /// A wake from elsewhere plans the new start again while the hook may still
@@ -386,7 +438,7 @@ fn a_second_wake_changes_nothing() {
         window.plan(NEW);
         window.plan(NEW)
     });
-    reached!(seen, refused, rewake, ended);
+    reached!(seen, stale, rewake, ended);
 }
 
 /// The start moves into the last frame's busy span, armed plain there, then
@@ -397,7 +449,7 @@ fn a_start_dropped_for_a_busy_gpu_then_moved_is_warm() {
         assert_eq!(window.wait_start(OLD + 1, true), StartMark::Plain);
         window.plan(NEW)
     });
-    reached!(seen, refused, rewake, ended);
+    reached!(seen, stale, rewake, ended);
 }
 
 /// The window parks with nothing due, then is woken.
@@ -407,7 +459,7 @@ fn a_start_after_an_idle_park_is_warm() {
         window.park();
         window.plan(NEW)
     });
-    reached!(seen, refused, rewake, ended);
+    reached!(seen, stale, rewake, ended);
 }
 
 /// Something owed comes first and the same start is marked again: two marks,
@@ -419,7 +471,7 @@ fn a_start_marked_twice_then_moved_is_warm() {
         window.plan(OLD);
         window.plan(NEW)
     });
-    reached!(seen, refused, rewake, ended);
+    reached!(seen, stale, late, rewake, ended);
 }
 
 /// The start moves twice, two hooks on their way.
@@ -437,7 +489,7 @@ fn a_start_that_moves_twice_is_warm() {
         window.link.pass(LAST - LEAD);
         assert_eq!(window.produce(LAST), Told::Warm, "a repeat");
     });
-    reached!(seen, refused, rewake, ended);
+    reached!(seen, stale, rewake, ended);
 }
 
 /// The pre-warm switched off and on again before the frame starts, the old
@@ -445,12 +497,13 @@ fn a_start_that_moves_twice_is_warm() {
 #[test]
 fn a_frame_switched_off_and_on_is_not_the_old_hooks() {
     let seen = beside(&[OLD - LEAD], false, |window, link| {
-        window.marks.disarm();
+        window.switch_off();
+        window.wanted = true;
         window.plan(NEW);
         window.produce(NEW);
         link.join().unwrap();
     });
-    reached!(seen, refused, unwarmed);
+    reached!(seen, stale, disarmed, unwarmed);
 }
 
 /// The start moves by less than the keep: a commit for the old one covers
@@ -464,7 +517,7 @@ fn a_start_that_moves_less_than_the_keep_is_covered() {
         window.produce(NEAR);
         link.join().unwrap();
     });
-    reached!(seen, refused, ended, under_way, unwarmed, waited);
+    reached!(seen, stale, late, ended, under_way, unwarmed, waited);
 }
 
 /// A frame committed for the old start and armed again for the new one
@@ -481,7 +534,7 @@ fn a_frame_waits_for_its_second_commit() {
         window.produce(NEW);
         link.join().unwrap();
     });
-    reached!(seen, refused, ended, under_way, unwarmed, waited);
+    reached!(seen, late, ended, under_way, unwarmed, waited);
 }
 
 /// A frame starts at its start with its hook on its way, and the next is
@@ -495,7 +548,7 @@ fn the_next_frame_is_not_the_last_ones_hooks() {
         window.produce(NEW);
         link.join().unwrap();
     });
-    reached!(seen, refused, ended, under_way, unwarmed, waited);
+    reached!(seen, stale, late, ended, under_way, unwarmed, waited);
 }
 
 /// A hook that finds no buffer: the frame is told so once that commit has
@@ -510,15 +563,38 @@ fn a_commit_with_no_buffer_ends_cold() {
         window.produce(OLD);
         link.join().unwrap();
     });
-    reached!(seen, refused, unwarmed, waited, cold);
+    reached!(seen, late, unwarmed, waited, cold);
+}
+
+/// The pre-warm goes off as the hook runs, and the start moves: the new one
+/// is neither marked nor waited for, whatever the hook did, and nothing is
+/// committed for it.
+#[test]
+fn a_start_that_moves_with_the_prewarm_off_is_not_marked() {
+    let seen = beside(&[OLD - LEAD, NEW - LEAD], false, |window, link| {
+        window.may_go_unarmed = true;
+        window.switch_off();
+        let plan = window.plan(NEW);
+        assert_eq!(plan, StartMark::Plain);
+        window.produce(NEW);
+        link.join().unwrap();
+        window.link.queue.with(|queue| {
+            // SAFETY: loom checks that no write overlaps this read.
+            let queue = unsafe { &*queue };
+            assert!(!queue.contains(&Work::Prewarm(at(NEW))), "{queue:?}");
+        });
+    });
+    reached!(seen, late, disarmed, gone, unarmed);
 }
 
 /// A frame gives up on its commit and the next is armed: the old hook's
 /// release, whenever it comes, is not the next frame's. The old hook may
-/// take the next frame's buffer, which is then told unwarmed.
+/// take the next frame's buffer, which is then told unwarmed, or hold it at
+/// the frame's end, when the next goes unarmed.
 #[test]
 fn a_release_after_a_wait_that_gave_up_changes_nothing() {
     let seen = beside(&[OLD - LEAD], true, |window, link| {
+        window.may_go_unarmed = true;
         window.produce_waiting(OLD, Duration::ZERO);
         window.end_frame();
         window.plan(NEW);
@@ -526,5 +602,20 @@ fn a_release_after_a_wait_that_gave_up_changes_nothing() {
         window.link.pass(NEW - LEAD);
         window.produce(NEW);
     });
-    reached!(seen, gave_up, ended, unwarmed);
+    reached!(seen, gave_up, held, ended, unwarmed);
+}
+
+/// The same, the next frame's decide, start and wait beside the old hook's
+/// commit and its own.
+#[test]
+fn a_frame_after_a_wait_that_gave_up_reads_its_own_hook() {
+    let seen = beside(&[OLD - LEAD, NEW - LEAD], true, |window, link| {
+        window.may_go_unarmed = true;
+        window.produce_waiting(OLD, Duration::ZERO);
+        window.end_frame();
+        window.plan(NEW);
+        window.produce(NEW);
+        link.join().unwrap();
+    });
+    reached!(seen, gave_up, held, ended, under_way, unwarmed, unarmed);
 }
