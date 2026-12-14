@@ -127,6 +127,13 @@ const LEAD: Duration = Duration::from_nanos(8_333_333);
 const SIZES: [[f32; 2]; 4] = [[24.0, 16.0], [40.0, 64.0], [120.0, 40.0], [200.0, 120.0]];
 /// Owners mounted at most.
 const OWNERS: usize = 6;
+/// A drain: in the last [`DRAIN`] of every [`DRAIN_EVERY`] steps the draws
+/// open no pop-up and close what the lists hold, so the table empties now
+/// and then (opens outnumber closes in the other steps, which keeps it near
+/// full).
+const DRAIN: u64 = 64;
+/// The steps from one drain's end to the next one's.
+const DRAIN_EVERY: u64 = 512;
 /// The window edges a window-anchored pop-up is drawn at.
 const EDGES: [Edge; 9] = [
     Edge::Top,
@@ -878,6 +885,8 @@ pub(super) struct Pops {
     nodes: BTreeMap<Key, Key>,
     /// Nodes holding [`NodeFlags::POPUP_OWNER`].
     flagged: BTreeSet<Key>,
+    /// The owners' ids in the window ([`Reference::frame_after`]).
+    ids: BTreeMap<Key, NodeId>,
     pass: u64,
     stamps: u64,
     /// The viewport the anchor pass last saw.
@@ -1463,13 +1472,15 @@ impl Pops {
     /// The Builds of a round, owners' and due panes', shallowest first, as
     /// the window's Build heap pops them: an owner's pane is deeper than it,
     /// so a pane its Build makes due slots in after it. At one depth, owners
-    /// go first (the draws keep a modal off a shared depth).
-    fn build_round(&mut self, mut owners: BTreeSet<(u16, Key)>) {
+    /// go first (the draws keep a modal off a shared depth), in the order
+    /// of their ids: an owner whose flag outlived its last pop-up keeps it
+    /// if it builds before the one that opens into the empty table.
+    fn build_round(&mut self, mut owners: BTreeSet<(u16, Option<NodeId>, Key)>) {
         loop {
             let pane = self.due.first().map(|&(depth, ..)| depth);
             match (owners.first().copied(), pane) {
                 (None, None) => return,
-                (Some((depth, owner)), pane) if pane.is_none_or(|pane| depth <= pane) => {
+                (Some((depth, _, owner)), pane) if pane.is_none_or(|pane| depth <= pane) => {
                     owners.pop_first();
                     self.build_owner(owner, depth + 1);
                 }
@@ -1674,6 +1685,16 @@ impl Reference {
         }
     }
 
+    /// The model's frame, after `live` stepped: the owners at one depth
+    /// build in the order of their ids there ([`Pops::build_round`]).
+    pub(super) fn frame_after(&mut self, live: &Live) -> BTreeSet<(Key, u8)> {
+        let owners = self.pops.decls.keys();
+        self.pops.ids = owners
+            .filter_map(|&key| Some((key, live.id_of(key)?)))
+            .collect();
+        self.frame()
+    }
+
     /// After a Build round over `runs`: each owner among them names its
     /// list and each pane due builds, shallowest first.
     pub(super) fn pops_build(&mut self, runs: &[Key]) {
@@ -1684,7 +1705,7 @@ impl Reference {
             .iter()
             .copied()
             .filter(|&key| self.pops.owns(key))
-            .map(|key| (self.node(key).depth, key))
+            .map(|key| (self.node(key).depth, self.pops.ids.get(&key).copied(), key))
             .collect();
         self.pops.build_round(owners);
     }
@@ -2100,14 +2121,6 @@ fn clip(edges: &mut [f32; 4], width: f32, height: f32) {
 /// owned state's write.
 pub(super) fn draw(rng: &mut Rng, reference: &Reference, run: &Run) -> Option<Op> {
     let pops = &reference.pops;
-    let owners: Vec<Key> = pops.decls.keys().copied().collect();
-    // A fade beside a full table: an open there evicts it. Each owner is
-    // tried, from a random one, for an open the rules allow.
-    if fading_out(pops) > 0 && pops.list.len() + 3 > MAX_POPUPS && rng.chance(60) {
-        let start = rng.below(owners.len().max(1));
-        return (0..owners.len())
-            .find_map(|i| draw_open_for(rng, reference, owners[(start + i) % owners.len()]));
-    }
     // An owner whose flag outlived its last pop-up builds over an empty
     // table, which sweeps nothing.
     if pops.list.is_empty()
@@ -2118,6 +2131,23 @@ pub(super) fn draw(rng: &mut Rng, reference: &Reference, run: &Run) -> Option<Op
             key: owner,
             frames: 1,
         });
+    }
+    if pops.step % DRAIN_EVERY >= DRAIN_EVERY - DRAIN {
+        let declaring: Vec<Key> = pops
+            .decls
+            .iter()
+            .filter(|(_, decls)| !decls.is_empty())
+            .map(|(&owner, _)| owner)
+            .collect();
+        return draw_close(rng, reference, &declaring);
+    }
+    let owners: Vec<Key> = pops.decls.keys().copied().collect();
+    // A fade beside a full table: an open there evicts it. Each owner is
+    // tried, from a random one, for an open the rules allow.
+    if fading_out(pops) > 0 && pops.list.len() + 3 > MAX_POPUPS && rng.chance(60) {
+        let start = rng.below(owners.len().max(1));
+        return (0..owners.len())
+            .find_map(|i| draw_open_for(rng, reference, owners[(start + i) % owners.len()]));
     }
     match rng.below(10) {
         0 | 1 => draw_owner(rng, reference, run, owners.len()),

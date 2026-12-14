@@ -6311,7 +6311,7 @@ fn check_planted(run: &Run, plant: impl FnOnce(&mut Live)) -> Result<Summary, Fa
                 ),
             ));
         }
-        let ran = reference.frame();
+        let ran = reference.frame_after(&live);
         let quiet = quiet && !reference.charges_changed && !reference.pops.touched();
         check_runner(
             &mut reference,

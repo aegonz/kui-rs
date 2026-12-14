@@ -74,9 +74,10 @@ fn incremental_equals_fresh_with_pop_ups_over_a_long_run() {
 
 /// A pop-ups' run passes with `plant` applied, its pop-up ops came up,
 /// and so did the pop-up cases: each reason a pop-up is owed, each way it
-/// closes, both nestings, an orphan, a stale owner flag, fresh checks
-/// with pop-ups open, and enters, whole and cut short by a close. The
-/// suite's own cases are its runs' to cover.
+/// closes, both nestings, an orphan, a stale owner flag, an owner's Build
+/// with it over an emptied table, fresh checks with pop-ups open, and
+/// enters, whole and cut short by a close. The suite's own cases are its
+/// runs' to cover.
 fn pop_ups_pass_and_cover(run: Run, plant: impl FnOnce(&mut Phases)) {
     let summary =
         incremental::check_with(&run, plant).unwrap_or_else(|failure| panic!("{failure}"));
@@ -103,6 +104,7 @@ fn pop_ups_pass_and_cover(run: Run, plant: impl FnOnce(&mut Phases)) {
         ("a pop-up in a pane", cover.nested[1]),
         ("an orphan", cover.orphans),
         ("a stale owner flag", cover.stale_flags),
+        ("a flagged owner's Build over no pop-up", cover.empty_builds),
         ("a fresh check with pop-ups open", cover.fresh_open),
         ("an owned write", cover.owned_writes),
         ("an open beside an exit", cover.beside_exit),
