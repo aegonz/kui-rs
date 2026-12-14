@@ -2021,30 +2021,35 @@ fn kui_tokio_takes_tonic_only_under_its_feature() {
 
 /// Every ask for `krate`'s `feature`: `(package, how)`, where `how` names
 /// a dependency edge on `krate` that lists it, a feature that enables it
-/// (`krate/feature`, `krate?/feature`, or one of `krate`'s own features
-/// naming it), or one of `krate`'s targets whose required-features name it.
-/// kui-tokio's `readings` (S2), kui-types' `metrics` (F-584), kui-frame's
-/// `metrics` (F-807) and the facade's `tonic` (F-616) are read with it. A renamed dependency's edge is
-/// matched by its package's name, but a feature names it by its alias
-/// (`alias/feature`), which this misses; no member renames a KUI crate.
+/// (`krate/feature`, `krate?/feature`, the same by the name the package
+/// gives a renamed `krate`, or one of `krate`'s own features naming it), or
+/// one of `krate`'s targets whose required-features name it. kui-tokio's
+/// `readings` (S2), kui-types' `metrics` (F-584), kui-frame's `metrics`
+/// (F-807) and the facade's `tonic` (F-616) are read with it.
 fn feature_asks(metadata: &Value, krate: &str, feature: &str) -> Vec<(String, String)> {
-    let (strong, weak) = (format!("{krate}/{feature}"), format!("{krate}?/{feature}"));
     let mut asks = Vec::new();
     for package in metadata["packages"].as_array().expect("packages") {
         let name = package["name"].as_str().expect("name");
+        // What this package's features call `krate`.
+        let mut called = vec![krate];
         for dep in package["dependencies"].as_array().expect("dependencies") {
+            if dep["name"].as_str() != Some(krate) {
+                continue;
+            }
+            called.extend(dep["rename"].as_str());
             let features = dep["features"].as_array().expect("dependency features");
-            if dep["name"].as_str() == Some(krate)
-                && features.iter().any(|f| f.as_str() == Some(feature))
-            {
+            if features.iter().any(|f| f.as_str() == Some(feature)) {
                 let kind = dep["kind"].as_str().unwrap_or("normal");
                 asks.push((name.to_owned(), format!("{kind} dependency")));
             }
         }
         for (own, enables) in package["features"].as_object().expect("features") {
             let asks_for = enables.as_array().expect("feature list").iter().any(|f| {
-                f.as_str()
-                    .is_some_and(|f| f == strong || f == weak || (name == krate && f == feature))
+                let f = f.as_str().expect("a feature's name");
+                (name == krate && f == feature)
+                    || f.split_once('/').is_some_and(|(dep, of_dep)| {
+                        of_dep == feature && called.contains(&dep.trim_end_matches('?'))
+                    })
             });
             if asks_for {
                 asks.push((name.to_owned(), format!("feature {own}")));
@@ -2062,6 +2067,49 @@ fn feature_asks(metadata: &Value, krate: &str, feature: &str) -> Vec<(String, St
         }
     }
     asks
+}
+
+/// Each way a manifest can ask for a feature is read, a renamed
+/// dependency's among them, and another crate's feature of that name is not.
+#[test]
+fn a_feature_is_asked_for_in_every_form_a_manifest_has() {
+    let dep = |name: &str, rename: Option<&str>, kind: Option<&str>, features: &[&str]| {
+        serde_json::json!({
+            "name": name, "rename": rename, "kind": kind, "features": features
+        })
+    };
+    let package = |name: &str, deps: Vec<Value>, features: Value| {
+        serde_json::json!({
+            "name": name, "dependencies": deps, "features": features, "targets": []
+        })
+    };
+    let metadata = serde_json::json!({ "packages": [
+        package("k", vec![], serde_json::json!({ "f": [], "default": ["f"] })),
+        package("edge", vec![dep("k", None, Some("dev"), &["f"])], serde_json::json!({})),
+        package(
+            "slash",
+            vec![dep("k", None, None, &[])],
+            serde_json::json!({ "a": ["k/f"], "b": ["k?/f"], "c": ["k/g", "f", "dep:k"] }),
+        ),
+        package(
+            "renamed",
+            vec![dep("k", Some("r"), None, &[]), dep("other", Some("o"), None, &["f"])],
+            serde_json::json!({ "a": ["r/f"], "b": ["r?/f"], "c": ["o/f"] }),
+        ),
+    ] });
+    let asks: Vec<(String, String)> = feature_asks(&metadata, "k", "f");
+    let asks: Vec<(&str, &str)> = asks.iter().map(|(p, how)| (&**p, &**how)).collect();
+    assert_eq!(
+        asks,
+        [
+            ("k", "feature default"),
+            ("edge", "dev dependency"),
+            ("slash", "feature a"),
+            ("slash", "feature b"),
+            ("renamed", "feature a"),
+            ("renamed", "feature b"),
+        ]
+    );
 }
 
 /// kui-tokio's `readings` is asked for only by its readings test (S2). The
