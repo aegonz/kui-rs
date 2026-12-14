@@ -1145,11 +1145,19 @@ where
             .min();
         match owed {
             Some(owed) if owed < at => self.arm(owed, None),
-            _ => {
-                let start = self.start_mark(at);
-                self.arm(at, start);
-            }
+            _ if self.prewarm.is_some() => self.arm_prewarmed_start(at),
+            // With no pre-warm every start is marked: a link with no hook
+            // only arms it.
+            _ => self.arm(at, Some(self.next_frame_id)),
         }
+    }
+
+    /// [`Self::wait_start`]'s arm with a pre-warm: marked as the frame's
+    /// start when the hook is to wake the GPU for it.
+    #[inline(never)]
+    fn arm_prewarmed_start(&mut self, at: Instant) {
+        let start = self.start_mark(at);
+        self.arm(at, start);
     }
 
     /// The pacer, as of now (tests; the core's note of it lags a frame).
@@ -1170,8 +1178,24 @@ where
     /// ([`KEEP_WARM`]). While the pacer holds the pre-warm off (a trip,
     /// F-856), an armed frame is disarmed and told warm: the pacer planned
     /// it so.
+    ///
+    /// A window with no pre-warm, the default, only tests for one here, as
+    /// in [`Self::wait_start`], [`Self::start_prewarm`] and
+    /// [`Self::cool_prewarm`]. The rest of each is a function of its own,
+    /// not inlined, to keep the loop's step and its waits small: with
+    /// [`Self::cool_prewarm`]'s inlined, [`Self::wait`] was too big to be
+    /// inlined in turn, a cost at every park.
     #[inline]
     fn decide_warmth(&mut self, now_ns: u64) -> (Warmth, bool) {
+        if self.prewarm.is_none() {
+            return (Warmth::Warm, false);
+        }
+        self.decide_prewarmed(now_ns)
+    }
+
+    /// [`Self::decide_warmth`] with a pre-warm.
+    #[inline(never)]
+    fn decide_prewarmed(&mut self, now_ns: u64) -> (Warmth, bool) {
         self.went_cold = false;
         let mut gone = false;
         if self.warmth() == Warmth::Warm {
@@ -1243,10 +1267,11 @@ where
         })
     }
 
-    /// The frame whose start `at` is, to mark on the link (F-841 D1). With
-    /// a pre-warm, only while the frame's is armed, or can be: one not
-    /// armed at its frame's end is armed here when the pacer wants a
-    /// pre-warm at `at` ([`Self::mark_unarmed`]). A start marked anew arms
+    /// The frame whose start `at` is, to mark on the link (F-841 D1), in a
+    /// window with a pre-warm ([`Self::arm_prewarmed_start`]). Marked only
+    /// while the frame's pre-warm is armed, or can be: one not armed at its
+    /// frame's end is armed here when the pacer wants a pre-warm at `at`
+    /// ([`Self::mark_unarmed`]). A start marked anew arms
     /// again a pre-warm committed or missed for an earlier start of the
     /// same frame, unless it was committed for a start this one is later
     /// than by less than [`KEEP_WARM`] (kept, not marked); one under way
@@ -1254,13 +1279,10 @@ where
     /// window's previous frame is predicted still on the GPU [`HOOK_LEAD`]
     /// before `at` (D3): the GPU is awake, and the frame stays armed, to be
     /// told warm at its decide if the GPU is awake then.
-    /// With none, every start is marked: a link with no hook only arms it.
     #[inline]
     fn start_mark(&mut self, at: Instant) -> Option<u64> {
         let frame = self.next_frame_id;
-        let Some(prewarm) = &self.prewarm else {
-            return Some(frame);
-        };
+        let prewarm = self.prewarm.as_ref()?;
         let latch = prewarm.latch();
         if !latch.armed(frame) {
             return self.mark_unarmed(frame, at);
@@ -1383,9 +1405,18 @@ where
     /// for before the frame's first submit. With `metrics`, why an armed
     /// frame went without one is counted, unless the hook counted it, and
     /// so is a frame decided unwarmed whose pre-warm was claimed before it
-    /// started (planned with a longer lead than it needed).
+    /// started (planned with a longer lead than it needed). With no
+    /// pre-warm, nothing.
     #[inline]
     fn start_prewarm(&mut self, warmth: Warmth, busy: bool) {
+        if self.prewarm.is_some() {
+            self.start_prewarmed(warmth, busy);
+        }
+    }
+
+    /// [`Self::start_prewarm`] with a pre-warm.
+    #[inline(never)]
+    fn start_prewarmed(&mut self, warmth: Warmth, busy: bool) {
         let frame = self.next_frame_id;
         if busy {
             self.skip_busy(frame);
@@ -1498,10 +1529,18 @@ where
     }
 
     /// The loop parked with nothing due: a pre-warm committed or missed for
-    /// a start that did not come has gone cold (F-841 D8). One load when
-    /// there is none.
+    /// a start that did not come has gone cold (F-841 D8).
     #[inline]
     fn cool_prewarm(&mut self) {
+        if self.prewarm.is_some() {
+            self.cool_prewarmed();
+        }
+    }
+
+    /// [`Self::cool_prewarm`] with a pre-warm: one load when no start is
+    /// marked and it is neither committed nor missed.
+    #[inline(never)]
+    fn cool_prewarmed(&mut self) {
         if let Some(prewarm) = &self.prewarm
             && (self.marked.is_some() || prewarm.latch().spent(self.next_frame_id))
         {
