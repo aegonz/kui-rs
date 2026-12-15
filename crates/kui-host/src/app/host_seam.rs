@@ -1860,6 +1860,36 @@ mod seam_tests {
         assert_eq!(log_of(&log).len(), 4, "an empty pass runs nothing");
     }
 
+    /// With `metrics`, each main job the pass runs is timed into the
+    /// main-job table (F-760). The table is process-wide, so the job holds
+    /// the main thread 20 ms and the test reads the longest: no other
+    /// test's job takes that long.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_main_job_s_run_is_kept_in_the_job_table() {
+        use crate::app::job_times::main_job_times;
+        #[cfg(target_os = "macos")]
+        crate::ns_string::testing::hold_interest();
+        let executor = ProcessExecutor::with_wake(
+            Arc::new(Wakes::default()) as Arc<dyn ImeWake>,
+            Box::new(|job: HostJob| {
+                std::thread::sleep(Duration::from_millis(20));
+                job.answer(Ok(HostReply::Done));
+            }),
+            Box::new(|job: HostJob| {
+                job.answer(Err(HostError::Unsupported));
+            }),
+        );
+        let cell = window(&executor, &Log::default());
+        let before = main_job_times();
+        cell.hand_off(&mut vec![open("https://a.example")]);
+        executor.drain();
+        let after = main_job_times();
+        assert!(after.jobs > before.jobs, "{after:?}");
+        assert!(after.job_max_us >= 20_000, "{after:?}");
+        assert!(after.job_latest_us >= 1, "{after:?}");
+    }
+
     /// The window stamps each job with its host id.
     #[test]
     fn the_hand_off_stamps_the_window() {

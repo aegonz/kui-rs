@@ -34,81 +34,119 @@ pub struct MainJobTimes {
     pub job_latest_us: u64,
 }
 
-static FIRST_PANEL_US: AtomicU64 = AtomicU64::new(0);
-static LATEST_PANEL_US: AtomicU64 = AtomicU64::new(0);
-static JOBS: AtomicU64 = AtomicU64::new(0);
-static JOBS_TOTAL_US: AtomicU64 = AtomicU64::new(0);
-static JOB_MAX_US: AtomicU64 = AtomicU64::new(0);
-static JOB_LATEST_US: AtomicU64 = AtomicU64::new(0);
+/// The table: one per process ([`TABLE`]); a test makes its own.
+struct Table {
+    first_panel_us: AtomicU64,
+    latest_panel_us: AtomicU64,
+    jobs: AtomicU64,
+    jobs_total_us: AtomicU64,
+    job_max_us: AtomicU64,
+    job_latest_us: AtomicU64,
+}
+
+/// The process's table.
+static TABLE: Table = Table::new();
+
+impl Table {
+    const fn new() -> Self {
+        Self {
+            first_panel_us: AtomicU64::new(0),
+            latest_panel_us: AtomicU64::new(0),
+            jobs: AtomicU64::new(0),
+            jobs_total_us: AtomicU64::new(0),
+            job_max_us: AtomicU64::new(0),
+            job_latest_us: AtomicU64::new(0),
+        }
+    }
+
+    fn read(&self) -> MainJobTimes {
+        MainJobTimes {
+            first_panel_us: self.first_panel_us.load(Ordering::Relaxed),
+            latest_panel_us: self.latest_panel_us.load(Ordering::Relaxed),
+            jobs: self.jobs.load(Ordering::Relaxed),
+            jobs_total_us: self.jobs_total_us.load(Ordering::Relaxed),
+            job_max_us: self.job_max_us.load(Ordering::Relaxed),
+            job_latest_us: self.job_latest_us.load(Ordering::Relaxed),
+        }
+    }
+
+    fn keep_panel(&self, micros: u64) -> bool {
+        let micros = micros.max(1);
+        let first = self
+            .first_panel_us
+            .compare_exchange(0, micros, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok();
+        self.latest_panel_us.store(micros, Ordering::Relaxed);
+        first
+    }
+
+    fn keep_job(&self, micros: u64) {
+        let micros = micros.max(1);
+        self.jobs.fetch_add(1, Ordering::Relaxed);
+        self.jobs_total_us.fetch_add(micros, Ordering::Relaxed);
+        self.job_max_us.fetch_max(micros, Ordering::Relaxed);
+        self.job_latest_us.store(micros, Ordering::Relaxed);
+    }
+}
 
 /// The main thread's job times so far ([`MainJobTimes`]): relaxed loads,
 /// from any thread.
 #[must_use]
 pub fn main_job_times() -> MainJobTimes {
-    MainJobTimes {
-        first_panel_us: FIRST_PANEL_US.load(Ordering::Relaxed),
-        latest_panel_us: LATEST_PANEL_US.load(Ordering::Relaxed),
-        jobs: JOBS.load(Ordering::Relaxed),
-        jobs_total_us: JOBS_TOTAL_US.load(Ordering::Relaxed),
-        job_max_us: JOB_MAX_US.load(Ordering::Relaxed),
-        job_latest_us: JOB_LATEST_US.load(Ordering::Relaxed),
-    }
+    TABLE.read()
 }
 
 /// Keep a panel's make-and-show time, the process's first apart. Returns
 /// whether it was the first.
 pub(crate) fn keep_panel(micros: u64) -> bool {
-    let micros = micros.max(1);
-    let first = FIRST_PANEL_US
-        .compare_exchange(0, micros, Ordering::Relaxed, Ordering::Relaxed)
-        .is_ok();
-    LATEST_PANEL_US.store(micros, Ordering::Relaxed);
-    first
+    TABLE.keep_panel(micros)
 }
 
 /// Keep a main job's run time.
 pub(crate) fn keep_job(micros: u64) {
-    let micros = micros.max(1);
-    JOBS.fetch_add(1, Ordering::Relaxed);
-    JOBS_TOTAL_US.fetch_add(micros, Ordering::Relaxed);
-    JOB_MAX_US.fetch_max(micros, Ordering::Relaxed);
-    JOB_LATEST_US.store(micros, Ordering::Relaxed);
+    TABLE.keep_job(micros);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A job adds to the count and the total, raises the longest only when
-    /// it is longer, and a 0 is kept as 1. The counts are process-wide and
-    /// other tests may run jobs meanwhile, so only lower bounds are read.
+    /// A job adds one to the count and its time to the total, is the
+    /// latest, and raises the longest only when it is longer; a 0 is kept
+    /// as 1, so 0 stays "none yet".
     #[test]
     fn a_job_adds_to_the_counts_and_the_longest_only_grows() {
-        let before = main_job_times();
-        keep_job(0);
-        let after = main_job_times();
-        assert!(after.jobs > before.jobs);
-        assert!(
-            after.jobs_total_us > before.jobs_total_us,
-            "a 0 counts as 1"
+        let table = Table::new();
+        assert_eq!(table.read(), MainJobTimes::default());
+        table.keep_job(0);
+        table.keep_job(40);
+        table.keep_job(3);
+        assert_eq!(
+            table.read(),
+            MainJobTimes {
+                jobs: 3,
+                jobs_total_us: 44,
+                job_max_us: 40,
+                job_latest_us: 3,
+                ..MainJobTimes::default()
+            }
         );
-        let longest = 1 << 40;
-        keep_job(longest);
-        keep_job(3);
-        let after = main_job_times();
-        assert!(after.job_max_us >= longest, "the longest stays");
-        assert!(after.jobs_total_us >= before.jobs_total_us + longest + 4);
     }
 
     /// The first panel's time is kept once; the latest follows each panel.
     #[test]
     fn the_first_panel_is_kept_once() {
-        keep_panel(0);
-        let first = main_job_times().first_panel_us;
-        assert_ne!(first, 0, "a 0 is kept as 1");
-        assert!(!keep_panel(7), "only one first");
-        let times = main_job_times();
-        assert_eq!(times.first_panel_us, first, "the first stays");
-        assert_ne!(times.latest_panel_us, 0);
+        let table = Table::new();
+        assert!(table.keep_panel(0), "the first");
+        assert!(!table.keep_panel(7), "only one first");
+        assert!(!table.keep_panel(5));
+        assert_eq!(
+            table.read(),
+            MainJobTimes {
+                first_panel_us: 1,
+                latest_panel_us: 5,
+                ..MainJobTimes::default()
+            }
+        );
     }
 }
