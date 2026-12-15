@@ -51,6 +51,17 @@ impl<T> Local<T> {
         &self.value
     }
 
+    /// Whether the local's last edit still waits among the window's marks:
+    /// it was edited since the window last propagated them (each frame's
+    /// propagate, a lane boundary's, or a covered window's ingest). An inbox
+    /// apply reads it to tell a write made for the frame it joins from an
+    /// older one; a `set` to an equal value marks nothing, so a local kept
+    /// for the purpose is bumped with [`Self::edit`]. One pass over the
+    /// waiting marks; it keeps nothing.
+    pub fn marked(&self, marks: &Marks) -> bool {
+        marks.holds(self.src)
+    }
+
     /// Edits so far, wrapping, read untracked outside the phases.
     pub const fn revision(&self, _lease: &Lease<'_>) -> u32 {
         self.revision
@@ -142,5 +153,23 @@ mod tests {
         assert_eq!(pushed, 2);
         assert_eq!(rows.revision, before_rev + 1);
         assert_eq!(marks2.srcs(), [7]);
+    }
+
+    /// `marked`: an edit waits until the marks are propagated (cleared); an
+    /// equal `set` marks nothing; another local's mark is not this one's.
+    #[test]
+    fn marked_while_the_edit_waits() {
+        let mut marks = Marks::new();
+        let mut at = Local::tracked(0_u32, 5);
+        let mut other = Local::tracked(0_u32, 6);
+        assert!(!at.marked(&marks));
+        other.edit(&mut marks, |n| *n += 1);
+        assert!(!at.marked(&marks), "another local's mark");
+        at.edit(&mut marks, |n| *n += 1);
+        assert!(at.marked(&marks));
+        marks.clear();
+        assert!(!at.marked(&marks), "propagated");
+        assert!(!at.set(&mut marks, 1));
+        assert!(!at.marked(&marks), "an equal set marks nothing");
     }
 }
