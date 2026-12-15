@@ -21,7 +21,7 @@ pub enum PixelClass {
 /// since the GPU's sRGB encode may round either way. Otherwise alpha's is
 /// the byte difference and a colour channel's is the difference of the two
 /// decoded linear values times 255, rounded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OracleTolerance {
     /// The largest difference an interior pixel may have.
     pub interior: u8,
@@ -29,6 +29,11 @@ pub struct OracleTolerance {
     pub edge: u8,
     /// How many edge pixels may exceed `edge`.
     pub edge_outliers: u32,
+    /// The largest mean difference of the edge pixels, in linear levels
+    /// ([`OracleReport::mean_edge`]). The worst pixel alone passes an
+    /// error that spreads over many edge pixels without growing; this
+    /// fails it. `f32::INFINITY`: no bound, as in every constant here.
+    pub edge_mean: f32,
 }
 
 impl OracleTolerance {
@@ -37,6 +42,7 @@ impl OracleTolerance {
         interior: 0,
         edge: 0,
         edge_outliers: 0,
+        edge_mean: f32::INFINITY,
     };
     /// Lines whose ends lie on pixel edges: the renderer's box-filter
     /// coverage against tiny-skia's, which samples four rows a pixel, so
@@ -50,6 +56,7 @@ impl OracleTolerance {
         interior: 0,
         edge: 40,
         edge_outliers: 0,
+        edge_mean: f32::INFINITY,
     };
     /// Lines at any angle with ends anywhere: the box filter taken apart
     /// along and across the line, against tiny-skia's sampled area.
@@ -62,6 +69,7 @@ impl OracleTolerance {
         interior: 0,
         edge: 64,
         edge_outliers: 0,
+        edge_mean: f32::INFINITY,
     };
     /// Rounded rects: the renderer's box filter at the analytic distance
     /// against tiny-skia's sampled coverage.
@@ -75,12 +83,14 @@ impl OracleTolerance {
         interior: 0,
         edge: 63,
         edge_outliers: 0,
+        edge_mean: f32::INFINITY,
     };
     /// Composites of flat content: translucent layers in painter's order.
     pub const COMPOSITE: Self = Self {
         interior: 0,
         edge: 0,
         edge_outliers: 0,
+        edge_mean: f32::INFINITY,
     };
     /// Shadows: the renderer's analytic blur (an erf across, six bands of
     /// exact Gaussian mass down, the pixel's filter as a Gaussian of its
@@ -95,6 +105,7 @@ impl OracleTolerance {
         interior: 0,
         edge: 10,
         edge_outliers: 0,
+        edge_mean: f32::INFINITY,
     };
 }
 
@@ -131,9 +142,15 @@ pub struct OracleReport {
     pub edge_pixels: u32,
     /// See `edge_pixels`.
     pub edge_histogram: [u32; 32],
+    /// The sum of the edge pixels' differences, for their mean
+    /// ([`Self::mean_edge`]).
+    pub edge_sum: u64,
+    /// A frame's edge pixels differed by more than `edge_mean` on average.
+    pub mean_failed: bool,
     /// The first pixel over its tolerance.
     pub first_failure: Option<OracleFailure>,
-    /// No interior failure, and at most `edge_outliers` edge failures.
+    /// No interior failure, at most `edge_outliers` edge failures, and
+    /// the edge pixels' mean difference at most `edge_mean`.
     pub passed: bool,
 }
 
@@ -148,10 +165,23 @@ impl OracleReport {
         for (mine, theirs) in self.edge_histogram.iter_mut().zip(other.edge_histogram) {
             *mine += theirs;
         }
+        self.edge_sum += other.edge_sum;
+        self.mean_failed |= other.mean_failed;
         if self.first_failure.is_none() {
             self.first_failure = other.first_failure;
         }
         self.passed &= other.passed;
+    }
+
+    /// The edge pixels' mean difference, in linear levels: 0 with no edge
+    /// pixel. Merged reports give the whole suite's mean, while each
+    /// frame's own decided its `mean_failed`.
+    pub fn mean_edge(&self) -> f64 {
+        if self.edge_pixels == 0 {
+            0.0
+        } else {
+            self.edge_sum as f64 / f64::from(self.edge_pixels)
+        }
     }
 
     /// The edge distribution, as `levels:count` pairs of its non-empty
@@ -175,14 +205,18 @@ impl fmt::Display for OracleReport {
         write!(
             f,
             "{} interior and {} edge pixels over tolerance (worst {} and {} levels; \
-             {} edge pixels: {})",
+             {} edge pixels, mean {:.2} levels: {})",
             self.interior_failures,
             self.edge_failures,
             self.worst_interior,
             self.worst_edge,
             self.edge_pixels,
+            self.mean_edge(),
             self.histogram(),
         )?;
+        if self.mean_failed {
+            write!(f, "; the edge pixels' mean is over its bound")?;
+        }
         if let Some(failure) = self.first_failure {
             write!(
                 f,
@@ -265,6 +299,7 @@ pub(crate) fn compare(
             PixelClass::Edge => {
                 report.worst_edge = report.worst_edge.max(difference);
                 report.edge_pixels += 1;
+                report.edge_sum += u64::from(difference);
                 report.edge_histogram[usize::from(difference / 8)] += 1;
                 tolerance.edge
             }
@@ -286,8 +321,10 @@ pub(crate) fn compare(
             actual: got.0,
         });
     }
-    report.passed =
-        report.interior_failures == 0 && report.edge_failures <= tolerance.edge_outliers;
+    report.mean_failed = report.mean_edge() > f64::from(tolerance.edge_mean);
+    report.passed = report.interior_failures == 0
+        && report.edge_failures <= tolerance.edge_outliers
+        && !report.mean_failed;
     report
 }
 
@@ -355,9 +392,103 @@ mod tests {
             interior: 0,
             edge: 255,
             edge_outliers: 100,
+            edge_mean: f32::INFINITY,
         };
         let report = compare(&expected, &classes, &actual, tolerance);
         assert_eq!(report.interior_failures, 1);
         assert!(!report.passed);
+    }
+
+    /// An 8 × 8 frame, its left half opaque white and its right half
+    /// clear: columns 3 and 4 are its 16 edge pixels.
+    fn half_white() -> RgbaImage {
+        RgbaImage::from_fn(
+            8,
+            8,
+            |x, _| {
+                if x < 4 { Rgba([255; 4]) } else { Rgba([0; 4]) }
+            },
+        )
+    }
+
+    #[test]
+    fn the_mean_gate_fails_an_error_that_spreads_without_growing() {
+        let expected = half_white();
+        let classes = classify(&expected);
+        let edges = classes.iter().filter(|c| **c == PixelClass::Edge).count();
+        assert_eq!(edges, 16);
+        let gated = OracleTolerance {
+            edge: 40,
+            edge_mean: 5.0,
+            ..OracleTolerance::EXACT
+        };
+        // Every edge pixel 30 levels off: under the worst bound, over the
+        // mean one.
+        let mut spread = expected.clone();
+        for y in 0..8 {
+            spread.put_pixel(3, y, Rgba([255, 255, 255, 225]));
+            spread.put_pixel(4, y, Rgba([0, 0, 0, 30]));
+        }
+        let report = compare(&expected, &classes, &spread, gated);
+        assert_eq!((report.edge_failures, report.worst_edge), (0, 30));
+        assert_eq!(report.edge_sum, 16 * 30);
+        assert!((report.mean_edge() - 30.0).abs() < 1e-9);
+        assert!(report.mean_failed && !report.passed, "{report}");
+        assert!(
+            report.to_string().contains("mean is over its bound"),
+            "{report}"
+        );
+        // The same frame with no mean bound passes on its worst pixel.
+        let worst_only = OracleTolerance {
+            edge_mean: f32::INFINITY,
+            ..gated
+        };
+        assert!(compare(&expected, &classes, &spread, worst_only).passed);
+        // One pixel 30 levels off is a mean of 30 / 16 = 1.875: it passes.
+        let mut one = expected.clone();
+        one.put_pixel(4, 2, Rgba([0, 0, 0, 30]));
+        let report = compare(&expected, &classes, &one, gated);
+        assert!((report.mean_edge() - 1.875).abs() < 1e-9);
+        assert!(report.passed && !report.mean_failed, "{report}");
+        // Interior pixels never enter the mean.
+        let mut inside = expected.clone();
+        inside.put_pixel(0, 4, Rgba([0, 0, 0, 255]));
+        let lenient_inside = OracleTolerance {
+            interior: 255,
+            ..gated
+        };
+        let report = compare(&expected, &classes, &inside, lenient_inside);
+        assert_eq!((report.worst_interior, report.edge_sum), (255, 0));
+        assert!(report.passed, "{report}");
+    }
+
+    #[test]
+    fn merged_reports_add_their_sums_and_keep_a_frames_mean_failure() {
+        let expected = half_white();
+        let classes = classify(&expected);
+        let gated = OracleTolerance {
+            edge: 40,
+            edge_mean: 5.0,
+            ..OracleTolerance::EXACT
+        };
+        let mut spread = expected.clone();
+        for y in 0..8 {
+            spread.put_pixel(4, y, Rgba([0, 0, 0, 20]));
+        }
+        let failing = compare(&expected, &classes, &spread, gated);
+        let clean = compare(&expected, &classes, &expected, gated);
+        assert!(!failing.passed && clean.passed);
+        let mut all = OracleReport {
+            passed: true,
+            ..OracleReport::default()
+        };
+        all.merge(&failing);
+        all.merge(&clean);
+        assert_eq!((all.edge_pixels, all.edge_sum), (32, 8 * 20));
+        // The suite's mean, 5 levels, is within the bound; the frame that
+        // failed it still fails the suite.
+        assert!((all.mean_edge() - 5.0).abs() < 1e-9);
+        assert!(all.mean_failed && !all.passed);
+        assert_eq!(OracleReport::default().mean_edge(), 0.0);
     }
 }

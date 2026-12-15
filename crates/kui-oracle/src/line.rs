@@ -33,9 +33,9 @@
 //! taken before the squash.
 
 use kui_records::{DashEntry, LineCap, LineRec, RowResolved, flags};
-use resvg::tiny_skia::{self, FillRule, Mask, PathBuilder, Stroke, StrokeDash, Transform};
+use resvg::tiny_skia::{self, PathBuilder, Stroke, StrokeDash, Transform};
 
-use crate::canvas::{Coverage, PixelRect};
+use crate::canvas::{Coverage, PixelRect, Sampling, fill_path};
 
 /// Two device coordinates closer than this are the same, for deciding
 /// whether a snapped line is horizontal or vertical.
@@ -188,35 +188,25 @@ pub(crate) fn shape(
 
 impl LineShape {
     /// tiny-skia's anti-aliased coverage of the stroked line within
-    /// `frame`.
-    pub(crate) fn coverage(&self, frame: PixelRect) -> Coverage {
-        let Some(path) = self.outline().and_then(|p| p.transform(self.to_device)) else {
+    /// `frame`, sampled as `sampling` says.
+    pub(crate) fn coverage(&self, frame: PixelRect, sampling: Sampling) -> Coverage {
+        let Some(path) = self
+            .outline(sampling.factor() as f32)
+            .and_then(|p| p.transform(self.to_device))
+        else {
             return Coverage::empty();
         };
         let bounds = path.bounds();
         let edges = [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()];
-        let area = PixelRect::touched_by(edges).outset(1).intersect(frame);
-        if area.is_empty() {
-            return Coverage::empty();
-        }
-        let Some(mut mask) = Mask::new(area.width() as u32, area.height() as u32) else {
-            return Coverage::empty();
-        };
-        let shift = Transform::from_translate(-area.left as f32, -area.top as f32);
-        mask.fill_path(&path, FillRule::Winding, true, shift);
-        let mut coverage = Coverage::zeroed(area);
-        for (index, value) in mask.data().iter().enumerate() {
-            let x = area.left + index as i32 % area.width();
-            let y = area.top + index as i32 / area.width();
-            coverage.set(x, y, f32::from(*value) / 255.0);
-        }
-        coverage
+        let area = PixelRect::touched_by(edges).outset(1);
+        fill_path(&path, Transform::identity(), area, frame, true, sampling)
     }
 
     /// The filled outline in the frame: the dashes stroked with the cap,
     /// or the cap's shape alone (on the frame's axes) for a line whose
-    /// ends meet.
-    fn outline(&self) -> Option<tiny_skia::Path> {
+    /// ends meet. Its curves are flattened for the device's scale times
+    /// `finer`, the times larger it is drawn ([`Sampling::factor`]).
+    fn outline(&self, finer: f32) -> Option<tiny_skia::Path> {
         let half = self.width * 0.5;
         if self.a == self.b {
             let [x, y] = self.a;
@@ -247,7 +237,7 @@ impl LineShape {
         };
         // The stroke's curves are flattened for the device's scale.
         let scale = self.to_device.get_scale();
-        path.stroke(&stroke, scale.0.max(scale.1).max(1.0))
+        path.stroke(&stroke, scale.0.max(scale.1).max(1.0) * finer)
     }
 }
 
@@ -273,7 +263,7 @@ mod tests {
         let frame = PixelRect::frame(40, 40);
         let flat =
             shape(&line([0.0, 5.0], [10.0, 5.0], 1.5), &stretch, &TABLE, 1.0).expect("drawn");
-        let flat = flat.coverage(frame);
+        let flat = flat.coverage(frame, Sampling::Native);
         // Rows 8.5..11.5 across, columns 0..30 along.
         assert_eq!(
             (flat.at(15, 9), flat.at(15, 10), flat.at(29, 10)),
@@ -286,7 +276,7 @@ mod tests {
         let square = line([0.0, 5.0], [10.0, 5.0], 1.5).with_cap(LineCap::Square);
         let square = shape(&square, &stretch, &TABLE, 1.0)
             .expect("drawn")
-            .coverage(frame);
+            .coverage(frame, Sampling::Native);
         // The cap is half the local width, stretched along: 2.25 px.
         assert_eq!((square.at(31, 10), square.at(33, 10)), (1.0, 0.0));
         let fixed = line([0.0, 5.0], [10.0, 5.0], 1.5).with_common_flags(flags::PIXEL_FIXED);
@@ -363,7 +353,7 @@ mod tests {
         let dashed = line([0.0, 5.0], [24.0, 5.0], 2.0).with_dash(1);
         let dashed = shape(&dashed, &identity, &TABLE, 1.0).expect("drawn");
         assert_eq!(dashed.dashes, vec![8.0, 4.0]);
-        let coverage = dashed.coverage(PixelRect::frame(30, 10));
+        let coverage = dashed.coverage(PixelRect::frame(30, 10), Sampling::Native);
         // On 0-8, off 8-12, on 12-20, off 20-24.
         assert_eq!(coverage.at(4, 4), 1.0);
         assert_eq!(coverage.at(9, 4), 0.0);
@@ -372,7 +362,12 @@ mod tests {
         let mut squared = dashed.clone();
         squared.cap = LineCap::Square;
         // A square cap grows each dash by half the width, one pixel.
-        assert_eq!(squared.coverage(PixelRect::frame(30, 10)).at(8, 4), 1.0);
+        assert_eq!(
+            squared
+                .coverage(PixelRect::frame(30, 10), Sampling::Native)
+                .at(8, 4),
+            1.0
+        );
     }
 
     #[test]
@@ -387,18 +382,18 @@ mod tests {
         };
         let frame = PixelRect::frame(10, 10);
         assert_eq!(
-            dot.coverage(frame).at(5, 5),
+            dot.coverage(frame, Sampling::Native).at(5, 5),
             0.0,
             "a butt dot draws nothing"
         );
         dot.cap = LineCap::Square;
-        let square = dot.coverage(frame);
+        let square = dot.coverage(frame, Sampling::Native);
         assert_eq!(
             (square.at(3, 3), square.at(6, 6), square.at(7, 7)),
             (1.0, 1.0, 0.0)
         );
         dot.cap = LineCap::Round;
-        let disc = dot.coverage(frame);
+        let disc = dot.coverage(frame, Sampling::Native);
         assert_eq!(disc.at(4, 4), 1.0);
         assert!(disc.at(3, 3) < 0.5, "the disc's corner pixel is mostly out");
     }
