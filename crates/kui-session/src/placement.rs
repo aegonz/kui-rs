@@ -517,10 +517,7 @@ fn fits(frame: Rect, area: Size) -> bool {
 /// `frame`, sized into `min` and `max` (`min` first), then moved only as
 /// far as keeps its title bar reachable on `area`.
 fn constrain(frame: Rect, area: Rect, min: Size, max: Size) -> Rect {
-    let (w, h) = (
-        frame.w.min(max.w).max(min.w),
-        frame.h.min(max.h).max(min.h),
-    );
+    let (w, h) = (frame.w.min(max.w).max(min.w), frame.h.min(max.h).max(min.h));
     let left = area.x + REACH - w;
     let x = frame.x.clamp(left, (area.x + area.w - REACH).max(left));
     let y = frame
