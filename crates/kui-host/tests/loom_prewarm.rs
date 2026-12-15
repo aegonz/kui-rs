@@ -68,7 +68,9 @@ fn at(step: u32) -> Instant {
 /// What the executions of one model reached, counted outside loom.
 #[derive(Debug, Default)]
 struct Seen {
-    /// A claim or a miss refused for a ticket the loop had left.
+    /// A claim or a miss refused for a ticket the loop had left. Read after
+    /// the refusal: a late refusal the loop re-arms past before the read
+    /// counts here too, so reaching it says less than it seems.
     stale: Count,
     /// One refused for the loop's ticket: its frame had started or been
     /// taken back, or a hook had come for it.
@@ -567,8 +569,9 @@ fn a_commit_with_no_buffer_ends_cold() {
 }
 
 /// The pre-warm goes off as the hook runs, and the start moves: the new one
-/// is neither marked nor waited for, whatever the hook did, and nothing is
-/// committed for it.
+/// is neither marked nor woken for, whatever the hook did, and nothing is
+/// committed for it. (A frame the hook claimed before the switch starts
+/// mid-commit and waits for it.)
 #[test]
 fn a_start_that_moves_with_the_prewarm_off_is_not_marked() {
     let seen = beside(&[OLD - LEAD, NEW - LEAD], false, |window, link| {
