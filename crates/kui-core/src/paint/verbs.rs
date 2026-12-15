@@ -103,12 +103,13 @@ impl Stroke {
     }
 }
 
-/// A line's dash pattern ([`Stroke::dash`]). Its lengths are in widths of
-/// the line, so a pattern keeps its look at any width; it starts at the
-/// line's first end with a dash, and each dash takes the line's cap (a
-/// square cap grows a dash by half the width at each end).
+/// A line's dash pattern ([`Stroke::dash`]): one of the built-in ones,
+/// which every window's dash table holds.
 ///
-/// The built-in patterns, which every window's dash table holds.
+/// Its lengths are in widths of the line, so a pattern keeps its look at
+/// any width; it starts at the line's first end with a dash, and each dash
+/// takes the line's cap (a square cap grows a dash by half the width at
+/// each end).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Dash {
     /// The window's dash table id (`DashEntry::BUILT_IN`'s index).
