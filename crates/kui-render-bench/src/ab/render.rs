@@ -56,7 +56,7 @@ use super::measure::{Mark, Tally};
 use super::{Tool, cells, data, host, plant, table, widgets};
 use crate::acceptance::{Drawn, SceneRun};
 use crate::scenes::MakeGrid;
-use crate::scenes::composite::{BandTick, BurstTick, CompositeOnly};
+use crate::scenes::composite::{BandFigure, BandTick, BurstTick, CompositeOnly};
 use crate::scenes::empty::EmptyScene;
 use crate::scenes::glyphs::{EmojiLabels, GlyphLabels, GlyphStyle, MixedLabels};
 use crate::scenes::keys::{KeyScene, KeyStep};
@@ -293,6 +293,9 @@ const BAND_TICK: &str = "render/band_tick";
 /// Back-to-back overlay-band tick without waiting between frames (exercises the
 /// staged upload path under in-flight composite submissions, `R4-4a N6`).
 const BAND_TICK_BUSY: &str = "render/band_tick_busy";
+/// [`BAND_TICK`] with a spinner's eight lines in the quad's place
+/// ([`BandFigure::Spokes`]): what a turning spinner costs the renderer.
+const SPINNER_TICK: &str = "render/spinner_tick";
 /// 64 live overlay-band emitters ticking ([`BurstTick`], R4-4ab M9).
 const FX_BURST_64: &str = "fx/burst_64";
 
@@ -352,7 +355,13 @@ fn names() -> Vec<String> {
         .chain(data::NAMES)
         .copied()
         .chain(RUNS.iter().map(|(name, _, _, _)| *name))
-        .chain([COMPOSITE_ONLY, BAND_TICK, BAND_TICK_BUSY, FX_BURST_64])
+        .chain([
+            COMPOSITE_ONLY,
+            BAND_TICK,
+            BAND_TICK_BUSY,
+            SPINNER_TICK,
+            FX_BURST_64,
+        ])
         .map(str::to_owned)
         .collect()
 }
@@ -397,10 +406,14 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
     let composite = std::iter::once(COMPOSITE_ONLY)
         .filter(|name| selects(selectors, name))
         .map(run_composite);
-    let band_tick = [BAND_TICK, BAND_TICK_BUSY]
-        .into_iter()
-        .filter(|name| selects(selectors, name))
-        .map(|name| run_band_tick(name, name == BAND_TICK));
+    let band_tick = [
+        (BAND_TICK, BandFigure::Quad, true),
+        (BAND_TICK_BUSY, BandFigure::Quad, false),
+        (SPINNER_TICK, BandFigure::Spokes, true),
+    ]
+    .into_iter()
+    .filter(|(name, _, _)| selects(selectors, name))
+    .map(|(name, figure, wait_between)| run_band_tick(name, figure, wait_between));
     let fx = std::iter::once(FX_BURST_64)
         .filter(|name| selects(selectors, name))
         .map(run_burst_tick);
@@ -577,13 +590,13 @@ fn run_composite(name: &str) -> WorkloadRun {
     tally.into_run(name.to_owned(), TOOL.is_advisory(name))
 }
 
-/// Run [`BAND_TICK`] (with per-frame wait, in-place route) or
-/// [`BAND_TICK_BUSY`] (back-to-back without waiting, staged route under
-/// in-flight band composites).
-fn run_band_tick(name: &str, wait_between: bool) -> WorkloadRun {
+/// Run [`BAND_TICK`] or [`SPINNER_TICK`] (with per-frame wait, in-place
+/// route), or [`BAND_TICK_BUSY`] (back-to-back without waiting, staged route
+/// under in-flight band composites).
+fn run_band_tick(name: &str, figure: BandFigure, wait_between: bool) -> WorkloadRun {
     let shared = DeviceShared::new(&DeviceOptions::from_env())
         .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
-    let mut run = BandTick::new(&shared);
+    let mut run = BandTick::new(&shared, figure);
     let mut warmup = plant::Warmup::default();
     for _ in 0..WARMUP {
         if wait_between {
@@ -765,6 +778,7 @@ mod tests {
         "widgets/declared_part_paint_1k_styled",
         "widgets/declared_part_paint_1k_lent",
         "widgets/room_paint_switch",
+        "widgets/spinner_tick",
         "list/scroll_in_window_1k",
         "list/scroll_in_window_100k",
         "list/scroll_in_window_10m",
@@ -825,6 +839,7 @@ mod tests {
         "render/composite_only",
         "render/band_tick",
         "render/band_tick_busy",
+        "render/spinner_tick",
         "fx/burst_64",
     ];
 
