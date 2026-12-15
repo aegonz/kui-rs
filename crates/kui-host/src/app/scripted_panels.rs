@@ -9,7 +9,7 @@
 //! differences that remain, and what narrows each:
 //! - **A type the system cannot make**: a compound extension (`tar.gz`) or
 //!   an identifier neither the system nor the app's Info.plist declares
-//!   (`com.refapp.layout` from a bare binary). The system host answers
+//!   (`com.example.layout` from a bare binary). The system host answers
 //!   `Invalid` and shows nothing; the fake answers the script, unless the
 //!   test names the type with [`ScriptedPanels::refuse_type`]. An app's
 //!   own format is best given as its one-part extension.
@@ -218,23 +218,23 @@ mod tests {
     fn a_refused_type_answers_invalid_and_uses_no_pick() {
         let panels = ScriptedPanels::new();
         let log = Log::default();
-        panels.pick(["/tmp/a.refapp"]);
-        panels.refuse_type("com.refapp.layout");
+        panels.pick(["/tmp/a.layout"]);
+        panels.refuse_type("com.example.layout");
         panels.refuse_type(".tar.gz");
         panels.answer(job(
             &log,
-            OpenPanel::files().of_types(["csv", "com.refapp.layout"]),
+            OpenPanel::files().of_types(["csv", "com.example.layout"]),
         ));
         panels.answer(job(&log, SavePanel::new().of_types([" TAR.gz"])));
         assert_eq!(panels.left(), 1, "no pick used");
-        panels.answer(job(&log, SavePanel::new().of_types(["refapp", "gz"])));
+        panels.answer(job(&log, SavePanel::new().of_types(["layout", "gz"])));
         let invalid = HostError::Invalid("a type names no file type");
         assert_eq!(
             *log.lock().unwrap(),
             [
                 Err(invalid),
                 Err(invalid),
-                Ok(HostReply::Path(Some(PathBuf::from("/tmp/a.refapp")))),
+                Ok(HostReply::Path(Some(PathBuf::from("/tmp/a.layout")))),
             ]
         );
     }
