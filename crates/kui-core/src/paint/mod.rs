@@ -58,12 +58,12 @@ use kui_records::{
 
 use crate::node::{LabelChange, NodeFlags, NodeId, NodeTable, RecordReserve, Unmounted};
 use crate::time::{NO_WAKE, PaintTime};
-pub use kui_records::{GradientAngle, QuadRadii, ShadowShape};
+pub use kui_records::{GradientAngle, LineCap, QuadRadii, ShadowShape};
 pub use kui_types::CornerRadii;
 use slots::LocalSlots;
 pub use slots::SlotStats;
 use store::{Block, Chunk, Store};
-pub use verbs::{Border, Shadow};
+pub use verbs::{Border, Dash, Shadow, Stroke};
 
 /// A bug planted on one painter (`mutants`), so the incremental oracle's
 /// tests can show that its checks catch it (`Phases::plant_paint`).

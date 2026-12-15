@@ -10,13 +10,15 @@ use kui_core::input::{Event, Handled};
 use kui_core::node::{
     LaneBits, MountSpec, NodeFlags, NodeId, NodeKind, RecordReserve, SegmentSpec,
 };
+use kui_core::paint::{Dash, Stroke};
 use kui_core::phase::{self, Body, BuildCx, EventCx, PaintCx, PropsCx, Rd, StateId, lane};
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
 use kui_host::event::{WindowEvent, WindowGeometry};
 use kui_oracle::{Item, OracleTolerance, Scene};
 use kui_records::{
-    DashEntry, KindId, Paint, QuadRec, RowIndex, RowKind, RowLocal, RowResolved, flags,
+    DashEntry, KindId, LineCap, LineRec, Paint, QuadRec, RowIndex, RowKind, RowLocal, RowResolved,
+    flags,
 };
 use kui_render::regions::{AllocRegion, current_index};
 use kui_types::Color;
@@ -153,6 +155,133 @@ impl Body for Tiles {
 
 fn root_row(scale: f32) -> RowLocal {
     RowLocal::new(None, RowKind::Affine).with_affine([[scale, 0.0], [0.0, scale], [0.0, 0.0]])
+}
+
+/// The lines [`Strokes`] draws (1.13 D-line): each cap, each built-in
+/// dash, snapped and not, a diagonal, off-grid ends, and a lone point.
+const STROKES: [([f32; 2], [f32; 2], Stroke, Color); 6] = [
+    (
+        [20.0, 30.0],
+        [220.0, 30.0],
+        Stroke::new(3.0).cap(LineCap::Round).dash(Dash::DASHED),
+        Color::rgb(220, 40, 40),
+    ),
+    (
+        [20.0, 50.0],
+        [200.0, 110.0],
+        Stroke::new(2.0).cap(LineCap::Square).unsnapped(),
+        Color::rgb(40, 200, 80),
+    ),
+    (
+        [240.3, 40.0],
+        [240.3, 140.0],
+        Stroke::new(1.5).dash(Dash::DOTTED).unsnapped(),
+        Color::rgb(40, 90, 230),
+    ),
+    (
+        [20.0, 130.25],
+        [220.0, 130.25],
+        Stroke::new(2.0)
+            .cap(LineCap::Round)
+            .dash(Dash::DASH_DOT)
+            .unsnapped(),
+        Color::rgba(240, 200, 20, 200),
+    ),
+    (
+        [20.0, 150.6],
+        [220.0, 150.6],
+        Stroke::new(2.5).cap(LineCap::Square).dash(Dash::DOTTED),
+        Color::rgb(200, 60, 200),
+    ),
+    (
+        [270.0, 30.0],
+        [270.0, 30.0],
+        Stroke::new(6.0).cap(LineCap::Round),
+        Color::rgb(250, 250, 250),
+    ),
+];
+
+/// The window's root: one child with a segment of its own that strokes
+/// [`STROKES`] with `stroke_line`.
+struct Strokes {
+    child: Option<NodeId>,
+}
+
+/// The child that strokes.
+struct Stroker;
+
+impl Body for Stroker {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        for (a, b, stroke, color) in STROKES {
+            cx.stroke_line(a, b, stroke, Paint::Literal(color));
+        }
+    }
+}
+
+impl Body for Strokes {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        if self.child.is_none() {
+            let spec = MountSpec {
+                reserve: RecordReserve::NONE.records(KindId::Line, STROKES.len() as u32),
+                ..MountSpec::new(NodeKind::new(1))
+            }
+            .segment(SegmentSpec::default());
+            let root = cx.node();
+            self.child = Some(
+                cx.mount(Some(root), At::End, spec, Stroker)
+                    .expect("a child"),
+            );
+        }
+    }
+}
+
+/// 1.13 D-line, test 21: caps, unsnapped lines and the built-in dashes
+/// drawn through `stroke_line` in a window's frame land where the oracle
+/// strokes the lines they stand for (built here, not read back), at 2x.
+#[test]
+fn stroke_line_draws_its_caps_dashes_and_unsnapped_lines() {
+    let harness = Harness::new(Env::PANEL.with_pixels(), Strokes { child: None });
+    let viewport = harness.core().viewport();
+    let root = root_row(viewport.scale);
+    let rows = [RowResolved::new(
+        root.affine,
+        root.opacity,
+        RowLocal::NO_CLIP,
+        RowResolved::UNCLIPPED_BOX,
+    )];
+    let items: Vec<Item> = STROKES
+        .iter()
+        .map(|&(a, b, stroke, color)| {
+            let snap = if stroke.snap { flags::SNAP } else { 0 };
+            LineRec::new(a, b, stroke.width, Paint::Literal(color), RowIndex::ZERO)
+                .with_cap(stroke.cap)
+                .with_dash(stroke.dash.id())
+                .with_common_flags(snap)
+                .into()
+        })
+        .collect();
+    let oracle = kui_oracle::render(
+        &Scene {
+            width: viewport.width,
+            height: viewport.height,
+            clear: [0.0; 4],
+            palette: &[],
+            rows: &rows,
+            dashes: &DashEntry::default_table(),
+        },
+        &items,
+    );
+    let mut pixels = harness.pixels();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let actual =
+        RgbaImage::from_raw(viewport.width, viewport.height, pixels).expect("the target's size");
+    let inked = actual.pixels().filter(|pixel| pixel.0[3] > 0).count();
+    assert!(inked > 2_000, "the lines drew: {inked} pixels");
+    let report = oracle.compare(&actual, OracleTolerance::LINE_ENDS);
+    println!("stroke_line against the oracle: {report}");
+    assert!(report.passed, "{report}");
 }
 
 /// Change the tiles, and build them next frame.

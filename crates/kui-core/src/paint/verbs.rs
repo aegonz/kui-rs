@@ -1,8 +1,8 @@
-//! What the shaped paint verbs take: a rounded fill's border and a
-//! shadow, in points, as plain values a widget can keep in a `const`
-//! table.
+//! What the shaped paint verbs take: a rounded fill's border, a shadow
+//! and a line's stroke, in points, as plain values a widget can keep in a
+//! `const` table.
 
-use kui_records::{Paint, ShadowShape};
+use kui_records::{DashEntry, LineCap, Paint, ShadowShape};
 
 /// A border drawn inside a rounded fill's edge
 /// ([`crate::phase::PaintCx::fill_rrect_bordered`]): it never grows the
@@ -44,5 +44,97 @@ impl Shadow {
             paint,
             shape: ShadowShape::new(offset, sigma, spread),
         }
+    }
+}
+
+/// How [`crate::phase::PaintCx::stroke_line`] strokes a line: its width,
+/// its caps, its dashes and whether it snaps.
+///
+/// [`Stroke::new`] strokes as [`crate::phase::PaintCx::draw_line`] does:
+/// butt caps, solid, snapped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stroke {
+    /// The width in points.
+    pub width: f32,
+    /// How each end, and each dash's ends, are drawn.
+    pub cap: LineCap,
+    /// The dash pattern.
+    pub dash: Dash,
+    /// Whether a line horizontal or vertical on the device snaps, as
+    /// [`crate::phase::PaintCx::draw_line`]'s lines do: its width to whole
+    /// pixels (at least 1), its ends to pixel edges and its centre to a
+    /// pixel centre (an odd width) or edge (an even one). Off, the line is
+    /// drawn where it is, at its width: a chart's target line or a
+    /// drawing's stroke. Other lines are never moved.
+    pub snap: bool,
+}
+
+impl Stroke {
+    /// A solid, butt-capped, snapped stroke `width` points wide.
+    #[must_use]
+    pub const fn new(width: f32) -> Self {
+        Self {
+            width,
+            cap: LineCap::Butt,
+            dash: Dash::SOLID,
+            snap: true,
+        }
+    }
+
+    /// The same stroke with `cap` at each end and on each dash.
+    #[must_use]
+    pub const fn cap(self, cap: LineCap) -> Self {
+        Self { cap, ..self }
+    }
+
+    /// The same stroke dashed with `dash`.
+    #[must_use]
+    pub const fn dash(self, dash: Dash) -> Self {
+        Self { dash, ..self }
+    }
+
+    /// The same stroke drawn where it is, never snapped.
+    #[must_use]
+    pub const fn unsnapped(self) -> Self {
+        Self {
+            snap: false,
+            ..self
+        }
+    }
+}
+
+/// A line's dash pattern ([`Stroke::dash`]). Its lengths are in widths of
+/// the line, so a pattern keeps its look at any width; it starts at the
+/// line's first end with a dash, and each dash takes the line's cap (a
+/// square cap grows a dash by half the width at each end).
+///
+/// The built-in patterns, which every window's dash table holds.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Dash {
+    /// The window's dash table id (`DashEntry::BUILT_IN`'s index).
+    id: u8,
+}
+
+impl Dash {
+    /// No dashes.
+    pub const SOLID: Self = Self { id: 0 };
+    /// Dashes four widths long, two widths apart ([`DashEntry::DASHED`]).
+    pub const DASHED: Self = Self { id: 1 };
+    /// Dots one width long, one width apart ([`DashEntry::DOTTED`]).
+    pub const DOTTED: Self = Self { id: 2 };
+    /// A dash four widths long, then a dot, two widths apart
+    /// ([`DashEntry::DASH_DOT`]).
+    pub const DASH_DOT: Self = Self { id: 3 };
+
+    /// The window's dash table id the line record carries (0 is solid).
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        self.id
+    }
+
+    /// The pattern's on and off lengths, in line widths.
+    #[must_use]
+    pub const fn entry(self) -> DashEntry {
+        DashEntry::BUILT_IN[self.id as usize]
     }
 }
