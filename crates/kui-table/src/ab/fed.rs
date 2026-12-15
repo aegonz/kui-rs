@@ -1,0 +1,987 @@
+//! The fed table's frames (design 1.5 §6.1): a table whose rows live
+//! in a row table, ordered by a data worker, and show through one cell a
+//! pool slot. The worker's loop body runs on the calling thread at mount
+//! ([`kui_data::testing::Pump`]); each step's publication is one it made
+//! then (two, applied by turns), so a step times the UI's apply and frame
+//! alone.
+//!
+//! - [`DragLoad`]: `table/thumb_drag_100k_30x20`, a thumb drag to seeded
+//!   random fractions over 100,000 rows, 30 rows of 20 columns in view;
+//!   `table/thumb_drag_cold_100k` and `_1m`, a drag down through rows never
+//!   shown, a window a frame; and `table/thumb_drag_text_100k`, the random
+//!   drag with 2 `Ref` text columns of 100,000 names. Each frame re-keys
+//!   the window's slots and builds and measures nothing.
+//! - [`FlingLoad`]: `table/fling_100k_8col`, a fling over 100,000 rows in 8
+//!   columns, 20,000 pt/s decaying at 165 Hz and turning at each end: the
+//!   realized rows cover the viewport every frame.
+//! - [`TicksLoad`]: `table/sorted_ticks_300`, 5 rows a frame (300 a second at
+//!   60 Hz) change the sorted value, 2 of them in view, and the worker's
+//!   publication for them applies: the position and the cursor's key never
+//!   change.
+//! - [`ResortLoad`]: `table/resort_apply_100k`, the apply of a full re-sort of
+//!   100,000 rows, the direction flipping each frame: the position and the
+//!   cursor's key never change.
+//! - [`FedScrollLoad`]: `table/scroll_in_window_1m`, a scroll of a point
+//!   inside the realized window of a fed table over 1,000,000 rows, which
+//!   writes only the port's and its bar's rows.
+
+use std::fmt::Write as _;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use kui_core::cells::{Capacity, Local, RowSlots, RowTable, RowTableTx};
+use kui_core::inbox::{Inbox, Never};
+use kui_core::layout::{Align, Axis};
+use kui_core::numeric::Num;
+use kui_core::phase::{
+    BUILD, Config, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, Untracked,
+    lane,
+};
+use kui_core::visits::Visits;
+use kui_data::ab::{BLANK, Columns, Rng, Row, VALUE};
+use kui_data::testing::{Control, Pump, Turn};
+use kui_data::{PubMsg, SortSpec};
+use kui_records::{DeltaCapacity, FrameDelta};
+use kui_text::{DeclaredStyles, FontLibrary, TextStyle};
+use kui_widgets::list::BODY_ROWS;
+use kui_widgets::{Component, ScrollAt, ScrollAxes, Theme, Ui};
+
+use crate::fed::{FedParts, FedSource};
+use crate::state::TableScroll;
+use crate::{Cell, Col, Level, RowInk, Source, Table, TableState, Tone};
+
+/// A row's height in logical points.
+const ROW_H: f32 = 20.0;
+/// The rows a 30-row scene shows.
+const SCENE_ROWS: u32 = 30;
+/// A 30-row scene's viewport: the head and 30 rows.
+const SCENE_H: u32 = 20 + 30 * 20;
+/// A 30-row scene's pool: the window (30 rows, 2 overscan each side, a
+/// 2-row step) and spares for the watched cursor row.
+const SCENE_POOL: u16 = 40;
+/// A cold drag's step: the rows in view and 3, so every row a frame shows
+/// is new, and the 3,000 frames of a timed run (warm-up included) stay
+/// below 100,000 rows without coming back to rows already shown.
+const COLD_STEP: u32 = SCENE_ROWS + 3;
+/// The small scene's pool and viewport (10 rows), as `ab::ScrollLoad`'s.
+const SMALL_POOL: u16 = 24;
+const SMALL_H: u32 = 220;
+const SMALL_ROWS: u32 = 10;
+
+/// What a slot shows while it waits for its key's row.
+const WAITING: Row = Row {
+    value: BLANK,
+    amount: 0,
+    group: 0,
+    name: [0; 16],
+};
+
+kui_core::state! {
+    struct Shelf {
+        table: TableState,
+        cells: Box<[Local<Row>]>,
+        rows: Untracked<RowSlots<Row>>,
+        /// The publication a step applies, by turns with the one shown.
+        kept: Untracked<Option<PubMsg>>,
+        /// Whether the inbox's apply keeps the publication it retires.
+        keep: Untracked<bool>,
+    }
+}
+
+static FED: FedSource<Shelf, Row> = FedSource::new(
+    |s| &s.cells[..],
+    |s| FedParts {
+        table: &mut s.table,
+        cells: &mut s.cells,
+        slots: s.rows.get_mut(),
+    },
+    || WAITING,
+);
+
+fn drained(s: &mut Shelf, marks: &mut Marks, slot: u32, row: &Row) {
+    FED.drained(s, marks, slot, row);
+}
+
+fn applied(s: &mut Shelf, marks: &mut Marks, msg: &mut PubMsg) {
+    FED.apply(s, marks, msg);
+    if *s.keep.get_mut() {
+        *s.kept.get_mut() = Some(std::mem::take(msg));
+        *s.keep.get_mut() = false;
+    }
+}
+
+/// The columns a scene draws.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cols {
+    /// 8 figures.
+    Eight,
+    /// 20 figures.
+    Twenty,
+    /// 18 figures and 2 `Ref` names.
+    Text,
+}
+
+const fn col(id: u8, title: &'static str) -> Col {
+    Col {
+        id,
+        title,
+        chars: 7,
+        align: Align::Max,
+        priority: 0,
+    }
+}
+
+static TITLES: [&str; 20] = [
+    "C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13", "C14",
+    "C15", "C16", "C17", "C18", "C19",
+];
+
+const fn cols<const N: usize>() -> [Col; N] {
+    let mut out = [col(0, ""); N];
+    let mut i = 0;
+    while i < N {
+        #[expect(clippy::cast_possible_truncation, reason = "at most 20 columns")]
+        let id = i as u8;
+        out[i] = col(id, TITLES[i]);
+        i += 1;
+    }
+    out
+}
+
+static COLS_8: [Col; 8] = cols();
+static COLS_20: [Col; 20] = cols();
+
+/// The text scene's columns: 2 names, 14 characters wide, then 18 figures.
+static COLS_TEXT: [Col; 20] = {
+    let mut out = cols::<20>();
+    out[0].chars = 14;
+    out[1].chars = 14;
+    out
+};
+
+/// Column `col`'s figure: the row's value, amount and group, then the value
+/// shifted by the column (distinct digits a column).
+#[inline(never)]
+fn figure_cell(row: &Row, col: u8) -> Cell {
+    if row.value == BLANK {
+        return Cell::Empty;
+    }
+    let n = match col {
+        0 => row.value,
+        1 => row.amount,
+        2 => i64::from(row.group),
+        c => row.value.wrapping_mul(i64::from(c)) % 1_000_000,
+    };
+    Cell::Num(Num::int(n), Tone::Plain)
+}
+
+/// The text scene's cells: 2 names by id (the row's amount and value, each
+/// below 100,000), then figures.
+#[inline(never)]
+fn text_cell(row: &Row, col: u8) -> Cell {
+    if row.value == BLANK {
+        return Cell::Empty;
+    }
+    #[expect(clippy::cast_possible_truncation, reason = "rem_euclid below 100,000")]
+    let (first, second) = (
+        row.amount.rem_euclid(NAMES) as u32,
+        row.value.rem_euclid(NAMES) as u32,
+    );
+    match col {
+        0 => Cell::Ref(first, Tone::Plain),
+        1 => Cell::Ref(second, Tone::Muted),
+        c => figure_cell(row, c),
+    }
+}
+
+/// The names the text scene's ids name.
+const NAMES: i64 = 100_000;
+
+static NAME_TABLE: OnceLock<Box<[Box<str>]>> = OnceLock::new();
+
+/// 100,000 distinct names of 8 to 13 letters, from a seed.
+fn name_table() -> &'static [Box<str>] {
+    NAME_TABLE.get_or_init(|| {
+        let mut rng = Rng::new(0x6e61_6d65);
+        (0..NAMES)
+            .map(|i| {
+                let len = 8 + rng.below(6);
+                let mut s = String::with_capacity(20);
+                for _ in 0..len {
+                    #[expect(clippy::cast_possible_truncation, reason = "below 26")]
+                    s.push(char::from(b'a' + rng.below(26) as u8));
+                }
+                let _ = write!(s, "{i:05}");
+                s.into_boxed_str()
+            })
+            .collect()
+    })
+}
+
+#[inline(never)]
+fn texts(_s: &Shelf, id: u32) -> &str {
+    name_table().get(id as usize).map_or("", |s| &**s)
+}
+
+#[inline(never)]
+fn ink(_rd: &Rd<'_, lane::Paint>, _s: &Shelf, row: &Row) -> RowInk {
+    RowInk {
+        level: if row.value == BLANK {
+            Level::Blank
+        } else {
+            Level::Live
+        },
+        alert_until: None,
+    }
+}
+
+#[derive(PartialEq)]
+struct Screen {
+    source: Source<Shelf, Row>,
+    cols: Cols,
+    figures: kui_text::StyleId,
+    text: kui_text::StyleId,
+}
+
+impl Component for Screen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let table = match self.cols {
+            Cols::Eight => Table::new(&COLS_8, self.source, figure_cell, ink),
+            Cols::Twenty => Table::new(&COLS_20, self.source, figure_cell, ink),
+            Cols::Text => Table::new(&COLS_TEXT, self.source, text_cell, ink).texts(texts),
+        };
+        ui.add(table.styles(self.figures, self.text));
+    }
+}
+
+/// A mounted fed table and its worker's loop body.
+struct Rig {
+    phases: Phases,
+    delta: FrameDelta,
+    state: StateId<Shelf>,
+    source: Source<Shelf, Row>,
+    tx: RowTableTx<Row>,
+    pump: Pump<Columns>,
+    control: Control<Columns>,
+    /// The keys, in the order the rows were added, and their first rows.
+    keys: Vec<u32>,
+    rows: Vec<Row>,
+    pool: u16,
+    /// The window's base after the last frame, and whether that frame
+    /// moved it.
+    base: u32,
+    rebased: bool,
+    /// Rows' body after the last frame (the rows from the base, at most
+    /// [`BODY_ROWS`]), and whether that frame changed it: near the end a
+    /// rebase changes Rows' height.
+    body: u32,
+    reheight: bool,
+    /// The box of Rows' selection and hover nodes after the last frame
+    /// (its body, at least the pool, rounded up to 1,024 rows), and
+    /// whether that frame changed it.
+    span: u32,
+    respan: bool,
+    /// The frames that changed Rows' height and not the box.
+    height_only: u32,
+}
+
+impl Rig {
+    /// Mount a `pool`-slot fed table over `count` seeded rows, drawing
+    /// `cols`, in a `width` x `height` viewport; publish the worker's first
+    /// order (by key) and wait for the figures' numeric table.
+    fn new(
+        theme: &Theme,
+        fonts: Arc<FontLibrary>,
+        count: u32,
+        pool: u16,
+        cols: Cols,
+        (width, height): (u32, u32),
+    ) -> Self {
+        let base = TextStyle::default().font_size(12.0).line_height(1.25);
+        let mut declared = DeclaredStyles::new();
+        let figures = declared.declare(&base.numeric().single_line());
+        let text = declared.declare(&base.single_line());
+        let config = Config {
+            nodes: 4_096,
+            rows: 64,
+            text: Some(TextConfig::new(fonts, declared)),
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(width, height, 1.0);
+        let (themes, state, tx, pump, control) = {
+            let mut lease = unrooted.lease();
+            let themes = theme.install(&mut lease);
+            let table = RowTable::new(
+                lease.changes(),
+                Capacity::new(count + 1_024, count + 1_024),
+                u32::from(pool),
+            );
+            let (inbox, out) = Inbox::new(lease.changes(), 3, Never);
+            let slots = table.slots;
+            let state = lease.insert_state(|cx| Shelf {
+                table: TableState::fed(cx, pool, ROW_H),
+                cells: (0..pool).map(|_| cx.local(WAITING)).collect(),
+                rows: Untracked::new(slots),
+                kept: Untracked::new(None),
+                keep: Untracked::new(false),
+            });
+            lease.own_row_table(table.feed, state, drained);
+            lease.own_inbox(inbox, state, applied);
+            let (pump, control) = Pump::new(table.worker, table.tx.clone(), Columns, out);
+            (themes, state, table.tx, pump, control)
+        };
+        let source = Source::fed(Shelf::table(state), &FED);
+        let phases = unrooted.root(themes.root(Screen {
+            source,
+            cols,
+            figures,
+            text,
+        }));
+        let mut rig = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
+            state,
+            source,
+            tx,
+            pump,
+            control,
+            keys: Vec::with_capacity(count as usize),
+            rows: Vec::new(),
+            pool,
+            base: 0,
+            rebased: false,
+            body: 0,
+            reheight: false,
+            span: 0,
+            respan: false,
+            height_only: 0,
+        };
+        let mut rng = Rng::new(0x0074_6162_6c65);
+        rig.rows = (0..count).map(|_| rng.row()).collect();
+        rig.tx
+            .extend(&rig.rows, &mut rig.keys)
+            .expect("room for the rows");
+        rig.phases.frame(true, &mut rig.delta);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let engine = rig.phases.text_mut().expect("text engine installed");
+            engine.drain_numeric();
+            if engine.numeric(figures).is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the numeric table did not land");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        rig.publish();
+        rig
+    }
+
+    /// Run a frame; returns its visits.
+    fn frame(&mut self) -> Visits {
+        let before = self.phases.visits();
+        self.delta.reset();
+        self.phases.frame(false, &mut self.delta);
+        let v = self.phases.visits().since(before);
+        let (window_base, count) = {
+            let lease = self.phases.lease();
+            let list = lease.state(self.state).expect("shelf").table.list_ref();
+            (
+                *list.base_local().get(&lease),
+                *list.count_local().get(&lease),
+            )
+        };
+        let body = count.saturating_sub(window_base).min(BODY_ROWS);
+        let span = body
+            .max(u32::from(self.pool))
+            .max(1)
+            .next_multiple_of(1_024)
+            .min(BODY_ROWS);
+        self.rebased = window_base != self.base;
+        self.reheight = body != self.body;
+        self.respan = span != self.span;
+        self.height_only += u32::from(self.reheight && !self.respan);
+        self.base = window_base;
+        self.body = body;
+        self.span = span;
+        v
+    }
+
+    /// The worker's turns until it would wait, then a frame (which applies
+    /// what it pushed), until it has nothing more to publish.
+    fn publish(&mut self) {
+        for _ in 0..8 {
+            let before = self.pump.pushes();
+            loop {
+                match self.pump.turn(&mut |_| {}) {
+                    Turn::Again => {}
+                    Turn::Wait => break,
+                    Turn::Exit => panic!("the worker ended"),
+                }
+            }
+            self.frame();
+            if self.pump.pushes() == before {
+                return;
+            }
+        }
+        panic!("the worker kept publishing");
+    }
+
+    /// As [`Self::publish`], keeping the publication the apply retires for
+    /// the steps to apply by turns.
+    fn publish_keeping(&mut self) {
+        self.phases.lease().update(self.state, |s, _| {
+            *s.keep.get_mut() = true;
+        });
+        self.publish();
+        let kept = self.phases.lease().update(self.state, |s, _| {
+            s.kept.get_mut().is_some() && !*s.keep.get_mut()
+        });
+        assert_eq!(kept, Some(true), "the apply kept the retired publication");
+    }
+
+    /// Apply the kept publication (the shown one is kept in its place).
+    fn apply_kept(&mut self) {
+        self.phases.lease().update(self.state, |s, marks| {
+            let mut msg = s.kept.get_mut().take().expect("a kept publication");
+            FED.apply(s, marks, &mut msg);
+            *s.kept.get_mut() = Some(msg);
+        });
+    }
+
+    /// Scroll by `dy` points through the table's scroll adapter.
+    fn scroll_by(&mut self, dy: f32) {
+        let at = TableScroll(self.source);
+        self.phases.lease().update(self.state, |s, marks| {
+            let _ = at.scroll_by(s, marks, ScrollAxes::Vertical, [0.0, dy]);
+        });
+    }
+
+    /// Drag the thumb to fraction `f`, as the bar's handler does.
+    fn set_fraction(&mut self, f: f64) {
+        let at = TableScroll(self.source);
+        self.phases.lease().update(self.state, |s, marks| {
+            at.set_fraction(s, marks, Axis::Column, f);
+        });
+    }
+
+    /// Scroll to `row` and settle.
+    fn scroll_to(&mut self, row: u32) {
+        #[expect(clippy::cast_precision_loss, reason = "rows under 2^24")]
+        self.scroll_by(row as f32 * ROW_H);
+        self.frame();
+        assert_eq!(self.top(), row, "the load scrolls to row {row}");
+        self.frame();
+    }
+
+    /// Select `key` through the table's sugar, which settles, and settle.
+    fn select(&mut self, key: u32) {
+        let _ = self.source.select(&mut self.phases.lease(), Some(key), 0);
+        self.frame();
+    }
+
+    /// The top row.
+    fn top(&mut self) -> u32 {
+        let lease = self.phases.lease();
+        lease
+            .state(self.state)
+            .expect("shelf")
+            .table
+            .pos(&lease)
+            .row
+    }
+
+    /// The cursor's key.
+    fn cursor(&mut self) -> Option<u32> {
+        let lease = self.phases.lease();
+        lease
+            .state(self.state)
+            .expect("shelf")
+            .table
+            .cursor(&lease)
+            .key
+    }
+
+    /// The key at position `p` in the order shown.
+    fn key_at(&mut self, p: u32) -> u32 {
+        let lease = self.phases.lease();
+        lease
+            .state(self.state)
+            .expect("shelf")
+            .table
+            .fed_key_at(&lease, p)
+            .expect("a position in the order")
+    }
+
+    /// Key `key`'s first row.
+    fn row_of(&self, key: u32) -> Row {
+        let i = self
+            .keys
+            .iter()
+            .position(|&k| k == key)
+            .expect("a key added");
+        self.rows[i]
+    }
+
+    /// Whether the realized rows cover the `rows` from the top row.
+    fn covers(&mut self, rows: u32) -> bool {
+        let lease = self.phases.lease();
+        lease
+            .state(self.state)
+            .expect("shelf")
+            .table
+            .realized_covers(&lease, rows)
+    }
+
+    /// Assert each of the `rows` from the top row shows its key's newest
+    /// row in its slot's cell: never the blank, never another key's. A
+    /// check off the timed steps.
+    fn assert_shown(&mut self, rows: u32, what: &str) {
+        let top = self.top();
+        for p in top..top + rows {
+            let key = self.key_at(p);
+            let newest = self.tx.get(key).expect("a live key");
+            let lease = self.phases.lease();
+            let parts = lease.state(self.state).expect("shelf");
+            let slot = parts
+                .table
+                .slot_of(&lease, key)
+                .unwrap_or_else(|| panic!("{what}: row {p} has no slot"));
+            let in_cell = *parts.cells[usize::from(slot)].get(&lease);
+            assert!(in_cell != WAITING, "{what}: row {p} shows the blank");
+            assert!(in_cell == newest, "{what}: row {p} shows another row");
+        }
+    }
+
+    /// Assert a frame that moved the rows built nothing and measured
+    /// nothing but Rows when it moved the window's base, and painted at most
+    /// every slot and Rows' fills, its bar and port. Near the end, where the
+    /// rows from the base are fewer than [`BODY_ROWS`], a rebase can change
+    /// Rows' height, which measures its parent too, and the box of its
+    /// selection and hover nodes (the rows from the base, rounded up to
+    /// 1,024), which measures both.
+    fn assert_moved(&self, v: Visits, what: &str) {
+        let measures =
+            u64::from(self.rebased) + u64::from(self.reheight) + 2 * u64::from(self.respan);
+        assert_eq!(
+            [v.lane(BUILD), v.lane(MEASURE)],
+            [0, measures],
+            "{what} builds nothing and measures Rows on a rebase only (and its \
+             parent when its height changes, its selection and hover nodes when \
+             their box does)"
+        );
+        assert!(
+            v.lane(PAINT) <= u64::from(self.pool) + 3,
+            "{what}: {} Paints, past every slot and Rows, its bar and port",
+            v.lane(PAINT)
+        );
+    }
+}
+
+/// How a [`DragLoad`] drags.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Drag {
+    /// `table/thumb_drag_100k_30x20`: seeded random fractions, 20 columns.
+    Random,
+    /// `table/thumb_drag_cold_100k` and `_1m`: down through rows never shown,
+    /// [`COLD_STEP`] rows a frame, 20 columns.
+    Cold,
+    /// `table/thumb_drag_text_100k`: [`Self::Random`] with 2 `Ref` text
+    /// columns of 100,000 names.
+    Text,
+}
+
+/// A thumb drag over a fed table: 30 rows in view (see the module doc).
+pub struct DragLoad {
+    rig: Rig,
+    drag: Drag,
+    rng: Rng,
+    /// The top rows a cold drag can reach.
+    span: u32,
+    frame: u32,
+}
+
+impl DragLoad {
+    /// Mount the 30-row scene over `count` rows for `drag`, and settle.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, or `count` is not
+    /// past the pool.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>, count: u32, drag: Drag) -> Self {
+        assert!(
+            count > u32::from(SCENE_POOL) * 4,
+            "a drag runs past the pool"
+        );
+        let cols = if drag == Drag::Text {
+            Cols::Text
+        } else {
+            Cols::Twenty
+        };
+        let rig = Rig::new(theme, fonts, count, SCENE_POOL, cols, (1_600, SCENE_H));
+        Self {
+            rig,
+            drag,
+            rng: Rng::new(0x6472_6167),
+            span: count - SCENE_ROWS,
+            // A cold drag's first step moves too: frame 0 is where it is.
+            frame: 1,
+        }
+    }
+
+    /// One thumb move, then the frame. Returns the frame's Paint visits.
+    ///
+    /// # Panics
+    ///
+    /// If the frame built or measured, or painted past every slot and Rows,
+    /// or the realized rows do not cover the viewport.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        let f = match self.drag {
+            Drag::Random | Drag::Text => {
+                #[expect(clippy::cast_precision_loss, reason = "below 2^20")]
+                let f = self.rng.below(1 << 20) as f64 / f64::from(1_u32 << 20);
+                f
+            }
+            Drag::Cold => {
+                // Past the rows in view each frame: every row shown is new.
+                let top = (u64::from(self.frame) * u64::from(COLD_STEP)) % u64::from(self.span);
+                #[expect(clippy::cast_precision_loss, reason = "below 2^24")]
+                let f = top as f64 / f64::from(self.span);
+                f
+            }
+        };
+        self.frame = self.frame.wrapping_add(1);
+        self.step_to(f)
+    }
+
+    /// The thumb moved to the fraction `f` of the range, then the frame.
+    /// Returns the frame's Paint visits.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::step`].
+    #[inline]
+    pub fn step_to(&mut self, f: f64) -> u64 {
+        self.rig.set_fraction(f);
+        let v = self.rig.frame();
+        self.rig.assert_moved(v, "a thumb drag");
+        assert!(self.rig.covers(SCENE_ROWS), "a thumb drag shows every row");
+        v.lane(PAINT)
+    }
+
+    /// Assert every row in view shows its key's newest row. Not timed.
+    ///
+    /// # Panics
+    ///
+    /// If one shows the blank or another key's row.
+    pub fn assert_shown(&mut self) {
+        self.rig.assert_shown(SCENE_ROWS, "a thumb drag");
+    }
+
+    /// The steps that changed Rows' height and not its selection and hover
+    /// nodes' box. Not timed.
+    #[must_use]
+    pub const fn height_only_moves(&self) -> u32 {
+        self.rig.height_only
+    }
+}
+
+/// A fling over 100,000 rows in 8 columns, 30 rows in view.
+pub struct FlingLoad {
+    rig: Rig,
+    /// Points a frame, signed.
+    speed: f32,
+}
+
+/// The fling's start: 20,000 pt/s at 165 Hz.
+const FLING_START: f32 = 20_000.0 / 165.0;
+/// Its decay a frame.
+const FLING_DECAY: f32 = 0.985;
+
+impl FlingLoad {
+    /// Mount the 8-column scene over 100,000 rows at row 1,000, and settle.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, or row 1,000 is not
+    /// reached.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        let mut rig = Rig::new(
+            theme,
+            fonts,
+            100_000,
+            SCENE_POOL,
+            Cols::Eight,
+            (960, SCENE_H),
+        );
+        rig.scroll_to(1_000);
+        Self {
+            rig,
+            speed: FLING_START,
+        }
+    }
+
+    /// One fling frame. Returns the frame's Paint visits.
+    ///
+    /// # Panics
+    ///
+    /// If the frame built or measured, or painted past every slot and Rows,
+    /// or the realized rows do not cover the viewport.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        if self.speed.abs() < 0.5 {
+            self.speed = FLING_START.copysign(-self.speed);
+        }
+        let top = self.rig.top();
+        if (top < 100 && self.speed < 0.0) || (top > 99_800 && self.speed > 0.0) {
+            self.speed = -self.speed;
+        }
+        self.rig.scroll_by(self.speed);
+        self.speed *= FLING_DECAY;
+        let v = self.rig.frame();
+        self.rig.assert_moved(v, "a fling frame");
+        assert!(self.rig.covers(SCENE_ROWS), "a fling frame shows every row");
+        v.lane(PAINT)
+    }
+
+    /// Assert every row in view shows its key's newest row. Not timed.
+    ///
+    /// # Panics
+    ///
+    /// If one shows the blank or another key's row.
+    pub fn assert_shown(&mut self) {
+        self.rig.assert_shown(SCENE_ROWS, "a fling frame");
+    }
+}
+
+/// 5 sorted-value ticks a frame on 100,000 rows in 8 columns, sorted by
+/// that value, scrolled to the middle with the cursor in view.
+pub struct TicksLoad {
+    rig: Rig,
+    /// The ticking keys and their two rows, written by turns.
+    ticks: Vec<(u32, [Row; 2])>,
+    top: u32,
+    cursor: u32,
+    frame: u32,
+}
+
+impl TicksLoad {
+    /// Mount, sort by value, scroll to row 50,000, select the row 5 below
+    /// it, and make the two publications the steps apply.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, or the setup does
+    /// not land where it goes.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        let mut rig = Rig::new(
+            theme,
+            fonts,
+            100_000,
+            SCENE_POOL,
+            Cols::Eight,
+            (960, SCENE_H),
+        );
+        rig.control.sort_by(SortSpec::asc(VALUE));
+        rig.publish();
+        rig.scroll_to(50_000);
+        let cursor = rig.key_at(50_005);
+        rig.select(cursor);
+        // 2 keys in view, 3 far from it; each moves by about 150 rows.
+        let mut ticks = Vec::with_capacity(5);
+        for p in [50_002, 50_020, 10, 30_000, 90_000] {
+            let key = rig.key_at(p);
+            assert_ne!(key, cursor, "the cursor's row does not tick");
+            let row = rig.row_of(key);
+            let moved = Row {
+                value: row.value + 1_500,
+                ..row
+            };
+            ticks.push((key, [row, moved]));
+        }
+        for &(key, [_, moved]) in &ticks {
+            rig.tx.upsert(key, moved).expect("a live key");
+        }
+        rig.publish_keeping();
+        let top = rig.top();
+        Self {
+            rig,
+            ticks,
+            top,
+            cursor,
+            frame: 0,
+        }
+    }
+
+    /// One frame of 5 ticks and their publication. Returns the frame's
+    /// Paint visits.
+    ///
+    /// # Panics
+    ///
+    /// If the frame built or measured, or painted past every slot and Rows,
+    /// or the position or the cursor's key moved.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        // Even frames write the first rows and apply the order kept for
+        // them; odd frames the moved rows and theirs.
+        let turn = usize::from(!self.frame.is_multiple_of(2));
+        self.frame = self.frame.wrapping_add(1);
+        for &(key, rows) in &self.ticks {
+            let _ = self.rig.tx.upsert(key, rows[turn]);
+        }
+        self.rig.apply_kept();
+        let v = self.rig.frame();
+        self.rig.assert_moved(v, "a tick frame");
+        assert_eq!(self.rig.top(), self.top, "ticks keep the position");
+        assert_eq!(self.rig.cursor(), Some(self.cursor), "and the cursor's key");
+        v.lane(PAINT)
+    }
+
+    /// Assert every row in view shows its key's newest row, the ticked
+    /// ones' included. Not timed.
+    ///
+    /// # Panics
+    ///
+    /// If one shows the blank or another key's row.
+    pub fn assert_shown(&mut self) {
+        self.rig.assert_shown(SCENE_ROWS, "a tick frame");
+    }
+}
+
+/// The apply of a full re-sort of 100,000 rows in 8 columns, scrolled to
+/// the middle with the cursor in view.
+pub struct ResortLoad {
+    rig: Rig,
+    top: u32,
+    cursor: u32,
+}
+
+impl ResortLoad {
+    /// Mount, sort by value up, scroll to row 50,000, select the row 5
+    /// below it, and make the descending order the steps apply by turns.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, or the setup does
+    /// not land where it goes.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        let mut rig = Rig::new(
+            theme,
+            fonts,
+            100_000,
+            SCENE_POOL,
+            Cols::Eight,
+            (960, SCENE_H),
+        );
+        rig.control.sort_by(SortSpec::asc(VALUE));
+        rig.publish();
+        rig.scroll_to(50_000);
+        let cursor = rig.key_at(50_005);
+        rig.select(cursor);
+        rig.control.sort_by(SortSpec::desc(VALUE));
+        rig.publish_keeping();
+        let top = rig.top();
+        Self { rig, top, cursor }
+    }
+
+    /// One re-sort's apply, then the frame. Returns the frame's Paint
+    /// visits.
+    ///
+    /// # Panics
+    ///
+    /// If the frame built or measured, or painted past every slot and Rows,
+    /// or the position or the cursor's key moved.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        self.rig.apply_kept();
+        let v = self.rig.frame();
+        self.rig.assert_moved(v, "a re-sort");
+        assert_eq!(self.rig.top(), self.top, "a re-sort keeps the position");
+        assert_eq!(self.rig.cursor(), Some(self.cursor), "and the cursor's key");
+        v.lane(PAINT)
+    }
+
+    /// Assert every row in view shows its key's newest row in the order
+    /// applied. Not timed.
+    ///
+    /// # Panics
+    ///
+    /// If one shows the blank or another key's row.
+    pub fn assert_shown(&mut self) {
+        self.rig.assert_shown(SCENE_ROWS, "a re-sort");
+    }
+}
+
+/// A scroll inside the realized window of a fed table over 1,000,000 rows:
+/// 24 slots, 10 rows in view, at its middle.
+pub struct FedScrollLoad {
+    rig: Rig,
+    frame: u32,
+}
+
+impl FedScrollLoad {
+    /// Mount over 1,000,000 rows, scroll to the middle row and settle.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, or the middle row
+    /// is not reached.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        let mut rig = Rig::new(
+            theme,
+            fonts,
+            1_000_000,
+            SMALL_POOL,
+            Cols::Eight,
+            (960, SMALL_H),
+        );
+        rig.scroll_to(500_000);
+        Self { rig, frame: 0 }
+    }
+
+    /// One scroll of 1 point, then the frame. Returns the frame's Props
+    /// visits (2).
+    ///
+    /// # Panics
+    ///
+    /// If the frame ran any Build, Measure, Place or Paint visit, or did not
+    /// write exactly the port's and its bar's rows.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        let dy = if self.frame.is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
+        self.frame = self.frame.wrapping_add(1);
+        self.rig.scroll_by(dy);
+        let v = self.rig.frame();
+        assert_eq!(
+            [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+            [0; 4],
+            "a scroll inside the window runs no Build, Measure, Place or Paint"
+        );
+        assert_eq!(v.lane(PROPS), 2, "the port's Props and the bar's");
+        assert_eq!(
+            self.rig.delta.rows().len(),
+            2,
+            "the port's row and the bar's written"
+        );
+        v.lane(PROPS)
+    }
+
+    /// Assert every row in view shows its key's newest row. Not timed.
+    ///
+    /// # Panics
+    ///
+    /// If one shows the blank or another key's row.
+    pub fn assert_shown(&mut self) {
+        self.rig.assert_shown(SMALL_ROWS, "a scroll in the window");
+    }
+}

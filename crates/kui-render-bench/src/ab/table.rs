@@ -22,6 +22,12 @@
 //!   where the write anchors on the top row's key.
 //! - `table/step_past_pool`: scrolls of 2 rows on that table, 100 down from
 //!   row 300 and 100 back, each re-keying at most 2 slots.
+//! - The fed table's (design 1.5 §6.1): `table/thumb_drag_100k_30x20`,
+//!   `table/thumb_drag_cold_100k` and `_1m`, `table/thumb_drag_text_100k`,
+//!   `table/fling_100k_8col`, `table/sorted_ticks_300`,
+//!   `table/resort_apply_100k` and `table/scroll_in_window_1m`, each a frame
+//!   of a table whose rows a data worker orders (`kui_table::ab`'s module
+//!   doc says what each does).
 //!
 //! The frames are `kui_table::ab`'s, as the `widgets/` workloads' are
 //! kui-widgets' (base's copy of this file is built against head's crates),
@@ -31,7 +37,10 @@
 use std::hint::black_box;
 use std::sync::Arc;
 
-use kui_table::ab::{Arm, ArrowLoad, ScrollLoad, ShiftLoad, StepLoad, TickLoad};
+use kui_table::ab::{
+    Arm, ArrowLoad, Drag, DragLoad, FedScrollLoad, FlingLoad, ResortLoad, ScrollLoad, ShiftLoad,
+    StepLoad, TickLoad, TicksLoad,
+};
 
 use super::cells::measure;
 use super::compare::WorkloadRun;
@@ -55,6 +64,21 @@ const SHIFT: &str = "table/sorted_shift_1";
 const SHIFT_ANCHORED: &str = "table/sorted_shift_1_anchored";
 /// A scroll of one window step past the pool.
 const STEP: &str = "table/step_past_pool";
+/// A fed table's thumb drags: random, cold at two row counts, with text.
+const DRAGS: &[(&str, u32, Drag)] = &[
+    ("table/thumb_drag_100k_30x20", 100_000, Drag::Random),
+    ("table/thumb_drag_cold_100k", 100_000, Drag::Cold),
+    ("table/thumb_drag_cold_1m", 1_000_000, Drag::Cold),
+    ("table/thumb_drag_text_100k", 100_000, Drag::Text),
+];
+/// A fed table's fling.
+const FLING: &str = "table/fling_100k_8col";
+/// Ticks on a fed table's sorted column.
+const TICKS: &str = "table/sorted_ticks_300";
+/// A fed table's re-sort apply.
+const RESORT: &str = "table/resort_apply_100k";
+/// A scroll inside a fed table's window.
+const FED_SCROLL: &str = "table/scroll_in_window_1m";
 
 /// The workloads, in report order: a slice, as [`super::cells::NAMES`]
 /// explains.
@@ -68,6 +92,14 @@ pub const NAMES: &[&str] = &[
     SHIFT,
     SHIFT_ANCHORED,
     STEP,
+    DRAGS[0].0,
+    DRAGS[1].0,
+    DRAGS[2].0,
+    DRAGS[3].0,
+    FLING,
+    TICKS,
+    RESORT,
+    FED_SCROLL,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -76,6 +108,9 @@ pub const NAMES: &[&str] = &[
 ///
 /// For a name not in [`NAMES`].
 pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
+    if let Some(run) = run_fed(name, advisory) {
+        return run;
+    }
     if let Some(&(_, count)) = SCROLLS.iter().find(|(n, _)| *n == name) {
         let mut load = ScrollLoad::new(
             &kui_theme_rubber::THEME,
@@ -130,4 +165,38 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     measure(name, advisory, |_| {
         black_box(load.step());
     })
+}
+
+/// Run the fed table's workload `name`, if it is one.
+fn run_fed(name: &str, advisory: bool) -> Option<WorkloadRun> {
+    let theme = &kui_theme_rubber::THEME;
+    let fonts = || Arc::new(kui_text::testing::plex_sans());
+    if let Some(&(_, count, drag)) = DRAGS.iter().find(|(n, _, _)| *n == name) {
+        let mut load = DragLoad::new(theme, fonts(), count, drag);
+        return Some(measure(name, advisory, |_| {
+            black_box(load.step());
+        }));
+    }
+    let mut step: Box<dyn FnMut() -> u64> = match name {
+        FLING => {
+            let mut load = FlingLoad::new(theme, fonts());
+            Box::new(move || load.step())
+        }
+        TICKS => {
+            let mut load = TicksLoad::new(theme, fonts());
+            Box::new(move || load.step())
+        }
+        RESORT => {
+            let mut load = ResortLoad::new(theme, fonts());
+            Box::new(move || load.step())
+        }
+        FED_SCROLL => {
+            let mut load = FedScrollLoad::new(theme, fonts());
+            Box::new(move || load.step())
+        }
+        _ => return None,
+    };
+    Some(measure(name, advisory, |_| {
+        black_box(step());
+    }))
 }
