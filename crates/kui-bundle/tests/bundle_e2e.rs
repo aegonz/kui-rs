@@ -12,6 +12,8 @@
 //!   build's folder (refused as reused, `cargo clean -p`, built again), in
 //!   a folder outside KUI's tree (the workspace's `.cargo/config.toml`
 //!   forces 14.0 on any build run from inside it).
+//! - `unregistering_a_bundle_with_no_record_is_done` runs by default: one
+//!   `lsregister -u` of a path LaunchServices never saw.
 //! - `the_launch_modes_work_for_a_headless_probe` is ignored: it launches a
 //!   process through LaunchServices (no window: the probe never starts
 //!   AppKit) and holds a display assertion with `caffeinate -d`, which no
@@ -121,22 +123,46 @@ fn bundles_in(dir: &Path) -> Vec<PathBuf> {
     apps
 }
 
-fn unregister(app: &Path) -> std::io::Result<Output> {
-    Command::new(kui_bundle::bundle::LSREGISTER)
+/// What `lsregister -u` says when LaunchServices finds nothing to take out
+/// at `app` (`kLSApplicationNotFoundErr`): a path never registered, or one
+/// whose record is already gone (`-u` on a registered bundle that is no
+/// longer on disk succeeds, and a second `-u` then says this).
+fn nothing_to_take_out(app: &Path) -> String {
+    format!("failed to scan {}: -10814", app.display())
+}
+
+/// Takes `app` out of LaunchServices' database: `Ok` when it did, or when
+/// LaunchServices finds nothing to take out at that path. A bundle the tool
+/// registered can have no record left by the end: later runs lay it out
+/// again in place, the last one on the debug bundle (a signing that fails)
+/// without registering it, and whether its record outlives that is
+/// LaunchServices' business, so the clean-up does not depend on it. Any
+/// other failure is an error.
+fn unregister(app: &Path) -> Result<(), String> {
+    let output = Command::new(kui_bundle::bundle::LSREGISTER)
         .arg("-u")
         .arg(app)
         .output()
+        .map_err(|e| format!("lsregister -u {}: {e}", app.display()))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() || stderr.contains(&nothing_to_take_out(app)) {
+        Ok(())
+    } else {
+        Err(format!("{output:?}"))
+    }
 }
 
 /// Takes the bundles the tool registered with LaunchServices (each run
 /// registers its bundle, `lsregister -f`) out of its database again, so the
-/// probe's scheme is not left claimed; then removes the probe crate.
+/// probe's scheme is not left claimed; then removes the probe crate. Every
+/// bundle is tried before a failure is reported, so one failure leaves no
+/// other bundle registered.
 fn clean_up(dir: &Path) {
-    for app in bundles_in(dir) {
-        let unregistered = unregister(&app).expect("run lsregister");
-        assert!(unregistered.status.success(), "{unregistered:?}");
-    }
+    let failed: Vec<String> = (bundles_in(dir).iter())
+        .filter_map(|app| unregister(app).err())
+        .collect();
     fs::remove_dir_all(dir).unwrap();
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// A probe crate's folder, cleaned up ([`clean_up`]) when dropped, also
@@ -253,20 +279,45 @@ fn signed_ad_hoc_with_the_id(app: &Path) {
     assert!(details.contains(&format!("Identifier={ID}")), "{details}");
 }
 
+/// A path LaunchServices holds no record of, as a bundle whose record is
+/// already gone: `lsregister -u` fails with -10814 (the control: the case
+/// is that one), and [`unregister`] takes it as done. The control fails if
+/// a later macOS answers otherwise: then read `unregister` again rather
+/// than loosen it.
+#[test]
+fn unregistering_a_bundle_with_no_record_is_done() {
+    let app = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "kui-bundle-never-registered-{}.app",
+        std::process::id()
+    ));
+    let raw = Command::new(kui_bundle::bundle::LSREGISTER)
+        .arg("-u")
+        .arg(&app)
+        .output()
+        .expect("run lsregister");
+    assert!(!raw.status.success(), "{raw:?}");
+    assert!(
+        String::from_utf8_lossy(&raw.stderr).contains(&nothing_to_take_out(&app)),
+        "{raw:?}"
+    );
+    assert_eq!(unregister(&app), Ok(()));
+}
+
 #[test]
 fn a_headless_crate_bundles_signs_and_checks() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kui-bundle-e2e");
-    probe_crate(&dir);
+    let probe = ProbeDir(Path::new(env!("CARGO_TARGET_TMPDIR")).join("kui-bundle-e2e"));
+    let dir = probe.0.as_path();
+    probe_crate(dir);
     // `--check` prints the Info.plist and builds nothing: no target folder
     // yet. The bundle built next carries the same text (both at the floor).
-    let checked = kui_bundle(&dir, &["--check"]);
+    let checked = kui_bundle(dir, &["--check"]);
     assert!(
         checked.status.success(),
         "{}",
         String::from_utf8_lossy(&checked.stderr)
     );
     assert!(!dir.join("target").exists(), "--check built something");
-    let first = kui_bundle(&dir, &[]);
+    let first = kui_bundle(dir, &[]);
     let app = bundle_path(&first);
     assert_eq!(
         app,
@@ -287,9 +338,9 @@ fn a_headless_crate_bundles_signs_and_checks() {
     // The control lays the bundle out again from the same build: the
     // checks below read its copy, the same inputs signed alike (the CDHash
     // checks compare with `first`'s).
-    let in_temp = kui_bundle_in(&dir, &[], Some(&dir));
+    let in_temp = kui_bundle_in(dir, &[], Some(dir));
     assert_eq!(bundle_path(&in_temp), app);
-    assert!(kui_bundle::bundle::in_temporary_folder(&app, &dir));
+    assert!(kui_bundle::bundle::in_temporary_folder(&app, dir));
     let warned = String::from_utf8_lossy(&in_temp.stderr);
     assert!(warned.contains(TEMPORARY), "{warned}");
     which_app_opens_the_scheme(&first, &app);
@@ -349,7 +400,7 @@ fn a_headless_crate_bundles_signs_and_checks() {
     // changed, so it signs to the same CDHash (ad hoc signing hashes the
     // contents only).
     fs::write(contents.join("stale.txt"), "left over").unwrap();
-    let second = kui_bundle(&dir, &[]);
+    let second = kui_bundle(dir, &[]);
     assert_eq!(bundle_path(&second), app);
     assert!(!contents.join("stale.txt").exists());
     assert_eq!(printed_cdhash(&second, &app), first_cdhash);
@@ -373,7 +424,7 @@ fn a_headless_crate_bundles_signs_and_checks() {
     let manifest = dir.join("Cargo.toml");
     let text = fs::read_to_string(&manifest).unwrap();
     fs::write(&manifest, text.replace("icon.png", "icon.icns")).unwrap();
-    let changed = kui_bundle(&dir, &[]);
+    let changed = kui_bundle(dir, &[]);
     let app = bundle_path(&changed);
     assert_eq!(
         fs::read(app.join("Contents/Resources/AppIcon.icns")).unwrap(),
@@ -382,13 +433,13 @@ fn a_headless_crate_bundles_signs_and_checks() {
     // A changed resource is a changed CDHash.
     assert_ne!(printed_cdhash(&changed, &app), first_cdhash);
 
-    run_and_sign(&dir, &app);
-    release_and_example(&dir);
+    run_and_sign(dir, &app);
+    release_and_example(dir);
 
     // A metadata mistake stops the tool before it builds, naming the key.
     let text = fs::read_to_string(&manifest).unwrap();
     fs::write(&manifest, text.replace("url_schemes", "url_schemez")).unwrap();
-    let error = kui_bundle(&dir, &[]);
+    let error = kui_bundle(dir, &[]);
     assert!(!error.status.success());
     let stderr = String::from_utf8_lossy(&error.stderr);
     assert!(
@@ -396,7 +447,6 @@ fn a_headless_crate_bundles_signs_and_checks() {
             .contains("kui-bundle-probe: [package.metadata.kui.bundle]: unknown key `url_schemez`"),
         "{stderr}"
     );
-    clean_up(&dir);
 }
 
 /// `LSMinimumSystemVersion` is the binary's own `minos`: the probe built at
@@ -579,14 +629,15 @@ fn release_and_example(dir: &Path) {
 #[test]
 #[ignore = "launches processes through LaunchServices and holds a display assertion; run alone"]
 fn the_launch_modes_work_for_a_headless_probe() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kui-bundle-launch");
-    probe_crate(&dir);
+    let probe = ProbeDir(Path::new(env!("CARGO_TARGET_TMPDIR")).join("kui-bundle-launch"));
+    let dir = probe.0.as_path();
+    probe_crate(dir);
 
     // A plain `--open --wait`: through LaunchServices, the output in the
     // given files (relative to the tool's folder), the variable and the
     // arguments passed.
     let opened = kui_bundle(
-        &dir,
+        dir,
         &[
             "--open",
             "--wait",
@@ -610,7 +661,7 @@ fn the_launch_modes_work_for_a_headless_probe() {
     // The proof launch, spelled out; `--launch` is the same three flags.
     // The probe runs 3 s; a reading every second sees it several times.
     let output = kui_bundle(
-        &dir,
+        dir,
         &[
             "--open",
             "--wait",
@@ -675,10 +726,9 @@ fn the_launch_modes_work_for_a_headless_probe() {
     fs::write(evidence, &record).unwrap();
 
     // `--launch` alone: one reading (`--record-every 0`), still a pass.
-    let once = kui_bundle(&dir, &["--launch", "--record-every", "0", "--", "1500"]);
+    let once = kui_bundle(dir, &["--launch", "--record-every", "0", "--", "1500"]);
     bundle_path(&once);
     let record = fs::read_to_string(root.join(format!("{NAME}.launch.txt"))).expect("the record");
     assert!(record.contains("readings: 1 (the first only)"), "{record}");
     assert!(record.contains("verdict: PASS"), "{record}");
-    clean_up(&dir);
 }
