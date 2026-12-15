@@ -99,6 +99,7 @@ mod chip;
 mod clip;
 mod container;
 mod control;
+mod dialog;
 mod divider;
 pub mod feel;
 mod field;
@@ -229,6 +230,7 @@ pub use chip::{
 };
 pub use clip::{Clip, ClipBody};
 pub use container::{Container, GridLayout, Tracks};
+pub use dialog::{ALERT_WIDTH, Alert, DialogText, SHEET_WIDTH, Sheet, SheetNode};
 pub use divider::{Divider, DividerBody};
 pub use feel::{
     CatalogLook, ChassisSpec, Feel, Finish, Kernel, Part, PartDraw, PartRow, Position, Recipe,
@@ -270,7 +272,7 @@ pub use pad::{
     Holds, InstantCell, InstantSource, Line2Spec, MAX_ACTION_PADS, OnPress, PadHints, PadList,
     RefusedSource, StagedSource, Timed, action_pad_state, refuse,
 };
-pub use popup::{Dismissed, Popover, Popup, PopupState};
+pub use popup::{Dismissed, OnEnter, Popover, Popup, PopupState};
 pub use readout::{
     BlockerCell, BlockerSource, BlockerValue, FinishCell, FinishSource, MAX_READOUT_ROWS, Readout,
     ReadoutBody, ReadoutChipRow, ReadoutChipRowBody, ReadoutHeadBody, ReadoutHeadSpec, ReadoutRow,

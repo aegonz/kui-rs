@@ -98,7 +98,7 @@
 //!     _: (Button, Label, TextField<Lens<Counter, FieldState>>),
 //!     _: (Remote<u64, String>, Failure<String>, ProcessActivity, GpuPrewarm),
 //!     _: (Popup<Counter, ()>, PopupState, Dismissed, PopupNode<'_, '_, Counter, ()>, popup::Reason),
-//!     _: (Popover,),
+//!     _: (Popover, Alert<Counter, ()>, Sheet<Counter, ()>, DialogText),
 //! ) {
 //! }
 //! # #[derive(PartialEq)] struct Bar;
@@ -357,6 +357,8 @@ pub mod prelude {
     // placement and rules (`popup::Anchor`, `popup::Reason`, ...)
     // (kui-widgets).
     pub use kui_widgets::{Dismissed, Popover, Popup, PopupNode, PopupState, popup};
+    // Sheets and alerts: modal cards with a title and buttons (kui-widgets).
+    pub use kui_widgets::{Alert, DialogText, Sheet, SheetNode};
     // The theme a window opens on, its colour roles, and the M1 widgets
     // (kui-widgets). The theme's other nouns are `kui::theme`'s; `State`
     // stays in `kui::body` alone so the two globs never clash.

@@ -1522,6 +1522,95 @@ fn a_modal_change_mounts_a_new_root() {
     assert!(!flags.intersects(NodeFlags::MODAL | NodeFlags::KEYS));
 }
 
+/// An answer closes the modal pop-up holding its node, once: false for a
+/// node in none (the page, a menu), for a second answer, and for a
+/// closing pop-up; under a closing front, the one below still answers.
+/// Asked to close, it takes no answer in that dispatch (its clock sample);
+/// an ask at another sample, a timer's or a reply's, holds nothing later.
+#[test]
+fn an_answer_closes_its_own_modal_pop_up_once() {
+    let modal = |key| Pop {
+        tier: Tier::Modal,
+        modal: true,
+        exit: 100,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(key)
+    };
+    let t = Instant::now();
+    let mut w = Win::new(Some([20.0, 20.0]), vec![Pop::new(3)]);
+    let anchor = w.anchor();
+    let in_menu = w.panel(w.only_root());
+    let mut lease = w.phases.lease();
+    assert!(
+        !lease.answer_modal(anchor, Reason::Chosen, t),
+        "no modal pop-up"
+    );
+    assert!(
+        !lease.answer_modal(in_menu, Reason::Chosen, t),
+        "a menu is not one"
+    );
+    assert_eq!(w.popup_roots().len(), 1, "the menu stays");
+
+    let mut w = Win::new(Some([20.0, 20.0]), vec![modal(1), modal(2)]);
+    let upper = w.root_of(2);
+    let in_upper = w.panel(upper);
+    let anchor = w.anchor();
+    let mut lease = w.phases.lease();
+    assert!(
+        !lease.answer_modal(anchor, Reason::Chosen, t),
+        "the page is in none"
+    );
+    assert!(
+        lease.answer_modal(in_upper, Reason::Chosen, t),
+        "control: the front"
+    );
+    assert!(
+        !lease.answer_modal(in_upper, Reason::Chosen, t),
+        "answered once"
+    );
+    assert!(
+        !lease.answer_modal(upper, Reason::Cancel, t),
+        "its root, the same"
+    );
+
+    // The front let go by its owner: it fades, and answers nothing; the one
+    // below answers.
+    let mut w = Win::new(Some([20.0, 20.0]), vec![modal(1), modal(2)]);
+    let (lower, upper) = (w.root_of(1), w.root_of(2));
+    let (in_lower, in_upper) = (w.panel(lower), w.panel(upper));
+    let start = Instant::now();
+    w.set_pops(vec![modal(1)]);
+    w.frame_at(false, start);
+    assert!(w.phases.nodes().contains(upper), "control: fading");
+    let mut lease = w.phases.lease();
+    assert!(!lease.answer_modal(in_upper, Reason::Chosen, t), "closing");
+    assert!(
+        lease.answer_modal(in_lower, Reason::Chosen, t),
+        "the one below"
+    );
+    assert!(!lease.answer_modal(in_lower, Reason::Chosen, t), "once");
+
+    // Asked to close at `t` (a sheet's cancel): no answer at `t`, the other
+    // modal unaffected; at a later sample (the next frame's dispatch, or a
+    // timer's or a reply's ask at its own) the ask holds nothing.
+    let later = t + Duration::from_millis(8);
+    let mut w = Win::new(Some([20.0, 20.0]), vec![modal(1), modal(2)]);
+    let (in_lower, in_upper) = (w.panel(w.root_of(1)), w.panel(w.root_of(2)));
+    let anchor = w.anchor();
+    let mut lease = w.phases.lease();
+    assert!(!lease.ask_modal(anchor, t), "the page is in none");
+    assert!(lease.ask_modal(in_lower, t), "control: an open modal");
+    assert!(lease.modal_asked(in_lower, t) && !lease.modal_asked(in_upper, t));
+    assert!(!lease.answer_modal(in_lower, Reason::Chosen, t), "asked");
+    assert!(!lease.modal_asked(in_lower, later), "a later dispatch");
+    assert!(lease.ask_modal(in_upper, later), "control: another ask");
+    assert!(!lease.modal_asked(in_lower, later), "the old ask is over");
+    assert!(
+        lease.answer_modal(in_lower, Reason::Chosen, later),
+        "answers"
+    );
+}
+
 /// A pop-up's root unmounted by hand leaves the table at once, open or
 /// owed, with no event, and its anchor is no longer one; its owner's next
 /// naming opens it again. An owner unmounted while its pop-up is owed
