@@ -39,8 +39,9 @@
 //! affixes, patterns, words) in one string that four-byte spans reach, so
 //! at most its first 64 KB. The currency names go in last: any past that
 //! are left empty ([`CurrencyInfo::name`]), while the symbols, the codes
-//! and every other text stay whole. No locale the OS ships comes near it:
-//! th_TH, the largest of the checked-in fixtures, keeps under 21 KB.
+//! and every other text stay whole (for raw facts an app makes, any text
+//! past the limit is left empty). None of the checked-in fixtures comes
+//! near it: th_TH, the largest, keeps about 16 KB, a quarter of it.
 //!
 //! [`fold`] searches and sorts text whatever its case, accents and width,
 //! as macOS's own search folds it, with no allocation: a query folded once

@@ -322,8 +322,8 @@ fn field(c: char, count: u8, names: Names, taken: &mut Fallbacks) -> Piece {
 }
 
 /// The pieces without the dropped fields, each with the literal that
-/// joins it (the one before it, or after it when it comes first), and
-/// with literals that then meet joined into one.
+/// joins it: the one before it, or the one after it when nothing is kept
+/// before it, so a pattern never starts with a separator.
 fn drop_fields(pieces: Vec<Piece>) -> Vec<Piece> {
     let mut kept: Vec<Piece> = Vec::with_capacity(pieces.len());
     let mut skip_text = false;
@@ -332,17 +332,11 @@ fn drop_fields(pieces: Vec<Piece>) -> Vec<Piece> {
             Piece::Drop => {
                 if matches!(kept.last(), Some(Piece::Text(_))) {
                     kept.pop();
-                } else if kept.is_empty() {
-                    skip_text = true;
                 }
+                skip_text |= kept.is_empty();
             }
             Piece::Text(text) => {
-                if std::mem::take(&mut skip_text) {
-                    continue;
-                }
-                if let Some(Piece::Text(last)) = kept.last_mut() {
-                    last.push_str(&text);
-                } else {
+                if !std::mem::take(&mut skip_text) {
                     kept.push(Piece::Text(text));
                 }
             }
@@ -474,6 +468,10 @@ mod tests {
         assert_eq!(ops, ["Hour(H23, 2)", "\":\"", "Minute(2)"]);
         let (ops, _) = compiled("d QQQ y", ALL).unwrap();
         assert_eq!(ops, ["Day(1)", "\" \"", "Year(1)"]);
+        // A literal before a dropped first field goes with it, and so does
+        // the one after: no leading separator.
+        let (ops, _) = compiled("'on' w, d", ALL).unwrap();
+        assert_eq!(ops, ["Day(1)"]);
         // What cannot compile.
         assert_eq!(compiled("", ALL), Err(Refused::Empty));
         assert_eq!(compiled("'only text'", ALL), Err(Refused::Empty));
@@ -486,6 +484,25 @@ mod tests {
         };
         assert_eq!(compiled("d MMM y", months), Err(Refused::Name));
         assert!(compiled("d MMMM y", months).is_ok());
+    }
+
+    /// A literal an op cannot hold (over 255 bytes) or the locale cannot
+    /// keep refuses the pattern; one with no literal compiles.
+    #[test]
+    fn literals_too_long_to_place() {
+        let long = format!("d'{}'y", "x".repeat(256));
+        assert_eq!(compiled(&long, ALL), Err(Refused::TooLong));
+        let fits = format!("d'{}'y", "x".repeat(255));
+        assert!(compiled(&fits, ALL).is_ok());
+        let mut refuse = |_: &str| Span::default();
+        assert_eq!(
+            compile("d.M", ALL, &mut refuse).map(|(c, _)| c.ops().len()),
+            Err(Refused::TooLong)
+        );
+        assert_eq!(
+            compile("dM", ALL, &mut refuse).map(|(c, _)| c.ops().len()),
+            Ok(2)
+        );
     }
 
     #[test]
