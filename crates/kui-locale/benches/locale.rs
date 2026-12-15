@@ -16,6 +16,9 @@
 //! - `locale/check_partial_typing`: every prefix of a 12-character de_DE
 //!   number (`1.234.567,89`) checked as it is typed: one iteration is all
 //!   twelve.
+//! - `locale/check_partial_invalid`: a de_DE number with a stray letter
+//!   typed last (`1.234,5x`), checked: what each key costs while a field
+//!   shows its error. No bar of its own; it reads beside the typing row.
 //!
 //! - `locale/fold_contains_ascii`: a 6-character query, folded once, found
 //!   at the end of a 64-character ASCII text.
@@ -149,6 +152,7 @@ fn locale(c: &mut Criterion) {
 /// The texts a parse row reads, one per call in turn.
 const DE_MONEY: [&str; 4] = ["1.234,56 €", "-9.876,54 €", "12,30 €", "€ 1.000.000,00"];
 const TYPING: &str = "1.234.567,89";
+const INVALID: &str = "1.234,5x";
 
 /// The allocation record of `SAMPLE` calls of `f` after `WARMUP`.
 fn sample(name: &str, mut f: impl FnMut(usize)) {
@@ -193,7 +197,10 @@ fn parsing(c: &mut Criterion) {
         }
         black_box(incomplete)
     };
-    let mut warm = [false; 2];
+    let invalid =
+        |_: usize| black_box(check_partial(black_box(INVALID), &de, NumberParse::typed()));
+    assert_eq!(invalid(0), Partial::Invalid { at: 7 });
+    let mut warm = [false; 3];
     group.bench_function("parse_de_money", |b| {
         if !std::mem::replace(&mut warm[0], true) {
             sample("parse_de_money", |i| {
@@ -213,6 +220,14 @@ fn parsing(c: &mut Criterion) {
             });
         }
         b.iter(|| typing(0));
+    });
+    group.bench_function("check_partial_invalid", |b| {
+        if !std::mem::replace(&mut warm[2], true) {
+            sample("check_partial_invalid", |i| {
+                invalid(i);
+            });
+        }
+        b.iter(|| invalid(0));
     });
     group.finish();
 }

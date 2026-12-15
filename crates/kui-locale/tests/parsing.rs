@@ -666,3 +666,252 @@ fn arabic_signs_and_digits_read_back() {
         Ok(Fixed::new(125, 3))
     );
 }
+
+/// Typed under the Arabic marks (U+066B, U+066C), `.` and `,` take the same
+/// roles, as a Latin layout types them: with ASCII or Arabic digits, with
+/// the locale's signs, part-typed, and as keys. One number that mixes the
+/// two kinds is refused.
+#[test]
+fn latin_marks_under_arabic_ones() {
+    let ar = locale("ar_EG");
+    let typed = NumberParse::typed();
+    let value = |text: &str| parse_number(text, &ar, typed).map(|p| p.value);
+    for (text, raw) in [
+        ("12.5", 125),
+        ("1,234.5", 12_345),
+        ("١,٢٣٤.٥", 12_345),
+        ("١٬٢٣٤٫٥", 12_345),
+        ("\u{61c}-12.5", -125),
+    ] {
+        assert_eq!(value(text), Ok(Fixed::new(raw, 1)), "{text:?}");
+    }
+    // A mix is refused where the reading that got furthest fails: at the
+    // mark of the other kind.
+    assert_eq!(value("1٬234.5"), Err(ParseError::Character { at: 6 }));
+    assert_eq!(value("1,234٫5"), Err(ParseError::Character { at: 5 }));
+    // A number typed with Latin marks reads as en_US reads it, its errors
+    // and their places included.
+    let en = locale("en_US");
+    for text in [
+        "12.5",
+        "1,234.5",
+        "1.2.3",
+        "1,23,4",
+        "1,234,5",
+        "1,2.5",
+        "12,345.678",
+        "99999999999999999999.5",
+    ] {
+        assert_eq!(
+            value(text),
+            parse_number(text, &en, typed).map(|p| p.value),
+            "{text:?}"
+        );
+    }
+    assert_eq!(value("1.2.3"), Err(ParseError::TwoDecimals { at: 3 }));
+    assert_eq!(value("99999999999999999999.5"), Err(ParseError::Overflow));
+    // With the Arabic marks the Arabic pair's own failure stands.
+    assert_eq!(value("99999999999999999999٫5"), Err(ParseError::Overflow));
+    // Marks the caller names are the only ones read.
+    let arabic = typed.marks(Marks {
+        decimal: '\u{66b}',
+        grouping: Some('\u{66c}'),
+    });
+    assert_eq!(
+        parse_number("12.5", &ar, arabic),
+        Err(ParseError::Character { at: 2 })
+    );
+    for text in ["12.", "1,234.", "1,", "."] {
+        assert_eq!(
+            check_partial(text, &ar, typed),
+            Partial::Incomplete,
+            "{text:?}"
+        );
+    }
+    assert_eq!(
+        check_partial("1٬234.", &ar, typed),
+        Partial::Invalid { at: 6 }
+    );
+    for key in [".", ",", "1.5"] {
+        assert!(is_number_key(key, &ar, FieldKind::Number), "{key:?}");
+    }
+    // Only the Arabic pair has a Latin stand-in.
+    assert!(!is_number_key(
+        "\u{66b}",
+        &locale("de_DE"),
+        FieldKind::Number
+    ));
+    assert!(!is_number_key("'", &ar, FieldKind::Number));
+}
+
+/// A column whose one mark has three digits after it is decided when the
+/// digits before it cannot be a group's: a leading zero, or more than
+/// three. One to three digits with no leading zero stay ambiguous.
+#[test]
+fn a_column_of_ratios_decides_its_marks() {
+    let decimal = |mark| {
+        Some(Marks {
+            decimal: mark,
+            grouping: None,
+        })
+    };
+    assert_eq!(detect_marks(&["0.125", "0.375"]), decimal('.'));
+    assert_eq!(detect_marks(&["０.１２５"]), decimal('.'), "fullwidth");
+    // Only an ASCII or fullwidth zero is read as one.
+    assert_eq!(detect_marks(&["٠.١٢٥"]), None);
+    assert_eq!(detect_marks(&["1234.567"]), decimal('.'));
+    assert_eq!(detect_marks(&["-0,125"]), decimal(','));
+    assert_eq!(detect_marks(&["1.234", "5.678"]), None);
+    assert_eq!(detect_marks(&["123.456"]), None);
+    assert_eq!(detect_marks(&["100.000"]), None);
+    assert_eq!(detect_marks(&["0.125", "1,5"]), None);
+}
+
+/// A currency whose symbol holds a bare symbol (en_US's `CA$`) is read
+/// from the bare one too; a symbol that starts with a bidi mark matches
+/// the same text written without it.
+#[test]
+fn bare_and_bidi_led_symbols_read_as_their_currency() {
+    let en = locale("en_US");
+    let cad = Currency::code(*b"CAD");
+    let typed = NumberParse::typed();
+    assert_eq!(
+        en.currency_info(cad).map(|info| info.symbol),
+        Some("CA$"),
+        "anchor: the fixture's symbol"
+    );
+    let read = |text: &str, loc: &Locale, currency| {
+        parse_number(text, loc, typed.money(currency)).map(|p| (p.value, p.currency))
+    };
+    for text in ["CA$5", "$5", "5 $", "CAD 5", "ca$ 5"] {
+        assert_eq!(
+            read(text, &en, cad),
+            Ok((Fixed::new(5, 0), Some(cad))),
+            "{text:?}"
+        );
+    }
+    assert_eq!(read("$5", &en, USD), Ok((Fixed::new(5, 0), Some(USD))));
+    let xbb = Currency::code(*b"XBB");
+    let led = kui_locale::LocaleBuilder::from_raw(fixture("de_DE").raw)
+        .currency(xbb)
+        .add_currency(xbb, "\u{200f}XB", 2, [false, false])
+        .build()
+        .0;
+    for text in ["XB 5", "5 xb", "\u{200f}XB 5"] {
+        assert_eq!(
+            read(text, &led, xbb),
+            Ok((Fixed::new(5, 0), Some(xbb))),
+            "{text:?}"
+        );
+    }
+}
+
+/// Another currency written is `WrongCurrency` to a parse, and no more than
+/// a character to `check_partial`, at the same place.
+#[test]
+fn another_currency_mid_entry_is_invalid_where_it_starts() {
+    let de = locale("de_DE");
+    let money = NumberParse::typed().money(EUR);
+    for (text, at) in [("1.234,56 ₹", 9), ("1,5 USD", 4), ("12 $", 3)] {
+        assert_eq!(
+            parse_number(text, &de, money),
+            Err(ParseError::WrongCurrency { at }),
+            "{text:?}"
+        );
+        assert_eq!(
+            check_partial(text, &de, money),
+            Partial::Invalid { at },
+            "{text:?}"
+        );
+    }
+}
+
+/// Texts from the parser's grammar (§3.8), not from the formatter: a sign
+/// or an open parenthesis, the currency's symbol or code before or after
+/// the body with or without a space, a body that may start with its
+/// decimal mark, grouped in threes or twos, a percent sign, each part from
+/// the locale's own signs and marks and the ASCII ones. In every fixture,
+/// each prefix of each text that reads as a number is a number or may
+/// become one.
+#[test]
+fn grammar_prefixes_never_invalid() {
+    // `D` stands for a decimal mark, `G` for a grouping mark.
+    let bodies = [
+        "5",
+        "1234",
+        "D5",
+        "0D25",
+        "1G234",
+        "1G234D56",
+        "12G34G567D8",
+        "1G234G567",
+    ];
+    let (mut valid, mut checked) = (0, 0);
+    let mut failed = Vec::new();
+    for id in FIXTURE_IDS {
+        let loc = locale(id);
+        let currency = loc.currency();
+        let letters = currency.letters();
+        let code = std::str::from_utf8(&letters).unwrap_or_default();
+        let symbol = loc.currency_info(currency).map_or("", |info| info.symbol);
+        let mut affixes: Vec<(String, String, bool)> = vec![(String::new(), String::new(), false)];
+        for token in [symbol, code].into_iter().filter(|t| !t.is_empty()) {
+            for space in ["", " "] {
+                affixes.push((format!("{token}{space}"), String::new(), true));
+                affixes.push((String::new(), format!("{space}{token}"), true));
+            }
+        }
+        for percent in ["%", loc.percent()] {
+            affixes.push((String::new(), percent.to_owned(), false));
+        }
+        let mut decimals = vec![loc.decimal(), '.', ','];
+        let mut groupings = vec![loc.grouping(), '.', ',', ' '];
+        decimals.dedup();
+        groupings.dedup();
+        let mut texts = std::collections::BTreeSet::new();
+        for body in bodies {
+            for &d in &decimals {
+                for &g in groupings.iter().filter(|&&g| g != d) {
+                    let body: String = body
+                        .chars()
+                        .map(|c| match c {
+                            'D' => d,
+                            'G' => g,
+                            c => c,
+                        })
+                        .collect();
+                    for sign in ["", "-", loc.minus(), "("] {
+                        let close = if sign == "(" { ")" } else { "" };
+                        for (before, after, money) in &affixes {
+                            texts.insert((format!("{sign}{before}{body}{after}{close}"), *money));
+                        }
+                    }
+                }
+            }
+        }
+        for (text, money) in &texts {
+            let opts = if *money {
+                NumberParse::typed().money(currency)
+            } else {
+                NumberParse::typed()
+            };
+            if !matches!(check_partial(text, &loc, opts), Partial::Valid(_)) {
+                continue;
+            }
+            valid += 1;
+            for (end, _) in text.char_indices().skip(1) {
+                let partial = check_partial(&text[..end], &loc, opts);
+                checked += 1;
+                if matches!(partial, Partial::Invalid { .. }) && failed.len() < 20 {
+                    failed.push(format!(
+                        "{id}: {:?} of {text:?} is {partial:?}",
+                        &text[..end]
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert!(valid > 5_000, "anchor: {valid} texts read as numbers");
+    assert!(checked > 30_000, "anchor: {checked} prefixes");
+}
