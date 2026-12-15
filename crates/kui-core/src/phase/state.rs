@@ -866,6 +866,13 @@ impl<S> PartialEq for StateId<S> {
 impl<S> Eq for StateId<S> {}
 
 impl<S> StateId<S> {
+    /// The same state with its type forgotten, for a store that keeps
+    /// states of many types, or one state's type it cannot name.
+    #[must_use]
+    pub const fn erased(self) -> ErasedStateId {
+        ErasedStateId(self.handle)
+    }
+
     /// The state's slot, whatever its type.
     pub(crate) const fn key(self) -> StateKey {
         self.handle
@@ -890,9 +897,15 @@ impl<S> fmt::Debug for StateId<S> {
 /// A state's slot, whatever its type ([`StateId::key`]).
 pub(crate) type StateKey = Handle<StateBox>;
 
-/// A state a node owns, whatever its type.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ErasedStateId(StateKey);
+/// A state's id with its type forgotten, made by [`StateId::erased`].
+///
+/// It is `Copy`, and equal only to the id of the same state of the same
+/// window: keep it with the window that made it. A state put in a removed
+/// one's place gets another id, so an id kept past its state's removal
+/// never names its successor. Its order is stable but otherwise
+/// unspecified.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ErasedStateId(StateKey);
 
 impl ErasedStateId {
     /// The state's slot.

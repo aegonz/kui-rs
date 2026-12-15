@@ -165,7 +165,9 @@ pub use reconcile::ReconcileMutant;
 pub use reconcile::{AlwaysRebuild, Kids, Named};
 #[doc(hidden)]
 pub use state::__state;
-pub use state::{Lens, LensAt, LensAtMut, MAX_OWNED, State, StateCx, StateId, Tracked, Untracked};
+pub use state::{
+    ErasedStateId, Lens, LensAt, LensAtMut, MAX_OWNED, State, StateCx, StateId, Tracked, Untracked,
+};
 pub use text::{TextConfig, TextSize};
 pub use wake::WakeStats;
 
