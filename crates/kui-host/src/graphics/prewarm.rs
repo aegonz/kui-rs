@@ -191,12 +191,15 @@ pub struct PrewarmCounts {
     /// start's hook claims nothing (F-877): the frame thread's.
     pub starts_moved: u64,
     /// Marked starts that moved once the hook had claimed or missed them:
-    /// the commit is the old start's. One planned again at several wakes
-    /// counts once. The frame thread's.
+    /// the commit is the old start's. The same new start planned again at
+    /// several wakes counts once; a start that drifts or alternates between
+    /// wakes counts at each new value. The frame thread's.
     pub moves_lost: u64,
     /// Those of [`Self::moves_lost`] whose commit was under way and did not
     /// cover the new start: a wake was asked for at the old one, to mark the
-    /// new one after the commit ([`StartMark::Rewake`]).
+    /// new one after the commit ([`StartMark::Rewake`]). Taken from a start's
+    /// first plan only: a later plan of the same start that asks for the wake
+    /// (the gate reopened) is not counted.
     pub rewakes: u64,
     /// Frames that waited for a commit that ended without warming (no
     /// buffer): told warm, started cold; the frame thread's. A wait that
@@ -870,7 +873,8 @@ mod metal {
             }
         }
 
-        /// What the slot and the hook counted.
+        /// What the slot and the hook counted. A miss lands on the latch
+        /// before its count, so a readout can see the one without the other.
         fn counts(&self) -> PrewarmCounts {
             let mut counts = self.cell.lock().slot.counts();
             for (count, missed) in counts.unwarmed.0.iter_mut().zip(&self.missed) {

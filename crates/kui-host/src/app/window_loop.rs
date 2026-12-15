@@ -1291,11 +1291,14 @@ where
     /// the start, marked for the hook
     /// ([`StartMarks::plan`](crate::graphics::prewarm::StartMarks::plan)).
     ///
-    /// Plain while the pacer holds the pre-warm off then, when the frame
-    /// keeps the one committed for a start less than [`KEEP_WARM`] earlier,
-    /// and while the window's previous frame is predicted still on the GPU
-    /// [`HOOK_LEAD`] before `at` (D3): the GPU is awake, and the frame stays
-    /// armed, to be told warm at its decide if the GPU is awake then.
+    /// Plain while the pacer holds the pre-warm off when the start is planned
+    /// with nothing armed or moves (a start the frame end armed is marked
+    /// without asking again, so a gate that closes in between costs one
+    /// blit), when the frame keeps the one committed for a start less than
+    /// [`KEEP_WARM`] earlier, and while the window's previous frame is
+    /// predicted still on the GPU [`HOOK_LEAD`] before `at` (D3): the GPU is
+    /// awake, and the frame stays armed, to be told warm at its decide if the
+    /// GPU is awake then.
     #[inline]
     fn start_mark(&mut self, at: Instant) -> StartMark {
         let frame = self.next_frame_id;
@@ -1414,7 +1417,9 @@ where
             _ => {}
         }
         // Committed for a start it left (`Told::Gone`): it started from an
-        // instant not its marked start.
+        // instant not its marked start. A commit that ran past the keep and
+        // then found no buffer is also the hook's NoBuffer, so that frame
+        // counts twice (it needs the commit preempted for 650 us).
         #[cfg(feature = "metrics")]
         if self.went_cold && matches!(started, Started::Committing | Started::Warmed) {
             self.prewarm_counts.unwarmed.note(Unwarmed::NoMark);
