@@ -974,6 +974,49 @@ fn focused_arrow_repaints_only_the_selection_node_with_zero_bmp() {
     );
 }
 
+/// The selection paints from the position its slot shows: a row inserted
+/// above the selected key moves the key's row one down in the same slot,
+/// and the selection repaints one row down with it.
+#[test]
+fn a_row_inserted_above_moves_the_selection_with_its_key() {
+    let (mut phases, st, _, mut delta) = mount_keyed(
+        64,
+        48,
+        (0..40_u32).map(Slot::row),
+        (400, 220),
+        NavKeys::ARROWS,
+        false,
+        &kui_widgets::probe::THEME,
+    );
+    let sel_node = nodes_of::<SelectionBody<Shelf>>(&phases)[0];
+    let rects = |delta: &FrameDelta| -> Vec<[f32; 4]> {
+        segment_quads(delta, sel_node)
+            .iter()
+            .map(|q| q.rect)
+            .collect()
+    };
+    phases.lease().update(st, |s, marks| {
+        assert_eq!(s.table.select(marks, Some(5), 0), Shown::Yes(5));
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let before = rects(&delta);
+    assert!(!before.is_empty(), "the selection paints row 5");
+    phases.lease().update(st, |s, marks| {
+        s.table.set_rows(
+            marks,
+            std::iter::once(Slot::row(60)).chain((0..40_u32).map(Slot::row)),
+        );
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    let shifted: Vec<[f32; 4]> = before
+        .iter()
+        .map(|r| [r[0], r[1] + 20.0, r[2], r[3] + 20.0])
+        .collect();
+    assert_eq!(rects(&delta), shifted, "one row down, with its key");
+}
+
 /// The position of the row at the viewport's top (under a `head_h` head),
 /// through a hit test of the last frame. Slots are keyed (W6a-1), so the
 /// slot hit is mapped to the position it was placed at.
