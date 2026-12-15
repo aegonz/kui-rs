@@ -25,6 +25,9 @@
 //!   strips and hints, whose bodies read their parts' rooms from the look
 //!   in Paint, switching feel in the same rooms: Paint re-runs on them and
 //!   no other lane runs.
+//! - `widgets/spinner_tick`: one spinner turning on a page of 1,000 keys:
+//!   one Paint a frame, and nothing else. `render/spinner_tick` is the
+//!   renderer's share.
 //!
 //! The frames are `kui_widgets::ab`'s, as the `core/` workloads' are
 //! kui-core's (base's copy of this file is built against head's crates),
@@ -37,7 +40,7 @@ use std::sync::Arc;
 
 use kui_widgets::ab::{
     BuilderLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, ReleaseEaseLoad,
-    RoomPaintLoad, SchemeFadeLoad, SchemeFadeStep, ThemeLoad, ThemeStep,
+    RoomPaintLoad, SchemeFadeLoad, SchemeFadeStep, SpinnerLoad, ThemeLoad, ThemeStep,
 };
 use kui_widgets::list::ab::{ListLoad, ListStep};
 
@@ -80,6 +83,9 @@ const DECLARED: &[(&str, DeclaredArm)] = &[
 /// ([`RoomPaintLoad`]).
 const ROOM_PAINT: &str = "widgets/room_paint_switch";
 
+/// One spinner turning on a page of 1,000 keys ([`SpinnerLoad`]).
+const SPINNER_TICK: &str = "widgets/spinner_tick";
+
 /// The virtual list's rows (design 1.5 §6.1): a scroll inside a step, a
 /// step, a jump and a fling, at three counts whose visits are equal
 /// ([`ListLoad`]).
@@ -111,6 +117,7 @@ pub const NAMES: &[&str] = &[
     DECLARED[1].0,
     DECLARED[2].0,
     ROOM_PAINT,
+    SPINNER_TICK,
     LISTS[0].0,
     LISTS[1].0,
     LISTS[2].0,
@@ -164,6 +171,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == ROOM_PAINT {
         let mut load = RoomPaintLoad::new(Arc::new(kui_text::testing::plex_sans()));
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
+    if name == SPINNER_TICK {
+        let mut load = SpinnerLoad::new();
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });

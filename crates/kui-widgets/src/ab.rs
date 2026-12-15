@@ -42,7 +42,9 @@ use crate::panels;
 use crate::probe;
 use crate::theme::{ACCENT_TOKENS, CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
 use crate::themes::{FeelId, SchemeId, Themes};
-use crate::{Button, ButtonBody, Component, Lay, OwnCx, Root, ScrollAxes, ScrollState, Ui, Widget};
+use crate::{
+    Button, ButtonBody, Component, Lay, OwnCx, Root, ScrollAxes, ScrollState, Spinner, Ui, Widget,
+};
 
 /// The keys on a [`ThemeLoad`]'s board.
 pub const KEYS: usize = 1_000;
@@ -890,6 +892,84 @@ impl ReleaseEaseLoad {
 }
 
 impl Default for ReleaseEaseLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// [`Board`] with a spinner over it.
+#[derive(PartialEq)]
+struct Waiting;
+
+impl Component for Waiting {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().show(|ui| {
+            ui.add(Spinner::new());
+            ui.add(Board);
+        });
+    }
+}
+
+/// `widgets/spinner_tick`: one spinner going round on the page of the
+/// 1,000-key board, a 120 Hz refresh a frame, in the window's share alone
+/// (`render/spinner_tick` is the renderer's).
+///
+/// Each frame asserts exactly one Paint and no other lane or node, and one
+/// segment written.
+pub struct SpinnerLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    now: Instant,
+}
+
+impl SpinnerLoad {
+    /// The board past its first frame, the spinner past its delay and its
+    /// fade-in.
+    #[must_use]
+    pub fn new() -> Self {
+        let config = Config {
+            nodes: 2 * KEYS,
+            rows: 3 * KEYS + 64,
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(VIEW.0, VIEW.1, 1.0);
+        let themes = probe::THEME.install(&mut unrooted.lease());
+        let mut load = Self {
+            phases: unrooted.root(themes.root(Waiting)),
+            delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
+            now: Instant::now(),
+        };
+        for at in [0, 300, 600] {
+            let now = load.now + Duration::from_millis(at);
+            load.delta.reset();
+            load.phases.frame_sampled(at == 0, now, &mut load.delta);
+        }
+        load.now += Duration::from_millis(600);
+        load.delta.reset();
+        load
+    }
+
+    /// One refresh.
+    ///
+    /// # Panics
+    ///
+    /// When the frame does other than paint the spinner and write it.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        self.now += Duration::from_nanos(8_333_333);
+        let before = self.phases.visits();
+        self.phases.frame_sampled(false, self.now, &mut self.delta);
+        let visits = self.phases.visits().since(before);
+        assert_eq!(visits.lane(PAINT), 1, "the spinner paints");
+        assert_eq!(visits.nodes_visited(), 1, "no other lane or node runs");
+        assert_eq!(self.delta.segments().len(), 1, "its segment is written");
+        self.delta.reset();
+        fold(visits)
+    }
+}
+
+impl Default for SpinnerLoad {
     fn default() -> Self {
         Self::new()
     }

@@ -33,8 +33,8 @@ use std::time::Duration;
 
 use kui_records::{
     BurstSpec, DeltaCapacity, DeltaFlags, EmitterBlend, EmitterCurve, EmitterRec, EmitterShape,
-    FrameDelta, Layer, Paint, PaletteEntry, PresentTime, PropId, QuadRec, RowIndex, RowKind,
-    RowLocal, SegmentHeader, SegmentId,
+    FrameDelta, Layer, LineCap, LineRec, Paint, PaletteEntry, PresentTime, PropId, QuadRec,
+    RowIndex, RowKind, RowLocal, SegmentHeader, SegmentId,
 };
 use kui_render::{
     DeviceOptions, DeviceShared, Outcome, RetainedTarget, WindowConfig, WindowRenderer,
@@ -415,8 +415,12 @@ impl CompositeOnly {
 /// rewrites one overlay-band quad and moves the overlay row
 /// (`Outcome::IdenticalComposite`, zero base redraw), composites target + band
 /// onto the drawable, submits, and notes the band submission.
+///
+/// With [`BandFigure::Spokes`] it is `render/spinner_tick`: the same frames
+/// with a spinner's eight lines in the quad's place.
 pub struct BandTick {
     shared: Arc<DeviceShared>,
+    figure: BandFigure,
     window: WindowRenderer,
     target: RetainedTarget,
     drawable: wgpu::Texture,
@@ -425,10 +429,31 @@ pub struct BandTick {
     last: Option<wgpu::SubmissionIndex>,
 }
 
+/// What a [`BandTick`] writes each frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BandFigure {
+    /// One quad.
+    Quad,
+    /// Eight round-ended lines, each of another strength each frame, as a
+    /// `kui_widgets::Spinner` of 16 points at 2x records them.
+    Spokes,
+}
+
+/// A turning spinner's lines at refresh `tick`, drawn with `row`.
+fn spokes(tick: u32, row: RowIndex) -> [LineRec; 8] {
+    std::array::from_fn(|i| {
+        let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+        let at = |radius: f32| [48.0 + sin * radius, 48.0 - cos * radius];
+        let alpha = (tick * 2).wrapping_sub(i as u32 * 32) as u8;
+        let ink = Paint::Literal(Color::rgba(200, 200, 208, alpha | 0x20));
+        LineRec::new(at(9.0), at(14.0), 4.0, ink, row).with_cap(LineCap::Round)
+    })
+}
+
 impl BandTick {
     /// Build the 2,000-row retained target plus four overlay-band segments on
     /// `shared` and complete the initial full frame.
-    pub fn new(shared: &Arc<DeviceShared>) -> Self {
+    pub fn new(shared: &Arc<DeviceShared>, figure: BandFigure) -> Self {
         let list = ListScene::new(ListSize::Rows2k);
         let mut cfg = list.config();
         cfg.max_rows = cfg.max_rows.max(16);
@@ -458,6 +483,7 @@ impl BandTick {
         });
         Self {
             shared: Arc::clone(shared),
+            figure,
             window,
             target,
             drawable,
@@ -467,9 +493,9 @@ impl BandTick {
         }
     }
 
-    /// One steady band-only frame: rewrite one overlay quad, translate the
-    /// overlay row, apply + render (`IdenticalComposite`), composite, submit,
-    /// and note the band submission.
+    /// One steady band-only frame: rewrite one overlay quad (or the spokes),
+    /// translate the overlay row, apply + render (`IdenticalComposite`),
+    /// composite, submit, and note the band submission.
     pub fn frame(&mut self) {
         self.tick = self.tick.wrapping_add(1);
         let dx = ((self.tick % 64) as f32) * 2.0;
@@ -498,7 +524,10 @@ impl BandTick {
             Paint::Literal(Color::rgba(40, 140, blue, 210)),
             band_row_idx,
         );
-        seg.push(&[quad]);
+        match self.figure {
+            BandFigure::Quad => seg.push(&[quad]),
+            BandFigure::Spokes => seg.push(&spokes(self.tick, band_row_idx)),
+        }
         seg.finish();
 
         self.window.apply(&self.delta);

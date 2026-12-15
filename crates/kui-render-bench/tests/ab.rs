@@ -110,6 +110,7 @@ fn a_render_run_reports_what_the_names_list() {
             "render/composite_only",
             "render/band_tick",
             "render/band_tick_busy",
+            "render/spinner_tick",
         ],
     );
 }
@@ -178,6 +179,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          widgets/feel_switch_parts\n\
          widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
          widgets/declared_part_paint_1k_lent\nwidgets/room_paint_switch\n\
+         widgets/spinner_tick\n\
          list/scroll_in_window_1k\nlist/scroll_in_window_100k\nlist/scroll_in_window_10m\n\
          list/step_1k\nlist/step_100k\nlist/step_10m\n\
          list/jump_1k\nlist/jump_100k\nlist/jump_10m\nlist/fling_100k\n\
@@ -203,6 +205,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          render/band_tick_busy (advisory: back to back, its staging ring waits on the GPU and \
          its polls, staged writes and submits do the work of whichever earlier submissions \
          completed (F-867); render/band_tick gates the in-place route of the same scene)\n\
+         render/spinner_tick\n\
          fx/burst_64\n"
     );
     let _gpu = GPU
@@ -470,6 +473,7 @@ fn the_widgets_workloads_allocate_nothing_once_warm() {
             "widgets/declared_part_paint_1k_styled",
             "widgets/declared_part_paint_1k_lent",
             "widgets/room_paint_switch",
+            "widgets/spinner_tick",
         ]
     );
     for run in &runs {
