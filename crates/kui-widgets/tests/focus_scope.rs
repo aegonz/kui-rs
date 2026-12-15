@@ -1,7 +1,7 @@
 //! Tab and the arrows among real controls: a `FocusScope` of buttons, a
-//! field in one, Full Keyboard Access off, a pop-up of buttons alone, the
-//! node a pop-up's content names for the focus, and a Tab order of a
-//! container's own.
+//! field in one, one inside a scroll, Full Keyboard Access off, a pop-up of
+//! buttons alone, the node a pop-up's content names for the focus, and a Tab
+//! order of a container's own.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -9,13 +9,14 @@ use std::time::Instant;
 
 use kui_core::cells::{ByPtr, Local};
 use kui_core::input::{Input, Key, Modifiers, NamedKey, Pending, Stamp, Text};
-use kui_core::layout::Size;
+use kui_core::layout::{Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind};
 use kui_core::phase::{Action, ActionCx, Body, Config, MeasureCx, Phases, Rd, StateId, lane};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_widgets::popup::Reason;
 use kui_widgets::{
-    AppRoot, Button, Component, Dismissed, FocusScope, Lay, Popup, PopupState, Ui, Widget,
+    AppRoot, Button, Component, Dismissed, FocusScope, Lay, Popup, PopupState, ScrollAxes,
+    ScrollState, Spacer, Ui, Widget,
 };
 
 const DELTA: DeltaCapacity = DeltaCapacity {
@@ -95,11 +96,15 @@ enum Middle {
     Sheet,
     /// A column scope of a button, a field that types and a button.
     Form,
+    /// A column scope of three buttons, 200 x 150, atop 1,000 x 1,000 of
+    /// content in a scroll of both axes shown 200 x 200.
+    Scrolled,
 }
 
 #[derive(PartialEq)]
 struct PageView {
     st: StateId<Page>,
+    scroll: StateId<ScrollState>,
     middle: Middle,
     names: ByPtr<Arc<Mutex<HashMap<&'static str, NodeId>>>>,
 }
@@ -181,6 +186,24 @@ impl Component for PageView {
                         self.button(ui, "three");
                     });
                 }
+                Middle::Scrolled => {
+                    ui.sized(SizedBox::fixed(Size::new(200.0, 200.0)))
+                        .show(|ui| {
+                            ui.scroll(self.scroll).both().show(|ui| {
+                                ui.column().show(|ui| {
+                                    let tools = SizedBox::fixed(Size::new(200.0, 150.0));
+                                    ui.sized(tools).show(|ui| {
+                                        ui.focus_scope(FocusScope::column()).show(|ui| {
+                                            for name in ["one", "two", "three"] {
+                                                self.button(ui, name);
+                                            }
+                                        });
+                                    });
+                                    ui.add(Spacer::fixed(Size::new(1_000.0, 1_000.0)));
+                                });
+                            });
+                        });
+                }
                 Middle::Sheet => {
                     ui.popup(&open, Popup::sheet(on_dismiss)).show(|ui| {
                         self.field(ui, "a");
@@ -202,6 +225,7 @@ struct Window {
     delta: FrameDelta,
     pending: Pending,
     st: StateId<Page>,
+    scroll: StateId<ScrollState>,
     names: Names,
 }
 
@@ -209,7 +233,7 @@ impl Window {
     fn new(middle: Middle) -> Self {
         let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
         unrooted.set_viewport(400, 400, 1.0);
-        let (themes, st) = {
+        let (themes, st, scroll) = {
             let mut lease = unrooted.lease();
             let themes = kui_widgets::probe::THEME.install(&mut lease);
             let st = lease.insert_state(|cx| Page {
@@ -217,11 +241,12 @@ impl Window {
                 heard: cx.local(None),
                 clicks: cx.local(0),
             });
-            (themes, st)
+            (themes, st, lease.insert_state(ScrollState::new))
         };
         let names = Names::default();
         let view = PageView {
             st,
+            scroll,
             middle,
             names: ByPtr::new(Arc::clone(&names)),
         };
@@ -230,6 +255,7 @@ impl Window {
             delta: FrameDelta::with_capacity(DELTA),
             pending: Pending::new(),
             st,
+            scroll,
             names,
         };
         window.settle();
@@ -289,6 +315,11 @@ impl Window {
     fn clicks(&mut self) -> u32 {
         let lease = self.phases.lease();
         *lease.state(self.st).unwrap().clicks.get(&lease)
+    }
+
+    /// The drawn offset of the page's scroll.
+    fn at(&mut self) -> [f32; 2] {
+        ScrollState::shown_offset(&self.phases.lease(), self.scroll, ScrollAxes::Both)
     }
 
     /// The reason the pop-up's owner heard last.
@@ -435,4 +466,55 @@ fn a_field_in_a_scope_keeps_its_keys() {
         Some("text"),
         "back where it left"
     );
+}
+
+/// A column scope inside a scroll takes the keys it steps with: the up and
+/// down arrows, Home and End move the focus and never the scroll, at an end
+/// too. The keys it leaves scroll: the arrows across, Page Up and Page Down,
+/// Shift-Space, and the arrows with Option or Command; bare Space presses
+/// the focused button. Every member shows at the top, so a focus move needs
+/// no scroll to show it.
+#[test]
+fn a_scope_inside_a_scroll_moves_the_focus_not_the_scroll() {
+    use NamedKey::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, End, Home, PageDown, PageUp};
+    use NamedKey::{Space, Tab};
+    const ALT: Modifiers = Modifiers::ALT;
+    const CMD: Modifiers = Modifiers::SUPER;
+    const NONE: Modifiers = Modifiers::NONE;
+    let mut w = Window::new(Middle::Scrolled);
+    w.key(Tab);
+    assert_eq!(w.key(Tab), Some("one"));
+    let steps = [
+        (ArrowDown, "two"),
+        (End, "three"),
+        (ArrowDown, "three"),
+        (ArrowUp, "two"),
+        (Home, "one"),
+        (ArrowUp, "one"),
+    ];
+    for (key, to) in steps {
+        assert_eq!(w.key(key), Some(to), "{key:?}");
+        assert_eq!(w.at(), [0.0, 0.0], "{key:?} moves the focus, not the page");
+    }
+    // A page of 200 points keeps an eighth, 25, in view; the content is
+    // 1,000 x 1,150.
+    let scrolls = [
+        (ArrowRight, NONE, [40.0, 0.0]),
+        (ArrowLeft, NONE, [0.0, 0.0]),
+        (PageDown, NONE, [0.0, 175.0]),
+        (PageUp, NONE, [0.0, 0.0]),
+        (ArrowDown, ALT, [0.0, 175.0]),
+        (Space, Modifiers::SHIFT, [0.0, 0.0]),
+        (ArrowDown, CMD, [0.0, 950.0]),
+        (ArrowRight, CMD, [800.0, 950.0]),
+        (ArrowUp, CMD, [800.0, 0.0]),
+        (ArrowLeft, CMD, [0.0, 0.0]),
+    ];
+    for (key, modifiers, to) in scrolls {
+        assert_eq!(w.key_with(key, modifiers), Some("one"), "{key:?}");
+        assert_eq!(w.at(), to, "{key:?} {modifiers:?}");
+    }
+    assert_eq!(w.key(Space), Some("one"));
+    assert_eq!(w.clicks(), 1, "Space is the button's");
+    assert_eq!(w.at(), [0.0, 0.0]);
 }
