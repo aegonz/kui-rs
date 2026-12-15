@@ -212,6 +212,8 @@ impl RestoreTracker {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) use macos::ns_window;
+#[cfg(target_os = "macos")]
 pub use macos::{PlacementObserver, connected_screens, title_bar_inset, window_now};
 
 #[cfg(target_os = "macos")]
@@ -351,7 +353,7 @@ mod macos {
 
     /// `window`'s AppKit window: `None` off the main thread, or for a
     /// window that is not an AppKit window.
-    fn ns_window(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
+    pub(crate) fn ns_window(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
         let _mtm = MainThreadMarker::new()?;
         let handle = window.window_handle().ok()?;
         let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {

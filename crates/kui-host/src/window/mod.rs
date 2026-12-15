@@ -2,7 +2,8 @@
 //! and the OS input settings its handlers read ([`input_preferences`]).
 //!
 //! Also the window's placement ([`placement`]: the screens, its frame,
-//! and the notifications that tell its restore frame), the system's
+//! and the notifications that tell its restore frame), the title-bar
+//! area KUI draws ([`title_bar`]: a drag there moves the window), the system's
 //! chrome over a full-screen window and (macOS) the text
 //! view that routes the window's keys through the text system, with the
 //! wake the UI thread reaches it by, and the rules by which that view
@@ -22,6 +23,7 @@ pub mod presentation;
 pub mod secure_input;
 #[cfg(target_os = "macos")]
 pub mod text_view;
+pub mod title_bar;
 
 /// The text view is macOS's: elsewhere a window has none, and its keys
 /// take winit's own path.

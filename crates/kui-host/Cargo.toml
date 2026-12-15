@@ -188,3 +188,11 @@ harness = false
 name = "menu_titles"
 harness = false
 required-features = ["testing"]
+
+# The text view keeps a press's primary mouse-down for a window drag
+# (`window::title_bar`), with AppKit's own events headless
+# (`TextView::install_headless`, a test hook).
+[[test]]
+name = "kept_press"
+harness = false
+required-features = ["testing"]

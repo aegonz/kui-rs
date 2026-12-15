@@ -4,8 +4,9 @@
 //! ([`HostReply`] or [`HostError`]), and the job that carries a request
 //! from the window that asked to the thread that runs it ([`HostJob`]).
 //! App code names a request by its own type ([`OpenUrl`], [`Reveal`],
-//! [`Activate`], the panels' [`OpenPanel`] and [`SavePanel`], the
-//! Keychain's [`StoreSecret`], [`ReadSecret`] and [`DeleteSecret`]), each
+//! [`Activate`], the window's [`DragWindow`] and [`TitleBarAction`], the
+//! panels' [`OpenPanel`] and [`SavePanel`], the Keychain's
+//! [`StoreSecret`], [`ReadSecret`] and [`DeleteSecret`]), each
 //! an [`Ask`] that names its answer's type; a
 //! cancel is the seam's own and no `Ask`, so app code never starts one.
 //! kui-core builds requests (`kui_core::host::HostCall`,
@@ -272,6 +273,35 @@ impl Reveal {
 /// macOS 14). Answers `()`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Activate;
+
+/// Move the asking window with the pointer, from its own drag area.
+/// Answers `()`.
+///
+/// The press in progress becomes the system's window drag, which moves the
+/// window until the button comes up. For a primary-button drag that began
+/// on the window's own drag area (an empty toolbar row), sent once the drag
+/// starts.
+///
+/// The host does nothing when the button is already up as the request
+/// runs: a quick flick can end first, and a drag started then would stick
+/// to the pointer. Once the system has the press, the window hears the
+/// pointer taken (`Input::Cancel` in kui-core): the press ends there, a
+/// late button-up does nothing, and the next press is a first click.
+/// From a window only: a request with no window answers `NoWindow`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DragWindow;
+
+/// Do the user's title-bar double-click action on the asking window.
+/// Answers `()`.
+///
+/// The action is System Settings' "Double-click a window's title bar to":
+/// zoom, minimise, or nothing. A value the host does not know zooms. A
+/// window that cannot be resized does not zoom, one that cannot be
+/// minimised does not minimise, and a full-screen window does neither. For
+/// a double-click on the window's own drag area. From a window only, as
+/// [`DragWindow`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TitleBarAction;
 
 /// Pick files or folders to open (host-seam note §4 (e)).
 ///
@@ -855,8 +885,9 @@ impl KeychainOp {
 ///
 /// kui-core's `HostCall<Self::Answer>`, `Lease::host_send` and kui-host's
 /// `HostHandle` take only these. **Sealed:** only this crate's request
-/// kinds ([`OpenUrl`], [`Reveal`], [`Activate`], the panels'
-/// [`OpenPanel`] and [`SavePanel`], and the Keychain's
+/// kinds ([`OpenUrl`], [`Reveal`], [`Activate`], [`DragWindow`],
+/// [`TitleBarAction`], the panels' [`OpenPanel`] and [`SavePanel`], and
+/// the Keychain's
 /// [`StoreSecret`], [`ReadSecret`] and [`DeleteSecret`]) implement it,
 /// each with the answer its request gives, so a request can be paired with
 /// no other answer type, and no `Ask` is a [`HostRequest::Cancel`]: only
@@ -929,6 +960,18 @@ impl sealed::Request for Activate {
     }
 }
 
+impl sealed::Request for DragWindow {
+    fn into_request(self) -> HostRequest {
+        HostRequest::DragWindow(self)
+    }
+}
+
+impl sealed::Request for TitleBarAction {
+    fn into_request(self) -> HostRequest {
+        HostRequest::TitleBarAction(self)
+    }
+}
+
 impl Ask for OpenUrl {
     type Answer = ();
 }
@@ -938,6 +981,14 @@ impl Ask for Reveal {
 }
 
 impl Ask for Activate {
+    type Answer = ();
+}
+
+impl Ask for DragWindow {
+    type Answer = ();
+}
+
+impl Ask for TitleBarAction {
     type Answer = ();
 }
 
@@ -1040,6 +1091,12 @@ pub enum HostRequest {
     Reveal(Reveal),
     /// Bring the app forward (§4 (c)). Answers [`HostReply::Done`].
     Activate(Activate),
+    /// Move the asking window with the pointer. Answers
+    /// [`HostReply::Done`], whether or not the button was still down.
+    DragWindow(DragWindow),
+    /// The user's double-click action on the asking window. Answers
+    /// [`HostReply::Done`].
+    TitleBarAction(TitleBarAction),
     /// Pick files or folders to open (§4 (e)). Answers
     /// [`HostReply::Paths`].
     OpenPanel(OpenPanel),
@@ -1083,6 +1140,8 @@ impl HostRequest {
             Self::OpenUrl(_)
             | Self::Reveal(_)
             | Self::Activate(_)
+            | Self::DragWindow(_)
+            | Self::TitleBarAction(_)
             | Self::OpenPanel(_)
             | Self::SavePanel(_) => Executor::Main,
             Self::Keychain(_) => Executor::Worker,
@@ -1124,7 +1183,10 @@ impl HostRequest {
             Self::OpenPanel(panel) => panel.check(),
             Self::SavePanel(panel) => panel.check(),
             Self::Keychain(op) => op.check(),
-            Self::Activate(_) | Self::Cancel { .. } => Ok(()),
+            Self::Activate(_)
+            | Self::DragWindow(_)
+            | Self::TitleBarAction(_)
+            | Self::Cancel { .. } => Ok(()),
         }
     }
 }
@@ -1162,6 +1224,18 @@ impl From<Reveal> for HostRequest {
 impl From<Activate> for HostRequest {
     fn from(activate: Activate) -> Self {
         Self::Activate(activate)
+    }
+}
+
+impl From<DragWindow> for HostRequest {
+    fn from(drag: DragWindow) -> Self {
+        Self::DragWindow(drag)
+    }
+}
+
+impl From<TitleBarAction> for HostRequest {
+    fn from(action: TitleBarAction) -> Self {
+        Self::TitleBarAction(action)
     }
 }
 
@@ -1741,6 +1815,13 @@ mod tests {
             Executor::Main
         );
         assert_eq!(HostRequest::from(Activate).executor(), Executor::Main);
+        // The window's own: AppKit's, on the main thread, and nothing that
+        // a cancel ends while it runs.
+        for window in [DragWindow.into(), HostRequest::from(TitleBarAction)] {
+            assert_eq!(window.executor(), Executor::Main);
+            assert!(!window.ends_while_running());
+            assert_eq!(window.check(), Ok(()));
+        }
         let ticket = Ticket::next();
         for on in [Executor::Main, Executor::Worker] {
             assert_eq!(
@@ -1899,6 +1980,16 @@ mod tests {
         answer(OpenUrl::web("https://a.example"));
         answer(Reveal::new(["/tmp/a"]));
         answer(Activate);
+        answer(DragWindow);
+        answer(TitleBarAction);
+        assert_eq!(
+            HostRequest::from_ask(DragWindow),
+            HostRequest::DragWindow(DragWindow)
+        );
+        assert_eq!(
+            HostRequest::from_ask(TitleBarAction),
+            HostRequest::TitleBarAction(TitleBarAction)
+        );
         assert_eq!(
             HostRequest::from_ask(Reveal::new(["/tmp/a"])),
             HostRequest::Reveal(Reveal::new(["/tmp/a"]))
