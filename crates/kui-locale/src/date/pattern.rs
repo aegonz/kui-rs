@@ -466,7 +466,7 @@ mod tests {
         assert_eq!(ops[0], "Day(1)");
         let (ops, _) = compiled("HH:mm zzzz", ALL).unwrap();
         assert_eq!(ops, ["Hour(H23, 2)", "\":\"", "Minute(2)"]);
-        let (ops, _) = compiled("d QQQ y", ALL).unwrap();
+        let (ops, _) = compiled("d QQQQ y", ALL).unwrap();
         assert_eq!(ops, ["Day(1)", "\" \"", "Year(1)"]);
         // A literal before a dropped first field goes with it, and so does
         // the one after: no leading separator.

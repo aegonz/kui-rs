@@ -292,7 +292,7 @@ fn pattern_fallbacks() {
     );
 
     // A form whose pattern does not compile: the medium date.
-    let (refused, taken) = Locale::from_raw(&with_pattern(en.clone(), "tpl.MMMd", "QQQ"));
+    let (refused, taken) = Locale::from_raw(&with_pattern(en.clone(), "tpl.MMMd", "QQQQ"));
     assert_eq!(taken, Fallbacks::DATES);
     assert_eq!(
         date(morning, DateForm::MonthDay, &refused).as_str(),
