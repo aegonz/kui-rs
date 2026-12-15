@@ -67,3 +67,8 @@ test = true
 name = "wake_probe"
 path = "src/bin/wake_probe.rs"
 test = true
+
+[[bin]]
+name = "controls_gallery"
+path = "src/bin/controls_gallery.rs"
+test = true

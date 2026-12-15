@@ -238,6 +238,8 @@ pub struct WindowCounts {
     frames: std::sync::atomic::AtomicU64,
     ingests: std::sync::atomic::AtomicU64,
     replans: std::sync::atomic::AtomicU64,
+    staged: std::sync::atomic::AtomicU64,
+    upload_waits: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "metrics")]
@@ -268,6 +270,18 @@ impl WindowCounts {
     /// ([`UiCore::replanned`]).
     pub fn replans(&self) -> u64 {
         self.replans.load(Ordering::Relaxed)
+    }
+
+    /// Frames whose writes were staged, the frame before them still on the
+    /// GPU, and not made in place ([`kui_render::UploadStats::frames_staged`]).
+    pub fn staged(&self) -> u64 {
+        self.staged.load(Ordering::Relaxed)
+    }
+
+    /// Times a write waited for the GPU, for its staging region or for
+    /// room ([`kui_render::UploadStats`]'s `ring_waits` and `upload_waits`).
+    pub fn upload_waits(&self) -> u64 {
+        self.upload_waits.load(Ordering::Relaxed)
     }
 }
 
@@ -1096,6 +1110,8 @@ impl CoreWindow {
             frames: std::sync::atomic::AtomicU64::new(0),
             ingests: std::sync::atomic::AtomicU64::new(0),
             replans: std::sync::atomic::AtomicU64::new(0),
+            staged: std::sync::atomic::AtomicU64::new(0),
+            upload_waits: std::sync::atomic::AtomicU64::new(0),
         });
         let mut unrooted = unrooted_for_window(config, wake, &cover);
         unrooted.set_viewport(viewport.width, viewport.height, viewport.scale);
@@ -1982,7 +1998,16 @@ impl CoreWindow {
             self.clean += 1;
         }
         #[cfg(feature = "metrics")]
-        self.counts.builds.store(self.builds, Ordering::Relaxed);
+        {
+            let counts = &self.counts;
+            counts.builds.store(self.builds, Ordering::Relaxed);
+            if let Some(drawing) = &self.drawing {
+                let upload = drawing.renderer.counters().upload;
+                counts.staged.store(upload.frames_staged, Ordering::Relaxed);
+                let waits = upload.ring_waits + upload.upload_waits;
+                counts.upload_waits.store(waits, Ordering::Relaxed);
+            }
+        }
         BuildOutcome::new(present != Present::Nothing, outcome)
     }
 }
