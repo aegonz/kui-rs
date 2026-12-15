@@ -1237,10 +1237,11 @@ impl Component for AmbientsPanel {
                 ui.sized(SizedBox::height(KEY_ROW_H)).key(1).show(|ui| {
                     if on {
                         // One Tab stop: the arrows move between them.
-                        ui.focus_scope(FocusScope::row().gap(6.0)).show(|ui| {
-                            ui.add(Button::labeled("Drift", LABEL, ()).fx_also(&DRIFT_FX));
-                            ui.add(Button::labeled("Pulse", LABEL, ()).fx_also(&PULSE_FX));
-                        });
+                        ui.focus_scope(FocusScope::row().gap(6.0).controls())
+                            .show(|ui| {
+                                ui.add(Button::labeled("Drift", LABEL, ()).fx_also(&DRIFT_FX));
+                                ui.add(Button::labeled("Pulse", LABEL, ()).fx_also(&PULSE_FX));
+                            });
                     }
                 });
                 if self.ticks {

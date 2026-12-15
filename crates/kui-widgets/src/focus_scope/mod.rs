@@ -20,11 +20,25 @@ use crate::kinds;
 /// behind does not scroll; in a scope inside another, it goes on to the
 /// outer one, whose member the inner scope is.
 ///
+/// A member that edits text keeps every key: while it has the focus the
+/// scope takes none, and Tab leaves it (as a scroll around a field takes
+/// only Page Up and Page Down).
+///
+/// Put a scope inside a scroll, not around one. A scroll's keys reach the
+/// node nearest the focus first, so around a scrolling strip of buttons the
+/// strip takes the arrows and scrolls, and the focus moves only at the
+/// strip's end; inside it, the scope takes them. To keep a scope around a
+/// scroll, turn the scroll's own keys off (`Scroll::scroll_keys(false)`).
+///
+/// A scope whose members are all controls (buttons, a toolbar) says so
+/// with [`Self::controls`]: with Full Keyboard Access off, Tab then passes
+/// it as it passes each of them, without looking inside.
+///
 /// ```
 /// use kui_widgets::{Button, FocusScope, Ui};
 ///
 /// fn toolbar(ui: &mut Ui<'_>) {
-///     ui.focus_scope(FocusScope::row().gap(4.0)).show(|ui| {
+///     ui.focus_scope(FocusScope::row().gap(4.0).controls()).show(|ui| {
 ///         ui.add(Button::new(()));
 ///         ui.add(Button::new(()));
 ///     });
@@ -36,6 +50,9 @@ pub struct FocusScope {
     pub flex: Flex,
     /// Whether an arrow at one end goes on at the other.
     pub wrap: bool,
+    /// Whether its members are all controls, which Tab reaches only with
+    /// Full Keyboard Access on ([`NodeFlags::TAB_CONTROL`]).
+    pub controls: bool,
 }
 
 impl FocusScope {
@@ -54,7 +71,11 @@ impl FocusScope {
     /// Laid out as `flex`.
     #[must_use]
     pub const fn new(flex: Flex) -> Self {
-        Self { flex, wrap: false }
+        Self {
+            flex,
+            wrap: false,
+            controls: false,
+        }
     }
 
     /// With `gap` points between the children.
@@ -71,8 +92,21 @@ impl FocusScope {
         self
     }
 
-    pub(crate) const fn spec() -> MountSpec {
-        let flags = NodeFlags::FOCUS_SCOPE.bits() | NodeFlags::FOCUSABLE.bits();
+    /// Its members are all controls: with Full Keyboard Access off, Tab
+    /// passes it whole. Mark only such a scope: a member that is not a
+    /// control (a text field) is then passed too when Tab comes to this
+    /// scope itself, while the arrows and a program still reach it.
+    #[must_use]
+    pub const fn controls(mut self) -> Self {
+        self.controls = true;
+        self
+    }
+
+    pub(crate) const fn spec(&self) -> MountSpec {
+        let mut flags = NodeFlags::FOCUS_SCOPE.bits() | NodeFlags::FOCUSABLE.bits();
+        if self.controls {
+            flags |= NodeFlags::TAB_CONTROL.bits();
+        }
         MountSpec {
             flags: NodeFlags::from_bits(flags | NodeFlags::KEYS.bits()),
             ..MountSpec::new(kinds::CONTAINER)
@@ -125,6 +159,10 @@ impl Body for FocusScopeBody {
         let Some(step) = scope.step(key).filter(|_| modifiers.is_empty()) else {
             return Handled::No;
         };
+        // A field member keeps its keys.
+        if cx.focus_takes_text() {
+            return Handled::No;
+        }
         if cx.focus_step_in_scope(step, scope.wrap) {
             return Handled::Yes;
         }

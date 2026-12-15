@@ -1789,6 +1789,65 @@ fn a_pop_up_with_no_tab_stop_takes_the_focus_on_its_root() {
     assert_eq!(w.focused(), Some(nodes[1]), "round, and never to the root");
 }
 
+/// The focused node of a pop-up that took the focus in goes: the focus
+/// falls back to the pop-up's root, which can hold it, and its close gives
+/// the focus back.
+#[test]
+fn a_pop_ups_focused_node_that_goes_leaves_the_focus_on_its_root() {
+    acts(|acts| acts.plain = true);
+    let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    let with = |second| Pop {
+        focus: Focus::Into,
+        second,
+        ..Pop::new(1)
+    };
+    w.set_pops(vec![with(true)]);
+    w.settle();
+    let root = w.only_root();
+    let nodes: Vec<_> = w
+        .phases
+        .nodes()
+        .children(root)
+        .expect("mounted")
+        .into_iter()
+        .collect();
+    assert_eq!(w.focused(), Some(nodes[1]));
+    w.set_pops(vec![with(false)]);
+    w.settle();
+    assert_eq!(w.only_root(), root, "the same pop-up");
+    assert!(!w.phases.nodes().contains(nodes[1]), "its node went");
+    assert_eq!(w.focused(), Some(root));
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.focused(), Some(anchor), "given back at its close");
+}
+
+/// A pop-up declared again with another focus is mounted again: its root
+/// can hold the focus only when the pop-up takes it in.
+#[test]
+fn a_pop_up_declared_with_another_focus_is_mounted_again() {
+    let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+    let takes = |w: &Win, root| {
+        let flags = w.phases.nodes().node(root).expect("mounted").flags();
+        flags.contains(NodeFlags::FOCUSABLE | NodeFlags::IN_SCOPE)
+    };
+    let mut roots = Vec::new();
+    for focus in [Focus::Keep, Focus::Into, Focus::Keep] {
+        w.set_pops(vec![Pop {
+            focus,
+            ..Pop::new(1)
+        }]);
+        w.settle();
+        let root = w.only_root();
+        assert_eq!(takes(&w, root), focus == Focus::Into, "{focus:?}");
+        assert!(!roots.contains(&root), "{focus:?}: mounted again");
+        roots.push(root);
+    }
+}
+
 /// A close gives the focus back only when the focus was inside the pop-up
 /// or nowhere: a press that focused a node outside keeps it, and a target
 /// that cannot take the focus falls back to the anchor.

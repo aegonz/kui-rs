@@ -1186,7 +1186,7 @@ mod sealed {
             children: impl FnOnce(&mut Ui<'_>),
         ) -> Option<NodeId> {
             let site = Site { key, at, data };
-            ui.show_nested(site, Self::spec(), self, || FocusScopeBody, children)
+            ui.show_nested(site, self.spec(), self, || FocusScopeBody, children)
         }
     }
 
