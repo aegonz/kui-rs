@@ -278,9 +278,10 @@
 //! on to them. If that captor's handler takes the text away from the
 //! focus, the rest of the key route hears it as the command. An Undo or a
 //! Redo no node handles runs the newest group of the window's app undo hub
-//! ([`Lease::undo_push`]), a held chord's repeats one group each; a text
-//! field handles them only while its own typing is the newer change
-//! ([`EventCx::undo_tier`]). A command nothing answers owes the host one
+//! ([`Lease::undo_push`]), a held chord's repeats one group each, unless a
+//! modal pop-up is open over the app: the app is out of reach, and the
+//! command beeps. A text field handles them only while its own typing is
+//! the newer change ([`EventCx::undo_tier`]). A command nothing answers owes the host one
 //! beep ([`Phases::take_beep`]), however many there were, as does a node's
 //! ask ([`Lease::beep`]): a field that owns a Copy with nothing selected
 //! handles it, so it goes no further, and beeps. A Paste carries the text
@@ -1142,7 +1143,9 @@ impl<'a> EventCx<'a> {
         self.pass
     }
 
-    /// Whether at least one [`NodeFlags::MODAL`] root is currently mounted.
+    /// Whether at least one [`NodeFlags::MODAL`] root is currently mounted,
+    /// a closing one too (the keys and the undo route pass a closing one
+    /// over).
     #[must_use]
     pub const fn modal(&self) -> bool {
         self.lease.phases.tree.table.has_modal()
@@ -2023,7 +2026,9 @@ impl Phases {
         self.tree.table.hotkeys_refused()
     }
 
-    /// Whether at least one [`NodeFlags::MODAL`] root is currently mounted.
+    /// Whether at least one [`NodeFlags::MODAL`] root is currently mounted,
+    /// a closing one too (the keys and the undo route pass a closing one
+    /// over).
     #[must_use]
     pub const fn modal(&self) -> bool {
         self.tree.table.has_modal()
@@ -2713,7 +2718,9 @@ impl Phases {
     /// `command` along the key route: Preempt to `H` (when `hotkeys_preempt`),
     /// then the route (Select All to a text owner, else `key_route`), then
     /// LastStop to `H`. An Undo or a Redo no node handles runs the window's
-    /// app undo hub, for a held chord's repeat too ([`Self::app_undo`]).
+    /// app undo hub, for a held chord's repeat too ([`Self::app_undo`]),
+    /// unless a modal pop-up is open over the app ([`Self::modal_open`]):
+    /// the app is out of reach.
     /// One that nothing answers owes the host a beep, unless it is a
     /// repeat. A command leaves the key modality as it was, shortcut or
     /// click in the menu; a focus its handler takes is the keyboard's
@@ -2747,7 +2754,7 @@ impl Phases {
                     .then_some(h)
             })
         };
-        if by.is_none() && !self.app_undo(command) && !repeat {
+        if by.is_none() && (self.modal_open() || !self.app_undo(command)) && !repeat {
             self.input.flags |= INPUT_BEEP;
         }
     }
