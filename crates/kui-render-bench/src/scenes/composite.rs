@@ -421,6 +421,9 @@ impl CompositeOnly {
 pub struct BandTick {
     shared: Arc<DeviceShared>,
     figure: BandFigure,
+    /// The spokes' places, set once: a spinner's Paint computes them, and
+    /// `widgets/spinner_tick` counts that, so this row does not.
+    spokes: [LineRec; 8],
     window: WindowRenderer,
     target: RetainedTarget,
     drawable: wgpu::Texture,
@@ -439,14 +442,21 @@ pub enum BandFigure {
     Spokes,
 }
 
-/// A turning spinner's lines at refresh `tick`, drawn with `row`.
-fn spokes(tick: u32, row: RowIndex) -> [LineRec; 8] {
+/// A spinner's eight lines, drawn with `row`, before their inks.
+fn spokes(row: RowIndex) -> [LineRec; 8] {
     std::array::from_fn(|i| {
         let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
         let at = |radius: f32| [48.0 + sin * radius, 48.0 - cos * radius];
-        let alpha = (tick * 2).wrapping_sub(i as u32 * 32) as u8;
-        let ink = Paint::Literal(Color::rgba(200, 200, 208, alpha | 0x20));
+        let ink = Paint::Literal(Color::rgba(200, 200, 208, 255));
         LineRec::new(at(9.0), at(14.0), 4.0, ink, row).with_cap(LineCap::Round)
+    })
+}
+
+/// `spokes` at refresh `tick`: each of another strength.
+fn turned(spokes: &[LineRec; 8], tick: u32) -> [LineRec; 8] {
+    std::array::from_fn(|i| {
+        let alpha = (tick * 2).wrapping_sub(i as u32 * 32) as u8;
+        spokes[i].with_color(Paint::Literal(Color::rgba(200, 200, 208, alpha | 0x20)))
     })
 }
 
@@ -484,6 +494,7 @@ impl BandTick {
         Self {
             shared: Arc::clone(shared),
             figure,
+            spokes: spokes(RowIndex::new(BAND_ROW).expect("valid row index")),
             window,
             target,
             drawable,
@@ -526,7 +537,7 @@ impl BandTick {
         );
         match self.figure {
             BandFigure::Quad => seg.push(&[quad]),
-            BandFigure::Spokes => seg.push(&spokes(self.tick, band_row_idx)),
+            BandFigure::Spokes => seg.push(&turned(&self.spokes, self.tick)),
         }
         seg.finish();
 
