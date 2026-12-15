@@ -9,7 +9,7 @@ use kui_core::layout::{
 };
 use kui_core::node::{MountSpec, NodeError, NodeFlags, NodeId};
 use kui_core::overlay::Focus;
-use kui_core::phase::{Body, Kids, Lens, LensAt, Memo, Named, Owned, Rd, State, StateId, lane};
+use kui_core::phase::{Body, Kids, Lens, LensAt, Memo, Named, Rd, State, StateId, lane};
 
 use crate::clip::Clip;
 use crate::container::{Container, GridLayout, Tracks};
@@ -57,9 +57,6 @@ pub struct Ui<'k> {
     /// argument.
     rd: &'k Rd<'k, lane::Build>,
     look: Look,
-    /// The states the component whose view this is made at its init
-    /// ([`Self::own`]): `None` outside a component's view.
-    owned: Option<&'k Owned>,
     seed: u64,
     /// The key last named and its call site, for the key-stability test
     /// (`last_key`, `last_site`): two words written for each node named.
@@ -84,34 +81,10 @@ impl<'k> Ui<'k> {
     #[inline]
     #[must_use]
     pub fn new(kids: Kids<'k>, rd: &'k Rd<'k, lane::Build>, look: Look) -> Self {
-        Self::nested(kids, rd, look, None)
-    }
-
-    /// [`Self::new`] for a component's view, which finds the states the
-    /// component made at its init through `owned` ([`Self::own`]).
-    #[inline]
-    #[must_use]
-    pub(crate) fn owning(
-        kids: Kids<'k>,
-        rd: &'k Rd<'k, lane::Build>,
-        look: Look,
-        owned: &'k Owned,
-    ) -> Self {
-        Self::nested(kids, rd, look, Some(owned))
-    }
-
-    #[inline]
-    fn nested(
-        kids: Kids<'k>,
-        rd: &'k Rd<'k, lane::Build>,
-        look: Look,
-        owned: Option<&'k Owned>,
-    ) -> Self {
         Self {
             kids,
             rd,
             look,
-            owned,
             seed: 0,
             last: (0, None),
             #[cfg(debug_assertions)]
@@ -191,22 +164,24 @@ impl<'k> Ui<'k> {
         self.rd.field_at(lens)
     }
 
-    /// The state of type `S` this component made at its init
-    /// ([`crate::Component::own`]), in its view and the builders nested in
-    /// it: a scan of at most [`kui_core::phase::MAX_OWNED`] ids, by type,
-    /// allocating nothing. Read its cells through [`Self::state`].
+    /// The state of type `S` the node being built made at its init: a
+    /// component's ([`crate::Component::own`]), in its view and the builders
+    /// nested in it, a pop-up's content among them; or a widget body's
+    /// ([`kui_core::phase::Body::init`]), in the [`Ui::new`] it runs. A scan
+    /// of at most [`kui_core::phase::MAX_OWNED`] ids, by type, allocating
+    /// nothing. Read its cells through [`Self::state`].
     ///
     /// # Panics
     ///
-    /// When the component has no `S`: it does not set
-    /// [`crate::Component::OWNS`], its `own` makes no `S`, the app removed
-    /// it, or this builder is another node's (a widget body that runs its
-    /// own [`Ui::new`]: pass the id in its props).
+    /// When that node has no `S`: a component that does not set
+    /// [`crate::Component::OWNS`] or whose `own` makes no `S`, a state the
+    /// app removed, or a builder of another node's (a component named in
+    /// the owner's view: pass the id in its props).
     #[inline]
     #[must_use]
     #[track_caller]
     pub fn own<S: State>(&self) -> StateId<S> {
-        match self.owned.and_then(|owned| self.rd.owned::<S>(owned)) {
+        match self.kids.owned(self.rd) {
             Some(id) => id,
             None => missing_owned::<S>(),
         }
@@ -459,7 +434,7 @@ impl<'k> Ui<'k> {
         children: impl FnOnce(&mut Ui<'_>),
     ) -> Option<NodeId> {
         let node = self.bind(site.key, site.at, spec, props, make, site.data)?;
-        let mut nested = Ui::nested(self.kids.nest(node), self.rd, self.look, self.owned);
+        let mut nested = Ui::new(self.kids.nest(node), self.rd, self.look);
         children(&mut nested);
         Some(node)
     }
@@ -614,7 +589,7 @@ impl<'k> Ui<'k> {
                 return None;
             }
         };
-        let mut ui = Ui::nested(content, self.rd, self.look, self.owned);
+        let mut ui = Ui::new(content, self.rd, self.look);
         let panel = MountSpec {
             flags: if popup.pressed() {
                 NodeFlags::POINTER
@@ -660,8 +635,7 @@ impl<'k> Ui<'k> {
             ScrollFrameBody::<A>::new,
             site.data,
         )?;
-        let owned = self.owned;
-        let mut frame_ui = Ui::nested(self.kids.nest(frame), rd, look, owned);
+        let mut frame_ui = Ui::new(self.kids.nest(frame), rd, look);
         let port = frame_ui.bind(
             PORT_KEY,
             site.at,
@@ -671,7 +645,7 @@ impl<'k> Ui<'k> {
             ParentData::NONE,
         )?;
         {
-            let mut port_ui = Ui::nested(frame_ui.kids.nest(port), rd, look, owned);
+            let mut port_ui = Ui::new(frame_ui.kids.nest(port), rd, look);
             children(&mut port_ui);
         }
         if scroll.scrollbar
@@ -689,7 +663,7 @@ impl<'k> Ui<'k> {
         {
             // One grip slot per scrolling axis (keys 0 vertical, 1
             // horizontal), each holding its grip (key 0).
-            let mut bar_ui = Ui::nested(frame_ui.kids.nest(bar), rd, look, owned);
+            let mut bar_ui = Ui::new(frame_ui.kids.nest(bar), rd, look);
             for (key, grip) in (0_u64..).zip(scroll.grip_props()) {
                 let Some(grip) = grip else { continue };
                 let Some(slot) = bar_ui.bind(
@@ -702,7 +676,7 @@ impl<'k> Ui<'k> {
                 ) else {
                     continue;
                 };
-                let mut slot_ui = Ui::nested(bar_ui.kids.nest(slot), rd, look, owned);
+                let mut slot_ui = Ui::new(bar_ui.kids.nest(slot), rd, look);
                 let _ = slot_ui.bind(
                     0,
                     site.at,

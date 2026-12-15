@@ -23,7 +23,7 @@ use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp
 use kui_core::layout::{Axis, Size, SizedBox};
 use kui_core::node::{CatalogId, MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
-    Action, BUILD, Body, Config, MEASURE, Marks, PAINT, PLACE, PROPS, PaintCx, Phases, Rd,
+    Action, BUILD, Body, Config, MEASURE, Marks, Memo, PAINT, PLACE, PROPS, PaintCx, Phases, Rd,
     SEMANTICS, StateId, TextConfig, lane,
 };
 use kui_core::visits::Visits;
@@ -42,7 +42,7 @@ use crate::panels;
 use crate::probe;
 use crate::theme::{ACCENT_TOKENS, CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
 use crate::themes::{FeelId, SchemeId, Themes};
-use crate::{Button, ButtonBody, Component, Lay, Root, ScrollAxes, ScrollState, Ui, Widget};
+use crate::{Button, ButtonBody, Component, Lay, OwnCx, Root, ScrollAxes, ScrollState, Ui, Widget};
 
 /// The keys on a [`ThemeLoad`]'s board.
 pub const KEYS: usize = 1_000;
@@ -446,6 +446,134 @@ impl Widget for Leaf {
 
     fn make() -> LeafBody {
         LeafBody { seen: 0 }
+    }
+}
+
+/// Rows an [`OwnedChurnLoad`] shows.
+pub const CHURN_ROWS: usize = 100;
+/// The nodes of each: the component, its box and a leaf.
+const CHURN_ROW_NODES: u64 = 3;
+
+kui_core::state! {
+    /// [`OwnedChurnLoad`]'s state.
+    struct Churn {
+        /// The first row's key.
+        first: Local<u64>,
+    }
+}
+
+kui_core::state! {
+    /// A [`Ticket`]'s own state.
+    struct Punched {
+        times: Local<u64>,
+        any: Memo<bool>,
+    }
+}
+
+/// `widgets/owned_state_churn_100`: rows with a state each, all replaced.
+///
+/// A column of [`CHURN_ROWS`] components, each with a state of its own (a
+/// local and a memo), every one replaced each frame by one with another
+/// key, as a list jumps past its window.
+///
+/// Per frame 300 nodes and 100 states go and as many come. Warm, they come
+/// in the boxes of the ones that went: nothing is allocated.
+pub struct OwnedChurnLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    st: StateId<Churn>,
+    states: usize,
+}
+
+impl OwnedChurnLoad {
+    /// The window, past its first frame.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+        unrooted.set_viewport(VIEW.0, VIEW.1, 1.0);
+        let st = unrooted
+            .lease()
+            .insert_state(|cx| Churn { first: cx.local(0) });
+        let phases = unrooted.root(Root::new(Tickets(st)));
+        let mut load = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
+            st,
+            states: 1 + CHURN_ROWS,
+        };
+        run(&mut load.phases, &mut load.delta);
+        load.delta.reset();
+        load
+    }
+
+    /// One frame: every row replaced. Returns what it visited, folded.
+    ///
+    /// # Panics
+    ///
+    /// When the frame did other than that: a row was kept, or one did not
+    /// build and paint, or a state outlived its row.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        self.phases.lease().update(self.st, |churn, marks| {
+            churn.first.edit(marks, |first| *first += CHURN_ROWS as u64)
+        });
+        let visits = run(&mut self.phases, &mut self.delta);
+        self.delta.reset();
+        let rows = CHURN_ROWS as u64;
+        assert_eq!(
+            visits.lane(BUILD),
+            1 + rows * CHURN_ROW_NODES,
+            "the page and each row's nodes are new"
+        );
+        assert_eq!(visits.lane(PAINT), rows, "each row's leaf painted");
+        assert_eq!(self.phases.state_count(), self.states, "a state a row");
+        fold(visits)
+    }
+}
+
+impl Default for OwnedChurnLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// [`OwnedChurnLoad`]'s view.
+#[derive(PartialEq)]
+struct Tickets(StateId<Churn>);
+
+impl Component for Tickets {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let first = *ui.read(&ui.state(self.0).first);
+        ui.column().show(|ui| {
+            for key in first..first + CHURN_ROWS as u64 {
+                ui.add(Ticket(key).key(key));
+            }
+        });
+    }
+}
+
+/// One row: a leaf in a box, over a state of its own that its view reads.
+#[derive(PartialEq)]
+struct Ticket(u64);
+
+impl Component for Ticket {
+    const OWNS: bool = true;
+
+    fn own(&self, cx: &mut OwnCx<'_>) {
+        cx.state(|s| Punched {
+            times: s.local(0),
+            any: s.memo(|rd, st: StateId<Punched>| *rd.local(&rd.state(st).times) > 0),
+        });
+    }
+
+    fn view(&self, ui: &mut Ui<'_>) {
+        let punched = ui.own::<Punched>();
+        let any = *ui.memo(&ui.state(punched).any);
+        let height = if any { 24.0 } else { 16.0 };
+        ui.sized(SizedBox::fixed(Size::new(240.0, height)))
+            .show(|ui| {
+                ui.add(Leaf(self.0));
+            });
     }
 }
 

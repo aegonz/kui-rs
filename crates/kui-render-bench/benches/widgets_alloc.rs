@@ -16,6 +16,9 @@
 //! repaints 1,000 tiles painting `KEY`, an app catalog's part the feel
 //! styles, and one whose row `KEY` lends (`kui_widgets::ab::DeclaredArm`).
 //!
+//! `widgets/owned_state_churn_100` replaces 100 rows, each a component with
+//! a state of its own, in every frame (`kui_widgets::ab::OwnedChurnLoad`).
+//!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of frames
 //! after a warm-up, so its counts are exact; kui-widgets'
 //! `tests/allocations.rs` asserts the same frames allocate nothing.
@@ -29,7 +32,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
 use kui_widgets::ab::{
-    DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, RebindLoad, RebindStep,
+    DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, OwnedChurnLoad, RebindLoad, RebindStep,
 };
 
 #[global_allocator]
@@ -94,6 +97,25 @@ fn widgets_alloc(c: &mut Criterion) {
         "rebind_1k_buttons_one_changed",
         RebindStep::OneChanged,
     );
+    let mut churn: Option<OwnedChurnLoad> = None;
+    group.bench_function("owned_state_churn_100", move |b| {
+        let load = match &mut churn {
+            Some(load) => load,
+            empty => {
+                let mut load = OwnedChurnLoad::new();
+                let totals = sample(|| load.frame());
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line(
+                        "widgets/owned_state_churn_100",
+                        &totals
+                    )
+                );
+                empty.insert(load)
+            }
+        };
+        b.iter(|| black_box(load.frame()));
+    });
     let mut parts: Option<FeelSwitchPartsLoad> = None;
     group.bench_function("feel_switch_parts", move |b| {
         let load = match &mut parts {

@@ -59,9 +59,11 @@ use super::cx::{BuildCx, Rd};
 use super::edges::Edges;
 use super::lane::{self, Lane};
 use super::popups::Naming;
+use super::seat::seated_mut;
+use super::state::{State, StateId};
 use super::{
-    Body, CursorCx, EventCx, InitCx, MeasureCx, Owned, PaintCx, Phases, PlaceCx, PropsCx,
-    SemanticsCx, TextInputCx, Tree, seal,
+    Body, CursorCx, EventCx, InitCx, MeasureCx, PaintCx, Phases, PlaceCx, PropsCx, SemanticsCx,
+    TextInputCx, Tree, seal,
 };
 use crate::input::{CursorIcon, Event, Handled};
 use crate::layout::{BoxProps, Hints, ParentData, Size};
@@ -580,7 +582,8 @@ impl Kids<'_> {
             props,
             mask: Cell::new(0),
         };
-        let node = tree.mount(Some(parent), at, spec(), Box::new(bound))?;
+        let bound = tree.seat(bound);
+        let node = tree.mount(Some(parent), at, spec(), bound)?;
         tree.keyed.set(node, key);
         self.prev = Some(node);
         self.nested = false;
@@ -721,9 +724,10 @@ impl Kids<'_> {
             props,
             mask: Cell::new(0),
         };
+        let bound = self.tree.seat(bound);
         let root = self
             .tree
-            .mount_popup((owner, host), key, spec, mount, Box::new(bound))?;
+            .mount_popup((owner, host), key, spec, mount, bound)?;
         Ok(Some((root, self.portal_kids(root))))
     }
 
@@ -732,6 +736,17 @@ impl Kids<'_> {
     #[must_use]
     pub const fn parent(&self) -> NodeId {
         self.parent
+    }
+
+    /// The first state of type `S` the building node made at its init
+    /// ([`Body::init`]): the same in every reconcile nested in its Build.
+    /// Records no edge, as [`Rd::state`] records none. `None` when it made
+    /// none (or it was removed). Before a reconcile, or in a Build that runs
+    /// none, ask [`BuildCx::owned`]: a reconcile dropped with no child named
+    /// unmounts them all.
+    #[must_use]
+    pub fn owned<S: State>(&self, rd: &Rd<'_, lane::Build>) -> Option<StateId<S>> {
+        self.tree.owned(self.building, rd)
     }
 
     /// The reconcile of a pop-up root's content, at the next index depth.
@@ -894,10 +909,8 @@ impl Kids<'_> {
         named: &mut Named,
     ) -> Result<(), P> {
         let tree = &mut *self.tree;
-        let body: Option<&mut dyn Any> = tree.bodies[node.index() as usize]
-            .as_deref_mut()
-            .map(|body| body as &mut dyn Any);
-        let Some(bound) = body.and_then(|body| body.downcast_mut::<Bound<B, P>>()) else {
+        let body = tree.bodies[node.index() as usize].as_deref_mut();
+        let Some(bound) = body.and_then(seated_mut::<Bound<B, P>>) else {
             return Err(props);
         };
         self.visits.compare();
@@ -1001,6 +1014,8 @@ fn note_cursor_rebind(tree: &mut Tree, node: NodeId) {
         .is_some_and(|node| node.flags().contains(NodeFlags::CURSOR));
 }
 
+// As for a seat's ([`super::seat`]): no method of the trait is left out.
+#[deny(clippy::missing_trait_methods)]
 impl<B: Body, P: PartialEq + Send + 'static> Body for Bound<B, P> {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
         self.enter::<lane::Build>();
@@ -1061,10 +1076,6 @@ impl<B: Body, P: PartialEq + Send + 'static> Body for Bound<B, P> {
     fn init(&mut self, cx: &mut InitCx<'_>) {
         let Self { body, props, .. } = self;
         cx.with_props(&*props, |cx| body.init(cx));
-    }
-
-    fn owned(&self) -> Owned {
-        self.body.owned()
     }
 
     fn bound_body(&self, _: seal::Hidden) -> Option<&dyn Any> {

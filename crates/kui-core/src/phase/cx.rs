@@ -463,7 +463,7 @@ impl<'f, L: Lane> Rd<'f, L> {
     }
 
     /// The window's states, for a lookup that reads no cell
-    /// ([`Self::owned`]).
+    /// ([`super::Kids::owned`]).
     pub(super) const fn states(&self) -> &'f States {
         self.states
     }
@@ -722,6 +722,15 @@ impl BuildCx<'_> {
         self.tree.boxes.committed_inner(i, entry.committed)
     }
 
+    /// The first state of type `S` this node made at its init
+    /// ([`Body::init`]). Records no edge, as [`Rd::state`] records none.
+    /// `None` when it made none (or it was removed). The builders nested in
+    /// this Build's reconcile ask [`super::Kids::owned`].
+    #[must_use]
+    pub fn owned<S: State>(&self, rd: &Rd<'_, lane::Build>) -> Option<StateId<S>> {
+        self.tree.owned(self.node, rd)
+    }
+
     /// The child of this node the key focus is in, for a Build that keeps
     /// the focused child (a list that keeps its focused row mounted while
     /// the row is scrolled out of view).
@@ -761,7 +770,8 @@ impl BuildCx<'_> {
         spec: MountSpec,
         body: impl Body,
     ) -> Result<NodeId, NodeError> {
-        self.tree.mount(parent, at, spec, Box::new(body))
+        let body = self.tree.seat(body);
+        self.tree.mount(parent, at, spec, body)
     }
 
     /// Unmount `node` and its subtree, reporting each removed node to

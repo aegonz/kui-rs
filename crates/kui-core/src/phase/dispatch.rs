@@ -4368,7 +4368,7 @@ impl Phases {
         if self.tree.table.contains(hop.node) {
             self.tree.bodies[index] = Some(body);
         } else {
-            self.drop_gone_now(body);
+            self.drop_gone_now(hop.node, body);
         }
         (handled, ask)
     }
@@ -4419,7 +4419,7 @@ impl Phases {
         if self.tree.table.contains(hop.node) {
             self.tree.bodies[index] = Some(body);
         } else {
-            self.drop_gone_now(body);
+            self.drop_gone_now(hop.node, body);
         }
         (handled, ask)
     }

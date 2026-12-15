@@ -592,11 +592,9 @@ impl Tree {
         mount: MountSpec,
         body: Box<dyn Body>,
     ) -> Result<NodeId, NodeError> {
-        let owner_depth = self
-            .table
-            .node(owner)
-            .map(NodeRef::depth)
-            .ok_or(NodeError::Stale)?;
+        let Some(owner_depth) = self.table.node(owner).map(NodeRef::depth) else {
+            return Err(self.refuse(body, NodeError::Stale));
+        };
         let popups = &mut self.overlay.get_or_insert_with(Box::default).popups;
         if popups.list.len() >= MAX_POPUPS {
             popups.refused = popups.refused.saturating_add(1);
@@ -604,13 +602,15 @@ impl Tree {
                 false,
                 "{owner:?} declared a pop-up past the window's {MAX_POPUPS}: refused"
             );
-            return Err(NodeError::PopupsFull);
+            return Err(self.refuse(body, NodeError::PopupsFull));
         }
         popups.list.reserve_exact(MAX_POPUPS - popups.list.len());
         let depth = if popups.planted(Planted::PortalBuildsFirst) {
             0
+        } else if let Some(depth) = owner_depth.checked_add(1) {
+            depth
         } else {
-            owner_depth.checked_add(1).ok_or(NodeError::DepthOverflow)?
+            return Err(self.refuse(body, NodeError::DepthOverflow));
         };
         // Declared inside another pop-up's tree, at least that one's tier.
         let tier = self

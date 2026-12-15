@@ -2,11 +2,8 @@
 //! jump frames, warm, at 1,000, 100,000 and 10,000,000 rows. A step mounts
 //! `STEP` rows and unmounts `STEP`; a jump replaces the window.
 //!
-//! Until F-678 (P1b, box reuse) merges, a mounted row allocates its node's
-//! boxes, so these tests record the count: exactly `BOXES_PER_ROW` for
-//! each row mounted, the same at every count, and nothing else (the list's
-//! own book, its window and its pins allocate nothing). Arming the
-//! 0-allocation gate after P1b is the one line `ARMED`.
+//! A row that comes takes the boxes of one that went, and the list's own
+//! book, its window and its pins allocate nothing.
 
 use std::time::Instant;
 
@@ -21,21 +18,6 @@ use kui_widgets::{Component, Ui, Widget};
 static ALLOC: Counting = Counting::untagged();
 
 const PITCH: f32 = 20.0;
-
-/// F-678 (P1b): set when body and state boxes come from free lists.
-const ARMED: bool = false;
-
-/// The allocations one mounted row makes before P1b: its nodes' boxes.
-const BOXES_PER_ROW: u64 = 2;
-
-/// What `frames` frames that mount `rows` rows each may allocate.
-fn allowed(frames: u64, rows: u64) -> u64 {
-    if ARMED {
-        0
-    } else {
-        frames * rows * BOXES_PER_ROW
-    }
-}
 
 #[derive(PartialEq)]
 struct Leaf(u32);
@@ -188,11 +170,7 @@ fn step_allocates_nothing() {
             "{count} rows: a frame did not step ({least} Build visits)"
         );
         eprintln!("{count} rows: 16 warm step frames allocated {allocs} times");
-        assert_eq!(
-            allocs,
-            allowed(16, u64::from(STEP)),
-            "{count} rows: 16 warm step frames"
-        );
+        assert_eq!(allocs, 0, "{count} rows: 16 warm step frames");
 
         // Forward 32 steps: 16 over rows the warm-up showed, 16 over rows
         // never shown.
@@ -202,11 +180,7 @@ fn step_allocates_nothing() {
             }
         });
         eprintln!("{count} rows: 32 forward steps allocated {allocs} times");
-        assert_eq!(
-            allocs,
-            allowed(32, u64::from(STEP)),
-            "{count} rows: 32 forward steps"
-        );
+        assert_eq!(allocs, 0, "{count} rows: 32 forward steps");
     }
 }
 
@@ -232,6 +206,6 @@ fn jump_allocates_nothing() {
             "{count} rows: a frame did not replace the window ({least} Build visits)"
         );
         eprintln!("{count} rows: 8 warm jump frames over {rows} rows allocated {allocs} times");
-        assert_eq!(allocs, allowed(8, rows), "{count} rows: 8 warm jump frames");
+        assert_eq!(allocs, 0, "{count} rows: 8 warm jump frames");
     }
 }

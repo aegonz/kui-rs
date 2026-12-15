@@ -294,9 +294,9 @@ impl NodeFlags {
     /// (not in [`Self::AT_MOUNT`]).
     pub const BLUR_OUTSIDE: Self = Self(1 << 17);
     /// The node made states at its init ([`crate::phase::Body::init`]):
-    /// they are freed at its unmount ([`crate::phase::Body::owned`]). Set by
-    /// the core, never by a mount or [`NodeTable::set_flags`], which keep
-    /// it as it is ([`Self::CORE_SET`]).
+    /// they are freed at its unmount. Set by the core, never by a mount or
+    /// [`NodeTable::set_flags`], which keep it as it is
+    /// ([`Self::CORE_SET`]).
     pub const OWNS_STATE: Self = Self(1 << 20);
     /// A pop-up root dismissed and not yet gone: hit tests skip it, so it
     /// takes no pointer input while its dismissal waits for its delivery

@@ -29,11 +29,13 @@
 //! release build's ids carry no tag: there the focus and its bit fill the
 //! tree's padding and `Phases` keeps its size, 3600 B, which the crate
 //! pins itself (a const check beside `Phases`), as the frame's loads are
-//! laid out by it.
+//! laid out by it. The boxes a window uses again are three boxed pools, the
+//! bodies' in the tree and the states' and the memos' in their tables: 8 B
+//! each in every build (3656 -> 3680, 3664 -> 3688, 3600 -> 3624).
 
 /// `size_of::<Phases>()` with neither the `mutants` nor the `counters`
 /// feature.
-pub const PHASES_BYTES: usize = 3656;
+pub const PHASES_BYTES: usize = 3680;
 
 /// `size_of::<Phases>()` with the `mutants` feature alone.
-pub const PHASES_BYTES_MUTANTS: usize = 3664;
+pub const PHASES_BYTES_MUTANTS: usize = 3688;
