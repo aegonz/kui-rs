@@ -445,24 +445,9 @@ pub struct Arm {
 /// [`AFTER_FULL_HOLD`], then, when home has a free edge, home half off it
 /// for [`PART_OFF_HOLD`]. Empty when no display's refresh is known.
 pub fn plan(screens: &[Option<Display>], free_edge: impl Fn(u8) -> Option<Edge>) -> Vec<Arm> {
-    let known: Vec<(u8, Display)> = screens
-        .iter()
-        .enumerate()
-        .filter_map(|(index, display)| Some((u8::try_from(index).ok()?, (*display)?)))
-        .collect();
-    let Some(home) = known
-        .iter()
-        .copied()
-        .min_by_key(|&(index, display)| (!display.adaptive, display.period_ns, index))
-    else {
+    let Some((home, others)) = home_and_others(screens) else {
         return Vec::new();
     };
-    let mut others: Vec<(u8, Display)> = known
-        .iter()
-        .copied()
-        .filter(|&(index, _)| index != home.0)
-        .collect();
-    others.sort_by_key(|&(index, display)| (display.period_ns, index));
     let mut arms = Vec::with_capacity(others.len() + 5);
     let mut push = |(screen, display): (u8, Display), mode: Mode, hold: Duration| {
         let label = match mode {
@@ -490,6 +475,43 @@ pub fn plan(screens: &[Option<Display>], free_edge: impl Fn(u8) -> Option<Edge>)
         push(home, Mode::PartOff(edge), PART_OFF_HOLD);
     }
     arms
+}
+
+/// A display, by its place in the screens' list.
+pub type Screen = (u8, Display);
+
+/// Home and the other displays of `screens`, each by its place in the
+/// list, as [`plan`] orders them: home is the fastest display whose rate
+/// varies, else the fastest display; the others follow fastest first. The
+/// order of the list only breaks ties. `None` when no display's refresh is
+/// known.
+pub fn home_and_others(screens: &[Option<Display>]) -> Option<(Screen, Vec<Screen>)> {
+    let known: Vec<Screen> = screens
+        .iter()
+        .enumerate()
+        .filter_map(|(index, display)| Some((u8::try_from(index).ok()?, (*display)?)))
+        .collect();
+    let home = known
+        .iter()
+        .copied()
+        .min_by_key(|&(index, display)| (!display.adaptive, display.period_ns, index))?;
+    let mut others: Vec<Screen> = known
+        .iter()
+        .copied()
+        .filter(|&(index, _)| index != home.0)
+        .collect();
+    others.sort_by_key(|&(index, display)| (display.period_ns, index));
+    Some((home, others))
+}
+
+/// What plans a tour over the screens' displays, given each screen's free
+/// edge ([`free_edge`]): [`standard`], or the lone tour's
+/// (`crate::lone::plan`).
+pub type Planner = fn(&[Option<Display>], &dyn Fn(u8) -> Option<Edge>) -> Vec<Arm>;
+
+/// The standard tour ([`plan`]), as a [`Planner`].
+pub fn standard(screens: &[Option<Display>], free_edge: &dyn Fn(u8) -> Option<Edge>) -> Vec<Arm> {
+    plan(screens, free_edge)
 }
 
 /// A rectangle in AppKit's global coordinates (origin bottom left): x, y,
@@ -965,6 +987,8 @@ pub fn spawn_tour(
     _watch: std::sync::Arc<Watch>,
     _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _opened: std::time::Instant,
+    _planner: Planner,
+    _arms_tx: Option<std::sync::mpsc::Sender<Vec<Arm>>>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -998,8 +1022,8 @@ mod appkit {
     use objc2_foundation_03::{NSOperationQueue, NSPoint, NSRect, NSSize};
 
     use super::{
-        Command, Display, ON_SCREEN_SHARE, Place, Rect, SEEK_TIMEOUT, TOUR_EVERY, Tour,
-        WATCH_EVERY, Watch, WindowState, centred, describe, free_edge, part_off, plan, share_on,
+        Arm, Command, Display, ON_SCREEN_SHARE, Place, Planner, Rect, SEEK_TIMEOUT, TOUR_EVERY,
+        Tour, WATCH_EVERY, Watch, WindowState, centred, describe, free_edge, part_off, share_on,
     };
 
     /// `rect` as a [`Rect`].
@@ -1142,14 +1166,16 @@ mod appkit {
     }
 
     /// The tour's thread: once the window is seen visible, it plans the
-    /// tour over the screens and runs it, printing its lines on the
-    /// readout's clock (`opened` is its 0), until it closes the window or
-    /// `stop`.
+    /// tour over the screens with `planner` (its arms sent on `arms_tx`
+    /// first, when given) and runs it, printing its lines on the readout's
+    /// clock (`opened` is its 0), until it closes the window or `stop`.
     pub fn spawn_tour(
         title: &'static str,
         watch: Arc<Watch>,
         stop: Arc<AtomicBool>,
         opened: Instant,
+        planner: Planner,
+        arms_tx: Option<mpsc::Sender<Vec<Arm>>>,
     ) -> std::io::Result<JoinHandle<()>> {
         thread::Builder::new()
             .name("motion-gallery-tour".to_owned())
@@ -1203,8 +1229,13 @@ mod appkit {
                         }
                     }
                 };
-                let arms = plan(&screens, |home| free_edge(size, &frames, usize::from(home)));
+                let arms = planner(&screens, &|home| {
+                    free_edge(size, &frames, usize::from(home))
+                });
                 say(&describe(&arms));
+                if let Some(arms_tx) = &arms_tx {
+                    let _ = arms_tx.send(arms.clone());
+                }
                 let mut tour = Tour::new(arms, opened.elapsed());
                 while !tour.done() && !stop.load(Ordering::Acquire) {
                     let next = tour.poll(opened.elapsed(), watch.state());
