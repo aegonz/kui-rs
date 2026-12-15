@@ -5,15 +5,16 @@
 //! (every locale with every case), both signs, 1 to 19 digits, every sign,
 //! rounding and currency display, rounded zeros and compact values under a
 //! thousand; so do 100,000 parses and partial checks, and 100,000 folded
-//! searches and comparisons. And §6.1's memory row: a locale's heap stays
-//! within 24 KB.
+//! searches and comparisons, and 100,000 dates, times, date figures and
+//! relative days. And §6.1's memory row: a locale's heap stays within
+//! 24 KB.
 
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_locale::fold::{self, Needle};
 use kui_locale::testing::{FIXTURE_IDS, fixture};
 use kui_locale::{
-    Currency, CurrencyDisplay, Fixed, Fmt, Locale, NumberParse, Round, Sign, UTF8_MAX,
-    check_partial, parse_number,
+    CivilDateTime, Currency, CurrencyDisplay, DateForm, Fixed, Fmt, Locale, NumberParse, Round,
+    Sign, UTF8_MAX, check_partial, date, date_figure, parse_number, relative_day,
 };
 
 #[global_allocator]
@@ -204,6 +205,51 @@ fn folding_allocates_nothing() {
         (counts.allocs(), counts.deallocs()),
         (0, 0),
         "100,000 folded searches and comparisons"
+    );
+}
+
+/// Test 12, the dates' part: every form, its figure where it has one and
+/// relative days, across eight locales and 1970 to 2262, allocate nothing.
+#[test]
+fn dates_allocate_nothing() {
+    let locales: Vec<Locale> = [
+        "en_US", "de_DE", "ar_EG", "ko_KR", "ru_RU", "th_TH", "fi_FI", "ja_JP",
+    ]
+    .map(|id| Locale::from_raw(&fixture(id).raw).0)
+    .into();
+    let mut out = [0_u8; UTF8_MAX];
+    let (mut written, mut figures, mut relative) = (0, 0, 0);
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let start = Snapshot::now();
+    for i in 0..100_000_usize {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let at = CivilDateTime::from_local_ns((seed >> 2) as i64);
+        let locale = &locales[i % locales.len()];
+        let form = DateForm::ALL[(i / locales.len()) % DateForm::ALL.len()];
+        written += std::hint::black_box(date(at, form, locale)).len();
+        if let Some(figure) = date_figure(at, form, locale) {
+            figures += 1;
+            written += figure.write_utf8(&mut out).len();
+        }
+        let today = CivilDateTime::from_local_ns(
+            (seed >> 2) as i64 + (seed % 61) as i64 * 86_400_000_000_000,
+        );
+        if let Some(words) = relative_day(at.date(), today.date(), locale) {
+            relative += 1;
+            written += words.len();
+        }
+    }
+    let counts = Snapshot::now().since(start);
+    assert!(
+        written > 100_000 && figures > 10_000 && relative > 10_000,
+        "{written} {figures} {relative}"
+    );
+    assert_eq!(
+        (counts.allocs(), counts.deallocs()),
+        (0, 0),
+        "100,000 dates, figures and relative days"
     );
 }
 

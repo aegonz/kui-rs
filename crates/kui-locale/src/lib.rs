@@ -1,4 +1,4 @@
-//! KUI's numbers in the user's locale.
+//! KUI's numbers and dates in the user's locale.
 //!
 //! [`Fixed`] is the one exact decimal for every amount in KUI: an `i64` and
 //! a count of decimals, with no `f64` on the way. It lives here, below the
@@ -29,6 +29,19 @@
 //! answers mid-entry, and [`detect_marks`] picks an imported column's
 //! marks: plain functions, with no allocation.
 //!
+//! [`date`] writes a [`CivilDateTime`] in one of the locale's
+//! [`DateForm`]s into [`Words`], and [`date_figure`] the digit forms
+//! (a numeric date, a time) into a [`Figure`] for the numeric fast path;
+//! [`relative_day`] names a day from today (`Yesterday`, `In 3 days`).
+//! The patterns are the OS's, compiled once when the locale is made.
+//!
+//! **64 KB of text a locale.** A locale keeps its text (names, symbols,
+//! affixes, patterns, words) in one string that four-byte spans reach, so
+//! at most its first 64 KB. The currency names go in last: any past that
+//! are left empty ([`CurrencyInfo::name`]), while the symbols, the codes
+//! and every other text stay whole. No locale the OS ships comes near it:
+//! th_TH, the largest of the checked-in fixtures, keeps under 21 KB.
+//!
 //! [`fold`] searches and sorts text whatever its case, accents and width,
 //! as macOS's own search folds it, with no allocation: a query folded once
 //! into a [`fold::Needle`] and found in a text in one pass, two texts
@@ -49,6 +62,7 @@
 //! no platform code, so everything here runs and is tested on any platform.
 //! kui-core's dependency gate (`tests/dependency_gate.rs`) holds it to that.
 
+mod date;
 mod facts;
 mod figure;
 mod fixed;
@@ -60,6 +74,10 @@ pub mod samples;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use date::{
+    CivilDate, CivilDateTime, DateForm, MAX_YEAR, WORDS_MAX, Weekday, Words, date, date_figure,
+    relative_day,
+};
 pub use facts::{Currency, CurrencyInfo, Fallbacks, Locale, LocaleBuilder};
 pub use figure::{AFFIX_MAX, BODY_MAX, DigitSystem, Figure, UTF8_MAX, codes};
 pub use fixed::{Fixed, MAX_SCALE};

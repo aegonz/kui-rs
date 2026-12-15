@@ -4,7 +4,8 @@
 //! (test 2's formatting half; L2 adds the parser), the limits of `i64`
 //! (test 5's formatting half), minor units and rounding (test 6), the
 //! accounting affixes and the rounded zero (test 7), compact values
-//! (decision 8), and the named fallbacks.
+//! (decision 8), the named fallbacks, and the currency table's 64 KB of
+//! text.
 
 use std::sync::Arc;
 
@@ -1000,4 +1001,59 @@ fn locales_and_their_facts() {
     assert_eq!(Currency::parse("EURO"), None);
     assert_eq!(Currency::parse("EUR"), Some(EUR));
     assert_eq!(EUR.to_string(), "EUR");
+}
+
+/// A span reaches the first 64 KB of a locale's text: the currency names
+/// go in last, and those past it are left empty; every symbol, every other
+/// name and the rest of the locale are whole.
+#[test]
+fn currency_names_past_64_kb_are_left_out() {
+    let mut raw = fixture("en_US").raw;
+    let letters = |i: usize| {
+        [
+            b'A' + (i / 26 / 26) as u8,
+            b'A' + (i / 26 % 26) as u8,
+            b'A' + (i % 26) as u8,
+        ]
+    };
+    raw.currencies = (0..400)
+        .map(|i| kui_locale::CurrencyFacts {
+            code: String::from_utf8(letters(i).to_vec()).unwrap(),
+            symbol: format!("s{i}"),
+            name: format!("{i:0>200}"),
+            digits: 2,
+            common: true,
+            symbol_edges: [false, false],
+        })
+        .collect();
+    raw.currency = "AAA".to_owned();
+    let (locale, taken) = Locale::from_raw(&raw);
+    assert!(taken.is_empty(), "{taken:?}");
+    let names: Vec<&str> = locale.currencies().map(|c| c.name).collect();
+    let kept = names.iter().take_while(|n| !n.is_empty()).count();
+    assert!((250..330).contains(&kept), "{kept} names kept");
+    assert!(names[kept..].iter().all(|n| n.is_empty()));
+    for (i, info) in locale.currencies().enumerate() {
+        assert_eq!(info.code, Currency::code(letters(i)));
+        assert_eq!(info.symbol, format!("s{i}"));
+        if i < kept {
+            assert_eq!(info.name, format!("{i:0>200}"));
+        }
+    }
+    assert_eq!(
+        text(Fmt::money(fx(-12_345, 1), Currency::code(*b"AAA")), &locale),
+        "-s0\u{a0}1,234.50"
+    );
+    let at = kui_locale::CivilDateTime::new(
+        kui_locale::CivilDate::new(2026, 1, 15).unwrap(),
+        9,
+        5,
+        7,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        kui_locale::date(at, kui_locale::DateForm::Full, &locale).as_str(),
+        "Thursday, January 15, 2026"
+    );
 }

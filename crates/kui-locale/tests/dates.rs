@@ -1,0 +1,361 @@
+//! Dates and times against the OS and against themselves (design note
+//! §9): every fixture's date and time goldens reproduced byte for byte
+//! (test 8, dates), the digit forms as figures (test 26), relative days
+//! (test 27), and the patterns' fallbacks (test 11's compiler half).
+
+use kui_locale::samples::{Civil, DATES, RELATIVE_DAYS, RELATIVE_NAMED};
+use kui_locale::testing::{FIXTURE_IDS, fixture, format_pattern};
+use kui_locale::{
+    CivilDate, CivilDateTime, DateForm, Fallbacks, Locale, RawFacts, Weekday, date, date_figure,
+    relative_day,
+};
+
+fn at(c: Civil) -> CivilDateTime {
+    let date = CivilDate::new(c.year, c.month, c.day).unwrap();
+    CivilDateTime::new(date, c.hour, c.minute, c.second, 0).unwrap()
+}
+
+fn day(year: i32, month: u8, day: u8) -> CivilDate {
+    CivilDate::new(year, month, day).unwrap()
+}
+
+fn locale(id: &str) -> Locale {
+    let (locale, fallbacks) = Locale::from_raw(&fixture(id).raw);
+    assert!(fallbacks.is_empty(), "{id}: {fallbacks:?}");
+    locale
+}
+
+/// `raw` with the pattern `key` set to `pattern`.
+fn with_pattern(mut raw: RawFacts, key: &str, pattern: &str) -> RawFacts {
+    let slot = raw.patterns.iter_mut().find(|(k, _)| k == key).unwrap();
+    slot.1 = pattern.to_owned();
+    raw
+}
+
+/// Test 8, dates: every fixture's `Locale::from_raw` writes the OS's
+/// goldens for every date and time style and template at the 13 sample
+/// dates, byte for byte, with no fallback taken: the forms through
+/// [`date`] (and [`date_figure`] where it writes one), the templates no
+/// form reads through the same compiler.
+#[test]
+fn goldens_match() {
+    let (mut forms, mut templates, mut figures) = (0, 0, 0);
+    for id in FIXTURE_IDS {
+        let fixture = fixture(id);
+        let locale = locale(id);
+        let golden = |key: &str, i: usize| {
+            let key = format!("{key}.{i}");
+            fixture
+                .goldens
+                .get(&key)
+                .unwrap_or_else(|| panic!("{id}: no {key}"))
+                .clone()
+        };
+        for form in DateForm::ALL {
+            for (i, &sample) in DATES.iter().enumerate() {
+                let want = golden(form.key(), i);
+                assert_eq!(
+                    date(at(sample), form, &locale).as_str(),
+                    want,
+                    "{id}: {form:?} {i}"
+                );
+                forms += 1;
+                if let Some(figure) = date_figure(at(sample), form, &locale) {
+                    assert_eq!(figure.to_string(), want, "{id}: {form:?} {i} as a figure");
+                    figures += 1;
+                }
+            }
+        }
+        let read = DateForm::ALL.map(DateForm::key);
+        for (key, pattern) in &fixture.raw.patterns {
+            if read.contains(&key.as_str()) {
+                continue;
+            }
+            for (i, &sample) in DATES.iter().enumerate() {
+                let words = format_pattern(pattern, at(sample), &locale).unwrap();
+                assert_eq!(words.as_str(), golden(key, i), "{id}: {key} {i}");
+                templates += 1;
+            }
+        }
+    }
+    // 19 fixtures × 13 dates × 12 forms, and the 8 templates and styles no
+    // form reads (date-time short, the other templates).
+    assert_eq!(forms, 19 * 13 * 12);
+    assert_eq!(templates, 19 * 13 * 8);
+    // Numeric dates and both times as figures, but where a letter or a
+    // bidi mark sits between the numbers: ar_EG's dates (U+200F).
+    assert!(figures > 19 * 13 * 2, "{figures}");
+}
+
+/// Test 26: a time is a figure, its day period an affix: en_US writes
+/// `3:04` + NNBSP + `PM`, ko puts `오후 ` in front, fi writes `14.44`; a
+/// letter between the numbers (`HH 'h' mm`, made with the builder:
+/// fr_CA's short time is `HH:mm` on macOS 27.2) or a form with names has
+/// no figure, and [`date`] writes it.
+#[test]
+fn time_figures() {
+    let afternoon = CivilDateTime::new(day(2026, 12, 15), 15, 4, 9, 0).unwrap();
+    let parts = |id: &str, form| {
+        let figure = date_figure(afternoon, form, &locale(id)).unwrap();
+        let body = String::from_utf8(figure.body().to_vec()).unwrap();
+        [figure.prefix().to_owned(), body, figure.suffix().to_owned()]
+    };
+    assert_eq!(parts("en_US", DateForm::Time), ["", "3:04", "\u{202f}PM"]);
+    assert_eq!(
+        parts("en_US", DateForm::TimeSeconds),
+        ["", "3:04:09", "\u{202f}PM"]
+    );
+    assert_eq!(parts("ko_KR", DateForm::Time), ["오후 ", "3:04", ""]);
+    assert_eq!(parts("fi_FI", DateForm::Time), ["", "15.04", ""]);
+    assert_eq!(parts("de_DE", DateForm::Numeric), ["", "15.12.26", ""]);
+    assert_eq!(parts("ja_JP", DateForm::Numeric), ["", "2026/12/15", ""]);
+    // ar_EG's times: Arabic-Indic digits from ASCII codes, its period after.
+    let ar = date_figure(afternoon, DateForm::Time, &locale("ar_EG")).unwrap();
+    assert_eq!(ar.body(), b"3:04");
+    assert_eq!(ar.to_string(), "٣:٠٤\u{a0}م");
+    // No figure: a bidi mark between the numbers, names, other forms.
+    assert_eq!(
+        date_figure(afternoon, DateForm::Numeric, &locale("ar_EG")),
+        None
+    );
+    for form in [DateForm::Medium, DateForm::DateTime, DateForm::WeekdayShort] {
+        assert_eq!(
+            date_figure(afternoon, form, &locale("en_US")),
+            None,
+            "{form:?}"
+        );
+    }
+    // A letter literal between the numbers.
+    let raw = with_pattern(fixture("fr_CA").raw, "time.short", "HH 'h' mm");
+    let (fr_ca, taken) = Locale::from_raw(&raw);
+    assert!(taken.is_empty());
+    assert_eq!(date_figure(afternoon, DateForm::Time, &fr_ca), None);
+    assert_eq!(date(afternoon, DateForm::Time, &fr_ca).as_str(), "15 h 04");
+    // A mark outside the alphabet (`,` reads as grouping in a body).
+    let raw = with_pattern(fixture("en_US").raw, "time.short", "HH,mm");
+    let (comma, _) = Locale::from_raw(&raw);
+    assert_eq!(date_figure(afternoon, DateForm::Time, &comma), None);
+    assert_eq!(date(afternoon, DateForm::Time, &comma).as_str(), "15,04");
+    // The period between the numbers.
+    let raw = with_pattern(fixture("en_US").raw, "time.short", "h a mm");
+    let (odd, _) = Locale::from_raw(&raw);
+    assert_eq!(date_figure(afternoon, DateForm::Time, &odd), None);
+    assert_eq!(date(afternoon, DateForm::Time, &odd).as_str(), "3 PM 04");
+}
+
+/// Test 27: named days where the OS gave them, numbers to 30 days, `None`
+/// past; across local midnight, the local day counts.
+#[test]
+fn relative_days() {
+    let today = day(2026, 12, 15);
+    let en = locale("en_US");
+    let words = |offset: i64, loc: &Locale| {
+        let day = CivilDate::from_days(today.days() + offset).unwrap();
+        relative_day(day, today, loc).map(|w| w.as_str().to_owned())
+    };
+    assert_eq!(words(-1, &en).as_deref(), Some("Yesterday"));
+    assert_eq!(words(0, &en).as_deref(), Some("Today"));
+    assert_eq!(words(1, &en).as_deref(), Some("Tomorrow"));
+    assert_eq!(words(-2, &en).as_deref(), Some("2 days ago"));
+    assert_eq!(words(3, &en).as_deref(), Some("In 3 days"));
+    assert_eq!(words(-30, &en).as_deref(), Some("30 days ago"));
+    assert_eq!(words(30, &en).as_deref(), Some("In 30 days"));
+    assert_eq!(words(31, &en), None);
+    assert_eq!(words(-31, &en), None);
+    assert_eq!(words(100_000, &en), None);
+    // Every fixture's words, as the OS wrote them: the named ones to two
+    // days, the numeric ones past.
+    let mut named = 0;
+    for id in FIXTURE_IDS {
+        let raw = fixture(id).raw;
+        let loc = locale(id);
+        let find = |list: &[(i8, String)], day: i8| {
+            (list.iter().find(|(d, t)| *d == day && !t.is_empty())).map(|(_, t)| t.clone())
+        };
+        for day in -31..=31_i8 {
+            let near = RELATIVE_NAMED.contains(&day);
+            let want = (near.then(|| find(&raw.relative_named, day)).flatten()).or_else(|| {
+                RELATIVE_DAYS
+                    .contains(&day)
+                    .then(|| find(&raw.relative_numeric, day))
+                    .flatten()
+            });
+            named += usize::from(near && want.is_some());
+            assert_eq!(words(i64::from(day), &loc), want, "{id}: {day}");
+        }
+    }
+    assert_eq!(named, 19 * 5);
+    // Five hours west of UTC, 23:30 on the 14th is the 15th in UTC: the
+    // local day before today.
+    let offset = -5 * 3_600;
+    let utc =
+        |d: CivilDate, h: i64, m: i64| (d.days() * 86_400 + h * 3_600 + m * 60) * 1_000_000_000;
+    let now = CivilDateTime::from_unix_ns(utc(today, 17, 0), offset);
+    assert_eq!(now.date(), today);
+    let late = CivilDateTime::from_unix_ns(utc(today, 4, 30), offset);
+    assert_eq!(late.date(), day(2026, 12, 14));
+    assert_eq!(
+        relative_day(late.date(), now.date(), &en).unwrap().as_str(),
+        "Yesterday"
+    );
+    // A minute after local midnight is today.
+    let early = CivilDateTime::from_unix_ns(utc(today, 5, 1), offset);
+    assert_eq!(
+        relative_day(early.date(), now.date(), &en)
+            .unwrap()
+            .as_str(),
+        "Today"
+    );
+    // A locale with no words: the caller shows the date.
+    let mut raw = fixture("en_US").raw;
+    raw.relative_named.clear();
+    raw.relative_numeric.clear();
+    let (bare, _) = Locale::from_raw(&raw);
+    assert_eq!(words(0, &bare), None);
+    assert_eq!(words(-1, &bare), None);
+}
+
+/// The facts a date picker and a clock read.
+#[test]
+fn week_and_clock_facts() {
+    let facts = |id: &str| {
+        let loc = locale(id);
+        (
+            loc.first_weekday(),
+            loc.min_days_in_first_week(),
+            loc.hour12(),
+        )
+    };
+    assert_eq!(facts("en_US"), (Weekday::Sunday, 1, true));
+    assert_eq!(facts("de_DE"), (Weekday::Monday, 4, false));
+    assert_eq!(facts("ar_EG"), (Weekday::Saturday, 1, true));
+    assert_eq!(facts("ko_KR"), (Weekday::Sunday, 1, true));
+    assert!(!facts("fi_FI").2);
+    // `ascii`: ISO 8601's week and digits, the 24-hour clock, English.
+    let ascii = Locale::ascii();
+    assert_eq!(
+        (
+            ascii.first_weekday(),
+            ascii.min_days_in_first_week(),
+            ascii.hour12()
+        ),
+        (Weekday::Monday, 4, false)
+    );
+    let at = at(DATES[0]);
+    let write = |form| date(at, form, &ascii).as_str().to_owned();
+    assert_eq!(write(DateForm::Numeric), "2026-01-15");
+    assert_eq!(write(DateForm::Full), "Thursday, 15 January 2026");
+    assert_eq!(write(DateForm::TimeSeconds), "09:05:07");
+    assert_eq!(write(DateForm::DateTime), "15 Jan 2026, 09:05");
+    assert_eq!(
+        relative_day(at.date(), at.date(), &ascii).unwrap().as_str(),
+        "Today"
+    );
+}
+
+/// Test 11, the compiler's half: a flexible day period becomes AM or PM,
+/// or the 24-hour clock with none; a week field is dropped; a 12-hour
+/// clock never loses its period; a pattern that does not compile takes
+/// the medium date, then ISO 8601; a date too long for `Words` takes the
+/// medium date. Each is reported.
+#[test]
+fn pattern_fallbacks() {
+    let en = fixture("en_US").raw;
+    let morning = CivilDateTime::new(day(2026, 1, 15), 3, 0, 0, 0).unwrap();
+    let afternoon = CivilDateTime::new(day(2026, 1, 15), 15, 0, 0, 0).unwrap();
+    let both =
+        |loc: &Locale| [morning, afternoon].map(|at| date(at, DateForm::Time, loc).to_string());
+
+    let (flexible, taken) = Locale::from_raw(&with_pattern(en.clone(), "time.short", "h:mm B"));
+    assert_eq!(taken, Fallbacks::DAY_PERIOD);
+    assert_eq!(both(&flexible), ["3:00 AM", "3:00 PM"]);
+
+    let mut periodless = with_pattern(en.clone(), "time.short", "h:mm B");
+    periodless.am.clear();
+    periodless.pm.clear();
+    let (periodless, taken) = Locale::from_raw(&periodless);
+    assert!(taken.contains(Fallbacks::DAY_PERIOD), "{taken:?}");
+    assert_eq!(both(&periodless), ["3:00", "15:00"]);
+    assert!(!periodless.hour12());
+
+    // Never `3:00` for both 03:00 and 15:00.
+    let (twelve, taken) = Locale::from_raw(&with_pattern(en.clone(), "time.short", "h:mm"));
+    assert_eq!(taken, Fallbacks::DAY_PERIOD);
+    assert_eq!(both(&twelve), ["3:00", "15:00"]);
+
+    let raw = with_pattern(en.clone(), "date.full", "EEEE, MMMM d, y 'week' w");
+    let (week, taken) = Locale::from_raw(&raw);
+    assert_eq!(taken, Fallbacks::FIELD);
+    assert_eq!(
+        date(morning, DateForm::Full, &week).as_str(),
+        "Thursday, January 15, 2026"
+    );
+
+    // A form whose pattern does not compile: the medium date.
+    let (refused, taken) = Locale::from_raw(&with_pattern(en.clone(), "tpl.MMMd", "QQQ"));
+    assert_eq!(taken, Fallbacks::DATES);
+    assert_eq!(
+        date(morning, DateForm::MonthDay, &refused).as_str(),
+        "Jan 15, 2026"
+    );
+    // The medium date too: ISO 8601; a time: ISO 8601's time.
+    let mut raw = with_pattern(en.clone(), "date.full", "");
+    raw = with_pattern(raw, "date.medium", "w");
+    raw = with_pattern(raw, "time.medium", "zzzz");
+    let (iso, taken) = Locale::from_raw(&raw);
+    assert_eq!(taken, Fallbacks::DATES);
+    assert_eq!(date(morning, DateForm::Full, &iso).as_str(), "2026-01-15");
+    assert_eq!(
+        date(afternoon, DateForm::TimeSeconds, &iso).as_str(),
+        "15:00:00"
+    );
+    // Missing month names: the forms that name them fall back.
+    let mut raw = en.clone();
+    raw.months_short.pop();
+    let (short, taken) = Locale::from_raw(&raw);
+    assert_eq!(taken, Fallbacks::DATES);
+    assert_eq!(
+        date(morning, DateForm::MonthDay, &short).as_str(),
+        "2026-01-15"
+    );
+    assert_eq!(
+        date(morning, DateForm::Long, &short).as_str(),
+        "January 15, 2026"
+    );
+
+    // Too long for `Words`: the medium date, never cut.
+    let long = format!("EEEE '{}' MMMM d, y", "x".repeat(110));
+    let (long, taken) = Locale::from_raw(&with_pattern(en, "date.full", &long));
+    assert!(taken.is_empty());
+    assert_eq!(
+        date(morning, DateForm::Full, &long).as_str(),
+        "Jan 15, 2026"
+    );
+    let words = date(morning, DateForm::Long, &long);
+    assert_eq!(words.as_str(), "January 15, 2026");
+}
+
+/// Years outside four digits, before Christ, and the era.
+#[test]
+fn years_and_eras() {
+    let en = fixture("en_US").raw;
+    let (era, _) = Locale::from_raw(&with_pattern(en, "date.long", "MMMM d, y G"));
+    let write = |y| {
+        let at = CivilDateTime::new(day(y, 3, 1), 0, 0, 0, 0).unwrap();
+        date(at, DateForm::Long, &era).to_string()
+    };
+    assert_eq!(write(2026), "March 1, 2026 AD");
+    assert_eq!(write(1), "March 1, 1 AD");
+    assert_eq!(write(0), "March 1, 1 BC");
+    assert_eq!(write(-43), "March 1, 44 BC");
+    assert_eq!(write(123_456), "March 1, 123456 AD");
+    let at = CivilDateTime::new(day(5, 3, 1), 0, 0, 0, 0).unwrap();
+    assert_eq!(
+        date(at, DateForm::Numeric, &locale("en_US")).as_str(),
+        "3/1/05"
+    );
+    assert_eq!(
+        date(at, DateForm::Numeric, &Locale::ascii()).as_str(),
+        "0005-03-01"
+    );
+}

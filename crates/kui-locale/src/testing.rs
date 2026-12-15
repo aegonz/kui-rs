@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 use crate::raw::{CurrencyFacts, NumberStyle, RawFacts, StyleFacts};
+use crate::{CivilDateTime, Locale, Words};
 
 /// The identifiers of the checked-in fixtures.
 ///
@@ -57,6 +58,16 @@ const TEXTS: [&str; 19] = [
     include_str!("../testing/sv_SE.facts"),
     include_str!("../testing/th_TH.facts"),
 ];
+
+/// `pattern` (the OS's syntax) compiled for `loc` and written for `at`.
+///
+/// The forms' own compiler and writer: how the templates no
+/// [`DateForm`](crate::DateForm) reads are checked against their goldens.
+/// `None` when it does not compile or fit.
+#[must_use]
+pub fn format_pattern(pattern: &str, at: CivilDateTime, loc: &Locale) -> Option<Words> {
+    crate::date::format_pattern(pattern, at, loc)
+}
 
 /// The checked-in fixture of `id`, one of [`FIXTURE_IDS`].
 ///
