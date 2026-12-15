@@ -9,6 +9,9 @@
 //!   (`₹12,34,567.00`).
 //! - `locale/format_money_rounded`: en_US dollars held at four decimals
 //!   and shown at two (`$1,234.5679`, `$1,234.57`): the rounding path.
+//! - `locale/format_money_other`: en_US writing euros (`€1,234.56`), a
+//!   currency other than the locale's own: its entry found by a search of
+//!   the currency table, where the other rows take the own one directly.
 //!
 //! - `locale/parse_de_money`: de_DE money typed back, four texts read in
 //!   turn (`1.234,56 €`, a negative, a short one and one with the symbol
@@ -129,7 +132,7 @@ const fn value(n: i64, base: i64) -> Fixed {
 
 fn locale(c: &mut Criterion) {
     let mut group = c.benchmark_group("locale");
-    let rows: [(&str, &str, Make); 5] = [
+    let rows: [(&str, &str, Make); 6] = [
         ("format_number", "en_US", |n| {
             Fmt::number(value(n, 123_456_789))
         }),
@@ -145,6 +148,9 @@ fn locale(c: &mut Criterion) {
         ("format_money_rounded", "en_US", |n| {
             let v = value(n, 12_345_679);
             Fmt::money(Fixed::new(v.raw, 4), USD)
+        }),
+        ("format_money_other", "en_US", |n| {
+            Fmt::money(value(n, 123_456), EUR)
         }),
     ];
     for (name, id, make) in rows {
