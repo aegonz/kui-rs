@@ -342,6 +342,12 @@ pub const TOOL: Tool = Tool {
              submissions completed (F-867); render/band_tick gates the in-place \
              route of the same scene",
         ),
+        (
+            "table/thumb_drag_text_100k",
+            "its text columns shape names never shown on most frames, which \
+             allocates until kui-text's shape cache follows (design 1.5 \
+             §10); table/thumb_drag_100k_30x20 gates the table's share",
+        ),
     ],
     run,
 };
@@ -803,6 +809,14 @@ mod tests {
         "table/sorted_shift_1",
         "table/sorted_shift_1_anchored",
         "table/step_past_pool",
+        "table/thumb_drag_100k_30x20",
+        "table/thumb_drag_cold_100k",
+        "table/thumb_drag_cold_1m",
+        "table/thumb_drag_text_100k",
+        "table/fling_100k_8col",
+        "table/sorted_ticks_300",
+        "table/resort_apply_100k",
+        "table/scroll_in_window_1m",
         "data/resort_100k",
         "data/merge_ticks_300_100k",
         "data/burst_3000_1m",
@@ -866,6 +880,7 @@ mod tests {
             "core/layout_text_tofu_resize_1k",
             "core/layout_text_tofu_basic_resize_1k",
             "render/band_tick_busy",
+            "table/thumb_drag_text_100k",
         ];
         assert_eq!(
             TOOL.advisory

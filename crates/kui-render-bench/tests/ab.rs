@@ -189,6 +189,12 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          table/tick_256x50\ntable/tick_256x50_actions\ntable/tick_256x50_alerts\ntable/arrow\n\
          table/scroll_in_window_1k\ntable/scroll_in_window_100k\ntable/sorted_shift_1\n\
          table/sorted_shift_1_anchored\ntable/step_past_pool\n\
+         table/thumb_drag_100k_30x20\ntable/thumb_drag_cold_100k\ntable/thumb_drag_cold_1m\n\
+         table/thumb_drag_text_100k (advisory: its text columns shape names never shown on most \
+         frames, which allocates until kui-text's shape cache follows (design 1.5 §10); \
+         table/thumb_drag_100k_30x20 gates the table's share)\n\
+         table/fling_100k_8col\ntable/sorted_ticks_300\ntable/resort_apply_100k\n\
+         table/scroll_in_window_1m\n\
          data/resort_100k\ndata/merge_ticks_300_100k\ndata/burst_3000_1m\ndata/totals_only_1m\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
          render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
@@ -357,9 +363,10 @@ fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_wa
 /// the gate does: warm, 256 applies and a frame that repaints the 50 shown
 /// slots, a selection move and a frame that repaints the selection node, a
 /// point of scroll that writes the port's and the bar's rows, or a shifting
-/// publication that repaints at most 2 slots, allocate nothing. Each frame
-/// asserts its own visits and segments, so a run that completes did each
-/// frame's work.
+/// publication that repaints at most 2 slots, allocate nothing; so do the
+/// fed table's drags, fling, ticks, re-sort and scroll, but for the text
+/// drag, whose shapes allocate (advisory). Each frame asserts its own visits
+/// and segments, so a run that completes did each frame's work.
 #[test]
 fn the_table_workload_allocates_nothing_once_warm() {
     let exe = env!("CARGO_BIN_EXE_kui-render-bench");
@@ -385,13 +392,25 @@ fn the_table_workload_allocates_nothing_once_warm() {
             "table/scroll_in_window_100k",
             "table/sorted_shift_1",
             "table/sorted_shift_1_anchored",
-            "table/step_past_pool"
+            "table/step_past_pool",
+            "table/thumb_drag_100k_30x20",
+            "table/thumb_drag_cold_100k",
+            "table/thumb_drag_cold_1m",
+            "table/thumb_drag_text_100k",
+            "table/fling_100k_8col",
+            "table/sorted_ticks_300",
+            "table/resort_apply_100k",
+            "table/scroll_in_window_1m"
         ]
     );
     for run in &runs {
         assert_eq!((run.frames, run.published), (2_400, 2_400), "{run:?}");
-        assert!(!run.advisory && run.thread_instructions > 0, "{run:?}");
-        assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
+        assert!(run.thread_instructions > 0, "{run:?}");
+        let text = run.workload == "table/thumb_drag_text_100k";
+        assert_eq!(run.advisory, text, "{run:?}");
+        if !text {
+            assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");
+        }
         // Only a render run reads a span.
         assert_eq!(
             (run.span_process_instructions, run.span_thread_instructions),

@@ -29,6 +29,10 @@
 //! the top or scrolled down (anchored: the top row keeps its screen row);
 //! and a scroll of one window step, which re-keys at most 2 slots.
 //!
+//! The fed table's frames (`fed`: [`DragLoad`], [`FlingLoad`],
+//! [`TicksLoad`], [`ResortLoad`] and [`FedScrollLoad`]) mount a table whose
+//! rows a data worker orders, for design 1.5 §6.1's rows past W6a-1's.
+//!
 //! The caller brings the theme and the fonts, so the table reaches no theme
 //! crate and no test font of its own (kui-core's dependency gate).
 
@@ -48,6 +52,9 @@ use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::{Component, Theme, Ui};
 
 use crate::{Cell, Col, Level, RowAction, RowInk, RowKey, Slot, Source, Table, TableState, Tone};
+
+mod fed;
+pub use fed::{Drag, DragLoad, FedScrollLoad, FlingLoad, ResortLoad, TicksLoad};
 
 /// The keys the table names.
 const TOTAL_KEYS: usize = 256;
