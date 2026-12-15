@@ -425,7 +425,7 @@ pub struct SavePanel {
     /// for a compound extension or an identifier neither the system nor
     /// the app's Info.plist declares, where the check and the fake host
     /// accept it: give an app's own format as its one-part extension
-    /// (`SavePanel::new().of_types(["refapp"])`, not `com.refapp.layout`
+    /// (`SavePanel::new().of_types(["layout"])`, not `com.example.layout`
     /// from a binary with no Info.plist).
     pub types: Vec<String>,
     /// Whether the panel offers to make a new folder.

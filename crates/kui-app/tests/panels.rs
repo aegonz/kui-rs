@@ -379,12 +379,12 @@ fn a_second_call_s_panel_on_one_window_fails_busy() {
 /// A panel for a type the system host cannot make (a compound extension,
 /// an undeclared identifier) fails `Invalid` once the test tells the
 /// scripted panels so, and is never held: the headless side of a bare
-/// binary's `of_types(["com.refapp.layout"])`.
+/// binary's `of_types(["com.example.layout"])`.
 #[test]
 fn a_refused_type_fails_invalid() {
     let mut w = Window::new();
-    w.h.host().panels().refuse_type("com.refapp.layout");
-    w.save(SavePanel::new().of_types(["com.refapp.layout"]))
+    w.h.host().panels().refuse_type("com.example.layout");
+    w.save(SavePanel::new().of_types(["com.example.layout"]))
         .unwrap();
     w.h.step();
     w.h.step();
