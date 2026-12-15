@@ -1228,6 +1228,13 @@ impl TextEngine {
         self.bounds.bands_room()
     }
 
+    /// The glyph boxes held, and the room of the image their colour glyphs
+    /// are measured in (tests).
+    #[cfg(test)]
+    pub(crate) fn glyph_boxes_room(&self) -> (usize, usize) {
+        (self.bounds.len(), self.bounds.image_room())
+    }
+
     /// Whether the outlines of `id`'s numeric table were scaled for an
     /// underline ([`Self::warm_numeric_outlines`]; tests).
     #[cfg(test)]

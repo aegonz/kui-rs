@@ -1257,6 +1257,13 @@ impl GlyphRasterizer {
         self.color.side_em = Some(side_em);
     }
 
+    /// The bytes the image [`Self::ink_box`] draws a colour glyph into
+    /// holds room for (tests).
+    #[cfg(test)]
+    pub(crate) fn image_room(&self) -> usize {
+        self.image.0.data.capacity()
+    }
+
     /// The box the glyph `key` names rasters into from its whole-pixel
     /// position, as `[left, top, right, bottom]` (x right, y down from the
     /// baseline, max exclusive; `left` and `top` may be negative): the

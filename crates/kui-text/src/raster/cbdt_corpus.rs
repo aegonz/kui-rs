@@ -1164,6 +1164,55 @@ fn a_bitmap_face_s_outline_box_gives_its_image_back() {
     );
 }
 
+/// A pass gives its image back (F-872): an engine's box pass over a new
+/// shape ([`crate::glyph_bounds::GlyphBounds::ink_of`]) and its
+/// underline's cut pass, which measures each box it does not hold, each
+/// leave the image colour glyphs are measured in at most
+/// [`KEEP_IMAGE_BYTES`], over a colour face's glyphs at 1000 px. A COLR
+/// face, whose glyphs are all drawn to be measured (its `A` in colour),
+/// and a bitmap face whose one strike holds `B`, so its `A` is drawn from
+/// its outline and its `B` is placed from the strike.
+#[test]
+fn a_colour_face_s_passes_give_their_image_back() {
+    let bitmap = cbdt_png_face('B', &rgba8(4, 3, tile));
+    for (name, file, texel) in [
+        ("COLR", super::color_tests::tuffy_with_colr(), 4),
+        ("CBDT", bitmap, 1),
+    ] {
+        let library = crate::library::tests::bundled()
+            .font_data(file)
+            .default_family("Tuffy")
+            .build();
+        let mut engine = crate::TextEngine::new(&library);
+        let style = engine.style(&crate::TextStyle::default().font_size(1000.0).underline());
+        let shaped = engine.shape("AB", style, None, 1.0).expect("a shape");
+        assert!(shaped.ink().is_some(), "{name}: anchor: ink");
+        let (key, _) = shaped.glyph_runs()[0].located().next().expect("a glyph");
+        let font = engine.font_of(key).expect("its face").clone();
+        // The image `A` is drawn into is its box's size, at least `texel`
+        // bytes a pixel: past the kept size.
+        let [left, top, right, bottom] = GlyphRasterizer::new().ink_box(&font, key).expect("a box");
+        let drawn = (right - left) as usize * (bottom - top) as usize * texel;
+        assert!(
+            drawn > KEEP_IMAGE_BYTES,
+            "{name}: anchor: a hero size's image, {drawn} bytes"
+        );
+        let (held, room) = engine.glyph_boxes_room();
+        assert_eq!(held, 2, "{name}: anchor: the box pass measured both");
+        assert!(room <= KEEP_IMAGE_BYTES, "{name}: the box pass kept {room}");
+
+        // The cut pass, on boxes started again: it measures both itself.
+        engine.forget_glyph_bounds();
+        let cuts = engine.cut_passes();
+        let decorated = engine.decorated("AB", style, None, 1.0, None);
+        assert!(decorated.expect("decorated").underline.is_some());
+        assert_eq!(engine.cut_passes(), cuts + 1, "{name}: anchor: a cut pass");
+        let (held, room) = engine.glyph_boxes_room();
+        assert_eq!(held, 2, "{name}: anchor: the cut pass measured both");
+        assert!(room <= KEEP_IMAGE_BYTES, "{name}: the cut pass kept {room}");
+    }
+}
+
 /// `file`'s `A` shaped at 20 px in a library of the bundled faces and
 /// `file` (as Tuffy, the default family), and its face.
 fn shaped_face(file: Vec<u8>) -> (crate::GlyphKey, RasterFont) {
