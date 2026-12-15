@@ -1477,7 +1477,6 @@ impl TextHost for MainText {
 /// [`RunError::SizeLimits`] when the limits cannot hold.
 fn window_attributes(options: &WindowOptions) -> Result<WindowAttributes, RunError> {
     let WindowOptions {
-        size,
         min_size: min,
         max_size: max,
         ..
@@ -1493,8 +1492,7 @@ fn window_attributes(options: &WindowOptions) -> Result<WindowAttributes, RunErr
     if bad_min || bad_max || crossed {
         return Err(RunError::SizeLimits { min, max });
     }
-    let size = max.map_or(size, |max| size.min(max));
-    let size = min.map_or(size, |min| size.max(min));
+    let size = opening_size(options);
     let attributes = Window::default_attributes()
         .with_title(options.title.clone())
         .with_visible(false)
@@ -1508,6 +1506,15 @@ fn window_attributes(options: &WindowOptions) -> Result<WindowAttributes, RunErr
         Some(max) => attributes.with_max_inner_size(points(max)),
         None => attributes,
     })
+}
+
+/// The content size a window opens at: its options' size, inside its
+/// limits (the minimum wins).
+fn opening_size(options: &WindowOptions) -> Size {
+    let size = options
+        .max_size
+        .map_or(options.size, |max| options.size.min(max));
+    options.min_size.map_or(size, |min| size.max(min))
 }
 
 /// `size` in points, for winit. An infinite side becomes `f32::MAX`,
@@ -1621,7 +1628,15 @@ impl App {
         // now; the attributes as they are without one (design 1.12 §3.7).
         let (attributes, opening) = match session.as_deref_mut() {
             Some(session) => {
-                session.opening(self.attributes.clone(), options.min_size, options.max_size)
+                // A window that is not resizable opens at its own size: the
+                // title bar kept on the display is that window's.
+                let (min, max) = if options.resizable {
+                    (options.min_size, options.max_size)
+                } else {
+                    let size = Some(opening_size(options));
+                    (size, size)
+                };
+                session.opening(self.attributes.clone(), min, max)
             }
             None => (self.attributes.clone(), None),
         };

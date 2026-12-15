@@ -68,7 +68,7 @@ pub struct ScreenFacts {
     /// top-left.
     pub bounds: Rect,
     /// The visible frame (below the menu bar, beside the Dock), in the same
-    /// points.
+    /// points: the whole display while a full-screen Space shows on it.
     pub visible: Rect,
     /// Whether this is the main display, the one with the menu bar.
     pub main: bool,
@@ -130,6 +130,9 @@ pub struct SavedDisplay {
     #[serde(default)]
     pub name: String,
     pub scale: f64,
+    /// Required: a display saved with no `size` (as by a build that kept
+    /// frames from the visible frame's top-left) is not read, so its
+    /// frames are not taken for frames from the display's own.
     pub size: Size,
     /// Fields this build does not know, kept.
     #[serde(flatten)]
@@ -177,7 +180,8 @@ impl SavedDisplay {
 /// [`Normal`](Self::Normal): macOS tells an app neither that a window is
 /// tiled nor the frame it had before, and has no call that tiles one. It
 /// opens again over the same part of the display, as a window like any
-/// other: dragged away, it keeps that size.
+/// other: dragged away, it keeps that size, as the size it had before the
+/// tile is not known.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -206,7 +210,8 @@ pub struct SavedPlacement {
     pub display: SavedDisplay,
     /// The outer frame (title bar included), relative to the top-left of
     /// the display: a new arrangement of the displays keeps its place on
-    /// its display, and a Dock that moved or grew does not move it.
+    /// its display, and a Dock that moved or grew does not change it
+    /// ([`resolve`] moves a window only to keep its title bar reachable).
     pub frame: Rect,
     /// The normal frame behind a zoom or full screen (the frame itself in
     /// the normal state), relative in the same way.
@@ -412,23 +417,30 @@ const REACH: f64 = 40.0;
 ///
 /// Its display is the connected one with the same UUID; else the one
 /// display of the same vendor, model and non-zero serial; else the one of
-/// the same vendor and model, or of the same name; else the main display.
-/// Never an index, and never the system's display number. On a display
-/// matched by one of the first three rules that kept its size, a frame no
-/// larger than the display is restored as saved, only grown to `min_size`
-/// and moved to keep its title bar reachable: on the display, below the
-/// visible frame's top and at least 40 points of it across (a window
-/// parked partly off a side or the bottom stays there). A Dock that moved
-/// or grew since may cover some of it, as it does a window that stayed
-/// open.
-/// Otherwise, and for a frame larger than the display (one that spanned
-/// two, or an edited file's), it is clamped inside the visible frame and
-/// shrunk to fit, never below `min_size`. A changed scale keeps the frame
-/// in points.
+/// the same vendor and model; else the one of the same name; else the main
+/// display. Never an index, and never the system's display number.
+///
+/// On a display found by its UUID, serial or model that kept its size, a
+/// frame no larger than the display is restored as saved, only sized into
+/// `min_size` and `max_size` and moved to keep its title bar reachable:
+/// below the visible frame's top and above its bottom, with at least 40
+/// points of it across inside the visible frame. A window parked partly
+/// off a side or the bottom stays there while its title bar can be
+/// grabbed; a Dock that moved or grew since may cover some of it, as it
+/// does a window that stayed open. Otherwise, and for a frame larger than
+/// the display (one that spanned two, or an edited file's), it is clamped
+/// inside the visible frame and shrunk to fit, never below `min_size`. A
+/// changed scale keeps the frame in points.
+///
+/// `max_size` has infinite sides for no limit. A window that is not
+/// resizable gives its one size as both, so the title bar kept reachable
+/// is the one it opens with. `None` too for a screen whose frames are not
+/// finite.
 pub fn resolve(
     placements: &Placements,
     screens: &[ScreenFacts],
     min_size: Size,
+    max_size: Size,
 ) -> Option<Resolved> {
     if screens.is_empty() {
         return None;
@@ -438,6 +450,9 @@ pub fn resolve(
     let ScreenFacts {
         bounds, visible, ..
     } = screens[screen];
+    if !(bounds.is_finite() && visible.is_finite()) {
+        return None;
+    }
     let origin = bounds;
     // The visible frame where the saved frames are: from the same origin.
     let area = visible.moved(-origin.x, -origin.y);
@@ -445,9 +460,9 @@ pub fn resolve(
         && saved.display.size == bounds.size();
     let place = |frame: Rect| {
         let frame = if exact && fits(frame, bounds.size()) {
-            constrain(frame, area, min_size)
+            constrain(frame, area, min_size, max_size)
         } else {
-            clamp(frame, area, min_size)
+            clamp(frame, area, min_size, max_size)
         };
         frame.moved(origin.x, origin.y)
     };
@@ -499,10 +514,13 @@ fn fits(frame: Rect, area: Size) -> bool {
     frame.is_finite() && frame.w > 0.0 && frame.h > 0.0 && frame.w <= area.w && frame.h <= area.h
 }
 
-/// `frame`, grown to `min`, then moved only as far as keeps its title bar
-/// reachable on `area`.
-fn constrain(frame: Rect, area: Rect, min: Size) -> Rect {
-    let (w, h) = (frame.w.max(min.w), frame.h.max(min.h));
+/// `frame`, sized into `min` and `max` (`min` first), then moved only as
+/// far as keeps its title bar reachable on `area`.
+fn constrain(frame: Rect, area: Rect, min: Size, max: Size) -> Rect {
+    let (w, h) = (
+        frame.w.min(max.w).max(min.w),
+        frame.h.min(max.h).max(min.h),
+    );
     let left = area.x + REACH - w;
     let x = frame.x.clamp(left, (area.x + area.w - REACH).max(left));
     let y = frame
@@ -511,18 +529,19 @@ fn constrain(frame: Rect, area: Rect, min: Size) -> Rect {
     Rect { x, y, w, h }
 }
 
-/// `frame` inside `area`: shrunk to fit, never below `min`, then moved in.
-fn clamp(frame: Rect, area: Rect, min: Size) -> Rect {
-    let side = |len: f64, room: f64, min: f64| {
+/// `frame` inside `area`: shrunk to fit and to `max`, never below `min`,
+/// then moved in.
+fn clamp(frame: Rect, area: Rect, min: Size, max: Size) -> Rect {
+    let side = |len: f64, room: f64, min: f64, max: f64| {
         let len = if len.is_finite() && len > 0.0 {
             len
         } else {
             room
         };
-        len.min(room).max(min)
+        len.min(room).min(max).max(min)
     };
-    let w = side(frame.w, area.w, min.w);
-    let h = side(frame.h, area.h, min.h);
+    let w = side(frame.w, area.w, min.w, max.w);
+    let h = side(frame.h, area.h, min.h, max.h);
     let at = |pos: f64, len: f64, start: f64, room: f64| {
         let pos = if pos.is_finite() { pos } else { start };
         pos.clamp(start, start + (room - len).max(0.0))

@@ -511,7 +511,9 @@ mod run {
 
         /// In `resumed` before the window is made: make the launch's
         /// marker, read the screens and the inset, and resolve the saved
-        /// placement. `None` opens the window at its default
+        /// placement for a window whose content size is kept within `min`
+        /// and `max` (a window that is not resizable gives its one size as
+        /// both). `None` opens the window at its default
         /// placement: nothing saved for the role, a launch after one that
         /// died restoring, or another instance's session (read only).
         pub(crate) fn resolve(
@@ -542,9 +544,19 @@ mod run {
                     h: f64::from(min.height) + self.inset,
                 },
             );
+            let max_outer = max.map_or(
+                Size {
+                    w: f64::INFINITY,
+                    h: f64::INFINITY,
+                },
+                |max| Size {
+                    w: f64::from(max.width),
+                    h: f64::from(max.height) + self.inset,
+                },
+            );
             let resolved = self.session.store.read(|file| {
                 file.window(&self.role).and_then(|window| {
-                    kui_session::resolve(&window.placements, &self.facts, min_outer)
+                    kui_session::resolve(&window.placements, &self.facts, min_outer, max_outer)
                 })
             })?;
             Some(placement_attributes(
