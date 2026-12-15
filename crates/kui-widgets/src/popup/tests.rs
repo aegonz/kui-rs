@@ -86,7 +86,14 @@ fn the_presets_carry_their_kinds_rules() {
     for sheet in [Popup::sheet(on), Popup::alert(on)] {
         let spec = sheet.spec(&METRICS);
         assert!(spec.modal && spec.tier == Tier::Modal && spec.dismiss == Dismiss::CANCEL);
+        assert_eq!(spec.anchor, super::Anchor::Window(super::Edge::Center));
     }
+    let top = super::Anchor::Window(super::Edge::Top);
+    assert_eq!(Popup::sheet(on).from_top().spec(&METRICS).anchor, top);
+    // Anchored anywhere but the top, so a move to the top shows.
+    let low = super::Anchor::Window(super::Edge::BottomRight);
+    let popover = Popup::popover(low, on);
+    assert_eq!(popover.from_top().spec(&METRICS).anchor, low, "not modal");
     let tooltip = Popup::tooltip(anchor, on);
     assert!(!tooltip.pressed());
     assert_eq!(tooltip.spec(&METRICS).focus, Focus::Keep);

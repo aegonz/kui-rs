@@ -243,6 +243,9 @@ struct Popup {
     /// Its opening asked the focus into it: with no live focus at its
     /// close, it gives the focus back.
     took: bool,
+    /// Modal, and asked to close ([`Phases::ask_modal`]) in the dispatch
+    /// [`Popups::ask_epoch`] names: it takes no answer in it.
+    cancel_asked: bool,
     /// Its enter while it comes in, its exit while it fades; at rest
     /// otherwise.
     motion: Move,
@@ -328,6 +331,10 @@ pub(super) struct Popups {
     view: Option<(Size, f32)>,
     latched_names: u32,
     refused: u32,
+    /// The dispatch of the asks its entries' `cancel_asked` hold: its clock
+    /// sample ([`super::EventCx::now`]), which every dispatch of a later
+    /// frame differs from ([`Phases::ask_modal`]).
+    ask_epoch: Option<Instant>,
     /// The planted bug, mirrored from the input's for the table's own code.
     #[cfg(feature = "mutants")]
     pub(super) mutant: Option<Planted>,
@@ -660,6 +667,7 @@ impl Tree {
             fresh: true,
             keep_side: false,
             took: false,
+            cancel_asked: false,
             motion: Move::REST,
             drawn: Pose::REST,
             placed: None,
@@ -2115,6 +2123,75 @@ impl Phases {
             self.tree.owe_popup(i, reason);
         }
         open
+    }
+
+    /// The open modal pop-up holding `node`: its index in the table.
+    fn open_modal_holding(&self, node: NodeId) -> Option<usize> {
+        let table = &self.tree.table;
+        let root = table.ancestors(node).last()?;
+        if !table
+            .node(root)
+            .is_some_and(|entry| entry.flags().contains(NodeFlags::MODAL))
+        {
+            return None;
+        }
+        let popups = self.tree.popups()?;
+        let i = popups.by_root(root)?;
+        (popups.list[i].life == Life::Open).then_some(i)
+    }
+
+    /// Whether the entry at `i` was asked to close in the dispatch at
+    /// `now`.
+    fn asked_at(&self, i: usize, now: Instant) -> bool {
+        self.tree
+            .popups()
+            .is_some_and(|popups| popups.list[i].cancel_asked && popups.ask_epoch == Some(now))
+    }
+
+    /// Answer the modal pop-up holding `node` ([`super::Lease::answer_modal`]):
+    /// its root, when that is an open modal pop-up's not asked to close in
+    /// the dispatch at `now`, dismissed for `reason` whatever it is. Returns
+    /// whether it was: false for one already answered, asked, closing or
+    /// gone, and for a node in no modal pop-up.
+    pub(super) fn answer_modal(&mut self, node: NodeId, reason: Reason, now: Instant) -> bool {
+        let Some(i) = self.open_modal_holding(node) else {
+            return false;
+        };
+        if self.asked_at(i, now) {
+            return false;
+        }
+        self.tree.owe_popup(i, reason);
+        true
+    }
+
+    /// Note that the open modal pop-up holding `node` was asked to close
+    /// ([`super::Lease::ask_modal`]) in the dispatch at `now`: in it, the
+    /// pop-up takes no answer. An ask at another clock sample clears the
+    /// table's older asks first. Returns whether `node` is in an open modal
+    /// pop-up.
+    pub(super) fn ask_modal(&mut self, node: NodeId, now: Instant) -> bool {
+        let Some(i) = self.open_modal_holding(node) else {
+            return false;
+        };
+        let epoch = Some(now);
+        let Some(popups) = self.tree.popups_mut() else {
+            return false;
+        };
+        if popups.ask_epoch != epoch {
+            for popup in &mut popups.list {
+                popup.cancel_asked = false;
+            }
+            popups.ask_epoch = epoch;
+        }
+        popups.list[i].cancel_asked = true;
+        true
+    }
+
+    /// Whether the open modal pop-up holding `node` was asked to close in
+    /// the dispatch at `now` ([`super::Lease::modal_asked`]).
+    pub(super) fn modal_asked(&self, node: NodeId, now: Instant) -> bool {
+        self.open_modal_holding(node)
+            .is_some_and(|i| self.asked_at(i, now))
     }
 
     /// The close of the pop-up rooted at `root`, before it unmounts or

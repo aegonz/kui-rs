@@ -11,8 +11,10 @@ use kui_core::node::{MountSpec, NodeError, NodeFlags, NodeId};
 use kui_core::overlay::Focus;
 use kui_core::phase::{Body, Kids, Lens, LensAt, Memo, Named, Rd, State, StateId, lane};
 
+use crate::button::Click;
 use crate::clip::Clip;
 use crate::container::{Container, GridLayout, Tracks};
+use crate::dialog::{Alert, Sheet, SheetNode};
 use crate::focus_scope::FocusScope;
 use crate::key;
 use crate::kinds;
@@ -515,11 +517,11 @@ impl<'k> Ui<'k> {
     /// ```
     #[inline(always)]
     #[track_caller]
-    pub fn popup<S, M>(
+    pub fn popup<S, M, E>(
         &mut self,
         state: &PopupState,
-        popup: Popup<S, M>,
-    ) -> PopupNode<'_, 'k, S, M> {
+        popup: Popup<S, M, E>,
+    ) -> PopupNode<'_, 'k, S, M, E> {
         PopupNode {
             ui: self,
             at: Location::caller(),
@@ -535,6 +537,34 @@ impl<'k> Ui<'k> {
     #[inline(always)]
     pub const fn popover(&mut self, popover: Popover) -> Node<'_, 'k, Popover> {
         Node::new(self, popover)
+    }
+
+    /// Declare `sheet` while `state` is open ([`Sheet`]): its title, the
+    /// content [`SheetNode::show`] names, and its buttons, on a card at the
+    /// window's centre. Keyed as [`Self::popup`] keys a pop-up, by this
+    /// call's site.
+    #[inline(always)]
+    #[track_caller]
+    pub fn sheet<S: Send + 'static, M: Copy + PartialEq + Send + 'static, C: Click>(
+        &mut self,
+        state: &PopupState,
+        sheet: Sheet<S, M, C>,
+    ) -> SheetNode<'_, 'k, S, M, C> {
+        sheet.declare(self, state)
+    }
+
+    /// Declare `alert` while `state` is open ([`Alert`]): its title,
+    /// message and buttons on a card at the window's centre. Keyed as
+    /// [`Self::popup`] keys a pop-up, by this call's site. Its root; `None`
+    /// while `state` is closed, or when it is latched closed or refused.
+    #[inline(always)]
+    #[track_caller]
+    pub fn alert<S: Send + 'static, M: Copy + PartialEq + Send + 'static, C: Click, O: Click>(
+        &mut self,
+        state: &PopupState,
+        alert: Alert<S, M, C, O>,
+    ) -> Option<NodeId> {
+        alert.declare(self, state)
     }
 
     /// Children that are one Tab stop together, the arrow keys moving among
@@ -573,11 +603,11 @@ impl<'k> Ui<'k> {
     /// pop-up, or refused. A debug build stops when this builder declared
     /// it already.
     #[inline(never)]
-    fn show_popup<S: Send + 'static, M: Copy + PartialEq + Send + 'static>(
+    fn show_popup<S: Send + 'static, M: Copy + PartialEq + Send + 'static, E: Click>(
         &mut self,
         at: &'static Location<'static>,
         (id, generation): (Option<u64>, u32),
-        popup: &Popup<S, M>,
+        popup: &Popup<S, M, E>,
         children: impl FnOnce(&mut Ui<'_>),
     ) -> Option<NodeId> {
         let key = key::popup(self.seed, at, id, self.kids.parent(), generation);
@@ -607,18 +637,21 @@ impl<'k> Ui<'k> {
             tab_steps: popup.tab_steps(),
             anchor: spec.anchor.anchor_node(),
             margin: metrics.margin,
+            enter: popup.enter().copied(),
+            answers: popup.answers(),
         };
-        let (root, content) = match self
-            .kids
-            .portal(key, spec, mount, props, HostBody::<S, M>::new)
-        {
-            Ok(Some(named)) => named,
-            Ok(None) => return None,
-            Err(error) => {
-                refused(at, error);
-                return None;
-            }
-        };
+        let (root, content) =
+            match self
+                .kids
+                .portal(key, spec, mount, props, HostBody::<S, M, E>::new)
+            {
+                Ok(Some(named)) => named,
+                Ok(None) => return None,
+                Err(error) => {
+                    refused(at, error);
+                    return None;
+                }
+            };
         let mut ui = Ui::new(content, self.rd, self.look);
         let panel = MountSpec {
             flags: if popup.pressed() {
@@ -823,17 +856,17 @@ struct Site {
 /// A pop-up being declared ([`Ui::popup`]): [`Self::show`] or
 /// [`Self::add`] names its content, in its panel.
 #[must_use]
-pub struct PopupNode<'u, 'k, S, M> {
+pub struct PopupNode<'u, 'k, S, M, E = ()> {
     ui: &'u mut Ui<'k>,
     at: &'static Location<'static>,
     /// The id it is keyed by ([`Self::key`]).
     id: Option<u64>,
     /// Its state's generation while it is open.
     open: Option<u32>,
-    popup: Popup<S, M>,
+    popup: Popup<S, M, E>,
 }
 
-impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static> PopupNode<'_, '_, S, M> {
+impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static, E: Click> PopupNode<'_, '_, S, M, E> {
     /// Keyed by `id` beside its call site and its state's generation, in
     /// place of the container it is declared in: a call reached twice in
     /// one container gives each its own id, and a pop-up keyed by an id

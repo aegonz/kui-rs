@@ -14,10 +14,13 @@ mod surface;
 #[cfg(test)]
 mod tests;
 
+use std::time::Instant;
+
+use kui_core::node::NodeId;
 pub use kui_core::overlay::{
     Anchor, Dismiss, Edge, Focus, Hits, Motion, Place, PopupSpec, Reason, Side, Tier,
 };
-use kui_core::phase::Action;
+use kui_core::phase::{Action, Lease};
 use kui_types::Align;
 
 pub(crate) use host::{HostBody, HostProps, PanelBody};
@@ -25,7 +28,9 @@ pub use state::{Dismissed, PopupState};
 pub use surface::Popover;
 pub(crate) use surface::PopoverBody;
 
+use crate::button::Click;
 use crate::feel::PopupMetrics;
+use crate::segmented::BoolSource;
 
 /// A pop-up's kind and rules: its [`PopupSpec`] and the action its
 /// dismissal fires.
@@ -39,8 +44,11 @@ use crate::feel::PopupMetrics;
 /// [`Action::with`] ignore it, so an action that must not close a newer
 /// opening ([`PopupState::dismissed`]) is [`PopupState::closer`], or made
 /// with [`Action::new`].
+///
+/// `E` is what Enter does when the content leaves it ([`Self::on_enter`]):
+/// none by default, so the key goes on.
 #[derive(Debug)]
-pub struct Popup<S, M> {
+pub struct Popup<S, M, E = ()> {
     spec: PopupSpec,
     on_dismiss: Action<S, M, Dismissed>,
     /// Its enter has no fade: a menu, list or tooltip is opaque in its
@@ -50,15 +58,20 @@ pub struct Popup<S, M> {
     pressed: bool,
     /// Tab closes it and steps on from its anchor: a menu.
     tab_steps: bool,
+    /// What Enter does when the content leaves it: its default button's
+    /// action.
+    enter: Option<E>,
+    /// A cancel answers it as its buttons do: an alert.
+    answers: bool,
 }
 
-impl<S, M: Copy> Clone for Popup<S, M> {
+impl<S, M: Copy, E: Copy> Clone for Popup<S, M, E> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S, M: Copy> Copy for Popup<S, M> {}
+impl<S, M: Copy, E: Copy> Copy for Popup<S, M, E> {}
 
 impl<S, M> Popup<S, M> {
     const fn of(spec: PopupSpec, on_dismiss: Action<S, M, Dismissed>) -> Self {
@@ -68,6 +81,8 @@ impl<S, M> Popup<S, M> {
             opaque: false,
             pressed: true,
             tab_steps: false,
+            enter: None,
+            answers: false,
         }
     }
 
@@ -119,18 +134,23 @@ impl<S, M> Popup<S, M> {
         popup
     }
 
-    /// A sheet from the window's top: [`Tier::Modal`] and modal, blocking
-    /// presses, the focus into it. A cancel only asks: its `on_dismiss`
-    /// hears [`Reason::Cancel`] and the sheet stays until it is closed.
+    /// A sheet at the window's centre, a card on the dimmed window
+    /// ([`Self::from_top`] hangs it from the top edge): [`Tier::Modal`] and
+    /// modal, blocking presses, the focus into it. A cancel only asks: its
+    /// `on_dismiss` hears [`Reason::Cancel`] and the sheet stays until it is
+    /// closed. [`crate::Sheet`] is one with a title and buttons.
     #[must_use]
     pub const fn sheet(on_dismiss: Action<S, M, Dismissed>) -> Self {
-        Self::modal(Edge::Top, on_dismiss)
+        Self::modal(Edge::Center, on_dismiss)
     }
 
     /// An alert at the window's centre: a sheet's rules ([`Self::sheet`]).
+    /// [`crate::Alert`] is one with a message and buttons.
     #[must_use]
     pub const fn alert(on_dismiss: Action<S, M, Dismissed>) -> Self {
-        Self::modal(Edge::Center, on_dismiss)
+        let mut popup = Self::modal(Edge::Center, on_dismiss);
+        popup.answers = true;
+        popup
     }
 
     const fn modal(edge: Edge, on_dismiss: Action<S, M, Dismissed>) -> Self {
@@ -170,7 +190,9 @@ impl<S, M> Popup<S, M> {
         spec.tier = Tier::Notice;
         Self::of(spec, on_dismiss)
     }
+}
 
+impl<S, M, E> Popup<S, M, E> {
     /// It opens on `side` of its anchor (flipped and shifted to fit, as
     /// [`Place`] has it).
     #[must_use]
@@ -209,6 +231,45 @@ impl<S, M> Popup<S, M> {
         self
     }
 
+    /// A modal one ([`Self::sheet`]) hung from the window's top edge, in
+    /// place of its centre; others are left as they are.
+    #[must_use]
+    pub const fn from_top(mut self) -> Self {
+        if self.spec.modal {
+            self.spec.anchor = Anchor::Window(Edge::Top);
+        }
+        self
+    }
+
+    /// Enter runs `click` when the content leaves the key (no focused
+    /// control or text field took it) and `enabled` reads true: the default
+    /// button's action, of a sheet or an alert. While `enabled` reads false
+    /// the key is taken and does nothing; a held key runs it once (its
+    /// repeats do nothing). `enabled` is `true`, or a `bool` cell read when
+    /// the key is pressed; `()` reads false, so it never runs.
+    #[must_use]
+    pub fn on_enter<C: Click, B: BoolSource>(
+        self,
+        click: C,
+        enabled: B,
+    ) -> Popup<S, M, OnEnter<C, B>> {
+        self.with_enter(Some(OnEnter::new(click, enabled)))
+    }
+
+    /// With `enter` as what Enter does, in place of its own.
+    #[must_use]
+    pub(crate) fn with_enter<F>(self, enter: Option<F>) -> Popup<S, M, F> {
+        Popup {
+            spec: self.spec,
+            on_dismiss: self.on_dismiss,
+            opaque: self.opaque,
+            pressed: self.pressed,
+            tab_steps: self.tab_steps,
+            enter,
+            answers: self.answers,
+        }
+    }
+
     /// Its spec under `metrics`: their enter (without its fade when it is
     /// opaque), exit and margin, and their dim when it is modal.
     pub(crate) const fn spec(&self, metrics: &PopupMetrics) -> PopupSpec {
@@ -238,5 +299,43 @@ impl<S, M> Popup<S, M> {
     /// Whether Tab closes it and steps on from its anchor.
     pub(crate) const fn tab_steps(&self) -> bool {
         self.tab_steps
+    }
+
+    /// What Enter does when the content leaves it.
+    pub(crate) const fn enter(&self) -> Option<&E> {
+        self.enter.as_ref()
+    }
+
+    /// Whether a cancel answers it: an alert.
+    pub(crate) const fn answers(&self) -> bool {
+        self.answers
+    }
+}
+
+/// A pop-up's Enter ([`Popup::on_enter`]): `click`, when `enabled` reads
+/// true at the press.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OnEnter<C, B> {
+    click: C,
+    enabled: B,
+}
+
+impl<C, B> OnEnter<C, B> {
+    pub(crate) const fn new(click: C, enabled: B) -> Self {
+        Self { click, enabled }
+    }
+}
+
+impl<C: Click, B: BoolSource> Click for OnEnter<C, B> {
+    fn click(&self, lease: &mut Lease<'_>) {
+        if self.enabled.peek_bool(lease) {
+            self.click.click(lease);
+        }
+    }
+
+    fn click_from(&self, lease: &mut Lease<'_>, node: NodeId, now: Instant) {
+        if self.enabled.peek_bool(lease) {
+            self.click.click_from(lease, node, now);
+        }
     }
 }
