@@ -41,7 +41,8 @@
 //! are left empty ([`CurrencyInfo::name`]), while the symbols, the codes
 //! and every other text stay whole. Raw facts an app makes whose other
 //! text passes the limit give [`Locale::ascii`]'s locale, every style and
-//! date form reported as fallen back ([`Fallbacks`]). None of the
+//! date form reported as fallen back ([`Fallbacks`]), and the digits and
+//! the marks when they were others. None of the
 //! checked-in fixtures comes near it: th_TH, the largest, keeps about
 //! 16 KB, a quarter of it.
 //!

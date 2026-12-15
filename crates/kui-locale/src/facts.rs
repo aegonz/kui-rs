@@ -1098,8 +1098,8 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
 /// 64 KB a locale holds (raw facts an app makes; the OS's come nowhere
 /// near): an empty sign or symbol would write a wrong amount, so it is
 /// [`Locale::ascii`]'s, with every style and date form reported as fallen
-/// back (and the digits, when they were others). Forced fallbacks apply to
-/// the ASCII facts as to any.
+/// back (and the digits and the marks, when they were others). Forced
+/// fallbacks apply to the ASCII facts as to any.
 fn past_the_limit(raw: &RawFacts, force: Fallbacks) -> (Locale, Fallbacks) {
     let (locale, taken) = derive(&ascii_raw(), force, &Compact::ByRegion);
     let mut taken = taken
@@ -1110,6 +1110,15 @@ fn past_the_limit(raw: &RawFacts, force: Fallbacks) -> (Locale, Fallbacks) {
         | Fallbacks::DATES;
     if digit_system(&raw.digits).is_none_or(|d| d.zero() != '0') {
         taken |= Fallbacks::DIGITS;
+    }
+    let marks = [
+        &raw.decimal,
+        &raw.grouping,
+        &raw.currency_decimal,
+        &raw.currency_grouping,
+    ];
+    if marks != [".", ",", ".", ","] {
+        taken |= Fallbacks::MARKS;
     }
     (locale, taken)
 }
