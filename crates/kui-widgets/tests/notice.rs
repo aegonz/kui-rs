@@ -22,7 +22,8 @@ use kui_widgets::feel::{Fill, Layer, PartRow, Recipe};
 use kui_widgets::probe::{FEEL, PALETTE, SCHEME};
 use kui_widgets::{
     ButtonBody, Component, EmptyView, Feel, GLYPHS, Glyph, GlyphKey, GlyphKeyBody, GlyphRoles,
-    LabelBody, Notice, Part, Skeleton, SkeletonBody, Theme, Themes, Token, Tone, Ui,
+    IconBody, LabelBody, NOTICE_HEIGHT, Notice, Part, Skeleton, SkeletonBody, Theme, Themes, Token,
+    Tone, Ui,
 };
 
 const MS: Duration = Duration::from_millis(1);
@@ -133,6 +134,8 @@ enum Show {
     Notice(Tone),
     /// A positive notice with a close key, in a row: no width bound.
     NoticeInRow,
+    /// A bare positive notice with a close key, and an action or not.
+    Bare(bool),
     /// A close key, enabled or not.
     Key(bool),
     /// An empty view with its text and action.
@@ -169,6 +172,15 @@ impl Component for View {
                         Notice::new(Tone::Positive, "Saved.", style).close(Action::on(st, close)),
                     );
                 });
+            }
+            Show::Bare(action) => {
+                let notice =
+                    Notice::new(Tone::Positive, "Saved.", style).close(Action::on(st, close));
+                if action {
+                    ui.add(notice.action("Undo", Action::on(st, act)).bare());
+                } else {
+                    ui.add(notice.bare());
+                }
             }
             Show::Key(enabled) => {
                 ui.row().show(|ui| {
@@ -492,6 +504,37 @@ fn a_notice_in_a_row_hugs_what_it_holds() {
     let label = window.nodes::<LabelBody>()[0];
     let [l0, _, l1, _] = window.bounds(label);
     assert!(l1 - l0 > 0.0, "the text keeps its width: {l0}..{l1}");
+}
+
+/// Design 1.4 R3. A bare notice, a toast's content, draws no face and has
+/// no insets: its glyph starts at its left edge, the tone shows in the
+/// glyph alone, and it stands `NOTICE_HEIGHT` high with an action or
+/// without one.
+#[test]
+fn a_bare_notice_has_no_face_no_insets_and_one_height() {
+    for action in [true, false] {
+        let window = Window::new(&TESTED, Show::Bare(action));
+        let toned = Some(window.paint(Token::Success));
+        let faces: Vec<(u32, QuadRec)> = (window.records::<QuadRec>().into_iter())
+            .filter(|(_, quad)| quad.fill_paint() == toned)
+            .collect();
+        assert_eq!(faces, [], "action {action}: no face");
+        let icon = window.nodes::<IconBody<Glyph>>()[0];
+        let nodes = window.phases.nodes();
+        let row = nodes.node(icon).and_then(|node| node.parent());
+        let [i0, ..] = window.bounds(icon);
+        let [_, y0, _, y1] = window.bounds(row.expect("the notice's row"));
+        assert_eq!(i0, 0.0, "action {action}: no insets");
+        assert_eq!(y1 - y0, NOTICE_HEIGHT, "action {action}");
+        let ink = |node: NodeId| {
+            let glyphs = window.records::<GlyphRec>().into_iter();
+            let mut inks = glyphs.filter(|&(at, _)| at == node.index());
+            inks.next().map(|(_, glyph)| glyph.color())
+        };
+        assert_eq!(ink(icon), Some(window.paint(Token::Success).word()));
+        let label = window.nodes::<LabelBody>()[0];
+        assert_eq!(ink(label), Some(window.paint(Token::Text).word()));
+    }
 }
 
 /// A glyph key takes focus by Tab, draws its ring then, and runs on Space
