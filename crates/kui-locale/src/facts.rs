@@ -172,9 +172,10 @@ impl Fallbacks {
     /// The accounting style: the currency style.
     pub const ACCOUNTING: Self = Self(1 << 5);
     /// A date or time form whose own pattern did not compile (missing,
-    /// past the ops a pattern holds, or naming names the locale lacks):
-    /// a date takes the medium date's pattern, then ISO 8601's, a time or
-    /// a date and time ISO 8601's.
+    /// past the ops a pattern holds, or naming names the locale lacks) or
+    /// whose widest output would not fit [`Words`](crate::Words): a date
+    /// takes the medium date's pattern, then ISO 8601's, a time or a date
+    /// and time ISO 8601's.
     pub const DATES: Self = Self(1 << 6);
     /// A day period changed: a flexible one (`B`, `b`) became AM or PM, or
     /// the hours became 24-hour where no AM and PM could be written.
@@ -892,8 +893,8 @@ fn english_day(day: i8, named: bool) -> String {
 fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallbacks) {
     let mut taken = Fallbacks::NONE;
     let mut text = String::with_capacity(text_size(raw));
-    // Past 64 KB a string is left out (empty); only currency names, pushed
-    // last, can reach it.
+    // Past 64 KB a string is left out (empty): with the OS's facts only
+    // currency names, pushed last, reach it.
     let mut push = |s: &str| {
         if text.len() + s.len() > TEXT_MAX {
             return Span::default();
@@ -1369,9 +1370,11 @@ mod tests {
                 }
                 seen.push(code);
                 let info = locale.currency_info(code);
-                assert_eq!(info.map(|i| i.name), Some(c.name.as_str()), "{id} {code}");
+                let read = info.map(|i| (i.symbol, i.name));
+                assert_eq!(read, Some((&*c.symbol, &*c.name)), "{id} {code}");
             }
             assert!(!seen.is_empty(), "{id}: no currencies");
+            assert!(locale.facts.text.len() <= TEXT_MAX, "{id}");
         }
     }
 }

@@ -6,8 +6,8 @@
 use kui_locale::samples::{Civil, DATES, RELATIVE_DAYS, RELATIVE_NAMED};
 use kui_locale::testing::{FIXTURE_IDS, fixture, format_pattern};
 use kui_locale::{
-    CivilDate, CivilDateTime, DateForm, Fallbacks, Locale, RawFacts, Weekday, date, date_figure,
-    relative_day,
+    CivilDate, CivilDateTime, DateForm, Fallbacks, Locale, RawFacts, WORDS_MAX, Weekday, date,
+    date_figure, relative_day,
 };
 
 fn at(c: Civil) -> CivilDateTime {
@@ -323,16 +323,93 @@ fn pattern_fallbacks() {
         "January 15, 2026"
     );
 
-    // Too long for `Words`: the medium date, never cut.
+    // Too long for `Words`: the medium date, chosen when the locale is
+    // made and reported; never cut.
     let long = format!("EEEE '{}' MMMM d, y", "x".repeat(110));
     let (long, taken) = Locale::from_raw(&with_pattern(en, "date.full", &long));
-    assert!(taken.is_empty());
+    assert_eq!(taken, Fallbacks::DATES);
     assert_eq!(
         date(morning, DateForm::Full, &long).as_str(),
         "Jan 15, 2026"
     );
     let words = date(morning, DateForm::Long, &long);
     assert_eq!(words.as_str(), "January 15, 2026");
+}
+
+/// A form whose widest output would not fit `Words` is replaced once, when
+/// the locale is made, and the report names it: every date then takes the
+/// medium form, the short months too, so a column never mixes two forms.
+/// At the bound the form is kept and its widest date fills `Words`; a
+/// year past 9999 that does not fit takes the medium date at run time,
+/// then ISO 8601.
+#[test]
+fn a_form_too_wide_for_words_falls_back_once() {
+    let en = fixture("en_US").raw;
+    let widest = en.months.iter().map(String::len).max().unwrap();
+    let september = en.months[8].len();
+    assert_eq!(september, widest, "September is en's longest month");
+    // `'pad' MMMM d, y`: the pad and a space, the month, a space, two
+    // digits, a comma and a space, four digits.
+    let room = WORDS_MAX - (1 + widest + 1 + 2 + 2 + 4);
+    let long = |pad: usize| format!("'{}' MMMM d, y", "x".repeat(pad));
+    let at =
+        |year, month, day_of: u8| CivilDateTime::new(day(year, month, day_of), 9, 0, 0, 0).unwrap();
+
+    let (kept, taken) = Locale::from_raw(&with_pattern(en.clone(), "date.long", &long(room)));
+    assert!(taken.is_empty(), "{taken:?}");
+    let full = date(at(2026, 9, 30), DateForm::Long, &kept);
+    assert_eq!(full.len(), WORDS_MAX);
+    assert!(full.as_str().ends_with(" September 30, 2026"), "{full}");
+
+    let (narrow, taken) = Locale::from_raw(&with_pattern(en.clone(), "date.long", &long(room + 1)));
+    assert_eq!(taken, Fallbacks::DATES);
+    assert_eq!(
+        date(at(2026, 5, 1), DateForm::Long, &narrow).as_str(),
+        "May 1, 2026"
+    );
+    assert_eq!(
+        date(at(2026, 9, 30), DateForm::Long, &narrow).as_str(),
+        "Sep 30, 2026"
+    );
+
+    // Years past 9999, written at run time: the medium date, then ISO.
+    assert_eq!(
+        date(at(12_026, 9, 30), DateForm::Long, &kept).as_str(),
+        "Sep 30, 12026"
+    );
+    let short = en.months_short.iter().map(String::len).max().unwrap();
+    assert_eq!(en.months_short[8].len(), short);
+    // `MMM d, y 'pad'`: the month, a space, two digits, a comma and a
+    // space, four digits, a space and the pad.
+    let medium = format!("MMM d, y '{}'", "x".repeat(WORDS_MAX - (short + 10)));
+    let raw = with_pattern(en.clone(), "date.long", &long(room));
+    let (both, taken) = Locale::from_raw(&with_pattern(raw, "date.medium", &medium));
+    assert!(taken.is_empty(), "{taken:?}");
+    assert_eq!(
+        date(at(2026, 9, 30), DateForm::Medium, &both).len(),
+        WORDS_MAX
+    );
+    assert_eq!(
+        date(at(12_026, 9, 30), DateForm::Long, &both).as_str(),
+        "12026-09-30"
+    );
+}
+
+/// Raw facts an app makes can fill a locale's 64 KB of text: what comes
+/// after is left empty, so every date form falls back to ISO 8601, written
+/// whole, the digit forms have no figure and there are no relative words.
+#[test]
+fn text_past_the_limit_leaves_dates_in_iso() {
+    let mut raw = fixture("en_US").raw;
+    raw.region = "x".repeat(65_535 - raw.id.len() - raw.language.len());
+    let (full, taken) = Locale::from_raw(&raw);
+    assert!(taken.contains(Fallbacks::DATES), "{taken:?}");
+    let at = CivilDateTime::new(day(2026, 9, 30), 15, 4, 0, 0).unwrap();
+    assert_eq!(date(at, DateForm::Long, &full).as_str(), "2026-09-30");
+    assert_eq!(date(at, DateForm::Time, &full).as_str(), "15:04");
+    assert_eq!(date_figure(at, DateForm::Numeric, &full), None);
+    assert_eq!(date_figure(at, DateForm::Time, &full), None);
+    assert_eq!(relative_day(at.date(), at.date(), &full), None);
 }
 
 /// Years outside four digits, before Christ, and the era.

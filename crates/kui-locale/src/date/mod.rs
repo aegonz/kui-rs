@@ -16,7 +16,7 @@ use crate::facts::{Fallbacks, Locale, Span};
 use crate::figure::Figure;
 use crate::raw::RawFacts;
 use crate::samples::{RELATIVE_DAYS, RELATIVE_NAMED};
-use pattern::{Cycle, Names, Op};
+use pattern::{Cycle, Names, Op, Width, month_list, weekday_list};
 
 /// A date or time form, each read from one of the locale's patterns.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -155,15 +155,19 @@ pub(crate) fn derive<'r>(
     raw: &'r RawFacts,
     push: &mut impl FnMut(&str) -> Span,
 ) -> (Dates, Fallbacks) {
-    // Names and words, each text placed once.
+    // Names and words, each text placed once; `None` for text the locale
+    // could not keep (past its 64 KB).
     let mut placed: Vec<(&'r str, Span)> = Vec::with_capacity(256);
-    let mut put = |text: &'r str| -> Span {
+    let mut put = |text: &'r str| -> Option<Span> {
         if let Some(&(_, span)) = placed.iter().find(|&&(t, _)| t == text) {
-            return span;
+            return Some(span);
         }
         let span = push(text);
+        if usize::from(span.len) != text.len() {
+            return None;
+        }
         placed.push((text, span));
-        span
+        Some(span)
     };
     let (months, months_ok) = name_lists::<12, 5>(
         [
@@ -186,12 +190,11 @@ pub(crate) fn derive<'r>(
         ],
         &mut put,
     );
-    let periods_ok = !raw.am.is_empty() && !raw.pm.is_empty();
-    let periods = if periods_ok {
-        [put(&raw.am), put(&raw.pm)]
-    } else {
-        [Span::default(); 2]
-    };
+    let periods = (!raw.am.is_empty() && !raw.pm.is_empty())
+        .then(|| Some([put(&raw.am)?, put(&raw.pm)?]))
+        .flatten();
+    let periods_ok = periods.is_some();
+    let periods = periods.unwrap_or_default();
     let (eras, eras_ok) = name_lists::<2, 2>([&raw.eras, &raw.eras_long], &mut put);
     let names = Names {
         months: months_ok,
@@ -207,8 +210,11 @@ pub(crate) fn derive<'r>(
             .map(|(_, text)| text.as_str())
             .filter(|text| !text.is_empty() && text.len() <= WORDS_MAX)
     };
-    let by_name = RELATIVE_NAMED
-        .map(|day| words(&raw.relative_named, day).map_or_else(Span::default, &mut put));
+    let by_name = RELATIVE_NAMED.map(|day| {
+        words(&raw.relative_named, day)
+            .and_then(&mut put)
+            .unwrap_or_default()
+    });
     let zero = (raw.digits[0].chars().next())
         .filter(|&z| {
             raw.relative_numeric
@@ -222,16 +228,28 @@ pub(crate) fn derive<'r>(
         let Some(text) = words(&raw.relative_numeric, day) else {
             continue;
         };
-        numeric[i] = match split_count(text, day.unsigned_abs(), zero) {
+        let spans = match split_count(text, day.unsigned_abs(), zero) {
             Some((before, after)) => {
                 counted |= 1 << i;
-                [put(before), put(after)]
+                put(before).zip(put(after)).map(<[Span; 2]>::from)
             }
-            None => [put(text), Span::default()],
+            None => put(text).map(|whole| [whole, Span::default()]),
         };
+        if let Some(spans) = spans {
+            numeric[i] = spans;
+        } else {
+            counted &= !(1 << i);
+        }
     }
 
-    let (ops, forms, taken) = compile_forms(raw, names, push);
+    let widest = Widest {
+        months: months.map(|list| widest_of(&list)),
+        weekdays: weekdays.map(|list| widest_of(&list)),
+        periods: widest_of(&periods),
+        eras: eras.map(|list| widest_of(&list)),
+        digit: raw.digits[0].chars().next().map_or(1, char::len_utf8),
+    };
+    let (ops, forms, taken) = compile_forms(raw, names, &widest, push);
     // ISO 8601's week (Monday, 4 days) where the OS gave none.
     let first_weekday = match raw.first_weekday {
         day @ 1..=7 => Weekday::from_sunday(i64::from(day) - 1),
@@ -259,12 +277,54 @@ pub(crate) fn derive<'r>(
     (dates, taken)
 }
 
+/// The widest text of each name list and of one digit, in bytes: what a
+/// form's widest output is bounded with.
+struct Widest {
+    months: [usize; 5],
+    weekdays: [usize; 6],
+    periods: usize,
+    eras: [usize; 2],
+    digit: usize,
+}
+
+/// The longest of `spans`.
+fn widest_of(spans: &[Span]) -> usize {
+    spans.iter().map(|s| usize::from(s.len)).max().unwrap_or(0)
+}
+
+/// The most bytes `ops` write for any date of years 1 to 9999: the widest
+/// name of each list they read, at least two digits for a day, a month or
+/// a time field, four for a year.
+fn widest_output(ops: &[Op], widest: &Widest) -> usize {
+    let digits = |count: u8, at_least: u8| usize::from(count.max(at_least)) * widest.digit;
+    (ops.iter())
+        .map(|&op| match op {
+            Op::Literal(_, len) => usize::from(len),
+            Op::Era(width) => widest.eras[usize::from(width == Width::Wide)],
+            Op::MonthName(width, standalone) => widest.months[month_list(width, standalone)],
+            Op::Weekday(width, standalone) => widest.weekdays[weekday_list(width, standalone)],
+            Op::DayPeriod => widest.periods,
+            Op::Year(2) => digits(2, 2),
+            Op::Year(count) => digits(count, 4),
+            Op::Fraction(count) => digits(count, 1),
+            Op::Month(count)
+            | Op::Day(count)
+            | Op::Hour(_, count)
+            | Op::Minute(count)
+            | Op::Second(count) => digits(count, 2),
+        })
+        .sum()
+}
+
 /// Each form's ops, compiled from the first pattern of its chain that
-/// compiles (its own, the medium date's for a date form, ISO 8601's), in
-/// one slice, and the fallbacks taken.
+/// compiles and whose widest output fits [`Words`] (its own, the medium
+/// date's for a date form, ISO 8601's), in one slice, and the fallbacks
+/// taken. So a form is chosen once a locale: a column of dates never mixes
+/// two forms.
 fn compile_forms(
     raw: &RawFacts,
     names: Names,
+    widest: &Widest,
     push: &mut impl FnMut(&str) -> Span,
 ) -> (Box<[Op]>, [(u16, u8); 12], Fallbacks) {
     let pattern = |key: &str| {
@@ -280,21 +340,26 @@ fn compile_forms(
         if form.is_date() {
             chain[1] = pattern(DateForm::Medium.key());
         }
+        let mut taken_at = None;
         for (i, text) in chain.into_iter().enumerate() {
-            if let Ok((compiled, fallbacks)) = pattern::compile(text, names, push) {
+            if let Ok((compiled, fallbacks)) = pattern::compile(text, names, push)
+                && widest_output(compiled.ops(), widest) <= WORDS_MAX
+            {
                 taken |= fallbacks;
-                if i > 0 {
-                    taken |= Fallbacks::DATES;
-                }
+                taken_at = Some(i);
                 // At most 12 forms of 24 ops: within a u16.
                 forms[form as usize] = (ops.len() as u16, compiled.ops().len() as u8);
                 ops.extend_from_slice(compiled.ops());
                 break;
             }
         }
+        // Another pattern than its own, or none: a form none of whose
+        // patterns compiled (only where the locale's text is full) has no
+        // ops, and [`date`] writes ISO 8601 itself.
+        if taken_at != Some(0) {
+            taken |= Fallbacks::DATES;
+        }
     }
-    // A form none of whose patterns compiled (the ISO ones always do) has
-    // no ops: [`date`] writes ISO 8601 itself.
     (ops.into_boxed_slice(), forms, taken)
 }
 
@@ -329,11 +394,11 @@ fn push_count(out: &mut Words, count: u8, zero: char) -> bool {
 }
 
 /// `N` lists of `L` names each, placed with `put`, and whether each is
-/// whole: `L` names, none empty. A list that is not whole is left empty,
-/// and a pattern that names it falls back.
+/// whole: `L` names, none empty, each kept. A list that is not whole is
+/// left empty, and a pattern that names it falls back.
 fn name_lists<'r, const L: usize, const N: usize>(
     lists: [&'r Vec<String>; N],
-    put: &mut impl FnMut(&'r str) -> Span,
+    put: &mut impl FnMut(&'r str) -> Option<Span>,
 ) -> ([[Span; L]; N], [bool; N]) {
     let mut spans = [[Span::default(); L]; N];
     let mut ok = [false; N];
@@ -341,9 +406,14 @@ fn name_lists<'r, const L: usize, const N: usize>(
         if list.len() != L || list.iter().any(String::is_empty) {
             continue;
         }
-        ok[i] = true;
-        for (span, name) in spans[i].iter_mut().zip(list.iter()) {
-            *span = put(name);
+        let mut placed = [Span::default(); L];
+        if placed
+            .iter_mut()
+            .zip(list.iter())
+            .all(|(span, name)| put(name).map(|s| *span = s).is_some())
+        {
+            spans[i] = placed;
+            ok[i] = true;
         }
     }
     (spans, ok)
@@ -351,8 +421,11 @@ fn name_lists<'r, const L: usize, const N: usize>(
 
 /// `at` in `form`, as `loc` writes it.
 ///
-/// A form that would not fit [`Words`] takes the medium date (a date form)
-/// and then ISO 8601; nothing is cut.
+/// A form whose widest output (years 1 to 9999) would not fit [`Words`]
+/// was given its next pattern when the locale was made, and reported
+/// ([`Fallbacks::DATES`](crate::Fallbacks::DATES)). A later year that does
+/// not fit takes the medium date (a date form), then ISO 8601; nothing is
+/// cut.
 #[must_use]
 pub fn date(at: CivilDateTime, form: DateForm, loc: &Locale) -> Words {
     let dates = loc.dates();
@@ -433,7 +506,11 @@ pub fn date_figure(at: CivilDateTime, form: DateForm, loc: &Locale) -> Option<Fi
     ) {
         return None;
     }
-    forms::figure(loc.dates().ops(form), loc.arena(), at, loc)
+    let ops = loc.dates().ops(form);
+    if ops.is_empty() {
+        return None;
+    }
+    forms::figure(ops, loc.arena(), at, loc)
 }
 
 /// `day` from `today` in words, or `None` for the caller to show the date.
@@ -508,5 +585,53 @@ impl Locale {
     #[must_use]
     pub fn hour12(&self) -> bool {
         pattern::cycle(self.dates().ops(DateForm::Time)).is_some_and(Cycle::is_12_hour)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A count is split out of its words only where the words hold it
+    /// once, as `push_count` writes it.
+    #[test]
+    fn counts_split_out_of_their_words() {
+        assert_eq!(split_count("3 days ago", 3, '0'), Some(("", " days ago")));
+        assert_eq!(split_count("In 12 days", 12, '0'), Some(("In ", " days")));
+        let arabic = '\u{660}';
+        assert_eq!(
+            split_count(
+                "\u{642}\u{628}\u{644} \u{663} \u{623}\u{64a}\u{627}\u{645}",
+                3,
+                arabic
+            ),
+            Some(("\u{642}\u{628}\u{644} ", " \u{623}\u{64a}\u{627}\u{645}"))
+        );
+        // Another count, two runs, ASCII digits under another zero, a
+        // padded count, no digits: kept whole.
+        assert_eq!(split_count("4 days ago", 3, '0'), None);
+        assert_eq!(split_count("3 of 3 days", 3, '0'), None);
+        assert_eq!(split_count("\u{642}\u{628}\u{644} 3", 3, arabic), None);
+        assert_eq!(split_count("03 days", 3, '0'), None);
+        assert_eq!(split_count("two days ago", 2, '0'), None);
+    }
+
+    /// A list one of whose names the locale could not keep is not whole:
+    /// left empty, so a pattern naming it falls back.
+    #[test]
+    fn a_list_with_a_name_left_out_is_not_whole() {
+        let list: Vec<String> = ["a", "bb", "ccc"].map(String::from).into();
+        let mut at = 0;
+        let mut put = |name: &str| {
+            let span = (name != "bb").then(|| Span::new(at, name.len()));
+            at += name.len();
+            span
+        };
+        let (spans, ok) = name_lists::<3, 1>([&list], &mut put);
+        assert_eq!((spans, ok), ([[Span::default(); 3]], [false]));
+        let mut keep = |name: &str| Some(Span::new(0, name.len()));
+        let (spans, ok) = name_lists::<3, 1>([&list], &mut keep);
+        assert_eq!(ok, [true]);
+        assert_eq!(spans[0].map(|s| s.len), [1, 2, 3]);
     }
 }
