@@ -921,8 +921,10 @@ fn an_unclean_exit_before_the_first_frame_keeps_the_marker() {
     assert_eq!(last, LastLaunch::DiedRestoring);
 }
 
-/// A marker that could not be removed at the first frame is removed at the
-/// exit, so the next launch does not read that this one died.
+/// A marker that could not be removed at the first frame stays, and is
+/// removed by a later save or at the exit, so the next launch does not read
+/// that this one died. It is looked at while the folder is still read only:
+/// once writable again, the save thread's retry may remove it at any time.
 #[cfg(unix)]
 #[test]
 fn a_marker_that_stayed_is_removed_at_the_exit() {
@@ -942,8 +944,8 @@ fn a_marker_that_stayed_is_removed_at_the_exit() {
     allow(0o500);
     run.first_frame(&host, Some(&mut part));
     run.flush();
-    allow(0o700);
     assert!(marker.exists(), "the folder was still writable");
+    allow(0o700);
     run.at_exit(true);
     assert!(!marker.exists(), "the marker was given up");
 }
