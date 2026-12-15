@@ -131,22 +131,24 @@ fn nothing_to_take_out(app: &Path) -> String {
     format!("failed to scan {}: -10814", app.display())
 }
 
-/// Takes `app` out of LaunchServices' database: `Ok` when it did, or when
-/// LaunchServices finds nothing to take out at that path. A bundle the tool
-/// registered can have no record left by the end: later runs lay it out
-/// again in place, the last one on the debug bundle (a signing that fails)
-/// without registering it, and whether its record outlives that is
-/// LaunchServices' business, so the clean-up does not depend on it. Any
-/// other failure is an error.
-fn unregister(app: &Path) -> Result<(), String> {
+/// Takes `app` out of LaunchServices' database: `Ok(true)` when it did,
+/// `Ok(false)` when LaunchServices finds nothing to take out at that path.
+/// A bundle the tool registered can have no record left by the end: later
+/// runs lay it out again in place, the last one on the debug bundle (a
+/// signing that fails) without registering it, and whether its record
+/// outlives that is LaunchServices' business, so the clean-up does not
+/// depend on it. Any other failure is an error.
+fn unregister(app: &Path) -> Result<bool, String> {
     let output = Command::new(kui_bundle::bundle::LSREGISTER)
         .arg("-u")
         .arg(app)
         .output()
         .map_err(|e| format!("lsregister -u {}: {e}", app.display()))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if output.status.success() || stderr.contains(&nothing_to_take_out(app)) {
-        Ok(())
+    if output.status.success() {
+        Ok(true)
+    } else if stderr.contains(&nothing_to_take_out(app)) {
+        Ok(false)
     } else {
         Err(format!("{output:?}"))
     }
@@ -156,13 +158,27 @@ fn unregister(app: &Path) -> Result<(), String> {
 /// registers its bundle, `lsregister -f`) out of its database again, so the
 /// probe's scheme is not left claimed; then removes the probe crate. Every
 /// bundle is tried before a failure is reported, so one failure leaves no
-/// other bundle registered.
+/// other bundle registered. At least one record must be taken out: every
+/// test leaves a bundle whose last run registered it (the release bundle,
+/// `side.app`, the minimum-macOS bundle), so a tool that stops registering
+/// fails here.
 fn clean_up(dir: &Path) {
-    let failed: Vec<String> = (bundles_in(dir).iter())
-        .filter_map(|app| unregister(app).err())
+    let unregistered: Vec<Result<bool, String>> = bundles_in(dir)
+        .iter()
+        .map(PathBuf::as_path)
+        .map(unregister)
         .collect();
     fs::remove_dir_all(dir).unwrap();
+    let failed: Vec<&String> = unregistered
+        .iter()
+        .filter_map(|r| r.as_ref().err())
+        .collect();
     assert!(failed.is_empty(), "{failed:#?}");
+    assert!(
+        unregistered.contains(&Ok(true)),
+        "no bundle under {} was registered",
+        dir.display()
+    );
 }
 
 /// A probe crate's folder, cleaned up ([`clean_up`]) when dropped, also
@@ -300,7 +316,7 @@ fn unregistering_a_bundle_with_no_record_is_done() {
         String::from_utf8_lossy(&raw.stderr).contains(&nothing_to_take_out(&app)),
         "{raw:?}"
     );
-    assert_eq!(unregister(&app), Ok(()));
+    assert_eq!(unregister(&app), Ok(false));
 }
 
 #[test]
