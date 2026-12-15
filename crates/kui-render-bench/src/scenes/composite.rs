@@ -131,7 +131,7 @@ impl Scene for BurstScene {
     }
 }
 
-/// The composite scenes' modal dim ([`Arm::Dim`], [`Arm::BandDim`]), and
+/// The composite scenes' modal dim (their two dimmed arms), and
 /// `render/composite_dim`'s.
 pub const SCENE_DIM: f32 = 0.4;
 
