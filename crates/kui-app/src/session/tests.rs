@@ -63,6 +63,10 @@ fn screen(id: u32, uuid: &str, visible: Frame, main: bool) -> HostScreen {
 const A: Frame = Frame::new(0.0, 25.0, 1512.0, 920.0);
 const B: Frame = Frame::new(1512.0, 0.0, 1920.0, 1055.0);
 const INSET: f64 = 28.0;
+const NO_MAX: Size = Size {
+    w: f64::INFINITY,
+    h: f64::INFINITY,
+};
 
 /// AppKit as the steps see it, set by the test.
 struct FakeHost {
@@ -249,7 +253,7 @@ fn matched_display_not_clamped() {
         SavedPlacement::capture(&facts_a[0], rect(off), rect(off), WindowState::Normal),
     );
     let min = Size { w: 0.0, h: INSET };
-    let resolved = kui_session::resolve(&placements, &facts_a, min).expect("a placement");
+    let resolved = kui_session::resolve(&placements, &facts_a, min, NO_MAX).expect("a placement");
     assert_eq!(resolved.matched, Matched::Uuid);
     let opening = placement_attributes(&resolved, INSET, true, None, None);
     assert_eq!(opening.outer, off, "the builder moved a matched frame");
@@ -259,7 +263,7 @@ fn matched_display_not_clamped() {
     // The same placement with only another display connected: clamped
     // onto it, whole.
     let facts_b = [facts(&screen(2, "B", B, true))];
-    let resolved = kui_session::resolve(&placements, &facts_b, min).expect("a placement");
+    let resolved = kui_session::resolve(&placements, &facts_b, min, NO_MAX).expect("a placement");
     assert_eq!(resolved.matched, Matched::Main);
     let opening = placement_attributes(&resolved, INSET, true, None, None);
     assert!(
@@ -290,7 +294,7 @@ fn the_opening_size_keeps_inside_the_limits() {
         DisplaySetKey::of(&facts_a),
         SavedPlacement::capture(&facts_a[0], rect(frame), rect(frame), WindowState::Normal),
     );
-    let resolved = kui_session::resolve(&placements, &facts_a, Size { w: 0.0, h: INSET })
+    let resolved = kui_session::resolve(&placements, &facts_a, Size { w: 0.0, h: INSET }, NO_MAX)
         .expect("a placement");
     let max = kui_types::Size::new(800.0, 500.0);
     let opening = placement_attributes(&resolved, INSET, true, None, Some(max));
@@ -808,6 +812,36 @@ fn a_change_of_displays_keeps_the_placement_before_it() {
     let on = saved(&run, &both).expect("the old set's placement");
     assert_eq!((on.0.as_str(), on.1.x), ("B", 1720.0 - B.x));
     assert!(saved(&run, &host.screens.borrow()).is_some());
+}
+
+/// A window that is not resizable opens at its own size, given as both
+/// limits: saved wider and parked off the left edge, it keeps 40 points of
+/// its own title bar on the display.
+#[test]
+fn a_fixed_size_window_keeps_its_title_bar_on_the_display() {
+    let dir = TempDir::new("fixed-size");
+    let parked = Frame::new(50.0 - 900.0, 100.0, 900.0, 628.0);
+    let host = FakeHost::on_a(parked);
+    let (mut run, _) = open(dir.path());
+    let mut part = showing(&mut run, &host);
+    moved(&mut run, &host, &mut part, parked);
+    run.at_exit(true);
+    run.flush();
+    drop(run);
+
+    let (run, _) = SessionRun::open_in(dir.path(), &SessionOptions::default(), false);
+    let mut run = run.expect("the session opens");
+    let fixed = kui_types::Size::new(600.0, 400.0);
+    let opening = run
+        .resolve(&host, Some(fixed), Some(fixed))
+        .expect("a placement");
+    assert_eq!(opening.size, None, "not resizable: its own size");
+    assert_eq!(
+        opening.outer,
+        Frame::new(40.0 - 600.0, 100.0, 600.0, 400.0 + INSET),
+        "its title bar is off the display"
+    );
+    assert_eq!(opening.position, (40.0 - 600.0, 100.0 + INSET));
 }
 
 /// The close takes one last capture: a move whose turn has not ended, and

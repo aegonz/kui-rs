@@ -42,7 +42,10 @@
 //! the order or a remembered value that does not parse is skipped, never
 //! the whole file. Fields this build does not know are kept and written
 //! back, at every level but a rectangle's or a size's; a window state this
-//! build does not know reads as normal.
+//! build does not know reads as normal. A display set saved by a build
+//! that kept frames from the visible frame's top-left (its display has a
+//! `visible` size and no `size`) is skipped: that window opens once at its
+//! default place.
 //!
 //! # A launch that dies while restoring
 //!
