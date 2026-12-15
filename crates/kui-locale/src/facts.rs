@@ -174,7 +174,7 @@ impl Fallbacks {
     pub const ACCOUNTING: Self = Self(1 << 5);
     /// A date or time form whose own pattern did not compile (missing,
     /// past the ops a pattern holds, or naming names the locale lacks) or
-    /// whose widest output would not fit [`Words`](crate::Words): a date
+    /// whose widest output would not fit [`DateText`](crate::DateText): a date
     /// takes the medium date's pattern, then ISO 8601's, a time or a date
     /// and time ISO 8601's. Reported only: [`Locale::from_raw_with`]
     /// does not force it.

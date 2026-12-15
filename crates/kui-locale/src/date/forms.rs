@@ -1,4 +1,4 @@
-//! Writing a compiled pattern: into [`Words`], or into a [`Figure`] when
+//! Writing a compiled pattern: into [`DateText`], or into a [`Figure`] when
 //! every field is a number and every inner literal is in the numeric
 //! alphabet.
 
@@ -9,23 +9,23 @@ use super::pattern::{Cycle, Op, Width, month_list, weekday_list};
 use crate::facts::Locale;
 use crate::figure::{AFFIX_MAX, BODY_MAX, DigitSystem, Figure, codes};
 
-/// The most UTF-8 bytes [`Words`] holds.
-pub const WORDS_MAX: usize = 128;
+/// The most UTF-8 bytes [`DateText`] holds.
+pub const DATE_TEXT_MAX: usize = 128;
 
 /// Formatted text: a date, a time or relative words, inline.
 ///
 /// `Copy`, `Eq` and `Hash`, 129 bytes, made with no allocation. A form
 /// that would not fit takes a shorter one; text is never cut.
 #[derive(Clone, Copy)]
-pub struct Words {
-    bytes: [u8; WORDS_MAX],
+pub struct DateText {
+    bytes: [u8; DATE_TEXT_MAX],
     len: u8,
 }
 
-impl Words {
+impl DateText {
     /// No text.
     pub const EMPTY: Self = Self {
-        bytes: [0; WORDS_MAX],
+        bytes: [0; DATE_TEXT_MAX],
         len: 0,
     };
 
@@ -71,35 +71,35 @@ impl Words {
     }
 }
 
-impl PartialEq for Words {
+impl PartialEq for DateText {
     fn eq(&self, other: &Self) -> bool {
         self.as_str() == other.as_str()
     }
 }
 
-impl Eq for Words {}
+impl Eq for DateText {}
 
-impl std::hash::Hash for Words {
+impl std::hash::Hash for DateText {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.as_str().hash(state);
     }
 }
 
-impl AsRef<str> for Words {
+impl AsRef<str> for DateText {
     fn as_ref(&self) -> &str {
         self.as_str()
     }
 }
 
-impl fmt::Display for Words {
+impl fmt::Display for DateText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-impl fmt::Debug for Words {
+impl fmt::Debug for DateText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Words({:?})", self.as_str())
+        write!(f, "DateText({:?})", self.as_str())
     }
 }
 
@@ -166,7 +166,7 @@ pub(crate) fn write(
     arena: &str,
     at: CivilDateTime,
     loc: &Locale,
-    out: &mut Words,
+    out: &mut DateText,
 ) -> bool {
     let dates = loc.dates();
     let digits = DigitSystem::from_zero(loc.digits().zero()).unwrap_or(DigitSystem::LATIN);
@@ -328,15 +328,15 @@ mod tests {
 
     #[test]
     fn words_hold_whole_text_only() {
-        let mut words = Words::EMPTY;
+        let mut words = DateText::EMPTY;
         assert!(words.push(&"é".repeat(63)));
         assert!(!words.push("abc"));
         assert_eq!(words.len(), 126);
         assert!(words.push("a"));
         assert!(!words.push_char('é'));
         assert_eq!(words.len(), 127);
-        assert_eq!(Words::new(&"a".repeat(129)), None);
-        assert_eq!(Words::new("Today").unwrap().as_str(), "Today");
-        assert_eq!(size_of::<Words>(), 129);
+        assert_eq!(DateText::new(&"a".repeat(129)), None);
+        assert_eq!(DateText::new("Today").unwrap().as_str(), "Today");
+        assert_eq!(size_of::<DateText>(), 129);
     }
 }

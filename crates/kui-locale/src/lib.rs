@@ -30,7 +30,7 @@
 //! marks: plain functions, with no allocation.
 //!
 //! [`date`] writes a [`CivilDateTime`] in one of the locale's
-//! [`DateForm`]s into [`Words`], and [`date_figure`] the digit forms
+//! [`DateForm`]s into [`DateText`], and [`date_figure`] the digit forms
 //! (a numeric date, a time) into a [`Figure`] for the numeric fast path;
 //! [`relative_day`] names a day from today (`Yesterday`, `In 3 days`).
 //! The patterns are the OS's, compiled once when the locale is made.
@@ -78,8 +78,8 @@ pub mod samples;
 pub mod testing;
 
 pub use date::{
-    CivilDate, CivilDateTime, DateForm, MAX_YEAR, WORDS_MAX, Weekday, Words, date, date_figure,
-    relative_day,
+    CivilDate, CivilDateTime, DATE_TEXT_MAX, DateForm, DateText, MAX_YEAR, Weekday, date,
+    date_figure, relative_day,
 };
 pub use facts::{Currency, CurrencyInfo, Fallbacks, Locale, LocaleBuilder};
 pub use figure::{AFFIX_MAX, BODY_MAX, DigitSystem, Figure, UTF8_MAX, codes};
