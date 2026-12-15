@@ -182,6 +182,7 @@ pub(crate) mod kinds {
         LEGEND_ITEM = 30;
         SCROLL_GRIP_SLOT = 31;
         SCROLL_GRIP = 32;
+        POPOVER = 33;
     }
 
     /// The panels catalog's kinds ([`CatalogId::PANELS`]): the action pad
@@ -266,7 +267,7 @@ pub use pad::{
     Holds, InstantCell, InstantSource, Line2Spec, MAX_ACTION_PADS, OnPress, PadHints, PadList,
     RefusedSource, StagedSource, Timed, action_pad_state, refuse,
 };
-pub use popup::{Dismissed, Popup, PopupState};
+pub use popup::{Dismissed, Popover, Popup, PopupState};
 pub use readout::{
     BlockerCell, BlockerSource, BlockerValue, FinishCell, FinishSource, MAX_READOUT_ROWS, Readout,
     ReadoutBody, ReadoutChipRow, ReadoutChipRowBody, ReadoutHeadBody, ReadoutHeadSpec, ReadoutRow,

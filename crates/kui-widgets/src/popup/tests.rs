@@ -80,6 +80,7 @@ fn the_presets_carry_their_kinds_rules() {
     let popover = Popup::popover(anchor, on).spec(&METRICS);
     assert!(popover.dismiss.contains(Dismiss::KEY_ELSEWHERE));
     assert!(!popover.dismiss.contains(Dismiss::DEACTIVATE));
+    assert_eq!(popover.place.gap, 4.0, "a popover's gap to its anchor");
     let list = Popup::list(anchor, on).spec(&METRICS);
     assert_eq!((list.hits, list.focus), (Hits::Pass, Focus::Keep));
     for sheet in [Popup::sheet(on), Popup::alert(on)] {

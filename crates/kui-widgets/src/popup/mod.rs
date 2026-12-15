@@ -9,6 +9,7 @@
 
 mod host;
 mod state;
+mod surface;
 
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,8 @@ use kui_types::Align;
 
 pub(crate) use host::{HostBody, HostProps, PanelBody};
 pub use state::{Dismissed, PopupState};
+pub use surface::Popover;
+pub(crate) use surface::PopoverBody;
 
 use crate::feel::PopupMetrics;
 
@@ -34,7 +37,8 @@ use crate::feel::PopupMetrics;
 /// stops declaring it, so the action must close its [`PopupState`]. It gets
 /// the [`Dismissed`] reason and generation; [`Action::on`] and
 /// [`Action::with`] ignore it, so an action that must not close a newer
-/// opening ([`PopupState::dismissed`]) is made with [`Action::new`].
+/// opening ([`PopupState::dismissed`]) is [`PopupState::closer`], or made
+/// with [`Action::new`].
 #[derive(Debug)]
 pub struct Popup<S, M> {
     spec: PopupSpec,
@@ -87,12 +91,13 @@ impl<S, M> Popup<S, M> {
         popup
     }
 
-    /// A popover at `anchor`: [`Tier::Float`], passing presses outside it,
-    /// the focus into it, closed by a press outside, a cancel, the focus
-    /// leaving and a key going to another window.
+    /// A popover at `anchor`: [`Tier::Float`], 4 points below it, passing
+    /// presses outside it, the focus into it, closed by a press outside, a
+    /// cancel, the focus leaving and a key going to another window.
     #[must_use]
     pub const fn popover(anchor: Anchor, on_dismiss: Action<S, M, Dismissed>) -> Self {
         let mut spec = PopupSpec::new(anchor, Place::new(Side::Below));
+        spec.place.gap = 4.0;
         spec.focus = Focus::Into;
         spec.dismiss = Dismiss::OUTSIDE_PRESS
             .with(Dismiss::CANCEL)

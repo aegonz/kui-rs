@@ -25,6 +25,8 @@
 //! - **Theme**: the five palettes (a cross-fade) and a still feel; the
 //!   checked feel key is the feel the window holds.
 //! - **Motion mode**: `Full`, `Calm` and `Off` ([`Themes::set_motion`]).
+//! - **Pop-ups**: a key that opens a popover (its enter and exit motions)
+//!   holding a caption, a toggle and a Done key.
 //!
 //! `kui-proofs` may not depend on the `kui` facade, so this is written
 //! against kui-app, kui-core and kui-widgets directly.
@@ -42,8 +44,8 @@ use kui_core::node::{
 };
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{
-    Action, Body, BuildCx, Config, EventCx, Lease, Marks, MeasureCx, PaintCx, PropsCx, Rd, StateId,
-    lane,
+    Action, ActionCx, Body, BuildCx, Config, EventCx, Lease, Marks, MeasureCx, PaintCx, PropsCx,
+    Rd, StateId, lane,
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 use kui_text::{FontLibrary, StyleId, TextStyle};
@@ -51,8 +53,9 @@ use kui_theme_rubber::{RUBBER, THEME};
 use kui_theme_trough::{CERAMIC_FIELD, CLOUD, CYAN, GLACIER, PLUM};
 use kui_widgets::{
     Ambient, AmbientKind, Anchor, Blend, Button, Click, Component, Cue, EffectRecipe, EffectSet,
-    Elevation, Emitter, Feel, FeelId, Finish, FocusScope, Label, Lay, OnToggle, PaletteId, Root,
-    SchemeId, Sprite, State, States, Themes, Toggle, Token, Ui, Widget, WidgetProps,
+    Elevation, Emitter, Feel, FeelId, Finish, FocusScope, Label, Lay, OnToggle, PaletteId, Popover,
+    Popup, PopupState, Root, SchemeId, Sprite, State, States, Themes, Toggle, Token, Ui, Widget,
+    WidgetProps,
 };
 
 use crate::showcase::{CLEAR_SLOT, follow_system};
@@ -605,6 +608,8 @@ kui_core::state! {
         pub curves_at_end: Local<bool>,
         /// The spring lanes rest at their far end.
         pub springs_at_end: Local<bool>,
+        /// The Pop-ups panel's popover.
+        pub popover: Local<PopupState>,
     }
 }
 
@@ -641,6 +646,20 @@ fn flip_ambients(state: &mut GalleryState, marks: &mut Marks) {
 
 fn bump_fired(state: &mut GalleryState, marks: &mut Marks) {
     state.fired.edit(marks, |n| *n = n.wrapping_add(1));
+}
+
+/// The Pop-ups panel's keys: `true` opens or closes the popover, `false`
+/// closes it. A message of their own keeps their buttons' type apart from
+/// the window's other keys', which the motion proof finds by type.
+fn popover_key(cx: &mut ActionCx<'_>, st: StateId<GalleryState>, toggle: bool, (): ()) {
+    cx.update(st, |state, marks| {
+        let change: fn(&mut PopupState) = if toggle {
+            PopupState::toggle
+        } else {
+            PopupState::close
+        };
+        state.popover.edit(marks, change);
+    });
 }
 
 /// A motion key's toggle: the window's mode through [`Themes::set_motion`],
@@ -725,6 +744,7 @@ impl Catalog {
             feel: cx.local(FeelId::INSTALLED),
             curves_at_end: cx.local(false),
             springs_at_end: cx.local(false),
+            popover: cx.local(PopupState::new()),
         });
         Self {
             themes,
@@ -848,6 +868,7 @@ impl Component for Gallery {
                         ui.add(ControlsPanel { state: c.state }.key(5));
                         ui.add(EffectsPanel { state: c.state }.key(6));
                         ui.add(AmbientsPanel { state: c.state }.key(7));
+                        ui.add(PopupsPanel { state: c.state }.key(9));
                         ui.add(
                             MotionPanel {
                                 themes: c.themes,
@@ -1121,6 +1142,52 @@ impl Component for AmbientsPanel {
                             ui.add(Button::labeled("Pulse", LABEL, ()).fx_also(&PULSE_FX));
                         });
                     }
+                });
+            },
+        );
+    }
+}
+
+/// Pop-ups: a popover from a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PopupsPanel {
+    state: StateId<GalleryState>,
+}
+
+impl Component for PopupsPanel {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let gallery = ui.state(self.state);
+        let (popover, toggled) = (*ui.read(&gallery.popover), *ui.read(&gallery.toggled));
+        let state = self.state;
+        panel(
+            ui,
+            "Pop-ups",
+            &[
+                "Click Popover: a card opens below the key, the focus on its first control \
+                 (with Full Keyboard Access off, on the pop-up itself).",
+                "A press outside it, Escape and Done close it, and the focus goes back.",
+            ],
+            |ui| {
+                keys(ui, 0, |ui| {
+                    let open = Action::new(state, true, popover_key);
+                    let Some(key) = ui.add(Button::labeled("Popover", LABEL, open)) else {
+                        return;
+                    };
+                    let closed = PopupState::closer(GalleryState::popover(state));
+                    let at = kui_widgets::popup::Anchor::node(key);
+                    ui.popup(&popover, Popup::popover(at, closed)).show(|ui| {
+                        ui.popover(Popover::new().width(240.0)).show(|ui| {
+                            ui.column().gap(8.0).stretch().show(|ui| {
+                                let note = Label::text("Changes apply at once.", CAPTION);
+                                ui.add(note.ink(Token::Muted));
+                                let flip = Action::on(state, flip_toggled);
+                                ui.add(Toggle::labeled(toggled, "Toggle", LABEL, flip));
+                                let done = Action::new(state, false, popover_key);
+                                let done = Button::labeled("Done", LABEL, done);
+                                ui.add(done.finish(Finish::Primary));
+                            });
+                        });
+                    });
                 });
             },
         );
