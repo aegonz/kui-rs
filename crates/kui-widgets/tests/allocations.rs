@@ -24,8 +24,8 @@ use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_widgets::ab::{
-    BuilderLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, KEYS, OwnedChurnLoad,
-    RebindLoad, RebindStep, SpinnerLoad, ThemeLoad, ThemeStep,
+    BuilderLoad, BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, KEYS,
+    OwnedChurnLoad, RebindLoad, RebindStep, SpinnerLoad, ThemeLoad, ThemeStep,
 };
 use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
 use kui_widgets::feel::{CatalogLook, PartRow, Recipe};
@@ -379,6 +379,10 @@ fn the_widgets_rows_allocate_nothing() {
     let mut load = SpinnerLoad::new();
     let (allocs, folded) = allocations(|| (0..240).map(|_| load.frame()).sum::<u64>());
     assert_eq!(allocs, 0, "two turns of a spinner");
+    assert!(folded > 0);
+    let mut load = BusyBarLoad::new();
+    let (allocs, folded) = allocations(|| (0..240).map(|_| load.frame()).sum::<u64>());
+    assert_eq!(allocs, 0, "240 steps of a busy bar");
     assert!(folded > 0);
 }
 

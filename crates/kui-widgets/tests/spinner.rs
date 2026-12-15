@@ -48,7 +48,8 @@ enum Show {
     Sized(f32),
     /// One at once, and one more once `second` is set.
     Two,
-    Bar,
+    /// A bar this wide, or in a row, which gives it no width.
+    Bar(Option<f32>),
 }
 
 #[derive(PartialEq)]
@@ -86,12 +87,23 @@ impl Component for View {
                     ui.add(at_once);
                 }
             }
-            Show::Bar => {
-                ui.sized(SizedBox::fixed(Size::new(BAR, 20.0))).show(|ui| {
-                    ui.column().show(|ui| {
-                        ui.add(BusyBar::new().after(Duration::ZERO).active(busy));
-                    });
-                });
+            Show::Bar(width) => {
+                let bar = BusyBar::new().after(Duration::ZERO).active(busy);
+                match width {
+                    Some(width) => {
+                        ui.sized(SizedBox::fixed(Size::new(width, 20.0)))
+                            .show(|ui| {
+                                ui.column().show(|ui| {
+                                    ui.add(bar);
+                                });
+                            });
+                    }
+                    None => {
+                        ui.row().show(|ui| {
+                            ui.add(bar);
+                        });
+                    }
+                }
             }
         });
     }
@@ -412,7 +424,8 @@ fn it_turns_once_a_second_and_every_figure_is_at_the_same_place() {
 #[test]
 fn a_sample_before_the_first_wait_of_the_process_is_on_the_same_turn() {
     let now = Instant::now();
-    let _ = Window::new(Show::AtOnce, now, 2.0);
+    // Shown at once, so the process's first figure is no later than now.
+    let _ = Window::new(Show::Two, now, 2.0);
     // Earlier than any other test's samples.
     let early = now.checked_sub(100 * S).expect("up for longer");
     let mut before = Window::new(Show::Two, early, 2.0);
@@ -421,6 +434,18 @@ fn a_sample_before_the_first_wait_of_the_process_is_on_the_same_turn() {
         let _ = (before.frame(at), after.frame(at));
         assert_eq!(before.strengths(0), after.strengths(0), "at {at:?}");
     }
+}
+
+/// A recheck draws as the frame would and changes nothing, the wait's
+/// start included.
+#[test]
+fn a_recheck_does_not_start_the_wait() {
+    let mut window = Window::now(Show::Spinner);
+    window.set_busy(true);
+    let later = FrameInstant::from_input(window.t0 + 5 * S);
+    let _ = window.phases.recheck_paint_at(later);
+    let _ = window.frame(10 * MS);
+    assert_eq!(window.wake(), Some(310 * MS));
 }
 
 #[test]
@@ -451,17 +476,20 @@ fn stepped_it_paints_eight_times_a_second() {
 fn breathes(window: &mut Window, from: Duration) {
     let mut seen = Vec::new();
     let mut paints = 0;
+    let mut each_second = [0; 10];
     let mut at = from;
     while at < from + 10 * S {
         let made = window.frame(at);
         assert_eq!(made, only(made[PAINTS], false));
         paints += made[PAINTS];
+        each_second[(at - from).as_secs() as usize] += made[PAINTS];
         let spokes = window.strengths(0);
         assert_eq!(spokes, vec![spokes[0]; 8], "a spoke of its own at {at:?}");
         seen.push(spokes[0]);
         at += REFRESH;
     }
     assert!((60..=150).contains(&paints), "{paints} Paints in 10 s");
+    assert!(each_second.iter().all(|&n| n <= 15), "{each_second:?}");
     let (low, high) = (
         *seen.iter().min().expect("seen"),
         *seen.iter().max().expect("seen"),
@@ -596,17 +624,26 @@ fn its_spokes_are_even_at_1x_and_2x() {
     }
 }
 
+/// Under 8 device pixels across, it draws nothing and asks for nothing.
 #[test]
-fn a_size_with_no_room_for_the_figure_draws_nothing() {
-    for size in [0.0, 1.0, -4.0, f32::NAN] {
-        let window = Window::new(Show::Sized(size), Instant::now(), 2.0);
-        assert_eq!(window.lines(0), vec![], "{size}");
+fn a_size_with_no_room_for_the_figure_draws_nothing_and_asks_nothing() {
+    for size in [0.0, 1.0, 3.0, -4.0, f32::NAN] {
+        let mut window = Window::new(Show::Sized(size), Instant::now(), 2.0);
+        assert_eq!((window.lines(0), window.wake()), (vec![], None), "{size}");
+        assert_eq!(refreshes(&mut window, 10 * MS, S), [0; 5], "{size}");
     }
+    // The control: 4 points is 8 device pixels.
+    let window = Window::new(Show::Sized(4.0), Instant::now(), 2.0);
+    assert_eq!(window.lines(0).len(), 8);
+    assert!(window.wake().is_some());
 }
 
+/// Its moving part goes there and back in whole device pixels, by its rows
+/// alone, and it asks for a frame only when that part reaches another
+/// pixel: at a refresh it skips, a recheck finds nothing to draw.
 #[test]
 fn the_bar_travels_there_and_back_on_its_rows_alone() {
-    let mut window = Window::now(Show::Bar);
+    let mut window = Window::now(Show::Bar(Some(BAR)));
     assert_eq!((window.quads(), window.wake()), (vec![], None), "off");
     window.set_busy(true);
     assert_eq!(window.frame(10 * MS), only(1, true));
@@ -618,11 +655,19 @@ fn the_bar_travels_there_and_back_on_its_rows_alone() {
         .stored_segment(window.figures()[0])
         .expect("its segment")
         .records;
-    let mut shifts = Vec::new();
+    let (mut shifts, mut paints, mut skipped) = (Vec::new(), 0, 0);
     let mut at = 10 * MS;
     while at < 3_210 * MS {
         at += REFRESH;
-        assert_eq!(window.frame(at), only(1, true), "at {at:?}");
+        let made = window.frame(at);
+        if made == [0; 5] {
+            skipped += 1;
+            let sample = FrameInstant::from_input(window.t0 + at);
+            assert_eq!(window.phases.recheck_paint_at(sample), vec![], "at {at:?}");
+        } else {
+            assert_eq!(made, only(1, true), "at {at:?}");
+            paints += 1;
+        }
         assert_eq!(
             window
                 .phases
@@ -636,22 +681,24 @@ fn the_bar_travels_there_and_back_on_its_rows_alone() {
         assert_eq!(quads[0].1, 0.0, "the track moved");
         let (rect, shift, strength) = quads[quads.len() - 1];
         assert!((strength - 1.0).abs() < 1e-6);
+        assert_eq!((shift * 2.0).fract(), 0.0, "{shift} is between pixels");
         assert!(
             shift >= 0.0 && rect[2] + shift <= BAR + 1e-3,
             "out of the track: {rect:?} by {shift}"
         );
         shifts.push(shift);
     }
+    // At 2x, 280 pixels there and back in 1.6 s: most refreshes, not all.
+    assert!(
+        paints > 300 && skipped > 0,
+        "{paints} Paints, {skipped} skipped"
+    );
     let far = BAR - BAR * 0.3;
     let max = shifts.iter().copied().fold(0.0, f32::max);
     let min = shifts.iter().copied().fold(BAR, f32::min);
-    let top = shifts.iter().position(|&shift| shift == max).unwrap_or(0);
-    assert!(
-        max > far - 0.1 && min < 0.1,
-        "from {min} to {max} of {far}; around the top: {:?}",
-        &shifts[top.saturating_sub(3)..(top + 4).min(shifts.len())]
-    );
+    assert_eq!((min, max), (0.0, far), "from {min} to {max} of {far}");
     // Two sweeps: it turns round four times.
+    shifts.dedup();
     let turns = shifts
         .windows(3)
         .filter(|three| (three[1] - three[0]) * (three[2] - three[1]) < 0.0)
@@ -662,9 +709,35 @@ fn the_bar_travels_there_and_back_on_its_rows_alone() {
     assert_eq!((window.quads(), window.wake()), (vec![], None), "off");
 }
 
+/// In a row it has no width: it draws nothing and asks for nothing. Too
+/// short for its part to travel, it fades down and back as where motion
+/// is reduced.
+#[test]
+fn a_bar_with_no_room_to_travel() {
+    let mut window = Window::now(Show::Bar(None));
+    window.set_busy(true);
+    assert_eq!(window.frame(10 * MS), only(1, false));
+    assert_eq!((window.quads(), window.wake()), (vec![], None), "no width");
+    assert_eq!(refreshes(&mut window, 20 * MS, S), [0; 5], "no width");
+    let mut window = Window::now(Show::Bar(Some(4.0)));
+    window.set_busy(true);
+    let mut paints = 0;
+    let mut at = 10 * MS;
+    while at < 2 * S {
+        let made = window.frame(at);
+        assert_eq!(made, only(made[PAINTS], true));
+        paints += made[PAINTS];
+        let quads = window.quads();
+        let (rect, shift, _) = quads[quads.len() - 1];
+        assert_eq!((rect[2] - rect[0], shift), (4.0, 0.0));
+        at += REFRESH;
+    }
+    assert!((12..=30).contains(&paints), "{paints} Paints in 2 s");
+}
+
 #[test]
 fn where_motion_is_reduced_the_bar_is_full_and_fades() {
-    let mut window = Window::now(Show::Bar);
+    let mut window = Window::now(Show::Bar(Some(BAR)));
     window.set_motion(MotionMode::Off);
     window.set_busy(true);
     let mut paints = 0;
@@ -683,7 +756,10 @@ fn where_motion_is_reduced_the_bar_is_full_and_fades() {
     assert!((60..=150).contains(&paints), "{paints} Paints in 10 s");
     let max = strengths.iter().copied().fold(0.0, f32::max);
     let min = strengths.iter().copied().fold(1.0, f32::min);
-    assert!(max > 0.98 && (0.44..0.5).contains(&min), "{min} to {max}");
+    assert!(
+        (0.98..=1.0).contains(&max) && (0.44..0.5).contains(&min),
+        "{min} to {max}"
+    );
     // A recheck at another time changes nothing a FULL frame then writes.
     let wake = window.wake().expect("its next step");
     let last = window.quads();

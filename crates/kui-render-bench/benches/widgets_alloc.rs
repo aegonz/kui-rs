@@ -20,7 +20,9 @@
 //! a state of its own, in every frame (`kui_widgets::ab::OwnedChurnLoad`).
 //!
 //! `widgets/spinner_tick` turns one spinner on a page of 1,000 keys, a
-//! 120 Hz refresh a frame (`kui_widgets::ab::SpinnerLoad`).
+//! 120 Hz refresh a frame (`kui_widgets::ab::SpinnerLoad`), and
+//! `widgets/busy_bar_tick` moves one busy bar on that page, a frame at each
+//! of its wakes (`kui_widgets::ab::BusyBarLoad`).
 //!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of frames
 //! after a warm-up, so its counts are exact; kui-widgets'
@@ -35,8 +37,8 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
 use kui_widgets::ab::{
-    DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, OwnedChurnLoad, RebindLoad,
-    RebindStep, SpinnerLoad,
+    BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, OwnedChurnLoad,
+    RebindLoad, RebindStep, SpinnerLoad,
 };
 
 #[global_allocator]
@@ -146,6 +148,22 @@ fn widgets_alloc(c: &mut Criterion) {
                 eprintln!(
                     "{}",
                     kui_perf_schema::format_alloc_totals_line("widgets/spinner_tick", &totals)
+                );
+                empty.insert(load)
+            }
+        };
+        b.iter(|| black_box(load.frame()));
+    });
+    let mut bar: Option<BusyBarLoad> = None;
+    group.bench_function("busy_bar_tick", move |b| {
+        let load = match &mut bar {
+            Some(load) => load,
+            empty => {
+                let mut load = BusyBarLoad::new();
+                let totals = sample(|| load.frame());
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line("widgets/busy_bar_tick", &totals)
                 );
                 empty.insert(load)
             }
