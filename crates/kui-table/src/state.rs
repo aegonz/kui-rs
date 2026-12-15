@@ -1205,6 +1205,12 @@ impl TableState {
     /// slot's while realized, else a scan of the order (a key press's cost,
     /// never a frame's).
     fn pos_in_band(&mut self, key: RowKey, band: Option<u8>) -> Option<u32> {
+        self.locate(key, band).map(|(p, _)| p)
+    }
+
+    /// [`Self::pos_in_band`], with the slot that shows the key when the
+    /// position was read from it.
+    fn locate(&mut self, key: RowKey, band: Option<u8>) -> Option<(u32, Option<u16>)> {
         if key == NO_KEY {
             return None;
         }
@@ -1216,7 +1222,7 @@ impl TableState {
                 None => self.find_key_any_band(key),
             }
         {
-            return Some(self.layout.current()[usize::from(slot)]);
+            return Some((self.layout.current()[usize::from(slot)], Some(slot)));
         }
         let order = &self.book.get_mut().order;
         #[expect(clippy::cast_possible_truncation, reason = "count <= u32::MAX")]
@@ -1226,7 +1232,7 @@ impl TableState {
                 Some(b) => s.keys.get(usize::from(b)) == Some(&key),
                 None => s.keys.contains(&key),
             })
-            .map(|p| p as u32)
+            .map(|p| (p as u32, None))
     }
 
     /// Select `(key, band)`, marking only the old and new selected slots'
@@ -1259,13 +1265,20 @@ impl TableState {
             },
         );
         self.band.set(marks, band);
+        // The slot the lookup found shows the key still unless the reveal
+        // realized rows (F-942).
+        let mut found = None;
         if reveal
             && let Some(key) = normalized
-            && let Some(p) = self.pos_in_band(key, Some(band))
+            && let Some((p, slot)) = self.locate(key, Some(band))
+            && !self.reveal_pos(marks, key, Some(band), p)
         {
-            self.reveal_pos(marks, key, Some(band), p);
+            found = slot;
         }
-        let slot = self.find_key_in_band(normalized, band);
+        let slot = match found {
+            Some(slot) => Some(slot),
+            None => self.find_key_in_band(normalized, band),
+        };
         self.update_selected_slot(marks, slot, band);
         slot.map_or(Shown::No, Shown::Yes)
     }
@@ -1284,23 +1297,33 @@ impl TableState {
     /// viewport the reveal waits, by key, from the position it was asked at
     /// (past the pool its rows are realized where a top reveal puts them,
     /// meanwhile).
-    fn reveal_pos(&mut self, marks: &mut Marks, key: RowKey, band: Option<u8>, p: u32) {
+    ///
+    /// Returns whether it realized rows: then a slot may show another key.
+    fn reveal_pos(&mut self, marks: &mut Marks, key: RowKey, band: Option<u8>, p: u32) -> bool {
+        let past_pool = self.list.count_now() > self.pool();
         if self.list.viewport_now() > 0.0 {
             self.book.get_mut().pending_reveal = None;
             self.list.reveal(marks, p, 2);
-            self.realize_now(marks);
-            return;
+            // While the rows fit the pool every one is realized whatever the
+            // position: only a write not realized yet leaves work (F-942).
+            if past_pool || self.book.get_mut().stale {
+                self.realize_now(marks);
+                return true;
+            }
+            return false;
         }
         let from = match self.book.get_mut().pending_reveal {
             Some(r) => r.from,
             None => self.list.pos_now(),
         };
         self.book.get_mut().pending_reveal = Some(PendingReveal { key, band, from });
-        if self.list.count_now() > self.pool() {
+        if past_pool {
             self.list.set_pos(marks, from);
             self.list.reveal(marks, p, 2);
             self.realize_now(marks);
+            return true;
         }
+        false
     }
 
     /// Place or clear the ladder's pivot line, updating `pivot_at` and only
