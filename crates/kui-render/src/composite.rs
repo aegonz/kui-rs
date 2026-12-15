@@ -20,6 +20,12 @@
 //!   frosted surfaces, whose blur an effect pass writes from a layer's
 //!   texture before this pass) draws over the ones before it, blended,
 //!   in the same pass.
+//! - A modal's dim (`kui_records::BaseDim`) is the pass's blend constant,
+//!   `1 - dim`: the bottom layer draws with a second pipeline whose colour
+//!   is the texel times it, the clear colour is multiplied on the CPU, and
+//!   the band items under the modal draw with the kinds' dimmed pipelines
+//!   (`kinds::DIMMED_BLEND`). With no dim the pass records exactly what it
+//!   did before: no constant, the same pipeline.
 //! - Nothing else: the frame's GPU end comes from its own command buffers
 //!   (ADR-051), so the pass writes no sync word.
 
@@ -40,7 +46,21 @@ pub(crate) struct Pipelines {
     pub(crate) layout: wgpu::BindGroupLayout,
     /// Each pixel its texel, no blend: the bottom layer.
     composite: wgpu::RenderPipeline,
+    /// Each pixel its texel's colour times the blend constant (`1 - dim`),
+    /// its alpha as is: the bottom layer under a modal.
+    composite_dim: wgpu::RenderPipeline,
 }
+
+/// The bottom layer's blend under a modal: what the fragment writes, its
+/// colour times the constant; nothing of what was there.
+const DIM_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Constant,
+        dst_factor: wgpu::BlendFactor::Zero,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent::REPLACE,
+};
 
 impl Pipelines {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
@@ -69,32 +89,38 @@ impl Pipelines {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let composite = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kui composite"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_composite"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_composite"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: TARGET_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self { layout, composite }
+        let pipeline = |label, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_composite"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_composite"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: TARGET_FORMAT,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        Self {
+            composite: pipeline("kui composite", None),
+            composite_dim: pipeline("kui composite dim", Some(DIM_BLEND)),
+            layout,
+        }
     }
 }
 
@@ -115,6 +141,9 @@ pub(crate) struct Band<'a> {
     /// The `FrameGlobals` viewport extent `(width, height)` the shaders'
     /// `kui_to_clip` projects against, if already uploaded.
     pub(crate) globals_extent: Option<(u32, u32)>,
+    /// How many of `items`, from the first, lie under the modal: dimmed
+    /// with the bottom layer (0 with no dim).
+    pub(crate) dimmed: usize,
 }
 
 /// The part of the drawable the target covers, from the top left: the
@@ -138,15 +167,21 @@ pub(crate) const fn covered(target: (u32, u32), drawable: (u32, u32)) -> [u32; 4
 /// triangle a layer, scissored to the part of the drawable it covers,
 /// followed by any active overlay-band draws in the same render pass.
 ///
-/// Only the bottom layer's pipeline is built (no blend), so a second
-/// layer is refused until the float layer's blended draw lands (one
-/// compare a frame).
+/// Only the bottom layer's pipelines are built (no blend, or the dim's),
+/// so a second layer is refused until the float layer's blended draw
+/// lands (one compare a frame).
+///
+/// `dim` (0 to 1) dims the bottom layer, the clear colour and the band's
+/// first `dimmed` items to `1 - dim` of their colour; 0 records the pass
+/// as it was before the dim existed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode(
     encoder: &mut wgpu::CommandEncoder,
     pipelines: &Pipelines,
     layers: &[Layer<'_>],
     drawable: &wgpu::Texture,
     clear: wgpu::Color,
+    dim: f32,
     timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     band: Option<Band<'_>>,
 ) {
@@ -156,6 +191,18 @@ pub(crate) fn encode(
         TARGET_FORMAT,
         "a drawable in the retained target's format"
     );
+    let dimmed = dim > 0.0;
+    let keep = f64::from(1.0 - dim.min(1.0));
+    let clear = if dimmed {
+        wgpu::Color {
+            r: clear.r * keep,
+            g: clear.g * keep,
+            b: clear.b * keep,
+            a: clear.a,
+        }
+    } else {
+        clear
+    };
     let view = gpu::view(drawable);
     let mut pass = Pass::begin(
         encoder,
@@ -177,8 +224,16 @@ pub(crate) fn encode(
         },
     );
     let size = (drawable.width(), drawable.height());
+    let bottom = if dimmed {
+        // One constant for the pass: the bottom layer's and the band
+        // items' under the modal.
+        pass.blend_constant(keep);
+        &pipelines.composite_dim
+    } else {
+        &pipelines.composite
+    };
     for layer in layers {
-        pass.bind_at(&pipelines.composite, composite::GROUP, layer.group);
+        pass.bind_at(bottom, composite::GROUP, layer.group);
         pass.scissor(covered(layer.size, size));
         pass.triangle();
     }
@@ -199,7 +254,8 @@ pub(crate) fn encode(
             _ => [0, 0, size.0, size.1],
         };
         pass.scissor(clip);
-        crate::encode::draw_band(&mut pass, band.items, band.kinds, band.groups);
+        let under = if dimmed { band.dimmed } else { 0 };
+        crate::encode::draw_band(&mut pass, band.items, band.kinds, band.groups, under);
     }
     // The pass, made after the view, ends first; then the view, its free
     // in wgpu's region (`gpu::View`), not in the caller's (F-333). Both drop

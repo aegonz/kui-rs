@@ -30,8 +30,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kui_records::{
-    DashEntry, DeltaFlags, EmitterGlobals, EmitterRec, FrameDelta, FrameGlobals, GlyphRec, LineRec,
-    PaletteEntry, PresentTime, QuadRec, RowResolved,
+    BaseDim, DashEntry, DeltaFlags, EmitterGlobals, EmitterRec, FrameDelta, FrameGlobals, GlyphRec,
+    LineRec, PaletteEntry, PresentTime, QuadRec, RowResolved,
 };
 
 use crate::atlas::{GlyphStats, SlotTable};
@@ -1386,6 +1386,15 @@ struct BandState {
     has_emitter_items: bool,
     /// Last [`EmitterGlobals`] uniform uploaded to [`SlabId::EmitterGlobals`].
     emitter_globals: Option<EmitterGlobals>,
+    /// The modal dim the last delta that carried one set: the composite
+    /// draws with it. Kept here, with the band, because a modal pop-up is
+    /// a band root; a dim with no band yet makes the band state.
+    dim: BaseDim,
+    /// `dim` changed since the last `update_band`: the band needs a
+    /// composite even with nothing else changed.
+    dim_changed: bool,
+    /// How many of `items`, from the first, lie under the modal.
+    dimmed: usize,
 }
 
 impl BandState {
@@ -1398,7 +1407,15 @@ impl BandState {
             last_planned_ns: None,
             has_emitter_items: false,
             emitter_globals: None,
+            dim: BaseDim::default(),
+            dim_changed: false,
+            dimmed: 0,
         }
+    }
+
+    /// The modal's first segment, while a dim is up.
+    fn modal(&self) -> Option<kui_records::SegmentId> {
+        (self.dim.amount > 0.0).then_some(self.dim.modal).flatten()
     }
 }
 
@@ -1824,6 +1841,9 @@ impl WindowRenderer {
             ..ApplyReport::default()
         };
         let full = delta.flags.contains(DeltaFlags::FULL);
+        if let Some(dim) = delta.riders.base_dim {
+            self.take_dim(dim);
+        }
         if delta.flags.contains(DeltaFlags::OVERFLOWED) || (self.store.resync.is_lost() && !full) {
             return self.apply_resync_only(report);
         }
@@ -2464,6 +2484,31 @@ impl WindowRenderer {
 
     /// Refresh overlay-band draw items and track whether the band owes a
     /// composite present (active band changed, or emptied after being drawn).
+    /// Keep a delta's modal dim: the composite draws it from the next
+    /// frame, and a new modal regroups the band's items at its start.
+    #[cold]
+    #[inline(never)]
+    fn take_dim(&mut self, dim: BaseDim) {
+        if self.band.is_none() && dim.amount == 0.0 {
+            // No dim, and none was ever drawn: a window without a band keeps
+            // its zero band cost when a core sends the rider every frame.
+            return;
+        }
+        let max_runs = self.config.max_runs;
+        let band = self
+            .band
+            .get_or_insert_with(|| Box::new(BandState::new(max_runs)));
+        if band.dim == dim {
+            return;
+        }
+        let modal = band.modal();
+        band.dim = dim;
+        band.dim_changed = true;
+        if band.modal() != modal {
+            self.store.mark_band_list_dirty();
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn update_band(&mut self, wanted: FrameGlobals) -> EmitterTick {
@@ -2479,13 +2524,17 @@ impl WindowRenderer {
         let prev_had_emitters = band.has_emitter_items;
         if self.store.take_band_list_dirty() || tick.items_changed {
             let cap_before = band.items.capacity();
-            band.has_emitter_items = crate::encode::build_band_items(
+            let modal = band.modal().and_then(|id| self.store.band_entry_of(id));
+            let built = crate::encode::build_band_items(
                 self.store.band_painter(),
                 self.store.emitter_records(),
                 planned_ns,
                 self.config.scale,
+                modal,
                 &mut band.items,
             );
+            band.has_emitter_items = built.has_emitters;
+            band.dimmed = built.dimmed;
             if band.items.capacity() > cap_before {
                 self.store.count_table_grow();
             }
@@ -2513,6 +2562,10 @@ impl WindowRenderer {
             }
         } else {
             *band.dirty.get_mut() = *band.drawn_last.get_mut();
+        }
+        if std::mem::take(&mut band.dim_changed) {
+            // The composite draws the new dim even when nothing else moved.
+            *band.dirty.get_mut() = true;
         }
         tick
     }
@@ -2751,13 +2804,17 @@ impl WindowRenderer {
         let prev_had_emitters = band.has_emitter_items;
         if self.store.take_band_list_dirty() || tick.items_changed {
             let cap_before = band.items.capacity();
-            band.has_emitter_items = crate::encode::build_band_items(
+            let modal = band.modal().and_then(|id| self.store.band_entry_of(id));
+            let built = crate::encode::build_band_items(
                 self.store.band_painter(),
                 self.store.emitter_records(),
                 planned_ns,
                 scale,
+                modal,
                 &mut band.items,
             );
+            band.has_emitter_items = built.has_emitters;
+            band.dimmed = built.dimmed;
             if band.items.capacity() > cap_before {
                 self.store.count_table_grow();
             }
@@ -2982,14 +3039,17 @@ impl WindowRenderer {
                 globals_extent: self
                     .globals
                     .map(|g| (g.viewport[0] as u32, g.viewport[1] as u32)),
+                dimmed: b.dimmed,
             }
         });
+        let dim = band_state.map_or(0.0, |b| b.dim.amount);
         composite::encode(
             encoder,
             pipelines,
             &layers,
             drawable,
             self.config.clear,
+            dim,
             timestamps,
             band,
         );

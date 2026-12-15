@@ -3013,6 +3013,16 @@ impl Store {
         self.band.is_some()
     }
 
+    /// The band painter entry where the overlay segment `id` starts (its
+    /// first entry, or where it would be with none), while that occupant
+    /// of its index is live in the band: where a modal dim splits the band.
+    pub(crate) fn band_entry_of(&self, id: kui_records::SegmentId) -> Option<u32> {
+        self.band.as_deref()?;
+        let segment = self.table.get(id.index() as usize)?;
+        (segment.live && segment.generation == id.generation() && segment.layer == Layer::Overlay)
+            .then_some(segment.painter)
+    }
+
     /// The overlay-band (`Layer::Overlay`) painter list as the last
     /// [`Self::refresh`] left it.
     pub(crate) fn band_painter(&self) -> &[PRun] {

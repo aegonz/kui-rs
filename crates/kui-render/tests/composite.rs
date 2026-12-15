@@ -8,7 +8,7 @@ mod common;
 use std::time::Duration;
 
 use common::{Mirror, differing, root_row};
-use kui_records::{Paint, PaletteEntry, QuadRec, RowIndex};
+use kui_records::{FrameDelta, Paint, PaletteEntry, QuadRec, RowIndex};
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
 use kui_types::Color;
 
@@ -395,4 +395,86 @@ fn the_srgb_round_trip_is_exact_at_every_level() {
         width * height,
         &wrong[..wrong.len().min(8)]
     );
+}
+
+/// `byte` (sRGB) at `keep` of its linear value.
+fn dimmed_byte(byte: u8, keep: f64) -> u8 {
+    let s = f64::from(byte) / 255.0;
+    let linear = if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    } * keep;
+    let s = if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// A modal's dim (C-dim) scales every texel the composite puts down, and
+/// the clear colour past the target, to `1 - dim` of their linear colour,
+/// alpha as is; a delta without the rider keeps it; a dim of 0 composites
+/// the same bytes as before the dim existed. No band: the dim alone.
+#[test]
+fn the_dim_scales_the_texels_and_the_clear() {
+    let shared = common::shared();
+    let mut window = coloured_window(&shared);
+    let clear = clear_bytes(&shared, &mut window);
+    let (width, height) = (64, 32);
+    let texels = unique_texels(width, height);
+    let target = RetainedTarget::from_pixels(&shared, width, height, &texels);
+    let (w, h) = (80, 40);
+    let onto = drawable(&shared, w, h, wgpu::TextureUsages::empty());
+    composite(&shared, &mut window, &target, &onto);
+    let plain = read(&shared, &onto);
+    let set = |window: &mut WindowRenderer, amount: f32| {
+        let mut delta = FrameDelta::new();
+        delta.set_base_dim(amount, None);
+        window.apply(&delta);
+    };
+    for (amount, keep) in [(0.4_f32, 0.6), (1.0, 0.0), (0.05, 0.95)] {
+        set(&mut window, amount);
+        composite(&shared, &mut window, &target, &onto);
+        let dimmed = read(&shared, &onto);
+        let mut worst = (0, (0, 0));
+        for y in 0..h {
+            for x in 0..w {
+                let at = ((y * w + x) * 4) as usize;
+                let was: [u8; 4] = if x < width && y < height {
+                    plain[at..at + 4].try_into().expect("a pixel")
+                } else {
+                    clear
+                };
+                let want = [
+                    dimmed_byte(was[0], keep),
+                    dimmed_byte(was[1], keep),
+                    dimmed_byte(was[2], keep),
+                    was[3],
+                ];
+                let off = (0..4)
+                    .map(|c| dimmed[at + c].abs_diff(want[c]))
+                    .max()
+                    .unwrap_or(0);
+                if off > worst.0 {
+                    worst = (off, (x, y));
+                }
+            }
+        }
+        assert!(
+            worst.0 <= 1,
+            "a dim of {amount}: {} levels off at {:?}",
+            worst.0,
+            worst.1
+        );
+    }
+    // A delta without the rider keeps the last dim (0.05).
+    let kept = read(&shared, &onto);
+    window.apply(&FrameDelta::new());
+    composite(&shared, &mut window, &target, &onto);
+    assert_eq!(read(&shared, &onto), kept, "the dim is kept");
+    set(&mut window, 0.0);
+    composite(&shared, &mut window, &target, &onto);
+    assert_eq!(read(&shared, &onto), plain, "a dim of 0 is no dim");
 }

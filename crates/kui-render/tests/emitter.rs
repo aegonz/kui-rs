@@ -2114,3 +2114,116 @@ fn a_delta_without_a_planned_time_panics_while_emitters_live() {
     // The next frame forgets its planned time.
     win.apply(&FrameDelta::new());
 }
+
+/// A modal's dim (C-dim, flow 15) covers the emitters under the modal as
+/// it covers the base: outside the modal's quad every pixel is the
+/// undimmed composite's at `1 - dim` of its linear colour (an `Over` burst
+/// and an `Add` ring, drawn with the emitter's dimmed pipeline); the
+/// modal's quad, drawn after them, is as it was.
+#[test]
+fn a_modal_dim_covers_the_emitters_under_it() {
+    let shared = common::shared();
+    let px = 128u32;
+    let base = Color::rgb(60, 80, 100);
+    let start_ns = 1_000_000_000u64;
+    let eval_ns = start_ns + 100_000_000;
+    let mut win = WindowRenderer::new(&shared, common::small_config());
+    let target = RetainedTarget::new(&shared, px, px);
+    let onto = drawable(&shared, px, px);
+    let mut delta = FrameDelta::new();
+    delta.flags.insert(DeltaFlags::FULL);
+    delta.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    delta
+        .write_palette(
+            1,
+            &[
+                PaletteEntry::from_color(Color::rgb(245, 30, 30)),
+                PaletteEntry::from_color(Color::rgb(30, 220, 245)),
+            ],
+        )
+        .expect("palette write");
+    push_backdrop(&mut delta, px as f32, px as f32, base);
+    push_emitters(
+        &mut delta,
+        1,
+        Layer::Overlay,
+        10,
+        &[
+            sample_burst(
+                [32.0, 32.0],
+                1,
+                EmitterShape::Disc,
+                EmitterBlend::Over,
+                start_ns,
+                200,
+                RowIndex::ZERO,
+            ),
+            sample_ring(
+                [96.0, 32.0],
+                2,
+                EmitterBlend::Add,
+                start_ns,
+                200,
+                RowIndex::ZERO,
+            ),
+        ],
+    );
+    let modal = [40u32, 80, 104, 120];
+    let mut seg = delta.begin_segment(header(2, Layer::Overlay, 20));
+    seg.push(&[QuadRec::new(
+        modal.map(|edge| edge as f32),
+        Paint::Literal(Color::rgb(230, 230, 210)),
+        RowIndex::ZERO,
+    )
+    .with_common_flags(flags::SNAP)]);
+    seg.finish();
+    delta.target = PresentTime { host_ns: eval_ns };
+    win.apply(&delta);
+    assert_eq!(win.render(&target).outcome, Outcome::Full);
+    let index = composite_and_note(&shared, &mut win, &target, &onto);
+    shared
+        .wait(&index, READ_BOUND)
+        .expect("composite completes");
+    let plain = read_drawable(&shared, &onto);
+    let lit = count_changed_in_rect(&plain, px, base, 0, 0, px, 72);
+    assert!(lit > 100, "the emitters drew ({lit} pixels)");
+
+    let mut dim = FrameDelta::new();
+    dim.target = PresentTime { host_ns: eval_ns };
+    dim.set_base_dim(0.4, Some(seg_id(2)));
+    win.apply(&dim);
+    assert_eq!(win.render(&target).outcome, Outcome::IdenticalComposite);
+    assert!(win.has_band_work(), "a dim change owes a composite");
+    let index = composite_and_note(&shared, &mut win, &target, &onto);
+    shared
+        .wait(&index, READ_BOUND)
+        .expect("composite completes");
+    let dimmed = read_drawable(&shared, &onto);
+
+    let keep = 0.6_f32;
+    let [x0, y0, x1, y1] = modal;
+    let (mut under, mut over) = (0u8, 0u8);
+    for y in 0..px {
+        for x in 0..px {
+            let (was, now) = (pixel_at(&plain, px, x, y), pixel_at(&dimmed, px, x, y));
+            if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
+                over = over.max((0..4).map(|c| was[c].abs_diff(now[c])).max().unwrap_or(0));
+            } else {
+                let want = [
+                    linear_to_srgb_u8(srgb_u8_to_linear(was[0]) * keep),
+                    linear_to_srgb_u8(srgb_u8_to_linear(was[1]) * keep),
+                    linear_to_srgb_u8(srgb_u8_to_linear(was[2]) * keep),
+                    was[3],
+                ];
+                under = under.max((0..4).map(|c| want[c].abs_diff(now[c])).max().unwrap_or(0));
+            }
+        }
+    }
+    println!("emitters under a 0.4 dim: worst {under} levels off; the modal {over}");
+    // Each particle's blend rounds to 8 bits on both sides.
+    assert!(
+        under <= 3,
+        "under the modal: {under} levels off the dimmed picture"
+    );
+    assert_eq!(over, 0, "the modal is undimmed");
+}

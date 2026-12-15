@@ -201,6 +201,18 @@ impl<'e> Pass<'e> {
             .set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
     }
 
+    /// Set the pass's blend constant to `value` on the colour channels (and
+    /// alpha, which no pipeline reads): the composite's `1 - dim`.
+    pub(crate) fn blend_constant(&mut self, value: f64) {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        self.pass().set_blend_constant(wgpu::Color {
+            r: value,
+            g: value,
+            b: value,
+            a: value,
+        });
+    }
+
     /// Keep the draws that follow to the device-pixel rect `x0, y0, x1, y1`
     /// (half open).
     pub(crate) fn scissor(&mut self, [x0, y0, x1, y1]: [u32; 4]) {

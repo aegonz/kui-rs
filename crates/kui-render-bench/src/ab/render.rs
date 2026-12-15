@@ -288,6 +288,8 @@ const RUNS: &[(&str, MakeGrid, Phase, Drawn)] = &[
 
 /// The composite alone ([`CompositeOnly`]), after [`RUNS`].
 const COMPOSITE_ONLY: &str = "render/composite_only";
+/// The same under a modal's dim of 0.4 ([`CompositeOnly::dimmed`]).
+const COMPOSITE_DIM: &str = "render/composite_dim";
 /// Overlay-band tick ([`BandTick`]): band rewrite + row move + composite (idle queue).
 const BAND_TICK: &str = "render/band_tick";
 /// Back-to-back overlay-band tick without waiting between frames (exercises the
@@ -363,6 +365,7 @@ fn names() -> Vec<String> {
         .chain(RUNS.iter().map(|(name, _, _, _)| *name))
         .chain([
             COMPOSITE_ONLY,
+            COMPOSITE_DIM,
             BAND_TICK,
             BAND_TICK_BUSY,
             SPINNER_TICK,
@@ -409,7 +412,8 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .copied()
         .filter(|(name, _, _, _)| selects(selectors, name))
         .map(|(name, grid, phase, drawn)| run_one(name, grid, phase, drawn));
-    let composite = std::iter::once(COMPOSITE_ONLY)
+    let composite = [COMPOSITE_ONLY, COMPOSITE_DIM]
+        .into_iter()
         .filter(|name| selects(selectors, name))
         .map(run_composite);
     let band_tick = [
@@ -542,7 +546,7 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
     tally.into_run(name.to_owned(), TOOL.is_advisory(name))
 }
 
-/// Run [`COMPOSITE_ONLY`] as [`run_one`] runs a scene: [`WARMUP`] and
+/// Run [`COMPOSITE_ONLY`] or [`COMPOSITE_DIM`] as [`run_one`] runs a scene: [`WARMUP`] and
 /// [`FRAMES`] frames, each started once the last has completed (that wait
 /// outside the measured interval), each the encoder, the composite,
 /// `finish` and the submit on this thread. As in [`run_one`], one more
@@ -561,7 +565,11 @@ fn run_one(name: &str, grid: MakeGrid, phase: Phase, drawn: Drawn) -> WorkloadRu
 fn run_composite(name: &str) -> WorkloadRun {
     let shared = DeviceShared::new(&DeviceOptions::from_env())
         .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
-    let mut run = CompositeOnly::new(&shared);
+    let mut run = if name == COMPOSITE_DIM {
+        CompositeOnly::dimmed(&shared, 0.4)
+    } else {
+        CompositeOnly::new(&shared)
+    };
     let mut warmup = plant::Warmup::default();
     for _ in 0..WARMUP {
         run.wait();
@@ -856,6 +864,7 @@ mod tests {
         "render/rows_4k_pan_pane",
         "render/rows_4k_whole",
         "render/composite_only",
+        "render/composite_dim",
         "render/band_tick",
         "render/band_tick_busy",
         "render/spinner_tick",

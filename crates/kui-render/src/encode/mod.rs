@@ -1014,6 +1014,9 @@ type PipelineKey = (u8, bool, bool);
 
 /// The pipeline key of the fill: no kind's, and it binds the main group.
 const FILL_KEY: PipelineKey = (BARRIER, true, false);
+/// The key a band pass holds once it leaves its dimmed items: no item's, so
+/// the next one switches pipelines and keeps the groups bound.
+const LEFT_DIMMED: PipelineKey = (BARRIER, false, true);
 
 /// What a pass has bound so far.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1045,7 +1048,23 @@ pub(crate) struct Bound {
 /// The open draw is encoded before a switch and when the call ends (the
 /// damage path calls once per scissored rect). The per-run reference joins
 /// none ([`Bound::per_run`]).
+#[inline(always)]
 fn draw_items(
+    pass: &mut Pass<'_>,
+    items: &[Item],
+    kinds: &Kinds,
+    groups: &Groups,
+    base: u32,
+    bound: &mut Bound,
+    recorded: &mut Recorded,
+) {
+    draw_items_as::<false>(pass, items, kinds, groups, base, bound, recorded);
+}
+
+/// [`draw_items`], with the dimmed pipelines when `DIMMED` (overlay-band
+/// items under a modal, which draw directly only). A const parameter, so
+/// the retained passes' copy has no test for it.
+fn draw_items_as<const DIMMED: bool>(
     pass: &mut Pass<'_>,
     items: &[Item],
     kinds: &Kinds,
@@ -1075,8 +1094,12 @@ fn draw_items(
             pass.draw_strips(draw);
         }
         if bound.pipeline != Some(key) {
-            let pipeline =
-                kinds.pipeline(item.slot as usize, item.ordered, item.full, bound.slotted);
+            let pipeline = if DIMMED {
+                debug_assert!(!item.ordered, "the band draws directly");
+                kinds.dimmed_pipeline(item.slot as usize, item.full, bound.slotted)
+            } else {
+                kinds.pipeline(item.slot as usize, item.ordered, item.full, bound.slotted)
+            };
             #[cfg(any(test, feature = "testing"))]
             {
                 let over = kinds.groups_of(pipeline);
@@ -1134,16 +1157,27 @@ impl Recorded {
 /// `BARRIER` (`KindId::Effect`) runs are skipped: backdrop effects require an
 /// intermediate retained-target snapshot and are not supported in the overlay
 /// band.
+///
+/// `modal` is the painter entry where the topmost modal root's first
+/// segment starts, if a dim names one: the items built from the entries
+/// before it are the ones under the modal ([`BandItems::dimmed`]), and no
+/// item joins entries from both sides.
 pub(crate) fn build_band_items(
     painter: &[PRun],
     emitters: &[kui_records::EmitterRec],
     planned_ns: u64,
     scale: f32,
+    modal: Option<u32>,
     out: &mut Vec<Item>,
-) -> bool {
+) -> BandItems {
     out.clear();
     let mut has_emitters = false;
-    for entry in painter {
+    let modal = modal.map_or(usize::MAX, |entry| entry as usize);
+    let mut split = None;
+    for (at, entry) in painter.iter().enumerate() {
+        if at == modal {
+            split = Some(out.len());
+        }
         if entry.slot == BARRIER || entry.count == 0 {
             continue;
         }
@@ -1173,7 +1207,9 @@ pub(crate) fn build_band_items(
         // Its class, as the main lists take a direct unit's: a quad entry
         // with a full record draws with the full pipeline.
         let full = !entry.slim;
+        let at_split = split == Some(out.len());
         if let Some(last) = out.last_mut()
+            && !at_split
             && last.slot == entry.slot
             && last.full == full
             && last.first + last.count == entry.first
@@ -1189,7 +1225,21 @@ pub(crate) fn build_band_items(
             count: entry.count,
         });
     }
-    has_emitters
+    // A modal whose segments hold no entry and come last: all under it.
+    let dimmed = split.unwrap_or(if modal == painter.len() { out.len() } else { 0 });
+    BandItems {
+        has_emitters,
+        dimmed,
+    }
+}
+
+/// What [`build_band_items`] found besides the items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BandItems {
+    /// At least one emitter item.
+    pub(crate) has_emitters: bool,
+    /// How many items, from the first, lie under the modal: 0 with none.
+    pub(crate) dimmed: usize,
 }
 
 /// Encode the overlay band's direct draws and closed-form emitter draws into
@@ -1197,18 +1247,39 @@ pub(crate) fn build_band_items(
 /// triangle, in the same pass, preserving exact painter's order). Each item
 /// is its own [`draw_items`] call, which ends its open draw, so no two band
 /// items join one draw.
+///
+/// The first `dimmed` items lie under a modal: they draw with the dimmed
+/// pipelines, which take the blend constant the composite set (`1 - dim`),
+/// and the rest as usual, so the switch happens once, at `dimmed`.
 #[cold]
 #[inline(never)]
-pub(crate) fn draw_band(pass: &mut Pass<'_>, items: &[Item], kinds: &Kinds, groups: &Groups) {
+pub(crate) fn draw_band(
+    pass: &mut Pass<'_>,
+    items: &[Item],
+    kinds: &Kinds,
+    groups: &Groups,
+    dimmed: usize,
+) {
     let mut bound = Bound::default();
     let mut recorded = Recorded::default();
-    let emitter_key = (EMITTER, false, false);
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
+        let under = index < dimmed;
+        if index == dimmed && dimmed > 0 && bound.pipeline.is_some_and(|key| key.0 != EMITTER) {
+            // Past the modal's start: a key no item has, so the next item
+            // switches to its own pipeline over the groups already bound.
+            bound.pipeline = Some(LEFT_DIMMED);
+        }
         if item.slot == EMITTER {
             if let Some(emitter_group) = groups.emitter.as_ref() {
+                let emitter_key = (EMITTER, under, false);
                 if bound.pipeline != Some(emitter_key) {
+                    let pipeline = if under {
+                        &kinds.emitter_dimmed
+                    } else {
+                        &kinds.emitter
+                    };
                     pass.bind_at(
-                        &kinds.emitter,
+                        pipeline,
                         kui_records::bindings::emitter::GROUP,
                         emitter_group,
                     );
@@ -1225,7 +1296,7 @@ pub(crate) fn draw_band(pass: &mut Pass<'_>, items: &[Item], kinds: &Kinds, grou
             }
             continue;
         }
-        if bound.pipeline == Some(emitter_key) {
+        if bound.pipeline.is_some_and(|key| key.0 == EMITTER) {
             // Re-entering retained-kind pipelines: group 0 held `groups.emitter`.
             bound.pipeline = None;
             #[cfg(any(test, feature = "testing"))]
@@ -1233,14 +1304,11 @@ pub(crate) fn draw_band(pass: &mut Pass<'_>, items: &[Item], kinds: &Kinds, grou
                 bound.groups = 0;
             }
         }
-        draw_items(
-            pass,
-            std::slice::from_ref(item),
-            kinds,
-            groups,
-            0,
-            &mut bound,
-            &mut recorded,
-        );
+        let item = std::slice::from_ref(item);
+        if under {
+            draw_items_as::<true>(pass, item, kinds, groups, 0, &mut bound, &mut recorded);
+        } else {
+            draw_items_as::<false>(pass, item, kinds, groups, 0, &mut bound, &mut recorded);
+        }
     }
 }

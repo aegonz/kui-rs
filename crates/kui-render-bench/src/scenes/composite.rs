@@ -22,7 +22,9 @@
 //! The scene submits through the harness ([`FrameCx::submit`]).
 //!
 //! [`CompositeOnly`] is the same pass arm outside the harness, for the
-//! timing check's `render/composite_only` and its allocation rows.
+//! timing check's `render/composite_only` and its allocation rows;
+//! [`CompositeOnly::dimmed`] the same under a modal's dim
+//! (`render/composite_dim`).
 //! [`BandTick`] and [`BurstTick`] are the overlay band's timing-check rows
 //! (`render/band_tick`, `fx/burst_64`). `fx/burst_64` is also a `--scene`:
 //! the same tick with its composite pass timed, so the emitter draws' GPU
@@ -336,6 +338,17 @@ pub struct CompositeOnly {
 impl CompositeOnly {
     /// The list drawn into the target on `shared`, its frame completed.
     pub fn new(shared: &Arc<DeviceShared>) -> Self {
+        Self::with_dim(shared, None)
+    }
+
+    /// [`Self::new`] under a modal's dim of `dim` (and no band item): the
+    /// composite's second pipeline and its blend constant
+    /// (`render/composite_dim`).
+    pub fn dimmed(shared: &Arc<DeviceShared>, dim: f32) -> Self {
+        Self::with_dim(shared, Some(dim))
+    }
+
+    fn with_dim(shared: &Arc<DeviceShared>, dim: Option<f32>) -> Self {
         let list = ListScene::new(ListSize::Rows2k);
         let mut window = WindowRenderer::new(shared, list.config());
         let target = RetainedTarget::new(shared, quads::TARGET.0, quads::TARGET.1);
@@ -343,6 +356,14 @@ impl CompositeOnly {
         window.render_full(&target);
         while !window.poll_completion() {
             std::thread::yield_now();
+        }
+        if let Some(dim) = dim {
+            let mut delta = FrameDelta::new();
+            delta.set_base_dim(dim, None);
+            window.apply(&delta);
+            let report = window.render(&target);
+            assert_eq!(report.outcome, Outcome::IdenticalComposite);
+            assert!(window.has_band_work(), "a new dim owes a composite");
         }
         let drawable = drawable_texture(
             shared,
