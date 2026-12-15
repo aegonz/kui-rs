@@ -262,6 +262,39 @@ fn a_scope_of_controls_is_passed_whole_without_full_keyboard_access() {
     assert_eq!(after(&mut w, NamedKey::Tab), Some(field));
 }
 
+/// A scope of controls with a member that is none stops a debug build at
+/// its first arrow step: without Full Keyboard Access Tab would pass that
+/// member unseen.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "a member that is no control")]
+fn a_scope_of_controls_with_another_member_stops_a_debug_build() {
+    let (mut w, root) = window();
+    let bar = scope(&mut w, root, "bar", false);
+    let flags = SCOPE | FOCUSABLE | KEYS | CONTROL;
+    w.phases.lease().set_flags(bar, flags).unwrap();
+    let button = w.add(bar, "button", BOX, how(FOCUSABLE | CONTROL));
+    w.add(bar, "field", BOX, how(FOCUSABLE));
+    w.frame();
+    ask(&mut w, Some(button));
+    after(&mut w, NamedKey::ArrowRight);
+}
+
+/// A scope of controls whose members are all controls steps on the arrows
+/// in a debug build too.
+#[test]
+fn a_scope_of_controls_steps_on_the_arrows() {
+    let (mut w, root) = window();
+    let bar = scope(&mut w, root, "bar", false);
+    let flags = SCOPE | FOCUSABLE | KEYS | CONTROL;
+    w.phases.lease().set_flags(bar, flags).unwrap();
+    let one = w.add(bar, "one", BOX, how(FOCUSABLE | CONTROL));
+    let two = w.add(bar, "two", BOX, how(FOCUSABLE | CONTROL));
+    w.frame();
+    ask(&mut w, Some(one));
+    assert_eq!(after(&mut w, NamedKey::ArrowRight), Some(two));
+}
+
 /// A focused member that goes, unmounted or hidden, leaves the focus to
 /// another member of its scope; with none left, to the scope itself.
 #[test]

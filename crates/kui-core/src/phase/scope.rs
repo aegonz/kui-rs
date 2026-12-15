@@ -528,6 +528,15 @@ impl Phases {
             has(&tree.table, scope, NodeFlags::FOCUS_SCOPE),
             "{scope:?} steps the focus in a scope, and is none"
         );
+        // A scope of controls whose member is none: without Full Keyboard
+        // Access Tab passes that member unseen. Checked here, on an arrow,
+        // where it costs a key's dispatch only.
+        debug_assert!(
+            !has(&tree.table, scope, NodeFlags::TAB_CONTROL)
+                || tree.scope_member(scope, NodeFlags::TAB_CONTROL).is_none(),
+            "{scope:?} is a focus scope of controls (TAB_CONTROL) with a member \
+             that is no control: without Full Keyboard Access, Tab never stops at it"
+        );
         // The member the focus is in: itself, or the scope of its own.
         let focus = tree
             .focus

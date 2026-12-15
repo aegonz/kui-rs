@@ -346,9 +346,10 @@ impl NodeFlags {
     /// The node is a control that Tab reaches only with Full Keyboard
     /// Access on ([`crate::phase::Phases::set_full_keyboard_access`]): a
     /// button, a checkbox, a segmented control, a focus scope of controls
-    /// (which Tab then passes whole). A text field, a list and a table,
-    /// which Tab always reaches, do not set it. A program's focus and
-    /// a focus scope's steps reach it either way. Dynamic (not in
+    /// (which Tab then passes whole; every member must be a control, which
+    /// a debug build checks at an arrow step). A text field, a list and a
+    /// table, which Tab always reaches, do not set it. A program's focus
+    /// and a focus scope's steps reach it either way. Dynamic (not in
     /// [`Self::AT_MOUNT`]).
     pub const TAB_CONTROL: Self = Self(1 << 22);
     /// The node declared a pop-up that is still in the window's table
