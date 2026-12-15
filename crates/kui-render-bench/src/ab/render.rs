@@ -596,7 +596,7 @@ fn run_composite(name: &str) -> WorkloadRun {
 fn run_band_tick(name: &str, figure: BandFigure, wait_between: bool) -> WorkloadRun {
     let shared = DeviceShared::new(&DeviceOptions::from_env())
         .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
-    let mut run = BandTick::new(&shared, figure);
+    let mut run = BandTick::with_figure(&shared, figure);
     let mut warmup = plant::Warmup::default();
     for _ in 0..WARMUP {
         if wait_between {
