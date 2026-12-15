@@ -28,7 +28,8 @@ pub(crate) struct Typing {
 impl Typing {
     /// The user changed the text. Typing takes a stamp once, and again only
     /// after another change in the window, as it is then the newer one again
-    /// (and, as any new change, voids what the hub could redo).
+    /// (and, as any new change, voids what the hub could redo, unless the
+    /// field is in a modal pop-up open over the app).
     pub(crate) fn edited(&mut self, cx: &mut EventCx<'_>) {
         if self.stamp != Some(cx.undo_state().newest) {
             self.stamp = Some(cx.undo_stamp());

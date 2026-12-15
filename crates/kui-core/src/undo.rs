@@ -17,7 +17,8 @@
 //! hub is out of reach, as the app is.
 //! Every group in either place takes a stamp from one per-window sequence,
 //! so Undo always reverses the newest change and Redo the last one undone,
-//! and any new change voids both redo lists through the window's epoch.
+//! and any new change voids both redo lists through the window's epoch,
+//! but typing in a modal pop-up's field spares the hub's.
 //!
 //! ```
 //! use kui_core::phase::{Config, Lease, Phases};
