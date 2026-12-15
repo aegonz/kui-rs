@@ -4,9 +4,13 @@
 //! of linear, premultiplied red, green and blue, and a linear alpha. A draw
 //! decodes the texel, blends premultiplied in linear light
 //! (`PREMULTIPLIED_ALPHA_BLENDING`) and encodes the result again.
+//!
+//! A shape's outline becomes each pixel's coverage through tiny-skia
+//! ([`fill_path`]), sampled as a [`Sampling`] says.
 
 use image::RgbaImage;
 use kui_records::{Paint, PaletteEntry};
+use resvg::tiny_skia::{FillRule, Mask, Path, Transform};
 
 /// A rectangle of whole device pixels: columns `left..right`, rows
 /// `top..bottom`. Empty when either range is.
@@ -154,6 +158,112 @@ impl Coverage {
     }
 }
 
+/// How an anti-aliased outline is sampled into each pixel's coverage.
+///
+/// tiny-skia supersamples a pixel four times down and across (its
+/// supersample shift of 2), so an edge through a pixel can be off by about
+/// an eighth of the pixel: too coarse to judge shallow lines a pixel wide,
+/// whose every pixel is an edge pixel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sampling {
+    /// tiny-skia's own anti-aliasing: four rows and four columns a pixel.
+    #[default]
+    Native,
+    /// The outline drawn [`FINE`] times larger in each direction, and a
+    /// pixel's coverage the mean of its `FINE` × `FINE` pixels there: 32
+    /// rows and columns a pixel. Coverage is linear in light, so the mean
+    /// taken before a pixel's one blend is the mean of its blended parts in
+    /// linear light, for a shape over what is under it (never a mean of
+    /// stored sRGB bytes).
+    Fine,
+}
+
+/// How many times larger [`Sampling::Fine`] draws an outline, in each
+/// direction.
+pub const FINE: u32 = 8;
+
+/// Device pixels a side of the tiles [`Sampling::Fine`] draws an outline
+/// in: a tile's mask is 512 × 512 texels, well inside the 8,191 a side
+/// tiny-skia supersamples (past it, tiny-skia draws without
+/// anti-aliasing).
+const TILE: i32 = 64;
+
+impl Sampling {
+    /// How many times larger an outline is drawn: 1, or [`FINE`].
+    pub const fn factor(self) -> u32 {
+        match self {
+            Self::Native => 1,
+            Self::Fine => FINE,
+        }
+    }
+}
+
+/// tiny-skia's coverage of `path`, mapped to device pixels by `transform`,
+/// over `area` cut to `frame`: anti-aliased and sampled as `sampling` says
+/// when `smooth`, else 0 or 1 by pixel centre (as the shaders test a hard
+/// edge, whatever the sampling).
+pub(crate) fn fill_path(
+    path: &Path,
+    transform: Transform,
+    area: PixelRect,
+    frame: PixelRect,
+    smooth: bool,
+    sampling: Sampling,
+) -> Coverage {
+    let area = area.intersect(frame);
+    if area.is_empty() {
+        return Coverage::empty();
+    }
+    if smooth && sampling == Sampling::Fine {
+        return fill_fine(path, transform, area);
+    }
+    let Some(mut mask) = Mask::new(area.width() as u32, area.height() as u32) else {
+        return Coverage::empty();
+    };
+    let shifted = transform.post_translate(-area.left as f32, -area.top as f32);
+    mask.fill_path(path, FillRule::Winding, smooth, shifted);
+    let mut coverage = Coverage::zeroed(area);
+    // Both are row-major over `area`.
+    for (value, byte) in coverage.values.iter_mut().zip(mask.data()) {
+        *value = f32::from(*byte) / 255.0;
+    }
+    coverage
+}
+
+/// [`fill_path`] under [`Sampling::Fine`], tile by tile over a non-empty
+/// `area`: each tile's outline drawn [`FINE`] times larger into one mask,
+/// and each pixel the mean of its `FINE` × `FINE` texels.
+fn fill_fine(path: &Path, transform: Transform, area: PixelRect) -> Coverage {
+    let fine = FINE as usize;
+    let side = TILE as usize * fine;
+    let Some(mut mask) = Mask::new(side as u32, side as u32) else {
+        return Coverage::empty();
+    };
+    let whole = (255 * FINE * FINE) as f32;
+    let mut coverage = Coverage::zeroed(area);
+    for top in (area.top..area.bottom).step_by(TILE as usize) {
+        for left in (area.left..area.right).step_by(TILE as usize) {
+            mask.clear();
+            let placed = transform
+                .post_translate(-left as f32, -top as f32)
+                .post_scale(FINE as f32, FINE as f32);
+            mask.fill_path(path, FillRule::Winding, true, placed);
+            let texels = mask.data();
+            for y in top..(top + TILE).min(area.bottom) {
+                for x in left..(left + TILE).min(area.right) {
+                    let first = (y - top) as usize * fine * side + (x - left) as usize * fine;
+                    let sum: u32 = (0..fine)
+                        .flat_map(|row| &texels[first + row * side..first + row * side + fine])
+                        .map(|&texel| u32::from(texel))
+                        .sum();
+                    coverage.set(x, y, sum as f32 / whole);
+                }
+            }
+        }
+    }
+    coverage
+}
+
 /// The share of pixel `(x, y)` inside `clip`, a device box x0, y0, x1, y1.
 ///
 /// It is the area of the pixel's unit square inside the box, so 1 for a
@@ -291,7 +401,7 @@ pub fn paint_linear(paint: Option<Paint>, palette: &[PaletteEntry]) -> [f32; 4] 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use kui_types::Color;
 
     use super::*;
@@ -338,6 +448,249 @@ mod tests {
         let lit = paint_linear(Some(Paint::Literal(Color::rgba(255, 0, 188, 128))), &[]);
         assert!((lit[2] - 0.5 * 128.0 / 255.0).abs() < 0.003, "{lit:?}");
         assert_eq!(lit[3], 128.0 / 255.0);
+    }
+
+    /// The corners of a straight stroke with butt ends: `length` long and
+    /// `width` wide, centred on `centre`, turned `degrees` from the x axis.
+    pub(crate) fn slab(centre: [f64; 2], degrees: f64, length: f64, width: f64) -> [[f64; 2]; 4] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let along = [cos * length * 0.5, sin * length * 0.5];
+        let across = [-sin * width * 0.5, cos * width * 0.5];
+        let corner = |a: f64, b: f64| {
+            [
+                centre[0] + a * along[0] + b * across[0],
+                centre[1] + a * along[1] + b * across[1],
+            ]
+        };
+        [
+            corner(-1.0, -1.0),
+            corner(1.0, -1.0),
+            corner(1.0, 1.0),
+            corner(-1.0, 1.0),
+        ]
+    }
+
+    fn path_of(corners: &[[f64; 2]]) -> Path {
+        let mut builder = resvg::tiny_skia::PathBuilder::new();
+        builder.move_to(corners[0][0] as f32, corners[0][1] as f32);
+        for corner in &corners[1..] {
+            builder.line_to(corner[0] as f32, corner[1] as f32);
+        }
+        builder.close();
+        builder.finish().expect("a closed outline")
+    }
+
+    /// The exact share of pixel `(x, y)` inside the convex polygon
+    /// `corners`: the pixel's square cut by each of its sides in turn
+    /// (Sutherland-Hodgman), then its area by the shoelace formula, in f64
+    /// and with no rasterizer.
+    pub(crate) fn exact_share(corners: &[[f64; 2]], x: i32, y: i32) -> f64 {
+        let (x, y) = (f64::from(x), f64::from(y));
+        let mut kept = vec![[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0]];
+        let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+            (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+        };
+        let turn = cross(corners[0], corners[1], corners[2]).signum();
+        for (i, &from) in corners.iter().enumerate() {
+            let to = corners[(i + 1) % corners.len()];
+            let side = |p: [f64; 2]| cross(from, to, p) * turn;
+            let mut next = Vec::with_capacity(kept.len() + 1);
+            for (j, &p) in kept.iter().enumerate() {
+                let q = kept[(j + 1) % kept.len()];
+                let (sp, sq) = (side(p), side(q));
+                if sp >= 0.0 {
+                    next.push(p);
+                }
+                if (sp >= 0.0) != (sq >= 0.0) {
+                    let t = sp / (sp - sq);
+                    next.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]);
+                }
+            }
+            kept = next;
+            if kept.is_empty() {
+                return 0.0;
+            }
+        }
+        let twice: f64 = (0..kept.len())
+            .map(|i| {
+                let (a, b) = (kept[i], kept[(i + 1) % kept.len()]);
+                a[0] * b[1] - b[0] * a[1]
+            })
+            .sum();
+        twice.abs() * 0.5
+    }
+
+    /// The worst and the mean difference, in levels (coverage times 255),
+    /// of `coverage` from the exact shares of `corners` over `frame`: the
+    /// mean over the pixels the outline's edge crosses.
+    fn levels_off(coverage: &Coverage, corners: &[[f64; 2]], frame: PixelRect) -> (f64, f64) {
+        let (mut worst, mut sum, mut edges) = (0.0f64, 0.0, 0u32);
+        for y in frame.top..frame.bottom {
+            for x in frame.left..frame.right {
+                let exact = exact_share(corners, x, y);
+                let off = (f64::from(coverage.at(x, y)) - exact).abs() * 255.0;
+                worst = worst.max(off);
+                if exact > 0.0 && exact < 1.0 {
+                    sum += off;
+                    edges += 1;
+                }
+            }
+        }
+        (worst, sum / f64::from(edges.max(1)))
+    }
+
+    #[test]
+    fn the_exact_share_of_a_pixel_is_its_area_inside() {
+        let square = [[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [1.0, 3.0]];
+        assert_eq!(exact_share(&square, 1, 1), 1.0);
+        assert_eq!(exact_share(&square, 0, 0), 0.0);
+        let half = [[0.0, 0.5], [4.0, 0.5], [4.0, 2.0], [0.0, 2.0]];
+        assert!((exact_share(&half, 1, 0) - 0.5).abs() < 1e-12);
+        // A triangle cutting the pixel's diagonal, wound the other way.
+        let triangle = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]];
+        assert!((exact_share(&triangle, 0, 0) - 0.5).abs() < 1e-12);
+    }
+
+    /// Calibration (2026-12-15, F-1.13 D-ref): every slope, width and
+    /// phase below, worst and mean edge difference from the exact area.
+    /// Read: fine worst 3.73, mean 1.65 levels; native worst 32.22, mean
+    /// 15.33. The bounds keep about 1.5 times fine's reading, far under
+    /// native's. Native sampling is read beside it and must be worse, or
+    /// the mode would be needless.
+    const FINE_WORST: f64 = 6.0;
+    const FINE_MEAN: f64 = 2.5;
+
+    #[test]
+    fn fine_sampling_finds_the_exact_area_of_shallow_lines() {
+        let frame = PixelRect::frame(64, 40);
+        let (mut fine_worst, mut fine_mean) = (0.0f64, 0.0f64);
+        let (mut native_worst, mut native_mean) = (0.0f64, 0.0f64);
+        for degrees in [0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 45.0, 80.0] {
+            for width in [0.5, 1.0, 1.5, 2.0] {
+                for phase in [0.0, 0.3, 0.55] {
+                    let corners = slab([32.0 + phase, 20.0 + phase * 0.7], degrees, 30.0, width);
+                    let path = path_of(&corners);
+                    let identity = Transform::identity();
+                    let fine = fill_path(&path, identity, frame, frame, true, Sampling::Fine);
+                    let native = fill_path(&path, identity, frame, frame, true, Sampling::Native);
+                    let (worst, mean) = levels_off(&fine, &corners, frame);
+                    assert!(
+                        worst <= FINE_WORST && mean <= FINE_MEAN,
+                        "fine at {degrees} degrees, width {width}, phase {phase}: \
+                         worst {worst:.2}, mean {mean:.2} levels"
+                    );
+                    (fine_worst, fine_mean) = (fine_worst.max(worst), fine_mean.max(mean));
+                    let (worst, mean) = levels_off(&native, &corners, frame);
+                    (native_worst, native_mean) = (native_worst.max(worst), native_mean.max(mean));
+                }
+            }
+        }
+        println!(
+            "fine: worst {fine_worst:.2}, mean {fine_mean:.2}; \
+             native: worst {native_worst:.2}, mean {native_mean:.2} levels"
+        );
+        assert!(
+            native_worst > fine_worst && native_mean > fine_mean,
+            "native sampling is no worse: fine {fine_worst:.2}/{fine_mean:.2}, \
+             native {native_worst:.2}/{native_mean:.2}"
+        );
+    }
+
+    #[test]
+    fn fine_tiles_meet_without_a_seam() {
+        // A 1 degree line across five tiles, and a block over four.
+        let frame = PixelRect::frame(320, 150);
+        let line = slab([160.0, 20.3], 1.0, 300.0, 1.0);
+        let block = [
+            [10.25, 40.5],
+            [150.75, 40.5],
+            [150.75, 140.0],
+            [10.25, 140.0],
+        ];
+        for corners in [&line[..], &block[..]] {
+            let path = path_of(corners);
+            let fine = fill_path(
+                &path,
+                Transform::identity(),
+                frame,
+                frame,
+                true,
+                Sampling::Fine,
+            );
+            let (worst, mean) = levels_off(&fine, corners, frame);
+            assert!(
+                worst <= FINE_WORST && mean <= FINE_MEAN,
+                "{worst:.2} {mean:.2}"
+            );
+        }
+        let path = path_of(&block);
+        let fine = fill_path(
+            &path,
+            Transform::identity(),
+            frame,
+            frame,
+            true,
+            Sampling::Fine,
+        );
+        // Whole pixels either side of the seams at 64 and 128 are whole.
+        for (x, y) in [(63, 64), (64, 63), (64, 64), (127, 128), (128, 127)] {
+            assert_eq!(fine.at(x, y), 1.0, "({x}, {y})");
+        }
+        assert_eq!(fine.at(5, 60), 0.0);
+    }
+
+    #[test]
+    fn a_one_pixel_shift_fails_the_fine_reference() {
+        // The positive control: the reference must see a line a pixel off.
+        let frame = PixelRect::frame(64, 40);
+        let corners = slab([32.0, 20.3], 2.0, 30.0, 1.0);
+        let moved = slab([32.0, 21.3], 2.0, 30.0, 1.0);
+        let fine = fill_path(
+            &path_of(&moved),
+            Transform::identity(),
+            frame,
+            frame,
+            true,
+            Sampling::Fine,
+        );
+        let (worst, mean) = levels_off(&fine, &corners, frame);
+        assert!(worst > 200.0 && mean > 50.0, "{worst:.2} {mean:.2}");
+    }
+
+    #[test]
+    fn hard_edges_and_transforms_sample_alike_in_either_mode() {
+        let frame = PixelRect::frame(16, 16);
+        let corners = [[2.3, 3.6], [11.5, 3.6], [11.5, 9.2], [2.3, 9.2]];
+        let path = path_of(&corners);
+        let hard =
+            |sampling| fill_path(&path, Transform::identity(), frame, frame, false, sampling);
+        let (native, fine) = (hard(Sampling::Native), hard(Sampling::Fine));
+        for y in 0..16 {
+            for x in 0..16 {
+                assert_eq!(native.at(x, y), fine.at(x, y), "({x}, {y})");
+            }
+        }
+        // A transform maps the outline before it is drawn 8 times larger:
+        // a unit square scaled by 4 and moved covers its 4 × 4 pixels.
+        let unit = path_of(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let placed = Transform::from_scale(4.0, 4.0).post_translate(5.0, 6.0);
+        let fine = fill_path(&unit, placed, frame, frame, true, Sampling::Fine);
+        assert_eq!(
+            (fine.at(5, 6), fine.at(8, 9), fine.at(9, 9), fine.at(4, 6)),
+            (1.0, 1.0, 0.0, 0.0)
+        );
+        // An area cut by the frame keeps only the frame's pixels.
+        let cut = fill_path(
+            &unit,
+            placed,
+            PixelRect::new(-4, -4, 40, 40),
+            frame,
+            true,
+            Sampling::Fine,
+        );
+        assert_eq!(cut.area(), frame);
+        assert_eq!(Sampling::default().factor(), 1);
+        assert_eq!(Sampling::Fine.factor(), FINE);
     }
 
     #[test]

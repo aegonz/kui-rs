@@ -18,6 +18,15 @@
 //! pixel is multiplied by the pixel's share inside the box
 //! ([`clip_share`]), the exact area of the pixel inside it.
 //!
+//! An outline's coverage is tiny-skia's own anti-aliasing, four rows and
+//! four columns a pixel, unless [`render_sampled`] asks for
+//! [`Sampling::Fine`]: the outline drawn [`FINE`] times larger and each
+//! pixel the mean of its parts there, for shapes whose every pixel is an
+//! edge, such as shallow lines a pixel wide. A tolerance can bound the mean
+//! difference of the edge pixels beside the worst one
+//! ([`OracleTolerance::edge_mean`]): an error that spreads without growing
+//! fails it.
+//!
 //! The crate depends on `kui-records`, `kui-types` and tiny-skia only:
 //! never on the framework or the renderer it judges.
 
@@ -32,7 +41,9 @@ use kui_records::{
     DashEntry, GlyphRec, LineRec, PaletteEntry, QuadRec, Record, RowResolved, flags,
 };
 
-pub use canvas::{Canvas, Coverage, PixelRect, clip_share, decode, encode, paint_linear, unorm};
+pub use canvas::{
+    Canvas, Coverage, FINE, PixelRect, Sampling, clip_share, decode, encode, paint_linear, unorm,
+};
 pub use compare::{OracleFailure, OracleReport, OracleTolerance, PixelClass, delta};
 pub use glyph::{GlyphSlot, Glyphs};
 
@@ -132,6 +143,20 @@ pub fn render(scene: &Scene<'_>, items: &[Item]) -> OracleFrame {
 /// As [`render`], glyph records drawn from `glyphs`' slots at its scale,
 /// the window's scale for the lines that snap only on scale.
 pub fn render_with_glyphs(scene: &Scene<'_>, glyphs: &Glyphs<'_>, items: &[Item]) -> OracleFrame {
+    render_sampled(scene, glyphs, items, Sampling::Native)
+}
+
+/// As [`render_with_glyphs`], with each quad's and line's anti-aliased
+/// outline sampled as `sampling` says.
+///
+/// Hard edges are sampled at pixel centres either way, and shadows and
+/// glyphs are drawn as [`render_with_glyphs`] draws them.
+pub fn render_sampled(
+    scene: &Scene<'_>,
+    glyphs: &Glyphs<'_>,
+    items: &[Item],
+    sampling: Sampling,
+) -> OracleFrame {
     let frame = PixelRect::frame(scene.width, scene.height);
     let mut canvas = Canvas::new(frame);
     for y in 0..frame.bottom {
@@ -141,8 +166,8 @@ pub fn render_with_glyphs(scene: &Scene<'_>, glyphs: &Glyphs<'_>, items: &[Item]
     }
     for item in items {
         match item {
-            Item::Quad(quad) => draw_quad(&mut canvas, scene, quad),
-            Item::Line(line) => draw_line(&mut canvas, scene, glyphs.scale, line),
+            Item::Quad(quad) => draw_quad(&mut canvas, scene, quad, sampling),
+            Item::Line(line) => draw_line(&mut canvas, scene, glyphs.scale, line, sampling),
             Item::Glyph(glyph) => draw_glyph(&mut canvas, scene, glyphs, glyph),
         }
     }
@@ -151,7 +176,7 @@ pub fn render_with_glyphs(scene: &Scene<'_>, glyphs: &Glyphs<'_>, items: &[Item]
     OracleFrame { image, classes }
 }
 
-fn draw_quad(canvas: &mut Canvas, scene: &Scene<'_>, quad: &QuadRec) {
+fn draw_quad(canvas: &mut Canvas, scene: &Scene<'_>, quad: &QuadRec, sampling: Sampling) {
     let Some(row) = scene.rows.get(quad.row() as usize) else {
         return;
     };
@@ -198,7 +223,7 @@ fn draw_quad(canvas: &mut Canvas, scene: &Scene<'_>, quad: &QuadRec) {
     };
     // The border over the fill, composited per pixel, then blended once:
     // as the fragment shader does.
-    let (outer, inner) = shape.coverages(canvas.area());
+    let (outer, inner) = shape.coverages(canvas.area(), sampling);
     let area = outer.area();
     for y in area.top..area.bottom {
         for x in area.left..area.right {
@@ -263,7 +288,13 @@ fn draw_glyph(canvas: &mut Canvas, scene: &Scene<'_>, glyphs: &Glyphs<'_>, glyph
     }
 }
 
-fn draw_line(canvas: &mut Canvas, scene: &Scene<'_>, scale: f32, line: &LineRec) {
+fn draw_line(
+    canvas: &mut Canvas,
+    scene: &Scene<'_>,
+    scale: f32,
+    line: &LineRec,
+    sampling: Sampling,
+) {
     let Some(row) = scene.rows.get(line.row() as usize) else {
         return;
     };
@@ -271,7 +302,7 @@ fn draw_line(canvas: &mut Canvas, scene: &Scene<'_>, scale: f32, line: &LineRec)
         return;
     };
     let color = paint_linear(line.color_paint(), scene.palette).map(|c| c * row.opacity);
-    let mut coverage = shape.coverage(canvas.area());
+    let mut coverage = shape.coverage(canvas.area(), sampling);
     coverage.clip(row.clip_box);
     canvas.paint(&coverage, color);
 }
@@ -574,5 +605,75 @@ mod tests {
         }
         // (9, 11) reads texel 1 at its centre: 0.
         assert_eq!(image.get_pixel(9, 11).0[3], 0);
+    }
+
+    #[test]
+    fn fine_sampling_draws_a_shallow_line_at_its_exact_area() {
+        let palette = palette();
+        let rows = [RowResolved::IDENTITY];
+        let scene = Scene {
+            width: 64,
+            height: 24,
+            ..scene(&palette, &rows)
+        };
+        let (a, b) = ([4.0f32, 10.3], [58.0f32, 12.2]);
+        let line = LineRec::new(a, b, 1.0, Paint::slot(1), RowIndex::ZERO).with_cap(LineCap::Butt);
+        let (dx, dy) = (f64::from(b[0] - a[0]), f64::from(b[1] - a[1]));
+        let centre = [f64::from(a[0] + b[0]) * 0.5, f64::from(a[1] + b[1]) * 0.5];
+        let corners = canvas::tests::slab(centre, dy.atan2(dx).to_degrees(), dx.hypot(dy), 1.0);
+        // Each pixel's alpha byte against its exact share: the worst, in
+        // bytes, under either sampling.
+        let worst = |sampling| {
+            let frame = render_sampled(&scene, &Glyphs::default(), &[line.into()], sampling);
+            let mut worst = 0.0f64;
+            for (x, y, pixel) in frame.image().enumerate_pixels() {
+                let exact = canvas::tests::exact_share(&corners, x as i32, y as i32);
+                worst = worst.max((f64::from(pixel.0[3]) - exact * 255.0).abs());
+            }
+            worst
+        };
+        let (fine, native) = (worst(Sampling::Fine), worst(Sampling::Native));
+        // The canvas's own bound (10 levels) plus the byte's rounding.
+        assert!(fine <= 11.0, "fine {fine:.2}, native {native:.2}");
+        assert!(native > fine, "fine {fine:.2}, native {native:.2}");
+        assert_eq!(
+            render(&scene, &[line.into()]).image(),
+            render_sampled(&scene, &Glyphs::default(), &[line.into()], Sampling::Native).image(),
+            "render is native sampling"
+        );
+    }
+
+    #[test]
+    fn fine_sampling_leaves_hard_edges_and_whole_pixels_as_they_were() {
+        let palette = palette();
+        let rows = [RowResolved::IDENTITY];
+        let scene = scene(&palette, &rows);
+        let both = |items: &[Item]| {
+            let glyphs = Glyphs::default();
+            (
+                render_sampled(&scene, &glyphs, items, Sampling::Native),
+                render_sampled(&scene, &glyphs, items, Sampling::Fine),
+            )
+        };
+        // A snapped quad with no radii is hard: sampled at pixel centres.
+        let hard = QuadRec::new([2.3, 2.6, 12.4, 11.5], Paint::slot(1), RowIndex::ZERO)
+            .with_common_flags(flags::SNAP);
+        let (native, fine) = both(&[hard.into()]);
+        assert_eq!(native.image(), fine.image());
+        // A rounded quad: only its edge pixels move (an interior pixel by a
+        // stored byte at most, where a sliver tiny-skia's own samples miss
+        // touches it).
+        let round = QuadRec::new([2.3, 2.6, 13.4, 12.5], Paint::slot(2), RowIndex::ZERO)
+            .with_radii([3.0; 4]);
+        let (native, fine) = both(&[round.into()]);
+        let mut edges_moved = 0;
+        for (x, y, pixel) in native.image().enumerate_pixels() {
+            let moved = delta(pixel.0, fine.image().get_pixel(x, y).0);
+            if native.class(x, y) == PixelClass::Interior {
+                assert!(moved <= 1, "({x}, {y}) is inside or outside: {moved}");
+            }
+            edges_moved += u32::from(moved > 0);
+        }
+        assert!(edges_moved > 0, "the two samplings agree on every edge");
     }
 }

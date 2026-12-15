@@ -19,9 +19,9 @@
 use kui_records::{
     AA_PAD_PX, Footprint, QuadRec, QuadVariant, RowResolved, SNAP_PAD_PX, f16, flags,
 };
-use resvg::tiny_skia::{FillRule, Mask, Path, PathBuilder, Transform};
+use resvg::tiny_skia::{Path, PathBuilder, Transform};
 
-use crate::canvas::{Coverage, PixelRect};
+use crate::canvas::{Coverage, PixelRect, Sampling, fill_path};
 
 /// The control-point distance of a cubic that draws a quarter circle, per
 /// unit of radius.
@@ -293,12 +293,12 @@ impl QuadShape {
     }
 
     /// The outline's coverage, and the inside's (the outline less the
-    /// border ring), within `frame`.
-    pub(crate) fn coverages(&self, frame: PixelRect) -> (Coverage, Coverage) {
+    /// border ring), within `frame`, sampled as `sampling` says.
+    pub(crate) fn coverages(&self, frame: PixelRect, sampling: Sampling) -> (Coverage, Coverage) {
         let area = PixelRect::touched_by(self.bounds(1.0)).outset(1);
         // A hard edge is sampled at pixel centres, as the shader tests it.
         let smooth = self.edge != Edge::Hard;
-        let cover = |path: &Path| fill(path, self.transform(), area, frame, smooth);
+        let cover = |path: &Path| fill_path(path, self.transform(), area, frame, smooth, sampling);
         let outer = rounded_rect(self.half, self.radii).map_or_else(Coverage::empty, |p| cover(&p));
         if self.border <= 0.0 {
             return (outer.clone(), outer);
@@ -597,7 +597,9 @@ fn on_axes(ux: [f32; 2]) -> bool {
 }
 
 /// tiny-skia's coverage of `path` under `transform`, over `area` cut to
-/// `frame`: anti-aliased when `smooth`, else 0 or 1 by pixel centre.
+/// `frame`: anti-aliased when `smooth`, else 0 or 1 by pixel centre. Natively
+/// sampled: shadows are calibrated on it, and their blur averages far more
+/// than a pixel.
 fn fill(
     path: &Path,
     transform: Transform,
@@ -605,22 +607,7 @@ fn fill(
     frame: PixelRect,
     smooth: bool,
 ) -> Coverage {
-    let area = area.intersect(frame);
-    if area.is_empty() {
-        return Coverage::empty();
-    }
-    let Some(mut mask) = Mask::new(area.width() as u32, area.height() as u32) else {
-        return Coverage::empty();
-    };
-    let shifted = transform.post_translate(-area.left as f32, -area.top as f32);
-    mask.fill_path(path, FillRule::Winding, smooth, shifted);
-    let mut coverage = Coverage::zeroed(area);
-    for (index, value) in mask.data().iter().enumerate() {
-        let x = area.left + index as i32 % area.width();
-        let y = area.top + index as i32 / area.width();
-        coverage.set(x, y, f32::from(*value) / 255.0);
-    }
-    coverage
+    fill_path(path, transform, area, frame, smooth, Sampling::Native)
 }
 
 /// A separable Gaussian of `sigma` over `source`, its weights sampled at
@@ -867,7 +854,7 @@ mod tests {
         let frame = PixelRect::frame(12, 12);
         let (outer, inner) = shape(&quad, &row(1.0, 0.0, 0.0))
             .expect("drawn")
-            .coverages(frame);
+            .coverages(frame, Sampling::Native);
         assert_eq!((outer.at(1, 5), inner.at(1, 5)), (1.0, 0.0));
         assert_eq!((outer.at(5, 5), inner.at(5, 5)), (1.0, 1.0));
         assert_eq!(outer.at(10, 5), 0.0);
