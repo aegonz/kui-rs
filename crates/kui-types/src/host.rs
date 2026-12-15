@@ -282,6 +282,12 @@ pub struct Activate;
 /// One sheet shows on a window at a time: a second request while one shows
 /// answers [`HostError::Busy`] (a view starts it with `try_start`).
 ///
+/// A free-standing panel does not bring the app forward: asked while the
+/// user is in another app, it may show behind that app, with no Dock
+/// bounce, and its answer waits until the user comes back. An app that
+/// wants it in front sends [`Activate`] first, which the OS may decline;
+/// KUI never takes focus from another app on its own.
+///
 /// The window's close, or the run's end, answers a panel still showing
 /// [`HostError::Lost`], never "nothing picked"; a window already hidden
 /// for its close answers [`HostError::NoWindow`]. A sheet that something
@@ -298,7 +304,13 @@ pub struct OpenPanel {
     pub directory: Option<PathBuf>,
     /// The types it enables: type identifiers (`public.png`) or filename
     /// extensions (`csv`, one part: `gz`, not `tar.gz`, which names no
-    /// type); every file when empty.
+    /// type); every file when empty. An identifier must be one the system
+    /// or the app's Info.plist declares: the system host answers
+    /// [`HostError::Invalid`] for a compound extension or an undeclared
+    /// identifier, so an app's own format is best given as its one-part
+    /// extension. The check here ([`OpenPanel::check`]) and the fake host
+    /// accept both; a test makes the fake refuse one with
+    /// `ScriptedPanels::refuse_type` (kui-host).
     pub types: Vec<String>,
     /// Whether more than one may be picked.
     pub multiple: bool,
@@ -344,7 +356,8 @@ impl OpenPanel {
         self
     }
 
-    /// Enable only `types`: type identifiers or filename extensions.
+    /// Enable only `types`: type identifiers or filename extensions, as
+    /// [`Self::types`] says (one part; a declared identifier).
     #[must_use]
     pub fn of_types(mut self, types: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.types = types.into_iter().map(Into::into).collect();
@@ -396,7 +409,8 @@ impl OpenPanel {
 /// when the user cancels. A file may already be there if the user chose to
 /// replace it.
 ///
-/// One sheet shows on a window at a time, as for [`OpenPanel`].
+/// One sheet shows on a window at a time, and a free-standing one does not
+/// bring the app forward (send [`Activate`] first), as for [`OpenPanel`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavePanel {
     /// The name the name field starts with; empty when `None`.
@@ -404,9 +418,15 @@ pub struct SavePanel {
     /// The folder it shows first, absolute; the one the user last saw
     /// when `None`.
     pub directory: Option<PathBuf>,
-    /// The types it may save as: type identifiers or filename extensions;
-    /// any when empty. The first one's extension is added to a name typed
-    /// without one.
+    /// The types it may save as: type identifiers or filename extensions
+    /// (one part: `gz`, not `tar.gz`); any when empty. The first one's
+    /// extension is added to a name typed without one. As for
+    /// [`OpenPanel::types`], the system host answers [`HostError::Invalid`]
+    /// for a compound extension or an identifier neither the system nor
+    /// the app's Info.plist declares, where the check and the fake host
+    /// accept it: give an app's own format as its one-part extension
+    /// (`SavePanel::new().of_types(["refapp"])`, not `com.refapp.layout`
+    /// from a binary with no Info.plist).
     pub types: Vec<String>,
     /// Whether the panel offers to make a new folder.
     pub create_folders: bool,
@@ -431,7 +451,8 @@ impl SavePanel {
         self
     }
 
-    /// Save only as `types`: type identifiers or filename extensions.
+    /// Save only as `types`: type identifiers or filename extensions, as
+    /// [`Self::types`] says (one part; a declared identifier).
     #[must_use]
     pub fn of_types(mut self, types: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.types = types.into_iter().map(Into::into).collect();

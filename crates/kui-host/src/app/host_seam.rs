@@ -847,7 +847,11 @@ pub(crate) fn answer_each(jobs: Vec<HostJob>, error: HostError) {
 /// an exit hook's. Clone it freely; it is `Send` and `Sync`.
 ///
 /// A request asked here has no window: a panel shows free-standing, not as
-/// a sheet.
+/// a sheet. Such a panel does not bring the app forward: asked while the
+/// user is in another app, it may show behind that app with no Dock bounce,
+/// and its future waits until the user comes back. Send
+/// [`Activate`](kui_types::host::Activate) first to ask for the front (the
+/// OS may decline); KUI never takes focus from another app on its own.
 #[derive(Clone, Debug)]
 pub struct HostHandle {
     seam: Arc<HostSeam>,
@@ -1070,13 +1074,15 @@ mod fake {
             /// The executor it would run on.
             on: Executor,
         },
-        /// A request its own check refused ([`HostRequest::check`]: a URL
-        /// that may not open, a reveal with no file), answered `error` at
-        /// once, as the system host does.
+        /// A request refused at once, answered `error`, as the system host
+        /// does: by its own check ([`HostRequest::check`]: a URL that may
+        /// not open, a reveal with no file); a panel for a type the
+        /// scripted panels refuse (`Invalid`, [`ScriptedPanels::refuse_type`]);
+        /// a second panel for a window a held panel shows on (`Busy`).
         Refused {
             /// Its ticket.
             ticket: Ticket,
-            /// The check's error.
+            /// The check's error, the refused type's, or `Busy`.
             error: HostError,
         },
         /// A cancel of `ticket`: `held` when it found that job held, and
@@ -1102,7 +1108,14 @@ mod fake {
     /// `wakes`: its panel may show), as there, and reaches it at once. A
     /// request its own check refuses
     /// ([`HostRequest::check`]) is answered that error at once, as the
-    /// system host answers it.
+    /// system host answers it; so is a panel for a type the scripted panels
+    /// refuse ([`ScriptedPanels::refuse_type`]: `Invalid`). A held panel
+    /// is the sheet showing on its window: a second panel asked for the
+    /// same window while it is held answers `Busy` at once, as the system
+    /// host's one sheet per window does (after the check and before the
+    /// types, as there), in either mode; a free-standing panel (no window)
+    /// is not limited, and a panel the test took out ([`Self::take`]) no
+    /// longer counts.
     ///
     /// **Run in order** ([`Self::running`]): it runs each request as it
     /// arrives instead, as an executor runs a batch, keeps it
@@ -1223,7 +1236,10 @@ mod fake {
                             held: at.is_some(),
                         });
                         cancelled.push(job);
-                    } else if let Err(error) = job.request.check() {
+                    } else if let Err(error) = job.request.check().and_then(|()| {
+                        Self::sheet_free(&inner.held, &job)?;
+                        self.panels.refuses(&job.request)
+                    }) {
                         inner.seen.push(Seen::Refused {
                             ticket: job.ticket,
                             error,
@@ -1260,6 +1276,30 @@ mod fake {
             for (sink, reply) in answered {
                 sink.reply(reply);
             }
+        }
+
+        /// `Busy` for a panel asked for a window that a held panel already
+        /// shows on: the system host's one sheet per window
+        /// (`Sheets::show`). The running mode holds no panel (it answers
+        /// each as it arrives), so only one held before it began counts.
+        fn sheet_free(held: &[HostJob], job: &HostJob) -> Result<(), HostError> {
+            let Some(window) = job.window else {
+                return Ok(());
+            };
+            let panel = |job: &HostJob| {
+                matches!(
+                    job.request,
+                    HostRequest::OpenPanel(_) | HostRequest::SavePanel(_)
+                )
+            };
+            if panel(job)
+                && held
+                    .iter()
+                    .any(|held| held.window == Some(window) && panel(held))
+            {
+                return Err(HostError::Busy);
+            }
+            Ok(())
         }
 
         /// The tickets of the requests held, in arrival order.
@@ -1357,7 +1397,7 @@ mod fake {
     mod tests {
         use std::sync::{Arc, Mutex as StdMutex};
 
-        use kui_types::host::{OpenUrl, ReplySink};
+        use kui_types::host::{OpenPanel, OpenUrl, ReplySink, SavePanel};
 
         use super::*;
 
@@ -1534,6 +1574,134 @@ mod fake {
                 [Err(HostError::Lost)],
                 "a taken job dropped by the test answers Lost"
             );
+        }
+
+        fn panel(log: &Log, request: impl Into<HostRequest>, window: Option<u64>) -> HostJob {
+            let mut job = HostJob::new(request.into(), Some(Box::new(Record(Arc::clone(log)))));
+            job.window = window;
+            job
+        }
+
+        /// A held panel is the sheet up on its window: a second panel for
+        /// that window answers `Busy` at once, as the system host's one
+        /// sheet per window does, and is not held; another window's panel,
+        /// a free-standing one and a URL are not limited. Once the first is
+        /// answered (or taken out), the window takes a panel again. The
+        /// running mode holds none, so it never answers `Busy` itself.
+        #[test]
+        fn a_held_panel_makes_its_window_busy() {
+            let log = Log::default();
+            let host = FakeHost::new();
+            let first = panel(&log, OpenPanel::files(), Some(1));
+            let second = panel(&log, SavePanel::new(), Some(1));
+            let other_window = panel(&log, OpenPanel::files(), Some(2));
+            let free = panel(&log, SavePanel::new(), None);
+            let url = panel(&log, OpenUrl::web("https://a.example"), Some(1));
+            let tickets = [
+                first.ticket,
+                second.ticket,
+                other_window.ticket,
+                free.ticket,
+                url.ticket,
+            ];
+            host.receive([first, second, other_window, free, url]);
+            assert_eq!(
+                host.tickets(),
+                [tickets[0], tickets[2], tickets[3], tickets[4]],
+                "the second panel on window 1 is not held"
+            );
+            assert_eq!(
+                host.seen()[1],
+                Seen::Refused {
+                    ticket: tickets[1],
+                    error: HostError::Busy
+                }
+            );
+            assert_eq!(*log.lock().unwrap(), [Err(HostError::Busy)]);
+            let again = panel(&log, OpenPanel::folders(), Some(2));
+            host.receive([again]);
+            assert_eq!(
+                log.lock().unwrap().last(),
+                Some(&Err(HostError::Busy)),
+                "window 2 holds one too"
+            );
+            assert!(host.answer(tickets[0], HostReply::Paths(Vec::new())));
+            let after = panel(&log, SavePanel::new(), Some(1));
+            let after_ticket = after.ticket;
+            host.receive([after]);
+            assert!(
+                host.tickets().contains(&after_ticket),
+                "window 1 is free again"
+            );
+            let taken = host.take();
+            let next = panel(&log, OpenPanel::files(), Some(2));
+            let next_ticket = next.ticket;
+            host.receive([next]);
+            assert_eq!(
+                host.tickets(),
+                [next_ticket],
+                "a taken panel no longer counts"
+            );
+            drop(taken);
+            assert!(host.drop_job(next_ticket));
+            log.lock().unwrap().clear();
+            host.run_in_order(true);
+            host.panels().pick(["/tmp/a"]);
+            host.receive([
+                panel(&log, OpenPanel::files(), Some(1)),
+                panel(&log, OpenPanel::files(), Some(1)),
+            ]);
+            assert_eq!(
+                *log.lock().unwrap(),
+                [
+                    Ok(HostReply::Paths(vec![std::path::PathBuf::from("/tmp/a")])),
+                    Ok(HostReply::Paths(Vec::new())),
+                ],
+                "running: each answered as it arrives, none Busy"
+            );
+        }
+
+        /// A panel for a type the scripted panels refuse answers `Invalid`
+        /// at once, in either mode, as the system host answers a type it
+        /// cannot make; it is not held and uses no scripted pick. Busy is
+        /// read first, as on the system host.
+        #[test]
+        fn a_refused_type_answers_invalid_in_either_mode() {
+            let log = Log::default();
+            let host = FakeHost::new();
+            host.panels().refuse_type("tar.gz");
+            host.panels().pick(["/tmp/a"]);
+            let refused = panel(
+                &log,
+                OpenPanel::files().of_types(["csv", ".tar.gz"]),
+                Some(1),
+            );
+            let refused_ticket = refused.ticket;
+            host.receive([refused]);
+            assert!(host.tickets().is_empty(), "not held");
+            assert_eq!(
+                host.seen(),
+                [Seen::Refused {
+                    ticket: refused_ticket,
+                    error: HostError::Invalid("a type names no file type")
+                }]
+            );
+            let up = panel(&log, OpenPanel::files(), Some(1));
+            host.receive([
+                up,
+                panel(&log, SavePanel::new().of_types(["tar.gz"]), Some(1)),
+            ]);
+            host.run_in_order(true);
+            host.receive([panel(&log, SavePanel::new().of_types(["tar.gz"]), None)]);
+            assert_eq!(
+                *log.lock().unwrap(),
+                [
+                    Err(HostError::Invalid("a type names no file type")),
+                    Err(HostError::Busy),
+                    Err(HostError::Invalid("a type names no file type")),
+                ]
+            );
+            assert_eq!(host.panels().left(), 1, "no pick used");
         }
     }
 }

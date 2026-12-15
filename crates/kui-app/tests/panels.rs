@@ -9,7 +9,12 @@
 //!   the next pick, or a Cancel.
 //! - A panel's cancel reaches the host at once (it can close the panel
 //!   showing), where an open URL's waits, inert, for the next request.
-//! - `try_start` refuses while a panel is up (one sheet per window).
+//! - `try_start` refuses while a panel is up (one sheet per window); a
+//!   second call's panel on the same window reaches the host and fails
+//!   `Busy`, as on the system host.
+//! - A type the test makes the scripted panels refuse fails `Invalid`, as
+//!   the system host answers a compound extension or an undeclared
+//!   identifier.
 //! - Idle: no frame and no main wake while a panel shows, none after its
 //!   answer, and steady frames after the answer allocate nothing.
 //!
@@ -29,7 +34,7 @@ use kui_core::host::{
 use kui_core::node::{MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
 use kui_core::phase::lane::Paint;
 use kui_core::phase::{Body, PaintCx, Rd, StateId, Untracked};
-use kui_core::remote::{Remote, ReqId};
+use kui_core::remote::{Failure, Remote, ReqId};
 use kui_core::slots::At;
 use kui_counters::alloc::Counting;
 use kui_host::app::host_seam::Seen;
@@ -330,6 +335,68 @@ fn try_start_refuses_while_a_panel_is_up() {
     assert!(w.h.host().answer(ticket, HostReply::Paths(Vec::new())));
     w.h.step();
     assert_eq!(w.open(OpenPanel::folders()), Ok(ReqId::new(2)));
+}
+
+/// An import sheet up and an export from another call on the same window:
+/// the call's own `try_start` cannot see the other call, so the request
+/// reaches the host, which answers it `Busy` (one sheet per window), as the
+/// system host does; the import is untouched and answers as before.
+#[test]
+fn a_second_call_s_panel_on_one_window_fails_busy() {
+    let mut w = Window::new();
+    w.open(OpenPanel::files()).unwrap();
+    w.h.step();
+    let import = w.held();
+    assert_eq!(w.save(SavePanel::new()), Ok(ReqId::new(1)));
+    w.h.step();
+    w.h.step();
+    assert_eq!(
+        w.saved(),
+        Remote::Failed {
+            req: ReqId::new(1),
+            error: Failure::App(HostError::Busy),
+            last: None,
+        }
+    );
+    assert_eq!(w.held(), import, "the import is still the one held");
+    assert!(
+        w.h.host()
+            .answer(import, HostReply::Paths(paths(&["/tmp/a.csv"])))
+    );
+    w.h.step();
+    assert_eq!(
+        w.picked(),
+        Remote::Ready {
+            req: ReqId::new(1),
+            value: paths(&["/tmp/a.csv"])
+        }
+    );
+    assert_eq!(w.save(SavePanel::new()), Ok(ReqId::new(2)), "free again");
+    w.h.step();
+    assert_eq!(w.h.host().tickets().len(), 1, "the export is held");
+}
+
+/// A panel for a type the system host cannot make (a compound extension,
+/// an undeclared identifier) fails `Invalid` once the test tells the
+/// scripted panels so, and is never held: the headless side of a bare
+/// binary's `of_types(["com.refapp.layout"])`.
+#[test]
+fn a_refused_type_fails_invalid() {
+    let mut w = Window::new();
+    w.h.host().panels().refuse_type("com.refapp.layout");
+    w.save(SavePanel::new().of_types(["com.refapp.layout"]))
+        .unwrap();
+    w.h.step();
+    w.h.step();
+    assert_eq!(
+        w.saved(),
+        Remote::Failed {
+            req: ReqId::new(1),
+            error: Failure::App(HostError::Invalid("a type names no file type")),
+            last: None,
+        }
+    );
+    assert!(w.h.host().tickets().is_empty(), "never held");
 }
 
 /// A panel's cancel reaches the host at once: the panel showing can be
