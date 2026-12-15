@@ -8,6 +8,7 @@
 //! sees it counted, so a zero is a reading, not a counter that never moves.
 //! The mount churn floor has its own control, a body whose box allocates.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use kui_core::ab::{
@@ -16,6 +17,7 @@ use kui_core::ab::{
 };
 use kui_core::cells::{Changes, Latest, Local, Rows, Shared, writer_waits};
 use kui_core::inbox::{Budget, Inbox, Never, Tail, TryPushError};
+use kui_core::input::{Event, Handled, Input, Pending, Point, Stamp};
 use kui_core::latest_map::LatestMap;
 use kui_core::layout::{
     Align2, AlignSelf, BoxProps, Constraints, Cross, EdgeInsets, Flex, Main, ParentData, SelfAlign,
@@ -26,8 +28,8 @@ use kui_core::node::{
 };
 use kui_core::overlay::{Anchor, Place, PopupSpec, Side};
 use kui_core::phase::{
-    BUILD, Body, BuildCx, Config, InitCx, MEASURE, MeasureCx, Memo, PAINT, PROPS, PaintCx, Phases,
-    Rd, StateId, TextConfig, lane,
+    BUILD, Body, BuildCx, Config, EventCx, InitCx, MEASURE, MeasureCx, Memo, PAINT, PROPS, PaintCx,
+    Phases, Rd, StateId, TextConfig, lane,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
@@ -645,6 +647,86 @@ fn a_types_first_unmount_allocates_nothing() {
         }),
         0
     );
+}
+
+/// The `Leave`s [`Spot`]s heard (F-819's allocation test).
+static SPOT_LEAVES: AtomicU32 = AtomicU32::new(0);
+
+/// A 100 x 100 leaf the pointer can hover; it counts its `Leave`s. Sized,
+/// so its body is boxed: a kept body that did not go back to the pool would
+/// allocate at the next mount.
+struct Spot {
+    _sized: u64,
+}
+
+impl Body for Spot {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(100.0, 100.0)
+    }
+
+    fn event(&mut self, _cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if matches!(event, Event::Leave) {
+            SPOT_LEAVES.fetch_add(1, Ordering::Relaxed);
+        }
+        Handled::No
+    }
+}
+
+/// One round: mount a [`Spot`], move the pointer onto it, off and back,
+/// then unmount it under the pointer; the host's re-test runs after each
+/// frame.
+fn hover_round(phases: &mut Phases, delta: &mut FrameDelta, pending: &mut Pending, now: Instant) {
+    let root = phases.root();
+    let spec = MountSpec {
+        flags: NodeFlags::POINTER,
+        ..MountSpec::new(NodeKind::new(1))
+    };
+    let spot = phases
+        .lease()
+        .mount(Some(root), At::End, spec, Spot { _sized: 7 })
+        .expect("a spot");
+    phases.frame(false, delta);
+    delta.reset();
+    phases.rehover(now);
+    for (x, y) in [(50.0, 50.0), (500.0, 500.0), (50.0, 50.0)] {
+        pending.push(Input::Move {
+            at: Point::new(x, y),
+            stamp: Stamp::at(now),
+        });
+        phases.dispatch(pending, now);
+    }
+    assert_eq!(phases.hovered().last(), Some(spot), "over the spot");
+    phases.lease().unmount(spot).expect("mounted");
+    phases.frame(false, delta);
+    delta.reset();
+    phases.rehover(now);
+}
+
+/// F-819: hover changes and a hovered node's unmount allocate nothing once
+/// warm: the flag's writes, the kept body and its `Leave`, and the list on
+/// the window's cold side, whose room is made at its first use.
+#[test]
+fn hover_changes_and_hovered_unmounts_allocate_nothing_once_warm() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(800, 600, 1.0);
+    let mut delta = FrameDelta::new();
+    let mut pending = Pending::new();
+    let now = Instant::now();
+    for _ in 0..4 {
+        hover_round(&mut phases, &mut delta, &mut pending, now);
+    }
+    let before = SPOT_LEAVES.load(Ordering::Relaxed);
+    let measured = allocations(|| {
+        for _ in 0..100 {
+            hover_round(&mut phases, &mut delta, &mut pending, now);
+        }
+    });
+    assert_eq!(
+        SPOT_LEAVES.load(Ordering::Relaxed) - before,
+        200,
+        "two a round: the move off and the unmount"
+    );
+    assert_eq!(measured, 0, "100 warm hover rounds allocated {measured}");
 }
 
 /// A mount the table refuses gives its body's box back: refused again and

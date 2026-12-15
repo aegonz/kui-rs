@@ -1830,7 +1830,10 @@ impl Phases {
     /// waiting costs nothing. See `dispatch`'s module doc.
     pub fn dispatch(&mut self, pending: &mut Pending, now: Instant) {
         if self.input.asked.waits() {
-            // A lease's ask from outside any handler: the next input sees it.
+            // A lease's ask from outside any handler: the next input sees
+            // it, after a hovered node unmounted there hears its `Leave`
+            // (F-819).
+            self.leave_gone_owed(Stamp::at(now), now);
             self.take_asked(Stamp::at(now), now);
         }
         // Pop-ups dismissed inside a frame hear it before the input.
@@ -1885,10 +1888,9 @@ impl Phases {
                 self.input.gesture.is_some() || self.input.flags & INPUT_HAS_DEADLINES != 0;
         }
         // A handler's reveal (F-925), before the dismissals its own
-        // handlers may owe.
+        // handlers may owe. Every handler run here hears its own check
+        // (F-819): a deadline's, a focus move's, a reveal walk's.
         self.take_reveal_ask(now);
-        // An anchor a deadline's or a reveal's handler unmounted: its
-        // pop-up hears it now.
         self.dismiss_owed(now);
         debug_assert!(
             !self.input.asked.waits() && self.settled(),
@@ -2383,6 +2385,9 @@ impl Phases {
         let serial = self.visits.dispatches() as u32;
         self.marks.commands.begin_input(serial);
         self.deliver_input(input, arena, stamp, now);
+        // A hovered node this input's handlers unmounted hears its `Leave`
+        // now, before the focus they asked moves (F-819).
+        self.leave_gone_owed(stamp, now);
         if self.input.armed {
             self.take_asked(stamp, now);
         }
@@ -2456,6 +2461,9 @@ impl Phases {
                     self.deliver_held(node, &Event::Deadline { at }, None, stamp, now);
                 }
             }
+            // A hovered node the deadline's handler unmounted hears its
+            // `Leave` before the input that follows (F-819).
+            self.leave_gone_owed(stamp, now);
             if self.input.asked.waits() {
                 self.take_asked(stamp, now);
             }
@@ -3234,7 +3242,12 @@ impl Phases {
     /// `from`'s handler hands the capture on to `to`
     /// ([`EventCx::pass_capture`]): kept until the event settles.
     pub(super) fn pass_capture_from(&mut self, from: NodeId, to: NodeId) -> bool {
-        if self.input.captor != Some(from) || !self.tree.table.contains(to) {
+        // A captor that unmounted (its `Leave` runs at a check that may
+        // come before its capture ends, F-819) hands nothing on.
+        if self.input.captor != Some(from)
+            || !self.tree.table.contains(from)
+            || !self.tree.table.contains(to)
+        {
             return false;
         }
         self.input.keys.passed = Some(to);
@@ -3339,6 +3352,9 @@ impl Phases {
         self.input.press = None;
         self.input.pressed_by = None;
         self.end_capture(stamp, now);
+        // A hovered node a `Cancel` handler unmounted hears its `Leave`
+        // now (F-819).
+        self.leave_gone_owed(stamp, now);
         [to, long, drag]
     }
 
@@ -3415,6 +3431,7 @@ impl Phases {
     /// unmounted holds the pointer no longer; a focus that unmounted falls
     /// to the deepest live `FOCUSABLE` node on its last path, or to none.
     pub(super) fn check_live(&mut self, stamp: Stamp, now: Instant) {
+        self.leave_gone_owed(stamp, now);
         let table = &self.tree.table;
         if self.input.press.is_some_and(|node| !table.contains(node)) {
             self.cancel(stamp, now);
@@ -3434,6 +3451,102 @@ impl Phases {
         }
         if self.tree.table.input_sync_pending() {
             self.sync_input_table_flags(stamp, now);
+        }
+    }
+
+    /// [`Self::leave_gone`] when a hovered node unmounted since the last
+    /// one: two loads and a test otherwise.
+    #[inline]
+    pub(super) fn leave_gone_owed(&mut self, stamp: Stamp, now: Instant) {
+        if self
+            .tree
+            .overlay
+            .as_deref()
+            .is_some_and(|overlay| !overlay.left_hovered.0.is_empty())
+        {
+            self.leave_gone(stamp, now);
+        }
+    }
+
+    /// Each hovered node that unmounted since the last check hears
+    /// [`Event::Leave`] from its kept body, deepest first (F-819), and the
+    /// body goes back to the pool. Its node is gone: it has no size, its
+    /// origin is the chain's last for it, and what it asks (a capture, the
+    /// focus, a cursor, a reveal) is dropped, while what a live handler
+    /// asked before the check stays; a lease call that names it is
+    /// refused, and the states it made at its init are already freed, so a
+    /// write to one does nothing.
+    ///
+    /// The `Leave` comes at the next check, not at the unmount. A check
+    /// follows each delivery that can unmount: an input's whole delivery
+    /// (before the focus it asked moves), each deadline, each focus move,
+    /// a cancel, a wheel sequence's cancel, the dismissals and the nodes'
+    /// calls (each as a group, before the focus moves), each reveal walk, each `Leave` of a hover
+    /// change, and its `Enter`s (as a group); and one starts each input,
+    /// each hover change, and the move of a focus asked outside any
+    /// handler. A node unmounted outside any handler
+    /// (by the app, or by the core at a pop-up's exit's end) hears it at
+    /// the first check after: at the latest before the next input, or at
+    /// the host's re-test after the next frame. A write made between the
+    /// unmount and the `Leave` still sees what the node left.
+    ///
+    /// A `Leave` whose handler unmounts another hovered node adds it to the
+    /// list, and it hears in this call; the list only takes nodes that
+    /// were on the chain, which no check grows, so the call ends.
+    #[cold]
+    #[inline(never)]
+    fn leave_gone(&mut self, stamp: Stamp, now: Instant) {
+        // What the gone nodes ask through their lease (the focus) or their
+        // context (a reveal) is dropped; what a live handler asked before
+        // this check stays.
+        let asked = self.input.asked;
+        let reveal = self
+            .tree
+            .overlay
+            .as_deref_mut()
+            .and_then(|overlay| overlay.reveal.ask.take());
+        let mut i = 0;
+        while let Some((node, body)) = self
+            .tree
+            .overlay
+            .as_deref_mut()
+            .and_then(|overlay| overlay.left_hovered.0.get_mut(i))
+        {
+            let node = *node;
+            let body = body.take();
+            i += 1;
+            // No body runs at a check: one missing went with a panic.
+            let Some(mut body) = body else {
+                continue;
+            };
+            let origin = self
+                .input
+                .hover
+                .iter()
+                .find(|hop| hop.node == node)
+                .map_or(Point::ZERO, |hop| hop.origin);
+            let mut cx = EventCx {
+                lease: self.lease(),
+                props: None,
+                node,
+                origin,
+                size: Size::ZERO,
+                stamp,
+                now,
+                down: false,
+                ask: Ask::Nothing,
+                moving_focus: false,
+                focus: false,
+                pass: Pass::Route,
+                key_code: None,
+            };
+            let _ = body.event(&mut cx, &Event::Leave);
+            self.tree.unseat(body);
+        }
+        self.input.asked = asked;
+        if let Some(overlay) = self.tree.overlay.as_deref_mut() {
+            overlay.left_hovered.0.clear();
+            overlay.reveal.ask = reveal;
         }
     }
 
@@ -3839,6 +3952,9 @@ impl Phases {
             };
             self.deliver(hop, &event, stamp, now, false);
         }
+        // A hovered node a `Cancelled` handler unmounted hears its `Leave`
+        // now, in a re-test or a pop-up's exit too (F-819).
+        self.leave_gone_owed(stamp, now);
     }
 
     /// A press's first down on `target`: its click count, and its long
@@ -4099,6 +4215,9 @@ impl Phases {
         // Again after the handlers, which may have unmounted `to`.
         self.sync_focus_takes_text();
         self.follow_owner();
+        // A hovered node a focus or reveal handler unmounted hears its
+        // `Leave` now (F-819).
+        self.leave_gone_owed(stamp, now);
     }
 
     /// Reveal the focus in the scrolls around it: at once on its layout, or
@@ -4235,6 +4354,9 @@ impl Phases {
         let asked = self.input.asked;
         self.reveal_walk(false, at, size, Stamp::at(now), now);
         self.input.asked = asked;
+        // A hovered node a reveal's handler unmounted hears its `Leave` now
+        // (F-819).
+        self.leave_gone_owed(Stamp::at(now), now);
     }
 
     /// A key's focus that waited for its first layout: revealed now that it
@@ -4258,6 +4380,10 @@ impl Phases {
         let asked = self.input.asked;
         self.reveal_focus(stamp, now);
         self.input.asked = asked;
+        // A hovered node a `Reveal` handler unmounted hears its `Leave`
+        // now, also in a re-test whose captor keeps the chain from its own
+        // check (F-819).
+        self.leave_gone_owed(stamp, now);
     }
 
     /// Rebuild the focus path from `node` and mark its origins fresh.
@@ -4293,6 +4419,9 @@ impl Phases {
     /// Re-test the hover chain at `at`: `Leave` to the nodes that left it,
     /// deepest first, then `Enter` to those that joined, shallowest first.
     fn hover(&mut self, at: Point, stamp: Stamp, now: Instant) {
+        // The gone nodes leave first: a node that joins hears its `Enter`
+        // after every node that left (F-819).
+        self.leave_gone_owed(stamp, now);
         self.test(at);
         let common = self
             .input
@@ -4301,17 +4430,27 @@ impl Phases {
             .zip(&self.input.next)
             .take_while(|(old, new)| old.node == new.node)
             .count();
-        // An enter and a leave change no text: no owner check.
+        // An enter and a leave change no text: no owner check. A hovered
+        // node a `Leave` handler unmounts hears its own next, from the
+        // chain that still holds its origin: deepest first, before any
+        // `Enter` (F-819).
         for i in (common..self.input.hover.len()).rev() {
             let hop = self.input.hover[i];
-            self.deliver_plain(hop, &Event::Leave, stamp, now, false);
+            self.deliver_hover(hop, &Event::Leave, stamp, now, false);
+            self.leave_gone_owed(stamp, now);
         }
+        let entered = common < self.input.next.len();
         for i in common..self.input.next.len() {
             let hop = self.input.next[i];
-            self.deliver_plain(hop, &Event::Enter, stamp, now, false);
+            self.deliver_hover(hop, &Event::Enter, stamp, now, true);
         }
         std::mem::swap(&mut self.input.hover, &mut self.input.next);
         self.input.asks = self.input.next_asks;
+        // A joining node an `Enter` handler unmounted hears its `Leave`
+        // before the input goes on.
+        if entered {
+            self.leave_gone_owed(stamp, now);
+        }
     }
 
     /// Ask for the cursor at the pointer, while it is in the window: the
@@ -4359,10 +4498,13 @@ impl Phases {
 
     /// `Leave` to the whole chain, deepest first, and empty it.
     fn leave_all(&mut self, stamp: Stamp, now: Instant) {
-        // A leave changes no text: no owner check.
+        self.leave_gone_owed(stamp, now);
+        // A leave changes no text: no owner check. A hovered node a `Leave`
+        // handler unmounts hears its own next, deepest first (F-819).
         for i in (0..self.input.hover.len()).rev() {
             let hop = self.input.hover[i];
-            self.deliver_plain(hop, &Event::Leave, stamp, now, false);
+            self.deliver_hover(hop, &Event::Leave, stamp, now, false);
+            self.leave_gone_owed(stamp, now);
         }
         self.input.hover.clear();
     }
@@ -4948,12 +5090,42 @@ impl Phases {
         if !self.tree.table.contains(hop.node) {
             return (Handled::No, Ask::Nothing);
         }
+        let event = event.relative_to(hop.origin);
+        self.deliver_mounted(hop, &event, stamp, now, down)
+    }
+
+    /// A hover chain's `Enter` (`on`) or `Leave` to `hop`: its `HOVERED`
+    /// flag set or cleared first (so a handler that unmounts the node is
+    /// heard right), then [`Self::deliver_mounted`], one lookup for both. The
+    /// two carry no position: nothing is moved to the origin.
+    fn deliver_hover(&mut self, hop: Hop, event: &Event<'_>, stamp: Stamp, now: Instant, on: bool) {
+        debug_assert!(matches!(event, Event::Enter | Event::Leave));
+        if !self.tree.table.contains(hop.node) {
+            return;
+        }
+        self.tree
+            .table
+            .set_core_flags_at(hop.node.index(), NodeFlags::HOVERED, on);
+        let _ = self.deliver_mounted(hop, event, stamp, now, false);
+    }
+
+    /// [`Self::deliver_plain`] past its lookup and the move to the origin:
+    /// `hop`'s node is mounted, and `event` is in its coordinates.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn deliver_mounted(
+        &mut self,
+        hop: Hop,
+        event: &Event<'_>,
+        stamp: Stamp,
+        now: Instant,
+        down: bool,
+    ) -> (Handled, Ask) {
         let index = hop.node.index() as usize;
         let Some(mut body) = self.tree.bodies[index].take() else {
             return (Handled::No, Ask::Nothing);
         };
         let size = rect_size(&self.tree.rects[index]);
-        let event = event.relative_to(hop.origin);
         let mut cx = EventCx {
             lease: self.lease(),
             props: None,
@@ -4969,7 +5141,7 @@ impl Phases {
             pass: Pass::Route,
             key_code: None,
         };
-        let handled = body.event(&mut cx, &event);
+        let handled = body.event(&mut cx, event);
         let ask = cx.ask;
         if cx.focus && has(&self.tree.table, hop.node, NodeFlags::FOCUSABLE) {
             self.input.asked = Asked::To(hop.node, event.cause());

@@ -1076,9 +1076,10 @@ where
 /// pointer hits.
 pub struct RowsBody<S, R, P = (), A = (), RA = ()> {
     /// The table this mount last placed. The first Place, and the first
-    /// after a source swap, drop the pointer slot and the hover that table
-    /// kept from when this mount did not show it (an unmounted or
-    /// swapped-away table gets no `Leave`).
+    /// after a source swap, drop the pointer slot and the hover the new
+    /// table kept from when this mount did not show it; after a swap the
+    /// old table's are dropped too (a swapped-away table gets no `Leave`;
+    /// an unmounted one does, F-819).
     placed_for: Option<kui_core::phase::Lens<S, TableState>>,
     /// Each slot's node, by slot index, as the last Build mounted them.
     slot_nodes: Vec<Option<NodeId>>,
@@ -1271,12 +1272,20 @@ where
         let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
         let lens = rows.source.table;
         if self.placed_for != Some(lens) {
-            // A fresh mount or a source swap: the pointer slot and hover in
-            // the state are from when this mount did not show the table,
-            // and got no `Leave` when it went away. A `set_rows` made while
-            // the table was not shown still anchored on them (kui-core has
-            // no unmount event to clear them sooner).
-            self.placed_for = Some(lens);
+            // A source swap: the old source's pointer slot and hover were
+            // over this node, which shows it no more and heard no `Leave`
+            // (its props changed; it stayed). A `set_rows` made while that
+            // source is not shown must not anchor on them. A table that
+            // unmounted hovered hears its `Leave` (F-819), but at the next
+            // check, so a write made before it still anchored; a fresh
+            // mount drops the new source's pointer and hover for that.
+            // Either way they are from before this node showed it. A table
+            // state shows in one mount at a time: its pointer is one slot.
+            if let Some(old) = self.placed_for.replace(lens) {
+                cx.update(old.state(), move |s, marks| {
+                    old.get_mut(s).forget_pointer(marks);
+                });
+            }
             cx.update(lens.state(), move |s, marks| {
                 lens.get_mut(s).forget_pointer(marks);
             });

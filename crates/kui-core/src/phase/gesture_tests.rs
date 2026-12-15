@@ -298,7 +298,8 @@ fn the_long_press_fires_in_order_among_the_input() {
     );
     w.take();
     w.phases.lease().unmount(item).unwrap();
-    assert!(send_at(&mut w, ms(base, 3600), &[]).is_empty());
+    // The hovered item hears its `Leave` (F-819), and no long press.
+    assert_eq!(send_at(&mut w, ms(base, 3600), &[]), ["item leave"]);
     assert_eq!(w.phases.next_deadline(), None, "the unmount disarms it");
 }
 
@@ -517,12 +518,18 @@ fn a_captor_the_old_captors_cancel_unmounts_holds_nothing() {
             ]
         };
         // The capture ends, so the chain follows the pointer to the node
-        // behind: the drag's move goes there as a hover, and the up is
-        // swallowed.
+        // behind: the unmounted key and board hear their `Leave` first,
+        // deepest first (F-819), the drag's move goes to the node behind as
+        // a hover, and the up is swallowed.
         let after: &[&str] = if long {
-            &["back enter"]
+            &["key leave", "board leave", "back enter"]
         } else {
-            &["back enter", "back move 180 150"]
+            &[
+                "key leave",
+                "board leave",
+                "back enter",
+                "back move 180 150",
+            ]
         };
         assert_eq!(log, [&taken[..], after].concat(), "long: {long}");
         assert_eq!(w.phases.captor(), None);
@@ -565,7 +572,10 @@ fn the_old_captors_unmount_leaves_the_new_captors_press() {
             "key drag 50 50 to 80 50",
             "board drag 150 150 to 180 150",
             "key cancel",
-            "board move 180 150"
+            "board move 180 150",
+            // The key was hovered: it hears its `Leave` after the input
+            // whose handler unmounted it (F-819).
+            "key leave"
         ]
     );
     let rest = [
@@ -680,7 +690,8 @@ fn a_phased_scroll_keeps_to_the_node_that_took_its_first_move() {
 
 /// The OS taking the pointer sends the latched node a `Cancelled` wheel
 /// and drops the rest of its sequence; so does the unmount of the node
-/// that keeps it, with no event. The next sequence begins afresh.
+/// that keeps it, with no event but the `Leave` it hears as a hovered node
+/// that unmounted (F-819). The next sequence begins afresh.
 #[test]
 fn a_cancel_or_an_unmount_ends_the_latch() {
     let mut w = Win::new();
@@ -703,7 +714,7 @@ fn a_cancel_or_an_unmount_ends_the_latch() {
         ["inner wheel 1 at 50 50 Began"]
     );
     w.phases.lease().unmount(inner).unwrap();
-    assert!(w.send(&[scroll(1.0, WheelPhase::Changed)]).is_empty());
+    assert_eq!(w.send(&[scroll(1.0, WheelPhase::Changed)]), ["inner leave"]);
     assert!(w.send(&[scroll(1.0, WheelPhase::Cancelled)]).is_empty());
     assert_eq!(
         w.send(&[scroll(0.0, WheelPhase::Began)]),
@@ -1717,9 +1728,11 @@ fn a_sequence_begun_under_a_capture_keeps_to_the_captor_alone() {
         up(180.0, 150.0),
     ]);
     w.phases.lease().unmount(knob).unwrap();
-    assert!(
-        send_each(&mut w, &[changed, changed]).is_empty(),
-        "the captor unmounted"
+    assert_eq!(
+        send_each(&mut w, &[changed, changed]),
+        ["knob leave"],
+        "the captor unmounted: it hears only its Leave, as a hovered node \
+         that unmounted (F-819)"
     );
 }
 
@@ -1741,7 +1754,11 @@ fn a_begun_leaf_that_unmounts_lets_the_sequence_begin_again() {
         ]
     );
     w.phases.lease().unmount(row).unwrap();
-    assert_eq!(w.send(&[first]), ["page wheel 1 at 150 150 Changed"]);
+    // The row was hovered: it hears its `Leave` first (F-819).
+    assert_eq!(
+        w.send(&[first]),
+        ["row leave", "page wheel 1 at 150 150 Changed"]
+    );
     assert_eq!(w.send(&rest), rest_to("page", 0.0, 1.0, 150.0, 150.0));
 
     let (mut w, _, row) = page_over((DOWN_VIEW, DOWN), "row", TAKES, None);
@@ -1759,9 +1776,10 @@ fn a_begun_leaf_that_unmounts_lets_the_sequence_begin_again() {
     let (mut w, _, row) = page_over((DOWN_VIEW, DOWN), "row", TAKES, None);
     w.send(&[began]);
     w.phases.lease().unmount(row).unwrap();
-    assert!(
-        w.send(&[swipe(0.0, 0.0, WheelPhase::Cancelled)]).is_empty(),
-        "an end"
+    assert_eq!(
+        w.send(&[swipe(0.0, 0.0, WheelPhase::Cancelled)]),
+        ["row leave"],
+        "an end goes nowhere; the hovered row hears its Leave (F-819)"
     );
 
     let (mut w, _, row) = page_over((DOWN_VIEW, DOWN), "row", TAKES, None);

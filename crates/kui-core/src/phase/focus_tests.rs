@@ -784,9 +784,11 @@ fn a_keys_captor_that_unmounts_itself_lets_the_focus_hear_keys() {
     w.frame();
     click(&mut w, 10.0, 10.0);
     w.send(&[down(210.0, 210.0), mv(230.0, 210.0)]);
+    // The pointer is over the grip: it hears its `Leave` after the key
+    // that unmounted it (F-819).
     assert_eq!(
         press(&mut w, esc, Modifiers::NONE),
-        [r#"grip key Named(Escape) "" @200 200"#]
+        [r#"grip key Named(Escape) "" @200 200"#, "grip leave"]
     );
     w.send(&[mv(240.0, 210.0)]);
     assert_eq!(w.phases.captor(), None);
@@ -949,7 +951,11 @@ fn an_unmounted_focus_falls_to_the_deepest_live_focusable_on_its_path() {
     assert!(w.take().is_empty(), "it waits for the frame");
     w.frame();
     w.phases.rehover(w.now);
-    assert_eq!(w.take(), ["card gained Program hidden @100 100"]);
+    // The hovered field hears its `Leave` first (F-819).
+    assert_eq!(
+        w.take(),
+        ["field leave", "card gained Program hidden @100 100"]
+    );
     assert_eq!(w.phases.focused(), Some(card));
     w.phases.lease().unmount(outer).unwrap();
     assert!(press(&mut w, Key::Character('x'), Modifiers::NONE).is_empty());
@@ -1196,7 +1202,8 @@ fn a_handlers_own_focus_wins_and_an_earlier_ask_outlives_a_down() {
 
 /// An ask for a node that unmounts before it lands changes nothing; an
 /// ask made while the focus is stale (its node unmounted) moves it with no
-/// `FocusLost` and no fallback.
+/// `FocusLost` and no fallback, after the hovered node that unmounted
+/// hears its `Leave` (F-819).
 #[test]
 fn a_lease_ask_for_a_gone_node_and_one_from_a_stale_focus() {
     let mut w = Win::new();
@@ -1213,7 +1220,7 @@ fn a_lease_ask_for_a_gone_node_and_one_from_a_stale_focus() {
     assert_eq!(w.phases.focused(), Some(fa));
     w.phases.lease().unmount(fa).unwrap();
     w.phases.lease().focus(Some(fc));
-    assert_eq!(w.send(&[]), ["fc gained Program hidden @0 80"]);
+    assert_eq!(w.send(&[]), ["fa leave", "fc gained Program hidden @0 80"]);
     assert_eq!(w.phases.focused(), Some(fc));
 }
 
@@ -2082,9 +2089,11 @@ fn handled_tab_whose_holder_unmounts_never_leaks_repeats_to_focus_cycle() {
     // Case A: popup_a handles Tab press and unmounts itself inside the handler.
     click(&mut w, 10.0, 70.0);
     assert_eq!(w.phases.focused(), Some(popup_a));
+    // The click left the pointer over popup_a: it hears its `Leave` after
+    // the press that unmounted it (F-819).
     assert_eq!(
         w.send(&[key_at(TAB, true, false)]),
-        [r#"popup_a key Named(Tab) "" @0 60"#]
+        [r#"popup_a key Named(Tab) "" @0 60"#, "popup_a leave"]
     );
     assert_eq!(w.phases.keys_held().0, 1, "tombstone kept until release");
     assert!(
@@ -2109,8 +2118,11 @@ fn handled_tab_whose_holder_unmounts_never_leaks_repeats_to_focus_cycle() {
     );
     w.phases.lease().unmount(popup_b).unwrap();
     w.frame();
-    assert!(
-        w.send(&[key_at(TAB, true, true)]).is_empty(),
+    // The pointer is over popup_b: its `Leave` at the repeat's check is
+    // all the repeat delivers (F-819).
+    assert_eq!(
+        w.send(&[key_at(TAB, true, true)]),
+        ["popup_b leave"],
         "repeat #1 after mid-hold unmount does not cycle focus"
     );
     assert_eq!(w.phases.focused(), None);
@@ -2721,6 +2733,136 @@ fn a_reveal_asked_in_a_re_test_is_walked_there() {
             "inner reveal 13 16 3x4",
             "outer reveal 23 36 3x4"
         ]
+    );
+}
+
+/// F-819: a hovered node that a focus handler, or a reveal's handler,
+/// unmounts in the host's re-test hears its `Leave` in that re-test, also
+/// when the re-test has nothing else to do (it ran once since the frame).
+#[test]
+fn a_hovered_node_a_re_tests_handler_unmounts_hears_leave_there() {
+    for reveal in [false, true] {
+        let mut w = Win::new();
+        let root = w.root();
+        let scrolls = how(NodeFlags::SCROLLS_Y, false);
+        let outer = w.add(root, "outer", [0.0, 0.0, 300.0, 300.0], scrolls);
+        let f = w.add(
+            outer,
+            "f",
+            [10.0, 20.0, 100.0, 100.0],
+            how(FOCUSABLE, false),
+        );
+        let row = w.add(root, "row", [400.0, 0.0, 200.0, 50.0], how(POINTER, false));
+        {
+            let mut lease = w.phases.lease();
+            if reveal {
+                lease.body_mut::<Pad>(f).unwrap().reveals_on = "gained";
+                lease.body_mut::<Pad>(outer).unwrap().unmounts_on = ("reveal", Some(row));
+            } else {
+                lease.body_mut::<Pad>(f).unwrap().unmounts_on = ("gained", Some(row));
+            }
+        }
+        w.frame();
+        w.phases.rehover(w.now);
+        w.send(&[mv(410.0, 10.0)]);
+        w.phases.lease().focus(Some(f));
+        w.phases.rehover(w.now);
+        let log = w.take();
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some("row leave"),
+            "reveal {reveal}: {log:?}"
+        );
+    }
+}
+
+/// F-819: a hovered captor that a re-test's `Reveal` handler unmounts (a
+/// key's focus got its first layout) hears its `Leave` in that re-test,
+/// though the captor keeps the chain from being tested there.
+#[test]
+fn a_hovered_captor_a_waiting_reveal_unmounts_hears_leave_in_the_re_test() {
+    let mut w = Win::new();
+    let root = w.root();
+    let scrolls = how(NodeFlags::SCROLLS_Y, false);
+    let outer = w.add(root, "outer", [0.0, 0.0, 300.0, 300.0], scrolls);
+    let captures = As {
+        captures: true,
+        ..how(POINTER, true)
+    };
+    let row = w.add(root, "row", [400.0, 0.0, 200.0, 50.0], captures);
+    w.phases.lease().body_mut::<Pad>(outer).unwrap().unmounts_on = ("reveal", Some(row));
+    w.frame();
+    w.send(&[mv(410.0, 10.0), down(410.0, 10.0)]);
+    assert_eq!(
+        w.phases.captor(),
+        Some(row),
+        "control: it holds the pointer"
+    );
+    w.add(
+        outer,
+        "button",
+        [7.0, 9.0, 40.0, 30.0],
+        how(FOCUSABLE, false),
+    );
+    press(&mut w, TAB, Modifiers::NONE);
+    w.frame();
+    w.phases.rehover(std::time::Instant::now());
+    assert_eq!(w.take(), ["outer reveal 7 9 40x30", "row leave"]);
+}
+
+/// F-819: a down whose focus move's `FocusLost` handler unmounts hovered
+/// nodes under the pointer: they hear their `Leave` before the down goes
+/// up the chain to the live node above them.
+#[test]
+fn a_hovered_node_a_downs_focus_move_unmounts_hears_leave_before_the_down() {
+    let mut w = Win::new();
+    let root = w.root();
+    let top = w.add(root, "top", [0.0, 0.0, 500.0, 500.0], HANDLES);
+    let h = w.add(top, "h", [10.0, 10.0, 200.0, 200.0], TAKES);
+    w.add(h, "c", [10.0, 10.0, 100.0, 30.0], field());
+    let f = w.add(root, "f", [600.0, 0.0, 50.0, 50.0], how(FOCUSABLE, false));
+    w.phases.lease().body_mut::<Pad>(f).unwrap().unmounts_on = ("lost", Some(h));
+    w.frame();
+    w.phases.lease().focus(Some(f));
+    w.send(&[mv(25.0, 25.0)]);
+    assert_eq!(w.phases.focused(), Some(f), "control");
+    assert_eq!(
+        w.send(&[down(25.0, 25.0)]),
+        ["f lost @600 0", "c leave", "h leave", "top down 25 25"]
+    );
+}
+
+/// F-819: a gone node that asks a reveal in its `Leave` does not take the
+/// place of the reveal a live handler asked in the same input.
+#[test]
+fn a_gone_nodes_reveal_keeps_a_live_ones() {
+    let mut w = Win::new();
+    let root = w.root();
+    let scrolls = how(NodeFlags::SCROLLS_Y, false);
+    let outer = w.add(root, "outer", [0.0, 0.0, 300.0, 300.0], scrolls);
+    let f = w.add(
+        outer,
+        "f",
+        [10.0, 20.0, 100.0, 100.0],
+        how(FOCUSABLE | KEYS, true),
+    );
+    let row = w.add(root, "row", [400.0, 0.0, 200.0, 50.0], how(POINTER, false));
+    {
+        let mut lease = w.phases.lease();
+        let pad = lease.body_mut::<Pad>(f).unwrap();
+        pad.reveals_on = "key";
+        pad.unmounts_on = ("key", Some(row));
+        lease.body_mut::<Pad>(row).unwrap().reveals_on = "leave";
+    }
+    w.frame();
+    w.phases.lease().focus(Some(f));
+    w.phases.rehover(w.now);
+    w.send(&[mv(410.0, 10.0)]);
+    let log = press(&mut w, Key::Named(NamedKey::Enter), Modifiers::NONE);
+    assert!(log.iter().any(|l| l == "row leave"), "{log:?}");
+    assert!(
+        log.iter().any(|l| l.starts_with("outer reveal")),
+        "the live reveal lands: {log:?}"
     );
 }
 
