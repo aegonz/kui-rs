@@ -126,6 +126,7 @@ pub mod popup;
 #[doc(hidden)]
 pub mod probe;
 mod readout;
+mod request;
 mod scroll;
 mod segmented;
 mod skeleton;
@@ -198,6 +199,7 @@ pub(crate) mod kinds {
         SKELETON = 37;
         NOTICE = 38;
         GLYPH_KEY = 39;
+        REQUEST_STATUS = 40;
         MENU_ROWS = 41;
         MENU_HIGHLIGHT = 42;
         TIP = 44;
@@ -296,6 +298,10 @@ pub use readout::{
     BlockerCell, BlockerSource, BlockerValue, FinishCell, FinishSource, MAX_READOUT_ROWS, Readout,
     ReadoutBody, ReadoutChipRow, ReadoutChipRowBody, ReadoutHeadBody, ReadoutHeadSpec, ReadoutRow,
     ReadoutRowBody, RowList, RowTextSpec,
+};
+pub use request::{
+    Describe, Loading, ReachSource, Request, RequestView, RequestWords, StatusAt, UpdatedSource,
+    ViewFn,
 };
 pub use scroll::{
     Placed, Scroll, ScrollAt, ScrollAxes, ScrollBarBody, ScrollExtent, ScrollFrameBody,

@@ -13,6 +13,7 @@ use crate::icon::{Glyph, Icon, IconSize};
 use crate::kinds;
 use crate::label::Label;
 use crate::look::WidgetProps;
+use crate::segmented::BoolSource;
 use crate::text::Text;
 use crate::theme::{Token, Tone};
 use crate::ui::{Lay, Ui};
@@ -331,16 +332,47 @@ impl<A> EmptyView<A> {
 
 impl<A: Click> Component for EmptyView<A> {
     fn view(&self, ui: &mut Ui<'_>) {
+        // `()`: the key keeps its own type, never blocked.
+        self.parts(ui, (), None::<fn(&mut Ui<'_>)>, None::<fn(&mut Ui<'_>)>);
+    }
+}
+
+impl<A: Click> EmptyView<A> {
+    /// Its parts, named in `ui`: what `words` names in its line's place
+    /// when given (a request's reason, drawn from its cell), the action's
+    /// key with the blocked look while `blocked` says so, and, given
+    /// `beside`, a row holding the key and what `beside` names after it (a
+    /// request's spinner beside its Retry).
+    pub(crate) fn parts<B: BoolSource>(
+        &self,
+        ui: &mut Ui<'_>,
+        blocked: B,
+        words: Option<impl FnOnce(&mut Ui<'_>)>,
+        beside: Option<impl FnOnce(&mut Ui<'_>)>,
+    ) {
         ui.align(Align2::CENTER_CENTER).show(|ui| {
             ui.column().gap(GAP).center().hug().show(|ui| {
                 ui.add(Icon::new(self.glyph).size(IconSize::S32).ink(Token::Muted));
                 let (title, style) = &self.title;
                 ui.add(Label::text(title.clone(), *style));
-                if let Some((text, style)) = &self.text {
+                if let Some(words) = words {
+                    words(ui);
+                } else if let Some((text, style)) = &self.text {
                     ui.add(Label::text(text.clone(), *style).ink(Token::Muted));
                 }
                 if let Some((label, style, on_click)) = &self.action {
-                    ui.add(Button::labeled(label.clone(), *style, *on_click));
+                    let key = Button::labeled(label.clone(), *style, *on_click).blocked(blocked);
+                    match beside {
+                        Some(beside) => {
+                            ui.row().gap(GAP).center().hug().show(|ui| {
+                                ui.add(key);
+                                beside(ui);
+                            });
+                        }
+                        None => {
+                            ui.add(key);
+                        }
+                    }
                 }
             });
         });
