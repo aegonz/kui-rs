@@ -4,19 +4,24 @@
 //!   window state that the app's ingest applies own; [`Table`] never writes a
 //!   row.
 //! - **Table-owned looks and scroll:** [`TableState`] sits inside that same
-//!   window state (slots, looks, cursor, and nested [`kui_widgets::ScrollState`]),
-//!   so ingest applies, reducers, and input handlers call the same writers.
-//! - **Fixed columns and pooled slots:** one [`SlotRowBody`] node per mounted
-//!   slot (`<= 1,024`). A live tick repaints strictly the changed live slots
+//!   window state (the rows in the app's order, slots, looks, cursor, and a
+//!   nested [`kui_widgets::list::ListState`]), so ingest applies, reducers,
+//!   and input handlers call the same writers. Every row the app passes is
+//!   reachable; the scroll position is a row and an offset, never a pixel.
+//! - **Fixed columns and a key-addressed slot pool:** one [`SlotRowBody`]
+//!   node per mounted slot (`<= 1,024`), mounted once. A key keeps its slot
+//!   while its row stays realized, so a re-sort or an insert above moves
+//!   slots and repaints only the rows that enter. A live tick repaints strictly the changed live slots
 //!   with zero Build, Measure, Place, Props, or heap allocations (a
 //!   [`Cell::Text`] string the window has not shaped before is the one
 //!   exception: it shapes, once, in the Paint that first draws it).
 //! - **Row actions:** every live row draws its action keys' labels as flat
 //!   ink; the keys' recipes are drawn on the hovered row only, never on the
 //!   selected one, so a tick of the selected row repaints no recipe.
-//! - **Mount about as many slots as can be seen:** a mounted slot repaints
-//!   on its row's ticks whether it is in view or not, until the virtual list
-//!   and virtual table mount only the rows in view.
+//! - **A pool about as tall as the viewport:** while the rows fit the pool
+//!   every one is realized; past it, the rows in view and two rows of
+//!   overscan each side are ([`TABLE_WINDOW`]). A realized slot repaints on
+//!   its row's ticks whether it is in view or not.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::must_use_candidate)]
@@ -62,10 +67,11 @@ pub(crate) mod kinds {
 }
 
 pub use kui_widgets::Tone;
+pub use kui_widgets::list::{ListPos, Window};
 pub use state::{
     By, Cell, CellFn, Col, Cursor, InkFn, Level, MAX_SLOTS, NO_KEY, Nav, NavKeys, NavOutcome,
     Picked, Pivot, PivotSide, RowAct, RowAction, RowHit, RowInk, RowKey, Shown, Slot, SlotLook,
-    Source, TableAction, TableState,
+    Source, TABLE_WINDOW, TableAction, TableState, TextsFn,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use table::{HoverBody, SelectionBody};

@@ -12,16 +12,17 @@ use kui_core::phase::{Body, BuildCx, EventCx, MeasureCx, PaintCx, PlaceCx, Rd, S
 use kui_records::KindId;
 use kui_text::StyleId;
 use kui_widgets::feel::Position;
+use kui_widgets::list::{BODY_ROWS, snap_pitch};
 use kui_widgets::{
-    Finish, Lay, Part, PartDraw, ScrollState, State as WidgetState, Ui, Widget, WidgetInput,
-    WidgetProps, paint_part,
+    Finish, Lay, Part, PartDraw, ScrollAt, ScrollAxes, State as WidgetState, Ui, Widget,
+    WidgetInput, WidgetProps, paint_part,
 };
 
 use crate::kinds;
 use crate::state::{
-    By, Cell, CellFn, Col, Cursor, InkFn, Level, NO_KEY, Nav, NavKeys, NavOutcome, Picked, RowAct,
-    RowAction, RowHit, RowKey, SlotRect, Source, TableAction, TableScroll, TableState, row_y,
-    slot_span,
+    By, Cell, CellFn, Col, Cursor, FREE, InkFn, Level, NO_KEY, Nav, NavKeys, NavOutcome, Picked,
+    RowAct, RowAction, RowHit, RowKey, SlotRect, Source, TableAction, TableScroll, TableState,
+    TextsFn, pos_y,
 };
 use crate::tokens::{Role, role_token};
 use crate::tracks::{
@@ -40,6 +41,7 @@ pub struct Table<S, R, OnPick = (), OnAct = (), OnRowAct = ()> {
     cell: CellFn<R>,
     ink: InkFn<S, R>,
     words: &'static [&'static str],
+    texts: TextsFn<S>,
     actions: &'static [RowAction],
     empty_text: &'static str,
     figures: StyleId,
@@ -69,6 +71,7 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for Table<S, R, 
             && std::ptr::fn_addr_eq(self.cell, other.cell)
             && std::ptr::fn_addr_eq(self.ink, other.ink)
             && (std::ptr::eq(self.words, other.words) || self.words == other.words)
+            && std::ptr::fn_addr_eq(self.texts, other.texts)
             && (std::ptr::eq(self.actions, other.actions) || self.actions == other.actions)
             && self.empty_text == other.empty_text
             && self.figures == other.figures
@@ -140,6 +143,7 @@ impl<S, R> Table<S, R> {
             cell,
             ink,
             words: &[],
+            texts: no_texts::<S>,
             actions: &[],
             empty_text: "",
             figures: StyleId::at(0),
@@ -161,6 +165,21 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
     #[must_use]
     pub const fn words(mut self, words: &'static [&'static str]) -> Self {
         self.words = words;
+        self
+    }
+
+    /// The texts [`Cell::Ref`] names, by id, in a row's cells and in a head
+    /// cell: a fn such as
+    /// `|state, id| state.texts.get(id as usize).map_or("", String::as_str)`.
+    /// Resolved in Paint, where the slot reads its row, and read untracked:
+    /// the text behind an id must not change while a row shows it (nothing
+    /// repaints), so a new text takes a new id. An id it does not know
+    /// draws `""`. The fn is compared by address, as [`crate::Source`]'s are: a
+    /// closure given in two places can compare unequal and rebuild the
+    /// table. The default knows none.
+    #[must_use]
+    pub const fn texts(mut self, texts: TextsFn<S>) -> Self {
+        self.texts = texts;
         self
     }
 
@@ -269,8 +288,9 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
     /// key). It fires on a change only: a press on the row that is already
     /// selected fires nothing (an app that acts on every press reads
     /// [`Self::on_activate`] or its row actions instead). A press binds the
-    /// row its slot last painted, as `Enter` does: a press on a slot whose
-    /// row a `set_rows` changed since the last frame selects nothing.
+    /// row on glass, the one its slot last painted, even when a `set_rows`
+    /// or a scroll since the last frame moved it (design 1.5 §3.5); a press
+    /// on a row since removed selects nothing.
     #[must_use]
     pub fn on_pick<P2: TableAction<Picked>>(self, on_pick: P2) -> Table<S, R, P2, A, RA> {
         Table {
@@ -279,6 +299,7 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
             cell: self.cell,
             ink: self.ink,
             words: self.words,
+            texts: self.texts,
             actions: self.actions,
             empty_text: self.empty_text,
             figures: self.figures,
@@ -308,6 +329,7 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
             cell: self.cell,
             ink: self.ink,
             words: self.words,
+            texts: self.texts,
             actions: self.actions,
             empty_text: self.empty_text,
             figures: self.figures,
@@ -333,6 +355,7 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
             cell: self.cell,
             ink: self.ink,
             words: self.words,
+            texts: self.texts,
             actions: self.actions,
             empty_text: self.empty_text,
             figures: self.figures,
@@ -621,6 +644,7 @@ where
                     cell: table.cell,
                     ink: table.ink,
                     words: table.words,
+                    texts: table.texts,
                     figures: table.figures,
                     text: table.text,
                     slots,
@@ -724,21 +748,15 @@ where
                 if !delta.y.is_finite() || delta.y == 0.0 {
                     return Handled::No;
                 }
-                let scroll_at = TableScroll(table.source.table);
-                let extent = ScrollState::extent(cx.lease(), scroll_at);
-                let max_y = (extent.content.height - extent.viewport.height).max(0.0);
-                let cur = ScrollState::get_offset(cx.lease(), scroll_at);
-                let clamped_y = cur[1].clamp(0.0, max_y);
-                let next_y = (clamped_y - delta.y).clamp(0.0, max_y);
-                if next_y != cur[1] {
-                    let lens = table.source.table;
-                    cx.update(lens.state(), |s, marks| {
-                        lens.get_mut(s)
-                            .scroll_mut()
-                            .set_offset_in(marks, cur[0], next_y);
-                    });
-                }
-                if next_y == clamped_y {
+                // A wheel that bubbles to the table itself (over the head):
+                // the rows' own move, which realizes what it brings in.
+                let at = TableScroll(table.source.table);
+                let moved = cx
+                    .update(at.state(), |s, marks| {
+                        at.scroll_by(s, marks, ScrollAxes::Vertical, [0.0, -delta.y])[1]
+                    })
+                    .unwrap_or(0.0);
+                if moved == 0.0 {
                     Handled::No
                 } else {
                     Handled::Yes
@@ -844,7 +862,7 @@ impl<S: State> Widget for TableHeadNode<S> {
 ///
 /// Paints a flat header background fill (`Token::StickyBg` via the role map)
 /// and active column titles, and draws [`Part::TABLE_HEAD`]'s shadow recipe only
-/// while vertically scrolled (`!ScrollState::at_start()[1]`). Never reads any
+/// while vertically scrolled (`!ListState::at_start()`). Never reads any
 /// row or `count`, so data ticks and reorders skip it completely. A hidden
 /// (zero-height) header draws nothing and reads no scroll state.
 pub struct TableHeadBody<S> {
@@ -897,7 +915,7 @@ impl<S: State> Body for TableHeadBody<S> {
 
         // TABLE_HEAD part's scrolled shadow strip, read & drawn only while
         // vertically scrolled (`at_start[1] == false`).
-        let at_start = *rd.local(&rd.field(head.table).scroll_ref().at_start()[1]);
+        let at_start = *rd.local(rd.field(head.table).list_ref().at_start());
         if !at_start {
             let recipe = look.recipe(rd, Part::TABLE_HEAD, Finish::Neutral);
             let _ = paint_part(
@@ -943,6 +961,7 @@ struct RowsNode<S, R, P, A, RA> {
     cell: CellFn<R>,
     ink: InkFn<S, R>,
     words: &'static [&'static str],
+    texts: TextsFn<S>,
     figures: StyleId,
     text: StyleId,
     slots: u16,
@@ -972,6 +991,7 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for RowsNode<S, 
             && std::ptr::fn_addr_eq(self.cell, other.cell)
             && std::ptr::fn_addr_eq(self.ink, other.ink)
             && (std::ptr::eq(self.words, other.words) || self.words == other.words)
+            && std::ptr::fn_addr_eq(self.texts, other.texts)
             && self.figures == other.figures
             && self.text == other.text
             && self.slots == other.slots
@@ -1021,41 +1041,16 @@ where
     }
 }
 
-/// Format `"+{more} more"` into a stack buffer with zero heap allocations.
-fn format_more(buf: &mut [u8; 32], more: u32) -> &str {
-    let mut len = 0;
-    buf[len] = b'+';
-    len += 1;
-    let mut digits = [0_u8; 10];
-    let mut d = 0;
-    let mut n = more;
-    loop {
-        digits[d] = b'0' + (n % 10) as u8;
-        d += 1;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    while d > 0 {
-        d -= 1;
-        buf[len] = digits[d];
-        len += 1;
-    }
-    let suffix = b" more";
-    buf[len..len + suffix.len()].copy_from_slice(suffix);
-    len += suffix.len();
-    std::str::from_utf8(&buf[..len]).expect("ASCII more string")
-}
-
-/// Container holding the table-owned selection and hover nodes and mounted [`SlotRowBody`]
-/// pool, painting flat row background fills, the empty line, and the `"+N more"`
-/// footer beneath all slots.
+/// Container holding the table-owned selection and hover nodes and the
+/// mounted [`SlotRowBody`] pool, painting flat row background fills and the
+/// empty line.
 ///
-/// Only `RowsBody` reads the table's row count (in `Measure`, `Place`, and
-/// `Paint`) and its "+N more" count (in `Paint`; `Measure` reads only whether
-/// the footer shows). Slots past `count` are left unmeasured so they paint
-/// nothing and take no pointer hits.
+/// `RowsBody` reads the table's row count and which slots show a row in
+/// `Measure`, and the layout (each slot's position) in `Place` and `Paint`,
+/// and puts each slot at its position from the rows' base: a shift or a
+/// step moves rows between live slots and measures nothing. A slot that
+/// shows no row is left unmeasured, so it paints nothing and takes no
+/// pointer hits.
 pub struct RowsBody<S, R, P = (), A = (), RA = ()> {
     /// The table this mount last placed. The first Place, and the first
     /// after a source swap, drop the pointer slot and the hover that table
@@ -1124,6 +1119,7 @@ where
                     cell: rows.cell,
                     ink: rows.ink,
                     words: rows.words,
+                    texts: rows.texts,
                     figures: rows.figures,
                     text: rows.text,
                     row_h: rows.row_h,
@@ -1139,13 +1135,30 @@ where
             );
             self.slot_nodes.push(node);
         }
+        drop(ui);
+        // Past the pool the rows realized follow the viewport. One this
+        // body is measured under that needs rows the writers did not
+        // realize (it grew), or a reveal that waited for it, is realized at
+        // this Build's boundary, in F-132's round, before Measure and Place
+        // run (at the port's Place boundary it would move slots after Place).
+        let st = rd.field(rows.source.table);
+        if *rd.local(st.past_pool_local())
+            && let Some(c) = cx.constraints()
+        {
+            let vh = c.min.height;
+            let lens = rows.source.table;
+            cx.update(lens.state(), move |s, marks| {
+                lens.get_mut(s).realize_for(marks, vh);
+            });
+        }
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
         let st = rd.field(rows.source.table);
-        let count = *rd.local(st.count_local());
-        let has_more = *rd.local(st.has_more_local());
+        let count = *rd.local(st.list_ref().count_local());
+        let base = *rd.local(st.list_ref().base_local());
+        let live = rd.local(st.live_local());
         let c = cx.constraints();
         let tracks = compute_tracks_masked(
             cx,
@@ -1165,8 +1178,13 @@ where
         } else {
             tracks.total_width
         };
-        let extra_row = u16::from(has_more || (count == 0 && !rows.empty_text.is_empty()));
-        let height = f32::from(count.saturating_add(extra_row)) * rows.row_h;
+        // Every slot is one snapped pitch tall, so the rows tile the device
+        // grid as the model's extent counts them.
+        let scale = cx.scale();
+        let pitch = snap_pitch(rows.row_h, scale);
+        let extra_row = u32::from(count == 0 && !rows.empty_text.is_empty());
+        let body = count.saturating_sub(base).min(BODY_ROWS) + extra_row;
+        let height = pos_y(body, 0, pitch);
         let size = c.constrain(Size::new(width, height));
 
         if count == 0 && !rows.empty_text.is_empty() {
@@ -1176,15 +1194,19 @@ where
                 (size.width - 2.0 * CELL_PAD_X).max(0.0),
             );
         }
-        // The "+N more" footer is shaped where it is drawn, in Paint: its
-        // count changes with every new total, and Measure reads only
-        // whether the footer shows.
 
         // First two children are SelectionNode and HoverNode, measured to
         // every slot's box whatever the count, so a count change measures,
         // places and paints neither.
-        let slots_h = f32::from(rows.slots) * rows.row_h;
-        let nodes_c = Constraints::tight(Size::new(size.width, slots_h));
+        // Their box is rounded up to 1,024 rows, so a count change inside a
+        // block measures, places and paints neither.
+        let span = count
+            .saturating_sub(base)
+            .max(u32::from(rows.slots))
+            .max(1)
+            .next_multiple_of(1_024)
+            .min(BODY_ROWS);
+        let nodes_c = Constraints::tight(Size::new(size.width, pos_y(span, 0, pitch)));
         let Some(selection) = cx.first_child() else {
             return size;
         };
@@ -1194,19 +1216,15 @@ where
         };
         let _ = cx.measure(hover, nodes_c);
 
-        // Remaining children are SlotRow[0..slots]: measure strictly `0..count`
-        // so slots `>= count` stay unmeasured, paint nothing, and take 0 hits.
-        // Each slot takes its snapped span, so the boxes tile on the device
-        // grid.
-        let scale = cx.scale();
+        // Remaining children are the slot pool: a slot that shows no row
+        // stays unmeasured, paints nothing, and takes 0 hits.
+        let slot_c = Constraints::tight(Size::new(size.width, pitch));
         let mut child = cx.next_sibling(hover);
-        let mut idx = 0_u16;
+        let mut idx = 0_usize;
         while let Some(node) = child {
-            if idx >= count {
-                break;
+            if live.get(idx).copied().unwrap_or(false) {
+                let _ = cx.measure(node, slot_c);
             }
-            let [y0, y1] = slot_span(idx, rows.row_h, scale);
-            let _ = cx.measure(node, Constraints::tight(Size::new(size.width, y1 - y0)));
             idx += 1;
             child = cx.next_sibling(node);
         }
@@ -1228,7 +1246,8 @@ where
             });
         }
         let st = rd.field(rows.source.table);
-        let count = *rd.local(st.count_local());
+        let base = *rd.local(st.list_ref().base_local());
+        let layout = rd.local(st.layout_local());
         let Some(selection) = cx.first_child() else {
             return;
         };
@@ -1238,14 +1257,15 @@ where
         };
         cx.place(hover, 0.0, 0.0);
 
-        let scale = cx.scale();
+        let pitch = snap_pitch(rows.row_h, cx.scale());
         let mut child = cx.next_sibling(hover);
-        let mut idx = 0_u16;
+        let mut idx = 0_usize;
         while let Some(node) = child {
-            if idx >= count {
-                break;
+            if let Some(&pos) = layout.get(idx)
+                && pos != FREE
+            {
+                cx.place(node, 0.0, pos_y(pos, base, pitch));
             }
-            cx.place(node, 0.0, slot_span(idx, rows.row_h, scale)[0]);
             idx += 1;
             child = cx.next_sibling(node);
         }
@@ -1259,17 +1279,19 @@ where
         let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
         let look = rows.look;
         let st = rd.field(rows.source.table);
-        let count = *rd.local(st.count_local());
-        let more = *rd.local(st.more_local());
+        let count = *rd.local(st.list_ref().count_local());
+        let base = *rd.local(st.list_ref().base_local());
+        let layout = rd.local(st.layout_local());
         let width = size.width;
         let base_fill = look.paint(role_token(Role::RowBase));
         let alt_fill = look.paint(role_token(Role::RowAlt));
 
-        let scale = cx.scale();
-        for idx in 0..count {
-            let [y0, y1] = slot_span(idx, rows.row_h, scale);
-            let fill = if idx % 2 == 0 { base_fill } else { alt_fill };
-            cx.fill_rect([0.0, y0, width, y1], fill);
+        // Fills alternate by position, not slot.
+        let pitch = snap_pitch(rows.row_h, cx.scale());
+        for &pos in layout.iter().filter(|&&p| p != FREE) {
+            let y0 = pos_y(pos, base, pitch);
+            let fill = if pos % 2 == 0 { base_fill } else { alt_fill };
+            cx.fill_rect([0.0, y0, width, y0 + pitch], fill);
         }
 
         let muted = look.paint(role_token(Role::MutedInk));
@@ -1283,19 +1305,27 @@ where
                 Align2::new(Align::Min, Align::Center),
                 muted,
             );
-        } else if more > 0 {
-            let mut buf = [0_u8; 32];
-            let s = format_more(&mut buf, more);
-            cx.text_str_within(
-                [CELL_PAD_X, row_y(count, rows.row_h) + 0.5 * rows.row_h],
-                s,
-                rows.text,
-                max_w,
-                Align2::new(Align::Min, Align::Center),
-                muted,
-            );
         }
     }
+}
+
+/// Slot `slot`'s box `[y0, y1]` within `Rows`, as Rows places it: `None`
+/// while it shows no row.
+fn slot_box(
+    rd: &Rd<'_, lane::Paint>,
+    table: &TableState,
+    slot: u16,
+    row_h: f32,
+    scale: f32,
+) -> Option<[f32; 2]> {
+    let pos = *rd.local(table.layout_local()).get(usize::from(slot))?;
+    if pos == FREE {
+        return None;
+    }
+    let base = *rd.local(table.list_ref().base_local());
+    let pitch = snap_pitch(row_h, scale);
+    let y0 = pos_y(pos, base, pitch);
+    Some([y0, y0 + pitch])
 }
 
 // ---------------------------------------------------------------------------
@@ -1367,8 +1397,10 @@ impl<S: State> Body for SelectionBody<S> {
         if sel.slot == u16::MAX {
             return;
         }
-        // The slot's snapped span, as Rows places the slot.
-        let [y0, y1] = slot_span(sel.slot, props.row_h, cx.scale());
+        // The slot's box, as Rows places the slot.
+        let Some([y0, y1]) = slot_box(rd, table, sel.slot, props.row_h, cx.scale()) else {
+            return;
+        };
         if y0 >= size.height || y1 <= 0.0 {
             return;
         }
@@ -1516,8 +1548,10 @@ impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
             return;
         }
 
-        // The slot's snapped span, as Rows places the slot.
-        let [y0, y1] = slot_span(hover.slot, props.row_h, cx.scale());
+        // The slot's box, as Rows places the slot.
+        let Some([y0, y1]) = slot_box(rd, table, hover.slot, props.row_h, cx.scale()) else {
+            return;
+        };
         if y0 >= size.height || y1 <= 0.0 {
             return;
         }
@@ -1645,6 +1679,7 @@ struct SlotRow<S, R, P, A, RA> {
     cell: CellFn<R>,
     ink: InkFn<S, R>,
     words: &'static [&'static str],
+    texts: TextsFn<S>,
     figures: StyleId,
     text: StyleId,
     row_h: f32,
@@ -1673,6 +1708,7 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for SlotRow<S, R
             && std::ptr::fn_addr_eq(self.cell, other.cell)
             && std::ptr::fn_addr_eq(self.ink, other.ink)
             && (std::ptr::eq(self.words, other.words) || self.words == other.words)
+            && std::ptr::fn_addr_eq(self.texts, other.texts)
             && self.figures == other.figures
             && self.text == other.text
             && self.row_h.to_bits() == other.row_h.to_bits()
@@ -1740,9 +1776,12 @@ where
             reserve: RecordReserve::NONE
                 .records(KindId::Quad, quads)
                 .glyph_run(col_glyphs + action_glyphs),
+            // A segment root: its records are in its own units, so a slot
+            // that only moves (a shift, a re-sort, an insert above) has its
+            // origin row rewritten and does not paint (design 1.5 §3.5).
             ..MountSpec::new(kinds::SLOT_ROW).segment(SegmentSpec {
                 overlay: false,
-                root: false,
+                root: true,
             })
         }
     }
@@ -1806,6 +1845,15 @@ impl<S, R, P, A, RA> SlotRowBody<S, R, P, A, RA> {
     #[must_use]
     pub const fn last_level(&self) -> Level {
         self.last_level
+    }
+
+    /// The key whose row this slot's most recent `Paint` drew ([`NO_KEY`]
+    /// for none), for tests that check what the glass shows.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn last_key(&self) -> RowKey {
+        self.last_key
     }
 }
 
@@ -1888,10 +1936,12 @@ where
         cx.update(table_lens.state(), |s, marks| {
             let st = table_lens.get_mut(s);
             st.set_pointer_slot(slot);
-            let key = st.slot_key_current(slot, 0);
-            // The press binds the row the slot last painted, as `Enter`
-            // does: a key a `set_rows` put here since is not on glass yet.
-            if key == NO_KEY || key != last_key {
+            // The press binds the row on glass: the key the slot last
+            // painted, wherever a `set_rows` or a scroll in the same batch
+            // has moved it since (design 1.5 §3.5), while it is among the
+            // rows. A key gone from them binds nothing.
+            let key = last_key;
+            if key == NO_KEY || !st.holds_key(key) {
                 return;
             }
             hit_key = key;
@@ -1903,15 +1953,19 @@ where
             if next_cur != prev_cur {
                 picked = Some(next_cur);
             }
-            st.set_hover(
-                marks,
-                SlotRect {
-                    slot,
-                    band: 0,
-                    pressed: true,
-                    action,
-                },
-            );
+            // The pressed look goes on the slot while it still shows the
+            // key; one that moved on shows it once the pointer moves.
+            if st.slot_key_current(slot, 0) == key {
+                st.set_hover(
+                    marks,
+                    SlotRect {
+                        slot,
+                        band: 0,
+                        pressed: true,
+                        action,
+                    },
+                );
+            }
         });
         if hit_key == NO_KEY {
             self.last_click = None;
@@ -2066,6 +2120,10 @@ where
             if slot.head != Cell::Empty
                 && let Some(track) = tracks.as_slice().first().filter(|t| t.col_idx == 0)
             {
+                let ref_text = match slot.head {
+                    Cell::Ref(id, _) => (props.texts)(state, id),
+                    _ => "",
+                };
                 paint_cell(
                     cx,
                     look,
@@ -2074,6 +2132,7 @@ where
                     track,
                     anchor_y,
                     props.words,
+                    ref_text,
                     props.figures,
                     props.text,
                     muted_paint,
@@ -2107,18 +2166,9 @@ where
             }
         }
 
-        // Stale row leading edge mark: read ROW_MARK(Warning) only while Stale
-        // so live/plain rows read zero recipes (MT-D3 §3.8, §3.11).
+        // Stale row leading edge mark (MT-D3 §3.8, §3.11).
         if row_ink.level == Level::Stale {
-            let recipe = look.recipe(rd, Part::ROW_MARK, Finish::Warning);
-            let mark_w = recipe.layout.min.width;
-            if mark_w > 0.0 {
-                let _ = paint_part(
-                    cx,
-                    look,
-                    PartDraw::new(recipe, WidgetState::Idle, [0.0, 0.0, mark_w, size.height]),
-                );
-            }
+            paint_row_mark(rd, cx, look, size.height);
         }
 
         let has_head = slot.head != Cell::Empty;
@@ -2141,6 +2191,10 @@ where
                 ((props.cell)(row, track.id), row_ink.level)
             };
 
+            let ref_text = match cell {
+                Cell::Ref(id, _) => (props.texts)(state, id),
+                _ => "",
+            };
             paint_cell(
                 cx,
                 look,
@@ -2149,6 +2203,7 @@ where
                 track,
                 anchor_y,
                 props.words,
+                ref_text,
                 props.figures,
                 props.text,
                 muted_paint,
@@ -2244,6 +2299,26 @@ where
     }
 }
 
+/// A stale row's leading-edge mark, `height` tall: `ROW_MARK(Warning)` is
+/// read only while a row is stale, so live and plain rows read no recipe.
+#[inline]
+fn paint_row_mark(
+    rd: &Rd<'_, lane::Paint>,
+    cx: &mut PaintCx<'_>,
+    look: kui_widgets::Look,
+    height: f32,
+) {
+    let recipe = look.recipe(rd, Part::ROW_MARK, Finish::Warning);
+    let mark_w = recipe.layout.min.width;
+    if mark_w > 0.0 {
+        let _ = paint_part(
+            cx,
+            look,
+            PartDraw::new(recipe, WidgetState::Idle, [0.0, 0.0, mark_w, height]),
+        );
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "hot paint leaf; keeps all pre-resolved paints in registers"
@@ -2257,6 +2332,7 @@ fn paint_cell(
     track: &crate::tracks::ColTrack,
     anchor_y: f32,
     words: &[&str],
+    ref_text: &str,
     figures: StyleId,
     text: StyleId,
     muted_paint: kui_records::Paint,
@@ -2301,9 +2377,19 @@ fn paint_cell(
                 cx.text_str_within(at, s, text, track.inner_w, align, ink_for(tone));
             }
         }
+        Cell::Ref(_, tone) => {
+            if !ref_text.is_empty() {
+                cx.text_str_within(at, ref_text, text, track.inner_w, align, ink_for(tone));
+            }
+        }
         Cell::Dash => {
             cx.text_str_within(at, DASH, text, track.inner_w, align, stale_paint);
         }
         Cell::Empty => {}
     }
+}
+
+/// The default [`Table::texts`]: it knows no id.
+const fn no_texts<S>(_: &S, _: u32) -> &'static str {
+    ""
 }

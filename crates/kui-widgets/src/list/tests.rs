@@ -386,21 +386,41 @@ fn lanes(v: Visits) -> [u64; 5] {
 
 // --- Test 17 and the arithmetic. ---
 
+/// Test 17, per instance: the list's window and a table's smaller one
+/// (design 1.5 §3.2) each cover the ring at every pitch they snap to.
 #[test]
 fn ring_overscan_covers_layer() {
-    assert_eq!(overscan(PITCH), OVERSCAN, "no ring yet: the list's default");
-    for ring in [0.0_f32, 1.0, 64.0, 200.0, 512.0, 4_096.0] {
-        for pitch in [1.0_f32, 2.4, 7.5, 12.0, 20.0, 20.4, 33.3, 120.0, 900.0] {
-            let o = overscan_for(pitch_floor(pitch), ring);
-            assert!(o >= OVERSCAN);
-            // At every pitch it snaps to, down as well as up.
-            for scale in [1.0_f32, 1.5, 2.0, 3.0] {
-                let drawn = state::snap_pitch(pitch, scale);
-                assert!(
-                    f64::from(o - STEP + 1) * f64::from(drawn) >= f64::from(ring),
-                    "O = {o} leaves part of the {ring} pt ring with no row at pitch {pitch} \
-                     drawn at {drawn} ({scale}x)"
-                );
+    assert_eq!(
+        overscan(Window::LIST, PITCH),
+        OVERSCAN,
+        "no ring yet: the list's default"
+    );
+    let table = Window {
+        step: 2,
+        overscan: 2,
+    };
+    assert_eq!(overscan(table, PITCH), 2, "no ring yet: the table's");
+    for w in [
+        Window::LIST,
+        table,
+        Window {
+            step: 7,
+            overscan: 1,
+        },
+    ] {
+        for ring in [0.0_f32, 1.0, 64.0, 200.0, 512.0, 4_096.0] {
+            for pitch in [1.0_f32, 2.4, 7.5, 12.0, 20.0, 20.4, 33.3, 120.0, 900.0] {
+                let o = overscan_for(w, pitch_floor(pitch), ring);
+                assert!(o >= w.overscan);
+                // At every pitch it snaps to, down as well as up.
+                for scale in [1.0_f32, 1.5, 2.0, 3.0] {
+                    let drawn = state::snap_pitch(pitch, scale);
+                    assert!(
+                        f64::from(o + 1 - w.step) * f64::from(drawn) >= f64::from(ring),
+                        "{w:?}: O = {o} leaves part of the {ring} pt ring with no row at \
+                         pitch {pitch} drawn at {drawn} ({scale}x)"
+                    );
+                }
             }
         }
     }
@@ -408,20 +428,21 @@ fn ring_overscan_covers_layer() {
 
 #[test]
 fn the_window_covers_the_visible_rows_and_its_first_moves_by_steps() {
-    for count in [0_u32, 1, 5, 40, 1_000, 10_000_000] {
-        for v in [0_u32, 1, 11, 60] {
-            let o = OVERSCAN;
-            for t in (0..count.min(300)).chain(count.saturating_sub(300)..count) {
-                let range = state::window(state::first_for(t, o), count, v, o);
-                let shown = t..(t + v).min(count);
-                assert!(
-                    range.start <= shown.start && shown.end <= range.end,
-                    "count {count}, {v} visible, top {t}: {range:?} misses {shown:?}"
-                );
-                if t > 0 {
-                    let before = state::first_for(t - 1, o);
-                    let now = state::first_for(t, o);
-                    assert!(now == before || (t.is_multiple_of(STEP) && now - before <= STEP));
+    for (step, o) in [(STEP, OVERSCAN), (2, 2)] {
+        for count in [0_u32, 1, 5, 40, 1_000, 10_000_000] {
+            for v in [0_u32, 1, 11, 60] {
+                for t in (0..count.min(300)).chain(count.saturating_sub(300)..count) {
+                    let range = state::window(state::first_for(t, step, o), count, v, o);
+                    let shown = t..(t + v).min(count);
+                    assert!(
+                        range.start <= shown.start && shown.end <= range.end,
+                        "count {count}, {v} visible, top {t}: {range:?} misses {shown:?}"
+                    );
+                    if t > 0 {
+                        let before = state::first_for(t - 1, step, o);
+                        let now = state::first_for(t, step, o);
+                        assert!(now == before || (t.is_multiple_of(step) && now - before <= step));
+                    }
                 }
             }
         }
@@ -439,10 +460,10 @@ fn the_window_covers_the_visible_rows_and_its_first_moves_by_steps() {
     }
     // Near the end the base stays under a window pulled back from the end
     // by the tallest viewport the window holds, and the body covers it.
-    let (v_max, o) = state::sizing(f32::MAX, 1.0);
+    let (v_max, o) = state::sizing(Window::LIST, f32::MAX, 1.0);
     for count in [0_u32, 100, 4_096, 8_210, 12_300, 4_096_030, u32::MAX] {
         for t in count.saturating_sub(9_000)..count {
-            let first = state::first_for(t, o);
+            let first = state::first_for(t, STEP, o);
             let aligned = first - first % REBASE_ALIGN;
             for base in [0, aligned, aligned.saturating_sub(REBASE_ALIGN)] {
                 let base = state::rebase(base, first, count);

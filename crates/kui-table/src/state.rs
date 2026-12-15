@@ -11,7 +11,11 @@ use kui_core::phase::{
     Action, Lease, Lens, LensAt, Marks, Rd, State, StateCx, StateId, Untracked, lane,
 };
 use kui_core::time::FrameInstant;
-use kui_widgets::{Finish, InlineText, ScrollAt, ScrollState, Tone};
+use std::ops::Range;
+
+use kui_core::layout::Axis;
+use kui_widgets::list::{ListPos, ListState, MIN_PITCH, Window};
+use kui_widgets::{Finish, InlineText, Placed, ScrollAt, ScrollAxes, ScrollModel, Tone};
 
 /// The app's id for a row: a record, a list entry, an inventory item.
 ///
@@ -24,10 +28,9 @@ pub const NO_KEY: RowKey = u32::MAX;
 
 /// Maximum mounted slot count accepted by [`TableState::new`].
 ///
-/// The cap is a seam, not a feature: it bounds today's body, which mounts
-/// one node per slot. The virtual list and the virtual table replace that
-/// body with one node fed by row blocks, and the cap goes with it. Do not
-/// build on the number.
+/// It bounds the pool of slot nodes the table's rows are realized into. The
+/// rows themselves have no cap ([`TableState::set_rows`] keeps every row);
+/// the pool needs only to cover the viewport and its overscan.
 pub const MAX_SLOTS: u16 = 1_024;
 
 /// What one table cell displays: `Copy` and stack-resident.
@@ -52,6 +55,14 @@ pub enum Cell {
     /// [`Num::from_buf`], which never shapes, and a value from a short fixed
     /// list draws through [`Self::Word`].
     Text(InlineText<24>, Tone),
+    /// Text by id, resolved in Paint through the table's
+    /// [`Table::texts`](crate::Table::texts) (`|state, id| ..`) and
+    /// ellipsized at the column track's edge, as [`Self::Text`]: a slot
+    /// holds the id, not the string, so a long name costs the row 4 bytes.
+    /// A string the window has not shaped before shapes, and allocates, in
+    /// the Paint that first draws it (design 1.5 §3.9). The text is read
+    /// untracked: it must not change under its id while a row shows it.
+    Ref(u32, Tone),
     /// Missing value (`"—"` in muted-dim stale ink).
     Dash,
     /// Blank cell (draws nothing).
@@ -377,35 +388,35 @@ pub enum Pivot {
     /// No pivot line.
     #[default]
     None,
-    /// Above the slot showing this key. The key must be live when the
-    /// pivot is set ([`TableState::set_rows`] first): one no live slot shows
+    /// Above the row of this key. The key must be among the rows when the
+    /// pivot is set ([`TableState::set_rows`] first): one not among them
     /// clears the pivot.
     Above(RowKey),
-    /// Below the last live slot.
+    /// Below the last row.
     End,
 }
 
-/// Cursor navigation verbs evaluated over the mounted slots and [`Cursor`]
-///.
+/// Cursor navigation verbs evaluated over the rows, in their order, and the
+/// [`Cursor`]. With no cursor, each selects the first row on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nav {
-    /// Previous live slot in the cursor's band.
+    /// Previous row with a key in the cursor's band.
     Up,
-    /// Next live slot in the cursor's band.
+    /// Next row with a key in the cursor's band.
     Down,
-    /// Move by `delta` live slots in the cursor's band (negative up, positive down).
+    /// Move by `delta` rows in the cursor's band (negative up, positive down).
     By(i16),
-    /// Move up by `max(1, viewport_rows - 1)` live slots in the cursor's band.
+    /// Move up by `max(1, viewport_rows - 1)` rows in the cursor's band.
     PageUp,
-    /// Move down by `max(1, viewport_rows - 1)` live slots in the cursor's band.
+    /// Move down by `max(1, viewport_rows - 1)` rows in the cursor's band.
     PageDown,
-    /// First live slot with a key in the cursor's band.
+    /// First row with a key in the cursor's band.
     Home,
-    /// Last live slot with a key in the cursor's band.
+    /// Last row with a key in the cursor's band.
     End,
-    /// Switch to the left band (`0`) on the same slot.
+    /// Switch to the left band (`0`) on the same row.
     Left,
-    /// Switch to the right band (`1`) on the same slot.
+    /// Switch to the right band (`1`) on the same row.
     Right,
 }
 
@@ -416,9 +427,9 @@ pub enum NavOutcome {
     Moved(Cursor),
     /// Already at the edge in that direction (or no key on the opposite band).
     Edge,
-    /// Cursor names a key not shown in any live slot; cursor left unchanged.
+    /// Cursor names a key not among the rows; cursor left unchanged.
     Lost,
-    /// No live slots carry a selectable key.
+    /// No row carries a selectable key.
     Empty,
 }
 
@@ -528,6 +539,13 @@ pub enum Level {
     Blank,
 }
 
+/// The texts [`Cell::Ref`] names: `(state, id)` to the string.
+///
+/// It gives `""` for an id it does not know. Read untracked in Paint: the
+/// text behind an id must not change while a row shows it; a new text takes
+/// a new id ([`crate::Table::texts`]).
+pub type TextsFn<S> = fn(&S, u32) -> &str;
+
 /// Pure cell formatter over a copied row value.
 pub type CellFn<R> = fn(&R, col: u8) -> Cell;
 
@@ -535,62 +553,209 @@ pub type CellFn<R> = fn(&R, col: u8) -> Cell;
 /// generations) through `rd`.
 pub type InkFn<S, R> = fn(&Rd<'_, lane::Paint>, &S, &R) -> RowInk;
 
-/// Untracked bookkeeping inside [`TableState`].
-#[derive(Debug, Clone, Copy)]
+/// The window a table realizes once its rows outgrow the pool (design 1.5
+/// §3.2): steps of 2 rows and 2 rows of overscan. A re-keyed slot is cheap,
+/// and every overscan row costs a Paint on a jump.
+pub const TABLE_WINDOW: Window = Window {
+    step: 2,
+    overscan: 2,
+};
+
+/// A slot's position while it shows no row.
+pub(crate) const FREE: u32 = u32::MAX;
+
+/// An empty key-to-slot entry.
+const NO_ENTRY: (u64, u16) = (u64::MAX, u16::MAX);
+
+/// A reveal recorded before the port placed a viewport: the key (and band,
+/// `None` for any), and the position it was asked from. It follows its key
+/// through `set_rows` and is resolved once the viewport is known, from
+/// `from`, so the first frame shows the row as a placed table would have.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PendingReveal {
+    key: RowKey,
+    band: Option<u8>,
+    from: ListPos,
+}
+
+/// Untracked bookkeeping inside [`TableState`]: what only the writers read.
+#[derive(Debug)]
 pub(crate) struct Book {
-    pub(crate) row_h: f32,
     pub(crate) selected_slot: Option<u16>,
     pub(crate) pivot: Pivot,
-    pub(crate) pivot_at: u16,
+    /// The pivot's position (`count` for [`Pivot::End`], [`FREE`] for none).
+    pub(crate) pivot_at: u32,
     pub(crate) pointer_slot: Option<u16>,
-    /// The key (and band, `None` for any) of a reveal recorded while the
-    /// port had placed no viewport height, which `set_rows` moves with its
-    /// key. Only `reveal_slot` records the scroll's pending span, and it
-    /// writes this in the same call; this may outlive that span (the port
-    /// applied it, or an offset write cancelled it), so `set_rows` acts on
-    /// it only while `cancel_pending_reveal` finds the span still pending.
-    /// A `select` of a key no slot shows leaves an earlier pending reveal,
-    /// as a placed table keeps the offset that reveal already wrote.
-    pub(crate) pending_reveal: Option<(RowKey, Option<u8>)>,
+    pub(crate) pending_reveal: Option<PendingReveal>,
+    /// The app's order: every row it passed, in its order. Grown only past
+    /// its high-water mark.
+    order: Vec<Slot>,
+    /// Every key a live slot shows (both bands), and a keyless rung's
+    /// position, to its slot: open addressing, a power of two at least
+    /// four times the pool, rebuilt by each realize that changes a slot.
+    map: Box<[(u64, u16)]>,
+    /// Realize's scratch: each slot's next position, whether it keeps its
+    /// row, and the positions that enter.
+    next: Box<[u32]>,
+    kept: Box<[bool]>,
+    enter: Vec<u32>,
+    /// An anchored `set_rows`' scratch: each slot's row's new position, and
+    /// the slots by their old position.
+    moved: Box<[u32]>,
+    by_old: Box<[u16]>,
+    /// The rows last realized, and whether the order changed since.
+    realized: Range<u32>,
+    stale: bool,
+    #[cfg(debug_assertions)]
+    seen: Vec<RowKey>,
+}
+
+/// The identity a row keeps its slot by: its band-0 key, else its band-1
+/// key, else (a rung with neither) its position.
+fn ident(slot: &Slot, pos: u32) -> u64 {
+    if slot.keys[0] != NO_KEY {
+        u64::from(slot.keys[0])
+    } else if slot.keys[1] != NO_KEY {
+        u64::from(slot.keys[1])
+    } else {
+        (1 << 32) | u64::from(pos)
+    }
+}
+
+/// `key`'s home in a power-of-two table of `len` entries.
+const fn home(key: u64, len: usize) -> usize {
+    // Fibonacci hashing: the high half of the product.
+    ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize) & (len - 1)
+}
+
+/// The slot `map` gives `key`.
+fn map_slot(map: &[(u64, u16)], key: u64) -> Option<u16> {
+    let mask = map.len() - 1;
+    let mut i = home(key, map.len());
+    loop {
+        let (k, s) = map[i];
+        if k == key {
+            return Some(s);
+        }
+        if k == u64::MAX {
+            return None;
+        }
+        i = (i + 1) & mask;
+    }
+}
+
+/// Map `key` to `slot`; a key already there keeps its first slot.
+fn map_insert(map: &mut [(u64, u16)], key: u64, slot: u16) {
+    let mask = map.len() - 1;
+    let mut i = home(key, map.len());
+    loop {
+        let k = map[i].0;
+        if k == u64::MAX {
+            map[i] = (key, slot);
+            return;
+        }
+        if k == key {
+            return;
+        }
+        i = (i + 1) & mask;
+    }
+}
+
+/// The key `step` rows that show a key in band `b` away from position
+/// `from` in `order`, or the last one there is on the way.
+fn step_in(order: &[Slot], from: u32, b: usize, step: i32) -> Option<RowKey> {
+    if step == 0 {
+        return None;
+    }
+    let mut remaining = step.unsigned_abs();
+    let mut last = None;
+    let from = from as usize;
+    let mut visit = |k: RowKey| {
+        if k != NO_KEY {
+            last = Some(k);
+            remaining -= 1;
+        }
+        remaining == 0
+    };
+    if step > 0 {
+        for slot in order.iter().skip(from + 1) {
+            if visit(slot.keys[b]) {
+                break;
+            }
+        }
+    } else {
+        for slot in order[..from].iter().rev() {
+            if visit(slot.keys[b]) {
+                break;
+            }
+        }
+    }
+    last
+}
+
+/// The pivot bits of the row at `pos` with the pivot at `at` among `count`
+/// rows: its side, and whether the line is drawn above or below it.
+const fn pivot_bits(pos: u32, at: u32, count: u32) -> (u8, bool, bool) {
+    if pos == FREE || at == FREE {
+        (0, false, false)
+    } else if at == count {
+        (1, false, pos + 1 == count)
+    } else if pos < at {
+        (1, false, false)
+    } else {
+        (2, pos == at, false)
+    }
 }
 
 kui_core::state! {
     /// A table's own cells, nested inside the state the app's ingest applies
     /// own so applies, reducers, and handlers call the same writers.
+    ///
+    /// The rows live whole in the state, in the app's order; a pool of slot
+    /// rows shows them. A key keeps its slot while its row stays realized,
+    /// so a shift of every position (an insert above, a re-sort) moves
+    /// slots and repaints only the rows that enter (design 1.5 §3.5).
     pub struct TableState {
         slots: Box<[Local<Slot>]>,
         looks: Box<[Local<SlotLook>]>,
-        count_cell: Local<u16>,
-        more_cell: Local<u32>,
-        has_more_cell: Local<bool>,
+        // Each slot's position, `FREE` while it shows no row: Rows' Place
+        // and Paint, and the selection and hover read it.
+        layout: Local<Box<[u32]>>,
+        // Whether each slot shows a row: Rows' Measure reads it, so a shift
+        // or a step, which moves rows between live slots, measures nothing.
+        live: Local<Box<[bool]>>,
+        // Whether the rows outnumber the pool: Rows' Build reads it (not
+        // the count, which every append changes) to realize at its
+        // boundary for a viewport that grew.
+        past_pool: Local<bool>,
         cursor_cell: Local<Cursor>,
         // The cursor's band, written by `select`. Nothing reads it yet: the
         // contract keeps it for MT-17's single-band tier, which draws one
         // band of a ladder.
         band: Local<u8>,
-        scroll: ScrollState,
+        list: ListState,
         sel_rect: Local<SlotRect>,
         hover_rect: Local<SlotRect>,
-        pivot_at_cell: Local<u16>,
         row_h_cell: Local<f32>,
         book: Untracked<Book>,
     }
 }
 
 impl TableState {
-    /// Allocate state for up to `slots` mounted rows (at most [`MAX_SLOTS`],
+    /// A table with a pool of `slots` slot rows (at most [`MAX_SLOTS`],
     /// `1,024`) of `row_h` logical points each.
     ///
-    /// Mount about as many slots as can be seen: every mounted slot is a
-    /// node that repaints on its own row's ticks whether it is in view or
-    /// not, so slots far past the viewport cost Paint and buy nothing. This
-    /// holds until the virtual list and virtual table mount only the rows
-    /// in view.
+    /// Every row the app passes is reachable; the pool bounds how many are
+    /// realized at once. While the rows fit the pool every one is realized;
+    /// past it, the rows in view and [`TABLE_WINDOW`]'s overscan are. Size
+    /// the pool for the tallest viewport the table gets plus its overscan:
+    /// every slot is a node that repaints on its own row's ticks, in view
+    /// or not.
     ///
     /// # Panics
     ///
-    /// Panics if `slots > MAX_SLOTS` or `row_h` is not finite and strictly
-    /// positive.
+    /// Panics if `slots > MAX_SLOTS` or `row_h` is not finite and at least
+    /// one point.
     #[must_use]
     pub fn new<S: Send + 'static>(cx: &mut StateCx<'_, S>, slots: u16, row_h: f32) -> Self {
         assert!(
@@ -598,8 +763,8 @@ impl TableState {
             "TableState::new: slots ({slots}) exceeds MAX_SLOTS ({MAX_SLOTS})"
         );
         assert!(
-            row_h.is_finite() && row_h > 0.0,
-            "TableState::new: row_h ({row_h}) must be finite and > 0"
+            row_h.is_finite() && row_h >= MIN_PITCH,
+            "TableState::new: row_h ({row_h}) must be finite and at least {MIN_PITCH}"
         );
         let n = usize::from(slots);
         let slot_cells = (0..n).map(|_| cx.local(Slot::EMPTY)).collect();
@@ -607,222 +772,477 @@ impl TableState {
         Self {
             slots: slot_cells,
             looks: look_cells,
-            count_cell: cx.local(0),
-            more_cell: cx.local(0),
-            has_more_cell: cx.local(false),
+            layout: cx.local(vec![FREE; n].into_boxed_slice()),
+            live: cx.local(vec![false; n].into_boxed_slice()),
+            past_pool: cx.local(false),
             cursor_cell: cx.local(Cursor::default()),
             band: cx.local(0),
-            scroll: ScrollState::new(cx),
+            list: ListState::with_window(cx, 0, row_h, 0.0, ListPos::default(), TABLE_WINDOW),
             sel_rect: cx.local(SlotRect::NONE),
             hover_rect: cx.local(SlotRect::NONE),
-            pivot_at_cell: cx.local(u16::MAX),
             row_h_cell: cx.local(row_h),
             book: Untracked::new(Book {
-                row_h,
                 selected_slot: None,
                 pivot: Pivot::None,
-                pivot_at: u16::MAX,
+                pivot_at: FREE,
                 pointer_slot: None,
                 pending_reveal: None,
+                order: Vec::new(),
+                map: vec![NO_ENTRY; (4 * n).max(4).next_power_of_two()].into_boxed_slice(),
+                next: vec![FREE; n].into_boxed_slice(),
+                kept: vec![false; n].into_boxed_slice(),
+                enter: Vec::with_capacity(n),
+                moved: vec![FREE; n].into_boxed_slice(),
+                by_old: vec![u16::MAX; n].into_boxed_slice(),
+                realized: 0..0,
+                stale: false,
+                #[cfg(debug_assertions)]
+                seen: Vec::new(),
             }),
         }
     }
 
-    /// Replace the live slots from `rows` (up to the mounted slot capacity) and
-    /// record `total` rows available in the underlying model.
+    /// Replace the rows with `rows`, in the app's order. Every row is kept
+    /// and reachable.
     ///
-    /// Only slots whose [`Slot`] actually changed are marked. An append at the
-    /// end marks only the appended slot and `count`; a same-count reorder marks
-    /// only the changed slots and leaves `count` unmarked. The cursor's key is
-    /// never modified; its selected look moves to whichever slot now shows it.
+    /// Only the cells that changed are marked: a key that stays realized
+    /// keeps its slot, so an append marks the slot it takes and the count,
+    /// and a shift of every position moves slots (Rows' Place) and repaints
+    /// only the rows that enter. The cursor's key is never modified; its
+    /// selected look moves to the slot that shows it.
+    ///
+    /// On an anchored view (scrolled down, or the pointer over the rows), a
+    /// write is read over the rows realized before it. If the ones that
+    /// stay keep their order, it inserted and removed rows: the top row
+    /// keeps its screen row, by its key; if its key is gone, the next row
+    /// below it that stayed keeps its own screen row, so the rows below do
+    /// not move. If two of them swapped places, it is a re-sort: the
+    /// position is kept, so the same positions stay in view. Only realized
+    /// rows are read: one row that moves from below the view to the top
+    /// reads as a re-sort while every row is realized (the count within the
+    /// pool: the rows on screen shift by one), and as an insert above while
+    /// it was not (past the pool and out of the window: the rows on screen
+    /// stay). A stored position past the end is pulled back to it. At the
+    /// top with the pointer elsewhere, new rows above show.
     ///
     /// # Panics
     ///
-    /// In debug builds, panics if the same non-[`NO_KEY`] row key appears twice
-    /// across the live slots. A release build does not check: the selection,
-    /// [`Self::slot_of`] and [`Self::nav`] resolve a duplicated key to its
-    /// first slot (a step onto a later copy of the cursor's own key is a
-    /// [`NavOutcome::Edge`]), and the insert anchor holds the copy nearest
-    /// where it was.
-    pub fn set_rows(
-        &mut self,
-        marks: &mut Marks,
-        rows: impl IntoIterator<Item = Slot>,
-        total: u32,
-    ) {
-        // Capture pointer-stable insert anchor before mutating slots: engage
-        // when the shown offset is > 0 or the pointer is over a row.
-        // The offset shown is clamped to the table's own content as the
-        // last writer left it (its rows and the "+N more" footer row), not
-        // to the extent the port last placed: a second writer in the same
-        // frame reads the first one's rows.
-        let old_count = *self.count_cell.current();
-        let old_more = *self.has_more_cell.current();
-        let row_h = self.book.get_mut().row_h;
-        let stored_y = self.scroll.stored_y();
-        let shown_y = self.own_shown_y(old_count, old_more);
-        let anchor = self.insert_anchor(old_count, shown_y);
-
-        let cap = self.slots.len();
-        let mut written: usize = 0;
-
-        #[cfg(debug_assertions)]
-        let mut seen_keys = [NO_KEY; (MAX_SLOTS as usize) * 2];
-        #[cfg(debug_assertions)]
-        let mut seen_len: usize = 0;
-
-        for slot in rows.into_iter().take(cap) {
+    /// In debug builds, panics if the same non-[`NO_KEY`] row key appears
+    /// twice. A release build does not check: the selection,
+    /// [`Self::slot_of`] and [`Self::nav`] resolve a duplicated key to one
+    /// copy.
+    pub fn set_rows(&mut self, marks: &mut Marks, rows: impl IntoIterator<Item = Slot>) {
+        let anchor = self.anchor_before();
+        let pointer_row = self.pointer_row();
+        let hover_row = self.hover_row();
+        {
+            let book = self.book.get_mut();
+            book.order.clear();
+            book.order.extend(rows);
+            book.stale = true;
             #[cfg(debug_assertions)]
-            for key in slot.keys {
-                if key != NO_KEY {
-                    seen_keys[seen_len] = key;
-                    seen_len += 1;
+            {
+                book.seen.clear();
+                for slot in &book.order {
+                    book.seen
+                        .extend(slot.keys.iter().copied().filter(|&k| k != NO_KEY));
+                }
+                book.seen.sort_unstable();
+                for pair in book.seen.windows(2) {
+                    assert_ne!(
+                        pair[0], pair[1],
+                        "TableState::set_rows: duplicate RowKey {}",
+                        pair[0]
+                    );
                 }
             }
-            self.slots[written].set(marks, slot);
-            written += 1;
         }
-
-        #[cfg(debug_assertions)]
-        {
-            let slice = &mut seen_keys[..seen_len];
-            slice.sort_unstable();
-            for pair in slice.windows(2) {
-                assert_ne!(
-                    pair[0], pair[1],
-                    "TableState::set_rows: duplicate RowKey {} across live slots",
-                    pair[0]
-                );
+        let count = u32::try_from(self.book.get_mut().order.len())
+            .expect("TableState::set_rows: more than u32::MAX rows");
+        self.list.set_count(marks, count);
+        let past = count > self.pool();
+        self.past_pool.set(marks, past);
+        if let Some(anchor) = anchor {
+            self.apply_anchor(marks, anchor);
+        }
+        // A reveal waiting for the first place follows its key: past the
+        // pool its rows must be realized where the key went.
+        if let Some(r) = self.book.get_mut().pending_reveal {
+            match self.pos_in_band(r.key, r.band) {
+                Some(p) if count > self.pool() => {
+                    self.list.set_pos(marks, r.from);
+                    self.list.reveal(marks, p, 2);
+                }
+                Some(_) => {}
+                None => self.book.get_mut().pending_reveal = None,
             }
         }
-
-        for slot in &mut self.slots[written..] {
-            slot.set(marks, Slot::EMPTY);
-        }
-
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "written <= MAX_SLOTS (1024)"
-        )]
-        let count = written as u16;
-        self.count_cell.set(marks, count);
-        let more = total.saturating_sub(u32::from(count));
-        self.more_cell.set(marks, more);
-        // Rows' height reads only whether a footer row shows, so a new total
-        // repaints the footer and measures nothing.
-        self.has_more_cell.set(marks, more > 0);
-
-        // Apply pointer-stable insert anchor: keep the anchor key at its
-        // screen y by shifting scroll offset by whole rows. The offset is
-        // clamped to the new rows' end and written whenever it differs from
-        // the stored one, so an offset past the end is never kept for later
-        // growth to release, and the pointer and hover move by the rows the
-        // port really scrolls.
-        let mut moved_rows = 0_i32;
-        if let Some(max_y) = self.own_max_y(count, more > 0) {
-            let delta_slots = anchor
-                .and_then(|(old_slot, anchor_key, band)| {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "old_slot < MAX_SLOTS (1024)"
-                    )]
-                    let near = old_slot as u16;
-                    let new_slot = self.find_key_near(count, anchor_key, band, near)?;
-                    Some(i32::from(new_slot) - i32::from(near))
-                })
-                .unwrap_or(0);
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "delta_slots is within -1024..=1024, exact in f32"
-            )]
-            let next_y = (shown_y + (delta_slots as f32) * row_h).clamp(0.0, max_y);
-            if next_y != stored_y {
-                // The table's port scrolls vertically only: x is drawn as 0
-                // whatever is stored.
-                self.scroll.set_offset_in(marks, 0.0, next_y);
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "whole rows within -1024..=1024"
-            )]
-            {
-                moved_rows = ((next_y - shown_y) / row_h).round() as i32;
-            }
-        }
-
-        // The pointer stays put on screen, so after an anchored move it is
-        // over the slot the offset moved by, and the hover goes with it. A
-        // slot past `count`, or one that shows no key in the hover's band,
-        // has no hover; a slot under a resting pointer that shows a key
-        // again has one. A clamp that moves the offset by part of a row
-        // shifts them by the nearest whole row, which can be one off until
-        // the next pointer event (the pointer's place in its row is not
-        // kept).
-        let shifted = |slot: u16| {
-            u16::try_from(i32::from(slot) + moved_rows)
-                .ok()
-                .filter(|&s| s < count)
-        };
-        let pointer = self.book.get_mut().pointer_slot.and_then(shifted);
+        // The pivot follows its key (it clears when the key is gone); the
+        // realize below draws it.
+        let pivot = self.book.get_mut().pivot;
+        let (pivot, at) = self.resolve_pivot(pivot);
+        let book = self.book.get_mut();
+        book.pivot = pivot;
+        book.pivot_at = at;
+        let vh = self.list.viewport_now();
+        self.realize(marks, vh);
+        // The pointer stays put on screen: it is over whatever row is now
+        // at its screen row, and the hover goes with it.
+        let top = self.top_row();
+        let pointer = pointer_row.and_then(|r| self.slot_at(top.checked_add_signed(r)?));
         self.book.get_mut().pointer_slot = pointer;
         let hover = *self.hover_rect.current();
-        let next_hover = if hover.slot == u16::MAX {
-            match pointer {
+        let next_hover = match hover_row {
+            Some(r) => match top.checked_add_signed(r).and_then(|p| self.slot_at(p)) {
+                Some(slot) if self.slot_shows_key(slot, hover.band) => SlotRect { slot, ..hover },
+                _ => SlotRect::NONE,
+            },
+            None => match pointer {
                 Some(slot) if self.slot_shows_key(slot, 0) => SlotRect {
                     slot,
                     ..SlotRect::NONE
                 },
                 _ => SlotRect::NONE,
-            }
-        } else {
-            match shifted(hover.slot) {
-                Some(slot) if self.slot_shows_key(slot, hover.band) => SlotRect { slot, ..hover },
-                _ => SlotRect::NONE,
-            }
+            },
         };
         self.set_hover(marks, next_hover);
+    }
 
-        // Re-track the cursor key's slot without changing `cursor`.
-        let cur = *self.cursor_cell.current();
-        let new_slot = self.find_key_in_band(count, cur.key, cur.band);
-        self.update_selected_slot(marks, new_slot, cur.band);
+    /// The anchor of a `set_rows`: the top row and how far past its top the
+    /// viewport is drawn, when the view is anchored (scrolled down or the
+    /// pointer over the rows).
+    fn anchor_before(&mut self) -> Option<(u32, f32)> {
+        let count = self.list.count_now();
+        let pointer_over = self.book.get_mut().pointer_slot.is_some();
+        if count == 0 || (self.list.drawn_now() <= 0.0 && !pointer_over) {
+            return None;
+        }
+        let top = self.top_row();
+        let pitch = self.list.pitch_now();
+        #[expect(clippy::cast_possible_truncation, reason = "under a pitch")]
+        let within = (self.list.drawn_now() - f64::from(top) * f64::from(pitch)) as f32;
+        Some((top, within))
+    }
 
-        // Re-track the pivot key across `set_rows`: if the pivot key left the
-        // live slots, clear the pivot until the app sets one (MT-D3 §3.7, §5).
-        let cur_pivot = self.book.get_mut().pivot;
-        let (pivot, pivot_at) = self.resolve_pivot(count, cur_pivot);
-        self.apply_pivot(marks, old_count, count, pivot, pivot_at);
-
-        // A reveal recorded before the first Place keeps a span; the rows
-        // written since may have moved its key. It follows the key, and is
-        // dropped with it.
-        if let Some((key, band)) = self.book.get_mut().pending_reveal.take()
-            && self.scroll.cancel_pending_reveal()
-        {
-            let slot = match band {
-                Some(band) => self.find_key_in_band(count, Some(key), band),
-                None => self.find_key_any_band(count, key),
-            };
-            if let Some(slot) = slot {
-                self.reveal_slot(marks, slot, key, band);
+    /// Keep the anchored rows on screen after a `set_rows` that only
+    /// inserted and removed rows; a re-sort keeps the position. Read over
+    /// the rows realized before it (the top row among them), whose slots
+    /// the key map still names: one pass over the new order, no scratch
+    /// the size of the rows.
+    fn apply_anchor(&mut self, marks: &mut Marks, (top, within): (u32, f32)) {
+        let book = self.book.get_mut();
+        let Range { start, end } = book.realized;
+        if top < start || top >= end {
+            return;
+        }
+        // Each realized row's new position: the copy nearest its old one (a
+        // key shown twice is a caller bug a debug build stops).
+        book.moved.fill(FREE);
+        for (p, row) in book.order.iter().enumerate() {
+            #[expect(clippy::cast_possible_truncation, reason = "count <= u32::MAX")]
+            let p = p as u32;
+            for k in row.keys {
+                if k == NO_KEY {
+                    continue;
+                }
+                if let Some(s) = map_slot(&book.map, u64::from(k)) {
+                    let s = usize::from(s);
+                    let (old, was) = (book.next[s], book.moved[s]);
+                    if was == FREE || p.abs_diff(old) < was.abs_diff(old) {
+                        book.moved[s] = p;
+                    }
+                }
             }
         }
+        book.by_old.fill(u16::MAX);
+        for (s, &p) in book.next.iter().enumerate() {
+            if p != FREE {
+                #[expect(clippy::cast_possible_truncation, reason = "slots <= MAX_SLOTS")]
+                let s = s as u16;
+                book.by_old[(p - start) as usize] = s;
+            }
+        }
+        let len = (end - start) as usize;
+        // A re-sort: two rows that stayed swapped places.
+        let mut last = None;
+        for &s in &book.by_old[..len] {
+            if s == u16::MAX {
+                continue;
+            }
+            let p = book.moved[usize::from(s)];
+            if p == FREE {
+                continue;
+            }
+            if last.is_some_and(|l| p < l) {
+                return;
+            }
+            last = Some(p);
+        }
+        // The top row, else the next row below it that stayed, kept at its
+        // screen row.
+        let to = (top..end).find_map(|old| {
+            let s = book.by_old[(old - start) as usize];
+            let p = *book.moved.get(usize::from(s))?;
+            (p != FREE).then(|| p.saturating_sub(old - top))
+        });
+        if let Some(row) = to {
+            self.list.set_pos(marks, ListPos { row, within });
+        }
+    }
+
+    /// The first row drawn (whole or in part) at the viewport's top.
+    fn top_row(&mut self) -> u32 {
+        let pitch = f64::from(self.list.pitch_now());
+        let drawn = self.list.drawn_now();
+        // `as` saturates.
+        let row = (drawn / pitch).floor() as u32;
+        row.min(self.list.count_now().saturating_sub(1))
+    }
+
+    /// The pointer's row, counted from the top row.
+    fn pointer_row(&mut self) -> Option<i32> {
+        let slot = self.book.get_mut().pointer_slot?;
+        self.screen_row(slot)
+    }
+
+    /// The hovered row, counted from the top row.
+    fn hover_row(&mut self) -> Option<i32> {
+        let slot = self.hover_rect.current().slot;
+        if slot == u16::MAX {
+            return None;
+        }
+        self.screen_row(slot)
+    }
+
+    fn screen_row(&mut self, slot: u16) -> Option<i32> {
+        let pos = *self.layout.current().get(usize::from(slot))?;
+        if pos == FREE {
+            return None;
+        }
+        let top = self.top_row();
+        i32::try_from(i64::from(pos) - i64::from(top)).ok()
+    }
+
+    /// The live slot at position `pos`.
+    fn slot_at(&mut self, pos: u32) -> Option<u16> {
+        let layout = self.layout.current();
+        #[expect(clippy::cast_possible_truncation, reason = "slots <= MAX_SLOTS")]
+        layout.iter().position(|&p| p == pos).map(|s| s as u16)
+    }
+
+    /// The pool's size.
+    #[expect(clippy::cast_possible_truncation, reason = "slots <= MAX_SLOTS")]
+    const fn pool(&self) -> u32 {
+        self.slots.len() as u32
+    }
+
+    /// The rows to realize for a viewport of `vh` points: every row while
+    /// they fit the pool, else the window, clipped to the pool around the
+    /// top row.
+    fn realized_range(&mut self, vh: f32) -> Range<u32> {
+        let count = self.list.count_now();
+        let pool = self.pool();
+        if count <= pool {
+            return 0..count;
+        }
+        let w = self.list.window_for(vh);
+        if w.end - w.start <= pool {
+            return w;
+        }
+        let top = self.list.pos_now().row.min(count - 1);
+        let start = top.min(count - pool).max(w.start.min(count - pool));
+        start..start + pool
+    }
+
+    /// Realize the rows for a viewport of `vh` points: a key that stays
+    /// keeps its slot, a key that enters takes a free one, and a key that
+    /// leaves frees its slot. Marks only the slots whose row changed, the
+    /// layout when a position did, and the looks, cursor and hover that
+    /// follow.
+    fn realize(&mut self, marks: &mut Marks, vh: f32) {
+        let range = self.realized_range(vh);
+        let Self {
+            slots,
+            layout,
+            live,
+            book,
+            ..
+        } = self;
+        let book = book.get_mut();
+        if range == book.realized && !book.stale {
+            return;
+        }
+        book.next.fill(FREE);
+        book.kept.fill(false);
+        book.enter.clear();
+        for p in range.clone() {
+            let id = ident(&book.order[p as usize], p);
+            match map_slot(&book.map, id) {
+                Some(s) if !book.kept[usize::from(s)] => {
+                    book.kept[usize::from(s)] = true;
+                    book.next[usize::from(s)] = p;
+                }
+                _ => book.enter.push(p),
+            }
+        }
+        // Entering rows take the free slots, lowest first.
+        let mut entering = book.enter.iter();
+        for s in 0..slots.len() {
+            if book.kept[s] {
+                continue;
+            }
+            match entering.next() {
+                Some(&p) => book.next[s] = p,
+                None => break,
+            }
+        }
+        book.map.fill(NO_ENTRY);
+        for (s, cell) in slots.iter_mut().enumerate() {
+            let p = book.next[s];
+            let row = if p == FREE {
+                Slot::EMPTY
+            } else {
+                book.order[p as usize]
+            };
+            cell.set(marks, row);
+            if p != FREE {
+                #[expect(clippy::cast_possible_truncation, reason = "slots <= MAX_SLOTS")]
+                let s = s as u16;
+                map_insert(&mut book.map, ident(&row, p), s);
+                for k in row.keys {
+                    if k != NO_KEY {
+                        map_insert(&mut book.map, u64::from(k), s);
+                    }
+                }
+            }
+        }
+        layout.edit_if(marks, |l| {
+            if **l == *book.next {
+                ((), false)
+            } else {
+                l.copy_from_slice(&book.next);
+                ((), true)
+            }
+        });
+        live.edit_if(marks, |m| {
+            let mut changed = false;
+            for (m, &p) in m.iter_mut().zip(book.next.iter()) {
+                changed |= *m != (p != FREE);
+                *m = p != FREE;
+            }
+            ((), changed)
+        });
+        book.realized = range;
+        book.stale = false;
+        // A pointer or hover over a slot that now shows another row (or
+        // none) is off it until the next pointer event.
+        if let Some(s) = book.pointer_slot
+            && !book.kept[usize::from(s)]
+        {
+            book.pointer_slot = None;
+        }
+        let hover = *self.hover_rect.current();
+        if hover.slot != u16::MAX && !self.book.get_mut().kept[usize::from(hover.slot)] {
+            self.set_hover(marks, SlotRect::NONE);
+        }
+        let cur = *self.cursor_cell.current();
+        let slot = self.find_key_in_band(cur.key, cur.band);
+        self.update_selected_slot(marks, slot, cur.band);
+        self.refresh_looks(marks);
+    }
+
+    /// Realize for the viewport last placed.
+    fn realize_now(&mut self, marks: &mut Marks) {
+        let vh = self.list.viewport_now();
+        self.realize(marks, vh);
+    }
+
+    /// Rows' Build boundary, past the pool: the viewport it was measured
+    /// under (`vh`) may need rows the writers did not realize (it grew), or
+    /// a reveal waits for it. Resolved here, before Measure and Place, so
+    /// the frame that shows the viewport draws its rows.
+    pub(crate) fn realize_for(&mut self, marks: &mut Marks, vh: f32) {
+        self.resolve_pending(marks, vh);
+        self.realize(marks, vh);
+    }
+
+    /// Resolve a reveal that waited for the viewport: from the position it
+    /// was asked at, against `vh`. Dropped with its key.
+    fn resolve_pending(&mut self, marks: &mut Marks, vh: f32) {
+        if vh <= 0.0 {
+            return;
+        }
+        let Some(r) = self.book.get_mut().pending_reveal.take() else {
+            return;
+        };
+        if let Some(p) = self.pos_in_band(r.key, r.band) {
+            self.list.set_pos(marks, r.from);
+            self.list.reveal_in(marks, p, 2, vh);
+        }
+    }
+
+    /// Each live slot's look from the selection and the pivot; marks only
+    /// those that changed.
+    fn refresh_looks(&mut self, marks: &mut Marks) {
+        let count = self.list.count_now();
+        let book = self.book.get_mut();
+        let (selected, at) = (book.selected_slot, book.pivot_at);
+        let band = self.cursor_cell.current().band;
+        for s in 0..self.looks.len() {
+            let pos = self.layout.current()[s];
+            #[expect(clippy::cast_possible_truncation, reason = "slots <= MAX_SLOTS")]
+            let sel = (selected == Some(s as u16) && pos != FREE).then_some(band);
+            let (side, above, below) = pivot_bits(pos, at, count);
+            let look = self.looks[s]
+                .current()
+                .with_selected(sel)
+                .with_pivot(side, above, below);
+            self.looks[s].set(marks, look);
+        }
+    }
+
+    /// The position of `key` in `band` (or either band for `None`): its
+    /// slot's while realized, else a scan of the order (a key press's cost,
+    /// never a frame's).
+    fn pos_in_band(&mut self, key: RowKey, band: Option<u8>) -> Option<u32> {
+        if key == NO_KEY {
+            return None;
+        }
+        // The slots show the order last realized: a `set_rows` not realized
+        // yet is read from its order.
+        if !self.book.get_mut().stale
+            && let Some(slot) = match band {
+                Some(band) => self.find_key_in_band(Some(key), band),
+                None => self.find_key_any_band(key),
+            }
+        {
+            return Some(self.layout.current()[usize::from(slot)]);
+        }
+        let order = &self.book.get_mut().order;
+        #[expect(clippy::cast_possible_truncation, reason = "count <= u32::MAX")]
+        order
+            .iter()
+            .position(|s| match band {
+                Some(b) => s.keys.get(usize::from(b)) == Some(&key),
+                None => s.keys.contains(&key),
+            })
+            .map(|p| p as u32)
     }
 
     /// Select `(key, band)`, marking only the old and new selected slots'
     /// looks, `cursor`, `band` (when changed), and `sel_rect`, then revealing
-    /// the newly selected slot with a 2-row margin. (A pointer selection
-    /// does not reveal: its row is already under the pointer, and a reveal
-    /// would move another row under it.)
+    /// the selected row with a 2-row margin. (A pointer selection does not
+    /// reveal: its row is already under the pointer, and a reveal would move
+    /// another row under it.)
     ///
-    /// Returns [`Shown::Yes`] with the slot index if a live slot displays
-    /// `key` in `band`, or [`Shown::No`] otherwise (the cursor is still
-    /// updated, and no slot is highlighted).
+    /// Returns [`Shown::Yes`] with the slot index if a slot shows `key` in
+    /// `band` once revealed, or [`Shown::No`] when the key is not among the
+    /// rows (the cursor is still updated, and no slot is highlighted).
     pub fn select(&mut self, marks: &mut Marks, key: Option<RowKey>, band: u8) -> Shown {
         self.select_at(marks, key, band, true)
     }
 
-    /// [`Self::select`], revealing the selected slot only when `reveal`.
+    /// [`Self::select`], revealing the selected row only when `reveal`.
     pub(crate) fn select_at(
         &mut self,
         marks: &mut Marks,
@@ -839,112 +1259,118 @@ impl TableState {
             },
         );
         self.band.set(marks, band);
-        let count = *self.count_cell.current();
-        let new_slot = self.find_key_in_band(count, normalized, band);
-        self.update_selected_slot(marks, new_slot, band);
-        match new_slot {
-            Some(slot) => {
-                if reveal && let Some(key) = normalized {
-                    self.reveal_slot(marks, slot, key, Some(band));
-                }
-                Shown::Yes(slot)
-            }
-            None => Shown::No,
+        if reveal
+            && let Some(key) = normalized
+            && let Some(p) = self.pos_in_band(key, Some(band))
+        {
+            self.reveal_pos(marks, key, Some(band), p);
         }
+        let slot = self.find_key_in_band(normalized, band);
+        self.update_selected_slot(marks, slot, band);
+        slot.map_or(Shown::No, Shown::Yes)
     }
 
-    /// Scroll the live slot currently displaying `key` (in either band) into
-    /// view with a 2-row margin without changing the selection.
+    /// Scroll the row showing `key` (in either band) into view with a 2-row
+    /// margin without changing the selection.
     pub fn reveal(&mut self, marks: &mut Marks, key: RowKey) -> Shown {
-        let count = *self.count_cell.current();
-        match self.find_key_any_band(count, key) {
-            Some(slot) => {
-                self.reveal_slot(marks, slot, key, None);
-                Shown::Yes(slot)
-            }
-            None => Shown::No,
+        let Some(p) = self.pos_in_band(key, None) else {
+            return Shown::No;
+        };
+        self.reveal_pos(marks, key, None, p);
+        self.find_key_any_band(key).map_or(Shown::No, Shown::Yes)
+    }
+
+    /// Reveal position `p`, which shows `key`. Before the port places a
+    /// viewport the reveal waits, by key, from the position it was asked at
+    /// (past the pool its rows are realized where a top reveal puts them,
+    /// meanwhile).
+    fn reveal_pos(&mut self, marks: &mut Marks, key: RowKey, band: Option<u8>, p: u32) {
+        if self.list.viewport_now() > 0.0 {
+            self.book.get_mut().pending_reveal = None;
+            self.list.reveal(marks, p, 2);
+            self.realize_now(marks);
+            return;
+        }
+        let from = match self.book.get_mut().pending_reveal {
+            Some(r) => r.from,
+            None => self.list.pos_now(),
+        };
+        self.book.get_mut().pending_reveal = Some(PendingReveal { key, band, from });
+        if self.list.count_now() > self.pool() {
+            self.list.set_pos(marks, from);
+            self.list.reveal(marks, p, 2);
+            self.realize_now(marks);
         }
     }
 
     /// Place or clear the ladder's pivot line, updating `pivot_at` and only
     /// the slots whose pivot side or edge bits changed.
     ///
-    /// A [`Pivot::Above`] key must be live: write the rows that show it
-    /// ([`Self::set_rows`]) first, since a key no live slot shows clears the
+    /// A [`Pivot::Above`] key must be among the rows: write them
+    /// ([`Self::set_rows`]) first, since a key not among them clears the
     /// pivot rather than waiting for the key.
     pub fn set_pivot(&mut self, marks: &mut Marks, pivot: Pivot) {
-        let count = *self.count_cell.current();
-        let (pivot, pivot_at) = self.resolve_pivot(count, pivot);
-        self.apply_pivot(marks, count, count, pivot, pivot_at);
+        let (pivot, at) = self.resolve_pivot(pivot);
+        self.apply_pivot(marks, pivot, at);
     }
 
-    /// Evaluate navigation verb `verb` over the mounted slots and current
-    /// [`Cursor`], calling [`Self::select`] on movement.
+    /// Evaluate navigation verb `verb` over the rows in their order and the
+    /// current [`Cursor`], calling [`Self::select`] on movement.
     pub fn nav(&mut self, marks: &mut Marks, verb: Nav) -> NavOutcome {
-        let count = *self.count_cell.current();
+        let count = self.list.count_now();
         if count == 0 {
             return NavOutcome::Empty;
         }
         let cur = *self.cursor_cell.current();
         let Some(cur_key) = cur.key else {
-            return self.nav_select_first_visible(marks, count, cur.band);
+            return self.nav_select_first_visible(marks, cur.band);
         };
-        let Some(cur_slot) = self.find_key_in_band(count, Some(cur_key), cur.band) else {
+        let Some(cur_pos) = self.pos_in_band(cur_key, Some(cur.band)) else {
             return NavOutcome::Lost;
         };
         let band = cur.band;
-        let band_idx = usize::from(band);
-        let n = usize::from(count);
-        let cur_idx = usize::from(cur_slot);
-
+        let b = usize::from(band.min(1));
+        let page = if matches!(verb, Nav::PageUp | Nav::PageDown) {
+            self.page_step()
+        } else {
+            0
+        };
+        let order = &self.book.get_mut().order;
+        let at = |p: u32| order[p as usize].keys[b];
         let target: Option<(RowKey, u8)> = match verb {
             Nav::Left => {
-                if band == 1 {
-                    let key = self.slots[cur_idx].current().keys[0];
-                    (key != NO_KEY).then_some((key, 0))
-                } else {
-                    None
-                }
+                let key = order[cur_pos as usize].keys[0];
+                (band == 1 && key != NO_KEY).then_some((key, 0))
             }
             Nav::Right => {
-                if band == 0 {
-                    let key = self.slots[cur_idx].current().keys[1];
-                    (key != NO_KEY).then_some((key, 1))
-                } else {
-                    None
-                }
+                let key = order[cur_pos as usize].keys[1];
+                (band == 0 && key != NO_KEY).then_some((key, 1))
             }
-            Nav::Home => (0..n)
-                .find_map(|i| {
-                    let k = self.slots[i].current().keys[band_idx];
-                    (k != NO_KEY).then_some((i, k))
-                })
-                .and_then(|(i, k)| (i != cur_idx).then_some((k, band))),
-            Nav::End => (0..n)
+            Nav::Home => (0..count)
+                .find(|&p| at(p) != NO_KEY)
+                .filter(|&p| p != cur_pos)
+                .map(|p| (at(p), band)),
+            Nav::End => (0..count)
                 .rev()
-                .find_map(|i| {
-                    let k = self.slots[i].current().keys[band_idx];
-                    (k != NO_KEY).then_some((i, k))
-                })
-                .and_then(|(i, k)| (i != cur_idx).then_some((k, band))),
+                .find(|&p| at(p) != NO_KEY)
+                .filter(|&p| p != cur_pos)
+                .map(|p| (at(p), band)),
             Nav::Up | Nav::Down | Nav::By(_) | Nav::PageUp | Nav::PageDown => {
                 let step = match verb {
                     Nav::Up => -1_i32,
-                    Nav::Down => 1_i32,
+                    Nav::Down => 1,
                     Nav::By(delta) => i32::from(delta),
-                    Nav::PageUp => -self.page_step(),
-                    Nav::PageDown => self.page_step(),
+                    Nav::PageUp => -page,
+                    Nav::PageDown => page,
                     _ => unreachable!(),
                 };
-                self.step_in_band(n, cur_idx, band_idx, step)
-                    .map(|k| (k, band))
+                step_in(order, cur_pos, b, step).map(|k| (k, band))
             }
         };
-
         let Some((next_key, next_band)) = target else {
             return NavOutcome::Edge;
         };
-        // A release build may show a key twice: a step onto a later copy
+        // A release build may hold a key twice: a step onto a later copy
         // resolves to the first, so the cursor would not move.
         if next_key == cur_key && next_band == band {
             return NavOutcome::Edge;
@@ -962,22 +1388,28 @@ impl TableState {
         *self.cursor_cell.get(lease)
     }
 
-    /// Return the mounted slot index currently showing `key` (in either band),
-    /// or `None` if `key` is [`NO_KEY`] or not among the live slots.
+    /// The slot showing `key` (in either band), or `None` if `key` is
+    /// [`NO_KEY`] or not realized. A key keeps its slot while it stays
+    /// realized, whatever its position.
     #[must_use]
     pub fn slot_of(&self, lease: &Lease<'_>, key: RowKey) -> Option<u16> {
         if key == NO_KEY {
             return None;
         }
-        let count = usize::from(*self.count_cell.get(lease));
-        for (idx, cell) in self.slots[..count].iter().enumerate() {
-            let slot = cell.get(lease);
-            if slot.keys[0] == key || slot.keys[1] == key {
-                #[expect(clippy::cast_possible_truncation, reason = "idx < MAX_SLOTS")]
-                return Some(idx as u16);
-            }
-        }
-        None
+        map_slot(&self.book.get(lease).map, u64::from(key))
+    }
+
+    /// The position slot `slot` shows, or `None` while it shows no row.
+    #[must_use]
+    pub fn slot_pos(&self, lease: &Lease<'_>, slot: u16) -> Option<u32> {
+        let pos = *self.layout.get(lease).get(usize::from(slot))?;
+        (pos != FREE).then_some(pos)
+    }
+
+    /// The table's scroll position (outside the phases).
+    #[must_use]
+    pub fn pos(&self, lease: &Lease<'_>) -> ListPos {
+        self.list.pos(lease)
     }
 
     /// Read the selected look of `slot` outside the phases.
@@ -999,26 +1431,20 @@ impl TableState {
         ))
     }
 
-    /// Read the live row count outside the phases.
+    /// Read the row count outside the phases.
     #[must_use]
-    pub fn count(&self, lease: &Lease<'_>) -> u16 {
-        *self.count_cell.get(lease)
+    pub fn count(&self, lease: &Lease<'_>) -> u32 {
+        self.list.count(lease)
     }
 
-    /// Read the current pivot slot index (`0..count` for `Above`, `count` for
-    /// `End`, or `u16::MAX` when no pivot is active) outside the phases.
+    /// Read the pivot's position (`0..count` for `Above`, `count` for `End`,
+    /// or `u32::MAX` when no pivot is active) outside the phases.
     #[must_use]
-    pub fn pivot_at(&self, lease: &Lease<'_>) -> u16 {
-        *self.pivot_at_cell.get(lease)
+    pub fn pivot_at(&self, lease: &Lease<'_>) -> u32 {
+        self.book.get(lease).pivot_at
     }
 
-    /// Read the overflow row count (`total - count`) outside the phases.
-    #[must_use]
-    pub fn more(&self, lease: &Lease<'_>) -> u32 {
-        *self.more_cell.get(lease)
-    }
-
-    /// Fixed mounted slot capacity chosen at [`TableState::new`].
+    /// The slot pool's size, chosen at [`TableState::new`].
     #[must_use]
     pub const fn slots_len(&self) -> u16 {
         #[expect(clippy::cast_possible_truncation, reason = "slots <= MAX_SLOTS (1024)")]
@@ -1037,16 +1463,20 @@ impl TableState {
         &self.slots
     }
 
-    pub(crate) const fn count_local(&self) -> &Local<u16> {
-        &self.count_cell
+    pub(crate) const fn layout_local(&self) -> &Local<Box<[u32]>> {
+        &self.layout
     }
 
-    pub(crate) const fn more_local(&self) -> &Local<u32> {
-        &self.more_cell
+    pub(crate) const fn live_local(&self) -> &Local<Box<[bool]>> {
+        &self.live
     }
 
-    pub(crate) const fn has_more_local(&self) -> &Local<bool> {
-        &self.has_more_cell
+    pub(crate) const fn past_pool_local(&self) -> &Local<bool> {
+        &self.past_pool
+    }
+
+    pub(crate) const fn list_ref(&self) -> &ListState {
+        &self.list
     }
 
     pub(crate) const fn sel_rect_local(&self) -> &Local<SlotRect> {
@@ -1102,7 +1532,7 @@ impl TableState {
         });
     }
 
-    /// Whether live slot `slot` shows a key in `band`.
+    /// Whether slot `slot` shows a key in `band`.
     fn slot_shows_key(&mut self, slot: u16, band: u8) -> bool {
         self.slots[usize::from(slot)].current().keys[usize::from(band.min(1))] != NO_KEY
     }
@@ -1128,6 +1558,11 @@ impl TableState {
         }
     }
 
+    /// Whether `key` is among the rows (a key on glass a pointer binds).
+    pub(crate) fn holds_key(&mut self, key: RowKey) -> bool {
+        self.pos_in_band(key, None).is_some()
+    }
+
     pub(crate) fn cursor_current(&mut self) -> Cursor {
         *self.cursor_cell.current()
     }
@@ -1136,218 +1571,101 @@ impl TableState {
     /// `Some((key, band, slot))`.
     pub(crate) fn shown_cursor(&mut self) -> Option<(RowKey, u8, u16)> {
         let cur = *self.cursor_cell.current();
-        let count = *self.count_cell.current();
         let key = cur.key?;
-        let slot = self.find_key_in_band(count, Some(key), cur.band)?;
+        let slot = self.find_key_in_band(Some(key), cur.band)?;
         Some((key, cur.band, slot))
     }
 
-    pub(crate) const fn scroll_ref(&self) -> &ScrollState {
-        &self.scroll
+    /// The wheel's, the keys' and the track's move ([`ScrollAt::scroll_by`]):
+    /// the list's move, then the rows it brings in. A scroll ends a reveal
+    /// that waited for the first place.
+    pub(crate) fn scroll_rows_by(
+        &mut self,
+        marks: &mut Marks,
+        axes: ScrollAxes,
+        d: [f32; 2],
+    ) -> [f32; 2] {
+        self.book.get_mut().pending_reveal = None;
+        let moved = ScrollModel::scroll_by(&mut self.list, marks, axes, d);
+        self.realize_now(marks);
+        moved
     }
 
-    pub(crate) const fn scroll_mut(&mut self) -> &mut ScrollState {
-        &mut self.scroll
+    /// The thumb's move ([`ScrollAt::set_fraction`]), as [`Self::scroll_rows_by`].
+    pub(crate) fn rows_to_fraction(&mut self, marks: &mut Marks, axis: Axis, f: f64) {
+        self.book.get_mut().pending_reveal = None;
+        ScrollModel::set_fraction(&mut self.list, marks, axis, f);
+        self.realize_now(marks);
     }
 
-    /// The offset the port will show for `count` rows (and the footer row
-    /// when `has_more`): the stored offset clamped to the table's own
-    /// content; `0.0` before the first `Place`.
-    fn own_shown_y(&mut self, count: u16, has_more: bool) -> f32 {
-        let stored_y = self.scroll.stored_y();
-        self.own_max_y(count, has_more)
-            .map_or(0.0, |max_y| stored_y.clamp(0.0, max_y))
-    }
-
-    /// The insert anchor over the first `count` slots at offset `shown_y`:
-    /// the first visible slot, its key and band. Engaged when the offset is
-    /// past the top or the pointer is over a row; `None` otherwise, or when
-    /// that slot shows no key.
-    fn insert_anchor(&mut self, count: u16, shown_y: f32) -> Option<(usize, RowKey, u8)> {
-        let book = self.book.get_mut();
-        let (row_h, pointer_over) = (book.row_h, book.pointer_slot.is_some());
-        if count == 0 || (shown_y <= 0.0 && !pointer_over) {
-            return None;
+    /// The port's Place boundary ([`ScrollAt::place`]). While the rows fit
+    /// the pool every one is realized, so a reveal that waited for the
+    /// viewport moves the position only (Props reads it). Past the pool,
+    /// Rows' Build boundary realized for this viewport already
+    /// ([`Self::realize_for`]): realizing here would move slots after Place
+    /// ran.
+    pub(crate) fn placed_at(&mut self, marks: &mut Marks, placed: Placed) {
+        ScrollModel::place(&mut self.list, marks, placed);
+        if self.list.count_now() <= self.pool() {
+            self.resolve_pending(marks, placed.extent.viewport.height);
         }
+    }
+
+    /// The rows the viewport last placed shows whole, at least one.
+    fn page_step(&mut self) -> i32 {
+        let pitch = self.list.pitch_now();
+        let vh = self.list.viewport_now();
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "shown_y >= 0 and clamped to count - 1 <= MAX_SLOTS"
+            reason = "vh >= 0 and pitch >= 1; `as` saturates"
         )]
-        let first_vis =
-            ((shown_y / row_h).floor().max(0.0) as usize).min(usize::from(count).saturating_sub(1));
-        let s = *self.slots[first_vis].current();
-        if s.keys[0] != NO_KEY {
-            Some((first_vis, s.keys[0], 0_u8))
-        } else if s.keys[1] != NO_KEY {
-            Some((first_vis, s.keys[1], 1_u8))
-        } else {
-            None
-        }
+        let rows = (vh / pitch).floor().max(0.0) as u32;
+        i32::try_from(rows.saturating_sub(1).max(1)).unwrap_or(i32::MAX)
     }
 
-    /// The largest offset the table's port can show for `count` rows (and
-    /// the "+N more" footer row when `has_more`), against the viewport the
-    /// port last placed; `None` before the first `Place`.
-    fn own_max_y(&mut self, count: u16, has_more: bool) -> Option<f32> {
-        let vp_h = self.scroll.viewport_h();
-        if !vp_h.is_finite() || vp_h <= 0.0 {
-            return None;
-        }
-        Some((self.own_content_h(count, has_more) - vp_h).max(0.0))
-    }
-
-    /// The height the port will place for `count` rows (and the "+N more"
-    /// footer row when `has_more`): on the device grid of the scale the port
-    /// last placed at, as Rows' measure commits it, so the table's end is
-    /// the port's to the pixel. Unsnapped before the first `Place`. With no
-    /// rows, Rows also measures the empty line, which this leaves out: the
-    /// end differs only under a viewport shorter than one row.
-    fn own_content_h(&mut self, count: u16, has_more: bool) -> f32 {
-        let row_h = self.book.get_mut().row_h;
-        let raw = f32::from(count.saturating_add(u16::from(has_more))) * row_h;
-        let scale = self.scroll.placed_scale();
-        // `placed_scale` is 0.0 or finite and positive, so one compare: an
-        // `is_finite` test beside it costs each arrow key 19 instructions
-        // (F-773).
-        if scale > 0.0 {
-            kui_core::layout::snap(raw, scale)
-        } else {
-            raw
-        }
-    }
-
-    /// The live slot showing `key` in `band` nearest `near`, searching
-    /// outward (ties go up). A release build with a duplicated key keeps the
-    /// anchor on the copy nearest where it was.
-    fn find_key_near(&mut self, count: u16, key: RowKey, band: u8, near: u16) -> Option<u16> {
-        let band_idx = usize::from(band);
-        if key == NO_KEY || band_idx >= 2 || count == 0 {
-            return None;
-        }
-        let n = usize::from(count);
-        let near = usize::from(near).min(n - 1);
-        for dist in 0..n {
-            let up = near.checked_sub(dist);
-            let down = Some(near + dist).filter(|&i| dist > 0 && i < n);
-            if up.is_none() && down.is_none() {
-                break;
-            }
-            for idx in [up, down].into_iter().flatten() {
-                if self.slots[idx].current().keys[band_idx] == key {
-                    #[expect(clippy::cast_possible_truncation, reason = "idx < MAX_SLOTS")]
-                    return Some(idx as u16);
-                }
-            }
-        }
-        None
-    }
-
-    fn find_key_any_band(&mut self, count: u16, key: RowKey) -> Option<u16> {
+    fn find_key_any_band(&mut self, key: RowKey) -> Option<u16> {
         if key == NO_KEY {
             return None;
         }
-        let n = usize::from(count);
-        for idx in 0..n {
-            let s = *self.slots[idx].current();
-            if s.keys[0] == key || s.keys[1] == key {
-                #[expect(clippy::cast_possible_truncation, reason = "idx < MAX_SLOTS")]
-                return Some(idx as u16);
-            }
-        }
-        None
+        map_slot(&self.book.get_mut().map, u64::from(key))
     }
 
-    fn viewport_rows(&mut self) -> u32 {
-        let row_h = self.book.get_mut().row_h;
-        let vp_h = self.scroll.viewport_h();
-        if !vp_h.is_finite() || vp_h <= 0.0 {
-            return 0;
+    fn find_key_in_band(&mut self, key: Option<RowKey>, band: u8) -> Option<u16> {
+        let target = key.filter(|&k| k != NO_KEY)?;
+        let b = usize::from(band);
+        if b >= 2 {
+            return None;
         }
+        let slot = map_slot(&self.book.get_mut().map, u64::from(target))?;
+        (self.slots[usize::from(slot)].current().keys[b] == target).then_some(slot)
+    }
+
+    fn nav_select_first_visible(&mut self, marks: &mut Marks, preferred_band: u8) -> NavOutcome {
+        let count = self.list.count_now();
+        let pitch = f64::from(self.list.pitch_now());
+        let drawn = self.list.drawn_now();
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "vp_h > 0 and row_h > 0"
+            reason = "drawn >= 0; `as` saturates"
         )]
-        {
-            (vp_h / row_h).floor().max(0.0) as u32
-        }
-    }
-
-    fn page_step(&mut self) -> i32 {
-        let rows = self.viewport_rows().saturating_sub(1).max(1);
-        i32::try_from(rows).unwrap_or(i32::MAX)
-    }
-
-    /// Reveal `slot`, which shows `key` (in `band`, or any band for
-    /// `None`). Before the first `Place` the scroll keeps the span pending
-    /// and the table keeps the key, so a `set_rows` before the first frame
-    /// moves the reveal with its row.
-    fn reveal_slot(&mut self, marks: &mut Marks, slot: u16, key: RowKey, band: Option<u8>) {
-        let row_h = self.book.get_mut().row_h;
-        let vp_h = self.scroll.viewport_h();
-        let placed = vp_h.is_finite() && vp_h > 0.0;
-        self.book.get_mut().pending_reveal = (!placed).then_some((key, band));
-        let margin = if placed {
-            let vp_rows = self.viewport_rows();
-            let margin_rows = (vp_rows.saturating_sub(1) / 2).min(2);
-            #[expect(clippy::cast_precision_loss, reason = "margin_rows is 0..=2")]
-            {
-                (margin_rows as f32) * row_h
-            }
-        } else {
-            // Before the first `ScrollPort::place`, store the 2-row request;
-            // `ScrollState::reveal_y` clamps margin once viewport height lands.
-            2.0 * row_h
-        };
-        // Against the rows as written, not as the port last placed them:
-        // a `set_rows` earlier in this frame changed them. The content is on
-        // the port's device grid, and `reveal_y_within` takes the span's
-        // bottom on it, so the last row's reveal stores the port's own end.
-        let count = *self.count_cell.current();
-        let has_more = *self.has_more_cell.current();
-        let content_h = self.own_content_h(count, has_more);
-        let top = row_y(slot, row_h);
-        self.scroll
-            .reveal_y_within(marks, [top, top + row_h], margin, content_h);
-    }
-
-    fn nav_select_first_visible(
-        &mut self,
-        marks: &mut Marks,
-        count: u16,
-        preferred_band: u8,
-    ) -> NavOutcome {
-        let row_h = self.book.get_mut().row_h;
-        let has_more = *self.has_more_cell.current();
-        let shown_y = self.own_shown_y(count, has_more);
-        let n = usize::from(count);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "shown_y >= 0 and clamped to n - 1 <= MAX_SLOTS"
-        )]
-        let first_vis =
-            (((shown_y / row_h) - 1e-4).ceil().max(0.0) as usize).min(n.saturating_sub(1));
+        let first_vis = (((drawn / pitch) - 1e-4).ceil().max(0.0) as u32).min(count - 1);
         let pref = usize::from(preferred_band.min(1));
         let alt = 1 - pref;
-
-        let pick_from = |this: &mut Self, start: usize, end: usize| -> Option<(RowKey, u8)> {
-            for i in start..end {
-                let keys = this.slots[i].current().keys;
-                if keys[pref] != NO_KEY {
-                    #[expect(clippy::cast_possible_truncation, reason = "pref is 0 or 1")]
-                    return Some((keys[pref], pref as u8));
-                }
-                if keys[alt] != NO_KEY {
-                    #[expect(clippy::cast_possible_truncation, reason = "alt is 0 or 1")]
-                    return Some((keys[alt], alt as u8));
-                }
+        let order = &self.book.get_mut().order;
+        let pick = |p: u32| -> Option<(RowKey, u8)> {
+            let keys = order[p as usize].keys;
+            #[expect(clippy::cast_possible_truncation, reason = "a band is 0 or 1")]
+            if keys[pref] != NO_KEY {
+                Some((keys[pref], pref as u8))
+            } else if keys[alt] != NO_KEY {
+                Some((keys[alt], alt as u8))
+            } else {
+                None
             }
-            None
         };
-
-        let found = pick_from(self, first_vis, n).or_else(|| pick_from(self, 0, first_vis));
+        let found = (first_vis..count).chain(0..first_vis).find_map(pick);
         let Some((key, band)) = found else {
             return NavOutcome::Empty;
         };
@@ -1358,136 +1676,33 @@ impl TableState {
         })
     }
 
-    fn step_in_band(
-        &mut self,
-        count: usize,
-        cur_idx: usize,
-        band_idx: usize,
-        step: i32,
-    ) -> Option<RowKey> {
-        if step == 0 || band_idx >= 2 {
-            return None;
-        }
-        let mut remaining = step.unsigned_abs();
-        let mut last_valid: Option<RowKey> = None;
-        if step > 0 {
-            for i in (cur_idx + 1)..count {
-                let k = self.slots[i].current().keys[band_idx];
-                if k != NO_KEY {
-                    last_valid = Some(k);
-                    remaining -= 1;
-                    if remaining == 0 {
-                        break;
-                    }
-                }
-            }
-        } else {
-            for i in (0..cur_idx).rev() {
-                let k = self.slots[i].current().keys[band_idx];
-                if k != NO_KEY {
-                    last_valid = Some(k);
-                    remaining -= 1;
-                    if remaining == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-        last_valid
-    }
-
-    /// `pivot` over the first `count` live slots: the pivot to store (an
-    /// `Above` whose key no live slot shows is cleared) and its slot index
-    /// (`u16::MAX` for none). One key scan.
-    fn resolve_pivot(&mut self, count: u16, pivot: Pivot) -> (Pivot, u16) {
+    /// `pivot` over the rows: the pivot to store (an `Above` whose key is
+    /// not among the rows is cleared) and its position ([`FREE`] for none).
+    fn resolve_pivot(&mut self, pivot: Pivot) -> (Pivot, u32) {
+        let count = self.list.count_now();
         let at = match pivot {
-            Pivot::None => u16::MAX,
-            Pivot::Above(key) => self.find_key_any_band(count, key).unwrap_or(u16::MAX),
-            Pivot::End => {
-                if count > 0 {
-                    count
-                } else {
-                    u16::MAX
-                }
-            }
+            Pivot::None => FREE,
+            Pivot::Above(key) => self.pos_in_band(key, None).unwrap_or(FREE),
+            Pivot::End if count > 0 => count,
+            Pivot::End => FREE,
         };
         match pivot {
-            Pivot::Above(_) if at == u16::MAX => (Pivot::None, u16::MAX),
+            Pivot::Above(_) if at == FREE => (Pivot::None, FREE),
             other => (other, at),
         }
     }
 
-    /// Store the resolved `pivot` at `new_pivot_at` and rewrite only the
-    /// looks whose pivot bits can change.
-    fn apply_pivot(
-        &mut self,
-        marks: &mut Marks,
-        old_count: u16,
-        count: u16,
-        pivot: Pivot,
-        new_pivot_at: u16,
-    ) {
-        let old_pivot_at = self.book.get_mut().pivot_at;
-        self.book.get_mut().pivot = pivot;
-        self.book.get_mut().pivot_at = new_pivot_at;
-        self.pivot_at_cell.set(marks, new_pivot_at);
-
-        // No pivot before or after: every look's pivot bits are already 0.
-        let max_touch = usize::from(old_count.max(count));
-        if max_touch == 0 || (old_pivot_at == u16::MAX && new_pivot_at == u16::MAX) {
+    /// Store the resolved `pivot` at `at` and rewrite only the looks whose
+    /// pivot bits changed.
+    fn apply_pivot(&mut self, marks: &mut Marks, pivot: Pivot, at: u32) {
+        let book = self.book.get_mut();
+        let old = book.pivot_at;
+        book.pivot = pivot;
+        book.pivot_at = at;
+        if old == FREE && at == FREE {
             return;
         }
-
-        // Determine the minimal index span whose pivot look bits can differ:
-        // when both old and new pivots are active at the same count, only
-        // slots between old_pivot_at and new_pivot_at (inclusive of edge_below)
-        // can change (MT-D3 §3.3, §3.5: |b - a| + 1 slots on a pivot jump).
-        let (lo, hi) = if old_count == count && old_pivot_at != u16::MAX && new_pivot_at != u16::MAX
-        {
-            let a = usize::from(old_pivot_at);
-            let b = usize::from(new_pivot_at);
-            let start = a.min(b).saturating_sub(1);
-            let end = a.max(b).min(max_touch - 1);
-            (start, end)
-        } else {
-            (0, max_touch - 1)
-        };
-
-        let n = usize::from(count);
-        for i in lo..=hi {
-            let (side, edge_above, edge_below) = if i >= n || new_pivot_at == u16::MAX {
-                (0_u8, false, false)
-            } else {
-                let p = usize::from(new_pivot_at);
-                if p == n {
-                    (1_u8, false, i + 1 == n)
-                } else if i < p {
-                    (1_u8, false, false)
-                } else {
-                    (2_u8, i == p, false)
-                }
-            };
-            let next_look = self.looks[i]
-                .current()
-                .with_pivot(side, edge_above, edge_below);
-            self.looks[i].set(marks, next_look);
-        }
-    }
-
-    fn find_key_in_band(&mut self, count: u16, key: Option<RowKey>, band: u8) -> Option<u16> {
-        let target = key.filter(|&k| k != NO_KEY)?;
-        let band_idx = usize::from(band);
-        if band_idx >= 2 {
-            return None;
-        }
-        let n = usize::from(count);
-        for idx in 0..n {
-            if self.slots[idx].current().keys[band_idx] == target {
-                #[expect(clippy::cast_possible_truncation, reason = "idx < MAX_SLOTS")]
-                return Some(idx as u16);
-            }
-        }
-        None
+        self.refresh_looks(marks);
     }
 
     fn update_selected_slot(&mut self, marks: &mut Marks, new_slot: Option<u16>, band: u8) {
@@ -1561,9 +1776,11 @@ impl<S, R> fmt::Debug for Source<S, R> {
 }
 
 impl<S: State, R> Source<S, R> {
-    /// Construct a [`Source`] from a [`TableState`] lens and total row getter.
+    /// An app-ordered table's source: the [`TableState`] lens and the
+    /// total row getter. The app passes the order with
+    /// [`TableState::set_rows`].
     #[must_use]
-    pub const fn new(table: Lens<S, TableState>, row: fn(&S, RowKey) -> &Local<R>) -> Self {
+    pub const fn keyed(table: Lens<S, TableState>, row: fn(&S, RowKey) -> &Local<R>) -> Self {
         Self { table, row }
     }
 
@@ -1613,8 +1830,9 @@ impl<S: State, R> Source<S, R> {
     }
 }
 
-/// Crate-private [`ScrollAt`] adapter projecting `TableState.scroll` through a
-/// `Lens<S, TableState>`.
+/// Crate-private [`ScrollAt`] adapter projecting `TableState`'s nested
+/// [`ListState`] through a `Lens<S, TableState>`. Its moves realize the rows
+/// they bring in beside the model.
 pub(crate) struct TableScroll<S>(pub(crate) Lens<S, TableState>);
 
 impl<S> Clone for TableScroll<S> {
@@ -1635,7 +1853,7 @@ impl<S> Eq for TableScroll<S> {}
 
 impl<S: State> ScrollAt for TableScroll<S> {
     type S = S;
-    type Model = ScrollState;
+    type Model = ListState;
 
     #[inline]
     fn state(self) -> StateId<Self::S> {
@@ -1643,35 +1861,44 @@ impl<S: State> ScrollAt for TableScroll<S> {
     }
 
     #[inline]
-    fn get(self, state: &Self::S) -> &ScrollState {
-        self.0.get(state).scroll_ref()
+    fn get(self, state: &Self::S) -> &ListState {
+        self.0.get(state).list_ref()
     }
 
     #[inline]
-    fn get_mut(self, state: &mut Self::S) -> &mut ScrollState {
-        self.0.get_mut(state).scroll_mut()
+    fn get_mut(self, state: &mut Self::S) -> &mut ListState {
+        &mut self.0.get_mut(state).list
+    }
+
+    fn scroll_by(
+        self,
+        root: &mut Self::S,
+        marks: &mut Marks,
+        axes: ScrollAxes,
+        d: [f32; 2],
+    ) -> [f32; 2] {
+        self.0.get_mut(root).scroll_rows_by(marks, axes, d)
+    }
+
+    fn set_fraction(self, root: &mut Self::S, marks: &mut Marks, axis: Axis, f: f64) {
+        self.0.get_mut(root).rows_to_fraction(marks, axis, f);
+    }
+
+    fn place(self, root: &mut Self::S, marks: &mut Marks, placed: Placed) {
+        self.0.get_mut(root).placed_at(marks, placed);
     }
 }
 
-/// Logical y offset of `slot` within `Rows`, shared by placement and reveal
-/// math.
+/// The y of the row at position `pos` within `Rows`, which places its rows
+/// from position `base` at the snapped `pitch`: every slot is one snapped
+/// pitch tall, so the rows tile the device grid.
 #[inline]
 #[must_use]
-pub(crate) fn row_y(slot: u16, row_h: f32) -> f32 {
-    f32::from(slot) * row_h
-}
-
-/// Slot `slot`'s span `[y0, y1]` within `Rows`, both ends snapped to whole
-/// device pixels at `scale`: slot boxes measured and placed on these spans
-/// tile `Rows` with no gap and no overlap whatever `row_h * scale` is (a
-/// row height of 20.4 points at 1x gives 20- and 21-pixel slots).
-#[inline]
-#[must_use]
-pub(crate) fn slot_span(slot: u16, row_h: f32, scale: f32) -> [f32; 2] {
-    // `slot < MAX_SLOTS`, so `slot + 1` cannot overflow; slot `i`'s bottom
-    // and slot `i + 1`'s top are one product, so they snap alike.
-    [
-        kui_core::layout::snap(row_y(slot, row_h), scale),
-        kui_core::layout::snap(row_y(slot.saturating_add(1), row_h), scale),
-    ]
+pub(crate) fn pos_y(pos: u32, base: u32, pitch: f32) -> f32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "pos - base < BODY_ROWS, exact in f32"
+    )]
+    let rows = pos.saturating_sub(base) as f32;
+    rows * pitch
 }

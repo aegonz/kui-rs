@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use kui_core::cells::Local;
 use kui_core::input::{
     Button as PointerButton, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point,
-    Stamp, Text,
+    Stamp, Text, WheelPhase,
 };
 use kui_core::layout::{Align, Constraints, Size};
 use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeId, NodeKind, SegmentSpec};
@@ -19,9 +19,9 @@ use kui_core::phase::{
 };
 use kui_records::{DeltaCapacity, FrameDelta, QuadRec};
 use kui_table::{
-    By, Cell, Col, Cursor, Level, NO_KEY, Nav, NavKeys, NavOutcome, Picked, Pivot, PivotSide,
-    RowHit, RowInk, RowKey, SelectionBody, Shown, Slot, SlotRowBody, Source, Table, TableAction,
-    TableBody, TableState, Tone,
+    By, Cell, Col, Cursor, Level, ListPos, NO_KEY, Nav, NavKeys, NavOutcome, Picked, Pivot,
+    PivotSide, RowHit, RowInk, RowKey, RowsBody, SelectionBody, Shown, Slot, SlotRowBody, Source,
+    Table, TableAction, TableBody, TableState, Tone,
 };
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::feel::{
@@ -426,12 +426,11 @@ fn mount_keyed_by(
         });
         lease.update(st, |s, marks| {
             let init: Vec<Slot> = initial.into_iter().collect();
-            let total = u32::try_from(init.len()).unwrap_or(u32::MAX);
-            s.table.set_rows(marks, init, total);
+            s.table.set_rows(marks, init);
         });
         (themes, st)
     };
-    let source = Source::new(Shelf::table(st), shelf_row);
+    let source = Source::keyed(Shelf::table(st), shelf_row);
     let mut phases = unrooted.root(themes.root(KeyedScreen {
         shelf: st,
         source,
@@ -498,6 +497,9 @@ fn click_point(phases: &mut Phases, pt: Point, at: Instant) {
 /// The slot body of the tables these tests mount.
 type SlotBody =
     SlotRowBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>;
+
+/// The rows body of the tables these tests mount.
+type RowsAt = RowsBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>;
 
 fn press_enter(phases: &mut Phases, at: Instant) {
     send_key(
@@ -587,9 +589,13 @@ fn enter_on_a_row_painted_blank_does_not_activate() {
 
 /// `Enter` fires only for the row its slot last painted: after a
 /// `set_rows` moves the cursor's row into a slot that has not painted it
-/// yet, `Enter` fires nothing; after the frame it activates the row.
+/// `Enter` binds the row its slot last painted: after a row leaves and comes
+/// back into a slot that painted another row in between, and before that slot
+/// paints it again, `Enter` on it fires nothing; once it painted, `Enter`
+/// activates it. (Slots are keyed, W6a-1: a reorder alone moves a row's slot
+/// with it, so only a slot that took another key can show a stale row.)
 #[test]
-fn enter_before_a_moved_row_paints_fires_nothing() {
+fn enter_before_a_rekeyed_slot_paints_fires_nothing() {
     let (mut phases, st, _, mut delta) = mount_keyed(
         16,
         10,
@@ -604,19 +610,27 @@ fn enter_before_a_moved_row_paints_fires_nothing() {
     delta.reset();
     phases.frame(false, &mut delta);
 
-    // Key 1 moves to slot 0, which last painted key 0; no frame yet.
+    // Key 1 leaves; key 11 takes its free slot and paints there.
+    phases.lease().update(st, |s, marks| {
+        let rows = [0, 11, 2, 3, 4, 5, 6, 7, 8, 9].map(Slot::row);
+        s.table.set_rows(marks, rows);
+    });
+    delta.reset();
+    phases.frame(false, &mut delta);
+    // Key 1 comes back into slot 1, which last painted key 11; no frame yet.
     phases.lease().update(st, |s, marks| {
         let rows = [1, 0, 2, 3, 4, 5, 6, 7, 8, 9].map(Slot::row);
-        s.table.set_rows(marks, rows, 10);
+        s.table.set_rows(marks, rows);
     });
     press_enter(&mut phases, t0 + Duration::from_millis(100));
     {
         let lease = phases.lease();
         let shelf = lease.state(st).expect("shelf");
-        assert_eq!(shelf.table.slot_of(&lease, 1), Some(0));
+        assert_eq!(shelf.table.slot_of(&lease, 1), Some(1));
+        assert_eq!(shelf.table.cursor(&lease).key, Some(1));
         assert!(
             shelf.hits.get(&lease).is_empty(),
-            "Enter before the moved row paints must not activate"
+            "Enter before the re-keyed slot paints must not activate"
         );
     }
 
@@ -631,12 +645,16 @@ fn enter_before_a_moved_row_paints_fires_nothing() {
     assert_eq!((hits[0].key, hits[0].stamp), (1, Stamp::at(enter_t)));
 }
 
-/// A press binds the row its slot last painted, as `Enter` does: after a
-/// `set_rows` moves another row into the pressed slot and before the slot
-/// paints it, a double click there selects, picks and activates nothing; after
-/// the frame the same double click does all three for the row now drawn.
+/// A press binds the row on glass: after a `set_rows` that moves rows and
+/// before a frame, a double click at a spot selects, picks and activates the
+/// row the user saw there (it is still in the order); after the frame the
+/// same double click does all three for the row now drawn there.
+/// (Before W6a-1 this test asserted the reverse, that the press bound
+/// nothing: a slot was a position then, so the row in the pressed slot had
+/// changed under the pointer. Slots are keyed now, so the pressed slot still
+/// holds the row on glass, and binding it is what the user pressed.)
 #[test]
-fn a_press_before_a_moved_row_paints_binds_nothing() {
+fn a_press_before_a_moved_row_paints_binds_the_row_on_glass() {
     let (mut phases, st, _, mut delta) = mount_keyed(
         16,
         10,
@@ -647,43 +665,46 @@ fn a_press_before_a_moved_row_paints_binds_nothing() {
         &kui_widgets::probe::THEME,
     );
     let t0 = Instant::now();
-    // Key 1 moves to slot 0, which last painted key 0; no frame yet.
+    // Key 1 moves to the top and key 0 under it; no frame yet, so the glass
+    // still shows key 0 at the top.
     phases.lease().update(st, |s, marks| {
         let rows = [1, 0, 2, 3, 4, 5, 6, 7, 8, 9].map(Slot::row);
-        s.table.set_rows(marks, rows, 10);
+        s.table.set_rows(marks, rows);
     });
-    let slot_0 = Point::new(50.0, 30.0);
-    click_point(&mut phases, slot_0, t0);
-    click_point(&mut phases, slot_0, t0 + Duration::from_millis(100));
+    let top = Point::new(50.0, 30.0);
+    click_point(&mut phases, top, t0);
+    click_point(&mut phases, top, t0 + Duration::from_millis(100));
     {
         let lease = phases.lease();
         let shelf = lease.state(st).expect("shelf");
-        assert_eq!(shelf.table.slot_of(&lease, 1), Some(0));
+        assert_eq!(shelf.table.slot_of(&lease, 1), Some(1));
         assert_eq!(
             shelf.table.cursor(&lease).key,
-            None,
-            "a press before the moved row paints must not select it"
+            Some(0),
+            "a press before the frame selects the row on glass"
         );
-        assert!(shelf.picks.get(&lease).is_empty());
-        assert!(shelf.hits.get(&lease).is_empty());
+        assert_eq!(shelf.picks.get(&lease).len(), 1);
+        let hits = shelf.hits.get(&lease);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, 0);
     }
 
     delta.reset();
     phases.frame(false, &mut delta);
     let t1 = t0 + Duration::from_secs(1);
-    click_point(&mut phases, slot_0, t1);
-    click_point(&mut phases, slot_0, t1 + Duration::from_millis(100));
+    click_point(&mut phases, top, t1);
+    click_point(&mut phases, top, t1 + Duration::from_millis(100));
     let lease = phases.lease();
     let shelf = lease.state(st).expect("shelf");
     assert_eq!(shelf.table.cursor(&lease).key, Some(1));
-    assert_eq!(shelf.picks.get(&lease).len(), 1);
+    assert_eq!(shelf.picks.get(&lease).len(), 2);
     let hits = shelf.hits.get(&lease);
     assert_eq!(
         hits.len(),
-        1,
+        2,
         "the double click once the row painted activates it"
     );
-    assert_eq!(hits[0].key, 1);
+    assert_eq!(hits[1].key, 1);
 }
 
 /// `End` reveals the last row at the scroll's end, and rows appended after it
@@ -713,15 +734,15 @@ fn end_then_appends_keep_the_top_row() {
     });
     delta.reset();
     phases.frame(false, &mut delta);
-    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 10);
+    assert_eq!(top_visible_slot(&mut phases, st, &slot_nodes, 20.0), 10);
     for n in 21..=23_u32 {
         phases.lease().update(st, |s, marks| {
-            s.table.set_rows(marks, (0..n).map(Slot::row), n);
+            s.table.set_rows(marks, (0..n).map(Slot::row));
         });
         delta.reset();
         phases.frame(false, &mut delta);
         assert_eq!(
-            top_visible_slot(&mut phases, &slot_nodes, 20.0),
+            top_visible_slot(&mut phases, st, &slot_nodes, 20.0),
             10,
             "append to {n} rows must keep key 10 at the top"
         );
@@ -745,14 +766,14 @@ fn a_reveal_after_set_rows_in_one_update_reads_the_new_rows() {
         &kui_widgets::probe::THEME,
     );
     let slot_nodes = nodes_of::<SlotBody>(&phases);
-    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 0);
+    assert_eq!(top_visible_slot(&mut phases, st, &slot_nodes, 20.0), 0);
     phases.lease().update(st, |s, marks| {
-        s.table.set_rows(marks, (0..30_u32).map(Slot::row), 30);
+        s.table.set_rows(marks, (0..30_u32).map(Slot::row));
         assert_eq!(s.table.select(marks, Some(25), 0), Shown::Yes(25));
     });
     delta.reset();
     phases.frame(false, &mut delta);
-    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 18);
+    assert_eq!(top_visible_slot(&mut phases, st, &slot_nodes, 20.0), 18);
 }
 
 /// A release build does not stop on a duplicated key: a step onto a later
@@ -774,7 +795,7 @@ fn a_step_onto_a_later_copy_of_the_cursor_key_is_an_edge() {
     phases.lease().update(st, |s, marks| {
         assert_eq!(s.table.select(marks, Some(0), 0), Shown::Yes(0));
         assert_eq!(s.table.nav(marks, Nav::Down), NavOutcome::Edge);
-        s.table.set_rows(marks, [0, 2, 1].map(Slot::row), 3);
+        s.table.set_rows(marks, [0, 2, 1].map(Slot::row));
         assert_eq!(
             s.table.nav(marks, Nav::Down),
             NavOutcome::Moved(Cursor {
@@ -809,14 +830,14 @@ fn a_double_click_on_an_edge_row_activates_it_without_scrolling() {
     delta.reset();
     phases.frame(false, &mut delta);
     assert_eq!(
-        top_visible_slot(&mut phases, &slot_nodes, 20.0),
+        top_visible_slot(&mut phases, st, &slot_nodes, 20.0),
         0,
         "a click on the edge row must not scroll"
     );
     click_point(&mut phases, edge, t0 + Duration::from_millis(120));
     delta.reset();
     phases.frame(false, &mut delta);
-    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 0);
+    assert_eq!(top_visible_slot(&mut phases, st, &slot_nodes, 20.0), 0);
     {
         let lease = phases.lease();
         let shelf = lease.state(st).expect("shelf");
@@ -836,7 +857,7 @@ fn a_double_click_on_an_edge_row_activates_it_without_scrolling() {
     delta.reset();
     phases.frame(false, &mut delta);
     assert_eq!(
-        top_visible_slot(&mut phases, &slot_nodes, 20.0),
+        top_visible_slot(&mut phases, st, &slot_nodes, 20.0),
         2,
         "select from code reveals the edge row with the 2-row margin"
     );
@@ -953,20 +974,64 @@ fn focused_arrow_repaints_only_the_selection_node_with_zero_bmp() {
     );
 }
 
-fn top_visible_slot(phases: &mut Phases, slot_nodes: &[NodeId], head_h: f32) -> usize {
+/// The position of the row at the viewport's top (under a `head_h` head),
+/// through a hit test of the last frame. Slots are keyed (W6a-1), so the
+/// slot hit is mapped to the position it was placed at.
+fn top_visible_slot(
+    phases: &mut Phases,
+    st: StateId<Shelf>,
+    slot_nodes: &[NodeId],
+    head_h: f32,
+) -> usize {
     let hit = phases
         .hit(Point::new(50.0, head_h + 10.0))
         .expect("top of viewport must hit a SlotRow");
-    slot_nodes
+    let slot = slot_nodes
         .iter()
         .position(|&n| n == hit)
-        .expect("top hit must be a mounted SlotRow")
+        .expect("top hit must be a mounted SlotRow");
+    slot_position(phases, st, slot).expect("a hit slot is placed")
 }
 
-/// The slot at the viewport's top (head 20), if a slot is there.
-fn top_row(phases: &mut Phases, slot_nodes: &[NodeId]) -> Option<usize> {
+/// The position of the row at the viewport's top (head 20), if a row is
+/// there.
+fn top_row(phases: &mut Phases, st: StateId<Shelf>, slot_nodes: &[NodeId]) -> Option<usize> {
     let hit = phases.hit(Point::new(50.0, 30.0))?;
-    slot_nodes.iter().position(|&n| n == hit)
+    let slot = slot_nodes.iter().position(|&n| n == hit)?;
+    slot_position(phases, st, slot)
+}
+
+/// The position slot `slot` shows, `None` for a free slot.
+fn slot_position(phases: &mut Phases, st: StateId<Shelf>, slot: usize) -> Option<usize> {
+    let lease = phases.lease();
+    let t = &lease.state(st).expect("shelf").table;
+    let p = t.slot_pos(&lease, u16::try_from(slot).ok()?)?;
+    usize::try_from(p).ok()
+}
+
+/// Each slot's oracle index: the position it shows, or, for a free slot,
+/// one of the indices past `count` (each once, in slot order), whose
+/// expected look is the empty one.
+fn slot_idx(phases: &mut Phases, st: StateId<Shelf>, count: usize) -> Vec<u16> {
+    let lease = phases.lease();
+    let t = &lease.state(st).expect("shelf").table;
+    let mut free = u16::try_from(count).expect("count");
+    (0..t.slots_len())
+        .map(|s| match t.slot_pos(&lease, s) {
+            Some(p) => u16::try_from(p).expect("pos"),
+            None => {
+                free += 1;
+                free - 1
+            }
+        })
+        .collect()
+}
+
+/// The slot showing position `pos`, `None` when none does.
+fn slot_showing(phases: &mut Phases, st: StateId<Shelf>, pos: usize) -> Option<u16> {
+    let lease = phases.lease();
+    let t = &lease.state(st).expect("shelf").table;
+    (0..t.slots_len()).find(|&s| t.slot_pos(&lease, s).is_some_and(|p| p as usize == pos))
 }
 
 /// Each slot's (row cell, look cell) revision.
@@ -1022,7 +1087,7 @@ fn walk_down_64_rows_keeps_margin_two_and_ticks_never_scroll() {
     );
     delta.reset();
     phases.frame(false, &mut delta);
-    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 0);
+    assert_eq!(top_visible_slot(&mut phases, st, &slot_nodes, 20.0), 0);
 
     for expected_slot in 1..64_usize {
         let out = source.nav(&mut phases.lease(), Nav::Down);
@@ -1036,7 +1101,7 @@ fn walk_down_64_rows_keeps_margin_two_and_ticks_never_scroll() {
         delta.reset();
         phases.frame(false, &mut delta);
 
-        let top = top_visible_slot(&mut phases, &slot_nodes, 20.0);
+        let top = top_visible_slot(&mut phases, st, &slot_nodes, 20.0);
         let bottom_last = top + vp_rows - 1;
         assert!(
             (top..=bottom_last).contains(&expected_slot),
@@ -1058,7 +1123,7 @@ fn walk_down_64_rows_keeps_margin_two_and_ticks_never_scroll() {
         }
     }
     // At bottom end: top visible slot is 64 - 10 = 54, and Down returns Edge.
-    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 54);
+    assert_eq!(top_visible_slot(&mut phases, st, &slot_nodes, 20.0), 54);
     assert_eq!(source.nav(&mut phases.lease(), Nav::Down), NavOutcome::Edge);
 
     // Data ticks across all 64 rows must NEVER change the scroll offset!
@@ -1070,7 +1135,7 @@ fn walk_down_64_rows_keeps_margin_two_and_ticks_never_scroll() {
     delta.reset();
     phases.frame(false, &mut delta);
     assert_eq!(
-        top_visible_slot(&mut phases, &slot_nodes, 20.0),
+        top_visible_slot(&mut phases, st, &slot_nodes, 20.0),
         54,
         "data ticks must never scroll"
     );
@@ -1086,7 +1151,7 @@ fn walk_down_64_rows_keeps_margin_two_and_ticks_never_scroll() {
         );
         delta.reset();
         phases.frame(false, &mut delta);
-        let top = top_visible_slot(&mut phases, &slot_nodes, 20.0);
+        let top = top_visible_slot(&mut phases, st, &slot_nodes, 20.0);
         if expected_slot >= 2 {
             assert!(
                 expected_slot >= top + 2,
@@ -1094,7 +1159,7 @@ fn walk_down_64_rows_keeps_margin_two_and_ticks_never_scroll() {
             );
         }
     }
-    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 0);
+    assert_eq!(top_visible_slot(&mut phases, st, &slot_nodes, 20.0), 0);
     assert_eq!(source.nav(&mut phases.lease(), Nav::Up), NavOutcome::Edge);
 }
 
@@ -1126,12 +1191,12 @@ fn first_frame_top_after(
             ancestor_keys: cx.local(Vec::new()),
         });
         lease.update(st, |s, marks| {
-            s.table.set_rows(marks, (0..64_u32).map(Slot::row), 70);
+            s.table.set_rows(marks, (0..64_u32).map(Slot::row));
             writes(&mut s.table, marks);
         });
         (themes, st)
     };
-    let source = Source::new(Shelf::table(st), shelf_row);
+    let source = Source::keyed(Shelf::table(st), shelf_row);
     let mut phases = unrooted.root(themes.root(KeyedScreen {
         shelf: st,
         source,
@@ -1151,7 +1216,7 @@ fn first_frame_top_after(
     let slot_nodes = nodes_of::<
         SlotRowBody<Shelf, Product, Action<Shelf, (), Picked>, Action<Shelf, (), RowHit>, ()>,
     >(&phases);
-    top_visible_slot(&mut phases, &slot_nodes, 20.0)
+    top_visible_slot(&mut phases, st, &slot_nodes, 20.0)
 }
 
 /// Rows 0..64 with `first` inserted above them, cut to the 64 slots.
@@ -1173,37 +1238,36 @@ fn a_reveal_before_the_first_frame_follows_its_key_through_set_rows() {
     // Three rows inserted above move key 40 to slot 43.
     let top = first_frame_top_after(|t, marks| {
         assert_eq!(t.select(marks, Some(40), 0), Shown::Yes(40));
-        t.set_rows(marks, inserted_above(&[70, 71, 72]), 70);
+        t.set_rows(marks, inserted_above(&[70, 71, 72]));
     });
     assert_eq!(top, 36, "select: the reveal follows key 40 to slot 43");
 
     // Twice: 3 rows, then 2 more, put key 40 in slot 45.
     let top = first_frame_top_after(|t, marks| {
         assert_eq!(t.select(marks, Some(40), 0), Shown::Yes(40));
-        t.set_rows(marks, inserted_above(&[70, 71, 72]), 70);
-        t.set_rows(marks, inserted_above(&[73, 74, 70, 71, 72]), 70);
+        t.set_rows(marks, inserted_above(&[70, 71, 72]));
+        t.set_rows(marks, inserted_above(&[73, 74, 70, 71, 72]));
     });
     assert_eq!(top, 38, "select: the reveal follows key 40 to slot 45");
 
     // `reveal` (in either band) follows its key as `select` does.
     let top = first_frame_top_after(|t, marks| {
         assert_eq!(t.reveal(marks, 40), Shown::Yes(40));
-        t.set_rows(marks, inserted_above(&[70, 71, 72]), 70);
+        t.set_rows(marks, inserted_above(&[70, 71, 72]));
     });
     assert_eq!(top, 36, "reveal: the reveal follows key 40 to slot 43");
 
     // Key 40 leaves the rows: the reveal is dropped, and the top stays.
     let top = first_frame_top_after(|t, marks| {
         assert_eq!(t.select(marks, Some(40), 0), Shown::Yes(40));
-        t.set_rows(marks, (0..40_u32).chain(41..64).map(Slot::row), 70);
+        t.set_rows(marks, (0..40_u32).chain(41..64).map(Slot::row));
     });
     assert_eq!(top, 0, "the reveal is dropped with its key");
 }
 
 /// MT-14 test 3: an inbox/state apply moves the selection (highlight + reveal
 /// in that frame); a `select` before the first frame reveals on the first
-/// frame; the insert anchor works with a stored offset past the maximum (and
-/// when scrolled into a `"+N more"` footer).
+/// frame; the insert anchor works with a stored offset past the maximum.
 #[test]
 fn inbox_apply_and_pre_mount_select_reveal_and_oversized_offset_anchor() {
     // (a) Pre-mount `select` before the first frame reveals slot 40 on frame 1!
@@ -1230,12 +1294,12 @@ fn inbox_apply_and_pre_mount_select_reveal_and_oversized_offset_anchor() {
         });
         // Apply before first frame: install 64 rows and select key 40!
         lease.update(st, |s, marks| {
-            s.table.set_rows(marks, (0..64_u32).map(Slot::row), 70);
+            s.table.set_rows(marks, (0..64_u32).map(Slot::row));
             assert_eq!(s.table.select(marks, Some(40), 0), Shown::Yes(40));
         });
         (themes, st)
     };
-    let source = Source::new(Shelf::table(st), shelf_row);
+    let source = Source::keyed(Shelf::table(st), shelf_row);
     let mut phases = unrooted.root(themes.root(KeyedScreen {
         shelf: st,
         source,
@@ -1259,7 +1323,7 @@ fn inbox_apply_and_pre_mount_select_reveal_and_oversized_offset_anchor() {
     let sel_node = nodes_of::<SelectionBody<Shelf>>(&phases)[0];
     // Slot 40 revealed with margin 2 on first frame: top = 40 + 1 + 2 - 10 = 33!
     assert_eq!(
-        top_visible_slot(&mut phases, &slot_nodes, 20.0),
+        top_visible_slot(&mut phases, st, &slot_nodes, 20.0),
         33,
         "pre-mount select(40) must reveal slot 40 with 2-row margin on the first frame"
     );
@@ -1277,7 +1341,7 @@ fn inbox_apply_and_pre_mount_select_reveal_and_oversized_offset_anchor() {
     delta.reset();
     phases.frame(false, &mut delta);
     assert_eq!(
-        top_visible_slot(&mut phases, &slot_nodes, 20.0),
+        top_visible_slot(&mut phases, st, &slot_nodes, 20.0),
         3,
         "apply select(5) must reveal slot 5 with 2-row top margin (top=3) in that frame"
     );
@@ -1299,22 +1363,22 @@ fn inbox_apply_and_pre_mount_select_reveal_and_oversized_offset_anchor() {
     delta.reset();
     phases.frame(false, &mut delta);
     phases.lease().update(st, |s, marks| {
-        s.table.set_rows(marks, (0..20_u32).map(Slot::row), 20);
+        s.table.set_rows(marks, (0..20_u32).map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
     // Clamped on glass to top visible slot = 20 - 10 = 10 (key 10).
-    assert_eq!(top_visible_slot(&mut phases, &slot_nodes, 20.0), 10);
+    assert_eq!(top_visible_slot(&mut phases, st, &slot_nodes, 20.0), 10);
     // Insert 3 rows above (70, 71, 72): key 10 moves from slot 10 to slot 13!
     phases.lease().update(st, |s, marks| {
         let mut next: Vec<Slot> = vec![Slot::row(70), Slot::row(71), Slot::row(72)];
         next.extend((0..20_u32).map(Slot::row));
-        s.table.set_rows(marks, next, 23);
+        s.table.set_rows(marks, next);
     });
     delta.reset();
     phases.frame(false, &mut delta);
     assert_eq!(
-        top_visible_slot(&mut phases, &slot_nodes, 20.0),
+        top_visible_slot(&mut phases, st, &slot_nodes, 20.0),
         13,
         "anchor must work with stored offset past max, pinning key 10 at slot 13"
     );
@@ -1505,9 +1569,16 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 rows.is_empty(),
                 "step {step}: row cells written outside set_rows: {rows:?}"
             );
-            let changed: Vec<u16> = (0..CAP)
-                .filter(|&i| old_looks[usize::from(i)] != self.expected_look(i))
+            // The oracle is positional and slots are keyed (W6a-1): map
+            // each slot to the position it shows (a writer moves none).
+            let idx = slot_idx(phases, st, self.slots.len());
+            let mut changed: Vec<u16> = (0..CAP)
+                .filter(|&s| {
+                    let i = idx[usize::from(s)];
+                    old_looks[usize::from(i)] != self.expected_look(i)
+                })
                 .collect();
+            changed.sort_unstable();
             assert_eq!(
                 looks, changed,
                 "step {step}: marked looks differ from changed looks"
@@ -1553,15 +1624,18 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 "step {step}: cursor mismatch"
             );
             assert_eq!(
-                usize::from(t.count(&lease)),
+                usize::try_from(t.count(&lease)).expect("count"),
                 self.slots.len(),
                 "step {step}: count mismatch"
             );
-            assert_eq!(
-                t.pivot_at(&lease),
-                self.expected_pivot_at(),
-                "step {step}: pivot_at mismatch"
-            );
+            let want = match self.expected_pivot_at() {
+                u16::MAX => u32::MAX,
+                at => u32::from(at),
+            };
+            assert_eq!(t.pivot_at(&lease), want, "step {step}: pivot_at mismatch");
+            let idx = slot_idx(phases, st, self.slots.len());
+            let lease = phases.lease();
+            let t = &lease.state(st).expect("shelf").table;
             for slot in 0..CAP {
                 let look = t.look_of(&lease, slot).expect("look");
                 let actual = (
@@ -1570,7 +1644,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     look.pivot_above(),
                     look.pivot_below(),
                 );
-                let expected = self.expected_look(slot);
+                let expected = self.expected_look(idx[usize::from(slot)]);
                 assert_eq!(
                     actual, expected,
                     "step {step}, slot {slot}: SlotLook mismatch (actual={actual:?}, expected={expected:?})"
@@ -1579,9 +1653,10 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
             for (i, s) in self.slots.iter().enumerate() {
                 for k in s.keys {
                     if k != NO_KEY {
+                        let at = t.slot_of(&lease, k).and_then(|s| t.slot_pos(&lease, s));
                         assert_eq!(
-                            t.slot_of(&lease, k),
-                            Some(u16::try_from(i).unwrap()),
+                            at,
+                            Some(u32::try_from(i).unwrap()),
                             "step {step}: slot_of({k}) mismatch"
                         );
                     }
@@ -1680,9 +1755,11 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                         rows = next;
                     }
                 }
-                let total = u32::try_from(rows.len()).unwrap() + (next_u64() % 5) as u32;
+                // The draw of a row total the table no longer takes, kept so
+                // the seeded sequence stays the same.
+                let _ = next_u64();
                 phases.lease().update(st, |s, marks| {
-                    s.table.set_rows(marks, rows.iter().copied(), total);
+                    s.table.set_rows(marks, rows.iter().copied());
                 });
                 delta.reset();
                 phases.frame(false, &mut delta);
@@ -1718,7 +1795,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 let old_looks: Vec<_> = (0..CAP).map(|i| oracle.expected_look(i)).collect();
                 let prev_rect = oracle.sel_rect();
                 let revs = revisions(&mut phases, st, CAP);
-                let top_before = top_row(&mut phases, &slot_nodes);
+                let top_before = top_row(&mut phases, st, &slot_nodes);
                 let before = phases.visits();
                 let mut shown = Shown::No;
                 phases.lease().update(st, |s, marks| {
@@ -1732,14 +1809,16 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     key: key.filter(|&k| k != NO_KEY),
                     band,
                 };
-                let next_slot = oracle.find_in_band(oracle.cursor.key, oracle.cursor.band);
+                let next_slot = oracle
+                    .find_in_band(oracle.cursor.key, oracle.cursor.band)
+                    .and_then(|p| slot_showing(&mut phases, st, usize::from(p)));
                 assert_eq!(
                     shown,
                     next_slot.map_or(Shown::No, Shown::Yes),
                     "step {step}: select Shown mismatch"
                 );
                 let lanes = [BUILD, MEASURE, PLACE, PROPS, PAINT].map(|l| v.lane(l));
-                let rows_at_top = (top_before, top_row(&mut phases, &slot_nodes));
+                let rows_at_top = (top_before, top_row(&mut phases, st, &slot_nodes));
                 oracle.check_writes(
                     &mut phases,
                     st,
@@ -1756,7 +1835,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 // `nav` with a random verb, against the oracle's own `nav`.
                 let verb = verbs[(next_u64() as usize) % verbs.len()];
                 let first_vis = if oracle.cursor.key.is_none() && !oracle.slots.is_empty() {
-                    top_visible_slot(&mut phases, &slot_nodes, 20.0)
+                    top_visible_slot(&mut phases, st, &slot_nodes, 20.0)
                 } else {
                     0
                 };
@@ -1765,7 +1844,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 let old_looks: Vec<_> = (0..CAP).map(|i| oracle.expected_look(i)).collect();
                 let prev_rect = oracle.sel_rect();
                 let revs = revisions(&mut phases, st, CAP);
-                let top_before = top_row(&mut phases, &slot_nodes);
+                let top_before = top_row(&mut phases, st, &slot_nodes);
                 let before = phases.visits();
                 let mut out = NavOutcome::Empty;
                 phases.lease().update(st, |s, marks| {
@@ -1783,7 +1862,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     oracle.cursor = c;
                 }
                 let lanes = [BUILD, MEASURE, PLACE, PROPS, PAINT].map(|l| v.lane(l));
-                let rows_at_top = (top_before, top_row(&mut phases, &slot_nodes));
+                let rows_at_top = (top_before, top_row(&mut phases, st, &slot_nodes));
                 oracle.check_writes(
                     &mut phases,
                     st,
@@ -1814,7 +1893,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                 let old_looks: Vec<_> = (0..CAP).map(|i| oracle.expected_look(i)).collect();
                 let prev_rect = oracle.sel_rect();
                 let revs = revisions(&mut phases, st, CAP);
-                let top_before = top_row(&mut phases, &slot_nodes);
+                let top_before = top_row(&mut phases, st, &slot_nodes);
                 let before = phases.visits();
                 phases.lease().update(st, |s, marks| {
                     s.table.set_pivot(marks, pivot);
@@ -1828,7 +1907,7 @@ fn oracle_property_test_over_random_set_rows_select_nav_set_pivot() {
                     other => other,
                 };
                 let lanes = [BUILD, MEASURE, PLACE, PROPS, PAINT].map(|l| v.lane(l));
-                let rows_at_top = (top_before, top_row(&mut phases, &slot_nodes));
+                let rows_at_top = (top_before, top_row(&mut phases, st, &slot_nodes));
                 oracle.check_writes(
                     &mut phases,
                     st,
@@ -2006,7 +2085,7 @@ fn nav_verbs_edge_lost_first_visible_and_skip_missing_band_keys() {
 
     // Empty table: nav returns Empty!
     phases.lease().update(st, |s, marks| {
-        s.table.set_rows(marks, std::iter::empty(), 0);
+        s.table.set_rows(marks, std::iter::empty());
     });
     assert_eq!(
         source.nav(&mut phases.lease(), Nav::Down),
@@ -2077,7 +2156,7 @@ fn opted_in_page_home_end_and_side_keys_move_the_cursor() {
         delta.reset();
         phases.frame(false, &mut delta);
         assert_eq!(
-            top_visible_slot(&mut phases, &slot_nodes, 20.0),
+            top_visible_slot(&mut phases, st, &slot_nodes, 20.0),
             top,
             "top slot after {key:?}"
         );
@@ -2965,5 +3044,884 @@ fn the_timing_checks_arrow_holds_its_asserts() {
     );
     for _ in 0..60 {
         assert_eq!(load.step(), 1);
+    }
+}
+
+/// The timing check's shifts and step hold their own asserts (no Build or
+/// Measure, Paint visits bounded): at the top a shift repaints at most 2
+/// slots and keeps the top; scrolled down it keeps the top row's key at its
+/// screen row (the window, which moves by whole steps, may re-key a row of
+/// its overscan); a step re-keys at most 2 slots and lands on its row.
+#[test]
+fn the_timing_checks_shifts_and_step_hold_their_asserts() {
+    let theme = &kui_theme_rubber::THEME;
+    let fonts = || Arc::new(kui_text::testing::plex_sans());
+    let mut shift = kui_table::ab::ShiftLoad::new(theme, fonts());
+    let mut anchored = kui_table::ab::ShiftLoad::anchored(theme, fonts());
+    let mut step = kui_table::ab::StepLoad::new(theme, fonts());
+    let mut paints = Vec::new();
+    for _ in 0..40 {
+        assert!(shift.step() <= 3, "Rows and at most 2 slots paint");
+        assert!(
+            anchored.step() <= 3,
+            "Rows and at most 2 overscan slots paint"
+        );
+        paints.push(step.step());
+    }
+    assert!(paints.contains(&3), "some steps re-key 2 slots: {paints:?}");
+}
+
+// ---------------------------------------------------------------------------
+// The key-addressed slot pool (W6a-1; design 1.5 §3.5 and §9)
+// ---------------------------------------------------------------------------
+
+/// The pool the tests below mount past: 300 rows over 24 slots in a 960 x 300
+/// viewport, so 14 rows show under the 20 pt head and the window (14 visible,
+/// one partial, 2 rows of overscan each side) fits the pool.
+const POOL: u16 = 24;
+const MANY: u32 = 300;
+const HEAD_H: f32 = 20.0;
+const PITCH: f32 = 20.0;
+
+fn mount_many() -> (Phases, StateId<Shelf>, FrameDelta) {
+    let (phases, st, _, delta) = mount_keyed(
+        MANY as usize,
+        POOL,
+        (0..MANY).map(Slot::row),
+        (960, 300),
+        NavKeys::ARROWS | NavKeys::PAGE | NavKeys::HOME_END,
+        true,
+        &kui_widgets::probe::THEME,
+    );
+    (phases, st, delta)
+}
+
+fn wheel(phases: &mut Phases, dy: f32, at: Instant) {
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at: Point::new(300.0, 150.0),
+        stamp: Stamp::at(at),
+    });
+    pending.push(Input::Wheel {
+        delta: Point::new(0.0, -dy),
+        phase: WheelPhase::None,
+        stamp: Stamp::at(at),
+    });
+    phases.dispatch(&mut pending, at);
+}
+
+fn frame(phases: &mut Phases, delta: &mut FrameDelta) {
+    delta.reset();
+    phases.frame(false, delta);
+}
+
+fn table_pos(phases: &mut Phases, st: StateId<Shelf>) -> ListPos {
+    let lease = phases.lease();
+    lease.state(st).expect("shelf").table.pos(&lease)
+}
+
+/// Every live slot: (slot, the key the key map names for it, its
+/// position), read from the state, so it holds right after a write, before
+/// a frame paints it. What the glass shows after a frame is
+/// [`key_on_glass`]'s (the slot's last Paint) and [`check_realized`]'s.
+fn live(phases: &mut Phases, st: StateId<Shelf>) -> Vec<(u16, RowKey, u32)> {
+    let lease = phases.lease();
+    let t = &lease.state(st).expect("shelf").table;
+    (0..t.slots_len())
+        .filter_map(|s| {
+            let pos = t.slot_pos(&lease, s)?;
+            let key = (0..MANY)
+                .find(|&k| t.slot_of(&lease, k) == Some(s))
+                .expect("a live slot shows a key");
+            Some((s, key, pos))
+        })
+        .collect()
+}
+
+/// The screen y of the middle of the row `r` rows below the top row at
+/// `pos`.
+fn row_mid(pos: ListPos, r: u32) -> f32 {
+    HEAD_H - pos.within + r as f32 * PITCH + PITCH / 2.0
+}
+
+/// The key whose row the slot drawn at screen `y` painted last, through a
+/// hit test of the last frame's layout: what the glass shows, not what the
+/// key map says. `st` is the table's state, for a call that reads it too.
+fn key_on_glass(phases: &mut Phases, _st: StateId<Shelf>, y: f32) -> Option<RowKey> {
+    let hit = phases.hit(Point::new(50.0, y))?;
+    let key = phases.body::<SlotBody>(hit)?.last_key();
+    (key != NO_KEY).then_some(key)
+}
+
+/// Every row the viewport (`rows` rows tall) shows is realized, at its own
+/// position: the key at position `p` is `p` (BC8-t).
+fn assert_glass(phases: &mut Phases, st: StateId<Shelf>, rows: u32, what: &str) {
+    let pos = table_pos(phases, st);
+    assert_glass_at(phases, st, pos, rows, what);
+}
+
+/// [`assert_glass`] with the rows drawn from `pos` (the stored position, or
+/// where a position past the end is drawn).
+fn assert_glass_at(phases: &mut Phases, st: StateId<Shelf>, pos: ListPos, rows: u32, what: &str) {
+    for r in 0..rows {
+        let want = pos.row + r;
+        let key = key_on_glass(phases, st, row_mid(pos, r));
+        assert_eq!(key, Some(want), "{what}: screen row {r} shows row {want}");
+    }
+}
+
+/// Test 10: a wheel and a down in one dispatch batch. The down is hit
+/// against the last frame's layout, so it must act on the row the user saw
+/// there, even though the wheel re-keyed that slot (BC10: a handler that
+/// reads the slot's current key selects the row that entered it).
+#[test]
+fn click_after_wheel_same_batch() {
+    let (mut phases, st, mut delta) = mount_many();
+    let t0 = Instant::now();
+    wheel(&mut phases, 50.0 * PITCH, t0);
+    frame(&mut phases, &mut delta);
+    assert_eq!(
+        table_pos(&mut phases, st),
+        ListPos {
+            row: 50,
+            within: 0.0
+        }
+    );
+    let at50 = ListPos {
+        row: 50,
+        within: 0.0,
+    };
+    assert_eq!(key_on_glass(&mut phases, st, row_mid(at50, 5)), Some(55));
+    let at = t0 + Duration::from_millis(50);
+    let pt = Point::new(50.0, row_mid(at50, 5));
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at: pt,
+        stamp: Stamp::at(at),
+    });
+    pending.push(Input::Wheel {
+        delta: Point::new(0.0, -40.0 * PITCH),
+        phase: WheelPhase::None,
+        stamp: Stamp::at(at),
+    });
+    pending.push(Input::Down {
+        button: PointerButton::Primary,
+        at: pt,
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(at),
+    });
+    phases.dispatch(&mut pending, at);
+    let lease = phases.lease();
+    let t = &lease.state(st).expect("shelf").table;
+    assert_eq!(t.pos(&lease).row, 90, "the wheel moved 40 rows");
+    assert_eq!(t.slot_of(&lease, 55), None, "row 55 left the window");
+    assert_eq!(
+        t.cursor(&lease).key,
+        Some(55),
+        "the down selects the row on glass"
+    );
+}
+
+/// Test 16: a `set_rows` that shifts every realized position by one (a row
+/// inserted above a view at the top, so nothing anchors) moves the slots and
+/// re-keys at most two (BC16: slot = position % pool re-keys them all).
+#[test]
+fn shift_moves_not_paints() {
+    let (mut phases, st, mut delta) = mount_many();
+    let before_live = live(&mut phases, st);
+    let before = revisions(&mut phases, st, POOL);
+    phases.lease().update(st, |s, marks| {
+        let rows = std::iter::once(Slot::row(MANY - 1)).chain((0..MANY - 1).map(Slot::row));
+        s.table.set_rows(marks, rows);
+    });
+    let (rows, _) = marked_since(&mut phases, st, &before);
+    assert!(
+        rows.len() <= 2,
+        "at most the entering and the leaving slot are re-keyed, not {rows:?}"
+    );
+    let after = live(&mut phases, st);
+    for (slot, key, pos) in &before_live {
+        if let Some(&(_, k, p)) = after.iter().find(|l| l.0 == *slot)
+            && k == *key
+        {
+            assert_eq!(p, pos + 1, "key {key} kept slot {slot}, one row down");
+        }
+    }
+    frame(&mut phases, &mut delta);
+    let slots = nodes_of::<SlotBody>(&phases);
+    let painted = delta
+        .segments()
+        .iter()
+        .filter(|w| slots.iter().any(|n| n.index() == w.id.index()))
+        .count();
+    assert!(painted <= 2, "{painted} slots repainted, at most 2");
+    let top = ListPos::default();
+    assert_eq!(
+        key_on_glass(&mut phases, st, row_mid(top, 0)),
+        Some(MANY - 1),
+        "the new row shows"
+    );
+    for r in 1..14 {
+        assert_eq!(key_on_glass(&mut phases, st, row_mid(top, r)), Some(r - 1));
+    }
+}
+
+/// Test 18: a full re-sort while scrolled keeps the position, so the same
+/// positions stay in view, and the cursor keeps its key (BC18: the apply
+/// resets the window).
+#[test]
+fn resort_keeps_window() {
+    let (mut phases, st, mut delta) = mount_many();
+    let t0 = Instant::now();
+    wheel(&mut phases, 100.0 * PITCH + 7.0, t0);
+    frame(&mut phases, &mut delta);
+    phases.lease().update(st, |s, marks| {
+        let _ = s.table.select(marks, Some(105), 0);
+    });
+    let pos = table_pos(&mut phases, st);
+    assert_eq!(
+        pos,
+        ListPos {
+            row: 100,
+            within: 7.0
+        }
+    );
+    phases.lease().update(st, |s, marks| {
+        s.table.set_rows(marks, (0..MANY).rev().map(Slot::row));
+    });
+    assert_eq!(
+        table_pos(&mut phases, st),
+        pos,
+        "a re-sort keeps the position"
+    );
+    frame(&mut phases, &mut delta);
+    let lease = phases.lease();
+    let t = &lease.state(st).expect("shelf").table;
+    assert_eq!(t.cursor(&lease).key, Some(105));
+    // Position 100 now shows key 199.
+    assert_eq!(
+        key_on_glass(&mut phases, st, row_mid(pos, 0)),
+        Some(MANY - 1 - 100)
+    );
+}
+
+/// Test 19: the selection is a key. It survives a re-sort, a filter that
+/// drops its row and one that brings it back, wherever the row goes (BC19: a
+/// selection kept by position).
+#[test]
+fn selection_by_identity() {
+    let (mut phases, st, mut delta) = mount_many();
+    let selected = |phases: &mut Phases| -> Vec<u16> {
+        let lease = phases.lease();
+        let t = &lease.state(st).expect("shelf").table;
+        (0..POOL)
+            .filter(|&s| {
+                t.look_of(&lease, s)
+                    .is_some_and(|l| l.selected_band().is_some())
+            })
+            .collect()
+    };
+    phases.lease().update(st, |s, marks| {
+        let _ = s.table.select(marks, Some(7), 0);
+    });
+    let slot7 = |phases: &mut Phases| {
+        let lease = phases.lease();
+        lease.state(st).expect("shelf").table.slot_of(&lease, 7)
+    };
+    assert_eq!(
+        selected(&mut phases),
+        vec![slot7(&mut phases).expect("7 shows")]
+    );
+    // A re-sort among the first rows: 7 goes to position 2.
+    phases.lease().update(st, |s, marks| {
+        let rows = [3, 9, 7, 0, 1, 2, 4, 5, 6, 8].into_iter().chain(10..MANY);
+        s.table.set_rows(marks, rows.map(Slot::row));
+    });
+    assert_eq!(
+        selected(&mut phases),
+        vec![slot7(&mut phases).expect("7 shows")]
+    );
+    // Filtered out: no slot is selected, the cursor keeps its key, and a
+    // move from it is Lost.
+    phases.lease().update(st, |s, marks| {
+        s.table
+            .set_rows(marks, (0..MANY).filter(|&k| k != 7).map(Slot::row));
+    });
+    assert!(selected(&mut phases).is_empty());
+    let lost = phases
+        .lease()
+        .update(st, |s, marks| s.table.nav(marks, Nav::Down))
+        .expect("shelf");
+    assert_eq!(lost, NavOutcome::Lost);
+    // Back, at another position: selected again.
+    phases.lease().update(st, |s, marks| {
+        let rows = (0..12).filter(|&k| k != 7).chain(std::iter::once(7));
+        s.table.set_rows(marks, rows.map(Slot::row));
+    });
+    frame(&mut phases, &mut delta);
+    assert_eq!(
+        selected(&mut phases),
+        vec![slot7(&mut phases).expect("7 shows")]
+    );
+    let lease = phases.lease();
+    let t = &lease.state(st).expect("shelf").table;
+    assert_eq!(
+        t.slot_pos(&lease, t.slot_of(&lease, 7).expect("7")),
+        Some(11)
+    );
+}
+
+/// Test 20: an insert above a scrolled view keeps the rows on screen: the
+/// position follows the top key, its offset kept. With the top row gone,
+/// the next row below it that stayed holds its screen row. At the top with
+/// the pointer off the rows, the new rows show (BC21-k: the anchor not
+/// applied).
+#[test]
+fn anchor_by_top_key() {
+    let (mut phases, st, mut delta) = mount_many();
+    let t0 = Instant::now();
+    wheel(&mut phases, 50.0 * PITCH + 7.0, t0);
+    frame(&mut phases, &mut delta);
+    let pos = table_pos(&mut phases, st);
+    assert_eq!(
+        pos,
+        ListPos {
+            row: 50,
+            within: 7.0
+        }
+    );
+    assert_eq!(key_on_glass(&mut phases, st, row_mid(pos, 0)), Some(50));
+    // Three new rows (fresh keys) above the view; the last three go.
+    let mut order: Vec<u32> = [1_000, 1_001, 1_002]
+        .into_iter()
+        .chain(0..MANY - 3)
+        .collect();
+    let rows = order.clone();
+    phases.lease().update(st, move |s, marks| {
+        s.table.set_rows(marks, rows.into_iter().map(Slot::row));
+    });
+    let pos = table_pos(&mut phases, st);
+    assert_eq!(
+        pos,
+        ListPos {
+            row: 53,
+            within: 7.0
+        }
+    );
+    frame(&mut phases, &mut delta);
+    assert_eq!(
+        key_on_glass(&mut phases, st, row_mid(pos, 0)),
+        Some(50),
+        "row 50 stays put"
+    );
+    assert_eq!(key_on_glass(&mut phases, st, row_mid(pos, 13)), Some(63));
+    // The top row gone: key 51, on screen row 1, holds its screen row.
+    order.retain(|&k| k != 50);
+    let rows = order.clone();
+    phases.lease().update(st, move |s, marks| {
+        s.table.set_rows(marks, rows.into_iter().map(Slot::row));
+    });
+    frame(&mut phases, &mut delta);
+    let pos = table_pos(&mut phases, st);
+    assert_eq!(
+        pos,
+        ListPos {
+            row: 52,
+            within: 7.0
+        }
+    );
+    assert_eq!(
+        key_on_glass(&mut phases, st, row_mid(pos, 1)),
+        Some(51),
+        "51 holds its row"
+    );
+    // To the top, then the pointer off the rows: two new rows show.
+    wheel(&mut phases, -10_000.0, t0 + Duration::from_millis(90));
+    let mut pending = Pending::new();
+    pending.push(Input::Move {
+        at: Point::new(5_000.0, 5_000.0),
+        stamp: Stamp::at(t0 + Duration::from_millis(95)),
+    });
+    phases.dispatch(&mut pending, t0 + Duration::from_millis(95));
+    frame(&mut phases, &mut delta);
+    assert_eq!(table_pos(&mut phases, st), ListPos::default());
+    let rows: Vec<u32> = [1_003, 1_004].into_iter().chain(order).collect();
+    phases.lease().update(st, move |s, marks| {
+        s.table.set_rows(marks, rows.into_iter().map(Slot::row));
+    });
+    assert_eq!(
+        table_pos(&mut phases, st),
+        ListPos::default(),
+        "new rows show at the top"
+    );
+}
+
+/// Tests 7 and 8 for the table: at the end of 300 rows, and after a
+/// viewport that grows at the end, every row the viewport shows is
+/// realized at its own place, in the frame that shows it (the growth is
+/// realized at Rows' Build boundary, not a frame late).
+#[test]
+fn table_end_clamp_and_growth_keep_glass() {
+    let (mut phases, st, mut delta) = mount_many();
+    let t0 = Instant::now();
+    wheel(&mut phases, 1.0e6, t0);
+    frame(&mut phases, &mut delta);
+    let pos = table_pos(&mut phases, st);
+    // 280 pt of rows under the head: the last row's bottom at the bottom.
+    assert_eq!(
+        pos,
+        ListPos {
+            row: MANY - 14,
+            within: 0.0
+        },
+        "the end"
+    );
+    assert_glass(&mut phases, st, 14, "at the end");
+    // Back to row 120, then the viewport grows by 4 rows.
+    wheel(
+        &mut phases,
+        -((MANY - 14 - 120) as f32) * PITCH,
+        t0 + Duration::from_millis(20),
+    );
+    frame(&mut phases, &mut delta);
+    phases.set_viewport(960, 380, 1.0);
+    frame(&mut phases, &mut delta);
+    assert_eq!(
+        table_pos(&mut phases, st),
+        ListPos {
+            row: 120,
+            within: 0.0
+        }
+    );
+    assert_glass(&mut phases, st, 18, "grown");
+}
+
+/// Design test 5, table form: at the end of 300 rows a viewport that grows
+/// draws the top higher (the end stays at the bottom), and every row it
+/// shows is realized and painted at its own place in the frame that shows
+/// it. The stored position stays: it is clamped where it is drawn.
+#[test]
+fn growth_at_the_end_keeps_glass() {
+    let (mut phases, st, mut delta) = mount_many();
+    let t0 = Instant::now();
+    wheel(&mut phases, 1.0e6, t0);
+    frame(&mut phases, &mut delta);
+    assert_eq!(table_pos(&mut phases, st).row, MANY - 14, "the end");
+    phases.set_viewport(960, 380, 1.0);
+    frame(&mut phases, &mut delta);
+    assert_eq!(
+        table_pos(&mut phases, st).row,
+        MANY - 14,
+        "the stored position stays"
+    );
+    let drawn = ListPos {
+        row: MANY - 18,
+        within: 0.0,
+    };
+    assert_glass_at(&mut phases, st, drawn, 18, "grown at the end");
+}
+
+/// How a write is read on an anchored view (`set_rows`' doc): over the
+/// rows realized before it. One row that hops from below the view to the
+/// top is a re-sort while every row is realized (within the pool: the
+/// position is kept, so the rows on screen shift by one), and an insert
+/// while it was not realized (past the pool, out of the window: the top
+/// row's key is kept, so the rows on screen stay).
+#[test]
+fn a_row_hop_reads_as_a_re_sort_within_the_pool_and_an_insert_past_it() {
+    let write = |phases: &mut Phases, st: StateId<Shelf>, order: Vec<u32>| {
+        phases.lease().update(st, move |s, marks| {
+            s.table.set_rows(marks, order.into_iter().map(Slot::row));
+        });
+    };
+    let t0 = Instant::now();
+
+    // Within the pool: 20 rows, all realized.
+    let (mut phases, st, mut delta) = mount_many();
+    write(&mut phases, st, (0..20).collect());
+    frame(&mut phases, &mut delta);
+    wheel(&mut phases, 3.0 * PITCH, t0);
+    frame(&mut phases, &mut delta);
+    assert_eq!(table_pos(&mut phases, st).row, 3, "scrolled");
+    write(
+        &mut phases,
+        st,
+        std::iter::once(18)
+            .chain((0..20).filter(|&k| k != 18))
+            .collect(),
+    );
+    frame(&mut phases, &mut delta);
+    let pos = table_pos(&mut phases, st);
+    assert_eq!(pos.row, 3, "within the pool: a re-sort keeps the position");
+    assert_eq!(
+        key_on_glass(&mut phases, st, row_mid(pos, 0)),
+        Some(2),
+        "the rows on screen shift by one"
+    );
+
+    // Past the pool: 300 rows, key 200 not realized.
+    let (mut phases, st, mut delta) = mount_many();
+    wheel(&mut phases, 3.0 * PITCH, t0);
+    frame(&mut phases, &mut delta);
+    assert_eq!(table_pos(&mut phases, st).row, 3, "scrolled");
+    write(
+        &mut phases,
+        st,
+        std::iter::once(200)
+            .chain((0..MANY).filter(|&k| k != 200))
+            .collect(),
+    );
+    frame(&mut phases, &mut delta);
+    let pos = table_pos(&mut phases, st);
+    assert_eq!(
+        pos.row, 4,
+        "past the pool: an insert above; the top key is kept"
+    );
+    assert_eq!(
+        key_on_glass(&mut phases, st, row_mid(pos, 0)),
+        Some(3),
+        "the rows on screen stay"
+    );
+}
+
+/// While scrolled, a write that takes the count from past the pool to
+/// within it, and back, keeps every row on screen realized at its place,
+/// and the anchored top row stays on screen.
+#[test]
+fn the_count_crosses_the_pool_both_ways_while_scrolled() {
+    let (mut phases, st, mut delta) = mount_many();
+    let t0 = Instant::now();
+    wheel(&mut phases, 3.0 * PITCH, t0);
+    frame(&mut phases, &mut delta);
+    assert_eq!(table_pos(&mut phases, st).row, 3, "scrolled");
+    // 20 rows, within the pool of 24: keys 0..20, the top (key 3) kept.
+    let few: Vec<u32> = (0..20).collect();
+    let rows = few.clone();
+    phases.lease().update(st, move |s, marks| {
+        s.table.set_rows(marks, rows.into_iter().map(Slot::row));
+    });
+    frame(&mut phases, &mut delta);
+    let pos = table_pos(&mut phases, st);
+    check_realized(&mut phases, st, &few, 300, "within the pool");
+    assert_eq!(
+        key_on_glass(&mut phases, st, row_mid(pos, 0)),
+        Some(pos.row)
+    );
+    // Back past the pool: all 300 rows, the same order below.
+    let all: Vec<u32> = (0..MANY).collect();
+    let rows = all.clone();
+    phases.lease().update(st, move |s, marks| {
+        s.table.set_rows(marks, rows.into_iter().map(Slot::row));
+    });
+    frame(&mut phases, &mut delta);
+    let back = table_pos(&mut phases, st);
+    assert_eq!(
+        back.row, pos.row,
+        "the top row stays: {pos:?} then {back:?}"
+    );
+    check_realized(&mut phases, st, &all, 300, "past the pool again");
+}
+
+/// A reveal before the first frame, past the pool, lands where a placed
+/// table puts it: the row at the bottom with a 2-row margin, realized in
+/// the first frame.
+#[test]
+fn a_reveal_before_the_first_frame_past_the_pool_lands_at_the_bottom() {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 128,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(960, 300, 1.0);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, POOL, PITCH),
+            rows: (0..i64::from(MANY))
+                .map(|i| cx.local(Product::new(1_000 + i * 5)))
+                .collect(),
+            picks: cx.local(Vec::new()),
+            hits: cx.local(Vec::new()),
+            ancestor_keys: cx.local(Vec::new()),
+        });
+        lease.update(st, |s, marks| {
+            s.table.set_rows(marks, (0..MANY).map(Slot::row));
+            let _ = s.table.select(marks, Some(150), 0);
+        });
+        (themes, st)
+    };
+    let source = Source::keyed(Shelf::table(st), shelf_row);
+    let mut phases = unrooted.root(themes.root(KeyedScreen {
+        shelf: st,
+        source,
+        figures: styles.figures,
+        text: styles.text,
+        keys: NavKeys::ARROWS,
+        enter: false,
+        on_pick: Action::new(st, (), on_pick),
+        on_activate: Action::new(st, (), on_activate),
+        field: false,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    // 14 rows show: 150 + 2 at the bottom puts row 139 at the top.
+    assert_eq!(
+        table_pos(&mut phases, st),
+        ListPos {
+            row: 139,
+            within: 0.0
+        }
+    );
+    assert_glass(&mut phases, st, 14, "the first frame");
+}
+
+/// Every live slot holds a position no other slot holds, the key map names
+/// it for that position's key, and its last Paint drew that key's row (the
+/// glass, not the map: BC11); every position on screen is realized.
+fn check_realized(phases: &mut Phases, st: StateId<Shelf>, order: &[u32], vh: u32, what: &str) {
+    let nodes = nodes_of::<SlotBody>(phases);
+    let pos = table_pos(phases, st);
+    let mut seen = vec![false; order.len()];
+    for s in 0..POOL {
+        let p = {
+            let lease = phases.lease();
+            let t = &lease.state(st).expect("shelf").table;
+            let Some(p) = t.slot_pos(&lease, s) else {
+                continue;
+            };
+            let key = order[p as usize];
+            assert_eq!(t.slot_of(&lease, key), Some(s), "{what}: slot {s} at {p}");
+            p
+        };
+        let painted = phases
+            .body::<SlotBody>(nodes[usize::from(s)])
+            .expect("a slot body")
+            .last_key();
+        assert_eq!(
+            painted, order[p as usize],
+            "{what}: slot {s} at {p} paints its row"
+        );
+        assert!(!seen[p as usize], "{what}: position {p} twice");
+        seen[p as usize] = true;
+    }
+    let body = vh as f32 - HEAD_H;
+    let shown = ((body + pos.within) / PITCH).ceil() as u32;
+    let last = (pos.row + shown).min(order.len() as u32);
+    for p in pos.row..last {
+        assert!(
+            seen[p as usize],
+            "{what}: position {p} on screen, not realized (vh {vh}, {pos:?}, {} rows)",
+            order.len()
+        );
+    }
+}
+
+/// Test 11 (keyed form): after seeded random scrolls, re-sorts, inserts,
+/// removes and resizes, each live slot sits at its own position, the key
+/// map names it, and its last Paint drew that position's row; every
+/// position on screen is realized (BC11: a step that keeps one stale key).
+/// A wheel is checked on its own, before the step's `set_rows`. This is
+/// not a comparison with a freshly built table: the glass is checked
+/// against the order directly.
+#[test]
+fn incremental_equals_fresh() {
+    let (mut phases, st, mut delta) = mount_many();
+    let mut rng = 0x2545_F491_4F6C_DD1D_u64;
+    let mut next = move |n: u32| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        u32::try_from(rng % u64::from(n)).expect("small")
+    };
+    let mut order: Vec<u32> = (0..MANY).collect();
+    let t0 = Instant::now();
+    let mut vh = 300_u32;
+    for step in 0..5_000_u32 {
+        let at = t0 + Duration::from_millis(u64::from(step) * 20);
+        match next(6) {
+            0 | 1 => {
+                let dy = (next(4_000) as f32 - 2_000.0) * 0.37;
+                wheel(&mut phases, dy, at);
+                frame(&mut phases, &mut delta);
+                check_realized(&mut phases, st, &order, vh, &format!("step {step} wheel"));
+            }
+            2 => {
+                // A re-sort: swap a few rows.
+                for _ in 0..=next(8) {
+                    let (a, b) = (next(order.len() as u32), next(order.len() as u32));
+                    order.swap(a as usize, b as usize);
+                }
+            }
+            3 if order.len() > 30 => {
+                let at_pos = next(order.len() as u32) as usize;
+                order.remove(at_pos);
+            }
+            3 | 4 => {
+                // Bring back a key not shown.
+                if let Some(k) = (0..MANY).find(|k| !order.contains(k)) {
+                    let at_pos = next(order.len() as u32 + 1) as usize;
+                    order.insert(at_pos, k);
+                }
+            }
+            _ => {
+                // At most the pool's rows on screen: 24 rows of 20 below
+                // a 20-point head, a part row included.
+                vh = 120 + next(360);
+                phases.set_viewport(960, vh, 1.0);
+            }
+        }
+        let rows = order.clone();
+        phases.lease().update(st, move |s, marks| {
+            s.table.set_rows(marks, rows.into_iter().map(Slot::row));
+        });
+        frame(&mut phases, &mut delta);
+        check_realized(&mut phases, st, &order, vh, &format!("step {step}"));
+    }
+}
+
+/// A reveal asked before the first place, past the pool, then a
+/// `set_rows` that moves its row, still before the first place: the reveal
+/// follows its key, and the first frame shows the rows around it, each
+/// realized and painted at its position.
+#[test]
+fn a_pending_reveal_follows_its_key_through_a_write_before_the_first_frame() {
+    // Five rows from the end move to the top: key 200 goes to position 205.
+    let order: Vec<u32> = (295..MANY).chain(0..295).collect();
+    let rows = order.clone();
+    let (mut phases, st, _delta) = mount_pitched_with(MANY, PITCH, 1.0, move |table, marks| {
+        let _ = table.reveal(marks, 200);
+        table.set_rows(marks, rows.into_iter().map(Slot::row));
+    });
+    let pos = table_pos(&mut phases, st);
+    let on_glass: Vec<Option<RowKey>> = (0..14)
+        .map(|r| key_on_glass(&mut phases, st, row_mid(pos, r)))
+        .collect();
+    assert!(
+        on_glass.contains(&Some(200)),
+        "key 200 shows at the first frame: {on_glass:?} at {pos:?}"
+    );
+    check_realized(&mut phases, st, &order, 300, "the first frame");
+}
+
+/// [`mount_many`] at `count` rows of `row_h` points, at `scale`.
+fn mount_pitched(count: u32, row_h: f32, scale: f32) -> (Phases, StateId<Shelf>, FrameDelta) {
+    mount_pitched_with(count, row_h, scale, |_, _| {})
+}
+
+/// [`mount_pitched`], with `before` run on the table after its first
+/// `set_rows`, before the first frame places it.
+fn mount_pitched_with(
+    count: u32,
+    row_h: f32,
+    scale: f32,
+    before: impl FnOnce(&mut TableState, &mut kui_core::phase::Marks),
+) -> (Phases, StateId<Shelf>, FrameDelta) {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 256,
+        rows: 128,
+        text: Some(TextConfig::new(styles.fonts, styles.declared)),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(960, 300, scale);
+    let (themes, st) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, POOL, row_h),
+            rows: (0..i64::from(MANY))
+                .map(|i| cx.local(Product::new(1_000 + i * 5)))
+                .collect(),
+            picks: cx.local(Vec::new()),
+            hits: cx.local(Vec::new()),
+            ancestor_keys: cx.local(Vec::new()),
+        });
+        lease.update(st, |s, marks| {
+            s.table.set_rows(marks, (0..count).map(Slot::row));
+            before(&mut s.table, marks);
+        });
+        (themes, st)
+    };
+    let source = Source::keyed(Shelf::table(st), shelf_row);
+    let mut phases = unrooted.root(themes.root(KeyedScreen {
+        shelf: st,
+        source,
+        figures: styles.figures,
+        text: styles.text,
+        keys: NavKeys::ARROWS,
+        enter: false,
+        on_pick: Action::new(st, (), on_pick),
+        on_activate: Action::new(st, (), on_activate),
+        field: false,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    (phases, st, delta)
+}
+
+/// Test 8 for the table: at a pitch off the device grid, across re-bases,
+/// every row on screen is where the snapped pitch puts it: the key hit at
+/// each row's middle is that row's (BC8-t: Rows places at the unsnapped
+/// pitch, and its rows drift from the scroll's by up to a span of rows).
+#[test]
+fn table_rebase_keeps_glass() {
+    for (scale, asked) in [(1.5_f32, 20.3_f32), (2.0, 20.3), (1.0, 20.4)] {
+        let (mut phases, st, mut delta) = mount_pitched(100_000, asked, scale);
+        let pitch = kui_widgets::list::snap_pitch(asked, scale);
+        let slots = nodes_of::<SlotBody>(&phases);
+        let t0 = Instant::now();
+        let mut keys_seen = 0;
+        for i in 0..12_u32 {
+            let at = t0 + Duration::from_millis(u64::from(i) * 20);
+            wheel(&mut phases, 3_071.3 * pitch + 0.3, at);
+            frame(&mut phases, &mut delta);
+            let pos = table_pos(&mut phases, st);
+            // Whole rows on screen: below the head, above the bottom (the
+            // viewport is 300 device pixels tall, so 300 / scale points).
+            let view_h = 300.0 / scale;
+            for r in 1..u32::MAX {
+                let y = HEAD_H - pos.within + r as f32 * pitch + pitch / 2.0;
+                if y + pitch / 2.0 > view_h {
+                    break;
+                }
+                let Some(hit) = phases.hit(Point::new(50.0, y)) else {
+                    let positions: Vec<Option<u32>> = {
+                        let lease = phases.lease();
+                        let t = &lease.state(st).expect("shelf").table;
+                        (0..POOL).map(|s| t.slot_pos(&lease, s)).collect()
+                    };
+                    let shown: Vec<_> = positions
+                        .iter()
+                        .zip(&slots)
+                        .filter_map(|(p, &n)| Some(((*p)?, phases.rect(n))))
+                        .collect();
+                    let rows = nodes_of::<RowsAt>(&phases)[0];
+                    panic!(
+                        "at {scale}x pitch {asked}, wheel {i}, top {pos:?}: no row at screen row {r} \
+                         (y {y}); rows {:?}; shown {shown:?}",
+                        phases.rect(rows)
+                    )
+                };
+                let slot = slots.iter().position(|&n| n == hit).expect("a slot is hit");
+                let lease = phases.lease();
+                let t = &lease.state(st).expect("shelf").table;
+                let shown = t.slot_pos(&lease, u16::try_from(slot).expect("slot"));
+                assert_eq!(
+                    shown,
+                    Some(pos.row + r),
+                    "at {scale}x pitch {asked}, top {pos:?}: screen row {r}"
+                );
+                keys_seen += 1;
+            }
+        }
+        assert!(keys_seen >= 12 * 5, "{keys_seen} rows checked");
     }
 }

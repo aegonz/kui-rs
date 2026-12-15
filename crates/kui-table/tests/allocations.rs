@@ -291,11 +291,11 @@ fn setup_screen(
             picked: cx.local(Cursor::default()),
         });
         lease.update(st, |s: &mut ShelfState, marks: &mut Marks| {
-            s.table.set_rows(marks, initial, total_keys as u32);
+            s.table.set_rows(marks, initial);
         });
         (themes, st)
     };
-    let source = Source::new(ShelfState::table(state), row_at);
+    let source = Source::keyed(ShelfState::table(state), row_at);
     let mut phases = unrooted.root(themes.root(Screen {
         state,
         source,
@@ -406,8 +406,7 @@ fn warm_reorder_allocates_zero_with_positive_control() {
         {
             let mut lease = phases.lease();
             lease.update(state, |s, marks| {
-                s.table
-                    .set_rows(marks, order.into_iter().map(Slot::row), 96);
+                s.table.set_rows(marks, order.into_iter().map(Slot::row));
             });
         }
         delta.reset();
@@ -421,7 +420,11 @@ fn warm_reorder_allocates_zero_with_positive_control() {
     drop(planted);
     assert!(ctrl.allocs >= 1, "positive control must see planted Vec");
 
-    // Repeated reorders among already-shown keys must allocate 0 and run 0 B/M/P.
+    // Repeated reorders among already-shown keys allocate 0 and repaint no
+    // slot: each key keeps its slot (W6a-1), so the slots only move, and
+    // Rows alone places and paints (its fills alternate by position). The
+    // same slots stay live, so nothing measures. Before W6a-1 slot p showed
+    // position p, and every slot was re-keyed and repainted.
     let start = Snapshot::now();
     for rot in 1..=20_u32 {
         let before = phases.visits();
@@ -429,7 +432,7 @@ fn warm_reorder_allocates_zero_with_positive_control() {
             let mut lease = phases.lease();
             lease.update(state, |s, marks| {
                 s.table
-                    .set_rows(marks, (0..48_u32).map(|i| Slot::row((i + rot) % 48)), 96);
+                    .set_rows(marks, (0..48_u32).map(|i| Slot::row((i + rot) % 48)));
             });
         }
         delta.reset();
@@ -443,7 +446,7 @@ fn warm_reorder_allocates_zero_with_positive_control() {
                 v.lane(PROPS),
                 v.lane(PAINT)
             ),
-            (0, 0, 0, 0, 48)
+            (0, 0, 1, 0, 1)
         );
     }
     let counts = Snapshot::now().since(start).region(0);
@@ -464,7 +467,7 @@ fn first_time_48_key_recentre_records_edge_arena_growth_and_reuses_capacity() {
     {
         let mut lease = phases.lease();
         lease.update(state, |s, marks| {
-            s.table.set_rows(marks, (48..96_u32).map(Slot::row), 128);
+            s.table.set_rows(marks, (48..96_u32).map(Slot::row));
         });
     }
     delta.reset();
@@ -483,8 +486,7 @@ fn first_time_48_key_recentre_records_edge_arena_growth_and_reuses_capacity() {
         {
             let mut lease = phases.lease();
             lease.update(state, |s, marks| {
-                s.table
-                    .set_rows(marks, (base..base + 48).map(Slot::row), 128);
+                s.table.set_rows(marks, (base..base + 48).map(Slot::row));
             });
         }
         delta.reset();

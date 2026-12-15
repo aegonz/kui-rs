@@ -35,6 +35,36 @@ pub const STEP: u32 = 4;
 /// The least overscan, in rows, on each side of the visible rows.
 pub const OVERSCAN: u32 = 8;
 
+/// How a list's window moves: `first` by whole steps of `step` rows, with
+/// at least `overscan` rows realized past each side of the visible ones.
+///
+/// A list uses [`Window::LIST`]. A table re-keys a slot for a few cents of
+/// Paint and pays its overscan on every jump, so it moves by smaller steps
+/// with less overscan (design 1.5 §3.2). Either is raised by the scroll
+/// layer's ring, so a step never exposes a strip with no row realized:
+/// `(overscan - step + 1) * pitch >= ring`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    /// Rows `first` moves by, at least 1.
+    pub step: u32,
+    /// The least overscan, in rows, on each side of the visible rows.
+    pub overscan: u32,
+}
+
+impl Window {
+    /// A list's: [`STEP`] and [`OVERSCAN`].
+    pub const LIST: Self = Self {
+        step: STEP,
+        overscan: OVERSCAN,
+    };
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self::LIST
+    }
+}
+
 /// The most rows pinned on request ([`ListState::pin`]).
 pub const PINS: usize = 4;
 
@@ -47,7 +77,7 @@ pub(crate) const REBASE_SPAN: u32 = 8_192;
 /// ...to `first` aligned down to this.
 pub(crate) const REBASE_ALIGN: u32 = 4_096;
 /// The body's length on the scroll axis, in rows past the base, at most.
-pub(crate) const BODY_ROWS: u32 = 12_288;
+pub const BODY_ROWS: u32 = 12_288;
 
 /// A virtual list's position: the row at the top of the viewport and how
 /// far, in points, the viewport's top is past that row's top.
@@ -107,7 +137,7 @@ kui_core::state! {
     pub struct ListState {
         // Props (the port, the bar's thumb).
         pub(crate) position: Local<ListPos>,
-        // Build (the body): moves by STEP rows only.
+        // Build (the body): moves by its window's step only (`shape`).
         pub(crate) first: Local<u32>,
         // Measure, Place and Props: moves with hysteresis.
         pub(crate) base: Local<u32>,
@@ -124,12 +154,15 @@ kui_core::state! {
         pub(crate) placed: Local<Placed>,
         // `true` while the drawn position is the list's top.
         pub(crate) top: Local<bool>,
+        // Build and the writers: set at `with_window`, never written after.
+        pub(crate) shape: Local<Window>,
     }
 }
 
 /// `pitch` on the device grid of `scale` (at least one device pixel), or
 /// `pitch` itself before the first place.
-pub(crate) fn snap_pitch(pitch: f32, scale: f32) -> f32 {
+#[must_use]
+pub fn snap_pitch(pitch: f32, scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 {
         let snapped = (pitch * scale).round().max(1.0) / scale;
         if snapped.is_finite() {
@@ -151,8 +184,8 @@ pub(crate) fn pitch_floor(pitch: f32) -> f32 {
 /// more rows than the window holds. The visible rows stay under
 /// [`REBASE_ALIGN`] less both overscans, which keeps the window inside the
 /// body (a viewport over 4,000 rows tall shows the rest with no rows realized).
-pub(crate) fn sizing(vh: f32, pitch: f32) -> (u32, u32) {
-    let o = overscan(pitch);
+pub(crate) fn sizing(w: Window, vh: f32, pitch: f32) -> (u32, u32) {
+    let o = overscan(w, pitch);
     // Both overscans under REBASE_ALIGN, or no visible row fits: a ring
     // raised past 2,048 pt at a pitch of 1 (F-420) must raise the
     // alignment with it.
@@ -176,29 +209,29 @@ pub(crate) fn visible_rows(vh: f32, pitch: f32) -> u32 {
     }
 }
 
-/// The overscan for the pitch asked for: at least [`OVERSCAN`], and enough
-/// that a step never exposes part of the scroll layer's ring with no row realized,
-/// `(O - STEP + 1) * pitch >= SCROLL_LAYER_RING_PT` at any pitch it snaps
-/// to (F-429 rule 7).
-pub(crate) fn overscan(pitch: f32) -> u32 {
-    overscan_for(pitch_floor(pitch), SCROLL_LAYER_RING_PT)
+/// The overscan of window `w` for the pitch asked for: at least
+/// `w.overscan`, and enough that a step never exposes part of the scroll
+/// layer's ring with no row realized, `(O - step + 1) * pitch >=
+/// SCROLL_LAYER_RING_PT` at any pitch it snaps to (F-429 rule 7).
+pub(crate) fn overscan(w: Window, pitch: f32) -> u32 {
+    overscan_for(w, pitch_floor(pitch), SCROLL_LAYER_RING_PT)
 }
 
 /// [`overscan`] for a ring of `ring` points, at a drawn pitch of at least
 /// `pitch`.
-pub(crate) fn overscan_for(pitch: f32, ring: f32) -> u32 {
+pub(crate) fn overscan_for(w: Window, pitch: f32, ring: f32) -> u32 {
     let need = if ring > 0.0 && pitch > 0.0 {
         (ring / pitch).ceil() as u32
     } else {
         0
     };
-    OVERSCAN.max((STEP - 1).saturating_add(need))
+    w.overscan.max((w.step - 1).saturating_add(need))
 }
 
-/// The window's first row for the top row `t` and overscan `o`: `t`
-/// aligned down to [`STEP`], less `o`.
-pub(crate) const fn first_for(t: u32, o: u32) -> u32 {
-    (t - t % STEP).saturating_sub(o)
+/// The window's first row for the top row `t`, steps of `step` rows and
+/// overscan `o`: `t` aligned down to `step`, less `o`.
+pub(crate) const fn first_for(t: u32, step: u32, o: u32) -> u32 {
+    (t - t % step).saturating_sub(o)
 }
 
 /// The rows realized for `first`, `count`, `v` visible rows and overscan
@@ -269,6 +302,23 @@ impl ListState {
         gap: f32,
         pos: ListPos,
     ) -> Self {
+        Self::with_window(cx, count, pitch, gap, pos, Window::LIST)
+    }
+
+    /// [`Self::at`] with window `w` in place of [`Window::LIST`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`], and when `w.step` is 0.
+    pub fn with_window<S: Send + 'static>(
+        cx: &mut StateCx<'_, S>,
+        count: u32,
+        pitch: f32,
+        gap: f32,
+        pos: ListPos,
+        w: Window,
+    ) -> Self {
+        assert!(w.step >= 1, "a window's step must be at least 1 row");
         assert!(
             pitch.is_finite() && pitch >= MIN_PITCH,
             "a list's pitch must be finite and at least {MIN_PITCH}, not {pitch}"
@@ -283,7 +333,7 @@ impl ListState {
         } else {
             0.0
         };
-        let first = first_for(row, overscan(pitch));
+        let first = first_for(row, w.step, overscan(w, pitch));
         Self {
             position: cx.local(ListPos { row, within }),
             first: cx.local(first),
@@ -294,17 +344,18 @@ impl ListState {
             pins: cx.local(Pins::default()),
             placed: cx.local(Placed::default()),
             top: cx.local(row == 0 && within == 0.0),
+            shape: cx.local(w),
         }
     }
 
     /// The pitch the writers move by: snapped on the scale last placed.
-    fn pitch_now(&mut self) -> f32 {
+    pub fn pitch_now(&mut self) -> f32 {
         let scale = self.placed.current().scale;
         snap_pitch(*self.pitch.current(), scale)
     }
 
     /// The viewport height last placed (`0.0` before the first place).
-    fn viewport_now(&mut self) -> f32 {
+    pub fn viewport_now(&mut self) -> f32 {
         self.placed.current().extent.viewport.height
     }
 
@@ -314,8 +365,9 @@ impl ListState {
         max_total(*self.rows.current(), pitch, *self.gap.current(), vh)
     }
 
-    /// The total offset drawn now: the stored position clamped to the end.
-    fn drawn_now(&mut self) -> f64 {
+    /// The total offset drawn now, in points: the stored position clamped
+    /// to the end.
+    pub fn drawn_now(&mut self) -> f64 {
         let pitch = self.pitch_now();
         let max = self.max_now();
         total_of(*self.position.current(), pitch).min(max)
@@ -345,8 +397,9 @@ impl ListState {
     /// Move `first` (by steps) and the base (with hysteresis) for top row
     /// `row`.
     fn move_window(&mut self, marks: &mut Marks, row: u32) {
-        let o = overscan(*self.pitch.current());
-        let first = first_for(row, o);
+        let w = *self.shape.current();
+        let o = overscan(w, *self.pitch.current());
+        let first = first_for(row, w.step, o);
         self.first.set(marks, first);
         let base = rebase(*self.base.current(), first, *self.rows.current());
         self.base.set(marks, base);
@@ -409,6 +462,14 @@ impl ListState {
     /// margin at the top, even when `p` would have shown. A viewport
     /// shorter than one row fits no margin and shows only part of `p`.
     pub fn reveal(&mut self, marks: &mut Marks, p: u32, margin_rows: u32) -> bool {
+        let vh = self.viewport_now();
+        self.reveal_in(marks, p, margin_rows, vh)
+    }
+
+    /// [`Self::reveal`] against a viewport of `vh` points: for a body that
+    /// knows its viewport (from the constraints it was last measured under)
+    /// before the port has placed it.
+    pub fn reveal_in(&mut self, marks: &mut Marks, p: u32, margin_rows: u32, vh: f32) -> bool {
         let count = *self.rows.current();
         if count == 0 {
             return false;
@@ -417,7 +478,7 @@ impl ListState {
         let (pitch, gap, vh) = (
             f64::from(self.pitch_now()),
             f64::from(*self.gap.current()),
-            f64::from(self.viewport_now()),
+            f64::from(vh.max(0.0)),
         );
         let margin_rows = if vh > 0.0 {
             // `as` saturates; a negative fit is 0.
@@ -509,6 +570,71 @@ impl ListState {
         });
     }
 
+    /// Store `pos`, `within` kept (clamped to the pitch), and move the
+    /// window with it: for a container that anchors its rows by key. The
+    /// row is clamped to the rows. Once a viewport is placed, a position
+    /// past the end is pulled back to it, as [`Self::set_count`] does, so a
+    /// later smaller viewport or more rows never release it; before the
+    /// first place it is stored as it is.
+    pub fn set_pos(&mut self, marks: &mut Marks, pos: ListPos) {
+        let count = *self.rows.current();
+        let pitch = self.pitch_now();
+        let row = pos.row.min(count.saturating_sub(1));
+        let within = if pos.within.is_finite() {
+            pos.within.clamp(0.0, pitch)
+        } else {
+            0.0
+        };
+        let pos = ListPos { row, within };
+        if self.viewport_now() > 0.0 {
+            self.set_total(marks, total_of(pos, pitch));
+            return;
+        }
+        self.position.set(marks, pos);
+        self.move_window(marks, row);
+        let top = self.drawn_now() <= 0.0;
+        self.top.set(marks, top);
+    }
+
+    /// The stored position, read by a writer.
+    pub const fn pos_now(&mut self) -> ListPos {
+        *self.position.current()
+    }
+
+    /// The row count, read by a writer.
+    pub const fn count_now(&mut self) -> u32 {
+        *self.rows.current()
+    }
+
+    /// The rows the window holds for its first row and a viewport of `vh`
+    /// points, pins aside, read by a writer: what a container that
+    /// realizes its own rows realizes.
+    pub fn window_for(&mut self, vh: f32) -> Range<u32> {
+        let w = *self.shape.current();
+        let (v, o) = sizing(w, vh, *self.pitch.current());
+        window(*self.first.current(), *self.rows.current(), v, o)
+    }
+
+    /// Tracked: the row count, for a container's own body.
+    #[must_use]
+    pub const fn count_local(&self) -> &Local<u32> {
+        &self.rows
+    }
+
+    /// Tracked: the row its body is placed from, for a container's own
+    /// body, which puts row `p` at `(p - base) * pitch`.
+    #[must_use]
+    pub const fn base_local(&self) -> &Local<u32> {
+        &self.base
+    }
+
+    /// Tracked: the pitch asked for, for a container's own body, which
+    /// snaps it ([`snap_pitch`]) on its scale.
+    #[must_use]
+    pub const fn pitch_local(&self) -> &Local<f32> {
+        &self.pitch
+    }
+
     /// The stored position (outside the phases).
     #[must_use]
     pub fn pos(&self, lease: &Lease<'_>) -> ListPos {
@@ -527,7 +653,7 @@ impl ListState {
     pub fn window(&self, lease: &Lease<'_>) -> Range<u32> {
         let pitch = *self.pitch.get(lease);
         let placed = self.placed.get(lease);
-        let (v, o) = sizing(placed.extent.viewport.height, pitch);
+        let (v, o) = sizing(*self.shape.get(lease), placed.extent.viewport.height, pitch);
         window(*self.first.get(lease), *self.rows.get(lease), v, o)
     }
 

@@ -22,6 +22,13 @@
 //! is computed apart), and one Paint and one segment, the selection node's
 //! (a slot reads no look), so a step that did less stops the run.
 //!
+//! [`ScrollLoad`], [`ShiftLoad`] and [`StepLoad`] mount a 24-slot table
+//! past its pool (design 1.5 §6.1): a scroll of a point inside the realized
+//! window, which writes only the port's and its bar's rows; a publication
+//! that shifts every position by one, which repaints at most 2 slots, at
+//! the top or scrolled down (anchored: the top row keeps its screen row);
+//! and a scroll of one window step, which re-keys at most 2 slots.
+//!
 //! The caller brings the theme and the fonts, so the table reaches no theme
 //! crate and no test font of its own (kui-core's dependency gate).
 
@@ -306,12 +313,12 @@ fn mount(
             )),
         });
         lease.update(st, |s: &mut ShelfState, marks: &mut Marks| {
-            s.table.set_rows(marks, slots, TOTAL_KEYS as u32);
+            s.table.set_rows(marks, slots);
         });
         (themes, st)
     };
 
-    let source = Source::new(ShelfState::table(state), row_at);
+    let source = Source::keyed(ShelfState::table(state), row_at);
     let mut phases = unrooted.root(themes.root(TickScreen {
         source,
         figures,
@@ -606,6 +613,338 @@ impl ArrowLoad {
             segments.len() == 1 && segments[0].id.index() == self.selection.index(),
             "arrow must emit only the selection node's segment"
         );
+        v.lane(PAINT)
+    }
+}
+
+/// The pool the scroll and shift loads mount: larger than the window they
+/// show (10 rows, 2 rows of overscan each side), smaller than their rows.
+const POOL: u16 = 24;
+/// The shift load's rows.
+const SHIFT_ROWS: u32 = 1_000;
+/// The row the step load starts from and turns back to.
+const STEP_FROM: u32 = 300;
+/// The steps of 2 rows the step load takes each way.
+const STEP_RUN: u32 = 100;
+
+/// A scroll inside the realized window of a keyed table past its pool.
+///
+/// Design 1.5 §6.1's `table/scroll_in_window_*`: a 24-slot table over
+/// `count` keyed rows, 10 rows shown, at its middle. Each
+/// [`ScrollLoad::step`] scrolls it 1 point down or up, by turns, and runs the
+/// frame, which writes the port's and its bar's rows and nothing else: no
+/// slot is re-keyed and none paints.
+pub struct ScrollLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    state: StateId<ShelfState>,
+    frame: u32,
+}
+
+impl ScrollLoad {
+    /// Mount the plain table over `count` rows (keys `0..count`), scroll it
+    /// to its middle row and settle.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, or the middle row
+    /// is not reached.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>, count: u32) -> Self {
+        let slots = (0..count).map(Slot::row);
+        let (mut phases, mut delta, state) =
+            mount(theme, fonts, Arm::Plain, POOL, slots, (960, 220));
+        // To the middle row, a whole step (2 rows) from the window's edges.
+        let middle = count / 2 - count / 2 % 2;
+        #[expect(clippy::cast_precision_loss, reason = "rows under 2^24")]
+        let dy = middle as f32 * ROW_H;
+        phases.lease().update(state, |s, marks| {
+            let _ = s
+                .table
+                .scroll_rows_by(marks, kui_widgets::ScrollAxes::Vertical, [0.0, dy]);
+        });
+        delta.reset();
+        phases.frame(false, &mut delta);
+        {
+            let lease = phases.lease();
+            let at = lease.state(state).expect("shelf").table.pos(&lease);
+            assert_eq!(at.row, middle, "the load scrolls to its middle row");
+        }
+        delta.reset();
+        phases.frame(false, &mut delta);
+        Self {
+            phases,
+            delta,
+            state,
+            frame: 0,
+        }
+    }
+
+    /// One scroll of 1 point, then the frame. Returns the frame's Props
+    /// visits (2).
+    ///
+    /// # Panics
+    ///
+    /// If the frame ran any Build, Measure, Place or Paint visit, or did not
+    /// write exactly the port's and its bar's rows.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        let dy = if self.frame.is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
+        self.frame = self.frame.wrapping_add(1);
+        self.phases.lease().update(self.state, |s, marks| {
+            let _ = s
+                .table
+                .scroll_rows_by(marks, kui_widgets::ScrollAxes::Vertical, [0.0, dy]);
+        });
+        let before = self.phases.visits();
+        self.delta.reset();
+        self.phases.frame(false, &mut self.delta);
+        let v = self.phases.visits().since(before);
+        assert_eq!(
+            [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)],
+            [0; 4],
+            "a scroll inside the window runs no Build, Measure, Place or Paint"
+        );
+        assert_eq!(v.lane(PROPS), 2, "the port's Props and the bar's");
+        assert_eq!(
+            self.delta.rows().len(),
+            2,
+            "the port's row and the bar's written"
+        );
+        v.lane(PROPS)
+    }
+}
+
+/// A publication that shifts every position by one.
+///
+/// Design 1.5 §6.1's `table/sorted_shift_1`: a 24-slot table over 1,000
+/// keyed rows, 10 rows shown, at its top with no pointer. Each [`ShiftLoad::step`] writes, by
+/// turns, the rows with a new key above them and the rows without it, then
+/// runs the frame: the rows a slot shows move, and at most 2 slots are
+/// re-keyed (the row that enters the window and the one that leaves it), so
+/// at most 2 slots repaint. [`ShiftLoad::anchored`] runs it scrolled to row
+/// 500, where the write anchors on the top row's key (its pass over the
+/// rows): the rows on screen stay, and at most 2 overscan slots are re-keyed
+/// (the window moves by whole steps of 2 rows, the top by one).
+pub struct ShiftLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    state: StateId<ShelfState>,
+    plain: Vec<Slot>,
+    shifted: Vec<Slot>,
+    frame: u32,
+    /// The top row a step must leave, by turns (`[plain, shifted]`).
+    top: [u32; 2],
+}
+
+impl ShiftLoad {
+    /// Mount the plain table over keys `0..1,000` at its top, and settle.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        Self::at(theme, fonts, 0)
+    }
+
+    /// [`Self::new`], scrolled to row 500 and settled: each write anchors.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, or row 500 is not
+    /// reached.
+    #[must_use]
+    pub fn anchored(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        Self::at(theme, fonts, SHIFT_ROWS / 2)
+    }
+
+    fn at(theme: &Theme, fonts: Arc<FontLibrary>, row: u32) -> Self {
+        let plain: Vec<Slot> = (0..SHIFT_ROWS).map(Slot::row).collect();
+        let shifted: Vec<Slot> = std::iter::once(SHIFT_ROWS)
+            .chain(0..SHIFT_ROWS - 1)
+            .map(Slot::row)
+            .collect();
+        let (mut phases, mut delta, state) = mount(
+            theme,
+            fonts,
+            Arm::Plain,
+            POOL,
+            plain.iter().copied(),
+            (960, 220),
+        );
+        if row > 0 {
+            scroll_to_row(&mut phases, &mut delta, state, row);
+        }
+        // Scrolled, the shifted write keeps key `row` at the top: its
+        // position moves down by the new row above it.
+        let top = if row > 0 { [row, row + 1] } else { [0, 0] };
+        Self {
+            phases,
+            delta,
+            state,
+            plain,
+            shifted,
+            frame: 0,
+            top,
+        }
+    }
+
+    /// One shifting publication, then the frame. Returns the frame's Paint
+    /// visits: Rows (its fills go by position) and the slots re-keyed, at
+    /// most 3. The rows are alike, so a re-keyed slot repaints the same
+    /// records and writes no segment: the visits, not the segments, count
+    /// it.
+    ///
+    /// # Panics
+    ///
+    /// If the frame ran a Build or a Measure, or more than 3 Paints, or the
+    /// top row moved (at the top) or left its screen row (scrolled).
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        let (rows, top) = if self.frame.is_multiple_of(2) {
+            (&self.shifted, self.top[1])
+        } else {
+            (&self.plain, self.top[0])
+        };
+        self.frame = self.frame.wrapping_add(1);
+        self.phases.lease().update(self.state, |s, marks| {
+            s.table.set_rows(marks, rows.iter().copied());
+        });
+        let before = self.phases.visits();
+        self.delta.reset();
+        self.phases.frame(false, &mut self.delta);
+        let v = self.phases.visits().since(before);
+        assert_eq!(
+            [v.lane(BUILD), v.lane(MEASURE)],
+            [0, 0],
+            "a shift builds and measures nothing"
+        );
+        assert!(
+            v.lane(PAINT) <= 3,
+            "{} Paints on a shift: Rows and at most 2 slots",
+            v.lane(PAINT)
+        );
+        let lease = self.phases.lease();
+        let at = lease.state(self.state).expect("shelf").table.pos(&lease);
+        assert_eq!(
+            at.row, top,
+            "a shift at the top keeps the top; scrolled, the top row's key"
+        );
+        v.lane(PAINT)
+    }
+}
+
+/// Scroll the table to `row` and settle.
+fn scroll_to_row(
+    phases: &mut Phases,
+    delta: &mut FrameDelta,
+    state: StateId<ShelfState>,
+    row: u32,
+) {
+    #[expect(clippy::cast_precision_loss, reason = "rows under 2^24")]
+    let dy = row as f32 * ROW_H;
+    phases.lease().update(state, |s, marks| {
+        let _ = s
+            .table
+            .scroll_rows_by(marks, kui_widgets::ScrollAxes::Vertical, [0.0, dy]);
+    });
+    delta.reset();
+    phases.frame(false, delta);
+    {
+        let lease = phases.lease();
+        let at = lease.state(state).expect("shelf").table.pos(&lease);
+        assert_eq!(at.row, row, "the load scrolls to row {row}");
+    }
+    delta.reset();
+    phases.frame(false, delta);
+}
+
+/// A scroll of one window step (2 rows) at a time past the pool.
+///
+/// A 24-slot table over 1,000 keyed rows, 10 rows shown, from row 300. Each
+/// [`StepLoad::step`] scrolls 2 rows, 100 steps down and then 100 back, and
+/// runs the frame: the window moves a step at a time, so at most 2 rows
+/// enter and 2 leave, and at most 2 slots are re-keyed and repaint (none
+/// at a turn, inside the window's slack). Nothing builds or measures (Rows'
+/// Measure reads only which slots are live).
+pub struct StepLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    state: StateId<ShelfState>,
+    frame: u32,
+}
+
+impl StepLoad {
+    /// Mount the plain table over keys `0..1,000` at row 300, and settle.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, or row 300 is not
+    /// reached.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        let (mut phases, mut delta, state) = mount(
+            theme,
+            fonts,
+            Arm::Plain,
+            POOL,
+            (0..SHIFT_ROWS).map(Slot::row),
+            (960, 220),
+        );
+        scroll_to_row(&mut phases, &mut delta, state, STEP_FROM);
+        Self {
+            phases,
+            delta,
+            state,
+            frame: 0,
+        }
+    }
+
+    /// One scroll of a window step, then the frame. Returns the frame's
+    /// Paint visits: Rows (its fills go by position) and the slots re-keyed,
+    /// at most 3. The rows are alike, so a re-keyed slot repaints the same
+    /// records and writes no segment: the visits, not the segments, count it.
+    ///
+    /// # Panics
+    ///
+    /// If the frame ran a Build or a Measure, or more than 3 Paints, or the
+    /// scroll did not land on its row.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        let k = self.frame % STEP_RUN + 1;
+        let (dy, row) = if (self.frame / STEP_RUN).is_multiple_of(2) {
+            (2.0 * ROW_H, STEP_FROM + 2 * k)
+        } else {
+            (-2.0 * ROW_H, STEP_FROM + 2 * (STEP_RUN - k))
+        };
+        self.frame = self.frame.wrapping_add(1);
+        self.phases.lease().update(self.state, |s, marks| {
+            let _ = s
+                .table
+                .scroll_rows_by(marks, kui_widgets::ScrollAxes::Vertical, [0.0, dy]);
+        });
+        let before = self.phases.visits();
+        self.delta.reset();
+        self.phases.frame(false, &mut self.delta);
+        let v = self.phases.visits().since(before);
+        assert_eq!(
+            [v.lane(BUILD), v.lane(MEASURE)],
+            [0, 0],
+            "a step builds and measures nothing"
+        );
+        assert!(
+            v.lane(PAINT) <= 3,
+            "{} Paints on a step: Rows and at most 2 slots",
+            v.lane(PAINT)
+        );
+        let lease = self.phases.lease();
+        let at = lease.state(self.state).expect("shelf").table.pos(&lease);
+        assert_eq!(at.row, row, "the step lands on its row");
         v.lane(PAINT)
     }
 }
