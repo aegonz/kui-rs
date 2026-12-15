@@ -8,10 +8,12 @@
 //!
 //! It folds every code point alone, finds the marks (what folds to nothing
 //! after `a`), the accents among them (also dropped after `€`), each mark's
-//! form kept after a base (after `Ա`), and each base's effect on the marks
-//! after it (whether U+3099 and U+0301 survive it), and checks the base
-//! rule kui-locale's `fold` module applies against every base. A base the
-//! rule misreads and the table cannot hold stops it with nothing written.
+//! form kept after a base (after `Ա`), each base's effect on the marks
+//! after it (whether U+3099 and U+0301 survive it) and the characters whose
+//! fold begins with ASCII (the parser's reject reads them). It checks the
+//! base rule kui-locale's `fold` module applies against every base: a base
+//! the rule misreads and the table cannot hold stops it with nothing
+//! written.
 //! What it writes depends on the OS version alone, which the table's header
 //! names; kui-host's `fold_table_matches_os` test checks the table against
 //! the OS. Opens no window.
@@ -216,7 +218,21 @@ mod generate {
                 errors.join("\n")
             ));
         }
-        encode(&alone, &marks, &accents, &kept, &keeps)
+        // The characters from U+0250 whose fold at the start of a text
+        // (alone: a mark folds as a letter there) begins with ASCII, as
+        // runs of code points: the parser's reject reads them.
+        let mut ascii_initial: Vec<(u32, u32)> = Vec::new();
+        for (&c, f) in alone.range(char::from_u32(LATIN_END).ok_or("U+0250")?..) {
+            if !f.first().is_some_and(char::is_ascii) {
+                continue;
+            }
+            let cp = c as u32;
+            match ascii_initial.last_mut() {
+                Some((_, end)) if *end + 1 == cp => *end = cp,
+                _ => ascii_initial.push((cp, cp)),
+            }
+        }
+        encode(&alone, &marks, &accents, &kept, &keeps, &ascii_initial)
     }
 
     fn encode(
@@ -225,6 +241,7 @@ mod generate {
         accents: &BTreeSet<char>,
         kept: &BTreeMap<char, Vec<char>>,
         keeps: &BTreeSet<char>,
+        ascii_initial: &[(u32, u32)],
     ) -> Result<String, String> {
         let mut pool = Pool::default();
         let mut forms: Vec<(char, u16, u16)> = Vec::new();
@@ -284,6 +301,7 @@ mod generate {
             start: &start,
             pool: &chars,
             forms: &forms,
+            ascii_initial,
             counts: [
                 alone.len(),
                 marks.len(),
@@ -301,6 +319,8 @@ mod generate {
         start: &'a [u16],
         pool: &'a [char],
         forms: &'a [(char, u16, u16)],
+        /// Runs of the characters from U+0250 whose fold begins with ASCII.
+        ascii_initial: &'a [(u32, u32)],
         /// Characters that fold to others alone, marks, accents, marks
         /// with a form of their own kept, bases that keep their marks.
         counts: [usize; 5],
@@ -436,6 +456,22 @@ pub(super) static FORMS: [(char, u16, u16); {}] = [
         );
         rows(&mut out, t.forms, 2, |(c, a, k)| {
             format!("({}, 0x{a:04x}, 0x{k:04x})", ch(*c))
+        });
+        let _ = write!(
+            out,
+            "];
+
+/// The characters from U+{LATIN_END:04X} whose fold at the start of a text
+/// begins with an ASCII character (`ẞ`, `ﬁ`, `Ａ`, `≠`), as runs of code
+/// points: no other character from there folds alike with an ASCII one
+/// there.
+#[rustfmt::skip]
+pub(super) const ASCII_INITIAL: [(u32, u32); {}] = [
+",
+            t.ascii_initial.len()
+        );
+        rows(&mut out, t.ascii_initial, 4, |(lo, hi)| {
+            format!("(0x{lo:04x}, 0x{hi:04x})")
         });
         out.push_str(
             "];

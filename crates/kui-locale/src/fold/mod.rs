@@ -107,6 +107,25 @@ impl Folded {
     }
 }
 
+/// Whether `c`, the first character of a text, may fold to a first
+/// character that is ASCII there: an ASCII character, a Latin letter with
+/// an accent (`É`, `ß`), a ligature (`ﬁ`), a fullwidth form (`Ａ`), `≠`.
+/// When it is `false`, `c` at the start of a text never folds alike with an
+/// ASCII character there (`€`, `ł`, `₹`), so the parser's currency tokens
+/// compare no folds. The table's `ASCII_INITIAL` holds the characters from
+/// U+0250, as the generator found them.
+#[inline]
+pub(crate) fn may_start_ascii(c: char) -> bool {
+    let cp = c as u32;
+    if cp < LATIN_END {
+        return cp < 0x80 || decode(table::LATIN[cp as usize]).first().is_ascii();
+    }
+    // The runs are sorted: the last that starts at or before `cp`.
+    let runs = &table::ASCII_INITIAL;
+    let i = runs.partition_point(|&(lo, _)| lo <= cp);
+    i > 0 && cp <= runs[i - 1].1
+}
+
 /// A mark's own forms: its fold alone at the start of a text, and its form
 /// kept after a base (a canonical decomposition).
 fn forms(c: char) -> Option<(u16, u16)> {
@@ -409,7 +428,7 @@ impl Needle {
 
 #[cfg(test)]
 mod tests {
-    use super::{BMP_BLOCKS, EXPAND, KEEPS, LATIN_END, chars, table};
+    use super::{BMP_BLOCKS, EXPAND, KEEPS, LATIN_END, chars, may_start_ascii, table};
 
     /// §6.1's memory row: the table's arrays take at most 48 KB.
     #[test]
@@ -420,7 +439,8 @@ mod tests {
             + size_of_val(&table::VALUES)
             + size_of_val(&table::START)
             + size_of_val(&table::POOL)
-            + size_of_val(&table::FORMS);
+            + size_of_val(&table::FORMS)
+            + size_of_val(&table::ASCII_INITIAL);
         println!(
             "fold table: {bytes} bytes ({} keys, {} expansions, {} mark forms)",
             table::KEYS.len(),
@@ -494,6 +514,42 @@ mod tests {
             assert_eq!(folded, [c.to_ascii_lowercase()], "{c:?}");
         }
         assert_eq!(table::LATIN[0], KEEPS, "NUL keeps the marks after it");
+    }
+
+    /// What the parser's reject assumes of the first character of a text
+    /// (`may_start_ascii`): every character folds to something there, never
+    /// to a bidi mark unless it is one; a character whose fold there begins
+    /// with ASCII is one `may_start_ascii` names, and it names no other.
+    /// `ASCII_INITIAL`'s runs are sorted and apart.
+    #[test]
+    fn ascii_initial_names_every_fold_that_starts_with_ascii() {
+        // The marks the parser's matcher skips.
+        let bidi = crate::parse::is_bidi;
+        let mut named = 0;
+        for c in (0..=0x10_ffff).filter_map(char::from_u32) {
+            let mut buf = [0; 4];
+            let folded: Vec<char> = chars(c.encode_utf8(&mut buf)).collect();
+            let first = *folded
+                .first()
+                .unwrap_or_else(|| panic!("{c:?} folds to nothing"));
+            assert!(
+                bidi(c) || !folded.iter().copied().any(bidi),
+                "{c:?} folds to a bidi mark: {folded:?}"
+            );
+            assert_eq!(
+                may_start_ascii(c),
+                first.is_ascii(),
+                "{c:?} folds to {folded:?}"
+            );
+            named += usize::from(first.is_ascii() && !c.is_ascii());
+        }
+        assert!(named > 500, "anchor: {named} non-ASCII characters do");
+        let runs = &table::ASCII_INITIAL;
+        assert!(runs.iter().all(|&(lo, hi)| LATIN_END <= lo && lo <= hi));
+        assert!(
+            runs.windows(2).all(|w| w[0].1 + 1 < w[1].0),
+            "sorted, apart"
+        );
     }
 
     /// Every Latin character but NUL folds to one character or an

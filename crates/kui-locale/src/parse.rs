@@ -23,7 +23,9 @@ use crate::{Currency, Fixed, MAX_SCALE, NumberStyle, codes, fold};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Parse {
     /// A field being typed: only the locale's marks, in their roles,
-    /// grouping only where the locale groups.
+    /// grouping only where the locale groups. Under the Arabic marks
+    /// (U+066B, U+066C), `.` and `,` in the same roles too, never both
+    /// kinds in one number.
     #[default]
     Typed,
     /// Pasted or imported text. Besides the locale's rules: when two
@@ -174,7 +176,7 @@ pub enum FieldKind {
 ///
 /// [`ParseError`] names what is wrong and where.
 pub fn parse_number(input: &str, locale: &Locale, opts: NumberParse) -> Result<Parsed, ParseError> {
-    run(input, locale, opts).map_err(|fail| fail.error)
+    run(input, locale, opts, true).map_err(|fail| fail.error)
 }
 
 /// Whether `input` is a number, may become one with more typing, or cannot.
@@ -183,7 +185,9 @@ pub fn parse_number(input: &str, locale: &Locale, opts: NumberParse) -> Result<P
 /// shows its error only for a real error.
 #[must_use]
 pub fn check_partial(input: &str, locale: &Locale, opts: NumberParse) -> Partial {
-    match run(input, locale, opts) {
+    // Only where it fails is read: another currency written is no more
+    // than a character there.
+    match run(input, locale, opts, false) {
         Ok(parsed) => Partial::Valid(parsed),
         Err(fail) if fail.incomplete => Partial::Incomplete,
         Err(fail) => Partial::Invalid {
@@ -194,7 +198,8 @@ pub fn check_partial(input: &str, locale: &Locale, opts: NumberParse) -> Partial
 
 /// Whether a key that types `text` belongs in a field of `kind`.
 ///
-/// Digits (ASCII, fullwidth and the locale's), the locale's marks, the
+/// Digits (ASCII, fullwidth and the locale's), the locale's marks (and `.`
+/// and `,` under the Arabic marks, as [`Parse::Typed`] takes them), the
 /// signs and parentheses (a minus) belong in every field; for money also
 /// spaces and what folds into the currency's symbol or code (`Ł` for `zł`,
 /// `ｅ` for `EUR`, a combining caron for `Kč`), for a percentage the percent
@@ -204,6 +209,9 @@ pub fn is_number_key(text: &str, locale: &Locale, kind: FieldKind) -> bool {
     let signs = Signs::of(locale);
     let zero = locale.digits().zero();
     let kinds = [locale_kinds(locale, false), locale_kinds(locale, true)];
+    // The Latin marks in the Arabic marks' roles, as a typed number takes
+    // them.
+    let latin = kinds.map(latin_for_arabic);
     let currency = locale.currency();
     let symbol = locale
         .entry(currency)
@@ -221,7 +229,11 @@ pub fn is_number_key(text: &str, locale: &Locale, kind: FieldKind) -> bool {
                 || signs.minus(c)
                 || signs.plus(c)
                 || matches!(c, '(' | ')')
-                || mark_kind(c).is_some_and(|k| kinds.iter().flatten().any(|&m| m == k))
+                || mark_kind(c).is_some_and(|k| {
+                    (kinds.iter().chain(latin.iter().flatten()))
+                        .flatten()
+                        .any(|&m| m == k)
+                })
                 || match kind {
                     FieldKind::Number => false,
                     FieldKind::Money => {
@@ -240,8 +252,10 @@ pub fn is_number_key(text: &str, locale: &Locale, kind: FieldKind) -> bool {
 ///
 /// Two different marks in one value make the last the decimal mark; a mark
 /// that appears twice in one value groups; a single `.` or `,` followed by
-/// exactly three digits is ambiguous and decided by the other rows. `None`
-/// when the rows disagree or decide nothing.
+/// exactly three digits is ambiguous and decided by the other rows, unless
+/// the digits before it start with a zero (ASCII or fullwidth) or are more
+/// than three (`0.125`, `1234.567`), which no grouping writes: it is then
+/// the decimal mark. `None` when the rows disagree or decide nothing.
 #[must_use]
 pub fn detect_marks(samples: &[&str]) -> Option<Marks> {
     /// Records `kind` in `slot`; `false` when the slot holds another.
@@ -262,9 +276,11 @@ pub fn detect_marks(samples: &[&str]) -> Option<Marks> {
         let mut last = NO_MARK;
         let mut after_last = 0_u32;
         let mut digits = 0_u32;
+        let mut leading_zero = false;
         let mut chars = sample.chars().filter(|&c| !is_bidi(c)).peekable();
         while let Some(c) = chars.next() {
             if digit(c, '0').is_some() || c.is_numeric() {
+                leading_zero |= digits == 0 && digit(c, '0') == Some(0);
                 digits += 1;
                 after_last += 1;
                 continue;
@@ -297,8 +313,9 @@ pub fn detect_marks(samples: &[&str]) -> Option<Marks> {
         let fine = match kinds {
             0 => true,
             1 if count(last) > 1 || !decimal_capable(last) => decide(&mut grouping, last),
-            // A single mark before exactly three digits: either role.
-            1 if after_last == 3 => true,
+            // A single mark before exactly three digits: either role, unless
+            // the digits before it cannot be a group's.
+            1 if after_last == 3 && !(leading_zero || digits - after_last > 3) => true,
             1 => decide(&mut decimal, last),
             _ if decimal_capable(last) && count(last) == 1 => {
                 decide(&mut decimal, last)
@@ -346,7 +363,7 @@ fn drops_after(c: char, token: &str) -> bool {
 
 /// Whether `c` is a bidi mark, skipped everywhere: LRM, RLM and the Arabic
 /// letter mark.
-const fn is_bidi(c: char) -> bool {
+pub(crate) const fn is_bidi(c: char) -> bool {
     matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}')
 }
 
@@ -464,6 +481,19 @@ fn locale_kinds(locale: &Locale, money: bool) -> [u8; 2] {
     locale.marks(money).map(|code| code_kind(code, arabic))
 }
 
+/// The Latin marks a typed number may take in place of the Arabic pair, in
+/// the same roles (`.` for U+066B, `,` for U+066C, as a Latin keyboard
+/// types them where the Arabic marks are the locale's); `None` for any
+/// other pair. The roles are fixed here, not read from the locale's Latin
+/// facts, which some Arabic-script regions write the other way round.
+const fn latin_for_arabic(pair: [u8; 2]) -> Option<[u8; 2]> {
+    match pair {
+        [ARABIC_DECIMAL, ARABIC_GROUP] => Some([DOT, COMMA]),
+        [ARABIC_DECIMAL, NO_MARK] => Some([DOT, NO_MARK]),
+        _ => None,
+    }
+}
+
 /// The mark a kind is written as, for [`detect_marks`]' answer.
 const fn kind_char(kind: u8) -> char {
     match kind {
@@ -531,10 +561,20 @@ fn match_at(input: &str, at: usize, token: &str) -> Match {
     let Some(rest) = input.get(at..) else {
         return Match::No;
     };
-    // Two ASCII characters fold alike only as one letter in either case.
     match (rest.as_bytes().first(), token.as_bytes().first()) {
-        (Some(i), Some(t)) if i.is_ascii() && t.is_ascii() && !i.eq_ignore_ascii_case(t) => {
-            return Match::No;
+        // Two ASCII characters fold alike only as one letter in either case.
+        (Some(i), Some(t)) if i.is_ascii() && t.is_ascii() => {
+            if !i.eq_ignore_ascii_case(t) {
+                return Match::No;
+            }
+        }
+        // An ASCII character and one whose fold never starts with ASCII
+        // (`€` and `E`) never fold alike: no fold is compared.
+        (Some(i), Some(t)) if i.is_ascii() != t.is_ascii() => {
+            let other = if i.is_ascii() { token } else { rest };
+            if (other.chars().next()).is_some_and(|c| !is_bidi(c) && !fold::may_start_ascii(c)) {
+                return Match::No;
+            }
         }
         _ => {}
     }
@@ -602,8 +642,11 @@ impl Tokens<'_> {
         }
         for bare in BARE {
             let mut buf = [0; 4];
-            if self.symbol.contains(bare)
-                && let Match::Whole(end) = match_at(input, at, bare.encode_utf8(&mut buf))
+            let bare = bare.encode_utf8(&mut buf);
+            // A symbol that is the bare symbol was tried above.
+            if self.symbol != bare
+                && self.symbol.contains(&*bare)
+                && let Match::Whole(end) = match_at(input, at, bare)
             {
                 return Match::Whole(end);
             }
@@ -720,7 +763,16 @@ struct Scan {
 }
 
 /// The first pass: the text around the number, and the body, into `out`.
-fn scan(input: &str, locale: &Locale, asked: Currency, out: &mut Scan) -> Result<(), Fail> {
+/// With `named`, a character that starts another currency is
+/// [`ParseError::WrongCurrency`]; without, it is a character, with no walk
+/// through the table's currencies.
+fn scan(
+    input: &str,
+    locale: &Locale,
+    asked: Currency,
+    out: &mut Scan,
+    named: bool,
+) -> Result<(), Fail> {
     let signs = Signs::of(locale);
     let zero = locale.digits().zero();
     let letters = asked.letters();
@@ -821,7 +873,7 @@ fn scan(input: &str, locale: &Locale, asked: Currency, out: &mut Scan) -> Result
                 out.body_ends_input = true;
                 break;
             }
-            if other_currency(input, at, locale) {
+            if named && other_currency(input, at, locale) {
                 return Err(Fail::new(ParseError::WrongCurrency { at: offset(at) }, at));
             }
             return Err(fail);
@@ -897,10 +949,11 @@ fn scan_body(input: &str, start: usize, zero: char, out: &mut Scan) -> Result<us
 type Sizes = (u8, u8);
 
 /// `input` read as a number: the scan, then each pair of marks in turn.
-fn run(input: &str, locale: &Locale, opts: NumberParse) -> Result<Parsed, Fail> {
+/// With `named`, the failure's kind is read ([`scan`]).
+fn run(input: &str, locale: &Locale, opts: NumberParse, named: bool) -> Result<Parsed, Fail> {
     let asked = opts.currency.unwrap_or_else(|| locale.currency());
     let mut scan_out = Scan::default();
-    scan(input, locale, asked, &mut scan_out)?;
+    scan(input, locale, asked, &mut scan_out, named)?;
     let scan = &scan_out;
     let money = opts.money || scan.currency.is_some();
     let mut pairs = match opts.marks {
@@ -921,25 +974,54 @@ fn run(input: &str, locale: &Locale, opts: NumberParse) -> Result<Parsed, Fail> 
         pairs[1] = None;
     }
     let fixed = opts.marks.is_some() || opts.how == Parse::Typed;
+    let parsed = |value| Parsed {
+        value,
+        currency: scan.currency,
+        percent: scan.percent,
+    };
     let mut first: Option<Fail> = None;
     let mut incomplete = false;
     for pair in pairs.into_iter().flatten() {
         match read(input, locale, scan, pair, fixed, (money, opts.how)) {
-            Ok(value) => {
-                return Ok(Parsed {
-                    value,
-                    currency: scan.currency,
-                    percent: scan.percent,
-                });
-            }
+            Ok(value) => return Ok(parsed(value)),
             Err(fail) => {
                 incomplete |= fail.incomplete;
                 first.get_or_insert(fail);
             }
         }
     }
+    // Typed under the Arabic marks, the Latin marks in the same roles (`12.5`
+    // as `12٫5`, from a Latin layout). Each pair reads every mark, so an
+    // input that mixes the two is refused.
+    if opts.marks.is_none() && opts.how == Parse::Typed {
+        for pair in pairs.into_iter().flatten().filter_map(latin_for_arabic) {
+            match read(input, locale, scan, pair, fixed, (money, opts.how)) {
+                Ok(value) => return Ok(parsed(value)),
+                Err(fail) => {
+                    incomplete |= fail.incomplete;
+                    // A number typed with Latin marks fails the Arabic pair
+                    // at its first mark: the stand-in's own failure names
+                    // the error (`1.2.3` is two decimal marks at 3, not a
+                    // character at 1). When both refuse a mark (a mix of
+                    // kinds), the one further on does.
+                    if first.as_ref().is_none_or(|held| {
+                        refuses_mark(held) && (!refuses_mark(&fail) || fail.at > held.at)
+                    }) {
+                        first = Some(fail);
+                    }
+                }
+            }
+        }
+    }
     let fail = first.unwrap_or_else(|| character(0));
     Err(if incomplete { fail.incomplete() } else { fail })
+}
+
+/// Whether [`read`]'s failure is a mark of neither of its pair's kinds,
+/// under fixed roles: the only character it refuses that more typing
+/// cannot complete.
+const fn refuses_mark(fail: &Fail) -> bool {
+    matches!(fail.error, ParseError::Character { .. }) && !fail.incomplete
 }
 
 /// The marks' roles under `pair` (decimal, grouping kinds; a grouping of

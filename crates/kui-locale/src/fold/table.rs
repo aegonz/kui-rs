@@ -1325,6 +1325,17 @@ pub(super) static FORMS: [(char, u16, u16); 40] = [
     ('\u{16127}', 0xd912, 0xd913), ('\u{16128}', 0xd914, 0xd915),
 ];
 
+/// The characters from U+0250 whose fold at the start of a text
+/// begins with an ASCII character (`ẞ`, `ﬁ`, `Ａ`, `≠`), as runs of code
+/// points: no other character from there folds alike with an ASCII one
+/// there.
+#[rustfmt::skip]
+pub(super) const ASCII_INITIAL: [(u32, u32); 10] = [
+    (0x037e, 0x037e), (0x1e00, 0x1e9b), (0x1e9e, 0x1e9e), (0x1ea0, 0x1ef9),
+    (0x1fef, 0x1fef), (0x212a, 0x212b), (0x2260, 0x2260), (0x226e, 0x226f),
+    (0xfb00, 0xfb06), (0xff01, 0xff5e),
+];
+
 const fn keys<const N: usize>(pairs: &[(char, u16)]) -> [u32; N] {
     let mut out = [0; N];
     let mut i = 0;
