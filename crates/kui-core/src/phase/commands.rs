@@ -52,6 +52,11 @@ const RUNNING: u8 = 1 << 3;
 /// [`CommandBits::flags`]: a call was refused during this run and warned
 /// of.
 const WARNED: u8 = 1 << 4;
+/// [`CommandBits::flags`]: a [`NodeFlags::MODAL`](crate::node::NodeFlags::MODAL)
+/// root was mounted at the last compose of the Edit menu, so the next one
+/// runs whatever changed: a modal root's mount, close or unmount moves no
+/// mark of its own.
+const SAW_MODAL: u8 = 1 << 5;
 
 /// The window's app-level state, behind one box in its menu words
 /// (`CommandBits`): its run-time menu titles and its app undo hub. Made at
@@ -87,9 +92,9 @@ pub(crate) struct CommandBits {
     /// window's first hand-over carries them whatever ran before it.
     dirty: bool,
     /// What the app box holds that changed since the window last took it
-    /// ([`TITLES`], [`UNDO`], [`DROPS`]) and the hub's state ([`RUNNING`],
-    /// [`WARNED`]), read inline, so a step that changed nothing reads no
-    /// box.
+    /// ([`TITLES`], [`UNDO`], [`DROPS`]), the hub's state ([`RUNNING`],
+    /// [`WARNED`]) and the last compose's ([`SAW_MODAL`]), read inline, so a
+    /// step that changed nothing reads no box.
     flags: u8,
 }
 

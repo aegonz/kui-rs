@@ -1248,13 +1248,13 @@ fn edit_titles_name_the_tier() {
             .commands
             .app
             .as_deref()
-            .map(|app| app.undo.edit_titles(&none)),
+            .map(|app| app.undo.edit_titles(&none, true)),
         None,
         "no box yet"
     );
     let edit = change(&mut phases, doc, "cat", 0, 1);
     input(&mut phases, |phases| phases.lease().undo_push(edit));
-    let titles = |phases: &Phases, text: &TextUndo| app(phases).undo.edit_titles(text);
+    let titles = |phases: &Phases, text: &TextUndo| app(phases).undo.edit_titles(text, true);
     let cat = Some(MenuText::new("cat"));
     assert_eq!(titles(&phases, &none), (cat, None), "the hub's group");
     let newer = TextUndo {
@@ -1281,7 +1281,7 @@ fn edit_titles_name_the_tier() {
 #[test]
 fn edit_titles_name_redo_and_named_groups() {
     let (mut phases, doc) = window();
-    let titles = |phases: &Phases, text: &TextUndo| app(phases).undo.edit_titles(text);
+    let titles = |phases: &Phases, text: &TextUndo| app(phases).undo.edit_titles(text, true);
     let typed = input(&mut phases, |phases| phases.marks.commands.field_stamp());
     let edit = change(&mut phases, doc, "cat", 0, 1);
     input(&mut phases, |phases| phases.lease().undo_push(edit));

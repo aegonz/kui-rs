@@ -36,6 +36,14 @@
 //! ([`Phases::free_undo_drops`]). A whole list dropped is swapped out, so
 //! the handler moves no edit and frees no buffer.
 //!
+//! **Modal.** While a modal pop-up is open over the app (a sheet, an
+//! alert; [`Phases::modal_open`]), the app is out of the keys' reach, its
+//! hub too: the key route passes the hub over, and the tier and the Edit
+//! menu read it as empty, so a field in the sheet answers for its own
+//! typing alone (design 1.12 §3.3). Pushes still land, and the hub's state
+//! ([`Lease::undo_state`]) reads them: a sheet's OK may push the change it
+//! makes.
+//!
 //! **Running.** While the hub runs a group, the hub itself is out of the
 //! box (the edits get the window's lease), and an inline flag refuses
 //! every push, name, clear and limit change, with one debug-build warning
@@ -50,7 +58,7 @@ use std::time::{Duration, Instant};
 
 use kui_types::{Command, MenuText};
 
-use super::{CommandBits, DROPS, RUNNING, UNDO, WARNED};
+use super::{CommandBits, DROPS, RUNNING, SAW_MODAL, UNDO, WARNED};
 use crate::node::NodeId;
 use crate::phase::{EventCx, Lease, Marks, Phases};
 use crate::undo::{DynEdit, GroupId, Outcome, TextUndo, Tier, UndoEdit, UndoLimits, UndoState};
@@ -903,20 +911,24 @@ impl AppUndo {
         }
     }
 
-    fn tier(&self, text: &TextUndo, command: Command) -> Tier {
-        let undo = self.hub.undo.recs.back().map(|group| group.stamp);
-        let redo = self.hub.redo.recs.back().map(|group| group.stamp);
-        tier(text, command, undo, redo, self.epoch)
+    /// Which tier answers `command`; with `hub` false the hub is out of
+    /// reach and reads as empty.
+    fn tier(&self, text: &TextUndo, command: Command, hub: bool) -> Tier {
+        let undo = self.hub.undo.recs.back().filter(|_| hub);
+        let redo = self.hub.redo.recs.back().filter(|_| hub);
+        let stamp = |group: &GroupRec| group.stamp;
+        tier(text, command, undo.map(stamp), redo.map(stamp), self.epoch)
     }
 
     /// The Edit menu's Undo and Redo for `text`, the focused field's report
     /// (none: no tops): "Typing" where the field answers, the hub's group's
     /// name where the hub does (empty: a plain "Undo"), `None` (greyed)
     /// where neither does. The same [`tier`] the field and the key route
-    /// ask, so the menu names what the key does.
-    fn edit_titles(&self, text: &TextUndo) -> (Option<MenuText>, Option<MenuText>) {
-        let undo = self.hub.undo.recs.back();
-        let redo = self.hub.redo.recs.back();
+    /// ask, so the menu names what the key does. With `hub` false the hub
+    /// is out of reach and reads as empty.
+    fn edit_titles(&self, text: &TextUndo, hub: bool) -> (Option<MenuText>, Option<MenuText>) {
+        let undo = self.hub.undo.recs.back().filter(|_| hub);
+        let redo = self.hub.redo.recs.back().filter(|_| hub);
         let (undo_top, redo_top) = (undo.map(|group| group.stamp), redo.map(|group| group.stamp));
         let title = |command, group: Option<&GroupRec>| match tier(
             text, command, undo_top, redo_top, self.epoch,
@@ -1076,9 +1088,9 @@ impl CommandBits {
             .map_or_else(UndoState::default, |app| app.undo.state())
     }
 
-    fn undo_tier(&self, text: &TextUndo, command: Command) -> Tier {
+    fn undo_tier(&self, text: &TextUndo, command: Command, hub: bool) -> Tier {
         match self.app.as_deref() {
-            Some(app) => app.undo.tier(text, command),
+            Some(app) => app.undo.tier(text, command, hub),
             None => tier(text, command, None, None, 0),
         }
     }
@@ -1204,8 +1216,11 @@ impl Lease<'_> {
     }
 
     /// The hub as it stands: what Undo and Redo would do, and the window's
-    /// sequence. While the hub runs an edit's undo or redo, it reads as
-    /// empty.
+    /// sequence.
+    ///
+    /// While the hub runs an edit's undo or redo, it reads as empty. A
+    /// modal pop-up open over the app changes nothing here: the key and the
+    /// menu then pass the hub over ([`Self::undo_tier`]).
     #[must_use]
     pub fn undo_state(&self) -> UndoState {
         self.phases.marks.commands.undo_state()
@@ -1215,11 +1230,13 @@ impl Lease<'_> {
     /// [`Tier::Neither`]): a text field's history as `text` reports it, or
     /// the hub. The field asks as it takes Undo or Redo, and the window as
     /// it composes the Edit menu, so the menu's title names what the key
-    /// does. While the hub runs an edit's undo or redo, the hub reads as
-    /// empty, so only the field can answer.
+    /// does. While the hub runs an edit's undo or redo, or a modal pop-up
+    /// (a sheet, an alert) is open and not closing, the hub reads as empty,
+    /// so only the field can answer.
     #[must_use]
     pub fn undo_tier(&self, text: &TextUndo, command: Command) -> Tier {
-        self.phases.marks.commands.undo_tier(text, command)
+        let hub = !self.phases.modal_open();
+        self.phases.marks.commands.undo_tier(text, command, hub)
     }
 }
 
@@ -1315,28 +1332,46 @@ impl Marks {
 impl Phases {
     /// Compose the Edit menu's Undo and Redo from the hub and the focused
     /// field's report, when either changed or the focus moved since the
-    /// last compose: the window calls it at its loop iteration's end, before
-    /// it hands the titles to its host, and as it attaches a host. One
-    /// compare of an inline byte when nothing changed: the box is not read.
-    /// While the hub runs a group it waits for the run's end.
+    /// last compose, and at each call while a modal root is mounted and at
+    /// the first after (its mount, close and unmount move no mark): the
+    /// window calls it at its loop iteration's end, before it hands the
+    /// titles to its host, and as it attaches a host. One compare of an
+    /// inline byte and one of the node table's when nothing changed: the
+    /// box is not read. While the hub runs a group it waits for the run's
+    /// end.
     #[doc(hidden)]
     #[inline]
     pub fn compose_edit_menu(&mut self) {
-        if self.marks.commands.flags & (UNDO | RUNNING) == UNDO {
+        let flags = self.marks.commands.flags;
+        let owed = flags & (UNDO | SAW_MODAL) != 0 || self.tree.table.has_modal();
+        if flags & RUNNING == 0 && owed {
             self.compose_edit_menu_now();
         }
     }
 
     /// [`Self::compose_edit_menu`]'s work. The report counts only while its
     /// node has the focus and is mounted (a focus whose node unmounted is
-    /// moved at the next re-test).
+    /// moved at the next re-test) and is not below an open modal (the
+    /// focus a modal's mount leaves there is moved at the next input or
+    /// re-test, and the key, which runs that check first, cannot reach
+    /// it); the hub only while no modal pop-up is open (`modal_open`).
     #[cold]
     #[inline(never)]
     fn compose_edit_menu_now(&mut self) {
-        let focus = self.focused();
+        let bits = &mut self.marks.commands;
+        bits.flags &= !(UNDO | SAW_MODAL);
+        if self.tree.table.has_modal() {
+            bits.flags |= SAW_MODAL;
+        }
+        if bits.app.is_none() {
+            return;
+        }
+        let hub = !self.modal_open();
+        let focus = self
+            .focused()
+            .filter(|&node| hub || !self.below_modal(node, None));
         let table = &self.tree.table;
         let bits = &mut self.marks.commands;
-        bits.flags &= !UNDO;
         let Some(app) = bits.app.as_deref() else {
             return;
         };
@@ -1344,17 +1379,33 @@ impl Phases {
             Some((node, text)) if Some(node) == focus && table.contains(node) => text,
             _ => TextUndo::default(),
         };
-        let (undo, redo) = app.undo.edit_titles(&text);
+        let (undo, redo) = app.undo.edit_titles(&text, hub);
         bits.set_edit_titles(undo, redo);
+    }
+
+    /// Whether a modal pop-up is open over the app: the window's root lies
+    /// below a [`crate::node::NodeFlags::MODAL`] root (a sheet, an alert)
+    /// that is not closing (inert while its dismissal waits or its exit
+    /// plays), the question the focus trap and the keys ask
+    /// (`below_modal`). The app is then out of the keys' reach, its undo
+    /// hub too: the key route passes the hub over (a command nothing in
+    /// reach answers beeps), and the tier and the Edit menu read it as
+    /// empty (design 1.12 §3.3). One compare of the node table's modal
+    /// count when none is mounted. [`Self::modal`] counts a closing one
+    /// too.
+    #[must_use]
+    pub(crate) fn modal_open(&self) -> bool {
+        self.tree.table.has_modal() && self.below_modal(self.root(), None)
     }
 
     /// Run the hub's newest group's undo (`Command::Undo`), or redo the
     /// group undone last (`Command::Redo`), with the window's lease: the
     /// key route's fallback when no node handled the command, a held
-    /// chord's repeats included. The open group is sealed first, so a push
-    /// and an Undo in one batch undo that push only. When an edit's target
-    /// is gone ([`Outcome::Gone`]) the group is rolled back, dropped, and
-    /// the window beeps.
+    /// chord's repeats included, unless a modal pop-up is open over the app
+    /// (the route checks that; this call does not). The open group is
+    /// sealed first, so a push and an Undo in one batch undo that push only.
+    /// When an edit's target is gone ([`Outcome::Gone`]) the group is
+    /// rolled back, dropped, and the window beeps.
     ///
     /// Whether the hub had a group to run: when not, the route owes the
     /// beep (but for a repeat). Any other command runs nothing.

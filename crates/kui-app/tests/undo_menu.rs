@@ -429,3 +429,35 @@ fn drops_freed_at_iteration_end() {
     harness.steps(2);
     assert_eq!(freed.load(Ordering::Relaxed), before + 10, "next iteration");
 }
+
+/// A modal root takes the app's history out of the menu: mounted and
+/// unmounted with the focus nowhere, it moves no focus and marks nothing,
+/// and the loop's compose follows it all the same (design 1.12 §3.3).
+#[test]
+fn a_modal_greys_the_apps_history() {
+    let (mut harness, calls) = attached();
+    harness.edit(|lease| lease.undo_push(Named("Categorize")));
+    harness.steps(4);
+    assert_eq!(menu(&calls), pair(Some("Categorize"), None));
+    let modal = harness.edit(|lease| {
+        let spec = MountSpec {
+            flags: NodeFlags::MODAL | NodeFlags::POINTER | NodeFlags::KEYS,
+            ..MountSpec::new(NodeKind::new(1))
+        };
+        lease.mount(None, At::End, spec, ()).expect("a modal root")
+    });
+    harness.steps(2);
+    assert_eq!(harness.core().phases().focused(), None);
+    assert_eq!(menu(&calls), pair(None, None), "greyed");
+    let generation = calls.titles().generation();
+    harness.edit(|_| {});
+    harness.steps(8);
+    assert_eq!(
+        calls.titles().generation(),
+        generation,
+        "the steps under it compose, and publish nothing new"
+    );
+    harness.edit(|lease| lease.unmount(modal).expect("an unmount"));
+    harness.steps(2);
+    assert_eq!(menu(&calls), pair(Some("Categorize"), None), "back");
+}

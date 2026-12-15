@@ -12,7 +12,9 @@
 //!
 //! Undo goes along the key route that menu commands take: the focused text
 //! field keeps its own typing history and answers while its group is the
-//! newer ([`Tier`]); otherwise the window's hub undoes its newest group.
+//! newer ([`Tier`]); otherwise the window's hub undoes its newest group,
+//! unless a modal pop-up (a sheet, an alert) is open over the app: then the
+//! hub is out of reach, as the app is.
 //! Every group in either place takes a stamp from one per-window sequence,
 //! so Undo always reverses the newest change and Redo the last one undone,
 //! and any new change voids both redo lists through the window's epoch.
@@ -190,12 +192,16 @@ pub enum Tier {
     Field,
     /// The window's hub.
     App,
-    /// Neither holds anything to undo (or redo): the command beeps.
+    /// Neither holds anything to undo (or redo), or only the hub does while
+    /// a modal pop-up is open over the app: the command beeps.
     Neither,
 }
 
 /// The window's hub as it stands ([`Lease::undo_state`]): what Undo and
 /// Redo would reverse or apply, and the window's sequence.
+///
+/// A modal pop-up open over the app does not change it, though the key and
+/// the menu then pass the hub over.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct UndoState {

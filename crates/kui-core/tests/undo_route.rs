@@ -1,20 +1,22 @@
 //! Undo and Redo along the key route: which group each dispatched input's
 //! pushes join, and what answers the command: a node on the route that
 //! handles it, a text field by the order of its groups and the hub's, and
-//! at the route's end the window's hub, for a held chord's repeats too.
+//! at the route's end the window's hub, for a held chord's repeats too,
+//! unless a modal pop-up holds the keys.
 
 use std::time::{Duration, Instant};
 
+use kui_core::cells::Local;
 use kui_core::input::{
     Command, CommandId, Event, Handled, Input, Key, Modifiers, Pending, Stamp, Text,
 };
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind};
-use kui_core::overlay::{Anchor, Place, PopupSpec, Side};
+use kui_core::overlay::{Anchor, Motion, Place, PopupSpec, Side, Tier as Layer};
 use kui_core::phase::{Body, BuildCx, Config, EventCx, Lease, Phases, Rd, StateId, lane};
 use kui_core::slots::At;
 use kui_core::undo::{Outcome, TextUndo, Tier, UndoEdit};
 use kui_records::{DeltaCapacity, FrameDelta};
-use kui_types::MenuText;
+use kui_types::{CommandIndex, MenuText};
 
 /// The app's data: what its edits' undo (`-tag`) and redo (`+tag`) did.
 #[derive(Default)]
@@ -629,4 +631,376 @@ fn the_newer_tier_answers_first() {
     assert!(win.send(&[key('w'), redo()]).is_empty());
     assert!(win.phases.take_beep(), "nothing to redo");
     assert_eq!(win.text(), "xyw");
+}
+
+/// The Edit pair as the window last handed it over: each item's name, or
+/// `None` while greyed.
+#[derive(Default)]
+struct Menu {
+    names: [MenuText; 2],
+    edit: u8,
+}
+
+impl Menu {
+    /// Compose the menu, as the loop does at its iteration's end, and read
+    /// it.
+    fn read(&mut self, phases: &mut Phases) -> (Option<String>, Option<String>) {
+        phases.compose_edit_menu();
+        if let Some((edit, changed)) = phases.take_menu_titles() {
+            self.edit = edit;
+            for (entry, text, _) in changed {
+                if entry == CommandIndex::UNDO_TITLE || entry == CommandIndex::REDO_TITLE {
+                    self.names[entry] = text;
+                }
+            }
+        }
+        let item = |entry: usize| {
+            (self.edit >> entry & 1 == 1).then(|| self.names[entry].as_str().to_owned())
+        };
+        (
+            item(CommandIndex::UNDO_TITLE),
+            item(CommandIndex::REDO_TITLE),
+        )
+    }
+}
+
+fn named(undo: Option<&str>, redo: Option<&str>) -> (Option<String>, Option<String>) {
+    (undo.map(str::to_owned), redo.map(str::to_owned))
+}
+
+kui_core::state! {
+    /// Whether the sheet is open.
+    struct Open {
+        open: Local<bool>,
+    }
+}
+
+/// A window's root: a field, and while the sheet is open, a modal pop-up
+/// on it whose panel is a field of its own. The sheet plays `exit` as it
+/// closes.
+struct Front {
+    open: StateId<Open>,
+    exit: Motion,
+    field: Option<NodeId>,
+    sheet: Option<NodeId>,
+}
+
+impl Body for Front {
+    fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let open = *rd.local(&rd.state(self.open).open);
+        let exit = self.exit;
+        let (mut field, mut sheet) = (None, None);
+        cx.children(|kids| {
+            let spec = MountSpec {
+                flags: NodeFlags::FOCUSABLE | NodeFlags::KEYS,
+                ..MountSpec::new(NodeKind::new(1))
+            };
+            let on = kids
+                .child_with(1, spec, (), Notes::default)
+                .expect("the field");
+            field = Some(on);
+            if !open {
+                return;
+            }
+            let mut popup = PopupSpec::new(Anchor::node(on), Place::new(Side::Below));
+            popup.tier = Layer::Modal;
+            popup.modal = true;
+            popup.exit = exit;
+            let root = MountSpec::new(NodeKind::new(2));
+            if let Some((_, mut panel)) = kids.portal(2, popup, root, (), || ()).expect("the sheet")
+            {
+                sheet = Some(
+                    panel
+                        .child_with(1, spec, (), Notes::default)
+                        .expect("the sheet's field"),
+                );
+            }
+        });
+        self.field = field;
+        self.sheet = sheet;
+    }
+}
+
+/// A window whose root is a [`Front`], laid out in frames, with the menu
+/// it hands over. The app's edits log in `doc`.
+struct SheetWin {
+    phases: Phases,
+    pending: Pending,
+    delta: FrameDelta,
+    doc: StateId<Doc>,
+    open: StateId<Open>,
+    menu: Menu,
+}
+
+impl SheetWin {
+    fn new(exit: Motion) -> Self {
+        let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+        unrooted.set_viewport(400, 400, 1.0);
+        let (doc, open) = {
+            let mut lease = unrooted.lease();
+            let doc = lease.insert_state(|_| Doc::default());
+            let open = lease.insert_state(|cx| Open {
+                open: cx.local(false),
+            });
+            (doc, open)
+        };
+        let phases = unrooted.root(Front {
+            open,
+            exit,
+            field: None,
+            sheet: None,
+        });
+        let delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 1 << 12,
+            segments: 16,
+            runs: 16,
+            edits: 16,
+            ids: 16,
+        });
+        let mut win = Self {
+            phases,
+            pending: Pending::new(),
+            delta,
+            doc,
+            open,
+            menu: Menu::default(),
+        };
+        win.frame();
+        win
+    }
+
+    /// A frame on the clock: a sheet's exit plays on it.
+    fn frame(&mut self) {
+        self.delta.reset();
+        let _ = self
+            .phases
+            .frame_sampled(false, Instant::now(), &mut self.delta);
+    }
+
+    fn front(&self) -> &Front {
+        let root = self.phases.root();
+        self.phases.body::<Front>(root).expect("the front")
+    }
+
+    /// Open or close the sheet, and lay it out.
+    fn sheet(&mut self, open: bool) {
+        let st = self.open;
+        self.phases
+            .lease()
+            .update(st, |state, marks| state.open.set(marks, open));
+        self.frame();
+        self.send(&[]);
+    }
+
+    /// Focus `to` (a field's node).
+    fn focus(&mut self, to: NodeId) {
+        self.phases.lease().focus(Some(to));
+        self.send(&[]);
+        assert_eq!(self.phases.focused(), Some(to));
+    }
+
+    /// `inputs` in one dispatch: what the edits logged.
+    fn send(&mut self, inputs: &[Input]) -> Vec<String> {
+        for &input in inputs {
+            self.pending.push(input);
+        }
+        self.phases.dispatch(&mut self.pending, Instant::now());
+        self.phases
+            .lease()
+            .update(self.doc, |doc, _| std::mem::take(&mut doc.log))
+            .expect("the doc")
+    }
+
+    /// An app edit pushed outside any input (an ingest's apply).
+    fn push(&mut self, tag: &'static str) {
+        let doc = self.doc;
+        self.phases.lease().undo_push(Step { doc, tag });
+    }
+
+    fn menu(&mut self) -> (Option<String>, Option<String>) {
+        self.menu.read(&mut self.phases)
+    }
+
+    fn text(&self, node: NodeId) -> &str {
+        &self.phases.body::<Notes>(node).expect("a field").text
+    }
+}
+
+/// Test 20: while a modal pop-up (a sheet, an alert) is open, the app
+/// behind it is out of the keys' reach, its undo history too. Undo in the
+/// sheet's empty field beeps, the hub is untouched, and the Edit menu
+/// greys; as the sheet closes, both reach the hub again.
+#[test]
+fn a_modal_blocks_the_apps_undo() {
+    let mut win = SheetWin::new(Motion::NONE);
+    win.push("a");
+    assert_eq!(win.menu(), named(Some("a"), None));
+    win.sheet(true);
+    let sheet = win.front().sheet.expect("open");
+    win.focus(sheet);
+    assert_eq!(win.menu(), (None, None), "greyed");
+    assert!(win.send(&[undo()]).is_empty(), "the hub is untouched");
+    assert!(win.phases.take_beep(), "nothing to undo in the sheet");
+    assert!(win.send(&[held(Command::Undo)]).is_empty());
+    assert!(!win.phases.take_beep(), "a repeat is silent");
+    assert!(win.phases.lease().undo_state().can_undo);
+
+    win.sheet(false);
+    assert_eq!(win.phases.popups().open, 0);
+    assert_eq!(win.menu(), named(Some("a"), None), "closed");
+    assert_eq!(win.send(&[undo()]), ["-a"]);
+    assert_eq!(win.menu(), named(None, Some("a")));
+}
+
+/// The sheet's own field still answers for its typing, before the hub's
+/// newer group too, since the hub is out of reach: the menu names the
+/// typing, and Undo undoes it.
+#[test]
+fn a_field_in_a_modal_answers_for_its_typing() {
+    let mut win = SheetWin::new(Motion::NONE);
+    win.sheet(true);
+    let sheet = win.front().sheet.expect("open");
+    win.focus(sheet);
+    win.send(&[key('x')]);
+    win.push("reply");
+    assert_eq!(win.menu(), named(Some("Typing"), None));
+    assert!(win.send(&[undo()]).is_empty(), "not the hub's");
+    assert_eq!(win.text(sheet), "", "the typing");
+    assert!(!win.phases.take_beep());
+    assert_eq!(win.menu(), named(None, Some("Typing")));
+    assert!(win.send(&[undo()]).is_empty());
+    assert!(win.phases.take_beep(), "nothing left in reach");
+
+    win.sheet(false);
+    assert_eq!(win.menu(), named(Some("reply"), None));
+    assert_eq!(win.send(&[undo()]), ["-reply"]);
+}
+
+/// A closing sheet holds nothing: while it plays its exit, its root inert,
+/// the keys and the menu reach the hub again.
+#[test]
+fn a_closing_modal_blocks_nothing() {
+    let mut win = SheetWin::new(Motion::fade(Motion::MAX_MS));
+    win.push("a");
+    win.sheet(true);
+    let sheet = win.front().sheet.expect("open");
+    win.focus(sheet);
+    assert_eq!(win.menu(), (None, None));
+    win.sheet(false);
+    assert_eq!(win.phases.popups().closing, 1, "fading");
+    assert_eq!(win.menu(), named(Some("a"), None), "the menu");
+    assert_eq!(win.send(&[undo()]), ["-a"], "the key");
+    assert!(!win.phases.take_beep());
+    assert_eq!(win.phases.popups().closing, 1, "still fading");
+}
+
+/// Redo too: the hub's redo list is out of reach under a sheet.
+#[test]
+fn a_modal_blocks_the_apps_redo() {
+    let mut win = SheetWin::new(Motion::NONE);
+    win.push("a");
+    assert_eq!(win.send(&[undo()]), ["-a"]);
+    assert_eq!(win.menu(), named(None, Some("a")));
+    win.sheet(true);
+    let sheet = win.front().sheet.expect("open");
+    win.focus(sheet);
+    assert_eq!(win.menu(), (None, None), "greyed");
+    let tier = win
+        .phases
+        .lease()
+        .undo_tier(&TextUndo::default(), Command::Redo);
+    assert_eq!(tier, Tier::Neither, "the tier reads the hub as empty");
+    assert!(win.send(&[redo()]).is_empty(), "the hub is untouched");
+    assert!(win.phases.take_beep());
+    win.sheet(false);
+    assert_eq!(win.menu(), named(None, Some("a")));
+    assert_eq!(win.send(&[redo()]), ["+a"]);
+}
+
+/// A modal root over the app, with the focus nowhere.
+fn modal_spec() -> MountSpec {
+    MountSpec {
+        flags: NodeFlags::MODAL | NodeFlags::POINTER | NodeFlags::KEYS,
+        ..MountSpec::new(NodeKind::new(1))
+    }
+}
+
+/// A root mounted over a modal one leaves the app below it; a modal root
+/// mounted below the app's own root holds nothing, as it traps no focus
+/// and takes no keys.
+#[test]
+fn only_a_modal_over_the_app_blocks_it() {
+    let mut win = Win::new();
+    let mut menu = Menu::default();
+    win.send(&[app(PUSH_A)]);
+    win.phases.lease().focus(None);
+    win.send(&[]);
+    let (modal, over) = {
+        let mut lease = win.phases.lease();
+        let modal = lease.mount(None, At::End, modal_spec(), ()).expect("modal");
+        let plain = MountSpec::new(NodeKind::new(1));
+        let over = lease.mount(None, At::End, plain, ()).expect("over");
+        (modal, over)
+    };
+    assert_eq!(menu.read(&mut win.phases), (None, None), "greyed");
+    assert!(win.send(&[undo()]).is_empty());
+    assert!(win.phases.take_beep(), "the app is below it");
+    for node in [over, modal] {
+        win.phases.lease().unmount(node).expect("unmounted");
+    }
+
+    let below = win
+        .phases
+        .lease()
+        .mount(None, At::Start, modal_spec(), ())
+        .expect("a modal root below the app's");
+    assert_eq!(menu.read(&mut win.phases), named(Some("a"), None));
+    assert_eq!(win.send(&[undo()]), ["-a"], "the hub is in reach");
+    assert!(!win.phases.take_beep());
+    win.phases.lease().unmount(below).expect("unmounted");
+}
+
+/// A modal root's mount leaves a focus below it until the next input or
+/// re-test, which the key runs first: the menu does not name that field's
+/// typing meanwhile, as the key cannot reach it.
+#[test]
+fn a_field_below_a_new_modal_is_out_of_reach() {
+    let mut win = Win::new();
+    let mut menu = Menu::default();
+    let notes = win.notes;
+    win.focus(notes);
+    win.send(&[key('x')]);
+    assert_eq!(menu.read(&mut win.phases), named(Some("Typing"), None));
+    win.phases
+        .lease()
+        .mount(None, At::End, modal_spec(), ())
+        .expect("a modal root");
+    assert_eq!(win.phases.focused(), Some(notes), "no re-test yet");
+    assert_eq!(menu.read(&mut win.phases), (None, None), "greyed");
+    assert!(win.send(&[undo()]).is_empty());
+    assert!(win.phases.take_beep());
+    assert_eq!(win.text(), "x", "the key did not reach it");
+}
+
+/// A modal root mounted or unmounted with the focus nowhere moves no
+/// focus, and the menu still follows it.
+#[test]
+fn the_menu_follows_a_modal_with_no_focus() {
+    let mut win = Win::new();
+    let mut menu = Menu::default();
+    win.send(&[app(PUSH_A)]);
+    win.phases.lease().focus(None);
+    win.send(&[]);
+    assert_eq!(menu.read(&mut win.phases), named(Some("a"), None));
+    let modal = win
+        .phases
+        .lease()
+        .mount(None, At::End, modal_spec(), ())
+        .expect("a modal root");
+    assert_eq!(menu.read(&mut win.phases), (None, None), "greyed");
+    assert!(win.send(&[undo()]).is_empty());
+    assert!(win.phases.take_beep());
+    win.phases.lease().unmount(modal).expect("unmounted");
+    assert_eq!(menu.read(&mut win.phases), named(Some("a"), None), "back");
+    assert_eq!(win.send(&[undo()]), ["-a"]);
 }
