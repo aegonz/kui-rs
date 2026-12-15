@@ -1,6 +1,6 @@
 //! Dates and times in the user's locale (design note §3.6): civil
 //! arithmetic, the locale's patterns compiled once, the forms written into
-//! [`Words`] or, for the digit forms, into a [`Figure`], and relative days.
+//! [`DateText`] or, for the digit forms, into a [`Figure`], and relative days.
 //!
 //! Gregorian only: a locale whose calendar is another is formatted in its
 //! Gregorian patterns. Nothing here allocates once the locale is made.
@@ -10,7 +10,7 @@ mod forms;
 mod pattern;
 
 pub use civil::{CivilDate, CivilDateTime, MAX_YEAR, Weekday};
-pub use forms::{WORDS_MAX, Words};
+pub use forms::{DATE_TEXT_MAX, DateText};
 
 use crate::facts::{Fallbacks, Locale, Span};
 use crate::figure::Figure;
@@ -193,12 +193,12 @@ pub(crate) fn derive<'r>(
         eras: eras_ok,
     };
 
-    // Relative words that fit [`Words`]; the others are none.
+    // Relative words that fit [`DateText`]; the others are none.
     let words = |list: &'r [(i8, String)], day: i8| -> Option<&'r str> {
         (list.iter())
             .find(|(d, _)| *d == day)
             .map(|(_, text)| text.as_str())
-            .filter(|text| !text.is_empty() && text.len() <= WORDS_MAX)
+            .filter(|text| !text.is_empty() && text.len() <= DATE_TEXT_MAX)
     };
     let by_name = RELATIVE_NAMED.map(|day| {
         words(&raw.relative_named, day)
@@ -307,7 +307,7 @@ fn widest_output(ops: &[Op], widest: &Widest) -> usize {
 }
 
 /// Each form's ops, compiled from the first pattern of its chain that
-/// compiles and whose widest output fits [`Words`] (its own, then the
+/// compiles and whose widest output fits [`DateText`] (its own, then the
 /// medium date's for a date form; none: ISO 8601, written by [`date`]), in
 /// one slice, and the fallbacks taken. So a form is chosen once a locale:
 /// a column of dates never mixes two forms.
@@ -333,7 +333,7 @@ fn compile_forms(
         let mut taken_at = None;
         for (i, text) in chain.into_iter().enumerate() {
             if let Ok((compiled, fallbacks)) = pattern::compile(text, names, push)
-                && widest_output(compiled.ops(), widest) <= WORDS_MAX
+                && widest_output(compiled.ops(), widest) <= DATE_TEXT_MAX
             {
                 taken |= fallbacks;
                 taken_at = Some(i);
@@ -372,13 +372,13 @@ fn split_count(text: &str, count: u8, zero: char) -> Option<(&str, &str)> {
         }
         end = at + c.len_utf8();
     }
-    let mut written = Words::EMPTY;
+    let mut written = DateText::EMPTY;
     push_count(&mut written, count, zero);
     (text[start..end] == *written.as_str()).then(|| (&text[..start], &text[end..]))
 }
 
 /// Appends `count` (under 100) in `zero`'s digits.
-fn push_count(out: &mut Words, count: u8, zero: char) -> bool {
+fn push_count(out: &mut DateText, count: u8, zero: char) -> bool {
     let digit = |d: u8| char::from_u32(u32::from(zero) + u32::from(d)).unwrap_or('?');
     (count < 10 || out.push_char(digit(count / 10))) && out.push_char(digit(count % 10))
 }
@@ -411,21 +411,21 @@ fn name_lists<'r, const L: usize, const N: usize>(
 
 /// `at` in `form`, as `loc` writes it.
 ///
-/// A form whose widest output (years 1 to 9999) would not fit [`Words`]
+/// A form whose widest output (years 1 to 9999) would not fit [`DateText`]
 /// was given its next pattern when the locale was made, and reported
 /// ([`Fallbacks::DATES`](crate::Fallbacks::DATES)). A later year that does
 /// not fit takes the medium date (a date form), then ISO 8601; nothing is
 /// cut.
 #[must_use]
-pub fn date(at: CivilDateTime, form: DateForm, loc: &Locale) -> Words {
+pub fn date(at: CivilDateTime, form: DateForm, loc: &Locale) -> DateText {
     let dates = loc.dates();
     let ops = dates.ops(form);
-    let mut out = Words::EMPTY;
+    let mut out = DateText::EMPTY;
     if !ops.is_empty() && forms::write(ops, loc.arena(), at, loc, &mut out) {
         return out;
     }
     if form.is_date() {
-        out = Words::EMPTY;
+        out = DateText::EMPTY;
         let medium = dates.ops(DateForm::Medium);
         if !medium.is_empty() && forms::write(medium, loc.arena(), at, loc, &mut out) {
             return out;
@@ -435,8 +435,8 @@ pub fn date(at: CivilDateTime, form: DateForm, loc: &Locale) -> Words {
 }
 
 /// `at` in ISO 8601, ASCII digits, the astronomical year (0 is 1 BC).
-fn iso(at: CivilDateTime, form: DateForm) -> Words {
-    let mut out = Words::EMPTY;
+fn iso(at: CivilDateTime, form: DateForm) -> DateText {
+    let mut out = DateText::EMPTY;
     let date = at.date();
     if !matches!(form, DateForm::Time | DateForm::TimeSeconds) {
         push_number(&mut out, i64::from(date.year()), 4);
@@ -462,7 +462,7 @@ fn iso(at: CivilDateTime, form: DateForm) -> Words {
 
 /// Appends `value` in ASCII digits, at least `width` of them, after a
 /// minus when negative.
-fn push_number(out: &mut Words, value: i64, width: usize) {
+fn push_number(out: &mut DateText, value: i64, width: usize) {
     let mut digits = [b'0'; 20];
     let mut rest = value.unsigned_abs();
     let mut len = 0;
@@ -513,7 +513,7 @@ pub fn date_figure(at: CivilDateTime, form: DateForm, loc: &Locale) -> Option<Fi
 /// Both are local days: `today` is the date of the local now, and `day`
 /// the date of an instant in the same zone.
 #[must_use]
-pub fn relative_day(day: CivilDate, today: CivilDate, loc: &Locale) -> Option<Words> {
+pub fn relative_day(day: CivilDate, today: CivilDate, loc: &Locale) -> Option<DateText> {
     let dates = loc.dates();
     let offset = day.days() - today.days();
     let named = match offset {
@@ -521,7 +521,7 @@ pub fn relative_day(day: CivilDate, today: CivilDate, loc: &Locale) -> Option<Wo
         _ => Span::default(),
     };
     if named.len > 0 {
-        return Words::new(loc.text(named));
+        return DateText::new(loc.text(named));
     }
     let i = match offset {
         -30..=-1 => offset + 30,
@@ -532,7 +532,7 @@ pub fn relative_day(day: CivilDate, today: CivilDate, loc: &Locale) -> Option<Wo
     if before.len == 0 && after.len == 0 {
         return None;
     }
-    let mut out = Words::EMPTY;
+    let mut out = DateText::EMPTY;
     out.push(loc.text(before));
     if dates.counted & 1 << i != 0 {
         push_count(&mut out, offset.unsigned_abs() as u8, dates.zero);
@@ -545,7 +545,7 @@ pub fn relative_day(day: CivilDate, today: CivilDate, loc: &Locale) -> Option<Wo
 /// feature checks the templates no form reads against. `None` when it
 /// does not compile.
 #[cfg(feature = "testing")]
-pub(crate) fn format_pattern(pattern: &str, at: CivilDateTime, loc: &Locale) -> Option<Words> {
+pub(crate) fn format_pattern(pattern: &str, at: CivilDateTime, loc: &Locale) -> Option<DateText> {
     let mut arena = String::new();
     let mut push = |s: &str| {
         let span = Span::new(arena.len(), s.len());
@@ -553,7 +553,7 @@ pub(crate) fn format_pattern(pattern: &str, at: CivilDateTime, loc: &Locale) -> 
         span
     };
     let (compiled, _) = pattern::compile(pattern, loc.dates().names, &mut push).ok()?;
-    let mut out = Words::EMPTY;
+    let mut out = DateText::EMPTY;
     forms::write(compiled.ops(), &arena, at, loc, &mut out).then_some(out)
 }
 

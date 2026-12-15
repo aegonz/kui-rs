@@ -6,7 +6,7 @@
 use kui_locale::samples::{Civil, DATES, RELATIVE_DAYS, RELATIVE_NAMED};
 use kui_locale::testing::{FIXTURE_IDS, fixture, format_pattern};
 use kui_locale::{
-    CivilDate, CivilDateTime, DateForm, Fallbacks, Locale, RawFacts, WORDS_MAX, Weekday, date,
+    CivilDate, CivilDateTime, DATE_TEXT_MAX, DateForm, Fallbacks, Locale, RawFacts, Weekday, date,
     date_figure, relative_day,
 };
 
@@ -256,7 +256,7 @@ fn week_and_clock_facts() {
 /// Test 11, the compiler's half: a flexible day period becomes AM or PM,
 /// or the 24-hour clock with none; a week field is dropped; a 12-hour
 /// clock never loses its period; a pattern that does not compile takes
-/// the medium date, then ISO 8601; a date too long for `Words` takes the
+/// the medium date, then ISO 8601; a date too long for `DateText` takes the
 /// medium date. Each is reported.
 #[test]
 fn pattern_fallbacks() {
@@ -323,7 +323,7 @@ fn pattern_fallbacks() {
         "January 15, 2026"
     );
 
-    // Too long for `Words`: the medium date, chosen when the locale is
+    // Too long for `DateText`: the medium date, chosen when the locale is
     // made and reported; never cut.
     let long = format!("EEEE '{}' MMMM d, y", "x".repeat(110));
     let (long, taken) = Locale::from_raw(&with_pattern(en, "date.full", &long));
@@ -336,10 +336,10 @@ fn pattern_fallbacks() {
     assert_eq!(words.as_str(), "January 15, 2026");
 }
 
-/// A form whose widest output would not fit `Words` is replaced once, when
+/// A form whose widest output would not fit `DateText` is replaced once, when
 /// the locale is made, and the report names it: every date then takes the
 /// medium form, the short months too, so a column never mixes two forms.
-/// At the bound the form is kept and its widest date fills `Words`; a
+/// At the bound the form is kept and its widest date fills `DateText`; a
 /// year past 9999 that does not fit takes the medium date at run time,
 /// then ISO 8601.
 #[test]
@@ -350,7 +350,7 @@ fn a_form_too_wide_for_words_falls_back_once() {
     assert_eq!(september, widest, "September is en's longest month");
     // `'pad' MMMM d, y`: the pad and a space, the month, a space, two
     // digits, a comma and a space, four digits.
-    let room = WORDS_MAX - (1 + widest + 1 + 2 + 2 + 4);
+    let room = DATE_TEXT_MAX - (1 + widest + 1 + 2 + 2 + 4);
     let long = |pad: usize| format!("'{}' MMMM d, y", "x".repeat(pad));
     let at =
         |year, month, day_of: u8| CivilDateTime::new(day(year, month, day_of), 9, 0, 0, 0).unwrap();
@@ -358,7 +358,7 @@ fn a_form_too_wide_for_words_falls_back_once() {
     let (kept, taken) = Locale::from_raw(&with_pattern(en.clone(), "date.long", &long(room)));
     assert!(taken.is_empty(), "{taken:?}");
     let full = date(at(2026, 9, 30), DateForm::Long, &kept);
-    assert_eq!(full.len(), WORDS_MAX);
+    assert_eq!(full.len(), DATE_TEXT_MAX);
     assert!(full.as_str().ends_with(" September 30, 2026"), "{full}");
 
     let (narrow, taken) = Locale::from_raw(&with_pattern(en.clone(), "date.long", &long(room + 1)));
@@ -381,13 +381,13 @@ fn a_form_too_wide_for_words_falls_back_once() {
     assert_eq!(en.months_short[8].len(), short);
     // `MMM d, y 'pad'`: the month, a space, two digits, a comma and a
     // space, four digits, a space and the pad.
-    let medium = format!("MMM d, y '{}'", "x".repeat(WORDS_MAX - (short + 10)));
+    let medium = format!("MMM d, y '{}'", "x".repeat(DATE_TEXT_MAX - (short + 10)));
     let raw = with_pattern(en.clone(), "date.long", &long(room));
     let (both, taken) = Locale::from_raw(&with_pattern(raw, "date.medium", &medium));
     assert!(taken.is_empty(), "{taken:?}");
     assert_eq!(
         date(at(2026, 9, 30), DateForm::Medium, &both).len(),
-        WORDS_MAX
+        DATE_TEXT_MAX
     );
     assert_eq!(
         date(at(12_026, 9, 30), DateForm::Long, &both).as_str(),

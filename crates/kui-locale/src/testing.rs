@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 use crate::raw::{CurrencyFacts, NumberStyle, RawFacts, StyleFacts};
-use crate::{CivilDateTime, Locale, Words};
+use crate::{CivilDateTime, DateText, Locale};
 
 /// The identifiers of the checked-in fixtures.
 ///
@@ -65,7 +65,7 @@ const TEXTS: [&str; 19] = [
 /// [`DateForm`](crate::DateForm) reads are checked against their goldens.
 /// `None` when it does not compile or fit.
 #[must_use]
-pub fn format_pattern(pattern: &str, at: CivilDateTime, loc: &Locale) -> Option<Words> {
+pub fn format_pattern(pattern: &str, at: CivilDateTime, loc: &Locale) -> Option<DateText> {
     crate::date::format_pattern(pattern, at, loc)
 }
 
