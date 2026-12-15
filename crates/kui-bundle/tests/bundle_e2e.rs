@@ -36,8 +36,18 @@ const ID: &str = "dev.kui.bundle-probe";
 /// URL scheme, a document type, the Local Network text and two pass-through
 /// keys. Its version is a pre-release with build metadata.
 fn probe_crate(dir: &Path) {
-    if dir.exists() {
-        fs::remove_dir_all(dir).expect("remove the old probe");
+    // What an earlier run left (one stopped part way) goes, its bundles out
+    // of LaunchServices' database; so do the records of the bundles the
+    // tests make here, should one outlive its bundle.
+    let real = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+    take_out(dir);
+    assert!(!dir.exists(), "remove the old probe");
+    let made = ["debug", "release"]
+        .map(|profile| format!("target/{profile}/bundle/{NAME}.app"))
+        .into_iter()
+        .chain(["target/debug/bundle/side.app".to_owned()]);
+    for app in made {
+        let _ = unregister(&real.join(app));
     }
     fs::create_dir_all(dir.join("src")).expect("probe src");
     fs::create_dir_all(dir.join("examples")).expect("probe examples");
@@ -124,20 +134,18 @@ fn bundles_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// What `lsregister -u` says when LaunchServices finds nothing to take out
-/// at `app` (`kLSApplicationNotFoundErr`): a path never registered, or one
-/// whose record is already gone (`-u` on a registered bundle that is no
-/// longer on disk succeeds, and a second `-u` then says this).
+/// at `app` (`kLSApplicationNotFoundErr`). For a path with no bundle on it,
+/// as [`take_out`] asks: no record holds that path (`-u` on a registered
+/// bundle that is no longer on disk succeeds, and a second `-u` then says
+/// this).
 fn nothing_to_take_out(app: &Path) -> String {
     format!("failed to scan {}: -10814", app.display())
 }
 
 /// Takes `app` out of LaunchServices' database: `Ok(true)` when it did,
-/// `Ok(false)` when LaunchServices finds nothing to take out at that path.
-/// A bundle the tool registered can have no record left by the end: later
-/// runs lay it out again in place, the last one on the debug bundle (a
-/// signing that fails) without registering it, and whether its record
-/// outlives that is LaunchServices' business, so the clean-up does not
-/// depend on it. Any other failure is an error.
+/// `Ok(false)` when LaunchServices finds nothing to take out at that path;
+/// any other failure is an error. Asked once the bundle is gone
+/// ([`take_out`]).
 fn unregister(app: &Path) -> Result<bool, String> {
     let output = Command::new(kui_bundle::bundle::LSREGISTER)
         .arg("-u")
@@ -154,21 +162,36 @@ fn unregister(app: &Path) -> Result<bool, String> {
     }
 }
 
-/// Takes the bundles the tool registered with LaunchServices (each run
-/// registers its bundle, `lsregister -f`) out of its database again, so the
-/// probe's scheme is not left claimed; then removes the probe crate. Every
-/// bundle is tried before a failure is reported, so one failure leaves no
-/// other bundle registered. At least one record must be taken out: every
-/// test leaves a bundle whose last run registered it (the release bundle,
+/// Removes the probe crate in `dir` and takes the bundles it held out of
+/// LaunchServices' database (the tool registers each bundle it makes,
+/// `lsregister -f`), so the probe's scheme is not left claimed; each
+/// bundle's answer, in [`bundles_in`]'s order.
+///
+/// The folder goes first. `lsregister -u` on a bundle still on disk reads
+/// it first ("from spotlight"), and that read can fail (-10814) for a
+/// bundle just laid out again (the debug bundle, by a run that does not
+/// register it), its record left in place. On a path with no bundle, `-u`
+/// takes out the path's record by itself: the path LaunchServices keeps,
+/// with no symbolic link in it (`/private/var/folders`, not `/var/folders`,
+/// for a probe in the temporary folder), so each is resolved first.
+fn take_out(dir: &Path) -> Vec<Result<bool, String>> {
+    let apps: Vec<PathBuf> = bundles_in(dir)
+        .into_iter()
+        .map(|app| fs::canonicalize(&app).unwrap_or(app))
+        .collect();
+    let _ = fs::remove_dir_all(dir);
+    apps.iter().map(PathBuf::as_path).map(unregister).collect()
+}
+
+/// [`take_out`], checked: every bundle is tried before a failure is
+/// reported, so one failure leaves no other bundle registered, and the
+/// folder is gone. At least one record must be taken out: every test
+/// leaves a bundle whose last run registered it (the release bundle,
 /// `side.app`, the minimum-macOS bundle), so a tool that stops registering
 /// fails here.
 fn clean_up(dir: &Path) {
-    let unregistered: Vec<Result<bool, String>> = bundles_in(dir)
-        .iter()
-        .map(PathBuf::as_path)
-        .map(unregister)
-        .collect();
-    fs::remove_dir_all(dir).unwrap();
+    let unregistered = take_out(dir);
+    assert!(!dir.exists(), "{} is still there", dir.display());
     let failed: Vec<&String> = unregistered
         .iter()
         .filter_map(|r| r.as_ref().err())
@@ -189,10 +212,7 @@ struct ProbeDir(PathBuf);
 impl Drop for ProbeDir {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            for app in bundles_in(&self.0) {
-                let _ = unregister(&app);
-            }
-            let _ = fs::remove_dir_all(&self.0);
+            take_out(&self.0);
         } else {
             clean_up(&self.0);
         }
