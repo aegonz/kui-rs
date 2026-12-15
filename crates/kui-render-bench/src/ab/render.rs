@@ -710,6 +710,7 @@ mod tests {
         "core/layout_text_tofu_basic_resize_1k",
         "core/numeric_decorated_1k",
         "core/numeric_decorated_2x_1k",
+        "core/icons_1k",
         "core/pointer_1k",
         "core/hit_100k",
         "core/hit_100k_append",

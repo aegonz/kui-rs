@@ -19,6 +19,8 @@ use kui_records::{
 };
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextShaping, TextStyle};
 use kui_types::Color;
+use kui_types::catalog::CatalogId;
+use kui_types::icon::{IconId, IconWeight};
 
 use crate::anim::{Activity, Curve, LoopSpec, LoopWave, PerceptualQuantum};
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
@@ -1686,6 +1688,119 @@ impl NumericDecoratedLoad {
     pub fn shapes(&mut self) -> u64 {
         let engine = self.phases.text_mut().expect("a window with text");
         engine.shape_invocations()
+    }
+}
+
+/// [`IconLoad`]'s icons.
+const ICONS: usize = 1_000;
+
+/// One of [`IconLoad`]'s icons, drawn in one of two inks by turns.
+struct IconLabel {
+    id: IconId,
+    px: f32,
+    tick: StateId<Tick>,
+}
+
+impl Body for IconLabel {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(24.0, 24.0)
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let ink = Fill::slot(1 + (*rd.local(&rd.state(self.tick).cents) % 2) as u16);
+        let Size { width, height } = cx.size();
+        let drawn = cx.icon(
+            [0.0, 0.0, width, height],
+            self.id,
+            IconWeight::Regular,
+            self.px,
+            ink,
+        );
+        debug_assert!(drawn, "the load's fonts hold its icons");
+    }
+}
+
+/// `core/icons_1k`'s window and frame: a thousand icons at 2x.
+///
+/// Each icon is its own segment, in five sizes by turns. Each frame changes
+/// every icon's ink: each runs Paint and is written, one glyph. What an
+/// icon's Paint costs a frame that draws it again.
+pub struct IconLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    tick: StateId<Tick>,
+}
+
+impl IconLoad {
+    /// The window, drawing the first three icons of set `set`, which
+    /// `fonts` holds, after its first FULL frame.
+    ///
+    /// # Panics
+    ///
+    /// Never: the table holds its nodes.
+    #[must_use]
+    pub fn new(fonts: Arc<FontLibrary>, set: CatalogId) -> Self {
+        let config = Config {
+            nodes: 2 + ICONS,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(fonts, DeclaredStyles::new()));
+        let mut phases = Phases::new(config, || {}, ());
+        phases.set_viewport(800, 600, 2.0);
+        let spec = MountSpec::new(NodeKind::new(1));
+        let icon_spec = MountSpec {
+            reserve: RecordReserve::NONE.glyph_run(1),
+            ..spec.segment(SegmentSpec::default())
+        };
+        let mut lease = phases.lease();
+        let tick = lease.insert_state(|cx| Tick { cents: cx.local(0) });
+        let root = lease.root();
+        let column = lease
+            .mount(Some(root), At::End, spec, Flex::column())
+            .expect("a mount");
+        for at in 0..ICONS {
+            let index = (at % 3) as u16;
+            let label = IconLabel {
+                id: IconId { set, index },
+                px: [12.0, 14.0, 16.0, 20.0, 24.0][at % 5],
+                tick,
+            };
+            let mounted = lease.mount(Some(column), At::End, icon_spec, label);
+            mounted.expect("a mount");
+        }
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 256 << 10,
+            segments: 1_024,
+            runs: 1_024,
+            edits: 64,
+            ids: 1_024,
+        });
+        phases.frame(true, &mut delta);
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            tick,
+        }
+    }
+
+    /// Frame `k`, every icon in its other ink; returns the segments it
+    /// wrote.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        self.phases
+            .lease()
+            .update(self.tick, |state, marks| state.cents.set(marks, k));
+        self.phases.frame(false, &mut self.delta);
+        let written = self.delta.segments().len() as u64;
+        self.delta.reset();
+        written
+    }
+
+    /// The window (tests).
+    #[must_use]
+    pub const fn phases(&self) -> &Phases {
+        &self.phases
     }
 }
 
@@ -4953,13 +5068,14 @@ mod tests {
     use std::sync::{Arc, OnceLock};
 
     use kui_text::FontLibrary;
+    use kui_types::catalog::CatalogId;
 
     use super::{
         BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
         DecoratedFrame, DecoratedTextLoad, EQUAL, FocusLoad, FocusTabsLoad, FreshKind,
         FreshPaintLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HIDDEN_ONESHOTS, HiddenOneshotLoad,
-        HitLoad, KeyRouteDeadlineLoad, KeyRouteLoad, LABELS, LOOP_NODES, LayoutLoad, LayoutStep,
-        LoopOutsideKind, LoopOutsideLoad, NOTE_EVERY, NumericDecoratedLoad,
+        HitLoad, ICONS, IconLoad, KeyRouteDeadlineLoad, KeyRouteLoad, LABELS, LOOP_NODES,
+        LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, NOTE_EVERY, NumericDecoratedLoad,
         PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad, PaintTextLoad,
         PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad,
         TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED, grid_lines, resize_width, strip_quads,
@@ -5111,6 +5227,31 @@ mod tests {
             kinds[pieces..].iter().all(|&kind| kind == KindId::Glyph),
             "{kinds:?}"
         );
+    }
+
+    /// `core/icons_1k`: each frame every icon runs Paint and is written,
+    /// and nothing else runs. The glyphs keep their slots.
+    #[test]
+    fn an_icon_tick_frame_paints_and_writes_each_icon() {
+        let fonts = FontLibrary::builder()
+            .system_fonts(kui_text::SystemFonts::None)
+            .font_data(kui_text::testing::PLEX_SANS)
+            .default_family(kui_text::testing::PLEX_SANS_FAMILY)
+            .icon_sets(&[&kui_text::testing::TEST_ICONS])
+            .build();
+        let mut load = IconLoad::new(Arc::new(fonts), CatalogId::TEST);
+        for k in 1..6 {
+            let before = load.phases().visits();
+            assert_eq!(load.frame(k), ICONS as u64, "frame {k}");
+            let visits = load.phases().visits().since(before);
+            assert_eq!(
+                (visits.lane(MEASURE), visits.lane(PLACE), visits.lane(PAINT)),
+                (0, 0, ICONS as u64),
+                "frame {k}"
+            );
+        }
+        let slots = load.phases().slot_stats().expect("a window with text");
+        assert_eq!(slots.assigned, 15, "three icons in five sizes");
     }
 
     /// `core/numeric_decorated_1k` and its 2x twin, warm: the hundred
