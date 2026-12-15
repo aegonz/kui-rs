@@ -23,7 +23,11 @@
 //! While text is marked, a mouse down goes to the input context first,
 //! after the latest snapshot (the focus may have left the text): a press
 //! it takes (a click on a clause) is consumed with its drags and its
-//! release.
+//! release. The view keeps the primary mouse-down of the press held now
+//! (one retain a press), dropped at its release, a loss of key or the
+//! shut: a drag on the window's title-bar area hands it to AppKit, which
+//! moves the window from where the press began
+//! ([`TextView::take_kept_down`], `crate::window::title_bar`).
 //!
 //! **First responder.** The view takes it at install, and is made the
 //! window's initial first responder in place of winit's view, so a click
@@ -642,6 +646,10 @@ pub struct TextViewIvars {
     offered: Cell<Option<KeyDown>>,
     /// The mouse buttons whose press the input context took, by number.
     taken: Cell<u32>,
+    /// The primary mouse-down of the press held now, for a window drag
+    /// ([`TextView::take_kept_down`]): kept as the press reaches winit's
+    /// view, dropped at its release, at a loss of key and at the shut.
+    kept: Cell<Option<Retained<NSEvent>>>,
     /// A take-back of first responder is scheduled.
     reclaiming: Cell<bool>,
     /// An accessibility query is being forwarded (guards re-entry).
@@ -978,11 +986,22 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            mouse_down!(self, mouseDown: event);
+            // A new press ends any kept one: one whose release never came
+            // stays no longer, and a press the input method takes (during a
+            // composition) is never a drag.
+            drop(self.ivars().kept.take());
+            if self.context_took(event) {
+                return;
+            }
+            // Kept before winit hears it, so a drag the press starts finds
+            // it: one retain a press.
+            self.ivars().kept.set(Some(event.retain()));
+            forward!(self, mouseDown: event);
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
+            drop(self.ivars().kept.take());
             mouse_after!(self, mouseUp: event, true);
         }
 
@@ -1404,6 +1423,7 @@ impl TextView {
             ceiling_refused: Cell::new(false),
             offered: Cell::new(None),
             taken: Cell::new(0),
+            kept: Cell::new(None),
             reclaiming: Cell::new(false),
             asking: Cell::new(false),
             handling: Cell::new(false),
@@ -1447,6 +1467,7 @@ impl TextView {
     /// Later snapshots keep the mode `Disabled`.
     pub fn shut(&self) {
         self.ivars().shut.set(true);
+        drop(self.ivars().kept.take());
         self.ivars().secure.hold(false);
         self.sync();
     }
@@ -1472,7 +1493,16 @@ impl TextView {
             self.ivars().menu_taken.set(KeySet::default());
             self.ivars().ceiling_refused.set(false);
             self.ivars().taken.set(0);
+            drop(self.ivars().kept.take());
         }
+    }
+
+    /// The primary mouse-down of the press held now, taken out: the press
+    /// a window drag hands to AppKit (`crate::window::title_bar`). `None`
+    /// once its button came up, the window lost key or the view was shut,
+    /// for a press the input context took, and after a take.
+    pub fn take_kept_down(&self) -> Option<Retained<NSEvent>> {
+        self.ivars().kept.take()
     }
 
     /// Whether the window's Metal layer composites over every other

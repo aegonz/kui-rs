@@ -112,8 +112,9 @@
 //!   and per changed cursor or background a lock and the call itself;
 //!   with events waiting in the outbox, a send each;
 //! - the text view's costs (kui-host's `window::text_view`): per pointer
-//!   event one forward, and per key with the focus on text one
-//!   `handleEvent:` and a send per text callback.
+//!   event one forward, per primary press one retain (the kept
+//!   mouse-down a window drag needs), and per key with the focus on text
+//!   one `handleEvent:` and a send per text callback.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -1038,9 +1039,13 @@ struct MainJobs {
     clipboard: Option<Arc<dyn ClipboardService>>,
     /// Set as the window's close begins (`Open::close_begun`).
     close_begun: Rc<Cell<bool>>,
-    /// The window's channel, for the loss of key the host sends.
+    /// The window's channel, for the loss of key and the pointer taken
+    /// the host sends.
     outbox: Rc<Outbox>,
     clock: Rc<RefCell<EventClock>>,
+    /// The window's text view, which keeps the press a window drag hands
+    /// to AppKit.
+    text: Option<TextViewRef>,
 }
 
 #[cfg(target_os = "macos")]
@@ -1080,6 +1085,30 @@ impl MainWindow for MainJobs {
         self.outbox
             .send(HostEvent::Input(InputEvent::WindowFocusLost {
                 cause: kui_host::input::FocusLossCause::Elsewhere,
+                timestamp,
+            }));
+    }
+
+    /// The text view's kept press, to AppKit's window drag, while the
+    /// window lives.
+    fn drag_window(&self) -> bool {
+        self.window.upgrade().is_some_and(|window| {
+            kui_host::window::title_bar::drag_window(&window, self.text.as_deref())
+        })
+    }
+
+    fn title_bar_action(&self) {
+        if let Some(window) = self.window.upgrade() {
+            kui_host::window::title_bar::title_bar_action(&window);
+        }
+    }
+
+    /// The pointer taken, down the window's channel behind its input,
+    /// stamped at its receipt, as the loss of key is.
+    fn send_pointer_lost(&self) {
+        let timestamp = self.clock.borrow_mut().receipt();
+        self.outbox
+            .send(HostEvent::Input(InputEvent::PointerCaptureLost {
                 timestamp,
             }));
     }
@@ -1841,6 +1870,7 @@ impl App {
             close_begun: Rc::clone(&close_begun),
             outbox: Rc::clone(&outbox),
             clock: Rc::clone(&self.clock),
+            text: text.clone(),
         }));
         let spawned = window_loop.spawn(UiThread {
             name: format!("kui-ui-{}", u64::from(window.id())),
@@ -2897,6 +2927,7 @@ mod tests {
             close_begun: Rc::new(Cell::new(false)),
             outbox: Rc::new(Outbox::new(events)),
             clock: Rc::clone(&clock),
+            text: None,
         };
         let timestamp = clock.borrow_mut().receipt();
         let heard = HostEvent::Input(InputEvent::WindowFocusLost {
@@ -2925,6 +2956,59 @@ mod tests {
         ] = got.as_slice()
         else {
             panic!("the heard loss, then the sent one: {got:?}");
+        };
+        assert_eq!(sent.instant, sent.received, "stamped at its receipt");
+        assert!(sent.instant >= first.instant, "never before the one ahead");
+    }
+
+    /// The pointer loss after a window drag AppKit took goes down the
+    /// window's channel behind the input before it (the press the drag
+    /// began with), a full channel keeping it waiting there, stamped at its
+    /// receipt and never before the stamp ahead of it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_drags_pointer_loss_waits_behind_the_input() {
+        let (events, mut rx, room) = full_channel();
+        let (calls, _) = HostCallCell::counting(HostWindowId::next());
+        let clock = Rc::new(RefCell::new(EventClock::new()));
+        let jobs = MainJobs {
+            window: Weak::new(),
+            calls,
+            clipboard: None,
+            close_begun: Rc::new(Cell::new(false)),
+            outbox: Rc::new(Outbox::new(events)),
+            clock: Rc::clone(&clock),
+            text: None,
+        };
+        let timestamp = clock.borrow_mut().receipt();
+        let press = HostEvent::Input(InputEvent::MouseButton {
+            button: kui_host::input::MouseButton::Left,
+            pressed: true,
+            modifiers: kui_host::input::Modifiers::default(),
+            x: 10.0,
+            y: 5.0,
+            timestamp,
+        });
+        assert!(jobs.outbox.send(press), "refused, it waits");
+        jobs.send_pointer_lost();
+        let mut got = Vec::new();
+        while jobs.outbox.flush() {
+            got.push(rx.try_recv().expect("a filler or a sent event"));
+        }
+        while let Ok(event) = rx.try_recv() {
+            got.push(event);
+        }
+        let got = got.split_off(room);
+        let [
+            HostEvent::Input(InputEvent::MouseButton {
+                pressed: true,
+                timestamp: first,
+                ..
+            }),
+            HostEvent::Input(InputEvent::PointerCaptureLost { timestamp: sent }),
+        ] = got.as_slice()
+        else {
+            panic!("the press, then the pointer loss: {got:?}");
         };
         assert_eq!(sent.instant, sent.received, "stamped at its receipt");
         assert!(sent.instant >= first.instant, "never before the one ahead");

@@ -194,6 +194,24 @@ pub trait MainWindow {
     /// that sheet, was not the last. Nothing by default (no window to send
     /// to).
     fn send_focus_lost(&self) {}
+    /// Hand the window's press in progress to the system's window drag
+    /// ([`DragWindow`](kui_types::host::DragWindow)): its kept primary
+    /// mouse-down, while that button is still down
+    /// (`crate::window::title_bar::drag_window`). Returns whether the
+    /// system took the press. `false` by default (no system window).
+    fn drag_window(&self) -> bool {
+        false
+    }
+    /// Do the user's title-bar double-click action on the window
+    /// ([`TitleBarAction`](kui_types::host::TitleBarAction),
+    /// `crate::window::title_bar::title_bar_action`). Nothing by default.
+    fn title_bar_action(&self) {}
+    /// Send the window the pointer taken
+    /// ([`InputEvent::PointerCaptureLost`]),
+    /// stamped at its receipt, in order with its input: the system's
+    /// window drag has its press, so the press ends there, and its
+    /// button-up, if one ever comes, does nothing. Nothing by default.
+    fn send_pointer_lost(&self) {}
 }
 
 /// What runs one main job: the system services in an app, a recorder in
@@ -623,6 +641,9 @@ impl ProcessExecutor {
             .then(Instant::now);
         match job.request {
             HostRequest::OpenPanel(_) | HostRequest::SavePanel(_) => self.show_panel(job),
+            HostRequest::DragWindow(_) | HostRequest::TitleBarAction(_) => {
+                self.title_bar_job(job);
+            }
             HostRequest::Cancel { ticket, .. } if self.sheets.cancel(ticket) => {}
             _ => (self.run)(job),
         }
@@ -632,6 +653,34 @@ impl ProcessExecutor {
             crate::app::job_times::keep_job(micros);
             tracing::debug!(?ticket, micros, "a main host job ran");
         }
+    }
+
+    /// Run `job`, a window drag or the double-click action, on its window,
+    /// found by its host id: a drag the system took sends the window the
+    /// pointer taken ([`MainWindow::send_pointer_lost`]) before the job
+    /// answers. Answers `Done`, also for a drag the button's release came
+    /// before; `NoWindow` for a request from no window, from one the
+    /// executor no longer serves, or from one whose close has begun.
+    fn title_bar_job(&self, job: HostJob) {
+        let found = job.window.and_then(|host_id| {
+            self.windows
+                .borrow()
+                .iter()
+                .find(|window| window.cell().host_id() == host_id)
+                .map(Rc::clone)
+        });
+        let Some(window) = found.filter(|window| !window.closing()) else {
+            crate::app::services::answer(job, Err(HostError::NoWindow));
+            return;
+        };
+        if matches!(job.request, HostRequest::DragWindow(_)) {
+            if window.drag_window() {
+                window.send_pointer_lost();
+            }
+        } else {
+            window.title_bar_action();
+        }
+        crate::app::services::answer(job, Ok(HostReply::Done));
     }
 
     /// Show `job`'s panel: a sheet on its window, found by its host id
@@ -1717,7 +1766,7 @@ mod seam_tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::task::Wake;
 
-    use kui_types::host::{Activate, OpenUrl};
+    use kui_types::host::{Activate, DragWindow, OpenUrl, TitleBarAction};
 
     use super::*;
     use crate::app::host_calls::{HostCallSink, HostCalls};
@@ -2330,6 +2379,120 @@ mod seam_tests {
         assert_eq!(poll(&mut after, Waker::noop()), Poll::Ready(Ok(())));
         assert_eq!(log_of(&log), ["open https://a.example"]);
         assert!(!executor.draining.get());
+    }
+
+    /// A window whose drag and double-click action are logged: the system
+    /// takes its drag when `takes` (the button still down), and its close
+    /// has begun when `closing`.
+    struct TitleWindow {
+        cell: Arc<HostCallCell>,
+        log: Log,
+        takes: bool,
+        closing: bool,
+    }
+
+    impl MainWindow for TitleWindow {
+        fn cell(&self) -> &HostCallCell {
+            &self.cell
+        }
+
+        fn make_calls(&self) {}
+
+        fn closing(&self) -> bool {
+            self.closing
+        }
+
+        fn drag_window(&self) -> bool {
+            self.log.borrow_mut().push("drag".to_owned());
+            self.takes
+        }
+
+        fn title_bar_action(&self) {
+            self.log.borrow_mut().push("title bar action".to_owned());
+        }
+
+        fn send_pointer_lost(&self) {
+            self.log.borrow_mut().push("pointer lost".to_owned());
+        }
+    }
+
+    /// A drag the system takes tells the window the pointer is taken, after
+    /// the drag and once; one it refuses (the button already up) tells
+    /// nothing, its press ending by its own button-up; the double-click
+    /// runs the window's action. Each answers `Done`, and none reaches the
+    /// executor's other services.
+    #[test]
+    fn a_drag_the_system_takes_ends_the_press_and_one_it_refuses_does_not() {
+        for takes in [true, false] {
+            let log = Log::default();
+            let (executor, _) = executor(&log);
+            let cell = Arc::new(
+                HostCallCell::new(WindowId::next(), Arc::new(Quiet))
+                    .with_route(Arc::clone(executor.seam()) as Arc<dyn JobRoute>),
+            );
+            executor.add(Rc::new(TitleWindow {
+                cell: Arc::clone(&cell),
+                log: Rc::clone(&log),
+                takes,
+                closing: false,
+            }));
+            let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let job = |request: HostRequest| {
+                HostJob::new(request, Some(Box::new(Recorded(Arc::clone(&answers)))))
+            };
+            cell.hand_off(&mut vec![
+                job(DragWindow.into()),
+                job(TitleBarAction.into()),
+            ]);
+            executor.drain();
+            let told: &[&str] = if takes {
+                &["drag", "pointer lost", "title bar action"]
+            } else {
+                &["drag", "title bar action"]
+            };
+            assert_eq!(log_of(&log), told, "takes {takes}");
+            assert_eq!(
+                *answers.lock().unwrap(),
+                [Ok(HostReply::Done), Ok(HostReply::Done)]
+            );
+        }
+    }
+
+    /// A drag or a double-click from no window, or from a window whose
+    /// close has begun, answers `NoWindow` and touches no window.
+    #[test]
+    fn a_title_bar_request_needs_its_window() {
+        let log = Log::default();
+        let (executor, _) = executor(&log);
+        let cell = Arc::new(
+            HostCallCell::new(WindowId::next(), Arc::new(Quiet))
+                .with_route(Arc::clone(executor.seam()) as Arc<dyn JobRoute>),
+        );
+        executor.add(Rc::new(TitleWindow {
+            cell: Arc::clone(&cell),
+            log: Rc::clone(&log),
+            takes: true,
+            closing: true,
+        }));
+        let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        cell.hand_off(&mut vec![HostJob::new(
+            DragWindow.into(),
+            Some(Box::new(Recorded(Arc::clone(&answers)))),
+        )]);
+        let handle = executor.handle();
+        let mut drag = handle.request(DragWindow);
+        let mut action = handle.request(TitleBarAction);
+        executor.drain();
+        assert_eq!(*answers.lock().unwrap(), [Err(HostError::NoWindow)]);
+        assert_eq!(
+            poll(&mut drag, Waker::noop()),
+            Poll::Ready(Err(HostError::NoWindow))
+        );
+        assert_eq!(
+            poll(&mut action, Waker::noop()),
+            Poll::Ready(Err(HostError::NoWindow))
+        );
+        assert!(log_of(&log).is_empty(), "no window touched, no service run");
     }
 
     /// A sink that records its answer.
