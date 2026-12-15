@@ -690,8 +690,18 @@ mod mac {
     fn edit_menu(mtm: MainThreadMarker, records: &mut Records) -> Retained<NSMenu> {
         let [undo, redo, cut, copy, paste, select_all] = Menu::EDIT_CHORDS;
         let menu = titled(mtm, "Edit");
-        let undo = item(mtm, "Undo", Some(sel!(undo:)), Some(undo));
-        let redo = item(mtm, "Redo", Some(sel!(redo:)), Some(redo));
+        let undo = item(
+            mtm,
+            menu_titles::edit_title(true),
+            Some(sel!(undo:)),
+            Some(undo),
+        );
+        let redo = item(
+            mtm,
+            menu_titles::edit_title(false),
+            Some(sel!(redo:)),
+            Some(redo),
+        );
         menu.addItem(&undo);
         menu.addItem(&redo);
         records.edit(undo, redo);
