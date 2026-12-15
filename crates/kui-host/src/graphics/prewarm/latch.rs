@@ -663,7 +663,10 @@ impl Turns {
 }
 
 /// The same for a model, which has no clock: a bound of zero gives up at
-/// the first turn, any other never.
+/// the first look, any other never. A zero bound gives up without a yield:
+/// loom runs the other threads after a yield until they block or end, so
+/// a wait that yielded would only ever give up on a hook that had returned,
+/// and never while it still holds the buffer.
 #[cfg(all(test, loom))]
 struct Turns(Duration);
 
@@ -674,8 +677,11 @@ impl Turns {
     }
 
     fn next(&mut self) -> bool {
+        if self.0.is_zero() {
+            return false;
+        }
         loom::thread::yield_now();
-        !self.0.is_zero()
+        true
     }
 }
 
