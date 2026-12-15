@@ -545,7 +545,8 @@ fn entry_cancel_and_re_arm_on_three_contracts_in_flight_none_waits() {
         rig.found(Press(3)),
         Some(Remote::Pending {
             req: ReqId::new(4),
-            last: Some("arm C!".into())
+            last: Some("arm C!".into()),
+            error: None,
         }),
         "a re-arm keeps C's value shown"
     );

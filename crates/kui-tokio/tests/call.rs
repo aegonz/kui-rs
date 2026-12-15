@@ -182,7 +182,8 @@ fn a_start_is_pending_in_its_frame_and_settles_on_a_later_one() {
         found(&mut harness, st),
         Remote::Pending {
             req: ReqId::new(1),
-            last: None
+            last: None,
+            error: None,
         },
         "pending in the frame that started it"
     );
@@ -566,9 +567,71 @@ fn a_cancel_after_the_server_has_gone_is_refused_closed_and_its_lost_lands() {
         found(&mut harness, st),
         Remote::Pending {
             req: ReqId::new(1),
-            last: None
+            last: None,
+            error: None,
         },
         "nothing changed"
+    );
+    assert_eq!(revision(&mut harness, st), before, "nothing marked");
+    assert_eq!(
+        settled(&mut harness, st),
+        Remote::Failed {
+            req: ReqId::new(1),
+            error: Failure::Lost,
+            last: None
+        }
+    );
+}
+
+/// A read started after the server has gone, while a request is pending,
+/// is refused `Closed` and leaves the remote pending: the server's last
+/// answer to that request (here the drop's `Lost`) settles it, never stale.
+#[test]
+fn a_read_started_after_the_server_has_gone_leaves_a_pending_request_for_its_answer() {
+    let runtime = workers(1);
+    let (release, gate) = mpsc::channel::<()>();
+    let (started, worker_started) = mpsc::channel();
+    runtime.spawn(async move {
+        let _ = started.send(());
+        let _ = gate.recv();
+    });
+    worker_started
+        .recv_timeout(SOON)
+        .expect("the worker is held");
+    let (mut harness, st) = window(&runtime, Serve::default(), echo);
+    assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+    harness.edit(|lease| {
+        lease.update(st, |s, _| s.tasks.get_mut().cancel());
+    });
+    let _ = release.send(());
+    let until = Instant::now() + SOON;
+    while harness.edit(|lease| {
+        let s = lease.state(st).expect("the state");
+        s.tasks.get(lease).live()
+    }) > 0
+    {
+        assert!(Instant::now() < until, "the server's task lived on");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let before = revision(&mut harness, st);
+    let refused = harness
+        .edit(|lease| {
+            lease.update(st, |s, marks| {
+                s.call
+                    .get_mut()
+                    .start_or_fail(&mut s.found, marks, "b".to_owned())
+            })
+        })
+        .expect("the state");
+    assert_eq!(refused, Err(Refused::Closed));
+    assert_eq!(
+        found(&mut harness, st),
+        Remote::Pending {
+            req: ReqId::new(1),
+            last: None,
+            error: None,
+        },
+        "the pending request stays pending"
     );
     assert_eq!(revision(&mut harness, st), before, "nothing marked");
     assert_eq!(
@@ -662,6 +725,24 @@ fn a_server_that_has_gone_refuses_the_next_start_closed_changing_nothing() {
         ready(1, "a!"),
         "a refused start changes nothing"
     );
+    assert_eq!(start(&mut harness, st, "b"), Err(Refused::Closed));
+    assert_eq!(found(&mut harness, st), ready(1, "a!"), "nor does start");
+    // A read's start: the remote fails Closed, keeping the value shown, so
+    // a Retry on a stopped service shows the failure again.
+    let failed = harness
+        .edit(|lease| {
+            lease.update(st, |s, marks| {
+                s.call
+                    .get_mut()
+                    .start_or_fail(&mut s.found, marks, "c".to_owned())
+            })
+        })
+        .expect("the state");
+    assert_eq!(failed, Err(Refused::Closed));
+    let Remote::Failed { error, last, .. } = found(&mut harness, st) else {
+        panic!("failed");
+    };
+    assert_eq!((error, last), (Failure::Closed, Some("a!".to_owned())));
 }
 
 /// A reply payload that counts its drops.

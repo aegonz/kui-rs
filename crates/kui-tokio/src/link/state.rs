@@ -4,6 +4,7 @@
 use std::fmt;
 
 use kui_core::cells::Word;
+use kui_core::remote::{HasReach, Reach};
 
 /// A link's data generation: 0 before anything is delivered, 1 at the first open.
 ///
@@ -190,6 +191,26 @@ impl State {
         matches!(self.phase(), Phase::Live)
     }
 
+    /// Whether the server can be reached, as a view tells it: a pure
+    /// reading of the word, with no timer. The first rule that holds wins:
+    /// Closed is Stopped; Live, or Stale because the app reads slowly
+    /// ([`Why::Paused`]), is Live; any other Stale is Stale; the first open
+    /// is Connecting; a reopen is Offline when it timed out, when the app's
+    /// classifier said offline, or from its second attempt (one quiet retry
+    /// is allowed), Stale after silence, and Connecting otherwise.
+    pub const fn reach(self) -> Reach {
+        match (self.phase(), self.why()) {
+            (Phase::Closed, _) => Reach::Stopped,
+            (Phase::Live, _) | (Phase::Stale, Why::Paused) => Reach::Live,
+            (Phase::Stale, _) => Reach::Stale,
+            (Phase::Connecting, _) => Reach::Connecting,
+            (Phase::Reconnecting, Why::Offline | Why::TimedOut) => Reach::Offline,
+            (Phase::Reconnecting, _) if self.attempt() >= 2 => Reach::Offline,
+            (Phase::Reconnecting, Why::Silent) => Reach::Stale,
+            (Phase::Reconnecting, _) => Reach::Connecting,
+        }
+    }
+
     /// The same state at generation `generation`.
     pub(crate) const fn with_generation(self, generation: Gen) -> Self {
         Self((self.0 & !(u64::MAX << Self::GEN)) | (generation.0 as u64) << Self::GEN)
@@ -214,6 +235,13 @@ impl fmt::Debug for State {
     }
 }
 
+impl HasReach for State {
+    #[inline]
+    fn reach(&self) -> Reach {
+        Self::reach(*self)
+    }
+}
+
 impl Word for State {
     fn to_word(self) -> u64 {
         self.0
@@ -221,5 +249,74 @@ impl Word for State {
 
     fn from_word(word: u64) -> Self {
         Self(word)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PHASES: [Phase; 5] = [
+        Phase::Connecting,
+        Phase::Live,
+        Phase::Stale,
+        Phase::Reconnecting,
+        Phase::Closed,
+    ];
+
+    const WHYS: [Why; 13] = [
+        Why::None,
+        Why::Start,
+        Why::Ended,
+        Why::Failed,
+        Why::TimedOut,
+        Why::Silent,
+        Why::Paused,
+        Why::Offline,
+        Why::Asked,
+        Why::Want,
+        Why::Woke,
+        Why::Stopped(3),
+        Why::Cancelled,
+    ];
+
+    /// The reading for every phase, why and attempt 0 to 3, against the
+    /// table it follows, and the cases a view leans on.
+    #[test]
+    fn a_state_reads_as_its_reach() {
+        for phase in PHASES {
+            for why in WHYS {
+                for attempt in 0..=3 {
+                    let state = State::new(phase, why, attempt, Gen(7));
+                    let wanted = match phase {
+                        Phase::Closed => Reach::Stopped,
+                        Phase::Live => Reach::Live,
+                        Phase::Stale if why == Why::Paused => Reach::Live,
+                        Phase::Stale => Reach::Stale,
+                        Phase::Connecting => Reach::Connecting,
+                        Phase::Reconnecting => {
+                            if matches!(why, Why::Offline | Why::TimedOut) || attempt >= 2 {
+                                Reach::Offline
+                            } else if why == Why::Silent {
+                                Reach::Stale
+                            } else {
+                                Reach::Connecting
+                            }
+                        }
+                    };
+                    assert_eq!(state.reach(), wanted, "{state:?}");
+                    assert_eq!(HasReach::reach(&state), wanted, "the trait's");
+                }
+            }
+        }
+        let at = |phase, why, attempt| State::new(phase, why, attempt, Gen(1)).reach();
+        assert_eq!(at(Phase::Reconnecting, Why::TimedOut, 0), Reach::Offline);
+        assert_eq!(at(Phase::Reconnecting, Why::Failed, 1), Reach::Connecting);
+        assert_eq!(at(Phase::Reconnecting, Why::Failed, 2), Reach::Offline);
+        assert_eq!(at(Phase::Reconnecting, Why::Silent, 1), Reach::Stale);
+        assert_eq!(at(Phase::Stale, Why::Paused, 0), Reach::Live);
+        assert_eq!(at(Phase::Stale, Why::Woke, 0), Reach::Stale);
+        assert_eq!(at(Phase::Connecting, Why::Start, 3), Reach::Connecting);
+        assert_eq!(State::START.reach(), Reach::Connecting);
     }
 }
