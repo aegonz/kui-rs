@@ -10,8 +10,8 @@ use kui_core::time::FrameInstant;
 use crate::look::{Look, Mute};
 
 /// How long a wait shows nothing by default: an answer sooner than this
-/// draws nothing at all.
-pub(super) const SHOW_AFTER: Duration = Duration::from_millis(300);
+/// draws nothing at all. A [`crate::Skeleton`] waits as long.
+pub(crate) const SHOW_AFTER: Duration = Duration::from_millis(300);
 /// How long a figure takes to its full strength once it shows.
 const FADE_IN: Duration = Duration::from_millis(200);
 

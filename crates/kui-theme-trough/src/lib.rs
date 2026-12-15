@@ -40,8 +40,9 @@ use crate::widgets::segments::{
 };
 use crate::widgets::status::{
     TROUGH_CHIP, TROUGH_CHIP_NEG, TROUGH_CHIP_POS, TROUGH_CHIP_PRIMARY, TROUGH_CHIP_WARN,
-    TROUGH_LED, TROUGH_LED_NEG, TROUGH_LED_POS, TROUGH_LED_PRIMARY, TROUGH_LED_WARN,
-    TROUGH_READOUT, TROUGH_READOUT_NEG, TROUGH_READOUT_POS,
+    TROUGH_LED, TROUGH_LED_NEG, TROUGH_LED_POS, TROUGH_LED_PRIMARY, TROUGH_LED_WARN, TROUGH_NOTICE,
+    TROUGH_NOTICE_NEG, TROUGH_NOTICE_POS, TROUGH_NOTICE_PRIMARY, TROUGH_NOTICE_WARN,
+    TROUGH_READOUT, TROUGH_READOUT_NEG, TROUGH_READOUT_POS, TROUGH_SKELETON,
 };
 
 /// CNC Trough's machined slim scrollbar metrics: 5 pt groove/thumb inset 2 pt
@@ -170,6 +171,17 @@ pub static TROUGH: Feel = Feel::new(
         &TROUGH_READOUT,
     ]),
 )
+.row(
+    Part::NOTICE,
+    PartRow::of([
+        &TROUGH_NOTICE,
+        &TROUGH_NOTICE_PRIMARY,
+        &TROUGH_NOTICE_POS,
+        &TROUGH_NOTICE_NEG,
+        &TROUGH_NOTICE_WARN,
+    ]),
+)
+.part(Part::SKELETON, &TROUGH_SKELETON)
 .with_catalog(&PANELS);
 
 /// Compile-time budget check: CNC Trough stays within `kui-widgets`'s part caps.

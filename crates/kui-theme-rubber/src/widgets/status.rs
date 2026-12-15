@@ -1,9 +1,10 @@
-//! Status chips, LEDs and outcome readouts.
+//! Status chips, LEDs, outcome readouts, notices and loading blocks.
 
-use kui_widgets::Token;
 use kui_widgets::feel::{
-    Corners, Fill, GradientAngle, Layer, MOTIONS, Press, Recipe, Shade, StateLook, Transition,
+    Corners, Fill, GradientAngle, Layer, Layout, MOTIONS, Press, Recipe, Shade, Size, StateLook,
+    Transition,
 };
+use kui_widgets::{NOTICE_INSETS, Token};
 
 use crate::kernel::BAY_LAYOUT;
 use crate::widgets::{HINT_LAYOUT, LED_LAYOUT, plain_part};
@@ -225,4 +226,69 @@ pub(crate) static RUBBER_READOUT_NEG: Recipe = readout_recipe(
             token: Token::Danger,
         },
     ],
+);
+
+// Notices: a plain one is a raised slab, a toned one a status chip's face at
+// a strip's size. Each ink is the one `kui_widgets::notice_ink` gives the
+// notice's glyph and text on that face.
+
+/// A notice's room: the widget's own padding ([`NOTICE_INSETS`]), which a
+/// notice keeps whatever its recipe says (its build cannot read the recipe).
+static NOTICE_LAYOUT: Layout = Layout {
+    insets: NOTICE_INSETS,
+    min: Size::ZERO,
+};
+
+static NOTICE_LAYERS_NEUTRAL: [Layer; 4] =
+    chip_layers(145.0, Token::RaiseHi, Token::RaiseLo, Token::RaiseRim);
+
+pub(crate) static RUBBER_NOTICE: Recipe = plain_part(
+    10.0,
+    0.0,
+    Token::Clear,
+    Token::Text,
+    &NOTICE_LAYERS_NEUTRAL,
+    &NOTICE_LAYOUT,
+);
+pub(crate) static RUBBER_NOTICE_PRIMARY: Recipe = plain_part(
+    10.0,
+    0.0,
+    Token::Clear,
+    Token::AccentInk,
+    &CHIP_LAYERS_PRIMARY,
+    &NOTICE_LAYOUT,
+);
+pub(crate) static RUBBER_NOTICE_POS: Recipe = plain_part(
+    10.0,
+    0.0,
+    Token::Clear,
+    Token::PositiveInk,
+    &CHIP_LAYERS_POS,
+    &NOTICE_LAYOUT,
+);
+pub(crate) static RUBBER_NOTICE_NEG: Recipe = plain_part(
+    10.0,
+    0.0,
+    Token::Clear,
+    Token::NegativeInk,
+    &CHIP_LAYERS_NEG,
+    &NOTICE_LAYOUT,
+);
+pub(crate) static RUBBER_NOTICE_WARN: Recipe = plain_part(
+    10.0,
+    0.0,
+    Token::Clear,
+    Token::WarningInk,
+    &CHIP_LAYERS_WARN,
+    &NOTICE_LAYOUT,
+);
+
+/// A loading block: a flat bay, still.
+pub(crate) static RUBBER_SKELETON: Recipe = plain_part(
+    6.0,
+    0.0,
+    Token::Clear,
+    Token::Muted,
+    &[Layer::Face(Fill::Flat(Token::Bay))],
+    &kui_widgets::catalog::room::NONE,
 );

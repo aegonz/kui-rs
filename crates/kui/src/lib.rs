@@ -375,9 +375,10 @@ pub mod prelude {
     pub use kui_core::phase::{
         Action, ActionCx, Lease, Lens, LensAt, Marks, Memo, StateId, Untracked,
     };
-    // One request's state, which a view reads and a call drives, and why
-    // one failed (kui-core; the calls are `kui::tokio`'s).
-    pub use kui_core::remote::{Failure, Remote};
+    // One request's state, which a view reads and a call drives, why one
+    // failed, and whether its server can be reached (kui-core; the calls
+    // and links are `kui::tokio`'s).
+    pub use kui_core::remote::{Failure, HasReach, Reach, Remote};
     pub use kui_core::state;
     // A record's paint (kui-records).
     pub use kui_records::Paint;
@@ -400,15 +401,15 @@ pub mod prelude {
     // (kui-widgets). The theme's other nouns are `kui::theme`'s; `State`
     // stays in `kui::body` alone so the two globs never clash.
     pub use kui_widgets::{
-        BusyBar, Button, Divider, Elevation, FieldState, FieldValue, Finish, GridLayout,
-        InlineText, Keymap, KeymapRow, KeymapState, KeymapStatus, Label, Legend, ModText, Scroll,
-        ScrollAxes, ScrollState, Spacer, Spinner, Surface, Text, TextField, Theme, Toggle, Token,
-        Tone, Tracks,
+        BusyBar, Button, Divider, Elevation, EmptyView, FieldState, FieldValue, Finish, GridLayout,
+        InlineText, Keymap, KeymapRow, KeymapState, KeymapStatus, Label, Legend, ModText, Notice,
+        Scroll, ScrollAxes, ScrollState, Skeleton, Spacer, Spinner, Surface, Text, TextField,
+        Theme, Toggle, Token, Tone, Tracks,
     };
     // An icon: one of a set's ([`IconId`](kui_types::icon::IconId)) or
     // the feel's glyph for a role, at a step size (kui-widgets, kui-types).
     pub use kui_types::icon::{IconId, IconWeight};
-    pub use kui_widgets::{Glyph, Icon, IconSize};
+    pub use kui_widgets::{Glyph, GlyphKey, Icon, IconSize};
     // The containers a view lays its nodes out in, how they align and fit
     // their children, and a child's place in its parent's layout
     // (kui-core).

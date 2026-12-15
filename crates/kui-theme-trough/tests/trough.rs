@@ -38,8 +38,8 @@ use kui_widgets::panels;
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
 use kui_widgets::{
     Button, Component, Elevation, Feel, FeelId, Finish, Lay, Look, Palette, PaletteId, Part,
-    PartDraw, Position, Scheme, SchemeId, State, Theme, Themes, Token, Ui, Widget, WidgetProps,
-    paint_part, probe,
+    PartDraw, Position, Scheme, SchemeId, State, Theme, Themes, Token, Tone, Ui, Widget,
+    WidgetProps, notice_ink, paint_part, probe,
 };
 
 /// Every part the feel styles: catalog 0's, then the panels catalog's
@@ -1558,8 +1558,8 @@ fn min_refused_diff_pixels(
 #[test]
 fn oracle_pixels_for_every_distinct_recipe_state_position_and_feel() {
     let swatches = distinct_matrix_swatches();
-    // 40 unpositioned distinct (part, finish) × 7 states + 12 positioned × 7 × 4 × 2 = 952.
-    assert_eq!(swatches.len(), 40 * 7 + 12 * 7 * 4 * 2);
+    // 46 unpositioned distinct (part, finish) × 7 states + 12 positioned × 7 × 4 × 2 = 994.
+    assert_eq!(swatches.len(), 46 * 7 + 12 * 7 * 4 * 2);
 
     let probe_light = Theme::new(CERAMIC_FIELD, PERSIMMON, &probe::FEEL);
     let trough_light = THEME_LIGHT;
@@ -1695,7 +1695,7 @@ fn assert_rubber_dark_and_light_matrix_differ(swatches: &[RunSwatch], dark: &The
         .count();
     assert!(
         diff > 10_000,
-        "RUBBER dark vs light must differ materially across the 938-swatch matrix"
+        "RUBBER dark vs light must differ materially across the 987-swatch matrix"
     );
 }
 
@@ -1826,15 +1826,13 @@ fn oracle_refused_pixels_differ_across_finishes_schemes_positions_and_scales() {
 /// (1.2 A4), until the PR of each control that draws one gives CNC Trough
 /// its look. The list only shrinks: styling a part on it fails the test
 /// below until the part leaves the list.
-const UNSTYLED: [Part; 8] = [
+const UNSTYLED: [Part; 6] = [
     Part::TRACK,
     Part::FILL,
     Part::THUMB,
     Part::CHECK,
     Part::RADIO,
     Part::TOOLTIP,
-    Part::NOTICE,
-    Part::SKELETON,
 ];
 
 /// CNC Trough gives a row of its own to every catalog-0 part but the ones on
@@ -1917,4 +1915,27 @@ fn trough_styles_the_popover_card_and_its_text_reads() {
     assert!(TROUGH.styles(Part::POPOVER));
     assert!(TROUGH.fits());
     assert_popover_text_reads(&TROUGH, &[CERAMIC_FIELD, MACHINED_DARK]);
+}
+
+/// A notice's glyph and text take [`notice_ink`] of its tone: each NOTICE
+/// recipe's ink is that ink, so they read on the face it draws.
+#[test]
+fn trough_notice_inks_are_the_widgets() {
+    // A muted notice shares the plain face and takes the muted ink on it.
+    for tone in [
+        Tone::Plain,
+        Tone::Accent,
+        Tone::Positive,
+        Tone::Negative,
+        Tone::Warning,
+    ] {
+        assert_eq!(
+            TROUGH
+                .recipe(Part::NOTICE, tone.finish())
+                .look(State::Idle)
+                .ink,
+            notice_ink(tone),
+            "{tone:?}"
+        );
+    }
 }

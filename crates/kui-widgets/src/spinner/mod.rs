@@ -30,7 +30,8 @@ use crate::theme::Token;
 use crate::widget::Widget;
 use crate::{kinds, non_negative};
 
-use wait::{Cycle, Pace, SHOW_AFTER, Shown, Wait};
+pub(crate) use wait::SHOW_AFTER;
+use wait::{Cycle, Pace, Shown, Wait};
 
 /// The spokes, from the top, clockwise.
 const SPOKES: [[f32; 2]; 8] = {
