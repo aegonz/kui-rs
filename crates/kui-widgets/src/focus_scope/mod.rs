@@ -95,7 +95,8 @@ impl FocusScope {
     /// Its members are all controls: with Full Keyboard Access off, Tab
     /// passes it whole. Mark only such a scope: a member that is not a
     /// control (a text field) is then passed too when Tab comes to this
-    /// scope itself, while the arrows and a program still reach it.
+    /// scope itself, while the arrows and a program still reach it; a debug
+    /// build stops at the first arrow step in such a scope.
     #[must_use]
     pub const fn controls(mut self) -> Self {
         self.controls = true;

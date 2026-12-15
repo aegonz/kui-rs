@@ -718,6 +718,7 @@ mod tests {
         "core/hit_10k_move",
         "core/focus_1k",
         "core/focus_tabs_1k",
+        "core/focus_scopes_1k",
         "core/key_route",
         "core/key_route_typing",
         "core/key_route_both",

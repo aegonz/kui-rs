@@ -98,9 +98,16 @@
 //! - `core/focus_tabs_1k`: four tab pages of 250 focusable tiles each
 //!   (1,000 page fields) between an always-shown header and footer field,
 //!   with three pages (750 fields) hidden by skipped Measure. Each 4-frame
-//!   cycle Tabs forward and backward across hidden pages (`tab_past_hidden`),
-//!   then focuses a field on the active page and switches tabs so a hide
-//!   and show run with `check_hidden` focus fallback (F-626).
+//!   cycle Tabs forward and backward across hidden pages (Tab's second
+//!   scan, `tab_walk`, passes them), then focuses a field on the active page
+//!   and switches tabs so a hide and show run with `check_hidden` focus
+//!   fallback (F-626).
+//! - `core/focus_scopes_1k`: Tab with Full Keyboard Access off between a
+//!   header and a footer field, past 31 toolbars (focus scopes marked as
+//!   controls, 32 controls each), into a scope of 32 fields at the one the
+//!   focus left last, two arrow steps in it, past 8 rows of 32 labels that
+//!   take no focus, and along a row of 8 fields with a Tab order of its
+//!   own, back and forth: 4 frames a cycle.
 //! - `core/key_route`: a focused leaf 8 levels deep beneath alternating
 //!   `KEYS` and plain ancestors with no `HOTKEYS` node mounted; per frame
 //!   one unhandled key press and release along the key route (MT-D2 §6.1).
@@ -197,11 +204,11 @@ use std::sync::Arc;
 
 use kui_core::ab::{
     BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
-    DecoratedTextLoad, FocusLoad, FocusTabsLoad, FreshKind, FreshPaintLoad, GridLoad,
-    HiddenOneshotLoad, HitLoad, IconLoad, KeyRouteDeadlineLoad, KeyRouteHotkeysLoad, KeyRouteLoad,
-    LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, NumFormatLoad, NumericDecoratedLoad,
-    PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad,
-    TextLoad, TextStep,
+    DecoratedTextLoad, FocusLoad, FocusScopesLoad, FocusTabsLoad, FreshKind, FreshPaintLoad,
+    GridLoad, HiddenOneshotLoad, HitLoad, IconLoad, KeyRouteDeadlineLoad, KeyRouteHotkeysLoad,
+    KeyRouteLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, NumFormatLoad,
+    NumericDecoratedLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, PaletteLoad,
+    ReconcileLoad, RowsLoad, TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
 use kui_types::catalog::CatalogId;
@@ -307,6 +314,7 @@ const HITS: &[&str] = &[
 /// The click, Tab, and key-route workloads.
 const FOCUS: &str = "core/focus_1k";
 const FOCUS_TABS: &str = "core/focus_tabs_1k";
+const FOCUS_SCOPES: &str = "core/focus_scopes_1k";
 const KEY_ROUTE: &str = "core/key_route";
 const KEY_ROUTE_TYPING: &str = "core/key_route_typing";
 const KEY_ROUTE_BOTH: &str = "core/key_route_both";
@@ -422,6 +430,7 @@ pub const NAMES: &[&str] = &[
     HITS[3],
     FOCUS,
     FOCUS_TABS,
+    FOCUS_SCOPES,
     KEY_ROUTE,
     KEY_ROUTE_TYPING,
     KEY_ROUTE_BOTH,
@@ -543,6 +552,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == FOCUS_TABS {
         let mut load = FocusTabsLoad::focus_tabs_1k();
+        return measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        });
+    }
+    if name == FOCUS_SCOPES {
+        let mut load = FocusScopesLoad::focus_scopes_1k();
         return measure(name, advisory, |k| {
             black_box(load.frame(k));
         });
