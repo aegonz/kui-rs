@@ -894,9 +894,13 @@ pub enum Event<'a> {
     /// its own instant ([`Stamp::at`]). A deadline that passed while the
     /// window was covered fires at the first dispatch after it shows
     /// ([`crate::phase::EventCx::covered_epoch`] tells a handler that the
-    /// window was covered since the arm).
+    /// window was covered since the arm). Also the call a node asked for
+    /// at a dispatch ([`crate::phase::BuildCx::hear_next`],
+    /// [`crate::phase::Lease::hear_after_modal`]): once, to that node alone,
+    /// at that dispatch's clock sample.
     Deadline {
-        /// The instant the node armed.
+        /// The instant the node armed; a call's, its dispatch's clock
+        /// sample.
         at: Instant,
     },
     /// The pop-up whose root this is was dismissed for `reason`

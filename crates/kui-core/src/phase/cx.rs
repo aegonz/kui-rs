@@ -765,6 +765,47 @@ impl BuildCx<'_> {
         self.tree.read_focus(self.node)
     }
 
+    /// Ask for one [`Event::Deadline`](crate::input::Event::Deadline) to
+    /// this node at the next dispatch, stamped with that dispatch's clock
+    /// sample, with no input needed: for a Build that shows something
+    /// whose clock must start now (a toast's life). A Build has no clock
+    /// and arms no deadline; its handler has both
+    /// ([`super::EventCx::now`], [`super::EventCx::arm_deadline`]). The
+    /// window asks for that dispatch as for a pop-up's owed dismissal, in
+    /// a window with no pop-up too.
+    ///
+    /// One call, however many asks before it. Only a Build asks, so a node
+    /// hears again only when it builds again, and one that stops building
+    /// stops hearing. A debug build stops when one node asks in more than
+    /// 8 frames in a row: its window would never idle. False when
+    /// [`super::MAX_HEARD`] other nodes wait (a debug build stops there).
+    #[must_use = "a refused call never comes: show what needs no clock, or ask again"]
+    pub fn hear_next(&mut self) -> bool {
+        // This node builds now: its stamp is the frame's.
+        let frame = self.tree.dry[self.node.index() as usize].built.frame();
+        self.tree.hear(self.node, false, frame)
+    }
+
+    /// The window's one value of type `T`
+    /// ([`super::Lease::window_state`]). Untracked: a change to it builds
+    /// nothing.
+    #[must_use]
+    pub fn window_state<T: Send + 'static>(&self) -> Option<&T> {
+        self.tree.window_value()
+    }
+
+    /// Keep `value` as the window's one value of type `T`
+    /// ([`super::Lease::set_window_state`]): a host's Build sets the
+    /// service the nodes of its window find by type.
+    ///
+    /// # Errors
+    ///
+    /// `value` itself, when the window keeps
+    /// [`super::MAX_WINDOW_STATES`] other types.
+    pub fn set_window_state<T: Send + 'static>(&mut self, value: T) -> Result<Option<T>, T> {
+        self.tree.set_window_value(value)
+    }
+
     /// Mount a node with `body` under `parent` (a root when `None`) at
     /// `at`. It runs Build to Props this frame, after this call (Paint only
     /// when `spec` declares a segment), and Semantics while it is on; the

@@ -338,7 +338,8 @@ use super::overlay::PopupMutant;
 use super::{Lease, Marks, Phases, StateId, Tree};
 use crate::input::{
     BlurCause, Button, Command, CursorIcon, Event, FocusCause, Handled, Input, Key, KeyCode,
-    KeysDown, Modifiers, NamedKey, Pass, Pending, Point, Stamp, Step, TextCommand, WheelPhase,
+    KeysDown, Modifiers, NamedKey, Pass, Pending, Point, Stamp, Step, TextCommand, TextInput,
+    WheelPhase,
 };
 use crate::layout::Size;
 use crate::node::{NodeFlags, NodeId, NodeTable};
@@ -929,6 +930,59 @@ const INPUT_NO_TAB_CONTROLS: u8 = 1 << 5;
 /// ([`Phases::set_scroll_track_jumps`]).
 const INPUT_TRACK_JUMPS: u8 = 1 << 6;
 
+/// The hover re-test after a frame is delivering its `Leave` and `Enter`
+/// ([`EventCx::hover_by_move`]): set around its one hover call only.
+const INPUT_REHOVER: u8 = 1 << 7;
+
+/// Every input flag. Each takes its own bit: a new flag joins this list,
+/// and a test checks that no two share one (two constants on two lines
+/// can name one bit with nothing to show it).
+#[cfg(test)]
+pub(super) const INPUT_FLAGS: [u8; 8] = [
+    INPUT_BEEP,
+    INPUT_COPIED,
+    INPUT_FOCUS_ORIGINS_STALE,
+    INPUT_FOCUS_TAKES_TEXT,
+    INPUT_HAS_DEADLINES,
+    INPUT_NO_TAB_CONTROLS,
+    INPUT_TRACK_JUMPS,
+    INPUT_REHOVER,
+];
+
+/// What a dispatch folds of each input ([`activity`]): the user was
+/// active ([`Input::is_user_activity`]).
+const ACTIVE: u8 = 1;
+/// A press, a key's press, a menu's command or a press the menu took, or
+/// the text system's input: [`LastInput::press`].
+const PRESSED: u8 = 1 << 1;
+/// A wheel: [`LastInput::wheel`].
+const WHEELED: u8 = 1 << 2;
+
+/// What `input` tells of the user, as [`ACTIVE`], [`PRESSED`] and
+/// [`WHEELED`]: a dispatch folds it over its inputs, one `or` each, and
+/// acts once after them.
+const fn activity(input: &Input) -> u8 {
+    match *input {
+        Input::Down { .. }
+        | Input::Key { pressed: true, .. }
+        | Input::Command { .. }
+        | Input::MenuTook { .. } => ACTIVE | PRESSED,
+        Input::Text { input, .. } => {
+            if matches!(input, TextInput::Unmark) {
+                0
+            } else {
+                ACTIVE | PRESSED
+            }
+        }
+        Input::Wheel { .. } => ACTIVE | WHEELED,
+        Input::Move { .. }
+        | Input::Up { .. }
+        | Input::Key { pressed: false, .. }
+        | Input::Modifiers { .. } => ACTIVE,
+        Input::Leave { .. } | Input::Cancel { .. } | Input::Blur { .. } => 0,
+    }
+}
+
 /// The pointer's state between dispatches.
 #[derive(Debug)]
 pub(super) struct InputState {
@@ -1017,9 +1071,9 @@ pub(super) struct InputState {
     text_dropped: u64,
     /// Packed booleans (`INPUT_BEEP`, `INPUT_COPIED`,
     /// `INPUT_FOCUS_ORIGINS_STALE`, `INPUT_FOCUS_TAKES_TEXT`,
-    /// `INPUT_HAS_DEADLINES`, `INPUT_NO_TAB_CONTROLS`,
-    /// `INPUT_TRACK_JUMPS`). Bit 7 is the last free one: the input flag
-    /// after it widens this to a `u16`.
+    /// `INPUT_HAS_DEADLINES`, `INPUT_NO_TAB_CONTROLS`, `INPUT_TRACK_JUMPS`,
+    /// `INPUT_REHOVER`). All eight bits are taken: the next input flag
+    /// widens this to a `u16`.
     flags: u8,
     /// The focused node when it takes text, as last seen: inline, since
     /// each delivered event compares it and each Place, Paint and Props
@@ -1130,6 +1184,54 @@ impl Lease<'_> {
     pub const fn beep(&mut self) {
         self.phases.input.flags |= INPUT_BEEP;
     }
+
+    /// The user's last input of the kinds a tooltip waits out: when a
+    /// press, a key or a menu's command last came, when a wheel last came,
+    /// and whether a pointer button is held now. A move, a release and a
+    /// modifier alone are none of them.
+    ///
+    /// Each time is the clock sample ([`EventCx::now`]) of the dispatch
+    /// that delivered the input, written after its inputs and before the
+    /// deadlines due at its end: those read the new time, the inputs'
+    /// handlers the time before. So does a deadline that fires before a
+    /// later input of the same dispatch: a tip whose delay ends between a
+    /// key and a move delivered together shows though the key came first
+    /// (both within one dispatch). An `Enter` and a press of one dispatch
+    /// carry the same sample: compare with `>=` to see a press since an
+    /// `Enter`. The times are kept in the window's cold side, so a window
+    /// records them only once it has it (a window value set, a pop-up
+    /// declared, a state owned or a call asked); a tooltip host sets its
+    /// value from its first Build, so it sees every press after that.
+    /// `None` before the first.
+    #[must_use]
+    pub fn last_input(&self) -> LastInput {
+        let (press, wheel) = self
+            .phases
+            .tree
+            .overlay
+            .as_deref()
+            .map_or((None, None), |overlay| (overlay.pressed, overlay.wheeled));
+        LastInput {
+            press,
+            wheel,
+            // A button held through a cancel still is.
+            button_down: (self.phases.input.buttons | self.phases.input.swallow) != 0,
+        }
+    }
+}
+
+/// The user's last input of the kinds a tooltip waits out
+/// ([`Lease::last_input`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LastInput {
+    /// When a pointer press, a key's press, a menu's command (a click in
+    /// the menu bar or its shortcut) or the text system's input last came.
+    pub press: Option<Instant>,
+    /// When a wheel or a trackpad's scroll last came, momentum included.
+    pub wheel: Option<Instant>,
+    /// Whether a pointer button is held now.
+    pub button_down: bool,
 }
 
 /// A handler's context ([`super::Body::event`]): the window, as a lease,
@@ -1194,6 +1296,17 @@ impl<'a> EventCx<'a> {
     #[must_use]
     pub const fn pass(&self) -> Pass {
         self.pass
+    }
+
+    /// For an [`Event::Enter`] or an [`Event::Leave`]: whether the
+    /// pointer's own input brought it (a move, a press or a release, a
+    /// capture's end), not the hover re-test after a frame that moved,
+    /// resized or restructured what lies under a resting pointer (a scroll
+    /// under it, [`Phases::rehover`]). A tooltip starts its delay for the
+    /// first and waits out the second. True for every other event.
+    #[must_use]
+    pub const fn hover_by_move(&self) -> bool {
+        self.lease.phases.input.flags & INPUT_REHOVER == 0
     }
 
     /// Whether at least one [`NodeFlags::MODAL`] root is currently mounted,
@@ -1705,9 +1818,11 @@ impl Phases {
             self.take_reveal_ask(now);
             return;
         }
-        let mut user_active = false;
+        let mut active = 0;
         pending.drain_arena(|input, arena| {
-            user_active |= input.is_user_activity();
+            let bits = activity(input);
+            debug_assert_eq!(bits & ACTIVE != 0, input.is_user_activity());
+            active |= bits;
             self.one(input, arena, now);
             // An anchor this input's handler unmounted: its pop-up hears it
             // before the next input, which its inert root's captor would
@@ -1717,8 +1832,15 @@ impl Phases {
             // what a pop-up pushes as its fade ends here.
             self.marks.commands.end_input();
         });
-        if user_active {
+        if active != 0 {
             self.input.last_user_activity = Some(now);
+            #[cfg(debug_assertions)]
+            self.tree.forget_asks();
+            // A press, a key or a wheel: its time, for a tooltip. Move
+            // alone pays this one test.
+            if active & (PRESSED | WHEELED) != 0 {
+                self.note_input(active, now);
+            }
             if self.tree.has_ambient() {
                 self.wake_ambient_on_input(now);
             }
@@ -1749,11 +1871,12 @@ impl Phases {
         self.ask_cursor();
     }
 
-    /// The pop-ups' dismissals owed ([`Self::deliver_dismissals`]) and
-    /// their exits to settle ([`Self::settle_exits`]), and the focus their
-    /// handlers asked for. One load and one test of the table's gate byte
-    /// in a window with a pop-up table, one pointer test in one without;
-    /// the work is out of line ([`Self::settle_popups`]).
+    /// The pop-ups' dismissals owed ([`Self::deliver_dismissals`]), their
+    /// exits to settle ([`Self::settle_exits`]) and the nodes' calls due
+    /// ([`Self::deliver_heard`]), and the focus their handlers asked for.
+    /// One load and one test of the table's gate bits in a window with a
+    /// pop-up table, one pointer test in one without; the work is out of
+    /// line ([`Self::settle_popups`]).
     #[allow(
         clippy::inline_always,
         reason = "a dispatch runs it once, then once after each input: a call each time costs the key path"
@@ -1765,8 +1888,9 @@ impl Phases {
         }
     }
 
-    /// [`Self::dismiss_owed`]'s work: a dismissal owed, or a pop-up
-    /// fading.
+    /// [`Self::dismiss_owed`]'s work: a dismissal owed, a pop-up fading,
+    /// or a call due. The calls come last, so a call after a sheet's close
+    /// sees the table that close left.
     #[cold]
     #[inline(never)]
     fn settle_popups(&mut self, now: Instant) {
@@ -1778,6 +1902,12 @@ impl Phases {
         }
         if self.popups_closing() {
             self.settle_exits(Stamp::at(now), now);
+            if self.input.asked.waits() {
+                self.take_asked(Stamp::at(now), now);
+            }
+        }
+        if self.popups_hear() {
+            self.deliver_heard(now);
             if self.input.asked.waits() {
                 self.take_asked(Stamp::at(now), now);
             }
@@ -1907,6 +2037,24 @@ impl Phases {
         }
     }
 
+    /// A dispatch delivered a press, a key or a wheel (`active`'s
+    /// [`PRESSED`] and [`WHEELED`]): its time for [`Lease::last_input`],
+    /// in the cold side when the window has one. Out of line, so a
+    /// dispatch of moves pays one test.
+    #[cold]
+    #[inline(never)]
+    fn note_input(&mut self, active: u8, now: Instant) {
+        let Some(overlay) = self.tree.overlay.as_deref_mut() else {
+            return;
+        };
+        if active & PRESSED != 0 {
+            overlay.pressed = Some(now);
+        }
+        if active & WHEELED != 0 {
+            overlay.wheeled = Some(now);
+        }
+    }
+
     /// What `armed` promises: no press (so no long press), no node's
     /// deadline and no focus asked without it. Every place that sets any
     /// of them sets `armed`, and only the dispatch's end clears it, after
@@ -2031,7 +2179,7 @@ impl Phases {
     /// [`Self::rehover`]'s re-test.
     #[inline]
     fn retest(&mut self, now: Instant) {
-        // One test of the table's gate byte, as before the focus readers.
+        // One test of the table's gate bits, as before the focus readers.
         if self.popups_rehover() {
             self.rehover_popups(now);
         } else if self.input.asked.waits() {
@@ -2071,7 +2219,11 @@ impl Phases {
         }
         let stamp = Stamp::at(now);
         debug_assert!(self.settled(), "a focus ask, a press or a deadline unarmed");
+        // A capture whose captor went ends here: the hover it gives back
+        // is the re-test's, not the pointer's own.
+        self.input.flags |= INPUT_REHOVER;
         self.check_live(stamp, now);
+        self.input.flags &= !INPUT_REHOVER;
         let restore = if page_waits {
             self.tree.take_page_focus()
         } else {
@@ -2093,7 +2245,11 @@ impl Phases {
         if self.input.captor.is_none()
             && let Some(at) = self.input.pointer
         {
+            // Its `Enter` and `Leave` read as no move of the pointer's own
+            // ([`EventCx::hover_by_move`]).
+            self.input.flags |= INPUT_REHOVER;
             self.hover(at, stamp, now);
+            self.input.flags &= !INPUT_REHOVER;
         }
         self.take_asked(stamp, now);
         self.ask_cursor();

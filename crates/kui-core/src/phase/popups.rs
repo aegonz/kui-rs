@@ -68,6 +68,14 @@
 //! target and asks for the focus into its content when its
 //! [`Focus`] says so; its close gives the focus back when the focus was in
 //! it ([`Phases::restore_focus`]).
+//!
+//! **Calls.** The table also keeps the nodes that asked for one
+//! [`Event::Deadline`] at a dispatch ([`super::BuildCx::hear_next`],
+//! [`super::Lease::hear_after_modal`]). One that waits for no modal pop-up
+//! to be open sets no gate bit while one is, so it costs no frame and no
+//! wake; the recount every opening and closing runs sets the bit once it
+//! is due. A due call is delivered by the same out-of-line step as the
+//! owed dismissals, and asks for that dispatch as they do.
 
 use std::time::Instant;
 
@@ -75,7 +83,7 @@ use kui_records::{FrameDelta, RowIndex, RowKind, RowLocal};
 use kui_types::{Align, Point, Rect, Size};
 
 use super::dispatch::has;
-use super::overlay::Planted;
+use super::overlay::{MAX_HEARD, Planted};
 use super::{Body, MEASURE, Phases, Tree, dirty};
 use crate::anim::{Curve, FIRST_FRAME_LEAD};
 use crate::input::{BlurCause, Event, Stamp};
@@ -271,32 +279,65 @@ struct Popup {
 const _: () = assert!(size_of::<Popup>() <= 336);
 
 /// [`Popups::gates`]: an entry owes its opening placement.
-const GATE_FRESH: u8 = 1;
+///
+/// The bits are in this order so that each set the dispatch and the frame
+/// test at once is one run of bits (one immediate on AArch64): the settle's
+/// (call, owed, fading, faded), the motion's (fading to snapped) and the
+/// occlusion's (fading to host moved).
+const GATE_FRESH: u16 = 1;
 /// An entry is open.
-const GATE_OPEN: u8 = 1 << 1;
+const GATE_OPEN: u16 = 1 << 1;
+/// A node's call is due at the next dispatch ([`Popups::heard`]): one asked
+/// by a Build, or one that waited for no modal pop-up to be open, once
+/// none is. Set by [`Popups::recount`] alone, so it follows the table.
+const GATE_HEAR: u16 = 1 << 2;
 /// An entry owes its dismissal.
-const GATE_OWED: u8 = 1 << 2;
+const GATE_OWED: u16 = 1 << 3;
 /// An entry fades, and no frame has drawn its end yet.
-const GATE_FADING: u8 = 1 << 3;
+const GATE_FADING: u16 = 1 << 4;
 /// An entry's fade was drawn to its end: it unmounts at the next dispatch
 /// or re-test.
-const GATE_FADED: u8 = 1 << 4;
+const GATE_FADED: u16 = 1 << 5;
 /// An open entry's enter is not drawn to its end yet.
-const GATE_ENTERING: u8 = 1 << 5;
+const GATE_ENTERING: u16 = 1 << 6;
 /// An entry's motion ended unseen, and its end row is owed to the next
 /// frame: set once the window shows.
-const GATE_SNAPPED: u8 = 1 << 6;
+const GATE_SNAPPED: u16 = 1 << 7;
 /// An open entry was named in another node than before while a Build
 /// reads the focused child: the readers' answers are compared at the
 /// re-test after the frame ([`Tree::focus_moved`]). [`Popups::recount`]
-/// keeps it; only a compare clears it. The two tests of the whole byte
-/// (the occlusion's and the anchor pass's) see it and find nothing for it.
-const GATE_HOST_MOVED: u8 = 1 << 7;
+/// keeps it; only a compare clears it. The two tests of all the bits (the
+/// occlusion's and the anchor pass's) see it and find nothing for it.
+const GATE_HOST_MOVED: u16 = 1 << 8;
 
 /// An unmount's walk met a [`NodeFlags::POPUP_OWNER`].
 const ORPHANED: u8 = 1;
 /// An unmount's walk met a [`NodeFlags::POPUP_ANCHOR`].
 const ANCHOR_GONE: u8 = 1 << 1;
+
+/// The frames in a row a node may ask for a call before a debug build
+/// stops: a Build that asks in every frame keeps the window from ever
+/// idling.
+#[cfg(debug_assertions)]
+const MAX_ASKS_IN_A_ROW: u8 = 8;
+
+/// A node that asked for one [`Event::Deadline`] at a dispatch.
+#[derive(Debug, Clone, Copy)]
+struct Heard {
+    node: NodeId,
+    /// It waits until no modal pop-up is open
+    /// ([`super::Lease::hear_after_modal`]); else it is due at the next
+    /// dispatch ([`super::BuildCx::hear_next`]).
+    after_modal: bool,
+}
+
+impl Heard {
+    /// Whether it is heard at the next dispatch, `modal` telling whether a
+    /// modal pop-up is open.
+    const fn due(self, modal: bool) -> bool {
+        !self.after_modal || !modal
+    }
+}
 
 /// The window's pop-up table (in its [`super::overlay::Overlay`]).
 #[derive(Debug, Default)]
@@ -315,8 +356,9 @@ pub(super) struct Popups {
     /// Fading entries ([`Life::Closing`], [`Life::Exiting`]).
     closing: u8,
     /// The counts above as bits ([`GATE_OPEN`] and the rest), with a
-    /// fade's progress: the frame and dispatch paths' one load.
-    gates: u8,
+    /// fade's progress and a call due: the frame and dispatch paths' one
+    /// load.
+    gates: u16,
     /// The input rules of the open entries, together: the input gates.
     rules: Dismiss,
     /// A blocking pop-up opened since the last wheel, which ends the
@@ -335,6 +377,13 @@ pub(super) struct Popups {
     /// sample ([`super::EventCx::now`]), which every dispatch of a later
     /// frame differs from ([`Phases::ask_modal`]).
     ask_epoch: Option<Instant>,
+    /// The nodes that asked for a call, in ask order, one entry a node;
+    /// room for [`MAX_HEARD`] reserved at the first, so it never grows.
+    heard: Vec<Heard>,
+    /// Each node that asked lately, with the last frame it asked in and
+    /// how many frames in a row it has asked: a debug build's check.
+    #[cfg(debug_assertions)]
+    asks: Vec<(NodeId, u32, u8)>,
     /// The planted bug, mirrored from the input's for the table's own code.
     #[cfg(feature = "mutants")]
     pub(super) mutant: Option<Planted>,
@@ -392,9 +441,81 @@ impl Popups {
                 gates |= bit;
             }
         }
+        if !self.heard.is_empty() {
+            let modal = self.modal_open();
+            if self.heard.iter().any(|heard| heard.due(modal)) {
+                gates |= GATE_HEAR;
+            }
+        }
         (self.open, self.fresh, self.owed, self.closing) = (open, fresh, owed, closing);
         // A host move waits for its compare whatever the counts are now.
         (self.gates, self.rules) = (gates | (self.gates & GATE_HOST_MOVED), rules);
+    }
+
+    /// Whether a modal pop-up's root (a sheet's or an alert's) is mounted:
+    /// open, owed its dismissal or fading out, as
+    /// [`super::EventCx::modal`] tells. A call after the modals waits for
+    /// the last to go, so that a host that asks while it sees one is not
+    /// called while it still sees one.
+    fn modal_open(&self) -> bool {
+        self.list
+            .iter()
+            .any(|popup| popup.spec.modal && popup.root.is_some())
+    }
+
+    /// `node` asks for a call, `after_modal` or at the next dispatch, in
+    /// frame `frame` (the debug build's check). A node already waiting
+    /// keeps one entry, the sooner of its asks. False, asking nothing,
+    /// when [`MAX_HEARD`] other nodes wait.
+    fn hear(&mut self, node: NodeId, after_modal: bool, frame: u32) -> bool {
+        #[cfg(debug_assertions)]
+        self.note_ask(node, frame);
+        #[cfg(not(debug_assertions))]
+        let _ = frame;
+        if let Some(heard) = self.heard.iter_mut().find(|heard| heard.node == node) {
+            heard.after_modal &= after_modal;
+        } else {
+            let room = self.heard.len() < MAX_HEARD;
+            debug_assert!(
+                room,
+                "{node:?} asked for a call while {MAX_HEARD} other nodes wait for theirs: refused"
+            );
+            if !room {
+                return false;
+            }
+            self.heard.reserve_exact(MAX_HEARD - self.heard.len());
+            self.heard.push(Heard { node, after_modal });
+        }
+        self.recount();
+        true
+    }
+
+    /// A debug build's check that no node asks for a call in more than
+    /// [`MAX_ASKS_IN_A_ROW`] frames in a row: each ask would owe the next
+    /// dispatch, whose frame builds it to ask again, so the window would
+    /// never idle. The runs of nodes that skipped a frame are dropped.
+    #[cfg(debug_assertions)]
+    fn note_ask(&mut self, node: NodeId, frame: u32) {
+        self.asks
+            .retain(|&(_, last, _)| last == frame || last.wrapping_add(1) == frame);
+        let run = match self.asks.iter_mut().find(|(asker, ..)| *asker == node) {
+            Some((_, last, run)) => {
+                if *last != frame {
+                    *last = frame;
+                    *run = run.saturating_add(1);
+                }
+                *run
+            }
+            None => {
+                self.asks.push((node, frame, 1));
+                1
+            }
+        };
+        assert!(
+            run <= MAX_ASKS_IN_A_ROW,
+            "{node:?} asked for a call in more than {MAX_ASKS_IN_A_ROW} frames in a row: its \
+             window never idles. Ask from a Build that runs only when what it shows changes"
+        );
     }
 
     /// Whether an open or owed pop-up is anchored to `node`. A fading one
@@ -472,6 +593,32 @@ impl Tree {
     pub(super) fn host_moves_compared(&mut self) {
         if let Some(popups) = self.popups_mut() {
             popups.gates &= !GATE_HOST_MOVED;
+        }
+    }
+
+    /// `node` asks for one [`Event::Deadline`] at a dispatch: at the next
+    /// one, or `after_modal`, at the first with no modal pop-up open. Asked
+    /// in frame `frame`, for a debug build's check. Makes the cold box at
+    /// the first ask, in a window with no pop-up too. A full list first
+    /// drops the nodes that left. False when it is full.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn hear(&mut self, node: NodeId, after_modal: bool, frame: u32) -> bool {
+        let Self { overlay, table, .. } = self;
+        let popups = &mut overlay.get_or_insert_with(Box::default).popups;
+        if popups.heard.len() >= MAX_HEARD {
+            popups.heard.retain(|heard| table.contains(heard.node));
+        }
+        popups.hear(node, after_modal, frame)
+    }
+
+    /// A dispatch brought the user's input: a node that asks for a call in
+    /// every frame the user drives (a drag that feeds a toast) is not one
+    /// whose window never idles, so a debug build's runs start again.
+    #[cfg(debug_assertions)]
+    pub(super) fn forget_asks(&mut self) {
+        if let Some(overlay) = self.overlay.as_deref_mut() {
+            overlay.popups.asks.clear();
         }
     }
 
@@ -908,8 +1055,7 @@ impl Tree {
         let Some(root) = self.popups().and_then(|popups| popups.list[i].root) else {
             return;
         };
-        let safe = Rect::from_xywh(0.0, 0.0, view.width, view.height);
-        let (at, side) = place(anchor, panel, safe, scale, rules, last);
+        let (at, side) = place(anchor, panel, room(view), scale, rules, last);
         let anchor_mid = if side.is_vertical() {
             anchor.origin.x + anchor.size.width * 0.5 - at.x
         } else {
@@ -1070,6 +1216,14 @@ impl Tree {
     }
 }
 
+/// The part of a `view`-sized window a pop-up may use, from the window's
+/// origin: the bounds every placement keeps a panel in, and what
+/// [`super::Lease::popup_room`] answers. The whole window for now. One
+/// function, so a change (a title bar taken off) reaches both.
+fn room(view: Size) -> Rect {
+    Rect::from_xywh(0.0, 0.0, view.width, view.height)
+}
+
 /// `edges` (`[x0, y0, x1, y1]`) moved by `(dx, dy)`.
 fn shift(edges: &mut [f32; 4], dx: f32, dy: f32) {
     edges[0] += dx;
@@ -1168,10 +1322,16 @@ impl Phases {
             .flatten()
     }
 
+    /// The part of the window a pop-up may use ([`room`]), at the viewport
+    /// now: a resize counts at once, before its frame.
+    pub(super) fn popup_room(&self) -> Rect {
+        room(self.viewport())
+    }
+
     /// The pop-up table's gate bits ([`GATE_OPEN`] and the rest): one
     /// load, 0 in a window with no table.
     #[inline]
-    pub(super) fn popup_gates(&self) -> u8 {
+    pub(super) fn popup_gates(&self) -> u16 {
         self.tree.popups().map_or(0, |popups| popups.gates)
     }
 
@@ -1193,13 +1353,15 @@ impl Phases {
         self.popup_gates() & GATE_OWED != 0
     }
 
-    /// Whether a frame is owed for the table: a dismissal to deliver, an
-    /// enter or a fade not yet drawn to its end, or an end row owed since a
-    /// cover. An unsampled frame ends every motion, so a loop of them never
-    /// keeps asking.
+    /// Whether a frame is owed for the table: a dismissal or a call to
+    /// deliver (its dispatch runs before that frame), an enter or a fade
+    /// not yet drawn to its end, or an end row owed since a cover. An
+    /// unsampled frame ends every motion, so a loop of them never keeps
+    /// asking.
     #[inline]
     pub(super) fn popups_want_frame(&self) -> bool {
-        self.popup_gates() & (GATE_OWED | GATE_FADING | GATE_ENTERING | GATE_SNAPPED) != 0
+        self.popup_gates() & (GATE_OWED | GATE_FADING | GATE_ENTERING | GATE_SNAPPED | GATE_HEAR)
+            != 0
     }
 
     /// Whether a pop-up enters or fades, was drawn to its end and waits to
@@ -1234,12 +1396,59 @@ impl Phases {
         self.popup_gates() & GATE_HOST_MOVED != 0
     }
 
-    /// Whether a dismissal is owed or a pop-up fades: the dispatch's gate
-    /// ([`Self::popups_owed`], [`Self::popups_closing`]), one load and one
-    /// test.
+    /// Whether a dismissal is owed, a pop-up fades or a call is due: the
+    /// dispatch's gate ([`Self::popups_owed`], [`Self::popups_closing`],
+    /// [`Self::popups_hear`]), one load and one test.
     #[inline]
     pub(super) fn popups_settle(&self) -> bool {
-        self.popup_gates() & (GATE_OWED | GATE_FADING | GATE_FADED) != 0
+        self.popup_gates() & (GATE_OWED | GATE_FADING | GATE_FADED | GATE_HEAR) != 0
+    }
+
+    /// Whether a node's call is due ([`Self::deliver_heard`]).
+    #[inline]
+    pub(super) fn popups_hear(&self) -> bool {
+        self.popup_gates() & GATE_HEAR != 0
+    }
+
+    /// The calls due, in ask order: each node that asked for the next
+    /// dispatch, and each that waited for no modal pop-up to be open once
+    /// none is, hears one [`Event::Deadline`] at `now` ([`crate::input::Pass::Direct`]),
+    /// as a deadline it armed for `now` would, but also while the window
+    /// is covered, when deadlines wait (a host that must not run its
+    /// clock unseen reads that itself). A node that left hears
+    /// nothing. The entries go before the first is heard, so a handler's
+    /// new ask is a new entry, heard at the next delivery: a call never
+    /// asks for itself. A focus a handler asked for is the caller's to
+    /// take.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn deliver_heard(&mut self, now: Instant) {
+        let Some(popups) = self.tree.popups_mut() else {
+            return;
+        };
+        let modal = popups.modal_open();
+        let mut due = [None; MAX_HEARD];
+        let mut len = 0;
+        popups.heard.retain(|&heard| {
+            let now_due = heard.due(modal);
+            if now_due {
+                due[len] = Some(heard.node);
+                len += 1;
+            }
+            !now_due
+        });
+        popups.recount();
+        for node in due.into_iter().flatten() {
+            if self.tree.table.contains(node) {
+                self.deliver_held(
+                    node,
+                    &Event::Deadline { at: now },
+                    None,
+                    Stamp::at(now),
+                    now,
+                );
+            }
+        }
     }
 
     /// After `owner`'s Build, in a window whose table holds an entry: when
