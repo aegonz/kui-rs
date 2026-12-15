@@ -568,16 +568,24 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
     let lease = phases.lease();
     assert_eq!(*lease.state(st).unwrap().fired.get(&lease), 3);
 
-    // M10: pin exact `size_of::<Phases>()` (no silent struct growth). The
+    // M10: pin exact `size_of::<Phases>()` (no silent struct growth), per
+    // build: a debug build's ids carry a tag a release build's do not. The
     // sizes, and what each re-pin added, are in `support/phases_size.rs`.
-    #[cfg(not(any(feature = "mutants", feature = "counters")))]
+    #[cfg(all(debug_assertions, not(any(feature = "mutants", feature = "counters"))))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
         phases_size::PHASES_BYTES,
         "Phases size must stay pinned at {} B",
         phases_size::PHASES_BYTES
     );
-    #[cfg(all(feature = "mutants", not(feature = "counters")))]
+    #[cfg(not(any(debug_assertions, feature = "mutants", feature = "counters")))]
+    assert_eq!(
+        std::mem::size_of::<Phases>(),
+        phases_size::PHASES_BYTES_RELEASE,
+        "Phases size in a release build must stay pinned at {} B",
+        phases_size::PHASES_BYTES_RELEASE
+    );
+    #[cfg(all(debug_assertions, feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         std::mem::size_of::<Phases>(),
         phases_size::PHASES_BYTES_MUTANTS,

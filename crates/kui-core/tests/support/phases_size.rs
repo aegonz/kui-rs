@@ -33,9 +33,15 @@
 //! bodies' in the tree and the states' and the memos' in their tables: 8 B
 //! each in every build (3656 -> 3680, 3664 -> 3688, 3600 -> 3624).
 
-/// `size_of::<Phases>()` with neither the `mutants` nor the `counters`
-/// feature.
+/// `size_of::<Phases>()` in a debug build with neither the `mutants` nor
+/// the `counters` feature: each id carries its debug tag.
 pub const PHASES_BYTES: usize = 3680;
 
-/// `size_of::<Phases>()` with the `mutants` feature alone.
+/// `size_of::<Phases>()` in a debug build with the `mutants` feature alone.
 pub const PHASES_BYTES_MUTANTS: usize = 3688;
+
+/// `size_of::<Phases>()` in a release build with neither feature: the ids
+/// carry no tag. The crate pins the same number itself (the const check
+/// beside `Phases`), which a re-pin moves with this one. A release build
+/// with the `mutants` feature is not pinned.
+pub const PHASES_BYTES_RELEASE: usize = 3624;
