@@ -327,7 +327,7 @@ mod run {
         /// The whole frame of the screen the window was last on.
         screen: Option<Frame>,
         /// The whole frame of the screen the restore frame was settled on.
-        home: Option<Frame>,
+        settled_on: Option<Frame>,
         /// The placement may have changed since the last turn's end.
         dirty: bool,
         /// Captures write from the first frame on (after a saved full
@@ -613,7 +613,7 @@ mod run {
                 tracker: RestoreTracker::seeded(frame),
                 events: Vec::new(),
                 screen,
-                home: screen,
+                settled_on: screen,
                 dirty: false,
                 capturing: false,
                 last: None,
@@ -832,7 +832,7 @@ mod run {
             };
             let held = part.tracker.frozen();
             if !held && !zoomed {
-                part.r#home = Some(on);
+                part.settled_on = Some(on);
             }
             if !part.capturing || !self.writes {
                 return;
@@ -849,7 +849,7 @@ mod run {
                 WindowState::Normal
             };
             let restore = part.tracker.restore();
-            let restore = match part.r#home {
+            let restore = match part.settled_on {
                 // It opens normal, at its frame.
                 _ if !self.resizable => frame,
                 Some(home) if home != on => Frame {

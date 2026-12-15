@@ -298,8 +298,8 @@ pub struct Placements {
 
 impl Placements {
     /// The display sets kept per window role: enough for a laptop used at
-    /// two or three desks, and for the sets it passes through as a desk's
-    /// displays connect one at a time.
+    /// two or three places with displays, and for the sets it passes
+    /// through as those displays connect one at a time.
     pub const MAX_SETS: usize = 8;
 
     /// Records `placement` for the display set `key` as the newest; past

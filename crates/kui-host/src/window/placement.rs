@@ -263,7 +263,10 @@ mod macos {
         let raw = NonNull::new(unsafe { CGDisplayCreateUUIDFromDisplayID(display) })?;
         // SAFETY: `raw` is a non-null CFUUID this code owns (Create rule).
         let uuid: CFRetained<CFUUID> = unsafe { CFRetained::from_raw(raw) };
-        CFUUID::new_string(None, Some(&uuid)).map(|text| text.to_string())
+        // A UUID's text is ASCII: CFString's own `Display` reads it whole.
+        CFUUID::new_string(None, Some(&uuid))
+            .as_deref()
+            .map(ToString::to_string)
     }
 
     /// The connected screens, in AppKit's order (`NSScreen.screens`: the
