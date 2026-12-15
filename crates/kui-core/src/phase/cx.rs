@@ -38,6 +38,8 @@ use crate::visits::Visits;
 
 use super::commands::CommandBits;
 
+mod icon;
+
 /// The sources written since the last propagation, on the UI thread: a
 /// local's edit pushes its id here ([`Local::edit`]).
 ///

@@ -1369,8 +1369,9 @@ impl Phases {
         self.layout.textless
     }
 
-    /// Text verb calls in Paint that drew nothing because the window has no
-    /// text engine ([`Config::text`]); a debug build stops at the first.
+    /// Text and icon verb calls in Paint that drew nothing because the
+    /// window has no text engine ([`Config::text`]), or no icon set of the
+    /// icon's ([`PaintCx::icon`]); a debug build stops at the first.
     /// Unknown styles are the engine's count
     /// ([`TextEngine::unknown_styles`]).
     pub fn textless_paints(&self) -> u64 {
@@ -1468,11 +1469,12 @@ impl Phases {
 
     /// Append to `out` the glyph keys of the printable ASCII characters
     /// and the ellipsis in each declared style at `scale`, in each x
-    /// subpixel bin, each key once ([`TextEngine::prewarm_glyphs`]): what a
-    /// glyph cache rasters before the first frame. Start-up work: on the thread that makes the window
+    /// subpixel bin, and of each declared icon, each key once
+    /// ([`TextEngine::prewarm_glyphs`]): what a glyph cache rasters before
+    /// the first frame. Start-up work: on the thread that makes the window
     /// before [`Self::release_text`], or on the thread that runs the
-    /// frames off a frame. A window with no text, or no style declared,
-    /// appends nothing.
+    /// frames off a frame. A window with no text, or neither style nor icon
+    /// declared, appends nothing.
     pub fn prewarm_glyphs(&mut self, scale: f32, out: &mut Vec<GlyphKey>) {
         if let Some(text) = &mut self.text {
             text.engine.prewarm_glyphs(scale, out);
