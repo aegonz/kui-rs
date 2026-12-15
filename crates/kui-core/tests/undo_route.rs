@@ -172,6 +172,8 @@ impl Body for Notes {
                 pressed: true,
                 ..
             } => self.typed(cx, c),
+            // Text the field takes on its own (an autosave's merge, say).
+            Event::Deadline { .. } => self.typed(cx, '!'),
             Event::Command {
                 command: command @ (Command::Undo | Command::Redo),
                 ..
@@ -915,6 +917,59 @@ fn a_modal_blocks_the_apps_redo() {
     win.sheet(false);
     assert_eq!(win.menu(), named(None, Some("a")));
     assert_eq!(win.send(&[redo()]), ["+a"]);
+}
+
+/// Typing in a sheet's field spares the app's redo list behind the sheet
+/// (F-922): the sheet's typing is not the app's change. It still moves the
+/// window's epoch and sequence, and typing in the app's own field, with no
+/// sheet, drops the list.
+#[test]
+fn a_sheets_typing_spares_the_apps_redo() {
+    let mut win = SheetWin::new(Motion::NONE);
+    win.push("a");
+    assert_eq!(win.send(&[undo()]), ["-a"]);
+    let before = win.phases.lease().undo_state();
+    win.sheet(true);
+    let sheet = win.front().sheet.expect("open");
+    win.focus(sheet);
+    win.send(&[key('x')]);
+    assert_eq!(win.text(sheet), "x");
+    let typed = win.phases.lease().undo_state();
+    assert!(typed.can_redo, "the app's redo stays");
+    assert_ne!(typed.epoch, before.epoch, "the epoch moves");
+    assert!(typed.newest > before.newest, "the sequence moves");
+    win.sheet(false);
+    assert_eq!(win.menu(), named(None, Some("a")));
+    assert_eq!(win.send(&[redo()]), ["+a"]);
+
+    assert_eq!(win.send(&[undo()]), ["-a"]);
+    let field = win.front().field.expect("the app's field");
+    win.focus(field);
+    win.send(&[key('y')]);
+    assert!(
+        !win.phases.lease().undo_state().can_redo,
+        "the app's own typing drops it"
+    );
+}
+
+/// A field below the sheet that takes text while the sheet is up (from a
+/// deadline here) drops the app's redo list: that is the app's change, not
+/// the sheet's.
+#[test]
+fn a_field_below_the_sheet_drops_the_apps_redo() {
+    let mut win = SheetWin::new(Motion::NONE);
+    win.push("a");
+    assert_eq!(win.send(&[undo()]), ["-a"]);
+    win.sheet(true);
+    let field = win.front().field.expect("the app's field");
+    let due = Instant::now();
+    assert!(win.phases.lease().arm_deadline(field, Some(due)));
+    win.send(&[key('x')]);
+    assert_eq!(win.text(field), "!", "its deadline typed");
+    assert!(
+        !win.phases.lease().undo_state().can_redo,
+        "the app's change drops it"
+    );
 }
 
 /// A modal root over the app, with the focus nowhere.

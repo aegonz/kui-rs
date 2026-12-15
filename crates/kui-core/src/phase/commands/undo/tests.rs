@@ -330,7 +330,9 @@ fn merge_burst() {
     let (mut phases, doc) = window();
     let first = nudge(&mut phases, doc, 1);
     input(&mut phases, |phases| push_at(phases, first, at));
-    input(&mut phases, |phases| phases.marks.commands.field_stamp());
+    input(&mut phases, |phases| {
+        phases.marks.commands.field_stamp(false)
+    });
     let second = nudge(&mut phases, doc, 2);
     input(&mut phases, |phases| push_at(phases, second, at));
     assert_eq!(groups(&phases), (2, 0), "a field's stamp between");
@@ -353,6 +355,35 @@ fn merge_burst() {
     let later = at + MERGE_WINDOW + Duration::from_millis(1);
     input(&mut phases, |phases| push_at(phases, second, later));
     assert_eq!(groups(&phases), (2, 0), "a pause between");
+}
+
+/// A field's stamp under a modal pop-up moves the sequence and the epoch
+/// but spares the hub's redo list, which still runs; the same stamp with
+/// none open empties it.
+#[test]
+fn a_modal_field_stamp_spares_redo() {
+    let (mut phases, doc) = window();
+    let a = change(&mut phases, doc, "a", 0, 1);
+    input(&mut phases, |phases| phases.lease().undo_push(a));
+    assert!(undo(&mut phases));
+    let before = phases.lease().undo_state();
+    assert!(before.can_redo);
+    input(&mut phases, |phases| {
+        phases.marks.commands.field_stamp(true)
+    });
+    let after = phases.lease().undo_state();
+    assert!(after.can_redo, "the redo list stays");
+    assert!(after.newest > before.newest, "the sequence moves");
+    assert_eq!(after.epoch, before.epoch.wrapping_add(1), "the epoch moves");
+    assert!(redo(&mut phases), "it runs");
+    assert!(undo(&mut phases));
+    input(&mut phases, |phases| {
+        phases.marks.commands.field_stamp(false)
+    });
+    assert!(
+        !phases.lease().undo_state().can_redo,
+        "with none open it empties"
+    );
 }
 
 /// Test 12: every push, merged or not, empties the hub's redo list and
@@ -652,7 +683,9 @@ fn redo_order_across_tiers() {
     let (mut phases, doc) = window();
     let categorize = change(&mut phases, doc, "Categorize", 0, 1);
     input(&mut phases, |phases| phases.lease().undo_push(categorize));
-    let typed = input(&mut phases, |phases| phases.marks.commands.field_stamp());
+    let typed = input(&mut phases, |phases| {
+        phases.marks.commands.field_stamp(false)
+    });
     let mut field = TextUndo {
         undo_top: Some(typed),
         redo_top: None,
@@ -1146,7 +1179,9 @@ fn hub_run_takes_a_stamp() {
     let (mut phases, doc) = window();
     let a = change(&mut phases, doc, "a", 0, 1);
     input(&mut phases, |phases| phases.lease().undo_push(a));
-    let field = input(&mut phases, |phases| phases.marks.commands.field_stamp());
+    let field = input(&mut phases, |phases| {
+        phases.marks.commands.field_stamp(false)
+    });
     phases.lease().undo_name("Renamed");
     assert_eq!(
         phases.lease().undo_state().undo_name.as_str(),
@@ -1162,7 +1197,9 @@ fn hub_run_takes_a_stamp() {
         "the field's group is no longer newest"
     );
     assert!(state.can_redo);
-    input(&mut phases, |phases| phases.marks.commands.field_stamp());
+    input(&mut phases, |phases| {
+        phases.marks.commands.field_stamp(false)
+    });
     assert!(
         !phases.lease().undo_state().can_redo,
         "typing is a new change"
@@ -1282,7 +1319,9 @@ fn edit_titles_name_the_tier() {
 fn edit_titles_name_redo_and_named_groups() {
     let (mut phases, doc) = window();
     let titles = |phases: &Phases, text: &TextUndo| app(phases).undo.edit_titles(text, true);
-    let typed = input(&mut phases, |phases| phases.marks.commands.field_stamp());
+    let typed = input(&mut phases, |phases| {
+        phases.marks.commands.field_stamp(false)
+    });
     let edit = change(&mut phases, doc, "cat", 0, 1);
     input(&mut phases, |phases| phases.lease().undo_push(edit));
     // Undo reaches the hub's group first, then the field's.

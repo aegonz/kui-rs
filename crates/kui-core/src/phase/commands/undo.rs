@@ -25,7 +25,8 @@
 //! the window's one sequence, which a text field's new history groups take
 //! too ([`EventCx::undo_stamp`]), so the tier whose newest group is newer
 //! answers Undo ([`undo_tier`](EventCx::undo_tier)). Every new change moves
-//! the window's epoch and drops the hub's redo list.
+//! the window's epoch and drops the hub's redo list, but typing in a modal
+//! pop-up's field (see **Modal**).
 //!
 //! **Limits.** At most [`UndoLimits::groups`] groups and
 //! [`UndoLimits::heap_bytes`] bytes, over the undo and redo lists
@@ -42,7 +43,12 @@
 //! menu read it as empty, so a field in the sheet answers for its own
 //! typing alone (design 1.12 §3.3). Pushes still land, and the hub's state
 //! ([`Lease::undo_state`]) reads them: a sheet's OK may push the change it
-//! makes.
+//! makes. A new history group of a field in the pop-up (not one below it)
+//! moves the window's sequence and epoch but spares the hub's redo list:
+//! the sheet's typing is not the app's change, as an AppKit sheet's own
+//! undo manager leaves its window's alone (F-922). The epoch still moves,
+//! so an app field that keeps a redo list of its own (none in tree does)
+//! loses it to the sheet's typing (F-951).
 //!
 //! **Running.** While the hub runs a group, the hub itself is out of the
 //! box (the edits get the window's lease), and an inline flag refuses
@@ -890,9 +896,15 @@ impl AppUndo {
     }
 
     /// A text field's new history group: the next stamp, a new change.
-    /// The stamp, and whether the hub's redo drop was deferred.
-    fn field_stamp(&mut self) -> (u64, bool) {
+    /// The stamp, and whether the hub's redo drop was deferred. Under a
+    /// modal pop-up (`modal`) the epoch moves and the hub's redo list
+    /// stays: the typing is the pop-up's, not the app's.
+    fn field_stamp(&mut self, modal: bool) -> (u64, bool) {
         self.stamp += 1;
+        if modal {
+            self.epoch = self.epoch.wrapping_add(1);
+            return (self.stamp, false);
+        }
         (self.stamp, self.renew())
     }
 
@@ -1097,10 +1109,11 @@ impl CommandBits {
 
     /// A field's new history group: the next stamp. Should one come while
     /// the hub runs a group, it moves the sequence and the epoch only (the
-    /// hub is out of the box, and its group is sealed).
-    fn field_stamp(&mut self) -> u64 {
+    /// hub is out of the box, and its group is sealed); so does one under
+    /// a modal pop-up (`modal`).
+    fn field_stamp(&mut self, modal: bool) -> u64 {
         let app = self.app.get_or_insert_default();
-        let (stamp, deferred) = app.undo.field_stamp();
+        let (stamp, deferred) = app.undo.field_stamp(modal);
         self.mark_undo(deferred);
         stamp
     }
@@ -1132,7 +1145,8 @@ impl CommandBits {
     ///
     /// A run takes a stamp no group holds, so after it no group of either
     /// tier is the window's newest: a field's next typing opens a group (a
-    /// new change, which drops the hub's redo list), and no push joins a
+    /// new change, which drops the hub's redo list unless the field is in a
+    /// modal pop-up, see the module's **Modal**), and no push joins a
     /// group that was undone. The epoch stays: a field's redo list holds.
     fn take_hub(&mut self, redo: bool) -> Option<Hub> {
         if self.flags & RUNNING != 0 {
@@ -1278,9 +1292,15 @@ impl EventCx<'_> {
     /// The next stamp of the window's one sequence, for a text field's new
     /// history group (typing after a caret move, a paste): a new change,
     /// so it drops the hub's redo list and moves the window's epoch, and
-    /// no push merges into or joins an older group after it.
+    /// no push merges into or joins an older group after it. For a field in
+    /// a modal pop-up open over the app, the hub's redo list stays; a field
+    /// below the pop-up (stamping from a deadline, say) drops it as ever
+    /// (see the module's **Modal**).
     pub fn undo_stamp(&mut self) -> u64 {
-        self.lease().phases.marks.commands.field_stamp()
+        let node = self.node();
+        let phases = &mut *self.lease().phases;
+        let modal = phases.modal_open() && !phases.below_modal(node, None);
+        phases.marks.commands.field_stamp(modal)
     }
 
     /// Report this node's text history after each change, undo or redo,
