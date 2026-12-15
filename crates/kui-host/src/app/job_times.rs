@@ -5,12 +5,17 @@
 //! Without `metrics` this module is not compiled, and no job reads a clock
 //! for it.
 //!
-//! The process executor times each main job it runs (a panel's show, an
-//! open URL, a reveal, an activate, a cancel that closes a panel), and the
-//! panels' table each panel's make and show, the process's first apart:
-//! AppKit loads the panel service for it, rule 3's named exception
-//! (host-seam note §3.1). Each record is a few relaxed atomics, on the main
-//! thread, once per job: off every frame path.
+//! Two kinds of time are kept. The process executor's pass times each main
+//! job it runs (a panel's show, an open URL, a reveal, an activate, a
+//! cancel that closes a panel); a job no one wants any more drops untimed,
+//! and one that panics is not timed either. And a panel's show times its
+//! make and show, the process's first apart: AppKit loads the panel
+//! service for it, rule 3's named exception (host-seam note §3.1). Each
+//! record is a few relaxed atomics, on the main thread, once per job: off
+//! every frame path.
+//!
+//! Host calls (a pasteboard write or read, a beep) are not jobs and are not
+//! kept here; their times are in the debug log only.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,7 +29,7 @@ pub struct MainJobTimes {
     pub first_panel_us: u64,
     /// The latest panel's make and show.
     pub latest_panel_us: u64,
-    /// The main jobs run.
+    /// The main jobs run (a panel's show is one).
     pub jobs: u64,
     /// Their main-thread time, all together.
     pub jobs_total_us: u64,
@@ -90,7 +95,8 @@ impl Table {
 }
 
 /// The main thread's job times so far ([`MainJobTimes`]): relaxed loads,
-/// from any thread.
+/// from any thread. The fields are read one by one, not as one snapshot: a
+/// read while a job is kept can see its count without its time.
 #[must_use]
 pub fn main_job_times() -> MainJobTimes {
     TABLE.read()

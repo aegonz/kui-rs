@@ -610,7 +610,8 @@ impl ProcessExecutor {
 
     /// Run one job, timed at debug level and, with `metrics`, into the
     /// main-job table (`crate::app::job_times`); a job nobody wants any more
-    /// drops unrun ([`wanted`]), untimed. A panel request shows its panel
+    /// drops unrun ([`wanted`]), untimed, and a job that panics is not
+    /// timed either. A panel request shows its panel
     /// ([`Self::show_panel`]); a cancel of a panel showing closes it;
     /// every other job runs with `run`.
     fn run_one(&self, job: HostJob) {
@@ -1861,9 +1862,9 @@ mod seam_tests {
     }
 
     /// With `metrics`, each main job the pass runs is timed into the
-    /// main-job table (F-760). The table is process-wide, so the job holds
-    /// the main thread 20 ms and the test reads the longest: no other
-    /// test's job takes that long.
+    /// main-job table (F-760). The table is process-wide and only grows,
+    /// so the job holds the main thread 23 ms and the test reads the total
+    /// and the longest grow by that much.
     #[cfg(feature = "metrics")]
     #[test]
     fn a_main_job_s_run_is_kept_in_the_job_table() {
@@ -1873,7 +1874,7 @@ mod seam_tests {
         let executor = ProcessExecutor::with_wake(
             Arc::new(Wakes::default()) as Arc<dyn ImeWake>,
             Box::new(|job: HostJob| {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(23));
                 job.answer(Ok(HostReply::Done));
             }),
             Box::new(|job: HostJob| {
@@ -1886,8 +1887,11 @@ mod seam_tests {
         executor.drain();
         let after = main_job_times();
         assert!(after.jobs > before.jobs, "{after:?}");
-        assert!(after.job_max_us >= 20_000, "{after:?}");
-        assert!(after.job_latest_us >= 1, "{after:?}");
+        assert!(
+            after.jobs_total_us >= before.jobs_total_us + 23_000,
+            "{after:?}"
+        );
+        assert!(after.job_max_us >= 23_000, "{after:?}");
     }
 
     /// The window stamps each job with its host id.

@@ -33,8 +33,10 @@
 //! latest panel shown: its make and show) and `first_show_us=<µs>` (the
 //! run's first panel, apart: the named exception, AppKit loading the panel
 //! service), then `job_us=<µs>`, `job_max_us=<µs>` and `jobs=<n>` (every
-//! main host job's run: the latest, the longest, how many), all from
-//! kui-host's main-job table (`main_job_times`, its `metrics`). The paths
+//! main host job's run: the latest, the longest, how many; a panel's show
+//! is a job, so once one has shown the longest is at least its show,
+//! usually the first's), all from kui-host's main-job table
+//! (`main_job_times`, its `metrics`). The paths
 //! picked are not written; their count is.
 //!
 //! **`ends`** (kui-host's `panel_ends`, read on the main thread after the
