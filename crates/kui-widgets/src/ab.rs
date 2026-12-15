@@ -43,7 +43,8 @@ use crate::probe;
 use crate::theme::{ACCENT_TOKENS, CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
 use crate::themes::{FeelId, SchemeId, Themes};
 use crate::{
-    Button, ButtonBody, Component, Lay, OwnCx, Root, ScrollAxes, ScrollState, Spinner, Ui, Widget,
+    BusyBar, Button, ButtonBody, Component, Lay, OwnCx, Root, ScrollAxes, ScrollState, Spinner, Ui,
+    Widget,
 };
 
 /// The keys on a [`ThemeLoad`]'s board.
@@ -970,6 +971,88 @@ impl SpinnerLoad {
 }
 
 impl Default for SpinnerLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// [`Board`] with a busy bar over it.
+#[derive(PartialEq)]
+struct Busy;
+
+impl Component for Busy {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.column().show(|ui| {
+            ui.add(BusyBar::new());
+            ui.add(Board);
+        });
+    }
+}
+
+/// `widgets/busy_bar_tick`: one busy bar as wide as the page of the
+/// 1,000-key board, a frame at each of its wakes: each moves its part a
+/// device pixel or more.
+///
+/// Each frame asserts exactly one Paint and one Props of one node, no
+/// segment written (its records stay the same) and its two rows written.
+pub struct BusyBarLoad {
+    phases: Phases,
+    delta: FrameDelta,
+}
+
+impl BusyBarLoad {
+    /// The board past its first frame, the bar past its delay and its
+    /// fade-in.
+    #[must_use]
+    pub fn new() -> Self {
+        let config = Config {
+            nodes: 2 * KEYS,
+            rows: 3 * KEYS + 64,
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(VIEW.0, VIEW.1, 1.0);
+        let themes = probe::THEME.install(&mut unrooted.lease());
+        let mut load = Self {
+            phases: unrooted.root(themes.root(Busy)),
+            delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
+        };
+        let now = Instant::now();
+        for at in [0, 300, 600] {
+            load.delta.reset();
+            let at = now + Duration::from_millis(at);
+            load.phases.frame_sampled(at == now, at, &mut load.delta);
+        }
+        load.delta.reset();
+        load
+    }
+
+    /// The frame of the bar's next wake.
+    ///
+    /// # Panics
+    ///
+    /// When the bar asks for no frame, or the frame does other than paint
+    /// it and write its rows.
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        let wake = self.phases.next_paint_wake().expect("the bar's next step");
+        let before = self.phases.visits();
+        self.phases.frame_sampled(false, wake, &mut self.delta);
+        let visits = self.phases.visits().since(before);
+        assert_eq!(
+            (visits.lane(PAINT), visits.lane(PROPS)),
+            (1, 1),
+            "the bar paints"
+        );
+        assert_eq!(visits.nodes_visited(), 2, "no other lane or node runs");
+        assert_eq!(self.delta.segments().len(), 0, "its records stay");
+        assert_eq!(self.delta.rows().len(), 2, "its rows are written");
+        self.delta.reset();
+        fold(visits)
+    }
+}
+
+impl Default for BusyBarLoad {
     fn default() -> Self {
         Self::new()
     }

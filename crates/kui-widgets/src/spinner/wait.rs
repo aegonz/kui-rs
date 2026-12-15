@@ -42,8 +42,23 @@ pub(super) struct Shown {
 pub(super) struct Cycle {
     /// One whole cycle.
     pub(super) period: Duration,
-    /// It moves in steps this long, or at every refresh.
-    pub(super) step: Option<Duration>,
+    /// When it next changes.
+    pub(super) pace: Pace,
+}
+
+/// When a moving figure next changes, once it has faded in.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Pace {
+    /// At every refresh.
+    Refresh,
+    /// In steps this long.
+    Steps(Duration),
+    /// When this loop over the cycle, in whole device pixels, changes: a
+    /// travel the screen shows a pixel at a time.
+    Pixels(LoopSpec),
+    /// Never: it has nowhere to go, so it fades down and back as where
+    /// motion is reduced.
+    Still,
 }
 
 /// The wait a figure stands for, kept in its node's body.
@@ -58,34 +73,47 @@ pub(super) struct Wait {
 
 impl Wait {
     /// What to draw in this Paint, and the ask for the next one: `None`
-    /// while the wait is off, which asks for no Paint, and for its first
-    /// `after`, which asks for one, at its end.
+    /// while the wait is off, or the figure has no `room` to draw in, which
+    /// ask for no Paint (a resize paints it again), and for its first
+    /// `after`, which asks for one, at its end. A recheck changes nothing.
     pub(super) fn show(
         &mut self,
         cx: &mut PaintCx<'_>,
         look: Look,
         active: bool,
+        room: bool,
         after: Duration,
         cycle: Cycle,
     ) -> Option<Shown> {
+        let recheck = cx.is_recheck();
         if !active {
-            self.since = None;
+            if !recheck {
+                self.since = None;
+            }
+            return None;
+        }
+        if !room {
             return None;
         }
         let now = cx.sample_time();
-        let since = *self.since.get_or_insert(now);
+        let since = self.since.unwrap_or(now);
+        if !recheck {
+            self.since = Some(since);
+        }
         let waited = now - since;
         if waited < after {
             cx.repaint_at(since + after);
             return None;
         }
-        if cx.motion_mode() != MotionMode::Full || look.muted().contains(Mute::MOTION) {
+        let reduced = cx.motion_mode() != MotionMode::Full || look.muted().contains(Mute::MOTION);
+        if reduced || matches!(cycle.pace, Pace::Still) {
             let at = phase(now, BREATH.period);
             if let Some(next) = BREATH.next_change_after(at, 1.0) {
                 cx.repaint_at(now + next);
             }
+            // Its steps are counted from 0, so the top one is a hair over 1.
             return Some(Shown {
-                strength: BREATH.sample_quantized(at, 1.0),
+                strength: BREATH.sample_quantized(at, 1.0).min(1.0),
                 at: None,
             });
         }
@@ -96,8 +124,8 @@ impl Wait {
             ((waited - after).as_secs_f32() / FADE_IN.as_secs_f32()).min(1.0)
         };
         let mut at = phase(now, cycle.period);
-        match cycle.step {
-            Some(step) => {
+        match cycle.pace {
+            Pace::Steps(step) => {
                 let into = Duration::from_nanos(nanos(at) % nanos(step));
                 at -= into;
                 if strength < 1.0 {
@@ -106,7 +134,12 @@ impl Wait {
                     cx.repaint_at(now + (step - into));
                 }
             }
-            None => cx.repaint_next_frame(),
+            Pace::Pixels(travel) if strength >= 1.0 => {
+                if let Some(next) = travel.next_change_after(at, 1.0) {
+                    cx.repaint_at(now + next);
+                }
+            }
+            Pace::Refresh | Pace::Pixels(_) | Pace::Still => cx.repaint_next_frame(),
         }
         Some(Shown {
             strength,
@@ -115,9 +148,9 @@ impl Wait {
     }
 }
 
-/// Where a cycle of `period` is at `now`, counted from the process's first
-/// wait: every figure of a window, and one mounted later, is at the same
-/// place. A `now` before that first wait (a test's clock) counts back.
+/// Where a cycle of `period` is at `now`, counted from the first figure the
+/// process showed: every figure of a window, and one mounted later, is at
+/// the same place. A `now` before that (a test's clock) counts back.
 fn phase(now: FrameInstant, period: Duration) -> Duration {
     static FIRST: OnceLock<FrameInstant> = OnceLock::new();
     let first = *FIRST.get_or_init(|| now);

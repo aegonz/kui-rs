@@ -213,8 +213,10 @@ fn lanes(step: &Step) -> [u64; 5] {
     [BUILD, MEASURE, PLACE, PAINT, PROPS].map(|lane| step.visits.lane(lane))
 }
 
-/// Each refresh costs a turning spinner one Paint and nothing else, and
-/// the bar one Paint and one Props; neither allocates.
+/// Each refresh costs a turning spinner one Paint and nothing else. The
+/// bar costs one Paint and one Props at a refresh where its moving part
+/// reaches another device pixel, most of them, and nothing at the others.
+/// Neither allocates.
 #[test]
 fn a_refresh_costs_one_paint_and_no_allocation() {
     for (show, cost) in [
@@ -224,12 +226,14 @@ fn a_refresh_costs_one_paint_and_no_allocation() {
         let (mut harness, ids) = window(Env::PANEL, show);
         set_busy(&mut harness, &ids, true);
         let _ = harness.steps(8);
+        let mut built = 0;
         for refresh in 0..600 {
             let step = harness.step();
-            assert_eq!(
-                (step.frames, step.builds, lanes(&step)),
-                (1, 1, cost),
-                "{show:?}, refresh {refresh}"
+            let made = (step.frames, step.builds, lanes(&step));
+            built += step.builds;
+            assert!(
+                made == (1, 1, cost) || show == Show::Bar && made == (0, 0, [0; 5]),
+                "{show:?}, refresh {refresh}: {made:?}"
             );
             assert_eq!(
                 step.allocs.allocs(),
@@ -237,6 +241,8 @@ fn a_refresh_costs_one_paint_and_no_allocation() {
                 "{show:?}, refresh {refresh}: {step:?}"
             );
         }
+        let least = if show == Show::Bar { 480 } else { 600 };
+        assert!((least..=600).contains(&built), "{show:?}: {built} frames");
     }
     // Eight a second when it goes in steps.
     let (mut harness, ids) = window(Env::PANEL, Show::Stepped);

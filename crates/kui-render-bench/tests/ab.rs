@@ -179,7 +179,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          widgets/feel_switch_parts\n\
          widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
          widgets/declared_part_paint_1k_lent\nwidgets/room_paint_switch\n\
-         widgets/spinner_tick\n\
+         widgets/spinner_tick\nwidgets/busy_bar_tick\n\
          list/scroll_in_window_1k\nlist/scroll_in_window_100k\nlist/scroll_in_window_10m\n\
          list/step_1k\nlist/step_100k\nlist/step_10m\n\
          list/jump_1k\nlist/jump_100k\nlist/jump_10m\nlist/fling_100k\n\
@@ -474,6 +474,7 @@ fn the_widgets_workloads_allocate_nothing_once_warm() {
             "widgets/declared_part_paint_1k_lent",
             "widgets/room_paint_switch",
             "widgets/spinner_tick",
+            "widgets/busy_bar_tick",
         ]
     );
     for run in &runs {

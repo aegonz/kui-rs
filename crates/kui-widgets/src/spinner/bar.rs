@@ -3,6 +3,7 @@
 use std::marker::PhantomData;
 use std::time::Duration;
 
+use kui_core::anim::{LoopSpec, LoopWave, PerceptualQuantum};
 use kui_core::layout::Size;
 use kui_core::node::{MountSpec, NodeFlags, RecordReserve, SegmentSpec};
 use kui_core::phase::{Body, MeasureCx, PaintCx, PropsCx, Rd, lane};
@@ -14,7 +15,7 @@ use crate::look::WidgetProps;
 use crate::segmented::BoolSource;
 use crate::widget::Widget;
 
-use super::wait::{Cycle, SHOW_AFTER, Wait};
+use super::wait::{Cycle, Pace, SHOW_AFTER, Wait};
 
 /// The bar's height, in points: a progress bar's.
 const HEIGHT: f32 = 4.0;
@@ -37,12 +38,16 @@ const RESERVE: RecordReserve = RecordReserve::NONE
 /// A bar as wide as its place with a part of it going back and forth: work
 /// of unknown length, where a progress bar will stand once it is known.
 ///
-/// The delay, the fade-in, what it costs, what stops it and what it draws
-/// over are [`Spinner`](crate::Spinner)'s. Where motion is reduced nothing
-/// travels: the whole bar is filled and fades slowly down and back.
+/// The delay, the fade-in, what stops it and what it draws over are
+/// [`Spinner`](crate::Spinner)'s. It costs a frame each time its moving
+/// part reaches another device pixel, which is most refreshes. Where
+/// motion is reduced, or the bar is too short for its part to travel,
+/// nothing travels: the whole bar is filled and fades slowly down and
+/// back.
 ///
 /// It draws the theme's [`Part::TRACK`] and [`Part::FILL`]. Under an
-/// unbounded width it is as narrow as it may be: give it a width.
+/// unbounded width (in a row) it is as narrow as it may be, which is
+/// nothing: it draws nothing and costs nothing. Give it a width.
 ///
 /// ```
 /// use kui_core::cells::Local;
@@ -152,32 +157,44 @@ impl<A: BoolSource> Body for BusyBarBody<A> {
         let props = rd.widget::<BusyBar<A>>();
         let look = props.look;
         look.assert_themed();
+        let (Size { width, height }, scale) = (cx.size(), cx.scale());
+        let rows = (cx.row(BAR), cx.row(MOVING));
+        let room = width * scale >= 1.0 && height * scale >= 1.0;
+        // Whole device pixels: its two ends snap alike, so its length stays
+        // the same as it moves. Rounded, not raised: a share of a whole
+        // width is a hair over a whole pixel in `f32` (0.3 of 200 is
+        // 60.000004).
+        let long = ((width * SHARE * scale).round() / scale)
+            .max(height)
+            .min(width);
+        // There and back in whole device pixels, slow at the ends as a
+        // thing that turns round is; the screen would show no more.
+        let travel = LoopSpec::new(
+            LoopWave::Cosine {
+                from: 0.0,
+                to: ((width - long) * scale).round(),
+            },
+            SWEEP,
+            PerceptualQuantum::Custom(1.0),
+        );
         let cycle = Cycle {
             period: SWEEP,
-            step: None,
+            pace: if (width - long) * scale >= 0.5 {
+                Pace::Pixels(travel)
+            } else {
+                Pace::Still
+            },
         };
         let active = props.active.read_bool(rd);
-        let Some(shown) = self.wait.show(cx, look, active, props.after, cycle) else {
+        let room = room && rows.0.is_some() && rows.1.is_some();
+        let Some(shown) = self.wait.show(cx, look, active, room, props.after, cycle) else {
             return;
         };
-        let (Some(bar), Some(moving)) = (cx.row(BAR), cx.row(MOVING)) else {
+        let (Some(bar), Some(moving)) = rows else {
             return;
         };
-        let Size { width, height } = cx.size();
         let (long, shift) = match shown.at {
-            Some(at) => {
-                // Whole device pixels: its two ends snap alike, so its
-                // length stays the same as it moves. Rounded, not raised: a
-                // share of a whole width is a hair over a whole pixel in
-                // `f32` (0.3 of 200 is 60.000004).
-                let scale = cx.scale();
-                let long = (width * SHARE * scale).round() / scale;
-                let long = long.max(height).min(width);
-                // Slow at the ends, as a thing that turns round is.
-                let gone = at.as_secs_f32() / SWEEP.as_secs_f32();
-                let along = 0.5 - 0.5 * (gone * std::f32::consts::TAU).cos();
-                (long, along * (width - long))
-            }
+            Some(at) => (long, travel.sample_quantized(at, 1.0) / scale),
             None => (width, 0.0),
         };
         if !cx.is_recheck() {

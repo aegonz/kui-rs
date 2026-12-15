@@ -27,7 +27,7 @@ use crate::theme::Token;
 use crate::widget::Widget;
 use crate::{kinds, non_negative};
 
-use wait::{Cycle, SHOW_AFTER, Shown, Wait};
+use wait::{Cycle, Pace, SHOW_AFTER, Shown, Wait};
 
 /// The spokes, from the top, clockwise.
 const SPOKES: [[f32; 2]; 8] = {
@@ -59,14 +59,19 @@ const RESERVE: RecordReserve = RecordReserve::NONE.records(KindId::Line, SPOKES.
 /// answer shows in the frame it arrives. [`Self::after`] changes the delay;
 /// zero, for a wait the user has just asked for, shows it at once.
 ///
-/// **It costs a frame at every refresh** while it shows, so give a wait an
-/// end (a request a time-out), and use [`Self::stepped`] where it may last
-/// for minutes. Switched off ([`Self::active`]), out of view or in a
-/// covered window it costs nothing.
+/// **It costs a frame at every refresh** while it shows, so give the wait
+/// an end (a time-out on the request), and use [`Self::stepped`] where it
+/// may last for minutes. Switched off ([`Self::active`]), out of view, in a
+/// covered window or with no room to draw in (under 8 device pixels across)
+/// it costs nothing. Under an opaque pop-up or sheet of its own window it
+/// still costs its frames.
 ///
 /// Where motion is reduced (the system's Reduce Motion, the window's
 /// [`MotionMode`], [`Mute::MOTION`]) it does not turn: the whole figure
-/// fades slowly down and back, so it never looks stuck.
+/// fades slowly down and back, so it never looks stuck. A change of the
+/// mode shows at its next step: up to about a third of a second while it
+/// fades. A feel that is still does not stop it: it says that work goes
+/// on, which is information and not an effect.
 ///
 /// **It draws over what comes after it** on the page (pop-ups excepted), as
 /// everything in the overlay band does. Put it in the place of the content
@@ -130,7 +135,8 @@ impl Spinner {
 }
 
 impl<A: BoolSource> Spinner<A> {
-    /// `size` points across, rounded to an even number of device pixels.
+    /// `size` points across, rounded to an even number of device pixels;
+    /// under 8 of them it draws nothing.
     #[must_use]
     pub const fn size(mut self, size: f32) -> Self {
         self.size = size;
@@ -145,8 +151,10 @@ impl<A: BoolSource> Spinner<A> {
     }
 
     /// On while `active` says so: a `bool`, or a lens on a `bool` cell,
-    /// which turns it on and off without a Build. Each turn on starts a new
-    /// wait, with its delay. Off, it keeps its place and draws nothing.
+    /// which turns it on and off without a Build. Each turn on that a frame
+    /// sees starts a new wait, with its delay: off and on again before the
+    /// next frame is the same wait. Off, it keeps its place and draws
+    /// nothing.
     #[must_use]
     pub fn active<B: BoolSource>(self, active: B) -> Spinner<B> {
         Spinner {
@@ -219,13 +227,31 @@ impl<A: BoolSource> Body for SpinnerBody<A> {
         look.assert_themed();
         let cycle = Cycle {
             period: TURN,
-            step: props.stepped.then(|| TURN / SPOKES.len() as u32),
+            pace: if props.stepped {
+                Pace::Steps(TURN / SPOKES.len() as u32)
+            } else {
+                Pace::Refresh
+            },
         };
         let active = props.active.read_bool(rd);
-        if let Some(shown) = self.wait.show(cx, look, active, props.after, cycle) {
-            spokes(cx, look.paint(props.ink), shown);
+        let side = side(cx);
+        let room = side >= LEAST_SIDE;
+        if let Some(shown) = self.wait.show(cx, look, active, room, props.after, cycle) {
+            spokes(cx, look.paint(props.ink), shown, side);
         }
     }
+}
+
+/// The least side the figure is drawn at, in device pixels: below it the
+/// spokes' two radii meet, and eight dots in a ring read as a blob.
+const LEAST_SIDE: f32 = 8.0;
+
+/// The figure's side, in whole device pixels: the node's shorter one. A
+/// hair is added before the floor, as a whole number of pixels may come
+/// back from `f32` a hair under (62 at 1.75x is 61.99999).
+fn side(cx: &PaintCx<'_>) -> f32 {
+    let (room, scale) = (cx.size(), cx.scale());
+    (room.width.min(room.height) * scale + 1e-3).floor()
 }
 
 /// Draw the figure in the middle of the node.
@@ -233,12 +259,8 @@ impl<A: BoolSource> Body for SpinnerBody<A> {
 /// Its width and both its radii are whole device pixels, the width an even
 /// number of them, so about a centre on a pixel's edge the level and the
 /// upright spokes are crisp, and as heavy as the others.
-fn spokes(cx: &mut PaintCx<'_>, ink: Paint, shown: Shown) {
+fn spokes(cx: &mut PaintCx<'_>, ink: Paint, shown: Shown, side: f32) {
     let (room, scale) = (cx.size(), cx.scale());
-    let side = (room.width.min(room.height) * scale).floor();
-    if side < 4.0 {
-        return;
-    }
     let width = 2.0 * (side * 0.055).round().max(1.0);
     let outer = ((side - width) * 0.5).floor();
     let inner = (side * 0.28).round().min(outer);
