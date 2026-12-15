@@ -27,16 +27,21 @@
 //! - **Motion mode**: `Full`, `Calm` and `Off` ([`Themes::set_motion`]).
 //! - **Pop-ups**: a key that opens a popover (its enter and exit motions)
 //!   holding a caption, a toggle and a Done key.
+//! - **Lone ticks** (`--lone`, [`opened`]): a lane under the ambients whose
+//!   dot steps once for each tick its inbox takes ([`LoneTick`]), so each
+//!   tick is one small frame.
 //!
 //! `kui-proofs` may not depend on the `kui` facade, so this is written
 //! against kui-app, kui-core and kui-widgets directly.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use kui_app::{SetupCx, WindowOptions};
 use kui_core::anim::{Activity, Curve, MotionMode, SpringConfig};
 use kui_core::cells::Local;
+use kui_core::inbox::Inbox;
 use kui_core::input::{Event, Handled};
 use kui_core::layout::{EdgeInsets, Size, SizedBox};
 use kui_core::node::{
@@ -45,7 +50,7 @@ use kui_core::node::{
 use kui_core::paint::CornerRadii;
 use kui_core::phase::{
     Action, ActionCx, Body, BuildCx, Config, EventCx, Lease, Marks, MeasureCx, PaintCx, PropsCx,
-    Rd, StateId, lane,
+    Rd, StateId, Untracked, lane,
 };
 use kui_records::{KindId, RowIndex, RowKind, RowLocal};
 use kui_text::{FontLibrary, StyleId, TextStyle};
@@ -111,7 +116,15 @@ pub enum LaneKind {
     Spring(SpringConfig),
     /// A spring after the pointer's x, in points.
     Follow(SpringConfig),
+    /// The lone ticks' lane: a step for each tick ([`LoneState::seq`]),
+    /// [`TICK_STEPS`] across, with no motion between.
+    Tick(StateId<LoneState>),
 }
+
+/// The tick lane's places. Prime, so a refresh's ticks in a burst (2 to 9
+/// of them from 240 Hz down to 60 Hz, a tick every 2 ms) never bring the
+/// dot back to where it was.
+pub const TICK_STEPS: u64 = 61;
 
 impl LaneKind {
     /// The share of the travel kept free past each end, for overshoot: the
@@ -119,7 +132,7 @@ impl LaneKind {
     /// by about 41 % (more when it turns mid-flight).
     const fn margin(self) -> f32 {
         match self {
-            Self::Curve(_) => 0.12,
+            Self::Curve(_) | Self::Tick(_) => 0.12,
             Self::Spring(_) => 0.5,
             Self::Follow(_) => 0.0,
         }
@@ -128,7 +141,7 @@ impl LaneKind {
     /// The far end's value (the near end is 0).
     pub const fn end(self) -> f32 {
         match self {
-            Self::Curve(_) => 1.0,
+            Self::Curve(_) | Self::Tick(_) => 1.0,
             Self::Spring(_) => SPAN,
             Self::Follow(_) => 0.0,
         }
@@ -139,7 +152,7 @@ impl LaneKind {
         let room = (width - DOT).max(0.0);
         match self {
             Self::Follow(_) => value.clamp(0.0, room),
-            Self::Curve(_) | Self::Spring(_) => {
+            Self::Curve(_) | Self::Spring(_) | Self::Tick(_) => {
                 let (start, travel) = self.travel(width);
                 (start + value / self.end() * travel).clamp(0.0, room)
             }
@@ -190,7 +203,7 @@ impl Widget for Lane {
     fn spec(&self) -> MountSpec {
         let flags = match self.kind {
             LaneKind::Follow(_) => NodeFlags::POINTER,
-            LaneKind::Curve(_) | LaneKind::Spring(_) => NodeFlags::NONE,
+            LaneKind::Curve(_) | LaneKind::Spring(_) | LaneKind::Tick(_) => NodeFlags::NONE,
         };
         MountSpec {
             flags,
@@ -272,7 +285,7 @@ impl Body for LaneBody {
         let c = cx.constraints();
         let height = match rd.widget::<Lane>().widget.kind {
             LaneKind::Follow(_) => FOLLOW_H,
-            LaneKind::Curve(_) | LaneKind::Spring(_) => LANE_H,
+            LaneKind::Curve(_) | LaneKind::Spring(_) | LaneKind::Tick(_) => LANE_H,
         };
         let width = if c.max.width.is_finite() {
             c.max.width
@@ -300,7 +313,7 @@ impl Body for LaneBody {
                     look.paint(Token::Bay),
                 );
             }
-            kind @ (LaneKind::Curve(_) | LaneKind::Spring(_)) => {
+            kind @ (LaneKind::Curve(_) | LaneKind::Spring(_) | LaneKind::Tick(_)) => {
                 let (start, travel) = kind.travel(size.width);
                 let (near, far) = (start + 0.5 * DOT, start + travel + 0.5 * DOT);
                 cx.fill_rrect(
@@ -337,6 +350,10 @@ impl Body for LaneBody {
         if let Some(ends) = self.ends {
             let at_end = *rd.local(rd.state(ends.state).at_end(ends.group));
             self.target = if at_end { kind.end() } else { 0.0 };
+        }
+        if let LaneKind::Tick(lone) = kind {
+            let step = *rd.local(&rd.state(lone).seq) % TICK_STEPS;
+            self.target = step as f32 / (TICK_STEPS - 1) as f32;
         }
         self.value = cx.anim_value(CH_DOT).unwrap_or(self.target);
         self.velocity = cx.anim_velocity(CH_DOT).unwrap_or(0.0);
@@ -414,7 +431,7 @@ impl<const N: usize> Click for SendLanes<N> {
                 LaneKind::Spring(config) => {
                     lease.retarget_spring(node, CH_DOT, activity, from, to, config)
                 }
-                LaneKind::Follow(_) => false,
+                LaneKind::Follow(_) | LaneKind::Tick(_) => false,
             };
         }
     }
@@ -631,6 +648,52 @@ impl GalleryState {
     }
 }
 
+kui_core::state! {
+    /// The lone ticks (`--lone`): what the tick lane shows, and the newest
+    /// tick for the frame hooks.
+    pub struct LoneState {
+        /// The newest tick's number: the tick lane's dot steps with it.
+        pub seq: Local<u64>,
+        /// The newest tick's word, for the frame hooks: the frame that
+        /// applied it takes it.
+        pub applied: Untracked<Arc<AtomicU64>>,
+    }
+}
+
+/// A lone tick, as the tick thread sends it: its number, and its word for
+/// the frame hooks (opaque here).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoneTick {
+    /// Its number: the tick lane's dot steps with it.
+    pub seq: u64,
+    /// Its word, which [`LoneState::applied`] keeps.
+    pub word: u64,
+}
+
+/// The lone inbox's handler, on the UI thread in the frame's build: the
+/// tick lane steps, and the frame keeps the tick's word. Ticks the inbox
+/// merged count as the newest.
+pub fn on_tick(state: &mut LoneState, marks: &mut Marks, tick: &mut LoneTick) {
+    state.seq.set(marks, tick.seq);
+    state.applied.get_mut().store(tick.word, Ordering::Relaxed);
+}
+
+/// The lone inbox's merge ([`kui_core::inbox::Tail`]): a tick pushed while
+/// another waits replaces it, so a frame applies the newest.
+pub fn keep_newest(tail: &mut LoneTick, new: &mut LoneTick) -> bool {
+    *tail = *new;
+    true
+}
+
+/// The lone ticks' wiring (`--lone`): the inbox the tick thread sends to,
+/// and where the frame hooks read the applied tick.
+pub struct Lone {
+    /// The window's inbox for the ticks.
+    pub inbox: Inbox<LoneTick>,
+    /// The newest applied tick's word ([`LoneState::applied`]).
+    pub applied: Arc<AtomicU64>,
+}
+
 /// The watcher's selector.
 fn fired(state: &GalleryState) -> &Local<u32> {
     &state.fired
@@ -793,22 +856,45 @@ pub fn options(fonts: Arc<FontLibrary>) -> WindowOptions {
 
 /// The window's root: the catalog installed, the OS scheme followed, then
 /// [`opened`].
-pub fn root(cx: &mut SetupCx<'_>, ambients: bool) -> Root<Gallery> {
+pub fn root(cx: &mut SetupCx<'_>, ambients: bool, lone: Option<Lone>) -> Root<Gallery> {
     let catalog = Catalog::install(cx.lease());
     follow_system(cx, catalog.themes, catalog.dark, catalog.light);
-    opened(cx.lease(), catalog, ambients)
+    opened(cx.lease(), catalog, ambients, lone)
 }
 
 /// `catalog`'s root, once its scheme is set: the cross-fade set, so the
 /// window opens on its scheme without a fade, and with `ambients`, `Run
 /// ambients` on as it opens (`--ambients`), so a window check needs no
-/// click in the window (F-671).
-pub fn opened(lease: &mut Lease<'_>, catalog: Catalog, ambients: bool) -> Root<Gallery> {
+/// click in the window (F-671). The lone ticks' state is made either way,
+/// as the root's other handles are; with `lone` (`--lone`) the window owns
+/// the ticks' inbox and shows the tick lane.
+pub fn opened(
+    lease: &mut Lease<'_>,
+    catalog: Catalog,
+    ambients: bool,
+    lone: Option<Lone>,
+) -> Root<Gallery> {
     catalog.themes.set_crossfade(lease, Themes::SCHEME_FADE);
     if ambients {
         catalog.run_ambients(lease, true);
     }
-    catalog.themes.root(Gallery { catalog })
+    let (inbox, applied) = match lone {
+        Some(Lone { inbox, applied }) => (Some(inbox), applied),
+        None => (None, Arc::default()),
+    };
+    let ticks = inbox.is_some();
+    let lone = lease.insert_state(|cx| LoneState {
+        seq: cx.local(0),
+        applied: Untracked::new(applied),
+    });
+    if let Some(inbox) = inbox {
+        lease.own_inbox(inbox, lone, on_tick);
+    }
+    catalog.themes.root(Gallery {
+        catalog,
+        lone,
+        ticks,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -845,6 +931,11 @@ fn keys(ui: &mut Ui<'_>, key: u64, body: impl FnOnce(&mut Ui<'_>)) {
 pub struct Gallery {
     /// What its keys switch.
     pub catalog: Catalog,
+    /// The lone ticks' state: made for every window, ticked only with
+    /// `--lone`.
+    pub lone: StateId<LoneState>,
+    /// Whether the tick lane shows (`--lone`).
+    pub ticks: bool,
 }
 
 impl Component for Gallery {
@@ -867,7 +958,14 @@ impl Component for Gallery {
                     ui.column().key(2).flex(1).gap(8.0).stretch().show(|ui| {
                         ui.add(ControlsPanel { state: c.state }.key(5));
                         ui.add(EffectsPanel { state: c.state }.key(6));
-                        ui.add(AmbientsPanel { state: c.state }.key(7));
+                        ui.add(
+                            AmbientsPanel {
+                                state: c.state,
+                                lone: self.lone,
+                                ticks: self.ticks,
+                            }
+                            .key(7),
+                        );
                         ui.add(PopupsPanel { state: c.state }.key(9));
                         ui.add(
                             MotionPanel {
@@ -1109,6 +1207,8 @@ const KEY_ROW_H: f32 = 34.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AmbientsPanel {
     state: StateId<GalleryState>,
+    lone: StateId<LoneState>,
+    ticks: bool,
 }
 
 impl Component for AmbientsPanel {
@@ -1143,6 +1243,13 @@ impl Component for AmbientsPanel {
                         });
                     }
                 });
+                if self.ticks {
+                    let tick = Lane {
+                        kind: LaneKind::Tick(self.lone),
+                        ends: None,
+                    };
+                    lane_row(ui, 2, "Lone ticks", tick);
+                }
             },
         );
     }

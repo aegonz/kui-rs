@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! cargo run -p kui-proofs --release --bin motion_gallery [-- --ambients] [--tour]
+//! cargo run -p kui-proofs --release --bin motion_gallery -- --lone | --lone-leg
 //! ```
 //!
 //! It is also the window harness for F-446 (an ambient step that lands a
@@ -14,6 +15,12 @@
 //! With `--tour` the gallery also moves its own window across every
 //! display, into full screen and out, and closes it (F-690, `tour.rs`), so
 //! the check runs with nobody at the screen.
+//!
+//! With `--lone` (F-759 row 18) the gallery opens still and ticks a lane at
+//! set instants on its own short tour, each display 20 s at 1 Hz, then
+//! closes: each tick is one lone frame (`lone.rs`). `--lone-leg` adds
+//! F-807's leg, about 15 minutes in five parts on the fastest display whose
+//! rate is fixed. Neither goes with `--tour` or `--ambients`.
 //!
 //! ## The readout
 //!
@@ -145,14 +152,26 @@
 //! land on the row of the next frame the pacer read, one to three frames
 //! after the frame they belong to), the acquire's wait, the call lead (its
 //! target less its present call's return, µs), its produce time (µs), the
-//! scheduler's kind and `no_visit`. An empty field is not known.
+//! scheduler's kind and `no_visit`. Then, for the lone frames and the
+//! pacer's lowest floor (F-807): the lone tick the frame applied (`tick`,
+//! its `leg` and when it was due, `tick_ms`, on the readout's clock; empty
+//! with none), what the pacer read the frame with (`after_idle`, the
+//! `lead` it was planned for, the path's `lowest` and its `recheck`, and
+//! while that lowest is unconfirmed the one it stands in for and that one's
+//! recheck: kui-frame's `ReadingContext`), and the pacer's rule-4 counts
+//! the reading moved (`restore`, `confirm`, `shallow_held`,
+//! `shallow_dropped`, `check_dropped`), each on the row of the frame read,
+//! as the events above. An empty field is not known.
 //!
 //! When frames stop, an `after the last frame` line if that second still
 //! folded a held-back frame or counted an allocation (a `presented` hook
 //! can land after the last build was counted, so one can follow the `idle`
 //! line too), then one `idle` line. When the window closes, one `summary`
 //! line over the whole run, which also counts the gaps over one refresh
-//! (`over 1 refresh: N`) and labels its allocations `since start`.
+//! (`over 1 refresh: N`), labels its allocations `since start` and ends
+//! with the pacer's rule-4 totals (`rule 4 restores N confirms N shallow
+//! held N dropped N checks dropped N`): the trace's columns sum to them but
+//! for counts a reading with no lateness moved.
 //! Quitting from the menu (Cmd+Q) prints it too: `kui_app::run` returns
 //! on every way out.
 //!
@@ -162,6 +181,8 @@
 
 #[path = "../gallery.rs"]
 mod gallery;
+#[path = "../lone.rs"]
+mod lone;
 #[allow(dead_code)]
 #[path = "../showcase.rs"]
 mod showcase;
@@ -176,9 +197,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kui_app::{FrameProbe, SetupCx, WindowCounts, WindowTimings, run};
+use kui_core::inbox::{Inbox, Tail};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PaceSample, PresentedSource};
-use kui_frame::{FrameKind, PaceCounts, refreshes_after_target};
+use kui_frame::{
+    FrameKind, LeadCause, PaceCounts, ReadingContext, RecheckState, refreshes_after_target,
+};
 use kui_host::metrics::FrameTimingsRing;
 use kui_render::regions::AllocRegion;
 use tour::Watch;
@@ -215,7 +239,8 @@ const TRACE_ENV: &str = "KUI_GALLERY_TRACE";
 /// The trace's header: one row a folded frame ([`Trace::row`]).
 const TRACE_HEADER: &str = "frame,presented_ms,target_ms,depth,floor,late,pace_late,\
 offset_us,glass_err,slew,moved,skip,probe,rise,check,wake_since,held_since,overrun_since,\
-drop_since,wait_us,lead_us,produce_us,kind,no_visit";
+drop_since,wait_us,lead_us,produce_us,kind,no_visit,tick,leg,tick_ms,after_idle,lead,lowest,\
+recheck,unconfirmed,unconfirmed_recheck,restore,confirm,shallow_held,shallow_dropped,check_dropped";
 
 /// What the hooks kept of one frame's build.
 #[derive(Default)]
@@ -229,6 +254,13 @@ struct Slot {
     /// What the pacer's reading of it decided ([`Events::pack`]): the
     /// `paced` hook's; 0 before it.
     events: AtomicU64,
+    /// Its rule-4 counts ([`Lowest::pack`]): the `paced` hook's.
+    lowest: AtomicU64,
+    /// What the pacer read it with ([`Context::pack`]): the `paced`
+    /// hook's; 0 before it.
+    context: AtomicU64,
+    /// The lone tick its build applied ([`lone::Tick::pack`]); 0 for none.
+    tick: AtomicU64,
 }
 
 /// What the pacer's counts gained at one reading of a frame (F-707), each
@@ -320,6 +352,187 @@ impl Events {
     }
 }
 
+/// The pacer's rule-4 counts gained at one reading of a frame (F-805,
+/// F-806; F-807), each held to 255: lowests a reading lowered that came
+/// back, or that steady readings confirmed; readings below the lowest held,
+/// and those of them dropped; rise checks dropped after idle or left twice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Lowest {
+    restore: u8,
+    confirm: u8,
+    shallow_held: u8,
+    shallow_dropped: u8,
+    check_dropped: u8,
+}
+
+impl Lowest {
+    /// No counts (the tests' starting point).
+    #[cfg(test)]
+    const NONE: Self = Self {
+        restore: 0,
+        confirm: 0,
+        shallow_held: 0,
+        shallow_dropped: 0,
+        check_dropped: 0,
+    };
+
+    /// The pacer's rule-4 counts so far, in the columns' order.
+    const fn totals(counts: &PaceCounts) -> [u64; 5] {
+        [
+            counts.lowest_restores,
+            counts.lowest_confirms,
+            counts.shallow_held,
+            counts.shallow_dropped,
+            counts.rise_checks_dropped,
+        ]
+    }
+
+    /// What `after` gained over `before`.
+    fn between(before: &PaceCounts, after: &PaceCounts) -> Self {
+        let gain = |was: u64, now: u64| u8::try_from(now.saturating_sub(was)).unwrap_or(u8::MAX);
+        Self {
+            restore: gain(before.lowest_restores, after.lowest_restores),
+            confirm: gain(before.lowest_confirms, after.lowest_confirms),
+            shallow_held: gain(before.shallow_held, after.shallow_held),
+            shallow_dropped: gain(before.shallow_dropped, after.shallow_dropped),
+            check_dropped: gain(before.rise_checks_dropped, after.rise_checks_dropped),
+        }
+    }
+
+    const fn pack(self) -> u64 {
+        self.restore as u64
+            | (self.confirm as u64) << 8
+            | (self.shallow_held as u64) << 16
+            | (self.shallow_dropped as u64) << 24
+            | (self.check_dropped as u64) << 32
+    }
+
+    const fn unpack(word: u64) -> Self {
+        Self {
+            restore: word as u8,
+            confirm: (word >> 8) as u8,
+            shallow_held: (word >> 16) as u8,
+            shallow_dropped: (word >> 24) as u8,
+            check_dropped: (word >> 32) as u8,
+        }
+    }
+}
+
+/// What the pacer read a frame with (kui-frame's [`ReadingContext`]), in
+/// one word: floors held to an `i8`, which no path's floor reaches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Context(ReadingContext);
+
+impl Context {
+    /// A recheck's state as 1 to 5; 0 for none.
+    const fn recheck_code(state: Option<RecheckState>) -> u64 {
+        match state {
+            None => 0,
+            Some(RecheckState::Armed { last: false }) => 1,
+            Some(RecheckState::Armed { last: true }) => 2,
+            Some(RecheckState::Running { last: false }) => 3,
+            Some(RecheckState::Running { last: true }) => 4,
+            Some(RecheckState::Done) => 5,
+        }
+    }
+
+    const fn recheck_of(code: u64) -> Option<RecheckState> {
+        match code {
+            1 => Some(RecheckState::Armed { last: false }),
+            2 => Some(RecheckState::Armed { last: true }),
+            3 => Some(RecheckState::Running { last: false }),
+            4 => Some(RecheckState::Running { last: true }),
+            5 => Some(RecheckState::Done),
+            _ => None,
+        }
+    }
+
+    /// A recheck's state in the trace.
+    const fn recheck_name(state: Option<RecheckState>) -> &'static str {
+        match state {
+            None => "",
+            Some(RecheckState::Armed { last: false }) => "armed",
+            Some(RecheckState::Armed { last: true }) => "armed-last",
+            Some(RecheckState::Running { last: false }) => "running",
+            Some(RecheckState::Running { last: true }) => "running-last",
+            Some(RecheckState::Done) => "done",
+        }
+    }
+
+    const fn lead_code(lead: LeadCause) -> u64 {
+        match lead {
+            LeadCause::Warm => 0,
+            LeadCause::AfterIdle => 1,
+            LeadCause::Unwarmed => 2,
+            LeadCause::Recheck => 3,
+            LeadCause::Check => 4,
+        }
+    }
+
+    const fn lead_of(code: u64) -> LeadCause {
+        match code {
+            1 => LeadCause::AfterIdle,
+            2 => LeadCause::Unwarmed,
+            3 => LeadCause::Recheck,
+            4 => LeadCause::Check,
+            _ => LeadCause::Warm,
+        }
+    }
+
+    /// A floor's byte, with bit 8 saying it is there.
+    fn floor_code(floor: Option<i64>) -> u64 {
+        floor.map_or(0, |floor| {
+            let clamped = i8::try_from(floor).unwrap_or(if floor < 0 { i8::MIN } else { i8::MAX });
+            0x100 | u64::from(clamped as u8)
+        })
+    }
+
+    const fn floor_of(code: u64) -> Option<i64> {
+        if code & 0x100 == 0 {
+            None
+        } else {
+            Some((code as u8) as i8 as i64)
+        }
+    }
+
+    /// One word, never 0 (bit 0 says it was read).
+    fn pack(self) -> u64 {
+        let c = self.0;
+        let (stood_for, its_recheck) = c
+            .unconfirmed
+            .map_or((None, None), |(lowest, recheck)| (Some(lowest), recheck));
+        1 | u64::from(c.after_idle) << 1
+            | Self::lead_code(c.lead) << 2
+            | Self::recheck_code(c.recheck) << 5
+            | Self::floor_code(c.lowest) << 8
+            | u64::from(c.unconfirmed.is_some()) << 17
+            | Self::recheck_code(its_recheck) << 18
+            | Self::floor_code(stood_for) << 24
+    }
+
+    /// The context `word` packs; `None` for 0.
+    const fn unpack(word: u64) -> Option<Self> {
+        if word & 1 == 0 {
+            return None;
+        }
+        let unconfirmed = if word >> 17 & 1 == 1 {
+            match Self::floor_of(word >> 24 & 0x1ff) {
+                Some(lowest) => Some((lowest, Self::recheck_of(word >> 18 & 0x7))),
+                None => None,
+            }
+        } else {
+            None
+        };
+        Some(Self(ReadingContext {
+            after_idle: word >> 1 & 1 == 1,
+            lead: Self::lead_of(word >> 2 & 0x7),
+            lowest: Self::floor_of(word >> 8 & 0x1ff),
+            recheck: Self::recheck_of(word >> 5 & 0x7),
+            unconfirmed,
+        }))
+    }
+}
+
 /// The hooks' shared store: written on the UI thread, read once a second.
 struct Probe {
     slots: Box<[Slot]>,
@@ -334,6 +547,13 @@ struct Probe {
     allocs_own: AtomicU64,
     /// The pacer's probes so far, as of its newest reading (F-707).
     probes: AtomicU64,
+    /// The pacer's rule-4 counts so far, as of its newest reading, in
+    /// [`Lowest`]'s order: the trace's columns sum to these, but for gains
+    /// on a reading with no lateness or past the slots' reach.
+    rule4: [AtomicU64; 5],
+    /// The newest lone tick a build applied, until the build's `after` hook
+    /// takes it (`--lone`; the gallery's tick handler writes it).
+    applied: Arc<AtomicU64>,
 }
 
 impl Probe {
@@ -346,6 +566,8 @@ impl Probe {
             allocs_untagged: AtomicU64::new(0),
             allocs_own: AtomicU64::new(0),
             probes: AtomicU64::new(0),
+            rule4: std::array::from_fn(|_| AtomicU64::new(0)),
+            applied: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -387,6 +609,9 @@ impl Probe {
             visited: slot.visited.load(Ordering::Relaxed),
             moved: slot.moved.load(Ordering::Relaxed),
             events: Events::unpack(slot.events.load(Ordering::Relaxed)),
+            lowest: Lowest::unpack(slot.lowest.load(Ordering::Relaxed)),
+            context: Context::unpack(slot.context.load(Ordering::Relaxed)),
+            tick: lone::Tick::unpack(slot.tick.load(Ordering::Relaxed)),
         })
     }
 
@@ -416,7 +641,7 @@ fn hooks(probe: &Arc<Probe>) -> FrameProbe {
                 .visits_before
                 .store(visits.nodes_visited(), Ordering::Relaxed);
         }),
-        after: Box::new(move |frame_id, visits, _present| {
+        after: Box::new(move |frame_id, visits, present| {
             let visited = visits
                 .nodes_visited()
                 .saturating_sub(after.visits_before.load(Ordering::Relaxed));
@@ -428,6 +653,22 @@ fn hooks(probe: &Arc<Probe>) -> FrameProbe {
             slot.visited.store(visited, Ordering::Relaxed);
             slot.moved.store(false, Ordering::Relaxed);
             slot.events.store(0, Ordering::Relaxed);
+            slot.lowest.store(0, Ordering::Relaxed);
+            slot.context.store(0, Ordering::Relaxed);
+            // The tick a build applied goes to the frame that shows it: one
+            // that does not present leaves it for the next that does. The
+            // UI thread alone writes it (the inbox's handler), so a load
+            // and a store take it.
+            let tick = if present {
+                let word = after.applied.load(Ordering::Relaxed);
+                if word != 0 {
+                    after.applied.store(0, Ordering::Relaxed);
+                }
+                word
+            } else {
+                0
+            };
+            slot.tick.store(tick, Ordering::Relaxed);
             slot.frame_id.store(frame_id, Ordering::Release);
             after.note_allocs();
         }),
@@ -438,13 +679,20 @@ fn hooks(probe: &Arc<Probe>) -> FrameProbe {
             presented.note_allocs();
         })),
         timings: None,
-        paced: Some(Box::new(move |frame_id, _reading, counts| {
+        paced: Some(Box::new(move |frame_id, reading, counts| {
             if let Some(slot) = paced.slot_of(frame_id) {
                 let events = Events::between(&last, &counts);
                 slot.events.store(events.pack(), Ordering::Relaxed);
+                let lowest = Lowest::between(&last, &counts);
+                slot.lowest.store(lowest.pack(), Ordering::Relaxed);
+                let context = reading.map_or(0, |reading| Context(reading.context).pack());
+                slot.context.store(context, Ordering::Relaxed);
             }
             last = counts;
             paced.probes.store(counts.probes, Ordering::Relaxed);
+            for (total, count) in paced.rule4.iter().zip(Lowest::totals(&counts)) {
+                total.store(count, Ordering::Relaxed);
+            }
         })),
     }
 }
@@ -464,6 +712,12 @@ struct Seen {
     /// What the pacer's reading of it decided, and what the frames started
     /// since the reading before did ([`Events`]).
     events: Events,
+    /// The pacer's rule-4 counts that reading moved ([`Lowest`]).
+    lowest: Lowest,
+    /// What the pacer read it with; `None` before its reading.
+    context: Option<Context>,
+    /// The lone tick its build applied (`--lone`).
+    tick: Option<lone::Tick>,
 }
 
 /// The UI thread's allocation counts.
@@ -492,6 +746,8 @@ struct Counts {
     replans: u64,
     /// The pacer's probes (F-707).
     probes: u64,
+    /// The pacer's rule-4 counts ([`Probe::rule4`]).
+    rule4: [u64; 5],
 }
 
 impl Counts {
@@ -501,15 +757,17 @@ impl Counts {
             shown: counts.frames(),
             replans: counts.replans(),
             probes: probe.probes.load(Ordering::Relaxed),
+            rule4: std::array::from_fn(|at| probe.rule4[at].load(Ordering::Relaxed)),
         }
     }
 
-    const fn since(self, earlier: Self) -> Self {
+    fn since(self, earlier: Self) -> Self {
         Self {
             built: self.built.saturating_sub(earlier.built),
             shown: self.shown.saturating_sub(earlier.shown),
             replans: self.replans.saturating_sub(earlier.replans),
             probes: self.probes.saturating_sub(earlier.probes),
+            rule4: std::array::from_fn(|at| self.rule4[at].saturating_sub(earlier.rule4[at])),
         }
     }
 }
@@ -937,6 +1195,12 @@ fn summary(at: Duration, counts: Counts, tally: &Tally, allocs: Allocs) -> Strin
         " | allocs since start untagged {} own {}",
         allocs.untagged, allocs.own
     );
+    let [restores, confirms, held, dropped, checks] = counts.rule4;
+    let _ = write!(
+        out,
+        " | rule 4 restores {restores} confirms {confirms} shallow held {held} dropped {dropped} \
+         checks dropped {checks}"
+    );
     out
 }
 
@@ -1057,6 +1321,9 @@ struct Trace {
     zero_ns: u64,
     /// A write failed: the trace stops, and says so once.
     failed: bool,
+    /// The legs of the arm the lone ticks run in, to name a tick's leg:
+    /// the long leg's, which hold the control arms' first leg too.
+    legs: &'static [lone::Leg],
 }
 
 impl Trace {
@@ -1066,6 +1333,7 @@ impl Trace {
             out: std::io::BufWriter::new(out),
             zero_ns,
             failed: false,
+            legs: lone::LEG,
         };
         trace.write(format_args!("{TRACE_HEADER}\n"));
         trace
@@ -1103,8 +1371,18 @@ impl Trace {
         let target = self.at_ms(frame.target_ns);
         let us = |ns: Option<i64>| Fixed(ns.map(|ns| ns as f64 / 1e3), 1);
         let unsigned = |ns: Option<u64>| us(ns.map(|ns| i64::try_from(ns).unwrap_or(i64::MAX)));
+        let lowest = seen.filter(|_| frame.pace_late.is_some()).map(|s| s.lowest);
+        let gain = |field: fn(Lowest) -> u8| Opt(lowest.map(field));
+        let context = seen.and_then(|s| s.context).map(|c| c.0);
+        let tick = seen.and_then(|s| s.tick);
+        let legs = self.legs;
+        let leg = tick.and_then(|t| legs.get(usize::from(t.leg)).map(|leg| leg.name()));
+        // A tick's time is on the readout's clock already.
+        let tick_ms = tick.map(|t| t.at.as_secs_f64() * 1e3);
+        let unconfirmed = context.and_then(|c| c.unconfirmed);
         self.write(format_args!(
-            "{},{},{target:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:?},{}\n",
+            "{},{},{target:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:?},{},\
+             {},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             rec.frame_id,
             Fixed(presented, 3),
             Opt(frame.depth),
@@ -1128,7 +1406,32 @@ impl Trace {
             unsigned(frame.produce_ns),
             rec.kind.map_or(Kind::Unknown, Kind::Known),
             u8::from(frame.no_visit),
+            Opt(tick.map(|t| t.seq)),
+            Opt(leg),
+            Fixed(tick_ms, 3),
+            Opt(context.map(|c| u8::from(c.after_idle))),
+            Opt(context.map(|c| lead_name(c.lead))),
+            Opt(context.and_then(|c| c.lowest)),
+            Context::recheck_name(context.and_then(|c| c.recheck)),
+            Opt(unconfirmed.map(|(stood_for, _)| stood_for)),
+            Context::recheck_name(unconfirmed.and_then(|(_, recheck)| recheck)),
+            gain(|l| l.restore),
+            gain(|l| l.confirm),
+            gain(|l| l.shallow_held),
+            gain(|l| l.shallow_dropped),
+            gain(|l| l.check_dropped),
         ));
+    }
+}
+
+/// A lead's cause in the trace.
+const fn lead_name(lead: LeadCause) -> &'static str {
+    match lead {
+        LeadCause::Warm => "warm",
+        LeadCause::AfterIdle => "after-idle",
+        LeadCause::Unwarmed => "unwarmed",
+        LeadCause::Recheck => "recheck",
+        LeadCause::Check => "check",
     }
 }
 
@@ -1286,7 +1589,7 @@ impl Readout {
 }
 
 /// The command line's usage.
-const USAGE: &str = "usage: motion_gallery [--ambients] [--tour]";
+const USAGE: &str = "usage: motion_gallery [--ambients] [--tour] | --lone | --lone-leg";
 
 /// What the command line asks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1296,32 +1599,79 @@ struct Args {
     /// `--tour`: the gallery moves its own window across the displays, into
     /// full screen and out, then closes it (F-690, `tour.rs`).
     tour: bool,
+    /// `--lone` or `--lone-leg`: lone ticks on the lone tour (`lone.rs`);
+    /// with `--lone-leg`, `Some(true)`: F-807's leg too.
+    lone: Option<bool>,
 }
 
 /// Parse the command line (the program's name left out). A `-psn_`
-/// argument, which an old LaunchServices launch can add, is skipped.
+/// argument, which an old LaunchServices launch can add, is skipped. The
+/// lone ticks run their own tour on a still window: `--lone` and
+/// `--lone-leg` go with neither `--tour` nor `--ambients`, nor each other.
 fn parse_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<Args, String> {
     let mut parsed = Args::default();
     for arg in args {
         match arg {
             "--ambients" => parsed.ambients = true,
             "--tour" => parsed.tour = true,
+            "--lone" | "--lone-leg" if parsed.lone.is_some() => {
+                return Err("one of `--lone` and `--lone-leg`".to_owned());
+            }
+            "--lone" => parsed.lone = Some(false),
+            "--lone-leg" => parsed.lone = Some(true),
             psn if psn.starts_with("-psn_") => {}
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
+    if parsed.lone.is_some() && (parsed.tour || parsed.ambients) {
+        return Err("the lone ticks run their own tour on a still window".to_owned());
+    }
     Ok(parsed)
 }
 
-fn main() -> ExitCode {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
-    let args = match parse_args(raw.iter().map(String::as_str)) {
-        Ok(args) => args,
-        Err(error) => {
-            eprintln!("motion_gallery: {error}\n{USAGE}");
-            return ExitCode::from(2);
+/// What the lone ticks' thread shares with the gallery's others.
+struct Ticking {
+    watch: Arc<Watch>,
+    stop: Arc<AtomicBool>,
+    /// The readout's clock's 0.
+    opened: Instant,
+    /// Where the thread's handle goes, to be joined at the end.
+    side: mpsc::Sender<thread::JoinHandle<()>>,
+    /// Set when the tour had no arm: the run read nothing.
+    failed: Arc<AtomicBool>,
+}
+
+impl Ticking {
+    /// The lone ticks' wiring (`--lone`, `--lone-leg` when `leg`): the
+    /// window's inbox, which a frame's hooks read the applied tick of
+    /// through `applied`; the tick thread; and the tour's planner, with the
+    /// channel its arms reach the tick thread on.
+    fn wire(
+        self,
+        cx: &mut SetupCx<'_>,
+        leg: bool,
+        applied: Arc<AtomicU64>,
+    ) -> (gallery::Lone, tour::Planner, mpsc::Sender<Vec<tour::Arm>>) {
+        let (inbox, ticks) = Inbox::new(cx.changes(), 8, Tail(gallery::keep_newest));
+        let (arms_tx, arms_rx) = mpsc::channel();
+        let deliver = move |word| {
+            let seq = lone::Tick::unpack(word).map_or(0, |tick| u64::from(tick.seq));
+            ticks.try_push(gallery::LoneTick { seq, word }).is_ok()
+        };
+        let (watch, stop, failed) = (self.watch, self.stop, self.failed);
+        match lone::spawn_ticks(watch, stop, self.opened, arms_rx, failed, deliver) {
+            Ok(handle) => {
+                let _ = self.side.send(handle);
+            }
+            Err(error) => eprintln!("motion_gallery: no lone ticks ({error})"),
         }
-    };
+        let planner: tour::Planner = if leg { lone::plan_leg } else { lone::plan };
+        (gallery::Lone { inbox, applied }, planner, arms_tx)
+    }
+}
+
+/// The run's first lines: the build's features, and what the run does.
+fn banner(args: &Args) {
     let testing =
         kui_app::TESTING_ENABLED || kui_render::TESTING_ENABLED || kui_host::TESTING_ENABLED;
     println!(
@@ -1341,24 +1691,46 @@ fn main() -> ExitCode {
     );
     println!(
         "tour: {}",
-        if args.tour {
-            "on (--tour): every display, full screen in and out, half off a free edge, then close"
-        } else {
-            "off"
+        match (args.tour, args.lone) {
+            (true, _) => {
+                "on (--tour): every display, full screen in and out, half off a free edge, \
+                 then close"
+            }
+            (false, Some(false)) => "lone (--lone): every display windowed, 1 Hz ticks, then close",
+            (false, Some(true)) => {
+                "lone (--lone-leg): every display windowed, 1 Hz ticks, F-807's leg on the \
+                 fastest fixed-rate display, then close"
+            }
+            (false, None) => "off",
         }
     );
+}
+
+fn main() -> ExitCode {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let args = match parse_args(raw.iter().map(String::as_str)) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("motion_gallery: {error}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    banner(&args);
     let fonts = Arc::new(
         kui_text::FontLibraryBuilder::default()
             .system_fonts(kui_text::SystemFonts::Curated)
             .build(),
     );
     let stop = Arc::new(AtomicBool::new(false));
+    let lone_failed = Arc::new(AtomicBool::new(false));
+    let tour_failed = Arc::clone(&lone_failed);
     let reader_stop = Arc::clone(&stop);
     let (handle_tx, handle_rx) = mpsc::channel();
     let (side_tx, side_rx) = mpsc::channel();
     let opened = run(gallery::options(fonts), move |cx: &mut SetupCx<'_>| {
         let probe = Arc::new(Probe::new());
         cx.set_frame_probe(hooks(&probe));
+        let applied = Arc::clone(&probe.applied);
         let watch = Arc::new(Watch::default());
         let opened = Instant::now();
         let readout = Readout {
@@ -1385,15 +1757,32 @@ fn main() -> ExitCode {
             }
             Err(error) => eprintln!("motion_gallery: no window watch ({error})"),
         }
-        if args.tour {
-            match tour::spawn_tour(title, watch, Arc::clone(&reader_stop), opened) {
+        let mut lone = None;
+        if args.tour || args.lone.is_some() {
+            let (planner, arms_tx): (tour::Planner, _) = match args.lone {
+                None => (tour::standard, None),
+                Some(leg) => {
+                    let ticks = Ticking {
+                        watch: Arc::clone(&watch),
+                        stop: Arc::clone(&reader_stop),
+                        opened,
+                        side: side_tx.clone(),
+                        failed: Arc::clone(&lone_failed),
+                    };
+                    let (wired, planner, arms_tx) = ticks.wire(cx, leg, applied);
+                    lone = Some(wired);
+                    (planner, Some(arms_tx))
+                }
+            };
+            let stop = Arc::clone(&reader_stop);
+            match tour::spawn_tour(title, watch, stop, opened, planner, arms_tx) {
                 Ok(handle) => {
                     let _ = side_tx.send(handle);
                 }
                 Err(error) => eprintln!("motion_gallery: no tour ({error})"),
             }
         }
-        gallery::root(cx, args.ambients)
+        gallery::root(cx, args.ambients, lone)
     });
     stop.store(true, Ordering::Release);
     for handle in side_rx.try_iter() {
@@ -1405,6 +1794,10 @@ fn main() -> ExitCode {
         let _ = handle.join();
     }
     match opened {
+        Ok(()) if tour_failed.load(Ordering::Acquire) => {
+            eprintln!("motion_gallery: the lone tour had no arm; nothing to read");
+            ExitCode::from(3)
+        }
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("motion_gallery: {error}");
@@ -1416,10 +1809,11 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use kui_core::anim::{MotionMode, Spring};
+    use kui_core::inbox::{Inbox, InboxTx, Tail};
     use kui_core::input::{
         Button as PointerButton, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
     };
@@ -1427,19 +1821,21 @@ mod tests {
     use kui_core::phase::{Action, BUILD, Body, Config, MEASURE, PAINT, PLACE, PROPS, Phases};
     use kui_counters::alloc::Snapshot;
     use kui_frame::timings::{FrameOutcome, FrameStage, FrameTimings, PaceSample, PresentedSource};
-    use kui_frame::{FrameKind, PaceCounts};
+    use kui_frame::{FrameKind, LeadCause, PaceCounts, PaceReading, ReadingContext, RecheckState};
     use kui_records::{DeltaCapacity, EmitterKind, EmitterRec, FrameDelta, PresentTime, RowIndex};
     use kui_text::FontLibraryBuilder;
     use kui_widgets::{ButtonBody, CueWatch, OnToggle, ToggleBody};
 
     use super::gallery::{
-        APP_BURST, Catalog, GalleryState, LaneBody, LaneKind, SPAN, SendLanes, SetFeel, SetMotion,
+        APP_BURST, Catalog, GalleryState, LaneBody, LaneKind, Lone, LoneTick, SPAN, SendLanes,
+        SetFeel, SetMotion, keep_newest,
     };
+    use super::lone;
     use super::tour::{Place, TourStatus, Watch, WindowState};
     use super::{
-        Allocs, Args, Carry, Counts, Events, Folder, FrameTimingsRing, GAPS, HOLD, LAND, Probe,
-        Seen, TRACE_HEADER, Tally, Trace, clock_line, hooks, line, parse_args, summary, tail_line,
-        with_window,
+        Allocs, Args, Carry, Context, Counts, Events, Folder, FrameTimingsRing, GAPS, HOLD, LAND,
+        Lowest, Probe, Seen, TRACE_HEADER, Tally, Trace, clock_line, hooks, line, parse_args,
+        summary, tail_line, with_window,
     };
 
     /// A 120 Hz refresh.
@@ -1457,6 +1853,10 @@ mod tests {
         /// The next frame's tick.
         tick: u64,
         catalog: Catalog,
+        /// The lone ticks' inbox, with `--lone`.
+        ticks: Option<InboxTx<LoneTick, Tail<LoneTick>>>,
+        /// The newest applied tick's word, with `--lone`.
+        applied: Arc<AtomicU64>,
     }
 
     impl Rig {
@@ -1467,11 +1867,28 @@ mod tests {
         /// As `gallery::root` with `ambients` (`--ambients`), but for
         /// following the OS scheme.
         fn opened(ambients: bool) -> Self {
+            Self::with(ambients, false)
+        }
+
+        /// As `gallery::root` with `--lone`.
+        fn lone() -> Self {
+            Self::with(false, true)
+        }
+
+        fn with(ambients: bool, lone: bool) -> Self {
             let fonts = Arc::new(FontLibraryBuilder::default().build());
             let mut unrooted = Phases::unrooted(super::gallery::config(fonts), || {}, |_| {});
             unrooted.set_viewport(2_560, 1_600, SCALE);
             let catalog = Catalog::install(&mut unrooted.lease());
-            let root = super::gallery::opened(&mut unrooted.lease(), catalog, ambients);
+            let applied = Arc::new(AtomicU64::new(0));
+            let (wiring, ticks) = if lone {
+                let (inbox, ticks) = Inbox::new(unrooted.lease().changes(), 8, Tail(keep_newest));
+                let applied = Arc::clone(&applied);
+                (Some(Lone { inbox, applied }), Some(ticks))
+            } else {
+                (None, None)
+            };
+            let root = super::gallery::opened(&mut unrooted.lease(), catalog, ambients, wiring);
             let phases = unrooted.root(root);
             let mut rig = Self {
                 phases,
@@ -1479,6 +1896,8 @@ mod tests {
                 t0: Instant::now(),
                 tick: 0,
                 catalog,
+                ticks,
+                applied,
             };
             rig.frame();
             rig
@@ -1614,6 +2033,25 @@ mod tests {
         }
 
         /// The lanes: six curves, three springs, the follow strip.
+        /// The tick lane, with `--lone`.
+        fn tick_lane(&self) -> Option<NodeId> {
+            let lanes = self.nodes::<LaneBody>();
+            let tick = |id: &NodeId| {
+                let kind = self.phases.body::<LaneBody>(*id).and_then(LaneBody::kind);
+                matches!(kind, Some(LaneKind::Tick(_)))
+            };
+            let mut ticks = lanes.into_iter().filter(tick);
+            let first = ticks.next();
+            assert!(ticks.next().is_none(), "one tick lane at most");
+            first
+        }
+
+        /// Send a lone tick numbered `seq`, its word `word`.
+        fn send_tick(&self, seq: u64, word: u64) {
+            let ticks = self.ticks.as_ref().expect("--lone");
+            assert!(ticks.try_push(LoneTick { seq, word }).is_ok(), "taken");
+        }
+
         fn lanes(&self) -> Vec<NodeId> {
             let lanes = self.nodes::<LaneBody>();
             assert_eq!(lanes.len(), 10);
@@ -1628,6 +2066,7 @@ mod tests {
         let off = Args {
             ambients: false,
             tour: false,
+            lone: None,
         };
         assert_eq!(parse_args([]), Ok(off));
         assert_eq!(
@@ -1650,8 +2089,29 @@ mod tests {
             Ok(Args {
                 ambients: true,
                 tour: true,
+                ..off
             })
         );
+        // The lone ticks run their own tour on a still window.
+        let lone = |leg| {
+            Ok(Args {
+                lone: Some(leg),
+                ..off
+            })
+        };
+        assert_eq!(parse_args(["--lone"]), lone(false));
+        assert_eq!(parse_args(["--lone-leg"]), lone(true));
+        assert_eq!(parse_args(["-psn_0_1", "--lone-leg"]), lone(true));
+        for refused in [
+            &["--lone", "--tour"][..],
+            &["--ambients", "--lone"],
+            &["--lone-leg", "--ambients"],
+            &["--lone", "--lone-leg"],
+            &["--lone", "--lone"],
+            &["--lone-legs"],
+        ] {
+            assert!(parse_args(refused.iter().copied()).is_err(), "{refused:?}");
+        }
         assert!(parse_args(["--ambient"]).is_err());
         assert!(parse_args(["--tours"]).is_err());
         assert!(parse_args(["--ambients", "x"]).is_err());
@@ -1659,24 +2119,95 @@ mod tests {
 
     #[test]
     fn the_window_opens_idle_and_fits_1280_by_800() {
-        let mut rig = Rig::new();
-        rig.frame();
-        assert!(rig.idle(), "nothing moves at open");
-        assert_eq!(rig.phases.band_stats().live_emitters, 0);
-        let mut stack = vec![rig.phases.root()];
-        let mut seen = 0;
-        while let Some(id) = stack.pop() {
-            let r = rig.phases.abs_rect(id).expect("mounted");
-            assert!(
-                r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= 1_280.5 && r[1] + r[3] <= 800.5,
-                "node {id:?} at {r:?} lies outside 1280 x 800"
-            );
-            seen += 1;
-            if let Some(children) = rig.phases.nodes().children(id) {
-                stack.extend(children);
-            }
+        for mut rig in [Rig::new(), Rig::lone()] {
+            rig.frame();
+            rig.fits();
         }
-        assert!(seen > 100, "{seen} nodes");
+    }
+
+    impl Rig {
+        /// The window opened idle and every node lies in 1280 x 800.
+        fn fits(&mut self) {
+            let rig = self;
+            assert!(rig.idle(), "nothing moves at open");
+            assert_eq!(rig.phases.band_stats().live_emitters, 0);
+            let mut stack = vec![rig.phases.root()];
+            let mut seen = 0;
+            while let Some(id) = stack.pop() {
+                let r = rig.phases.abs_rect(id).expect("mounted");
+                assert!(
+                    r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= 1_280.5 && r[1] + r[3] <= 800.5,
+                    "node {id:?} at {r:?} lies outside 1280 x 800"
+                );
+                seen += 1;
+                if let Some(children) = rig.phases.nodes().children(id) {
+                    stack.extend(children);
+                }
+            }
+            assert!(seen > 100, "{seen} nodes");
+        }
+    }
+
+    /// `--lone`: a tick the inbox takes steps the tick lane's dot once, in
+    /// one frame that runs Props on that lane alone, and the frame's build
+    /// keeps the tick's word for the hooks. A tick numbered a whole round
+    /// of steps later brings the dot home. Without `--lone` there is no
+    /// tick lane.
+    #[test]
+    fn a_lone_tick_steps_the_tick_lane_once_and_its_frame_keeps_the_word() {
+        assert_eq!(Rig::new().tick_lane(), None);
+        let mut rig = Rig::lone();
+        rig.frame();
+        assert!(rig.idle(), "still at open");
+        let lane = rig.tick_lane().expect("the tick lane");
+        let value = |rig: &Rig| rig.phases.body::<LaneBody>(lane).expect("a lane").value();
+        assert_eq!(value(&rig), 0.0);
+        let word = lone::Tick {
+            seq: 1,
+            leg: 0,
+            at: Duration::from_secs(3),
+        }
+        .pack();
+        rig.send_tick(1, word);
+        let before = rig.phases.visits();
+        rig.frame();
+        let ran = rig.phases.visits().since(before);
+        assert_eq!(
+            (ran.lane(BUILD), ran.lane(PROPS)),
+            (0, 1),
+            "the tick lane's Props"
+        );
+        assert_eq!(value(&rig), 1.0 / (super::gallery::TICK_STEPS - 1) as f32);
+        assert_eq!(rig.applied.swap(0, Ordering::Relaxed), word);
+        assert!(rig.idle(), "one frame a tick");
+        rig.send_tick(super::gallery::TICK_STEPS, word);
+        rig.frame();
+        assert_eq!(value(&rig), 0.0);
+    }
+
+    /// `--lone`: ticks sent before a frame fold into the newest, which that
+    /// one frame applies.
+    #[test]
+    fn ticks_sent_before_a_frame_fold_into_the_newest() {
+        let mut rig = Rig::lone();
+        rig.frame();
+        let lane = rig.tick_lane().expect("the tick lane");
+        let value = |rig: &Rig| rig.phases.body::<LaneBody>(lane).expect("a lane").value();
+        let word = |seq: u32| {
+            lone::Tick {
+                seq,
+                leg: 0,
+                at: Duration::from_millis(2 * u64::from(seq)),
+            }
+            .pack()
+        };
+        for seq in 1..=3 {
+            rig.send_tick(u64::from(seq), word(seq));
+        }
+        rig.frame();
+        assert_eq!(value(&rig), 3.0 / (super::gallery::TICK_STEPS - 1) as f32);
+        assert_eq!(rig.applied.swap(0, Ordering::Relaxed), word(3));
+        assert!(rig.idle(), "one frame for the three");
     }
 
     #[test]
@@ -2153,6 +2684,9 @@ mod tests {
         visited: 0,
         moved: false,
         events: Events::NONE,
+        lowest: Lowest::NONE,
+        context: None,
+        tick: None,
     });
 
     /// A build that planned refresh `target_ns` and visited `visited` nodes.
@@ -2163,6 +2697,9 @@ mod tests {
             visited,
             moved: false,
             events: Events::NONE,
+            lowest: Lowest::NONE,
+            context: None,
+            tick: None,
         }
     }
 
@@ -2310,6 +2847,9 @@ mod tests {
             visited: 5,
             moved: false,
             events: Events::NONE,
+            lowest: Lowest::NONE,
+            context: None,
+            tick: None,
         };
         let mut moved = paced(record(1, t + even), 1, 1);
         moved.native_period_ns = even;
@@ -2509,6 +3049,7 @@ mod tests {
             shown: 121,
             replans: 0,
             probes: 1,
+            rule4: [1, 0, 2, 0, 3],
         };
         let allocs = Allocs {
             untagged: 0,
@@ -2522,8 +3063,9 @@ mod tests {
              | land 2:119 | no-visit 120 late 0 gaps 1:118 2:1 | allocs untagged 0 own 0"
         );
         assert!(
-            summary(Duration::from_secs(40), counts, &tally, allocs).contains(
-                "gaps 1:118 2:1 (over 1 refresh: 1) | allocs since start untagged 0 own 0"
+            summary(Duration::from_secs(40), counts, &tally, allocs).ends_with(
+                "gaps 1:118 2:1 (over 1 refresh: 1) | allocs since start untagged 0 own 0 \
+                 | rule 4 restores 1 confirms 0 shallow held 2 dropped 0 checks dropped 3"
             )
         );
         assert!(line(Duration::ZERO, counts, &Tally::default(), allocs).contains("period ? "));
@@ -2721,6 +3263,9 @@ mod tests {
                     probe: 1,
                     ..Events::NONE
                 },
+                lowest: Lowest::NONE,
+                context: None,
+                tick: None,
             })
         );
         assert_eq!(probe.seen(SLOTS_PLUS_64), None, "a slot holds one frame");
@@ -2833,6 +3378,159 @@ mod tests {
             },
         ] {
             assert_eq!(Events::unpack(events.pack()), events);
+        }
+    }
+
+    /// F-807: the first build that presents keeps the lone tick applied,
+    /// once (one that does not present leaves it); the pacer's reading
+    /// keeps what it read the frame with and the rule-4 counts it moved,
+    /// held to 255, and the totals so far. A frame with no reading keeps no
+    /// context.
+    #[test]
+    fn the_hooks_keep_the_lone_tick_and_what_the_pacer_read_with() {
+        let probe = Arc::new(Probe::new());
+        let mut hooks = hooks(&probe);
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        let visits = phases.visits();
+        let mut lease = phases.lease();
+        let mut paced = hooks.paced.take().expect("a paced hook");
+        let tick = lone::Tick {
+            seq: 7,
+            leg: 4,
+            at: Duration::from_millis(12_345),
+        };
+        probe.applied.store(tick.pack(), Ordering::Relaxed);
+        for (frame_id, present) in [(1, true), (2, true), (3, false)] {
+            (hooks.before)(&mut lease, frame_id, 0, 0, visits);
+            (hooks.after)(frame_id, visits, present);
+        }
+        let seen = |id| probe.seen(id).expect("seen");
+        assert_eq!(
+            (seen(1).tick, seen(2).tick),
+            (Some(tick), None),
+            "taken once"
+        );
+        probe.applied.store(tick.pack(), Ordering::Relaxed);
+        for (frame_id, present) in [(4, false), (5, true)] {
+            (hooks.before)(&mut lease, frame_id, 0, 0, visits);
+            (hooks.after)(frame_id, visits, present);
+        }
+        assert_eq!(
+            (seen(4).tick, seen(5).tick),
+            (None, Some(tick)),
+            "left for the frame that shows it"
+        );
+        assert_eq!((seen(1).context, seen(1).lowest), (None, Lowest::default()));
+        let context = ReadingContext {
+            after_idle: true,
+            lead: LeadCause::AfterIdle,
+            lowest: Some(2),
+            recheck: Some(RecheckState::Armed { last: true }),
+            unconfirmed: Some((3, Some(RecheckState::Done))),
+        };
+        let counts = PaceCounts {
+            lowest_restores: 1,
+            shallow_held: 2,
+            rise_checks_dropped: 1,
+            ..PaceCounts::default()
+        };
+        let reading = PaceReading {
+            context,
+            ..PaceReading::default()
+        };
+        paced(1, Some(reading), counts);
+        assert_eq!(seen(1).context, Some(Context(context)));
+        let gained = Lowest {
+            restore: 1,
+            shallow_held: 2,
+            check_dropped: 1,
+            ..Lowest::default()
+        };
+        assert_eq!(seen(1).lowest, gained);
+        let more = PaceCounts {
+            lowest_confirms: 300,
+            ..counts
+        };
+        paced(2, None, more);
+        assert_eq!(seen(2).context, None, "no reading");
+        let held = Lowest {
+            confirm: 255,
+            ..Lowest::default()
+        };
+        assert_eq!(seen(2).lowest, held);
+        let totals: Vec<u64> = probe
+            .rule4
+            .iter()
+            .map(|total| total.load(Ordering::Relaxed))
+            .collect();
+        assert_eq!(totals, [1, 300, 2, 0, 1], "the totals so far");
+        // A build clears its slot's context and counts.
+        let again = 1 + super::SLOTS as u64;
+        (hooks.after)(again, visits, true);
+        let cleared = probe.seen(again).expect("seen");
+        assert_eq!(
+            (cleared.context, cleared.lowest, cleared.tick),
+            (None, Lowest::default(), None)
+        );
+    }
+
+    /// F-807: what the pacer read a frame with, and the rule-4 counts, each
+    /// in one word and back. A floor past an `i8` is held to its end.
+    #[test]
+    fn a_context_and_the_rule_4_counts_pack_into_one_word_each() {
+        let states = [
+            None,
+            Some(RecheckState::Armed { last: false }),
+            Some(RecheckState::Armed { last: true }),
+            Some(RecheckState::Running { last: false }),
+            Some(RecheckState::Running { last: true }),
+            Some(RecheckState::Done),
+        ];
+        let leads = [
+            LeadCause::Warm,
+            LeadCause::AfterIdle,
+            LeadCause::Unwarmed,
+            LeadCause::Recheck,
+            LeadCause::Check,
+        ];
+        for (at, lead) in leads.into_iter().enumerate() {
+            for recheck in states {
+                for stood_for in states {
+                    for lowest in [None, Some(0), Some(3), Some(-1), Some(127)] {
+                        for unconfirmed in [None, Some((1, stood_for)), Some((-2, stood_for))] {
+                            let context = ReadingContext {
+                                after_idle: at % 2 == 0,
+                                lead,
+                                lowest,
+                                recheck,
+                                unconfirmed,
+                            };
+                            let word = Context(context).pack();
+                            assert_ne!(word, 0);
+                            assert_eq!(Context::unpack(word), Some(Context(context)));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(Context::unpack(0), None);
+        for (lowest, held) in [(1_000, 127), (-1_000, -128)] {
+            let far = ReadingContext {
+                lowest: Some(lowest),
+                ..ReadingContext::default()
+            };
+            let read = Context::unpack(Context(far).pack()).map(|c| c.0.lowest);
+            assert_eq!(read, Some(Some(held)), "{lowest}");
+        }
+        let all = Lowest {
+            restore: 1,
+            confirm: 2,
+            shallow_held: 3,
+            shallow_dropped: 4,
+            check_dropped: 255,
+        };
+        for lowest in [Lowest::default(), all] {
+            assert_eq!(Lowest::unpack(lowest.pack()), lowest);
         }
     }
 
@@ -3038,9 +3736,96 @@ mod tests {
         );
         assert_eq!(
             rows[1],
-            "1,108.333,83.333,3,2,1,2,16666.7,1,,1,0,1,0,0,2,0,0,0,500.0,2000.0,2000.0,Animation,1"
+            "1,108.333,83.333,3,2,1,2,16666.7,1,,1,0,1,0,0,2,0,0,0,500.0,2000.0,2000.0,Animation,1,\
+             ,,,,,,,,,0,0,0,0,0"
         );
-        assert_eq!(rows[2], "2,,116.667,,,,,,,,,,,,,,,,,,1000.0,2000.0,,0");
+        assert_eq!(
+            rows[2],
+            "2,,116.667,,,,,,,,,,,,,,,,,,1000.0,2000.0,,0,,,,,,,,,,,,,,"
+        );
+    }
+
+    /// F-807: a frame's row names the lone tick its build applied (its leg
+    /// by the long leg's names, its time on the readout's clock), what the
+    /// pacer read it with, and the rule-4 counts that reading moved.
+    #[test]
+    fn the_trace_names_the_lone_tick_and_what_the_pacer_read_with() {
+        let ring = FrameTimingsRing::new(super::RING);
+        let probe = Arc::new(Probe::new());
+        let mut folder = Folder::new(Arc::clone(&probe));
+        let buffer = Shared::default();
+        let zero = 100 * TICK_NS;
+        folder.trace = Some(Trace::new(Box::new(buffer.clone()), zero));
+        let t = zero + 10 * TICK_NS;
+        let slot = probe.slot(1);
+        slot.target_ns.store(t, Ordering::Relaxed);
+        let tick = lone::Tick {
+            seq: 9,
+            leg: 2,
+            at: Duration::from_millis(75),
+        };
+        slot.tick.store(tick.pack(), Ordering::Relaxed);
+        let context = ReadingContext {
+            after_idle: true,
+            lead: LeadCause::AfterIdle,
+            lowest: Some(1),
+            recheck: Some(RecheckState::Done),
+            unconfirmed: Some((2, Some(RecheckState::Armed { last: false }))),
+        };
+        slot.context
+            .store(Context(context).pack(), Ordering::Relaxed);
+        let lowest = Lowest {
+            restore: 1,
+            check_dropped: 2,
+            ..Lowest::default()
+        };
+        slot.lowest.store(lowest.pack(), Ordering::Relaxed);
+        slot.frame_id.store(1, Ordering::Release);
+        ring.commit(paced(record(1, t + 3 * TICK_NS), 2, 2));
+        assert_eq!(folder.scan(&ring, &mut Tally::default(), true), 1);
+        let text = String::from_utf8(buffer.0.lock().expect("buffer").clone()).expect("utf-8");
+        let row: Vec<&str> = text.lines().nth(1).expect("a row").split(',').collect();
+        let header: Vec<&str> = TRACE_HEADER.split(',').collect();
+        assert_eq!(row.len(), header.len(), "{text}");
+        let tail = 14;
+        assert_eq!(
+            header[header.len() - tail..],
+            [
+                "tick",
+                "leg",
+                "tick_ms",
+                "after_idle",
+                "lead",
+                "lowest",
+                "recheck",
+                "unconfirmed",
+                "unconfirmed_recheck",
+                "restore",
+                "confirm",
+                "shallow_held",
+                "shallow_dropped",
+                "check_dropped"
+            ]
+        );
+        assert_eq!(
+            row[row.len() - tail..],
+            [
+                "9",
+                "1hz-j150",
+                "75.000",
+                "1",
+                "after-idle",
+                "1",
+                "done",
+                "2",
+                "armed",
+                "1",
+                "0",
+                "0",
+                "0",
+                "2"
+            ]
+        );
     }
 
     const SLOTS_PLUS_64: u64 = super::SLOTS as u64 + 64;
