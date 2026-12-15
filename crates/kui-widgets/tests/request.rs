@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use kui_core::cells::Local;
+use kui_core::cells::{Latest, LatestTx, Local, Word};
 use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp};
 use kui_core::layout::SizedBox;
 use kui_core::node::{CatalogId, NodeFlags, NodeId, NodeKind};
@@ -14,7 +14,7 @@ use kui_core::phase::{
     Action, ActionCx, BUILD, Config, Lease, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, StateId,
     TextConfig,
 };
-use kui_core::remote::{Failure, Reach, Remote, ReqId};
+use kui_core::remote::{Failure, HasReach, Reach, Remote, ReqId};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{
     DeltaCapacity, FrameDelta, GlyphRec, LineRec, Paint32, QuadRec, Record, SlotRef,
@@ -130,6 +130,66 @@ kui_core::state! {
         switched: Local<bool>,
         /// The node the last node-aware reload was run from.
         from: Local<Option<NodeId>>,
+        /// The state whose remote the presenter shows with `Show::Lone`.
+        lone: Local<Option<StateId<Lone>>>,
+        /// The link in a `Latest` cell, as a link's state is, for
+        /// `Show::Latest`.
+        latest_link: Latest<ReachWord>,
+    }
+}
+
+/// A reach as one word, for a `Latest` cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReachWord(Reach);
+
+/// Each reach, by its word.
+const REACHES: [Reach; 5] = [
+    Reach::Live,
+    Reach::Connecting,
+    Reach::Stale,
+    Reach::Offline,
+    Reach::Stopped,
+];
+
+impl Word for ReachWord {
+    fn to_word(self) -> u64 {
+        let at = REACHES.iter().position(|&reach| reach == self.0);
+        u64::try_from(at.expect("a listed reach")).expect("a small index")
+    }
+
+    fn from_word(word: u64) -> Self {
+        Self(REACHES[usize::try_from(word).expect("a small index")])
+    }
+}
+
+impl HasReach for ReachWord {
+    fn reach(&self) -> Reach {
+        self.0
+    }
+}
+
+kui_core::state! {
+    /// A remote alone: removed, the state that takes its place takes its
+    /// remote's source id too.
+    struct Lone {
+        items: Local<Remote<Vec<u8>, String>>,
+    }
+}
+
+/// A lone remote's Retry: the page counts the reload, and the remote's
+/// call, which numbers its requests from 1 again, starts request 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Again {
+    st: StateId<Page>,
+    lone: StateId<Lone>,
+}
+
+impl Click for Again {
+    fn click(&self, lease: &mut Lease<'_>) {
+        let _ = lease.update(self.st, |page, marks| page.reloads.edit(marks, |n| *n += 1));
+        let _ = lease.update(self.lone, |lone, marks| {
+            lone.items.edit(marks, |items| items.begin(ReqId::new(1)));
+        });
     }
 }
 
@@ -239,6 +299,11 @@ enum Show {
     /// A spinner while loading; Retry runs a reload that acts on where it
     /// was run.
     FromNode,
+    /// The remote of the page's `lone` state, with Retry (none before
+    /// there is one).
+    Lone,
+    /// As `Spinner`, its reach read from the page's `latest_link`.
+    Latest,
 }
 
 /// A plain view: one skeleton row per item.
@@ -329,6 +394,23 @@ impl Component for View {
                                 .loading(loading),
                         );
                     }
+                    Show::Latest => {
+                        ui.add(
+                            Request::of(Page::items(st), listing, self.style)
+                                .retry(retry)
+                                .reach(Page::latest_link(st))
+                                .updated(Page::updated_at(st)),
+                        );
+                    }
+                    Show::Lone => {
+                        let lone = *ui.read(&ui.state(st).lone);
+                        if let Some(lone) = lone {
+                            ui.add(
+                                Request::of(Lone::items(lone), listing, self.style)
+                                    .retry(Again { st, lone }),
+                            );
+                        }
+                    }
                 });
             ui.row().show(|ui| {
                 ui.add(Label::text(probe, self.style));
@@ -344,6 +426,8 @@ struct Window {
     pending: Pending,
     st: StateId<Page>,
     scroll: StateId<ScrollState>,
+    /// The writer of the page's `latest_link`.
+    link_tx: LatestTx<ReachWord>,
     t0: Instant,
     /// The last frame's sample, from `t0`.
     now: Duration,
@@ -371,6 +455,7 @@ impl Window {
         let themes = Theme::new(SCHEME, PALETTE, &TESTED).install(&mut lease);
         let field = lease.insert_state(FieldState::new);
         let scroll = lease.insert_state(ScrollState::new);
+        let (latest_link, link_tx) = Latest::new(lease.changes(), ReachWord(Reach::Live));
         let st = lease.insert_state(|cx| Page {
             items: cx.local(Remote::Idle),
             link: cx.local(Reach::Live),
@@ -382,6 +467,8 @@ impl Window {
             other_link: cx.local(Reach::Live),
             switched: cx.local(false),
             from: cx.local(None),
+            lone: cx.local(None),
+            latest_link,
         });
         let listing = Listing {
             field,
@@ -403,6 +490,7 @@ impl Window {
             pending: Pending::default(),
             st,
             scroll,
+            link_tx,
             t0: Instant::now(),
             now: Duration::ZERO,
         };
@@ -442,6 +530,36 @@ impl Window {
     fn write(&mut self, write: impl FnOnce(&mut Page, &mut Marks)) {
         let mut lease = self.phases.lease();
         let _ = lease.update(self.st, write);
+    }
+
+    /// A lone state in the place of `gone` (removed), or of none, for the
+    /// presenter to show (no frame).
+    fn lone(&mut self, gone: Option<StateId<Lone>>) -> StateId<Lone> {
+        let mut lease = self.phases.lease();
+        if let Some(gone) = gone {
+            assert!(lease.remove_state(gone));
+        }
+        let lone = lease.insert_state(|cx| Lone {
+            items: cx.local(Remote::Idle),
+        });
+        let _ = lease.update(self.st, |page, marks| page.lone.set(marks, Some(lone)));
+        lone
+    }
+
+    /// Write a lone state's remote (no frame).
+    fn write_lone(
+        &mut self,
+        lone: StateId<Lone>,
+        write: impl FnOnce(&mut Remote<Vec<u8>, String>),
+    ) {
+        let mut lease = self.phases.lease();
+        let _ = lease.update(lone, |lone, marks| lone.items.edit(marks, write));
+    }
+
+    /// A lone state's remote's source id.
+    fn lone_src(&mut self, lone: StateId<Lone>) -> u32 {
+        let lease = self.phases.lease();
+        lease.state(lone).expect("a lone state").items.src()
     }
 
     /// The app numbers and starts a request (as an automatic refresh does),
@@ -1362,6 +1480,89 @@ fn another_remotes_request_is_not_the_press() {
     assert_ne!(window.look(retry), blocked, "not the press's request");
     let _ = window.click(retry);
     assert_eq!(window.reloads(), 2, "a press runs the app's action");
+}
+
+/// A state put in the place of a removed one, its remote taking the
+/// removed remote's source id and its call numbering from 1 again, has no
+/// request taken for the press made on the removed one: its retry waits
+/// its 300 ms, Retry does not look blocked, and a press runs the app's
+/// action. The press's request is answered first: a spinner that stays on
+/// across the swap keeps its wait (the spinner's rule), which is right.
+#[test]
+fn a_replaced_states_request_is_not_the_press() {
+    let mut window = Window::new(Show::Lone);
+    let gone = window.lone(None);
+    window.write_lone(gone, |items| {
+        items.begin(ReqId::new(1));
+        let _ = items.finish(ReqId::new(1), Err(Failure::TimedOut));
+    });
+    let _ = window.next();
+    let [retry] = window.of_kind(BUTTON)[..] else {
+        panic!("Retry");
+    };
+    let _ = window.click(retry);
+    assert_eq!(window.reloads(), 1);
+    let _ = window.frame(window.now + 500 * MS);
+    let blocked = window.look(retry);
+    let freed = window.lone_src(gone);
+    window.write_lone(gone, |items| {
+        let _ = items.finish(ReqId::new(1), Err(Failure::TimedOut));
+    });
+    let _ = window.next();
+    assert!(!window.spins(window.of_kind(SPINNER)[0]), "answered");
+
+    let lone = window.lone(Some(gone));
+    assert_eq!(
+        window.lone_src(lone),
+        freed,
+        "the remote's source id is reused"
+    );
+    window.write_lone(lone, |items| {
+        items.begin(ReqId::new(1));
+        let _ = items.finish(ReqId::new(1), Err(Failure::TimedOut));
+        items.begin(ReqId::new(1));
+    });
+    let _ = window.next();
+    let started = window.now;
+    assert_eq!(window.of_kind(BUTTON), [retry], "the same key");
+    let spinner = window.of_kind(SPINNER)[0];
+    assert!(!window.spins(spinner), "an automatic retry waits");
+    let _ = window.frame(started + 500 * MS);
+    assert!(window.spins(spinner), "500 ms into it");
+    assert_ne!(window.look(retry), blocked, "not the press's request");
+    let _ = window.click(retry);
+    assert_eq!(window.reloads(), 2, "a press runs the app's action");
+}
+
+/// A reach read through a lens on a `Latest` cell, as a link's state is:
+/// with a value, a store is read in Paint and said on the line after its
+/// hold; with none, the offline block takes the content's place, and a
+/// store alone takes it away.
+#[test]
+fn a_reach_in_a_latest_cell_is_read() {
+    let mut window = Window::loaded(Show::Latest);
+    let status = window.status();
+    assert!(window.says(status, "Updated 12:04"));
+    assert!(window.link_tx.store(ReachWord(Reach::Offline)));
+    let made = window.next();
+    assert_eq!(made[0], 0, "no Build: the line reads it in Paint");
+    assert!(window.says(status, "Updated 12:04"), "not before a second");
+    let _ = window.frame(window.now + S);
+    assert!(window.says(status, "Offline. Loaded at 12:04."));
+    assert!(window.link_tx.store(ReachWord(Reach::Live)));
+    let _ = window.next();
+    assert!(window.says(status, "Updated 12:04"));
+
+    let mut window = Window::new(Show::Latest);
+    assert!(window.link_tx.store(ReachWord(Reach::Offline)));
+    let _ = window.begin();
+    let [title, _] = window.labels()[..] else {
+        panic!("a title and a line: {:?}", window.labels());
+    };
+    assert!(window.says(title, "Offline"));
+    assert!(window.link_tx.store(ReachWord(Reach::Live)));
+    let _ = window.next();
+    assert!(window.labels().is_empty(), "loading: {:?}", window.labels());
 }
 
 /// A hold begun on one link starts again on another: the presenter given
