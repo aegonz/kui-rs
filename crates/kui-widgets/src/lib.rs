@@ -110,6 +110,7 @@ mod keymap;
 mod label;
 pub mod list;
 mod look;
+pub mod menu;
 #[cfg(feature = "metrics")]
 pub mod metrics;
 mod numfield;
@@ -187,6 +188,8 @@ pub(crate) mod kinds {
         POPOVER = 33;
         SPINNER = 34;
         BUSY_BAR = 35;
+        MENU_ROWS = 41;
+        MENU_HIGHLIGHT = 42;
     }
 
     /// The panels catalog's kinds ([`CatalogId::PANELS`]): the action pad

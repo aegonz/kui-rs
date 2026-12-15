@@ -1,0 +1,403 @@
+//! [`MenuItem`] and [`MenuItems`]: a menu's rows, plain data made once and
+//! shared (design 1.4 §5.1).
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use kui_core::node::RecordReserve;
+use kui_records::KindId;
+use kui_text::StyleId;
+use kui_types::{MenuText, Shortcut};
+
+use super::layout::Layout;
+use super::{MAX_ROWS, RowMask};
+use crate::theme::Tone;
+
+/// What a menu row is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowKind {
+    /// A row that can be picked: a label and a value.
+    Item,
+    /// A thin line between groups of rows.
+    Separator,
+    /// A group's title: drawn muted, never picked.
+    Heading,
+}
+
+/// One row of a menu: an item with its label and value, a separator or a
+/// heading.
+///
+/// ```
+/// use kui_widgets::Tone;
+/// use kui_widgets::menu::{MenuItem, RowKind};
+///
+/// let delete = MenuItem::new("Delete", 3_u8).tone(Tone::Negative);
+/// assert_eq!(delete.label(), "Delete");
+/// assert_eq!(delete.value(), Some(&3));
+/// assert_eq!(MenuItem::<u8>::separator().kind(), RowKind::Separator);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuItem<T> {
+    label: MenuText,
+    value: Option<T>,
+    kind: RowKind,
+    tone: Tone,
+    shortcut: Option<Shortcut>,
+}
+
+impl<T: Copy> MenuItem<T> {
+    /// An item showing `label` that picks `value`. A label longer than
+    /// [`MenuText::CAPACITY`] bytes is cut, ending in "…".
+    #[must_use]
+    pub const fn new(label: &str, value: T) -> Self {
+        Self {
+            label: MenuText::new(label),
+            value: Some(value),
+            kind: RowKind::Item,
+            tone: Tone::Plain,
+            shortcut: None,
+        }
+    }
+
+    /// A group's title, `label`: drawn muted and never picked.
+    #[must_use]
+    pub const fn heading(label: &str) -> Self {
+        Self {
+            label: MenuText::new(label),
+            value: None,
+            kind: RowKind::Heading,
+            tone: Tone::Muted,
+            shortcut: None,
+        }
+    }
+
+    /// A thin line between groups of rows.
+    #[must_use]
+    pub const fn separator() -> Self {
+        Self {
+            label: MenuText::EMPTY,
+            value: None,
+            kind: RowKind::Separator,
+            tone: Tone::Plain,
+            shortcut: None,
+        }
+    }
+
+    /// This item drawn in `tone`: [`Tone::Negative`] for one that destroys
+    /// something.
+    #[must_use]
+    pub const fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    /// The key that runs this item's command elsewhere, shown beside the
+    /// label: the menu bar or a hotkey owns it, the menu only shows it.
+    /// Kept, not drawn yet (the menu button's PR draws it).
+    #[must_use]
+    pub const fn shortcut(mut self, shortcut: Shortcut) -> Self {
+        self.shortcut = Some(shortcut);
+        self
+    }
+
+    /// Its label.
+    #[must_use]
+    pub const fn label(&self) -> &str {
+        self.label.as_str()
+    }
+
+    /// The value it picks: none for a separator or a heading.
+    #[must_use]
+    pub const fn value(&self) -> Option<&T> {
+        self.value.as_ref()
+    }
+
+    /// What it is.
+    #[must_use]
+    pub const fn kind(&self) -> RowKind {
+        self.kind
+    }
+}
+
+/// The part of a list that does not depend on its values: the rows'
+/// labels, kinds and places, the record reserve of their drawing, and the
+/// widest label measured. One per list, so the nodes that draw it are
+/// not generic.
+pub(crate) struct MenuRows {
+    pub(crate) layout: Layout,
+    pub(crate) labels: Box<[MenuText]>,
+    pub(crate) tones: Box<[Tone]>,
+    pub(crate) shortcuts: Box<[Option<Shortcut>]>,
+    /// The records [`super::rows`] draws for the whole list.
+    pub(crate) reserve: RecordReserve,
+    /// Items past [`MAX_ROWS`] left out.
+    cut: usize,
+    /// The widest label's width, one entry per text style and scale: the
+    /// style's index plus one in the top 16 bits, the scale in 64ths in
+    /// the next 16, the width's `f32` bits in the low 32; 0 is empty.
+    widest: [AtomicU64; 4],
+}
+
+impl PartialEq for MenuRows {
+    fn eq(&self, other: &Self) -> bool {
+        self.layout == other.layout
+            && self.labels == other.labels
+            && self.tones == other.tones
+            && self.shortcuts == other.shortcuts
+    }
+}
+
+impl fmt::Debug for MenuRows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MenuRows")
+            .field("rows", &self.layout.len())
+            .field("cut", &self.cut)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MenuRows {
+    /// The widest of the labels, as `measure` gives a label's width in
+    /// `style` at `scale`: measured at the first call for that style and
+    /// scale, then kept (up to four pairs; a fifth replaces one). Every
+    /// caller measures the same width, so two that race store one value.
+    pub(crate) fn widest(
+        &self,
+        style: StyleId,
+        scale: f32,
+        measure: impl FnMut(&str) -> f32,
+    ) -> f32 {
+        let key = cache_key(style, scale);
+        if let Some(key) = key {
+            for slot in &self.widest {
+                let entry = slot.load(Ordering::Relaxed);
+                if entry >> 32 == key {
+                    #[allow(clippy::cast_possible_truncation, reason = "the width's low 32 bits")]
+                    return f32::from_bits(entry as u32);
+                }
+            }
+        }
+        let width = self.measure_widest(measure);
+        if let Some(key) = key {
+            let entry = key << 32 | u64::from(width.to_bits());
+            let stored = self.widest.iter().any(|slot| {
+                slot.compare_exchange(0, entry, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            });
+            if !stored {
+                #[allow(clippy::cast_possible_truncation, reason = "two bits of the key")]
+                let at = (key ^ key >> 16) as usize & 3;
+                self.widest[at].store(entry, Ordering::Relaxed);
+            }
+        }
+        width
+    }
+
+    fn measure_widest(&self, mut measure: impl FnMut(&str) -> f32) -> f32 {
+        let mut widest = 0.0_f32;
+        for (row, label) in self.labels.iter().enumerate() {
+            if self.layout.kind(row) != Some(RowKind::Separator) && !label.as_str().is_empty() {
+                widest = widest.max(measure(label.as_str()));
+            }
+        }
+        widest
+    }
+}
+
+/// The cache's key for `style` at `scale`: none for a style index or a
+/// scale out of its 16 bits each.
+fn cache_key(style: StyleId, scale: f32) -> Option<u64> {
+    let index = u64::try_from(style.index()).ok()?.checked_add(1)?;
+    let sixty_fourths = (scale * 64.0).round();
+    if index > 0xFFFF || !(1.0..=65_535.0).contains(&sixty_fourths) {
+        return None;
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "checked above"
+    )]
+    let scale = sixty_fourths as u64;
+    Some(index << 16 | scale)
+}
+
+/// A menu's rows, at most [`MAX_ROWS`]: plain data made once and shared.
+///
+/// A clone shares the rows. Two lists compare equal when they share them,
+/// or else when their rows are equal, so a list made again inline in a
+/// Build with the same rows changes nothing on screen; it costs the
+/// allocation and the compare. Lists that come from data belong in a state
+/// cell or a memo.
+///
+/// The widest label is measured once per text style and scale and kept in
+/// the list, for every menu and button that shows it, in every window.
+///
+/// Past [`MAX_ROWS`] rows a debug build stops; a release build leaves the
+/// rest out and counts them ([`Self::cut`]). Above that many choices a
+/// menu wants a search field.
+///
+/// ```
+/// use kui_widgets::menu::{MenuItem, MenuItems, RowMask};
+///
+/// #[derive(Debug, Clone, Copy, PartialEq)]
+/// enum Size { Small, Medium, Custom }
+///
+/// let sizes = MenuItems::new([
+///     MenuItem::new("Small", Size::Small),
+///     MenuItem::new("Medium", Size::Medium),
+///     MenuItem::separator(),
+///     MenuItem::new("Custom…", Size::Custom),
+/// ]);
+/// assert_eq!(sizes.len(), 4);
+/// let custom = sizes.mask(|size| *size == Size::Custom);
+/// assert!(custom.get(3) && !custom.get(0));
+/// assert_eq!(sizes.clone(), sizes);
+/// ```
+pub struct MenuItems<T> {
+    pub(crate) rows: Arc<MenuRows>,
+    values: Arc<[Option<T>]>,
+}
+
+impl<T: Copy> MenuItems<T> {
+    /// A list of `items`.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, at more than [`MAX_ROWS`] items.
+    pub fn new(items: impl IntoIterator<Item = MenuItem<T>>) -> Self {
+        let list = Self::cut_at_cap(items);
+        debug_assert!(
+            list.cut() == 0,
+            "a menu of more than {MAX_ROWS} items ({} past it): a long list wants a search field",
+            list.cut()
+        );
+        list
+    }
+
+    /// A list of `items`, the ones past [`MAX_ROWS`] left out and counted:
+    /// what [`Self::new`] does in a release build.
+    pub(crate) fn cut_at_cap(items: impl IntoIterator<Item = MenuItem<T>>) -> Self {
+        let mut kinds = Vec::new();
+        let mut labels = Vec::new();
+        let mut tones = Vec::new();
+        let mut shortcuts = Vec::new();
+        let mut values = Vec::new();
+        let mut cut = 0;
+        for item in items {
+            if kinds.len() == MAX_ROWS {
+                cut += 1;
+                continue;
+            }
+            kinds.push(item.kind);
+            labels.push(item.label);
+            tones.push(item.tone);
+            shortcuts.push(item.shortcut);
+            values.push(item.value);
+        }
+        let reserve = reserve(&kinds, &labels);
+        Self {
+            rows: Arc::new(MenuRows {
+                layout: Layout::new(kinds.into_boxed_slice()),
+                labels: labels.into_boxed_slice(),
+                tones: tones.into_boxed_slice(),
+                shortcuts: shortcuts.into_boxed_slice(),
+                reserve,
+                cut,
+                widest: Default::default(),
+            }),
+            values: values.into(),
+        }
+    }
+}
+
+impl<T> MenuItems<T> {
+    /// How many rows.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Whether it has no rows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// How many items past [`MAX_ROWS`] it left out (a release build; a
+    /// debug build stops there).
+    #[must_use]
+    pub fn cut(&self) -> usize {
+        self.rows.cut
+    }
+
+    /// The value row `row` picks: none for a separator, a heading or a row
+    /// past the end.
+    #[must_use]
+    pub fn value(&self, row: usize) -> Option<&T> {
+        self.values.get(row).and_then(Option::as_ref)
+    }
+
+    /// The row of the first item whose value is `value`.
+    #[must_use]
+    pub fn position(&self, value: &T) -> Option<usize>
+    where
+        T: PartialEq,
+    {
+        self.values.iter().position(|v| v.as_ref() == Some(value))
+    }
+
+    /// A mask with every item on whose value `on` accepts: which rows can
+    /// be picked now, or which carry a check. Separators and headings are
+    /// off.
+    #[must_use]
+    pub fn mask(&self, mut on: impl FnMut(&T) -> bool) -> RowMask {
+        self.values
+            .iter()
+            .enumerate()
+            .fold(RowMask::NONE, |mask, (row, value)| {
+                mask.with(row, value.as_ref().is_some_and(&mut on))
+            })
+    }
+}
+
+impl<T> Clone for MenuItems<T> {
+    fn clone(&self) -> Self {
+        Self {
+            rows: Arc::clone(&self.rows),
+            values: Arc::clone(&self.values),
+        }
+    }
+}
+
+impl<T: PartialEq> PartialEq for MenuItems<T> {
+    fn eq(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.rows, &other.rows) || *self.rows == *other.rows)
+            && (Arc::ptr_eq(&self.values, &other.values) || *self.values == *other.values)
+    }
+}
+
+impl<T> fmt::Debug for MenuItems<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.rows.fmt(f)
+    }
+}
+
+/// The records the rows of `kinds` with `labels` draw: one glyph run per
+/// label, at most a glyph per byte, and one run of quads for the
+/// separators.
+fn reserve(kinds: &[RowKind], labels: &[MenuText]) -> RecordReserve {
+    let mut reserve = RecordReserve::NONE;
+    let mut lines = 0;
+    for (kind, label) in kinds.iter().zip(labels) {
+        match kind {
+            RowKind::Separator => lines += 1,
+            RowKind::Item | RowKind::Heading => {
+                #[allow(clippy::cast_possible_truncation, reason = "at most 63 bytes")]
+                let bytes = label.as_str().len() as u32;
+                reserve = reserve.glyph_run(bytes);
+            }
+        }
+    }
+    reserve.records(KindId::Quad, lines)
+}

@@ -180,6 +180,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
          widgets/declared_part_paint_1k_lent\nwidgets/room_paint_switch\n\
          widgets/spinner_tick\nwidgets/busy_bar_tick\n\
+         widgets/menu_hover_40\nwidgets/menu_hover_256\n\
          list/scroll_in_window_1k\nlist/scroll_in_window_100k\nlist/scroll_in_window_10m\n\
          list/step_1k\nlist/step_100k\nlist/step_10m\n\
          list/jump_1k\nlist/jump_100k\nlist/jump_10m\nlist/fling_100k\n\
@@ -475,6 +476,8 @@ fn the_widgets_workloads_allocate_nothing_once_warm() {
             "widgets/room_paint_switch",
             "widgets/spinner_tick",
             "widgets/busy_bar_tick",
+            "widgets/menu_hover_40",
+            "widgets/menu_hover_256",
         ]
     );
     for run in &runs {
@@ -504,6 +507,16 @@ fn the_widgets_workloads_allocate_nothing_once_warm() {
         assert!(
             cost * 100 <= key * 101,
             "{arm}: {cost} frame-thread instructions, more than 1.00 % over KEY's {key}"
+        );
+    }
+    // A menu's hover step (design 1.4 §10, M2) costs at most 10,000
+    // frame-thread instructions, in this build profile too: about 7,400
+    // here and 4,900 in release at 40 and at 256 rows (2026-12-15).
+    for menu in ["widgets/menu_hover_40", "widgets/menu_hover_256"] {
+        let per_frame = instructions(menu) / 2_400;
+        assert!(
+            per_frame <= 10_000,
+            "{menu}: {per_frame} frame-thread instructions a frame, over the bar of 10,000"
         );
     }
 }

@@ -1,4 +1,4 @@
-//! The pop-ups' surfaces: the popover's card.
+//! The pop-ups' surfaces: the popover's card, and a menu's highlight.
 
 use kui_widgets::Token;
 use kui_widgets::feel::{
@@ -33,4 +33,18 @@ pub(crate) static TROUGH_POPOVER: Recipe = Recipe::uniform(
         ],
     },
     &POPOVER_LAYOUT,
+);
+
+/// A menu's highlighted row (`Part::MENU_ITEM`): the rows' `RowHover` wash,
+/// radius 4.0, under the label's normal `Text` ink. Every state looks the
+/// same: a menu draws only the highlight with it.
+pub(crate) static TROUGH_MENU_ITEM: Recipe = Recipe::uniform(
+    CornerRadii::all(4.0),
+    0.0,
+    StateLook {
+        border: Token::Clear,
+        ink: Token::Text,
+        layers: &[Layer::Face(Fill::Flat(Token::RowHover))],
+    },
+    &Layout::NONE,
 );

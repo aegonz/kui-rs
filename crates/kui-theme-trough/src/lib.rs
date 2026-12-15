@@ -27,7 +27,7 @@ use crate::kernel::{
     TROUGH_NEGATIVE, TROUGH_POSITIVE, TROUGH_PRIMARY, TROUGH_RAISED,
 };
 use crate::widgets::keys::{TROUGH_HINT, TROUGH_MICRO_KEY, TROUGH_STRIP_KEY};
-use crate::widgets::popups::TROUGH_POPOVER;
+use crate::widgets::popups::{TROUGH_MENU_ITEM, TROUGH_POPOVER};
 use crate::widgets::rows::{
     TROUGH_MARK_PIVOT, TROUGH_MARK_STALE, TROUGH_MARK_TINT, TROUGH_ROW, TROUGH_TABLE_HEAD,
 };
@@ -108,6 +108,7 @@ pub static TROUGH: Feel = Feel::new(
     ]),
 )
 .part(Part::TABLE_HEAD, &TROUGH_TABLE_HEAD)
+.part(Part::MENU_ITEM, &TROUGH_MENU_ITEM)
 .part(Part::POPOVER, &TROUGH_POPOVER)
 .part(Part::MICRO_KEY, &TROUGH_MICRO_KEY)
 .part(Part::SEGMENT_GROUP_IN_ROW, &TROUGH_SEG_GROUP_IN_ROW)

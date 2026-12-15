@@ -16,6 +16,10 @@
 //! repaints 1,000 tiles painting `KEY`, an app catalog's part the feel
 //! styles, and one whose row `KEY` lends (`kui_widgets::ab::DeclaredArm`).
 //!
+//! `widgets/menu_hover_40` moves the pointer to the next row of a 40-row
+//! menu open over a small page each frame: the highlight's Props and one
+//! row write (`kui_widgets::menu::ab::MenuHoverLoad`).
+//!
 //! `widgets/owned_state_churn_100` replaces 100 rows, each a component with
 //! a state of its own, in every frame (`kui_widgets::ab::OwnedChurnLoad`).
 //!
@@ -40,6 +44,7 @@ use kui_widgets::ab::{
     BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, OwnedChurnLoad,
     RebindLoad, RebindStep, SpinnerLoad,
 };
+use kui_widgets::menu::ab::MenuHoverLoad;
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -193,6 +198,23 @@ fn widgets_alloc(c: &mut Criterion) {
             b.iter(|| black_box(load.frame()));
         });
     }
+    let mut menu: Option<MenuHoverLoad> = None;
+    group.bench_function("menu_hover_40", move |b| {
+        let load = match &mut menu {
+            Some(load) => load,
+            empty => {
+                let fonts = Arc::new(kui_text::testing::plex_sans());
+                let mut load = MenuHoverLoad::new(40, fonts);
+                let totals = sample(|| load.frame());
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line("widgets/menu_hover_40", &totals)
+                );
+                empty.insert(load)
+            }
+        };
+        b.iter(|| black_box(load.frame()));
+    });
     group.finish();
 }
 

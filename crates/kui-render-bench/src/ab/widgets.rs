@@ -30,6 +30,10 @@
 //!   renderer's share.
 //! - `widgets/busy_bar_tick`: one busy bar on that page, a frame at each of
 //!   its wakes: one Paint and one Props, its two rows written.
+//! - `widgets/menu_hover_40` and `widgets/menu_hover_256`: a menu of 40
+//!   rows (shown whole) and of 256 (cut by the window) open over a small
+//!   page, the pointer moving to the next row shown each frame: the
+//!   highlight's Props, one row write and no segment (design 1.4 §10, M2).
 //!
 //! The frames are `kui_widgets::ab`'s, as the `core/` workloads' are
 //! kui-core's (base's copy of this file is built against head's crates),
@@ -46,6 +50,7 @@ use kui_widgets::ab::{
     ThemeStep,
 };
 use kui_widgets::list::ab::{ListLoad, ListStep};
+use kui_widgets::menu::ab::MenuHoverLoad;
 
 use super::cells::measure;
 use super::compare::WorkloadRun;
@@ -91,6 +96,12 @@ const SPINNER_TICK: &str = "widgets/spinner_tick";
 
 /// One busy bar moving on a page of 1,000 keys ([`BusyBarLoad`]).
 const BUSY_BAR_TICK: &str = "widgets/busy_bar_tick";
+/// A menu's hover step at 40 and 256 rows ([`MenuHoverLoad`]): name and
+/// rows.
+const MENUS: &[(&str, u32)] = &[
+    ("widgets/menu_hover_40", 40),
+    ("widgets/menu_hover_256", 256),
+];
 
 /// The virtual list's rows (design 1.5 §6.1): a scroll inside a step, a
 /// step, a jump and a fling, at three counts whose visits are equal
@@ -125,6 +136,8 @@ pub const NAMES: &[&str] = &[
     ROOM_PAINT,
     SPINNER_TICK,
     BUSY_BAR_TICK,
+    MENUS[0].0,
+    MENUS[1].0,
     LISTS[0].0,
     LISTS[1].0,
     LISTS[2].0,
@@ -194,6 +207,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
             black_box(load.frame());
         });
     }
+    if let Some(&(_, count)) = MENUS.iter().find(|workload| workload.0 == name) {
+        let mut load = MenuHoverLoad::new(count, Arc::new(kui_text::testing::plex_sans()));
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
     if let Some(&(_, step, count)) = LISTS.iter().find(|workload| workload.0 == name) {
         let mut load = ListLoad::new(step, count);
         return measure(name, advisory, |_| {
@@ -231,7 +250,7 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
 
 #[cfg(test)]
 mod tests {
-    use super::{DECLARED, LISTS, NAMES, THEMES};
+    use super::{DECLARED, LISTS, MENUS, NAMES, THEMES};
 
     /// Every theme and declared-part row is listed in [`NAMES`] exactly
     /// once, as `cells`' tables are.
@@ -242,6 +261,7 @@ mod tests {
             .map(|w| w.0)
             .chain(DECLARED.iter().map(|w| w.0))
             .chain(LISTS.iter().map(|w| w.0))
+            .chain(MENUS.iter().map(|w| w.0))
         {
             let listed = NAMES.iter().filter(|&&listed| listed == name).count();
             assert_eq!(listed, 1, "{name} is listed {listed} times in NAMES");

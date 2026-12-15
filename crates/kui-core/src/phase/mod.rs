@@ -6742,6 +6742,17 @@ impl Lease<'_> {
         self.phases.origin_row(node)
     }
 
+    /// `node`'s descendant hit-test offset ([`PropsCx::set_child_offset`])
+    /// as the last frame set it: `[0.0, 0.0]` when none or unmounted. An
+    /// input's place under a scroll was hit-tested with it, so a handler
+    /// adds its port's offset to turn its `at` into the port's points,
+    /// right even after a wheel earlier in the same batch moved the scroll
+    /// (which moves this offset only at the next Props).
+    #[must_use]
+    pub fn child_offset(&self, node: NodeId) -> [f32; 2] {
+        self.phases.child_offset(node)
+    }
+
     /// Mark `lanes` of `node` to run next frame. A Paint mark of a node
     /// with no segment is dropped: such a node is never painted.
     pub fn dirty(&mut self, node: NodeId, lanes: LaneBits) {
