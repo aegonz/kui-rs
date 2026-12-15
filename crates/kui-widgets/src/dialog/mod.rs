@@ -6,8 +6,10 @@
 //! control (a focused button presses itself, a text field with its own
 //! submit keeps it), then the pop-up's root, which runs the default button
 //! ([`crate::Popup::on_enter`]). An alert that destroys something has no
-//! default: Enter does nothing there. Escape asks the owner, through
-//! `on_dismiss` with [`Reason::Cancel`].
+//! default: Enter does nothing there. A sheet's Escape asks the owner,
+//! through `on_dismiss` with [`Reason::Cancel`], and the sheet stays until
+//! the owner closes it; an alert's Escape answers it through the core and
+//! closes it, with the same reason.
 
 use std::time::Instant;
 

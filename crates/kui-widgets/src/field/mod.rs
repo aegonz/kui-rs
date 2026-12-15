@@ -1044,6 +1044,10 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
     ///   and clears keyboard focus (`Lease::focus(None)`).
     /// - Losing focus without committing (`Event::FocusLost`) restores the
     ///   snapshotted text.
+    /// - **In an open sheet or alert** (its own modal pop-up), Enter with no
+    ///   `on_submit` commits and passes the press on, so the same press
+    ///   presses the default button with the text in; and Escape with
+    ///   nothing to put back passes on, so it asks the sheet.
     ///
     /// Without `.entry(true)`, Escape stays [`Handled::No`] and focus neither
     /// selects all nor auto-reverts.
@@ -1072,8 +1076,9 @@ impl<Src, OnChg, OnSub> TextField<Src, OnChg, OnSub> {
     }
 
     /// Fire `on_submit` on bare Enter (`!repeat`) and consume the key. Without
-    /// `on_submit`, Enter returns `Handled::No` and bubbles unless
-    /// [`Self::entry`] is enabled.
+    /// `on_submit`, Enter returns `Handled::No` and bubbles; with
+    /// [`Self::entry`] it is kept, except in an open sheet or alert, where it
+    /// commits and goes on to the default button.
     #[must_use]
     pub fn on_submit<Sub: FieldAction>(self, on_submit: Sub) -> TextField<Src, OnChg, Sub> {
         TextField {
@@ -1911,6 +1916,20 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
         }
     }
 
+    /// Whether an entry field's text differs from what it had when it took
+    /// the focus: what Escape puts back.
+    fn entry_edited(&self, cx: &mut EventCx<'_>, source: Src) -> bool
+    where
+        Src: FieldSource,
+    {
+        self.has_entry_snapshot && {
+            let lease = cx.lease();
+            source
+                .get(lease)
+                .is_some_and(|state| state.get(lease).text() != self.entry_snapshot)
+        }
+    }
+
     /// Restore the entry-mode focus-gain snapshot into `source` (reusing
     /// `self.entry_snapshot`'s capacity for non-secure fields, and dropping its
     /// buffer immediately on secure fields).
@@ -1970,6 +1989,11 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
     {
         self.focus_press = None;
         if entry && key == Key::Named(NamedKey::Escape) && modifiers.is_empty() {
+            // In a sheet or alert, an Escape with nothing to put back is the
+            // modal's: it asks it, as at a field not in entry mode.
+            if crate::popup::in_open_modal(cx) && !self.entry_edited(cx, source) {
+                return Handled::No;
+            }
             if !repeat {
                 self.entry_committed = false;
                 self.restore_entry_snapshot(cx, source, style, insets, on_change);
@@ -1983,6 +2007,11 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
             Handled::Yes
         } else if key == Key::Named(NamedKey::Enter) && modifiers.is_empty() {
             if entry {
+                // In a sheet or alert, a commit with no action of its own
+                // passes the press on: the same Enter presses the default
+                // button, the text in.
+                let passes =
+                    !repeat && !on_submit.is_configured() && crate::popup::in_open_modal(cx);
                 if !repeat {
                     self.entry_committed = true;
                     self.has_entry_snapshot = false;
@@ -1996,7 +2025,7 @@ impl<Src, OnChg, OnSub> TextFieldBody<Src, OnChg, OnSub> {
                     }
                     cx.lease().focus(None);
                 }
-                Handled::Yes
+                if passes { Handled::No } else { Handled::Yes }
             } else if on_submit.is_configured() {
                 if !repeat {
                     self.typing.told(cx, false, |lease| on_submit.fire(lease));
