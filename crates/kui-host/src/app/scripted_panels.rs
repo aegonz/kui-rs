@@ -4,9 +4,9 @@
 //! when none is scripted; a test that holds its requests answers them with
 //! [`ScriptedPanels::answer`].
 //!
-//! **What the fake accepts and the system host refuses.** The fake applies
-//! the request's own check (`HostRequest::check`) and nothing more, so it
-//! answers some panels the system host refuses:
+//! **Where the fake and the system host differ.** By default the fake
+//! applies only the request's own check (`HostRequest::check`); the
+//! differences that remain, and what narrows each:
 //! - **A type the system cannot make**: a compound extension (`tar.gz`) or
 //!   an identifier neither the system nor the app's Info.plist declares
 //!   (`com.refapp.layout` from a bare binary). The system host answers
@@ -19,7 +19,8 @@
 //!   answers each panel as it arrives, so no two ever show at once.
 //! - **Activation**: a free-standing panel (from a `HostHandle`) may show
 //!   behind the active app on the system host, and its answer then waits
-//!   for the user; the fake answers it at once.
+//!   for the user; the running fake answers it at once (the held fake
+//!   holds it like any other).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -63,7 +64,8 @@ impl ScriptedPanels {
     /// `Invalid` and uses no scripted pick, as the system host answers a
     /// type it cannot make (a compound extension, an undeclared
     /// identifier). Types compare as the system host reads them: trimmed,
-    /// and an extension's leading dot dropped (`.csv` is `csv`).
+    /// an extension's leading dot dropped (`.csv` is `csv`), and ASCII case
+    /// ignored, as the system's type lookup ignores it.
     pub fn refuse_type(&self, kind: impl Into<String>) {
         self.refused.lock().push(kind.into());
     }
@@ -87,10 +89,11 @@ impl ScriptedPanels {
         fn bare(kind: &str) -> &str {
             kind.trim().trim_start_matches('.')
         }
-        if types
-            .iter()
-            .any(|kind| refused.iter().any(|no| bare(no) == bare(kind)))
-        {
+        if types.iter().any(|kind| {
+            refused
+                .iter()
+                .any(|no| bare(no).eq_ignore_ascii_case(bare(kind)))
+        }) {
             return Err(HostError::Invalid("a type names no file type"));
         }
         Ok(())
@@ -209,7 +212,7 @@ mod tests {
     }
 
     /// A refused type answers `Invalid` and uses no pick, in an open or a
-    /// save panel's list, with or without a leading dot; a panel naming
+    /// save panel's list, with or without a leading dot, in any case; a panel naming
     /// only other types answers the script.
     #[test]
     fn a_refused_type_answers_invalid_and_uses_no_pick() {
@@ -222,7 +225,7 @@ mod tests {
             &log,
             OpenPanel::files().of_types(["csv", "com.refapp.layout"]),
         ));
-        panels.answer(job(&log, SavePanel::new().of_types([" tar.gz"])));
+        panels.answer(job(&log, SavePanel::new().of_types([" TAR.gz"])));
         assert_eq!(panels.left(), 1, "no pick used");
         panels.answer(job(&log, SavePanel::new().of_types(["refapp", "gz"])));
         let invalid = HostError::Invalid("a type names no file type");
