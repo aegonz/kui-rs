@@ -1,7 +1,7 @@
-//! The OS input settings' window side, headless (F-928):
+//! The OS input settings' window side, headless (F-928, B-pop2):
 //! `WindowEvent::InputPreferencesChanged` reaching the core through the real
 //! window loop, as the runner sends it after the first press once the
-//! window becomes key.
+//! window becomes key, and after a Tab.
 //!
 //! - A press reads the scroll-track setting the last event gave
 //!   (`EventCx::scroll_track_jumps`); a window pages until told otherwise.
@@ -10,9 +10,12 @@
 //!   produce point; one that came after it reads the new one.
 //! - A setting alone builds no frame, and one that changes nothing does
 //!   nothing.
+//! - Full Keyboard Access is on until told otherwise, and follows the
+//!   setting alone too.
 //!
 //! Reading the setting from the OS and when (the open, the first press at
-//! each key gain) is the runner's (`input_read`, `sync_input_preferences`) and
+//! each key gain, each Tab for Full Keyboard Access) is the runner's
+//! (`input_read`, `sync_input_preferences`) and
 //! kui-host's (`InputPreferences::read`); the read at the open and the
 //! key's meaning on a real Mac are an owner-attended check. The arm's
 //! frame for input that came before a change is not asserted here: that
@@ -21,11 +24,13 @@
 use std::sync::{Arc, Mutex};
 
 use kui_app::SetupCx;
-use kui_app::testing::{Env, Harness};
+use kui_app::testing::{Env, Harness, Modifiers, NamedKey};
 use kui_core::input::{Event, Handled};
-use kui_core::node::NodeFlags;
-use kui_core::phase::{Body, Config, EventCx};
+use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind};
+use kui_core::phase::{Body, Config, EventCx, MeasureCx, Rd, lane};
+use kui_core::slots::At;
 use kui_host::window::InputPreferences;
+use kui_types::Size;
 
 type Log = Arc<Mutex<Vec<String>>>;
 
@@ -67,9 +72,15 @@ fn taken(log: &Log) -> Vec<String> {
 
 const JUMPS: InputPreferences = InputPreferences {
     scroll_track_jumps: true,
+    full_keyboard_access: true,
 };
 const PAGES: InputPreferences = InputPreferences {
     scroll_track_jumps: false,
+    full_keyboard_access: true,
+};
+const NO_FKA: InputPreferences = InputPreferences {
+    scroll_track_jumps: false,
+    full_keyboard_access: false,
 };
 
 /// A press reads the setting the last event gave, in order with input: the
@@ -118,4 +129,69 @@ fn a_setting_alone_builds_no_frame() {
     harness.pointer_click(100.0, 100.0);
     harness.step();
     assert_eq!(taken(&log), ["down jumps=true"], "the change was applied");
+}
+
+/// Full Keyboard Access: on until told otherwise (a window starts as the
+/// harness does), off and on again by the setting alone, with no frame.
+#[test]
+fn full_keyboard_access_follows_the_setting() {
+    let (mut harness, _log) = window();
+    let _ = harness.steps(3);
+    assert!(
+        harness.core().phases().full_keyboard_access(),
+        "on until told"
+    );
+    assert_eq!(InputPreferences::default(), PAGES, "the start");
+
+    harness.input_preferences(NO_FKA);
+    assert_eq!(harness.steps(3).builds, 0, "no frame");
+    assert!(!harness.core().phases().full_keyboard_access());
+    assert!(!harness.core().phases().scroll_track_jumps());
+
+    harness.input_preferences(PAGES);
+    let _ = harness.steps(1);
+    assert!(harness.core().phases().full_keyboard_access());
+}
+
+/// A Tab stop with room: Tab passes over a node laid out with no area.
+struct Stop;
+
+impl Body for Stop {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(40.0, 20.0)
+    }
+}
+
+/// Full Keyboard Access keeps its order with the Tabs around it: over a
+/// field, a control and a field, a Tab before the change reaches the
+/// control, and one after it passes the control, all in one step.
+#[test]
+fn full_keyboard_access_keeps_its_order_with_the_tabs() {
+    let (mut harness, _log) = window();
+    let root = harness.root();
+    let stop = |extra: NodeFlags| MountSpec {
+        flags: NodeFlags::FOCUSABLE | NodeFlags::KEYS | extra,
+        ..MountSpec::new(NodeKind::new(1))
+    };
+    let [first, control, last]: [NodeId; 3] = harness.edit(|lease| {
+        [NodeFlags::NONE, NodeFlags::TAB_CONTROL, NodeFlags::NONE].map(|extra| {
+            lease
+                .mount(Some(root), At::End, stop(extra), Stop)
+                .expect("mounted")
+        })
+    });
+    let _ = harness.steps(3);
+    harness.edit(|lease| lease.focus(Some(first)));
+    let _ = harness.steps(1);
+    assert_eq!(harness.core().phases().focused(), Some(first));
+
+    harness.key_named(NamedKey::Tab, Modifiers::default());
+    harness.input_preferences(NO_FKA);
+    harness.key_named(NamedKey::Tab, Modifiers::default());
+    harness.step();
+    assert_eq!(
+        harness.core().phases().focused(),
+        Some(last),
+        "the first Tab reached the control {control:?}, the second passed it"
+    );
 }

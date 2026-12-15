@@ -549,7 +549,8 @@ pub enum WindowEvent {
     },
 
     /// The operating system's input settings changed (F-928): the app
-    /// read them as the window became key and found them changed since it
+    /// read them after the first press once the window became key, or Full
+    /// Keyboard Access after a Tab (B-pop2), and found them changed since it
     /// last gave them ([`crate::window::InputPreferences`]). In order with
     /// the window's input: what came before it reads the old settings. Not
     /// coalesced: rare, and the newest one is applied last.

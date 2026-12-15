@@ -1535,9 +1535,9 @@ impl Harness {
     }
 
     /// The OS input settings change, as the main thread reports them after
-    /// the first press once the window becomes key (F-928); the next step
-    /// delivers them, in order
-    /// with the input sent before and after.
+    /// the first press once the window becomes key (F-928) or, for Full
+    /// Keyboard Access, after a Tab is sent (B-pop2); the next step delivers
+    /// them, in order with the input sent before and after.
     pub fn input_preferences(&self, preferences: InputPreferences) {
         self.send(WindowEvent::InputPreferencesChanged(preferences));
     }

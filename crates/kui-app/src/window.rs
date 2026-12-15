@@ -2151,7 +2151,8 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
             // first, and a press after it reads the new ones. A frame only
             // for what that input left the phases.
             WindowEvent::InputPreferencesChanged(preferences)
-                if self.phases.scroll_track_jumps() != preferences.scroll_track_jumps =>
+                if self.phases.scroll_track_jumps() != preferences.scroll_track_jumps
+                    || self.phases.full_keyboard_access() != preferences.full_keyboard_access =>
             {
                 let dispatched = !self.pending.is_empty();
                 if dispatched {
@@ -2159,6 +2160,8 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                 }
                 self.phases
                     .set_scroll_track_jumps(preferences.scroll_track_jumps);
+                self.phases
+                    .set_full_keyboard_access(preferences.full_keyboard_access);
                 return dispatched && self.phases.wants_frame();
             }
             _ => {}
