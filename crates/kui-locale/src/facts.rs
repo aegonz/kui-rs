@@ -353,13 +353,14 @@ pub(crate) struct Style {
     pub(crate) iso: bool,
 }
 
-/// One currency of the table, in 12 bytes (§6.1's memory row): the
-/// code's letters, the decimals and three flags in one byte, two spans.
+/// One currency of the table, in 12 bytes (§6.1's memory row): the code
+/// and a byte of decimals and flags in one word, two spans.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Entry {
-    letters: [u8; 3],
-    /// The decimals (bits 0-4), common (5), the symbol's edges (6, 7).
-    bits: u8,
+    /// The code's [`Currency`] value (bits 8-31), so a search probe reads
+    /// it with one load and a shift; the decimals (bits 0-4), common (5),
+    /// the symbol's edges (6, 7).
+    packed: u32,
     pub(crate) symbol: Span,
     name: Span,
 }
@@ -369,34 +370,39 @@ const _: () = assert!(MAX_SCALE < 32);
 
 impl Entry {
     fn new(code: Currency, digits: u8, common: bool, edges: [bool; 2]) -> Self {
+        let bits = digits.min(MAX_SCALE)
+            | u8::from(common) << 5
+            | u8::from(edges[0]) << 6
+            | u8::from(edges[1]) << 7;
         Self {
-            letters: code.letters(),
-            bits: digits.min(MAX_SCALE)
-                | u8::from(common) << 5
-                | u8::from(edges[0]) << 6
-                | u8::from(edges[1]) << 7,
+            packed: code.0 << 8 | u32::from(bits),
             symbol: Span::default(),
             name: Span::default(),
         }
     }
 
     pub(crate) const fn code(&self) -> Currency {
-        Currency::code(self.letters)
+        Currency(self.packed >> 8)
+    }
+
+    /// The decimals and flags byte.
+    const fn bits(&self) -> u8 {
+        self.packed as u8
     }
 
     /// The default number of decimals.
     pub(crate) const fn digits(&self) -> u8 {
-        self.bits & 0x1f
+        self.bits() & 0x1f
     }
 
     const fn common(&self) -> bool {
-        self.bits & 1 << 5 != 0
+        self.bits() & 1 << 5 != 0
     }
 
     /// Whether the symbol's first and last characters are symbols or
     /// separators.
     pub(crate) const fn edges(&self) -> [bool; 2] {
-        [self.bits & 1 << 6 != 0, self.bits & 1 << 7 != 0]
+        [self.bits() & 1 << 6 != 0, self.bits() & 1 << 7 != 0]
     }
 }
 
