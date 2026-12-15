@@ -17,6 +17,7 @@ use kui_records::{
 };
 use kui_render::{EncodeMode, FrameReport, RetainedTarget, WindowConfig, WindowRenderer};
 use kui_types::Color;
+use std::sync::Arc;
 
 const WIDTH: u32 = 160;
 const HEIGHT: u32 = 120;
@@ -970,6 +971,16 @@ struct Board {
     live: Vec<bool>,
     flat: Vec<bool>,
     low: Vec<bool>,
+    /// Per key: its label on its own row, not its chassis (a key up: its
+    /// chassis then holds a run only with its rim low; pressing it puts the
+    /// label on the chassis, whose group appears in the key's, F-771 4a).
+    up: Vec<bool>,
+    /// Per key: 24 small quads on its own row after its label (a key of
+    /// many entries).
+    fat: Vec<bool>,
+    /// Per key: its label on the next key's row (a group its segment opens
+    /// that the next key's runs join).
+    tail: Vec<bool>,
     /// Per key: an effect in place of its line (1) or after its records
     /// (2), a barrier either way; 0 for none.
     fx: Vec<u8>,
@@ -1000,6 +1011,9 @@ impl Board {
             live: vec![true; keys],
             flat: vec![false; keys],
             low: vec![false; keys],
+            up: vec![false; keys],
+            fat: vec![false; keys],
+            tail: vec![false; keys],
             fx: vec![0; keys],
             plates: true,
             scroll: 0.0,
@@ -1089,8 +1103,24 @@ impl Board {
                 [w - 4.0, h / 2.0],
                 1.5,
                 fill(220),
-                chassis,
+                if self.tail[index] {
+                    on(Self::key_row(index + 1))
+                } else if self.up[index] {
+                    key
+                } else {
+                    chassis
+                },
             )]);
+        }
+        if self.fat[index] {
+            for at in 0..24 {
+                let (x, y) = ((at % 6) as f32 * 4.0, (at / 6) as f32 * 4.0);
+                segment.push(&[QuadRec::new(
+                    [x, y, x + 4.5, y + 4.5],
+                    fill(40 + 8 * at as u8),
+                    key,
+                )]);
+            }
         }
         if self.rim[index] {
             let on = if self.low[index] { chassis } else { key };
@@ -3216,5 +3246,906 @@ fn a_reused_child_beside_a_rewritten_run_of_p_layers_as_from_scratch() {
         report.entries_carried > 2,
         "{} carried",
         report.entries_carried
+    );
+}
+
+/// Three windows fed the same deltas (F-771 step 4a): one patching its cut
+/// in the store's windows, one that only cuts, and one layering from
+/// scratch every frame.
+struct Trio {
+    patching: WindowRenderer,
+    cutting: WindowRenderer,
+    scratch: WindowRenderer,
+    /// A patching window drawn in damaged rects (its damage reads the
+    /// patched groups' trees, roots and epochs).
+    damaged: WindowRenderer,
+    targets: [RetainedTarget; 4],
+}
+
+impl Trio {
+    fn new(shared: &Arc<kui_render::DeviceShared>, config: WindowConfig) -> Self {
+        let mut cutting = WindowRenderer::new(shared, config);
+        cutting.set_cuts_only(true);
+        Self {
+            patching: WindowRenderer::new(shared, config),
+            cutting,
+            scratch: WindowRenderer::new(shared, config),
+            damaged: WindowRenderer::new(shared, config),
+            targets: [0; 4].map(|_| RetainedTarget::new(shared, WIDTH, HEIGHT)),
+        }
+    }
+
+    /// `delta` applied to and drawn whole by all three: the layers and the
+    /// entries' epochs (which a frame drawn in damaged rects reads) equal
+    /// the scratch window's, and, with `pixels`, the pixels too. The
+    /// patching and the cutting windows' reports.
+    fn step(
+        &mut self,
+        shared: &kui_render::DeviceShared,
+        delta: &FrameDelta,
+        pixels: bool,
+        what: &str,
+    ) -> [FrameReport; 2] {
+        self.step_all(shared, &[delta], pixels, what)
+    }
+
+    /// [`Self::step`] with `deltas` applied in turn before one frame.
+    fn step_all(
+        &mut self,
+        shared: &kui_render::DeviceShared,
+        deltas: &[&FrameDelta],
+        pixels: bool,
+        what: &str,
+    ) -> [FrameReport; 2] {
+        for window in [
+            &mut self.patching,
+            &mut self.cutting,
+            &mut self.scratch,
+            &mut self.damaged,
+        ] {
+            for delta in deltas {
+                window.apply(delta);
+            }
+        }
+        self.scratch.set_encode_mode(EncodeMode::PerRun);
+        self.scratch.set_encode_mode(EncodeMode::Layered);
+        let patched = self.patching.render_full(&self.targets[0]);
+        let cut = self.cutting.render_full(&self.targets[1]);
+        self.scratch.render_full(&self.targets[2]);
+        self.damaged.render(&self.targets[3]);
+        let fresh = self.scratch.layers();
+        assert_eq!(self.patching.layers(), fresh, "{what}: the layers differ");
+        assert_eq!(
+            self.cutting.layers(),
+            fresh,
+            "{what}: the cutting window's layers differ"
+        );
+        assert_eq!(
+            self.damaged.layers(),
+            fresh,
+            "{what}: the damaged window's layers differ"
+        );
+        let epochs = self.scratch.epochs();
+        assert_eq!(self.patching.epochs(), epochs, "{what}: the epochs differ");
+        assert_eq!(
+            self.damaged.epochs(),
+            epochs,
+            "{what}: the damaged window's epochs differ"
+        );
+        if pixels {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|at| self.targets[at].read_pixels(shared));
+            assert!(a.chunks(4).any(|p| p != [0; 4]), "{what}: the board draws");
+            assert_eq!(differing(&a, &c), 0, "{what}: the pixels differ");
+            assert_eq!(differing(&b, &c), 0, "{what}: the cut's pixels differ");
+            assert_eq!(
+                differing(&d, &c),
+                0,
+                "{what}: the damaged window's pixels differ"
+            );
+        }
+        [patched, cut]
+    }
+}
+
+/// A frame's work that a patched cut must leave as a cut leaves it, on the
+/// frames after it with no structural change: footprints, offsets, entries
+/// walked and queries. (Group visits differ: a patched cut keeps the
+/// container chain a cut drops and walks again.)
+fn quiet_work(report: &FrameReport) -> [u32; 5] {
+    [
+        report.footprint_writes,
+        report.layer_writes,
+        report.entries_walked,
+        report.layer_queries,
+        report.layer_fallbacks,
+    ]
+}
+
+impl Board {
+    /// Key `index` pressed or let go: its label onto its chassis row or
+    /// back onto its own row (F-771 step 4a, the press's shape: the same
+    /// runs, one on another row; the chassis's group appears in the key's
+    /// group or goes, unless its rim is low there).
+    fn press(&mut self, delta: &mut FrameDelta, index: usize) {
+        self.up[index] = !self.up[index];
+        self.write_key(delta, index);
+    }
+
+    /// One frame of presses (one to three keys, its rim low or back now and
+    /// then), mostly with a key or a chassis moved, the content scrolled or
+    /// the hairs' row moved in the same delta; now and then a frame of
+    /// moves alone, or of a change a patch does not take (a rim added or
+    /// dropped, a new order key, a key's row made an opacity row).
+    fn press_edit(&mut self, rng: &mut Rng, delta: &mut FrameDelta) {
+        delta.reset();
+        let keys = self.keys as u64;
+        let pick = |rng: &mut Rng| rng.below(keys) as usize;
+        let roll = rng.below(100);
+        if roll < 80 {
+            for _ in 0..=rng.below(3) {
+                let index = pick(rng);
+                if self.live[index] && self.fx[index] == 0 {
+                    if self.rim[index] && rng.below(4) == 0 {
+                        self.low[index] = !self.low[index];
+                        self.write_key(delta, index);
+                    } else {
+                        self.press(delta, index);
+                    }
+                }
+            }
+        }
+        let index = pick(rng);
+        match rng.below(10) {
+            0..3 => {
+                self.at[index][1] = (self.at[index][1] + Self::step(rng)).clamp(-10.0, 110.0);
+                self.write_key_rows(delta, index);
+            }
+            3..5 => {
+                self.chassis[index][0] =
+                    (self.chassis[index][0] + Self::step(rng)).clamp(-6.0, 12.0);
+                self.write_key_rows(delta, index);
+            }
+            5 => {
+                self.scroll = (self.scroll + Self::step(rng)).clamp(-20.0, 20.0);
+                self.write_scroll(delta);
+            }
+            6 => {
+                self.hairs = if self.hairs > 80.0 {
+                    rng.unit() * 20.0
+                } else {
+                    160.0 + rng.unit() * 20.0
+                };
+                self.write_hairs_row(delta);
+            }
+            _ => {}
+        }
+        if roll >= 96 && self.live[index] {
+            match roll {
+                96 => self.rim[index] = !self.rim[index],
+                97 => self.order[index] = rng.below(2 * self.keys as u64 + 2),
+                _ => {
+                    self.flat[index] = !self.flat[index];
+                    self.write_key_rows(delta, index);
+                }
+            }
+            self.write_key(delta, index);
+        }
+    }
+}
+
+/// F-771 step 4a: presses (a key's label onto its chassis row or back, its
+/// rim low or back), one to three a frame, with moves, scrolls and the
+/// hairs' row in the same deltas, on a scattered board of 300 keys whose
+/// keys draw only in their own rows, every 50th with an effect (a barrier:
+/// a patch moves the later epochs' roots and opens groups in them). A
+/// window that patches its cuts in the store's windows keeps a fresh
+/// window's layers and epochs every frame, and its pixels every
+/// [`CHECK_EVERY`] frames (its debug checks hold its groups, entries, row
+/// index and chains to a cut's every patched frame). On every frame
+/// without a structural change it does the work of a window that only
+/// cuts: a row index or a chain a patch left wrong seeds other entries, or
+/// misses some. Most presses patch: the others fall back for the reasons
+/// the board gives them (a key after a hair opens the content's group
+/// again; a rim added or dropped, an order key or a regroup), each
+/// counted.
+#[test]
+fn presses_patch_the_cut_and_layer_as_from_scratch() {
+    let shared = common::shared();
+    let mut rng = Rng(0x0771_4a01);
+    let mut board = Board::scattered(300, &mut rng);
+    board.plates = false;
+    for index in 0..board.keys {
+        board.up[index] = index % 2 == 0;
+    }
+    for index in (25..board.keys).step_by(50) {
+        board.fx[index] = 2;
+    }
+    let mut trio = Trio::new(&shared, board.config());
+    trio.step(&shared, &board.full(), true, "the full frame");
+    let mut delta = FrameDelta::new();
+    let (mut patched, mut quiet, mut moved, mut based) = (0u32, 0u32, 0u64, 0u32);
+    let mut fallbacks = std::collections::BTreeMap::<String, u32>::new();
+    for frame in 1..=500 {
+        board.press_edit(&mut rng, &mut delta);
+        let what = format!("frame {frame}");
+        let [report, cut] = trio.step(&shared, &delta, frame % CHECK_EVERY == 0, &what);
+        if report.cut_patched {
+            patched += 1;
+            moved += u64::from(report.groups_moved);
+            based = based.max(trio.patching.kept_groups_based());
+            assert_eq!(report.cut_fallback, None, "{what}");
+        } else if let Some(why) = report.cut_fallback {
+            *fallbacks.entry(format!("{why:?}")).or_default() += 1;
+        } else {
+            quiet += 1;
+            assert_eq!(
+                quiet_work(&report),
+                quiet_work(&cut),
+                "{what}: the work differs from the cut's"
+            );
+        }
+    }
+    let counted: u64 = trio.patching.counters().encode.cut_fallbacks.total();
+    eprintln!(
+        "{patched} patched ({moved} groups moved), {quiet} quiet, fallbacks {fallbacks:?} \
+         ({counted} counted)"
+    );
+    assert_eq!(
+        trio.patching.counters().encode.cuts_patched,
+        u64::from(patched)
+    );
+    // And the full frame's: the first is a reset.
+    assert_eq!(counted, 1 + u64::from(fallbacks.values().sum::<u32>()));
+    assert!(patched >= 250, "{patched} patched, fallbacks {fallbacks:?}");
+    // The design's floor (F-771 section 4): at least 8 in 10 structural
+    // frames patched, a version that always cuts failing it.
+    let cut_again: u32 = fallbacks.values().sum();
+    assert!(
+        patched * 10 >= (patched + cut_again) * 8,
+        "{patched} patched, fallbacks {fallbacks:?}"
+    );
+    assert!(quiet >= 20, "{quiet} quiet frames");
+    assert!(
+        fallbacks.contains_key("Opener") && fallbacks.contains_key("Count"),
+        "{fallbacks:?}"
+    );
+    // The positive control of the kept bases: a patched frame keeps groups
+    // whose base is not 0 (one carried as 0 would read wrong layers).
+    assert!(based > 0, "no patched frame kept a group with a base");
+}
+
+/// The work of presses and releases on a grid board of `keys` keys, with
+/// every key up and its rim on its own row: key 30 pressed (its chassis's
+/// group opens in its group: a group more, after which every group moves
+/// an index); key 31 pressed as key 30 is let go (one window of two
+/// segments, whose shifts cancel); key 31 let go; key 35 pressed; key 37
+/// pressed as key 35 is let go (the groups between move).
+fn press_work(keys: usize) -> Vec<(Work, u32)> {
+    let shared = common::shared();
+    let mut board = Board::grid(keys);
+    board.plates = false;
+    board.up.fill(true);
+    board.low.fill(false);
+    let mut trio = Trio::new(&shared, board.config());
+    trio.step(&shared, &board.full(), true, "the full frame");
+    let mut delta = FrameDelta::new();
+    let mut frames = Vec::new();
+    for (frame, pressed) in [&[30][..], &[31, 30], &[31], &[35], &[37, 35]]
+        .into_iter()
+        .enumerate()
+    {
+        delta.reset();
+        for &index in pressed {
+            board.press(&mut delta, index);
+        }
+        let what = format!("{keys} keys, frame {frame}: {pressed:?}");
+        let [report, _] = trio.step(&shared, &delta, true, &what);
+        assert!(report.cut_patched, "{what}: {:?}", report.cut_fallback);
+        // Each key's group carried in its place.
+        assert!(
+            report.entries_carried as usize >= pressed.len(),
+            "{what}: {report:?}"
+        );
+        frames.push((work(&report), report.groups_moved));
+    }
+    frames
+}
+
+/// F-771 step 4a, the per-change property: a press, a release, and a
+/// press beside a release, patched on grid boards of 100 and of 1,000
+/// keys, do the same layering work (footprints, offsets, entries walked
+/// and group visits); a cut's visits grow with the board, a patch's do
+/// not. Moving the groups is the patch's one walk that follows the board:
+/// a press alone moves every group after the key's (the tail), and a press
+/// beside a release moves only the groups between (their shifts cancel),
+/// the same on either board.
+#[test]
+fn a_press_does_the_same_work_on_a_board_ten_times_larger() {
+    let small = press_work(100);
+    let large = press_work(1_000);
+    let works = |frames: &[(Work, u32)]| frames.iter().map(|&(work, _)| work).collect::<Vec<_>>();
+    assert_eq!(works(&small), works(&large));
+    assert!(
+        large
+            .iter()
+            .all(|&((_, _, _, visits), _)| (2..=40).contains(&visits)),
+        "{large:?}"
+    );
+    // A press or a release alone: the tail moves, grown with the board.
+    for at in [0, 2, 3] {
+        assert!(
+            small[at].1 >= 60 && large[at].1 >= 10 * small[at].1 - 40,
+            "{small:?} {large:?}"
+        );
+    }
+    // A press beside a release: the shifts cancel past the second.
+    for at in [1, 4] {
+        assert_eq!(small[at].1, large[at].1, "{small:?} {large:?}");
+        assert!(small[at].1 <= 8, "{small:?}");
+    }
+}
+
+/// F-771 step 4a, the row index and the chain across a patched cut: a key
+/// moved (its row's entry changed: the chain is built), key 10 pressed (a
+/// group more: every later group moves an index), key 50 moved (the chain
+/// must reach its group at its new index), then key 10's chassis moved and
+/// key 10's own row moved (their entries: the chain), and last the
+/// chassis row scaled, then key 10's row (dirty rows: the row index must
+/// hold the label the press moved onto the chassis row, and not on key
+/// 10's row). Each frame after the press does the work a window that only
+/// cuts does, and every layer and pixel is a fresh window's.
+#[test]
+fn a_patched_cut_keeps_the_row_index_and_the_chain() {
+    let shared = common::shared();
+    let mut board = Board::grid(100);
+    board.plates = false;
+    board.up.fill(true);
+    let mut trio = Trio::new(&shared, board.config());
+    trio.step(&shared, &board.full(), true, "the full frame");
+    let mut delta = FrameDelta::new();
+    let (key, chassis) = (Board::key_row(10), Board::key_row(10) + 1);
+    for frame in 0..8 {
+        delta.reset();
+        match frame {
+            0 | 2 => {
+                board.at[50][1] += 1.5;
+                board.write_key_rows(&mut delta, 50);
+            }
+            1 => board.press(&mut delta, 10),
+            3 | 5 => {
+                board.chassis[10][0] += 1.0;
+                board.write_key_rows(&mut delta, 10);
+            }
+            4 => {
+                board.at[10][0] += 1.0;
+                board.write_key_rows(&mut delta, 10);
+            }
+            6 => {
+                let [x, y] = board.chassis[10];
+                let scaled = [[1.25, 0.0], [0.0, 1.25], [x, y]];
+                let local = RowLocal::new(row(key), RowKind::Affine).with_affine(scaled);
+                Board::write_row(&mut delta, chassis, local);
+            }
+            _ => {
+                let [x, y] = board.at[10];
+                let scaled = [[1.5, 0.0], [0.0, 1.5], [x, y]];
+                let local = RowLocal::new(row(1), RowKind::Affine).with_affine(scaled);
+                Board::write_row(&mut delta, key, local);
+            }
+        }
+        let what = format!("frame {frame}");
+        let [report, cut] = trio.step(&shared, &delta, true, &what);
+        if frame == 1 {
+            assert!(report.cut_patched, "{what}: {:?}", report.cut_fallback);
+            assert!(report.groups_moved >= 80, "{what}: {report:?}");
+        } else {
+            assert!(report.footprint_writes > 0, "{what}: nothing layered");
+            assert_eq!(quiet_work(&report), quiet_work(&cut), "{what}");
+        }
+    }
+}
+
+/// F-771 step 4a: a structural frame the patch does not take cuts again,
+/// counted by why, and layers as from scratch: a reset; a regroup (a key's
+/// row made an opacity row); a window whose run count changed (a rim
+/// added); a sort (an order key); a run in a group open across the window
+/// (a plate on the content row), or a window whose top groups changed (a
+/// label onto the next key's row); a key after a hair (it opens the
+/// content's group again); an effect in the window (a barrier); more than
+/// 16 windows; windows holding more than an eighth of the painter list; a
+/// press beside keys reshaped in place, whose vacated footprints pass a
+/// quarter of the entries; and presses past the headroom a cut reserved
+/// (each press a group more), at the press the cut's room allows, after
+/// which the cut reserves again and presses patch.
+#[test]
+fn cuts_that_cannot_patch_fall_back_counted_by_reason() {
+    use kui_render::CutFallback as Why;
+    let shared = common::shared();
+    let fresh = |plates: bool, keys: usize| {
+        let mut board = Board::grid(keys);
+        board.plates = plates;
+        board.up.fill(true);
+        board
+    };
+    /// A reason, and the edit that should fall back for it.
+    type Case<'a> = (Why, &'a dyn Fn(&mut Board, &mut FrameDelta));
+    // A key's runs with plates off: its plate and face on its row are one
+    // run, its label another, its rim a third, an effect after its records
+    // a fourth (a barrier).
+    let runs = |board: &Board, index: usize| {
+        2 + usize::from(board.rim[index]) + usize::from(board.fx[index] == 2)
+    };
+    let cases: [Case<'_>; 12] = [
+        (Why::Reset, &|board, delta| *delta = board.full()),
+        (Why::Regroup, &|board, delta| {
+            board.flat[20] = true;
+            board.write_key_rows(delta, 20);
+            board.press(delta, 30);
+        }),
+        (Why::Count, &|board, delta| {
+            board.rim[20] = !board.rim[20];
+            board.write_key(delta, 20);
+        }),
+        (Why::Walked, &|board, delta| {
+            board.order[20] = 2 * 60 + 2;
+            board.press(delta, 20);
+        }),
+        (Why::Ancestor, &|board, delta| {
+            board.plates = true;
+            *delta = board.full();
+        }),
+        (Why::Ancestor, &|board, delta| {
+            // Its label onto the next key's row, its rim still on its own
+            // (as many runs): the key's window opens three groups in the
+            // content's group where it held one.
+            assert!(board.rim[21] && !board.low[21]);
+            board.tail[21] = true;
+            board.write_key(delta, 21);
+        }),
+        (Why::Straddle, &|board, delta| {
+            // Its label on the next key's row in the last cut: the group
+            // its window opened there held the next key's runs too.
+            board.tail[20] = false;
+            board.press(delta, 20);
+        }),
+        (Why::Opener, &|board, delta| board.press(delta, 41)),
+        (Why::Barrier, &|board, delta| board.press(delta, 60)),
+        (Why::Windows, &|board, delta| {
+            for index in 0..17 {
+                board.press(delta, 2 * index + 1);
+            }
+        }),
+        (Why::Bound, &|board, delta| {
+            // Sixteen keys with rims (three runs each, where a key without
+            // has two): 48 runs, over an eighth of the list's (some 330).
+            let len = (0..board.keys)
+                .map(|index| runs(board, index))
+                .sum::<usize>()
+                + HAIRS;
+            let held: usize = (1..=16).map(|index| runs(board, 3 * index)).sum();
+            assert!(held * 8 > len, "{held} of {len}");
+            for index in 1..=16 {
+                assert!(board.rim[3 * index]);
+                board.press(delta, 3 * index);
+            }
+        }),
+        (Why::Vacated, &|board, delta| {
+            // Fifty keys reshaped in place (all their runs vacate their
+            // footprints): with the press's, past a quarter of the entries.
+            board.press(delta, 30);
+            for index in (0..50).filter(|&index| index != 30) {
+                board.face[index] = [12.0, 8.0];
+                board.write_key(delta, index);
+            }
+        }),
+    ];
+    for (why, edit) in cases {
+        // The store splices at most an eighth of the segments' windows and
+        // walks past it: 17 windows need 136 segments.
+        let keys = if matches!(why, Why::Windows | Why::Bound) {
+            140
+        } else {
+            100
+        };
+        let mut board = fresh(false, keys);
+        board.fx[60] = 2;
+        board.tail[20] = why == Why::Straddle;
+        let mut trio = Trio::new(&shared, board.config());
+        trio.step(&shared, &board.full(), false, "the full frame");
+        let mut delta = FrameDelta::new();
+        edit(&mut board, &mut delta);
+        let what = format!("{why:?}");
+        let [report, _] = trio.step(&shared, &delta, true, &what);
+        if why == Why::Ancestor && board.plates {
+            // The plates' full frame cut; their press falls back.
+            delta.reset();
+            board.press(&mut delta, 20);
+            let [report, _] = trio.step(&shared, &delta, true, &what);
+            assert_eq!(report.cut_fallback, Some(why), "{what}");
+        } else {
+            assert_eq!(report.cut_fallback, Some(why), "{what}");
+        }
+        assert!(!report.cut_patched, "{what}");
+        assert_eq!(
+            trio.patching.counters().encode.cut_fallbacks.get(why),
+            1 + u64::from(why == Why::Reset),
+            "{what}"
+        );
+    }
+    // Each press a group more, never let go: the headroom runs out, the
+    // cut reserves again, and the presses patch after it.
+    let mut board = fresh(false, 100);
+    let mut trio = Trio::new(&shared, board.config());
+    trio.step(&shared, &board.full(), false, "the full frame");
+    // The full frame's groups: the cut's room is an eighth more and 64.
+    let groups = trio.patching.groups_rebased() as usize;
+    assert!(groups > board.keys, "{groups} groups");
+    let mut delta = FrameDelta::new();
+    let mut seen = Vec::new();
+    for index in 0..board.keys {
+        // Key 0 opens the root's group, and a key after a hair the
+        // content's: both fall back.
+        if [0, 41, 56, 71, 86].contains(&index) {
+            continue;
+        }
+        delta.reset();
+        board.press(&mut delta, index);
+        let what = format!("press {index}");
+        let [report, _] = trio.step(&shared, &delta, index % 10 == 0, &what);
+        seen.push(report.cut_fallback);
+    }
+    let capacity = seen.iter().position(|why| *why == Some(Why::Capacity));
+    let at = capacity.unwrap_or_else(|| panic!("no capacity fallback: {seen:?}"));
+    // Each patched press a group more: the first past the room falls back.
+    assert_eq!(at, groups / 8 + 64, "{groups} groups: {seen:?}");
+    assert!(seen.len() >= at + 6, "five presses after it: {seen:?}");
+    assert!(seen[..at].iter().all(Option::is_none), "{seen:?}");
+    assert!(seen[at + 1..].iter().all(Option::is_none), "{seen:?}");
+}
+
+/// F-771 step 4a, the departures: a key of many entries (24 small quads
+/// after its label) presses, its label going onto its chassis row, set
+/// far off the label's place, and lets go. On the release the chassis's
+/// group, carried nowhere, departs: its footprint is vacated in the key's
+/// container (a positive control only: no offset there turns on it, so a
+/// departure dropped passes here;
+/// [`a_window_group_carried_nowhere_vacates_its_footprint`] pins the
+/// value). A key's edits around it (a move of the chassis while pressed, a
+/// second press) keep the layers too, every frame patched.
+#[test]
+fn a_release_vacates_its_chassis_group_where_it_stood() {
+    let shared = common::shared();
+    let mut board = Board::grid(100);
+    board.plates = false;
+    board.up.fill(true);
+    board.fat[30] = true;
+    board.chassis[30] = [10.0, 8.0];
+    let mut trio = Trio::new(&shared, board.config());
+    trio.step(&shared, &board.full(), true, "the full frame");
+    let mut delta = FrameDelta::new();
+    for frame in 0..5 {
+        delta.reset();
+        match frame {
+            1 => {
+                board.chassis[30] = [3.0, 9.0];
+                board.write_key_rows(&mut delta, 30);
+            }
+            _ => board.press(&mut delta, 30),
+        }
+        let what = format!("frame {frame}");
+        let [report, _] = trio.step(&shared, &delta, true, &what);
+        assert_eq!(
+            report.cut_patched,
+            frame != 1,
+            "{what}: {:?}",
+            report.cut_fallback
+        );
+        if report.cut_patched {
+            assert!(
+                report.entries_carried >= 1,
+                "{what}: the key's group carried"
+            );
+            assert!(report.layer_writes > 0, "{what}: layered");
+        }
+        if frame == 2 || frame == 4 {
+            assert!(
+                trio.patching.window_groups_departed() >= 1,
+                "{what}: the chassis's group did not depart"
+            );
+        }
+    }
+}
+
+/// F-771 step 4a (council round 2), a window group carried nowhere
+/// vacates its footprint in its parent: the only way the patch reaches
+/// what was over it there when the parent is carried and visited by its
+/// marked pass. In `P` of a [`Carry`] scene, one segment `W` opens `A`, a
+/// transform in `P`, holding only child groups: `C`, a quad on row 3; `D`,
+/// a line on row 4 over `C`'s quad (another kind, so its offset in `A` is
+/// `C`'s plus one); and eight small quads apart, each on a row of its own,
+/// so a seed and a vacated footprint stay under a quarter of `A`'s ten
+/// entries; sixty more small quads in `P`, apart from `A`, keep the
+/// footprints the patch checks under a quarter of the entries (a smaller
+/// scene falls back as `Vacated`). `C`'s quad moves onto `A`'s own row, far
+/// from `D`: `C` goes, carried nowhere, and `A` keeps its key, so the patch
+/// carries it and visits it by its marked pass. `D`'s runs did not change
+/// and the quad's new place is not under it, so only `C`'s footprint,
+/// vacated in `A`, marks `D` again, and it drops to offset 0 (a departure
+/// dropped leaves it at 1). Then the quad goes back into `C`, and `D` rises
+/// again. Every frame patches, and every layer and pixel is a fresh
+/// window's. (Its top group cannot go: a patch keeps the top groups one for
+/// one.)
+#[test]
+fn a_window_group_carried_nowhere_vacates_its_footprint() {
+    let shared = common::shared();
+    let mut rows = vec![
+        RowLocal::new(row(1), RowKind::Affine).with_translation(60.0, 25.0),
+        carry_affine(2, 0.0),
+        carry_affine(2, 0.0),
+    ];
+    rows.extend((0..8).map(|_| carry_affine(2, 0.0)));
+    let segment = |on: u32, rect: [f32; 4]| {
+        let mut stretches = vec![
+            carry_quad(rect, 100, on),
+            carry_line([0.0, 5.0], [20.0, 5.0], 150, 4),
+        ];
+        stretches.extend((0..8u8).map(|at| {
+            let x = f32::from(at) * 5.0;
+            carry_quad([x, 15.0, x + 3.0, 18.0], 60 + at * 10, 5 + u32::from(at))
+        }));
+        carry_piece(10, 50, stretches)
+    };
+    let mut pieces = vec![segment(3, [0.0, 0.0, 20.0, 10.0])];
+    pieces.extend((0..60u32).map(|at| {
+        let (x, y) = ((at % 10) as f32 * 5.0, 25.0 + (at / 10) as f32 * 5.0);
+        let quad = carry_quad([x, y, x + 3.0, y + 3.0], 30 + (at % 40) as u8, 1);
+        carry_piece(200 + at, 1000 + u64::from(at), vec![quad])
+    }));
+    let scene = Carry::of(&rows, pieces);
+    let mut trio = Trio::new(&shared, config());
+    trio.step(&shared, &scene.full(), true, "the full frame");
+    let mut delta = FrameDelta::new();
+    for (on, rect, what) in [
+        (2, [30.0, 0.0, 40.0, 10.0], "C's quad onto A's row, far off"),
+        (3, [0.0, 0.0, 20.0, 10.0], "C's quad back under D"),
+    ] {
+        delta.reset();
+        Carry::write(&mut delta, &segment(on, rect));
+        let [report, _] = trio.step(&shared, &delta, true, what);
+        assert!(report.cut_patched, "{what}: {:?}", report.cut_fallback);
+        assert!(
+            trio.patching.window_groups_departed() >= u32::from(on == 2),
+            "{what}: C did not depart"
+        );
+    }
+}
+
+/// F-771 step 4a, patches across an effect (a barrier after key 60's
+/// records: the keys after it are a second epoch): key 30 pressed alone
+/// (every later group moves an index, the second epoch's root with them),
+/// key 31 pressed as key 30 is let go, key 70 pressed (its window's groups
+/// open in the second epoch), key 70's chassis moved (no structural
+/// change: its label, pressed onto its chassis row, set over key 60's rim,
+/// is drawn in a damaged rect after the barrier, over the rim, only in its
+/// epoch), key 31 let go (the root moves back), key 70 let go. Every
+/// structural frame patches, and every layer, epoch and pixel, of the
+/// window drawn whole and of the one drawn in its damaged rects (which
+/// reads each epoch's root and each entry's epoch), is a fresh window's.
+#[test]
+fn a_patched_cut_moves_the_epochs_roots_and_opens_groups_in_their_epoch() {
+    let shared = common::shared();
+    let mut board = Board::grid(100);
+    board.plates = false;
+    board.up.fill(true);
+    board.fx[60] = 2;
+    // Key 70 sits a row of keys below key 60: its chassis 14 units up.
+    board.chassis[70] = [0.0, -14.0];
+    let mut trio = Trio::new(&shared, board.config());
+    trio.step(&shared, &board.full(), true, "the full frame");
+    let mut delta = FrameDelta::new();
+    for (frame, pressed) in [&[30][..], &[31, 30], &[70], &[], &[31], &[70]]
+        .into_iter()
+        .enumerate()
+    {
+        delta.reset();
+        if pressed.is_empty() {
+            board.chassis[70][0] += 1.0;
+            board.write_key_rows(&mut delta, 70);
+        }
+        for &index in pressed {
+            board.press(&mut delta, index);
+        }
+        let what = format!("frame {frame}: {pressed:?}");
+        let [report, cut] = trio.step(&shared, &delta, true, &what);
+        if pressed.is_empty() {
+            assert!(report.footprint_writes > 0, "{what}: nothing layered");
+            assert_eq!(quiet_work(&report), quiet_work(&cut), "{what}");
+        } else {
+            assert!(report.cut_patched, "{what}: {:?}", report.cut_fallback);
+        }
+    }
+}
+
+/// F-771 step 4a (council round 2), a top window group kept whole keeps
+/// its base by the carry alone: nothing rebases it. In `P` of a [`Carry`]
+/// scene, one segment `W` opens three top groups (their parent `P`'s
+/// group, outside the window): `A`, a line on row 2; `B`, a line on row 3,
+/// apart from everything; and `A'`, row 2 again, holding only the child
+/// `C` on row 4 (a quad over `A`'s line, of another kind, so `A'`'s offset
+/// in `P`, and its base, is above `A`'s: a quad over a quad would share its
+/// layer; and a short line inside the quad). `W`'s line moves into
+/// row 5, a transform in row 3: `B` gains a child, and the patch keeps
+/// `A` and `A'` whole, `A'` with a base and a child (the positive control).
+/// Then `C`'s line shortens inside its quad, as no structural change: `C`
+/// is layered again and rebased from `A'`'s base, and its footprint and
+/// profile stay, so nothing above it is. A base the carry dropped reads 0
+/// there. Every layer, epoch and pixel is a fresh window's, and the frame
+/// does a cut's work.
+#[test]
+fn a_top_window_group_kept_whole_keeps_its_base() {
+    let shared = common::shared();
+    let rows = [
+        RowLocal::new(row(1), RowKind::Affine).with_translation(0.0, 25.0),
+        RowLocal::new(row(1), RowKind::Affine).with_translation(40.0, 25.0),
+        carry_affine(2, 0.0),
+        carry_affine(3, 0.0),
+    ];
+    let segment = |line_on: u32, inner: [f32; 2]| {
+        carry_piece(
+            10,
+            50,
+            vec![
+                carry_line([0.0, 5.0], [20.0, 5.0], 100, 2),
+                carry_line([0.0, 5.0], [10.0, 5.0], 150, line_on),
+                carry_quad([0.0, 0.0, 20.0, 10.0], 180, 4),
+                carry_line([inner[0], 5.0], [inner[1], 5.0], 210, 4),
+            ],
+        )
+    };
+    let scene = Carry::of(&rows, vec![segment(3, [5.0, 15.0])]);
+    let mut trio = Trio::new(&shared, config());
+    trio.step(&shared, &scene.full(), true, "the full frame");
+    let mut delta = FrameDelta::new();
+    Carry::write(&mut delta, &segment(5, [5.0, 15.0]));
+    let what = "W's line into row 5";
+    let [report, _] = trio.step(&shared, &delta, true, what);
+    assert!(report.cut_patched, "{what}: {:?}", report.cut_fallback);
+    assert!(
+        trio.patching.window_tops_kept_based() >= 1,
+        "{what}: no top group kept whole with a base and a child"
+    );
+    delta.reset();
+    Carry::write(&mut delta, &segment(5, [6.0, 14.0]));
+    let what = "C's line shortened";
+    let [report, cut] = trio.step(&shared, &delta, true, what);
+    assert!(
+        !report.cut_patched && report.cut_fallback.is_none(),
+        "{what}: {report:?}"
+    );
+    assert!(report.footprint_writes > 0, "{what}: nothing layered");
+    assert_eq!(quiet_work(&report), quiet_work(&cut), "{what}");
+}
+
+/// F-771 step 4a, a window group kept whole as a cut keeps one: key 30 is
+/// fat (24 quads on its own row after its label) with its rim low (on its
+/// chassis row, after the quads). Pressed, its label opens a chassis group
+/// before the quads, and the rim's chassis group after them keeps its key,
+/// runs and entries, so the patch keeps it whole (its tree, offsets and
+/// base carried from the stash); let go, the label's group goes and the
+/// rim's is kept again. Every frame patches with the group kept, and every
+/// layer and pixel is a fresh window's.
+#[test]
+fn a_window_group_whose_runs_did_not_change_is_kept_whole() {
+    let shared = common::shared();
+    let mut board = Board::grid(100);
+    board.plates = false;
+    board.up.fill(true);
+    board.fat[30] = true;
+    board.low[30] = true;
+    assert!(board.rim[30], "key 30 has a rim");
+    let mut trio = Trio::new(&shared, board.config());
+    trio.step(&shared, &board.full(), true, "the full frame");
+    let mut delta = FrameDelta::new();
+    for frame in 0..4 {
+        delta.reset();
+        board.press(&mut delta, 30);
+        let what = format!("frame {frame}");
+        let [report, _] = trio.step(&shared, &delta, true, &what);
+        assert!(report.cut_patched, "{what}: {:?}", report.cut_fallback);
+        assert!(
+            trio.patching.window_groups_kept() >= 1,
+            "{what}: the rim's chassis group is not kept whole"
+        );
+    }
+}
+
+/// F-771 step 4a: presses noted over two deltas before one frame patch as
+/// one (design T8: key 10 pressed in the first, key 12 in the second with
+/// key 50 moved); then, around the hair after key 40 (the content's group
+/// opens again after it), key 45 pressed and key 35 pressed as key 45 is
+/// let go: the groups between move an index, among them the hair's group
+/// and the content's second group, whose children no stretch holds; then
+/// key 60 moved. Every structural frame patches, every layer and pixel is
+/// a fresh window's, and the move does a cut's work.
+#[test]
+fn presses_over_two_deltas_and_around_a_hair_patch_as_a_cut() {
+    let shared = common::shared();
+    let mut board = Board::grid(100);
+    board.plates = false;
+    board.up.fill(true);
+    let mut trio = Trio::new(&shared, board.config());
+    trio.step(&shared, &board.full(), true, "the full frame");
+    let (mut first, mut second) = (FrameDelta::new(), FrameDelta::new());
+    board.press(&mut first, 10);
+    board.press(&mut second, 12);
+    board.at[50][1] += 1.5;
+    board.write_key_rows(&mut second, 50);
+    let [report, _] = trio.step_all(&shared, &[&first, &second], true, "two deltas");
+    assert!(report.cut_patched, "two deltas: {:?}", report.cut_fallback);
+    let mut delta = FrameDelta::new();
+    for (frame, pressed) in [&[45][..], &[35, 45]].into_iter().enumerate() {
+        delta.reset();
+        for &index in pressed {
+            board.press(&mut delta, index);
+        }
+        let what = format!("frame {frame}: {pressed:?}");
+        let [report, _] = trio.step(&shared, &delta, true, &what);
+        assert!(report.cut_patched, "{what}: {:?}", report.cut_fallback);
+    }
+    delta.reset();
+    board.at[60][0] += 1.0;
+    board.write_key_rows(&mut delta, 60);
+    let [report, cut] = trio.step(&shared, &delta, true, "key 60 moved");
+    assert!(report.footprint_writes > 0, "key 60 moved: nothing layered");
+    assert_eq!(quiet_work(&report), quiet_work(&cut), "key 60 moved");
+}
+
+/// F-771 step 4a, design T9: a compaction of the run table renumbers every
+/// run, which the store notes as a walk of its painter list, so that frame
+/// cuts again (Walked) whatever else it holds; the press after it patches.
+/// Keys 50 to 61 gain or drop their rims every frame (a count change, so
+/// fresh runs in the table, falling back as Count) beside a press of key
+/// 10, on a table of 1,024 runs, until the table compacts.
+#[test]
+fn a_compaction_walks_the_list_and_its_frame_cuts_again() {
+    use kui_render::CutFallback as Why;
+    let shared = common::shared();
+    let mut board = Board::grid(100);
+    board.plates = false;
+    board.up.fill(true);
+    let config = WindowConfig {
+        max_runs: 1_024,
+        ..board.config()
+    };
+    let mut trio = Trio::new(&shared, config);
+    trio.step(&shared, &board.full(), true, "the full frame");
+    let mut delta = FrameDelta::new();
+    let mut compacted = false;
+    for frame in 0..200 {
+        delta.reset();
+        for index in 50..62 {
+            board.rim[index] = !board.rim[index];
+            board.write_key(&mut delta, index);
+        }
+        board.press(&mut delta, 10);
+        let before = trio.patching.counters().store.compactions;
+        let what = format!("frame {frame}");
+        let [report, _] = trio.step(&shared, &delta, frame % 10 == 0, &what);
+        assert!(!report.cut_patched, "{what}: a count change patched");
+        if trio.patching.counters().store.compactions > before {
+            assert_eq!(report.cut_fallback, Some(Why::Walked), "{what}");
+            compacted = true;
+            break;
+        }
+        assert_eq!(report.cut_fallback, Some(Why::Count), "{what}");
+    }
+    assert!(compacted, "no compaction in 200 frames");
+    delta.reset();
+    board.press(&mut delta, 10);
+    let [report, _] = trio.step(&shared, &delta, true, "the press after it");
+    assert!(
+        report.cut_patched,
+        "the press after it: {:?}",
+        report.cut_fallback
     );
 }

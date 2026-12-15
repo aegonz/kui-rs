@@ -40,8 +40,8 @@ use crate::device::{DeviceShared, LockWaits};
 #[cfg(any(test, feature = "readback-diagnostics"))]
 use crate::device::{Finished, RECENT};
 use crate::encode::{
-    DAMAGE_AREAS, DAMAGE_SLOTS, DamageStats, EncodeStats, Encoder, Full, Gathered, GpuTimer, Item,
-    Prepared, RING_REGIONS, RING_START, RingWrite,
+    CutFallback, DAMAGE_AREAS, DAMAGE_SLOTS, DamageStats, EncodeStats, Encoder, Full, Gathered,
+    GpuTimer, Item, Prepared, RING_REGIONS, RING_START, RingWrite,
 };
 use crate::gpu;
 use crate::kinds::{DRAWN, Groups, KindSet, Kinds, SLOTTED, TARGET_FORMAT};
@@ -848,6 +848,20 @@ pub struct FrameReport {
     /// share one; none when the stretch misses every earlier entry), one
     /// an entry in a pass over the changed ones.
     pub layer_queries: u32,
+    /// The structural change was patched into the last cut in the store's
+    /// windows (a press's: runs that moved row, as many as before, F-771
+    /// step 4a): the groups outside them kept, unvisited unless a change
+    /// reached them.
+    pub cut_patched: bool,
+    /// The structural change cut the painter list again: why it was not
+    /// patched. `None` on a frame with no structural change, and on one
+    /// patched.
+    pub cut_fallback: Option<CutFallback>,
+    /// Container groups a patched cut moved to another index, or whose
+    /// entries it moved, and fixed in place: those between windows whose
+    /// shifts (groups and entries opened or closed) do not cancel. 0 on a
+    /// frame not patched.
+    pub groups_moved: u32,
     /// Nanoseconds preparing the draws: the painter list brought up to
     /// date (a re-sort and a walk after a structural change), the layers,
     /// the damage gathered and the draw lists (a build waiting since a frame
@@ -2082,12 +2096,29 @@ impl WindowRenderer {
             .set_split(crate::encode::Split { slim_min, slim });
     }
 
+    /// Every structural frame cuts the painter list again, none patches
+    /// the last cut in the store's windows (F-771 step 4a). For tests: a
+    /// patching window must keep what a window that only cuts keeps.
+    #[cfg(feature = "testing")]
+    pub fn set_cuts_only(&mut self, on: bool) {
+        self.encoder.set_cuts_only(on);
+    }
+
     /// Each painter entry's absolute layer, as the last frame left them
     /// (barriers 0). For tests: an incremental update must leave what a
     /// window layering from scratch computes.
     #[cfg(feature = "testing")]
     pub fn layers(&self) -> Vec<u32> {
         self.encoder.layers().to_vec()
+    }
+
+    /// Each painter entry's epoch, as the last frame left them (its
+    /// group's; barriers 0), which a frame drawn in damaged rects reads.
+    /// For tests: a patched cut must open its groups in a fresh window's
+    /// epochs (F-771 step 4a).
+    #[cfg(feature = "testing")]
+    pub fn epochs(&self) -> Vec<u32> {
+        self.encoder.epochs()
     }
 
     /// Of the last frame's [`FrameReport::groups_visited`], the visits for
@@ -2107,6 +2138,32 @@ impl WindowRenderer {
     #[cfg(feature = "testing")]
     pub fn kept_groups_based(&self) -> u32 {
         self.encoder.kept_based()
+    }
+
+    /// The groups a patched cut's windows opened that it kept whole, as a
+    /// cut keeps a group whose runs and children are unchanged (F-771
+    /// step 4a). For tests: a positive control of that path.
+    #[cfg(feature = "testing")]
+    pub fn window_groups_kept(&self) -> u32 {
+        self.encoder.window_kept()
+    }
+
+    /// Of [`Self::window_groups_kept`], the top groups (their parent
+    /// outside the windows) whose carried base is not 0 and that hold a
+    /// child group: nothing rebases such a group, so it keeps its base only
+    /// by the carry (F-771 step 4a, council round 2). For tests: a positive
+    /// control of that case.
+    #[cfg(feature = "testing")]
+    pub fn window_tops_kept_based(&self) -> u32 {
+        self.encoder.window_tops_based()
+    }
+
+    /// The old child groups the last patched cut carried nowhere, whose
+    /// entry footprints it vacated in their old parents' containers (F-771
+    /// step 4a). For tests: a positive control of that path.
+    #[cfg(feature = "testing")]
+    pub fn window_groups_departed(&self) -> u32 {
+        self.encoder.window_departed()
     }
 
     /// The draw buckets the last list build sized, per epoch its highest
