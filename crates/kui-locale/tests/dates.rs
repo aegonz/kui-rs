@@ -293,7 +293,7 @@ fn pattern_fallbacks() {
 
     // A form whose pattern does not compile: the medium date.
     let (refused, taken) = Locale::from_raw(&with_pattern(en.clone(), "tpl.MMMd", "QQQQ"));
-    assert_eq!(taken, Fallbacks::DATES);
+    assert_eq!(taken, Fallbacks::date(DateForm::MonthDay));
     assert_eq!(
         date(morning, DateForm::MonthDay, &refused).as_str(),
         "Jan 15, 2026"
@@ -303,7 +303,10 @@ fn pattern_fallbacks() {
     raw = with_pattern(raw, "date.medium", "w");
     raw = with_pattern(raw, "time.medium", "zzzz");
     let (iso, taken) = Locale::from_raw(&raw);
-    assert_eq!(taken, Fallbacks::DATES);
+    assert_eq!(
+        taken.date_forms().collect::<Vec<_>>(),
+        [DateForm::Medium, DateForm::Full, DateForm::TimeSeconds]
+    );
     assert_eq!(date(morning, DateForm::Full, &iso).as_str(), "2026-01-15");
     assert_eq!(
         date(afternoon, DateForm::TimeSeconds, &iso).as_str(),
@@ -313,7 +316,15 @@ fn pattern_fallbacks() {
     let mut raw = en.clone();
     raw.months_short.pop();
     let (short, taken) = Locale::from_raw(&raw);
-    assert_eq!(taken, Fallbacks::DATES);
+    assert_eq!(
+        taken.date_forms().collect::<Vec<_>>(),
+        [
+            DateForm::Medium,
+            DateForm::MonthDay,
+            DateForm::YearMonth,
+            DateForm::DateTime
+        ]
+    );
     assert_eq!(
         date(morning, DateForm::MonthDay, &short).as_str(),
         "2026-01-15"
@@ -327,7 +338,7 @@ fn pattern_fallbacks() {
     // made and reported; never cut.
     let long = format!("EEEE '{}' MMMM d, y", "x".repeat(110));
     let (long, taken) = Locale::from_raw(&with_pattern(en, "date.full", &long));
-    assert_eq!(taken, Fallbacks::DATES);
+    assert_eq!(taken, Fallbacks::date(DateForm::Full));
     assert_eq!(
         date(morning, DateForm::Full, &long).as_str(),
         "Jan 15, 2026"
@@ -362,7 +373,7 @@ fn a_form_too_wide_for_words_falls_back_once() {
     assert!(full.as_str().ends_with(" September 30, 2026"), "{full}");
 
     let (narrow, taken) = Locale::from_raw(&with_pattern(en.clone(), "date.long", &long(room + 1)));
-    assert_eq!(taken, Fallbacks::DATES);
+    assert_eq!(taken, Fallbacks::date(DateForm::Long));
     assert_eq!(
         date(at(2026, 5, 1), DateForm::Long, &narrow).as_str(),
         "May 1, 2026"
@@ -405,7 +416,12 @@ fn the_iso_fallback_is_iso_8601() {
         raw = with_pattern(raw, key, "w");
     }
     let (iso, taken) = Locale::from_raw(&raw);
-    assert_eq!(taken, Fallbacks::DATES);
+    assert_eq!(
+        taken,
+        Fallbacks::date(DateForm::Numeric)
+            | Fallbacks::date(DateForm::Medium)
+            | Fallbacks::date(DateForm::Time)
+    );
     let at = CivilDateTime::new(day(2026, 1, 15), 15, 4, 0, 0).unwrap();
     assert_eq!(date(at, DateForm::Numeric, &iso).as_str(), "2026-01-15");
     assert_eq!(date(at, DateForm::Medium, &iso).as_str(), "2026-01-15");
@@ -462,4 +478,121 @@ fn years_and_eras() {
         date(at, DateForm::Numeric, &Locale::ascii()).as_str(),
         "0005-03-01"
     );
+}
+
+/// Each date and time form's fallback can be forced (the host's
+/// self-check, when the OS writes a form otherwise) and is reported by
+/// name: a forced form skips its own pattern, so a date takes the medium
+/// date's, the medium date itself and a time ISO 8601's. The other forms
+/// keep theirs. A forced medium date is skipped by every date form: with
+/// every form forced, each is ISO 8601's.
+#[test]
+fn a_date_form_can_be_forced() {
+    let en = fixture("en_US").raw;
+    let at = CivilDateTime::new(day(2026, 1, 15), 15, 4, 0, 0).unwrap();
+    let force = Fallbacks::date(DateForm::Long) | Fallbacks::date(DateForm::Time);
+    let (forced, taken) = Locale::from_raw_with(&en, force);
+    assert_eq!(taken, force);
+    assert_eq!(taken.names().collect::<Vec<_>>(), ["long date", "time"]);
+    // The time is ISO 8601's: 24-hour, and no figure.
+    assert!(!forced.hour12());
+    assert_eq!(date_figure(at, DateForm::Time, &forced), None);
+    assert_eq!(date(at, DateForm::Long, &forced).as_str(), "Jan 15, 2026");
+    assert_eq!(date(at, DateForm::Time, &forced).as_str(), "15:04");
+    assert_eq!(
+        date(at, DateForm::Full, &forced).as_str(),
+        "Thursday, January 15, 2026"
+    );
+    assert_eq!(
+        date(at, DateForm::TimeSeconds, &forced).as_str(),
+        "3:04:00\u{202f}PM"
+    );
+
+    // Past 9999 at run time: the forced long date is the medium date's.
+    let later = CivilDateTime::new(day(12_026, 1, 15), 15, 4, 0, 0).unwrap();
+    assert_eq!(
+        date(later, DateForm::Long, &forced).as_str(),
+        "Jan 15, 12026"
+    );
+
+    let (medium, taken) = Locale::from_raw_with(&en, Fallbacks::date(DateForm::Medium));
+    assert_eq!(taken, Fallbacks::date(DateForm::Medium));
+    assert_eq!(date(at, DateForm::Medium, &medium).as_str(), "2026-01-15");
+    assert_eq!(
+        date(later, DateForm::Medium, &medium).as_str(),
+        "12026-01-15"
+    );
+    assert_eq!(
+        date(at, DateForm::Long, &medium).as_str(),
+        "January 15, 2026"
+    );
+    let both = Fallbacks::date(DateForm::Medium) | Fallbacks::date(DateForm::Long);
+    let (both, _) = Locale::from_raw_with(&en, both);
+    assert_eq!(date(at, DateForm::Long, &both).as_str(), "2026-01-15");
+
+    let (every, taken) = Locale::from_raw_with(&en, Fallbacks::DATES);
+    assert_eq!(taken, Fallbacks::DATES);
+    assert_eq!(taken.date_forms().collect::<Vec<_>>(), DateForm::ALL);
+    assert_eq!(date(at, DateForm::Full, &every).as_str(), "2026-01-15");
+    assert_eq!(date(at, DateForm::Medium, &every).as_str(), "2026-01-15");
+    assert_eq!(
+        date(at, DateForm::DateTime, &every).as_str(),
+        "2026-01-15 15:04"
+    );
+}
+
+/// The forced and reported date fallbacks beside the others: each form's
+/// name for the log, in `DateForm::ALL`'s order; a form that fell back by
+/// itself and is forced too is reported once; a number style forced with
+/// a date form; the day period and date field fallbacks, reported only,
+/// not taken from `force`; and a locale with its own digits, whose forced
+/// numeric date is its medium date in them and its forced medium date
+/// ISO 8601 in ASCII.
+#[test]
+fn forced_date_fallbacks_beside_the_others() {
+    assert_eq!(
+        Fallbacks::DATES.names().collect::<Vec<_>>(),
+        [
+            "numeric date",
+            "medium date",
+            "long date",
+            "full date",
+            "month and day",
+            "month and year",
+            "year",
+            "short weekday",
+            "weekday",
+            "time",
+            "time with seconds",
+            "date and time",
+        ]
+    );
+    let one = Fallbacks::date(DateForm::Year);
+    assert!(Fallbacks::DATES.contains(one) && one.intersects(Fallbacks::DATES));
+    assert!(!one.contains(Fallbacks::DATES));
+    assert!(!one.intersects(Fallbacks::date(DateForm::Time) | Fallbacks::FIELD));
+
+    let en = fixture("en_US").raw;
+    let refused = with_pattern(en.clone(), "tpl.MMMd", "QQQQ");
+    let month_day = Fallbacks::date(DateForm::MonthDay);
+    assert_eq!(Locale::from_raw_with(&refused, month_day).1, month_day);
+    let force = one | Fallbacks::ACCOUNTING;
+    assert_eq!(Locale::from_raw_with(&en, force).1, force);
+    let reported = Fallbacks::DAY_PERIOD | Fallbacks::FIELD;
+    assert!(Locale::from_raw_with(&en, reported).1.is_empty());
+
+    let ar = fixture("ar_EG").raw;
+    let at = CivilDateTime::new(day(2026, 1, 15), 15, 4, 0, 0).unwrap();
+    let (numeric, _) = Locale::from_raw_with(&ar, Fallbacks::date(DateForm::Numeric));
+    assert_eq!(
+        date(at, DateForm::Numeric, &numeric).as_str(),
+        date(at, DateForm::Medium, &numeric).as_str()
+    );
+    assert!(
+        date(at, DateForm::Numeric, &numeric)
+            .as_str()
+            .contains('\u{661}')
+    );
+    let (medium, _) = Locale::from_raw_with(&ar, Fallbacks::date(DateForm::Medium));
+    assert_eq!(date(at, DateForm::Medium, &medium).as_str(), "2026-01-15");
 }

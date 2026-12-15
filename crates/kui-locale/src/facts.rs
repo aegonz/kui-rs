@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::MAX_SCALE;
-use crate::date::{self, Dates};
+use crate::date::{self, DateForm, Dates};
 use crate::figure::{AFFIX_MAX, DigitSystem, codes};
 use crate::raw::{CurrencyFacts, NumberStyle, RawFacts, StyleFacts};
 use crate::samples::{RELATIVE_DAYS, RELATIVE_NAMED};
@@ -145,9 +145,23 @@ pub struct CurrencyInfo<'a> {
 ///
 /// A set: [`Locale::from_raw`] returns the ones the raw facts forced, and
 /// [`Locale::from_raw_with`] takes ones to force (the host's self-check,
-/// when the OS writes a form differently).
+/// when the OS writes a form differently). Each date and time form has its
+/// own ([`Self::date`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Fallbacks(u16);
+pub struct Fallbacks(u32);
+
+// Each of the twelve forms has its bit, in `DateForm::ALL`'s order, and
+// `DATES` holds them all.
+const _: () = {
+    let mut all = 0;
+    let mut i = 0;
+    while i < DateForm::ALL.len() {
+        assert!(DateForm::ALL[i] as usize == i);
+        all |= Fallbacks::date(DateForm::ALL[i]).0;
+        i += 1;
+    }
+    assert!(all == Fallbacks::DATES.0);
+};
 
 impl Fallbacks {
     /// None taken.
@@ -172,31 +186,39 @@ impl Fallbacks {
     pub const CURRENCY: Self = Self(1 << 4);
     /// The accounting style: the currency style.
     pub const ACCOUNTING: Self = Self(1 << 5);
-    /// A date or time form whose own pattern did not compile (missing,
-    /// past the ops a pattern holds, or naming names the locale lacks) or
-    /// whose widest output would not fit [`DateText`](crate::DateText): a date
-    /// takes the medium date's pattern, then ISO 8601's, a time or a date
-    /// and time ISO 8601's. Reported only: [`Locale::from_raw_with`]
-    /// does not force it.
-    pub const DATES: Self = Self(1 << 6);
     /// A day period changed: a flexible one (`B`, `b`) became AM or PM, or
     /// the hours became 24-hour where no AM and PM could be written.
     /// Reported only.
-    pub const DAY_PERIOD: Self = Self(1 << 7);
+    pub const DAY_PERIOD: Self = Self(1 << 6);
     /// A date field KUI does not write (a week, a quarter, a zone) was
     /// dropped with the literal that joins it. Reported only.
-    pub const FIELD: Self = Self(1 << 8);
+    pub const FIELD: Self = Self(1 << 7);
+    /// Every date and time form's fallback ([`Self::date`]): a set
+    /// `contains` it only when every form fell back; [`Self::intersects`]
+    /// asks whether any did.
+    pub const DATES: Self = Self(0xfff << 8);
 
-    const NAMES: [(Self, &'static str); 9] = [
+    const NAMES: [(Self, &'static str); 20] = [
         (Self::DIGITS, "digits"),
         (Self::MARKS, "marks"),
         (Self::DECIMAL, "decimal"),
         (Self::PERCENT, "percent"),
         (Self::CURRENCY, "currency"),
         (Self::ACCOUNTING, "accounting"),
-        (Self::DATES, "dates"),
         (Self::DAY_PERIOD, "day period"),
         (Self::FIELD, "date field"),
+        (Self::date(DateForm::Numeric), "numeric date"),
+        (Self::date(DateForm::Medium), "medium date"),
+        (Self::date(DateForm::Long), "long date"),
+        (Self::date(DateForm::Full), "full date"),
+        (Self::date(DateForm::MonthDay), "month and day"),
+        (Self::date(DateForm::YearMonth), "month and year"),
+        (Self::date(DateForm::Year), "year"),
+        (Self::date(DateForm::WeekdayShort), "short weekday"),
+        (Self::date(DateForm::WeekdayLong), "weekday"),
+        (Self::date(DateForm::Time), "time"),
+        (Self::date(DateForm::TimeSeconds), "time with seconds"),
+        (Self::date(DateForm::DateTime), "date and time"),
     ];
 
     /// The fallback of a number style.
@@ -210,10 +232,36 @@ impl Fallbacks {
         }
     }
 
+    /// The fallback of a date or time form: its own pattern not used,
+    /// because it did not compile (missing, past the ops a pattern holds,
+    /// or naming names the locale lacks), its widest output would not fit
+    /// [`DateText`](crate::DateText), or it was forced. A date takes the
+    /// medium date's pattern (unless the medium date fell back too), then
+    /// ISO 8601's; the medium date, a time or a date and time takes ISO
+    /// 8601's. So a month and day, a year or a weekday that falls back
+    /// writes the whole date.
+    #[must_use]
+    pub const fn date(form: DateForm) -> Self {
+        Self(1 << (8 + form as u32))
+    }
+
+    /// The date and time forms whose fallback is in the set.
+    pub fn date_forms(self) -> impl Iterator<Item = DateForm> {
+        DateForm::ALL
+            .into_iter()
+            .filter(move |&form| self.contains(Self::date(form)))
+    }
+
     /// Whether every fallback in `other` is in `self`.
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    /// Whether any fallback in `other` is in `self`.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
     }
 
     /// Both sets.
@@ -418,8 +466,10 @@ impl Locale {
 
     /// [`Self::from_raw`], with `force`'s fallbacks taken whatever `raw`
     /// says: the host's self-check names the forms the OS writes otherwise.
-    /// The digits, the marks and the number styles can be forced; the date
-    /// fallbacks are reported only.
+    /// The digits, the marks, the number styles and each date and time form
+    /// can be forced; the day period and date field fallbacks are reported
+    /// only. A self-check that forces the time forces the time with seconds
+    /// and the date and time with it, so the clocks agree.
     #[must_use]
     pub fn from_raw_with(raw: &RawFacts, force: Fallbacks) -> (Self, Fallbacks) {
         derive(raw, force, &Compact::ByRegion)
@@ -920,7 +970,7 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
     let region = push(&raw.region);
     let (signs, sign_chars) = own_signs(raw, &mut push);
     // Dates first: a pattern's literals must sit in the first 64 KB.
-    let (dates, date_fallbacks) = date::derive(raw, &mut push);
+    let (dates, date_fallbacks) = date::derive(raw, force, &mut push);
     taken |= date_fallbacks;
 
     // Digits: ten consecutive code points from a zero KUI writes.
@@ -1042,7 +1092,8 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
 /// 64 KB a locale holds (raw facts an app makes; the OS's come nowhere
 /// near): an empty sign or symbol would write a wrong amount, so it is
 /// [`Locale::ascii`]'s, with every style and date form reported as fallen
-/// back (and the digits, when they were others).
+/// back (and the digits, when they were others). Forced fallbacks apply to
+/// the ASCII facts as to any.
 fn past_the_limit(raw: &RawFacts, force: Fallbacks) -> (Locale, Fallbacks) {
     let (locale, taken) = derive(&ascii_raw(), force, &Compact::ByRegion);
     let mut taken = taken
