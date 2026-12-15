@@ -62,13 +62,16 @@ use kui_core::layout::{Cross, EdgeInsets, SizedBox};
 use kui_core::phase::{Action, ActionCx, Lease, Marks, StateId, Untracked};
 use kui_core::remote::{Failure, Reach, Remote, Reply, ReqId};
 use kui_frame::timings::{FrameStage, FrameTimings};
-use kui_text::StyleId;
+use kui_text::{FontLibrary, FontLibraryBuilder, StyleId, SystemFonts};
+use kui_theme_rubber::RUBBER_GLYPHS;
+use kui_theme_trough::TROUGH_GLYPHS;
 use kui_tokio::{Call, Scope, Serve};
+use kui_types::icon::{IconSet, IconWeight};
 use kui_types::{Modifiers, NamedKey, Shortcut, ShortcutKey, Size};
 use kui_widgets::menu::{MenuButton, MenuItem, MenuItems, RowMask};
 use kui_widgets::{
-    BusyBar, Button, Component, Elevation, Label, Lay, Loading, OnToggle, Request, RequestView,
-    Spinner, Themes, Toggle, Token, Ui,
+    BusyBar, Button, Component, Elevation, Glyph, Label, Lay, Loading, OnToggle, Request,
+    RequestView, Spinner, Themes, Toggle, Token, Ui,
 };
 use showcase::Catalog;
 
@@ -668,6 +671,28 @@ fn count(cx: &mut SetupCx<'_>, only: Only, seconds: u64) {
     });
 }
 
+/// The curated system fonts with both feels' icon sets, for the glyphs of
+/// the request's blocks: a font library without them draws a glyph as
+/// nothing. Err names a glyph role a feel's set still cannot draw.
+fn fonts() -> Result<Arc<FontLibrary>, (Glyph, IconWeight)> {
+    let feels = [&RUBBER_GLYPHS, &TROUGH_GLYPHS];
+    let sets: Vec<&'static IconSet> = feels
+        .iter()
+        .flat_map(|roles| roles.sets())
+        .copied()
+        .collect();
+    let fonts = Arc::new(
+        FontLibraryBuilder::default()
+            .system_fonts(SystemFonts::Curated)
+            .icon_sets(&sets)
+            .build(),
+    );
+    feels
+        .iter()
+        .find_map(|roles| roles.missing_in(&fonts))
+        .map_or(Ok(fonts), Err)
+}
+
 fn main() -> ExitCode {
     let args = match parse(std::env::args().skip(1)) {
         Ok(args) => args,
@@ -676,11 +701,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let fonts = Arc::new(
-        kui_text::FontLibraryBuilder::default()
-            .system_fonts(kui_text::SystemFonts::Curated)
-            .build(),
-    );
+    let fonts = match fonts() {
+        Ok(fonts) => fonts,
+        Err((glyph, weight)) => {
+            eprintln!("controls_gallery: the fonts cannot draw {glyph:?} in {weight:?}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut options = showcase::options(fonts);
     "kui: the everyday controls".clone_into(&mut options.title);
     options.size = match (args.only, args.tour) {
@@ -785,6 +812,13 @@ mod tests {
         ] {
             assert!(of(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// Every glyph role of both feels draws: the request's blocks show
+    /// their glyph.
+    #[test]
+    fn the_fonts_draw_both_feels_glyphs() {
+        assert_eq!(fonts().err(), None);
     }
 
     #[test]
