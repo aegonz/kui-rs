@@ -1105,6 +1105,110 @@ fn a_press_with_option_jumps_and_drags() {
     win.up(press);
 }
 
+/// With the system set to jump to the spot that's clicked, a plain press
+/// jumps there and drags on, as an Option press does by default.
+#[test]
+fn a_press_jumps_when_the_setting_says_to() {
+    let mut win = Window::new(nested);
+    win.phases.set_scroll_track_jumps(true);
+    let inner = win.ids.inner;
+    let press = win.bar(215.0, 120.0);
+    win.down(press, NONE);
+    // The thumb's start at 120 - 19.6 = 100.4, 98.4 of its 156.8 travel.
+    let y = win.at(inner)[1];
+    assert!((y - 98.4 / 156.8 * 800.0).abs() < 0.01, "{y}");
+    assert_eq!(win.armed(), None);
+    // Turned off while the press is held, the press goes on as a drag.
+    win.phases.set_scroll_track_jumps(false);
+    let to = win.move_to(win.bar(215.0, 130.0));
+    win.send(&[to]);
+    let y = win.at(inner)[1];
+    assert!((y - 108.4 / 156.8 * 800.0).abs() < 0.01, "{y}");
+    win.up(press);
+}
+
+/// With the system set to jump, Option pages: once at the down, then again
+/// after 500 ms, as a plain press does by default. A press reads the setting
+/// at its down: turned off while it is held, the press goes on paging.
+#[test]
+fn an_option_press_pages_when_the_setting_jumps() {
+    let mut win = Window::new(nested);
+    win.phases.set_scroll_track_jumps(true);
+    let inner = win.ids.inner;
+    let press = win.bar(215.0, 120.0);
+    win.down(press, ALT);
+    assert_eq!(win.at(inner), [0.0, 175.0], "a page at once");
+    assert_eq!(win.armed(), Some(500));
+    win.phases.set_scroll_track_jumps(false);
+    win.wait(500);
+    assert_eq!(win.at(inner), [0.0, 350.0], "and again");
+    win.up(press);
+    assert_eq!(win.armed(), None);
+}
+
+/// Shift alone changes nothing on the track (only Option swaps the two):
+/// with the setting to jump, a Shift-press jumps; with the default, it
+/// pages.
+#[test]
+fn a_shift_press_does_what_a_plain_press_does() {
+    let mut win = Window::new(nested);
+    win.phases.set_scroll_track_jumps(true);
+    let inner = win.ids.inner;
+    let press = win.bar(215.0, 120.0);
+    win.down(press, SHIFT);
+    let y = win.at(inner)[1];
+    assert!((y - 98.4 / 156.8 * 800.0).abs() < 0.01, "jumps: {y}");
+    assert_eq!(win.armed(), None);
+    win.up(press);
+
+    let mut win = Window::new(nested);
+    let inner = win.ids.inner;
+    let press = win.bar(215.0, 120.0);
+    win.down(press, SHIFT);
+    assert_eq!(win.at(inner), [0.0, 175.0], "pages");
+    assert_eq!(win.armed(), Some(500));
+    win.up(press);
+}
+
+/// Option with Shift swaps the two as Option alone does: by default the
+/// press jumps; with the setting to jump, it pages.
+#[test]
+fn option_with_shift_swaps_the_two() {
+    let mut win = Window::new(nested);
+    let inner = win.ids.inner;
+    let press = win.bar(215.0, 120.0);
+    win.down(press, ALT | SHIFT);
+    let y = win.at(inner)[1];
+    assert!((y - 98.4 / 156.8 * 800.0).abs() < 0.01, "jumps: {y}");
+    assert_eq!(win.armed(), None);
+    win.up(press);
+
+    let mut win = Window::new(nested);
+    win.phases.set_scroll_track_jumps(true);
+    let inner = win.ids.inner;
+    let press = win.bar(215.0, 120.0);
+    win.down(press, ALT | SHIFT);
+    assert_eq!(win.at(inner), [0.0, 175.0], "pages");
+    assert_eq!(win.armed(), Some(500));
+    win.up(press);
+}
+
+/// A plain press that pages goes on paging when the setting turns to jump
+/// while it is held: a press reads the setting at its down.
+#[test]
+fn a_paging_press_keeps_paging_when_the_setting_turns_to_jump() {
+    let mut win = Window::new(nested);
+    let inner = win.ids.inner;
+    let press = win.bar(215.0, 120.0);
+    win.down(press, NONE);
+    assert_eq!(win.at(inner), [0.0, 175.0], "a page at once");
+    win.phases.set_scroll_track_jumps(true);
+    win.wait(500);
+    assert_eq!(win.at(inner), [0.0, 350.0], "and again");
+    win.up(press);
+    assert_eq!(win.armed(), None);
+}
+
 /// Eight controls that hold every deadline the window has, beside the bar.
 fn crowded(ui: &mut Ui<'_>, ids: Ids) {
     ui.column().show(|ui| {

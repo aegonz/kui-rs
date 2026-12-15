@@ -22,8 +22,9 @@
 //!   on top of opaque content without scrolling or being clipped by the port.
 //! - **The grips** ([`ScrollGripSlotBody`], [`ScrollGripBody`]): under the bar,
 //!   one `POINTER` strip per scrolling axis along its track, which drags the
-//!   thumb through [`ScrollAt::set_fraction`] and pages toward a press
-//!   beside it. A grip takes presses only
+//!   thumb through [`ScrollAt::set_fraction`], and pages toward a press
+//!   beside it or jumps the thumb to it, as the system's setting says. A
+//!   grip takes presses only
 //!   while its bar shows; otherwise the content under the strip takes them.
 //!
 //! Because [`ScrollBarBody::paint`] reads [`ScrollModel::bar_extent`] and

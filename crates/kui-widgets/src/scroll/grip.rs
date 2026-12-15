@@ -1,6 +1,6 @@
 //! The scrollbar's grips: one per scrolling axis under
-//! [`super::ScrollBar`], which drags the thumb and pages toward a press on
-//! the track.
+//! [`super::ScrollBar`], which drags the thumb, and pages toward a press on
+//! the track or jumps the thumb to it, as the system's setting says.
 //!
 //! The bar is the port's size, so it carries no `POINTER`: it would take
 //! every click meant for the content under it. Each scrolling axis gets a
@@ -26,13 +26,17 @@
 //! thumb it went down; each move puts the thumb back under that point
 //! through [`ScrollAt::set_fraction`].
 //!
-//! A down on the track beside the thumb moves a page toward it, as macOS
-//! does by default (a down past the track's ends moves nothing), and takes
-//! the pointer: held, it pages again after
-//! 500 ms and then each 50 ms, until the thumb is at the pointer. A pointer
-//! that moves on past the thumb, the way the press went, starts it again.
-//! With Option the thumb's middle comes to the press, which goes on as a
-//! drag. The press ends at the up or a cancel, when a page moves nothing,
+//! A down on the track beside the thumb does what the system's scroll bar
+//! setting, "Click in the scroll bar to", says
+//! ([`EventCx::scroll_track_jumps`]). Option held, with other keys or
+//! without, swaps the two, as on macOS's own scroll bars; Shift alone
+//! changes nothing. Paging (macOS's default) moves a page toward the press
+//! (a down past the track's ends moves nothing) and takes the pointer:
+//! held, it pages again after 500 ms and then each 50 ms, until the thumb
+//! is at the pointer. A pointer that moves on past the thumb, the way the
+//! press went, starts it again. Jumping brings the thumb's middle to the
+//! press, which goes on as a drag. Each press reads the setting at its
+//! down. The press ends at the up or a cancel, when a page moves nothing,
 //! and when the bar is gone or hidden; then nothing is armed, so a still
 //! window wakes for nothing. Either way the grip keeps its press (the down,
 //! the up, and the click, drag start or long press it makes) from the page.
@@ -203,8 +207,8 @@ struct TrackPress {
     waits: bool,
 }
 
-/// The `POINTER` strip along one axis's track that drags its thumb and
-/// pages toward a press beside it.
+/// The `POINTER` strip along one axis's track that drags its thumb, and
+/// pages toward a press beside it or jumps the thumb to it.
 pub struct ScrollGripBody<A: ScrollAt = StateId<ScrollState>> {
     /// The metrics its last `Measure` read: a handler has no `Rd` to read
     /// them through.
@@ -255,7 +259,9 @@ impl<A: ScrollAt> ScrollGripBody<A> {
     }
 
     /// A primary down at `along`, on the track beside `thumb` (its length):
-    /// jump there with Option, else page toward it.
+    /// jump there when the system's setting says to jump to the spot that's
+    /// clicked, else page toward it; Option, alone or with other keys,
+    /// swaps the two.
     #[cold]
     #[inline(never)]
     fn track_down(
@@ -265,7 +271,7 @@ impl<A: ScrollAt> ScrollGripBody<A> {
         (along, forward, thumb): (f32, bool, f32),
         modifiers: Modifiers,
     ) {
-        if modifiers == Modifiers::ALT {
+        if modifiers.contains(Modifiers::ALT) != cx.scroll_track_jumps() {
             let grab = 0.5 * thumb;
             self.drag_to(cx, grip, grab, along);
             self.grab = Some(grab);
