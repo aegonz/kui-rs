@@ -4,9 +4,9 @@
 
 use std::sync::{Arc, OnceLock};
 
-use kui_core::layout::Size;
+use kui_core::layout::{Constraints, Size};
 use kui_core::node::{MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
-use kui_core::phase::{Body, Config, MeasureCx, PaintCx, Phases, Rd, TextConfig, lane};
+use kui_core::phase::{Body, Config, MeasureCx, PaintCx, Phases, PlaceCx, Rd, TextConfig, lane};
 use kui_core::slots::At;
 use kui_records::{AA_PAD_PX, FrameDelta, GlyphRec, Paint, Run, SNAP_PAD_PX, flags};
 use kui_text::testing::{PLEX_SANS, PLEX_SANS_FAMILY, TEST_ICONS};
@@ -25,7 +25,7 @@ static TWO: IconSet = IconSet {
     licence: TEST_ICONS.licence,
 };
 
-const SCALES: [f32; 3] = [1.0, 1.5, 2.0];
+const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
 
 fn fonts() -> Arc<FontLibrary> {
     static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
@@ -96,6 +96,14 @@ fn spec() -> MountSpec {
     }
 }
 
+/// The key the frame assigned `glyph`'s slot.
+fn key_of(delta: &FrameDelta, glyph: &GlyphRec) -> GlyphKey {
+    let assigned = delta.slot_assignments();
+    let assign = assigned.iter().find(|assign| assign.slot == glyph.slot);
+    let bits = assign.expect("an assigned slot").key;
+    GlyphKey::from_bits(bits.words()).expect("a glyph key")
+}
+
 fn window(config: Config, scale: f32) -> Phases {
     let mut phases = Phases::new(Config { nodes: 8, ..config }, || {}, ());
     phases.set_viewport(400, 200, scale);
@@ -134,12 +142,6 @@ fn drawn(scale: f32, draws: &[Draw]) -> Drawn {
     phases.frame(true, &mut delta);
     let drew = phases.body::<Icons>(node).expect("the body").drew.clone();
     assert_eq!(phases.recheck_paint(), [], "a second Paint draws the same");
-    let key = |glyph: &GlyphRec| {
-        let assigned = delta.slot_assignments();
-        let assign = assigned.iter().find(|assign| assign.slot == glyph.slot);
-        let bits = assign.expect("an assigned slot").key;
-        GlyphKey::from_bits(bits.words()).expect("a glyph key")
-    };
     let mut segments = delta.segments().iter();
     let Some(segment) = segments.find(|segment| segment.id.index() == node.index()) else {
         return Drawn {
@@ -159,7 +161,10 @@ fn drawn(scale: f32, draws: &[Draw]) -> Drawn {
     );
     let glyphs = delta.run_records::<GlyphRec>(run).expect("glyphs");
     Drawn {
-        glyphs: glyphs.iter().map(|glyph| (*glyph, key(glyph))).collect(),
+        glyphs: glyphs
+            .iter()
+            .map(|glyph| (*glyph, key_of(&delta, glyph)))
+            .collect(),
         bounds: run.bounds,
         drew,
     }
@@ -202,6 +207,98 @@ fn an_icon_is_on_whole_pixels_with_one_key_wherever_it_is_drawn() {
                         "{scale}x, {px} points: centred on {middle}, asked {wanted}"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// Holds its children at one place.
+struct Holder([f32; 2]);
+
+impl Body for Holder {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let mut child = cx.first_child();
+        while let Some(id) = child {
+            cx.measure(id, Constraints::loose(Size::new(100.0, 100.0)));
+            child = cx.next_sibling(id);
+        }
+        Size::new(100.0, 100.0)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut child = cx.first_child();
+        while let Some(id) = child {
+            cx.place(id, self.0[0], self.0[1]);
+            child = cx.next_sibling(id);
+        }
+    }
+}
+
+/// An icon whose segment is not a root, and so hangs from its parent's
+/// row, is drawn from its node's place there: on whole device pixels,
+/// centred in its rect, with the same key.
+#[test]
+fn an_icon_off_a_segment_root_is_drawn_from_its_place() {
+    let rect = [0.0, 0.0, 31.0, 27.0];
+    for scale in SCALES {
+        for place in [[3.37_f32, 5.61], [0.13, 7.9]] {
+            let mut phases = with_icons(scale);
+            let root = phases.root();
+            let holder = (phases.lease())
+                .mount(
+                    Some(root),
+                    At::End,
+                    MountSpec::new(NodeKind::new(2)),
+                    Holder(place),
+                )
+                .expect("mounts");
+            let icons = Icons {
+                draws: vec![Draw {
+                    rect,
+                    ..draw(test_icon(1), 16.0)
+                }],
+                drew: Vec::new(),
+            };
+            let icon_spec = MountSpec {
+                reserve: RecordReserve::NONE.glyph_run(4),
+                ..MountSpec::new(NodeKind::new(1)).segment(SegmentSpec {
+                    overlay: false,
+                    root: false,
+                })
+            };
+            let node = (phases.lease())
+                .mount(Some(holder), At::End, icon_spec, icons)
+                .expect("mounts");
+            let mut delta = FrameDelta::new();
+            phases.frame(true, &mut delta);
+            let mut segments = delta.segments().iter();
+            let segment = segments
+                .find(|segment| segment.id.index() == node.index())
+                .expect("the icon's segment");
+            let [run] = delta.runs_of(segment) else {
+                panic!("one run of glyphs");
+            };
+            let [glyph] = delta.run_records::<GlyphRec>(run).expect("glyphs")[..] else {
+                panic!("one glyph");
+            };
+            let em = icon_em_px(16.0, scale);
+            let icon = fonts()
+                .icon(test_icon(1), IconWeight::Regular, em)
+                .expect("held");
+            assert_eq!(key_of(&delta, &glyph), icon.key, "{scale}x at {place:?}");
+            for axis in 0..2 {
+                let device = glyph.origin[axis] * scale;
+                assert!(
+                    (device - device.round()).abs() < 1e-3,
+                    "{scale}x at {place:?}: {device} is between pixels"
+                );
+                let corner = device.round() - icon.pen[axis] as f32;
+                let middle = (corner + f32::from(em) * 0.5) / scale;
+                let wanted = place[axis] + (rect[axis] + rect[axis + 2]) * 0.5;
+                assert!(
+                    (middle - wanted).abs() * scale <= 0.501,
+                    "{scale}x at {place:?}: centred on {middle}, asked {wanted}"
+                );
             }
         }
     }
@@ -351,5 +448,7 @@ fn a_window_without_the_set_or_text_counts_and_draws_nothing() {
         phases.frame(true, &mut FrameDelta::new());
         assert_eq!(phases.body::<Icons>(node).expect("the body").drew, [false]);
         assert_eq!(phases.textless_paints(), 1);
+        let _ = phases.recheck_paint();
+        assert_eq!(phases.textless_paints(), 1, "a recheck counts nothing");
     }
 }

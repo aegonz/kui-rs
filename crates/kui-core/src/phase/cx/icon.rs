@@ -25,7 +25,8 @@ impl PaintCx<'_> {
     /// ([`kui_text::FontLibraryBuilder::icon_sets`]), or that has no text
     /// engine, is a mistake in its set-up: a release build draws nothing
     /// and counts it ([`Phases::textless_paints`](super::super::Phases::textless_paints)).
-    /// A node that is not measured ([`Self::measured`]) draws nothing.
+    /// A node that is not measured ([`Self::measured`]) draws nothing and
+    /// says `false`.
     ///
     /// # Panics
     ///
