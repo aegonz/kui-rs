@@ -137,6 +137,10 @@ objc2-foundation-03 = { package = "objc2-foundation", version = "0.3.2", default
     # build lands in its container. Features only: no new package.
     "NSFileManager",
     "NSPathUtilities",
+    # The scroll bar's track-click choice (kui-host
+    # `window/input_preferences.rs`, F-928), read from the user's defaults.
+    # Features only: no new package.
+    "NSUserDefaults",
 ] }
 objc2-app-kit-03 = { package = "objc2-app-kit", version = "0.3.2", default-features = false, features = [
     "std",

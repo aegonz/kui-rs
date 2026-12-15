@@ -548,6 +548,13 @@ pub enum WindowEvent {
         low_power: bool,
     },
 
+    /// The operating system's input settings changed (F-928): the app
+    /// read them as the window became key and found them changed since it
+    /// last gave them ([`crate::window::InputPreferences`]). In order with
+    /// the window's input: what came before it reads the old settings. Not
+    /// coalesced: rare, and the newest one is applied last.
+    InputPreferencesChanged(crate::window::InputPreferences),
+
     /// Component-level input event.
     ///
     /// This wraps all input types (mouse, keyboard, etc.) in a unified
@@ -679,7 +686,8 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         | WindowEvent::PresentationChanged { .. }
         | WindowEvent::ThemeChanged { .. }
         | WindowEvent::App(_)
-        | WindowEvent::SystemPreferencesChanged { .. } => None,
+        | WindowEvent::SystemPreferencesChanged { .. }
+        | WindowEvent::InputPreferencesChanged(_) => None,
     }
 }
 

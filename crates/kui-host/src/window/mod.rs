@@ -1,4 +1,5 @@
-//! Window identity, its display, its presentation and the OS color scheme.
+//! Window identity, its display, its presentation, the OS color scheme
+//! and the OS input settings its handlers read ([`input_preferences`]).
 //!
 //! Also the window's placement ([`placement`]: the screens, its frame,
 //! and the notifications that tell its restore frame), the system's
@@ -11,6 +12,7 @@ pub mod color_scheme;
 pub mod display_info;
 pub mod full_screen_chrome;
 pub mod id;
+pub mod input_preferences;
 #[cfg(target_os = "macos")]
 pub mod main_wake;
 pub mod menu_actions;
@@ -108,4 +110,5 @@ pub use color_scheme::{
 };
 pub use full_screen_chrome::{ChromeCounts, FullScreenChrome};
 pub use id::WindowId;
+pub use input_preferences::InputPreferences;
 pub use presentation::WindowPresentation;

@@ -344,6 +344,23 @@ impl Phases {
         self.input.tab_controls()
     }
 
+    /// Whether a primary press on a scroll bar's track jumps there (the
+    /// macOS setting "Click in the scroll bar to: Jump to the spot that's
+    /// clicked"), where it pages toward it until this says otherwise. The
+    /// handlers read it at the press
+    /// ([`EventCx::scroll_track_jumps`](crate::phase::EventCx::scroll_track_jumps));
+    /// a press already held keeps what it began as.
+    pub const fn set_scroll_track_jumps(&mut self, on: bool) {
+        self.input.set_track_jumps(on);
+    }
+
+    /// Whether a press on a scroll bar's track jumps there
+    /// ([`Self::set_scroll_track_jumps`]).
+    #[must_use]
+    pub const fn scroll_track_jumps(&self) -> bool {
+        self.input.track_jumps()
+    }
+
     /// The flags that keep a `FOCUSABLE` node from being a Tab stop.
     #[inline]
     pub(super) const fn tab_skip(&self) -> NodeFlags {

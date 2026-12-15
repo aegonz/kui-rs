@@ -155,8 +155,8 @@ use kui_host::window::WindowId as HostWindowId;
 use kui_host::window::display_info::{DisplayInfo, DisplayTarget, WindowDisplay};
 use kui_host::window::text_view::{TextHost, TextView, TextViewRef};
 use kui_host::window::{
-    SystemAppearance, SystemColorScheme, SystemPreferencesObserver, WindowPresentation,
-    system_low_power, system_reduce_motion,
+    InputPreferences, SystemAppearance, SystemColorScheme, SystemPreferencesObserver,
+    WindowPresentation, system_low_power, system_reduce_motion,
 };
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
@@ -1118,6 +1118,9 @@ struct Open {
     /// The OS notifications for Reduce Motion and Low Power Mode, observed
     /// while the window is open (`None` off macOS).
     _preferences: Option<SystemPreferencesObserver>,
+    /// The OS input settings the loop was last given (F-928); the core's
+    /// own (all off) until the first is taken.
+    input_preferences: InputPreferences,
     /// The window's scale, as winit last reported it.
     scale: f64,
     /// The close asked the loop to end: the main thread gives up waiting
@@ -1858,6 +1861,7 @@ impl App {
             reduce_motion: appearance.reduce_motion,
             low_power: appearance.low_power,
             _preferences: preferences,
+            input_preferences: InputPreferences::default(),
             scale,
             closing: None,
             close_begun,
@@ -1872,6 +1876,9 @@ impl App {
         // posted no notification the observer saw: read the flags once more
         // (it sends only on a change).
         open.follow_system_preferences();
+        // The input settings as the window opens: sent before any input,
+        // and only when the OS's differ from the core's own.
+        open.follow_input_preferences();
         Ok(open)
     }
 
@@ -2165,6 +2172,21 @@ impl Open {
         }
     }
 
+    /// Read the OS input settings and give the loop
+    /// `InputPreferencesChanged` when they differ from the last it took
+    /// (F-928): as the window opens and as it becomes key
+    /// ([`reads_input_preferences`]), on the main thread, never on a frame.
+    /// Only a closed channel (the window ending) refuses the event; a full
+    /// one keeps it in order.
+    fn follow_input_preferences(&mut self) {
+        let mut last = self.input_preferences;
+        if sync_input_preferences(&mut last, InputPreferences::read(), |event| {
+            self.send(event)
+        }) {
+            self.input_preferences = last;
+        }
+    }
+
     /// Send `event` to the loop ([`Outbox::send`]); whether it reaches the
     /// loop, sent or waiting. A full channel (the loop drains 64 per
     /// iteration, so one a UI thread stopped draining) refuses an event that
@@ -2200,6 +2222,31 @@ fn sync_system_preferences(
     if taken {
         *last_reduce_motion = reduce_motion;
         *last_low_power = low_power;
+    }
+    taken
+}
+
+/// Whether `event` has the window read the OS input settings before it
+/// goes on: the window became key.
+fn reads_input_preferences(event: &WindowEvent) -> bool {
+    matches!(event, WindowEvent::Focused(true))
+}
+
+/// Send `InputPreferencesChanged` through `send` when `now` differs from
+/// `last`, the settings last taken, and keep `now` only when `send` took
+/// it, so a read after a refusal compares with what the loop has. Whether
+/// it sent one that was taken.
+fn sync_input_preferences(
+    last: &mut InputPreferences,
+    now: InputPreferences,
+    send: impl FnOnce(HostEvent) -> bool,
+) -> bool {
+    if now == *last {
+        return false;
+    }
+    let taken = send(HostEvent::InputPreferencesChanged(now));
+    if taken {
+        *last = now;
     }
     taken
 }
@@ -2266,6 +2313,12 @@ impl ApplicationHandler<Notice> for App {
                 "focused={focused} window={}",
                 open.calls.host_id()
             ));
+        }
+        // A window that becomes key reads the OS input settings first, so
+        // the press that made it key reads what changed meanwhile in System
+        // Settings, which held the key window (F-928).
+        if reads_input_preferences(&event) {
+            open.follow_input_preferences();
         }
         // The translator first, while the OS event is current: it stamps
         // the input and keeps the modifiers, the cursor and the scale.
@@ -3613,6 +3666,66 @@ mod tests {
             }
         ));
         assert_eq!(sent.len(), 1, "an unchanged reading sends nothing");
+    }
+
+    /// An input setting (F-928) goes to the loop only when it changed since
+    /// the last one taken, and a refused one is sent again at the next read.
+    #[test]
+    fn an_input_setting_is_sent_on_a_change_and_again_after_a_refusal() {
+        let (off, jumps) = (
+            InputPreferences::default(),
+            InputPreferences {
+                scroll_track_jumps: true,
+            },
+        );
+        let mut last = off;
+        let mut sent = Vec::new();
+        let mut sync = |last: &mut InputPreferences, now, taken| {
+            sync_input_preferences(last, now, |event| {
+                sent.push(event);
+                taken
+            })
+        };
+        assert!(
+            !sync(&mut last, off, true),
+            "the core's own settings are not sent"
+        );
+        assert!(!sync(&mut last, jumps, false));
+        assert_eq!(last, off, "a refusal keeps the last taken");
+        assert!(sync(&mut last, jumps, true));
+        assert_eq!(last, jumps);
+        assert!(
+            !sync(&mut last, jumps, true),
+            "an unchanged read sends nothing"
+        );
+        assert!(sync(&mut last, off, true));
+        assert_eq!(last, off);
+        let changes: Vec<bool> = sent
+            .iter()
+            .map(|event| match event {
+                HostEvent::InputPreferencesChanged(p) => p.scroll_track_jumps,
+                other => panic!("not an input setting: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [true, true, false],
+            "the refused one, then each change"
+        );
+    }
+
+    /// The window reads the input settings as it becomes key, and at no
+    /// other window event: not a loss of key, a redraw or a close.
+    #[test]
+    fn the_settings_are_read_at_key_gain() {
+        assert!(reads_input_preferences(&WindowEvent::Focused(true)));
+        for other in [
+            WindowEvent::Focused(false),
+            WindowEvent::RedrawRequested,
+            WindowEvent::CloseRequested,
+        ] {
+            assert!(!reads_input_preferences(&other), "{other:?}");
+        }
     }
 
     /// The renderer clears to the background as the palette holds it:

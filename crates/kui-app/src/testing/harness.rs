@@ -32,7 +32,7 @@ use kui_host::input::{
     EventTimestamp, FocusLossCause, InputEvent, Key, KeyText, KeyboardEvent, Modifiers,
     MouseButton, PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta,
 };
-use kui_host::window::{SystemAppearance, SystemColorScheme};
+use kui_host::window::{InputPreferences, SystemAppearance, SystemColorScheme};
 use kui_records::FrameDelta;
 use kui_render::regions::AllocRegion;
 use kui_render::{DeviceShared, RetainedTarget};
@@ -1532,6 +1532,13 @@ impl Harness {
             reduce_motion,
             low_power,
         });
+    }
+
+    /// The OS input settings change, as the main thread reports them when
+    /// the window becomes key (F-928); the next step delivers them, in order
+    /// with the input sent before and after.
+    pub fn input_preferences(&self, preferences: InputPreferences) {
+        self.send(WindowEvent::InputPreferencesChanged(preferences));
     }
 
     /// One refresh: move the clock to the next vsync, deliver the link's

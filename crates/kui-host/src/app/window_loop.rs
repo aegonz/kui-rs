@@ -1731,8 +1731,11 @@ where
             }
             // The app's handlers ran in the core's `event`: a frame only
             // for what they left the phases (a covered window takes it as
-            // an ingest, with no frame).
-            WindowEvent::ThemeChanged { .. } | WindowEvent::App(_) => {
+            // an ingest, with no frame). An input setting asks for none of
+            // its own: only input it dispatched first may.
+            WindowEvent::ThemeChanged { .. }
+            | WindowEvent::App(_)
+            | WindowEvent::InputPreferencesChanged(_) => {
                 if changed {
                     self.demand(Lane::Rebuild);
                 }
