@@ -6,6 +6,12 @@
 //! menu with shortcuts and a heading, one whose rows can mostly not be
 //! picked, one with nothing to pick, and a 60-row one cut by the window).
 //!
+//! Its request panel shows a list a scripted server answers: in 0.7 s,
+//! every third request failing. Its keys refresh the list, take the link
+//! offline and back, and stop the service, so each of the presenter's
+//! states can be seen: the loading rows, the status line, Retry, the
+//! offline and stopped lines.
+//!
 //! ```text
 //! cargo run -p kui-proofs --release --bin controls_gallery
 //! cargo run -p kui-proofs --release --bin controls_gallery -- --only spinner --seconds 60
@@ -34,23 +40,27 @@
 #[path = "../showcase.rs"]
 mod showcase;
 
+use std::fmt;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kui_app::{FrameProbe, SetupCx, run};
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
 use kui_core::layout::{Cross, EdgeInsets, SizedBox};
-use kui_core::phase::{Action, ActionCx, Lease, Marks, StateId};
+use kui_core::phase::{Action, ActionCx, Lease, Marks, StateId, Untracked};
+use kui_core::remote::{Reach, Remote, Reply};
 use kui_frame::timings::{FrameStage, FrameTimings};
 use kui_text::StyleId;
+use kui_tokio::{Call, Scope, Serve};
 use kui_types::{Modifiers, NamedKey, Shortcut, ShortcutKey, Size};
 use kui_widgets::menu::{MenuButton, MenuItem, MenuItems, RowMask};
 use kui_widgets::{
-    BusyBar, Button, Component, Elevation, Label, Lay, OnToggle, Spinner, Themes, Toggle, Token, Ui,
+    BusyBar, Button, Component, Elevation, Label, Lay, Loading, OnToggle, Request, RequestView,
+    Spinner, Themes, Toggle, Token, Ui,
 };
 use showcase::Catalog;
 
@@ -161,13 +171,144 @@ impl OnToggle for SetMotion {
     }
 }
 
+/// The scripted server's list.
+type Names = Vec<&'static str>;
+
+/// The scripted server's own failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Busy;
+
+impl fmt::Display for Busy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the server is busy")
+    }
+}
+
+/// How long the scripted server takes to answer.
+const ANSWER_IN: Duration = Duration::from_millis(700);
+/// Every this many requests, the scripted server fails one.
+const FAIL_EVERY: u32 = 3;
+/// What it answers.
+const NAMES: [&str; 4] = ["First item", "Second item", "Third item", "Fourth item"];
+
+kui_core::state! {
+    /// The request panel: a list a scripted server answers, the link's
+    /// reach its keys set, and the time of the last answer.
+    struct Story {
+        names: Local<Remote<Names, Busy>>,
+        link: Local<Reach>,
+        updated_at: Local<String>,
+        call: Untracked<Call<(), Names, Busy>>,
+        tasks: Untracked<Scope>,
+        opened: Untracked<Instant>,
+    }
+}
+
+/// A refresh, and Retry: a read, so a stopped service fails at once.
+fn reload(story: &mut Story, marks: &mut Marks) {
+    let _ = story
+        .call
+        .get_mut()
+        .start_or_fail(&mut story.names, marks, ());
+}
+
+/// The link drops, or comes back and reloads, as an app's own handler does.
+fn offline(story: &mut Story, marks: &mut Marks) {
+    let next = match *story.link.current() {
+        Reach::Stopped => return,
+        Reach::Offline => Reach::Live,
+        _ => Reach::Offline,
+    };
+    story.link.set(marks, next);
+    if next == Reach::Live {
+        reload(story, marks);
+    }
+}
+
+/// The service stops: its task ends, and the link says so.
+fn stop(story: &mut Story, marks: &mut Marks) {
+    story.tasks.get_mut().cancel();
+    story.link.set(marks, Reach::Stopped);
+}
+
+/// A reply lands: the list, and the time it was loaded, as minutes and
+/// seconds since the window opened.
+fn answered(story: &mut Story, marks: &mut Marks, reply: &mut Reply<Names, Busy>) {
+    if !reply.apply(&mut story.names, marks) {
+        return;
+    }
+    let loaded = (story.names).edit_if(marks, |names| {
+        (matches!(names, Remote::Ready { .. }), false)
+    });
+    if loaded {
+        let seconds = story.opened.get_mut().elapsed().as_secs();
+        let at = format!("{}:{:02}", seconds / 60, seconds % 60);
+        story.updated_at.set(marks, at);
+    }
+}
+
+/// The request panel's state, its call and the scripted server's task.
+fn story(cx: &mut SetupCx<'_>, runtime: &tokio::runtime::Handle) -> StateId<Story> {
+    let (call, replies, server) = kui_tokio::call(cx.changes());
+    let mut tasks = Scope::new(runtime);
+    let opts = Serve::default().timeout(Duration::from_secs(3));
+    tasks
+        .spawn(move |cancel| {
+            let mut asked = 0_u32;
+            server.serve(cancel, opts, move |()| {
+                asked += 1;
+                let fails = asked.is_multiple_of(FAIL_EVERY);
+                async move {
+                    tokio::time::sleep(ANSWER_IN).await;
+                    if fails { Err(Busy) } else { Ok(NAMES.to_vec()) }
+                }
+            })
+        })
+        .expect("an open scope");
+    let st = cx.insert_state(|c| Story {
+        names: c.local(Remote::Idle),
+        link: c.local(Reach::Live),
+        updated_at: c.local(String::new()),
+        call: Untracked::new(call),
+        tasks: Untracked::new(tasks),
+        opened: Untracked::new(Instant::now()),
+    });
+    cx.own_inbox(replies, st, answered);
+    let _ = cx.update(st, reload);
+    st
+}
+
+/// The scripted server's list, a label a name.
+#[derive(PartialEq)]
+struct List;
+
+impl RequestView<Names> for List {
+    fn view(&self, ui: &mut Ui<'_>, names: &Names) {
+        ui.column().gap(4.0).show(|ui| {
+            for (key, name) in (0_u64..).zip(names) {
+                ui.add(Label::text(*name, LABEL).key(key));
+            }
+        });
+    }
+}
+
 #[derive(PartialEq)]
 struct Gallery {
     catalog: Catalog,
     st: StateId<Controls>,
-    only: Option<Only>,
+    shows: Shows,
     edit: MenuItems<u32>,
     long: MenuItems<u32>,
+}
+
+/// What the window holds.
+#[derive(PartialEq)]
+enum Shows {
+    /// The one figure `--only` names, and nothing else: no request, no
+    /// server.
+    Only(Only),
+    /// Every panel, the request's answered by its scripted server.
+    All(StateId<Story>),
 }
 
 /// A captioned row on a raised surface.
@@ -277,26 +418,62 @@ impl Gallery {
             },
         );
     }
+
+    /// A request a scripted server answers, and its keys.
+    fn request(ui: &mut Ui<'_>, st: StateId<Story>) {
+        let reach = *ui.read(&ui.state(st).link);
+        panel(
+            ui,
+            8,
+            "Request: answers in 0.7 s; every third fails",
+            |ui| {
+                ui.sized(SizedBox::fixed(Size::new(260.0, 150.0)))
+                    .show(|ui| {
+                        ui.add(
+                            Request::of(Story::names(st), List, LABEL)
+                                .retry(Action::on(st, reload))
+                                .reach(Story::link(st))
+                                .updated(Story::updated_at(st))
+                                .loading(Loading::Rows(4)),
+                        );
+                    });
+                ui.column().gap(6.0).show(|ui| {
+                    ui.add(Button::labeled("Refresh", LABEL, Action::on(st, reload)));
+                    let down = reach == Reach::Offline;
+                    let toggle = Toggle::labeled(down, "Offline", LABEL, Action::on(st, offline));
+                    ui.add(toggle.enabled(reach != Reach::Stopped));
+                    let stop = Button::labeled("Stop the service", LABEL, Action::on(st, stop));
+                    ui.add(stop.enabled(reach != Reach::Stopped));
+                });
+            },
+        );
+    }
 }
 
 impl Component for Gallery {
     fn view(&self, ui: &mut Ui<'_>) {
         ui.padding(EdgeInsets::all(20.0)).show(|ui| {
-            ui.column().gap(12.0).show(|ui| match self.only {
-                Some(Only::Off) => {}
-                Some(Only::Spinner) => {
+            ui.column().gap(12.0).show(|ui| match self.shows {
+                Shows::Only(Only::Off) => {}
+                Shows::Only(Only::Spinner) => {
                     ui.add(Spinner::new());
                 }
-                Some(Only::Stepped) => {
+                Shows::Only(Only::Stepped) => {
                     ui.add(Spinner::new().stepped());
                 }
-                Some(Only::Bar) => {
+                Shows::Only(Only::Bar) => {
                     ui.add(BusyBar::new());
                 }
-                None => {
+                Shows::All(story) => {
                     self.keys(ui);
-                    self.waits(ui);
-                    self.menus(ui);
+                    // Two columns, so the window holds every panel at once.
+                    ui.row().gap(12.0).show(|ui| {
+                        ui.column().gap(12.0).show(|ui| {
+                            self.waits(ui);
+                            self.menus(ui);
+                        });
+                        ui.column().gap(12.0).show(|ui| Self::request(ui, story));
+                    });
                 }
             });
         });
@@ -383,9 +560,23 @@ fn main() -> ExitCode {
     );
     let mut options = showcase::options(fonts);
     "kui: the everyday controls".clone_into(&mut options.title);
+    // About 1,140 by 580 points by the panels' own numbers (the menu
+    // buttons' row the widest, the left column the tallest), with room for
+    // text that measures larger.
     options.size = args
         .only
-        .map_or(Size::new(560.0, 520.0), |_| Size::new(360.0, 120.0));
+        .map_or(Size::new(1200.0, 720.0), |_| Size::new(360.0, 120.0));
+    // The scripted server's runtime: one worker, with a clock. None with
+    // `--only`: the window at rest stays at rest, with no thread beside it.
+    let runtime = args.only.is_none().then(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .on_thread_start(kui_tokio::worker_start)
+            .enable_time()
+            .build()
+            .expect("a runtime")
+    });
+    let handle = runtime.as_ref().map(|runtime| runtime.handle().clone());
     let opened = run(options, move |cx: &mut SetupCx<'_>| {
         if let Some(only) = args.only {
             count(cx, only, args.seconds);
@@ -400,14 +591,20 @@ fn main() -> ExitCode {
             motion: c.local(MotionMode::Full),
             picked: c.local(0),
         });
+        let shows = match (args.only, &handle) {
+            (Some(only), _) => Shows::Only(only),
+            (None, Some(handle)) => Shows::All(story(cx, handle)),
+            (None, None) => unreachable!("a runtime is made with no --only"),
+        };
         catalog.themes.root(Gallery {
             catalog,
             st,
-            only: args.only,
+            shows,
             edit: edit_items(),
             long: long_items(),
         })
     });
+    drop(runtime);
     match opened {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

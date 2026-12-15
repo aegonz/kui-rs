@@ -410,6 +410,10 @@ pub mod prelude {
         Scroll, ScrollAxes, ScrollState, Skeleton, Spacer, Spinner, Surface, Text, TextField,
         Theme, Toggle, Token, Tone, Tracks,
     };
+    // A request's value, or what stands in its place while there is none,
+    // and its status line (kui-widgets; its `Loading` choice is named from
+    // there, too general a name for every app's scope).
+    pub use kui_widgets::{Request, RequestView, StatusAt};
     // An icon: one of a set's ([`IconId`](kui_types::icon::IconId)) or
     // the feel's glyph for a role, at a step size (kui-widgets, kui-types).
     pub use kui_types::icon::{IconId, IconWeight};

@@ -33,6 +33,30 @@ use crate::{kinds, non_negative};
 pub(crate) use wait::SHOW_AFTER;
 use wait::{Cycle, Pace, Shown, Wait};
 
+/// What turns a [`Spinner`] on: every [`BoolSource`] (the public
+/// [`Spinner::active`]'s), and inside the crate "this request is pending"
+/// ([`crate::Request`]'s). Read in Paint. A trait in a private module: no
+/// app names or implements it.
+mod active {
+    use kui_core::phase::{Rd, lane};
+
+    use crate::segmented::BoolSource;
+
+    pub trait ActiveSource: Copy + PartialEq + Send + 'static {
+        /// Whether the wait is on now: a tracked Paint read.
+        fn read_active(self, rd: &Rd<'_, lane::Paint>) -> bool;
+    }
+
+    impl<B: BoolSource> ActiveSource for B {
+        #[inline]
+        fn read_active(self, rd: &Rd<'_, lane::Paint>) -> bool {
+            self.read_bool(rd)
+        }
+    }
+}
+
+pub(crate) use active::ActiveSource;
+
 /// The spokes, from the top, clockwise.
 const SPOKES: [[f32; 2]; 8] = {
     const D: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -138,6 +162,20 @@ impl Spinner {
     }
 }
 
+impl<A> Spinner<A> {
+    /// On while the crate's own `active` says so ([`ActiveSource`]).
+    #[must_use]
+    pub(crate) fn active_when<B: ActiveSource>(self, active: B) -> Spinner<B> {
+        Spinner {
+            size: self.size,
+            ink: self.ink,
+            active,
+            after: self.after,
+            stepped: self.stepped,
+        }
+    }
+}
+
 impl<A: BoolSource> Spinner<A> {
     /// `size` points across, rounded to an even number of device pixels;
     /// under 8 of them it draws nothing.
@@ -188,7 +226,7 @@ impl<A: BoolSource> Spinner<A> {
     }
 }
 
-impl<A: BoolSource> Widget for Spinner<A> {
+impl<A: ActiveSource> Widget for Spinner<A> {
     type Body = SpinnerBody<A>;
 
     fn spec(&self) -> MountSpec {
@@ -216,7 +254,7 @@ pub struct SpinnerBody<A> {
     widget: PhantomData<fn() -> A>,
 }
 
-impl<A: BoolSource> Body for SpinnerBody<A> {
+impl<A: ActiveSource> Body for SpinnerBody<A> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let scale = cx.scale();
         // An even number of device pixels: the centre is on a pixel's edge.
@@ -237,7 +275,7 @@ impl<A: BoolSource> Body for SpinnerBody<A> {
                 Pace::Refresh
             },
         };
-        let active = props.active.read_bool(rd);
+        let active = props.active.read_active(rd);
         let side = side(cx);
         let room = side >= LEAST_SIDE;
         if let Some(shown) = self.wait.show(cx, look, active, room, props.after, cycle) {
