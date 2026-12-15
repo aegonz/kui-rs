@@ -157,8 +157,8 @@ use kui_host::window::WindowId as HostWindowId;
 use kui_host::window::display_info::{DisplayInfo, DisplayTarget, WindowDisplay};
 use kui_host::window::text_view::{TextHost, TextView, TextViewRef};
 use kui_host::window::{
-    InputPreferences, SystemAppearance, SystemColorScheme, SystemPreferencesObserver,
-    WindowPresentation, system_low_power, system_reduce_motion,
+    InputPreferences, ScrollTrackJumpsObserver, SystemAppearance, SystemColorScheme,
+    SystemPreferencesObserver, WindowPresentation, system_low_power, system_reduce_motion,
 };
 use kui_render::{
     DeviceOptions, DeviceShared, NoAdapter, RetainedTarget, UploadRoute, WindowConfig,
@@ -743,6 +743,8 @@ enum Notice {
     Calls,
     /// macOS posted a motion or power preference change (`F-219`).
     SystemPreferences,
+    /// The scroll bar's track-click choice changed to this (F-978).
+    ScrollTrackJumps(bool),
     /// The menu bar's Quit, the OS's quit request ([`QuitRequests`]) or a
     /// quit signal ([`SignalQuit`]), and why.
     Quit(ExitReason),
@@ -1155,11 +1157,12 @@ struct Open {
     /// while the window is open (`None` off macOS).
     _preferences: Option<SystemPreferencesObserver>,
     /// The OS input settings the loop was last given (F-928); the core's
-    /// own (all off) until the first is taken.
+    /// own until the first is taken.
     input_preferences: InputPreferences,
-    /// The window became key and has not read the OS input settings since:
-    /// its next press reads them once it is sent ([`input_read`]).
-    input_preferences_due: bool,
+    /// The track-click choice's observer (F-978), made as the window opens
+    /// and dropped with it, so it never outlives the window (`None` off
+    /// macOS).
+    _scroll_observer: Option<ScrollTrackJumpsObserver>,
     /// The window's scale, as winit last reported it.
     scale: f64,
     /// The close asked the loop to end: the main thread gives up waiting
@@ -1900,6 +1903,12 @@ impl App {
         let preferences = SystemPreferencesObserver::new(move || {
             let _ = proxy.send_event(Notice::SystemPreferences);
         });
+        // Before the read below: a change between the two reaches the
+        // observer, and a value equal to the read's sends nothing.
+        let proxy = self.proxy.clone();
+        let scroll_observer = ScrollTrackJumpsObserver::new(move |jumps| {
+            let _ = proxy.send_event(Notice::ScrollTrackJumps(jumps));
+        });
         window.set_visible(true);
         window.focus_window();
         probe!("shown");
@@ -1917,7 +1926,7 @@ impl App {
             low_power: appearance.low_power,
             _preferences: preferences,
             input_preferences: InputPreferences::default(),
-            input_preferences_due: false,
+            _scroll_observer: scroll_observer,
             scale,
             closing: None,
             close_begun,
@@ -1932,8 +1941,9 @@ impl App {
         // posted no notification the observer saw: read the flags once more
         // (it sends only on a change).
         open.follow_system_preferences();
-        // The input settings as the window opens: sent before any input,
-        // and only when the OS's differ from the core's own.
+        // The input settings as the window opens, the one read of the
+        // track-click choice: sent before any input, and only when the OS's
+        // differ from the core's own. The observer brings its changes.
         open.follow_input_preferences(InputPreferences::read());
         Ok(open)
     }
@@ -2233,12 +2243,12 @@ impl Open {
     }
 
     /// Give the loop `InputPreferencesChanged` when `now`, the OS input
-    /// settings just read, differ from the last it took (F-928): all of
-    /// them as the window opens and after the first press each time it
-    /// becomes key, Full Keyboard Access alone after a Tab's first key-down
-    /// ([`input_read`]); on the main thread, never on a frame or ahead of a
-    /// press. Only a closed channel (the window ending) refuses the event; a
-    /// full one keeps it in order.
+    /// settings, differ from the last it took (F-928): all of them read as
+    /// the window opens, the track-click choice as its observer reports a
+    /// change (F-978), Full Keyboard Access read alone after a Tab's first
+    /// key-down ([`tab_down`]); on the main thread, never on a frame or
+    /// ahead of a press. Only a closed channel (the window ending) refuses
+    /// the event; a full one keeps it in order.
     fn follow_input_preferences(&mut self, now: InputPreferences) {
         let mut last = self.input_preferences;
         if sync_input_preferences(&mut last, now, |event| self.send(event)) {
@@ -2285,53 +2295,21 @@ fn sync_system_preferences(
     taken
 }
 
-/// What of the OS input settings the window reads once a window event is
-/// sent ([`input_read`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reread {
-    /// Nothing.
-    Nothing,
-    /// All of them: the first press since the window became key.
-    All,
-    /// Full Keyboard Access alone, one property read: a Tab's first
-    /// key-down, as Control-F7 turns it on or off with the window key.
-    KeyboardAccess,
+/// Whether the window reads Full Keyboard Access again once `event` is
+/// sent: at a Tab's first key-down, as Control-F7 turns it on or off with
+/// the window key (B-pop2). Nothing else reads the OS input settings at an
+/// event: the track-click choice comes by its observer (F-978).
+fn reads_keyboard_access(event: &WindowEvent) -> bool {
+    matches!(event, WindowEvent::KeyboardInput { event, .. }
+        if tab_down(event.state, event.repeat, &event.logical_key))
 }
 
-/// What the window does about the OS input settings at `event`, given
-/// whether a full read is `due`: what it reads once `event` is sent
-/// ([`reread`]), and whether a full read is due after it. Becoming key
-/// makes one due (System Settings held the key window while they changed);
-/// the next press, a pointer button's or a key's, reads them after it is
-/// sent; losing key first drops it, as the next key gain makes it due
-/// again. A read just after a setting changed asks the preferences daemon
-/// (about half a millisecond on an M-series Mac, against a third of a
-/// microsecond for an unchanged one), so it never runs ahead of a press:
-/// the press that made the window key, and the first Tab after Control-F7,
-/// read the settings the core already had.
-fn input_read(due: bool, event: &WindowEvent) -> (Reread, bool) {
-    let (pressed, tab) = match event {
-        WindowEvent::Focused(focused) => return (Reread::Nothing, *focused),
-        WindowEvent::MouseInput { state, .. } => (state.is_pressed(), false),
-        WindowEvent::KeyboardInput { event, .. } => (
-            event.state.is_pressed(),
-            tab_down(event.state, event.repeat, &event.logical_key),
-        ),
-        _ => (false, false),
-    };
-    (reread(due, pressed, tab), due && !pressed)
-}
-
-/// What a window event reads once sent: all the settings at a press when a
-/// full read is `due`; otherwise Full Keyboard Access alone at a Tab's
-/// first key-down (`tab`); otherwise nothing.
-fn reread(due: bool, pressed: bool, tab: bool) -> Reread {
-    if due && pressed {
-        Reread::All
-    } else if tab {
-        Reread::KeyboardAccess
-    } else {
-        Reread::Nothing
+/// The OS input settings with the track-click choice its observer reported
+/// (`jumps`), the rest as the loop last took them (F-978).
+const fn with_scroll_track_jumps(last: InputPreferences, jumps: bool) -> InputPreferences {
+    InputPreferences {
+        scroll_track_jumps: jumps,
+        ..last
     }
 }
 
@@ -2426,11 +2404,8 @@ impl ApplicationHandler<Notice> for App {
                 open.calls.host_id()
             ));
         }
-        // A window that became key reads the OS input settings again after
-        // its first press is sent, and a Tab reads Full Keyboard Access
-        // after it is sent ([`input_read`]; F-928, B-pop2).
-        let (read, due) = input_read(open.input_preferences_due, &event);
-        open.input_preferences_due = due;
+        // A Tab reads Full Keyboard Access after it is sent (B-pop2).
+        let keyboard_access = reads_keyboard_access(&event);
         // The translator first, while the OS event is current: it stamps
         // the input and keeps the modifiers, the cursor and the scale.
         let translated = open.translator.translate(&event, &mut clock.borrow_mut());
@@ -2440,13 +2415,9 @@ impl ApplicationHandler<Notice> for App {
             host.tag_focus_loss(open.calls.host_id(), &mut input);
             open.send(input);
         }
-        match read {
-            Reread::All => open.follow_input_preferences(InputPreferences::read()),
-            Reread::KeyboardAccess => {
-                let now = open.input_preferences.reread_full_keyboard_access();
-                open.follow_input_preferences(now);
-            }
-            Reread::Nothing => {}
+        if keyboard_access {
+            let now = open.input_preferences.reread_full_keyboard_access();
+            open.follow_input_preferences(now);
         }
         if let (WindowEvent::Focused(focused), Some(text)) = (&event, &open.text) {
             text.focus_changed(*focused);
@@ -2524,6 +2495,13 @@ impl ApplicationHandler<Notice> for App {
             Notice::SystemPreferences => {
                 if let Some(open) = &mut self.open {
                     open.follow_system_preferences();
+                }
+            }
+            // Ignored once the close has begun, as the window is going.
+            Notice::ScrollTrackJumps(jumps) => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.closing.is_none()) {
+                    let now = with_scroll_track_jumps(open.input_preferences, jumps);
+                    open.follow_input_preferences(now);
                 }
             }
             // Ignored once the close has begun.
@@ -3906,12 +3884,13 @@ mod tests {
         );
     }
 
-    /// A window that becomes key reads the input settings after its first
-    /// press (F-928): the key gain makes a read due, the press reads them
-    /// once, a release, a move, a redraw or a close keeps the read waiting,
-    /// and a loss of key drops it.
+    /// No event but a Tab reads the OS input settings (F-978): a key gain,
+    /// a press, a release, a move, a redraw, a close and a loss of key read
+    /// nothing, as the track-click choice comes by its observer. A Tab's
+    /// key-down is `tab_down`'s (winit's key events cannot be made outside
+    /// winit).
     #[test]
-    fn the_settings_are_read_after_the_first_press_at_key_gain() {
+    fn no_event_but_a_tab_reads_the_settings() {
         use winit::dpi::PhysicalPosition;
         use winit::event::{DeviceId, ElementState, MouseButton};
         let mouse = |state| WindowEvent::MouseInput {
@@ -3919,23 +3898,9 @@ mod tests {
             state,
             button: MouseButton::Left,
         };
-        let press = mouse(ElementState::Pressed);
-        assert_eq!(
-            input_read(false, &WindowEvent::Focused(true)),
-            (Reread::Nothing, true),
-            "the key gain makes a read due and reads nothing yet"
-        );
-        assert_eq!(
-            input_read(true, &press),
-            (Reread::All, false),
-            "the press reads, once"
-        );
-        assert_eq!(
-            input_read(false, &press),
-            (Reread::Nothing, false),
-            "no read due, none made"
-        );
-        for other in [
+        for event in [
+            WindowEvent::Focused(true),
+            mouse(ElementState::Pressed),
             mouse(ElementState::Released),
             WindowEvent::CursorMoved {
                 device_id: DeviceId::dummy(),
@@ -3943,19 +3908,10 @@ mod tests {
             },
             WindowEvent::RedrawRequested,
             WindowEvent::CloseRequested,
-            WindowEvent::Focused(true),
+            WindowEvent::Focused(false),
         ] {
-            assert_eq!(
-                input_read(true, &other),
-                (Reread::Nothing, true),
-                "{other:?}"
-            );
+            assert!(!reads_keyboard_access(&event), "{event:?}");
         }
-        assert_eq!(
-            input_read(true, &WindowEvent::Focused(false)),
-            (Reread::Nothing, false),
-            "a loss of key drops the read"
-        );
     }
 
     /// A Tab's first key-down counts as a Tab (Control-F7 changes Full
@@ -3973,17 +3929,23 @@ mod tests {
         assert!(!tab_down(Pressed, false, &Key::Character("\t".into())));
     }
 
-    /// A press reads all the settings when a full read is due (the first
-    /// press since the key gain, a Tab included); otherwise a Tab's first
-    /// key-down reads Full Keyboard Access alone, and any other event
-    /// nothing.
+    /// The observer's track-click choice replaces the one the loop has and
+    /// keeps Full Keyboard Access as the loop last took it, off here
+    /// (F-978).
     #[test]
-    fn a_tab_reads_keyboard_access_and_a_due_press_reads_all() {
-        assert_eq!(reread(true, true, false), Reread::All);
-        assert_eq!(reread(true, true, true), Reread::All, "a due Tab reads all");
-        assert_eq!(reread(false, true, true), Reread::KeyboardAccess);
-        assert_eq!(reread(false, true, false), Reread::Nothing, "another press");
-        assert_eq!(reread(true, false, false), Reread::Nothing, "no press");
+    fn the_observers_choice_keeps_the_rest() {
+        let last = InputPreferences {
+            scroll_track_jumps: false,
+            full_keyboard_access: false,
+        };
+        assert_eq!(
+            with_scroll_track_jumps(last, true),
+            InputPreferences {
+                scroll_track_jumps: true,
+                full_keyboard_access: false,
+            }
+        );
+        assert_eq!(with_scroll_track_jumps(last, false), last);
     }
 
     /// The renderer clears to the background as the palette holds it:

@@ -1,7 +1,7 @@
-//! The OS input settings' window side, headless (F-928, B-pop2):
+//! The OS input settings' window side, headless (F-928, B-pop2, F-978):
 //! `WindowEvent::InputPreferencesChanged` reaching the core through the real
-//! window loop, as the runner sends it after the first press once the
-//! window becomes key, and after a Tab.
+//! window loop, as the runner sends it when the track-click choice's
+//! observer reports a change, and after a Tab.
 //!
 //! - A press reads the scroll-track setting the last event gave
 //!   (`EventCx::scroll_track_jumps`); a window pages until told otherwise.
@@ -13,11 +13,13 @@
 //! - Full Keyboard Access is on until told otherwise, and follows the
 //!   setting alone too.
 //!
-//! Reading the setting from the OS and when (the open, the first press at
-//! each key gain, each Tab for Full Keyboard Access) is the runner's
-//! (`input_read`, `sync_input_preferences`) and
-//! kui-host's (`InputPreferences::read`); the read at the open and the
-//! key's meaning on a real Mac are an owner-attended check. The arm's
+//! Reading the settings from the OS and when (the open; the track-click
+//! choice's observer; each Tab for Full Keyboard Access) is the runner's
+//! (`reads_keyboard_access`, `with_scroll_track_jumps`,
+//! `sync_input_preferences`) and kui-host's (`InputPreferences::read`,
+//! `ScrollTrackJumpsObserver`); the read at the open, the observer on the
+//! real setting and the key's meaning on a real Mac are an owner-attended
+//! check. The arm's
 //! frame for input that came before a change is not asserted here: that
 //! input asks for its own frame either way.
 
@@ -163,8 +165,10 @@ impl Body for Stop {
 }
 
 /// Full Keyboard Access keeps its order with the Tabs around it: over a
-/// field, a control and a field, a Tab before the change reaches the
-/// control, and one after it passes the control, all in one step.
+/// field, two controls and a field, a Tab before the change reaches the
+/// first control, and one after it passes the second control to the last
+/// field, all in one step. A change never applied would stop at the second
+/// control.
 #[test]
 fn full_keyboard_access_keeps_its_order_with_the_tabs() {
     let (mut harness, _log) = window();
@@ -173,8 +177,14 @@ fn full_keyboard_access_keeps_its_order_with_the_tabs() {
         flags: NodeFlags::FOCUSABLE | NodeFlags::KEYS | extra,
         ..MountSpec::new(NodeKind::new(1))
     };
-    let [first, control, last]: [NodeId; 3] = harness.edit(|lease| {
-        [NodeFlags::NONE, NodeFlags::TAB_CONTROL, NodeFlags::NONE].map(|extra| {
+    let [first, control, second_control, last]: [NodeId; 4] = harness.edit(|lease| {
+        [
+            NodeFlags::NONE,
+            NodeFlags::TAB_CONTROL,
+            NodeFlags::TAB_CONTROL,
+            NodeFlags::NONE,
+        ]
+        .map(|extra| {
             lease
                 .mount(Some(root), At::End, stop(extra), Stop)
                 .expect("mounted")
@@ -192,6 +202,7 @@ fn full_keyboard_access_keeps_its_order_with_the_tabs() {
     assert_eq!(
         harness.core().phases().focused(),
         Some(last),
-        "the first Tab reached the control {control:?}, the second passed it"
+        "the first Tab reached the control {control:?}, the second passed \
+         {second_control:?}"
     );
 }

@@ -181,6 +181,14 @@ required-features = ["testing"]
 name = "screens"
 harness = false
 
+# The track-click choice's observer sees another process change a default
+# (F-978), on a key of the test's own; key-value observing calls back on the
+# main thread's run loop, which the test's own `main` runs.
+[[test]]
+name = "bool_default_observer"
+harness = false
+required-features = ["testing"]
+
 # The run-time menu titles as the text view shows them at a menu open, and
 # never on a chord's path (its counts, `menu_titles::counts`, are a testing
 # hook).
