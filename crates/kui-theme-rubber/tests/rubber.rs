@@ -1019,13 +1019,12 @@ fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
 /// (1.2 A4), until the PR of each control that draws one gives Soft Rubber
 /// its look. The list only shrinks: styling a part on it fails the test
 /// below until the part leaves the list.
-const UNSTYLED: [Part; 9] = [
+const UNSTYLED: [Part; 8] = [
     Part::TRACK,
     Part::FILL,
     Part::THUMB,
     Part::CHECK,
     Part::RADIO,
-    Part::MENU_ITEM,
     Part::TOOLTIP,
     Part::NOTICE,
     Part::SKELETON,

@@ -24,7 +24,7 @@ use crate::kernel::{
     RUBBER_NEGATIVE, RUBBER_POSITIVE, RUBBER_RAISED,
 };
 use crate::widgets::keys::{RUBBER_HINT, RUBBER_MICRO_KEY, RUBBER_STRIP_KEY};
-use crate::widgets::popups::RUBBER_POPOVER;
+use crate::widgets::popups::{RUBBER_MENU_ITEM, RUBBER_POPOVER};
 use crate::widgets::rows::{
     RUBBER_MARK_PIVOT, RUBBER_MARK_STALE, RUBBER_MARK_TINT, RUBBER_ROW, RUBBER_TABLE_HEAD,
 };
@@ -104,6 +104,7 @@ pub static RUBBER: Feel = Feel::new(
     ]),
 )
 .part(Part::TABLE_HEAD, &RUBBER_TABLE_HEAD)
+.part(Part::MENU_ITEM, &RUBBER_MENU_ITEM)
 .part(Part::POPOVER, &RUBBER_POPOVER)
 .part(Part::MICRO_KEY, &RUBBER_MICRO_KEY)
 .part(Part::SEGMENT_GROUP_IN_ROW, &RUBBER_SEG_GROUP_IN_ROW)

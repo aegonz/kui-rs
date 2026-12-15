@@ -1558,8 +1558,8 @@ fn min_refused_diff_pixels(
 #[test]
 fn oracle_pixels_for_every_distinct_recipe_state_position_and_feel() {
     let swatches = distinct_matrix_swatches();
-    // 39 unpositioned distinct (part, finish) × 7 states + 12 positioned × 7 × 4 × 2 = 945.
-    assert_eq!(swatches.len(), 39 * 7 + 12 * 7 * 4 * 2);
+    // 40 unpositioned distinct (part, finish) × 7 states + 12 positioned × 7 × 4 × 2 = 952.
+    assert_eq!(swatches.len(), 40 * 7 + 12 * 7 * 4 * 2);
 
     let probe_light = Theme::new(CERAMIC_FIELD, PERSIMMON, &probe::FEEL);
     let trough_light = THEME_LIGHT;
@@ -1826,13 +1826,12 @@ fn oracle_refused_pixels_differ_across_finishes_schemes_positions_and_scales() {
 /// (1.2 A4), until the PR of each control that draws one gives CNC Trough
 /// its look. The list only shrinks: styling a part on it fails the test
 /// below until the part leaves the list.
-const UNSTYLED: [Part; 9] = [
+const UNSTYLED: [Part; 8] = [
     Part::TRACK,
     Part::FILL,
     Part::THUMB,
     Part::CHECK,
     Part::RADIO,
-    Part::MENU_ITEM,
     Part::TOOLTIP,
     Part::NOTICE,
     Part::SKELETON,

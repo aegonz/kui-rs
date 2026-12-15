@@ -29,6 +29,7 @@ use kui_widgets::ab::{
 };
 use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
 use kui_widgets::feel::{CatalogLook, PartRow, Recipe};
+use kui_widgets::menu::ab::MenuHoverLoad;
 use kui_widgets::panels;
 use kui_widgets::theme::{Scheme, Srgb};
 use kui_widgets::{
@@ -404,6 +405,35 @@ fn the_rebind_rows_allocate_nothing() {
         let (allocs, folded) = allocations(|| (0..8).map(|_| load.frame()).sum::<u64>());
         assert_eq!(allocs, 0, "{step:?}");
         assert!(folded > 0, "{step:?} visited");
+    }
+}
+
+/// The `widgets/menu_hover_*` rows (`kui_widgets::menu::ab`) allocate
+/// nothing once warm: a pointer step to another row of an open menu, of 40
+/// rows shown whole and of 256 cut by the window. Each frame asserts the
+/// highlight's Props alone and its one row write, so a frame that did less
+/// stops here too.
+#[test]
+fn a_menu_hover_step_allocates_nothing() {
+    let fonts = std::sync::Arc::new(kui_text::testing::plex_sans());
+    for count in [40, 256] {
+        let mut load = MenuHoverLoad::new(count, std::sync::Arc::clone(&fonts));
+        assert!(
+            count != 40 || load.shown() == 40,
+            "the 40 rows are shown whole: {}",
+            load.shown()
+        );
+        assert!(count != 256 || load.shown() < 256, "the 256 are cut");
+        for _ in 0..(2 * load.shown()) {
+            load.frame();
+        }
+        let (allocs, props) = allocations(|| {
+            (0..64)
+                .map(|_| load.frame().lane(kui_core::phase::PROPS))
+                .sum::<u64>()
+        });
+        assert_eq!(allocs, 0, "{count} rows");
+        assert_eq!(props, 64, "{count} rows: one Props a step");
     }
 }
 

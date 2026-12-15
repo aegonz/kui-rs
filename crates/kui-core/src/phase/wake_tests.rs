@@ -3233,3 +3233,28 @@ fn at_wall_from_node_without_wall_flag_stops_a_debug_build() {
         .expect("mounts");
     w.frame(Duration::ZERO);
 }
+
+/// [`Lease::child_offset`] reads the offset the port's last Props set, not
+/// one asked for since: a handler that turns an input's place into its
+/// port's points gets the offset the place was hit-tested with, also after
+/// a wheel earlier in the same batch (design 1.4 §5.2). A node with no
+/// offset, or unmounted, reads zero.
+#[test]
+fn the_lease_reads_the_child_offset_of_the_last_props() {
+    let mut w = W::new();
+    let port = w.port(20.0);
+    let root = w.phases.lease().root();
+    w.frame(Duration::ZERO);
+    assert_eq!(w.phases.lease().child_offset(port), [0.0, 0.0]);
+    w.scroll(port, 30.0);
+    assert_eq!(
+        w.phases.lease().child_offset(port),
+        [0.0, 0.0],
+        "asked, not yet set"
+    );
+    w.frame(MS);
+    assert_eq!(w.phases.lease().child_offset(port), [0.0, -30.0]);
+    assert_eq!(w.phases.lease().child_offset(root), [0.0, 0.0], "no offset");
+    w.phases.lease().unmount(port).expect("unmounted");
+    assert_eq!(w.phases.lease().child_offset(port), [0.0, 0.0], "unmounted");
+}
