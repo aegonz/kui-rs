@@ -2021,3 +2021,53 @@ fn a_dim_without_its_modal_dims_the_base_alone_and_0_is_no_dim() {
     let undimmed = scene.dim(0.0, Some(seg_id(2)));
     assert_eq!(undimmed, scene.plain, "a dim of 0 is no dim");
 }
+
+/// A dim on a window whose band draws nothing stays owed until a present
+/// composite draws it: a second frame rendered before that composite
+/// (nothing drawn, nothing presented) does not drop it; a capture does not
+/// pay it; the composite does.
+#[test]
+fn a_dim_stays_owed_until_a_composite_draws_it() {
+    let shared = common::shared();
+    let (mut window, target) = common::window(&shared, 32, 32);
+    let onto = drawable(&shared, 32, 32);
+    let mut delta = FrameDelta::new();
+    delta.flags.insert(DeltaFlags::FULL);
+    delta.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+    let base = [0.0, 0.0, 32.0, 32.0];
+    push_quad_seg(
+        &mut delta,
+        0,
+        Layer::Base,
+        0,
+        base,
+        Color::rgb(90, 140, 200),
+        RowIndex::ZERO,
+    );
+    window.apply(&delta);
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    assert!(!window.has_band_work(), "no band, no dim");
+    let mut dim = FrameDelta::new();
+    dim.set_base_dim(0.5, None);
+    window.apply(&dim);
+    assert_eq!(window.render(&target).outcome, Outcome::IdenticalComposite);
+    assert!(window.has_band_work(), "the dim owes a composite");
+    window.apply(&FrameDelta::new());
+    window.render(&target);
+    assert!(window.has_band_work(), "still owed after a second render");
+    let mut capture = encoder(&shared);
+    window.composite_for_capture(&mut capture, &target, &onto);
+    let index = submit(&shared, capture);
+    shared
+        .wait(&index, READ_BOUND)
+        .expect("the capture completes");
+    assert!(window.has_band_work(), "a capture does not pay it");
+    composite_and_note(&shared, &mut window, &target, &onto);
+    assert!(!window.has_band_work(), "the composite paid it");
+    let dimmed = pixel_at(&read_drawable(&shared, &onto), 32, 16, 16);
+    let want = common::dimmed_px([200, 140, 90, 255], 0.5);
+    assert!(
+        (0..4).all(|c| dimmed[c].abs_diff(want[c]) <= 1),
+        "{dimmed:?} against {want:?}"
+    );
+}
