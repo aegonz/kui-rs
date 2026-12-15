@@ -275,7 +275,7 @@ pub use look::{
     GlyphsRef, LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps,
     unregistered_reads,
 };
-pub use notice::{EmptyView, NOTICE_INSETS, Notice, notice_ink};
+pub use notice::{EmptyView, NOTICE_HEIGHT, NOTICE_INSETS, Notice, notice_ink};
 pub use numfield::{
     DEFAULT_NUM_FIELD_CHARS, NUM_TEXT_CAP, NumCommit, NumError, NumField, NumFieldBody,
     NumFieldSource, NumFieldState, NumFieldValue, NumSelection, NumText, STEPPER_HOLD_DELAY,

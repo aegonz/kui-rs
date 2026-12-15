@@ -1,7 +1,7 @@
 //! [`Notice`]: a strip in the page that says one thing, and [`EmptyView`]:
 //! what stands where there is nothing to show.
 
-use kui_core::layout::{Align2, AlignSelf, EdgeInsets, ParentData, SelfAlign, Size};
+use kui_core::layout::{Align2, AlignSelf, EdgeInsets, ParentData, SelfAlign, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags};
 use kui_core::phase::{Body, MeasureCx, PaintCx, Rd, lane};
 use kui_text::StyleId;
@@ -27,6 +27,10 @@ pub const NOTICE_INSETS: EdgeInsets = EdgeInsets {
     bottom: 6.0,
     left: 12.0,
 };
+/// A bare notice's height ([`Notice::bare`]), in points: a key's least
+/// height in both shipped themes, so a bare notice with an action and one
+/// without stand equally high.
+pub const NOTICE_HEIGHT: f32 = 30.0;
 /// The space between a notice's glyph, text, action and close key.
 const GAP: f32 = 8.0;
 
@@ -71,7 +75,8 @@ pub const fn notice_ink(tone: Tone) -> Token {
 /// Its action is a [`Button`]; its close key a [`GlyphKey`] with the
 /// feel's [`Glyph::Close`]: neither is offered unless given. As a
 /// component, an equal notice is skipped whole, and a changed one builds
-/// its own few nodes again.
+/// its own few nodes again. [`Self::bare`] is the content alone, for a
+/// card that draws its own face.
 ///
 /// ```
 /// use kui_core::cells::Local;
@@ -109,6 +114,7 @@ pub struct Notice<A = (), X = ()> {
     style: StyleId,
     action: Option<(Text, A)>,
     close: Option<X>,
+    bare: bool,
 }
 
 impl Notice {
@@ -122,6 +128,7 @@ impl Notice {
             style,
             action: None,
             close: None,
+            bare: false,
         }
     }
 }
@@ -137,6 +144,7 @@ impl<A, X> Notice<A, X> {
             style: self.style,
             action: Some((label.into(), on_click)),
             close: self.close,
+            bare: self.bare,
         }
     }
 
@@ -149,28 +157,63 @@ impl<A, X> Notice<A, X> {
             style: self.style,
             action: self.action,
             close: Some(on_close),
+            bare: self.bare,
         }
+    }
+
+    /// Its content alone, for a card that draws its own face (a toast): no
+    /// face, no insets, and [`NOTICE_HEIGHT`] high whatever it holds. Its
+    /// glyph takes the tone's ink for a neutral face ([`Tone::ink`]) and its
+    /// text the plain one, so the tone shows in the glyph.
+    #[must_use]
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
+        self
     }
 }
 
 impl<A: Click, X: Click> Component for Notice<A, X> {
     fn view(&self, ui: &mut Ui<'_>) {
-        let ink = notice_ink(self.tone);
+        if self.bare {
+            ui.sized(SizedBox::height(NOTICE_HEIGHT))
+                .show(|ui| self.content(ui));
+            return;
+        }
         let behind = ParentData::NONE.with_align(SelfAlign::both(AlignSelf::Stretch));
         ui.stack().show(|ui| {
             ui.add(NoticeFace { tone: self.tone }.data(behind));
-            ui.padding(NOTICE_INSETS).show(|ui| {
-                ui.row().gap(GAP).center().show(|ui| {
-                    ui.add(Icon::new(glyph(self.tone)).ink(ink));
-                    ui.add(Label::text(self.text.clone(), self.style).ink(ink).flex(1));
-                    if let Some((label, on_click)) = &self.action {
-                        ui.add(Button::labeled(label.clone(), self.style, *on_click));
-                    }
-                    if let Some(on_close) = self.close {
-                        ui.add(GlyphKey::new(Glyph::Close, on_close));
-                    }
-                });
-            });
+            ui.padding(NOTICE_INSETS).show(|ui| self.content(ui));
+        });
+    }
+}
+
+impl<A: Click, X: Click> Notice<A, X> {
+    /// Its glyph, text, action and close key, in a row. On its own face
+    /// both take that face's ink; bare, on a card's face, the tone shows in
+    /// the glyph alone.
+    fn content(&self, ui: &mut Ui<'_>) {
+        let (mark, words) = if self.bare {
+            let words = match self.tone {
+                Tone::Muted => Token::Muted,
+                _ => Token::Text,
+            };
+            (self.tone.ink(), words)
+        } else {
+            (notice_ink(self.tone), notice_ink(self.tone))
+        };
+        ui.row().gap(GAP).center().show(|ui| {
+            ui.add(Icon::new(glyph(self.tone)).ink(mark));
+            ui.add(
+                Label::text(self.text.clone(), self.style)
+                    .ink(words)
+                    .flex(1),
+            );
+            if let Some((label, on_click)) = &self.action {
+                ui.add(Button::labeled(label.clone(), self.style, *on_click));
+            }
+            if let Some(on_close) = self.close {
+                ui.add(GlyphKey::new(Glyph::Close, on_close));
+            }
         });
     }
 }
