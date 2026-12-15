@@ -749,17 +749,20 @@ fn check_category(label: &str, category: &str) -> Result<(), Error> {
 }
 
 /// A language ID as `CFBundleDevelopmentRegion` takes it: a lowercase
-/// language code of two or three letters, then any subtags of one to eight
-/// letters and digits, each after a `-` or `_` (`en`, `pt-BR`, `zh-Hans`).
-/// The old English names are refused: macOS still reads them (`English`
-/// gives a German user `en_DE`), but a language ID is the current form.
+/// language code of two or three letters, then any subtags of two to eight
+/// letters and digits, each after a `-` or `_` (`en`, `pt-BR`, `zh-Hans`,
+/// `es-419`, `ca-valencia`). A one-character subtag is refused: in a language
+/// ID it only opens an extension (`-u-`, `-x-`), which a bundle's own
+/// language has no use for, and a region cut short (`pt-B`) is a typo. The
+/// old English names are refused: macOS still reads them (`English` gives a
+/// German user `en_DE`), but a language ID is the current form.
 fn check_language(label: &str, language: &str) -> Result<(), Error> {
     let mut parts = language.split(['-', '_']);
     let code = parts.next().unwrap_or_default();
     let ok = (2..=3).contains(&code.len())
         && code.bytes().all(|b| b.is_ascii_lowercase())
         && parts.all(|tag| {
-            (1..=8).contains(&tag.len()) && tag.bytes().all(|b| b.is_ascii_alphanumeric())
+            (2..=8).contains(&tag.len()) && tag.bytes().all(|b| b.is_ascii_alphanumeric())
         });
     if ok {
         Ok(())
@@ -769,7 +772,8 @@ fn check_language(label: &str, language: &str) -> Result<(), Error> {
             "development_region",
             language,
             "a language ID is a lowercase language code of two or three letters, then any \
-             subtags of letters and digits after `-` or `_` (`en`, `de`, `pt-BR`, `zh-Hans`)",
+             subtags of two to eight letters and digits after `-` or `_` (`en`, `de`, \
+             `pt-BR`, `zh-Hans`)",
         ))
     }
 }

@@ -281,6 +281,8 @@ fn the_development_region_takes_language_ids() {
         "zh_TW",
         "es-419",
         "sr-Latn-RS",
+        "ca-valencia",
+        "de-CH-1996",
     ] {
         let facts = resolve(
             &package(json!({ "id": "dev.kui.ledger", "development_region": language })),
@@ -656,6 +658,19 @@ fn values_that_break_a_rule_are_named_with_the_rule() {
         ),
         (
             json!({ "id": "a.b", "development_region": "de-latn-abcdefghi" }),
+            "a language ID is",
+        ),
+        (
+            json!({ "id": "a.b", "development_region": "pt-B" }),
+            "`development_region` = \"pt-B\": a language ID is a lowercase language code of \
+             two or three letters, then any subtags of two to eight letters and digits",
+        ),
+        (
+            json!({ "id": "a.b", "development_region": "en-u-ca" }),
+            "subtags of two to eight letters and digits",
+        ),
+        (
+            json!({ "id": "a.b", "development_region": "x-private" }),
             "a language ID is",
         ),
         (
