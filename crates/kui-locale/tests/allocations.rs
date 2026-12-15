@@ -13,8 +13,8 @@ use kui_counters::alloc::{Counting, Snapshot};
 use kui_locale::fold::{self, Needle};
 use kui_locale::testing::{FIXTURE_IDS, fixture};
 use kui_locale::{
-    CivilDateTime, Currency, CurrencyDisplay, DateForm, Fixed, Fmt, Locale, NumberParse, Round,
-    Sign, UTF8_MAX, check_partial, date, date_figure, parse_number, relative_day,
+    CivilDate, CivilDateTime, Currency, CurrencyDisplay, DateForm, Fixed, Fmt, Locale, NumberParse,
+    Round, Sign, UTF8_MAX, check_partial, date, date_figure, parse_number, relative_day,
 };
 
 #[global_allocator]
@@ -209,7 +209,9 @@ fn folding_allocates_nothing() {
 }
 
 /// Test 12, the dates' part: every form, its figure where it has one and
-/// relative days, across eight locales and 1970 to 2262, allocate nothing.
+/// relative days, across eight locales and 1970 to 2262, allocate nothing;
+/// so do years past 9999 and before Christ, and forms that fell back to
+/// ISO 8601 (written at run time).
 #[test]
 fn dates_allocate_nothing() {
     let locales: Vec<Locale> = [
@@ -217,6 +219,13 @@ fn dates_allocate_nothing() {
     ]
     .map(|id| Locale::from_raw(&fixture(id).raw).0)
     .into();
+    let mut raw = fixture("en_US").raw;
+    for (key, pattern) in &mut raw.patterns {
+        if ["date.short", "date.medium", "time.short"].contains(&key.as_str()) {
+            "w".clone_into(pattern);
+        }
+    }
+    let iso = Locale::from_raw(&raw).0;
     let mut out = [0_u8; UTF8_MAX];
     let (mut written, mut figures, mut relative) = (0, 0, 0);
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
@@ -240,6 +249,15 @@ fn dates_allocate_nothing() {
             relative += 1;
             written += words.len();
         }
+    }
+    for (i, year) in [12_026, -43].into_iter().cycle().take(240).enumerate() {
+        let at = CivilDateTime::new(CivilDate::new(year, 9, 30).unwrap(), 15, 4, 0, 0).unwrap();
+        let locale = if i % 3 == 0 {
+            &iso
+        } else {
+            &locales[i % locales.len()]
+        };
+        written += std::hint::black_box(date(at, DateForm::ALL[i % 12], locale)).len();
     }
     let counts = Snapshot::now().since(start);
     assert!(
