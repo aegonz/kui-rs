@@ -777,9 +777,9 @@ mod metal {
     /// hook takes only to commit, for a start it claimed, so the latch keeps
     /// it uncontended: the feed fills it before the loop arms a frame (at a
     /// frame's end, a start planned again, or an idle park), and a frame
-    /// waits for a commit under way before its first submit. Only a frame
-    /// that did not wait one out, or gave up, can find it held at its end
-    /// ([`PrewarmFeeder::fill`]).
+    /// waits for a commit under way before its first submit, or, built
+    /// clean, at its end. Only a frame that gave up its wait can find it
+    /// held at its end ([`PrewarmFeeder::fill`]).
     #[derive(Default)]
     struct Cell {
         buffer: Option<PrewarmBuffer>,
@@ -895,8 +895,8 @@ mod metal {
 
     impl PrewarmFeed for PrewarmFeeder {
         /// A held cell is a commit under way, for a frame that gave up its
-        /// wait ([`super::COMMIT_WAIT_MAX`]) or built nothing to present: a
-        /// blocking lock would hold the frame thread for as long as that
+        /// wait ([`super::COMMIT_WAIT_MAX`]; one that built nothing to
+        /// present waits at its end first, F-914): a blocking lock would hold the frame thread for as long as that
         /// commit, so it is no buffer, and the next frame is armed at its
         /// start if at all (F-883). In every other call the hook is done
         /// with the cell: a frame planned again, or parked, is armed again
