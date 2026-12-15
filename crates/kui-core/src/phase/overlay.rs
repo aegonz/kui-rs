@@ -164,6 +164,9 @@ pub(crate) struct Overlay {
     pub(super) owners: Owners,
     /// What its focus scopes and Tab orders keep ([`super::scope`]).
     pub(super) scopes: super::scope::Scopes,
+    /// A reveal asked and not yet walked, and a key's focus waiting for its
+    /// first layout to be revealed (F-925).
+    pub(super) reveal: super::dispatch::Reveals,
 }
 
 /// What a node's [`Body::init`] gets: where it makes the states it owns.

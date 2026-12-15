@@ -7,7 +7,7 @@
 //! - The cold first frame mounting 1,000 labels + controls allocates `> 0`.
 
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kui_core::cells::Local;
 use kui_core::input::{
@@ -28,8 +28,8 @@ use kui_widgets::feel::Recipe;
 use kui_widgets::theme::Srgb;
 use kui_widgets::{
     Button, ButtonBody, Component, Elevation, Feel, FeelId, Finish, Label, Lay, Palette, PaletteId,
-    Part, Scheme, SchemeId, ScrollBarBody, ScrollPortBody, ScrollState, Theme, Themes, Toggle,
-    Token, Ui,
+    Part, Scheme, SchemeId, ScrollAxes, ScrollBarBody, ScrollPortBody, ScrollState, Theme, Themes,
+    Toggle, Token, Ui,
 };
 
 #[global_allocator]
@@ -558,4 +558,71 @@ fn scroll_frame_with_scrollbar_is_two_row_writes() {
 
     assert_eq!(rig.phases.paint_stats().over_reserve, 0);
     assert_eq!(rig.phases.paint_stats().chunk_moves, 0);
+}
+
+/// Where the bar's point `(x, y)` is in the window, from its laid-out
+/// ancestors.
+fn bar_point(phases: &Phases, x: f32, y: f32) -> Point {
+    let bar = find_node::<ScrollBarBody>(phases);
+    let mut at = [x, y];
+    for up in phases.nodes().ancestors(bar) {
+        let rect = phases.rect(up).expect("laid out");
+        at = [at[0] + rect[0], at[1] + rect[1]];
+    }
+    Point::new(at[0], at[1])
+}
+
+/// A held press on the track pages at once, repeats on its beat and ends
+/// at its up: once warm, the whole press allocates nothing (F-930).
+#[test]
+fn a_held_track_press_allocates_nothing_once_warm() {
+    let mut rig = Rig::new(true);
+    rig.frame(true);
+    rig.warm_up();
+    let bar = find_node::<ScrollBarBody>(&rig.phases);
+    let [_, _, w, h] = rig.phases.rect(bar).expect("laid out");
+    // On the grip's strip at the bar's edge, near the track's far end,
+    // past the thumb at the top: it pages down.
+    let at = bar_point(&rig.phases, w - 5.0, h - 10.0);
+    let mut t = Instant::now();
+    let mut cycle = |rig: &mut Rig| -> f32 {
+        ScrollState::set_offset(&mut rig.phases.lease(), rig.scroll, 0.0, 0.0);
+        rig.frame(false);
+        let stamp = Stamp::at(t);
+        let down = Input::Down {
+            button: Pointer::Primary,
+            at,
+            modifiers: Modifiers::NONE,
+            stamp,
+        };
+        rig.pending.push(Input::Move { at, stamp });
+        rig.pending.push(down);
+        rig.phases.dispatch(&mut rig.pending, t);
+        rig.frame(false);
+        // The first beat at 500 ms, the next 50 ms after it.
+        for ms in [600, 700] {
+            rig.phases
+                .dispatch(&mut rig.pending, t + Duration::from_millis(ms));
+            rig.frame(false);
+        }
+        let paged = ScrollState::shown_offset(&rig.phases.lease(), rig.scroll, ScrollAxes::Both)[1];
+        let end = t + Duration::from_millis(710);
+        rig.pending.push(Input::Up {
+            button: Pointer::Primary,
+            at,
+            modifiers: Modifiers::NONE,
+            stamp: Stamp::at(end),
+        });
+        rig.phases.dispatch(&mut rig.pending, end);
+        rig.frame(false);
+        assert_eq!(rig.phases.next_deadline(), None, "the up ends the beat");
+        t = end + Duration::from_millis(100);
+        paged
+    };
+    let warm = cycle(&mut rig);
+    let _ = cycle(&mut rig);
+    let (allocs, paged) = allocations(|| cycle(&mut rig));
+    assert_eq!(paged, warm, "the press paged as when warm");
+    assert!(paged > 0.0, "positive control: the press paged");
+    assert_eq!(allocs, 0, "a held track press allocated");
 }

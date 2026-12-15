@@ -2202,7 +2202,15 @@ impl Phases {
             .initial_focus(root, self.scope_skip())
             .or_else(|| self.tab_walk(root, None, false))
             .unwrap_or(root);
-        self.ask_focus(Some(to));
+        // While the last input that tells the modality was a key, the first
+        // focus is a key's move, revealed in what scrolls around it (F-925);
+        // otherwise a program's. A program can open it too: the modality,
+        // not the opener, decides.
+        if self.input.key_modality {
+            self.ask_key_focus(to);
+        } else {
+            self.ask_focus(Some(to));
+        }
         if let Some(popups) = self.tree.popups_mut() {
             popups.list[i].took = true;
         }

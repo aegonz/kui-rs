@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kui_types::ImeMode;
 
-use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
+use super::dispatch_tests::{As, HANDLES, OnReveal, PLAIN, Pad, TAKES, Win, down, mv, stamp, up};
 use super::*;
 use crate::input::{
     BlurCause, Button, EditDirection, EditUnit, Input, Key, KeyCode, Modifiers, NamedKey, Point,
@@ -2569,4 +2569,259 @@ fn a_held_keys_repeat_and_release_see_the_focus_moved() {
         [r#"field key Character('x') "" @15 25"#],
         "the release, at the origin moved back"
     );
+}
+
+/// Two scrolls (`outer` holds `inner`), a plain box in the inner one and a
+/// button in the box: the button sits at 22 34 in `outer`, at 12 14 in
+/// `inner` (F-925).
+fn scrolled(w: &mut Win) -> [NodeId; 4] {
+    let root = w.root();
+    let scrolls = how(NodeFlags::SCROLLS_Y, false);
+    let outer = w.add(root, "outer", [0.0, 0.0, 300.0, 300.0], scrolls);
+    let inner = w.add(outer, "inner", [10.0, 20.0, 200.0, 200.0], scrolls);
+    let mid = w.add(inner, "mid", [5.0, 5.0, 150.0, 150.0], PLAIN);
+    let button = w.add(mid, "button", [7.0, 9.0, 40.0, 30.0], how(FOCUSABLE, false));
+    w.frame();
+    [outer, inner, mid, button]
+}
+
+/// A key's focus move asks the scrolls around the new focus to show it:
+/// nearest first, each in its own coordinates; a node that does not
+/// scroll hears nothing; one that answers no passes it on (F-925).
+#[test]
+fn a_tab_reveals_the_focus_in_the_scrolls_around_it_nearest_first() {
+    let mut w = Win::new();
+    let [.., button] = scrolled(&mut w);
+    assert_eq!(
+        press(&mut w, TAB, Modifiers::NONE),
+        [
+            "button gained Keyboard visible @22 34",
+            "inner reveal 12 14 40x30",
+            "outer reveal 22 34 40x30"
+        ]
+    );
+    assert_eq!(w.phases.focused(), Some(button));
+}
+
+/// A scroll that shows the rect and hands nothing on ends the walk; one
+/// that moved hands on the rect where the moved content holds it, and the
+/// walk goes on from its parent with that (F-925).
+#[test]
+fn a_reveal_stops_at_a_yes_and_goes_on_with_a_rect_handed_on() {
+    let mut w = Win::new();
+    let [_, inner, ..] = scrolled(&mut w);
+    w.phases.lease().body_mut::<Pad>(inner).unwrap().on_reveal = OnReveal::Stop;
+    assert_eq!(
+        press(&mut w, TAB, Modifiers::NONE),
+        [
+            "button gained Keyboard visible @22 34",
+            "inner reveal 12 14 40x30"
+        ]
+    );
+    w.phases.lease().focus(None);
+    w.send(&[]);
+    w.phases.lease().body_mut::<Pad>(inner).unwrap().on_reveal = OnReveal::HandOn([0.0, 50.0]);
+    assert_eq!(
+        press(&mut w, TAB, Modifiers::NONE),
+        [
+            "button gained Keyboard visible @22 34",
+            "inner reveal 12 14 40x30",
+            "outer reveal 22 -16 40x30"
+        ]
+    );
+}
+
+/// A pointer's focus is under the pointer and a program's stays where it
+/// is: neither reveals (F-925).
+#[test]
+fn a_pointer_focus_and_a_program_focus_reveal_nothing() {
+    let mut w = Win::new();
+    let root = w.root();
+    let scrolls = how(NodeFlags::SCROLLS_Y | POINTER, false);
+    let outer = w.add(root, "outer", [0.0, 0.0, 300.0, 300.0], scrolls);
+    let field = w.add(outer, "field", [10.0, 10.0, 50.0, 20.0], field());
+    assert_ne!(outer, field);
+    w.frame();
+    let log = click(&mut w, 20.0, 15.0);
+    assert!(!log.iter().any(|l| l.contains("reveal")), "{log:?}");
+    assert_eq!(w.phases.focused(), Some(field));
+    w.phases.lease().focus(None);
+    w.send(&[]);
+    w.phases.lease().focus(Some(field));
+    let log = w.send(&[]);
+    assert!(!log.iter().any(|l| l.contains("reveal")), "{log:?}");
+    assert_eq!(w.phases.focused(), Some(field));
+}
+
+/// A key's focus with no layout yet (it awaits its first) is revealed at
+/// the re-test after the frame that lays it out, not before (F-925).
+#[test]
+fn a_focus_with_no_layout_is_revealed_at_its_first_layout() {
+    let mut w = Win::new();
+    let root = w.root();
+    let scrolls = how(NodeFlags::SCROLLS_Y, false);
+    let outer = w.add(root, "outer", [0.0, 0.0, 300.0, 300.0], scrolls);
+    w.frame();
+    let button = w.add(
+        outer,
+        "button",
+        [7.0, 9.0, 40.0, 30.0],
+        how(FOCUSABLE, false),
+    );
+    assert_eq!(
+        press(&mut w, TAB, Modifiers::NONE),
+        ["button gained Keyboard visible @0 0"]
+    );
+    assert_eq!(w.phases.focused(), Some(button));
+    w.frame();
+    w.phases.rehover(std::time::Instant::now());
+    assert_eq!(w.send(&[]), ["outer reveal 7 9 40x30"]);
+    w.frame();
+    w.phases.rehover(std::time::Instant::now());
+    assert!(w.send(&[]).is_empty(), "revealed once");
+}
+
+/// A handler's [`EventCx::reveal`] lands once its input is delivered,
+/// from its node's parent up, in each scroll's coordinates (F-925).
+#[test]
+fn a_handlers_reveal_lands_after_its_input_from_its_parent_up() {
+    let mut w = Win::new();
+    let root = w.root();
+    let scrolls = how(NodeFlags::SCROLLS_Y, false);
+    let outer = w.add(root, "outer", [0.0, 0.0, 300.0, 300.0], scrolls);
+    let inner = w.add(outer, "inner", [10.0, 20.0, 200.0, 200.0], scrolls);
+    let mid = w.add(inner, "mid", [5.0, 5.0, 150.0, 150.0], TAKES);
+    w.phases.lease().body_mut::<Pad>(mid).unwrap().reveals_on = "down";
+    w.frame();
+    assert_eq!(
+        w.send(&[down(20.0, 30.0)]),
+        [
+            "mid enter",
+            "mid down 5 5",
+            "inner reveal 6 7 3x4",
+            "outer reveal 16 27 3x4"
+        ]
+    );
+}
+
+/// A reveal a handler asks outside a dispatch's input (here in a program
+/// focus's `FocusGained`, which the re-test lands) is walked in that
+/// re-test, on its layout, not at the next input (F-925).
+#[test]
+fn a_reveal_asked_in_a_re_test_is_walked_there() {
+    let mut w = Win::new();
+    let [.., button] = scrolled(&mut w);
+    w.phases.lease().body_mut::<Pad>(button).unwrap().reveals_on = "gained";
+    w.phases.lease().focus(Some(button));
+    w.phases.rehover(w.now);
+    assert_eq!(
+        w.take(),
+        [
+            "button gained Program hidden @22 34",
+            "inner reveal 13 16 3x4",
+            "outer reveal 23 36 3x4"
+        ]
+    );
+}
+
+/// A key's focus whose `FocusGained` handler asks to show a part of itself
+/// shows that part, not the whole node (F-925).
+#[test]
+fn a_tab_reveals_the_part_the_focus_handler_names() {
+    let mut w = Win::new();
+    let [.., button] = scrolled(&mut w);
+    w.phases.lease().body_mut::<Pad>(button).unwrap().reveals_on = "gained";
+    assert_eq!(
+        press(&mut w, TAB, Modifiers::NONE),
+        [
+            "button gained Keyboard visible @22 34",
+            "inner reveal 13 16 3x4",
+            "outer reveal 23 36 3x4"
+        ]
+    );
+}
+
+/// A `Reveal` handler cannot move the focus through its lease: not in a
+/// key's walk, nor in the walk of a handler's ask (F-925).
+#[test]
+fn a_reveal_handler_cannot_move_the_focus() {
+    let mut w = Win::new();
+    let [_, inner, _, button] = scrolled(&mut w);
+    let root = w.root();
+    let other = w.add(
+        root,
+        "other",
+        [400.0, 400.0, 50.0, 50.0],
+        how(FOCUSABLE, false),
+    );
+    w.frame();
+    w.phases
+        .lease()
+        .body_mut::<Pad>(inner)
+        .unwrap()
+        .leases_focus = ("reveal", Some(other));
+    let log = press(&mut w, TAB, Modifiers::NONE);
+    assert!(log.iter().any(|l| l.starts_with("inner reveal")), "{log:?}");
+    w.frame();
+    w.phases.rehover(w.now);
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), Some(button), "the key's walk");
+    w.phases.lease().focus(None);
+    w.send(&[]);
+    w.phases.lease().body_mut::<Pad>(button).unwrap().reveals_on = "gained";
+    w.phases.lease().focus(Some(button));
+    w.phases.rehover(w.now);
+    let log = w.take();
+    assert!(log.iter().any(|l| l.starts_with("inner reveal")), "{log:?}");
+    w.frame();
+    w.phases.rehover(w.now);
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), Some(button), "an ask's walk");
+}
+
+/// A program focus before the frame that lays out a key's focus drops the
+/// reveal that waited for it (F-925).
+#[test]
+fn a_program_focus_drops_a_waiting_reveal() {
+    let mut w = Win::new();
+    let root = w.root();
+    let scrolls = how(NodeFlags::SCROLLS_Y, false);
+    let outer = w.add(root, "outer", [0.0, 0.0, 300.0, 300.0], scrolls);
+    let side = w.add(root, "side", [400.0, 0.0, 300.0, 300.0], scrolls);
+    let other = w.add(side, "other", [5.0, 5.0, 40.0, 30.0], how(FOCUSABLE, false));
+    w.frame();
+    let button = w.add(
+        outer,
+        "button",
+        [7.0, 9.0, 40.0, 30.0],
+        how(FOCUSABLE, false),
+    );
+    press(&mut w, TAB, Modifiers::NONE);
+    assert_eq!(w.phases.focused(), Some(button), "no layout yet: it waits");
+    w.phases.lease().focus(Some(other));
+    w.send(&[]);
+    w.frame();
+    w.phases.rehover(w.now);
+    let log = w.send(&[]);
+    assert!(!log.iter().any(|l| l.contains("reveal")), "{log:?}");
+    assert_eq!(w.phases.focused(), Some(other));
+}
+
+/// An ask whose node is gone by the walk is dropped (F-925).
+#[test]
+fn a_reveal_from_a_node_gone_by_the_walk_is_dropped() {
+    let mut w = Win::new();
+    let root = w.root();
+    let scrolls = how(NodeFlags::SCROLLS_Y | POINTER, true);
+    let outer = w.add(root, "outer", [0.0, 0.0, 300.0, 300.0], scrolls);
+    let a = w.add(outer, "a", [10.0, 10.0, 50.0, 50.0], TAKES);
+    {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Pad>(a).unwrap().reveals_on = "down";
+        lease.body_mut::<Pad>(outer).unwrap().unmounts_on = ("down", Some(a));
+    }
+    w.frame();
+    let log = w.send(&[down(20.0, 20.0)]);
+    assert!(log.iter().any(|l| l == "outer down 20 20"), "{log:?}");
+    assert!(!log.iter().any(|l| l.contains("reveal")), "{log:?}");
 }

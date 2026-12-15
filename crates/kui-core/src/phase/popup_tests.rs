@@ -385,6 +385,8 @@ struct Acts {
     asks: Option<NodeId>,
     /// A pop-up's root, hearing its dismissal, unmounts this node.
     unmounts: Option<NodeId>,
+    /// A panel logs the cause of a focus it gains.
+    gains: bool,
 }
 
 impl Acts {
@@ -397,6 +399,7 @@ impl Acts {
         field: false,
         asks: None,
         unmounts: None,
+        gains: false,
     };
 }
 
@@ -542,6 +545,9 @@ impl Body for Leaf {
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         let acts = ACTS.with(std::cell::Cell::get);
+        if let (true, Event::FocusGained { by, .. }) = (acts.gains, event) {
+            push(&self.log, format!("{} gained {by:?}", self.name));
+        }
         let what = match event {
             Event::Down { .. } => "down",
             Event::Up { .. } => "up",
@@ -3937,4 +3943,34 @@ fn an_owed_pop_up_with_an_exit_stays_drawn_until_its_fade() {
     assert_eq!(w.row0_opacity(root), Some(1.0), "a FULL frame: whole");
     w.send(&[]);
     assert_eq!(w.stats().closing, 1, "fading");
+}
+
+/// A pop-up opened from a key gives its first focus as a key's move, so the
+/// scrolls around it show it (F-925); opened after a press, as a program's,
+/// which moves nothing.
+#[test]
+fn a_pop_up_opened_from_a_key_gives_its_focus_as_a_key_move() {
+    acts(|acts| acts.gains = true);
+    let pop = Pop {
+        focus: Focus::Into,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+    w.send(&press(Key::Named(NamedKey::ArrowDown)));
+    w.set_pops(vec![pop]);
+    w.settle();
+    let gained = |w: &Win| -> Vec<String> {
+        w.take()
+            .into_iter()
+            .filter(|l| l.contains("gained"))
+            .collect()
+    };
+    assert_eq!(gained(&w), ["panel gained Keyboard"]);
+    w.set_pops(vec![]);
+    w.settle();
+    w.send(&click(Point::new(900.0, 700.0)));
+    w.take();
+    w.set_pops(vec![pop]);
+    w.settle();
+    assert_eq!(gained(&w), ["panel gained Program"]);
 }

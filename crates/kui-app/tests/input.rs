@@ -167,6 +167,9 @@ fn short(event: &Event<'_>) -> String {
         Event::Modifiers { modifiers } => format!("modifiers {modifiers:?}"),
         Event::Deadline { .. } => "deadline".to_owned(),
         Event::Dismiss { reason } => format!("dismiss {reason:?}"),
+        Event::Reveal { at, size } => {
+            format!("reveal {} {} {}x{}", at.x, at.y, size.width, size.height)
+        }
     }
 }
 

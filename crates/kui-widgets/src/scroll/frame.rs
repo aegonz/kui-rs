@@ -14,7 +14,9 @@ use crate::kinds;
 use crate::look::{WidgetInput, WidgetProps};
 use crate::surface::Elevation;
 
-use super::{ScrollAt, ScrollAxes, ScrollState, chassis_inset, scroll_key, scroll_step};
+use super::{
+    ScrollAt, ScrollAxes, ScrollModel, ScrollState, chassis_inset, scroll_key, scroll_step,
+};
 
 /// Largest quad cap of any optional chassis [`Elevation`].
 const CHASSIS_MAX_CAP: u32 = {
@@ -78,12 +80,114 @@ impl<A: ScrollAt> ScrollFrame<A> {
 /// Paints the optional [`Elevation`] chassis, insets the inner
 /// [`super::ScrollPortBody`] and optional [`super::ScrollBarBody`] inside the
 /// chassis rim and corners, and handles wheel/trackpad scrolling and the
-/// keys that scroll.
-pub struct ScrollFrameBody<A: ScrollAt = StateId<ScrollState>>(PhantomData<fn() -> A>);
+/// keys that scroll, and [`Event::Reveal`] (F-925).
+pub struct ScrollFrameBody<A: ScrollAt = StateId<ScrollState>> {
+    /// Where the port sits in the frame, as last placed (the chassis
+    /// inset). The port's size is the model's placed viewport, which its
+    /// own `Place` publishes.
+    port: [f32; 2],
+    _at: PhantomData<fn() -> A>,
+}
 
 impl<A: ScrollAt> ScrollFrameBody<A> {
     pub(crate) const fn new() -> Self {
-        Self(PhantomData)
+        Self {
+            port: [0.0; 2],
+            _at: PhantomData,
+        }
+    }
+}
+
+/// A span within this much of a view's edge counts as inside: a fractional
+/// origin does not move a scroll by a rounding error.
+const EDGE: f32 = 1e-3;
+
+/// How far a view `view` long, from 0, moves to show the span at `start`,
+/// `len` long: the least, or to its start when it is longer than the view.
+fn least_move(start: f32, len: f32, view: f32) -> f32 {
+    if !(start.is_finite() && len.is_finite() && view > 0.0) {
+        0.0
+    } else if start < -EDGE || len > view + EDGE {
+        start
+    } else if start + len > view + EDGE {
+        start + len - view
+    } else {
+        0.0
+    }
+}
+
+/// Show the rect at `at`, `size` big (in the frame), in the port: the least
+/// move along `axes`. Then hand on the rect as the moved content holds it,
+/// cut to the port, so the scrolls around this one show what this one
+/// does. A rect wholly outside the port across an axis it does not scroll
+/// ends the walk: no scroll around it can show it.
+#[cold]
+#[inline(never)]
+fn reveal<A: ScrollAt>(
+    cx: &mut EventCx<'_>,
+    (state, axes): (A, ScrollAxes),
+    port: [f32; 2],
+    (at, size): (Point, Size),
+) -> Handled {
+    let view = {
+        let lease = cx.lease();
+        let Some(root) = lease.state(state.state()) else {
+            return Handled::No;
+        };
+        state.get(root).bar_extent(lease).viewport
+    };
+    let usable = |v: f32| v.is_finite() && v >= 0.0;
+    if !(view.width > 0.0
+        && view.height > 0.0
+        && usable(size.width)
+        && usable(size.height)
+        && at.x.is_finite()
+        && at.y.is_finite())
+    {
+        // Not placed yet, or nothing to show: pass it on as it came.
+        return Handled::No;
+    }
+    let (view, len) = ([view.width, view.height], [size.width, size.height]);
+    let start = [at.x - port[0], at.y - port[1]];
+    let scrolls = [axes.scrolls_x(), axes.scrolls_y()];
+    let mut d = [0.0; 2];
+    for k in 0..2 {
+        if scrolls[k] {
+            d[k] = least_move(start[k], len[k], view[k]);
+        }
+    }
+    let moved = if d == [0.0, 0.0] {
+        [0.0, 0.0]
+    } else {
+        cx.lease()
+            .update(state.state(), |root, marks| {
+                state.scroll_by(root, marks, axes, d)
+            })
+            .unwrap_or_default()
+    };
+    // The rect as the moved content holds it, cut to the port.
+    let mut cut = [[0.0; 2]; 2];
+    for k in 0..2 {
+        let lo = start[k] - moved[k];
+        if lo + len[k] < 0.0 || lo > view[k] {
+            // Wholly outside: nothing of it shows here, or past here.
+            return Handled::Yes;
+        }
+        cut[k] = [lo.clamp(0.0, view[k]), (lo + len[k]).clamp(0.0, view[k])];
+    }
+    let whole = (0..2).all(|k| cut[k] == [start[k], start[k] + len[k]]);
+    if moved == [0.0, 0.0] && whole {
+        // Shown whole and unmoved: the next scroll hears it as it came.
+        return Handled::No;
+    }
+    cx.reveal(
+        Point::new(port[0] + cut[0][0], port[1] + cut[1][0]),
+        Size::new(cut[0][1] - cut[0][0], cut[1][1] - cut[1][0]),
+    );
+    if moved == [0.0, 0.0] {
+        Handled::No
+    } else {
+        Handled::Yes
     }
 }
 
@@ -168,6 +272,7 @@ impl<A: ScrollAt> Body for ScrollFrameBody<A> {
         let dy = inset.min(0.5 * size.height);
         if let Some(port) = cx.first_child() {
             cx.place(port, dx, dy);
+            self.port = [dx, dy];
             if let Some(bar) = cx.next_sibling(port) {
                 cx.place(bar, dx, dy);
             }
@@ -230,6 +335,7 @@ impl<A: ScrollAt> Body for ScrollFrameBody<A> {
                 modifiers,
                 ..
             } if scroll_keys => key_down(cx, (state, axes), key, modifiers),
+            Event::Reveal { at, size } => reveal(cx, (state, axes), self.port, (at, size)),
             // A press that nothing inside took: the content's.
             Event::Down {
                 button: Button::Primary,

@@ -70,7 +70,24 @@ pub(super) struct Pad {
     /// The children it does not measure, by order (bit `k`: child `k`):
     /// a container that hides them, as a tab pane does ([`Win::hide`]).
     pub(super) skips: u64,
+    /// How it answers [`Event::Reveal`] (F-925).
+    pub(super) on_reveal: OnReveal,
+    /// When not empty, it asks [`EventCx::reveal`] for its rect `[1, 2, 3,
+    /// 4]` on the events whose log line (after its name) starts with this.
+    pub(super) reveals_on: &'static str,
     log: Log,
+}
+
+/// How a [`Pad`] answers [`Event::Reveal`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum OnReveal {
+    /// No: the next scroll hears it.
+    Pass,
+    /// Yes, with nothing handed on: the walk ends.
+    Stop,
+    /// Yes, handing on the rect moved by `-d`, as a scroll that moved by
+    /// `d` does.
+    HandOn([f32; 2]),
 }
 
 /// A wheel's delta in a log line: its `y`, or `x,y` when it moves across.
@@ -142,6 +159,9 @@ fn short(event: &Event<'_>) -> String {
         Event::Modifiers { modifiers } => format!("modifiers {modifiers:?}"),
         Event::Deadline { .. } => "deadline".to_owned(),
         Event::Dismiss { reason } => format!("dismiss {reason:?}"),
+        Event::Reveal { at, size } => {
+            format!("reveal {} {} {}x{}", at.x, at.y, size.width, size.height)
+        }
     }
 }
 
@@ -186,6 +206,9 @@ impl Body for Pad {
             _ => format!("{} {}", self.name, short(event)),
         };
         self.log.lock().unwrap().push(line);
+        if !self.reveals_on.is_empty() && short(event).starts_with(self.reveals_on) {
+            cx.reveal(Point::new(1.0, 2.0), Size::new(3.0, 4.0));
+        }
         if self.drags && matches!(event, Event::DragStart { .. }) {
             cx.capture();
         }
@@ -204,6 +227,16 @@ impl Body for Pad {
             && short(event).starts_with(on)
         {
             cx.lease().unmount(node).unwrap();
+        }
+        if let Event::Reveal { at, size } = *event {
+            return match self.on_reveal {
+                OnReveal::Pass => Handled::No,
+                OnReveal::Stop => Handled::Yes,
+                OnReveal::HandOn([dx, dy]) => {
+                    cx.reveal(Point::new(at.x - dx, at.y - dy), size);
+                    Handled::Yes
+                }
+            };
         }
         if let (
             Some(wrap),
@@ -367,6 +400,8 @@ impl Win {
             edge: None,
             scrolls: None,
             skips: 0,
+            on_reveal: OnReveal::Pass,
+            reveals_on: "",
             log: Arc::clone(log),
         }
     }

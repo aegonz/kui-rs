@@ -356,7 +356,17 @@ impl<A: ScrollAt> ScrollGripBody<A> {
             } else {
                 now + REPEAT
             };
-            let _ = cx.arm_deadline(Some(next));
+            // Refused (the window holds all it can): the press waits as at
+            // the thumb, and a move past the thumb tries again (F-930).
+            // Today this cannot happen: the deadline that fired freed its
+            // slot before this handler ran, so the beat's own re-arm finds
+            // room. The check guards a window that hands the slot on later.
+            if !cx.arm_deadline(Some(next)) {
+                self.track = Some(TrackPress {
+                    waits: true,
+                    ..press
+                });
+            }
         } else {
             self.track = None;
         }
