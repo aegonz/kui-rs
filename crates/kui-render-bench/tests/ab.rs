@@ -108,6 +108,7 @@ fn a_render_run_reports_what_the_names_list() {
             "render/rows_4k_pan_pane",
             "render/rows_4k_whole",
             "render/composite_only",
+            "render/composite_dim",
             "render/band_tick",
             "render/band_tick_busy",
             "render/spinner_tick",
@@ -210,6 +211,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          render/rows_1k_scroll_1\nrender/rows_1k_scroll_subpx\nrender/rows_1k_pan_pane\n\
          render/rows_1k_whole\nrender/rows_4k_scroll_1\nrender/rows_4k_scroll_subpx\n\
          render/rows_4k_pan_pane\nrender/rows_4k_whole\nrender/composite_only\n\
+         render/composite_dim\n\
          render/band_tick\n\
          render/band_tick_busy (advisory: back to back, its staging ring waits on the GPU and \
          its polls, staged writes and submits do the work of whichever earlier submissions \

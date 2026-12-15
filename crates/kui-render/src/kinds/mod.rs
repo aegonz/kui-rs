@@ -263,7 +263,26 @@ pub(crate) struct KindPipelines {
     /// one with it makes wgpu bind that group again: on Metal the lacking
     /// pipeline's buffer sizes take the slot of the group's first buffer.
     pub(crate) beside_slotted: Option<[wgpu::RenderPipeline; 2]>,
+    /// `vs_direct` with [`DIMMED_BLEND`]: the overlay band's items under a
+    /// modal, which draw directly only.
+    pub(crate) dimmed: wgpu::RenderPipeline,
+    /// The same over both groups, for a kind outside [`SLOTTED`] (as
+    /// `beside_slotted`).
+    pub(crate) dimmed_beside_slotted: Option<wgpu::RenderPipeline>,
 }
+
+/// The blend of a band item under a modal: its colour times the pass's
+/// blend constant, `1 - dim`, over what is under it (already dimmed), with
+/// its coverage unchanged: `(1 - dim) src + (1 - a) dst`, the dim of `src`
+/// over `dst`. Alpha blends as everywhere else.
+pub(crate) const DIMMED_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Constant,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING.alpha,
+};
 
 /// A kind's pipelines over `layout`, and over `beside_slotted` too when
 /// the kind lacks the slotted group: its shader's `vs_direct` or
@@ -305,14 +324,29 @@ pub(crate) fn pipelines_in(
     label: &str,
     [direct, ordered, fragment]: [&str; 3],
 ) -> KindPipelines {
+    let blend = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
     let over = |layout: &wgpu::PipelineLayout| {
-        [direct, ordered].map(|entry| pipeline(device, module, layout, label, entry, fragment))
+        [direct, ordered]
+            .map(|entry| pipeline(device, module, layout, label, entry, fragment, blend))
     };
-    let [direct, ordered] = over(layout);
+    let dimmed = |layout: &wgpu::PipelineLayout| {
+        pipeline(
+            device,
+            module,
+            layout,
+            label,
+            direct,
+            fragment,
+            DIMMED_BLEND,
+        )
+    };
+    let [direct_pipeline, ordered_pipeline] = over(layout);
     KindPipelines {
-        direct,
-        ordered,
+        direct: direct_pipeline,
+        ordered: ordered_pipeline,
         beside_slotted: beside_slotted.map(over),
+        dimmed: dimmed(layout),
+        dimmed_beside_slotted: beside_slotted.map(dimmed),
     }
 }
 
@@ -323,6 +357,7 @@ fn pipeline(
     label: &str,
     vertex: &str,
     fragment: &str,
+    blend: wgpu::BlendState,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -338,7 +373,7 @@ fn pipeline(
             entry_point: Some(fragment),
             targets: &[Some(wgpu::ColorTargetState {
                 format: TARGET_FORMAT,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -431,6 +466,8 @@ pub(crate) struct Kinds {
     pub(crate) glyph_color: KindPipelines,
     /// Closed-form overlay-band emitter pipeline (`Burst` & `Ring`, `Over` & `Add`).
     pub(crate) emitter: wgpu::RenderPipeline,
+    /// The same with [`DIMMED_BLEND`]: an emitter under a modal.
+    pub(crate) emitter_dimmed: wgpu::RenderPipeline,
     /// The damaged rects' fill.
     pub(crate) fill: wgpu::RenderPipeline,
 }
@@ -445,7 +482,7 @@ impl Kinds {
             label: Some("kui slotted"),
             entries: &SLOTTED_ENTRIES,
         });
-        let (emitter_layout, emitter) = emitter::layout_and_pipeline(device);
+        let (emitter_layout, [emitter, emitter_dimmed]) = emitter::layout_and_pipelines(device);
         // One pipeline layout for each group set, which every pipeline over
         // it shares: wgpu passes over a switch between two such pipelines
         // without comparing their groups.
@@ -476,6 +513,7 @@ impl Kinds {
             glyph,
             glyph_color,
             emitter,
+            emitter_dimmed,
             fill,
         }
     }
@@ -502,18 +540,38 @@ impl Kinds {
         full: bool,
         slotted: bool,
     ) -> &wgpu::RenderPipeline {
-        let kind = match DRAWN[slot] {
+        let kind = self.kind(slot, full);
+        match &kind.beside_slotted {
+            Some(both) if slotted => &both[usize::from(ordered)],
+            _ if ordered => &kind.ordered,
+            _ => &kind.direct,
+        }
+    }
+
+    /// As [`Self::pipeline`] for a direct draw, with [`DIMMED_BLEND`]: an
+    /// overlay-band item under a modal.
+    pub(crate) fn dimmed_pipeline(
+        &self,
+        slot: usize,
+        full: bool,
+        slotted: bool,
+    ) -> &wgpu::RenderPipeline {
+        let kind = self.kind(slot, full);
+        match &kind.dimmed_beside_slotted {
+            Some(both) if slotted => both,
+            _ => &kind.dimmed,
+        }
+    }
+
+    /// The pipelines of the kind in `slot` of [`DRAWN`], `full` or slim.
+    fn kind(&self, slot: usize, full: bool) -> &KindPipelines {
+        match DRAWN[slot] {
             KindId::Quad if full => &self.quad,
             KindId::Quad => &self.quad_slim,
             KindId::Line => &self.line,
             KindId::Glyph if full => &self.glyph_color,
             KindId::Glyph => &self.glyph,
             kind => unreachable!("{kind:?} is not drawn"),
-        };
-        match &kind.beside_slotted {
-            Some(both) if slotted => &both[usize::from(ordered)],
-            _ if ordered => &kind.ordered,
-            _ => &kind.direct,
         }
     }
 
@@ -531,7 +589,7 @@ impl Kinds {
             (KindId::Glyph, &self.glyph_color),
         ];
         for (kind, pipelines) in kinds {
-            if [&pipelines.direct, &pipelines.ordered]
+            if [&pipelines.direct, &pipelines.ordered, &pipelines.dimmed]
                 .into_iter()
                 .any(|own| std::ptr::eq(own, pipeline))
             {
@@ -541,6 +599,7 @@ impl Kinds {
                 .beside_slotted
                 .iter()
                 .flatten()
+                .chain(&pipelines.dimmed_beside_slotted)
                 .any(|both| std::ptr::eq(both, pipeline))
             {
                 return 2;

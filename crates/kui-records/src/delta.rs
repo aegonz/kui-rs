@@ -278,6 +278,22 @@ pub struct SurfaceGeometry {
     pub scale: f32,
 }
 
+/// How much a modal pop-up dims what is under it ([`FrameDelta::set_base_dim`]).
+///
+/// The composite draws the retained picture and the clear colour at
+/// `1 - amount` of their colour, and so does every overlay-band item
+/// before the modal's first segment; the modal and what the band draws
+/// after it are not dimmed. A renderer keeps the last value it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BaseDim {
+    /// From 0 (no dim) to 1 (black).
+    pub amount: f32,
+    /// The topmost modal root's first segment in the overlay band (it may
+    /// hold no runs). With none, or one the band does not hold live (this
+    /// occupant of its index), no band item is dimmed.
+    pub modal: Option<SegmentId>,
+}
+
 /// One-shot requests riding a delta.
 ///
 /// The drawing thread applies them before it draws. Folding never loses
@@ -290,6 +306,8 @@ pub struct SurfaceGeometry {
 pub struct Riders {
     /// A resize.
     pub geometry: Option<SurfaceGeometry>,
+    /// A new modal dim.
+    pub base_dim: Option<BaseDim>,
 }
 
 impl Riders {
@@ -297,6 +315,7 @@ impl Riders {
     /// none.
     pub fn absorb_newer(&mut self, newer: &Self) {
         self.geometry = newer.geometry.or(self.geometry);
+        self.base_dim = newer.base_dim.or(self.base_dim);
     }
 }
 
@@ -964,6 +983,20 @@ impl FrameDelta {
         }
         self.put_slot(SlotAssign { slot, key });
         Ok(())
+    }
+
+    /// Dim what is under the topmost modal pop-up by `amount` (0 to 1; a
+    /// NaN reads as 0), from `modal`, that pop-up root's first segment in
+    /// the overlay band ([`BaseDim`]). Rides the delta as
+    /// [`Riders::base_dim`]: the newest value wins a fold, and a renderer
+    /// keeps it until the next.
+    pub fn set_base_dim(&mut self, amount: f32, modal: Option<SegmentId>) {
+        let amount = if amount.is_nan() {
+            0.0
+        } else {
+            amount.clamp(0.0, 1.0)
+        };
+        self.riders.base_dim = Some(BaseDim { amount, modal });
     }
 
     /// Drop the window's whole slot table before this delta's assignments

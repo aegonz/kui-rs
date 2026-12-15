@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 
 use kui_records::{
-    ARENA_BUDGET_BYTES, DeltaCapacity, DeltaFlags, FoldBudget, FrameDelta, GlyphKeyBits, KindId,
-    Layer, LineRec, Paint, PaletteEntry, PropId, QuadRec, Riders, RowIndex, RowKind, RowLocal,
-    SegmentHeader, SegmentId, SlotRef, SurfaceGeometry,
+    ARENA_BUDGET_BYTES, BaseDim, DeltaCapacity, DeltaFlags, FoldBudget, FrameDelta, GlyphKeyBits,
+    KindId, Layer, LineRec, Paint, PaletteEntry, PropId, QuadRec, Riders, RowIndex, RowKind,
+    RowLocal, SegmentHeader, SegmentId, SlotRef, SurfaceGeometry,
 };
 
 /// Room for every delta these tests build: a fold that would pass a
@@ -812,6 +812,7 @@ fn riders_keep_the_newest_request_and_fill_gaps() {
     let mut accumulated = FrameDelta::new();
     accumulated.riders = Riders {
         geometry: Some(geometry(800.0)),
+        ..Riders::default()
     };
     let mut newer = FrameDelta::new();
     newer.seq = 9;
@@ -843,6 +844,40 @@ fn riders_keep_the_newest_request_and_fill_gaps() {
         Some(geometry(640.0)),
         "a fold with no resize yet takes the newer one"
     );
+}
+
+#[test]
+fn the_newest_base_dim_wins_a_fold_and_a_delta_without_one_keeps_it() {
+    let sheet = SegmentId::new(12, 1).expect("a segment id");
+    let mut accumulated = FrameDelta::new();
+    accumulated.set_base_dim(0.25, Some(sheet));
+    let mut newer = FrameDelta::new();
+    newer.seq = 2;
+    accumulated.absorb_newer(&newer);
+    assert_eq!(
+        accumulated.riders.base_dim,
+        Some(BaseDim {
+            amount: 0.25,
+            modal: Some(sheet)
+        }),
+        "a delta with no dim keeps the folded one"
+    );
+    newer.seq = 3;
+    newer.set_base_dim(0.0, None);
+    accumulated.absorb_newer(&newer);
+    assert_eq!(
+        accumulated.riders.base_dim,
+        Some(BaseDim::default()),
+        "an explicit 0 wins: the dim ends"
+    );
+    let mut delta = FrameDelta::new();
+    delta.set_base_dim(f32::NAN, Some(sheet));
+    assert_eq!(delta.riders.base_dim.map(|dim| dim.amount), Some(0.0));
+    delta.set_base_dim(1.5, Some(sheet));
+    assert_eq!(delta.riders.base_dim.map(|dim| dim.amount), Some(1.0));
+    assert!(!delta.is_empty(), "a dim alone is a change");
+    delta.reset();
+    assert_eq!(delta.riders.base_dim, None, "a reset drops it");
 }
 
 /// A small xorshift generator: the run is the same on every machine.

@@ -58,11 +58,12 @@ const ENTRIES: [wgpu::BindGroupLayoutEntry; 5] = [
     ),
 ];
 
-/// Build the emitter bind group layout and its single premultiplied-alpha
-/// pipeline (handles both `Over` and `Add` via alpha-0 fragment output).
-pub(crate) fn layout_and_pipeline(
+/// Build the emitter bind group layout and its premultiplied-alpha
+/// pipeline (handles both `Over` and `Add` via alpha-0 fragment output),
+/// then the same with [`super::DIMMED_BLEND`] for an emitter under a modal.
+pub(crate) fn layout_and_pipelines(
     device: &wgpu::Device,
-) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+) -> (wgpu::BindGroupLayout, [wgpu::RenderPipeline; 2]) {
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("kui emitter"),
         entries: &ENTRIES,
@@ -79,33 +80,39 @@ pub(crate) fn layout_and_pipeline(
         label: Some("kui emitter"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("kui emitter"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("vs_emitter"),
-            buffers: &[],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs_emitter"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: TARGET_FORMAT,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleStrip,
-            ..wgpu::PrimitiveState::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    });
-    (layout, pipeline)
+    let pipeline = |blend| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kui emitter"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_emitter"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_emitter"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: TARGET_FORMAT,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..wgpu::PrimitiveState::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let pipelines = [
+        pipeline(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        pipeline(super::DIMMED_BLEND),
+    ];
+    (layout, pipelines)
 }

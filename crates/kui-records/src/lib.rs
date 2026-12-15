@@ -55,9 +55,9 @@ pub use arena::AlignedArena;
 pub use color::{Paint, Paint32, PaletteEntry};
 pub use dash::DashEntry;
 pub use delta::{
-    ARENA_BUDGET_BYTES, DeltaCapacity, DeltaFlags, FrameDelta, Layer, MixedRows, OrderEdit,
-    PaletteRangeError, PaletteWrite, PresentTime, RangeWrite, Riders, RowWrite, Run, SegmentHeader,
-    SegmentRecorder, SegmentWrite, SurfaceGeometry,
+    ARENA_BUDGET_BYTES, BaseDim, DeltaCapacity, DeltaFlags, FrameDelta, Layer, MixedRows,
+    OrderEdit, PaletteRangeError, PaletteWrite, PresentTime, RangeWrite, Riders, RowWrite, Run,
+    SegmentHeader, SegmentRecorder, SegmentWrite, SurfaceGeometry,
 };
 pub use emitter::{
     BurstSpec, DEFAULT_AMBIENT_PERIOD_S, EMITTER_LOOP, EMITTER_REBASE_INTERVAL_NS, EmitterBlend,
