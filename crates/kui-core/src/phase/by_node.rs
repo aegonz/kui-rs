@@ -49,4 +49,13 @@ impl<T> ByNode<T> {
         let i = self.at(node)?;
         Some(self.0.swap_remove(i).1)
     }
+
+    pub(super) fn get_mut(&mut self, node: NodeId) -> Option<&mut T> {
+        self.at(node).map(|i| &mut self.0[i].1)
+    }
+
+    /// The nodes that have a value, mounted or not.
+    pub(super) fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.0.iter().map(|&(node, _)| node)
+    }
 }

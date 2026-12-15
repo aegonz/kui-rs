@@ -37,8 +37,9 @@ use crate::node::{NodeFlags, NodeId, NodeTable};
 pub(crate) struct Scopes {
     /// The member each scope last held the focus on, by scope: an entry
     /// made at the scope's mount, so that the focus leaving it allocates
-    /// nothing on an input.
-    left: ByNode<Option<NodeId>>,
+    /// nothing on an input. A sleeping page's root keeps its focus here
+    /// too ([`super::sleep::Pages`]).
+    pub(super) left: ByNode<Option<NodeId>>,
     /// Each container's own Tab order.
     orders: ByNode<Vec<NodeId>>,
     /// The node a pop-up's content named to take the focus, by the
@@ -130,11 +131,13 @@ impl Listed<'_> {
 }
 
 impl Tree {
-    /// Whether `node`, met from above, is hidden and all below it.
+    /// Whether `node`, met from above, is hidden or asleep, and all below
+    /// it.
     #[inline]
     fn passed_over(&self, node: NodeId) -> bool {
         let at = node.index() as usize;
-        self.entries[at].committed.is_none() && self.dry[at].built.since_mount()
+        self.entries[at].committed.is_none()
+            && (self.dry[at].built.since_mount() || Self::asleep(&self.table, node))
     }
 
     /// The node Tab counts `node` as: the outermost scope it is in, or
@@ -616,6 +619,6 @@ impl Kids<'_> {
 }
 
 /// Whether `node` is `root` or below it.
-fn within(table: &NodeTable, node: NodeId, root: NodeId) -> bool {
+pub(super) fn within(table: &NodeTable, node: NodeId, root: NodeId) -> bool {
     table.ancestors(node).any(|up| up == root)
 }

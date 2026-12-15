@@ -129,6 +129,7 @@ mod popups;
 mod reconcile;
 mod scope;
 mod seat;
+mod sleep;
 mod state;
 mod text;
 mod wake;
@@ -665,19 +666,20 @@ impl Work {
         }
     }
 
-    /// If a node was unmounted since `lane`'s list's last drop, drop the
-    /// entries of nodes no longer listed there; return the list's length
-    /// and capacity. A heap pops in its keys' order, and the keys are
-    /// distinct, so its order is unchanged; a flat list keeps the order of
-    /// what stays.
+    /// If a node was unmounted or put to sleep since `lane`'s list's last
+    /// drop, drop the entries of nodes no longer listed there; return the
+    /// list's length and capacity. A heap pops in its keys' order, and the
+    /// keys are distinct, so its order is unchanged; a flat list keeps the
+    /// order of what stays.
     fn drop_lane(&mut self, table: &NodeTable, lane: u8) -> (usize, usize) {
         let stale = self.stale & (1 << lane) != 0;
         self.stale &= !(1 << lane);
         let bit = LaneBits::from_bits(1 << lane);
         let listed = |id: NodeId| {
-            table
-                .node(id)
-                .is_some_and(|node| node.lanes().contains(bit))
+            table.node(id).is_some_and(|node| {
+                let lanes = node.lanes();
+                lanes.contains(bit) && !lanes.contains(sleep::ASLEEP)
+            })
         };
         match lane {
             BUILD => {
@@ -762,6 +764,40 @@ impl Work {
         }
     }
 
+    /// `node` goes to sleep ([`sleep`]), with every lane's bit set: the
+    /// check flags of the ones that were clean, `clean`, are set, and no dry
+    /// run used it, as no mark of it may climb to a parent.
+    fn park(&mut self, node: NodeId, clean: u8) {
+        let at = node.index() as usize;
+        if self.check.len() <= at {
+            self.check.resize(at + 1, 0);
+        }
+        self.check[at] |= clean;
+        if let Some(used) = self.dry_used.get_mut(at) {
+            *used = false;
+        }
+    }
+
+    /// `node` wakes: its check flags, which are cleared.
+    fn unpark(&mut self, node: NodeId) -> u8 {
+        self.check
+            .get_mut(node.index() as usize)
+            .map_or(0, std::mem::take)
+    }
+
+    /// Call `f` for each node `lane`'s list names.
+    #[cfg(debug_assertions)]
+    fn each(&self, lane: u8, f: impl Fn(NodeId)) {
+        match lane {
+            BUILD => self.build.iter().for_each(|&Reverse((_, node))| f(node)),
+            MEASURE => self.measure.iter().for_each(|&(_, node)| f(node)),
+            PLACE => self.place.iter().for_each(|&Reverse((_, node))| f(node)),
+            _ => self.flat[(lane - PAINT) as usize]
+                .iter()
+                .for_each(|&node| f(node)),
+        }
+    }
+
     /// A node mounts in the slot: no flag of the last one's stays.
     fn reset_check(&mut self, node: NodeId) {
         if let Some(bits) = self.check.get_mut(node.index() as usize) {
@@ -800,6 +836,11 @@ impl Built {
     /// Its Builds in frame `frame`.
     pub(crate) const fn entries(&self, frame: u32) -> u8 {
         if self.frame == frame { self.entry } else { 0 }
+    }
+
+    /// The frame it last built in: the current one while it builds.
+    pub(crate) const fn frame(&self) -> u32 {
+        self.frame
     }
 
     /// Whether it has built since its mount, which resets the stamp. A
@@ -1275,7 +1316,8 @@ fn mark<const READ: bool>(table: &mut NodeTable, work: &mut Work, node: NodeId, 
     let bit = LaneBits::from_bits(1 << lane);
     let lanes = table.lanes_mut(node).expect("a mounted node");
     if lanes.contains(bit) {
-        // Only a listed lane can carry a check flag: each pop clears it.
+        // Only a listed lane can carry a check flag, as each pop clears it,
+        // or a sleeping node's ([`sleep`]): there the mark is remembered.
         work.clear_check(node, lane);
     } else {
         debug_assert!(!work.checked(node, lane), "an unlisted lane is check-dirty");
@@ -1314,7 +1356,10 @@ const fn paints_lane(flags: NodeFlags, lane: u8) -> bool {
 ///
 /// It comes only from a read edge, and a node with no segment never runs
 /// Paint, so it records no Paint edge: no filter ([`paints_lane`]) is
-/// needed here.
+/// needed here. Always inlined: [`Phases::propagate`]'s marks pay no call
+/// now that the wake walk calls it too.
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn check_mark(table: &mut NodeTable, work: &mut Work, node: NodeId, lane: u8) {
     let Some(node_ref) = table.node(node) else {
         return;
@@ -1459,6 +1504,8 @@ impl Tree {
         let depth = self.table.node(node).map_or(0, NodeRef::depth);
         self.deepest = self.deepest.max(depth);
         self.restructures += 1;
+        // Under a sleeping parent the table gave it every lane's bit, so
+        // these marks are owed, each to run when it wakes.
         self.work.reset_check(node);
         // Build to Props, and Semantics while it runs (F-230); while it is
         // off the mark is owed, and turned on it runs every node's.
@@ -3667,6 +3714,8 @@ impl Phases {
             }
         }
         self.tree.semantics_stale = !self.tree.semantics;
+        #[cfg(debug_assertions)]
+        self.tree.check_sleep();
         self.text_after_frame();
         if self.tree.work.mounted {
             self.fit_room();
@@ -5173,7 +5222,10 @@ impl Phases {
         for &src in marks.srcs() {
             edges.walk(table, src, *pass, visits, |table, reader| match reader {
                 Reader::Node(node, lane) => match current {
-                    Some(current) if lane <= current => {
+                    // A sleeping reader is marked below: remembered, it runs
+                    // when it wakes, not next frame. One `dirty_read` call
+                    // site, so it stays inlined here.
+                    Some(current) if lane <= current && !Tree::asleep(table, node) => {
                         assert!(
                             !strict,
                             "a {} write marked {} of {node:?}, whose pass is over this frame; it \
@@ -5196,7 +5248,13 @@ impl Phases {
             };
             edges.walk(table, src, *pass, visits, |table, reader| match reader {
                 Reader::Node(node, lane) => match current {
-                    Some(current) if lane <= current => memos.checks.push((node, lane)),
+                    // A sleeping reader's check flag is set: the memo is
+                    // validated when it wakes, not here.
+                    Some(current) if lane <= current => {
+                        if !Tree::asleep(table, node) {
+                            memos.checks.push((node, lane));
+                        }
+                    }
                     _ => check_mark(table, work, node, lane),
                 },
                 Reader::Memo(memo) => memos.flag(memo, CHECK),
@@ -5650,6 +5708,8 @@ impl Phases {
                     visits,
                     gone,
                     text: text.as_deref_mut(),
+                    memos,
+                    kept: &layout.scratch.kept,
                 },
             );
             return;
@@ -6833,6 +6893,8 @@ mod popup_tests;
 mod scope_tests;
 #[cfg(all(test, not(loom)))]
 mod seat_tests;
+#[cfg(all(test, not(loom)))]
+mod sleep_tests;
 #[cfg(all(test, not(loom)))]
 mod tests;
 #[cfg(all(test, not(loom)))]

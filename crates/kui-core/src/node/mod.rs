@@ -87,14 +87,33 @@ pub enum Node {}
 pub type NodeId = Handle<Node>;
 
 /// A node's invalidation lane bits: bit `k` set means lane `k` has work on
-/// this node. The phases name the lanes; the table only stores the bits,
-/// and a newly mounted node has none.
+/// this node.
+///
+/// The phases name the lanes, and use the two bits past them for a
+/// sleeping subtree ([`crate::phase::BuildCx::set_child_awake`]); the
+/// table only stores the bits. A newly mounted node has none, but under a
+/// node with bit 6 set (a sleeping one) it has bits 0 to 6: it sleeps too.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct LaneBits(u8);
+
+/// Bit 6 of a node's lane bits: it is in a sleeping subtree.
+const ASLEEP_BIT: u8 = 1 << 6;
 
 impl LaneBits {
     /// No lane.
     pub const NONE: Self = Self(0);
+
+    /// The bits of a node mounted under a node with these: none, or, under
+    /// a sleeping one, bit 6 and every bit below it, so that the node's
+    /// marks list nothing until its subtree wakes. Read where the mount
+    /// looks the parent up anyway, so a mount pays one load for it.
+    pub(crate) const fn under(self) -> Self {
+        if self.0 & ASLEEP_BIT == 0 {
+            Self::NONE
+        } else {
+            Self(ASLEEP_BIT | (ASLEEP_BIT - 1))
+        }
+    }
 
     /// The bits `bits`.
     #[must_use]
@@ -265,7 +284,9 @@ impl NodeFlags {
     /// [`crate::input::Pass::LastStop`], and [`crate::input::Event::Modifiers`]
     /// with [`crate::input::Pass::Direct`]. Fixed at mount
     /// ([`Self::AT_MOUNT`]); at most one per window (a second is a debug
-    /// assertion and ignored & counted in release).
+    /// assertion and ignored & counted in release). One in a sleeping page
+    /// ([`crate::phase::BuildCx::set_child_awake`]) hears no key; one with no
+    /// layout still does: shortcuts need none.
     pub const HOTKEYS: Self = Self(1 << 13);
     /// The node may ask, from its Paint, to paint again at a later frame
     /// time ([`crate::phase::PaintCx::repaint_at`]): its wake entry is
@@ -801,14 +822,14 @@ impl NodeTable {
         spec: MountSpec,
         root_depth: u16,
     ) -> Result<NodeId, NodeError> {
-        let (parent, depth) = match parent {
-            None => (NIL, root_depth),
+        let (parent, depth, lanes) = match parent {
+            None => (NIL, root_depth, LaneBits::NONE),
             Some(parent) => {
                 let parent = self.index_of(parent).ok_or(NodeError::StaleParent)?;
                 let depth = self.depth[parent as usize]
                     .checked_add(1)
                     .ok_or(NodeError::DepthOverflow)?;
-                (parent, depth)
+                (parent, depth, self.lanes[parent as usize].under())
             }
         };
         let pos = self.resolve(parent, at)?;
@@ -886,7 +907,7 @@ impl NodeTable {
             self.kind.push(spec.kind);
             self.parent.push(parent);
             self.depth.push(depth);
-            self.lanes.push(LaneBits::NONE);
+            self.lanes.push(lanes);
             self.flags.push(flags);
             self.reserve.push(spec.reserve);
             self.rows.push(rows);
@@ -897,7 +918,7 @@ impl NodeTable {
             self.kind[i] = spec.kind;
             self.parent[i] = parent;
             self.depth[i] = depth;
-            self.lanes[i] = LaneBits::NONE;
+            self.lanes[i] = lanes;
             self.flags[i] = flags;
             self.reserve[i] = spec.reserve;
             self.rows[i] = rows;
