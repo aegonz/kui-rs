@@ -10,7 +10,8 @@
 //! and how the view fires them ([`menu_fire`], a dev switch), the OS's
 //! quit requests ([`quit`]) and the quit signals ([`signals`]), the app
 //! event route (links with the app's URL schemes and opened files:
-//! [`app_events`]), the app's identity and data folder ([`identity`]),
+//! [`app_events`]), the app going to the background ([`background`]),
+//! the app's identity and data folder ([`identity`]),
 //! the event clock, the input translator
 //! ([`translate`]), the text client's snapshot slot ([`ime_slot`]) and
 //! its answers on the main thread ([`ime_overlay`]), and vsync-source
@@ -21,6 +22,7 @@
 #[cfg(target_os = "macos")]
 pub(crate) mod alert;
 pub mod app_events;
+pub mod background;
 pub mod clipboard;
 #[doc(hidden)]
 pub mod event_clock;

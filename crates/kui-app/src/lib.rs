@@ -26,10 +26,10 @@
 //! flushed at the end of a run, on every quit route KUI sees, after the
 //! window's close handlers and the exit hook and within
 //! `PERSIST_FLUSH_BOUND` (500 ms); its pending saves start at once when the
-//! window loses the keyboard or is covered. An app opens its stores in its
-//! scope or later. Without the feature kui-app reaches no kui-persist, and
-//! an app that keeps stores of its own calls `kui_persist::flush_all`
-//! itself before it exits.
+//! app resigns active or hides, or the window is covered. An app opens its
+//! stores in its scope or later. Without the feature kui-app reaches no
+//! kui-persist, and an app that keeps stores of its own calls
+//! `kui_persist::flush_all` itself before it exits.
 //!
 //! With the `testing` feature, the `testing` module steps a `CoreWindow`
 //! headless through kui-host's real window loop on a scripted clock, at
