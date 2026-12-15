@@ -42,7 +42,8 @@ impl Frame {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostScreen {
     /// Its `CGDirectDisplayID`: stable while it stays connected, reused
-    /// across reconnections, so never kept. 0 when AppKit gives none.
+    /// across reconnections, so never saved (a run may compare it with an
+    /// earlier reading of its own). 0 when AppKit gives none.
     pub id: u32,
     /// Its UUID (`CGDisplayCreateUUIDFromDisplayID`), upper-case and
     /// hyphenated; `None` when the system has none.
@@ -76,6 +77,11 @@ pub struct HostWindow {
     /// The whole frame of the screen it is on ([`HostScreen::frame`]);
     /// `None` while it is on none.
     pub screen: Option<Frame>,
+    /// That screen's display number ([`HostScreen::id`]): when the displays
+    /// are rearranged, another display can take the frame the window's
+    /// was at, and only the number tells them apart. `None` while it is on
+    /// no screen, or on one with no number (where [`HostScreen::id`] is 0).
+    pub display: Option<u32>,
 }
 
 /// A placement notification.
@@ -287,7 +293,10 @@ mod macos {
     /// The display `screen` shows on, by its `CGDirectDisplayID`, as winit
     /// reads it: `-[NSScreen CGDirectDisplayID]` came with macOS 26, above
     /// KUI's floor (`tests/macos_floor.rs` refuses it). It builds a
-    /// dictionary, so it is asked once for each reading of the screens.
+    /// dictionary, so it is asked once for each reading of the screens,
+    /// and once for each reading of a window ([`window_now`]: at the end of
+    /// each turn whose events moved or resized it, so once a turn through
+    /// a drag).
     fn display_id(screen: &NSScreen) -> Option<u32> {
         let number = screen
             .deviceDescription()
@@ -355,7 +364,8 @@ mod macos {
         view.window()
     }
 
-    /// `window` now: its frame, its zoom and its screen, in one lookup.
+    /// `window` now: its frame, its zoom and its screen with its display
+    /// number, in one lookup.
     ///
     /// `-isZoomed` is asked straight: winit's reading swaps the style mask
     /// of a window that is not titled and resizable, posting resizes of its
@@ -364,12 +374,14 @@ mod macos {
     pub fn window_now(window: &winit::window::Window) -> Option<HostWindow> {
         let window = ns_window(window)?;
         let height = main_height();
+        let screen = window.screen();
         Some(HostWindow {
             frame: flipped(window.frame(), height),
             zoomed: window.isZoomed(),
-            screen: window
-                .screen()
+            screen: screen
+                .as_ref()
                 .map(|screen| flipped(screen.frame(), height)),
+            display: screen.as_deref().and_then(display_id),
         })
     }
 
