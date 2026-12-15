@@ -26,10 +26,11 @@
 //! when it was recorded ([`DisplaySetKey`]): at most eight sets, the newest
 //! kept, so a laptop that undocks and docks again puts the window back on
 //! its external display. A placement ([`SavedPlacement`]) holds the
-//! window's outer frame in points, relative to its display's visible frame
-//! (below the menu bar, beside the Dock), y down; the normal frame behind a
-//! zoom or full screen; the window's state; and what identifies the
-//! display. [`resolve`] matches it against the displays connected at
+//! window's outer frame in points, relative to its display's top-left, y
+//! down; the normal frame behind a zoom or full screen; the window's state;
+//! and what identifies the display. The Dock and the menu bar are no part
+//! of it: they change between launches, the Dock by a point as an app's
+//! icon joins it. [`resolve`] matches it against the displays connected at
 //! launch ([`ScreenFacts`]), never by index and never by the system's
 //! display number, and fits the frame to the display it finds. The Space
 //! a window was on is not kept, and a tiled window comes back as a plain
