@@ -98,6 +98,7 @@
 //!     _: (Button, Label, TextField<Lens<Counter, FieldState>>),
 //!     _: (Remote<u64, String>, Failure<String>, ProcessActivity, GpuPrewarm),
 //!     _: (Popup<Counter, ()>, PopupState, Dismissed, PopupNode<'_, '_, Counter, ()>, popup::Reason),
+//!     _: (Popover,),
 //! ) {
 //! }
 //! # #[derive(PartialEq)] struct Bar;
@@ -355,7 +356,7 @@ pub mod prelude {
     // A pop-up a view declares while its state is open, and its kinds,
     // placement and rules (`popup::Anchor`, `popup::Reason`, ...)
     // (kui-widgets).
-    pub use kui_widgets::{Dismissed, Popup, PopupNode, PopupState, popup};
+    pub use kui_widgets::{Dismissed, Popover, Popup, PopupNode, PopupState, popup};
     // The theme a window opens on, its colour roles, and the M1 widgets
     // (kui-widgets). The theme's other nouns are `kui::theme`'s; `State`
     // stays in `kui::body` alone so the two globs never clash.

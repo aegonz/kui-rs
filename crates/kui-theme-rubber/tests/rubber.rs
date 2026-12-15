@@ -12,8 +12,8 @@ use kui_widgets::fx::EffectSet;
 use kui_widgets::panels;
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Button, Component, Finish, Look, Part, PartDraw, Position, State, Token, Ui, Widget,
-    WidgetProps, paint_part,
+    Button, Component, Feel, Finish, Look, Part, PartDraw, Position, Scheme, State, Token, Ui,
+    Widget, WidgetProps, paint_part,
 };
 
 /// Every part the feel styles: catalog 0's, then the panels catalog's
@@ -1019,14 +1019,13 @@ fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
 /// (1.2 A4), until the PR of each control that draws one gives Soft Rubber
 /// its look. The list only shrinks: styling a part on it fails the test
 /// below until the part leaves the list.
-const UNSTYLED: [Part; 10] = [
+const UNSTYLED: [Part; 9] = [
     Part::TRACK,
     Part::FILL,
     Part::THUMB,
     Part::CHECK,
     Part::RADIO,
     Part::MENU_ITEM,
-    Part::POPOVER,
     Part::TOOLTIP,
     Part::NOTICE,
     Part::SKELETON,
@@ -1053,4 +1052,63 @@ fn rubber_covers_catalog0_and_the_panels() {
     for part in panels::CATALOG.iter() {
         assert!(RUBBER.styles(part), "{part:?} has no row of its own");
     }
+}
+
+/// The WCAG contrast of two colours, each over `ground` where it is
+/// translucent.
+fn contrast(a: Srgb, b: Srgb, ground: Srgb) -> f32 {
+    let luminance = |c: Srgb| {
+        let alpha = c.alpha.clamp(0.0, 1.0);
+        let [r, g, b] = std::array::from_fn(|i| {
+            let over = alpha * f32::from(c.rgb[i]) + (1.0 - alpha) * f32::from(ground.rgb[i]);
+            let v = over / 255.0;
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// The text a popover's card carries reads on both ends of its face, at
+/// 4.5:1 at least, in every scheme of the theme.
+fn assert_popover_text_reads(feel: &Feel, schemes: &[Scheme]) {
+    let look = feel
+        .recipe(Part::POPOVER, Finish::Neutral)
+        .look(State::Idle);
+    let faces: Vec<Token> = look
+        .layers
+        .iter()
+        .flat_map(|layer| match *layer {
+            Layer::Face(Fill::Flat(token)) => vec![token],
+            Layer::Face(Fill::Gradient { from, to, .. }) => vec![from, to],
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(!faces.is_empty(), "a popover's card has a face");
+    for scheme in schemes {
+        let value = |token| scheme.value(token).expect("a chrome token");
+        let ground = value(Token::Bg);
+        for &face in &faces {
+            let ratio = contrast(value(look.ink), value(face), ground);
+            assert!(
+                ratio >= 4.5,
+                "{}: {:?} on {face:?} is {ratio:.2}:1",
+                scheme.name,
+                look.ink
+            );
+        }
+    }
+}
+
+/// A popover's card is styled, within its part's room, and its text reads.
+#[test]
+fn rubber_styles_the_popover_card_and_its_text_reads() {
+    assert!(RUBBER.styles(Part::POPOVER));
+    assert!(RUBBER.fits());
+    assert_popover_text_reads(&RUBBER, &[DARK_TITANIUM]);
 }

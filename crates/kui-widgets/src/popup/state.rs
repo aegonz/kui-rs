@@ -1,6 +1,8 @@
 //! Whether a pop-up is open, and which opening it is.
 
+use kui_core::cells::Local;
 use kui_core::overlay::Reason;
+use kui_core::phase::{Action, ActionCx, Lens, State, StateId};
 
 /// Whether a pop-up is open, and its generation: which opening it is.
 ///
@@ -79,6 +81,71 @@ impl PopupState {
             false
         }
     }
+
+    /// The pop-up's `on_dismiss` for the state `field` reaches: it closes
+    /// the opening it was dismissed for, never a newer one
+    /// ([`Self::dismissed`]). What [`crate::Ui::popup`]'s example writes by
+    /// hand.
+    ///
+    /// Two made in one crate for the same field compare equal. Its reducer
+    /// is generic, so two made in two crates may not: a view that rebinds on
+    /// that pays one rebind.
+    ///
+    /// ```
+    /// use kui_core::cells::Local;
+    /// use kui_core::phase::{Config, Phases};
+    /// use kui_widgets::{Dismissed, PopupState};
+    /// use kui_widgets::popup::Reason;
+    ///
+    /// kui_core::state! {
+    ///     struct Page {
+    ///         filter: Local<PopupState>,
+    ///     }
+    /// }
+    ///
+    /// let mut phases = Phases::new(Config::default(), || {}, ());
+    /// let mut lease = phases.lease();
+    /// let st = lease.insert_state(|cx| Page { filter: cx.local(PopupState::new()) });
+    /// let closed = PopupState::closer(Page::filter(st));
+    /// let open = |lease: &mut kui_core::phase::Lease<'_>| {
+    ///     lease.update(st, |page, marks| page.filter.edit(marks, PopupState::open));
+    ///     lease.state(st).unwrap().filter.get(&*lease).generation()
+    /// };
+    /// let first = open(&mut lease);
+    /// let heard = |generation| Dismissed { reason: Reason::OutsidePress, generation };
+    /// lease.fire(&closed, heard(first));
+    /// assert!(!lease.state(st).unwrap().filter.get(&lease).is_open());
+    /// // A late dismissal of the first opening leaves the second open.
+    /// let second = open(&mut lease);
+    /// lease.fire(&closed, heard(first));
+    /// assert!(lease.state(st).unwrap().filter.get(&lease).is_open());
+    /// lease.fire(&closed, heard(second));
+    /// assert!(!lease.state(st).unwrap().filter.get(&lease).is_open());
+    /// assert_eq!(closed, PopupState::closer(Page::filter(st)));
+    /// ```
+    #[must_use]
+    pub const fn closer<S: State>(
+        field: Lens<S, Local<Self>>,
+    ) -> Action<S, Lens<S, Local<Self>>, Dismissed> {
+        Action::new(field.state(), field, close::<S>)
+    }
+}
+
+/// [`PopupState::closer`]'s reducer.
+#[inline(never)]
+fn close<S: State>(
+    cx: &mut ActionCx<'_>,
+    st: StateId<S>,
+    field: Lens<S, Local<PopupState>>,
+    heard: Dismissed,
+) {
+    cx.update(st, |state, marks| {
+        // A late dismissal of an older opening changes nothing, and marks
+        // nothing.
+        field
+            .get_mut(state)
+            .edit_if(marks, |popup| ((), popup.dismissed(heard.generation)));
+    });
 }
 
 /// A pop-up's dismissal, as its `on_dismiss` action gets it: why it closes

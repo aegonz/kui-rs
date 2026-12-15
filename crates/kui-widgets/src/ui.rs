@@ -17,7 +17,7 @@ use crate::focus_scope::FocusScope;
 use crate::key;
 use crate::kinds;
 use crate::look::{Look, Mute, Themed};
-use crate::popup::{HostBody, HostProps, PanelBody, Popup, PopupState};
+use crate::popup::{HostBody, HostProps, PanelBody, Popover, Popup, PopupState};
 use crate::scroll::{
     Scroll, ScrollAt, ScrollAxes, ScrollBar, ScrollBarBody, ScrollFrameBody, ScrollGrip,
     ScrollGripBody, ScrollGripSlotBody, ScrollPort, ScrollPortBody,
@@ -473,16 +473,16 @@ impl<'k> Ui<'k> {
     ///   does: a container replaced under its key by one of another type
     ///   unmounts first, and with it the anchor, which dismisses it.
     ///
-    /// Its `on_dismiss`, made with
-    /// [`Action::new`](kui_core::phase::Action::new), closes the opening it
-    /// was asked for and never a newer one ([`PopupState::dismissed`]):
+    /// Its `on_dismiss`, [`PopupState::closer`] of the state's field,
+    /// closes the opening it was asked for and never a newer one
+    /// ([`PopupState::dismissed`]):
     ///
     /// ```
     /// use kui_core::cells::Local;
-    /// use kui_core::phase::{Action, ActionCx, Marks, StateId};
+    /// use kui_core::phase::{Action, Marks, StateId};
     /// use kui_text::StyleId;
     /// use kui_widgets::popup::Anchor;
-    /// use kui_widgets::{Button, Dismissed, Popup, PopupState, Ui};
+    /// use kui_widgets::{Button, Popup, PopupState, Ui};
     ///
     /// kui_core::state! {
     ///     struct Page {
@@ -498,21 +498,13 @@ impl<'k> Ui<'k> {
     ///     page.menu.edit(marks, PopupState::close);
     /// }
     ///
-    /// fn dismissed(cx: &mut ActionCx<'_>, st: StateId<Page>, (): (), heard: Dismissed) {
-    ///     cx.update(st, |page, marks| {
-    ///         page.menu.edit(marks, |menu| {
-    ///             menu.dismissed(heard.generation);
-    ///         });
-    ///     });
-    /// }
-    ///
     /// fn view(ui: &mut Ui<'_>, st: StateId<Page>, style: StyleId) {
     ///     let menu = *ui.read(&ui.state(st).menu);
     ///     let Some(anchor) = ui.add(Button::labeled("Edit", style, Action::on(st, toggle)))
     ///     else {
     ///         return;
     ///     };
-    ///     let popup = Popup::menu(Anchor::node(anchor), Action::new(st, (), dismissed));
+    ///     let popup = Popup::menu(Anchor::node(anchor), PopupState::closer(Page::menu(st)));
     ///     ui.popup(&menu, popup).show(|ui| {
     ///         ui.column().show(|ui| {
     ///             ui.add(Button::labeled("Cut", style, Action::on(st, pick)));
@@ -535,6 +527,14 @@ impl<'k> Ui<'k> {
             open: state.is_open().then_some(state.generation()),
             popup,
         }
+    }
+
+    /// The card a popover's content sits on ([`Popover`]), its content
+    /// named with [`Node::show`]: inside the content of a
+    /// [`Popup::popover`].
+    #[inline(always)]
+    pub const fn popover(&mut self, popover: Popover) -> Node<'_, 'k, Popover> {
+        Node::new(self, popover)
     }
 
     /// Children that are one Tab stop together, the arrow keys moving among
@@ -1021,8 +1021,8 @@ impl<W: Widget> IntoNode for Hinted<W> {}
 ///
 /// Any [`Container`] (the built-in ones and an app's own, through
 /// [`Ui::container`]), and [`GridLayout`], [`Surface`], [`ClippedSurface`],
-/// [`Scroll`], [`Clip`] and [`FocusScope`], each with zero runtime
-/// dispatch. Sealed beyond those.
+/// [`Scroll`], [`Clip`], [`FocusScope`] and [`Popover`], each with zero
+/// runtime dispatch. Sealed beyond those.
 pub trait ParentNode: sealed::ParentNode {}
 
 impl<C: Container> ParentNode for C {}
@@ -1032,6 +1032,7 @@ impl ParentNode for ClippedSurface {}
 impl<A: ScrollAt> ParentNode for Scroll<A> {}
 impl ParentNode for Clip {}
 impl ParentNode for FocusScope {}
+impl ParentNode for Popover {}
 
 #[expect(
     clippy::inline_always,
@@ -1050,6 +1051,7 @@ mod sealed {
     use crate::focus_scope::{FocusScope, FocusScopeBody};
     use crate::kinds;
     use crate::look::Themed;
+    use crate::popup::{Popover, PopoverBody};
     use crate::scroll::{Scroll, ScrollAt};
     use crate::surface::{ClippedSurface, Surface, SurfaceProps};
     use crate::widget::Widget;
@@ -1185,6 +1187,25 @@ mod sealed {
         ) -> Option<NodeId> {
             let site = Site { key, at, data };
             ui.show_nested(site, Self::spec(), self, || FocusScopeBody, children)
+        }
+    }
+
+    impl ParentNode for Popover {
+        #[inline(always)]
+        fn show_at(
+            self,
+            ui: &mut Ui<'_>,
+            key: u64,
+            at: &'static Location<'static>,
+            data: ParentData,
+            children: impl FnOnce(&mut Ui<'_>),
+        ) -> Option<NodeId> {
+            let props = Themed {
+                widget: self,
+                look: ui.look,
+            };
+            let site = Site { key, at, data };
+            ui.show_nested(site, Self::spec(), props, || PopoverBody, children)
         }
     }
 
