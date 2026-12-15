@@ -3366,3 +3366,69 @@ fn eviction_never_overwrites_in_flight_glyph_and_reclaims_after_retirement() {
         .compare(&drawn(target.read_pixels(&shared)), OracleTolerance::EXACT);
     assert!(report.passed, "frame n+2 drew raster B: {report}");
 }
+
+/// C-dim (design 1.3 flow 15) through the slotted pass: glyph runs in the
+/// overlay band, then a quad after them (so drawn by its beside-slotted
+/// dimmed pipeline), all under a modal; the modal's quad; a glyph above
+/// it. Under the modal every pixel is the undimmed composite's at
+/// `1 - dim` of its linear colour; the modal and the glyph above it are
+/// as they were.
+#[test]
+fn a_modal_dim_covers_glyphs_and_a_quad_beside_them_under_it() {
+    let shared = common::shared();
+    let mut scene = scattered(0xd1_6a5e, 1.0, common::root_row(1.0, 0.0, 0.0), 40);
+    scene.overlay_from = 0;
+    scene.segments.push(Run::Quads(vec![QuadRec::new(
+        [4.0, 4.0, 52.0, 34.0],
+        Paint::Literal(Color::rgba(200, 60, 40, 180)),
+        row(0),
+    )]));
+    let modal = [60u32, 40, 120, 100];
+    scene.segments.push(Run::Quads(vec![
+        QuadRec::new(
+            modal.map(|edge| edge as f32),
+            Paint::Literal(Color::rgb(235, 235, 220)),
+            row(0),
+        )
+        .with_common_flags(flags::SNAP),
+    ]));
+    let modal_segment = SegmentId::new(scene.segments.len() as u32 - 1, 0).expect("small");
+    let mark = scene.add(Raster::solid(10, 12, [0, -12], 255), 3);
+    scene.segments.push(Run::Glyphs(vec![GlyphRec::new(
+        [80.0, 70.0],
+        mark,
+        Paint::slot(2),
+        row(0),
+    )]));
+    let (plain, _) = scene.draw_on(&shared, |_| {});
+    let (dimmed, _) = scene.draw_on(&shared, |window| {
+        let mut dim = FrameDelta::new();
+        dim.set_base_dim(0.4, Some(modal_segment));
+        window.apply(&dim);
+    });
+    let width = scene.width;
+    let [x0, y0, x1, y1] = modal;
+    let in_modal = |x: u32, y: u32| (x0..x1).contains(&x) && (y0..y1).contains(&y);
+    let pixel = |image: &image::RgbaImage, x, y| image.get_pixel(x, y).0;
+    let inked = (0..scene.height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .filter(|&(x, y)| !in_modal(x, y) && pixel(&plain, x, y)[3] > 0)
+        .count();
+    assert!(inked > 500, "ink under the modal: {inked} pixels");
+    let (under, at) = common::worst_over(
+        dimmed.as_raw(),
+        |x, y| common::dimmed_px(pixel(&plain, x, y), 0.6),
+        width,
+        |x, y| !in_modal(x, y),
+    );
+    println!("glyphs under a 0.4 dim: worst {under} levels off at {at:?}");
+    assert!(under <= 2, "under the modal: {under} levels off at {at:?}");
+    let (over, at) = common::worst_over(
+        dimmed.as_raw(),
+        |x, y| pixel(&plain, x, y),
+        width,
+        |x, y| in_modal(x, y),
+    );
+    // The glyph above (10 x 12 at 80, 58) lies inside the modal.
+    assert_eq!(over, 0, "the modal and the glyph above it, off at {at:?}");
+}

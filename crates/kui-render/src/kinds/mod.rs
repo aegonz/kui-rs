@@ -275,6 +275,12 @@ pub(crate) struct KindPipelines {
 /// blend constant, `1 - dim`, over what is under it (already dimmed), with
 /// its coverage unchanged: `(1 - dim) src + (1 - a) dst`, the dim of `src`
 /// over `dst`. Alpha blends as everywhere else.
+///
+/// The one limit: the identity holds where the undimmed sum stays at or
+/// below 1. Premultiplied `Over` content never passes it; an `Add`
+/// emitter (alpha 0) over bright content can, and there the dimmed glow
+/// clamps later, so it reads up to `1 / (1 - dim)` brighter than the dim
+/// of the clamped undimmed pixel.
 pub(crate) const DIMMED_BLEND: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::Constant,

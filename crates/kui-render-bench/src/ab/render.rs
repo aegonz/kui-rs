@@ -566,7 +566,7 @@ fn run_composite(name: &str) -> WorkloadRun {
     let shared = DeviceShared::new(&DeviceOptions::from_env())
         .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
     let mut run = if name == COMPOSITE_DIM {
-        CompositeOnly::dimmed(&shared, 0.4)
+        CompositeOnly::dimmed(&shared, crate::scenes::composite::SCENE_DIM)
     } else {
         CompositeOnly::new(&shared)
     };

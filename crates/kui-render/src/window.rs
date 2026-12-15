@@ -1390,9 +1390,9 @@ struct BandState {
     /// draws with it. Kept here, with the band, because a modal pop-up is
     /// a band root; a dim with no band yet makes the band state.
     dim: BaseDim,
-    /// `dim` changed since the last `update_band`: the band needs a
-    /// composite even with nothing else changed.
-    dim_changed: bool,
+    /// `dim` changed since the last present composite: the band needs one
+    /// even with nothing else changed.
+    dim_owed: Cell<bool>,
     /// How many of `items`, from the first, lie under the modal.
     dimmed: usize,
 }
@@ -1408,7 +1408,7 @@ impl BandState {
             has_emitter_items: false,
             emitter_globals: None,
             dim: BaseDim::default(),
-            dim_changed: false,
+            dim_owed: Cell::new(false),
             dimmed: 0,
         }
     }
@@ -2482,13 +2482,22 @@ impl WindowRenderer {
         (report, index)
     }
 
-    /// Refresh overlay-band draw items and track whether the band owes a
-    /// composite present (active band changed, or emptied after being drawn).
     /// Keep a delta's modal dim: the composite draws it from the next
-    /// frame, and a new modal regroups the band's items at its start.
+    /// frame, and a new modal regroups the band's items at its start. The
+    /// amount is cleaned as [`FrameDelta::set_base_dim`] cleans it, since
+    /// a writer may fill [`kui_records::Riders::base_dim`] by hand (a NaN
+    /// would otherwise owe a composite every frame).
     #[cold]
     #[inline(never)]
     fn take_dim(&mut self, dim: BaseDim) {
+        let dim = BaseDim {
+            amount: if dim.amount > 0.0 {
+                dim.amount.min(1.0)
+            } else {
+                0.0
+            },
+            ..dim
+        };
         if self.band.is_none() && dim.amount == 0.0 {
             // No dim, and none was ever drawn: a window without a band keeps
             // its zero band cost when a core sends the rider every frame.
@@ -2503,12 +2512,15 @@ impl WindowRenderer {
         }
         let modal = band.modal();
         band.dim = dim;
-        band.dim_changed = true;
+        band.dim_owed.set(true);
         if band.modal() != modal {
             self.store.mark_band_list_dirty();
         }
     }
 
+    /// Refresh overlay-band draw items and track whether the band owes a
+    /// composite present (active band changed, or emptied after being drawn,
+    /// or its dim changed and no composite drew it yet).
     #[cold]
     #[inline(never)]
     fn update_band(&mut self, wanted: FrameGlobals) -> EmitterTick {
@@ -2563,8 +2575,10 @@ impl WindowRenderer {
         } else {
             *band.dirty.get_mut() = *band.drawn_last.get_mut();
         }
-        if std::mem::take(&mut band.dim_changed) {
-            // The composite draws the new dim even when nothing else moved.
+        if *band.dim_owed.get_mut() {
+            // The composite draws the new dim even when nothing else moved;
+            // owed until one does (`encode_composite`), so a second render
+            // before it cannot drop it.
             *band.dirty.get_mut() = true;
         }
         tick
@@ -2890,7 +2904,8 @@ impl WindowRenderer {
     /// active band draws changed since the last [`Self::composite`], or when
     /// the band became empty after a previous composite drew band pixels (one
     /// clean composite-only present clears the drawable, then idle draws 0
-    /// frames).
+    /// frames), or when a delta changed the modal dim
+    /// ([`FrameDelta::set_base_dim`]) and no composite has drawn it yet.
     ///
     /// Always returns `false` when the device is lost (preventing wake loops).
     /// During an awaited resync it may remain `true` for one composite pass,
@@ -2952,7 +2967,10 @@ impl WindowRenderer {
     /// The drawable is cleared to the window's clear colour, takes the
     /// target's pixels where the target covers it from the top left, and then
     /// draws any active overlay-band (`Layer::Overlay`) records in the same
-    /// render pass directly from this window's slabs.
+    /// render pass directly from this window's slabs. Under a modal dim
+    /// ([`FrameDelta::set_base_dim`]) the clear colour, the target's pixels
+    /// and the band records before the modal are drawn at `1 - dim` of
+    /// their linear colour.
     ///
     /// This is the window present path: it clears [`Self::has_band_work`] and
     /// arms the submission fence. After submitting `encoder`, the caller must
@@ -3056,6 +3074,7 @@ impl WindowRenderer {
         if track_present && let Some(b) = band_state {
             b.drawn_last.set(has_band);
             b.dirty.set(false);
+            b.dim_owed.set(false);
             if has_band {
                 b.encoded.set(true);
             }

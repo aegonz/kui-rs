@@ -2138,7 +2138,9 @@ fn a_modal_dim_covers_the_emitters_under_it() {
             1,
             &[
                 PaletteEntry::from_color(Color::rgb(245, 30, 30)),
-                PaletteEntry::from_color(Color::rgb(30, 220, 245)),
+                // Dark enough that the Add ring never clamps (DIMMED_BLEND's
+                // limit): checked below.
+                PaletteEntry::from_color(Color::rgb(20, 110, 130)),
             ],
         )
         .expect("palette write");
@@ -2187,6 +2189,10 @@ fn a_modal_dim_covers_the_emitters_under_it() {
     let plain = read_drawable(&shared, &onto);
     let lit = count_changed_in_rect(&plain, px, base, 0, 0, px, 72);
     assert!(lit > 100, "the emitters drew ({lit} pixels)");
+    assert!(
+        plain.chunks(4).all(|p| p[..3].iter().all(|&c| c < 255)),
+        "nothing clamps in the undimmed picture"
+    );
 
     let mut dim = FrameDelta::new();
     dim.target = PresentTime { host_ns: eval_ns };

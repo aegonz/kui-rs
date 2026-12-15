@@ -1009,7 +1009,9 @@ impl Encoder {
 }
 
 /// A pipeline's key: its kind's slot (or [`BARRIER`] for the fill), and
-/// whether it reads the order list and is the kind's full one.
+/// whether it reads the order list and is the kind's full one. The band's
+/// emitter keys ([`EMITTER`]) use the middle field for "under the modal"
+/// (`draw_band`): an emitter never reads the order list.
 type PipelineKey = (u8, bool, bool);
 
 /// The pipeline key of the fill: no kind's, and it binds the main group.
@@ -1048,6 +1050,10 @@ pub(crate) struct Bound {
 /// The open draw is encoded before a switch and when the call ends (the
 /// damage path calls once per scissored rect). The per-run reference joins
 /// none ([`Bound::per_run`]).
+#[expect(
+    clippy::inline_always,
+    reason = "a shim over draw_items_as::<false>: the retained passes keep today's one call"
+)]
 #[inline(always)]
 fn draw_items(
     pass: &mut Pass<'_>,
@@ -1310,5 +1316,78 @@ pub(crate) fn draw_band(
         } else {
             draw_items_as::<false>(pass, item, kinds, groups, 0, &mut bound, &mut recorded);
         }
+    }
+}
+
+#[cfg(test)]
+mod band_split_tests {
+    use super::{BandItems, Item, build_band_items};
+    use crate::store::{BARRIER, PRun};
+
+    /// One quad entry of segment `seg`, its records `first..first + count`.
+    fn quad(seg: u32, first: u32, count: u32) -> PRun {
+        PRun {
+            first,
+            count,
+            run: seg,
+            seg,
+            slot: 0,
+            slim: true,
+        }
+    }
+
+    fn build(painter: &[PRun], modal: Option<u32>) -> (Vec<(u32, u32)>, BandItems) {
+        let mut out = Vec::new();
+        let found = build_band_items(painter, &[], 0, 1.0, modal, &mut out);
+        let spans = out
+            .iter()
+            .map(|&Item { first, count, .. }| (first, count))
+            .collect();
+        (spans, found)
+    }
+
+    /// Four side-by-side quad entries join into one item with no modal;
+    /// a modal at any entry splits them there and only there, an empty
+    /// or barrier entry at the split included; a modal at the first entry
+    /// dims nothing, one past the last dims everything.
+    #[test]
+    fn a_modal_splits_the_band_where_it_starts_and_nothing_joins_across() {
+        let painter = [quad(1, 0, 2), quad(2, 2, 3), quad(3, 5, 1), quad(4, 6, 4)];
+        let (spans, found) = build(&painter, None);
+        assert_eq!((spans, found.dimmed), (vec![(0, 10)], 0));
+        for (modal, want) in [
+            (1, vec![(0, 2), (2, 8)]),
+            (2, vec![(0, 5), (5, 5)]),
+            (3, vec![(0, 6), (6, 4)]),
+        ] {
+            let (spans, found) = build(&painter, Some(modal));
+            assert_eq!(spans, want, "modal at entry {modal}");
+            assert_eq!(found.dimmed, 1, "modal at entry {modal}");
+        }
+        let (spans, found) = build(&painter, Some(0));
+        assert_eq!((spans, found.dimmed), (vec![(0, 10)], 0), "modal first");
+        let (spans, found) = build(&painter, Some(4));
+        assert_eq!(
+            (spans, found.dimmed),
+            (vec![(0, 10)], 1),
+            "modal last, empty"
+        );
+        // An empty segment and a barrier where the modal starts.
+        let mut gap = painter.to_vec();
+        gap.insert(2, quad(9, 5, 0));
+        gap.insert(
+            3,
+            PRun {
+                slot: BARRIER,
+                ..quad(9, 0, 0)
+            },
+        );
+        let (spans, found) = build(&gap, Some(2));
+        assert_eq!(
+            (spans, found.dimmed),
+            (vec![(0, 5), (5, 5)], 1),
+            "empty start"
+        );
+        assert!(!found.has_emitters);
     }
 }

@@ -283,10 +283,22 @@ pub struct SurfaceGeometry {
 /// The composite draws the retained picture and the clear colour at
 /// `1 - amount` of their colour, and so does every overlay-band item
 /// before the modal's first segment; the modal and what the band draws
-/// after it are not dimmed. A renderer keeps the last value it was given.
+/// after it are not dimmed. A renderer keeps the last value it was given,
+/// across FULL deltas too.
+///
+/// The writer's duties: send it only when it changes (a rider makes a
+/// delta non-empty, so a resting sheet that sends it each frame costs a
+/// frame each frame); send it again whenever the modal root's first
+/// segment changes, and its end (0) or the next modal in the delta that
+/// removes that segment (until then the band under it is drawn undimmed
+/// while the base stays dim); send it again with a FULL delta whose table
+/// it points into.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct BaseDim {
-    /// From 0 (no dim) to 1 (black).
+    /// From 0 (no dim) to 1 (black), in linear light: the colour is
+    /// multiplied as the renderer blends (an sRGB target blends linear
+    /// values), so 0.4 takes a mid grey from 50 % to about 39 % in sRGB
+    /// terms, where a 40 % black scrim blended in gamma space gives 30 %.
     pub amount: f32,
     /// The topmost modal root's first segment in the overlay band (it may
     /// hold no runs). With none, or one the band does not hold live (this

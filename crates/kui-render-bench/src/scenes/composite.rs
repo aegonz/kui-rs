@@ -61,6 +61,16 @@ pub static SCENES: &[SceneEntry] = &[
         open: |cx| open(cx, Arm::Band),
     },
     SceneEntry {
+        name: "composite/list_2k/dim",
+        about: "composite/list_2k/pass under a modal's dim of 0.4: the composite's dim pipeline and blend constant (design 1.3 bar 2's GPU read)",
+        open: |cx| open(cx, Arm::Dim),
+    },
+    SceneEntry {
+        name: "composite/list_2k/band_dim",
+        about: "composite/list_2k/band under a dim of 0.4 whose modal starts at the third band quad: the first two drawn with the dimmed pipelines",
+        open: |cx| open(cx, Arm::BandDim),
+    },
+    SceneEntry {
         name: "composite/list_2k/copy",
         about: "the same target copied onto a COPY_DST drawable each frame, as before the composite (no pass rows)",
         open: |cx| open(cx, Arm::Copy),
@@ -121,6 +131,10 @@ impl Scene for BurstScene {
     }
 }
 
+/// The composite scenes' modal dim ([`Arm::Dim`], [`Arm::BandDim`]), and
+/// `render/composite_dim`'s.
+pub const SCENE_DIM: f32 = 0.4;
+
 /// Segment base index and movable row for the overlay-band bench fixtures
 /// (well above `ListScene::Rows2k`'s segments and rows).
 const BAND_SEG_BASE: u32 = 3000;
@@ -134,6 +148,10 @@ enum Arm {
     Pass,
     /// The composite pass with active overlay-band quads drawn on top.
     Band,
+    /// [`Arm::Pass`] under a modal's dim.
+    Dim,
+    /// [`Arm::Band`] under a modal's dim, the modal at the third quad.
+    BandDim,
     /// The copy it replaced.
     Copy,
 }
@@ -164,16 +182,25 @@ fn open(cx: &OpenCx, arm: Arm) -> Result<Box<dyn Scene>, OpenError> {
         .map_err(|error| OpenError::NoAdapter(error.to_string()))?;
     let list = ListScene::new(ListSize::Rows2k);
     let mut cfg = list.config();
-    if arm == Arm::Band {
+    let band = matches!(arm, Arm::Band | Arm::BandDim);
+    if band {
         cfg.max_rows = cfg.max_rows.max(16);
         cfg.max_segments = cfg.max_segments.max(4096);
     }
     let mut window = WindowRenderer::new(&shared, cfg);
     let target = RetainedTarget::new(&shared, quads::TARGET.0, quads::TARGET.1);
-    window.apply(&list.full());
-    if arm == Arm::Band {
+    let mut full = list.full();
+    if arm == Arm::Dim {
+        full.set_base_dim(SCENE_DIM, None);
+    }
+    window.apply(&full);
+    if band {
         assert_eq!(window.render(&target).outcome, Outcome::Full);
-        let band_init = build_band_init_delta();
+        let mut band_init = build_band_init_delta();
+        if arm == Arm::BandDim {
+            let modal = SegmentId::new(BAND_SEG_BASE + 2, 1).expect("valid seg");
+            band_init.set_base_dim(SCENE_DIM, Some(modal));
+        }
         window.apply(&band_init);
         assert_eq!(window.render(&target).outcome, Outcome::IdenticalComposite);
     } else {
@@ -183,7 +210,7 @@ fn open(cx: &OpenCx, arm: Arm) -> Result<Box<dyn Scene>, OpenError> {
         std::thread::yield_now();
     }
     let usage = match arm {
-        Arm::Pass | Arm::Band => wgpu::TextureUsages::RENDER_ATTACHMENT,
+        Arm::Pass | Arm::Band | Arm::Dim | Arm::BandDim => wgpu::TextureUsages::RENDER_ATTACHMENT,
         Arm::Copy => wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
     };
     let drawable = drawable_texture(&shared, (drawable.width, drawable.height), usage);
@@ -199,7 +226,7 @@ fn open(cx: &OpenCx, arm: Arm) -> Result<Box<dyn Scene>, OpenError> {
 impl Scene for CompositeScene {
     fn passes(&self) -> &'static [&'static str] {
         match self.arm {
-            Arm::Pass | Arm::Band => &["composite"],
+            Arm::Pass | Arm::Band | Arm::Dim | Arm::BandDim => &["composite"],
             Arm::Copy => &[],
         }
     }
@@ -226,7 +253,7 @@ impl Scene for CompositeScene {
                 })
         };
         match self.arm {
-            Arm::Pass | Arm::Band => self.window.composite_timed(
+            Arm::Pass | Arm::Band | Arm::Dim | Arm::BandDim => self.window.composite_timed(
                 &mut encoder,
                 &self.target,
                 &self.drawable,
@@ -352,18 +379,19 @@ impl CompositeOnly {
         let list = ListScene::new(ListSize::Rows2k);
         let mut window = WindowRenderer::new(shared, list.config());
         let target = RetainedTarget::new(shared, quads::TARGET.0, quads::TARGET.1);
-        window.apply(&list.full());
+        let mut full = list.full();
+        if let Some(dim) = dim {
+            full.set_base_dim(dim, None);
+        }
+        window.apply(&full);
         window.render_full(&target);
+        assert_eq!(
+            window.has_band_work(),
+            dim.is_some(),
+            "a new dim, and only a dim, owes a composite here"
+        );
         while !window.poll_completion() {
             std::thread::yield_now();
-        }
-        if let Some(dim) = dim {
-            let mut delta = FrameDelta::new();
-            delta.set_base_dim(dim, None);
-            window.apply(&delta);
-            let report = window.render(&target);
-            assert_eq!(report.outcome, Outcome::IdenticalComposite);
-            assert!(window.has_band_work(), "a new dim owes a composite");
         }
         let drawable = drawable_texture(
             shared,

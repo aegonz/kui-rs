@@ -853,7 +853,8 @@ fn the_newest_base_dim_wins_a_fold_and_a_delta_without_one_keeps_it() {
     accumulated.set_base_dim(0.25, Some(sheet));
     let mut newer = FrameDelta::new();
     newer.seq = 2;
-    accumulated.absorb_newer(&newer);
+    let report = accumulated.absorb_newer(&newer);
+    assert!(!report.overflowed);
     assert_eq!(
         accumulated.riders.base_dim,
         Some(BaseDim {
@@ -864,7 +865,8 @@ fn the_newest_base_dim_wins_a_fold_and_a_delta_without_one_keeps_it() {
     );
     newer.seq = 3;
     newer.set_base_dim(0.0, None);
-    accumulated.absorb_newer(&newer);
+    let report = accumulated.absorb_newer(&newer);
+    assert!(!report.overflowed);
     assert_eq!(
         accumulated.riders.base_dim,
         Some(BaseDim::default()),
