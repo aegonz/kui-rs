@@ -654,6 +654,12 @@ where
     /// ([`Self::with_first_present`]); taken there.
     first_present: Option<Box<dyn FnOnce() + Send>>,
     next_frame_id: u64,
+    /// The start the paced loop last planned to wait for (`metrics`,
+    /// F-961): set by [`Self::wait_start`], dropped by any step that is
+    /// neither that wait nor a frame, and taken by the next frame, whose
+    /// record carries it when the frame started at or after it.
+    #[cfg(feature = "metrics")]
+    waited_start: Option<Instant>,
     cost_join: StageCostJoin,
     presented: PresentedTimes,
     /// Times every frame while it has a display (module doc).
@@ -743,6 +749,8 @@ where
             presented_any: false,
             first_present: None,
             next_frame_id: 1,
+            #[cfg(feature = "metrics")]
+            waited_start: None,
             cost_join: StageCostJoin::new(),
             presented: PresentedTimes::new(),
             pacer: Pacer::new(),
@@ -1024,6 +1032,11 @@ where
                 self.core.ingest(now);
                 #[cfg(feature = "metrics")]
                 held.ended(wake_defer::Exit::Ingest);
+                // A covered step: a start waited for before it is gone.
+                #[cfg(feature = "metrics")]
+                {
+                    self.waited_start = None;
+                }
                 Iteration::Again
             }
         }
@@ -1113,6 +1126,10 @@ where
             // opens and the next iteration decides again.
             PaceDecision::WaitForPresent => {
                 self.pacer.abandon();
+                #[cfg(feature = "metrics")]
+                {
+                    self.waited_start = None;
+                }
                 Iteration::Again
             }
             // `paced` saw a display with a period.
@@ -1158,9 +1175,14 @@ where
     }
 
     /// Park until `at`, or until a re-produce or a presented reading owed
-    /// before it is due; with neither, park until a wake.
+    /// before it is due; with neither, park until a wake. With `metrics`,
+    /// the start waited for goes.
     #[inline]
     fn wait(&mut self, at: Option<Instant>) {
+        #[cfg(feature = "metrics")]
+        {
+            self.waited_start = None;
+        }
         let due = [at, self.retry.due(), self.presented.reading_due()]
             .into_iter()
             .flatten()
@@ -1178,6 +1200,12 @@ where
     /// those owed wakes are not starts.
     #[inline]
     fn wait_start(&mut self, at: Instant) {
+        // Kept when an owed wake is armed first: the frame still starts
+        // at `at`, planned again after that wake.
+        #[cfg(feature = "metrics")]
+        {
+            self.waited_start = Some(at);
+        }
         let owed = [self.retry.due(), self.presented.reading_due()]
             .into_iter()
             .flatten()
@@ -1933,6 +1961,20 @@ where
         presented
     }
 
+    /// With `metrics` (F-961): the frame starting at `now` takes the start
+    /// the loop waited for, so no later frame reads it, and records it when
+    /// it is `paced` and started at or after it; one started before it
+    /// (planned again sooner) records none.
+    #[cfg(feature = "metrics")]
+    fn take_waited_start(&mut self, record: &mut FrameTimings, paced: bool, now: Instant) {
+        if let Some(waited) = self.waited_start.take()
+            && paced
+            && waited <= now
+        {
+            record.start_waited_ns = stamp_ns(waited);
+        }
+    }
+
     /// [`Self::produce`]'s frame. A paced frame that presented returns its
     /// present call's stamp.
     fn produce_frame(
@@ -1951,6 +1993,8 @@ where
             (record.pace, record.glass_ns) = (PaceSample::Unread, pace.glass_ns);
         }
         record.set_stamp(FrameStage::ProduceStart, now);
+        #[cfg(feature = "metrics")]
+        self.take_waited_start(&mut record, pace.is_some(), now);
         record.set_link(info.begin, info.target, info.native_period);
         record.slot_index = info.slot.0;
         // Why the scheduler asked for it, which a readout tells an
@@ -2984,6 +3028,24 @@ mod tests {
 
         fn presented(&self) -> &[u64] {
             &self.window_loop.presenter.presented
+        }
+
+        /// Iterate until the loop presents one more frame, asserting that
+        /// it does not park first (F-961: what the frame itself does).
+        #[cfg(feature = "metrics")]
+        fn frame_with_no_park(&mut self) {
+            let before = self.presented().len();
+            for _ in 0..16 {
+                if self.presented().len() > before {
+                    return;
+                }
+                assert_eq!(
+                    self.window_loop.iterate(),
+                    Iteration::Again,
+                    "no park before the frame"
+                );
+            }
+            panic!("no frame");
         }
 
         /// Under the pacer: a pointer move, and the frame the loop makes for
@@ -5859,6 +5921,147 @@ mod tests {
         timings.ring().latest(8, &mut records);
         let ids: Vec<u64> = records.iter().map(|record| record.frame_id).collect();
         assert_eq!(ids, [1, 2, 3]);
+    }
+
+    /// With `metrics`, F-961: a paced frame's record carries the start its
+    /// loop waited for, and reads how late it started after it; the first
+    /// frame, started at once, waited for none.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_paced_frames_record_carries_the_start_it_waited_for() {
+        use crate::metrics::window_timings::WindowTimings;
+        use crate::window::WindowId;
+
+        let timings = Arc::new(WindowTimings::new(WindowId::next(), PERIOD, 16));
+        let mut rig = Rig::with(false, Some(DELL), |window_loop| {
+            window_loop.with_timings(Arc::clone(&timings))
+        });
+        rig.settle();
+        rig.pointer(10.0);
+        rig.settle();
+        let (start, frame) = {
+            let log = rig.link.lock();
+            (log.armed, log.start)
+        };
+        let start = start.expect("its start is armed");
+        assert_eq!(frame, Some(2), "armed as frame 2's start");
+        // The link fires it, and the loop wakes 7 us after it.
+        rig.link.lock().armed = None;
+        rig.clock.set(start + Duration::from_micros(7));
+        rig.wake.deadline(start);
+        rig.frame_with_no_park();
+        assert_eq!(rig.presented(), &[1, 2]);
+        assert_eq!(rig.window_loop.waited_start, None, "taken by the frame");
+        rig.settle();
+        let mut records = Vec::new();
+        timings.ring().latest(8, &mut records);
+        let record = |id| {
+            *records
+                .iter()
+                .find(|record| record.frame_id == id)
+                .expect("recorded")
+        };
+        assert_eq!(record(1).start_late_ns(), None, "the first waited for none");
+        assert_eq!(record(2).start_waited_ns, stamp_ns(start));
+        assert_eq!(record(2).start_late_ns(), Some(7_000));
+    }
+
+    /// With `metrics`, F-961: a start whose wait went (the loop parked on
+    /// something else after it) is dropped, and a frame that started before
+    /// the start last waited for carries none; either way the frame takes
+    /// the wait, so no later frame reads it.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_frame_reads_no_start_whose_wait_went_or_had_not_come() {
+        use crate::metrics::window_timings::WindowTimings;
+        use crate::window::WindowId;
+
+        let timings = Arc::new(WindowTimings::new(WindowId::next(), PERIOD, 16));
+        let mut rig = Rig::with(false, Some(DELL), |window_loop| {
+            window_loop.with_timings(Arc::clone(&timings))
+        });
+        rig.settle();
+        rig.pointer(10.0);
+        rig.settle();
+        let start = rig.link.lock().armed.expect("its start is armed");
+        assert_eq!(rig.window_loop.waited_start, Some(start));
+        rig.window_loop.wait(None);
+        assert_eq!(rig.window_loop.waited_start, None, "the wait went");
+        // An owed wake armed first keeps the start: the frame still starts
+        // there, planned again after that wake.
+        let owed = start - Duration::from_micros(500);
+        rig.window_loop.retry.due = Some(owed);
+        rig.window_loop.wait_start(start);
+        assert_eq!(rig.link.lock().armed, Some(owed));
+        assert_eq!(rig.window_loop.waited_start, Some(start));
+        rig.window_loop.retry.due = None;
+        rig.window_loop.wait_start(start);
+        // A start planned later than the frame comes.
+        rig.window_loop.waited_start = Some(start + Duration::from_millis(5));
+        rig.fire_armed();
+        rig.frame_with_no_park();
+        assert_eq!(rig.presented(), &[1, 2]);
+        let mut records = Vec::new();
+        timings.ring().latest(8, &mut records);
+        let second = records
+            .iter()
+            .find(|record| record.frame_id == 2)
+            .expect("recorded");
+        assert_eq!(second.start_waited_ns, 0, "it started before that start");
+        assert_eq!(rig.window_loop.waited_start, None, "taken by the frame");
+        rig.settle();
+    }
+
+    /// With `metrics`, F-961: a frame on the scheduler's slots carries no
+    /// waited start, and takes one left from a paced wait.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn an_unpaced_frame_carries_no_waited_start() {
+        use crate::metrics::window_timings::WindowTimings;
+        use crate::window::WindowId;
+
+        let timings = Arc::new(WindowTimings::new(WindowId::next(), PERIOD, 16));
+        let mut rig = Rig::with(false, None, |window_loop| {
+            window_loop.with_timings(Arc::clone(&timings))
+        });
+        rig.window_loop.waited_start = Some(rig.clock.now());
+        rig.frame_with_no_park();
+        assert_eq!(rig.presented(), &[1]);
+        assert_eq!(rig.window_loop.waited_start, None, "taken by the frame");
+        rig.settle();
+        let mut records = Vec::new();
+        timings.ring().latest(8, &mut records);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].start_waited_ns, 0);
+    }
+
+    /// With `metrics`, F-961: a covered window's ingest drops a start
+    /// waited for before it, so no frame after the cover reads it.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_covered_ingest_drops_the_waited_start() {
+        let mut rig = Rig::new(false);
+        rig.settle();
+        rig.events
+            .send(WindowEvent::Occluded { occluded: true })
+            .expect("queued");
+        rig.settle();
+        let ingests = rig.window_loop.core().ingests();
+        rig.clock.advance(Duration::from_millis(300));
+        rig.wake.signal(WakeReason::WAITING);
+        let waited = rig.clock.now();
+        for _ in 0..16 {
+            // Set before each step, so a park cannot be what drops it.
+            rig.window_loop.waited_start = Some(waited);
+            let step = rig.window_loop.iterate();
+            if rig.window_loop.core().ingests() > ingests {
+                assert_eq!(step, Iteration::Again);
+                assert_eq!(rig.window_loop.waited_start, None, "dropped by the ingest");
+                return;
+            }
+            assert_ne!(step, Iteration::End);
+        }
+        panic!("no covered ingest");
     }
 
     /// With `metrics`, a paced frame's record carries the pacer's reading

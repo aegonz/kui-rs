@@ -472,6 +472,13 @@ pub struct FrameTimings {
     /// dispatched (0 if not stamped): `ProduceStart` is the iteration's
     /// loop-top read, before the batch.
     pub step_start_ns: u64,
+    /// The start a paced frame's loop waited for, as a stamp (`metrics`;
+    /// `0` = none): the pacer's start the loop last planned to wait for
+    /// before the frame, set only when the frame started at or after it
+    /// (F-961).
+    /// [`Self::start_late_ns`] reads how late the frame started.
+    #[cfg(feature = "metrics")]
+    pub start_waited_ns: u64,
     /// Presented time (0 if unknown); see `presented_source`.
     pub presented_ns: u64,
     /// Provenance of `presented_ns`.
@@ -597,6 +604,22 @@ impl FrameTimings {
             self.latch_ui_ns?
                 .saturating_add(self.render_cost_ns?)
                 .saturating_add(self.latch_gpu_ns?),
+        )
+    }
+
+    /// How late the frame started after the start its loop waited for, in
+    /// ns (`metrics`, F-961): its `ProduceStart` stamp less
+    /// [`Self::start_waited_ns`]. `None` for a frame that recorded no
+    /// start (the first, an unpaced one, one whose wait went, or one that
+    /// started before it) or has no `ProduceStart` stamp.
+    #[cfg(feature = "metrics")]
+    pub fn start_late_ns(&self) -> Option<u64> {
+        if self.start_waited_ns == 0 {
+            return None;
+        }
+        Some(
+            self.stamp(FrameStage::ProduceStart)?
+                .saturating_sub(self.start_waited_ns),
         )
     }
 
@@ -869,6 +892,22 @@ mod tests {
         assert_eq!(record.native_period_ns, 8_333_000);
     }
 
+    /// F-961: a frame that waited for its start reads how late it started;
+    /// one that waited for none reads nothing, as does a record with no
+    /// `ProduceStart` stamp.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn start_lateness_reads_from_the_start_the_loop_waited_for() {
+        let mut record = FrameTimings::new(2);
+        record.set_stamp(FrameStage::ProduceStart, at(Duration::from_micros(16_340)));
+        assert_eq!(record.start_late_ns(), None, "it waited for no start");
+        record.start_waited_ns = 16_333_000;
+        assert_eq!(record.start_late_ns(), Some(7_000));
+        let mut unstamped = FrameTimings::new(3);
+        unstamped.start_waited_ns = 16_333_000;
+        assert_eq!(unstamped.start_late_ns(), None, "no ProduceStart stamp");
+    }
+
     /// The stages are the six the window loop stamps, in its order.
     #[test]
     fn the_stages_are_the_window_loops_in_its_order() {
@@ -956,10 +995,14 @@ mod tests {
     /// size is pinned, so a field that grows it is seen. F-451's 3-byte
     /// `pace` took it from 288 to 296 bytes (padding to its 8-byte
     /// alignment), F-449's `glass_ns` to 304; F-841's `gpu_late_start_ns`
-    /// (an `Option<NonZeroU32>`, 4 bytes) fits in its padding.
+    /// (an `Option<NonZeroU32>`, 4 bytes) fits in its padding. F-961's
+    /// `start_waited_ns` takes it to 312 with `metrics` only.
     #[test]
-    fn a_frame_record_is_304_bytes() {
+    fn a_frame_record_keeps_its_pinned_size() {
+        #[cfg(not(feature = "metrics"))]
         assert_eq!(size_of::<FrameTimings>(), 304);
+        #[cfg(feature = "metrics")]
+        assert_eq!(size_of::<FrameTimings>(), 312);
     }
 
     /// F-451: a record carries the pacer's reading, each count clamped to
