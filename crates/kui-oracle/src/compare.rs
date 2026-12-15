@@ -29,10 +29,18 @@ pub struct OracleTolerance {
     pub edge: u8,
     /// How many edge pixels may exceed `edge`.
     pub edge_outliers: u32,
-    /// The largest mean difference of the edge pixels, in linear levels
-    /// ([`OracleReport::mean_edge`]). The worst pixel alone passes an
-    /// error that spreads over many edge pixels without growing; this
+    /// The largest mean difference of a frame's edge pixels, in linear
+    /// levels ([`OracleReport::mean_edge`]). The worst pixel alone passes
+    /// an error that spreads over many edge pixels without growing; this
     /// fails it. `f32::INFINITY`: no bound, as in every constant here.
+    ///
+    /// The mean is over every pixel of the Edge class: a pixel whose 3 × 3
+    /// neighbourhood in the oracle's frame is not uniform, so the empty
+    /// ring around a thin line counts too (about as many pixels as its
+    /// ink), and a difference of one stored byte counts 0. It reads lower
+    /// than a mean over inked pixels alone, by a ratio that moves with the
+    /// shape: read a bound from this gate itself, with its broken copy
+    /// shown to fail, never from a mean worked out another way.
     pub edge_mean: f32,
 }
 
@@ -147,6 +155,12 @@ pub struct OracleReport {
     pub edge_sum: u64,
     /// A frame's edge pixels differed by more than `edge_mean` on average.
     pub mean_failed: bool,
+    /// The sum and count of the edge pixels of the frame with the largest
+    /// mean ([`Self::worst_mean_edge`]): a suite's mean can sit under the
+    /// bound while one of its frames is over it.
+    pub worst_frame_edge_sum: u64,
+    /// See `worst_frame_edge_sum`.
+    pub worst_frame_edge_pixels: u32,
     /// The first pixel over its tolerance.
     pub first_failure: Option<OracleFailure>,
     /// No interior failure, at most `edge_outliers` edge failures, and
@@ -167,6 +181,10 @@ impl OracleReport {
         }
         self.edge_sum += other.edge_sum;
         self.mean_failed |= other.mean_failed;
+        if other.worst_mean_edge() > self.worst_mean_edge() {
+            self.worst_frame_edge_sum = other.worst_frame_edge_sum;
+            self.worst_frame_edge_pixels = other.worst_frame_edge_pixels;
+        }
         if self.first_failure.is_none() {
             self.first_failure = other.first_failure;
         }
@@ -175,13 +193,16 @@ impl OracleReport {
 
     /// The edge pixels' mean difference, in linear levels: 0 with no edge
     /// pixel. Merged reports give the whole suite's mean, while each
-    /// frame's own decided its `mean_failed`.
+    /// frame's own decided its `mean_failed`. Its divisor is the whole Edge
+    /// class (see [`OracleTolerance::edge_mean`]).
     pub fn mean_edge(&self) -> f64 {
-        if self.edge_pixels == 0 {
-            0.0
-        } else {
-            self.edge_sum as f64 / f64::from(self.edge_pixels)
-        }
+        mean(self.edge_sum, self.edge_pixels)
+    }
+
+    /// The largest mean of one frame's edge pixels, in linear levels: the
+    /// number `edge_mean` bounds, and the one to calibrate it on.
+    pub fn worst_mean_edge(&self) -> f64 {
+        mean(self.worst_frame_edge_sum, self.worst_frame_edge_pixels)
     }
 
     /// The edge distribution, as `levels:count` pairs of its non-empty
@@ -215,7 +236,11 @@ impl fmt::Display for OracleReport {
             self.histogram(),
         )?;
         if self.mean_failed {
-            write!(f, "; the edge pixels' mean is over its bound")?;
+            write!(
+                f,
+                "; a frame's edge mean, {:.2} levels, is over its bound",
+                self.worst_mean_edge()
+            )?;
         }
         if let Some(failure) = self.first_failure {
             write!(
@@ -230,6 +255,15 @@ impl fmt::Display for OracleReport {
             )?;
         }
         Ok(())
+    }
+}
+
+/// `sum / pixels`, 0 with no pixel.
+fn mean(sum: u64, pixels: u32) -> f64 {
+    if pixels == 0 {
+        0.0
+    } else {
+        sum as f64 / f64::from(pixels)
     }
 }
 
@@ -286,6 +320,8 @@ pub(crate) fn compare(
         actual.dimensions(),
         "the oracle's frame and the renderer's differ in size"
     );
+    // NaN would read as no bound, and a negative one fails every frame.
+    debug_assert!(tolerance.edge_mean >= 0.0, "edge_mean is a bound in levels");
     let width = expected.width();
     let mut report = OracleReport::default();
     let pixels = expected.pixels().zip(actual.pixels());
@@ -321,6 +357,8 @@ pub(crate) fn compare(
             actual: got.0,
         });
     }
+    report.worst_frame_edge_sum = report.edge_sum;
+    report.worst_frame_edge_pixels = report.edge_pixels;
     report.mean_failed = report.mean_edge() > f64::from(tolerance.edge_mean);
     report.passed = report.interior_failures == 0
         && report.edge_failures <= tolerance.edge_outliers
@@ -489,6 +527,18 @@ mod tests {
         // failed it still fails the suite.
         assert!((all.mean_edge() - 5.0).abs() < 1e-9);
         assert!(all.mean_failed && !all.passed);
+        // The failing frame's own mean, 10 levels over its 16 edge pixels,
+        // is kept and named.
+        assert_eq!(
+            (all.worst_frame_edge_sum, all.worst_frame_edge_pixels),
+            (160, 16)
+        );
+        assert!((all.worst_mean_edge() - 10.0).abs() < 1e-9);
+        assert!(
+            all.to_string()
+                .contains("a frame's edge mean, 10.00 levels"),
+            "{all}"
+        );
         assert_eq!(OracleReport::default().mean_edge(), 0.0);
     }
 }
