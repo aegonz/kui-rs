@@ -299,9 +299,9 @@ mod macos {
         HostScreen {
             id: id.unwrap_or(0),
             uuid: id.and_then(uuid_of),
-            vendor: id.map_or(0, CGDisplayVendorNumber),
-            model: id.map_or(0, CGDisplayModelNumber),
-            serial: id.map_or(0, CGDisplaySerialNumber),
+            vendor: id.map_or(0, |id| CGDisplayVendorNumber(id)),
+            model: id.map_or(0, |id| CGDisplayModelNumber(id)),
+            serial: id.map_or(0, |id| CGDisplaySerialNumber(id)),
             name: utf8_of(&screen.localizedName(), str::to_owned).unwrap_or_default(),
             scale: screen.backingScaleFactor(),
             frame: flipped(screen.frame(), main_height),
@@ -353,6 +353,7 @@ mod macos {
     }
 
     /// `window` now: its frame, its zoom and its screen, in one lookup.
+    ///
     /// `-isZoomed` is asked straight: winit's reading swaps the style mask
     /// of a window that is not titled and resizable, posting resizes of its
     /// own. `None` off the main thread, or for a window that is not an

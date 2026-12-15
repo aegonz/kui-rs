@@ -45,7 +45,8 @@ const fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
 const NO_MIN: Size = Size { w: 0.0, h: 0.0 };
 
 /// A display: its UUID (none when empty), vendor, model, serial and name,
-/// and its visible frame.
+/// and its visible frame, which has a menu bar 25 points tall above it and
+/// no Dock.
 fn screen(uuid: &str, ids: (u32, u32, u32), name: &str, visible: Rect) -> ScreenFacts {
     ScreenFacts {
         uuid: (!uuid.is_empty()).then(|| uuid.to_owned()),
@@ -54,6 +55,7 @@ fn screen(uuid: &str, ids: (u32, u32, u32), name: &str, visible: Rect) -> Screen
         serial: ids.2,
         name: name.to_owned(),
         scale: 2.0,
+        bounds: rect(visible.x, visible.y - 25.0, visible.w, visible.h + 25.0),
         visible,
         main: false,
     }
@@ -62,6 +64,7 @@ fn screen(uuid: &str, ids: (u32, u32, u32), name: &str, visible: Rect) -> Screen
 fn laptop() -> ScreenFacts {
     ScreenFacts {
         main: true,
+        bounds: rect(0.0, 0.0, 1512.0, 982.0),
         ..screen(
             "LAPTOP",
             (1552, 41_234, 0),
@@ -200,12 +203,12 @@ fn resolve_fallback_clamps() {
     );
 }
 
-/// A frame is kept relative to its display's visible frame: a moved Dock or
-/// a new arrangement of the displays keeps the window's place on its
-/// display; on a display matched and unchanged, a window parked partly off
-/// an edge stays there, its title bar reachable.
+/// A frame is kept relative to its display: a new arrangement of the
+/// displays keeps the window's place on its display. On a display matched
+/// and of the same size, a window parked partly off an edge stays there,
+/// its title bar reachable; at another resolution it comes back inside.
 #[test]
-fn relative_to_visible_frame() {
+fn relative_to_the_display() {
     let screens = [laptop(), dell()];
     let placements = placed(&screens, 1, rect(1612.0, 125.0, 1180.0, 788.0));
     let saved = placements
@@ -213,54 +216,41 @@ fn relative_to_visible_frame() {
         .expect("saved");
     assert_eq!(
         saved.frame,
-        rect(100.0, 100.0, 1180.0, 788.0),
+        rect(100.0, 125.0, 1180.0, 788.0),
         "stored relative"
     );
 
-    // The DELL now sits left of the laptop, and the laptop's Dock moved.
+    // The DELL now sits left of the laptop.
     let moved = [
         ScreenFacts {
+            bounds: rect(-2560.0, 0.0, 2560.0, 1440.0),
             visible: rect(-2560.0, 25.0, 2560.0, 1415.0),
             ..dell()
         },
-        ScreenFacts {
-            visible: rect(64.0, 38.0, 1448.0, 944.0),
-            ..laptop()
-        },
+        laptop(),
     ];
     let resolved = resolve(&placements, &moved, NO_MIN).expect("a placement");
     assert_eq!((resolved.screen, resolved.matched), (0, Matched::Uuid));
     assert_eq!(resolved.frame, rect(-2460.0, 125.0, 1180.0, 788.0));
 
-    // Its Dock moved to the left: the visible frame changed, so the frame
-    // is clamped, and keeps its place relative to it.
-    let docked = [
+    // Parked partly off the right edge and the bottom: kept, but with its
+    // title bar on the display.
+    let parked = placed(&screens, 1, rect(3712.0, 925.0, 1180.0, 788.0));
+    let resolved = resolve(&parked, &screens, NO_MIN).expect("a placement");
+    assert_eq!(resolved.frame, rect(3712.0, 925.0, 1180.0, 788.0));
+    // At another resolution it comes back fully inside.
+    let coarser = [
         laptop(),
         ScreenFacts {
-            visible: rect(1592.0, 25.0, 2480.0, 1415.0),
+            bounds: rect(1512.0, 0.0, 1920.0, 1080.0),
+            visible: rect(1512.0, 25.0, 1920.0, 1055.0),
             ..dell()
         },
     ];
-    let resolved = resolve(&placements, &docked, NO_MIN).expect("a placement");
-    assert_eq!(resolved.frame, rect(1692.0, 125.0, 1180.0, 788.0));
-
-    // Parked partly off the right edge and above the bottom: kept, but
-    // with its title bar on the display.
-    let parked = placed(
-        &screens,
-        1,
-        rect(1512.0 + 2200.0, 25.0 + 900.0, 1180.0, 788.0),
-    );
-    let resolved = resolve(&parked, &screens, NO_MIN).expect("a placement");
+    let resolved = resolve(&parked, &coarser, NO_MIN).expect("a placement");
     assert_eq!(
         resolved.frame,
-        rect(1512.0 + 2200.0, 25.0 + 900.0, 1180.0, 788.0)
-    );
-    // With the Dock moved, it comes back fully inside.
-    let resolved = resolve(&parked, &docked, NO_MIN).expect("a placement");
-    assert_eq!(
-        resolved.frame,
-        rect(1592.0 + 1300.0, 25.0 + 627.0, 1180.0, 788.0)
+        rect(1512.0 + 740.0, 25.0 + 267.0, 1180.0, 788.0)
     );
     let off = placed(
         &screens,
@@ -289,6 +279,84 @@ fn relative_to_visible_frame() {
     };
     let resolved = resolve(&small, &screens, min).expect("a placement");
     assert_eq!(resolved.frame, rect(1612.0, 125.0, 1000.0, 700.0));
+}
+
+/// The laptop and the DELL, with `left` points of Dock at the DELL's left
+/// side, `bottom` at its bottom, and a menu bar `bar` points tall.
+fn docked_at(left: f64, bottom: f64, bar: f64) -> [ScreenFacts; 2] {
+    [
+        laptop(),
+        ScreenFacts {
+            visible: rect(1512.0 + left, bar, 2560.0 - left, 1440.0 - bar - bottom),
+            ..dell()
+        },
+    ]
+}
+
+/// Where a window saved at `frame` on the second of `saved` opens on `now`.
+fn reopened(saved: &[ScreenFacts], frame: Rect, now: &[ScreenFacts]) -> Rect {
+    let placements = placed(saved, 1, frame);
+    let resolved = resolve(&placements, now, NO_MIN).expect("a placement");
+    assert_eq!((resolved.screen, resolved.matched), (1, Matched::Uuid));
+    resolved.frame
+}
+
+/// The Dock takes a point more or less from launch to launch, as an app's
+/// icon joins it: a window as tall as it may be above it, and one against
+/// its side, open where they were. Under a taller menu bar the title bar
+/// is just below it, the rest as it was.
+#[test]
+fn a_dock_that_grew_a_point_leaves_the_window() {
+    let tall = rect(1512.0, 25.0, 1280.0, 1335.0);
+    assert_eq!(
+        reopened(
+            &docked_at(0.0, 80.0, 25.0),
+            tall,
+            &docked_at(0.0, 81.0, 25.0)
+        ),
+        tall,
+        "a point of the Dock's at the bottom moved the window"
+    );
+    let beside = rect(1583.0, 25.0, 1200.0, 800.0);
+    assert_eq!(
+        reopened(
+            &docked_at(71.0, 0.0, 25.0),
+            beside,
+            &docked_at(70.0, 0.0, 25.0)
+        ),
+        beside,
+        "a point of the Dock's at the side moved the window"
+    );
+    assert_eq!(
+        reopened(
+            &docked_at(0.0, 80.0, 25.0),
+            tall,
+            &docked_at(0.0, 80.0, 38.0)
+        ),
+        rect(tall.x, 38.0, tall.w, tall.h),
+        "the title bar is not just below the menu bar"
+    );
+}
+
+/// The Dock went from the bottom to the left side: a window that fills the
+/// width, and one parked partly off the right edge and the bottom, open
+/// where they were, their title bars on the part the Dock leaves.
+#[test]
+fn a_dock_at_another_side_leaves_the_window() {
+    for frame in [
+        rect(1512.0, 25.0, 2560.0, 1335.0),
+        rect(3712.0, 925.0, 1180.0, 788.0),
+    ] {
+        assert_eq!(
+            reopened(
+                &docked_at(0.0, 80.0, 25.0),
+                frame,
+                &docked_at(80.0, 0.0, 25.0)
+            ),
+            frame,
+            "the Dock at another side moved the window"
+        );
+    }
 }
 
 /// Undocked (the laptop alone) the window opens on the laptop; moved there,
@@ -371,7 +439,7 @@ fn a_frame_too_large_is_clamped() {
     let key = DisplaySetKey::of(&screens);
     placements.sets.get_mut(&key).expect("saved").frame = rect(1e30, 5.0, 1e30, 600.0);
     let resolved = resolve(&placements, &screens, NO_MIN).expect("a placement");
-    assert_eq!(resolved.frame, rect(1512.0, 30.0, 2560.0, 600.0));
+    assert_eq!(resolved.frame, rect(1512.0, 25.0, 2560.0, 600.0));
 }
 
 /// A `last` that names a set the load skipped falls back to the newest
@@ -392,10 +460,7 @@ fn placements_from_an_edited_file() {
     let elsewhere = [dell()];
     let resolved = resolve(&placements, &elsewhere, NO_MIN).expect("the newest");
     assert_eq!(resolved.matched, Matched::Main);
-    assert_eq!(
-        resolved.frame,
-        rect(1512.0 + 40.0, 25.0 + 32.0, 900.0, 600.0)
-    );
+    assert_eq!(resolved.frame, rect(1512.0 + 40.0, 70.0, 900.0, 600.0));
 
     let docked_key = DisplaySetKey::of(&docked);
     placements.sets.get_mut(&docked_key).expect("saved").used = u64::MAX;

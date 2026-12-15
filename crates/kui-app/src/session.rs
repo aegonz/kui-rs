@@ -281,6 +281,7 @@ mod run {
             serial: screen.serial,
             name: screen.name.clone(),
             scale: screen.scale,
+            bounds: rect(screen.frame),
             visible: rect(screen.visible),
             main: screen.main,
         }
@@ -295,35 +296,16 @@ mod run {
         }
     }
 
-    /// `frame` relative to the top-left of `visible`, as kui-session keeps
-    /// it ([`SavedPlacement::capture`]).
-    const fn relative(frame: Frame, visible: Frame) -> Rect {
-        Rect {
-            x: frame.x - visible.x,
-            y: frame.y - visible.y,
-            w: frame.w,
-            h: frame.h,
-        }
-    }
-
     /// A placement as last captured: a capture equal to it writes nothing.
-    /// The frames are global, on a screen whose visible frame is `visible`
-    /// in the reading of the screens numbered `generation`.
+    /// The frames are global, on the screen whose whole frame is `screen` in
+    /// the reading of the screens numbered `generation`.
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Captured {
         generation: u64,
-        visible: Frame,
+        screen: Frame,
         frame: Frame,
         restore: Frame,
         state: WindowState,
-    }
-
-    /// The screen the restore frame was settled on, as it was then: its
-    /// whole frame and its visible one.
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    struct Home {
-        screen: Frame,
-        visible: Frame,
     }
 
     /// A full-screen entry the launch asked for (a saved full screen).
@@ -344,16 +326,17 @@ mod run {
         events: Vec<PlacementEvent>,
         /// The whole frame of the screen the window was last on.
         screen: Option<Frame>,
-        home: Option<Home>,
+        /// The whole frame of the screen the restore frame was settled on.
+        home: Option<Frame>,
         /// The placement may have changed since the last turn's end.
         dirty: bool,
         /// Captures write from the first frame on (after a saved full
         /// screen, once it is entered).
         capturing: bool,
         last: Option<Captured>,
-        /// The reading of the screens and the visible frame the slot's
-        /// newest placement was written for: the next for both is written
-        /// in place.
+        /// The reading of the screens and the screen the slot's newest
+        /// placement was written for: the next for both is written in
+        /// place.
         written: Option<(u64, Frame)>,
         /// A zoom was asked at open.
         zoom_asked: bool,
@@ -614,19 +597,11 @@ mod run {
             }
             let zoom_asked = opening.is_some_and(|opening| opening.zoom);
             let full_screen_asked = opening.is_some_and(|opening| opening.full_screen);
-            let home = screen.and_then(|on| {
-                let index = self.index_of(on)?;
-                let visible = self.screens[index].visible;
-                Some(Home {
-                    screen: on,
-                    visible,
-                })
-            });
             let mut part = WindowPlacement {
                 tracker: RestoreTracker::seeded(frame),
                 events: Vec::new(),
                 screen,
-                home,
+                home: screen,
                 dirty: false,
                 capturing: false,
                 last: None,
@@ -819,12 +794,10 @@ mod run {
         /// the screens read again when the window's or the set changed, and
         /// the placement written to the slot when it differs from the last.
         ///
-        /// Both frames are saved against the visible frame of the window's
-        /// screen. In full screen that is the one the screen had when the
-        /// window was last normal, not the full-screen Space's (a screen
-        /// of the same size is taken for the same one, moved). A restore
-        /// frame from another screen, as after a display was unplugged in
-        /// full screen, goes to the same place on this one.
+        /// Both frames are saved against the window's screen. A restore
+        /// frame from another one, or from this one at another place (a
+        /// display unplugged or moved in full screen), goes to the same
+        /// place on it.
         fn capture(&mut self, host: &dyn PlacementHost, part: &mut WindowPlacement) {
             let Some(window) = host.window() else {
                 return;
@@ -846,19 +819,8 @@ mod run {
                 return;
             };
             let held = part.tracker.frozen();
-            let visible = match part.r#home {
-                Some(home) if held && (home.screen.w, home.screen.h) == (on.w, on.h) => Frame {
-                    x: home.visible.x - home.screen.x + on.x,
-                    y: home.visible.y - home.screen.y + on.y,
-                    ..home.visible
-                },
-                _ => self.screens[index].visible,
-            };
             if !held && !zoomed {
-                part.r#home = Some(Home {
-                    screen: on,
-                    visible,
-                });
+                part.r#home = Some(on);
             }
             if !part.capturing || !self.writes {
                 return;
@@ -878,16 +840,16 @@ mod run {
             let restore = match part.r#home {
                 // It opens normal, at its frame.
                 _ if !self.resizable => frame,
-                Some(home) if home.screen != on => Frame {
-                    x: restore.x - home.visible.x + visible.x,
-                    y: restore.y - home.visible.y + visible.y,
+                Some(home) if home != on => Frame {
+                    x: restore.x - home.x + on.x,
+                    y: restore.y - home.y + on.y,
                     ..restore
                 },
                 _ => restore,
             };
             let captured = Captured {
                 generation: self.generation,
-                visible,
+                screen: on,
                 frame,
                 restore,
                 state,
@@ -896,20 +858,17 @@ mod run {
                 return;
             }
             part.last = Some(captured);
-            let written = Some((self.generation, visible));
+            let written = Some((self.generation, on));
+            let on = &self.facts[index];
+            let (frame, restore) = (rect(frame), rect(restore));
             {
                 let mut slot = lock(&self.slot);
                 match slot.placements.last_mut() {
                     Some((_, placement)) if part.written == written => {
-                        placement.frame = relative(frame, visible);
-                        placement.restore = relative(restore, visible);
-                        placement.state = state;
+                        placement.moved_to(on, frame, restore, state);
                     }
                     _ => {
-                        let mut on = self.facts[index].clone();
-                        on.visible = rect(visible);
-                        let placement =
-                            SavedPlacement::capture(&on, rect(frame), rect(restore), state);
+                        let placement = SavedPlacement::capture(on, frame, restore, state);
                         slot.placements.retain(|(key, _)| *key != self.key);
                         slot.placements.push((self.key.clone(), placement));
                         part.written = written;

@@ -64,8 +64,11 @@ pub struct ScreenFacts {
     pub name: String,
     /// Pixels per point.
     pub scale: f64,
-    /// The visible frame (below the menu bar, beside the Dock), in global
-    /// points, y down from the main display's top-left.
+    /// The whole display, in global points, y down from the main display's
+    /// top-left.
+    pub bounds: Rect,
+    /// The visible frame (below the menu bar, beside the Dock), in the same
+    /// points.
     pub visible: Rect,
     /// Whether this is the main display, the one with the menu bar.
     pub main: bool,
@@ -112,8 +115,8 @@ impl From<String> for DisplaySetKey {
     }
 }
 
-/// The display a placement was saved on: what identifies it, and the size
-/// of its visible frame then.
+/// The display a placement was saved on: what identifies it, and its size
+/// then (the whole display's, whatever the Dock and the menu bar take).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedDisplay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,7 +130,7 @@ pub struct SavedDisplay {
     #[serde(default)]
     pub name: String,
     pub scale: f64,
-    pub visible: Size,
+    pub size: Size,
     /// Fields this build does not know, kept.
     #[serde(flatten)]
     extra: Map<String, Value>,
@@ -148,7 +151,7 @@ impl From<&ScreenFacts> for SavedDisplay {
             serial: screen.serial,
             name: screen.name.clone(),
             scale,
-            visible: screen.visible.size(),
+            size: screen.bounds.size(),
             extra: Map::new(),
         }
     }
@@ -169,6 +172,12 @@ impl SavedDisplay {
 }
 
 /// How a window was shown.
+///
+/// A window that macOS tiles (to a half or a quarter of its display) is
+/// [`Normal`](Self::Normal): macOS tells an app neither that a window is
+/// tiled nor the frame it had before, and has no call that tiles one. It
+/// opens again over the same part of the display, as a window like any
+/// other: dragged away, it keeps that size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -196,8 +205,8 @@ fn state_or_normal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WindowS
 pub struct SavedPlacement {
     pub display: SavedDisplay,
     /// The outer frame (title bar included), relative to the top-left of
-    /// the display's visible frame: a moved Dock, a taller menu bar or a
-    /// new arrangement of the displays keeps its place on its display.
+    /// the display: a new arrangement of the displays keeps its place on
+    /// its display, and a Dock that moved or grew does not move it.
     pub frame: Rect,
     /// The normal frame behind a zoom or full screen (the frame itself in
     /// the normal state), relative in the same way.
@@ -215,27 +224,43 @@ pub struct SavedPlacement {
 
 impl SavedPlacement {
     /// A window on `screen` with the global frames `frame` and `restore`.
-    /// [`Placements::record`] skips it if a frame or the visible frame is
+    /// [`Placements::record`] skips it if a frame or the display's size is
     /// not finite.
     pub fn capture(screen: &ScreenFacts, frame: Rect, restore: Rect, state: WindowState) -> Self {
-        let (dx, dy) = (-screen.visible.x, -screen.visible.y);
-        Self {
+        let mut placement = Self {
             display: SavedDisplay::from(screen),
-            frame: frame.moved(dx, dy),
-            restore: restore.moved(dx, dy),
+            frame,
+            restore,
             state,
             used: 0,
             extra: Map::new(),
-        }
+        };
+        placement.moved_to(screen, frame, restore, state);
+        placement
+    }
+
+    /// The window at other global frames on the same `screen`: written in
+    /// place, with no allocation.
+    pub const fn moved_to(
+        &mut self,
+        screen: &ScreenFacts,
+        frame: Rect,
+        restore: Rect,
+        state: WindowState,
+    ) {
+        let origin = screen.bounds;
+        self.frame = frame.moved(-origin.x, -origin.y);
+        self.restore = restore.moved(-origin.x, -origin.y);
+        self.state = state;
     }
 
     /// Whether every number in it can be written and read back as one.
     fn is_finite(&self) -> bool {
-        let visible = self.display.visible;
+        let size = self.display.size;
         self.frame.is_finite()
             && self.restore.is_finite()
-            && visible.w.is_finite()
-            && visible.h.is_finite()
+            && size.w.is_finite()
+            && size.h.is_finite()
             && self.display.scale.is_finite()
     }
 
@@ -389,15 +414,17 @@ const REACH: f64 = 40.0;
 /// display of the same vendor, model and non-zero serial; else the one of
 /// the same vendor and model, or of the same name; else the main display.
 /// Never an index, and never the system's display number. On a display
-/// matched by one of the first three rules whose visible frame kept its
-/// size, a frame that fits that visible frame is restored as saved, only
-/// grown to `min_size` and moved to keep its title bar reachable: on the
-/// display, below the visible frame's top and at least 40 points of it
-/// across (a window parked partly off a side or the bottom stays there).
-/// Otherwise, and for a frame larger than the visible frame (one that
-/// spanned two displays, or an edited file's), it is clamped inside the
-/// visible frame and shrunk to fit, never below `min_size`. A changed
-/// scale keeps the frame in points.
+/// matched by one of the first three rules that kept its size, a frame no
+/// larger than the display is restored as saved, only grown to `min_size`
+/// and moved to keep its title bar reachable: on the display, below the
+/// visible frame's top and at least 40 points of it across (a window
+/// parked partly off a side or the bottom stays there). A Dock that moved
+/// or grew since may cover some of it, as it does a window that stayed
+/// open.
+/// Otherwise, and for a frame larger than the display (one that spanned
+/// two, or an edited file's), it is clamped inside the visible frame and
+/// shrunk to fit, never below `min_size`. A changed scale keeps the frame
+/// in points.
 pub fn resolve(
     placements: &Placements,
     screens: &[ScreenFacts],
@@ -408,16 +435,21 @@ pub fn resolve(
     }
     let saved = placements.for_set(&DisplaySetKey::of(screens))?;
     let (screen, matched) = match_display(&saved.display, screens);
-    let visible = screens[screen].visible;
+    let ScreenFacts {
+        bounds, visible, ..
+    } = screens[screen];
+    let origin = bounds;
+    // The visible frame where the saved frames are: from the same origin.
+    let area = visible.moved(-origin.x, -origin.y);
     let exact = matches!(matched, Matched::Uuid | Matched::Serial | Matched::Model)
-        && saved.display.visible == visible.size();
+        && saved.display.size == bounds.size();
     let place = |frame: Rect| {
-        let frame = if exact && fits(frame, visible.size()) {
-            constrain(frame, visible.size(), min_size)
+        let frame = if exact && fits(frame, bounds.size()) {
+            constrain(frame, area, min_size)
         } else {
-            clamp(frame, visible.size(), min_size)
+            clamp(frame, area, min_size)
         };
-        frame.moved(visible.x, visible.y)
+        frame.moved(origin.x, origin.y)
     };
     Some(Resolved {
         screen,
@@ -469,16 +501,18 @@ fn fits(frame: Rect, area: Size) -> bool {
 
 /// `frame`, grown to `min`, then moved only as far as keeps its title bar
 /// reachable on `area`.
-fn constrain(frame: Rect, area: Size, min: Size) -> Rect {
+fn constrain(frame: Rect, area: Rect, min: Size) -> Rect {
     let (w, h) = (frame.w.max(min.w), frame.h.max(min.h));
-    let left = REACH - w;
-    let x = frame.x.clamp(left, (area.w - REACH).max(left));
-    let y = frame.y.clamp(0.0, (area.h - TITLE_BAR).max(0.0));
+    let left = area.x + REACH - w;
+    let x = frame.x.clamp(left, (area.x + area.w - REACH).max(left));
+    let y = frame
+        .y
+        .clamp(area.y, area.y + (area.h - TITLE_BAR).max(0.0));
     Rect { x, y, w, h }
 }
 
 /// `frame` inside `area`: shrunk to fit, never below `min`, then moved in.
-fn clamp(frame: Rect, area: Size, min: Size) -> Rect {
+fn clamp(frame: Rect, area: Rect, min: Size) -> Rect {
     let side = |len: f64, room: f64, min: f64| {
         let len = if len.is_finite() && len > 0.0 {
             len
@@ -489,13 +523,13 @@ fn clamp(frame: Rect, area: Size, min: Size) -> Rect {
     };
     let w = side(frame.w, area.w, min.w);
     let h = side(frame.h, area.h, min.h);
-    let at = |pos: f64, len: f64, room: f64| {
-        let pos = if pos.is_finite() { pos } else { 0.0 };
-        pos.clamp(0.0, (room - len).max(0.0))
+    let at = |pos: f64, len: f64, start: f64, room: f64| {
+        let pos = if pos.is_finite() { pos } else { start };
+        pos.clamp(start, start + (room - len).max(0.0))
     };
     Rect {
-        x: at(frame.x, w, area.w),
-        y: at(frame.y, h, area.h),
+        x: at(frame.x, w, area.x, area.w),
+        y: at(frame.y, h, area.y, area.h),
         w,
         h,
     }

@@ -194,6 +194,7 @@ fn facts(screen: &HostScreen) -> ScreenFacts {
         serial: screen.serial,
         name: screen.name.clone(),
         scale: screen.scale,
+        bounds: rect(screen.frame),
         visible: rect(screen.visible),
         main: screen.main,
     }
@@ -339,7 +340,7 @@ fn a_move_off_a_vanished_display_keeps_the_old_sets_placement() {
         alone.1,
         Rect {
             x: 300.0,
-            y: 75.0,
+            y: 100.0,
             w: 900.0,
             h: 628.0
         }
@@ -521,7 +522,7 @@ fn a_saved_zoom_is_made_while_hidden() {
         restore,
         Some(Rect {
             x: 100.0,
-            y: 75.0,
+            y: 100.0,
             w: 900.0,
             h: 628.0
         }),
@@ -570,7 +571,7 @@ fn a_live_resize_writes_at_its_end() {
         after.1,
         Rect {
             x: 120.0,
-            y: 75.0,
+            y: 100.0,
             w: 1000.0,
             h: 628.0
         },
@@ -605,10 +606,9 @@ fn a_full_screen_entry_that_never_starts_leaves_a_normal_window() {
 }
 
 /// A window in full screen when the run ends opens again behind the same
-/// restore frame, on the same spot of its display: half off the edge stays
-/// half off. In full screen a display's visible frame is that Space's,
-/// taller, and on one with no camera housing it starts at the display's
-/// top.
+/// restore frame, half off the edge, though in full screen a display's
+/// visible frame is that Space's: taller, and on one with no camera
+/// housing it starts at the display's top.
 #[test]
 fn a_restore_frame_from_full_screen_is_not_moved() {
     let half_off = Frame::new(1300.0, 125.0, 900.0, 628.0);
@@ -660,6 +660,7 @@ fn a_restore_frame_follows_the_window_to_another_display() {
     host.post(PlacementEvent::DidEnterFullScreen);
     let _ = run.settle(&host, &mut part);
 
+    let b = host.screens.borrow()[1].frame;
     *host.screens.borrow_mut() = vec![screen(1, "A", A, true)];
     host.display.set(Some(1));
     host.post(PlacementEvent::ScreensChanged);
@@ -669,14 +670,13 @@ fn a_restore_frame_follows_the_window_to_another_display() {
     assert_eq!(alone.state, WindowState::FullScreen);
     assert_eq!(
         (alone.restore.x, alone.restore.y),
-        (normal.x - B.x, normal.y - B.y),
+        (normal.x - b.x, normal.y - b.y),
         "not where it was on the display that is gone"
     );
 }
 
 /// Displays rearranged while the window is in full screen on one of them:
-/// its restore frame, saved against the display as a normal window sees
-/// it, is where it was on it.
+/// its restore frame is where it was on it.
 #[test]
 fn a_display_moved_in_full_screen_keeps_the_restore_frame() {
     let dir = TempDir::new("moved-full-screen");
@@ -691,11 +691,10 @@ fn a_display_moved_in_full_screen_keeps_the_restore_frame() {
     host.post(PlacementEvent::DidEnterFullScreen);
     let _ = run.settle(&host, &mut part);
 
-    // B on A's left, with the visible frame of the Space: the whole of it.
+    // B goes to A's left.
+    let b = host.screens.borrow()[1].frame;
     let left = Frame::new(-1920.0, B.y, B.w, B.h);
-    let mut b = screen(2, "B", left, false);
-    b.visible = b.frame;
-    *host.screens.borrow_mut() = vec![screen(1, "A", A, true), b];
+    *host.screens.borrow_mut() = vec![screen(1, "A", A, true), screen(2, "B", left, false)];
     host.post(PlacementEvent::ScreensChanged);
     moved(&mut run, &host, &mut part, left);
     run.flush();
@@ -703,13 +702,8 @@ fn a_display_moved_in_full_screen_keeps_the_restore_frame() {
     assert_eq!(on.state, WindowState::FullScreen);
     assert_eq!(
         (on.restore.x, on.restore.y),
-        (normal.x - B.x, normal.y - B.y),
+        (normal.x - b.x, normal.y - b.y),
         "the restore frame moved on its display"
-    );
-    assert_eq!(
-        (on.display.visible.w, on.display.visible.h),
-        (B.w, B.h),
-        "the visible frame saved is the full-screen Space's"
     );
 }
 
@@ -740,7 +734,7 @@ fn a_zoomed_windows_restore_frame_stands() {
         assert_eq!(on.state, WindowState::Zoomed);
         assert_eq!(
             (on.restore.x, on.restore.y, on.restore.w),
-            (normal.x - 80.0, normal.y - 25.0, normal.w),
+            (normal.x, normal.y, normal.w),
             "not the frame it goes back to (on a screen: {on_a_screen})"
         );
     }
@@ -829,7 +823,7 @@ fn the_close_saves_the_frame_the_window_has() {
     run.before_hide(&host, &mut part);
     run.flush();
     let on = saved(&run, &host.screens.borrow()).expect("saved");
-    assert_eq!((on.1.x, on.1.y), (F1.x - A.x, F1.y - A.y));
+    assert_eq!((on.1.x, on.1.y), (F1.x, F1.y));
 
     host.post(PlacementEvent::WillStartLiveResize);
     let wider = Frame::new(F1.x, F1.y, 1000.0, 628.0);
@@ -845,22 +839,23 @@ fn the_close_saves_the_frame_the_window_has() {
 /// nothing.
 #[test]
 fn a_second_instance_restores_and_writes_nothing() {
-    let dir = TempDir::new("second");
+    // Saved in another folder: a process keeps a folder's lock once it has
+    // written there.
+    let first = TempDir::new("first");
     {
         let host = FakeHost::on_a(Frame::new(100.0, 100.0, 900.0, 628.0));
-        let (mut run, _) = open(dir.path());
+        let (mut run, _) = open(first.path());
         let mut part = showing(&mut run, &host);
         moved(&mut run, &host, &mut part, F1);
         run.at_exit(true);
         run.flush();
     }
-    let other = fs::File::options()
-        .read(true)
-        .write(true)
-        .open(dir.path().join(".kui-persist.lock"))
-        .expect("the folder's lock");
-    other.try_lock().expect("the lock is free");
+    let dir = TempDir::new("second");
+    fs::create_dir_all(dir.path()).expect("the folder");
     let file = dir.path().join("session.json");
+    fs::copy(first.path().join("session.json"), &file).expect("copied");
+    let other = fs::File::create(dir.path().join(".kui-persist.lock")).expect("the folder's lock");
+    other.try_lock().expect("the lock is free");
     let before = fs::read(&file).expect("saved");
     let host = FakeHost::on_a(F3);
     let (mut run, _) = open(dir.path());
@@ -976,7 +971,11 @@ impl Recording {
     }
 
     fn screens(&self) -> Vec<HostScreen> {
-        let screens = self.header["screens"].as_array().expect("screens");
+        Self::screens_of(&self.header)
+    }
+
+    fn screens_of(line: &Value) -> Vec<HostScreen> {
+        let screens = line["screens"].as_array().expect("screens");
         let one = |s: &Value| {
             let id = display_of(&s["id"]);
             let visible = frame_of(&s["visible"]);
@@ -1008,6 +1007,8 @@ impl Recording {
                 }
             } else if let Some(note) = line["note"].as_str() {
                 host.post(event_of(note));
+            } else if line["screens"].is_array() {
+                *host.screens.borrow_mut() = Self::screens_of(line);
             } else if let Some(event) = line["event"].as_str() {
                 if matches!(event, "Moved" | "Resized" | "ScaleFactorChanged") {
                     part.frame_changed();
@@ -1033,13 +1034,15 @@ impl Recording {
     fn saved_now(&self, run: &SessionRun) -> Saved {
         run.flush();
         let screens = self.screens();
+        let sets = run.read(|file| file.window("main").map(|w| w.placements.sets.len()));
+        assert_eq!(sets, Some(1), "no display came or went");
         let placement = placement(run, &screens).expect("a placement");
         let uuid = placement.display.uuid.expect("a UUID");
         let on = screens
             .iter()
             .find(|screen| screen.uuid.as_ref() == Some(&uuid))
             .expect("a connected display");
-        let global = |r: Rect| Frame::new(r.x + on.visible.x, r.y + on.visible.y, r.w, r.h);
+        let global = |r: Rect| Frame::new(r.x + on.frame.x, r.y + on.frame.y, r.w, r.h);
         let (frame, restore) = (global(placement.frame), global(placement.restore));
         (uuid, frame, restore, placement.state)
     }
@@ -1155,24 +1158,110 @@ fn restore_frame_ignores_transitions() {
     );
 }
 
-/// Test 57, a drag to another display and back: the placement is keyed on
-/// the display the window ended on. WRITTEN BY HAND, as the recording was
-/// made with one display (its header says so).
+/// Test 57 with two displays, recorded too: the placement is keyed on the
+/// display the window ended on, from the turn the drag crossed over; full
+/// screen on it keeps the restore frame there; the built-in display's
+/// visible frame changing height (888, 889 and 949 points) makes no new
+/// display set; a window tiled on the left half reads as not zoomed, so it
+/// is saved as a normal window of that frame.
 #[test]
-fn a_drag_to_another_display_is_saved_on_it_by_hand() {
-    let recording = Recording::parse(include_str!("../../tests/data/placement-by-hand.jsonl"));
-    assert_eq!(recording.header["by_hand"], true);
-    let dir = TempDir::new("by-hand");
-    let there = Frame::new(2022.0, 46.0, 900.0, 632.0);
-    let back = Frame::new(310.0, 100.0, 900.0, 632.0);
-    let normal = |uuid: &str, frame| (uuid.to_owned(), frame, frame, WindowState::Normal);
-    assert_eq!(
-        recording.replay(dir.path()),
-        [
-            ("drag-to-other-display".to_owned(), normal("2", there)),
-            ("drag-back".to_owned(), normal("1", back)),
-        ]
-    );
+fn a_drag_to_another_display_is_saved_on_it() {
+    use WindowState::{FullScreen, Normal};
+    let recording = Recording::parse(include_str!("../../tests/data/placement-displays.jsonl"));
+    let dir = TempDir::new("displays");
+    let opened = Frame::new(200.0, 98.0, 900.0, 632.0);
+    let there = Frame::new(2022.0, -1006.0, 900.0, 632.0);
+    let full = Frame::new(1512.0, -1080.0, 1920.0, 1080.0);
+    let tiled = Frame::new(0.0, 33.0, 756.0, 889.0);
+    // AppKit gives the window its size back, one point taller.
+    let untiled = Frame::new(120.0, 182.0, 900.0, 633.0);
+    let normal = |uuid, frame| (uuid, frame, frame, Normal);
+    let wanted = [
+        ("key", normal("1", opened)),
+        ("drag-to-other-display", normal("2", there)),
+        (
+            "full-screen-on-other-display",
+            ("2", full, there, FullScreen),
+        ),
+        ("exit-full-screen-on-other-display", normal("2", there)),
+        ("drag-back", normal("1", opened)),
+        ("tile-left-by-drag", normal("1", tiled)),
+        ("drag-out-of-tile", normal("1", untiled)),
+        ("end", normal("1", untiled)),
+    ];
+    let left = recording.replay(dir.path());
+    assert_eq!(left.len(), wanted.len(), "the recording's steps");
+    for ((step, left), (name, (uuid, frame, restore, state))) in left.into_iter().zip(wanted) {
+        assert_eq!(step, name);
+        assert_eq!(left, (uuid.to_owned(), frame, restore, state), "{step}");
+    }
+}
+
+/// Launch after launch, a window opens at the frame it closed at, though
+/// the Dock is read one point smaller as the app starts than once its icon
+/// is in it (recorded: a visible height of 888 points, then 889): with the
+/// Dock at the bottom, a window tiled over the whole height, one parked
+/// partly off the edges, one on the other display and one at half points;
+/// with the Dock at the left, one against it and one parked.
+#[test]
+fn launches_do_not_walk_the_window() {
+    let recording = Recording::parse(include_str!("../../tests/data/placement-displays.jsonl"));
+    let recorded = recording.screens();
+    let dock = |visible: Frame| {
+        let mut screens = recorded.clone();
+        screens[0].visible = visible;
+        screens
+    };
+    let parked = Frame::new(-450.0, 461.0, 900.0, 632.0);
+    let cases = [
+        (
+            "the Dock at the bottom",
+            recorded.clone(),
+            dock(Frame::new(0.0, 33.0, 1512.0, 889.0)),
+            vec![
+                (1, Frame::new(0.0, 33.0, 756.0, 889.0)),
+                (1, parked),
+                (2, Frame::new(2022.0, -1006.0, 900.0, 632.0)),
+                (1, Frame::new(120.5, 182.5, 900.5, 632.5)),
+            ],
+        ),
+        (
+            "the Dock at the left",
+            dock(Frame::new(70.0, 33.0, 1442.0, 949.0)),
+            dock(Frame::new(71.0, 33.0, 1441.0, 949.0)),
+            vec![(1, Frame::new(71.0, 33.0, 720.0, 949.0)), (1, parked)],
+        ),
+    ];
+    for (case, opens, settled, frames) in cases {
+        for (display, frame) in frames {
+            let dir = TempDir::new("walk");
+            let host = FakeHost::on_a(frame);
+            host.display.set(Some(display));
+            host.screens.borrow_mut().clone_from(&settled);
+            let (mut run, _) = open(dir.path());
+            let mut part = showing(&mut run, &host);
+            moved(&mut run, &host, &mut part, frame);
+            run.at_exit(true);
+            run.flush();
+            drop(run);
+            for launch in 1..=5 {
+                host.screens.borrow_mut().clone_from(&opens);
+                let (mut run, _) = open(dir.path());
+                let opening = run.resolve(&host, None, None).expect("a placement");
+                // AppKit puts the title bar above the content asked for.
+                let ((x, y), (w, h)) = (opening.position, opening.size.expect("a size"));
+                host.frame.set(Some(Frame::new(x, y - INSET, w, h + INSET)));
+                let mut part = run.after_create(&host, Some(&opening)).expect("saving");
+                run.first_frame(&host, Some(&mut part));
+                host.screens.borrow_mut().clone_from(&settled);
+                host.post(PlacementEvent::ScreensChanged);
+                let _ = run.settle(&host, &mut part);
+                assert_eq!(host.frame.get(), Some(frame), "launch {launch}, {case}");
+                run.at_exit(true);
+                run.flush();
+            }
+        }
+    }
 }
 
 /// The child launches of [`restore_crash_guard`].
