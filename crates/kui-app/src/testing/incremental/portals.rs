@@ -47,8 +47,7 @@ use std::time::Duration;
 
 use kui_core::phase::lane;
 use kui_core::phase::{
-    BUILD, Body, BuildCx, EventCx, InitCx, Kids, Lease, MEASURE, MeasureCx, Owned, Phases, Rd,
-    StateId,
+    BUILD, Body, BuildCx, EventCx, InitCx, Kids, Lease, MEASURE, MeasureCx, Phases, Rd, StateId,
 };
 
 use super::{Env, Key, Leaf, Live, Op, Place, Projected, Reference, Rng, Root, Run};
@@ -466,7 +465,6 @@ impl Body for PopRoot {
 #[derive(Default)]
 pub(super) struct Pane {
     state: Option<StateId<PaneState>>,
-    owned: Owned,
     /// The lanes run since the last look, as bits.
     ran: Cell<u8>,
     opened: Vec<Opened>,
@@ -482,11 +480,6 @@ impl Body for Pane {
         self.state = cx.state(|state| PaneState {
             value: state.local(seed),
         });
-        self.owned = cx.owned();
-    }
-
-    fn owned(&self) -> Owned {
-        self.owned
     }
 
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {

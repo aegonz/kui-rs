@@ -48,7 +48,7 @@ use std::marker::PhantomData;
 
 use kui_core::layout::{Constraints, Size};
 use kui_core::node::{MountSpec, NodeId, NodeKind};
-use kui_core::phase::{Body, BuildCx, MeasureCx, Owned, PlaceCx, Rd, StateId, lane};
+use kui_core::phase::{Body, BuildCx, MeasureCx, PlaceCx, Rd, StateId, lane};
 
 use crate::look::WidgetProps;
 use crate::scroll::{Scroll, ScrollAt};
@@ -342,7 +342,7 @@ impl<A: ListAt, T: Copy + PartialEq + Send + 'static> Body for ListBody<A, T> {
                 let _ = cx.unmount(node, |_| {});
             }
         }
-        let mut ui = Ui::owning(cx.kids(), rd, props.look, &Owned::NONE);
+        let mut ui = Ui::new(cx.kids(), rd, props.look);
         for position in realized.clone() {
             self.named
                 .push(name_row(&mut ui, key_at(position), position, arg, view));

@@ -12,22 +12,23 @@
 //! [`Body::init`] once, at its first Build and before it, where
 //! [`InitCx::state`] makes the states it owns. The Build loop reads the
 //! owed byte on the entry line it already writes before each Build, so a
-//! node without it pays one load. The body keeps the ids inline
-//! ([`Owned`]) and reports them through [`Body::owned`]; at the unmount of
-//! a node with [`NodeFlags::OWNS_STATE`] the core reads them before the
-//! body drops and removes those states as [`Lease::remove_state`] does
-//! (their inboxes, memos and edges go with them): after the frame's
-//! layout passes for an unmount by a Build's reconcile, which cannot free
-//! them where it unmounts (the reader holds the states while a body
-//! builds), and at once for a lease's or a handler's.
+//! node without it pays one load. The core keeps the ids by node
+//! ([`super::owners::Owners`]); at the unmount of a node with
+//! [`NodeFlags::OWNS_STATE`] it removes those states as
+//! [`Lease::remove_state`] does (their inboxes, memos and edges go with
+//! them): after the frame's layout passes for an unmount by a Build's
+//! reconcile, which cannot free them where it unmounts (the reader holds
+//! the states while a body builds), and at once for a lease's. A node
+//! unmounted while its body runs (its own handler or lane unmounts it)
+//! keeps its states until the body is done.
 
 use std::any::Any;
 use std::time::Instant;
 
-use super::lane::Lane;
 use super::memo::Memos;
-use super::state::{ErasedStateId, Freed, Owned, StateCx, StateId, States};
-use super::{Body, EventCx, Lease, Phases, Rd, State, Tree};
+use super::owners::Owners;
+use super::state::{ErasedStateId, Freed, Owned, State, StateCx, StateId, States};
+use super::{Body, EventCx, Lease, Phases, Rd, Tree, lane};
 use crate::input::Step;
 use crate::node::{NodeFlags, NodeId};
 use crate::overlay::Reason;
@@ -159,15 +160,8 @@ pub(crate) struct Overlay {
     /// The Builds that read the focused child, with their answers
     /// ([`super::BuildCx::focused_child`]).
     pub(super) focus: super::focus_read::FocusReads,
-    /// The states of nodes unmounted and not yet removed
-    /// ([`Phases::free_owned`]). Its room is reserved at each init for
-    /// every owned state alive ([`Self::live`]), so no unmount, of any
-    /// size, grows it.
-    owned_gone: Vec<ErasedStateId>,
-    /// The owned states made and not yet removed through
-    /// [`Self::owned_gone`] (an app's own removal of one leaves it
-    /// counted: room to spare, never too little).
-    live: usize,
+    /// The states its nodes own.
+    pub(super) owners: Owners,
 }
 
 /// What a node's [`Body::init`] gets: where it makes the states it owns.
@@ -198,10 +192,10 @@ impl<'a> InitCx<'a> {
 
     /// A new state, made by `make` as [`Lease::insert_state`] makes one,
     /// and owned by the node: it is freed at the node's unmount (its
-    /// `Drop` runs in that frame). The body keeps the ids
-    /// ([`Self::owned`]) and reports them through [`Body::owned`]. `None`,
-    /// making nothing, past [`super::MAX_OWNED`] states at one init (a
-    /// debug build stops there).
+    /// `Drop` runs in that frame). The body keeps the id if it reads the
+    /// state; its Build finds it by type too ([`super::BuildCx::owned`]).
+    /// `None`, making nothing, past [`super::MAX_OWNED`] states at one init
+    /// (a debug build stops there).
     pub fn state<S: Send + 'static>(
         &mut self,
         make: impl FnOnce(&mut StateCx<'_, S>) -> S,
@@ -219,13 +213,6 @@ impl<'a> InitCx<'a> {
         let id = self.states.insert(self.memos, make);
         self.made.push(id);
         Some(id)
-    }
-
-    /// The states this init made so far, in order: what the body keeps
-    /// and reports through [`Body::owned`] once it is done.
-    #[must_use]
-    pub fn owned(&self) -> Owned {
-        *self.made
     }
 
     /// Whether this init made a state of type `S` already.
@@ -258,17 +245,6 @@ impl<'a> InitCx<'a> {
     }
 }
 
-impl<L: Lane> Rd<'_, L> {
-    /// The first state of type `S` among `owned`, the states a node made
-    /// at its init ([`Body::owned`]); records no edge of its own, as
-    /// [`Self::state`] records none. `None` when it made none (or it was
-    /// removed).
-    #[must_use]
-    pub fn owned<S: State>(&self, owned: &Owned) -> Option<StateId<S>> {
-        owned.find(self.states())
-    }
-}
-
 impl Phases {
     /// The states in the window, an app's and the ones nodes own: a leak
     /// check's count.
@@ -295,30 +271,21 @@ impl Phases {
             props: None,
             made: &mut made,
         });
-        debug_assert_eq!(
-            body.owned(),
-            made,
-            "{node:?}: Body::owned must report exactly the states its init made, or one \
-             outlives the node and another is freed under its owner"
-        );
         if !made.is_empty() {
             self.tree.table.set_owns_state(node);
             // Sized for the new sources here, as `Lease::insert_state`
             // sizes them, so the frame that first reads one grows none.
             self.edges
                 .reserve(self.states.sources_end(), self.memos.slots_end());
-            // Room for every owned state alive to leave at once, taken in
-            // this mount's frame, so no unmount grows the queue.
+            let slots = self.tree.bodies.len();
             let overlay = self.tree.overlay.get_or_insert_with(Box::default);
-            overlay.live += made.len();
-            let more = overlay.live.saturating_sub(overlay.owned_gone.len());
-            overlay.owned_gone.reserve(more);
+            overlay.owners.insert(node, slots, made);
         }
         self.tree.bodies[index] = Some(body);
     }
 
     /// Remove the queued states of the owners that left
-    /// ([`Tree::owe_frees`]), each as [`Lease::remove_state`] removes one,
+    /// ([`Owners::leave`]), each as [`Lease::remove_state`] removes one,
     /// where no reader is alive: at the end of a frame's layout passes (a
     /// Build's unmounts), after [`Lease::unmount`], and after a handler
     /// that unmounted its own node ([`Self::drop_gone_now`]).
@@ -329,16 +296,14 @@ impl Phases {
         let Some(overlay) = self.tree.overlay.as_deref_mut() else {
             return;
         };
-        let mut gone = std::mem::take(&mut overlay.owned_gone);
-        overlay.live = overlay.live.saturating_sub(gone.len());
+        let gone = overlay.owners.take_gone();
         if !leaks {
             for &id in &gone {
                 self.drop_state(id);
             }
         }
-        gone.clear();
         if let Some(overlay) = self.tree.overlay.as_deref_mut() {
-            overlay.owned_gone = gone;
+            overlay.owners.removed(gone);
         }
     }
 
@@ -372,11 +337,11 @@ impl Phases {
     }
 
     /// [`Tree::drop_gone`] at a dispatch, where no reader is alive: the
-    /// states the body owned go at once.
+    /// states the node owned go at once.
     #[cold]
     #[inline(never)]
-    pub(super) fn drop_gone_now(&mut self, body: Box<dyn Body>) {
-        self.tree.drop_gone(body);
+    pub(super) fn drop_gone_now(&mut self, node: NodeId, body: Box<dyn Body>) {
+        self.tree.drop_gone(node, body);
         if self.owes_frees() {
             self.free_owned();
         }
@@ -388,7 +353,7 @@ impl Phases {
         self.tree
             .overlay
             .as_deref()
-            .is_some_and(|overlay| !overlay.owned_gone.is_empty())
+            .is_some_and(|overlay| overlay.owners.owes_frees())
     }
 }
 
@@ -399,57 +364,66 @@ impl Phases {
         self.tree
             .overlay
             .as_deref()
-            .map_or(0, |overlay| overlay.owned_gone.capacity())
+            .map_or(0, |overlay| overlay.owners.room())
     }
 }
 
 impl Tree {
-    /// Queue `owned`, the states of a node that left, for their removal at
-    /// the next free point ([`Phases::free_owned`]).
+    /// `node` left while its body was out of the tree (its own lane or
+    /// handler unmounted it): drop the body, the node's states queued. Out
+    /// of line and cold: inlined, the free let the compiler start every
+    /// pass, an empty one included, with the allocator's set-up (in the
+    /// timing tool's counting allocator, two thread-local lookups a pass).
     #[cold]
     #[inline(never)]
-    pub(super) fn owe_frees(overlay: &mut Option<Box<Overlay>>, owned: Owned) {
-        overlay
-            .get_or_insert_with(Box::default)
-            .owned_gone
-            .extend(owned.iter());
+    pub(super) fn drop_gone(&mut self, node: NodeId, body: Box<dyn Body>) {
+        if let Some(overlay) = self.overlay.as_deref_mut() {
+            overlay.owners.leave(node);
+        }
+        self.unseat(body);
     }
 
-    /// A node that left while its body was out of the tree (its own lane
-    /// or handler unmounted it): drop the body, its owned states queued.
-    /// The node's flags are gone with it, so the body is asked. Out of line
-    /// and cold: inlined, the free let the compiler start every pass, an
-    /// empty one included, with the allocator's set-up (in the timing
-    /// tool's counting allocator, two thread-local lookups a pass).
+    /// The first state of type `S` that `node`, which is mounted, made at
+    /// its init.
+    pub(super) fn owned<S: State>(
+        &self,
+        node: NodeId,
+        rd: &Rd<'_, lane::Build>,
+    ) -> Option<StateId<S>> {
+        let overlay = self.overlay.as_deref()?;
+        overlay.owners.get(node)?.find(rd.states())
+    }
+
+    /// The states of `node`, which left, wait for the next free point
+    /// ([`Phases::free_owned`]).
     #[cold]
     #[inline(never)]
-    pub(super) fn drop_gone(&mut self, body: Box<dyn Body>) {
-        let owned = body.owned();
-        if !owned.is_empty() {
-            Self::owe_frees(&mut self.overlay, owned);
+    fn owe_frees(overlay: &mut Option<Box<Overlay>>, node: NodeId) {
+        if let Some(overlay) = overlay {
+            overlay.owners.leave(node);
         }
-        drop(body);
     }
 
     /// At an unmount's walk, the core-set flags it acts on, one test a gone
     /// node ([`NodeFlags::GONE_HOOKS`]): a node with
-    /// [`NodeFlags::OWNS_STATE`] whose body is in the tree has its states
-    /// queued before the body drops; a pop-up's owner or anchor is noted,
-    /// for the walk's end ([`Tree::settle_popups`]).
+    /// [`NodeFlags::OWNS_STATE`] has its states queued, unless its body is
+    /// running ([`Tree::drop_gone`] queues them once it is done: a handler
+    /// that unmounts its own node still reads them); a pop-up's owner or
+    /// anchor is noted, for the walk's end ([`Tree::settle_popups`]).
     #[inline]
     pub(super) fn gone_hooks(
         overlay: &mut Option<Box<Overlay>>,
         bodies: &[Option<Box<dyn Body>>],
         flags: NodeFlags,
-        index: usize,
+        node: NodeId,
     ) {
         if !flags.intersects(NodeFlags::GONE_HOOKS) {
             return;
         }
         if flags.contains(NodeFlags::OWNS_STATE)
-            && let Some(Some(body)) = bodies.get(index)
+            && matches!(bodies.get(node.index() as usize), Some(Some(_)))
         {
-            Self::owe_frees(overlay, body.owned());
+            Self::owe_frees(overlay, node);
         }
         if flags.intersects(NodeFlags::POPUP_OWNER | NodeFlags::POPUP_ANCHOR) {
             Self::note_gone_popups(overlay, flags);

@@ -121,8 +121,11 @@ mod list;
 mod measure;
 mod memo;
 mod overlay;
+mod owners;
+mod pool;
 mod popups;
 mod reconcile;
+mod seat;
 mod state;
 mod text;
 mod wake;
@@ -158,10 +161,7 @@ pub use reconcile::ReconcileMutant;
 pub use reconcile::{AlwaysRebuild, Kids, Named};
 #[doc(hidden)]
 pub use state::__state;
-pub use state::{
-    ErasedStateId, Lens, LensAt, LensAtMut, MAX_OWNED, Owned, State, StateCx, StateId, Tracked,
-    Untracked,
-};
+pub use state::{Lens, LensAt, LensAtMut, MAX_OWNED, State, StateCx, StateId, Tracked, Untracked};
 pub use text::{TextConfig, TextSize};
 pub use wake::WakeStats;
 
@@ -438,19 +438,13 @@ pub trait Body: Any + Send + 'static {
     /// Make the states the node owns, once, at its first Build (before
     /// the Build runs), when it was mounted with
     /// [`crate::node::MountSpec::init`] ([`InitCx::state`]): a popup
-    /// button's open flag, a list's highlight. The body keeps the ids
-    /// ([`InitCx::owned`]) and reports them through [`Self::owned`]; they
-    /// are freed at the node's unmount, in that frame, where each state's
-    /// `Drop` runs (keep it short). An event that reaches the node before
-    /// its first frame finds no state made yet. A window's root is never
-    /// mounted with `init`, so its `init` never runs.
+    /// button's open flag, a list's highlight. The core keeps their ids
+    /// for the node, and a body keeps the ones it wants; they are freed at
+    /// the node's unmount, in that frame, where each state's `Drop` runs
+    /// (keep it short). An event that reaches the node before its first
+    /// frame finds no state made yet. A window's root is never mounted with
+    /// `init`, so its `init` never runs.
     fn init(&mut self, cx: &mut InitCx<'_>) {}
-    /// Exactly the states its [`Self::init`] made ([`InitCx::owned`]),
-    /// none if it made none: the core removes these at the node's
-    /// unmount, whatever they are.
-    fn owned(&self) -> Owned {
-        Owned::NONE
-    }
     /// A reconcile's child's own body, which `body` and `body_mut` see
     /// through to. Not for implementing (its argument is unnameable).
     #[doc(hidden)]
@@ -860,6 +854,8 @@ pub(crate) struct Tree {
     /// keeps `Phases` on the heap; the box costs it one pointer load.
     paint: Box<Painter>,
     bodies: Vec<Option<Box<dyn Body>>>,
+    /// The boxes of the bodies that left, for the next ones ([`pool`]).
+    spare_bodies: Box<seat::Bodies>,
     /// Each node's offset from its parent's origin and committed size.
     rects: Vec<[f32; 4]>,
     /// Per-node descendant hit-test translation set in `Props` (e.g.
@@ -1342,8 +1338,18 @@ impl Tree {
         spec: MountSpec,
         body: Box<dyn Body>,
     ) -> Result<NodeId, NodeError> {
-        let node = self.table.mount(parent, at, spec)?;
-        Ok(self.mounted(node, parent, spec, body))
+        match self.table.mount(parent, at, spec) {
+            Ok(node) => Ok(self.mounted(node, parent, spec, body)),
+            Err(why) => Err(self.refuse(body, why)),
+        }
+    }
+
+    /// A mount the table refused: its body goes, and its box stays.
+    #[cold]
+    #[inline(never)]
+    fn refuse(&mut self, body: Box<dyn Body>, why: NodeError) -> NodeError {
+        self.unseat(body);
+        why
     }
 
     /// A pop-up's root at build depth `depth` ([`Kids::portal`]), as
@@ -1355,8 +1361,10 @@ impl Tree {
         spec: MountSpec,
         body: Box<dyn Body>,
     ) -> Result<NodeId, NodeError> {
-        let node = self.table.mount_popup_root(depth, at, spec)?;
-        Ok(self.mounted(node, None, spec, body))
+        match self.table.mount_popup_root(depth, at, spec) {
+            Ok(node) => Ok(self.mounted(node, None, spec, body)),
+            Err(why) => Err(self.refuse(body, why)),
+        }
     }
 
     /// The tree's side of a mount the table made. Always inlined, so a
@@ -1776,7 +1784,7 @@ impl Tree {
         } = self;
         let count = table.unmount(node, |node| {
             gone.push(node.id);
-            Self::gone_hooks(overlay, bodies, node.flags, node.id.index() as usize);
+            Self::gone_hooks(overlay, bodies, node.flags, node.id);
             if paint.unmount(&node) {
                 unmount_wake(wakes, anim_state, node.id);
             }
@@ -1795,7 +1803,9 @@ impl Tree {
                 debug_assert_eq!(self.anim.loops.below(node), 0);
                 debug_assert!(!self.anim.loops.owns_any(node));
             }
-            self.bodies[node.index() as usize] = None;
+            if let Some(body) = self.bodies[node.index() as usize].take() {
+                self.unseat(body);
+            }
             self.child_offsets[node.index() as usize] = [0.0; 2];
             self.boxes.release(node.index() as usize);
             self.hits.gone(node);
@@ -2129,8 +2139,8 @@ impl Tree {
             return None;
         }
         let body: &mut dyn Body = self.bodies[node.index() as usize].as_deref_mut()?;
-        if (&*body as &dyn Any).is::<B>() {
-            return (body as &mut dyn Any).downcast_mut();
+        if seat::seated::<B>(body).is_some() {
+            return seat::seated_mut(body);
         }
         body.bound_body_mut(seal::Hidden(()))?.downcast_mut()
     }
@@ -2141,7 +2151,7 @@ impl Tree {
             return None;
         }
         let body: &dyn Body = self.bodies[node.index() as usize].as_deref()?;
-        match (body as &dyn Any).downcast_ref() {
+        match seat::seated(body) {
             Some(body) => Some(body),
             None => body.bound_body(seal::Hidden(()))?.downcast_ref(),
         }
@@ -2278,6 +2288,8 @@ impl Inboxes {
             None => {
                 self.owned.push(Some(inbox));
                 self.class.push(None);
+                // So that no removal grows it, inside a frame or out.
+                self.free.reserve(self.owned.len());
                 u32::try_from(self.owned.len() - 1).expect("fewer than 2^32 inboxes")
             }
         };
@@ -2353,7 +2365,7 @@ pub struct Phases {
 // tag, so a growth that only a release build has stops here. The crate's
 // own tests are left out: their build carries the overflow counters too.
 #[cfg(not(any(test, debug_assertions, feature = "mutants", feature = "counters")))]
-const _: () = assert!(size_of::<Phases>() == 3600);
+const _: () = assert!(size_of::<Phases>() == 3624);
 
 /// Zero-sized placeholder mounted at the root node by [`Phases::unrooted`]
 /// until [`Unrooted::root`] installs the real body.
@@ -2404,7 +2416,7 @@ impl Unrooted {
     #[must_use]
     pub fn root(mut self, body: impl Body) -> Phases {
         let index = self.0.root.index() as usize;
-        self.0.tree.bodies[index] = Some(Box::new(body));
+        self.0.tree.bodies[index] = Some(self.0.tree.seat(body));
         self.0
     }
 }
@@ -2457,6 +2469,7 @@ impl Phases {
             table: NodeTable::with_capacity(config.nodes, config.rows),
             paint: Box::new(Painter::new(config.nodes)),
             bodies: Vec::with_capacity(config.nodes),
+            spare_bodies: Box::default(),
             rects: Vec::with_capacity(config.nodes),
             child_offsets: Vec::with_capacity(config.nodes),
             offset_epoch: 0,
@@ -4912,9 +4925,9 @@ impl Phases {
         self.mark_resized();
         self.pass(PLACE, full, delta);
         self.boundary(PLACE);
-        // The states of the owners this frame's Builds unmounted
-        // ([`Body::owned`]): only a Build unmounts inside a frame, and no
-        // reader is alive here, so they go in the frame that unmounted them.
+        // The states of the owners this frame's Builds unmounted: only a
+        // Build unmounts inside a frame, and no reader is alive here, so
+        // they go in the frame that unmounted them.
         if self.owes_frees() {
             self.free_owned();
         }
@@ -5395,7 +5408,7 @@ impl Phases {
                 self.commit(node, lane);
                 self.tree.bodies[index] = Some(body);
             } else {
-                self.tree.drop_gone(body);
+                self.tree.drop_gone(node, body);
             }
             if computed {
                 self.memo_upgrades();
@@ -5516,7 +5529,7 @@ impl Phases {
                 self.commit(node, PROPS);
                 self.tree.bodies[index] = Some(body);
             } else {
-                self.tree.drop_gone(body);
+                self.tree.drop_gone(node, body);
             }
             if computed {
                 self.memo_upgrades();
@@ -6272,7 +6285,8 @@ impl Lease<'_> {
         spec: MountSpec,
         body: impl Body,
     ) -> Result<NodeId, NodeError> {
-        self.phases.tree.mount(parent, at, spec, Box::new(body))
+        let body = self.phases.tree.seat(body);
+        self.phases.tree.mount(parent, at, spec, body)
     }
 
     /// Move `node` among its siblings (a handler's bring to front); a new
@@ -6290,8 +6304,9 @@ impl Lease<'_> {
     ///
     /// # Errors
     ///
-    /// As [`NodeTable::unmount`]. The states its nodes owned
-    /// ([`Body::owned`]) are removed before it returns.
+    /// As [`NodeTable::unmount`]. The states its nodes made at their init
+    /// ([`Body::init`]) are removed before it returns, but those of the
+    /// node whose handler calls it, which go once the handler returns.
     pub fn unmount(&mut self, node: NodeId) -> Result<u32, NodeError> {
         let phases = &mut *self.phases;
         let count = phases.tree.unmount(
@@ -6807,6 +6822,8 @@ mod overflow_tests;
 mod owned_tests;
 #[cfg(all(test, not(loom)))]
 mod popup_tests;
+#[cfg(all(test, not(loom)))]
+mod seat_tests;
 #[cfg(all(test, not(loom)))]
 mod tests;
 #[cfg(all(test, not(loom)))]

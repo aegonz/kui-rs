@@ -19,6 +19,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use super::memo::{Memo, MemoKey, Memos};
+use super::pool::{self, Beside, Pool};
 use super::{Lease, Rd, lane};
 use crate::cells::{Latest, Local, Shared, Words};
 use crate::handle::{Handle, Slab};
@@ -889,10 +890,9 @@ impl<S> fmt::Debug for StateId<S> {
 /// A state's slot, whatever its type ([`StateId::key`]).
 pub(crate) type StateKey = Handle<StateBox>;
 
-/// A state a node owns, whatever its type: an id its body keeps in
-/// [`Owned`] ([`super::Body::owned`]).
+/// A state a node owns, whatever its type.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ErasedStateId(StateKey);
+pub(crate) struct ErasedStateId(StateKey);
 
 impl ErasedStateId {
     /// The state's slot.
@@ -917,22 +917,16 @@ impl fmt::Debug for ErasedStateId {
 /// ([`super::InitCx::state`]).
 pub const MAX_OWNED: usize = 4;
 
-/// The states a node made at its init ([`super::Body::init`]).
-///
-/// They are kept inline in its body: no side list, so neither a lookup nor
-/// an unmount scans another node's. The body takes them from
-/// [`super::InitCx::owned`] and reports them through
-/// [`super::Body::owned`]; they are freed at its unmount.
+/// The states a node made at its init ([`super::Body::init`]), which the
+/// core frees at its unmount ([`super::owners::Owners`]).
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct Owned([Option<ErasedStateId>; MAX_OWNED]);
+pub(crate) struct Owned([Option<ErasedStateId>; MAX_OWNED]);
 
 impl Owned {
     /// No state.
-    pub const NONE: Self = Self([None; MAX_OWNED]);
+    pub(crate) const NONE: Self = Self([None; MAX_OWNED]);
 
     /// Keep `id`; false, keeping nothing, when [`MAX_OWNED`] are kept.
-    /// Only an init fills one ([`super::InitCx::owned`]), so a body cannot
-    /// report a state it did not make.
     pub(crate) fn push(&mut self, id: impl Into<ErasedStateId>) -> bool {
         let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) else {
             return false;
@@ -942,19 +936,17 @@ impl Owned {
     }
 
     /// The states kept, in the order they were made.
-    pub fn iter(&self) -> impl Iterator<Item = ErasedStateId> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = ErasedStateId> + '_ {
         self.0.iter().map_while(|slot| *slot)
     }
 
     /// How many are kept.
-    #[must_use]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.iter().count()
     }
 
     /// Whether none is.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.0[0].is_none()
     }
 
@@ -976,19 +968,36 @@ impl fmt::Debug for Owned {
 /// A state's value, the source ids of the locals and memos made with it,
 /// and its memos.
 pub(crate) struct StateBox {
+    /// The state `S`, in a `[S; 1]` ([`super::pool`]).
     value: Box<dyn Any + Send>,
-    locals: Vec<u32>,
-    memos: Vec<MemoKey>,
+    lists: Lists,
     /// It owns an inbox, a latest map or a row table (`Lease::own_inbox`):
     /// its removal scans the window's inboxes, which a state that owns none
     /// skips.
     inboxes: bool,
 }
 
+/// What a state's locals and memos take beside its value; the lists stay
+/// with its box for the next state of the type, which fills as much.
+#[derive(Default)]
+struct Lists {
+    /// Its locals' and memos' source ids.
+    locals: Vec<u32>,
+    memos: Vec<MemoKey>,
+}
+
+impl Beside for Lists {
+    fn heap(&self) -> usize {
+        self.locals.capacity() * size_of::<u32>() + self.memos.capacity() * size_of::<MemoKey>()
+    }
+}
+
 /// The local source ids: the UI thread's, past the cells' range. No lock,
 /// no atomic.
 #[derive(Debug)]
 struct Sources {
+    /// The first id there is.
+    first: u32,
     next: u32,
     free: Vec<u32>,
 }
@@ -1001,6 +1010,13 @@ impl Sources {
             src
         })
     }
+
+    /// Room for every id given so far to be free at once, so that no
+    /// removal grows the list.
+    fn fit_free(&mut self) {
+        let given = (self.next - self.first) as usize;
+        self.free.reserve(given.saturating_sub(self.free.len()));
+    }
 }
 
 /// Where a new state of type `S` gets its locals' and memos' ids
@@ -1008,8 +1024,7 @@ impl Sources {
 pub struct StateCx<'a, S> {
     sources: &'a mut Sources,
     memos: &'a mut Memos,
-    locals: Vec<u32>,
-    made: Vec<MemoKey>,
+    lists: Lists,
     state: PhantomData<fn() -> S>,
 }
 
@@ -1022,7 +1037,7 @@ impl<S: Send + 'static> StateCx<'_, S> {
     /// When the window has made 2^32 sources at once.
     pub fn local<T>(&mut self, value: T) -> Local<T> {
         let src = self.sources.take();
-        self.locals.push(src);
+        self.lists.locals.push(src);
         Local::tracked(value, src)
     }
 
@@ -1040,9 +1055,9 @@ impl<S: Send + 'static> StateCx<'_, S> {
         f: fn(&Rd<'_, lane::Memo>, StateId<S>) -> T,
     ) -> Memo<T> {
         let src = self.sources.take();
-        self.locals.push(src);
+        self.lists.locals.push(src);
         let memo = self.memos.insert(src, f);
-        self.made.push(memo.key());
+        self.lists.memos.push(memo.key());
         memo
     }
 }
@@ -1060,17 +1075,21 @@ pub(crate) enum Freed {
 pub(crate) struct States {
     slab: Slab<StateBox>,
     sources: Sources,
+    /// The boxes and lists of the states removed, for the next ones.
+    spare: Box<Pool<Lists>>,
 }
 
 impl States {
     /// No state; local ids start at `first`, past the cells' ids.
-    pub(crate) const fn new(first: u32) -> Self {
+    pub(crate) fn new(first: u32) -> Self {
         Self {
             slab: Slab::new(),
             sources: Sources {
+                first,
                 next: first,
                 free: Vec::new(),
             },
+            spare: Box::default(),
         }
     }
 
@@ -1080,28 +1099,28 @@ impl States {
         memos: &mut Memos,
         make: impl FnOnce(&mut StateCx<'_, S>) -> S,
     ) -> StateId<S> {
+        let (room, lists) = self.spare.take().unzip();
         let mut cx = StateCx {
             sources: &mut self.sources,
             memos,
-            locals: Vec::new(),
-            made: Vec::new(),
+            lists: lists.unwrap_or_default(),
             state: PhantomData,
         };
         let value = make(&mut cx);
         let StateCx {
+            sources,
             memos,
-            locals,
-            made,
+            lists,
             ..
         } = cx;
+        sources.fit_free();
         let handle = self.slab.insert(StateBox {
-            value: Box::new(value),
-            locals,
-            memos: made,
+            value: pool::boxed(room, value),
+            lists,
             inboxes: false,
         });
         if let Some(state) = self.slab.get(handle) {
-            for &key in &state.memos {
+            for &key in &state.lists.memos {
                 memos.bind(key, handle);
             }
         }
@@ -1118,13 +1137,17 @@ impl States {
         let Some(state) = self.slab.remove(key) else {
             return false;
         };
-        for memo in state.memos {
+        let StateBox {
+            value, mut lists, ..
+        } = state;
+        for memo in lists.memos.drain(..) {
             gone(Freed::Memo(memo));
         }
-        for &src in &state.locals {
+        for &src in &lists.locals {
             gone(Freed::Source(src));
         }
-        self.sources.free.extend(state.locals);
+        self.sources.free.append(&mut lists.locals);
+        self.spare.put(value, lists);
         true
     }
 
@@ -1143,7 +1166,8 @@ impl States {
     }
 
     pub(crate) fn get<S: Send + 'static>(&self, id: StateId<S>) -> Option<&S> {
-        self.slab.get(id.handle)?.value.downcast_ref()
+        let [state] = self.slab.get(id.handle)?.value.downcast_ref()?;
+        Some(state)
     }
 
     /// One past the largest local or memo source id given so far (the
@@ -1153,7 +1177,8 @@ impl States {
     }
 
     pub(crate) fn get_mut<S: Send + 'static>(&mut self, id: StateId<S>) -> Option<&mut S> {
-        self.slab.get_mut(id.handle)?.value.downcast_mut()
+        let [state] = self.slab.get_mut(id.handle)?.value.downcast_mut()?;
+        Some(state)
     }
 
     /// How many states there are.
@@ -1213,6 +1238,66 @@ mod tests {
         });
         assert_eq!(Lens::new(st, get_a, mut_a), Lens::new(st, get_a, mut_a));
         assert_ne!(Lens::new(st, get_a, mut_a), Lens::new(st, get_a, mut_b));
+    }
+
+    /// The lists a state leaves with its box come back empty: the next
+    /// state's removal frees its own ids, and no id is given to two.
+    #[test]
+    fn a_states_lists_come_back_empty() {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        let mut lease = phases.lease();
+        let mut pair = || {
+            lease.insert_state(|cx| Pair {
+                a: cx.local(0),
+                b: cx.local(0),
+            })
+        };
+        let first = pair();
+        let kept = [pair(), pair()];
+        assert!(lease.remove_state(first));
+        let second = lease.insert_state(|cx| Pair {
+            a: cx.local(0),
+            b: cx.local(0),
+        });
+        assert!(lease.remove_state(second));
+        let mut made = kept.to_vec();
+        for _ in 0..3 {
+            made.push(lease.insert_state(|cx| Pair {
+                a: cx.local(0),
+                b: cx.local(0),
+            }));
+        }
+        let mut srcs = Vec::new();
+        for id in made {
+            let pair = lease.state(id).expect("inserted");
+            srcs.extend([pair.a.src(), pair.b.src()]);
+        }
+        srcs.sort_unstable();
+        srcs.dedup();
+        assert_eq!(srcs.len(), 10, "five states of two locals each");
+    }
+
+    crate::state! {
+        struct Sum {
+            n: Local<u32>,
+            twice: Memo<u32>,
+        }
+    }
+
+    /// However many states take a box in turn, its lists name the last
+    /// one's ids alone: they never grow.
+    #[test]
+    fn a_states_lists_name_its_own_ids_alone() {
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        for _ in 0..5 {
+            let id = phases.lease().insert_state(|cx| Sum {
+                n: cx.local(1),
+                twice: cx.memo(|rd, id: StateId<Sum>| *rd.local(&rd.state(id).n) * 2),
+            });
+            let lists = &phases.states.slab.get(id.handle).expect("inserted").lists;
+            assert_eq!((lists.locals.len(), lists.memos.len()), (2, 1));
+            assert!(phases.lease().remove_state(id));
+        }
     }
 
     /// A lens is its handle and its two `fn`s, nothing more, in debug and

@@ -24,8 +24,8 @@ use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_widgets::ab::{
-    BuilderLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, KEYS, RebindLoad,
-    RebindStep, ThemeLoad, ThemeStep,
+    BuilderLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, KEYS, OwnedChurnLoad,
+    RebindLoad, RebindStep, ThemeLoad, ThemeStep,
 };
 use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
 use kui_widgets::feel::{CatalogLook, PartRow, Recipe};
@@ -397,6 +397,20 @@ fn the_rebind_rows_allocate_nothing() {
         assert_eq!(allocs, 0, "{step:?}");
         assert!(folded > 0, "{step:?} visited");
     }
+}
+
+/// The perfcheck's `widgets/owned_state_churn_100`: a page whose 100 rows,
+/// each with a state of its own, are all replaced in every frame allocates
+/// nothing once warm.
+#[test]
+fn replacing_every_row_and_its_state_allocates_nothing() {
+    let mut load = OwnedChurnLoad::new();
+    for _ in 0..4 {
+        load.frame();
+    }
+    let (allocs, folded) = allocations(|| (0..32).map(|_| load.frame()).sum::<u64>());
+    assert_eq!(allocs, 0);
+    assert!(folded > 0);
 }
 
 /// The feel switch's render scene records into the renderer's delta what

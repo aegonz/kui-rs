@@ -26,8 +26,8 @@ use kui_core::node::{
 };
 use kui_core::overlay::{Anchor, Place, PopupSpec, Side};
 use kui_core::phase::{
-    BUILD, Body, BuildCx, Config, InitCx, MEASURE, MeasureCx, Memo, Owned, PAINT, PROPS, PaintCx,
-    Phases, Rd, StateId, TextConfig, lane,
+    BUILD, Body, BuildCx, Config, InitCx, MEASURE, MeasureCx, Memo, PAINT, PROPS, PaintCx, Phases,
+    Rd, StateId, TextConfig, lane,
 };
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
@@ -468,10 +468,16 @@ fn a_merged_burst_of_fresh_buffers_counts_them() {
     assert!(merged_burst(20, true) >= 20 * 256);
 }
 
-/// A body whose box allocates: the mount churn floor's control.
+/// A body whose box allocates when it is not used again.
 struct Boxed(#[expect(dead_code, reason = "its size is what makes its box allocate")] u64);
 
 impl Body for Boxed {}
+
+/// A body that allocates one time of its own: the mount churn floor's
+/// control.
+struct Allocates(#[expect(dead_code, reason = "held, not read")] Box<u64>);
+
+impl Body for Allocates {}
 
 /// Mounts and unmounts between two frames, under the root of a window at
 /// 16 nodes after its first frame and a warm-up burst of 64 (the work
@@ -558,14 +564,99 @@ fn mount_churn_with_semantics_on_allocates_nothing() {
     assert_eq!(mount_churn(&[400, 4_000, 40_000], true, || ()), [0, 0, 0]);
 }
 
-/// The control: the same churn with a body whose box allocates counts one
-/// allocation a mount, so the floor's zeros are readings.
+/// The same churn with a body that has a size, so a box: the boxes
+/// of the nodes that left hold the next ones.
+#[test]
+fn mount_churn_of_sized_bodies_allocates_nothing() {
+    assert_eq!(
+        mount_churn(&[400, 4_000, 40_000], false, || Boxed(7)),
+        [0, 0, 0]
+    );
+}
+
+/// The control: the same churn with a body that allocates one time counts
+/// that one a mount, so the floors' zeros are readings.
 #[test]
 fn mount_churn_counts_a_planted_allocation() {
     let mounts = |pairs: usize| (0..pairs).map(|k| 1 + children(k) as u64).sum::<u64>();
     assert_eq!(
-        mount_churn(&[400, 4_000], false, || Boxed(7)),
+        mount_churn(&[400, 4_000], false, || Allocates(Box::new(7))),
         [mounts(400), mounts(4_000)]
+    );
+}
+
+/// A child of the root with 200 leaves, each with a body `body` makes.
+fn leaves<B: Body>(phases: &mut Phases, body: impl Fn() -> B) -> NodeId {
+    let plain = MountSpec::new(NodeKind::new(1));
+    let root = phases.root();
+    let mut lease = phases.lease();
+    let list = lease.mount(Some(root), At::End, plain, ()).expect("a list");
+    for _ in 0..200 {
+        lease
+            .mount(Some(list), At::End, plain, body())
+            .expect("a leaf");
+    }
+    list
+}
+
+/// The first unmount of a type's bodies allocates nothing either: the list
+/// that keeps their boxes got its room as the boxes were made.
+#[test]
+fn a_types_first_unmount_allocates_nothing() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    phases.set_viewport(800, 600, 1.0);
+    let mut delta = FrameDelta::new();
+    // As many nodes of another type come and go first, for the walk's own
+    // lists and the nodes' slots.
+    for _ in 0..2 {
+        let other = leaves(&mut phases, || ());
+        owner_frame(&mut phases, &mut delta);
+        phases.lease().unmount(other).expect("mounted");
+        owner_frame(&mut phases, &mut delta);
+    }
+    let list = leaves(&mut phases, || Boxed(7));
+    owner_frame(&mut phases, &mut delta);
+    assert_eq!(
+        allocations(|| {
+            phases.lease().unmount(list).expect("mounted");
+        }),
+        0
+    );
+}
+
+/// A mount the table refuses gives its body's box back: refused again and
+/// again it allocates nothing, and the next good one takes the box.
+#[test]
+fn a_refused_mount_keeps_its_box() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut delta = FrameDelta::new();
+    let plain = MountSpec::new(NodeKind::new(1));
+    let root = phases.root();
+    // Twice: a node's slot and the walk's lists, warm.
+    let [_, gone] = [(); 2].map(|()| {
+        let mut lease = phases.lease();
+        let node = lease.mount(Some(root), At::End, plain, ()).expect("mounts");
+        owner_frame(&mut phases, &mut delta);
+        phases.lease().unmount(node).expect("mounted");
+        owner_frame(&mut phases, &mut delta);
+        node
+    });
+    let refuse = |phases: &mut Phases| {
+        let refused = phases.lease().mount(Some(gone), At::End, plain, Boxed(7));
+        assert!(refused.is_err(), "its parent left");
+    };
+    refuse(&mut phases);
+    assert_eq!(
+        allocations(|| {
+            for _ in 0..100 {
+                refuse(&mut phases);
+            }
+            let mut lease = phases.lease();
+            lease
+                .mount(Some(root), At::End, plain, Boxed(7))
+                .expect("mounts");
+        }),
+        0
     );
 }
 
@@ -586,22 +677,16 @@ kui_core::state! {
 /// A node that owns a [`Ticks`], made at its init, and reads it in Build.
 #[derive(Default)]
 struct Ticker {
-    owned: Owned,
     ticks: Option<StateId<Ticks>>,
 }
 
 impl Body for Ticker {
     fn init(&mut self, cx: &mut InitCx<'_>) {
         self.ticks = cx.state(|s| Ticks { n: s.local(0) });
-        self.owned = cx.owned();
-    }
-
-    fn owned(&self) -> Owned {
-        self.owned
     }
 
     fn build(&mut self, rd: &Rd<'_, lane::Build>, _cx: &mut BuildCx<'_>) {
-        if let Some(st) = rd.owned::<Ticks>(&self.owned) {
+        if let Some(st) = self.ticks {
             let _ = *rd.local(&rd.state(st).n);
         }
     }
@@ -637,12 +722,12 @@ fn owner_frame(phases: &mut Phases, delta: &mut FrameDelta) {
 }
 
 /// Owned state: a warm Build of an owner, re-run by a write of its own
-/// state, allocates nothing; and once the window has unmounted and
-/// mounted its owners one time, another unmount of all of them, their
-/// states freed in that frame, allocates nothing (the free queue's room
-/// was taken at the inits, the free lists' by the first unmount).
+/// state, allocates nothing; nor does the first unmount of all of them,
+/// their states freed in that frame (every list got its room at the
+/// inits), nor mounting them again, each with a new state (in the boxes of
+/// the ones that left).
 #[test]
-fn owned_state_warm_builds_and_unmounts_allocate_nothing() {
+fn owned_state_warm_builds_unmounts_and_mounts_allocate_nothing() {
     const OWNERS: u64 = 32;
     let mut phases = Phases::new(Config::default(), || {}, TickerList::default());
     phases.set_viewport(800, 600, 1.0);
@@ -650,6 +735,13 @@ fn owned_state_warm_builds_and_unmounts_allocate_nothing() {
         count: cx.local(OWNERS),
     });
     let root = phases.root();
+    // One node goes first, for the unmount walk's own list.
+    let plain = MountSpec::new(NodeKind::new(1));
+    let mut lease = phases.lease();
+    let one = lease
+        .mount(Some(root), At::End, plain, ())
+        .expect("a mount");
+    lease.unmount(one).expect("mounted");
     phases
         .lease()
         .body_mut::<TickerList>(root)
@@ -689,16 +781,46 @@ fn owned_state_warm_builds_and_unmounts_allocate_nothing() {
     };
     let all = phases.state_count();
     let none = all - OWNERS as usize;
-    count(&mut phases, &mut delta, 0);
-    assert_eq!(phases.state_count(), none, "freed in the frame");
-    count(&mut phases, &mut delta, OWNERS);
-    assert_eq!(phases.state_count(), all, "made again");
+    for round in 0..3 {
+        assert_eq!(
+            allocations(|| count(&mut phases, &mut delta, 0)),
+            0,
+            "unmount {round} of every owner"
+        );
+        assert_eq!(phases.state_count(), none, "freed in the frame");
+        assert_eq!(
+            allocations(|| count(&mut phases, &mut delta, OWNERS)),
+            0,
+            "mount {round} of every owner"
+        );
+        assert_eq!(phases.state_count(), all, "made again");
+    }
+}
+
+/// The first removal of states that own an inbox allocates nothing: the
+/// inboxes' empty slots and the states' ids had their room as they were
+/// made.
+#[test]
+fn a_first_removal_of_states_with_inboxes_allocates_nothing() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut made = Vec::new();
+    for _ in 0..64 {
+        let (inbox, _tx) = Inbox::<u64>::new(phases.changes(), 8, Never);
+        let mut lease = phases.lease();
+        let state = lease.insert_state(|cx| Ticks { n: cx.local(0) });
+        lease.own_inbox(inbox, state, |_, _, _| {});
+        made.push(state);
+    }
     assert_eq!(
-        allocations(|| count(&mut phases, &mut delta, 0)),
-        0,
-        "a warm unmount of every owner"
+        allocations(|| {
+            for &state in &made {
+                let _ = phases.lease().remove_state(state);
+            }
+        }),
+        0
     );
-    assert_eq!(phases.state_count(), none);
+    let lease = phases.lease();
+    assert!(made.iter().all(|&state| lease.state(state).is_none()));
 }
 
 /// A root whose Build names `outer` and, nested in each, `inner`: keys
@@ -981,25 +1103,15 @@ fn scrolled_list(fixed: bool) -> u64 {
 }
 
 /// K-edges (1.5) at the window's level: once warm, a list whose rows each
-/// read a value no row read before (and a memo by turns) allocates what
-/// the same list whose rows all read one value allocates, stepping and
-/// jumping. The read edges' arenas take the room the rows that left gave
-/// back, so the edges add no allocation to a scroll. What both lists
-/// still allocate is the rows' mounts (each row's body box), which is
-/// not the edges': exactly one a row mounted, so any other growth shows.
-/// The test guards the edges' arenas, through the allocations they make;
-/// the edges' own tests read the arenas' lengths.
+/// read a value no row read before (and a memo by turns) allocates nothing,
+/// stepping and jumping, as the same list whose rows all read one value:
+/// the read edges' arenas take the room the rows that left gave back, and
+/// the rows' bodies their boxes. The test guards the edges' arenas, through
+/// the allocations they make; the edges' own tests read the arenas' lengths.
 #[test]
-fn a_scrolled_lists_new_reads_allocate_no_more_than_one_value_read() {
-    let per_row = scrolled_list(false);
-    let fixed = scrolled_list(true);
-    assert_eq!(
-        per_row, fixed,
-        "a scroll over rows reading new values allocates as one over a fixed value"
-    );
-    // Four passes of 24 steps of 4 rows and two jumps of a list's rows.
-    let mounted = 4 * (24 * 4 + 2 * LIST_ROWS);
-    assert_eq!(per_row, mounted, "one body box a row mounted");
+fn a_scrolled_lists_new_reads_allocate_nothing() {
+    assert_eq!(scrolled_list(false), 0, "each row reads a new value");
+    assert_eq!(scrolled_list(true), 0, "each row reads one value");
 }
 
 /// The control: after the same warm-up, rows of another shape (each also

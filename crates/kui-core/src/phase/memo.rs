@@ -50,6 +50,7 @@ use std::marker::PhantomData;
 use super::cx::{Log, Rd};
 use super::edges::Edges;
 use super::lane;
+use super::pool::{self, Beside, Pool};
 use super::state::{StateId, StateKey, States};
 use crate::cells::Rows;
 use crate::handle::{Handle, Slab};
@@ -165,7 +166,7 @@ pub(crate) struct Env<'f> {
 }
 
 /// A memo's function and value, whatever its types.
-trait Compute: Send {
+trait Compute: Any + Send {
     /// Compute, logging the reads in `log`, against the value set aside;
     /// with `always_equal`, keep the old one whatever the result.
     fn compute(&self, env: Env<'_>, state: StateKey, log: &Log, always_equal: bool) -> Outcome;
@@ -185,41 +186,54 @@ struct Cache<S, T> {
     old: Cell<Option<T>>,
 }
 
-impl<S: Send + 'static, T: PartialEq + Send + 'static> Compute for Cache<S, T> {
+/// A memo's inputs: the list stays with its box for the next memo of the
+/// type, which reads about as many.
+impl Beside for Vec<MemoKey> {
+    fn heap(&self) -> usize {
+        self.capacity() * size_of::<MemoKey>()
+    }
+}
+
+/// In an array of one, as the pool keeps it ([`super::pool`]).
+impl<S: Send + 'static, T: PartialEq + Send + 'static> Compute for [Cache<S, T>; 1] {
     fn compute(&self, env: Env<'_>, state: StateKey, log: &Log, always_equal: bool) -> Outcome {
-        let fresh = (self.f)(&Rd::for_memo(env, log), StateId::from_key(state));
-        let (value, outcome) = match self.old.take() {
+        let [cache] = self;
+        let fresh = (cache.f)(&Rd::for_memo(env, log), StateId::from_key(state));
+        let (value, outcome) = match cache.old.take() {
             None => (fresh, Outcome::First),
             Some(old) if always_equal || old == fresh => (old, Outcome::Equal),
             Some(_) => (fresh, Outcome::Changed),
         };
         assert!(
-            self.value.set(value).is_ok(),
+            cache.value.set(value).is_ok(),
             "a memo computes only while its value is set aside"
         );
         outcome
     }
 
     fn stash(&mut self) {
-        if let Some(value) = self.value.take() {
-            *self.old.get_mut() = Some(value);
+        let [cache] = self;
+        if let Some(value) = cache.value.take() {
+            *cache.old.get_mut() = Some(value);
         }
     }
 
     fn restore(&self) {
-        if let Some(old) = self.old.take() {
+        let [cache] = self;
+        if let Some(old) = cache.old.take() {
             // The value is aside whenever the memo is flagged.
-            let _ = self.value.set(old);
+            let _ = cache.value.set(old);
         }
     }
 
     fn recheck(&self, env: Env<'_>, state: StateKey, log: &Log) -> bool {
-        let fresh = (self.f)(&Rd::for_memo(env, log), StateId::from_key(state));
-        self.value.get() == Some(&fresh)
+        let [cache] = self;
+        let fresh = (cache.f)(&Rd::for_memo(env, log), StateId::from_key(state));
+        cache.value.get() == Some(&fresh)
     }
 
     fn value(&self) -> &dyn Any {
-        &self.value
+        &self[0].value
     }
 }
 
@@ -237,6 +251,9 @@ struct Commit {
 /// capacity). See the module doc.
 pub(crate) struct Memos {
     slots: Slab<Slot>,
+    /// The boxes of the memos removed, each with its inputs' list, for the
+    /// next ones.
+    spare: Box<Pool<Vec<MemoKey>>>,
     /// Each source id's memo, or `None` (a cell or a local).
     by_src: Vec<Option<MemoKey>>,
     /// The log pool: one buffer for each recompute running at once.
@@ -270,9 +287,10 @@ pub(crate) struct Memos {
 }
 
 impl Memos {
-    pub(crate) const fn new(recheck: bool) -> Self {
+    pub(crate) fn new(recheck: bool) -> Self {
         Self {
             slots: Slab::new(),
+            spare: Box::default(),
             by_src: Vec::new(),
             pool: RefCell::new(Vec::new()),
             commits: RefCell::new(Vec::new()),
@@ -387,16 +405,18 @@ impl Memos {
         src: u32,
         f: fn(&Rd<'_, lane::Memo>, StateId<S>) -> T,
     ) -> Memo<T> {
+        let (room, inputs) = self.spare.take().unzip();
+        let cache = Cache {
+            f,
+            value: OnceCell::new(),
+            old: Cell::new(None),
+        };
         let key = self.slots.insert(Slot {
             src,
             flag: Cell::new(NEW),
-            inputs: Vec::new(),
+            inputs: inputs.unwrap_or_default(),
             state: None,
-            cache: Box::new(Cache {
-                f,
-                value: OnceCell::new(),
-                old: Cell::new(None),
-            }),
+            cache: pool::boxed(room, cache),
         });
         let at = src as usize;
         if self.by_src.len() <= at {
@@ -424,11 +444,20 @@ impl Memos {
 
     /// Free memo `key`'s slot (its state was removed).
     pub(crate) fn remove(&mut self, key: MemoKey) {
-        if let Some(slot) = self.slots.remove(key)
-            && let Some(at) = self.by_src.get_mut(slot.src as usize)
-        {
+        let Some(Slot {
+            src,
+            mut inputs,
+            cache,
+            ..
+        }) = self.slots.remove(key)
+        else {
+            return;
+        };
+        if let Some(at) = self.by_src.get_mut(src as usize) {
             *at = None;
         }
+        inputs.clear();
+        self.spare.put(cache, inputs);
     }
 
     /// Memo `key` read a memo since removed, and its read list was closed

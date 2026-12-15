@@ -9,9 +9,12 @@ use std::sync::{Arc, Mutex};
 use kui_core::cells::{ByPtr, Local};
 use kui_core::layout::Size;
 use kui_core::node::{MountSpec, NodeKind};
-use kui_core::phase::{Body, Config, MeasureCx, Phases, Rd, StateId, lane};
+use kui_core::overlay::Anchor;
+use kui_core::phase::{Action, Body, Config, MeasureCx, Phases, Rd, StateId, lane};
 use kui_records::{DeltaCapacity, FrameDelta};
-use kui_widgets::{AppRoot, Component, Lay, OwnCx, Root, ScrollState, Ui, Widget};
+use kui_widgets::{
+    AppRoot, Component, Dismissed, Lay, OwnCx, Popup, PopupState, Root, ScrollState, Ui, Widget,
+};
 
 const DELTA: DeltaCapacity = DeltaCapacity {
     arena_bytes: 16 << 10,
@@ -245,6 +248,53 @@ fn an_unmounted_component_frees_its_states() {
     assert_eq!(window.opened(), 2, "fresh: open as made");
 }
 
+/// A pop-up's content is a tree of its own, and finds the states of the
+/// component that declares the pop-up.
+#[test]
+fn a_pop_ups_content_finds_its_declarers_states() {
+    #[derive(PartialEq)]
+    struct Opener(ByPtr<Arc<Counts>>);
+    impl Component for Opener {
+        const OWNS: bool = true;
+        fn own(&self, cx: &mut OwnCx<'_>) {
+            let open = cx.state(|s| Open {
+                open: s.local(true),
+            });
+            self.0.made.lock().unwrap().extend(open);
+        }
+        fn view(&self, ui: &mut Ui<'_>) {
+            let st = ui.own::<Open>();
+            let mut shown = PopupState::new();
+            shown.open();
+            ui.column().show(|ui| {
+                let anchor = Anchor::node(ui.add(Leaf(true)).expect("a mount"));
+                let ignored = Action::new(st, (), |_, _, (), _: Dismissed| {});
+                ui.popup(&shown, Popup::list(anchor, ignored)).show(|ui| {
+                    assert_eq!(self.0.made.lock().unwrap()[..], [ui.own::<Open>()]);
+                    self.0.views.fetch_add(1, Ordering::Relaxed);
+                    ui.add(Leaf(true));
+                });
+            });
+        }
+    }
+    // A window root's component owns nothing: the opener is its child.
+    #[derive(PartialEq)]
+    struct Host(ByPtr<Arc<Counts>>);
+    impl Component for Host {
+        fn view(&self, ui: &mut Ui<'_>) {
+            ui.add(Opener(self.0.share()));
+        }
+    }
+    let counts = Arc::new(Counts::default());
+    let host = Host(ByPtr::new(Arc::clone(&counts)));
+    let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+    unrooted.set_viewport(200, 200, 1.0);
+    let themes = kui_widgets::probe::THEME.install(&mut unrooted.lease());
+    let mut phases = unrooted.root(AppRoot::new(themes, host));
+    phases.frame(true, &mut FrameDelta::with_capacity(DELTA));
+    assert_eq!(counts.views.load(Ordering::Relaxed), 1, "the content ran");
+}
+
 /// A component without `OWNS` that asks for one stops at its view.
 #[test]
 #[should_panic(expected = "set Component::OWNS")]
@@ -260,8 +310,8 @@ fn ui_own_without_owns_panics() {
     phases.frame(true, &mut FrameDelta::with_capacity(DELTA));
 }
 
-/// The owned set lives in the component's body: a component its view
-/// names finds its own (none), not its parent's.
+/// The core keeps each node's own states: a component its view names finds
+/// its own (none), not its parent's.
 #[test]
 fn a_child_component_does_not_see_its_parents_states() {
     static OUTER_FOUND: AtomicBool = AtomicBool::new(false);

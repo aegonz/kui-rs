@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::{
-    BUILD, Body, BuildCx, InitCx, Lease, MeasureCx, Owned, Rd, State, StateCx, StateId, lane,
+    BUILD, Body, BuildCx, InitCx, Lease, MeasureCx, Rd, State, StateCx, StateId, lane,
 };
 
 use crate::look::{Look, Mute, Themed, WidgetProps};
@@ -193,7 +193,6 @@ impl<C: Component> Widget for C {
 
     fn make() -> View<C> {
         View {
-            owned: Owned::NONE,
             component: PhantomData,
         }
     }
@@ -208,11 +207,7 @@ impl<C: Component> Widget for C {
 /// were named in the component's place; they are stacked at its origin.
 /// No baseline is passed up: in a baseline row, a component lines up by
 /// its bottom edge.
-///
-/// It keeps the ids of the states the component owns ([`Component::own`]),
-/// inline: none unless the component sets [`Component::OWNS`].
 pub struct View<C> {
-    owned: Owned,
     component: PhantomData<fn() -> C>,
 }
 
@@ -221,7 +216,7 @@ impl<C: Component> Body for View<C> {
         let component = rd.widget::<C>();
         component
             .widget
-            .view(&mut Ui::owning(cx.kids(), rd, component.look, &self.owned));
+            .view(&mut Ui::new(cx.kids(), rd, component.look));
     }
 
     fn init(&mut self, cx: &mut InitCx<'_>) {
@@ -232,11 +227,6 @@ impl<C: Component> Body for View<C> {
             return;
         };
         component.widget.own(&mut OwnCx { cx: cx.reborrow() });
-        self.owned = cx.owned();
-    }
-
-    fn owned(&self) -> Owned {
-        self.owned
     }
 
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
