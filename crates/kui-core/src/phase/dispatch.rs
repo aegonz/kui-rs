@@ -2763,8 +2763,10 @@ impl Phases {
         now: Instant,
     ) -> Handled {
         // A node in a sleeping page hears none. (A hidden one still does: a
-        // window's hotkeys need no layout.)
-        if Tree::asleep(&self.tree.table, hotkey) {
+        // window's hotkeys need no layout.) The table keeps the bit, so a key
+        // looks no node up for it.
+        debug_assert_eq!(Some(hotkey), self.tree.table.hotkey_node());
+        if self.tree.table.hotkey_asleep() {
             return Handled::No;
         }
         let hop = Hop {

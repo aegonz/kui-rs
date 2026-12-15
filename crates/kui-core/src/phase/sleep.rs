@@ -205,6 +205,7 @@ impl Tree {
         if let Some(lanes) = self.table.lanes_mut(root) {
             lanes.insert(ROOT);
         }
+        self.table.sync_hotkey_sleep();
         // The ones that were listed leave their lists.
         if listed != 0 {
             self.work.stale |= listed;
@@ -265,6 +266,7 @@ impl Tree {
                 }
             }
         }
+        table.sync_hotkey_sleep();
         self.keep_walk(walk);
     }
 
@@ -363,6 +365,12 @@ impl Tree {
         if overlay.pages.list.is_empty() {
             return;
         }
+        let hotkey = self.table.hotkey_node();
+        assert_eq!(
+            self.table.hotkey_asleep(),
+            hotkey.is_some_and(|node| Self::asleep(&self.table, node)),
+            "the hotkey node's kept sleep ({hotkey:?}) is not its lane bits'"
+        );
         for lane in 0..LANES as u8 {
             self.work.each(lane, |node| {
                 assert!(
