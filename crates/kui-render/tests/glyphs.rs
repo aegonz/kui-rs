@@ -3423,12 +3423,8 @@ fn a_modal_dim_covers_glyphs_and_a_quad_beside_them_under_it() {
     );
     println!("glyphs under a 0.4 dim: worst {under} levels off at {at:?}");
     assert!(under <= 2, "under the modal: {under} levels off at {at:?}");
-    let (over, at) = common::worst_over(
-        dimmed.as_raw(),
-        |x, y| pixel(&plain, x, y),
-        width,
-        |x, y| in_modal(x, y),
-    );
+    let (over, at) =
+        common::worst_over(dimmed.as_raw(), |x, y| pixel(&plain, x, y), width, in_modal);
     // The glyph above (10 x 12 at 80, 58) lies inside the modal.
     assert_eq!(over, 0, "the modal and the glyph above it, off at {at:?}");
 }
