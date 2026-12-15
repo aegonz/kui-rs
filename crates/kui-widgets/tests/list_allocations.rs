@@ -210,7 +210,7 @@ fn a_step_beside_kept_rows_costs_what_a_step_does() {
             [forward, back]
         }));
     }
-    assert_eq!(runs[0].0, allowed(2, u64::from(STEP)));
+    assert_eq!(runs[0].0, 0, "a warm step allocates nothing");
     assert_eq!(runs[0], runs[1], "with rows kept on both sides");
 }
 
