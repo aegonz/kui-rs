@@ -11,7 +11,7 @@
 use std::time::Instant;
 
 use kui_core::ab::{
-    BoxedLoad, CellStore, CellStoreEqual, LayoutLoad, LayoutStep, PaintKind, PaintLoad,
+    BoxedLoad, CellStore, CellStoreEqual, IconLoad, LayoutLoad, LayoutStep, PaintKind, PaintLoad,
     PaintWakeKind, PaintWakeLoad,
 };
 use kui_core::cells::{Changes, Latest, Local, Rows, Shared, writer_waits};
@@ -32,7 +32,8 @@ use kui_core::phase::{
 use kui_core::slots::At;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta, KindId, Paint};
-use kui_text::{DeclaredStyles, StyleId, TextStyle};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, SystemFonts, TextStyle};
+use kui_types::catalog::CatalogId;
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -201,6 +202,28 @@ fn the_paint_frames_allocate_nothing() {
         });
         assert_eq!(measured, 0, "{kind:?}");
     }
+}
+
+/// A thousand icons painted again in another ink (`core/icons_1k`): their
+/// glyphs come from a table and keep their slots.
+#[test]
+fn warm_icons_paint_and_allocate_nothing() {
+    let fonts = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(kui_text::testing::PLEX_SANS)
+        .default_family(kui_text::testing::PLEX_SANS_FAMILY)
+        .icon_sets(&[&kui_text::testing::TEST_ICONS])
+        .build();
+    let mut load = IconLoad::new(std::sync::Arc::new(fonts), CatalogId::TEST);
+    for k in 1..16 {
+        load.frame(k);
+    }
+    let measured = allocations(|| {
+        for k in 16..200 {
+            assert_eq!(load.frame(k), 1_000);
+        }
+    });
+    assert_eq!(measured, 0);
 }
 
 /// Warm Paint wake frames (`core/paint_wake_*`, `core/paint_scroll`): a

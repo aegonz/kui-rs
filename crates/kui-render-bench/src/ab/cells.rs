@@ -69,6 +69,9 @@
 //!   Per frame the amounts tick a cent (Measure and Paint from the table,
 //!   no shape; each is written, its glyph run and its line records); then
 //!   Build to Props.
+//! - `core/icons_1k`: a thousand icons at 2x, each its own segment, in
+//!   five sizes. Per frame each takes another ink: its Paint runs and is
+//!   written, one glyph placed from the icon tables.
 //! - `core/pointer_1k`: a window of 1,000 tiles that take the pointer, in
 //!   rows of 32 under one root, which keeps a hit index over them. Per
 //!   frame, one pointer move into another tile, its dispatch (the hit
@@ -195,12 +198,13 @@ use std::sync::Arc;
 use kui_core::ab::{
     BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
     DecoratedTextLoad, FocusLoad, FocusTabsLoad, FreshKind, FreshPaintLoad, GridLoad,
-    HiddenOneshotLoad, HitLoad, KeyRouteDeadlineLoad, KeyRouteHotkeysLoad, KeyRouteLoad,
+    HiddenOneshotLoad, HitLoad, IconLoad, KeyRouteDeadlineLoad, KeyRouteHotkeysLoad, KeyRouteLoad,
     LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, NumFormatLoad, NumericDecoratedLoad,
     PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, PaletteLoad, ReconcileLoad, RowsLoad,
     TextLoad, TextStep,
 };
 use kui_text::FontLibrary;
+use kui_types::catalog::CatalogId;
 
 use super::compare::WorkloadRun;
 use super::measure::{Mark, Tally};
@@ -288,6 +292,9 @@ const NUMERIC_DECORATED: &[(&str, f32)] = &[
     ("core/numeric_decorated_1k", 1.0),
     ("core/numeric_decorated_2x_1k", 2.0),
 ];
+
+/// A thousand icons painted again.
+const ICONS: &str = "core/icons_1k";
 
 /// The hit-test workloads.
 const HITS: &[&str] = &[
@@ -408,6 +415,7 @@ pub const NAMES: &[&str] = &[
     TEXT_MADE[4].0,
     NUMERIC_DECORATED[0].0,
     NUMERIC_DECORATED[1].0,
+    ICONS,
     HITS[0],
     HITS[1],
     HITS[2],
@@ -473,6 +481,20 @@ fn decorated(name: &str, advisory: bool) -> Option<WorkloadRun> {
     }))
 }
 
+/// [`ICONS`]'s run.
+fn icons(name: &str, advisory: bool) -> WorkloadRun {
+    let fonts = FontLibrary::builder()
+        .system_fonts(kui_text::SystemFonts::None)
+        .font_data(kui_text::testing::PLEX_SANS)
+        .default_family(kui_text::testing::PLEX_SANS_FAMILY)
+        .icon_sets(&[&kui_text::testing::TEST_ICONS])
+        .build();
+    let mut load = IconLoad::new(Arc::new(fonts), CatalogId::TEST);
+    measure(name, advisory, |k| {
+        black_box(load.frame(k));
+    })
+}
+
 /// Run the workload `name` (one of [`NAMES`]).
 ///
 /// # Panics
@@ -506,6 +528,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(run) = decorated(name, advisory) {
         return run;
+    }
+    if name == ICONS {
+        return icons(name, advisory);
     }
     if HITS.contains(&name) {
         return hits(name, advisory);
@@ -790,8 +815,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        CHAINS, FRESH, HITS, LAYOUT, LOOPS, NAMES, NUMERIC_DECORATED, PAINTS, RECONCILE, ROWS,
-        TEXT, TEXT_BOLD, TEXT_CUT, TEXT_CUT_JUMP, TEXT_DECORATED, TEXT_MADE, TEXT_PAINT, WAKES,
+        CHAINS, FRESH, HITS, ICONS, LAYOUT, LOOPS, NAMES, NUMERIC_DECORATED, PAINTS, RECONCILE,
+        ROWS, TEXT, TEXT_BOLD, TEXT_CUT, TEXT_CUT_JUMP, TEXT_DECORATED, TEXT_MADE, TEXT_PAINT,
+        WAKES,
     };
 
     /// Every row of every workload table is listed in [`NAMES`] exactly
@@ -802,7 +828,7 @@ mod tests {
             .chain(LAYOUT.iter().map(|row| row.0))
             .chain(TEXT.iter().map(|row| row.0))
             .chain(TEXT_MADE.iter().map(|row| row.0))
-            .chain([TEXT_DECORATED, TEXT_PAINT])
+            .chain([TEXT_DECORATED, TEXT_PAINT, ICONS])
             .chain(NUMERIC_DECORATED.iter().map(|row| row.0))
             .chain(HITS.iter().copied())
             .chain(RECONCILE.iter().copied())
