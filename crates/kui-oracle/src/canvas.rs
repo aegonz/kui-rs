@@ -174,7 +174,9 @@ pub enum Sampling {
     /// rows and columns a pixel. Coverage is linear in light, so the mean
     /// taken before a pixel's one blend is the mean of its blended parts in
     /// linear light, for a shape over what is under it (never a mean of
-    /// stored sRGB bytes).
+    /// stored sRGB bytes). A pixel that a row's clip also cuts takes its
+    /// coverage times its clip share, as under `Native`: a product of two
+    /// means, not the mean of their product.
     Fine,
 }
 
@@ -183,14 +185,14 @@ pub enum Sampling {
 pub const FINE: u32 = 8;
 
 /// Device pixels a side of the tiles [`Sampling::Fine`] draws an outline
-/// in: a tile's mask is 512 × 512 texels, well inside the 8,191 a side
-/// tiny-skia supersamples (past it, tiny-skia draws without
-/// anti-aliasing).
+/// in: a tile's mask is 512 × 512 texels (256 KB), where one mask for a
+/// 2,000 × 1,200 frame at 8 times would take 154 MB, and its fixed-point
+/// runs stay short.
 const TILE: i32 = 64;
 
 impl Sampling {
     /// How many times larger an outline is drawn: 1, or [`FINE`].
-    pub const fn factor(self) -> u32 {
+    pub(crate) const fn factor(self) -> u32 {
         match self {
             Self::Native => 1,
             Self::Fine => FINE,
@@ -241,8 +243,25 @@ fn fill_fine(path: &Path, transform: Transform, area: PixelRect) -> Coverage {
     };
     let whole = (255 * FINE * FINE) as f32;
     let mut coverage = Coverage::zeroed(area);
+    // The outline's device box, a pixel wider each way: a tile outside it
+    // has no ink, and is neither cleared nor filled.
+    let Some(reach) = path
+        .clone()
+        .transform(transform)
+        .map(|placed| placed.bounds())
+    else {
+        return coverage;
+    };
+    let reach =
+        PixelRect::touched_by([reach.left(), reach.top(), reach.right(), reach.bottom()]).outset(1);
     for top in (area.top..area.bottom).step_by(TILE as usize) {
         for left in (area.left..area.right).step_by(TILE as usize) {
+            if PixelRect::new(left, top, left + TILE, top + TILE)
+                .intersect(reach)
+                .is_empty()
+            {
+                continue;
+            }
             mask.clear();
             let placed = transform
                 .post_translate(-left as f32, -top as f32)
@@ -481,7 +500,9 @@ pub(crate) mod tests {
     }
 
     /// The exact share of pixel `(x, y)` inside the convex polygon
-    /// `corners`: the pixel's square cut by each of its sides in turn
+    /// `corners` (at least three, the first three not in a line, so their
+    /// turn gives its orientation): the pixel's square cut by each of its
+    /// sides in turn
     /// (Sutherland-Hodgman), then its area by the shoelace formula, in f64
     /// and with no rasterizer.
     pub(crate) fn exact_share(corners: &[[f64; 2]], x: i32, y: i32) -> f64 {
@@ -557,7 +578,7 @@ pub(crate) mod tests {
     /// 15.33. The bounds keep about 1.5 times fine's reading, far under
     /// native's. Native sampling is read beside it and must be worse, or
     /// the mode would be needless.
-    const FINE_WORST: f64 = 6.0;
+    pub(crate) const FINE_WORST: f64 = 6.0;
     const FINE_MEAN: f64 = 2.5;
 
     #[test]
@@ -637,6 +658,36 @@ pub(crate) mod tests {
             assert_eq!(fine.at(x, y), 1.0, "({x}, {y})");
         }
         assert_eq!(fine.at(5, 60), 0.0);
+        // Tiles start at the area's corner, not at the frame's: from (7,
+        // 37) the seams fall at x 71 and 135 and y 101, and every pixel
+        // reads as it does with tiles from (0, 0).
+        for corners in [&line[..], &block[..]] {
+            let path = path_of(corners);
+            let from_zero = fill_path(
+                &path,
+                Transform::identity(),
+                frame,
+                frame,
+                true,
+                Sampling::Fine,
+            );
+            let area = PixelRect::new(7, 37, 160, 145);
+            let offset = fill_path(
+                &path,
+                Transform::identity(),
+                area,
+                frame,
+                true,
+                Sampling::Fine,
+            );
+            assert_eq!(offset.area(), area);
+            for y in area.top..area.bottom {
+                for x in area.left..area.right {
+                    let (a, b) = (from_zero.at(x, y), offset.at(x, y));
+                    assert!((a - b).abs() <= 1e-6, "({x}, {y}): {a} and {b}");
+                }
+            }
+        }
     }
 
     #[test]

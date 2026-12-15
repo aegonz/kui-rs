@@ -633,8 +633,11 @@ mod tests {
             worst
         };
         let (fine, native) = (worst(Sampling::Fine), worst(Sampling::Native));
-        // The canvas's own bound (10 levels) plus the byte's rounding.
-        assert!(fine <= 11.0, "fine {fine:.2}, native {native:.2}");
+        // The canvas's own bound plus the byte's rounding.
+        assert!(
+            fine <= canvas::tests::FINE_WORST + 1.0,
+            "fine {fine:.2}, native {native:.2}"
+        );
         assert!(native > fine, "fine {fine:.2}, native {native:.2}");
         assert_eq!(
             render(&scene, &[line.into()]).image(),

@@ -224,6 +224,8 @@ impl LineShape {
         builder.line_to(self.b[0], self.b[1]);
         let mut path = builder.finish()?;
         if !self.dashes.is_empty() {
+            // A straight path's dashes are exact at any resolution: only
+            // the stroke below needs `finer`.
             path = path.dash(&StrokeDash::new(self.dashes.clone(), 0.0)?, 1.0)?;
         }
         let stroke = Stroke {
@@ -345,6 +347,47 @@ mod tests {
             .with_common_flags(flags::SNAP);
         let fits = shape(&fits, &stretch, &TABLE, 1.0).expect("drawn");
         assert_eq!((fits.to_device, fits.width), (Transform::identity(), 1.0));
+    }
+
+    #[test]
+    fn a_fine_round_capped_dashed_line_lands_where_a_native_one_does() {
+        // About 10 degrees, 2 px wide, round caps, the first built-in dash.
+        let dashed = line([3.0, 4.2], [57.0, 13.7], 2.0)
+            .with_cap(LineCap::Round)
+            .with_dash(1);
+        let dashed = shape(&dashed, &RowResolved::IDENTITY, &TABLE, 1.0).expect("drawn");
+        let frame = PixelRect::frame(64, 20);
+        let native = dashed.coverage(frame, Sampling::Native);
+        let fine = dashed.coverage(frame, Sampling::Fine);
+        // Ink and its centre (x, y) under each sampling.
+        let (mut ink, mut moment) = ([0.0f64; 2], [[0.0f64; 2]; 2]);
+        let mut worst = 0.0f32;
+        for y in 0..frame.bottom {
+            for x in 0..frame.right {
+                let (n, f) = (native.at(x, y), fine.at(x, y));
+                worst = worst.max((n - f).abs() * 255.0);
+                for (k, v) in [n, f].into_iter().enumerate() {
+                    let v = f64::from(v);
+                    ink[k] += v;
+                    moment[k][0] += v * (f64::from(x) + 0.5);
+                    moment[k][1] += v * (f64::from(y) + 0.5);
+                }
+            }
+        }
+        let centre = |k: usize| [moment[k][0] / ink[k], moment[k][1] / ink[k]];
+        let (n, f) = (centre(0), centre(1));
+        println!(
+            "fine against native: worst pixel {worst:.1} levels, ink {:.3} and {:.3} px, \
+             centre ({:.4}, {:.4}) and ({:.4}, {:.4})",
+            ink[0], ink[1], n[0], n[1], f[0], f[1]
+        );
+        assert!(ink[1] > 40.0, "dashes drawn: {} px", ink[1]);
+        assert!(worst <= 48.0, "worst pixel {worst:.1} levels");
+        assert!((ink[0] - ink[1]).abs() <= 0.02 * ink[1], "{ink:?}");
+        // A shift of one texel (1/8 px) would read 0.125.
+        for axis in 0..2 {
+            assert!((n[axis] - f[axis]).abs() <= 0.05, "{n:?} {f:?}");
+        }
     }
 
     #[test]
