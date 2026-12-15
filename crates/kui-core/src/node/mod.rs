@@ -645,6 +645,9 @@ const NO_CHILD_ROW: u8 = u8::MAX;
 const HOTKEYS_PREEMPT: u8 = 1 << 0;
 const MODAL_CLEAR_OWED: u8 = 1 << 1;
 const TEXT_FLAGS_CHANGED: u8 = 1 << 2;
+/// The mounted [`NodeFlags::HOTKEYS`] node sleeps: its lane bits have
+/// [`ASLEEP_BIT`], kept here so a key tests one bit it loads anyway.
+const HOTKEYS_ASLEEP: u8 = 1 << 3;
 const INPUT_SYNC_PENDING: u8 = MODAL_CLEAR_OWED | TEXT_FLAGS_CHANGED;
 
 /// The flags a [`NodeFlags::HOTKEYS`] node never carries (debug
@@ -688,7 +691,8 @@ pub struct NodeTable {
     modal_roots: u8,
     /// Refused second [`NodeFlags::HOTKEYS`] mounts in release (saturating).
     hotkeys_refused: u8,
-    /// Packed `HOTKEYS_PREEMPT` and `MODAL_CLEAR_OWED` flags.
+    /// Packed `HOTKEYS_PREEMPT`, `MODAL_CLEAR_OWED`, `TEXT_FLAGS_CHANGED`
+    /// and `HOTKEYS_ASLEEP` flags.
     hotkeys_flags: u8,
     row_alloc: RowAlloc,
     totals: ReserveTotals,
@@ -935,6 +939,8 @@ impl NodeTable {
             } else {
                 self.hotkeys_flags &= !HOTKEYS_PREEMPT;
             }
+            // Mounted under a sleeping node, it sleeps from the start.
+            self.sync_hotkey_sleep();
         }
         if parent == NIL && flags.contains(NodeFlags::MODAL) {
             self.modal_roots = self.modal_roots.saturating_add(1);
@@ -1349,6 +1355,30 @@ impl NodeTable {
         self.hotkeys_slot != NIL && self.hotkeys_flags & HOTKEYS_PREEMPT != 0
     }
 
+    /// Whether the mounted [`NodeFlags::HOTKEYS`] node sleeps (bit 6 of its
+    /// [`LaneBits`]): it hears no key. One bit of a byte, kept by
+    /// [`Self::sync_hotkey_sleep`] where a sleep, a wake or the node's
+    /// mount changes it, so a key pays no lookup of the node.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn hotkey_asleep(&self) -> bool {
+        self.hotkeys_flags & HOTKEYS_ASLEEP != 0
+    }
+
+    /// Read the [`NodeFlags::HOTKEYS`] node's sleep from its lane bits into
+    /// [`Self::hotkey_asleep`]: after a walk that set or cleared bit 6 (a
+    /// sleep or a wake), and at its mount.
+    #[cold]
+    pub(crate) fn sync_hotkey_sleep(&mut self) {
+        let asleep =
+            self.hotkeys_slot != NIL && self.lanes[self.hotkeys_slot as usize].0 & ASLEEP_BIT != 0;
+        if asleep {
+            self.hotkeys_flags |= HOTKEYS_ASLEEP;
+        } else {
+            self.hotkeys_flags &= !HOTKEYS_ASLEEP;
+        }
+    }
+
     /// Refused second [`NodeFlags::HOTKEYS`] mounts counted in release builds.
     #[must_use]
     pub const fn hotkeys_refused(&self) -> u32 {
@@ -1503,7 +1533,7 @@ impl NodeTable {
         }
         if self.hotkeys_slot == index {
             self.hotkeys_slot = NIL;
-            self.hotkeys_flags &= !HOTKEYS_PREEMPT;
+            self.hotkeys_flags &= !(HOTKEYS_PREEMPT | HOTKEYS_ASLEEP);
         }
         self.ids.release(id);
         gone

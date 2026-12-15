@@ -1052,28 +1052,77 @@ fn a_page_that_never_hid_gives_no_focus() {
 
 /// A shortcut node in a sleeping page hears no key, one mounted there
 /// asleep and never laid out either; shown, it does. (One outside the pages
-/// with no layout hears them: the key-route load's.)
+/// with no layout hears them: the key-route load's.) On either page, so its
+/// page wakes before the other sleeps in one Build and after it; shown first
+/// or not; mounted before the first frame, or into a page that already
+/// sleeps. The table keeps the node's sleep beside its slot, and each of
+/// these is a writer of it.
 #[test]
 fn a_sleeping_pages_shortcuts_are_silent() {
-    for shown in [0, 1] {
-        let mut w = Window::new(2);
-        w.write(|cells, marks| cells.shown[0].set(marks, shown));
-        let spec = MountSpec {
-            flags: NodeFlags::HOTKEYS,
-            hotkeys_preempt: true,
-            ..PLAIN
-        };
-        let row = Row::new(w.st);
-        let keys = w.mount(w.pages[0], spec, row);
-        w.frame();
-        let mut heard = 0;
-        for page in [1, 0] {
-            w.show(page);
-            w.key();
-            heard += u32::from(page == 0);
-            assert_eq!(w.body(keys).heard, heard, "first {shown}, now {page}");
+    for home in [0, 1] {
+        for shown in [0, 1] {
+            for late in [false, true] {
+                let mut w = Window::new(2);
+                w.write(|cells, marks| cells.shown[0].set(marks, shown));
+                if late {
+                    w.frame();
+                }
+                let spec = MountSpec {
+                    flags: NodeFlags::HOTKEYS,
+                    hotkeys_preempt: true,
+                    ..PLAIN
+                };
+                let row = Row::new(w.st);
+                let keys = w.mount(w.pages[home], spec, row);
+                if late {
+                    // Before any frame: a key at once.
+                    w.key();
+                    let heard = u32::from(shown == home);
+                    assert_eq!(
+                        w.body(keys).heard,
+                        heard,
+                        "on {home}, {shown} shown, mounted"
+                    );
+                }
+                w.frame();
+                let mut heard = w.body(keys).heard;
+                for page in [shown, 1 - shown, shown] {
+                    w.show(page);
+                    w.key();
+                    heard += u32::from(page == home);
+                    assert_eq!(
+                        w.body(keys).heard,
+                        heard,
+                        "on {home}, first {shown}, late {late}, now {page}"
+                    );
+                }
+            }
         }
     }
+}
+
+/// A shortcut node that unmounts while its page sleeps leaves no sleep
+/// behind: a new one mounted awake outside the pages hears keys at once,
+/// and the debug check after each frame finds the kept bit right.
+#[test]
+fn a_sleeping_shortcut_node_unmounted_leaves_no_sleep_behind() {
+    let mut w = Window::new(2);
+    w.write(|cells, marks| cells.shown[0].set(marks, 1));
+    let spec = MountSpec {
+        flags: NodeFlags::HOTKEYS,
+        hotkeys_preempt: true,
+        ..PLAIN
+    };
+    let asleep = w.mount(w.pages[0], spec, Row::new(w.st));
+    w.frame();
+    assert!(w.asleep(asleep));
+    w.phases.lease().unmount(asleep).expect("the shortcut node");
+    w.frame();
+    let root = w.phases.root();
+    let awake = w.mount(root, spec, Row::new(w.st));
+    w.frame();
+    w.key();
+    assert_eq!(w.body(awake).heard, 1, "the new one hears the key");
 }
 
 impl Window {
