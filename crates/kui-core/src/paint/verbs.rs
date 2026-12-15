@@ -2,7 +2,7 @@
 //! and a line's stroke, in points, as plain values a widget can keep in a
 //! `const` table.
 
-use kui_records::{DashEntry, LineCap, Paint, ShadowShape};
+use kui_records::{DashEntry, LineCap, Paint, ShadowShape, flags};
 
 /// A border drawn inside a rounded fill's edge
 /// ([`crate::phase::PaintCx::fill_rrect_bordered`]): it never grows the
@@ -101,6 +101,12 @@ impl Stroke {
             ..self
         }
     }
+
+    /// The common flags its record carries: `SNAP` when it snaps.
+    #[must_use]
+    pub(crate) const fn flags(self) -> u32 {
+        if self.snap { flags::SNAP } else { 0 }
+    }
 }
 
 /// A line's dash pattern ([`Stroke::dash`]): one of the built-in ones,
@@ -109,10 +115,10 @@ impl Stroke {
 /// Its lengths are in widths of the line, so a pattern keeps its look at
 /// any width; it starts at the line's first end with a dash, and each dash
 /// takes the line's cap (a square cap grows a dash by half the width at
-/// each end).
+/// each end, a round one by a half disc).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Dash {
-    /// The window's dash table id (`DashEntry::BUILT_IN`'s index).
+    /// The window's dash table id: the built-in table's index.
     id: u8,
 }
 
@@ -121,7 +127,9 @@ impl Dash {
     pub const SOLID: Self = Self { id: 0 };
     /// Dashes four widths long, two widths apart ([`DashEntry::DASHED`]).
     pub const DASHED: Self = Self { id: 1 };
-    /// Dots one width long, one width apart ([`DashEntry::DOTTED`]).
+    /// Dots one width long, one width apart ([`DashEntry::DOTTED`]). With
+    /// square caps the dots close up into a solid line, and with round caps
+    /// they touch: butt caps leave the gaps.
     pub const DOTTED: Self = Self { id: 2 };
     /// A dash four widths long, then a dot, two widths apart
     /// ([`DashEntry::DASH_DOT`]).
@@ -129,7 +137,7 @@ impl Dash {
 
     /// The window's dash table id the line record carries (0 is solid).
     #[must_use]
-    pub const fn id(self) -> u8 {
+    pub(crate) const fn id(self) -> u8 {
         self.id
     }
 

@@ -2314,12 +2314,11 @@ impl PaintCx<'_> {
     /// a disc otherwise. [`Stroke::new`]'s line is [`Self::draw_line`]'s.
     #[inline]
     pub fn stroke_line(&mut self, a: [f32; 2], b: [f32; 2], stroke: Stroke, paint: Paint) {
-        let snap = if stroke.snap { flags::SNAP } else { 0 };
         let line = self
             .line(a, b, stroke.width, paint)
             .with_cap(stroke.cap)
             .with_dash(stroke.dash.id())
-            .with_common_flags(snap);
+            .with_common_flags(stroke.flags());
         *self.scratch.slot() = line;
     }
 
