@@ -4513,9 +4513,26 @@ impl Phases {
     /// the second scan's stops are the first's less the hidden ones and the
     /// scopes with no member, in another order only under a container with
     /// an order of its own.
+    ///
+    /// From a focus scope's member that takes text, Tab steps among the
+    /// scope's members first ([`Self::tab_in_scope`]): the text keeps the
+    /// arrows the scope steps with.
     #[inline(never)]
     fn tab(&mut self, back: bool, stamp: Stamp, now: Instant) {
-        let to = self.tab_pick(self.tree.focus, back);
+        let focus = self.tree.focus;
+        // From a scope's member that takes text, the scope's next member
+        // first: the arrows are the text's (F-969).
+        let step = match focus {
+            Some(focus)
+                if self.input.flags & INPUT_FOCUS_TAKES_TEXT != 0
+                    && (self.tree.table.node(focus))
+                        .is_some_and(|node| node.flags().contains(NodeFlags::IN_SCOPE)) =>
+            {
+                self.tab_in_scope(focus, back)
+            }
+            _ => None,
+        };
+        let to = step.or_else(|| self.tab_pick(focus, back));
         if to.is_some() {
             self.set_focus(to, FocusCause::Keyboard, stamp, now);
         }

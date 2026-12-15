@@ -108,6 +108,10 @@
 //!   focus left last, two arrow steps in it, past 8 rows of 32 labels that
 //!   take no focus, and along a row of 8 fields with a Tab order of its
 //!   own, back and forth: 4 frames a cycle.
+//! - `core/focus_scopes_1k_unmarked`: the same window and frames with the
+//!   toolbars not marked as controls, so Tab picks each, finds no member it
+//!   can take and passes it in its second scan: the price of a scope of
+//!   controls left unmarked.
 //! - `core/key_route`: a focused leaf 8 levels deep beneath alternating
 //!   `KEYS` and plain ancestors with no `HOTKEYS` node mounted; per frame
 //!   one unhandled key press and release along the key route (MT-D2 §6.1).
@@ -315,6 +319,7 @@ const HITS: &[&str] = &[
 const FOCUS: &str = "core/focus_1k";
 const FOCUS_TABS: &str = "core/focus_tabs_1k";
 const FOCUS_SCOPES: &str = "core/focus_scopes_1k";
+const FOCUS_SCOPES_UNMARKED: &str = "core/focus_scopes_1k_unmarked";
 const KEY_ROUTE: &str = "core/key_route";
 const KEY_ROUTE_TYPING: &str = "core/key_route_typing";
 const KEY_ROUTE_BOTH: &str = "core/key_route_both";
@@ -431,6 +436,7 @@ pub const NAMES: &[&str] = &[
     FOCUS,
     FOCUS_TABS,
     FOCUS_SCOPES,
+    FOCUS_SCOPES_UNMARKED,
     KEY_ROUTE,
     KEY_ROUTE_TYPING,
     KEY_ROUTE_BOTH,
@@ -556,8 +562,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
             black_box(load.frame(k));
         });
     }
-    if name == FOCUS_SCOPES {
-        let mut load = FocusScopesLoad::focus_scopes_1k();
+    if name == FOCUS_SCOPES || name == FOCUS_SCOPES_UNMARKED {
+        let mut load = if name == FOCUS_SCOPES {
+            FocusScopesLoad::focus_scopes_1k()
+        } else {
+            FocusScopesLoad::unmarked()
+        };
         return measure(name, advisory, |k| {
             black_box(load.frame(k));
         });

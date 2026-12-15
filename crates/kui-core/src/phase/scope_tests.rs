@@ -12,6 +12,7 @@ const FOCUSABLE: NodeFlags = NodeFlags::FOCUSABLE;
 const KEYS: NodeFlags = NodeFlags::KEYS;
 const CONTROL: NodeFlags = NodeFlags::TAB_CONTROL;
 const SCOPE: NodeFlags = NodeFlags::FOCUS_SCOPE;
+const TEXT: NodeFlags = NodeFlags::TEXT_ENTRY;
 /// A box every node but the ones with no size takes.
 const BOX: [f32; 4] = [0.0, 0.0, 100.0, 20.0];
 
@@ -293,6 +294,57 @@ fn a_scope_of_controls_steps_on_the_arrows() {
     w.frame();
     ask(&mut w, Some(one));
     assert_eq!(after(&mut w, NamedKey::ArrowRight), Some(two));
+}
+
+/// From a member that takes text, which keeps the arrows, Tab and
+/// Shift-Tab step among its scope's members, then the members of the scope
+/// around it, and leave the outermost at its end; without Full Keyboard
+/// Access they pass the controls (F-969).
+#[test]
+fn tab_from_text_in_a_scope_steps_among_its_members() {
+    use NamedKey::Tab;
+    let (mut w, root) = window();
+    let first = w.add(root, "first", BOX, how(FOCUSABLE));
+    let outer = scope(&mut w, root, "outer", false);
+    w.add(outer, "one", BOX, how(FOCUSABLE | CONTROL));
+    let inner = scope(&mut w, outer, "inner", false);
+    let x = w.add(inner, "x", BOX, how(FOCUSABLE | CONTROL));
+    let text = w.add(inner, "text", BOX, how(FOCUSABLE | TEXT));
+    let three = w.add(outer, "three", BOX, how(FOCUSABLE | CONTROL));
+    let field = w.add(outer, "field", BOX, how(FOCUSABLE | TEXT));
+    let last = w.add(root, "last", BOX, how(FOCUSABLE));
+    w.frame();
+    ask(&mut w, Some(text));
+    assert_eq!(back(&mut w), Some(x), "its scope's previous member");
+    ask(&mut w, Some(text));
+    assert_eq!(after(&mut w, Tab), Some(three), "the outer scope's next");
+    assert_eq!(after(&mut w, Tab), Some(last), "a control leaves as ever");
+
+    w.phases.set_full_keyboard_access(false);
+    ask(&mut w, Some(text));
+    assert_eq!(after(&mut w, Tab), Some(field), "past the controls");
+    assert_eq!(after(&mut w, Tab), Some(last), "the outermost end leaves");
+    assert_eq!(back(&mut w), Some(field), "back where it left");
+    assert_eq!(back(&mut w), Some(text), "the inner scope's member");
+    assert_eq!(back(&mut w), Some(first), "no member before it takes Tab");
+}
+
+/// A field marked as a control, which Tab passes without Full Keyboard
+/// Access, focused by a program: Tab and Shift-Tab count from its place.
+#[test]
+fn tab_from_text_tab_passes_counts_from_its_place() {
+    use NamedKey::Tab;
+    let (mut w, root) = window();
+    let bar = scope(&mut w, root, "bar", false);
+    let a = w.add(bar, "a", BOX, how(FOCUSABLE | TEXT));
+    let odd = w.add(bar, "odd", BOX, how(FOCUSABLE | TEXT | CONTROL));
+    let b = w.add(bar, "b", BOX, how(FOCUSABLE | TEXT));
+    w.frame();
+    w.phases.set_full_keyboard_access(false);
+    assert_eq!(ask(&mut w, Some(odd)), Some(odd), "a program reaches it");
+    assert_eq!(back(&mut w), Some(a), "the member before it");
+    ask(&mut w, Some(odd));
+    assert_eq!(after(&mut w, Tab), Some(b), "the member after it");
 }
 
 /// A focused member that goes, unmounted or hidden, leaves the focus to

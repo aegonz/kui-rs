@@ -10,7 +10,11 @@
 //! ([`Tree::scope_member`]). From inside, Tab counts from the scope and
 //! leaves it. The scope's body moves the focus among the members
 //! ([`super::EventCx::focus_step_in_scope`]), arrows usually. A scope inside
-//! another is one member of it.
+//! another is one member of it. A member that takes text keeps the arrows,
+//! so from it Tab and Shift-Tab step to the next and previous member of its
+//! scope first, as Tab does from a search field in a macOS toolbar
+//! ([`Phases::tab_in_scope`]); at that scope's end, to the outer scope's
+//! next or previous member; at the outermost scope's end they leave it.
 //!
 //! **Full Keyboard Access** is the macOS setting that lets Tab reach every
 //! control. Off, Tab passes the [`NodeFlags::TAB_CONTROL`] nodes, and a
@@ -535,6 +539,58 @@ impl Phases {
                 order.skip_children();
             }
         }
+    }
+
+    /// Tab from `focus`, a member that takes text: the next member of its
+    /// scope (the previous `back`), passing the nodes Tab passes (the
+    /// controls, with Full Keyboard Access off); at that scope's end, the
+    /// next member of the scope around it; `None` at the outermost scope's
+    /// end, where Tab leaves it. Its arrows are the text's, so without this
+    /// the other members would be out of the keys' reach.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn tab_in_scope(&self, focus: NodeId, back: bool) -> Option<NodeId> {
+        let tree = &self.tree;
+        let skip = if self.input.tab_controls() {
+            NodeFlags::NONE
+        } else {
+            NodeFlags::TAB_CONTROL
+        };
+        let scopes = (tree.table.ancestors(focus).skip(1))
+            .filter(|&up| has(&tree.table, up, NodeFlags::FOCUS_SCOPE));
+        for scope in scopes {
+            let mut near = Near::new(Some(focus), back);
+            tree.find_member(scope, |node| {
+                // The focus, or the scope it is in, is met before the tests
+                // of a stop: a control Tab passes may hold it, focused by a
+                // click or a program.
+                let inner = has(&tree.table, node, NodeFlags::FOCUS_SCOPE);
+                if node == focus || (inner && within(&tree.table, focus, node)) {
+                    near.pass();
+                } else if !tree.skipped(node, skip) {
+                    // A control Tab passes, or a scope of them, is none.
+                    let member = if inner {
+                        tree.scope_member(node, skip)
+                    } else {
+                        Some(node)
+                    };
+                    if let Some(member) = member {
+                        near.stop(member);
+                    }
+                }
+                near.found()
+            });
+            if !near.past {
+                // The scan never met the focus (a zero-size one): Tab's
+                // own scan counts from its place.
+                return None;
+            }
+            let to = if back { near.before } else { near.after };
+            if to.is_some() {
+                return to;
+            }
+        }
+        None
     }
 
     /// Ask for the focus to move among the members of `scope`

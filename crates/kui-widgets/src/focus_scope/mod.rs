@@ -21,8 +21,12 @@ use crate::kinds;
 /// outer one, whose member the inner scope is.
 ///
 /// A member that edits text keeps every key: while it has the focus the
-/// scope takes none, and Tab leaves it (as a scroll around a field takes
-/// only Page Up and Page Down).
+/// scope takes none (as a scroll around a field takes only Page Up and Page
+/// Down). From it, Tab and Shift-Tab step to the scope's next and previous
+/// member, as Tab does from a search field in a macOS toolbar, passing the
+/// controls when Full Keyboard Access is off; at the scope's ends they go
+/// on to the next and previous member of a scope around it, and leave the
+/// outermost one.
 ///
 /// Put a scope inside a scroll, not around one. A scroll's keys reach the
 /// node nearest the focus first, so around a scrolling strip of buttons the
