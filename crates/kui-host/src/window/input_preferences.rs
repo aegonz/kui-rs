@@ -2,15 +2,14 @@
 //! scroll bar's track-click choice (F-928) and Full Keyboard Access
 //! (B-pop2).
 //!
-//! The app reads them as the window opens and again after the first press
-//! each time it becomes key: the settings change in System Settings, which
-//! takes the key window from the app, so a window that becomes key again
-//! reads what changed there, and its first press reads what the core had.
-//! Full Keyboard Access is read again after each Tab key-down is sent:
-//! Control-F7 turns it on or off while the app stays key, and the first Tab
-//! after a toggle moves the focus as the core had it. Any other change made
-//! while the window stays key (a `defaults write` from a script) is read
-//! after the first press at its next key gain.
+//! The app reads both once as the window opens. After that the track-click
+//! choice arrives by key-value observing ([`ScrollTrackJumpsObserver`],
+//! F-978): a change made in System Settings, or by a `defaults write`,
+//! reaches the window a few milliseconds later, with no read at a key gain
+//! or a press. Full Keyboard Access is read again after each Tab key-down is
+//! sent: Control-F7 turns it on or off while the app stays key, and the
+//! first Tab after a toggle moves the focus as the core had it. A change
+//! made in System Settings is taken at the next Tab.
 
 /// The OS input settings a window's handlers read. The default is what a
 /// window starts with (kui-core's own), so a read equal to it changes
@@ -45,9 +44,8 @@ impl InputPreferences {
     /// which may wait on its lock or, just after a change, ask the
     /// preferences daemon: about half a millisecond) and Full Keyboard
     /// Access from the app, on the main thread (one property read; off the
-    /// main thread it reads as the default), so the app reads them only at a
-    /// window's open and after a press, never on a frame or ahead of a
-    /// press; elsewhere the defaults.
+    /// main thread it reads as the default). Off macOS it returns the
+    /// defaults. The app reads them only as a window opens.
     #[must_use]
     pub fn read() -> Self {
         Self {
@@ -68,13 +66,20 @@ impl InputPreferences {
     }
 }
 
+/// The global default behind [`InputPreferences::scroll_track_jumps`], one
+/// name for the read and the observer.
+#[cfg(target_os = "macos")]
+fn scroll_track_jumps_key() -> &'static objc2_foundation_03::NSString {
+    objc2_foundation_03::ns_string!("AppleScrollerPagingBehavior")
+}
+
 /// The track-click choice from the user's global defaults; `false` when
 /// unset, as on a Mac that never changed it.
 fn scroll_track_jumps() -> bool {
     #[cfg(target_os = "macos")]
     {
-        use objc2_foundation_03::{NSUserDefaults, ns_string};
-        NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("AppleScrollerPagingBehavior"))
+        objc2_foundation_03::NSUserDefaults::standardUserDefaults()
+            .boolForKey(scroll_track_jumps_key())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -96,6 +101,232 @@ fn full_keyboard_access() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         InputPreferences::default().full_keyboard_access
+    }
+}
+
+/// Follows the scroll bar's track-click choice as it changes (F-978).
+///
+/// It key-value observes the user's defaults: `on_change` is called with
+/// the new choice each time it changes, in another process (System
+/// Settings, `defaults write`) or in this one. Dropping it stops the
+/// observing.
+///
+/// The callback runs on the thread that made the change: for another
+/// process's change, the main thread, through its run loop, a few
+/// milliseconds after the write. It takes the new value from the change
+/// Foundation hands it, so it reads no defaults and allocates nothing of its
+/// own; Foundation builds the change, once per real change. Made and dropped
+/// on the main thread only (not `Send`), so the drop cannot overlap a
+/// callback for another process's change; a write of the key by this
+/// process on another thread, during the drop, is not covered (KUI never
+/// writes it). `on_change` must not panic: it runs inside Foundation's
+/// callback. Foundation's own work for each change in the global domain,
+/// by any process, is not measured.
+#[derive(Debug)]
+pub struct ScrollTrackJumpsObserver {
+    #[cfg(target_os = "macos")]
+    observer: objc2_06::rc::Retained<observe::BoolDefaultObserver>,
+    /// Main thread only.
+    _main_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl ScrollTrackJumpsObserver {
+    /// Start following the track-click choice, calling `on_change` with
+    /// each new value. `None` off the main thread and off macOS.
+    #[must_use]
+    pub fn new(on_change: impl Fn(bool) + Send + Sync + 'static) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            Self::observe(scroll_track_jumps_key(), Box::new(on_change))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = on_change;
+            None
+        }
+    }
+
+    /// The same observer on another boolean default, `key`: a test's own
+    /// key, so no test writes the user's real setting. `None` off the main
+    /// thread and off macOS.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn for_key_testing(
+        key: &str,
+        on_change: impl Fn(bool) + Send + Sync + 'static,
+    ) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            Self::observe(
+                &objc2_foundation_03::NSString::from_str(key),
+                Box::new(on_change),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (key, on_change);
+            None
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn observe(
+        key: &objc2_foundation_03::NSString,
+        on_change: Box<dyn Fn(bool) + Send + Sync>,
+    ) -> Option<Self> {
+        objc2_06::MainThreadMarker::new()?;
+        Some(Self {
+            observer: observe::BoolDefaultObserver::new(key, on_change),
+            _main_thread: std::marker::PhantomData,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ScrollTrackJumpsObserver {
+    fn drop(&mut self) {
+        self.observer.stop();
+    }
+}
+
+/// The key-value observer behind [`ScrollTrackJumpsObserver`].
+#[cfg(target_os = "macos")]
+mod observe {
+    use std::ffi::c_void;
+
+    use objc2_06::rc::Retained;
+    use objc2_06::runtime::{AnyClass, AnyObject, NSObject};
+    use objc2_06::{AnyThread, ClassType, DefinedClass, define_class, msg_send};
+    use objc2_foundation_03::{
+        NSCopying, NSDictionary, NSKeyValueChangeKey, NSKeyValueChangeNewKey,
+        NSKeyValueObservingOptions, NSNumber, NSObjectNSKeyValueObserverRegistration, NSString,
+        NSUserDefaults,
+    };
+
+    pub(super) struct Ivars {
+        /// The default observed.
+        key: Retained<NSString>,
+        /// Called with each new value.
+        on_change: Box<dyn Fn(bool) + Send + Sync>,
+    }
+
+    define_class!(
+        /// Calls its closure with a boolean default's new value, as
+        /// key-value observing reports it on the user's defaults.
+        //
+        // SAFETY:
+        // - NSObject has no subclassing requirements this breaks: the class
+        //   forwards key-value notifications it did not register to super.
+        // - `Drop` is not implemented: the owner unregisters it (`stop`)
+        //   before letting it go.
+        // - The observing method may run on any thread (the one that made
+        //   the change); it reads only the ivars, an immutable string and a
+        //   `Send + Sync` closure.
+        #[unsafe(super(NSObject))]
+        #[name = "KuiBoolDefaultObserver"]
+        #[ivars = Ivars]
+        pub(super) struct BoolDefaultObserver;
+
+        impl BoolDefaultObserver {
+            #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+            fn observe_value(
+                &self,
+                key_path: Option<&NSString>,
+                object: Option<&AnyObject>,
+                change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
+                context: *mut c_void,
+            ) {
+                if context != Self::context() {
+                    // SAFETY: the superclass's own method, with its signature.
+                    return unsafe {
+                        msg_send![
+                            super(self),
+                            observeValueForKeyPath: key_path,
+                            ofObject: object,
+                            change: change,
+                            context: context,
+                        ]
+                    };
+                }
+                (self.ivars().on_change)(new_value(change));
+            }
+        }
+    );
+
+    impl std::fmt::Debug for BoolDefaultObserver {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("BoolDefaultObserver")
+                .field("key", &self.ivars().key)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl BoolDefaultObserver {
+        /// An observer of `key` on the user's defaults, registered, calling
+        /// `on_change` with each new value.
+        pub(super) fn new(
+            key: &NSString,
+            on_change: Box<dyn Fn(bool) + Send + Sync>,
+        ) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(Ivars {
+                key: key.copy(),
+                on_change,
+            });
+            // SAFETY: NSObject's initializer on a fresh allocation.
+            let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+            // `New` only: the window's open reads the starting value.
+            // SAFETY: `stop`, which the owner's drop calls, unregisters it
+            // before the last reference goes.
+            unsafe {
+                NSUserDefaults::standardUserDefaults().addObserver_forKeyPath_options_context(
+                    &this,
+                    &this.ivars().key,
+                    NSKeyValueObservingOptions::New,
+                    Self::context(),
+                );
+            }
+            this
+        }
+
+        /// Unregister: no call comes after this returns, for a change made
+        /// on this thread or from another process.
+        pub(super) fn stop(&self) {
+            // SAFETY: `new` registered this observer for this key and
+            // context, and `stop` runs once, from the owner's drop.
+            unsafe {
+                NSUserDefaults::standardUserDefaults().removeObserver_forKeyPath_context(
+                    self,
+                    &self.ivars().key,
+                    Self::context(),
+                );
+            }
+        }
+
+        /// Tells this class's notifications from its superclass's.
+        fn context() -> *mut c_void {
+            std::ptr::from_ref::<AnyClass>(Self::class())
+                .cast_mut()
+                .cast()
+        }
+    }
+
+    /// The new value in a key-value change: a number's or a string's
+    /// boolean value, as `boolForKey:` reads the usual spellings (YES, NO,
+    /// true, false, 1, 0); `false` for a removed key (`NSNull`, or no
+    /// value), the unset meaning, and for any other type.
+    fn new_value(change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>) -> bool {
+        // SAFETY: a framework-provided constant.
+        let key = unsafe { NSKeyValueChangeNewKey };
+        let Some(new) = change.and_then(|change| change.objectForKey(key)) else {
+            return false;
+        };
+        match new.downcast::<NSNumber>() {
+            Ok(number) => number.boolValue(),
+            Err(new) => new
+                .downcast::<NSString>()
+                .is_ok_and(|text| text.boolValue()),
+        }
     }
 }
 
@@ -135,6 +366,18 @@ mod tests {
                 scroll_track_jumps: true,
                 full_keyboard_access: true,
             }
+        );
+    }
+
+    /// Off the main thread (a test's own thread) no observer is made: it
+    /// is made and dropped on the main thread only, and nothing is
+    /// registered.
+    #[test]
+    fn no_observer_off_the_main_thread() {
+        assert!(
+            std::thread::spawn(|| ScrollTrackJumpsObserver::new(|_| {}).is_none())
+                .join()
+                .unwrap()
         );
     }
 

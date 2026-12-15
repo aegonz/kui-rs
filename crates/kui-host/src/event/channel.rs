@@ -548,12 +548,13 @@ pub enum WindowEvent {
         low_power: bool,
     },
 
-    /// The operating system's input settings changed (F-928): the app
-    /// read them after the first press once the window became key, or Full
-    /// Keyboard Access after a Tab (B-pop2), and found them changed since it
-    /// last gave them ([`crate::window::InputPreferences`]). In order with
-    /// the window's input: what came before it reads the old settings. Not
-    /// coalesced: rare, and the newest one is applied last.
+    /// The operating system's input settings changed (F-928): the
+    /// track-click choice's observer reported a change (F-978), or the app
+    /// read Full Keyboard Access after a Tab (B-pop2), and found them
+    /// changed since it last gave them
+    /// ([`crate::window::InputPreferences`]). In order with the window's
+    /// input: what came before it reads the old settings. Not coalesced:
+    /// rare, and the newest one is applied last.
     InputPreferencesChanged(crate::window::InputPreferences),
 
     /// Component-level input event.

@@ -112,5 +112,5 @@ pub use color_scheme::{
 };
 pub use full_screen_chrome::{ChromeCounts, FullScreenChrome};
 pub use id::WindowId;
-pub use input_preferences::InputPreferences;
+pub use input_preferences::{InputPreferences, ScrollTrackJumpsObserver};
 pub use presentation::WindowPresentation;
