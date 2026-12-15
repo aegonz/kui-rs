@@ -140,9 +140,10 @@ impl Dates {
 }
 
 /// The dates of `raw`, their text placed with `push`, and the fallbacks
-/// they took.
+/// they took, the forms in `force` among them.
 pub(crate) fn derive<'r>(
     raw: &'r RawFacts,
+    force: Fallbacks,
     push: &mut impl FnMut(&str) -> Span,
 ) -> (Dates, Fallbacks) {
     // Names and words, each text placed once; `None` for text the locale
@@ -239,7 +240,7 @@ pub(crate) fn derive<'r>(
         eras: eras.map(|list| widest_of(&list)),
         digit: raw.digits[0].chars().next().map_or(1, char::len_utf8),
     };
-    let (ops, forms, taken) = compile_forms(raw, names, &widest, push);
+    let (ops, forms, taken) = compile_forms(raw, names, &widest, force, push);
     // ISO 8601's week (Monday, 4 days) where the OS gave none.
     let first_weekday = match raw.first_weekday {
         day @ 1..=7 => Weekday::from_sunday(i64::from(day) - 1),
@@ -310,11 +311,14 @@ fn widest_output(ops: &[Op], widest: &Widest) -> usize {
 /// compiles and whose widest output fits [`DateText`] (its own, then the
 /// medium date's for a date form; none: ISO 8601, written by [`date`]), in
 /// one slice, and the fallbacks taken. So a form is chosen once a locale:
-/// a column of dates never mixes two forms.
+/// a column of dates never mixes two forms. A form in `force` skips its
+/// own pattern; a forced medium date is skipped by every date form, so a
+/// pattern the caller rejected is never used.
 fn compile_forms(
     raw: &RawFacts,
     names: Names,
     widest: &Widest,
+    force: Fallbacks,
     push: &mut impl FnMut(&str) -> Span,
 ) -> (Box<[Op]>, [(u16, u8); 12], Fallbacks) {
     let pattern = |key: &str| {
@@ -325,10 +329,14 @@ fn compile_forms(
     let mut taken = Fallbacks::NONE;
     let mut ops = Vec::with_capacity(12 * 8);
     let mut forms = [(0, 0); 12];
+    let medium_forced = force.contains(Fallbacks::date(DateForm::Medium));
     for form in DateForm::ALL {
         let mut chain = [pattern(form.key()), ""];
-        if form.is_date() {
+        if form.is_date() && !medium_forced {
             chain[1] = pattern(DateForm::Medium.key());
+        }
+        if force.contains(Fallbacks::date(form)) {
+            chain[0] = "";
         }
         let mut taken_at = None;
         for (i, text) in chain.into_iter().enumerate() {
@@ -347,7 +355,7 @@ fn compile_forms(
         // is written in ISO 8601 by [`date`] (ASCII digits, the
         // astronomical year) and has no figure.
         if taken_at != Some(0) {
-            taken |= Fallbacks::DATES;
+            taken |= Fallbacks::date(form);
         }
     }
     (ops.into_boxed_slice(), forms, taken)
@@ -413,7 +421,7 @@ fn name_lists<'r, const L: usize, const N: usize>(
 ///
 /// A form whose widest output (years 1 to 9999) would not fit [`DateText`]
 /// was given its next pattern when the locale was made, and reported
-/// ([`Fallbacks::DATES`](crate::Fallbacks::DATES)). A later year that does
+/// ([`Fallbacks::date`](crate::Fallbacks::date)). A later year that does
 /// not fit takes the medium date (a date form), then ISO 8601; nothing is
 /// cut.
 #[must_use]
