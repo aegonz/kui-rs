@@ -1,0 +1,694 @@
+//! The spinner and the busy bar at exact sample times, with no window loop:
+//! what each Paint draws, when it asks for the next one, and the figure's
+//! pixels. A frame runs at every sample a test names, whether one was asked
+//! for or not, so a Paint counted here is one the widget asked for.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use kui_core::anim::MotionMode;
+use kui_core::cells::Local;
+use kui_core::layout::{Size, SizedBox};
+use kui_core::node::{NodeFlags, NodeId};
+use kui_core::phase::{BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId};
+use kui_core::time::FrameInstant;
+use kui_oracle::{Item, Scene};
+use kui_records::{
+    DashEntry, DeltaCapacity, FrameDelta, LineCap, LineRec, Paint, PaletteEntry, QuadRec, Record,
+    RowLocal, RowResolved,
+};
+use kui_widgets::probe::THEME;
+use kui_widgets::{BusyBar, Component, Mute, Spinner, Themes, Token, Ui};
+
+const MS: Duration = Duration::from_millis(1);
+const S: Duration = Duration::from_secs(1);
+/// A 120 Hz refresh.
+const REFRESH: Duration = Duration::from_nanos(8_333_333);
+/// The bar's width, in points.
+const BAR: f32 = 200.0;
+
+kui_core::state! {
+    struct Page {
+        busy: Local<bool>,
+        /// Mounts the second figure of [`Show::Two`].
+        second: Local<bool>,
+    }
+}
+
+/// What the page shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Show {
+    Spinner,
+    /// Shown at once.
+    AtOnce,
+    Stepped,
+    /// Under a look that mutes motion.
+    Muted,
+    /// Of this size, at once.
+    Sized(f32),
+    /// One at once, and one more once `second` is set.
+    Two,
+    Bar,
+}
+
+#[derive(PartialEq)]
+struct View {
+    st: StateId<Page>,
+    show: Show,
+}
+
+impl Component for View {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let busy = Page::busy(self.st);
+        let at_once = Spinner::new().after(Duration::ZERO);
+        ui.column().show(|ui| match self.show {
+            Show::Spinner => {
+                ui.add(Spinner::new().active(busy));
+            }
+            Show::AtOnce => {
+                ui.add(at_once.active(busy));
+            }
+            Show::Stepped => {
+                ui.add(at_once.stepped().active(busy));
+            }
+            Show::Muted => {
+                let muted = ui.current_look().mute(Mute::MOTION);
+                ui.look(muted, |ui| {
+                    ui.add(at_once.active(busy));
+                });
+            }
+            Show::Sized(size) => {
+                ui.add(at_once.size(size).ink(Token::Text));
+            }
+            Show::Two => {
+                ui.add(at_once);
+                if *ui.read(&ui.state(self.st).second) {
+                    ui.add(at_once);
+                }
+            }
+            Show::Bar => {
+                ui.sized(SizedBox::fixed(Size::new(BAR, 20.0))).show(|ui| {
+                    ui.column().show(|ui| {
+                        ui.add(BusyBar::new().after(Duration::ZERO).active(busy));
+                    });
+                });
+            }
+        });
+    }
+}
+
+struct Window {
+    phases: Phases,
+    themes: Themes,
+    delta: FrameDelta,
+    st: StateId<Page>,
+    t0: Instant,
+    scale: f32,
+    /// Every row the frames wrote: no replay holds those a node's Props
+    /// writes.
+    rows: BTreeMap<u32, RowLocal>,
+}
+
+impl Window {
+    /// A window showing `show`, its wait off, its first frame sampled at
+    /// `t0`.
+    fn new(show: Show, t0: Instant, scale: f32) -> Self {
+        let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+        unrooted.set_viewport((240.0 * scale) as u32, (64.0 * scale) as u32, scale);
+        let (st, themes) = {
+            let mut lease = unrooted.lease();
+            let themes = THEME.install(&mut lease);
+            let st = lease.insert_state(|cx| Page {
+                busy: cx.local(false),
+                second: cx.local(false),
+            });
+            (st, themes)
+        };
+        let mut window = Self {
+            phases: unrooted.root(themes.root(View { st, show })),
+            themes,
+            delta: FrameDelta::with_capacity(DeltaCapacity {
+                arena_bytes: 64 << 10,
+                segments: 64,
+                runs: 128,
+                edits: 64,
+                ids: 64,
+            }),
+            st,
+            t0,
+            scale,
+            rows: BTreeMap::new(),
+        };
+        let _ = window.frame(Duration::ZERO);
+        window
+    }
+
+    fn now(show: Show) -> Self {
+        Self::new(show, Instant::now(), 2.0)
+    }
+
+    /// One frame sampled at `t0 + at`: the visits of Build, Measure, Place,
+    /// Paint and Props.
+    fn frame(&mut self, at: Duration) -> [u64; 5] {
+        self.run(false, at)
+    }
+
+    fn run(&mut self, full: bool, at: Duration) -> [u64; 5] {
+        let before = self.phases.visits();
+        self.delta.reset();
+        let _ = self
+            .phases
+            .frame_sampled(full, self.t0 + at, &mut self.delta);
+        for write in self.delta.rows() {
+            self.rows.insert(write.id.index(), write.row);
+        }
+        let made = self.phases.visits().since(before);
+        [BUILD, MEASURE, PLACE, PAINT, PROPS].map(|lane| made.lane(lane))
+    }
+
+    fn set_busy(&mut self, busy: bool) {
+        self.phases
+            .lease()
+            .update(self.st, |page, marks| page.busy.set(marks, busy));
+    }
+
+    fn set_motion(&mut self, mode: MotionMode) {
+        self.themes.set_motion(&mut self.phases.lease(), mode);
+    }
+
+    /// When the window next wakes for a Paint, from `t0`.
+    fn wake(&self) -> Option<Duration> {
+        self.phases.next_paint_wake().map(|at| at - self.t0)
+    }
+
+    /// The figures, in tree order.
+    fn figures(&self) -> Vec<NodeId> {
+        let nodes = self.phases.nodes();
+        let (mut out, mut stack) = (Vec::new(), vec![self.phases.root()]);
+        while let Some(id) = stack.pop() {
+            let node = nodes.node(id).expect("mounted");
+            if node.flags().contains(NodeFlags::WAKES) {
+                out.push(id);
+            }
+            let children: Vec<NodeId> = nodes.children(id).expect("mounted").iter().collect();
+            stack.extend(children.into_iter().rev());
+        }
+        out
+    }
+
+    fn replay(&self) -> FrameDelta {
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 64 << 10,
+            segments: 64,
+            runs: 128,
+            edits: 64,
+            ids: 64,
+        });
+        self.phases.replay(&mut delta);
+        delta
+    }
+
+    /// The `nth` figure's records of `R`'s kind, each with its row.
+    fn records<R: Record + Copy>(&self, nth: usize) -> Vec<(R, u32)> {
+        let (node, delta) = (self.figures()[nth], self.replay());
+        let mut out = Vec::new();
+        for write in delta.segments() {
+            if write.id.index() != node.index() {
+                continue;
+            }
+            for run in delta.runs_of(write) {
+                let records = delta.run_records::<R>(run).unwrap_or_default();
+                out.extend(records.iter().map(|&record| (record, run.row)));
+            }
+        }
+        out
+    }
+
+    /// The `nth` figure's lines.
+    fn lines(&self, nth: usize) -> Vec<LineRec> {
+        let lines = self.records(nth).into_iter();
+        lines.map(|(line, _)| line).collect()
+    }
+
+    /// The bar's quads, each as its box and what its own rows shift and
+    /// fade it by.
+    fn quads(&self) -> Vec<([f32; 4], f32, f32)> {
+        let node = self.figures()[0];
+        let origin = self.phases.origin_row(node).map(|row| row.index());
+        let quads = self.records::<QuadRec>(0).into_iter();
+        quads
+            .map(|(quad, row)| {
+                let (mut shift, mut strength) = (0.0, 1.0);
+                let mut row = Some(row);
+                while let Some(at) = row.filter(|_| row != origin) {
+                    let local = self.rows[&at];
+                    shift += local.affine[2][0];
+                    strength *= local.opacity;
+                    row = local.parent().map(|parent| parent.get());
+                }
+                (quad.rect, shift, strength)
+            })
+            .collect()
+    }
+
+    /// The `nth` figure's spokes' strengths, 0 to 255, from the top.
+    fn strengths(&self, nth: usize) -> Vec<u8> {
+        let of = |line: &LineRec| match line.color_paint() {
+            Some(Paint::Palette { alpha, .. }) => alpha,
+            other => panic!("a spoke in a theme's ink, not {other:?}"),
+        };
+        self.lines(nth).iter().map(of).collect()
+    }
+
+    /// A lone spinner's pixels over black: each one's red.
+    fn coverage(&self) -> (usize, Vec<u8>) {
+        let mut palette = vec![PaletteEntry { rgba: [0.0; 4] }; 1 << 10];
+        for entry in &mut palette {
+            entry.rgba = [1.0; 4];
+        }
+        let origin = RowResolved::new(
+            [[self.scale, 0.0], [0.0, self.scale], [0.0, 0.0]],
+            1.0,
+            RowLocal::NO_CLIP,
+            RowResolved::UNCLIPPED_BOX,
+        );
+        let lines = self.records::<LineRec>(0);
+        let side = (self.phases.rect(self.figures()[0]).expect("laid out")[2] * self.scale) as u32;
+        let rows = vec![origin; lines[0].1 as usize + 1];
+        let items: Vec<Item> = lines.into_iter().map(|(line, _)| line.into()).collect();
+        let scene = Scene {
+            width: side,
+            height: side,
+            clear: [0.0, 0.0, 0.0, 1.0],
+            palette: &palette,
+            rows: &rows,
+            dashes: &DashEntry::default_table(),
+        };
+        let frame = kui_oracle::render(&scene, &items);
+        let red = frame.image().pixels().map(|pixel| pixel.0[0]).collect();
+        (side as usize, red)
+    }
+}
+
+/// Where Paint's visits are in what [`Window::frame`] returns.
+const PAINTS: usize = 3;
+
+/// `paints` Paints, each followed by the bar's Props when `props`.
+const fn only(paints: u64, props: bool) -> [u64; 5] {
+    [0, 0, 0, paints, if props { paints } else { 0 }]
+}
+
+/// `lanes` at every refresh from `from` to `to`, summed.
+fn refreshes(window: &mut Window, from: Duration, to: Duration) -> [u64; 5] {
+    let mut sum = [0; 5];
+    let mut at = from;
+    while at < to {
+        let made = window.frame(at);
+        sum = std::array::from_fn(|lane| sum[lane] + made[lane]);
+        at += REFRESH;
+    }
+    sum
+}
+
+#[test]
+fn a_wait_shows_nothing_for_300_ms_and_asks_for_one_frame() {
+    let mut window = Window::now(Show::Spinner);
+    assert_eq!((window.lines(0), window.wake()), (vec![], None), "off");
+    window.set_busy(true);
+    assert_eq!(window.frame(10 * MS), only(1, false), "the wait starts");
+    assert_eq!(window.wake(), Some(310 * MS), "one wake, at its end");
+    assert_eq!(
+        refreshes(&mut window, 11 * MS, 309 * MS),
+        only(0, false),
+        "a Paint during the delay"
+    );
+    assert_eq!(window.frame(309 * MS), only(0, false), "299 ms into it");
+    assert_eq!(window.lines(0), vec![]);
+    assert_eq!(window.frame(310 * MS), only(1, false), "300 ms into it");
+    assert_eq!(window.lines(0).len(), 8);
+    // Faint first, then its full strength within 200 ms.
+    let peak = |window: &Window| *window.strengths(0).iter().max().expect("eight");
+    let mut last = peak(&window);
+    assert_eq!(last, 0);
+    for at in [350, 400, 450, 500] {
+        assert_eq!(window.frame(at * MS), only(1, false));
+        let now = peak(&window);
+        assert!(now > last, "{now} after {last} at {at} ms");
+        last = now;
+    }
+    let _ = window.frame(510 * MS);
+    assert!(peak(&window) > 225, "full strength: {}", peak(&window));
+}
+
+#[test]
+fn an_answer_within_the_delay_draws_nothing_and_the_next_wait_has_its_own() {
+    let mut window = Window::now(Show::Spinner);
+    window.set_busy(true);
+    let _ = window.frame(10 * MS);
+    window.set_busy(false);
+    assert_eq!(window.frame(290 * MS), only(1, false));
+    assert_eq!((window.lines(0), window.wake()), (vec![], None));
+    window.set_busy(true);
+    let _ = window.frame(300 * MS);
+    assert_eq!(window.wake(), Some(600 * MS), "a new wait, a new delay");
+    let _ = window.frame(600 * MS);
+    assert_eq!(window.lines(0).len(), 8);
+    // Switched off it goes in that frame, and asks for no other.
+    window.set_busy(false);
+    let _ = window.frame(610 * MS);
+    assert_eq!((window.lines(0), window.wake()), (vec![], None));
+    assert_eq!(
+        refreshes(&mut window, 620 * MS, 2 * S),
+        only(0, false),
+        "a Paint while it is off"
+    );
+}
+
+#[test]
+fn it_turns_once_a_second_and_every_figure_is_at_the_same_place() {
+    let mut window = Window::now(Show::Two);
+    let _ = window.frame(100 * MS);
+    let first = window.strengths(0);
+    assert_eq!(first.len(), 8);
+    assert!(
+        *first.iter().min().expect("eight") >= 45,
+        "a spoke gone: {first:?}"
+    );
+    // An eighth of a turn later each spoke is as the one before it was:
+    // clockwise.
+    let _ = window.frame(225 * MS);
+    let next = window.strengths(0);
+    for (i, &was) in first.iter().enumerate() {
+        let now = next[(i + 1) % 8];
+        assert!(now.abs_diff(was) <= 1, "{first:?} then {next:?}");
+    }
+    let _ = window.frame(1_100 * MS);
+    assert_eq!(window.strengths(0), first, "a whole turn");
+    // No spoke jumps from one refresh to the next.
+    let (mut last, mut at) = (first.clone(), 1_100 * MS);
+    while at < 2_100 * MS {
+        at += REFRESH;
+        let _ = window.frame(at);
+        let now = window.strengths(0);
+        for (was, is) in last.iter().zip(&now) {
+            assert!(is.abs_diff(*was) <= 15, "{last:?} then {now:?}");
+        }
+        last = now;
+    }
+    // One mounted 2.37 s in is where the first one is.
+    window
+        .phases
+        .lease()
+        .update(window.st, |page, marks| page.second.set(marks, true));
+    let _ = window.frame(2_370 * MS);
+    assert_eq!(window.strengths(0), window.strengths(1));
+    let _ = window.frame(2_700 * MS);
+    assert_eq!(window.strengths(0), window.strengths(1));
+    assert_ne!(window.strengths(0), first, "0.7 of a turn on");
+}
+
+/// A test's clock may start before the process's first wait: the turn is
+/// the same one, counted back.
+#[test]
+fn a_sample_before_the_first_wait_of_the_process_is_on_the_same_turn() {
+    let now = Instant::now();
+    let _ = Window::new(Show::AtOnce, now, 2.0);
+    // Earlier than any other test's samples.
+    let early = now.checked_sub(100 * S).expect("up for longer");
+    let mut before = Window::new(Show::Two, early, 2.0);
+    let mut after = Window::new(Show::Two, early + 2_000 * S, 2.0);
+    for at in [130 * MS, 777 * MS] {
+        let _ = (before.frame(at), after.frame(at));
+        assert_eq!(before.strengths(0), after.strengths(0), "at {at:?}");
+    }
+}
+
+#[test]
+fn stepped_it_paints_eight_times_a_second() {
+    let mut window = Window::now(Show::Stepped);
+    window.set_busy(true);
+    let _ = window.frame(10 * MS);
+    assert_eq!(
+        refreshes(&mut window, 20 * MS, 2_020 * MS),
+        only(16, false),
+        "over two seconds"
+    );
+    // Nothing it draws changes before the step it asked for.
+    let wake = window.wake().expect("the next step");
+    for before in [100 * MS, 50 * MS, MS] {
+        let sample = FrameInstant::from_input(window.t0 + wake - before);
+        assert_eq!(window.phases.recheck_paint_at(sample), vec![]);
+    }
+    let was = window.strengths(0);
+    let _ = window.frame(wake);
+    let mut turned = was;
+    turned.rotate_right(1);
+    assert_eq!(window.strengths(0), turned, "one spoke on");
+}
+
+/// The figure where motion is reduced: every spoke alike, never gone,
+/// changing at most 15 times a second, and as its wake says.
+fn breathes(window: &mut Window, from: Duration) {
+    let mut seen = Vec::new();
+    let mut paints = 0;
+    let mut at = from;
+    while at < from + 10 * S {
+        let made = window.frame(at);
+        assert_eq!(made, only(made[PAINTS], false));
+        paints += made[PAINTS];
+        let spokes = window.strengths(0);
+        assert_eq!(spokes, vec![spokes[0]; 8], "a spoke of its own at {at:?}");
+        seen.push(spokes[0]);
+        at += REFRESH;
+    }
+    assert!((60..=150).contains(&paints), "{paints} Paints in 10 s");
+    let (low, high) = (
+        *seen.iter().min().expect("seen"),
+        *seen.iter().max().expect("seen"),
+    );
+    assert!((110..=125).contains(&low), "the faintest: {low}");
+    assert!(high >= 250, "the strongest: {high}");
+    let wake = window.wake().expect("the next step");
+    let sample = FrameInstant::from_input(window.t0 + wake.saturating_sub(MS));
+    assert_eq!(window.phases.recheck_paint_at(sample), vec![]);
+}
+
+#[test]
+fn where_motion_is_reduced_it_fades_and_does_not_turn() {
+    for mode in [MotionMode::Calm, MotionMode::Off] {
+        let mut window = Window::now(Show::AtOnce);
+        window.set_motion(mode);
+        window.set_busy(true);
+        breathes(&mut window, 10 * MS);
+    }
+    let mut window = Window::now(Show::Muted);
+    window.set_busy(true);
+    breathes(&mut window, 10 * MS);
+    // The delay is the same, and no fade-in is played after it.
+    let mut window = Window::now(Show::Spinner);
+    window.set_motion(MotionMode::Off);
+    window.set_busy(true);
+    let _ = window.frame(10 * MS);
+    assert_eq!((window.lines(0), window.wake()), (vec![], Some(310 * MS)));
+    let _ = window.frame(310 * MS);
+    assert!(window.strengths(0)[0] >= 110, "{:?}", window.strengths(0));
+}
+
+#[test]
+fn reducing_motion_stops_a_turning_figure_at_its_next_paint() {
+    let mut window = Window::now(Show::AtOnce);
+    window.set_busy(true);
+    let _ = window.frame(10 * MS);
+    let turning = window.strengths(0);
+    assert_ne!(turning, vec![turning[0]; 8]);
+    window.set_motion(MotionMode::Off);
+    breathes(&mut window, 20 * MS);
+    // And back: the next step asks for every frame again.
+    window.set_motion(MotionMode::Full);
+    let wake = window.wake().expect("its next step");
+    let _ = window.frame(wake);
+    let turning = window.strengths(0);
+    assert_ne!(turning, vec![turning[0]; 8]);
+    assert_eq!(window.frame(wake + REFRESH), only(1, false));
+}
+
+/// Crisp on both pixel densities: the figure is the same turned by a
+/// quarter and mirrored, and a slanted spoke is as heavy as a level one.
+#[test]
+fn its_spokes_are_even_at_1x_and_2x() {
+    for scale in [1.0, 2.0] {
+        for size in [12.0, 16.0, 17.0, 24.0, 32.0] {
+            let mut window = Window::new(Show::Sized(size), Instant::now(), scale);
+            // Every spoke at one strength.
+            window.set_motion(MotionMode::Off);
+            let _ = window.frame(3 * S);
+            let wake = window.wake().expect("its next step");
+            let _ = window.frame(wake);
+            let lines = window.lines(0);
+            assert!(lines.iter().all(|line| line.cap() == Some(LineCap::Round)));
+            let (side, red) = window.coverage();
+            assert_eq!(side % 2, 0, "an even side");
+            assert_eq!(side, ((size * scale * 0.5).round() * 2.0) as usize);
+            // The figure is exact: about its centre, spoke `i` turned a
+            // quarter is spoke `i + 2`, and mirrored left to right spoke
+            // `8 - i`, to the last bit a device pixel holds here.
+            let centre = side as f32 / 2.0;
+            let ends = |i: usize| {
+                let [ax, ay, bx, by] = lines[i % 8].ab.map(|v| v * scale - centre);
+                [[ax, ay], [bx, by]]
+            };
+            let near = |p: [[f32; 2]; 2], q: [[f32; 2]; 2]| {
+                (p.as_flattened().iter().zip(q.as_flattened())).all(|(p, q)| (p - q).abs() < 1e-4)
+            };
+            for i in 0..8 {
+                let turned = ends(i).map(|[x, y]| [-y, x]);
+                let mirrored = ends(i).map(|[x, y]| [-x, y]);
+                assert!(
+                    near(turned, ends(i + 2)),
+                    "{size} pt at {scale}x: {i} turned"
+                );
+                assert!(
+                    near(mirrored, ends(8 - i)),
+                    "{size} pt at {scale}x: {i} mirrored"
+                );
+                assert_eq!(lines[i].width, lines[0].width);
+            }
+            // Its pixels: each pixel's ink goes to the spoke whose direction
+            // is nearest. The level spokes are a quarter turn of each other,
+            // and so are the slanted ones; the level spokes' ink is the same
+            // to the bit. Not so the slanted ones': the reference rasterizer
+            // samples a pixel at fixed offsets, so a cap's edge pixel and its
+            // turned image differ by up to 50 of 255 (pixel by pixel the
+            // figure is not even, though its records are). Their ink may
+            // differ by four such pixels, two caps on each of two spokes, no
+            // more. A spoke one alpha level fainter, the least step its ink
+            // has, is further off than that from 24 points on 2x up.
+            let at = |x: usize, y: usize| red[y * side + x];
+            let mut spokes = [0.0_f32; 8];
+            for y in 0..side {
+                for x in 0..side {
+                    let (dx, dy) = (x as f32 + 0.5 - centre, y as f32 + 0.5 - centre);
+                    let turn = dy.atan2(dx) / std::f32::consts::FRAC_PI_4;
+                    let ink = kui_types::srgb_to_linear(f32::from(at(x, y)) / 255.0);
+                    spokes[(turn.round() as i32).rem_euclid(8) as usize] += ink;
+                }
+            }
+            let edge = kui_types::srgb_to_linear(50.0 / 255.0);
+            for (which, first, slack) in [("level", 0, 1e-3), ("slanted", 1, 4.0 * edge)] {
+                let (low, high) = (spokes.iter().skip(first).step_by(2))
+                    .fold((f32::MAX, 0.0_f32), |(low, high), &ink| {
+                        (low.min(ink), high.max(ink))
+                    });
+                assert!(
+                    high - low <= slack,
+                    "{size} pt at {scale}x: the {which} spokes' ink differs by {}: {spokes:?}",
+                    high - low
+                );
+            }
+            let level = spokes.iter().step_by(2).sum::<f32>();
+            let slanted = spokes.iter().skip(1).step_by(2).sum::<f32>();
+            let ratio = slanted / level;
+            assert!(
+                (0.93..1.07).contains(&ratio),
+                "{size} pt at {scale}x: slanted {slanted} against level {level}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_size_with_no_room_for_the_figure_draws_nothing() {
+    for size in [0.0, 1.0, -4.0, f32::NAN] {
+        let window = Window::new(Show::Sized(size), Instant::now(), 2.0);
+        assert_eq!(window.lines(0), vec![], "{size}");
+    }
+}
+
+#[test]
+fn the_bar_travels_there_and_back_on_its_rows_alone() {
+    let mut window = Window::now(Show::Bar);
+    assert_eq!((window.quads(), window.wake()), (vec![], None), "off");
+    window.set_busy(true);
+    assert_eq!(window.frame(10 * MS), only(1, true));
+    let drawn = window.quads();
+    let track = drawn[0];
+    assert_eq!(track.0[2] - track.0[0], BAR, "the track: {track:?}");
+    let records = window
+        .phases
+        .stored_segment(window.figures()[0])
+        .expect("its segment")
+        .records;
+    let mut shifts = Vec::new();
+    let mut at = 10 * MS;
+    while at < 3_210 * MS {
+        at += REFRESH;
+        assert_eq!(window.frame(at), only(1, true), "at {at:?}");
+        assert_eq!(
+            window
+                .phases
+                .stored_segment(window.figures()[0])
+                .expect("its segment")
+                .records,
+            records,
+            "the records changed at {at:?}"
+        );
+        let quads = window.quads();
+        assert_eq!(quads[0].1, 0.0, "the track moved");
+        let (rect, shift, strength) = quads[quads.len() - 1];
+        assert!((strength - 1.0).abs() < 1e-6);
+        assert!(
+            shift >= 0.0 && rect[2] + shift <= BAR + 1e-3,
+            "out of the track: {rect:?} by {shift}"
+        );
+        shifts.push(shift);
+    }
+    let far = BAR - BAR * 0.3;
+    let max = shifts.iter().copied().fold(0.0, f32::max);
+    let min = shifts.iter().copied().fold(BAR, f32::min);
+    let top = shifts.iter().position(|&shift| shift == max).unwrap_or(0);
+    assert!(
+        max > far - 0.1 && min < 0.1,
+        "from {min} to {max} of {far}; around the top: {:?}",
+        &shifts[top.saturating_sub(3)..(top + 4).min(shifts.len())]
+    );
+    // Two sweeps: it turns round four times.
+    let turns = shifts
+        .windows(3)
+        .filter(|three| (three[1] - three[0]) * (three[2] - three[1]) < 0.0)
+        .count();
+    assert!((3..=4).contains(&turns), "{turns} turns");
+    window.set_busy(false);
+    let _ = window.frame(at + REFRESH);
+    assert_eq!((window.quads(), window.wake()), (vec![], None), "off");
+}
+
+#[test]
+fn where_motion_is_reduced_the_bar_is_full_and_fades() {
+    let mut window = Window::now(Show::Bar);
+    window.set_motion(MotionMode::Off);
+    window.set_busy(true);
+    let mut paints = 0;
+    let mut strengths = Vec::new();
+    let mut at = 10 * MS;
+    while at < 10 * S {
+        let made = window.frame(at);
+        assert_eq!(made, only(made[PAINTS], true));
+        paints += made[PAINTS];
+        let quads = window.quads();
+        let (rect, shift, strength) = quads[quads.len() - 1];
+        assert_eq!((rect[2] - rect[0], shift), (BAR, 0.0));
+        strengths.push(strength);
+        at += REFRESH;
+    }
+    assert!((60..=150).contains(&paints), "{paints} Paints in 10 s");
+    let max = strengths.iter().copied().fold(0.0, f32::max);
+    let min = strengths.iter().copied().fold(1.0, f32::min);
+    assert!(max > 0.98 && (0.44..0.5).contains(&min), "{min} to {max}");
+    // A recheck at another time changes nothing a FULL frame then writes.
+    let wake = window.wake().expect("its next step");
+    let last = window.quads();
+    let sample = FrameInstant::from_input(window.t0 + wake + 900 * MS);
+    let _ = window.phases.recheck_paint_at(sample);
+    let _ = window.run(true, wake - MS);
+    assert_eq!(window.quads(), last);
+}

@@ -123,6 +123,7 @@ mod readout;
 mod scroll;
 mod segmented;
 mod spacer;
+mod spinner;
 mod surface;
 mod text;
 pub mod theme;
@@ -183,6 +184,8 @@ pub(crate) mod kinds {
         SCROLL_GRIP_SLOT = 31;
         SCROLL_GRIP = 32;
         POPOVER = 33;
+        SPINNER = 34;
+        BUSY_BAR = 35;
     }
 
     /// The panels catalog's kinds ([`CatalogId::PANELS`]): the action pad
@@ -284,6 +287,7 @@ pub use segmented::{
     SegmentedState, SegmentedStore, StripPageKeyBody, Variant,
 };
 pub use spacer::{Spacer, SpacerBody};
+pub use spinner::{BusyBar, BusyBarBody, Spinner, SpinnerBody};
 pub use surface::{
     ClippedSurface, ClippedSurfaceBody, Elevation, Surface, SurfaceBody, SurfaceProps,
     chassis_clip_box,

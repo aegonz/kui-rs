@@ -361,9 +361,10 @@ pub mod prelude {
     // (kui-widgets). The theme's other nouns are `kui::theme`'s; `State`
     // stays in `kui::body` alone so the two globs never clash.
     pub use kui_widgets::{
-        Button, Divider, Elevation, FieldState, FieldValue, Finish, GridLayout, InlineText, Keymap,
-        KeymapRow, KeymapState, KeymapStatus, Label, Legend, ModText, Scroll, ScrollAxes,
-        ScrollState, Spacer, Surface, Text, TextField, Theme, Toggle, Token, Tone, Tracks,
+        BusyBar, Button, Divider, Elevation, FieldState, FieldValue, Finish, GridLayout,
+        InlineText, Keymap, KeymapRow, KeymapState, KeymapStatus, Label, Legend, ModText, Scroll,
+        ScrollAxes, ScrollState, Spacer, Spinner, Surface, Text, TextField, Theme, Toggle, Token,
+        Tone, Tracks,
     };
     // The containers a view lays its nodes out in, how they align and fit
     // their children, and a child's place in its parent's layout
