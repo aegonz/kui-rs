@@ -779,6 +779,7 @@ mod tests {
         "widgets/declared_part_paint_1k_lent",
         "widgets/room_paint_switch",
         "widgets/spinner_tick",
+        "widgets/busy_bar_tick",
         "list/scroll_in_window_1k",
         "list/scroll_in_window_100k",
         "list/scroll_in_window_10m",

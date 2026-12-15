@@ -343,7 +343,8 @@ fn within(pixels: &[(usize, usize)], [x0, y0, x1, y1]: [usize; 4]) -> bool {
 }
 
 /// A step of it draws the band again, over a retained picture nobody
-/// draws again.
+/// draws again. The spinner steps at every refresh; the bar when its part
+/// reaches another pixel, which is most refreshes but not every one.
 #[test]
 fn its_steps_leave_the_retained_picture_alone() {
     for show in [Show::UnderPopup, Show::Bar] {
@@ -352,9 +353,11 @@ fn its_steps_leave_the_retained_picture_alone() {
         let segment = phases.stored_segment(figure(phases)).expect("its segment");
         assert_eq!(segment.layer, Layer::Overlay);
         let step = busy.steps(60);
+        let steps = if show == Show::Bar { step.frames } else { 60 };
+        assert!(steps >= 30, "{show:?} stepped {steps} times of 60");
         assert_eq!(
             (step.frames, step.builds, step.clean),
-            (60, 60, 60),
+            (steps, steps, steps),
             "{show:?}: a retained redraw"
         );
         let pixels = differing(&busy, &composited(show, false, false));
