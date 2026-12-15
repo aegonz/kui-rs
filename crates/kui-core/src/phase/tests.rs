@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
 use kui_records::DeltaCapacity;
 
@@ -786,6 +787,29 @@ fn a_reader_left_on_a_removed_state_is_not_woken_by_its_reused_id() {
     w.frame();
     assert_eq!(w.runs(reader), runs, "not woken");
     w.phases.check_edges().unwrap();
+}
+
+/// A state put in a removed one's slot, its local taking the removed
+/// local's source id, has an erased id of its own: an id kept past the
+/// removal does not name the state that took its place.
+#[test]
+fn a_removed_states_erased_id_does_not_name_its_successor() {
+    let mut w = Window::new(config(), 0, 0);
+    let (old, freed) = one_local(&mut w, 1);
+    let kept = old.erased();
+    assert_eq!(kept, ErasedStateId::from(old));
+    assert!(w.phases.lease().remove_state(old));
+    w.frame();
+    let (new, taken) = one_local(&mut w, 2);
+    assert_eq!(taken, freed, "the source id is reused");
+    assert_eq!(new.key().index(), old.key().index(), "and the slot");
+    assert_ne!(new.erased(), kept, "but not the state's id");
+    let mut ids = HashSet::from([kept]);
+    assert!(
+        !ids.insert(ErasedStateId::from(old)),
+        "hashed as the same id"
+    );
+    assert!(ids.insert(new.erased()), "and the successor's as another");
 }
 
 /// Reads a removed state's locals around a kept state's local, in Paint:
