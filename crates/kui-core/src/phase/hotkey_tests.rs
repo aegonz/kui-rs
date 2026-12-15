@@ -1,8 +1,8 @@
 //! Key routing tests covering MT-D2 §3.1, §3.1b, §3.2 and §6.4: `Pass::{Preempt, Route, LastStop, Direct}`, `HOTKEYS`,
 //! `MODAL` focus clearing and `key_root`, `KeyCode` pairing,
 //! `focus_takes_text()`, `keys_down()`, `HeldKeys` eviction priority +
-//! `Event::Cancel`, `fresh_modifiers()` / `last_key_up()`, and
-//! `Event::Modifiers`.
+//! `Event::Cancel`, `fresh_modifiers()` / `last_key_up()`,
+//! `Event::Modifiers`, and `scroll_track_jumps()` (F-928).
 
 #![allow(clippy::too_many_lines)]
 
@@ -41,6 +41,7 @@ struct Record {
     keys_down: KeysDown,
     last_key_up: Option<Instant>,
     fresh_mods: Modifiers,
+    track_jumps: bool,
     kind: String,
 }
 
@@ -161,6 +162,7 @@ impl Body for Probe {
             keys_down: cx.keys_down(),
             last_key_up: cx.last_key_up(),
             fresh_mods: cx.fresh_modifiers(),
+            track_jumps: cx.scroll_track_jumps(),
             kind: describe(event),
         };
         self.log.lock().unwrap().push(rec);
@@ -2756,4 +2758,75 @@ fn a_gone_focus_under_a_sheet_falls_to_none() {
     };
     r.dispatch(&[q(true, 10), q(false, 11)], 11);
     assert_eq!(r.phases.focused(), None, "not the field below the sheet");
+}
+
+/// The scroll-track setting (F-928) reaches a press's handler: off until
+/// set, each press reads the value set before its dispatch, and it shares
+/// the input flags with Full Keyboard Access without either moving the
+/// other.
+#[test]
+fn a_press_reads_the_scroll_track_setting() {
+    let mut r = Rig::new();
+    let root = r.root();
+    let _bar = r.mount_child(
+        root,
+        [0.0, 0.0, 100.0, 100.0],
+        spec_with(POINTER),
+        Probe::new(
+            "bar",
+            Size::new(100.0, 100.0),
+            Arc::clone(&r.log),
+            |_, _| Handled::Yes,
+        ),
+    );
+    r.frame();
+    let press = |r: &mut Rig, ms: u64| -> Vec<(String, bool)> {
+        let at = Point::new(10.0, 10.0);
+        let (down, up) = (r.stamp(ms), r.stamp(ms + 1));
+        r.dispatch(
+            &[
+                Input::Down {
+                    button: Button::Primary,
+                    at,
+                    modifiers: Modifiers::NONE,
+                    stamp: down,
+                },
+                Input::Up {
+                    button: Button::Primary,
+                    at,
+                    modifiers: Modifiers::NONE,
+                    stamp: up,
+                },
+            ],
+            ms + 1,
+        )
+        .into_iter()
+        // The press's own events: the hover's enter and leave pass by.
+        .filter(|rec| rec.node == "bar" && (rec.kind == "down" || rec.kind == "up"))
+        .map(|rec| (rec.kind, rec.track_jumps))
+        .collect()
+    };
+    let pages = vec![("down".to_owned(), false), ("up".to_owned(), false)];
+    let jumps = vec![("down".to_owned(), true), ("up".to_owned(), true)];
+
+    assert!(
+        !r.phases.scroll_track_jumps(),
+        "a track press pages until told"
+    );
+    assert_eq!(press(&mut r, 10), pages);
+
+    r.phases.set_scroll_track_jumps(true);
+    assert!(r.phases.scroll_track_jumps());
+    assert_eq!(press(&mut r, 20), jumps);
+
+    // Full Keyboard Access shares the byte: neither setter moves the other.
+    r.phases.set_full_keyboard_access(false);
+    assert!(r.phases.scroll_track_jumps());
+    assert_eq!(press(&mut r, 30), jumps);
+    r.phases.set_scroll_track_jumps(false);
+    assert!(!r.phases.full_keyboard_access());
+    assert_eq!(press(&mut r, 40), pages);
+    r.phases.set_full_keyboard_access(true);
+    assert!(!r.phases.scroll_track_jumps());
+    assert!(r.phases.full_keyboard_access());
 }

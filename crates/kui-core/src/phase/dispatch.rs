@@ -925,6 +925,9 @@ const INPUT_FOCUS_TAKES_TEXT: u8 = 1 << 3;
 const INPUT_HAS_DEADLINES: u8 = 1 << 4;
 /// Full Keyboard Access is off ([`Phases::set_full_keyboard_access`]).
 const INPUT_NO_TAB_CONTROLS: u8 = 1 << 5;
+/// A press on a scroll bar's track jumps there
+/// ([`Phases::set_scroll_track_jumps`]).
+const INPUT_TRACK_JUMPS: u8 = 1 << 6;
 
 /// The pointer's state between dispatches.
 #[derive(Debug)]
@@ -1014,7 +1017,9 @@ pub(super) struct InputState {
     text_dropped: u64,
     /// Packed booleans (`INPUT_BEEP`, `INPUT_COPIED`,
     /// `INPUT_FOCUS_ORIGINS_STALE`, `INPUT_FOCUS_TAKES_TEXT`,
-    /// `INPUT_HAS_DEADLINES`, `INPUT_NO_TAB_CONTROLS`).
+    /// `INPUT_HAS_DEADLINES`, `INPUT_NO_TAB_CONTROLS`,
+    /// `INPUT_TRACK_JUMPS`). Bit 7 is the last free one: the input flag
+    /// after it widens this to a `u16`.
     flags: u8,
     /// The focused node when it takes text, as last seen: inline, since
     /// each delivered event compares it and each Place, Paint and Props
@@ -1039,6 +1044,20 @@ impl InputState {
             self.flags &= !INPUT_NO_TAB_CONTROLS;
         } else {
             self.flags |= INPUT_NO_TAB_CONTROLS;
+        }
+    }
+
+    /// Whether a press on a scroll bar's track jumps there
+    /// ([`Phases::set_scroll_track_jumps`]).
+    pub(super) const fn track_jumps(&self) -> bool {
+        self.flags & INPUT_TRACK_JUMPS != 0
+    }
+
+    pub(super) const fn set_track_jumps(&mut self, on: bool) {
+        if on {
+            self.flags |= INPUT_TRACK_JUMPS;
+        } else {
+            self.flags &= !INPUT_TRACK_JUMPS;
         }
     }
 
@@ -1198,6 +1217,14 @@ impl<'a> EventCx<'a> {
     #[must_use]
     pub const fn focus_takes_text(&self) -> bool {
         self.lease.phases.input.flags & INPUT_FOCUS_TAKES_TEXT != 0
+    }
+
+    /// Whether a primary press on a scroll bar's track jumps there rather
+    /// than paging toward it ([`Phases::set_scroll_track_jumps`]): a scroll
+    /// grip then pages with Option, where it otherwise jumps with Option.
+    #[must_use]
+    pub const fn scroll_track_jumps(&self) -> bool {
+        self.lease.phases.input.track_jumps()
     }
 
     /// Physical non-modifier keys currently held down (both handled and

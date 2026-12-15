@@ -2146,6 +2146,21 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                 self.notify_app_event(event);
                 return self.phases.wants_frame();
             }
+            // In order with input, as an app event: the input that came
+            // before it was made under the old settings, so it is dispatched
+            // first, and a press after it reads the new ones. A frame only
+            // for what that input left the phases.
+            WindowEvent::InputPreferencesChanged(preferences)
+                if self.phases.scroll_track_jumps() != preferences.scroll_track_jumps =>
+            {
+                let dispatched = !self.pending.is_empty();
+                if dispatched {
+                    self.dispatch(now);
+                }
+                self.phases
+                    .set_scroll_track_jumps(preferences.scroll_track_jumps);
+                return dispatched && self.phases.wants_frame();
+            }
             _ => {}
         }
         false
