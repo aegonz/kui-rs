@@ -123,11 +123,12 @@ impl PlacementHost for FakeHost {
 
     fn window(&self) -> Option<HostWindow> {
         let screens = self.screens.borrow();
-        let mut on = screens.iter().filter(|s| Some(s.id) == self.display.get());
+        let on = screens.iter().find(|s| Some(s.id) == self.display.get());
         Some(HostWindow {
             frame: self.frame.get()?,
             zoomed: self.zoomed.get(),
-            screen: on.next().map(|screen| screen.frame),
+            screen: on.map(|screen| screen.frame),
+            display: on.map(|screen| screen.id),
         })
     }
 
@@ -788,6 +789,46 @@ fn a_move_before_the_rearrangement_is_told_keeps_its_place() {
     );
 }
 
+/// Two displays of one size: the first goes and the second takes its
+/// place, and AppKit moves the window onto it before the change is told.
+/// The window's display number tells the second from the first: the old
+/// set keeps the window's place on the first, the new one gets it on the
+/// second.
+#[test]
+fn a_display_that_takes_anothers_place_is_told_apart() {
+    let dir = TempDir::new("same-place");
+    let host = FakeHost::on_a(Frame::new(200.0, 100.0, 900.0, 628.0));
+    let twin = Frame::new(A.x + A.w, A.y, A.w, A.h);
+    *host.screens.borrow_mut() = vec![screen(1, "A", A, true), screen(2, "B", twin, false)];
+    let both = host.screens.borrow().clone();
+    let (mut run, _) = open(dir.path());
+    let mut part = showing(&mut run, &host);
+    moved(
+        &mut run,
+        &host,
+        &mut part,
+        Frame::new(220.0, 100.0, 900.0, 628.0),
+    );
+    run.flush();
+    *host.screens.borrow_mut() = vec![screen(2, "B", A, true)];
+    host.display.set(Some(2));
+    moved(
+        &mut run,
+        &host,
+        &mut part,
+        Frame::new(240.0, 100.0, 900.0, 628.0),
+    );
+    run.flush();
+    let old = saved(&run, &both).expect("the old set's placement");
+    assert_eq!(
+        (old.0.as_str(), old.1.x),
+        ("A", 220.0 - A.x),
+        "its place on B written as its place on A"
+    );
+    let new = saved(&run, &host.screens.borrow()).expect("the new set's placement");
+    assert_eq!((new.0.as_str(), new.1.x), ("B", 240.0 - A.x));
+}
+
 /// A placement the save thread has not taken yet is not lost when the
 /// display set changes: both sets keep their last.
 #[test]
@@ -947,6 +988,11 @@ fn a_marker_that_stayed_is_removed_at_the_exit() {
     assert!(marker.exists(), "the folder was still writable");
     allow(0o700);
     run.at_exit(true);
+    // A pull already under way (the save thread's retry, or another test's
+    // flush of every store) may hold the marker's removal until it ends;
+    // the change mark makes the flush pull once more, after it.
+    run.edit(|_| {});
+    run.flush();
     assert!(!marker.exists(), "the marker was given up");
 }
 

@@ -326,6 +326,10 @@ mod run {
         events: Vec<PlacementEvent>,
         /// The whole frame of the screen the window was last on.
         screen: Option<Frame>,
+        /// That screen's display number: after a rearrangement another
+        /// display can have the frame. Compared within the run, never
+        /// saved.
+        display: Option<u32>,
         /// The whole frame of the screen the restore frame was settled on.
         settled_on: Option<Frame>,
         /// The placement may have changed since the last turn's end.
@@ -596,7 +600,12 @@ mod run {
             if !self.writes {
                 return None;
             }
-            let HostWindow { frame, screen, .. } = host.window()?;
+            let HostWindow {
+                frame,
+                screen,
+                display,
+                ..
+            } = host.window()?;
             if let Some(opening) = opening {
                 let off = (frame.x - opening.outer.x).abs() + (frame.y - opening.outer.y).abs();
                 if off > 0.5 || (self.resizable && frame != opening.outer) {
@@ -613,6 +622,7 @@ mod run {
                 tracker: RestoreTracker::seeded(frame),
                 events: Vec::new(),
                 screen,
+                display,
                 settled_on: screen,
                 dirty: false,
                 capturing: false,
@@ -822,10 +832,15 @@ mod run {
                 return;
             };
             // A window AppKit moved before it told of the change is on a
-            // screen of another frame, too: the old reading is not used.
-            if part.screen != Some(on) || self.stale {
+            // screen of another frame or another display (one that took
+            // the frame of the window's): the old reading is not used. One
+            // that stayed on its display while another came or went keys
+            // to the old set until the change is told, at a place it had
+            // on that display.
+            if part.screen != Some(on) || part.display != window.display || self.stale {
                 self.refresh_screens(host);
                 part.screen = Some(on);
+                part.display = window.display;
             }
             let Some(index) = self.index_of(on) else {
                 return;
