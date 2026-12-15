@@ -33,10 +33,10 @@
 //!
 //! The first panel of a run costs the main thread AppKit's load of the
 //! panel service, tens to hundreds of milliseconds: rule 3's named
-//! exception (host-seam note §3.1). Each show's main-thread time is kept
-//! for the window check's record ([`panel_show_times`], the first one
-//! apart) and logged at debug; so is how each panel was ended
-//! ([`panel_ends`]).
+//! exception (host-seam note §3.1). Each show's main-thread time is logged
+//! at debug and, with `metrics`, kept for the window check's record
+//! (`crate::app::job_times`, the first one apart); how each panel was
+//! ended is counted ([`panel_ends`]).
 
 use std::cell::RefCell;
 use std::io::Write as _;
@@ -51,44 +51,6 @@ use kui_types::host::{HostError, HostJob, HostReply, HostRequest, Ticket};
 
 use crate::app::host_seam::{MainWindow, drop_payload};
 use crate::input::FocusLossCause;
-
-/// The main thread's time to make and show a panel, in microseconds, for
-/// the window check's record (host-seam note §4 (e)); 0 until a panel has
-/// shown.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PanelShowTimes {
-    /// The process's first panel: AppKit loads the panel service for it,
-    /// rule 3's named exception (§3.1).
-    pub first_us: u64,
-    /// The latest panel.
-    pub latest_us: u64,
-}
-
-/// The first show's time, in µs (0: none yet).
-static FIRST_SHOW_US: AtomicU64 = AtomicU64::new(0);
-/// The latest show's time, in µs (0: none yet).
-static LATEST_SHOW_US: AtomicU64 = AtomicU64::new(0);
-
-/// The panels' main-thread times so far ([`PanelShowTimes`]): two relaxed
-/// loads.
-#[must_use]
-pub fn panel_show_times() -> PanelShowTimes {
-    PanelShowTimes {
-        first_us: FIRST_SHOW_US.load(Ordering::Relaxed),
-        latest_us: LATEST_SHOW_US.load(Ordering::Relaxed),
-    }
-}
-
-/// Keep a show's time: the first one apart. At least 1, so 0 stays
-/// "none yet". Returns whether it was the process's first.
-fn keep_show_time(micros: u64) -> bool {
-    let micros = micros.max(1);
-    let first = FIRST_SHOW_US
-        .compare_exchange(0, micros, Ordering::Relaxed, Ordering::Relaxed)
-        .is_ok();
-    LATEST_SHOW_US.store(micros, Ordering::Relaxed);
-    first
-}
 
 /// How the live-sheet table's panels were ended, for the window check's
 /// record (host-seam note §4 (e), risk 5).
@@ -409,8 +371,13 @@ impl Sheets {
         if sheet_key_trace_on() {
             sheet_key_trace(format_args!("begun {ticket:?} us={micros}"));
         }
-        let first = keep_show_time(micros);
-        tracing::debug!(?ticket, first, micros, "a panel showed");
+        #[cfg(feature = "metrics")]
+        {
+            let first = crate::app::job_times::keep_panel(micros);
+            tracing::debug!(?ticket, first, micros, "a panel showed");
+        }
+        #[cfg(not(feature = "metrics"))]
+        tracing::debug!(?ticket, micros, "a panel showed");
     }
 
     /// A panel's completion: answer its job from `outcome`, if its entry

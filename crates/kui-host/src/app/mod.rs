@@ -33,6 +33,8 @@ pub mod identity;
 pub mod ime_overlay;
 pub mod ime_slot;
 mod job_queue;
+#[cfg(feature = "metrics")]
+pub mod job_times;
 #[cfg(target_os = "macos")]
 pub mod locale_source;
 #[cfg(any(test, feature = "testing"))]

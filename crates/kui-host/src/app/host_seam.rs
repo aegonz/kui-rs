@@ -49,15 +49,17 @@ use crate::event::WindowEvent;
 use crate::input::{FocusLossCause, InputEvent};
 use crate::window::WindowId;
 
+/// The main thread's job times, for a window check's record (`metrics`).
+#[cfg(feature = "metrics")]
+pub use crate::app::job_times::{MainJobTimes, main_job_times};
 #[cfg(any(test, feature = "testing"))]
 pub use crate::app::memory_keychain::MemoryKeychain;
 #[cfg(any(test, feature = "testing"))]
 pub use crate::app::scripted_panels::ScriptedPanels;
-/// The panels' main-thread times and ends, for a window check's record.
+/// The panels' ends and the window's key focus, for a window check's record.
 #[doc(hidden)]
 pub use crate::app::services::panels::{
-    FocusLosses, PanelEnds, PanelShowTimes, focus_losses, panel_ends, panel_show_times,
-    sheet_key_trace, sheet_key_trace_on,
+    FocusLosses, PanelEnds, focus_losses, panel_ends, sheet_key_trace, sheet_key_trace_on,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use fake::{FakeHost, Seen};
@@ -606,8 +608,9 @@ impl ProcessExecutor {
         true
     }
 
-    /// Run one job, timed at debug level; a job nobody wants any more
-    /// drops unrun ([`wanted`]). A panel request shows its panel
+    /// Run one job, timed at debug level and, with `metrics`, into the
+    /// main-job table (`crate::app::job_times`); a job nobody wants any more
+    /// drops unrun ([`wanted`]), untimed. A panel request shows its panel
     /// ([`Self::show_panel`]); a cancel of a panel showing closes it;
     /// every other job runs with `run`.
     fn run_one(&self, job: HostJob) {
@@ -615,18 +618,18 @@ impl ProcessExecutor {
             return;
         };
         let ticket = job.ticket;
-        let timed = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
+        let timed = (cfg!(feature = "metrics") || tracing::enabled!(tracing::Level::DEBUG))
+            .then(Instant::now);
         match job.request {
             HostRequest::OpenPanel(_) | HostRequest::SavePanel(_) => self.show_panel(job),
             HostRequest::Cancel { ticket, .. } if self.sheets.cancel(ticket) => {}
             _ => (self.run)(job),
         }
         if let Some(start) = timed {
-            tracing::debug!(
-                ?ticket,
-                micros = start.elapsed().as_micros(),
-                "a main host job ran"
-            );
+            let micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            #[cfg(feature = "metrics")]
+            crate::app::job_times::keep_job(micros);
+            tracing::debug!(?ticket, micros, "a main host job ran");
         }
     }
 

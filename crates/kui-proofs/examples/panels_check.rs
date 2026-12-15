@@ -32,7 +32,10 @@
 //! Each answer line carries `show_us=<µs>` (the main thread's time for the
 //! latest panel shown: its make and show) and `first_show_us=<µs>` (the
 //! run's first panel, apart: the named exception, AppKit loading the panel
-//! service). The paths picked are not written; their count is.
+//! service), then `job_us=<µs>`, `job_max_us=<µs>` and `jobs=<n>` (every
+//! main host job's run: the latest, the longest, how many), all from
+//! kui-host's main-job table (`main_job_times`, its `metrics`). The paths
+//! picked are not written; their count is.
 //!
 //! **`ends`** (kui-host's `panel_ends`, read on the main thread after the
 //! run, and at the twice arm's orphan read): `at_close` (sheets a close
@@ -175,7 +178,7 @@ use kui_core::phase::{Body, Marks, PaintCx, Rd, StateId, Untracked, lane};
 use kui_core::remote::{Remote, Reply};
 use kui_frame::timings::FrameTimings;
 use kui_host::app::host_seam::{
-    HostFuture, HostHandle, PanelEnds, focus_losses, panel_ends, panel_show_times,
+    HostFuture, HostHandle, PanelEnds, focus_losses, main_job_times, panel_ends,
 };
 use kui_records::Paint;
 use kui_types::{Color, Size};
@@ -421,12 +424,19 @@ fn unsure(why: String) {
         .push(why);
 }
 
-/// The panel times kui-host keeps: `show_us` and `first_show_us`.
+/// The panel times in kui-host's main-job table (`metrics`, which this
+/// check gets through kui-app's): `show_us` and `first_show_us`, the
+/// panels' make and show; `job_us`, `job_max_us` and `jobs`, every main
+/// job's run.
 fn show_times() -> String {
-    let times = panel_show_times();
+    let times = main_job_times();
     format!(
-        "show_us={} first_show_us={}",
-        times.latest_us, times.first_us
+        "show_us={} first_show_us={} job_us={} job_max_us={} jobs={}",
+        times.latest_panel_us,
+        times.first_panel_us,
+        times.job_latest_us,
+        times.job_max_us,
+        times.jobs
     )
 }
 
