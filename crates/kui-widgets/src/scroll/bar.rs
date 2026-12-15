@@ -148,8 +148,7 @@ impl<A: ScrollAt> Body for ScrollBarBody<A> {
     fn props(&mut self, rd: &Rd<'_, lane::Props>, cx: &mut PropsCx<'_>) {
         let bar = rd.widget::<ScrollBar<A>>();
         let model = bar.state.get(rd.state(bar.state.state()));
-        let extent = model.bar_extent(rd);
-        let [fx, fy] = model.shown(rd, bar.axes).fraction;
+        let (extent, [fx, fy]) = model.bar_props(rd, bar.axes);
         let metrics = bar.look.scroll_metrics(rd);
 
         let [geom_y, geom_x] = bars(extent, bar.axes, metrics);

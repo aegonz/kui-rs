@@ -267,6 +267,16 @@ fn max_total(count: u32, pitch: f32, gap: f32, vh: f32) -> f64 {
     (f64::from(count) * f64::from(pitch) - f64::from(gap) - f64::from(vh)).max(0.0)
 }
 
+/// The bar's extent: the whole rows' length, not the rows placed.
+#[inline]
+fn bar_extent_of(viewport: Size, rows: u32, pitch: f32, gap: f32) -> ScrollExtent {
+    let length = f64::from(rows) * f64::from(pitch) - f64::from(gap);
+    ScrollExtent {
+        content: Size::new(viewport.width, length.max(0.0) as f32),
+        viewport,
+    }
+}
+
 /// The total offset of `pos` at `pitch`.
 fn total_of(pos: ListPos, pitch: f32) -> f64 {
     f64::from(pos.row) * f64::from(pitch) + f64::from(pos.within.clamp(0.0, pitch))
@@ -361,15 +371,25 @@ impl ListState {
 
     /// The largest total offset now.
     fn max_now(&mut self) -> f64 {
-        let (pitch, vh) = (self.pitch_now(), self.viewport_now());
-        max_total(*self.rows.current(), pitch, *self.gap.current(), vh)
+        let pitch = self.pitch_now();
+        self.max_at(pitch)
+    }
+
+    /// [`Self::max_now`] at `pitch`, the pitch now, which the caller read.
+    fn max_at(&mut self, pitch: f32) -> f64 {
+        max_total(
+            *self.rows.current(),
+            pitch,
+            *self.gap.current(),
+            self.viewport_now(),
+        )
     }
 
     /// The total offset drawn now, in points: the stored position clamped
     /// to the end.
     pub fn drawn_now(&mut self) -> f64 {
         let pitch = self.pitch_now();
-        let max = self.max_now();
+        let max = self.max_at(pitch);
         total_of(*self.position.current(), pitch).min(max)
     }
 
@@ -377,7 +397,14 @@ impl ListState {
     /// and move the window and the base with it. Marks only what changed.
     fn set_total(&mut self, marks: &mut Marks, total: f64) {
         let pitch = self.pitch_now();
-        let total = total.clamp(0.0, self.max_now());
+        let max = self.max_at(pitch);
+        self.set_total_at(marks, total, pitch, max);
+    }
+
+    /// [`Self::set_total`] with the pitch now and the largest total offset,
+    /// which the caller read: a move reads each once.
+    fn set_total_at(&mut self, marks: &mut Marks, total: f64, pitch: f32, max: f64) {
+        let total = total.clamp(0.0, max);
         let p = f64::from(pitch);
         let rows = (total / p).floor();
         // `as` saturates; a total past u32::MAX rows is past any count.
@@ -412,18 +439,20 @@ impl ListState {
         if !dy.is_finite() {
             return 0.0;
         }
-        let from = self.drawn_now();
-        let to = (from + f64::from(dy)).clamp(0.0, self.max_now());
-        let stored = total_of(*self.position.current(), self.pitch_now());
+        let pitch = self.pitch_now();
+        let max = self.max_at(pitch);
+        let stored = total_of(*self.position.current(), pitch);
+        let from = stored.min(max);
+        let to = (from + f64::from(dy)).clamp(0.0, max);
         // A stored position past the end is pulled back even when the
         // drawn one does not move.
         if to != stored {
-            self.set_total(marks, to);
+            self.set_total_at(marks, to, pitch, max);
         }
         // What is stored, not `to`: a `within` rounded to `f32` can sit a
         // hair under the end, and the next wheel there must read as no
         // move.
-        (self.drawn_now() - from) as f32
+        (total_of(*self.position.current(), pitch).min(max) - from) as f32
     }
 
     /// Scroll so row `p` sits at `align` (clamped to the rows and the end).
@@ -475,8 +504,11 @@ impl ListState {
             return false;
         }
         let p = p.min(count - 1);
+        // The pitch and the end, read once for the move.
+        let pitch_now = self.pitch_now();
+        let max = self.max_at(pitch_now);
         let (pitch, gap, vh) = (
-            f64::from(self.pitch_now()),
+            f64::from(pitch_now),
             f64::from(*self.gap.current()),
             f64::from(vh.max(0.0)),
         );
@@ -489,7 +521,7 @@ impl ListState {
         };
         let lo = p.saturating_sub(margin_rows);
         let hi = p.saturating_add(margin_rows).min(count - 1);
-        let from = self.drawn_now();
+        let from = total_of(*self.position.current(), pitch_now).min(max);
         let top = f64::from(lo) * pitch;
         let total = if vh <= 0.0 || top < from {
             top
@@ -502,7 +534,7 @@ impl ListState {
             }
         };
         let before = *self.position.current();
-        self.set_total(marks, total);
+        self.set_total_at(marks, total, pitch_now, max);
         *self.position.current() != before
     }
 
@@ -690,14 +722,32 @@ impl ScrollModel for ListState {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn bar_extent<R: ScrollReads>(&self, r: &R) -> ScrollExtent {
-        let viewport = r.local(&self.placed).extent.viewport;
-        let pitch = snap_pitch(*r.local(&self.pitch), r.local(&self.placed).scale);
-        let length =
-            f64::from(*r.local(&self.rows)) * f64::from(pitch) - f64::from(*r.local(&self.gap));
-        ScrollExtent {
-            content: Size::new(viewport.width, length.max(0.0) as f32),
-            viewport,
+        let Placed { extent, scale, .. } = *r.local(&self.placed);
+        let pitch = snap_pitch(*r.local(&self.pitch), scale);
+        bar_extent_of(
+            extent.viewport,
+            *r.local(&self.rows),
+            pitch,
+            *r.local(&self.gap),
+        )
+    }
+
+    /// One read of each local the two share: the bar's Props runs at
+    /// every scroll.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn bar_props<R: ScrollReads>(&self, r: &R, axes: ScrollAxes) -> (ScrollExtent, [f32; 2]) {
+        let Placed { extent, scale, .. } = *r.local(&self.placed);
+        let pitch = snap_pitch(*r.local(&self.pitch), scale);
+        let (rows, gap) = (*r.local(&self.rows), *r.local(&self.gap));
+        let bar = bar_extent_of(extent.viewport, rows, pitch, gap);
+        if !axes.scrolls_y() {
+            return (bar, [0.0, 0.0]);
         }
+        let max = max_total(rows, pitch, gap, extent.viewport.height);
+        let total = total_of(*r.local(&self.position), pitch).min(max);
+        let fraction = if max > 0.0 { (total / max) as f32 } else { 0.0 };
+        (bar, [0.0, fraction])
     }
 
     #[allow(clippy::inline_always)]
