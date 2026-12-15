@@ -17,6 +17,10 @@ use kui_core::layout::Axis;
 use kui_widgets::list::{ListPos, ListState, MIN_PITCH, Window};
 use kui_widgets::{Finish, InlineText, Placed, ScrollAt, ScrollAxes, ScrollModel, Tone};
 
+use kui_data::{PubMsg, Publication};
+
+use crate::fed::FedSource;
+
 /// The app's id for a row: a record, a list entry, an inventory item.
 ///
 /// Shares the `u32` domain of [`LensAt`] so [`Source::at`] names any single row
@@ -373,6 +377,17 @@ impl<S: State, M: Copy + PartialEq + Send + 'static, Arg: 'static> TableAction<A
     }
 }
 
+/// What a [`TableState::set_rows_as`] changed, as its caller knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowsChange {
+    /// Rows that stayed may have changed their relative order (a re-sort):
+    /// the scroll position is kept, so the same positions stay in view.
+    Reordered,
+    /// Only inserts and removes: an anchored view (scrolled down, or the
+    /// pointer over the rows) keeps its rows where they are on screen.
+    Shifted,
+}
+
 /// Whether a [`TableState::select`] or reveal found a mounted slot for its key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shown {
@@ -578,6 +593,108 @@ pub(crate) struct PendingReveal {
     from: ListPos,
 }
 
+/// The rows' order: positions to rows.
+pub(crate) enum Order {
+    /// An app-ordered table's: every row the app passed
+    /// ([`TableState::set_rows`]), in its order. Grown only past its
+    /// high-water mark.
+    Keyed(Vec<Slot>),
+    /// A fed table's: the data worker's publication last applied
+    /// ([`crate::FedSource::apply`]), one band-0 key a position and its
+    /// inverse.
+    Fed(Box<Publication>),
+}
+
+impl fmt::Debug for Order {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Keyed(rows) => f.debug_tuple("Keyed").field(&rows.len()).finish(),
+            Self::Fed(publication) => f.debug_tuple("Fed").field(publication).finish(),
+        }
+    }
+}
+
+impl Order {
+    /// How many rows the order holds.
+    fn len(&self) -> usize {
+        match self {
+            Self::Keyed(rows) => rows.len(),
+            Self::Fed(publication) => publication.order().len(),
+        }
+    }
+
+    /// The row at position `p` (below [`Self::len`]).
+    #[inline]
+    fn at(&self, p: u32) -> Slot {
+        match self {
+            Self::Keyed(rows) => rows[p as usize],
+            Self::Fed(publication) => Slot::row(publication.order()[p as usize]),
+        }
+    }
+
+    /// The position of `key` in `band` (`None`: either band): a scan of a
+    /// keyed order (a key press's cost, never a frame's), the inverse of a
+    /// fed one (whose rows are band 0's).
+    fn find(&self, key: RowKey, band: Option<u8>) -> Option<u32> {
+        match self {
+            Self::Keyed(rows) => rows
+                .iter()
+                .position(|s| match band {
+                    Some(b) => s.keys.get(usize::from(b)) == Some(&key),
+                    None => s.keys.contains(&key),
+                })
+                .and_then(|p| u32::try_from(p).ok()),
+            Self::Fed(publication) => match band {
+                None | Some(0) => publication.pos_of(key),
+                Some(_) => None,
+            },
+        }
+    }
+
+    /// The key `step` rows that show a key in band `b` away from position
+    /// `from`, or the last one there is on the way.
+    fn step(&self, from: u32, b: usize, step: i32) -> Option<RowKey> {
+        match self {
+            Self::Keyed(rows) => step_in(rows, from, b, step),
+            Self::Fed(publication) => {
+                let order = publication.order();
+                if step == 0 || b != 0 || order.is_empty() {
+                    return None;
+                }
+                let last = order.len() - 1;
+                let to = if step > 0 {
+                    (from as usize)
+                        .saturating_add(step.unsigned_abs() as usize)
+                        .min(last)
+                } else {
+                    (from as usize).saturating_sub(step.unsigned_abs() as usize)
+                };
+                (to != from as usize).then(|| order[to])
+            }
+        }
+    }
+
+    /// The first (`last`: the last) position that shows a key in band `b`.
+    fn end(&self, b: usize, last: bool) -> Option<u32> {
+        let count = u32::try_from(self.len()).unwrap_or(u32::MAX);
+        if count == 0 {
+            return None;
+        }
+        match self {
+            Self::Keyed(rows) => {
+                let shows = |p: &u32| rows[*p as usize].keys[b] != NO_KEY;
+                if last {
+                    (0..count).rev().find(shows)
+                } else {
+                    (0..count).find(shows)
+                }
+            }
+            Self::Fed(_) if b != 0 => None,
+            Self::Fed(_) => Some(if last { count - 1 } else { 0 }),
+        }
+    }
+}
+
 /// Untracked bookkeeping inside [`TableState`]: what only the writers read.
 #[derive(Debug)]
 pub(crate) struct Book {
@@ -587,9 +704,27 @@ pub(crate) struct Book {
     pub(crate) pivot_at: u32,
     pub(crate) pointer_slot: Option<u16>,
     pub(crate) pending_reveal: Option<PendingReveal>,
-    /// The app's order: every row it passed, in its order. Grown only past
-    /// its high-water mark.
-    order: Vec<Slot>,
+    /// The rows, in their order.
+    order: Order,
+    /// A fed table's slots re-keyed by a realize and not settled yet:
+    /// `(slot, key)`, `NO_KEY` for none (capacity: the pool). The settle
+    /// blanks each slot's row cell, then gives the pairs to the row table,
+    /// which fills the cells: a slot never shows its old key's row.
+    pub(crate) rekeyed: Vec<(u32, u32)>,
+    /// Each slot's place in `rekeyed`, [`FREE`] if none: a slot re-keyed
+    /// twice before a settle is named once, for its last key.
+    pub(crate) rekey_at: Box<[u32]>,
+    /// A fed table's key each slot shows in the row table (`NO_KEY` for
+    /// none): a placed slot's row, or the watched cursor row's.
+    shown: Box<[RowKey]>,
+    /// The slot that keeps a fed table's cursor row while it is out of the
+    /// window, `u16::MAX` for none: unplaced and unpainted, its cell stays
+    /// current (design 1.5 §3.6.1, watched rows).
+    watch: u16,
+    /// The key a fed table's last reveal showed, until a scroll, a
+    /// selection or an apply after its frame: a publication applied for the
+    /// same frame reveals it at its new position.
+    revealed: Option<(RowKey, Option<u8>)>,
     /// Every key a live slot shows (both bands), and a keyless rung's
     /// position, to its slot: open addressing, a power of two at least
     /// four times the pool, rebuilt by each realize that changes a slot.
@@ -608,6 +743,69 @@ pub(crate) struct Book {
     stale: bool,
     #[cfg(debug_assertions)]
     seen: Vec<RowKey>,
+}
+
+impl Book {
+    /// A fed table's row table follows the slots just realized (nothing for
+    /// an app-ordered table): each slot whose key changed is re-keyed at
+    /// the next settle, and the cursor's row, out of the window `range`, is
+    /// watched in a spare slot (the one it had, if it is still spare).
+    fn follow_fed(&mut self, cursor: Cursor, range: &Range<u32>) {
+        let Order::Fed(publication) = &self.order else {
+            return;
+        };
+        let watched = cursor.key.filter(|&k| {
+            cursor.band == 0 && publication.pos_of(k).is_some_and(|p| !range.contains(&p))
+        });
+        let old = self.watch;
+        self.watch = match watched {
+            Some(k)
+                if old != u16::MAX
+                    && self.next[usize::from(old)] == FREE
+                    && self.shown[usize::from(old)] == k =>
+            {
+                old
+            }
+            // The highest free slot: entering rows take the lowest first.
+            Some(_) => self
+                .next
+                .iter()
+                .rposition(|&p| p == FREE)
+                .and_then(|s| u16::try_from(s).ok())
+                .unwrap_or(u16::MAX),
+            None => u16::MAX,
+        };
+        let order = publication.order();
+        for s in 0..self.shown.len() {
+            let p = self.next[s];
+            let want = if p != FREE {
+                order[p as usize]
+            } else if s == usize::from(self.watch) {
+                watched.unwrap_or(NO_KEY)
+            } else {
+                NO_KEY
+            };
+            if self.shown[s] != want {
+                self.shown[s] = want;
+                rekey(&mut self.rekeyed, &mut self.rekey_at, s, want);
+            }
+        }
+    }
+}
+
+/// Name slot `s` for `key` in a fed table's re-keyed list, once.
+fn rekey(rekeyed: &mut Vec<(u32, u32)>, at: &mut [u32], s: usize, key: RowKey) {
+    #[expect(clippy::cast_possible_truncation, reason = "slots <= MAX_SLOTS")]
+    let slot = s as u32;
+    match at[s] {
+        FREE => {
+            #[expect(clippy::cast_possible_truncation, reason = "at most one entry a slot")]
+            let i = rekeyed.len() as u32;
+            at[s] = i;
+            rekeyed.push((slot, key));
+        }
+        i => rekeyed[i as usize].1 = key,
+    }
 }
 
 /// The identity a row keeps its slot by: its band-0 key, else its band-1
@@ -737,6 +935,14 @@ kui_core::state! {
         sel_rect: Local<SlotRect>,
         hover_rect: Local<SlotRect>,
         row_h_cell: Local<f32>,
+        // Bumped when a writer outside the table re-keyed a fed table's
+        // slots: Rows' Build reads it and settles them at its boundary.
+        owed: Local<u32>,
+        // Bumped by each reveal of a fed table, and read by nothing: a
+        // publication applied while its mark waits joins the reveal's frame.
+        // A reveal of a row in view bumps it too, so it asks one frame that
+        // runs nothing: the mark is what bounds the reveal to its frame.
+        revealed_at: Local<u32>,
         book: Untracked<Book>,
     }
 }
@@ -781,13 +987,20 @@ impl TableState {
             sel_rect: cx.local(SlotRect::NONE),
             hover_rect: cx.local(SlotRect::NONE),
             row_h_cell: cx.local(row_h),
+            owed: cx.local(0),
+            revealed_at: cx.local(0),
             book: Untracked::new(Book {
                 selected_slot: None,
                 pivot: Pivot::None,
                 pivot_at: FREE,
                 pointer_slot: None,
                 pending_reveal: None,
-                order: Vec::new(),
+                order: Order::Keyed(Vec::new()),
+                rekeyed: Vec::new(),
+                rekey_at: Box::default(),
+                shown: Box::default(),
+                watch: u16::MAX,
+                revealed: None,
                 map: vec![NO_ENTRY; (4 * n).max(4).next_power_of_two()].into_boxed_slice(),
                 next: vec![FREE; n].into_boxed_slice(),
                 kept: vec![false; n].into_boxed_slice(),
@@ -800,6 +1013,28 @@ impl TableState {
                 seen: Vec::new(),
             }),
         }
+    }
+
+    /// A fed table's state: [`Self::new`], with its rows ordered by a data
+    /// worker ([`kui_data::Worker`]) and kept in a row table
+    /// ([`kui_core::cells::RowTable`]) rather than in the app's state. The
+    /// pool's slots show them through the app's slot cells, written by
+    /// [`crate::FedSource`]. The order comes from the worker's publications
+    /// ([`crate::FedSource::apply`]), never from [`Self::set_rows`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    #[must_use]
+    pub fn fed<S: Send + 'static>(cx: &mut StateCx<'_, S>, slots: u16, row_h: f32) -> Self {
+        let mut state = Self::new(cx, slots, row_h);
+        let n = usize::from(slots);
+        let book = state.book.get_mut();
+        book.order = Order::Fed(Box::default());
+        book.rekeyed = Vec::with_capacity(n);
+        book.rekey_at = vec![FREE; n].into_boxed_slice();
+        book.shown = vec![NO_KEY; n].into_boxed_slice();
+        state
     }
 
     /// Replace the rows with `rows`, in the app's order. Every row is kept
@@ -827,23 +1062,57 @@ impl TableState {
     ///
     /// # Panics
     ///
+    /// On a fed table ([`Self::fed`]): its order is the worker's.
+    ///
     /// In debug builds, panics if the same non-[`NO_KEY`] row key appears
     /// twice. A release build does not check: the selection,
     /// [`Self::slot_of`] and [`Self::nav`] resolve a duplicated key to one
     /// copy.
     pub fn set_rows(&mut self, marks: &mut Marks, rows: impl IntoIterator<Item = Slot>) {
+        self.set_rows_said(marks, rows, None);
+    }
+
+    /// [`Self::set_rows`], told what changed: [`RowsChange::Reordered`]
+    /// keeps the scroll position (the same positions stay in view, their
+    /// keys may change); [`RowsChange::Shifted`] (only inserts and
+    /// removes) keeps the rows on screen where they are while the view is
+    /// anchored. Without it, `set_rows` reads a re-sort from two realized
+    /// rows that swapped places, which depends on which rows the pool
+    /// realized.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::set_rows`].
+    pub fn set_rows_as(
+        &mut self,
+        marks: &mut Marks,
+        rows: impl IntoIterator<Item = Slot>,
+        change: RowsChange,
+    ) {
+        self.set_rows_said(marks, rows, Some(change));
+    }
+
+    fn set_rows_said(
+        &mut self,
+        marks: &mut Marks,
+        rows: impl IntoIterator<Item = Slot>,
+        change: Option<RowsChange>,
+    ) {
         let anchor = self.anchor_before();
         let pointer_row = self.pointer_row();
         let hover_row = self.hover_row();
         {
             let book = self.book.get_mut();
-            book.order.clear();
-            book.order.extend(rows);
+            let Order::Keyed(order) = &mut book.order else {
+                panic!("TableState::set_rows on a fed table: its order is the worker's");
+            };
+            order.clear();
+            order.extend(rows);
             book.stale = true;
             #[cfg(debug_assertions)]
             {
                 book.seen.clear();
-                for slot in &book.order {
+                for slot in order.iter() {
                     book.seen
                         .extend(slot.keys.iter().copied().filter(|&k| k != NO_KEY));
                 }
@@ -862,11 +1131,22 @@ impl TableState {
         self.list.set_count(marks, count);
         let past = count > self.pool();
         self.past_pool.set(marks, past);
-        if let Some(anchor) = anchor {
-            self.apply_anchor(marks, anchor);
+        if let Some(anchor) = anchor
+            && change != Some(RowsChange::Reordered)
+        {
+            self.apply_anchor(marks, anchor, change.is_none());
         }
-        // A reveal waiting for the first place follows its key: past the
-        // pool its rows must be realized where the key went.
+        self.follow_keys(marks, count);
+        let vh = self.list.viewport_now();
+        self.realize(marks, vh);
+        self.follow_pointer(marks, pointer_row, hover_row);
+    }
+
+    /// After a new order: a reveal waiting for the first place follows its
+    /// key (past the pool its rows must be realized where the key went),
+    /// and the pivot follows its key (it clears when the key is gone); the
+    /// realize after draws them.
+    fn follow_keys(&mut self, marks: &mut Marks, count: u32) {
         if let Some(r) = self.book.get_mut().pending_reveal {
             match self.pos_in_band(r.key, r.band) {
                 Some(p) if count > self.pool() => {
@@ -877,17 +1157,22 @@ impl TableState {
                 None => self.book.get_mut().pending_reveal = None,
             }
         }
-        // The pivot follows its key (it clears when the key is gone); the
-        // realize below draws it.
         let pivot = self.book.get_mut().pivot;
         let (pivot, at) = self.resolve_pivot(pivot);
         let book = self.book.get_mut();
         book.pivot = pivot;
         book.pivot_at = at;
-        let vh = self.list.viewport_now();
-        self.realize(marks, vh);
-        // The pointer stays put on screen: it is over whatever row is now
-        // at its screen row, and the hover goes with it.
+    }
+
+    /// After a new order is realized, the pointer stays put on screen: it
+    /// is over whatever row is now at its screen row (read before the
+    /// order changed), and the hover goes with it.
+    fn follow_pointer(
+        &mut self,
+        marks: &mut Marks,
+        pointer_row: Option<i32>,
+        hover_row: Option<i32>,
+    ) {
         let top = self.top_row();
         let pointer = pointer_row.and_then(|r| self.slot_at(top.checked_add_signed(r)?));
         self.book.get_mut().pointer_slot = pointer;
@@ -906,6 +1191,148 @@ impl TableState {
             },
         };
         self.set_hover(marks, next_hover);
+    }
+
+    /// A fed table's apply of the worker's publication in `msg` (design 1.5
+    /// §3.6.3, steps 1 to 7): swap it in and hand the retired one back,
+    /// then the count, the anchor, the cursor and pivot, a reveal made for
+    /// the same frame, and the realize. The caller settles the slots it
+    /// re-keyed.
+    ///
+    /// # Panics
+    ///
+    /// On an app-ordered table ([`Self::new`]).
+    pub(crate) fn apply_publication(&mut self, marks: &mut Marks, msg: &mut PubMsg) {
+        // Read against the order on glass, before the swap.
+        let anchor = self.anchor_before();
+        let pointer_row = self.pointer_row();
+        let hover_row = self.hover_row();
+        // A reveal whose mark waits still (made since the window last
+        // propagated) is for the frame this apply joins: it follows its key,
+        // so an arrow and an apply in one frame show the cursor's row. An
+        // older one is done with: it would scroll away from where the user
+        // has scrolled since.
+        let book = self.book.get_mut();
+        // (No reveal waits on most applies: the marks are not scanned.)
+        let revealed = if book.revealed.is_some() && self.revealed_at.marked(marks) {
+            book.revealed
+        } else {
+            book.revealed = None;
+            None
+        };
+        let pool = self.pool();
+        let book = self.book.get_mut();
+        let Order::Fed(shown) = &mut book.order else {
+            panic!("a publication applied to an app-ordered table (TableState::new)");
+        };
+        msg.take_into(shown);
+        let count = shown.count();
+        let reordered = shown.reordered();
+        // A released key is gone for good (a later insert may reuse it):
+        // the cursor on one is lost. A key the query only filtered out
+        // keeps the cursor, which shows it again when it comes back.
+        let cursor = *self.cursor_cell.current();
+        let lost = cursor.key.is_some_and(|k| shown.released().contains(&k));
+        book.stale = true;
+        if lost {
+            self.cursor_cell.set(
+                marks,
+                Cursor {
+                    key: None,
+                    band: cursor.band,
+                },
+            );
+        }
+        self.list.set_count(marks, count);
+        self.past_pool.set(marks, count > pool);
+        if let Some(anchor) = anchor
+            && !reordered
+        {
+            self.anchor_fed(marks, anchor);
+        }
+        self.follow_keys(marks, count);
+        if let Some((key, band)) = revealed
+            && let Some(p) = self.book.get_mut().order.find(key, band)
+        {
+            self.list.reveal(marks, p, 2);
+        }
+        let vh = self.list.viewport_now();
+        self.realize(marks, vh);
+        self.follow_pointer(marks, pointer_row, hover_row);
+    }
+
+    /// A fed table's anchor after a publication of inserts and removes
+    /// only: the top row's key, else the next key below it still in the
+    /// order, keeps its screen row, so nothing below it moves. Read from
+    /// the slots, which show the old order still.
+    fn anchor_fed(&mut self, marks: &mut Marks, (top, within): (u32, f32)) {
+        let book = self.book.get_mut();
+        let Range { start, end } = book.realized;
+        let Order::Fed(publication) = &book.order else {
+            return;
+        };
+        if top < start || top >= end {
+            return;
+        }
+        book.by_old.fill(u16::MAX);
+        for (s, &p) in book.next.iter().enumerate() {
+            if p != FREE && p >= start && p < end {
+                #[expect(clippy::cast_possible_truncation, reason = "slots <= MAX_SLOTS")]
+                let s = s as u16;
+                book.by_old[(p - start) as usize] = s;
+            }
+        }
+        let to = (top..end).find_map(|old| {
+            let s = book.by_old[(old - start) as usize];
+            let key = *book.shown.get(usize::from(s))?;
+            let p = publication.pos_of(key)?;
+            Some(p.saturating_sub(old - top))
+        });
+        if let Some(row) = to {
+            self.list.set_pos(marks, ListPos { row, within });
+        }
+    }
+
+    /// The slot that shows `key` in a fed table's row table: a placed one,
+    /// or the watched cursor row's. None while the slot waits for a settle:
+    /// its cell may hold another key's row until then.
+    pub(crate) fn shown_slot(&self, lease: &Lease<'_>, key: RowKey) -> Option<u16> {
+        if key == NO_KEY {
+            return None;
+        }
+        let book = self.book.get(lease);
+        let s = book.shown.iter().position(|&k| k == key)?;
+        if book.rekey_at[s] != FREE {
+            return None;
+        }
+        u16::try_from(s).ok()
+    }
+
+    /// Take a fed table's re-keyed slots, `(slot, key)`, for a settle;
+    /// [`Self::settled`] gives the list back.
+    pub(crate) fn take_rekeyed(&mut self) -> Vec<(u32, u32)> {
+        let book = self.book.get_mut();
+        for &(slot, _) in &book.rekeyed {
+            book.rekey_at[slot as usize] = FREE;
+        }
+        std::mem::take(&mut book.rekeyed)
+    }
+
+    /// A settle the row table refused showed none in `pairs`' slots: their
+    /// keys are named again at the next realize, which takes its full path.
+    #[cold]
+    pub(crate) fn unsettled(&mut self, pairs: &[(u32, u32)]) {
+        let book = self.book.get_mut();
+        for &(slot, _) in pairs {
+            book.shown[slot as usize] = NO_KEY;
+        }
+        book.stale = true;
+    }
+
+    /// Give the re-keyed list back, emptied (its capacity kept).
+    pub(crate) fn settled(&mut self, mut list: Vec<(u32, u32)>) {
+        list.clear();
+        self.book.get_mut().rekeyed = list;
     }
 
     /// The anchor of a `set_rows`: the top row and how far past its top the
@@ -929,7 +1356,7 @@ impl TableState {
     /// the rows realized before it (the top row among them), whose slots
     /// the key map still names: one pass over the new order, no scratch
     /// the size of the rows.
-    fn apply_anchor(&mut self, marks: &mut Marks, (top, within): (u32, f32)) {
+    fn apply_anchor(&mut self, marks: &mut Marks, (top, within): (u32, f32), guess: bool) {
         let book = self.book.get_mut();
         let Range { start, end } = book.realized;
         if top < start || top >= end {
@@ -937,8 +1364,13 @@ impl TableState {
         }
         // Each realized row's new position: the copy nearest its old one (a
         // key shown twice is a caller bug a debug build stops).
+        // Only an app-ordered table anchors here: a fed one anchors in its
+        // publication's apply, from the order's inverse.
+        let Order::Keyed(order) = &book.order else {
+            return;
+        };
         book.moved.fill(FREE);
-        for (p, row) in book.order.iter().enumerate() {
+        for (p, row) in order.iter().enumerate() {
             #[expect(clippy::cast_possible_truncation, reason = "count <= u32::MAX")]
             let p = p as u32;
             for k in row.keys {
@@ -963,9 +1395,11 @@ impl TableState {
             }
         }
         let len = (end - start) as usize;
-        // A re-sort: two rows that stayed swapped places.
+        // Not told: a re-sort is read from two rows that stayed and
+        // swapped places.
         let mut last = None;
-        for &s in &book.by_old[..len] {
+        let told = if guess { 0 } else { len };
+        for &s in &book.by_old[told..len] {
             if s == u16::MAX {
                 continue;
             }
@@ -1065,18 +1499,21 @@ impl TableState {
             slots,
             layout,
             live,
+            cursor_cell,
             book,
             ..
         } = self;
         let book = book.get_mut();
         if range == book.realized && !book.stale {
+            // The window keeps its rows, and the order is as it was: a fed
+            // table's watch moves only with the cursor ([`Self::select_at`]).
             return;
         }
         book.next.fill(FREE);
         book.kept.fill(false);
         book.enter.clear();
         for p in range.clone() {
-            let id = ident(&book.order[p as usize], p);
+            let id = ident(&book.order.at(p), p);
             match map_slot(&book.map, id) {
                 Some(s) if !book.kept[usize::from(s)] => {
                     book.kept[usize::from(s)] = true;
@@ -1102,7 +1539,7 @@ impl TableState {
             let row = if p == FREE {
                 Slot::EMPTY
             } else {
-                book.order[p as usize]
+                book.order.at(p)
             };
             cell.set(marks, row);
             if p != FREE {
@@ -1132,6 +1569,7 @@ impl TableState {
             }
             ((), changed)
         });
+        book.follow_fed(*cursor_cell.current(), &range);
         book.realized = range;
         book.stale = false;
         // A pointer or hover over a slot that now shows another row (or
@@ -1224,15 +1662,7 @@ impl TableState {
         {
             return Some((self.layout.current()[usize::from(slot)], Some(slot)));
         }
-        let order = &self.book.get_mut().order;
-        #[expect(clippy::cast_possible_truncation, reason = "count <= u32::MAX")]
-        order
-            .iter()
-            .position(|s| match band {
-                Some(b) => s.keys.get(usize::from(b)) == Some(&key),
-                None => s.keys.contains(&key),
-            })
-            .map(|p| (p as u32, None))
+        self.book.get_mut().order.find(key, band).map(|p| (p, None))
     }
 
     /// Select `(key, band)`, marking only the old and new selected slots'
@@ -1244,8 +1674,35 @@ impl TableState {
     /// Returns [`Shown::Yes`] with the slot index if a slot shows `key` in
     /// `band` once revealed, or [`Shown::No`] when the key is not among the
     /// rows (the cursor is still updated, and no slot is highlighted).
+    ///
+    /// On a fed table, call [`Source::select`] instead: this writer holds the
+    /// table only, so the slots it re-keys wait for Rows' Build, which
+    /// declares every slot row again to settle them.
     pub fn select(&mut self, marks: &mut Marks, key: Option<RowKey>, band: u8) -> Shown {
-        self.select_at(marks, key, band, true)
+        let shown = self.select_at(marks, key, band, true);
+        self.owe(marks);
+        shown
+    }
+
+    /// A fed table's slots re-keyed by a writer that holds the table only:
+    /// Rows' Build settles them at its boundary, before any slot paints
+    /// ([`crate::FedSource`]'s writers settle at once). Nothing for an
+    /// app-ordered table.
+    fn owe(&mut self, marks: &mut Marks) {
+        if !self.book.get_mut().rekeyed.is_empty() {
+            self.owed.edit(marks, |n| *n = n.wrapping_add(1));
+        }
+    }
+
+    /// Whether a fed table's slots wait for a settle.
+    pub(crate) fn owes(&mut self) -> bool {
+        !self.book.get_mut().rekeyed.is_empty()
+    }
+
+    /// Tracked: bumped when a fed table's slots wait for a settle; Rows'
+    /// Build reads it.
+    pub(crate) const fn owed_local(&self) -> &Local<u32> {
+        &self.owed
     }
 
     /// [`Self::select`], revealing the selected row only when `reveal`.
@@ -1257,6 +1714,9 @@ impl TableState {
         reveal: bool,
     ) -> Shown {
         let normalized = key.filter(|&k| k != NO_KEY);
+        // A publication applied for this frame reveals no earlier key: only
+        // this selection's own reveal, if it makes one.
+        self.book.get_mut().revealed = None;
         self.cursor_cell.set(
             marks,
             Cursor {
@@ -1266,7 +1726,7 @@ impl TableState {
         );
         self.band.set(marks, band);
         // The slot the lookup found shows the key still unless the reveal
-        // realized rows (F-942).
+        // realized rows: then no second lookup.
         let mut found = None;
         if reveal
             && let Some(key) = normalized
@@ -1280,12 +1740,31 @@ impl TableState {
             None => self.find_key_in_band(normalized, band),
         };
         self.update_selected_slot(marks, slot, band);
+        // A fed table's watched row follows the cursor, which may have left
+        // the window or come into it. (The one other writer of the cursor,
+        // a publication's apply, realizes in full, which follows.)
+        let book = self.book.get_mut();
+        if matches!(book.order, Order::Fed(_)) {
+            let range = book.realized.clone();
+            book.follow_fed(*self.cursor_cell.current(), &range);
+        }
         slot.map_or(Shown::No, Shown::Yes)
     }
 
     /// Scroll the row showing `key` (in either band) into view with a 2-row
     /// margin without changing the selection.
+    ///
+    /// On a fed table, call [`Source::reveal`] instead: this writer holds the
+    /// table only, so the slots it re-keys wait for Rows' Build, which
+    /// declares every slot row again to settle them.
     pub fn reveal(&mut self, marks: &mut Marks, key: RowKey) -> Shown {
+        let shown = self.reveal_at(marks, key);
+        self.owe(marks);
+        shown
+    }
+
+    /// [`Self::reveal`], its caller settling a fed table's slots.
+    pub(crate) fn reveal_at(&mut self, marks: &mut Marks, key: RowKey) -> Shown {
         let Some(p) = self.pos_in_band(key, None) else {
             return Shown::No;
         };
@@ -1302,10 +1781,16 @@ impl TableState {
     fn reveal_pos(&mut self, marks: &mut Marks, key: RowKey, band: Option<u8>, p: u32) -> bool {
         let past_pool = self.list.count_now() > self.pool();
         if self.list.viewport_now() > 0.0 {
-            self.book.get_mut().pending_reveal = None;
+            let book = self.book.get_mut();
+            book.pending_reveal = None;
+            if matches!(book.order, Order::Fed(_)) {
+                book.revealed = Some((key, band));
+                self.revealed_at.edit(marks, |n| *n = n.wrapping_add(1));
+            }
             self.list.reveal(marks, p, 2);
             // While the rows fit the pool every one is realized whatever the
-            // position: only a write not realized yet leaves work (F-942).
+            // position: only a write not realized yet leaves work, so the
+            // window's check is skipped.
             if past_pool || self.book.get_mut().stale {
                 self.realize_now(marks);
                 return true;
@@ -1339,7 +1824,18 @@ impl TableState {
 
     /// Evaluate navigation verb `verb` over the rows in their order and the
     /// current [`Cursor`], calling [`Self::select`] on movement.
+    ///
+    /// On a fed table, call [`Source::nav`] instead: this writer holds the
+    /// table only, so the slots it re-keys wait for Rows' Build, which
+    /// declares every slot row again to settle them.
     pub fn nav(&mut self, marks: &mut Marks, verb: Nav) -> NavOutcome {
+        let outcome = self.nav_at(marks, verb);
+        self.owe(marks);
+        outcome
+    }
+
+    /// [`Self::nav`], its caller settling a fed table's slots.
+    pub(crate) fn nav_at(&mut self, marks: &mut Marks, verb: Nav) -> NavOutcome {
         let count = self.list.count_now();
         if count == 0 {
             return NavOutcome::Empty;
@@ -1359,23 +1855,22 @@ impl TableState {
             0
         };
         let order = &self.book.get_mut().order;
-        let at = |p: u32| order[p as usize].keys[b];
+        let at = |p: u32| order.at(p).keys[b];
         let target: Option<(RowKey, u8)> = match verb {
             Nav::Left => {
-                let key = order[cur_pos as usize].keys[0];
+                let key = order.at(cur_pos).keys[0];
                 (band == 1 && key != NO_KEY).then_some((key, 0))
             }
             Nav::Right => {
-                let key = order[cur_pos as usize].keys[1];
+                let key = order.at(cur_pos).keys[1];
                 (band == 0 && key != NO_KEY).then_some((key, 1))
             }
-            Nav::Home => (0..count)
-                .find(|&p| at(p) != NO_KEY)
+            Nav::Home => order
+                .end(b, false)
                 .filter(|&p| p != cur_pos)
                 .map(|p| (at(p), band)),
-            Nav::End => (0..count)
-                .rev()
-                .find(|&p| at(p) != NO_KEY)
+            Nav::End => order
+                .end(b, true)
                 .filter(|&p| p != cur_pos)
                 .map(|p| (at(p), band)),
             Nav::Up | Nav::Down | Nav::By(_) | Nav::PageUp | Nav::PageDown => {
@@ -1387,7 +1882,7 @@ impl TableState {
                     Nav::PageDown => page,
                     _ => unreachable!(),
                 };
-                step_in(order, cur_pos, b, step).map(|k| (k, band))
+                order.step(cur_pos, b, step).map(|k| (k, band))
             }
         };
         let Some((next_key, next_band)) = target else {
@@ -1398,7 +1893,7 @@ impl TableState {
         if next_key == cur_key && next_band == band {
             return NavOutcome::Edge;
         }
-        let _ = self.select(marks, Some(next_key), next_band);
+        let _ = self.select_at(marks, Some(next_key), next_band, true);
         NavOutcome::Moved(Cursor {
             key: Some(next_key),
             band: next_band,
@@ -1433,6 +1928,28 @@ impl TableState {
     #[must_use]
     pub fn pos(&self, lease: &Lease<'_>) -> ListPos {
         self.list.pos(lease)
+    }
+
+    /// Testing: the key at position `p` in a fed table's order (`None` past
+    /// it, or for an app-ordered table).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn fed_key_at(&self, lease: &Lease<'_>, p: u32) -> Option<RowKey> {
+        match &self.book.get(lease).order {
+            Order::Fed(publication) => publication.order().get(p as usize).copied(),
+            Order::Keyed(_) => None,
+        }
+    }
+
+    /// Testing: whether the rows last realized cover `rows` rows from the
+    /// top row (fewer at the end).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn realized_covers(&self, lease: &Lease<'_>, rows: u32) -> bool {
+        let realized = &self.book.get(lease).realized;
+        let top = self.list.pos(lease).row;
+        let end = top
+            .saturating_add(rows)
+            .min(*self.list.count_local().get(lease));
+        realized.start <= top && end <= realized.end
     }
 
     /// Read the selected look of `slot` outside the phases.
@@ -1608,7 +2125,9 @@ impl TableState {
         axes: ScrollAxes,
         d: [f32; 2],
     ) -> [f32; 2] {
-        self.book.get_mut().pending_reveal = None;
+        let book = self.book.get_mut();
+        book.pending_reveal = None;
+        book.revealed = None;
         let moved = ScrollModel::scroll_by(&mut self.list, marks, axes, d);
         self.realize_now(marks);
         moved
@@ -1616,7 +2135,9 @@ impl TableState {
 
     /// The thumb's move ([`ScrollAt::set_fraction`]), as [`Self::scroll_rows_by`].
     pub(crate) fn rows_to_fraction(&mut self, marks: &mut Marks, axis: Axis, f: f64) {
-        self.book.get_mut().pending_reveal = None;
+        let book = self.book.get_mut();
+        book.pending_reveal = None;
+        book.revealed = None;
         ScrollModel::set_fraction(&mut self.list, marks, axis, f);
         self.realize_now(marks);
     }
@@ -1678,7 +2199,7 @@ impl TableState {
         let alt = 1 - pref;
         let order = &self.book.get_mut().order;
         let pick = |p: u32| -> Option<(RowKey, u8)> {
-            let keys = order[p as usize].keys;
+            let keys = order.at(p).keys;
             #[expect(clippy::cast_possible_truncation, reason = "a band is 0 or 1")]
             if keys[pref] != NO_KEY {
                 Some((keys[pref], pref as u8))
@@ -1692,7 +2213,7 @@ impl TableState {
         let Some((key, band)) = found else {
             return NavOutcome::Empty;
         };
-        let _ = self.select(marks, Some(key), band);
+        let _ = self.select_at(marks, Some(key), band, true);
         NavOutcome::Moved(Cursor {
             key: Some(key),
             band,
@@ -1765,13 +2286,27 @@ impl TableState {
 pub struct Source<S, R> {
     /// Lens into the [`TableState`] field inside `S`.
     pub table: Lens<S, TableState>,
-    /// Total getter from `(state, key)` to the row's `Local<R>` cell.
-    ///
-    /// Must be total: an unknown key returns the app's sentinel row rather
-    /// than panicking. Mark the item `#[inline(never)]` so two `Source`s in
-    /// different codegen units compare equal by address.
-    pub row: fn(&S, RowKey) -> &Local<R>,
+    /// Where the rows live.
+    rows: Rows<S, R>,
 }
+
+/// Where a [`Source`]'s rows live.
+enum Rows<S, R> {
+    /// In the app's state, one cell a key: the total getter.
+    Keyed(fn(&S, RowKey) -> &Local<R>),
+    /// In a row table, shown through the app's slot cells: the fed
+    /// source's `fn`s, by value (a `&'static` one would ask `S: 'static`
+    /// and `R: 'static` of every type that holds a source).
+    Fed(FedSource<S, R>),
+}
+
+impl<S, R> Clone for Rows<S, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S, R> Copy for Rows<S, R> {}
 
 impl<S, R> Clone for Source<S, R> {
     fn clone(&self) -> Self {
@@ -1783,7 +2318,12 @@ impl<S, R> Copy for Source<S, R> {}
 
 impl<S, R> PartialEq for Source<S, R> {
     fn eq(&self, other: &Self) -> bool {
-        self.table == other.table && std::ptr::fn_addr_eq(self.row, other.row)
+        self.table == other.table
+            && match (self.rows, other.rows) {
+                (Rows::Keyed(a), Rows::Keyed(b)) => std::ptr::fn_addr_eq(a, b),
+                (Rows::Fed(a), Rows::Fed(b)) => a == b,
+                _ => false,
+            }
     }
 }
 
@@ -1791,10 +2331,53 @@ impl<S, R> Eq for Source<S, R> {}
 
 impl<S, R> fmt::Debug for Source<S, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Source")
-            .field("table", &self.table)
-            .field("row", &(self.row as *const ()))
-            .finish()
+        let mut d = f.debug_struct("Source");
+        d.field("table", &self.table);
+        match self.rows {
+            Rows::Keyed(row) => d.field("row", &(row as *const ())),
+            Rows::Fed(fed) => d.field("fed", &fed),
+        };
+        d.finish()
+    }
+}
+
+impl<S, R> Source<S, R> {
+    /// A worker-ordered table's source: the [`TableState`] lens (a
+    /// [`TableState::fed`]) and its rows ([`FedSource`]), which live in a
+    /// row table and show through the app's slot cells.
+    #[must_use]
+    pub const fn fed(table: Lens<S, TableState>, fed: &'static FedSource<S, R>) -> Self {
+        Self {
+            table,
+            rows: Rows::Fed(*fed),
+        }
+    }
+
+    /// The cell slot `slot` paints its row from, while it shows `key`: the
+    /// key's own cell, or a fed table's slot cell.
+    #[inline]
+    pub(crate) fn row_cell<'s>(&self, state: &'s S, slot: u16, key: RowKey) -> &'s Local<R> {
+        match self.rows {
+            Rows::Keyed(row) => row(state, key),
+            Rows::Fed(fed) => fed.cell(state, slot),
+        }
+    }
+
+    /// A fed table's source.
+    pub(crate) const fn fed_source(&self) -> Option<&FedSource<S, R>> {
+        match &self.rows {
+            Rows::Keyed(_) => None,
+            Rows::Fed(fed) => Some(fed),
+        }
+    }
+
+    /// Settle a fed table's re-keyed slots (nothing for an app-ordered
+    /// one): after every writer that holds the whole state.
+    #[inline]
+    pub(crate) fn settle(&self, state: &mut S, marks: &mut Marks) {
+        if let Rows::Fed(fed) = self.rows {
+            fed.settle(state, marks);
+        }
     }
 }
 
@@ -1802,16 +2385,51 @@ impl<S: State, R> Source<S, R> {
     /// An app-ordered table's source: the [`TableState`] lens and the
     /// total row getter. The app passes the order with
     /// [`TableState::set_rows`].
+    ///
+    /// The getter must be total: an unknown key returns the app's sentinel
+    /// row rather than panicking. Mark the item `#[inline(never)]` so two
+    /// `Source`s in different codegen units compare equal by address.
     #[must_use]
     pub const fn keyed(table: Lens<S, TableState>, row: fn(&S, RowKey) -> &Local<R>) -> Self {
-        Self { table, row }
+        Self {
+            table,
+            rows: Rows::Keyed(row),
+        }
+    }
+
+    /// The cell that shows `key`'s row: an app-ordered table's own for the
+    /// key; a fed table's slot cell while a slot shows the key (in the
+    /// window, or the cursor's row out of it), else `None`. It takes a
+    /// [`Lease`], so a handler or the app's code looks the cell up, not a
+    /// phase. On a fed table the slot that shows a key changes as the window
+    /// and the order move: look it up again after a scroll or an apply
+    /// rather than keep the cell.
+    #[must_use]
+    pub fn row_of<'s>(&self, lease: &Lease<'_>, state: &'s S, key: RowKey) -> Option<&'s Local<R>> {
+        match self.rows {
+            Rows::Keyed(row) => Some(row(state, key)),
+            Rows::Fed(fed) => {
+                let slot = self.table.get(state).shown_slot(lease, key)?;
+                Some(fed.cell(state, slot))
+            }
+        }
     }
 
     /// Address row `key` as a [`LensAt`] that any `of(..)` widget (such as
     /// `Label::of`) takes directly.
+    ///
+    /// # Panics
+    ///
+    /// On a fed table's source: its rows have no cell a key
+    /// ([`Source::row_of`] reads a shown one).
     #[must_use]
     pub const fn at(self, key: RowKey) -> LensAt<S, Local<R>> {
-        LensAt::new(self.table.state(), self.row, key)
+        match self.rows {
+            Rows::Keyed(row) => LensAt::new(self.table.state(), row, key),
+            Rows::Fed(_) => {
+                panic!("Source::at on a fed table: read a shown row with Source::row_of")
+            }
+        }
     }
 
     /// Sugar for `lease.update(state, |s, marks| table.get_mut(s).select(marks, key, band))`.
@@ -1819,7 +2437,8 @@ impl<S: State, R> Source<S, R> {
         let mut shown = Shown::No;
         let table = self.table;
         lease.update(table.state(), |s, marks| {
-            shown = table.get_mut(s).select(marks, key, band);
+            shown = table.get_mut(s).select_at(marks, key, band, true);
+            self.settle(s, marks);
         });
         shown
     }
@@ -1829,7 +2448,8 @@ impl<S: State, R> Source<S, R> {
         let mut outcome = NavOutcome::Empty;
         let table = self.table;
         lease.update(table.state(), |s, marks| {
-            outcome = table.get_mut(s).nav(marks, verb);
+            outcome = table.get_mut(s).nav_at(marks, verb);
+            self.settle(s, marks);
         });
         outcome
     }
@@ -1839,7 +2459,8 @@ impl<S: State, R> Source<S, R> {
         let mut shown = Shown::No;
         let table = self.table;
         lease.update(table.state(), |s, marks| {
-            shown = table.get_mut(s).reveal(marks, key);
+            shown = table.get_mut(s).reveal_at(marks, key);
+            self.settle(s, marks);
         });
         shown
     }
@@ -1849,48 +2470,49 @@ impl<S: State, R> Source<S, R> {
         let table = self.table;
         lease.update(table.state(), |s, marks| {
             table.get_mut(s).set_pivot(marks, pivot);
+            self.settle(s, marks);
         });
     }
 }
 
 /// Crate-private [`ScrollAt`] adapter projecting `TableState`'s nested
-/// [`ListState`] through a `Lens<S, TableState>`. Its moves realize the rows
-/// they bring in beside the model.
-pub(crate) struct TableScroll<S>(pub(crate) Lens<S, TableState>);
+/// [`ListState`] through a [`Source`]'s lens. Its moves realize the rows
+/// they bring in beside the model, and settle a fed table's.
+pub(crate) struct TableScroll<S, R>(pub(crate) Source<S, R>);
 
-impl<S> Clone for TableScroll<S> {
+impl<S, R> Clone for TableScroll<S, R> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S> Copy for TableScroll<S> {}
+impl<S, R> Copy for TableScroll<S, R> {}
 
-impl<S> PartialEq for TableScroll<S> {
+impl<S, R> PartialEq for TableScroll<S, R> {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 }
 
-impl<S> Eq for TableScroll<S> {}
+impl<S, R> Eq for TableScroll<S, R> {}
 
-impl<S: State> ScrollAt for TableScroll<S> {
+impl<S: State, R: 'static> ScrollAt for TableScroll<S, R> {
     type S = S;
     type Model = ListState;
 
     #[inline]
     fn state(self) -> StateId<Self::S> {
-        self.0.state()
+        self.0.table.state()
     }
 
     #[inline]
     fn get(self, state: &Self::S) -> &ListState {
-        self.0.get(state).list_ref()
+        self.0.table.get(state).list_ref()
     }
 
     #[inline]
     fn get_mut(self, state: &mut Self::S) -> &mut ListState {
-        &mut self.0.get_mut(state).list
+        &mut self.0.table.get_mut(state).list
     }
 
     fn scroll_by(
@@ -1900,15 +2522,19 @@ impl<S: State> ScrollAt for TableScroll<S> {
         axes: ScrollAxes,
         d: [f32; 2],
     ) -> [f32; 2] {
-        self.0.get_mut(root).scroll_rows_by(marks, axes, d)
+        let moved = self.0.table.get_mut(root).scroll_rows_by(marks, axes, d);
+        self.0.settle(root, marks);
+        moved
     }
 
     fn set_fraction(self, root: &mut Self::S, marks: &mut Marks, axis: Axis, f: f64) {
-        self.0.get_mut(root).rows_to_fraction(marks, axis, f);
+        self.0.table.get_mut(root).rows_to_fraction(marks, axis, f);
+        self.0.settle(root, marks);
     }
 
     fn place(self, root: &mut Self::S, marks: &mut Marks, placed: Placed) {
-        self.0.get_mut(root).placed_at(marks, placed);
+        self.0.table.get_mut(root).placed_at(marks, placed);
+        self.0.settle(root, marks);
     }
 }
 

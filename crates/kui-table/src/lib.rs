@@ -2,7 +2,9 @@
 //!
 //! - **App-owned rows:** each row `R` lives in its own `Local<R>` cell in the
 //!   window state that the app's ingest applies own; [`Table`] never writes a
-//!   row.
+//!   row. Or a data worker orders them ([`Source::fed`], [`FedSource`]): they
+//!   live in a row table and show through one app cell a pool slot, which
+//!   the table's settle fills.
 //! - **Table-owned looks and scroll:** [`TableState`] sits inside that same
 //!   window state (the rows in the app's order, slots, looks, cursor, and a
 //!   nested [`kui_widgets::list::ListState`]), so ingest applies, reducers,
@@ -31,6 +33,7 @@
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod ab;
+mod fed;
 mod state;
 mod table;
 mod tokens;
@@ -66,13 +69,21 @@ pub(crate) mod kinds {
     );
 }
 
+pub use fed::{FedParts, FedSource};
 pub use kui_widgets::Tone;
 pub use kui_widgets::list::{ListPos, Window};
 pub use state::{
     By, Cell, CellFn, Col, Cursor, InkFn, Level, MAX_SLOTS, NO_KEY, Nav, NavKeys, NavOutcome,
-    Picked, Pivot, PivotSide, RowAct, RowAction, RowHit, RowInk, RowKey, Shown, Slot, SlotLook,
-    Source, TABLE_WINDOW, TableAction, TableState, TextsFn,
+    Picked, Pivot, PivotSide, RowAct, RowAction, RowHit, RowInk, RowKey, RowsChange, Shown, Slot,
+    SlotLook, Source, TABLE_WINDOW, TableAction, TableState, TextsFn,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use table::{HoverBody, SelectionBody};
 pub use table::{RowsBody, SlotRowBody, Table, TableBody, TableHeadBody};
+
+/// Test-only knobs. Not API.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing {
+    pub use crate::fed::hold_row;
+}
