@@ -1207,10 +1207,13 @@ mod tests {
                 "{warned:#?}"
             );
             assert!(warned[2].contains("dropped=5"), "{warned:#?}");
+            // A release build has no debug lines: the workspace's tracing
+            // is `release_max_level_warn`.
+            let debug_lines = if cfg!(debug_assertions) { 4 } else { 0 };
             assert_eq!(
                 all.len(),
-                warned.len() + 4,
-                "two debug lines each: {all:#?}"
+                warned.len() + debug_lines,
+                "two debug lines each, in a debug build: {all:#?}"
             );
             assert!(all.iter().all(|line| !line.contains(SENTINEL)), "{all:#?}");
         }
@@ -1252,7 +1255,12 @@ mod tests {
                 warned[1].contains(&format!("waiting={EVENT_BOUND}")),
                 "{warned:#?}"
             );
-            assert_eq!(all.len(), warned.len() + 1, "one debug line: {all:#?}");
+            let debug_lines = usize::from(cfg!(debug_assertions));
+            assert_eq!(
+                all.len(),
+                warned.len() + debug_lines,
+                "one debug line, in a debug build: {all:#?}"
+            );
             assert!(all.iter().all(|line| !line.contains(SENTINEL)), "{all:#?}");
             assert_eq!(seen.len(), EVENT_BOUND);
             assert!(
