@@ -148,6 +148,14 @@ pub trait ScrollModel: Send + 'static {
     /// What the port draws and where the thumbs sit, along `axes`.
     fn shown<R: ScrollReads>(&self, r: &R, axes: ScrollAxes) -> Shown;
 
+    /// The bar's `Props` reads: [`Self::bar_extent`], and the fraction
+    /// [`Self::shown`] gives along `axes`. A model whose two reads share
+    /// locals reads each one once here.
+    #[inline]
+    fn bar_props<R: ScrollReads>(&self, r: &R, axes: ScrollAxes) -> (ScrollExtent, [f32; 2]) {
+        (self.bar_extent(r), self.shown(r, axes).fraction)
+    }
+
     /// The port's `Place` publishes what it placed. A model may apply work
     /// that waited for a viewport here (a pending reveal); it marks only
     /// what changed.

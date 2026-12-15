@@ -524,6 +524,28 @@ fn scroll_in_window_is_one_row() {
     }
 }
 
+/// The bar's one-read `bar_props` gives what `bar_extent` and `shown` do,
+/// at the top, inside the rows, at the end and past it, on either axis, at
+/// a scale that snaps the pitch.
+#[test]
+fn bar_props_reads_what_the_two_reads_do() {
+    let mut h = mount_with(1_000, ListPos::default(), false, true, 1.5);
+    for dy in [0.0, 37.0, 5_000.0, 50_000.0] {
+        h.wheel(dy);
+        for axes in [
+            ScrollAxes::Vertical,
+            ScrollAxes::Horizontal,
+            ScrollAxes::Both,
+        ] {
+            h.state(|st, lease| {
+                let one = st.bar_props(lease, axes);
+                let two = (st.bar_extent(lease), st.shown(lease, axes).fraction);
+                assert_eq!(one, two, "after a {dy} pt wheel, {axes:?}");
+            });
+        }
+    }
+}
+
 #[test]
 fn first_moves_by_steps_only() {
     let mut h = mount(1_000);
