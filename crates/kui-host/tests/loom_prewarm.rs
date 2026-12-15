@@ -20,6 +20,14 @@
 //! counts what its executions reached, and fails if it never reached the
 //! race it is for.
 //!
+//! A frame that builds nothing to present is the models' own copy of the
+//! loop's (`produce_clean`, `end_frame`): it starts, and waits at its end
+//! for a commit under way before the next frame is armed (F-914). That the
+//! loop keeps this order is for kui-host's unit tests. Not modelled: a
+//! frame end whose wait gives up (the models wait without bound; the hang
+//! guard's case), and one whose pre-warm is held off at its end and armed
+//! at the next start instead.
+//!
 //! The crate compiles only under `cfg(loom)`. It includes the shipped
 //! source by path, so `cfg(all(test, loom))` holds in it and it takes
 //! loom's atomics and `Arc`. From the workspace root:

@@ -1469,7 +1469,8 @@ where
         // armed, so a hook still on its way to the cell takes this frame's
         // buffer, not the next one's, and its commit ends before the next
         // frame can start (F-914). Whether it warmed matters to no submit.
-        if std::mem::take(&mut self.commit_wait) {
+        if self.commit_wait {
+            self.commit_wait = false;
             let ended = prewarm.wait_ended();
             #[cfg(feature = "metrics")]
             if ended.is_none() {
@@ -3644,30 +3645,88 @@ mod tests {
         clean_frame_mid_commit(false);
     }
 
-    /// A frame starts while its commit is under way, builds nothing to
-    /// present, and ends, the pacer wanting a pre-warm or not; the commit
-    /// is released 5 ms after the frame started.
-    fn clean_frame_mid_commit(wanted: bool) {
-        let mut rig = prewarmed();
+    /// A feed with a buffer always ready that notes, at each fill, whether
+    /// the commit under way had ended: the order of a frame end's fill and
+    /// its wait (F-914).
+    struct NotingFeed {
+        ended: Arc<std::sync::atomic::AtomicBool>,
+        fills: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl crate::graphics::prewarm::PrewarmFeed for NotingFeed {
+        fn fill(&mut self) -> bool {
+            let ended = self.ended.load(std::sync::atomic::Ordering::SeqCst);
+            self.fills.lock().push(ended);
+            true
+        }
+        fn counts(&self) -> crate::graphics::prewarm::PrewarmCounts {
+            crate::graphics::prewarm::PrewarmCounts::default()
+        }
+        #[cfg(feature = "metrics")]
+        fn set_forced_miss(&self, _warm_one_in: u64) {}
+    }
+
+    /// A rig as [`prewarmed`] gives, its feed a [`NotingFeed`] on `ended`,
+    /// with a 10 s wait for a commit; and the fills it noted.
+    fn noting(ended: &Arc<std::sync::atomic::AtomicBool>) -> (Rig, Arc<Mutex<Vec<bool>>>) {
+        let fills = Arc::new(Mutex::new(Vec::new()));
+        let feed = NotingFeed {
+            ended: Arc::clone(ended),
+            fills: Arc::clone(&fills),
+        };
+        let mut rig = Rig::with(false, Some(DELL), move |mut window_loop| {
+            window_loop.gpu_prewarm = GpuPrewarm::On;
+            let latch = Arc::new(PrewarmLatch::new());
+            window_loop.with_prewarm(WindowPrewarm::new(latch, Box::new(feed)))
+        });
+        rig.settle();
+        rig.pointer(10.0);
+        rig.settle();
         rig.window_loop
             .prewarm
             .as_mut()
             .expect("a pre-warm")
             .set_wait_max(Duration::from_secs(10));
+        (rig, fills)
+    }
+
+    /// The hook's release of `ticket`'s commit, from another thread, 5 ms
+    /// after its frame started: it sets `ended` first, and returns whether
+    /// the frame was still on `ticket` then, its end not yet past its wait.
+    fn release_once_started(
+        shared: &Arc<PrewarmLatch>,
+        ticket: u64,
+        ended: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<bool> {
+        let (shared, ended) = (Arc::clone(shared), Arc::clone(ended));
+        std::thread::spawn(move || {
+            let since = Instant::now();
+            while !shared.started(ticket) && since.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            let on_it = shared.started(ticket);
+            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            shared.release(ticket, true);
+            on_it
+        })
+    }
+
+    /// A frame starts while its commit is under way, builds nothing to
+    /// present, and ends, the pacer wanting a pre-warm or not; the commit
+    /// is released 5 ms after the frame started.
+    fn clean_frame_mid_commit(wanted: bool) {
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (mut rig, fills) = noting(&ended);
         let ticket = ticket(&rig);
         let shared = Arc::clone(marks(&rig).latch());
         assert!(shared.claim(ticket));
         rig.window_loop.start_prewarm(Warmth::Warm, false);
         assert!(rig.window_loop.commit_wait);
-        let commit_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let releaser = {
-            let (shared, commit_ended) = (Arc::clone(&shared), Arc::clone(&commit_ended));
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(5));
-                commit_ended.store(true, std::sync::atomic::Ordering::SeqCst);
-                shared.release(ticket, true);
-            })
-        };
+        #[cfg(feature = "metrics")]
+        let timeouts = rig.window_loop.prewarm_counts().wait_timeouts;
+        fills.lock().clear();
+        let releaser = release_once_started(&shared, ticket, &ended);
         rig.window_loop.next_frame_id += 1;
         let now = rig.clock.now();
         if !wanted {
@@ -3675,8 +3734,23 @@ mod tests {
         }
         rig.window_loop.arm_prewarm(None, now);
         assert!(
-            commit_ended.load(std::sync::atomic::Ordering::SeqCst),
+            ended.load(std::sync::atomic::Ordering::SeqCst),
             "the frame's end went on with the commit under way"
+        );
+        assert!(
+            releaser.join().expect("the releaser"),
+            "the frame's end went past its wait with the commit under way"
+        );
+        assert_eq!(
+            *fills.lock(),
+            if wanted { vec![true] } else { vec![] },
+            "the next frame's buffer filled once, after the commit ended"
+        );
+        #[cfg(feature = "metrics")]
+        assert_eq!(
+            rig.window_loop.prewarm_counts().wait_timeouts,
+            timeouts,
+            "waited out, not given up"
         );
         assert!(!rig.window_loop.commit_wait, "the wait is spent");
         assert_eq!(marks(&rig).pending(), wanted, "the next frame armed");
@@ -3685,7 +3759,48 @@ mod tests {
         }
         rig.window_loop.start_prewarm(Warmth::Unwarmed, false);
         assert!(!rig.window_loop.commit_wait);
-        releaser.join().expect("the releaser");
+    }
+
+    /// F-914 through the loop: a frame that starts mid-commit and builds
+    /// nothing to present waits the commit out at its end, before it fills
+    /// and arms the next frame, by whatever way `produce` reaches its end.
+    #[test]
+    fn a_clean_frame_started_mid_commit_waits_through_the_loop() {
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (mut rig, fills) = noting(&ended);
+        rig.window_loop.core_mut().set_clean(true);
+        let ticket = ticket(&rig);
+        let shared = Arc::clone(marks(&rig).latch());
+        assert!(shared.claim(ticket));
+        #[cfg(feature = "metrics")]
+        let timeouts = rig.window_loop.prewarm_counts().wait_timeouts;
+        fills.lock().clear();
+        let releaser = release_once_started(&shared, ticket, &ended);
+        let built = rig.window_loop.core().built();
+        for _ in 0..4 {
+            if rig.window_loop.core().built() > built {
+                break;
+            }
+            rig.fire_armed();
+            rig.settle();
+        }
+        assert!(rig.window_loop.core().built() > built, "a clean frame ran");
+        assert!(
+            releaser.join().expect("the releaser"),
+            "the frame's end went past its wait with the commit under way"
+        );
+        assert_eq!(
+            fills.lock().last(),
+            Some(&true),
+            "the next frame's buffer filled after the commit ended"
+        );
+        #[cfg(feature = "metrics")]
+        assert_eq!(
+            rig.window_loop.prewarm_counts().wait_timeouts,
+            timeouts,
+            "waited out, not given up"
+        );
+        assert!(!rig.window_loop.commit_wait, "the wait is spent");
     }
 
     /// F-914: a clean frame's wait at its end gives up as a submitting
