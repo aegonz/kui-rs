@@ -20,9 +20,6 @@
 //! counts what its executions reached, and fails if it never reached the
 //! race it is for.
 //!
-//! Not modelled: a frame that starts mid-commit and builds nothing to
-//! present, which waits for no commit.
-//!
 //! The crate compiles only under `cfg(loom)`. It includes the shipped
 //! source by path, so `cfg(all(test, loom))` holds in it and it takes
 //! loom's atomics and `Arc`. From the workspace root:
@@ -101,6 +98,9 @@ struct Seen {
     /// Told warm, the commit under way at the decide, which then did not
     /// warm, or was not waited out.
     cold: Count,
+    /// Frames that started mid-commit, built nothing to present, and
+    /// waited for the commit at their end.
+    clean_waited: Count,
 }
 
 fn note(count: &Count) {
@@ -209,6 +209,9 @@ struct Window {
     /// Whether a frame may start with nothing armed for it: the pre-warm
     /// off, or its fill refused.
     may_go_unarmed: bool,
+    /// A frame that built nothing to present started mid-commit, and has
+    /// not waited for it.
+    commit_wait: bool,
 }
 
 impl Window {
@@ -230,14 +233,20 @@ impl Window {
             frame: 0,
             wanted: true,
             may_go_unarmed: false,
+            commit_wait: false,
         };
         window.end_frame();
         window.plan(OLD);
         window
     }
 
-    /// The frame's end: the next one is armed, its buffer filled first.
+    /// The frame's end: a commit a clean frame started under is waited
+    /// for (F-914), then the next frame is armed, its buffer filled first.
     fn end_frame(&mut self) {
+        if std::mem::take(&mut self.commit_wait) {
+            assert!(self.marks.wait_ended(Duration::MAX).is_some());
+            note(&self.link.seen.clean_waited);
+        }
         self.frame += 1;
         if self.link.fill() {
             self.marks.arm(self.frame);
@@ -293,6 +302,14 @@ impl Window {
             ..
         } = self;
         marks.park(*frame, || *wanted, || link.fill());
+    }
+
+    /// A frame decided and started at `now` that builds nothing to
+    /// present: it submits nothing, and leaves a commit under way to its
+    /// end.
+    fn produce_clean(&mut self, now: u32) {
+        let _ = self.marks.told(at(now));
+        self.commit_wait = matches!(self.marks.start(), Started::Committing);
     }
 
     /// The frame is decided and started at `now`: what must hold of it.
@@ -551,6 +568,36 @@ fn the_next_frame_is_not_the_last_ones_hooks() {
         link.join().unwrap();
     });
     reached!(seen, stale, late, ended, under_way, unwarmed, waited);
+}
+
+/// F-914: a frame starts at its start with its hook on its way and builds
+/// nothing to present. The next frame, armed at its end and marked for a
+/// later start, finds its own buffer: its hook in time, it is told warm.
+#[test]
+fn a_clean_frame_leaves_the_next_its_buffer() {
+    let seen = beside(&[OLD - LEAD], false, |window, link| {
+        window.produce_clean(OLD);
+        window.end_frame();
+        window.plan(NEW);
+        link.join().unwrap();
+        window.link.pass(NEW - LEAD);
+        assert_eq!(window.produce(NEW), Told::Warm, "a repeat");
+    });
+    reached!(seen, stale, late, clean_waited, ended);
+}
+
+/// F-914: the same, the next frame started at its start with the old hook
+/// still on its way: no commit for the old start overlaps its submit.
+#[test]
+fn a_clean_frames_commit_ends_before_the_next_frame() {
+    let seen = beside(&[OLD - LEAD], false, |window, link| {
+        window.produce_clean(OLD);
+        window.end_frame();
+        window.plan(NEW);
+        window.produce(NEW);
+        link.join().unwrap();
+    });
+    reached!(seen, stale, late, clean_waited, unwarmed);
 }
 
 /// A hook that finds no buffer: the frame is told so once that commit has

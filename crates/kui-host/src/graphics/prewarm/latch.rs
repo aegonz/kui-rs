@@ -14,15 +14,19 @@
 //! **Protocol.** The loop alone changes the ticket ([`StartMarks`]):
 //!
 //! - It arms a ticket with a store, when the hook has nothing left to do
-//!   with the one before: that one's frame started, or the hook committed
-//!   or missed it, or the loop took it back.
+//!   with the one before: that one's frame started and any commit under way
+//!   then has ended, or the hook committed or missed it, or the loop took
+//!   it back.
 //! - It moves an armed start to a new ticket with a compare-and-swap. Lost,
 //!   the hook claimed or missed the old one first, and the loop keeps the
 //!   start it gave that one out for.
 //! - It swaps the frame's start in, and reads what the hook had done. A
 //!   commit still under way is waited for on the word, before the frame's
 //!   first submit. A frame that builds nothing to present submits nothing,
-//!   and waits for nothing.
+//!   and waits at its end, before the next frame is armed: a hook still on
+//!   its way to the buffer takes its own (F-914). A wait that gives up
+//!   leaves that hook free to take the next frame's buffer, the hang
+//!   guard's cost, as its commit landing after the first submit is.
 //!
 //! The hook claims an armed ticket with a compare-and-swap, commits, and
 //! releases it with another ([`PrewarmLatch::commit`]), so a frame that

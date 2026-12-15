@@ -1392,8 +1392,9 @@ where
         };
         let started = prewarm.start();
         self.starting_unwarmed = self.went_cold || matches!(started, Started::Unwarmed { .. });
-        // Only this frame's commit is waited for: a frame that started
-        // mid-commit and built clean leaves nothing to the next.
+        // Only this frame's commit is waited for, before its first submit
+        // or, built clean, at its end (F-914): it leaves nothing to the
+        // next.
         self.commit_wait = matches!(started, Started::Committing);
         #[cfg(feature = "metrics")]
         if warmth == Warmth::Unwarmed
@@ -1455,13 +1456,28 @@ where
     /// At the end of every frame, presented or not (`called_ns`: a paced
     /// frame's present call, else the frame's start `now`): arm the next
     /// frame's pre-warm when the pacer wants one and a buffer is ready
-    /// (F-841 D1, D4, D8). The buffer is encoded here, after the frame's
-    /// call and its bookkeeping (manager ruling 2026-12-13).
+    /// (F-841 D1, D4, D8), once a commit the frame started under has ended
+    /// (F-914). The buffer is encoded here, after the frame's call and its
+    /// bookkeeping (manager ruling 2026-12-13).
     #[inline]
     fn arm_prewarm(&mut self, called_ns: Option<u64>, now: Instant) {
         let Some(prewarm) = &mut self.prewarm else {
             return;
         };
+        // A frame that started mid-commit and built nothing to present has
+        // not waited for the commit: it does here, before the next frame is
+        // armed, so a hook still on its way to the cell takes this frame's
+        // buffer, not the next one's, and its commit ends before the next
+        // frame can start (F-914). Whether it warmed matters to no submit.
+        if std::mem::take(&mut self.commit_wait) {
+            let ended = prewarm.wait_ended();
+            #[cfg(feature = "metrics")]
+            if ended.is_none() {
+                self.prewarm_counts.wait_timeouts += 1;
+            }
+            #[cfg(not(feature = "metrics"))]
+            let _ = ended;
+        }
         if !self
             .pacer
             .prewarm(called_ns.unwrap_or_else(|| stamp_ns(now)))
@@ -3610,20 +3626,89 @@ mod tests {
         assert_eq!(marks(&rig).given(), None, "for no start");
     }
 
-    /// F-841 D8: a frame that started mid-commit and built clean leaves no
-    /// wait to the next frame, which starts on its own pre-warm.
+    /// F-914: a frame that started mid-commit and built nothing to present
+    /// waits for the commit at its end, before the next frame is armed: a
+    /// hook still between its claim and the cell would otherwise take the
+    /// next frame's buffer, and its commit could land among that frame's.
+    /// The next frame starts on its own pre-warm, with no wait left over.
     #[test]
-    fn a_clean_frame_leaves_no_commit_wait_to_the_next() {
+    fn a_clean_frame_waits_out_its_commit_before_the_next_is_armed() {
+        clean_frame_mid_commit(true);
+    }
+
+    /// F-914: the same with the pacer holding the pre-warm off at the
+    /// frame's end: nothing is armed then, but the next frame's start could
+    /// arm one, so the commit is waited out all the same.
+    #[test]
+    fn a_clean_frame_waits_out_its_commit_with_the_prewarm_held_off() {
+        clean_frame_mid_commit(false);
+    }
+
+    /// A frame starts while its commit is under way, builds nothing to
+    /// present, and ends, the pacer wanting a pre-warm or not; the commit
+    /// is released 5 ms after the frame started.
+    fn clean_frame_mid_commit(wanted: bool) {
         let mut rig = prewarmed();
+        rig.window_loop
+            .prewarm
+            .as_mut()
+            .expect("a pre-warm")
+            .set_wait_max(Duration::from_secs(10));
+        let ticket = ticket(&rig);
+        let shared = Arc::clone(marks(&rig).latch());
+        assert!(shared.claim(ticket));
+        rig.window_loop.start_prewarm(Warmth::Warm, false);
+        assert!(rig.window_loop.commit_wait);
+        let commit_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let releaser = {
+            let (shared, commit_ended) = (Arc::clone(&shared), Arc::clone(&commit_ended));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                commit_ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                shared.release(ticket, true);
+            })
+        };
+        rig.window_loop.next_frame_id += 1;
+        let now = rig.clock.now();
+        if !wanted {
+            rig.window_loop.pacer.set_prewarm(false, stamp_ns(now));
+        }
+        rig.window_loop.arm_prewarm(None, now);
+        assert!(
+            commit_ended.load(std::sync::atomic::Ordering::SeqCst),
+            "the frame's end went on with the commit under way"
+        );
+        assert!(!rig.window_loop.commit_wait, "the wait is spent");
+        assert_eq!(marks(&rig).pending(), wanted, "the next frame armed");
+        if wanted {
+            assert_ne!(marks(&rig).ticket(), ticket, "on a ticket of its own");
+        }
+        rig.window_loop.start_prewarm(Warmth::Unwarmed, false);
+        assert!(!rig.window_loop.commit_wait);
+        releaser.join().expect("the releaser");
+    }
+
+    /// F-914: a clean frame's wait at its end gives up as a submitting
+    /// frame's does, and is counted the same (`metrics`).
+    #[test]
+    fn a_clean_frames_wait_gives_up_on_a_commit_that_does_not_end() {
+        let mut rig = prewarmed();
+        rig.window_loop
+            .prewarm
+            .as_mut()
+            .expect("a pre-warm")
+            .set_wait_max(Duration::ZERO);
         let ticket = ticket(&rig);
         assert!(latch(&rig).claim(ticket));
         rig.window_loop.start_prewarm(Warmth::Warm, false);
-        assert!(rig.window_loop.commit_wait);
+        #[cfg(feature = "metrics")]
+        let before = rig.window_loop.prewarm_counts().wait_timeouts;
         rig.window_loop.next_frame_id += 1;
         let now = rig.clock.now();
         rig.window_loop.arm_prewarm(None, now);
-        rig.window_loop.start_prewarm(Warmth::Unwarmed, false);
-        assert!(!rig.window_loop.commit_wait);
+        assert!(!rig.window_loop.commit_wait, "given up");
+        #[cfg(feature = "metrics")]
+        assert_eq!(rig.window_loop.prewarm_counts().wait_timeouts, before + 1);
         latch(&rig).release(ticket, true);
     }
 
