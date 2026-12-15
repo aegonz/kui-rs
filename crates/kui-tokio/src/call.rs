@@ -129,8 +129,9 @@ impl std::error::Error for Refused {}
 /// parked, its waker goes to the UI thread's deferral, or is woken at once
 /// after [`Self::direct_wake`]), plus one edit of the remote. No allocation
 /// for a plain-data body; a body that holds heap buffers allocates them
-/// each request, since the server moves it out. A start after a failure
-/// frees the failure on the UI thread ([`Remote::begin`]), once per retry.
+/// each request, since the server moves it out. A retry keeps the failure
+/// it retries ([`Remote::begin`]) and frees it on the UI thread when its
+/// answer lands, once per retry.
 pub struct Call<Req, T, E> {
     slot: Newest<Request<Req>>,
     stamped: u64,
@@ -239,6 +240,39 @@ impl<Req, T, E> Call<Req, T, E> {
         begun(remote, marks, req, sent)
     }
 
+    /// [`Self::start`], for a read: once the server has gone, the remote
+    /// settles as failed ([`Failure::Closed`], keeping the value it showed)
+    /// in place of staying as it was, so a Retry on a stopped service shows
+    /// the failure again. A pending remote stays pending, as with
+    /// [`Self::start`]: the server's last answer to it (its value, or
+    /// [`Failure::Lost`]) is on its way and settles it. A write keeps
+    /// [`Self::start`]: a refused write must not look like a failed one.
+    ///
+    /// Each such failure is settled under the same next id (a refusal
+    /// commits none), so two failed Retries give equal remotes: the remote
+    /// is marked each time, but a view must not count on its value changing.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::Closed`] once the server has gone, with the remote
+    /// settled as above; the body drops here.
+    pub fn start_or_fail(
+        &mut self,
+        remote: &mut Local<Remote<T, E>>,
+        marks: &mut Marks,
+        body: Req,
+    ) -> Result<ReqId, Refused> {
+        let started = self.start(remote, marks, body);
+        if started == Err(Refused::Closed) && !is_pending(remote, marks) {
+            let req = self.next_req();
+            remote.edit(marks, |remote| {
+                remote.begin(req);
+                remote.finish(req, Err(Failure::Closed));
+            });
+        }
+        started
+    }
+
     /// [`Self::start`], the body filled in place: `fill` gets a body the
     /// server never read (its buffers intact), else `Req::default()` (the
     /// server moves out every body it reads), and sets every field it uses.
@@ -273,7 +307,8 @@ impl<Req, T, E> Call<Req, T, E> {
     }
 
     /// Drop the pending request: the server drops its work, and the remote
-    /// goes back to the value it showed (`Ready`), or `Idle`. Its effect
+    /// goes back to what it showed: the failure it retried (`Failed`), else
+    /// its value (`Ready`), else `Idle`. Its effect
     /// may still have happened. Returns the request dropped, or `None`
     /// (nothing changed) when nothing is pending.
     ///
@@ -353,7 +388,9 @@ impl<Req> fmt::Debug for Request<Req> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Serve {
     /// A request not answered within this fails with
-    /// [`Failure::TimedOut`]. Needs the runtime's time driver
+    /// [`Failure::TimedOut`]. Off by default, so a request whose server
+    /// never answers stays pending, and a view keeps showing that it waits:
+    /// give a read the time it may take. Needs the runtime's time driver
     /// (`enable_time`); with no timeout, a server needs none.
     pub timeout: Option<Duration>,
 }

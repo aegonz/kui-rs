@@ -381,7 +381,11 @@ impl<K: Copy + Eq, T, E> Rows<K, T, E> {
                     key: place.key,
                     second: None,
                     started: req,
-                    remote: Remote::Pending { req, last: None },
+                    remote: Remote::Pending {
+                        req,
+                        last: None,
+                        error: None,
+                    },
                     cancelled: ReqId::NONE,
                     unsure: false,
                 });
@@ -617,8 +621,8 @@ impl<T, E> Merge<Ack<T, E>> for GoneFolds {
 /// frame), and one marked edit of the rows. No allocation for a plain-data
 /// body; a body that holds heap buffers allocates them each start, since
 /// the server moves it out. A start that takes another key's settled row
-/// drops that row's value here, and a start after a failure frees the
-/// failure ([`Remote::begin`]).
+/// drops that row's value here; a start after a failure keeps the failure
+/// until the answer lands ([`Remote::begin`]).
 pub struct Calls<K, Req, T, E> {
     queue: Queue<Command<K, Req>>,
     stamped: u64,
@@ -2141,7 +2145,11 @@ mod tests {
             key: 1_u32,
             second: None,
             started: req,
-            remote: Remote::<u32, ()>::Pending { req, last: None },
+            remote: Remote::<u32, ()>::Pending {
+                req,
+                last: None,
+                error: None,
+            },
             cancelled: ReqId::NONE,
             unsure: false,
         };
@@ -2162,6 +2170,7 @@ mod tests {
                 remote: Remote::<u32, ()>::Pending {
                     req: ReqId::new(6),
                     last: None,
+                    error: None,
                 },
                 cancelled: ReqId::new(5),
                 unsure: false,
@@ -2246,7 +2255,11 @@ mod tests {
                 key: 1,
                 second: None,
                 started: req,
-                remote: Remote::Pending { req, last: None },
+                remote: Remote::Pending {
+                    req,
+                    last: None,
+                    error: None,
+                },
                 cancelled: ReqId::NONE,
                 unsure: false,
             })]
@@ -2315,6 +2328,7 @@ mod tests {
         let pending = Remote::Pending {
             req: ReqId::new(1),
             last: None,
+            error: None,
         };
         let mut rows: Rows<u32, u32, ()> = Rows {
             rows: vec![

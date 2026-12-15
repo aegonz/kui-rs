@@ -274,14 +274,14 @@ impl<T: FromReply> HostCall<T> {
         Ok(req)
     }
 
-    /// Drop the pending request: the remote goes back to the value it
-    /// showed (`Ready`), or `Idle`, and its work ends unless its answer has
-    /// already come (not yet applied): removed from the window's outbox
-    /// when it still waits there, else by a cancel queued after it. Its
-    /// effect may still have happened (an open URL already handed to the
-    /// OS). Returns the request dropped, or `None` (nothing changed) when
-    /// nothing is pending. Once the window's host has ended the cancel is
-    /// not sent, and the remote goes back all the same.
+    /// Drop the pending request: the remote goes back to what it showed
+    /// (the failure it retried, else its value, else `Idle`), and its work
+    /// ends unless its answer has already come (not yet applied): removed
+    /// from the window's outbox when it still waits there, else by a cancel
+    /// queued after it. Its effect may still have happened (an open URL
+    /// already handed to the OS). Returns the request dropped, or `None`
+    /// (nothing changed) when nothing is pending. Once the window's host has
+    /// ended the cancel is not sent, and the remote goes back all the same.
     pub fn cancel(
         &mut self,
         remote: &mut Local<Remote<T, HostError>>,
@@ -513,7 +513,8 @@ mod tests {
             rig.remote(),
             Opened::Pending {
                 req: ReqId::new(1),
-                last: None
+                last: None,
+                error: None,
             }
         );
         assert!(rig.outbox.is_waiting());

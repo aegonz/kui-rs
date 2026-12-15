@@ -13,6 +13,13 @@
 //! - **No flash on a refresh.** A start keeps the value it replaces as
 //!   `last` (moved, never cloned), so a view can show it until the new one
 //!   lands, and a failure keeps it too.
+//! - **No flash on a retry.** A start after a failure keeps the failure as
+//!   the pending request's `error` ([`Remote::retrying`]), so a view can go
+//!   on showing it while the request retries; the retry's answer drops it,
+//!   and a cancel brings it back.
+//! - **Whether the server can be reached** is [`Reach`], which a link's own
+//!   state gives through [`HasReach`] (kui-tokio's link `State`), so a view
+//!   that shows a remote reads it with no runtime too.
 //! - **A reply comes back through a one-reply inbox.** [`Reply`] is the
 //!   pooled reply an answering end pushes, and [`Newer`] the inbox's fold,
 //!   which keeps the newer request's reply, so the inbox is never full and
@@ -97,6 +104,9 @@ pub enum Remote<T, E> {
         req: ReqId,
         /// The value before it, shown until the answer lands.
         last: Option<T>,
+        /// The failure this request retries, shown until the answer lands:
+        /// a start after a failure keeps it ([`Remote::retrying`]).
+        error: Option<Failure<E>>,
     },
     /// Settled with a value.
     Ready {
@@ -108,7 +118,8 @@ pub enum Remote<T, E> {
     },
     /// Settled with a failure.
     Failed {
-        /// The request that failed.
+        /// The request it last settled: the one that failed, or a retry of
+        /// it cancelled since, which kept the failure.
         req: ReqId,
         /// Why.
         error: Failure<E>,
@@ -119,18 +130,21 @@ pub enum Remote<T, E> {
 
 impl<T, E> Remote<T, E> {
     /// Request `req` is now pending, superseding any other. The value shown
-    /// so far moves into `last`; a previous failure drops here.
+    /// so far moves into `last`, and a failure into `error`: the request
+    /// retries it, and a superseding request retries it still.
     pub fn begin(&mut self, req: ReqId) {
-        let last = match std::mem::take(self) {
-            Self::Idle => None,
-            Self::Pending { last, .. } | Self::Failed { last, .. } => last,
-            Self::Ready { value, .. } => Some(value),
+        let (last, error) = match std::mem::take(self) {
+            Self::Idle => (None, None),
+            Self::Pending { last, error, .. } => (last, error),
+            Self::Failed { last, error, .. } => (last, Some(error)),
+            Self::Ready { value, .. } => (Some(value), None),
         };
-        *self = Self::Pending { req, last };
+        *self = Self::Pending { req, last, error };
     }
 
     /// Settle `req` with `result` when it is the pending request, dropping
-    /// the value it replaces; false, and nothing changed, when it is stale.
+    /// the value it replaces and the failure it retried; false, and nothing
+    /// changed, when it is stale.
     pub fn finish(&mut self, req: ReqId, result: Result<T, Failure<E>>) -> bool {
         let mut slot = Some(result);
         self.finish_in(req, &mut slot)
@@ -139,9 +153,13 @@ impl<T, E> Remote<T, E> {
     /// [`Self::finish`], pooled: takes the result out of `slot` when `req`
     /// is pending, and leaves in `slot` what it displaces (the `last` a
     /// value replaces, as `Some(Ok(last))`), so the caller can drop it off
-    /// its own thread. A stale `req`, or an empty `slot`, changes neither.
+    /// its own thread. The failure a request retried drops here. A stale
+    /// `req`, or an empty `slot`, changes neither.
     pub fn finish_in(&mut self, req: ReqId, slot: &mut Option<Result<T, Failure<E>>>) -> bool {
-        let Self::Pending { req: pending, last } = self else {
+        let Self::Pending {
+            req: pending, last, ..
+        } = self
+        else {
             return false;
         };
         if *pending != req {
@@ -161,18 +179,19 @@ impl<T, E> Remote<T, E> {
         true
     }
 
-    /// Drop the pending request: back to `Ready` with `last` when it held
-    /// one, else `Idle`. Its answer, if one comes, is then stale. Returns
-    /// the request it dropped, or `None` (and nothing changed) when none
-    /// was pending.
+    /// Drop the pending request: back to the failure it retried (`Failed`,
+    /// with `last`), else to `Ready` with `last` when it held one, else
+    /// `Idle`. Its answer, if one comes, is then stale. Returns the request
+    /// it dropped, or `None` (and nothing changed) when none was pending.
     pub fn cancel(&mut self) -> Option<ReqId> {
-        let Self::Pending { req, last } = self else {
+        let Self::Pending { req, last, error } = self else {
             return None;
         };
-        let req = *req;
-        *self = match last.take() {
-            Some(value) => Self::Ready { req, value },
-            None => Self::Idle,
+        let (req, last) = (*req, last.take());
+        *self = match (error.take(), last) {
+            (Some(error), last) => Self::Failed { req, error, last },
+            (None, Some(value)) => Self::Ready { req, value },
+            (None, None) => Self::Idle,
         };
         Some(req)
     }
@@ -197,6 +216,16 @@ impl<T, E> Remote<T, E> {
         }
     }
 
+    /// The failure the pending request retries: a start after a failure
+    /// keeps it until the retry's answer lands.
+    #[must_use]
+    pub const fn retrying(&self) -> Option<&Failure<E>> {
+        match self {
+            Self::Pending { error, .. } => error.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The pending request, if one is in flight.
     #[must_use]
     pub const fn pending(&self) -> Option<ReqId> {
@@ -210,6 +239,43 @@ impl<T, E> Remote<T, E> {
     #[must_use]
     pub const fn is_pending(&self) -> bool {
         matches!(self, Self::Pending { .. })
+    }
+}
+
+/// Whether the server behind a remote can be reached, as a view tells it.
+///
+/// A pure reading of a link's state, with no timer (kui-tokio's link
+/// `State` gives it). `#[non_exhaustive]`: a link may tell more later
+/// without a breaking change.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Reach {
+    /// The link is up, or slow only because the app reads it slowly.
+    #[default]
+    Live,
+    /// The first open, or a reopen that has not failed twice.
+    Connecting,
+    /// Open, but the server is silent, or the Mac just woke.
+    Stale,
+    /// A whole time-out passed, the app's classifier said offline, or a
+    /// reopen failed twice.
+    Offline,
+    /// The service stopped: only a restart opens it again.
+    Stopped,
+}
+
+/// A state that tells its [`Reach`]: a link's state word, or a `Reach`
+/// itself. A view that shows a remote takes a cell of one, so the app hands
+/// it the link's own state cell and copies nothing.
+pub trait HasReach {
+    /// Whether the server can be reached.
+    fn reach(&self) -> Reach;
+}
+
+impl HasReach for Reach {
+    #[inline]
+    fn reach(&self) -> Reach {
+        *self
     }
 }
 
@@ -302,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_keeps_the_last_value_and_a_cancel_restores_it() {
+    fn a_failure_keeps_the_last_value_and_a_cancel_restores_both() {
         let mut remote = R::Ready {
             req: ReqId::new(1),
             value: "a".into(),
@@ -315,9 +381,10 @@ mod tests {
         assert_eq!(remote.cancel(), Some(ReqId::new(3)));
         assert_eq!(
             remote,
-            R::Ready {
+            R::Failed {
                 req: ReqId::new(3),
-                value: "a".into()
+                error: Failure::App("denied"),
+                last: Some("a".into())
             }
         );
         assert_eq!(remote.cancel(), None, "nothing pending");
@@ -325,6 +392,50 @@ mod tests {
         idle.begin(ReqId::new(4));
         assert_eq!(idle.cancel(), Some(ReqId::new(4)));
         assert_eq!(idle, R::Idle);
+    }
+
+    /// A retry keeps the failure it retries, as a superseding retry does;
+    /// its answer drops it, a value or another failure alike; a cancel
+    /// brings it back.
+    #[test]
+    fn a_retry_keeps_its_failure_until_it_settles() {
+        let failed = || R::Failed {
+            req: ReqId::new(1),
+            error: Failure::TimedOut,
+            last: Some("a".into()),
+        };
+        let mut remote = failed();
+        remote.begin(ReqId::new(2));
+        assert_eq!(remote.retrying(), Some(&Failure::TimedOut));
+        assert_eq!(remote.error(), None, "error() answers for Failed only");
+        assert_eq!(remote.value().map(String::as_str), Some("a"));
+        remote.begin(ReqId::new(3));
+        assert_eq!(remote.retrying(), Some(&Failure::TimedOut), "superseded");
+        assert!(remote.finish(ReqId::new(3), Ok("b".into())));
+        assert_eq!(remote.retrying(), None);
+        assert_eq!(remote.error(), None);
+        let mut remote = failed();
+        remote.begin(ReqId::new(2));
+        assert!(remote.finish(ReqId::new(2), Err(Failure::Offline)));
+        assert_eq!(remote.error(), Some(&Failure::Offline), "the new failure");
+        let mut remote = failed();
+        remote.begin(ReqId::new(2));
+        assert_eq!(remote.cancel(), Some(ReqId::new(2)));
+        assert_eq!(
+            remote,
+            R::Failed {
+                req: ReqId::new(2),
+                error: Failure::TimedOut,
+                last: Some("a".into()),
+            },
+            "a cancel goes back to the failure"
+        );
+        let mut ready = R::Ready {
+            req: ReqId::new(1),
+            value: "a".into(),
+        };
+        ready.begin(ReqId::new(2));
+        assert_eq!(ready.retrying(), None, "a refresh retries nothing");
     }
 
     fn reply(n: u64, result: Result<String, Failure<&'static str>>) -> Reply<String, &'static str> {

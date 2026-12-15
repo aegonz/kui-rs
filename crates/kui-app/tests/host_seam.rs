@@ -309,7 +309,8 @@ fn a_request_round_trips_through_the_fake_host() {
         w.opened(),
         Remote::Pending {
             req: ReqId::new(1),
-            last: None
+            last: None,
+            error: None,
         },
         "pending in the frame that started it"
     );
@@ -504,7 +505,8 @@ fn an_answer_can_start_the_next_request_from_its_apply() {
         w.opened(),
         Remote::Pending {
             req: ReqId::new(2),
-            last: Some(())
+            last: Some(()),
+            error: None,
         },
         "the apply settled the first and started the second"
     );
