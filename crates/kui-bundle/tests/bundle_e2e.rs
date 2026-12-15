@@ -11,7 +11,12 @@
 //!   built at deployment targets 15.0 and 13.0, then 14.0 in the 13.0
 //!   build's folder (refused as reused, `cargo clean -p`, built again), in
 //!   a folder outside KUI's tree (the workspace's `.cargo/config.toml`
-//!   forces 14.0 on any build run from inside it).
+//!   forces 14.0 on any build run from inside it). The folder is the
+//!   checkout's own.
+//! - `a_record_an_earlier_run_left_is_taken_out` runs by default: two small
+//!   bundles registered where the minimum-macOS test builds, their folder
+//!   removed with the records kept, then the start-of-test clean-up; a few
+//!   `lsregister` calls.
 //! - `unregistering_a_bundle_with_no_record_is_done` runs by default: one
 //!   `lsregister -u` of a path LaunchServices never saw.
 //! - `the_launch_modes_work_for_a_headless_probe` is ignored: it launches a
@@ -28,27 +33,18 @@ use std::process::{Command, Output};
 
 const NAME: &str = "Bundle Probe & <Co>";
 const ID: &str = "dev.kui.bundle-probe";
+/// The target folders the minimum-macOS test builds into.
+const MINOS_TARGETS: &[&str] = &["target-15.0", "target-13.0"];
 
 /// Writes the probe crate into a fresh `dir`: a binary that sleeps for the
 /// milliseconds its first argument names, prints a line with its other
 /// arguments and `PROBE_ENV`, and exits with the code `PROBE_EXIT` names;
 /// an example (whose own table names German as its language), an icon, a
 /// URL scheme, a document type, the Local Network text and two pass-through
-/// keys. Its version is a pre-release with build metadata.
-fn probe_crate(dir: &Path) {
-    // What an earlier run left (one stopped part way) goes, its bundles out
-    // of LaunchServices' database; so do the records of the bundles the
-    // tests make here, should one outlive its bundle.
-    let real = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
-    take_out(dir);
-    assert!(!dir.exists(), "remove the old probe");
-    let made = ["debug", "release"]
-        .map(|profile| format!("target/{profile}/bundle/{NAME}.app"))
-        .into_iter()
-        .chain(["target/debug/bundle/side.app".to_owned()]);
-    for app in made {
-        let _ = unregister(&real.join(app));
-    }
+/// keys. Its version is a pre-release with build metadata. What an earlier
+/// run left there goes first ([`forget`]).
+fn probe_crate(dir: &Path, targets: &[&str]) {
+    forget(dir, targets);
     fs::create_dir_all(dir.join("src")).expect("probe src");
     fs::create_dir_all(dir.join("examples")).expect("probe examples");
     fs::write(
@@ -131,6 +127,54 @@ fn bundles_in(dir: &Path) -> Vec<PathBuf> {
     }
     apps.sort();
     apps
+}
+
+/// Removes what an earlier run left in `dir` (one stopped part way), its
+/// bundles out of LaunchServices' database; so do the records of the
+/// bundles a test makes in each of `targets` (its target folders), should
+/// one outlive its bundle: a run stopped after its folder went and before
+/// its `-u` ([`take_out`]). Only paths inside `dir` are touched.
+fn forget(dir: &Path, targets: &[&str]) {
+    // The path LaunchServices keeps, with no symbolic link in it, from the
+    // folder `dir` is in: `dir` itself may be gone.
+    let real = match (dir.parent().map(fs::canonicalize), dir.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => dir.to_owned(),
+    };
+    take_out(dir);
+    assert!(!dir.exists(), "remove the old probe");
+    for target in targets {
+        let made = ["debug", "release"]
+            .map(|profile| format!("{target}/{profile}/bundle/{NAME}.app"))
+            .into_iter()
+            .chain([format!("{target}/debug/bundle/side.app")]);
+        for app in made {
+            let _ = unregister(&real.join(app));
+        }
+    }
+}
+
+/// A probe folder of `kind` in the temporary folder (outside KUI's tree),
+/// one per checkout: named for `workspace`, so the next run in the same
+/// checkout (with the same temporary folder) finds what an earlier one
+/// left, and two checkouts never share one. A checkout removed after a run
+/// was stopped leaves that run's records. Two runs in one checkout at once
+/// share the folder, as the tests in `CARGO_TARGET_TMPDIR` do.
+fn probe_in_temp(kind: &str, workspace: &Path) -> PathBuf {
+    // FNV-1a: the same name on every run and toolchain.
+    let checkout = workspace
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    std::env::temp_dir().join(format!("kui-bundle-{kind}-{checkout:016x}"))
+}
+
+/// KUI's checkout, with no symbolic link in its path.
+fn workspace() -> PathBuf {
+    fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
 /// What `lsregister -u` says when LaunchServices finds nothing to take out
@@ -339,11 +383,74 @@ fn unregistering_a_bundle_with_no_record_is_done() {
     assert_eq!(unregister(&app), Ok(false));
 }
 
+/// Bundles whose folder went while their records stayed (a run stopped
+/// between the two) leave LaunchServices at the next run's start
+/// ([`forget`]). They sit where the minimum-macOS test builds, one per
+/// target folder, in the temporary folder, reached through a symbolic
+/// link (`/var/folders`); each record is the resolved path's. The control
+/// first: with nothing laid out, `-u` finds each kept record and takes it
+/// out. The second round registers the same way and is taken to keep its
+/// records too (checking would take them out). The folder's name comes
+/// from the checkout's path, so another checkout gets another folder.
+#[test]
+fn a_record_an_earlier_run_left_is_taken_out() {
+    assert_eq!(
+        probe_in_temp("left", Path::new("/a")).file_name(),
+        Some(std::ffi::OsStr::new("kui-bundle-left-07d66707b49cd92d"))
+    );
+    let workspace = workspace();
+    let dir = probe_in_temp("left", &workspace);
+    assert_ne!(dir, probe_in_temp("left", &workspace.join("other")));
+    let leave = || {
+        let _ = fs::remove_dir_all(&dir);
+        let real: Vec<PathBuf> = MINOS_TARGETS
+            .iter()
+            .map(|target| {
+                let app = dir
+                    .join(target)
+                    .join("debug/bundle")
+                    .join(format!("{NAME}.app"));
+                fs::create_dir_all(app.join("Contents/MacOS")).expect("left bundle");
+                fs::write(
+                    app.join("Contents/Info.plist"),
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+                     <key>CFBundleIdentifier</key><string>dev.kui.bundle-probe-left</string>\
+                     <key>CFBundleExecutable</key><string>left</string>\
+                     <key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n",
+                )
+                .expect("left plist");
+                fs::copy("/usr/bin/true", app.join("Contents/MacOS/left"))
+                    .expect("left executable");
+                let registered = Command::new(kui_bundle::bundle::LSREGISTER)
+                    .arg("-f")
+                    .arg(&app)
+                    .output()
+                    .expect("run lsregister");
+                assert!(registered.status.success(), "{registered:?}");
+                fs::canonicalize(&app).unwrap()
+            })
+            .collect();
+        fs::remove_dir_all(&dir).expect("remove the left folder");
+        real
+    };
+    // Every path is asked before an assertion fails, so a failing run
+    // leaves no record behind: each `-u` takes out what it finds.
+    let control: Vec<_> = leave().iter().map(|app| unregister(app)).collect();
+    assert_eq!(control, [Ok(true), Ok(true)], "the control");
+    let left = leave();
+    forget(&dir, MINOS_TARGETS);
+    let kept: Vec<_> = left
+        .iter()
+        .filter(|app| unregister(app) != Ok(false))
+        .collect();
+    assert!(kept.is_empty(), "{kept:?} kept");
+}
+
 #[test]
 fn a_headless_crate_bundles_signs_and_checks() {
     let probe = ProbeDir(Path::new(env!("CARGO_TARGET_TMPDIR")).join("kui-bundle-e2e"));
     let dir = probe.0.as_path();
-    probe_crate(dir);
+    probe_crate(dir, &["target"]);
     // `--check` prints the Info.plist and builds nothing: no target folder
     // yet. The bundle built next carries the same text (both at the floor).
     let checked = kui_bundle(dir, &["--check"]);
@@ -495,15 +602,16 @@ fn a_headless_crate_bundles_signs_and_checks() {
 /// reuses that build (nothing in the probe's graph reads the variable), so
 /// the refusal names `cargo clean -p`, after which the build is at 14.0.
 /// The folder's bundles, `target-15.0`'s too, leave LaunchServices at the
-/// end, or when the test fails part way ([`ProbeDir`]).
+/// end, or when the test fails part way ([`ProbeDir`]); the folder is the
+/// checkout's own ([`probe_in_temp`]), so a run stopped before that is
+/// cleaned up by the next one in the checkout ([`forget`], over every
+/// target folder this test builds into: checked at the end).
 #[test]
 fn the_minimum_macos_is_the_binarys_own() {
-    let probe =
-        ProbeDir(std::env::temp_dir().join(format!("kui-bundle-minos-{}", std::process::id())));
+    let workspace = workspace();
+    let probe = ProbeDir(probe_in_temp("minos", &workspace));
     let dir = &probe.0;
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let workspace = fs::canonicalize(workspace).unwrap();
-    probe_crate(dir);
+    probe_crate(dir, MINOS_TARGETS);
     assert!(
         !fs::canonicalize(dir).unwrap().starts_with(&workspace),
         "{} is inside KUI's tree",
@@ -582,8 +690,16 @@ fn the_minimum_macos_is_the_binarys_own() {
         "14.0"
     );
     // Both registered bundles are found for the clean-up, the one outside
-    // `target` too.
+    // `target` too, and each is in a folder the next run's start covers.
     let apps = bundles_in(dir);
+    for app in &apps {
+        assert!(
+            MINOS_TARGETS
+                .iter()
+                .any(|target| app.starts_with(dir.join(target))),
+            "{app:?} is outside {MINOS_TARGETS:?}"
+        );
+    }
     for folder in ["target-15.0", "target-13.0"] {
         let bundle = Path::new(folder)
             .join("debug/bundle")
@@ -667,7 +783,7 @@ fn release_and_example(dir: &Path) {
 fn the_launch_modes_work_for_a_headless_probe() {
     let probe = ProbeDir(Path::new(env!("CARGO_TARGET_TMPDIR")).join("kui-bundle-launch"));
     let dir = probe.0.as_path();
-    probe_crate(dir);
+    probe_crate(dir, &["target"]);
 
     // A plain `--open --wait`: through LaunchServices, the output in the
     // given files (relative to the tool's folder), the variable and the
