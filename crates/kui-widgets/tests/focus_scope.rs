@@ -447,11 +447,15 @@ fn a_view_puts_its_fields_in_its_own_order() {
 }
 
 /// A field in a column scope keeps the up and down arrows, Home and End:
-/// the scope takes none of its keys while it has the focus, and Tab leaves
-/// it.
+/// the scope takes none of its keys while it has the focus. From it, Tab
+/// and Shift-Tab step to the scope's next and previous member, as from a
+/// search field in a macOS toolbar, and a button leaves the scope as ever.
+/// With Full Keyboard Access off they pass the buttons, so from the field
+/// they leave the scope at once.
 #[test]
-fn a_field_in_a_scope_keeps_its_keys() {
+fn a_field_in_a_scope_keeps_its_keys_and_tab_steps_on_from_it() {
     use NamedKey::{ArrowDown, ArrowUp, End, Home, Tab};
+    const SHIFT: Modifiers = Modifiers::SHIFT;
     let mut w = Window::new(Middle::Form);
     w.key(Tab);
     assert_eq!(w.key(Tab), Some("one"));
@@ -460,12 +464,23 @@ fn a_field_in_a_scope_keeps_its_keys() {
     assert_eq!(w.key(ArrowUp), Some("text"));
     assert_eq!(w.key(End), Some("text"));
     assert_eq!(w.key(Home), Some("text"));
-    assert_eq!(w.key(Tab), Some("last"));
+    assert_eq!(w.key(Tab), Some("three"), "the scope's next member");
+    assert_eq!(w.key(Tab), Some("last"), "a button leaves the scope");
+    assert_eq!(w.key_with(Tab, SHIFT), Some("three"), "back where it left");
+    assert_eq!(w.key(ArrowUp), Some("text"));
+    assert_eq!(w.key_with(Tab, SHIFT), Some("one"), "its previous member");
+    assert_eq!(w.key(Tab), Some("last"), "from a button, Tab leaves");
+    assert_eq!(w.key_with(Tab, SHIFT), Some("one"), "back where it left");
+
+    w.phases.set_full_keyboard_access(false);
+    assert_eq!(w.key(ArrowDown), Some("text"));
     assert_eq!(
-        w.key_with(Tab, Modifiers::SHIFT),
-        Some("text"),
-        "back where it left"
+        w.key(Tab),
+        Some("last"),
+        "no member after it takes the focus"
     );
+    assert_eq!(w.key_with(Tab, SHIFT), Some("text"), "back where it left");
+    assert_eq!(w.key_with(Tab, SHIFT), Some("first"), "nor one before it");
 }
 
 /// A column scope inside a scroll takes the keys it steps with: the up and
