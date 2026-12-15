@@ -445,6 +445,13 @@ impl GlyphBounds {
     pub(crate) fn bands_room(&self) -> usize {
         self.bands.capacity()
     }
+
+    /// The room of the image colour glyphs are measured in
+    /// ([`GlyphRasterizer::image_room`]).
+    #[cfg(test)]
+    pub(crate) fn image_room(&self) -> usize {
+        self.rasterizer.image_room()
+    }
 }
 
 /// `ink` grown by the box `held` of a glyph at `[x, y]`: unchanged when the
