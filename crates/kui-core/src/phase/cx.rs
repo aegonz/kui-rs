@@ -146,6 +146,13 @@ impl Marks {
         &self.srcs
     }
 
+    /// Whether `src` is among the marks waiting ([`Local::marked`]).
+    ///
+    /// [`Local::marked`]: crate::cells::Local::marked
+    pub(crate) fn holds(&self, src: u32) -> bool {
+        self.srcs.contains(&src)
+    }
+
     pub(crate) fn clear(&mut self) {
         self.srcs.clear();
         self.run = 0;
