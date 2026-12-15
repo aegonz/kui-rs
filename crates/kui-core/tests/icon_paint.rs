@@ -235,8 +235,9 @@ impl Body for Holder {
 }
 
 /// An icon whose segment is not a root, and so hangs from its parent's
-/// row, is drawn from its node's place there: on whole device pixels,
-/// centred in its rect, with the same key.
+/// row, is drawn from its node's place there, which lands on a whole device
+/// pixel as text's does: on whole device pixels, centred in its rect from
+/// that pixel, with the same key.
 #[test]
 fn an_icon_off_a_segment_root_is_drawn_from_its_place() {
     let rect = [0.0, 0.0, 31.0, 27.0];
@@ -294,7 +295,8 @@ fn an_icon_off_a_segment_root_is_drawn_from_its_place() {
                 );
                 let corner = device.round() - icon.pen[axis] as f32;
                 let middle = (corner + f32::from(em) * 0.5) / scale;
-                let wanted = place[axis] + (rect[axis] + rect[axis + 2]) * 0.5;
+                let from = (place[axis] * scale).round() / scale;
+                let wanted = from + (rect[axis] + rect[axis + 2]) * 0.5;
                 assert!(
                     (middle - wanted).abs() * scale <= 0.501,
                     "{scale}x at {place:?}: centred on {middle}, asked {wanted}"
