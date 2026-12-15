@@ -35,6 +35,13 @@
 //! The first second is left out of every number. `off` is the control: a
 //! window at rest builds nothing. For the process's time and instructions
 //! run it under `/usr/bin/time -l`.
+//!
+//! With `--tour request` the window holds the request panel alone and
+//! shows each of the presenter's states in turn, 3 s each, with no server
+//! and no click: idle, loading, a failure, a failure whose reason is longer
+//! than its reserve, an automatic retry, the answer. It prints a line as
+//! each state starts (`controls_gallery: tour 3 failed-short pid 4242`),
+//! for a script that takes a picture of each, and exits after the last.
 
 #[allow(dead_code)]
 #[path = "../showcase.rs"]
@@ -50,9 +57,10 @@ use std::time::{Duration, Instant};
 use kui_app::{FrameProbe, SetupCx, run};
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
+use kui_core::inbox::{Inbox, Never};
 use kui_core::layout::{Cross, EdgeInsets, SizedBox};
 use kui_core::phase::{Action, ActionCx, Lease, Marks, StateId, Untracked};
-use kui_core::remote::{Reach, Remote, Reply};
+use kui_core::remote::{Failure, Reach, Remote, Reply, ReqId};
 use kui_frame::timings::{FrameStage, FrameTimings};
 use kui_text::StyleId;
 use kui_tokio::{Call, Scope, Serve};
@@ -70,8 +78,8 @@ const LABEL: StyleId = StyleId::at(0);
 const CAPTION: StyleId = StyleId::at(1);
 /// What `--only` leaves out of its numbers.
 const WARM_UP: Duration = Duration::from_secs(1);
-const USAGE: &str =
-    "usage: controls_gallery [--only spinner|stepped|bar|off] [--seconds <whole seconds>]";
+const USAGE: &str = "usage: controls_gallery [--only spinner|stepped|bar|off] \
+                     [--seconds <whole seconds>] [--tour request]";
 
 /// The one figure `--only` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,10 +94,12 @@ enum Only {
 struct Args {
     only: Option<Only>,
     seconds: u64,
+    /// `--tour request`: the request panel's states in turn.
+    tour: bool,
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
-    let (mut only, mut seconds, mut args) = (None, 60, args);
+    let (mut only, mut seconds, mut tour, mut args) = (None, 60, false, args);
     while let Some(arg) = args.next() {
         let value = args.next().ok_or(format!("{arg} needs a value"))?;
         match (arg.as_str(), value.as_str()) {
@@ -101,10 +111,18 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 Ok(n @ 2..) => seconds = n,
                 _ => return Err(format!("--seconds takes 2 or more, not {n}")),
             },
+            ("--tour", "request") => tour = true,
             _ => return Err(format!("{arg} {value}: unknown")),
         }
     }
-    Ok(Args { only, seconds })
+    if tour && only.is_some() {
+        return Err("--tour and --only show different windows".to_owned());
+    }
+    Ok(Args {
+        only,
+        seconds,
+        tour,
+    })
 }
 
 kui_core::state! {
@@ -174,15 +192,28 @@ impl OnToggle for SetMotion {
 /// The scripted server's list.
 type Names = Vec<&'static str>;
 
-/// The scripted server's own failure.
+/// The scripted server's own failure, in its words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Busy;
+struct Busy(&'static str);
 
 impl fmt::Display for Busy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the server is busy")
+        f.write_str(self.0)
     }
 }
+
+/// The scripted server's failure.
+const BUSY: Busy = Busy("the server is busy");
+/// The tour's failure whose words are longer than a block's reason keeps
+/// (256 bytes).
+const LONG: Busy = Busy(
+    "the server could not read the list because the store behind it is \
+     being moved to a new disk, which takes a few minutes; nothing was \
+     changed, and the list loads again by itself once the move is done, so \
+     there is no need to press anything or to restart anything on this \
+     computer while it runs",
+);
+const _: () = assert!(LONG.0.len() > 256, "longer than the reason's reserve");
 
 /// How long the scripted server takes to answer.
 const ANSWER_IN: Duration = Duration::from_millis(700);
@@ -247,24 +278,27 @@ fn answered(story: &mut Story, marks: &mut Marks, reply: &mut Reply<Names, Busy>
     }
 }
 
-/// The request panel's state, its call and the scripted server's task.
-fn story(cx: &mut SetupCx<'_>, runtime: &tokio::runtime::Handle) -> StateId<Story> {
+/// The request panel's state, its call and the scripted server's task:
+/// with `tour`, no server and nothing asked, and the tour's steps.
+fn story(cx: &mut SetupCx<'_>, runtime: &tokio::runtime::Handle, tour: bool) -> StateId<Story> {
     let (call, replies, server) = kui_tokio::call(cx.changes());
     let mut tasks = Scope::new(runtime);
-    let opts = Serve::default().timeout(Duration::from_secs(3));
-    tasks
-        .spawn(move |cancel| {
-            let mut asked = 0_u32;
-            server.serve(cancel, opts, move |()| {
-                asked += 1;
-                let fails = asked.is_multiple_of(FAIL_EVERY);
-                async move {
-                    tokio::time::sleep(ANSWER_IN).await;
-                    if fails { Err(Busy) } else { Ok(NAMES.to_vec()) }
-                }
+    if !tour {
+        let opts = Serve::default().timeout(Duration::from_secs(3));
+        tasks
+            .spawn(move |cancel| {
+                let mut asked = 0_u32;
+                server.serve(cancel, opts, move |()| {
+                    asked += 1;
+                    let fails = asked.is_multiple_of(FAIL_EVERY);
+                    async move {
+                        tokio::time::sleep(ANSWER_IN).await;
+                        if fails { Err(BUSY) } else { Ok(NAMES.to_vec()) }
+                    }
+                })
             })
-        })
-        .expect("an open scope");
+            .expect("an open scope");
+    }
     let st = cx.insert_state(|c| Story {
         names: c.local(Remote::Idle),
         link: c.local(Reach::Live),
@@ -274,8 +308,91 @@ fn story(cx: &mut SetupCx<'_>, runtime: &tokio::runtime::Handle) -> StateId<Stor
         opened: Untracked::new(Instant::now()),
     });
     cx.own_inbox(replies, st, answered);
-    let _ = cx.update(st, reload);
+    if tour {
+        let (steps, next) = Inbox::new(cx.changes(), 8, Never);
+        cx.own_inbox(steps, st, step);
+        thread::spawn(move || {
+            thread::sleep(WARM_UP);
+            for (n, at) in (1_u32..).zip(TOUR) {
+                if next.push(at).is_err() {
+                    return;
+                }
+                println!(
+                    "controls_gallery: tour {n} {} pid {}",
+                    at.name(),
+                    std::process::id()
+                );
+                thread::sleep(HOLD);
+            }
+            println!("controls_gallery: tour done");
+            std::process::exit(0);
+        });
+    } else {
+        let _ = cx.update(st, reload);
+    }
     st
+}
+
+/// A state of the request panel's tour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Idle,
+    Loading,
+    Failed,
+    FailedLong,
+    Retrying,
+    Answered,
+}
+
+/// The tour's states, in order.
+const TOUR: [Step; 6] = [
+    Step::Idle,
+    Step::Loading,
+    Step::Failed,
+    Step::FailedLong,
+    Step::Retrying,
+    Step::Answered,
+];
+
+/// How long the tour holds each state.
+const HOLD: Duration = Duration::from_secs(3);
+
+impl Step {
+    /// Its name in the tour's lines and the pictures' files.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Loading => "loading",
+            Self::Failed => "failed-short",
+            Self::FailedLong => "failed-long",
+            Self::Retrying => "retrying",
+            Self::Answered => "answered",
+        }
+    }
+}
+
+/// The tour's next state: the remote as a call would leave it.
+fn step(story: &mut Story, marks: &mut Marks, at: &mut Step) {
+    let (first, second, third) = (ReqId::new(1), ReqId::new(2), ReqId::new(3));
+    let names = &mut story.names;
+    match *at {
+        Step::Idle => {}
+        Step::Loading => names.edit(marks, |names| names.begin(first)),
+        Step::Failed => {
+            let _ = names.edit(marks, |names| names.finish(first, Err(Failure::App(BUSY))));
+        }
+        Step::FailedLong => {
+            let _ = names.edit(marks, |names| {
+                names.begin(second);
+                names.finish(second, Err(Failure::App(LONG)))
+            });
+        }
+        Step::Retrying => names.edit(marks, |names| names.begin(third)),
+        Step::Answered => {
+            let _ = names.edit(marks, |names| names.finish(third, Ok(NAMES.to_vec())));
+            story.updated_at.set(marks, "0:15".to_owned());
+        }
+    }
 }
 
 /// The scripted server's list, a label a name.
@@ -307,6 +424,8 @@ enum Shows {
     /// The one figure `--only` names, and nothing else: no request, no
     /// server.
     Only(Only),
+    /// The request panel alone, on its tour.
+    Tour(StateId<Story>),
     /// Every panel, the request's answered by its scripted server.
     All(StateId<Story>),
 }
@@ -419,34 +538,35 @@ impl Gallery {
         );
     }
 
-    /// A request a scripted server answers, and its keys.
-    fn request(ui: &mut Ui<'_>, st: StateId<Story>) {
+    /// A request a scripted server answers, and its keys; on its tour,
+    /// its states in turn.
+    fn request(ui: &mut Ui<'_>, st: StateId<Story>, tour: bool) {
         let reach = *ui.read(&ui.state(st).link);
-        panel(
-            ui,
-            8,
-            "Request: answers in 0.7 s; every third fails",
-            |ui| {
-                ui.sized(SizedBox::fixed(Size::new(260.0, 150.0)))
-                    .show(|ui| {
-                        ui.add(
-                            Request::of(Story::names(st), List, LABEL)
-                                .retry(Action::on(st, reload))
-                                .reach(Story::link(st))
-                                .updated(Story::updated_at(st))
-                                .loading(Loading::Rows(4)),
-                        );
-                    });
-                ui.column().gap(6.0).show(|ui| {
-                    ui.add(Button::labeled("Refresh", LABEL, Action::on(st, reload)));
-                    let down = reach == Reach::Offline;
-                    let toggle = Toggle::labeled(down, "Offline", LABEL, Action::on(st, offline));
-                    ui.add(toggle.enabled(reach != Reach::Stopped));
-                    let stop = Button::labeled("Stop the service", LABEL, Action::on(st, stop));
-                    ui.add(stop.enabled(reach != Reach::Stopped));
+        let caption = if tour {
+            "Request: each state in turn, 3 s each"
+        } else {
+            "Request: answers in 0.7 s; every third fails"
+        };
+        panel(ui, 8, caption, |ui| {
+            ui.sized(SizedBox::fixed(Size::new(260.0, 150.0)))
+                .show(|ui| {
+                    ui.add(
+                        Request::of(Story::names(st), List, LABEL)
+                            .retry(Action::on(st, reload))
+                            .reach(Story::link(st))
+                            .updated(Story::updated_at(st))
+                            .loading(Loading::Rows(4)),
+                    );
                 });
-            },
-        );
+            ui.column().gap(6.0).show(|ui| {
+                ui.add(Button::labeled("Refresh", LABEL, Action::on(st, reload)));
+                let down = reach == Reach::Offline;
+                let toggle = Toggle::labeled(down, "Offline", LABEL, Action::on(st, offline));
+                ui.add(toggle.enabled(reach != Reach::Stopped));
+                let stop = Button::labeled("Stop the service", LABEL, Action::on(st, stop));
+                ui.add(stop.enabled(reach != Reach::Stopped));
+            });
+        });
     }
 }
 
@@ -464,6 +584,7 @@ impl Component for Gallery {
                 Shows::Only(Only::Bar) => {
                     ui.add(BusyBar::new());
                 }
+                Shows::Tour(story) => Self::request(ui, story, true),
                 Shows::All(story) => {
                     self.keys(ui);
                     // Two columns, so the window holds every panel at once.
@@ -472,7 +593,9 @@ impl Component for Gallery {
                             self.waits(ui);
                             self.menus(ui);
                         });
-                        ui.column().gap(12.0).show(|ui| Self::request(ui, story));
+                        ui.column()
+                            .gap(12.0)
+                            .show(|ui| Self::request(ui, story, false));
                     });
                 }
             });
@@ -560,12 +683,14 @@ fn main() -> ExitCode {
     );
     let mut options = showcase::options(fonts);
     "kui: the everyday controls".clone_into(&mut options.title);
-    // About 1,140 by 580 points by the panels' own numbers (the menu
-    // buttons' row the widest, the left column the tallest), with room for
-    // text that measures larger.
-    options.size = args
-        .only
-        .map_or(Size::new(1200.0, 720.0), |_| Size::new(360.0, 120.0));
+    options.size = match (args.only, args.tour) {
+        (Some(_), _) => Size::new(360.0, 120.0),
+        (None, true) => Size::new(480.0, 260.0),
+        // About 1,140 by 580 points by the panels' own numbers (the menu
+        // buttons' row the widest, the left column the tallest), with room
+        // for text that measures larger.
+        (None, false) => Size::new(1200.0, 720.0),
+    };
     // The scripted server's runtime: one worker, with a clock. None with
     // `--only`: the window at rest stays at rest, with no thread beside it.
     let runtime = args.only.is_none().then(|| {
@@ -593,7 +718,8 @@ fn main() -> ExitCode {
         });
         let shows = match (args.only, &handle) {
             (Some(only), _) => Shows::Only(only),
-            (None, Some(handle)) => Shows::All(story(cx, handle)),
+            (None, Some(handle)) if args.tour => Shows::Tour(story(cx, handle, true)),
+            (None, Some(handle)) => Shows::All(story(cx, handle, false)),
             (None, None) => unreachable!("a runtime is made with no --only"),
         };
         catalog.themes.root(Gallery {
@@ -628,14 +754,24 @@ mod tests {
             of(&[]),
             Ok(Args {
                 only: None,
-                seconds: 60
+                seconds: 60,
+                tour: false,
+            })
+        );
+        assert_eq!(
+            of(&["--tour", "request"]),
+            Ok(Args {
+                only: None,
+                seconds: 60,
+                tour: true,
             })
         );
         assert_eq!(
             of(&["--only", "stepped", "--seconds", "10"]),
             Ok(Args {
                 only: Some(Only::Stepped),
-                seconds: 10
+                seconds: 10,
+                tour: false,
             })
         );
         for bad in [
@@ -644,6 +780,8 @@ mod tests {
             &["--seconds", "1"],
             &["--seconds", "x"],
             &["--window", "2"],
+            &["--tour", "spinner"],
+            &["--tour", "request", "--only", "bar"],
         ] {
             assert!(of(bad).is_err(), "{bad:?}");
         }
