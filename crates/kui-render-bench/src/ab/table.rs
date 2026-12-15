@@ -13,6 +13,15 @@
 //! - `table/arrow`: per frame `select` + reveal of the next key on a 64-slot
 //!   table, 10 rows shown, then the frame, which repaints only the selection
 //!   node. It is perfcheck's `table/arrow` row's step.
+//! - `table/scroll_in_window_1k` and `_100k`: a scroll of a point inside the
+//!   realized window of a 24-slot table over 1,000 and 100,000 keyed rows,
+//!   which writes only the port's and its bar's rows (design 1.5 §6.1).
+//! - `table/sorted_shift_1`: a publication that shifts every position of a
+//!   24-slot table over 1,000 keyed rows by one, which repaints at most 2
+//!   slots; `table/sorted_shift_1_anchored`: the same scrolled to row 500,
+//!   where the write anchors on the top row's key.
+//! - `table/step_past_pool`: scrolls of 2 rows on that table, 100 down from
+//!   row 300 and 100 back, each re-keying at most 2 slots.
 //!
 //! The frames are `kui_table::ab`'s, as the `widgets/` workloads' are
 //! kui-widgets' (base's copy of this file is built against head's crates),
@@ -22,7 +31,7 @@
 use std::hint::black_box;
 use std::sync::Arc;
 
-use kui_table::ab::{Arm, ArrowLoad, TickLoad};
+use kui_table::ab::{Arm, ArrowLoad, ScrollLoad, ShiftLoad, StepLoad, TickLoad};
 
 use super::cells::measure;
 use super::compare::WorkloadRun;
@@ -35,10 +44,31 @@ const TICK_ACTIONS: &str = "table/tick_256x50_actions";
 const TICK_ALERTS: &str = "table/tick_256x50_alerts";
 /// A selection move from code, as an arrow key makes (MT-D3 §3.10).
 const ARROW: &str = "table/arrow";
+/// A scroll inside the window, at two row counts (design 1.5 §6.1).
+const SCROLLS: &[(&str, u32)] = &[
+    ("table/scroll_in_window_1k", 1_000),
+    ("table/scroll_in_window_100k", 100_000),
+];
+/// A publication shifting every position by one (design 1.5 §6.1).
+const SHIFT: &str = "table/sorted_shift_1";
+/// The shift, scrolled down: the write anchors.
+const SHIFT_ANCHORED: &str = "table/sorted_shift_1_anchored";
+/// A scroll of one window step past the pool.
+const STEP: &str = "table/step_past_pool";
 
 /// The workloads, in report order: a slice, as [`super::cells::NAMES`]
 /// explains.
-pub const NAMES: &[&str] = &[TICK, TICK_ACTIONS, TICK_ALERTS, ARROW];
+pub const NAMES: &[&str] = &[
+    TICK,
+    TICK_ACTIONS,
+    TICK_ALERTS,
+    ARROW,
+    SCROLLS[0].0,
+    SCROLLS[1].0,
+    SHIFT,
+    SHIFT_ANCHORED,
+    STEP,
+];
 
 /// Run the workload `name` (one of [`NAMES`]).
 ///
@@ -46,6 +76,37 @@ pub const NAMES: &[&str] = &[TICK, TICK_ACTIONS, TICK_ALERTS, ARROW];
 ///
 /// For a name not in [`NAMES`].
 pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
+    if let Some(&(_, count)) = SCROLLS.iter().find(|(n, _)| *n == name) {
+        let mut load = ScrollLoad::new(
+            &kui_theme_rubber::THEME,
+            Arc::new(kui_text::testing::plex_sans()),
+            count,
+        );
+        return measure(name, advisory, |_| {
+            black_box(load.step());
+        });
+    }
+    if name == SHIFT || name == SHIFT_ANCHORED {
+        let theme = &kui_theme_rubber::THEME;
+        let fonts = Arc::new(kui_text::testing::plex_sans());
+        let mut load = if name == SHIFT {
+            ShiftLoad::new(theme, fonts)
+        } else {
+            ShiftLoad::anchored(theme, fonts)
+        };
+        return measure(name, advisory, |_| {
+            black_box(load.step());
+        });
+    }
+    if name == STEP {
+        let mut load = StepLoad::new(
+            &kui_theme_rubber::THEME,
+            Arc::new(kui_text::testing::plex_sans()),
+        );
+        return measure(name, advisory, |_| {
+            black_box(load.step());
+        });
+    }
     if name == ARROW {
         let mut load = ArrowLoad::new(
             &kui_theme_rubber::THEME,

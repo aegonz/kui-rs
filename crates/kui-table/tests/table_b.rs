@@ -20,9 +20,9 @@ use kui_core::phase::{
 use kui_core::time::FrameInstant;
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, QuadRec};
 use kui_table::{
-    By, Cell, Col, Cursor, HoverBody, Level, NO_KEY, Picked, RowAct, RowAction, RowHit, RowInk,
-    RowKey, RowsBody, Shown, Slot, SlotRowBody, Source, Table, TableAction, TableBody,
-    TableHeadBody, TableState, Tone,
+    By, Cell, Col, Cursor, HoverBody, Level, NO_KEY, Nav, NavOutcome, Picked, RowAct, RowAction,
+    RowHit, RowInk, RowKey, RowsBody, Shown, Slot, SlotRowBody, Source, Table, TableAction,
+    TableBody, TableHeadBody, TableState, Tone,
 };
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::feel::{
@@ -31,8 +31,8 @@ use kui_widgets::feel::{
 };
 use kui_widgets::theme::{ALL as ALL_TOKENS, CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Component, Feel, InlineText, Label, LabelBody, Scheme, ScrollAxes, ScrollState, Spacer, Theme,
-    Token, Ui, Widget, WidgetProps,
+    Component, Feel, InlineText, Scheme, ScrollAxes, ScrollState, Spacer, Theme, Token, Ui, Widget,
+    WidgetProps,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -346,13 +346,12 @@ fn mount_interactive(
             acts: cx.local(Vec::new()),
         });
         let init: Vec<Slot> = initial.into_iter().collect();
-        let total = init.len().max(total_keys) as u32;
         lease.update(st, |s, marks| {
-            s.table.set_rows(marks, init, total);
+            s.table.set_rows(marks, init);
         });
         (themes, st)
     };
-    let source = Source::new(Shelf::table(st), shelf_row);
+    let source = Source::keyed(Shelf::table(st), shelf_row);
     let mut phases = unrooted.root(themes.root(InteractiveScreen {
         source,
         cols: &BASE_COLS,
@@ -552,8 +551,7 @@ fn press_binds_to_key_across_set_rows_reorder_and_insert_above() {
     });
     phases.dispatch(&mut pending, t0);
     phases.lease().update(st, |s, marks| {
-        s.table
-            .set_rows(marks, [5, 1, 2, 3, 4, 0].map(Slot::row), 6);
+        s.table.set_rows(marks, [5, 1, 2, 3, 4, 0].map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -585,8 +583,7 @@ fn press_binds_to_key_across_set_rows_reorder_and_insert_above() {
     let t1 = t0 + Duration::from_millis(100);
     send_click(&mut phases, body_pt, t1, t1 + Duration::from_millis(10));
     phases.lease().update(st, |s, marks| {
-        s.table
-            .set_rows(marks, [1, 5, 2, 3, 4, 0].map(Slot::row), 6);
+        s.table.set_rows(marks, [1, 5, 2, 3, 4, 0].map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -620,7 +617,7 @@ fn press_binds_to_key_across_set_rows_reorder_and_insert_above() {
     phases.dispatch(&mut pending, t2);
     phases.lease().update(st, |s, marks| {
         s.table
-            .set_rows(marks, [10, 11, 12, 1, 5, 2, 3, 4, 0].map(Slot::row), 9);
+            .set_rows(marks, [10, 11, 12, 1, 5, 2, 3, 4, 0].map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -675,7 +672,7 @@ fn pointer_stable_insert_anchor_scrolled_and_at_offset_zero() {
     phases.dispatch(&mut pending, now);
     let before = phases.visits();
     phases.lease().update(st, |s, marks| {
-        s.table.set_rows(marks, (9..30_u32).map(Slot::row), 21);
+        s.table.set_rows(marks, (9..30_u32).map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -691,9 +688,9 @@ fn pointer_stable_insert_anchor_scrolled_and_at_offset_zero() {
         >,
     >(&phases);
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[0]),
-        "at offset 0 with pointer over head, slot 0 (new key 9) must sit at top of viewport"
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(0),
+        "at offset 0 with pointer over head, position 0 (new key 9) must sit at top of viewport"
     );
 
     // (b) At offset 0 with pointer OVER rows (slot 1 at y = 50, showing key 10):
@@ -706,20 +703,20 @@ fn pointer_stable_insert_anchor_scrolled_and_at_offset_zero() {
     phases.dispatch(&mut pending, now + Duration::from_millis(10));
     let before = phases.visits();
     phases.lease().update(st, |s, marks| {
-        s.table.set_rows(marks, (7..30_u32).map(Slot::row), 23);
+        s.table.set_rows(marks, (7..30_u32).map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
     assert_eq!(phases.visits().since(before).lane(BUILD), 0);
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[2]),
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(2),
         "with pointer over rows at offset 0, inserting 2 rows above must shift offset by 40 pt"
     );
     assert_eq!(
-        phases.hit(Point::new(50.0, 50.0)),
-        Some(slots[3]),
-        "row under pointer (key 10, now slot 3) must remain pinned under pointer"
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 50.0)),
+        Some(3),
+        "row under pointer (key 10, now position 3) must remain pinned under pointer"
     );
     // The hover moved with it in the same frame (slot 1 -> slot 3: rows-local
     // y 60), before any re-hover after the frame.
@@ -730,7 +727,7 @@ fn pointer_stable_insert_anchor_scrolled_and_at_offset_zero() {
         .collect();
     assert!(
         !hover_y.is_empty() && hover_y.iter().all(|&y| y == 60.0),
-        "the hover follows the row under the pointer to slot 3: {hover_y:?}"
+        "the hover follows the row under the pointer to position 3: {hover_y:?}"
     );
     // The host's re-hover after the frame finds the pointer where the hover
     // already is: no frame is owed.
@@ -749,38 +746,42 @@ fn pointer_stable_insert_anchor_scrolled_and_at_offset_zero() {
     phases.dispatch(&mut pending, now + Duration::from_millis(20));
     let before = phases.visits();
     phases.lease().update(st, |s, marks| {
-        s.table.set_rows(marks, (4..30_u32).map(Slot::row), 26);
+        s.table.set_rows(marks, (4..30_u32).map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
     assert_eq!(phases.visits().since(before).lane(BUILD), 0);
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[5]),
-        "scrolled down, inserting 3 rows above must grow offset by 60 pt (slot 2 -> slot 5)"
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(5),
+        "scrolled down, inserting 3 rows above must grow offset by 60 pt (position 2 -> position 5)"
     );
 
-    // (d) The anchor's key (9, at the viewport's top) goes: nothing to hold,
-    // so the offset stays at 100 and slot 5 (now key 10) sits at the top.
+    // (d) The anchor's key (9, at the viewport's top) goes: the next row
+    // below it that stayed (key 10, on screen row 1) holds its screen row,
+    // so position 4 (key 8) shows at the top. (Before W6a-1 the offset
+    // stayed at 100 and key 10 jumped to the top. W6a-1 holds the next
+    // row at its screen row instead, so the rows the user reads below stay
+    // put: `set_rows`' doc, a choice the plan sync records.)
     phases.lease().update(st, |s, marks| {
         let rows = (4..30_u32).filter(|&k| k != 9).map(Slot::row);
-        s.table.set_rows(marks, rows, 25);
+        s.table.set_rows(marks, rows);
     });
     delta.reset();
     phases.frame(false, &mut delta);
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[5]),
-        "a gone anchor key leaves the offset where it was"
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(4),
+        "a gone anchor key: key 10 holds its screen row"
     );
 }
 
-/// The anchor holds at the bottom of a table that shows "+N more": the
-/// footer row makes the content one row taller than its `count` rows, and
-/// the anchor starts from the offset the port shows, not one cut to `count`
-/// rows (which would pin the row above the anchor).
+/// The anchor holds at the bottom of the content: it starts from the offset
+/// the port shows at its end. (Before W6a-1 this test ran beside a footer
+/// row of the rows past the slot pool; the footer is gone, so the end is
+/// the last row's.)
 #[test]
-fn pointer_stable_insert_anchor_holds_at_the_bottom_beside_the_more_footer() {
+fn pointer_stable_insert_anchor_holds_at_the_bottom() {
     let (mut phases, st, _, _, mut delta) = mount_interactive(
         60,
         30,
@@ -789,11 +790,6 @@ fn pointer_stable_insert_anchor_holds_at_the_bottom_beside_the_more_footer() {
         &kui_widgets::probe::THEME,
         &[],
     );
-    {
-        let lease = phases.lease();
-        let more = lease.state(st).expect("shelf").table.more(&lease);
-        assert_eq!(more, 40, "the table shows its \"+N more\" footer");
-    }
     let slots = nodes_of::<
         SlotRowBody<
             Shelf,
@@ -805,9 +801,9 @@ fn pointer_stable_insert_anchor_holds_at_the_bottom_beside_the_more_footer() {
     >(&phases);
     let now = Instant::now();
 
-    // Scroll to the end with the pointer over the head: 20 rows and the
-    // footer are 420 points in a 100-point viewport, so the port shows 320,
-    // row 16 at the viewport's top (screen y 20..40).
+    // Scroll to the end with the pointer over the head: 20 rows are 400
+    // points in a 100-point viewport, so the port shows 300, row 15 at the
+    // viewport's top (screen y 20..40).
     let mut pending = Pending::new();
     pending.push(Input::Move {
         at: Point::new(50.0, 10.0),
@@ -821,21 +817,24 @@ fn pointer_stable_insert_anchor_holds_at_the_bottom_beside_the_more_footer() {
     phases.dispatch(&mut pending, now);
     delta.reset();
     phases.frame(false, &mut delta);
-    assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[16]));
+    assert_eq!(
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(15)
+    );
 
-    // One row inserted above: key 16 moves to slot 17 and the offset grows
-    // by one row (320 -> 340, inside the new 440-point content), so key 16
-    // stays at the top.
+    // One row inserted above: key 15 moves to position 16 and the offset
+    // grows by one row (300 -> 320, inside the new 420-point content), so
+    // key 15 stays at the top.
     phases.lease().update(st, |s, marks| {
         let rows = std::iter::once(Slot::row(59)).chain((0..20_u32).map(Slot::row));
-        s.table.set_rows(marks, rows, 61);
+        s.table.set_rows(marks, rows);
     });
     delta.reset();
     phases.frame(false, &mut delta);
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[17]),
-        "the anchored row (key 16, now slot 17) stays at the viewport's top"
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(16),
+        "the anchored row (key 15, now at 16) stays at the viewport's top"
     );
 }
 
@@ -866,11 +865,11 @@ fn mount_tiers(
             acts: cx.local(Vec::new()),
         });
         lease.update(st, |s, marks| {
-            s.table.set_rows(marks, (0..6_u32).map(Slot::row), 6);
+            s.table.set_rows(marks, (0..6_u32).map(Slot::row));
         });
         (themes, st)
     };
-    let source = Source::new(Shelf::table(st), shelf_row);
+    let source = Source::keyed(Shelf::table(st), shelf_row);
     let mut phases = unrooted.root(themes.root(InteractiveScreen {
         source,
         cols: &TIER_COLS,
@@ -1039,11 +1038,11 @@ fn column_priority_tiers_count_the_row_action_rail() {
 }
 
 /// MT-13 test 5: count 0 shows the empty line, loading rows show `Dash` in
-/// `MutedDim`, `total = 1,100` over `1,024` slots paints `"+76 more"`, and a
-/// new total repaints the footer alone.
+/// `MutedDim`, and 1,100 rows over a pool of 1,024 slots are all reachable
+/// (W6a-1: the "+N more" footer and the slot cap on rows are gone).
 #[test]
 #[allow(clippy::too_many_lines)]
-fn empty_loading_and_row_cap_more_footer() {
+fn empty_loading_and_rows_past_the_pool() {
     let styles = make_styles();
     let config = Config {
         nodes: 2_048,
@@ -1073,7 +1072,7 @@ fn empty_loading_and_row_cap_more_footer() {
         (themes, st)
     };
     let look = themes.look();
-    let source = Source::new(Shelf::table(st), shelf_row);
+    let source = Source::keyed(Shelf::table(st), shelf_row);
     let mut phases = unrooted.root(themes.root(InteractiveScreen {
         source,
         cols: &BASE_COLS,
@@ -1112,7 +1111,7 @@ fn empty_loading_and_row_cap_more_footer() {
 
     // 2. Loading row (Cell::Dash) paints "—" in MutedDim.
     phases.lease().update(st, |s, marks| {
-        s.table.set_rows(marks, [Slot::row(0)], 1);
+        s.table.set_rows(marks, [Slot::row(0)]);
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -1131,10 +1130,11 @@ fn empty_loading_and_row_cap_more_footer() {
         "loading row dashes must paint in Token::MutedDim"
     );
 
-    // 3. Total 1,100 over 1,024 slots -> more == 76, Rows paints "+76 more" byte-exact!
+    // 3. 1,100 rows over a pool of 1,024 slots: every row the app passed is
+    // kept and reachable, and Rows draws no "+N more" line under them (it
+    // draws no text at all with rows to show).
     phases.lease().update(st, |s, marks| {
-        s.table
-            .set_rows(marks, (0..1_024_u32).map(Slot::row), 1_100);
+        s.table.set_rows(marks, (0..1_100_u32).map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -1143,84 +1143,47 @@ fn empty_loading_and_row_cap_more_footer() {
     {
         let lease = phases.lease();
         let shelf = lease.state(st).expect("shelf");
-        assert_eq!(shelf.table.count(&lease), 1_024);
-        assert_eq!(shelf.table.more(&lease), 76);
+        assert_eq!(shelf.table.count(&lease), 1_100);
     }
-    let more_glyphs = segment_glyphs(&delta, rows_node);
-
-    // Reference "+76 more" label in Token::Muted.
-    let mut ref_u = Phases::unrooted(
-        Config {
-            nodes: 32,
-            rows: 16,
-            text: Some(TextConfig::new(styles.fonts, styles.declared)),
-            ..Config::default()
-        },
-        || {},
-        |_| {},
+    assert!(
+        segment_glyphs(&delta, rows_node).is_empty(),
+        "no footer: every row is reachable"
     );
-    ref_u.set_viewport(400, 100, 1.0);
-    let ref_themes = kui_widgets::probe::THEME.install(&mut ref_u.lease());
-    #[derive(PartialEq)]
-    struct RefLabel(StyleId);
-    impl Component for RefLabel {
-        fn view(&self, ui: &mut Ui<'_>) {
-            ui.add(Label::text("+76 more", self.0).ink(Token::Muted));
-        }
-    }
-    let mut ref_p = ref_u.root(ref_themes.root(RefLabel(styles.text)));
-    let mut ref_d = FrameDelta::with_capacity(DeltaCapacity::STARTING);
-    ref_p.frame(true, &mut ref_d);
-    let ref_lbl = nodes_of::<LabelBody>(&ref_p)[0];
-    let want_glyphs = segment_glyphs(&ref_d, ref_lbl);
-    assert_eq!(more_glyphs.len(), want_glyphs.len());
-    let keys_of = |d: &FrameDelta, gs: &[GlyphRec]| -> Vec<[u32; 4]> {
-        gs.iter()
-            .map(|g| {
-                d.slot_assignments()
-                    .iter()
-                    .find(|a| a.slot == g.slot)
-                    .expect("slot assignment")
-                    .key
-                    .words()
-            })
-            .collect()
-    };
+
+    // 4. The last row, past the pool, is reached: with no cursor a key
+    // selects the first row on glass, then End selects the last, and its
+    // reveal realizes it.
+    let first = phases
+        .lease()
+        .update(st, |s, marks| s.table.nav(marks, Nav::Down))
+        .expect("shelf");
     assert_eq!(
-        keys_of(&delta, &more_glyphs),
-        keys_of(&ref_d, &want_glyphs),
-        "row cap footer must emit exact '+76 more' glyphs"
+        first,
+        NavOutcome::Moved(Cursor {
+            key: Some(0),
+            band: 0
+        })
     );
-
-    // 4. A new total with the footer still showing repaints Rows (the new
-    // count) and measures nothing: Measure reads only whether a footer shows.
-    let before = phases.visits();
-    phases.lease().update(st, |s, marks| {
-        s.table
-            .set_rows(marks, (0..1_024_u32).map(Slot::row), 1_101);
-    });
+    let outcome = phases
+        .lease()
+        .update(st, |s, marks| s.table.nav(marks, Nav::End))
+        .expect("shelf");
+    assert_eq!(
+        outcome,
+        NavOutcome::Moved(Cursor {
+            key: Some(1_099),
+            band: 0
+        })
+    );
     delta.reset();
     phases.frame(false, &mut delta);
-    let v = phases.visits().since(before);
-    assert_eq!(
-        (v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE)),
-        (0, 0, 0),
-        "a new total builds, measures and places nothing"
-    );
-    assert_eq!(v.lane(PAINT), 1, "only Rows repaints, for the new count");
-    // A replay names every glyph's raster (a frame names only new ones).
-    delta.reset();
-    phases.replay(&mut delta);
-    let keys_76 = keys_of(&ref_d, &want_glyphs);
-    let keys_77 = keys_of(&delta, &segment_glyphs(&delta, rows_node));
-    let changed: Vec<usize> = (0..keys_76.len().max(keys_77.len()))
-        .filter(|&i| keys_76.get(i) != keys_77.get(i))
-        .collect();
-    assert_eq!(
-        (keys_77.len(), changed),
-        (keys_76.len(), vec![2]),
-        "'+77 more' differs from '+76 more' in its third glyph alone"
-    );
+    let lease = phases.lease();
+    let shelf = lease.state(st).expect("shelf");
+    let slot = shelf
+        .table
+        .slot_of(&lease, 1_099)
+        .expect("the last row is realized");
+    assert_eq!(shelf.table.slot_pos(&lease, slot), Some(1_099));
 }
 
 /// MT-13 tests 6 & 9:
@@ -1299,12 +1262,12 @@ fn wheel_head_shadow_hover_isolation_and_outer_page_bubbling() {
                 .collect(),
         });
         lease.update(st, |s, marks| {
-            s.table.set_rows(marks, (0..12_u32).map(Slot::row), 12);
+            s.table.set_rows(marks, (0..12_u32).map(Slot::row));
         });
         (themes, st)
     };
     let page_lens = PageShelf::page_scroll(st);
-    let source = Source::new(PageShelf::table(st), page_row);
+    let source = Source::keyed(PageShelf::table(st), page_row);
     let mut phases = unrooted.root(themes.root(PagedTableScreen {
         page_scroll: page_lens,
         source,
@@ -1553,11 +1516,11 @@ fn opt_in_alerts_wake_once_at_deadline_including_reduce_motion_and_selected() {
                 acts: cx.local(Vec::new()),
             });
             lease.update(st, |s, marks| {
-                s.table.set_rows(marks, (0..12_u32).map(Slot::row), 12);
+                s.table.set_rows(marks, (0..12_u32).map(Slot::row));
                 let _ = s.table.select(marks, Some(1), 0);
             });
             st_holder = Some(st);
-            let source = Source::new(Shelf::table(st), shelf_row);
+            let source = Source::keyed(Shelf::table(st), shelf_row);
             themes.root(InteractiveScreen {
                 source,
                 cols: &BASE_COLS,
@@ -1693,13 +1656,13 @@ fn alert_fill_emits_exact_warning_soft_quad_on_selected_row() {
             }
         });
         lease.update(st, |s, marks| {
-            s.table.set_rows(marks, [Slot::row(0), Slot::row(1)], 2);
+            s.table.set_rows(marks, [Slot::row(0), Slot::row(1)]);
             let _ = s.table.select(marks, Some(0), 0);
         });
         (themes, st)
     };
     let look = themes.look();
-    let source = Source::new(Shelf::table(st), shelf_row);
+    let source = Source::keyed(Shelf::table(st), shelf_row);
     let mut phases = unrooted.root(themes.root(InteractiveScreen {
         source,
         cols: &BASE_COLS,
@@ -2256,11 +2219,11 @@ fn zero_height_head_draws_nothing() {
             acts: cx.local(Vec::new()),
         });
         lease.update(st, |s, marks| {
-            s.table.set_rows(marks, [Slot::row(0)], 1);
+            s.table.set_rows(marks, [Slot::row(0)]);
         });
         (themes, st)
     };
-    let source = Source::new(Shelf::table(st), shelf_row);
+    let source = Source::keyed(Shelf::table(st), shelf_row);
     let mut phases = u.root(themes.root(InteractiveScreen {
         source,
         cols: &BASE_COLS,
@@ -2414,7 +2377,7 @@ fn hovered_keys_follow_the_rows_level_and_key_under_a_still_pointer() {
             Slot::row_with_head(NO_KEY, Cell::Dash),
             Slot::row(2),
         ];
-        s.table.set_rows(marks, rows, 3);
+        s.table.set_rows(marks, rows);
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -2428,7 +2391,7 @@ fn hovered_keys_follow_the_rows_level_and_key_under_a_still_pointer() {
 
     // The key comes back under the still pointer: so does the hover.
     phases.lease().update(st, |s, marks| {
-        s.table.set_rows(marks, (0..6_u32).map(Slot::row), 6);
+        s.table.set_rows(marks, (0..6_u32).map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -2483,17 +2446,25 @@ fn wheel(phases: &mut Phases, at: Point, dy: f32, now: Instant, delta: &mut Fram
     phases.frame(false, delta);
 }
 
-/// Write `rows` with `total` and run a frame.
-fn write_rows(
-    phases: &mut Phases,
-    st: StateId<Shelf>,
-    rows: &[u32],
-    total: u32,
-    delta: &mut FrameDelta,
-) {
+/// The position of the row drawn at `at` in the last frame: slots are
+/// keyed (W6a-1), so the slot hit is mapped to the position it was placed
+/// at.
+fn hit_pos(phases: &mut Phases, st: StateId<Shelf>, slots: &[NodeId], at: Point) -> Option<usize> {
+    let hit = phases.hit(at)?;
+    let slot = u16::try_from(slots.iter().position(|&n| n == hit)?).ok()?;
+    let lease = phases.lease();
+    let p = lease
+        .state(st)
+        .expect("shelf")
+        .table
+        .slot_pos(&lease, slot)?;
+    usize::try_from(p).ok()
+}
+
+/// Write `rows` and run a frame.
+fn write_rows(phases: &mut Phases, st: StateId<Shelf>, rows: &[u32], delta: &mut FrameDelta) {
     phases.lease().update(st, |s, marks| {
-        s.table
-            .set_rows(marks, rows.iter().copied().map(Slot::row), total);
+        s.table.set_rows(marks, rows.iter().copied().map(Slot::row));
     });
     delta.reset();
     phases.frame(false, delta);
@@ -2535,20 +2506,26 @@ fn a_shrink_then_a_regrow_leaves_the_table_where_it_showed() {
         now,
         &mut delta,
     );
-    assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[15]));
+    assert_eq!(
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(15)
+    );
 
     // Shrink to 10 rows: the port shows its end, 100, slot 5 at the top.
     let ten: Vec<u32> = (0..10).collect();
-    write_rows(&mut phases, st, &ten, 10, &mut delta);
-    assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[5]));
+    write_rows(&mut phases, st, &ten, &mut delta);
+    assert_eq!(
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(5)
+    );
 
     // Regrow to 20 rows: still at 100, slot 5 at the top (an offset of 300
     // kept from before the shrink would jump back to slot 15).
     let twenty: Vec<u32> = (0..20).collect();
-    write_rows(&mut phases, st, &twenty, 20, &mut delta);
+    write_rows(&mut phases, st, &twenty, &mut delta);
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[5]),
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(5),
         "a data tick that regrows the rows must not scroll the table"
     );
 }
@@ -2566,7 +2543,7 @@ fn an_anchored_insert_into_a_short_table_keeps_the_hover_under_the_pointer() {
         &kui_widgets::probe::THEME,
         &[],
     );
-    write_rows(&mut phases, st, &[0, 1, 2], 3, &mut delta);
+    write_rows(&mut phases, st, &[0, 1, 2], &mut delta);
     let slots = nodes_of::<ShelfSlot>(&phases);
     let now = Instant::now();
     // The pointer over slot 1 (screen y 50, rows-local 20..40).
@@ -2575,7 +2552,7 @@ fn an_anchored_insert_into_a_short_table_keeps_the_hover_under_the_pointer() {
 
     // Two rows above: 5 rows fill the 100-point viewport, which cannot
     // scroll, so the hover stays on slot 1.
-    write_rows(&mut phases, st, &[3, 4, 0, 1, 2], 5, &mut delta);
+    write_rows(&mut phases, st, &[3, 4, 0, 1, 2], &mut delta);
     delta.reset();
     phases.replay(&mut delta);
     assert_eq!(
@@ -2583,20 +2560,17 @@ fn an_anchored_insert_into_a_short_table_keeps_the_hover_under_the_pointer() {
         Some(20.0),
         "the hover stays on the slot under the pointer"
     );
-    assert_eq!(phases.hit(Point::new(50.0, 50.0)), Some(slots[1]));
+    assert_eq!(
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 50.0)),
+        Some(1)
+    );
 
     // Growth with the pointer still over slot 1: no offset kept from the
     // insert is released (the table stays at its top).
-    write_rows(
-        &mut phases,
-        st,
-        &[3, 4, 0, 1, 2, 5, 6, 7, 8, 9],
-        10,
-        &mut delta,
-    );
+    write_rows(&mut phases, st, &[3, 4, 0, 1, 2, 5, 6, 7, 8, 9], &mut delta);
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[0]),
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(0),
         "the table stays at its top"
     );
 }
@@ -2615,7 +2589,7 @@ fn an_anchored_insert_at_the_end_moves_the_hover_by_the_rows_scrolled() {
         &[],
     );
     let ten: Vec<u32> = (0..10).collect();
-    write_rows(&mut phases, st, &ten, 10, &mut delta);
+    write_rows(&mut phases, st, &ten, &mut delta);
     let slots = nodes_of::<ShelfSlot>(&phases);
     let now = Instant::now();
     // 10 rows in 100 points: the end is at 100, slot 5 at the top.
@@ -2626,7 +2600,10 @@ fn an_anchored_insert_at_the_end_moves_the_hover_by_the_rows_scrolled() {
         now,
         &mut delta,
     );
-    assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[5]));
+    assert_eq!(
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(5)
+    );
     // The pointer over slot 7 (screen y 70; rows-local 140..160).
     move_to(&mut phases, Point::new(50.0, 70.0), now, &mut delta);
     assert_eq!(hover_y(&phases, &delta), Some(140.0));
@@ -2637,7 +2614,6 @@ fn an_anchored_insert_at_the_end_moves_the_hover_by_the_rows_scrolled() {
         &mut phases,
         st,
         &[10, 11, 0, 1, 2, 3, 4, 5, 6, 7],
-        10,
         &mut delta,
     );
     delta.reset();
@@ -2647,8 +2623,61 @@ fn an_anchored_insert_at_the_end_moves_the_hover_by_the_rows_scrolled() {
         Some(140.0),
         "the port cannot scroll: the hover stays on the slot under the pointer"
     );
-    assert_eq!(phases.hit(Point::new(50.0, 70.0)), Some(slots[7]));
-    assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[5]));
+    assert_eq!(
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 70.0)),
+        Some(7)
+    );
+    assert_eq!(
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(5)
+    );
+    // Nothing past the end is stored: the position is the one drawn (row 5,
+    // offset 100), so a smaller viewport later keeps the top row where it
+    // is, as W5-2's clamp did.
+    let pos = {
+        let lease = phases.lease();
+        lease.state(st).expect("shelf").table.pos(&lease)
+    };
+    assert_eq!((pos.row, pos.within), (5, 0.0), "stored as drawn");
+    phases.set_viewport(400, 80, 1.0);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    assert_eq!(
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(5),
+        "a smaller viewport keeps the top row"
+    );
+}
+
+/// A down on a row that a `set_rows` in the same batch removed binds
+/// nothing: the slot last painted that key, which is no longer among the
+/// rows, so no row is selected or picked, and the click activates nothing.
+#[test]
+fn a_press_on_a_row_removed_in_the_same_batch_binds_nothing() {
+    let (mut phases, st, _, _, _delta) = mount_interactive(
+        12,
+        10,
+        (0..10_u32).map(Slot::row),
+        (400, 120),
+        &kui_widgets::probe::THEME,
+        &[],
+    );
+    let slots = nodes_of::<ShelfSlot>(&phases);
+    // Position 1 (rows-local 20..40, screen 40..60) shows key 1.
+    let at = Point::new(50.0, 50.0);
+    assert_eq!(hit_pos(&mut phases, st, &slots, at), Some(1));
+    // Key 1 goes, and the press comes with no frame between.
+    phases.lease().update(st, |s, marks| {
+        s.table
+            .set_rows(marks, [0, 2, 3, 4, 5, 6, 7, 8, 9].map(Slot::row));
+    });
+    let t0 = Instant::now();
+    send_click(&mut phases, at, t0, t0 + Duration::from_millis(10));
+    let lease = phases.lease();
+    let shelf = lease.state(st).expect("shelf");
+    assert_eq!(shelf.table.cursor(&lease).key, None, "nothing selected");
+    assert!(shelf.picks.get(&lease).is_empty(), "nothing picked");
+    assert!(shelf.hits.get(&lease).is_empty(), "nothing activated");
 }
 
 /// In release builds (where a duplicated key is not stopped) the anchor
@@ -2665,23 +2694,22 @@ fn a_duplicated_anchor_key_holds_the_nearest_copy() {
         &[],
     );
     let ten: Vec<u32> = (0..10).collect();
-    write_rows(&mut phases, st, &ten, 10, &mut delta);
+    write_rows(&mut phases, st, &ten, &mut delta);
     let slots = nodes_of::<ShelfSlot>(&phases);
     let now = Instant::now();
     wheel(&mut phases, Point::new(50.0, 10.0), -100.0, now, &mut delta);
-    assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[5]));
-    // Key 5 now shows in slots 2 and 6: slot 6 is nearest slot 5.
-    write_rows(
-        &mut phases,
-        st,
-        &[0, 1, 5, 3, 4, 6, 5, 7, 8, 9],
-        10,
-        &mut delta,
-    );
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[6]),
-        "the anchor holds the copy of key 5 nearest slot 5"
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(5)
+    );
+    // Key 5 now shows at positions 0 and 6: 6 is nearest 5. The rows that
+    // stay keep their order (5..8 go to 6..9), so this is not read as a
+    // re-sort; the first copy would anchor at position 0.
+    write_rows(&mut phases, st, &[5, 0, 1, 2, 3, 4, 5, 6, 7, 8], &mut delta);
+    assert_eq!(
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(6),
+        "the anchor holds the copy of key 5 nearest position 5"
     );
 }
 
@@ -2732,13 +2760,12 @@ fn mount_cols(
             hits: cx.local(Vec::new()),
             acts: cx.local(Vec::new()),
         });
-        let count = rows.len() as u32;
         lease.update(st, |s, marks| {
-            s.table.set_rows(marks, rows, count);
+            s.table.set_rows(marks, rows);
         });
         (themes, st)
     };
-    let source = Source::new(Shelf::table(st), shelf_row);
+    let source = Source::keyed(Shelf::table(st), shelf_row);
     let mut phases = unrooted.root(themes.root(InteractiveScreen {
         source,
         cols,
@@ -2929,7 +2956,7 @@ impl Component for GatedScreen {
         let Some(&st) = self.shelves.get(usize::from(shown)) else {
             return;
         };
-        let source = Source::new(Shelf::table(st), shelf_row);
+        let source = Source::keyed(Shelf::table(st), shelf_row);
         ui.add(
             Table::new(&BASE_COLS, source, shelf_cell, shelf_ink)
                 .styles(self.figures, self.text)
@@ -2967,7 +2994,7 @@ fn mount_gated() -> (Phases, StateId<Gate>, [StateId<Shelf>; 2], FrameDelta) {
                 acts: cx.local(Vec::new()),
             });
             lease.update(st, |s, marks| {
-                s.table.set_rows(marks, (0..10_u32).map(Slot::row), 12);
+                s.table.set_rows(marks, (0..10_u32).map(Slot::row));
             });
             st
         });
@@ -3029,11 +3056,11 @@ fn a_table_shown_again_forgets_its_old_pointer(away: u8) {
 
     // Two rows above at offset 0, the pointer over the head: no anchor.
     let rows = [10, 11, 0, 1, 2, 3, 4, 5, 6, 7];
-    write_rows(&mut phases, a, &rows, 12, &mut delta);
+    write_rows(&mut phases, a, &rows, &mut delta);
     let slots = nodes_of::<ShelfSlot>(&phases);
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[0]),
+        hit_pos(&mut phases, a, &slots, Point::new(50.0, 30.0)),
+        Some(0),
         "away {away}: the new top row shows: the table is at offset 0"
     );
 }
@@ -3129,9 +3156,9 @@ fn a_double_click_cannot_start_on_a_blank_row() {
     // in slot 2, then one on key 2 (live) back in slot 2.
     send_click(&mut phases, body, at(5_000), at(5_010));
     set_level(&mut phases, &mut delta, 3, Level::Blank);
-    write_rows(&mut phases, st, &[0, 1, 3, 2, 4, 5], 6, &mut delta);
+    write_rows(&mut phases, st, &[0, 1, 3, 2, 4, 5], &mut delta);
     send_click(&mut phases, body, at(8_000), at(8_010));
-    write_rows(&mut phases, st, &[0, 1, 2, 3, 4, 5], 6, &mut delta);
+    write_rows(&mut phases, st, &[0, 1, 2, 3, 4, 5], &mut delta);
     send_click(&mut phases, body, at(8_150), at(8_160));
     assert_eq!(hits(&mut phases), 0, "B blank to A live activates nothing");
 
@@ -3244,10 +3271,13 @@ fn a_pressed_key_alone_draws_pressed() {
 
 /// MT-13 test 2 case (c), anchored: on a table scrolled to 40, a press on a
 /// micro key or on a row body (the second of a double click), then three rows
-/// inserted above, moves the pressed row three slots down under the pointer:
-/// the release fires nothing, and the key selected at the down stays selected.
+/// inserted above. The anchor keeps the pressed row (key 2) under the
+/// pointer, on its own slot (slots are keyed, W6a-1), so the release fires
+/// that key's action, or the double click activates it, and the key selected
+/// at the down stays selected. Before W6a-1 the slot under the pointer showed
+/// another row by the release, and the release fired nothing.
 #[test]
-fn an_anchored_insert_between_down_and_up_fires_nothing() {
+fn an_anchored_insert_between_down_and_up_keeps_the_pressed_row() {
     for x in [318.0_f32, 20.0] {
         let (mut phases, st, _, _, mut delta) = mount_interactive(
             20,
@@ -3258,12 +3288,15 @@ fn an_anchored_insert_between_down_and_up_fires_nothing() {
             &ACTIONS,
         );
         let twelve: Vec<u32> = (0..12).collect();
-        write_rows(&mut phases, st, &twelve, 12, &mut delta);
+        write_rows(&mut phases, st, &twelve, &mut delta);
         let slots = nodes_of::<ShelfSlot>(&phases);
         let t0 = Instant::now();
         wheel(&mut phases, Point::new(50.0, 10.0), -40.0, t0, &mut delta);
         // Slot 2 (key 2) at the viewport's top, screen y 20..40.
-        assert_eq!(phases.hit(Point::new(50.0, 30.0)), Some(slots[2]));
+        assert_eq!(
+            hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+            Some(2)
+        );
 
         let at = Point::new(x, 30.0);
         let t = t0 + Duration::from_millis(500);
@@ -3274,11 +3307,11 @@ fn an_anchored_insert_between_down_and_up_fires_nothing() {
         move_to(&mut phases, at, t, &mut delta);
         button(&mut phases, true, PointerButton::Primary, at, t);
         let rows: Vec<u32> = [17, 18, 19].into_iter().chain(0..12).collect();
-        write_rows(&mut phases, st, &rows, 15, &mut delta);
+        write_rows(&mut phases, st, &rows, &mut delta);
         assert_eq!(
-            phases.hit(at),
-            Some(slots[5]),
-            "x {x}: the anchor keeps key 2 (now slot 5) under the pointer"
+            hit_pos(&mut phases, st, &slots, at),
+            Some(5),
+            "x {x}: the anchor keeps key 2 (now position 5) under the pointer"
         );
         phases.rehover(t + Duration::from_millis(10));
         button(
@@ -3291,8 +3324,15 @@ fn an_anchored_insert_between_down_and_up_fires_nothing() {
 
         let lease = phases.lease();
         let shelf = lease.state(st).expect("shelf");
-        assert!(shelf.acts.get(&lease).is_empty(), "x {x}: no RowAct");
-        assert!(shelf.hits.get(&lease).is_empty(), "x {x}: no RowHit");
+        let acts: Vec<u32> = shelf.acts.get(&lease).iter().map(|a| a.key).collect();
+        let hits: Vec<u32> = shelf.hits.get(&lease).iter().map(|h| h.key).collect();
+        if x < 100.0 {
+            assert!(acts.is_empty(), "x {x}: no RowAct");
+            assert_eq!(hits, [2], "x {x}: the double click activates key 2");
+        } else {
+            assert_eq!(acts, [2], "x {x}: the micro key fires for key 2");
+            assert!(hits.is_empty(), "x {x}: no RowHit");
+        }
         assert_eq!(shelf.table.cursor(&lease).key, Some(2), "x {x}");
     }
 }
@@ -3312,7 +3352,7 @@ fn two_anchored_set_rows_in_one_update_keep_the_top_row() {
         &[],
     );
     let ten: Vec<u32> = (0..10).collect();
-    write_rows(&mut phases, st, &ten, 10, &mut delta);
+    write_rows(&mut phases, st, &ten, &mut delta);
     let slots = nodes_of::<ShelfSlot>(&phases);
     wheel(
         &mut phases,
@@ -3322,24 +3362,22 @@ fn two_anchored_set_rows_in_one_update_keep_the_top_row() {
         &mut delta,
     );
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[5]),
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(5),
         "positive control: key 5 at the top"
     );
     phases.lease().update(st, |s, marks| {
         let first: Vec<u32> = [10, 11].into_iter().chain(0..10).collect();
-        s.table
-            .set_rows(marks, first.into_iter().map(Slot::row), 12);
+        s.table.set_rows(marks, first.into_iter().map(Slot::row));
         let second: Vec<u32> = [12, 13, 10, 11].into_iter().chain(0..10).collect();
-        s.table
-            .set_rows(marks, second.into_iter().map(Slot::row), 14);
+        s.table.set_rows(marks, second.into_iter().map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[9]),
-        "key 5 (now slot 9) stays at the top"
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(9),
+        "key 5 (now position 9) stays at the top"
     );
 }
 
@@ -3450,7 +3488,7 @@ fn two_anchored_set_rows_in_one_update_keep_the_top_key() {
         &[],
     );
     let ten: Vec<u32> = (0..10).collect();
-    write_rows(&mut phases, st, &ten, 10, &mut delta);
+    write_rows(&mut phases, st, &ten, &mut delta);
     let slots = nodes_of::<ShelfSlot>(&phases);
     wheel(
         &mut phases,
@@ -3460,24 +3498,22 @@ fn two_anchored_set_rows_in_one_update_keep_the_top_key() {
         &mut delta,
     );
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[5]),
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(5),
         "key 5 at the top"
     );
     phases.lease().update(st, |s, marks| {
         let first: Vec<u32> = [10, 11].into_iter().chain(0..10).collect();
-        s.table
-            .set_rows(marks, first.into_iter().map(Slot::row), 12);
+        s.table.set_rows(marks, first.into_iter().map(Slot::row));
         let second: Vec<u32> = [12, 13, 10, 11].into_iter().chain(0..10).collect();
-        s.table
-            .set_rows(marks, second.into_iter().map(Slot::row), 14);
+        s.table.set_rows(marks, second.into_iter().map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
     assert_eq!(
-        phases.hit(Point::new(50.0, 30.0)),
-        Some(slots[9]),
-        "key 5, now in slot 9, stays at the top"
+        hit_pos(&mut phases, st, &slots, Point::new(50.0, 30.0)),
+        Some(9),
+        "key 5, now at position 9, stays at the top"
     );
 }
 
@@ -3519,14 +3555,14 @@ fn unchanged_set_rows_at_the_end(row_h: f32, how: ToTheEnd) -> (u64, u64, u64) {
             acts: cx.local(Vec::new()),
         });
         lease.update(st, |s, marks| {
-            s.table.set_rows(marks, (0..7_u32).map(Slot::row), 7);
+            s.table.set_rows(marks, (0..7_u32).map(Slot::row));
             if matches!(how, ToTheEnd::SelectLastFirst) {
                 assert_eq!(s.table.select(marks, Some(6), 0), Shown::Yes(6));
             }
         });
         (themes, st)
     };
-    let source = Source::new(Shelf::table(st), shelf_row);
+    let source = Source::keyed(Shelf::table(st), shelf_row);
     let mut phases = unrooted.root(themes.root(InteractiveScreen {
         source,
         cols: &BASE_COLS,
@@ -3564,7 +3600,7 @@ fn unchanged_set_rows_at_the_end(row_h: f32, how: ToTheEnd) -> (u64, u64, u64) {
     }
     let before = phases.visits();
     phases.lease().update(st, |s, marks| {
-        s.table.set_rows(marks, (0..7_u32).map(Slot::row), 7);
+        s.table.set_rows(marks, (0..7_u32).map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -3610,8 +3646,8 @@ static ONE_COL: [Col; 1] = [Col {
 /// a selected, a stale and an alerting row with actions; the hover, a
 /// grouped key hovered and pressed; the head at every width down to the
 /// narrowest, where one column is left and its title is cut (the
-/// one-column table's reserve holds its title's bytes and 2 glyphs); the
-/// "+N more" line and the empty line.
+/// one-column table's reserve holds its title's bytes and 2 glyphs); and
+/// the empty line.
 #[test]
 fn every_table_node_paints_inside_its_reserve_under_soft_rubber() {
     paints_inside_its_reserve(&BASE_COLS);
@@ -3643,13 +3679,13 @@ fn paints_inside_its_reserve(cols: &'static [Col]) {
             hits: cx.local(Vec::new()),
             acts: cx.local(Vec::new()),
         });
-        // Six rows of nine: the "+3 more" line shows.
+        // Six rows of the ten.
         lease.update(st, |s, marks| {
-            s.table.set_rows(marks, (0..6_u32).map(Slot::row), 9);
+            s.table.set_rows(marks, (0..6_u32).map(Slot::row));
         });
         (themes, st)
     };
-    let source = Source::new(Shelf::table(st), shelf_row);
+    let source = Source::keyed(Shelf::table(st), shelf_row);
     let mut phases = unrooted.root(themes.root(InteractiveScreen {
         source,
         cols,
@@ -3723,6 +3759,6 @@ fn paints_inside_its_reserve(cols: &'static [Col]) {
     check(&phases, "width 400 again");
 
     // The empty line.
-    write_rows(&mut phases, st, &[], 0, &mut delta);
+    write_rows(&mut phases, st, &[], &mut delta);
     check(&phases, "empty");
 }

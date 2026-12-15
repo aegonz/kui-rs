@@ -197,6 +197,21 @@ fn wait_for_numeric(phases: &mut Phases, figures: StyleId) {
     }
 }
 
+/// The position of the row drawn at `at` in the last frame: slots are
+/// keyed (W6a-1), so the slot hit is mapped to the position it was placed
+/// at.
+fn hit_pos(phases: &mut Phases, st: StateId<Shelf>, slots: &[NodeId], at: Point) -> Option<usize> {
+    let hit = phases.hit(at)?;
+    let slot = u16::try_from(slots.iter().position(|&n| n == hit)?).ok()?;
+    let lease = phases.lease();
+    let p = lease
+        .state(st)
+        .expect("shelf")
+        .table
+        .slot_pos(&lease, slot)?;
+    usize::try_from(p).ok()
+}
+
 fn nodes_of<B: Body>(phases: &Phases) -> Vec<NodeId> {
     let nodes = phases.nodes();
     let mut found = Vec::new();
@@ -296,11 +311,11 @@ fn mount_shelf(
             parent_bump: cx.local(0),
         });
         lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
-            s.table.set_rows(marks, initial, total_keys as u32);
+            s.table.set_rows(marks, initial);
         });
         (themes, st)
     };
-    let source = Source::new(Shelf::table(state), shelf_row);
+    let source = Source::keyed(Shelf::table(state), shelf_row);
     let mut phases = unrooted.root(themes.root(TableScreen {
         source,
         figures: styles.figures,
@@ -416,9 +431,9 @@ fn out_of_view_key_and_equal_write_visit_nothing_and_produce_zero_frames() {
             parent_bump: cx.local(0),
         });
         lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
-            s.table.set_rows(marks, (0..10_u32).map(Slot::row), 64);
+            s.table.set_rows(marks, (0..10_u32).map(Slot::row));
         });
-        let source = Source::new(Shelf::table(st), shelf_row);
+        let source = Source::keyed(Shelf::table(st), shelf_row);
         st_holder = Some(st);
         themes.root(TableScreen {
             source,
@@ -490,8 +505,9 @@ fn out_of_view_key_and_equal_write_visit_nothing_and_produce_zero_frames() {
 
 /// MT-12 test 3: under both loose (including unbounded height) and tight
 /// constraints, an append repaints 1 slot, updates `ScrollPort` extent via
-/// Place, and never measures `Table` or `ScrollFrame`; a same-count re-centre
-/// runs 0 Measure and repaints only the changed slots.
+/// Place, and never measures `Table` or `ScrollFrame`, nor resizes `Rows`
+/// while the rows fit the viewport; a same-count re-centre runs 0 Measure
+/// and repaints only the changed slots.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_recentre_measures_zero()
@@ -596,11 +612,11 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
                 parent_bump: cx.local(0),
             });
             lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
-                s.table.set_rows(marks, (0..6_u32).map(Slot::row), 6);
+                s.table.set_rows(marks, (0..6_u32).map(Slot::row));
             });
             (themes, st)
         };
-        let source = Source::new(Shelf::table(state), shelf_row);
+        let source = Source::keyed(Shelf::table(state), shelf_row);
         let mut phases = unrooted.root(themes.root(BoxScreen(ConstraintBox {
             constraints: c,
             source,
@@ -634,9 +650,10 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
             .get();
 
         // Append one row (count 6 -> 7).
+        let rect_rows_before = phases.rect(rows_node);
         let before = phases.visits();
         phases.lease().update(state, |s, marks| {
-            s.table.set_rows(marks, (0..7_u32).map(Slot::row), 7);
+            s.table.set_rows(marks, (0..7_u32).map(Slot::row));
         });
         delta.reset();
         phases.frame(false, &mut delta);
@@ -658,9 +675,17 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
             "{label}: append must never climb to Table's parent"
         );
 
-        // Resized nodes: strictly Rows and newly activated SlotRow[6] (NEVER Table, Head, ScrollFrame, or ScrollPort!).
+        // Resized nodes: strictly the newly activated SlotRow[6] (NEVER Table,
+        // Head, ScrollFrame, or ScrollPort). Rows keeps its size: the port
+        // gives a list body the viewport as its min (`VIEWPORT_MIN`, W6a-1:
+        // the table scrolls through its `ListState`), and 7 rows of 20 fit
+        // the 200-point viewport. Before W6a-1 Rows was the rows' height and
+        // resized on every append.
         let resized = phases.resized();
-        assert!(resized.contains(&rows_node), "{label}: Rows must resize");
+        assert!(
+            !resized.contains(&rows_node),
+            "{label}: Rows keeps the viewport's height: {resized:?}"
+        );
         assert!(
             resized.contains(&slot_nodes[6]),
             "{label}: newly appended slot 6 must be measured"
@@ -700,8 +725,9 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
                 .any(|w| w.id.index() == head_node.index()),
             "{label}: Head must not paint on append"
         );
-        // Rows' new height is 7 * 20 = 140.
-        assert_eq!(phases.rect(rows_node).expect("rows rect")[3], 140.0);
+        // Rows is the viewport's height, past 7 * 20 = 140, before and after.
+        assert_eq!(phases.rect(rows_node), rect_rows_before);
+        assert!(rect_rows_before.expect("rows rect")[3] >= 140.0);
 
         // Same-count re-centre (count stays 7; 3 slots change): 0 Measure, 0 Place, 3 slot Paints.
         let before = phases.visits();
@@ -718,7 +744,7 @@ fn append_under_loose_and_tight_constraints_never_measures_table_or_frame_and_re
             next[1] = Slot::row(20);
             next[3] = Slot::row(21);
             next[5] = Slot::row(22);
-            s.table.set_rows(marks, next, 7);
+            s.table.set_rows(marks, next);
         });
         delta.reset();
         phases.frame(false, &mut delta);
@@ -772,8 +798,8 @@ fn slots_past_count_paint_nothing_and_take_no_hits() {
     // Hit testing: row 2 (y = head 20 + 2.5 * 20 = 70) hits slot 2;
     // y = head 20 + 5.5 * 20 = 130 (past count=4) hits NO SlotRow!
     assert_eq!(
-        phases.hit(Point::new(40.0, 70.0)),
-        Some(slots[2]),
+        hit_pos(&mut phases, state, &slots, Point::new(40.0, 70.0)),
+        Some(2),
         "positive control: live slot 2 takes hits"
     );
     let hit_past = phases.hit(Point::new(40.0, 130.0));
@@ -784,7 +810,7 @@ fn slots_past_count_paint_nothing_and_take_no_hits() {
 
     // Shrink count 4 -> 2: slots 2 and 3 immediately stop painting and taking hits.
     phases.lease().update(state, |s, marks| {
-        s.table.set_rows(marks, (0..2_u32).map(Slot::row), 32);
+        s.table.set_rows(marks, (0..2_u32).map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -854,12 +880,12 @@ fn figure_overflow_draws_mark_never_ellipsis_and_text_ellipsizes() {
             parent_bump: cx.local(0),
         });
         lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
-            s.table.set_rows(marks, [Slot::row(0), Slot::row(1)], 2);
+            s.table.set_rows(marks, [Slot::row(0), Slot::row(1)]);
         });
         (themes, st)
     };
     let look = themes.look();
-    let source = Source::new(Shelf::table(state), shelf_row);
+    let source = Source::keyed(Shelf::table(state), shelf_row);
     let mut phases = unrooted.root(themes.root(TableScreen {
         source,
         figures: styles.figures,
@@ -1260,13 +1286,12 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
                         // Blank row with structural head cell kept in column 0.
                         Slot::row_with_head(4, Cell::Num(Num::uint(595), Tone::Accent)),
                     ],
-                    5,
                 );
             });
             (themes, st)
         };
         let look = themes.look();
-        let source = Source::new(Shelf::table(state), shelf_row);
+        let source = Source::keyed(Shelf::table(state), shelf_row);
         let mut phases = unrooted.root(themes.root(ProbeScreen {
             source,
             figures: styles.figures,
@@ -1349,7 +1374,9 @@ fn all_mt12_states_match_both_probe_feels_byte_exact() {
         // Stale row's ROW_MARK(Finish::Warning) quad matches probe recipe byte-exact!
         let stale_quads = segment_quads(&delta, slots[3]);
         assert_eq!(stale_quads.len(), 1);
-        let stale_y = phases.rect(slots[3]).expect("slot 3 rect")[1];
+        // A slot is a segment root (W6a-1): its records are in its own
+        // units, so the mark sits at the slot's top whatever its row.
+        let stale_y = 0.0;
         let mark_w = theme
             .feel()
             .recipe(Part::ROW_MARK, Finish::Warning)
@@ -1490,8 +1517,8 @@ fn link_state_flip_repaints_each_live_slot_once() {
 }
 
 /// MT-12 test 8: selection lives in `TableState`, so writing to a row for the
-/// selected key preserves both cursor and slot look; reordering moves the look
-/// to the key's new slot.
+/// selected key preserves both cursor and slot look; a reorder moves the key's
+/// slot to the key's new position, and the look stays on that slot.
 #[test]
 fn selection_survives_row_write_and_reorder() {
     let (mut phases, state, _, _, mut delta) = mount_shelf(
@@ -1502,7 +1529,7 @@ fn selection_survives_row_write_and_reorder() {
         (500, 300),
         &kui_widgets::probe::THEME,
     );
-    let source = Source::new(Shelf::table(state), shelf_row);
+    let source = Source::keyed(Shelf::table(state), shelf_row);
 
     // Select key 5 (currently at slot 5).
     assert_eq!(
@@ -1541,12 +1568,12 @@ fn selection_survives_row_write_and_reorder() {
         );
     }
 
-    // Reorder: move key 5 from slot 5 to slot 1.
+    // Reorder: move key 5 from position 5 to position 1. Its slot goes
+    // with it (slots are keyed, W6a-1).
     phases.lease().update(state, |s, marks| {
         let mut order = [0_u32, 1, 2, 3, 4, 5, 6, 7];
         order.swap(1, 5);
-        s.table
-            .set_rows(marks, order.into_iter().map(Slot::row), 16);
+        s.table.set_rows(marks, order.into_iter().map(Slot::row));
     });
     delta.reset();
     phases.frame(false, &mut delta);
@@ -1560,14 +1587,15 @@ fn selection_survives_row_write_and_reorder() {
                 band: 0
             }
         );
-        assert_eq!(st.slot_of(&lease, 5), Some(1));
+        assert_eq!(st.slot_of(&lease, 5), Some(5));
+        assert_eq!(st.slot_pos(&lease, 5), Some(1));
         assert_eq!(
             st.look_of(&lease, 5).and_then(SlotLook::selected_band),
-            None
+            Some(0)
         );
         assert_eq!(
             st.look_of(&lease, 1).and_then(SlotLook::selected_band),
-            Some(0)
+            None
         );
     }
 }
@@ -1598,11 +1626,11 @@ fn source_at_equality_and_fixed_chars_label_repaints_only_on_own_key() {
             parent_bump: cx.local(0),
         });
         lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
-            s.table.set_rows(marks, (0..6_u32).map(Slot::row), 10);
+            s.table.set_rows(marks, (0..6_u32).map(Slot::row));
         });
         (themes, st)
     };
-    let source = Source::new(Shelf::table(state), shelf_row);
+    let source = Source::keyed(Shelf::table(state), shelf_row);
     assert_eq!(source.at(3), source.at(3));
     assert_ne!(source.at(3), source.at(4));
 
@@ -1695,7 +1723,7 @@ fn rebuilding_parent_with_equal_source_rebinds_nothing() {
     impl Component for ParentWithTable {
         fn view(&self, ui: &mut Ui<'_>) {
             let _bump = *ui.read(&ui.state(self.state).parent_bump);
-            let source = Source::new(Shelf::table(self.state), shelf_row);
+            let source = Source::keyed(Shelf::table(self.state), shelf_row);
             ui.add(
                 Table::new(&COLS, source, shelf_cell, shelf_ink)
                     .words(&WORDS)
@@ -1725,7 +1753,7 @@ fn rebuilding_parent_with_equal_source_rebinds_nothing() {
             parent_bump: cx.local(0),
         });
         lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
-            s.table.set_rows(marks, (0..6_u32).map(Slot::row), 8);
+            s.table.set_rows(marks, (0..6_u32).map(Slot::row));
         });
         (themes, st)
     };
@@ -1971,7 +1999,7 @@ fn set_rows_stops_debug_build_on_duplicate_key() {
     let mut lease = phases.lease();
     let st = lease.insert_state(|cx| TableState::new(cx, 4, 20.0));
     lease.update(st, |s, marks| {
-        s.set_rows(marks, [Slot::row(7), Slot::row(7)], 2);
+        s.set_rows(marks, [Slot::row(7), Slot::row(7)]);
     });
 }
 
@@ -1981,11 +2009,10 @@ fn slot_of_ignores_no_key_and_tracks_live_slots() {
     let mut lease = phases.lease();
     let st = lease.insert_state(|cx| TableState::new(cx, 4, 20.0));
     lease.update(st, |s, marks| {
-        s.set_rows(marks, [Slot::row(10), Slot::rung(20, 30, Cell::Dash)], 10);
+        s.set_rows(marks, [Slot::row(10), Slot::rung(20, 30, Cell::Dash)]);
     });
     let table = lease.state(st).expect("table");
     assert_eq!(table.count(&lease), 2);
-    assert_eq!(table.more(&lease), 8);
     assert_eq!(table.slot_of(&lease, NO_KEY), None);
     assert_eq!(table.slot_of(&lease, 10), Some(0));
     assert_eq!(table.slot_of(&lease, 20), Some(1));
@@ -2066,11 +2093,11 @@ fn mount_head_styled(
             parent_bump: cx.local(0),
         });
         lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
-            s.table.set_rows(marks, (0..8_u32).map(Slot::row), 8);
+            s.table.set_rows(marks, (0..8_u32).map(Slot::row));
         });
         (themes, st)
     };
-    let source = Source::new(Shelf::table(state), shelf_row);
+    let source = Source::keyed(Shelf::table(state), shelf_row);
     let mut phases = unrooted.root(themes.root(HeadScreen {
         cols,
         source,
@@ -2171,7 +2198,7 @@ fn table_over(cols: &'static [Col]) -> Table<Shelf, Product> {
     });
     Table::new(
         cols,
-        Source::new(Shelf::table(state), shelf_row),
+        Source::keyed(Shelf::table(state), shelf_row),
         shelf_cell,
         shelf_ink,
     )
@@ -2256,12 +2283,12 @@ fn mount_with_styles(figures: TextStyle, text: TextStyle) {
             parent_bump: cx.local(0),
         });
         lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
-            s.table.set_rows(marks, (0..4_u32).map(Slot::row), 4);
+            s.table.set_rows(marks, (0..4_u32).map(Slot::row));
         });
         (themes, st)
     };
     let mut phases = unrooted.root(themes.root(TableScreen {
-        source: Source::new(Shelf::table(state), shelf_row),
+        source: Source::keyed(Shelf::table(state), shelf_row),
         figures,
         text,
         cols: &COLS,
@@ -2313,8 +2340,10 @@ fn a_decorated_figures_style_stops_a_debug_build() {
 
 /// At a row height whose device height is fractional (20.4 points at 1x), the
 /// slot boxes still tile `Rows`: each starts where the last ends (no 1-pixel
-/// dead strip, no overlap), every one is 20 or 21 pixels, and together they
-/// span the rows' snapped height.
+/// dead strip, no overlap). The rows step by the pitch snapped to the device
+/// grid, as a list's do (W6a-1: the table is placed by its `ListState`), so
+/// every box is 20 pixels and ten span 200, where the unsnapped rows took
+/// 20 or 21 and spanned 204.
 #[test]
 fn slot_boxes_tile_at_a_fractional_row_height() {
     let (phases, _state, _, _, _delta) = mount_shelf(
@@ -2339,9 +2368,9 @@ fn slot_boxes_tile_at_a_fractional_row_height() {
         );
     }
     for r in &rects {
-        assert!(r[3] == 20.0 || r[3] == 21.0, "slot height {}", r[3]);
+        assert_eq!(r[3], 20.0, "slot height");
     }
-    assert_eq!(rects[9][1] + rects[9][3], 204.0);
+    assert_eq!(rects[9][1] + rects[9][3], 200.0);
 }
 
 /// At the same fractional row height the selection draws over its slot's
@@ -2395,7 +2424,7 @@ fn flipping_alerts_on_a_mounted_table_remounts_its_slots_with_wakes() {
     impl Component for AlertsParent {
         fn view(&self, ui: &mut Ui<'_>) {
             let alerts = *ui.read(&ui.state(self.state).parent_bump) % 2 == 1;
-            let source = Source::new(Shelf::table(self.state), shelf_row);
+            let source = Source::keyed(Shelf::table(self.state), shelf_row);
             ui.add(
                 Table::new(&COLS, source, shelf_cell, shelf_ink)
                     .words(&WORDS)
@@ -2426,7 +2455,7 @@ fn flipping_alerts_on_a_mounted_table_remounts_its_slots_with_wakes() {
             parent_bump: cx.local(0),
         });
         lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
-            s.table.set_rows(marks, (0..6_u32).map(Slot::row), 8);
+            s.table.set_rows(marks, (0..6_u32).map(Slot::row));
         });
         (themes, st)
     };
@@ -2515,5 +2544,148 @@ fn the_hover_covers_its_slots_snapped_box_at_a_fractional_row_height() {
         [top, bottom],
         [slot[1], slot[1] + slot[3]],
         "the hover must cover slot 3's box {slot:?}"
+    );
+}
+
+/// The texts a [`Cell::Ref`] names in [`a_ref_cell_draws_the_text_its_id_names`].
+static REF_TEXTS: [&str; 2] = ["ALPHA", "BETA"];
+
+fn ref_texts(_: &Shelf, id: u32) -> &str {
+    REF_TEXTS.get(id as usize).copied().unwrap_or("")
+}
+
+/// The note as text (column 3) and, by id, as a reference (column 4): the
+/// id is the row's `word`.
+#[inline(never)]
+fn ref_cell(row: &Product, col: u8) -> Cell {
+    match col {
+        3 => Cell::Text(row.text, Tone::Muted),
+        4 => Cell::Ref(u32::from(row.word), Tone::Muted),
+        _ => Cell::Empty,
+    }
+}
+
+#[derive(PartialEq)]
+struct RefScreen {
+    source: Source<Shelf, Product>,
+    figures: StyleId,
+    text: StyleId,
+}
+
+impl Component for RefScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        static REF_COLS: [Col; 2] = [
+            Col {
+                id: 3,
+                title: "NOTE",
+                chars: 8,
+                align: Align::Min,
+                priority: 0,
+            },
+            Col {
+                id: 4,
+                title: "REF",
+                chars: 8,
+                align: Align::Min,
+                priority: 0,
+            },
+        ];
+        ui.add(
+            Table::new(&REF_COLS, self.source, ref_cell, shelf_ink)
+                .texts(ref_texts)
+                .styles(self.figures, self.text),
+        );
+    }
+}
+
+/// A [`Cell::Ref`] draws the text [`Table::texts`] gives its id, as a
+/// [`Cell::Text`] of that string draws it, and an id it does not know
+/// draws nothing; a keyless rung's head `Cell::Ref` draws its text too.
+#[test]
+fn a_ref_cell_draws_the_text_its_id_names() {
+    let styles = make_styles();
+    let config = Config {
+        nodes: 128,
+        rows: 32,
+        text: Some(TextConfig::new(
+            Arc::clone(&styles.fonts),
+            styles.declared.clone(),
+        )),
+        ..Config::default()
+    };
+    let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+    unrooted.set_viewport(400, 200, 1.0);
+    let (themes, state) = {
+        let mut lease = unrooted.lease();
+        let themes = kui_widgets::probe::THEME.install(&mut lease);
+        let st = lease.insert_state(|cx| Shelf {
+            table: TableState::new(cx, 3, 20.0),
+            rows: Box::new([
+                // Text "BETA" and the reference to "BETA".
+                cx.local(Product {
+                    word: 1,
+                    ..Product::new(100, "BETA")
+                }),
+                // Text "BETA" and a reference no text answers.
+                cx.local(Product {
+                    word: 9,
+                    ..Product::new(200, "BETA")
+                }),
+            ]),
+            link_live: cx.local(true),
+            parent_bump: cx.local(0),
+        });
+        lease.update(st, |s: &mut Shelf, marks: &mut Marks| {
+            s.table.set_rows(
+                marks,
+                [
+                    Slot::row(0),
+                    Slot::row(1),
+                    // A rung with no row: its head is a reference to "BETA".
+                    Slot::rung(NO_KEY, NO_KEY, Cell::Ref(1, Tone::Muted)),
+                ],
+            );
+        });
+        (themes, st)
+    };
+    let source = Source::keyed(Shelf::table(state), shelf_row);
+    let mut phases = unrooted.root(themes.root(RefScreen {
+        source,
+        figures: styles.figures,
+        text: styles.text,
+    }));
+    let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
+    phases.frame(true, &mut delta);
+    wait_for_numeric(&mut phases, styles.figures);
+    delta.reset();
+    phases.frame(false, &mut delta);
+    delta.reset();
+    phases.replay(&mut delta);
+    let slots = nodes_of::<SlotRowBody<Shelf, Product>>(&phases);
+    let named = segment_glyphs(&delta, slots[0]);
+    let unknown = segment_glyphs(&delta, slots[1]);
+    assert_eq!(
+        unknown.len(),
+        4,
+        "the text alone: an unknown id draws nothing"
+    );
+    assert_eq!(named.len(), 8, "the text and the reference both draw BETA");
+    assert_eq!(
+        segment_glyphs(&delta, slots[2]).len(),
+        4,
+        "a keyless rung's head reference draws BETA"
+    );
+    let (text, by_ref) = named.split_at(4);
+    let raster = |g: &GlyphRec| {
+        delta
+            .slot_assignments()
+            .iter()
+            .find(|a| a.slot == g.slot)
+            .map(|a| a.key.words())
+    };
+    assert_eq!(
+        text.iter().map(raster).collect::<Vec<_>>(),
+        by_ref.iter().map(raster).collect::<Vec<_>>(),
+        "the same glyphs"
     );
 }

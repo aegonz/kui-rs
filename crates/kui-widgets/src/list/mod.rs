@@ -50,7 +50,9 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use state::{Align, ListPos, ListState, MIN_PITCH, OVERSCAN, PINS, STEP};
+pub use state::{
+    Align, BODY_ROWS, ListPos, ListState, MIN_PITCH, OVERSCAN, PINS, STEP, Window, snap_pitch,
+};
 
 use std::marker::PhantomData;
 
@@ -62,7 +64,7 @@ use crate::look::WidgetProps;
 use crate::scroll::{Scroll, ScrollAt};
 use crate::{Component, Elevation, Node, Ui, Widget};
 
-use state::{BODY_ROWS, sizing, snap_pitch, window};
+use state::{sizing, window};
 
 /// A row's view: it names row `position`'s nodes, with the list's `arg`.
 pub type RowView<T> = fn(&mut Ui<'_>, u32, T);
@@ -388,6 +390,7 @@ impl<A: ListAt, T: Copy + PartialEq + Send + 'static> Body for ListBody<A, T> {
         let count = *rd.local(&list.rows);
         let pitch = *rd.local(&list.pitch);
         let pins = *rd.local(&list.pins);
+        let w = *rd.local(&list.shape);
         std::mem::swap(&mut self.named, &mut self.last);
         self.named.clear();
         // The viewport from the constraints last committed. None yet (the
@@ -398,7 +401,7 @@ impl<A: ListAt, T: Copy + PartialEq + Send + 'static> Body for ListBody<A, T> {
             self.viewport = Some(c.min.height);
         }
         let realized = self.viewport.map_or(0..0, |vh| {
-            let (v, o) = sizing(vh, pitch);
+            let (v, o) = sizing(w, vh, pitch);
             window(first, count, v, o)
         });
         // The row the key focus is in, by its node: tracked, so a focus

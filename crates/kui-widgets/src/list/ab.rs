@@ -15,7 +15,7 @@ use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta};
 
 use super::state::{first_for, sizing, visible_rows, window};
-use super::{List, ListBody, ListPos, ListState, STEP};
+use super::{List, ListBody, ListPos, ListState, STEP, Window};
 use crate::look::WidgetProps;
 use crate::{Component, Ui, Widget};
 
@@ -157,8 +157,8 @@ impl ListLoad {
             body,
         };
         let first = load.run();
-        let (v, o) = sizing(VIEW.1 as f32 / VIEW.2, PITCH);
-        let w = window(first_for(at.row, o), count, v, o);
+        let (v, o) = sizing(Window::LIST, VIEW.1 as f32 / VIEW.2, PITCH);
+        let w = window(first_for(at.row, STEP, o), count, v, o);
         load.realized = u64::from(w.end - w.start);
         load.body = load.find_body();
         assert!(
