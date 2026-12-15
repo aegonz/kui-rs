@@ -35,7 +35,7 @@ use super::edges::Edges;
 use super::memo::Memos;
 use super::state::States;
 use super::text::WindowText;
-use super::{BUILDS_PER_FRAME, Body, Built, MAX_ROUNDS, MEASURE};
+use super::{BUILDS_PER_FRAME, Body, Built, MAX_ROUNDS, MEASURE, Tree};
 use crate::cells::Rows;
 
 #[cfg(feature = "mutants")]
@@ -533,6 +533,9 @@ pub(crate) struct Scratch {
     /// in another's dry query takes a second, and each allocates only until
     /// it has grown to the widest row that takes it.
     pub(crate) shrink: Vec<Vec<ShrinkItem>>,
+    /// What sleeping nodes whose Build read their constraints were last
+    /// committed under ([`super::sleep`]).
+    pub(crate) kept: super::sleep::Kept,
 }
 
 /// The window's layout state beside its tree.
@@ -908,6 +911,22 @@ impl Nest<'_> {
 
     #[cfg(not(feature = "mutants"))]
     const fn keep_previous(&self, _i: usize) {}
+
+    /// Keep what `node`, which sleeps and whose Build read its constraints,
+    /// is committed under, as it loses that ([`super::sleep::Kept`]).
+    #[cold]
+    #[inline(never)]
+    fn keep_constraints(&mut self, node: NodeId) {
+        let i = node.index() as usize;
+        let outer = self.entries[i].committed;
+        let inner = match self.boxes.as_deref() {
+            Some(boxes) => boxes.committed_inner(i, outer),
+            None => outer,
+        };
+        if let Some(c) = inner {
+            self.layout.scratch.kept.keep(self.table, node, c);
+        }
+    }
 }
 
 /// Commit `child` under `c` (on the grid) in its parent's run: its
@@ -1205,9 +1224,14 @@ pub(crate) fn run(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Const
     let size = fit(raw, c, scale);
     nest.keep_previous(i);
     let entry = &mut nest.entries[i];
+    // A first commit after no layout forgets what was kept for the node
+    // while it slept, whether or not its Build read it since: kept, it
+    // would answer a later hide.
+    let as_kept = entry.committed.is_none() && nest.layout.scratch.kept.took(node, c);
     if entry.reads_constraints
         && entry.committed != Some(c)
         && !planted!(nest.layout, NoSecondRound)
+        && !as_kept
     {
         entry.reads_constraints = false;
         nest.layout.requests.push(node);
@@ -1290,9 +1314,13 @@ fn run_boxed(nest: &mut Nest<'_>, queue: &mut Queue, node: NodeId, c: Constraint
         let (prev_inner, reboxed) = commit_box_inner(boxes, i, raw_box, inner);
         (prev_inner, inner, reboxed)
     };
+    // As in `run`: kept inner constraints go at the first commit after no
+    // layout.
+    let as_kept = entry.committed.is_none() && nest.layout.scratch.kept.took(node, cmp_new);
     if entry.reads_constraints
         && (reboxed || cmp_prev != Some(cmp_new))
         && !planted!(nest.layout, NoSecondRound)
+        && !as_kept
     {
         entry.reads_constraints = false;
         nest.layout.requests.push(node);
@@ -1378,6 +1406,9 @@ fn unmeasure_unvisited(nest: &mut Nest<'_>, queue: &mut Queue, parent: NodeId) {
                 late(&mut nest.deeper(), queue, node, None);
             }
             nest.layout.touch(nest.entries, nest.rects, node);
+            if nest.entries[i].reads_constraints && Tree::asleep(table, node) {
+                nest.keep_constraints(node);
+            }
             nest.entries[i].committed = None;
             nest.entries[i].baseline = NO_BASELINE;
             if let Some(boxes) = nest.boxes.as_deref_mut() {

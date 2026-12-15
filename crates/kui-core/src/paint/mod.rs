@@ -304,6 +304,17 @@ impl Dir {
         holds: Holds::NOTHING,
         base_scale: 0.0,
     };
+
+    /// It draws nothing: no records, and its published segment, `id`'s,
+    /// removed at publish unless `keep` (a planted fault keeps it).
+    fn empty(&mut self, id: NodeId, removed: &mut Vec<SegmentId>, keep: bool) {
+        self.len = 0;
+        self.holds = Holds::NOTHING;
+        self.queued = false;
+        if std::mem::take(&mut self.published) && !keep {
+            removed.push(segment(id));
+        }
+    }
 }
 
 /// What a node's chunk holds besides its records' bytes, a bit each in one
@@ -701,6 +712,12 @@ fn entry_in(dir: &[Dir], id: NodeId) -> Option<&Dir> {
         .filter(|dir| dir.generation == id.generation() && dir.generation != 0)
 }
 
+/// [`entry_in`], to change.
+fn entry_in_mut(dir: &mut [Dir], id: NodeId) -> Option<&mut Dir> {
+    dir.get_mut(id.index() as usize)
+        .filter(|dir| dir.generation == id.generation() && dir.generation != 0)
+}
+
 /// Blocks a reserve's records and run headers fill, with the bounds block
 /// of each run whose extent paint gives.
 fn reserve_blocks(reserve: RecordReserve) -> u32 {
@@ -1025,9 +1042,7 @@ impl Painter {
     }
 
     fn entry_mut(&mut self, id: NodeId) -> Option<&mut Dir> {
-        self.dir
-            .get_mut(id.index() as usize)
-            .filter(|dir| dir.generation == id.generation() && dir.generation != 0)
+        entry_in_mut(&mut self.dir, id)
     }
 
     /// A chunk of `blocks` blocks.
@@ -1246,6 +1261,19 @@ impl Painter {
         dir.base_scale = scale;
     }
 
+    /// `id` draws nothing until its next Paint: it holds no records, its
+    /// published segment is removed at publish, and its kept base is
+    /// forgotten, so that the next Paint climbs for its spot afresh.
+    /// Nothing for a node that paints none.
+    pub(crate) fn clear(&mut self, id: NodeId) {
+        let keep = planted!(self, EmptyKeepsSegment);
+        let Some(dir) = entry_in_mut(&mut self.dir, id) else {
+            return;
+        };
+        dir.base_scale = 0.0;
+        dir.empty(id, &mut self.removed, keep);
+    }
+
     /// Forget `id`'s kept base: it or a non-root above it moved.
     pub(crate) fn forget_base(&mut self, id: NodeId) {
         if let Some(dir) = self.entry_mut(id) {
@@ -1379,13 +1407,7 @@ impl Painter {
         let index = id.index() as usize;
         if len == 0 {
             let keep = planted!(self, EmptyKeepsSegment);
-            let dir = &mut self.dir[index];
-            dir.len = 0;
-            dir.holds = Holds::NOTHING;
-            dir.queued = false;
-            if std::mem::take(&mut dir.published) && !keep {
-                self.removed.push(segment(id));
-            }
+            self.dir[index].empty(id, &mut self.removed, keep);
             return;
         }
         let mut chunk = stored;

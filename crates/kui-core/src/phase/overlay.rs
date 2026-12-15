@@ -167,6 +167,8 @@ pub(crate) struct Overlay {
     /// A reveal asked and not yet walked, and a key's focus waiting for its
     /// first layout to be revealed (F-925).
     pub(super) reveal: super::dispatch::Reveals,
+    /// The children it put to sleep or woke ([`super::sleep`]).
+    pub(super) pages: super::sleep::Pages,
 }
 
 /// What a node's [`Body::init`] gets: where it makes the states it owns.

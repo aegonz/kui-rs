@@ -1575,6 +1575,11 @@ pub(super) fn tab_stop(tree: &Tree, node: NodeId) -> bool {
 #[cold]
 #[inline(never)]
 pub(super) fn hidden(tree: &Tree, node: NodeId) -> bool {
+    // Every node of a sleeping subtree is marked, one mounted in it and not
+    // built yet too.
+    if Tree::asleep(&tree.table, node) {
+        return true;
+    }
     for up in tree.table.ancestors(node) {
         let index = up.index() as usize;
         if tree.entries[index].committed.is_some() {
@@ -1983,7 +1988,8 @@ impl Phases {
     /// focus that unmounted falls back; after a frame that hid a node, or
     /// since one that did, or while the focus has no layout, input a hidden
     /// node holds ends, and a hidden focus falls back (see the module doc).
-    /// A lease's
+    /// A page that woke in the frame gives back the focus it kept
+    /// ([`super::BuildCx::set_child_awake`]), after any frame. A lease's
     /// focus ask lands first, whatever else is new. A frame that rebound a
     /// `CURSOR` node to unequal props and moved, resized and restructured
     /// nothing asks for the cursor again on the standing chain, with no hit
@@ -2007,9 +2013,13 @@ impl Phases {
             self.take_asked(Stamp::at(now), now);
         }
         self.keep_hits();
+        // A page that woke gives its focus back after the frame, whatever
+        // else the frame did: it takes the full re-test below.
+        let page_waits = self.tree.page_focus_waits();
         let restructured = self.tree.restructures != self.input.restructures;
         let offset_changed = self.tree.offset_epoch != self.input.offset_epoch;
-        if self.input.kept == self.number
+        if !page_waits
+            && self.input.kept == self.number
             && (!restructured || self.wants_frame())
             && !offset_changed
         {
@@ -2019,7 +2029,8 @@ impl Phases {
         self.input.restructures = self.tree.restructures;
         self.input.offset_epoch = self.tree.offset_epoch;
         let rebound = std::mem::take(&mut self.tree.cursor_rebound);
-        if !restructured
+        if !page_waits
+            && !restructured
             && !offset_changed
             && self.layout.moved.is_empty()
             && self.layout.resized.is_empty()
@@ -2034,6 +2045,11 @@ impl Phases {
         let stamp = Stamp::at(now);
         debug_assert!(self.settled(), "a focus ask, a press or a deadline unarmed");
         self.check_live(stamp, now);
+        let restore = if page_waits {
+            self.tree.take_page_focus()
+        } else {
+            None
+        };
         // A hide, or a focus with no layout, which the frame may have
         // passed over (or the check before it may have left on trust).
         if std::mem::take(&mut self.layout.hid) {
@@ -2041,6 +2057,11 @@ impl Phases {
             if self.tree.overlay.as_ref().is_some_and(|o| o.reveal.focus) {
                 self.reveal_waiting_focus(stamp, now);
             }
+        }
+        if let Some(node) = restore {
+            // After a focus in the page that went to sleep fell, so that the
+            // fall does not drop it.
+            self.ask_restore(node, false);
         }
         if self.input.captor.is_none()
             && let Some(at) = self.input.pointer
@@ -2714,6 +2735,11 @@ impl Phases {
         stamp: Stamp,
         now: Instant,
     ) -> Handled {
+        // A node in a sleeping page hears none. (A hidden one still does: a
+        // window's hotkeys need no layout.)
+        if Tree::asleep(&self.tree.table, hotkey) {
+            return Handled::No;
+        }
         let hop = Hop {
             node: hotkey,
             origin: self.origin_of(hotkey),
@@ -3359,6 +3385,7 @@ impl Phases {
         // combo box's list) is inside it.
         if !target.is_some_and(|node| self.tree.logically_in(node, focused)) {
             self.set_focus(None, FocusCause::Pointer, stamp, now);
+            self.tree.page_focus_dropped(focused, target);
         }
     }
 
@@ -3787,6 +3814,7 @@ impl Phases {
         if let Some(from) = from {
             self.unmark_owner(stamp, now);
             self.tree.scope_focus_left(from, to);
+            self.tree.page_focus_left(from, to);
         }
         let visible = match by {
             FocusCause::Keyboard => true,

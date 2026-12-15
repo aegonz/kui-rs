@@ -697,6 +697,10 @@ pub struct BuildCx<'a> {
     pub(crate) visits: &'a mut Visits,
     pub(crate) gone: &'a mut Vec<NodeId>,
     pub(crate) text: Option<&'a mut WindowText>,
+    /// For a wake: which reads are memos' ([`Self::set_child_awake`]).
+    pub(crate) memos: &'a Memos,
+    /// For a Build of a page that woke ([`Self::constraints`]).
+    pub(crate) kept: &'a super::sleep::Kept,
 }
 
 impl BuildCx<'_> {
@@ -716,11 +720,15 @@ impl BuildCx<'_> {
     /// under new ones builds it again in the same frame, in a layout round:
     /// at most once a round and twice a frame, in up to
     /// [`MAX_ROUNDS`](super::MAX_ROUNDS) rounds; a Build past that waits for
-    /// the next frame.
+    /// the next frame. In a subtree that slept ([`Self::set_child_awake`]),
+    /// until it is laid out again, the ones it had when it was hidden.
     pub fn constraints(&mut self) -> Option<Constraints> {
         let i = self.node.index() as usize;
         let entry = &mut self.tree.entries[i];
         entry.reads_constraints = true;
+        if entry.committed.is_none() {
+            return self.kept.get(self.node);
+        }
         self.tree.boxes.committed_inner(i, entry.committed)
     }
 
@@ -905,6 +913,16 @@ macro_rules! child_constraints {
         assert!(
             parent == Some($cx.node),
             concat!("{:?} ", $verb, " {:?}, which is not its child"),
+            $cx.node,
+            child
+        );
+        debug_assert!(
+            !at.is_some_and(|node| node.lanes().contains(super::sleep::ASLEEP)),
+            concat!(
+                "{:?} ",
+                $verb,
+                " {:?}, which sleeps (BuildCx::set_child_awake): it would show nothing"
+            ),
             $cx.node,
             child
         );
