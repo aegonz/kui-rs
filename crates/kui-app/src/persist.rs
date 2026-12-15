@@ -32,6 +32,14 @@ pub(crate) fn flush_at_exit() {
         let started = Instant::now();
         let flushed = kui_persist::flush_all(PERSIST_FLUSH_BOUND);
         let took = started.elapsed();
+        probe!(
+            "exit-flush took_ns={} result={flushed:?} bound_ns={}",
+            took.as_nanos(),
+            PERSIST_FLUSH_BOUND.as_nanos()
+        );
+        // The exit's lines are written before anything can end the process.
+        #[cfg(feature = "probe-placement")]
+        crate::probe::flush(Duration::from_millis(200));
         #[cfg(test)]
         tests::record(flushed, took);
         match flushed {

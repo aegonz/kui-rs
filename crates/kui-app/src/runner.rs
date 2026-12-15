@@ -1646,11 +1646,14 @@ impl App {
             }
             None => (self.attributes.clone(), None),
         };
+        #[cfg(feature = "probe-placement")]
+        let creating = Instant::now();
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
                 .map_err(|error| OpenError::Window(Box::new(error)))?,
         );
+        probe!("create-window ns={}", creating.elapsed().as_nanos());
         // Hidden still: the frame AppKit gave seeds the restore frame, and a
         // saved zoom is made now.
         let mut placement = session
@@ -1716,6 +1719,17 @@ impl App {
         let max_drawable_px = screen_max_drawable_px(&window, display_target);
         let display = display_target.map(|target| target.display);
         let period = period(&window);
+        #[cfg(all(feature = "probe-placement", target_os = "macos"))]
+        if crate::probe::on() {
+            let now = kui_host::window::placement::window_now(&window);
+            probe!(
+                "before-show display={:?} scale={scale} period_ns={} frame={} zoomed={}",
+                display.as_ref().map(|display| display.id),
+                period.as_nanos(),
+                now.map_or_else(|| "none".to_owned(), |now| crate::probe::frame(now.frame)),
+                now.is_some_and(|now| now.zoomed),
+            );
+        }
         // The window shows after the loop starts, before its first frame:
         // it gets the view's display link, not a hidden window's grid.
         let source = window_vsync_source(&window, period, Arc::clone(&wake) as _, true);
@@ -1851,6 +1865,7 @@ impl App {
         });
         window.set_visible(true);
         window.focus_window();
+        probe!("shown");
         if let (Some(session), Some(placement)) = (session.as_deref(), placement.as_mut()) {
             session.shown(&window, placement);
         }
@@ -2325,6 +2340,8 @@ impl ApplicationHandler<Notice> for App {
             return;
         };
         open.make_calls();
+        #[cfg(feature = "probe-placement")]
+        crate::probe::window_event(&event);
         if let WindowEvent::Focused(focused) = &event
             && kui_host::app::host_seam::sheet_key_trace_on()
         {
@@ -2355,6 +2372,7 @@ impl ApplicationHandler<Notice> for App {
         // Losing the keyboard or being covered starts the stores' pending
         // saves now (design 1.12 §3.5).
         if crate::persist::saves_soon(&event) {
+            probe!("save-soon cause={event:?}");
             crate::persist::save_soon();
         }
         open.forward(&event);
@@ -2427,6 +2445,16 @@ impl ApplicationHandler<Notice> for App {
             }
             // Ignored once the close has begun.
             Notice::FirstFrame => {
+                #[cfg(feature = "probe-placement")]
+                if let Some(open) = &self.open {
+                    crate::probe::set_first_frame();
+                    probe!(
+                        "first-frame display={:?} scale={} closing={}",
+                        display_target(&open.window).map(|target| target.display.id),
+                        open.window.scale_factor(),
+                        open.closing.is_some(),
+                    );
+                }
                 if let (Some(session), Some(open)) = (&mut self.session, &mut self.open)
                     && open.closing.is_none()
                 {
@@ -2434,6 +2462,7 @@ impl ApplicationHandler<Notice> for App {
                 }
             }
             Notice::Quit(reason) => {
+                probe!("quit reason={reason:?}");
                 self.ending.record(reason);
                 self.host.app_events().close();
                 match &mut self.open {
@@ -2478,6 +2507,11 @@ impl ApplicationHandler<Notice> for App {
         // while restoring; the run's flush below saves the placement.
         if let Some(session) = &self.session {
             let died = self.ending.reason == Some(ExitReason::Died);
+            probe!(
+                "exiting reason={:?} clean={} died={died}",
+                self.ending.reason,
+                self.ending.clean
+            );
             session.at_exit(self.ending.clean && !died);
         }
         let left = drain_budget(self.exit_by, Instant::now());

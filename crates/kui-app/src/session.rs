@@ -187,6 +187,10 @@ mod run {
     /// the slot's lock.
     fn pull(slot: Arc<Mutex<Slot>>, role: String, epoch: u32) -> Pull<SessionFile> {
         Box::new(move |file: &mut SessionFile| {
+            #[cfg(feature = "probe-placement")]
+            let started = Instant::now();
+            #[cfg(feature = "probe-placement")]
+            let mut recorded = false;
             let marker = {
                 let mut slot = lock(&slot);
                 if std::mem::take(&mut slot.changed) {
@@ -197,6 +201,10 @@ mod run {
                     }
                     let older = slot.placements.len().saturating_sub(1);
                     slot.placements.drain(..older);
+                    #[cfg(feature = "probe-placement")]
+                    {
+                        recorded = true;
+                    }
                 }
                 if slot.finish {
                     slot.marker.take()
@@ -204,13 +212,31 @@ mod run {
                     None
                 }
             };
+            #[cfg(feature = "probe-placement")]
+            let (unlinking, unlinked, mut removed) =
+                (Instant::now(), marker.is_some(), marker.is_some());
             if let Some(marker) = marker
                 && let Err(error) = marker.finish()
             {
                 tracing::warn!(%error, "the session's launch marker could not be removed");
+                probe!("pull marker-error={error}");
+                #[cfg(feature = "probe-placement")]
+                {
+                    removed = false;
+                }
                 // The next save tries again, or the exit.
                 lock(&slot).marker = Some(marker);
             }
+            probe!(
+                "pull ns={} recorded={recorded} marker_removed={removed} unlink_ns={} qos={}",
+                started.elapsed().as_nanos(),
+                if unlinked {
+                    unlinking.elapsed().as_nanos()
+                } else {
+                    0
+                },
+                crate::probe::qos(),
+            );
         })
     }
 
@@ -418,6 +444,7 @@ mod run {
             };
             if off_by_env() {
                 tracing::info!("KUI_SESSION=off: the window opens at its default placement");
+                probe!("session off-by-env");
                 return (None, LastLaunch::Off);
             }
             Self::open_in(&data.join("kui"), options, resizable)
@@ -446,6 +473,11 @@ mod run {
                         _ => LastLaunch::Restored,
                     };
                     let writes = !matches!(session.store.access(), Access::ReadOnly(_));
+                    let read = started.elapsed();
+                    probe!(
+                        "session-read ns={} last_launch={last_launch:?} writes={writes}",
+                        read.as_nanos()
+                    );
                     let run = Self {
                         session,
                         slot,
@@ -453,7 +485,7 @@ mod run {
                         epoch: options.epoch,
                         writes,
                         resizable,
-                        read: started.elapsed(),
+                        read,
                         applying: None,
                         applied: Duration::ZERO,
                         screens: Vec::new(),
@@ -473,6 +505,7 @@ mod run {
                         dir = %dir.display(),
                         "the session could not be read: the window opens at its default placement"
                     );
+                    probe!("session-read error={error}");
                     (None, LastLaunch::Off)
                 }
             }
@@ -508,6 +541,19 @@ mod run {
             self.generation += 1;
         }
 
+        /// The probe's line for the screens, when their reading changed
+        /// since `generation` (written after a measured span, not in it).
+        #[cfg(feature = "probe-placement")]
+        fn probe_screens(&self, generation: u64) {
+            if self.generation != generation {
+                probe!(
+                    "screens gen={}{}",
+                    self.generation,
+                    crate::probe::screens(&self.screens)
+                );
+            }
+        }
+
         /// Whether this run's session saves (not another instance's).
         pub(crate) const fn saves(&self) -> bool {
             self.writes
@@ -527,6 +573,7 @@ mod run {
             max: Option<kui_types::Size>,
         ) -> Option<Opening> {
             if !self.writes {
+                probe!("resolve read-only: default placement");
                 return None;
             }
             self.applying = Some(Instant::now());
@@ -562,7 +609,10 @@ mod run {
                 file.window(&self.role).and_then(|window| {
                     kui_session::resolve(&window.placements, &self.facts, min_outer, max_outer)
                 })
-            })?;
+            });
+            #[cfg(feature = "probe-placement")]
+            self.probe_resolved(resolved.as_ref());
+            let resolved = resolved?;
             Some(placement_attributes(
                 &resolved,
                 self.inset,
@@ -570,6 +620,36 @@ mod run {
                 min,
                 max,
             ))
+        }
+
+        /// The probe's line for a resolve: its time since the arm, and what
+        /// it chose.
+        #[cfg(feature = "probe-placement")]
+        fn probe_resolved(&self, resolved: Option<&Resolved>) {
+            let ns = self.applying.map_or(0, |at| at.elapsed().as_nanos());
+            self.probe_screens(0);
+            match resolved {
+                Some(resolved) => {
+                    let id = self.screens.get(resolved.screen).map(|screen| screen.id);
+                    let (f, r) = (resolved.frame, resolved.restore);
+                    probe!(
+                        "resolve ns={ns} screen_id={id:?} matched={:?} state={:?} \
+                         frame={},{},{},{} restore={},{},{},{} inset={}",
+                        resolved.matched,
+                        resolved.state,
+                        f.x,
+                        f.y,
+                        f.w,
+                        f.h,
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                        self.inset,
+                    );
+                }
+                None => probe!("resolve ns={ns} none: default placement"),
+            }
         }
 
         /// Values the app remembered under another epoch have another
@@ -600,6 +680,8 @@ mod run {
             if !self.writes {
                 return None;
             }
+            #[cfg(feature = "probe-placement")]
+            let started = Instant::now();
             let HostWindow {
                 frame,
                 screen,
@@ -641,6 +723,15 @@ mod run {
                 .applying
                 .take()
                 .map_or(Duration::ZERO, |at| at.elapsed());
+            probe!(
+                "after-create ns={} applied_ns={} asked={} given={} screen={} zoom_asked={zoom_asked} \
+                 full_screen_asked={full_screen_asked}",
+                started.elapsed().as_nanos(),
+                self.applied.as_nanos(),
+                opening.map_or_else(|| "none".to_owned(), |o| crate::probe::frame(o.outer)),
+                crate::probe::frame(frame),
+                screen.map_or_else(|| "none".to_owned(), crate::probe::frame),
+            );
             Some(part)
         }
 
@@ -649,6 +740,7 @@ mod run {
         pub(crate) fn shown(&self, host: &dyn PlacementHost, part: &WindowPlacement) {
             if part.zoom_asked && !host.window().is_some_and(|window| window.zoomed) {
                 tracing::warn!("the window's restored zoom was made again after it showed");
+                probe!("shown zoom-again");
                 host.zoom();
             }
         }
@@ -669,6 +761,12 @@ mod run {
                 read_us = self.read.as_micros(),
                 apply_placement_us = self.applied.as_micros(),
                 "the session's first frame"
+            );
+            probe!(
+                "session-first-frame read_ns={} apply_placement_ns={} full_screen_asked={}",
+                self.read.as_nanos(),
+                self.applied.as_nanos(),
+                part.as_ref().is_some_and(|part| part.full_screen_asked),
             );
             match part {
                 Some(part) if part.full_screen_asked => {
@@ -695,6 +793,7 @@ mod run {
         /// kill could blame this launch, and before a person's first drag
         /// could wait behind the removal.
         fn finish_marker(&self) {
+            probe!("finish-marker armed={}", self.armed);
             if !self.armed {
                 return;
             }
@@ -709,6 +808,7 @@ mod run {
         fn take(&mut self, host: &dyn PlacementHost, part: &mut WindowPlacement) {
             host.take(&mut part.events);
             for &event in &part.events {
+                probe!("note {event:?}");
                 part.tracker.note(event);
                 match event {
                     PlacementEvent::ScreensChanged => {
@@ -746,7 +846,17 @@ mod run {
             let wake = self.follow_entry(host, part);
             if part.dirty && !part.tracker.live() {
                 part.dirty = false;
+                #[cfg(feature = "probe-placement")]
+                let (started, before, generation) = (Instant::now(), part.last, self.generation);
                 self.capture(host, part);
+                probe!(
+                    "capture at=turn ns={} wrote={} last={:?}",
+                    started.elapsed().as_nanos(),
+                    part.last != before,
+                    part.last,
+                );
+                #[cfg(feature = "probe-placement")]
+                self.probe_screens(generation);
             }
             wake
         }
@@ -762,6 +872,7 @@ mod run {
             let now = Instant::now();
             match entering {
                 _ if part.tracker.full_screen() => {
+                    probe!("entry entered");
                     self.restored(part);
                     None
                 }
@@ -783,6 +894,7 @@ mod run {
                     // other state reaches AppKit, as the same toggle, and
                     // winit follows the entry by AppKit's notifications.
                     host.set_full_screen(!host.full_screen());
+                    probe!("entry retry");
                     part.entering = Some(Entering::Asked {
                         at: now,
                         retried: true,
@@ -797,6 +909,7 @@ mod run {
         /// [`ENTRY_RETRY`]; after that the window stays as it is, and the
         /// restore is done.
         fn entry_failed(&self, part: &mut WindowPlacement, retried: bool) {
+            probe!("entry failed retried={retried}");
             if retried {
                 tracing::warn!("the window's restored full screen failed twice: it stays a window");
                 self.restored(part);
@@ -912,7 +1025,17 @@ mod run {
         pub(crate) fn before_hide(&mut self, host: &dyn PlacementHost, part: &mut WindowPlacement) {
             self.take(host, part);
             part.dirty = false;
+            #[cfg(feature = "probe-placement")]
+            let (started, before, generation) = (Instant::now(), part.last, self.generation);
             self.capture(host, part);
+            probe!(
+                "capture at=before-hide ns={} wrote={} last={:?}",
+                started.elapsed().as_nanos(),
+                part.last != before,
+                part.last,
+            );
+            #[cfg(feature = "probe-placement")]
+            self.probe_screens(generation);
         }
 
         /// At exit, before the run's last steps: the marker is removed
@@ -924,6 +1047,12 @@ mod run {
                 let mut slot = lock(&self.slot);
                 (slot.finish, slot.marker.take())
             };
+            probe!(
+                "at-exit armed={} restored={restored} clean={clean} decision={:?} marker_held={}",
+                self.armed,
+                super::marker_at_exit(self.armed, restored, clean),
+                marker.is_some(),
+            );
             if super::marker_at_exit(self.armed, restored, clean) == AtExit::Finish
                 && let Some(marker) = marker
                 && let Err(error) = marker.finish()
