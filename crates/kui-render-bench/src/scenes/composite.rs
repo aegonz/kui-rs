@@ -139,6 +139,12 @@ pub const SCENE_DIM: f32 = 0.4;
 /// (well above `ListScene::Rows2k`'s segments and rows).
 const BAND_SEG_BASE: u32 = 3000;
 const BAND_SEG_COUNT: u32 = 4;
+
+/// The band init delta's segment `i` (of [`BAND_SEG_COUNT`]): one id for
+/// the writes and the dim that names one.
+fn band_seg(i: u32) -> SegmentId {
+    SegmentId::new(BAND_SEG_BASE + i, 1).expect("valid seg")
+}
 const BAND_ROW: u32 = 8;
 
 /// How a frame puts the target on the drawable.
@@ -198,8 +204,7 @@ fn open(cx: &OpenCx, arm: Arm) -> Result<Box<dyn Scene>, OpenError> {
         assert_eq!(window.render(&target).outcome, Outcome::Full);
         let mut band_init = build_band_init_delta();
         if arm == Arm::BandDim {
-            let modal = SegmentId::new(BAND_SEG_BASE + 2, 1).expect("valid seg");
-            band_init.set_base_dim(SCENE_DIM, Some(modal));
+            band_init.set_base_dim(SCENE_DIM, Some(band_seg(2)));
         }
         window.apply(&band_init);
         assert_eq!(window.render(&target).outcome, Outcome::IdenticalComposite);
@@ -302,7 +307,7 @@ fn build_band_init_delta() -> FrameDelta {
         let x = 32.0 + (i as f32) * 140.0;
         let rect = [x, 32.0, x + 96.0, 72.0];
         let mut seg = delta.begin_segment(SegmentHeader {
-            id: SegmentId::new(BAND_SEG_BASE + i, 1).expect("valid seg"),
+            id: band_seg(i),
             layer: Layer::Overlay,
             order_key: u64::from(i + 1),
             root_row: band_row_idx,

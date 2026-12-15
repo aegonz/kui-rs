@@ -3368,18 +3368,21 @@ fn eviction_never_overwrites_in_flight_glyph_and_reclaims_after_retirement() {
 }
 
 /// C-dim (design 1.3 flow 15) through the slotted pass: glyph runs in the
-/// overlay band, then a quad after them (so drawn by its beside-slotted
-/// dimmed pipeline), all under a modal; the modal's quad; a glyph above
-/// it. Under the modal every pixel is the undimmed composite's at
+/// overlay band, every other raster a colour one (so both glyph
+/// pipelines' dimmed twins draw), then a quad after them (so drawn by its
+/// beside-slotted dimmed pipeline), all under a modal; the modal's quad; a
+/// glyph above it. Under the modal every pixel is the undimmed composite's at
 /// `1 - dim` of its linear colour; the modal and the glyph above it are
 /// as they were.
 #[test]
 fn a_modal_dim_covers_glyphs_and_a_quad_beside_them_under_it() {
     let shared = common::shared();
     let mut scene = scattered(0xd1_6a5e, 1.0, common::root_row(1.0, 0.0, 0.0), 40);
+    scene.colourize(0xc0_d1a5, 2);
     scene.overlay_from = 0;
+    let beside = [4u32, 4, 52, 34];
     scene.segments.push(Run::Quads(vec![QuadRec::new(
-        [4.0, 4.0, 52.0, 34.0],
+        beside.map(|edge| edge as f32),
         Paint::Literal(Color::rgba(200, 60, 40, 180)),
         row(0),
     )]));
@@ -3409,12 +3412,16 @@ fn a_modal_dim_covers_glyphs_and_a_quad_beside_them_under_it() {
     let width = scene.width;
     let [x0, y0, x1, y1] = modal;
     let in_modal = |x: u32, y: u32| (x0..x1).contains(&x) && (y0..y1).contains(&y);
+    let in_beside =
+        |x: u32, y: u32| (beside[0]..beside[2]).contains(&x) && (beside[1]..beside[3]).contains(&y);
     let pixel = |image: &image::RgbaImage, x, y| image.get_pixel(x, y).0;
+    // Glyph ink alone: the quad beside them would meet the count by itself.
     let inked = (0..scene.height)
         .flat_map(|y| (0..width).map(move |x| (x, y)))
-        .filter(|&(x, y)| !in_modal(x, y) && pixel(&plain, x, y)[3] > 0)
+        .filter(|&(x, y)| !in_modal(x, y) && !in_beside(x, y) && pixel(&plain, x, y)[3] > 0)
         .count();
-    assert!(inked > 500, "ink under the modal: {inked} pixels");
+    println!("glyph ink under the modal: {inked} pixels");
+    assert!(inked > 500, "glyph ink under the modal: {inked} pixels");
     let (under, at) = common::worst_over(
         dimmed.as_raw(),
         |x, y| common::dimmed_px(pixel(&plain, x, y), 0.6),

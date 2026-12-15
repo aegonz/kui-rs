@@ -1361,7 +1361,7 @@ const BAND_ITEMS_RESERVE: usize = 256;
 
 /// Overlay-band state owned by [`WindowRenderer`].
 ///
-/// The three flags are `Cell`s, not atomics: [`WindowRenderer::composite`]
+/// The four flags are `Cell`s, not atomics: [`WindowRenderer::composite`]
 /// sets them through `&self`, and a window is `Send` but never `Sync` (see
 /// `device.rs`: it lives on one render thread and is never shared), so a
 /// composite's steady frame pays plain stores (R4-4ab M6).
@@ -1387,7 +1387,8 @@ struct BandState {
     /// Last [`EmitterGlobals`] uniform uploaded to [`SlabId::EmitterGlobals`].
     emitter_globals: Option<EmitterGlobals>,
     /// The modal dim the last delta that carried one set: the composite
-    /// draws with it. Kept here, with the band, because a modal pop-up is
+    /// draws with it. A zero amount keeps no modal, so a modal changing
+    /// under no dim owes nothing. Kept here, with the band, because a modal pop-up is
     /// a band root; a dim with no band yet makes the band state.
     dim: BaseDim,
     /// `dim` changed since the last present composite: the band needs one
@@ -2486,17 +2487,18 @@ impl WindowRenderer {
     /// frame, and a new modal regroups the band's items at its start. The
     /// amount is cleaned as [`FrameDelta::set_base_dim`] cleans it, since
     /// a writer may fill [`kui_records::Riders::base_dim`] by hand (a NaN
-    /// would otherwise owe a composite every frame).
+    /// would otherwise owe a composite every frame), and a zero amount
+    /// drops its modal (no dim draws the same picture whichever it names).
     #[cold]
     #[inline(never)]
     fn take_dim(&mut self, dim: BaseDim) {
-        let dim = BaseDim {
-            amount: if dim.amount > 0.0 {
-                dim.amount.min(1.0)
-            } else {
-                0.0
-            },
-            ..dim
+        let dim = if dim.amount > 0.0 {
+            BaseDim {
+                amount: dim.amount.min(1.0),
+                ..dim
+            }
+        } else {
+            BaseDim::default()
         };
         if self.band.is_none() && dim.amount == 0.0 {
             // No dim, and none was ever drawn: a window without a band keeps
@@ -2546,7 +2548,13 @@ impl WindowRenderer {
                 &mut band.items,
             );
             band.has_emitter_items = built.has_emitters;
-            band.dimmed = built.dimmed;
+            if built.dimmed != band.dimmed {
+                // A new split owes a composite even when a present
+                // composite between the apply and this render already paid
+                // the dim (with the old split).
+                *band.dirty.get_mut() = true;
+                band.dimmed = built.dimmed;
+            }
             if band.items.capacity() > cap_before {
                 self.store.count_table_grow();
             }
@@ -2828,7 +2836,11 @@ impl WindowRenderer {
                 &mut band.items,
             );
             band.has_emitter_items = built.has_emitters;
-            band.dimmed = built.dimmed;
+            if built.dimmed != band.dimmed {
+                // As in `update_band`: a new split owes a composite.
+                *band.dirty.get_mut() = true;
+                band.dimmed = built.dimmed;
+            }
             if band.items.capacity() > cap_before {
                 self.store.count_table_grow();
             }

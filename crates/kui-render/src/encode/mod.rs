@@ -1389,5 +1389,21 @@ mod band_split_tests {
             "empty start"
         );
         assert!(!found.has_emitters);
+        // A barrier that holds a run (a backdrop effect, which the band
+        // skips) where the modal starts: a sheet whose first run is one.
+        let mut backdrop = painter.to_vec();
+        backdrop.insert(
+            2,
+            PRun {
+                slot: BARRIER,
+                ..quad(9, 0, 1)
+            },
+        );
+        let (spans, found) = build(&backdrop, Some(2));
+        assert_eq!(
+            (spans, found.dimmed),
+            (vec![(0, 5), (5, 5)], 1),
+            "a backdrop start"
+        );
     }
 }

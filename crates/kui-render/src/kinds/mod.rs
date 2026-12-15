@@ -717,6 +717,26 @@ mod tests {
             for pipeline in beside.into_iter().flatten() {
                 assert!(takes_slotted(pipeline), "{name} beside slotted kinds");
             }
+            // The band's dimmed pipelines likewise (C-dim).
+            assert_eq!(takes_slotted(&pipelines.dimmed), slotted, "{name} dimmed");
+            let dimmed_beside = pipelines.dimmed_beside_slotted.as_ref();
+            assert_eq!(dimmed_beside.is_none(), slotted, "{name} dimmed");
+            for pipeline in dimmed_beside {
+                assert!(takes_slotted(pipeline), "{name} dimmed beside slotted");
+            }
+        }
+        // The band's dimmed prefix asks by slot: once a pass has set the
+        // slotted group, a kind outside SLOTTED draws over both groups, so
+        // no switch drops the group (wgpu would bind it again itself, so
+        // the pixels cannot tell; the count of groups can).
+        for (index, &kind) in DRAWN.iter().enumerate() {
+            for full in [false, true] {
+                let beside = kinds.dimmed_pipeline(index, full, true);
+                assert_eq!(kinds.groups_of(beside), 2, "{kind:?} full {full}");
+                assert!(takes_slotted(beside), "{kind:?} full {full}");
+                let alone = kinds.dimmed_pipeline(index, full, false);
+                assert_eq!(kinds.groups_of(alone), groups(kind), "{kind:?} full {full}");
+            }
         }
         assert!(!takes_slotted(&kinds.fill), "fill");
     }
