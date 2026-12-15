@@ -2098,15 +2098,21 @@ fn a_dim_stays_owed_until_a_composite_draws_it() {
 /// A present composite between a dim's apply and its render (an owed
 /// repaint, say) draws the new amount with the band's old split and pays
 /// the dim; the render after it builds the new split, which owes a
-/// composite of its own.
+/// composite of its own. The early composite is noted after the render, as
+/// a host may note it.
 #[test]
 fn a_new_split_owes_a_composite_after_one_drew_the_dim_early() {
     let mut scene = DimScene::new();
     let mut delta = FrameDelta::new();
     delta.set_base_dim(1.0 - DIM_KEEP, Some(seg_id(2)));
     scene.window.apply(&delta);
-    composite_and_note(&scene.shared, &mut scene.window, &scene.target, &scene.onto);
+    let mut early = encoder(&scene.shared);
+    scene
+        .window
+        .composite(&mut early, &scene.target, &scene.onto);
+    let early = submit(&scene.shared, early);
     scene.window.render(&scene.target);
+    assert!(scene.window.note_band_submission(early), "the band drew");
     assert_eq!(scene.window.band_draw_count(), 3, "split at the modal");
     assert!(
         scene.window.has_band_work(),

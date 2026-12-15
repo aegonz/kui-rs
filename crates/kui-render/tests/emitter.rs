@@ -2115,6 +2115,45 @@ fn a_delta_without_a_planned_time_panics_while_emitters_live() {
     win.apply(&FrameDelta::new());
 }
 
+/// How far `dimmed` is from `plain` dimmed to `keep` (each colour channel
+/// scaled in linear light), at worst, outside `modal` and `ring` (the
+/// under part), and how far it is from `plain` inside `modal` and from the
+/// dimmed picture inside `ring`.
+fn dim_offsets(
+    plain: &[u8],
+    dimmed: &[u8],
+    px: u32,
+    keep: f32,
+    modal: [u32; 4],
+    ring: [u32; 4],
+) -> (u8, u8, u8) {
+    let inside =
+        |[x0, y0, x1, y1]: [u32; 4], x: u32, y: u32| (x0..x1).contains(&x) && (y0..y1).contains(&y);
+    let (mut under, mut over, mut ringed) = (0u8, 0u8, 0u8);
+    for y in 0..px {
+        for x in 0..px {
+            let (was, now) = (pixel_at(plain, px, x, y), pixel_at(dimmed, px, x, y));
+            let want = [
+                linear_to_srgb_u8(srgb_u8_to_linear(was[0]) * keep),
+                linear_to_srgb_u8(srgb_u8_to_linear(was[1]) * keep),
+                linear_to_srgb_u8(srgb_u8_to_linear(was[2]) * keep),
+                was[3],
+            ];
+            let off_dimmed = (0..4).map(|c| want[c].abs_diff(now[c])).max().unwrap_or(0);
+            if inside(modal, x, y) {
+                over = over.max((0..4).map(|c| was[c].abs_diff(now[c])).max().unwrap_or(0));
+            } else if inside(ring, x, y) {
+                // Undimmed over the dimmed base: brighter than the dimmed
+                // picture where the ring draws.
+                ringed = ringed.max(off_dimmed);
+            } else {
+                under = under.max(off_dimmed);
+            }
+        }
+    }
+    (under, over, ringed)
+}
+
 /// A modal's dim (C-dim, flow 15) covers the emitters under the modal as
 /// it covers the base: outside the modal's quad every pixel is the
 /// undimmed composite's at `1 - dim` of its linear colour (an `Over` burst
@@ -2228,30 +2267,7 @@ fn a_modal_dim_covers_the_emitters_under_it() {
         .expect("composite completes");
     let dimmed = read_drawable(&shared, &onto);
 
-    let keep = 0.6_f32;
-    let [x0, y0, x1, y1] = modal;
-    let (mut under, mut over, mut ring) = (0u8, 0u8, 0u8);
-    for y in 0..px {
-        for x in 0..px {
-            let (was, now) = (pixel_at(&plain, px, x, y), pixel_at(&dimmed, px, x, y));
-            let want = [
-                linear_to_srgb_u8(srgb_u8_to_linear(was[0]) * keep),
-                linear_to_srgb_u8(srgb_u8_to_linear(was[1]) * keep),
-                linear_to_srgb_u8(srgb_u8_to_linear(was[2]) * keep),
-                was[3],
-            ];
-            let off_dimmed = (0..4).map(|c| want[c].abs_diff(now[c])).max().unwrap_or(0);
-            if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
-                over = over.max((0..4).map(|c| was[c].abs_diff(now[c])).max().unwrap_or(0));
-            } else if (r0..r2).contains(&x) && (r1..r3).contains(&y) {
-                // Undimmed over the dimmed base: brighter than the dimmed
-                // picture where the ring draws.
-                ring = ring.max(off_dimmed);
-            } else {
-                under = under.max(off_dimmed);
-            }
-        }
-    }
+    let (under, over, ring) = dim_offsets(&plain, &dimmed, px, 0.6, modal, ring_box);
     println!(
         "emitters under a 0.4 dim: worst {under} levels off; the modal {over}; the modal's \
          ring {ring} off the dimmed picture"

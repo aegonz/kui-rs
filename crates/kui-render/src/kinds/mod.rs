@@ -721,7 +721,7 @@ mod tests {
             assert_eq!(takes_slotted(&pipelines.dimmed), slotted, "{name} dimmed");
             let dimmed_beside = pipelines.dimmed_beside_slotted.as_ref();
             assert_eq!(dimmed_beside.is_none(), slotted, "{name} dimmed");
-            for pipeline in dimmed_beside {
+            if let Some(pipeline) = dimmed_beside {
                 assert!(takes_slotted(pipeline), "{name} dimmed beside slotted");
             }
         }
