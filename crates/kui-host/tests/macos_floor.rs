@@ -13,14 +13,24 @@
 //! A call that asks first (`respondsToSelector:`) is listed in
 //! [`ASKED_FIRST`], with how.
 //!
+//! A name of KUI's own that only looks like one of theirs is listed in
+//! [`KUI_NAMES`], with why.
+//!
 //! Method names are common words, and each SDK adds more, so a method call
-//! is matched to the classes the same file names, and what those inherit:
-//! `.text(` is no call to a class the file never mentions. What this test
-//! therefore cannot tell:
-//! - a call on an object whose class the file does not name (the result of
-//!   another call), unless the selector is written out (`msg_send!`,
-//!   `sel!`);
-//! - a name that two of a file's classes have, the older for long;
+//! is matched to the classes the same file names: `.text(` is no call to a
+//! class the file never mentions. Each class gives the name the version of
+//! its nearest declaration, its own or what it inherits; the call may be
+//! on any of the file's classes, so the newest of those counts. A path
+//! names its class (`NSScreen::screens`, `NSDictionary::<K, V>::new`). A
+//! name in camel case that none of the file's classes has (KUI's own names
+//! are in snake case) is called on an object whose class the file does not
+//! name (`window.screen()`'s screen): it is looked up in every class, at
+//! its oldest declaration. What this test therefore cannot tell:
+//! - a call in one plain word on an object whose class the file does not
+//!   name, unless the selector is written out (`msg_send!`, `sel!`);
+//! - a camel-case name the file's classes lack that an unrelated class
+//!   declared earlier, and a selector written out that two classes have:
+//!   the oldest counts;
 //! - a C function that objc2 gives a method's name (`CGColor::new_srgb`
 //!   for `CGColorCreateSRGB`);
 //! - a method whose behaviour changed, and what the packages KUI builds on
@@ -43,6 +53,10 @@ const ASKED_FIRST: &[(&str, &str, Version, &str)] = &[(
     (15, 0),
     "respondsToSelector, else read from what the formatter writes",
 )];
+
+/// Names of KUI's own that the reading takes for newer ones of the SDK's:
+/// the file, the name, and why it is KUI's.
+const KUI_NAMES: &[(&str, &str, &str)] = &[];
 
 /// The frameworks whose headers are read: those objc2's packages bind, by
 /// the package's name, and those linked by hand. A framework the crates
@@ -115,7 +129,23 @@ fn no_crate_calls_what_the_oldest_macos_lacks() {
         // An older SDK does not know the name at all.
         assert!(
             found.len() < before || newest < *since,
-            "{file} no longer calls {name}: drop its row"
+            "{file} no longer calls {name}, which the SDK {}.{} says came in macOS {}.{}: \
+             drop its row from ASKED_FIRST",
+            newest.0,
+            newest.1,
+            since.0,
+            since.1
+        );
+    }
+    for (file, name, _) in KUI_NAMES {
+        let before = found.len();
+        found.retain(|(in_file, called, _)| !(in_file == file && called == name));
+        assert!(
+            found.len() < before,
+            "{file} no longer has a {name} the SDK {}.{} reads as newer: drop its row from \
+             KUI_NAMES",
+            newest.0,
+            newest.1
         );
     }
     let lines: Vec<String> = found
@@ -125,7 +155,8 @@ fn no_crate_calls_what_the_oldest_macos_lacks() {
     assert!(
         lines.is_empty(),
         "newer than macOS {}.{}, KUI's floor, says the SDK {}.{} in {}: use what was there \
-         before, or ask with respondsToSelector: and add a row to ASKED_FIRST:\n{}",
+         before, or ask with respondsToSelector: and add a row to ASKED_FIRST (a name of KUI's \
+         own: a row to KUI_NAMES):\n{}",
         floor.0,
         floor.1,
         newest.0,
@@ -202,6 +233,16 @@ fn a_planted_call_is_found() {
         // What a class inherits.
         ("NSOldThing; a.CGDirectDisplayID()", "CGDirectDisplayID"),
         ("NSScreen; thing.isLoud()", "isLoud"),
+        // A camel-case name on an object whose class the file never names.
+        (
+            "let screen = w.screen(); screen.CGDirectDisplayID()",
+            "CGDirectDisplayID",
+        ),
+        ("label.isLoud()", "isLoud"),
+        // A path with the class's arguments.
+        ("NSScreen::<A, B>::rank(&s)", "rank"),
+        // Two of the file's classes: the newest of theirs, on either.
+        ("NSOldThing; NSScreen; thing.rank()", "rank"),
         ("NSScreen; thing.setLoud(None)", "setLoud"),
         ("NSScreen; thing.r#wait()", "wait"),
         ("NSScreen; thing.show_over(&block, &other)", "show_over"),
@@ -223,8 +264,10 @@ fn a_planted_call_is_found() {
     for source in [
         "NSScreen; let id: objc2_core_graphics_03::CGDirectDisplayID;",
         "// screen.CGDirectDisplayID()",
-        // KUI's own method of the same name.
-        "label.isLoud(); other.begin();",
+        // KUI's own methods, of the same names in snake case and plain.
+        "label.is_loud(); other.begin();",
+        // A class's own declaration, older than what it inherits.
+        "NSOldThing::rank(&thing)",
         "NSOldThing; thing.hide(); thing.rank(); thing.depth(); thing.inAComment();",
         "CFOldCall(0); CFAfterPart(); NSKind::NSKindOne; NSKindTwo; NSOldThing; NSScreen",
         "let begin = 1; begin + show_over",
@@ -313,30 +356,53 @@ impl Api {
         older(names, name, since);
     }
 
+    /// The version `name` has on `class`: that of its nearest declaration,
+    /// the class's own or what it inherits (superclass and protocols, the
+    /// newest of those at one remove).
+    fn on_class(&self, class: &str, name: &str) -> Option<Version> {
+        let mut seen = BTreeSet::new();
+        let mut level = vec![class];
+        while !level.is_empty() {
+            let found = (level.iter())
+                .filter_map(|class| self.members.get(*class)?.get(name).copied())
+                .max();
+            if found.is_some() {
+                return found;
+            }
+            seen.extend(level.iter().copied());
+            level = (level.iter())
+                .flat_map(|class| self.parents.get(*class).into_iter().flatten())
+                .map(String::as_str)
+                .filter(|parent| !seen.contains(parent))
+                .collect();
+        }
+        None
+    }
+
+    /// The oldest version any class or protocol declares `name` at.
+    fn in_any_class(&self, name: &str) -> Option<Version> {
+        (self.members.values())
+            .filter_map(|names| names.get(name).copied())
+            .min()
+    }
+
     /// The names `source` (without comments) calls or uses that came after
     /// `floor`, in order.
     fn newer(&self, source: &str, floor: Version) -> Vec<(String, Version)> {
-        // The classes the file names, and what they inherit from.
-        let mut classes = BTreeSet::new();
-        let mut open: Vec<&str> = identifiers(source)
+        // The classes the file names.
+        let classes: BTreeSet<&str> = identifiers(source)
             .filter(|word| self.parents.contains_key(*word))
             .collect();
-        while let Some(class) = open.pop() {
-            if classes.insert(class) {
-                open.extend(
-                    self.parents
-                        .get(class)
-                        .into_iter()
-                        .flatten()
-                        .map(String::as_str),
-                );
-            }
-        }
-        let since = |name: &str, every_class: bool| {
-            (self.members.iter())
-                .filter(|(class, _)| every_class || classes.contains(class.as_str()))
-                .filter_map(|(_, names)| names.get(name).copied())
-                .min()
+        // On any of them, the newest; a camel-case name none has, in any
+        // class.
+        let called = |name: &str| {
+            (classes.iter())
+                .filter_map(|class| self.on_class(class, name))
+                .max()
+                .or_else(|| {
+                    let camel = name.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+                    camel.then(|| self.in_any_class(name)).flatten()
+                })
         };
 
         let mut newer: Vec<(String, Version)> = Vec::new();
@@ -351,16 +417,15 @@ impl Api {
         for (at, name) in words(source) {
             let before = source[..at].trim_end();
             let before = before.strip_suffix("r#").unwrap_or(before);
-            let called = source[at + name.len()..].trim_start().starts_with('(');
+            let called_here = source[at + name.len()..].trim_start().starts_with('(');
             // `NSScreen::screens`, called or passed, but no path to a type.
             let of_a_class = (before.strip_suffix("::"))
-                .and_then(|path| {
-                    path.rsplit(|c: char| !c.is_alphanumeric() && c != '_')
-                        .next()
-                })
-                .is_some_and(|class| classes.contains(class));
-            if of_a_class || called && before.ends_with('.') {
-                note(name, since(name, false));
+                .and_then(class_of_path)
+                .filter(|class| classes.contains(class));
+            if let Some(class) = of_a_class {
+                note(name, self.on_class(class, name));
+            } else if called_here && before.ends_with('.') {
+                note(name, called(name));
             }
             // A C function in lower case is declared or called as one: the
             // word alone may be a name of KUI's own.
@@ -372,10 +437,36 @@ impl Api {
             }
         }
         for selector in selectors(source) {
-            note(&selector, since(&selector, true));
+            note(&selector, self.in_any_class(&selector));
         }
         newer
     }
+}
+
+/// The class a path ends in, before the `::` of what it names:
+/// `objc2_app_kit_03::NSScreen`, `NSDictionary::<K, V>`.
+fn class_of_path(path: &str) -> Option<&str> {
+    let mut path = path.trim_end();
+    if path.ends_with('>') {
+        let mut depth = 0_usize;
+        let open = path.char_indices().rev().find_map(|(at, c)| {
+            match c {
+                '>' => depth += 1,
+                '<' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(at);
+                    }
+                }
+                _ => {}
+            }
+            None
+        })?;
+        path = path[..open].trim_end();
+        path = path.strip_suffix("::").unwrap_or(path);
+    }
+    path.rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
 }
 
 /// Keeps the oldest version `name` is declared at.
