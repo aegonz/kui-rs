@@ -395,21 +395,48 @@ fn a_form_too_wide_for_words_falls_back_once() {
     );
 }
 
-/// Raw facts an app makes can fill a locale's 64 KB of text: what comes
-/// after is left empty, so every date form falls back to ISO 8601, written
-/// whole, the digit forms have no figure and there are no relative words.
+/// A form none of whose patterns compiles is written in ISO 8601 at write
+/// time: ASCII digits whatever the locale's, the astronomical year (44 BC
+/// is -0043), and no figure. The locale's other forms keep its digits.
 #[test]
-fn text_past_the_limit_leaves_dates_in_iso() {
-    let mut raw = fixture("en_US").raw;
-    raw.region = "x".repeat(65_535 - raw.id.len() - raw.language.len());
-    let (full, taken) = Locale::from_raw(&raw);
-    assert!(taken.contains(Fallbacks::DATES), "{taken:?}");
-    let at = CivilDateTime::new(day(2026, 9, 30), 15, 4, 0, 0).unwrap();
-    assert_eq!(date(at, DateForm::Long, &full).as_str(), "2026-09-30");
-    assert_eq!(date(at, DateForm::Time, &full).as_str(), "15:04");
-    assert_eq!(date_figure(at, DateForm::Numeric, &full), None);
-    assert_eq!(date_figure(at, DateForm::Time, &full), None);
-    assert_eq!(relative_day(at.date(), at.date(), &full), None);
+fn the_iso_fallback_is_iso_8601() {
+    let mut raw = fixture("ar_EG").raw;
+    for key in ["date.short", "date.medium", "time.short"] {
+        raw = with_pattern(raw, key, "w");
+    }
+    let (iso, taken) = Locale::from_raw(&raw);
+    assert_eq!(taken, Fallbacks::DATES);
+    let at = CivilDateTime::new(day(2026, 1, 15), 15, 4, 0, 0).unwrap();
+    assert_eq!(date(at, DateForm::Numeric, &iso).as_str(), "2026-01-15");
+    assert_eq!(date(at, DateForm::Medium, &iso).as_str(), "2026-01-15");
+    assert_eq!(date(at, DateForm::Time, &iso).as_str(), "15:04");
+    assert_eq!(date_figure(at, DateForm::Numeric, &iso), None);
+    assert_eq!(date_figure(at, DateForm::Time, &iso), None);
+    let ides = CivilDateTime::new(day(-43, 3, 15), 0, 0, 0, 0).unwrap();
+    assert_eq!(date(ides, DateForm::Numeric, &iso).as_str(), "-0043-03-15");
+    let long = date(at, DateForm::Long, &iso);
+    assert!(long.as_str().contains('\u{662}'), "{long}");
+    assert_eq!(
+        date_figure(at, DateForm::TimeSeconds, &iso)
+            .unwrap()
+            .to_string(),
+        "\u{663}:\u{660}\u{664}:\u{660}\u{660}\u{a0}\u{645}"
+    );
+}
+
+/// Fractions of a second: `S` to `SSS` write the leading digits, padded,
+/// not rounded.
+#[test]
+fn fractions_of_a_second() {
+    let en = locale("en_US");
+    let write = |nanos, pattern| {
+        let at = CivilDateTime::new(day(2026, 1, 15), 9, 5, 7, nanos).unwrap();
+        format_pattern(pattern, at, &en).unwrap().to_string()
+    };
+    assert_eq!(write(123_456_789, "ss.SSS"), "07.123");
+    assert_eq!(write(123_456_789, "ss.SS"), "07.12");
+    assert_eq!(write(987_654_321, "ss.S"), "07.9");
+    assert_eq!(write(5_000_000, "ss.SSS"), "07.005");
 }
 
 /// Years outside four digits, before Christ, and the era.

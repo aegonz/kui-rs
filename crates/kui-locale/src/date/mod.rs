@@ -88,16 +88,6 @@ impl DateForm {
         }
     }
 
-    /// The ISO 8601 pattern the form ends its fallbacks with.
-    const fn iso(self) -> &'static str {
-        match self {
-            Self::Time => "HH:mm",
-            Self::TimeSeconds => "HH:mm:ss",
-            Self::DateTime => "yyyy-MM-dd HH:mm",
-            _ => "yyyy-MM-dd",
-        }
-    }
-
     /// Whether the form is a date alone, whose fallback is the medium
     /// date.
     const fn is_date(self) -> bool {
@@ -317,10 +307,10 @@ fn widest_output(ops: &[Op], widest: &Widest) -> usize {
 }
 
 /// Each form's ops, compiled from the first pattern of its chain that
-/// compiles and whose widest output fits [`Words`] (its own, the medium
-/// date's for a date form, ISO 8601's), in one slice, and the fallbacks
-/// taken. So a form is chosen once a locale: a column of dates never mixes
-/// two forms.
+/// compiles and whose widest output fits [`Words`] (its own, then the
+/// medium date's for a date form; none: ISO 8601, written by [`date`]), in
+/// one slice, and the fallbacks taken. So a form is chosen once a locale:
+/// a column of dates never mixes two forms.
 fn compile_forms(
     raw: &RawFacts,
     names: Names,
@@ -336,7 +326,7 @@ fn compile_forms(
     let mut ops = Vec::with_capacity(12 * 8);
     let mut forms = [(0, 0); 12];
     for form in DateForm::ALL {
-        let mut chain = [pattern(form.key()), "", form.iso()];
+        let mut chain = [pattern(form.key()), ""];
         if form.is_date() {
             chain[1] = pattern(DateForm::Medium.key());
         }
@@ -353,9 +343,9 @@ fn compile_forms(
                 break;
             }
         }
-        // Another pattern than its own, or none: a form none of whose
-        // patterns compiled (only where the locale's text is full) has no
-        // ops, and [`date`] writes ISO 8601 itself.
+        // Another pattern than its own, or none: a form left with no ops
+        // is written in ISO 8601 by [`date`] (ASCII digits, the
+        // astronomical year) and has no figure.
         if taken_at != Some(0) {
             taken |= Fallbacks::DATES;
         }
@@ -495,9 +485,9 @@ fn push_number(out: &mut Words, value: i64, width: usize) {
 /// with its space in the prefix (ko: `오후 3:04`) or the suffix (en: `3:04`
 /// + NNBSP + `PM`).
 ///
-/// `None` for any other form, and where the locale writes a letter
-/// between the numbers (`HH 'h' mm`), a name, or the period between them:
-/// [`date`] writes those.
+/// `None` for any other form, where the locale writes a letter between the
+/// numbers (`HH 'h' mm`), a name, or the period between them, and for a
+/// form that fell back to ISO 8601: [`date`] writes those.
 #[must_use]
 pub fn date_figure(at: CivilDateTime, form: DateForm, loc: &Locale) -> Option<Figure> {
     if !matches!(

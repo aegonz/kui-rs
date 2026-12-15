@@ -9,6 +9,7 @@
 //! derived takes a named fallback, reported in [`Fallbacks`] for the caller
 //! to log.
 
+use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -175,13 +176,15 @@ impl Fallbacks {
     /// past the ops a pattern holds, or naming names the locale lacks) or
     /// whose widest output would not fit [`Words`](crate::Words): a date
     /// takes the medium date's pattern, then ISO 8601's, a time or a date
-    /// and time ISO 8601's.
+    /// and time ISO 8601's. Reported only: [`Locale::from_raw_with`]
+    /// does not force it.
     pub const DATES: Self = Self(1 << 6);
     /// A day period changed: a flexible one (`B`, `b`) became AM or PM, or
     /// the hours became 24-hour where no AM and PM could be written.
+    /// Reported only.
     pub const DAY_PERIOD: Self = Self(1 << 7);
     /// A date field KUI does not write (a week, a quarter, a zone) was
-    /// dropped with the literal that joins it.
+    /// dropped with the literal that joins it. Reported only.
     pub const FIELD: Self = Self(1 << 8);
 
     const NAMES: [(Self, &'static str); 9] = [
@@ -265,6 +268,7 @@ pub(crate) struct Span {
 impl Span {
     /// The run of `len` bytes from `start`; both within [`TEXT_MAX`].
     pub(crate) const fn new(start: usize, len: usize) -> Self {
+        debug_assert!(start + len <= TEXT_MAX);
         Self {
             start: start as u16,
             len: len as u16,
@@ -311,6 +315,9 @@ pub(crate) struct Entry {
     pub(crate) symbol: Span,
     name: Span,
 }
+
+// The decimals take five bits of `Entry::bits`.
+const _: () = assert!(MAX_SCALE < 32);
 
 impl Entry {
     fn new(code: Currency, digits: u8, common: bool, edges: [bool; 2]) -> Self {
@@ -411,6 +418,8 @@ impl Locale {
 
     /// [`Self::from_raw`], with `force`'s fallbacks taken whatever `raw`
     /// says: the host's self-check names the forms the OS writes otherwise.
+    /// The digits, the marks and the number styles can be forced; the date
+    /// fallbacks are reported only.
     #[must_use]
     pub fn from_raw_with(raw: &RawFacts, force: Fallbacks) -> (Self, Fallbacks) {
         derive(raw, force, &Compact::ByRegion)
@@ -893,10 +902,13 @@ fn english_day(day: i8, named: bool) -> String {
 fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallbacks) {
     let mut taken = Fallbacks::NONE;
     let mut text = String::with_capacity(text_size(raw));
-    // Past 64 KB a string is left out (empty): with the OS's facts only
-    // currency names, pushed last, reach it.
+    // Past 64 KB a string is left out (empty). With the OS's facts only
+    // currency names, pushed last, reach it; any other text left out gives
+    // the ASCII locale (below).
+    let refused = Cell::new(false);
     let mut push = |s: &str| {
         if text.len() + s.len() > TEXT_MAX {
+            refused.set(true);
             return Span::default();
         }
         let span = Span::new(text.len(), s.len());
@@ -982,7 +994,13 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
     }
 
     let compact = compact_suffixes(raw, compact, &mut push);
-    let currencies = currency_table(raw, &mut push);
+    let (mut currencies, names) = currency_table(raw, &mut push);
+    if refused.get() {
+        return past_the_limit(raw, force);
+    }
+    for (entry, name) in currencies.iter_mut().zip(names) {
+        entry.name = push(name);
+    }
     let currency = Currency::parse(&raw.currency).unwrap_or(Currency::NONE);
 
     // The numbers' marks as written, after every fallback.
@@ -1017,6 +1035,25 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         epoch: EPOCH.fetch_add(1, Ordering::Relaxed),
         facts,
     };
+    (locale, taken)
+}
+
+/// The locale of raw facts whose text, currency names aside, passes the
+/// 64 KB a locale holds (raw facts an app makes; the OS's come nowhere
+/// near): an empty sign or symbol would write a wrong amount, so it is
+/// [`Locale::ascii`]'s, with every style and date form reported as fallen
+/// back (and the digits, when they were others).
+fn past_the_limit(raw: &RawFacts, force: Fallbacks) -> (Locale, Fallbacks) {
+    let (locale, taken) = derive(&ascii_raw(), force, &Compact::ByRegion);
+    let mut taken = taken
+        | Fallbacks::DECIMAL
+        | Fallbacks::PERCENT
+        | Fallbacks::CURRENCY
+        | Fallbacks::ACCOUNTING
+        | Fallbacks::DATES;
+    if digit_system(&raw.digits).is_none_or(|d| d.zero() != '0') {
+        taken |= Fallbacks::DIGITS;
+    }
     (locale, taken)
 }
 
@@ -1116,26 +1153,28 @@ fn own_index(currencies: &[Entry], currency: Currency) -> u16 {
         .unwrap_or(u16::MAX)
 }
 
-/// The currency table: each code KUI reads, sorted, once, at its size.
-/// The symbols are placed first, then the names: the last text a locale
-/// places, so the names alone can pass the 64 KB a span reaches.
-fn currency_table(raw: &RawFacts, push: &mut impl FnMut(&str) -> Span) -> Vec<Entry> {
+/// The currency table: each code KUI reads, sorted, once, at its size, with
+/// its symbol placed; and the names, in the table's order, for the caller
+/// to place last (the last text a locale places, so the names alone can
+/// pass the 64 KB a span reaches).
+fn currency_table<'r>(
+    raw: &'r RawFacts,
+    push: &mut impl FnMut(&str) -> Span,
+) -> (Vec<Entry>, Vec<&'r str>) {
     let mut listed: Vec<(Currency, &CurrencyFacts)> = (raw.currencies.iter())
         .filter_map(|c| Some((Currency::parse(&c.code)?, c)))
         .collect();
     listed.sort_by_key(|&(code, _)| code);
     listed.dedup_by_key(|&mut (code, _)| code);
-    let mut currencies: Vec<Entry> = (listed.iter())
+    let currencies: Vec<Entry> = (listed.iter())
         .map(|&(code, c)| {
             let mut entry = Entry::new(code, c.digits, c.common, c.symbol_edges);
             entry.symbol = push(&c.symbol);
             entry
         })
         .collect();
-    for (entry, (_, c)) in currencies.iter_mut().zip(&listed) {
-        entry.name = push(&c.name);
-    }
-    currencies
+    let names = listed.iter().map(|(_, c)| c.name.as_str()).collect();
+    (currencies, names)
 }
 
 /// The digit system of ten formatted digits, if they are consecutive from

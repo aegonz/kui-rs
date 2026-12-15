@@ -332,6 +332,43 @@ mod tests {
         assert_eq!(CivilDate::from_days(i64::MIN), None);
     }
 
+    /// Before Christ the count goes on: year 0 is 1 BC and leap, as are −4
+    /// and −400 (not −1 or −100), and 1 BC's last day is the day before
+    /// AD 1's first, a Monday.
+    #[test]
+    fn years_before_christ_continue_the_count() {
+        for (year, leap) in [
+            (0, true),
+            (-4, true),
+            (-400, true),
+            (-1, false),
+            (-100, false),
+        ] {
+            assert_eq!(CivilDate::new(year, 2, 29).is_some(), leap, "{year}");
+        }
+        let last_bc = CivilDate::new(0, 12, 31).unwrap();
+        let first_ad = CivilDate::new(1, 1, 1).unwrap();
+        assert_eq!(first_ad.days() - last_bc.days(), 1);
+        assert_eq!(first_ad.weekday(), Weekday::Monday);
+        assert_eq!(last_bc.weekday(), Weekday::Sunday);
+        // Every day from 401 BC to AD 1, both ways and in order.
+        let first = CivilDate::new(-400, 1, 1).unwrap().days();
+        let mut previous: Option<CivilDate> = None;
+        for days in first..=first_ad.days() {
+            let date = CivilDate::from_days(days).unwrap();
+            assert_eq!(date.days(), days, "{date:?}");
+            assert_eq!(
+                CivilDate::new(date.year(), date.month(), date.day()),
+                Some(date)
+            );
+            if let Some(p) = previous {
+                assert!(p < date, "{p:?} {date:?}");
+                assert_eq!(date.weekday(), Weekday::from_sunday(p.weekday() as i64 + 1));
+            }
+            previous = Some(date);
+        }
+    }
+
     #[test]
     fn weekdays_and_times_of_day() {
         assert_eq!(CivilDate::EPOCH.weekday(), Weekday::Thursday);
