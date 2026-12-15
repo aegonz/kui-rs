@@ -5,16 +5,19 @@
 //! Derivation runs here, on any platform: the marks become body codes, the
 //! digits a [`DigitSystem`], each number style's affixes are split at their
 //! `¤` slot, the currencies are sorted into a table with their spacing
-//! bits. What cannot be derived takes a named fallback, reported in
-//! [`Fallbacks`] for the caller to log.
+//! bits, the date and time patterns are compiled (`date`). What cannot be
+//! derived takes a named fallback, reported in [`Fallbacks`] for the caller
+//! to log.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::MAX_SCALE;
+use crate::date::{self, Dates};
 use crate::figure::{AFFIX_MAX, DigitSystem, codes};
 use crate::raw::{CurrencyFacts, NumberStyle, RawFacts, StyleFacts};
+use crate::samples::{RELATIVE_DAYS, RELATIVE_NAMED};
 
 /// An ISO 4217 currency code (`Currency::code(*b"EUR")`).
 ///
@@ -125,7 +128,8 @@ pub struct CurrencyInfo<'a> {
     pub code: Currency,
     /// The symbol the locale writes (`€`, `CHF`, `CA$`).
     pub symbol: &'a str,
-    /// The name in the locale's language; empty when the OS has none.
+    /// The name in the locale's language; empty when the OS has none, or
+    /// past the 64 KB of text a locale keeps (the names go in last).
     pub name: &'a str,
     /// The default number of decimals.
     pub digits: u8,
@@ -142,7 +146,7 @@ pub struct CurrencyInfo<'a> {
 /// [`Locale::from_raw_with`] takes ones to force (the host's self-check,
 /// when the OS writes a form differently).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Fallbacks(u8);
+pub struct Fallbacks(u16);
 
 impl Fallbacks {
     /// None taken.
@@ -167,14 +171,28 @@ impl Fallbacks {
     pub const CURRENCY: Self = Self(1 << 4);
     /// The accounting style: the currency style.
     pub const ACCOUNTING: Self = Self(1 << 5);
+    /// A date or time form whose own pattern did not compile (missing,
+    /// past the ops a pattern holds, or naming names the locale lacks):
+    /// a date takes the medium date's pattern, then ISO 8601's, a time or
+    /// a date and time ISO 8601's.
+    pub const DATES: Self = Self(1 << 6);
+    /// A day period changed: a flexible one (`B`, `b`) became AM or PM, or
+    /// the hours became 24-hour where no AM and PM could be written.
+    pub const DAY_PERIOD: Self = Self(1 << 7);
+    /// A date field KUI does not write (a week, a quarter, a zone) was
+    /// dropped with the literal that joins it.
+    pub const FIELD: Self = Self(1 << 8);
 
-    const NAMES: [(Self, &'static str); 6] = [
+    const NAMES: [(Self, &'static str); 9] = [
         (Self::DIGITS, "digits"),
         (Self::MARKS, "marks"),
         (Self::DECIMAL, "decimal"),
         (Self::PERCENT, "percent"),
         (Self::CURRENCY, "currency"),
         (Self::ACCOUNTING, "accounting"),
+        (Self::DATES, "dates"),
+        (Self::DAY_PERIOD, "day period"),
+        (Self::FIELD, "date field"),
     ];
 
     /// The fallback of a number style.
@@ -235,12 +253,26 @@ impl fmt::Debug for Fallbacks {
     }
 }
 
-/// A run of [`Facts::text`].
+/// A run of [`Facts::text`], whose first 64 KB a span reaches (§6.1's
+/// memory row: four bytes a span).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Span {
-    start: u32,
-    len: u32,
+    pub(crate) start: u16,
+    pub(crate) len: u16,
 }
+
+impl Span {
+    /// The run of `len` bytes from `start`; both within [`TEXT_MAX`].
+    pub(crate) const fn new(start: usize, len: usize) -> Self {
+        Self {
+            start: start as u16,
+            len: len as u16,
+        }
+    }
+}
+
+/// The most text a locale holds: what a [`Span`] reaches.
+pub(crate) const TEXT_MAX: usize = u16::MAX as usize;
 
 /// One affix: its text with the `¤` taken out, and where the `¤` was.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -268,15 +300,48 @@ pub(crate) struct Style {
     pub(crate) iso: bool,
 }
 
-/// One currency of the table.
+/// One currency of the table, in 12 bytes (§6.1's memory row): the
+/// code's letters, the decimals and three flags in one byte, two spans.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Entry {
-    pub(crate) code: Currency,
-    pub(crate) digits: u8,
-    pub(crate) common: bool,
-    pub(crate) edges: [bool; 2],
+    letters: [u8; 3],
+    /// The decimals (bits 0-4), common (5), the symbol's edges (6, 7).
+    bits: u8,
     pub(crate) symbol: Span,
     name: Span,
+}
+
+impl Entry {
+    fn new(code: Currency, digits: u8, common: bool, edges: [bool; 2]) -> Self {
+        Self {
+            letters: code.letters(),
+            bits: digits.min(MAX_SCALE)
+                | u8::from(common) << 5
+                | u8::from(edges[0]) << 6
+                | u8::from(edges[1]) << 7,
+            symbol: Span::default(),
+            name: Span::default(),
+        }
+    }
+
+    pub(crate) const fn code(&self) -> Currency {
+        Currency::code(self.letters)
+    }
+
+    /// The default number of decimals.
+    pub(crate) const fn digits(&self) -> u8 {
+        self.bits & 0x1f
+    }
+
+    const fn common(&self) -> bool {
+        self.bits & 1 << 5 != 0
+    }
+
+    /// Whether the symbol's first and last characters are symbols or
+    /// separators.
+    pub(crate) const fn edges(&self) -> [bool; 2] {
+        [self.bits & 1 << 6 != 0, self.bits & 1 << 7 != 0]
+    }
 }
 
 /// Everything a [`Locale`] holds but its epoch: what [`Locale::same_facts`]
@@ -307,6 +372,7 @@ struct Facts {
     /// the table does not list it.
     own: u16,
     compact: Option<[Span; 4]>,
+    dates: Dates,
     text: String,
 }
 
@@ -441,7 +507,7 @@ impl Locale {
     #[must_use]
     pub fn currency_digits(&self, code: Currency) -> u8 {
         self.entry(code)
-            .map_or_else(|| code.default_digits(), |e| e.digits)
+            .map_or_else(|| code.default_digits(), Entry::digits)
     }
 
     /// Every currency the locale lists, by code.
@@ -457,12 +523,12 @@ impl Locale {
 
     fn info<'a>(&'a self, e: &Entry) -> CurrencyInfo<'a> {
         CurrencyInfo {
-            code: e.code,
+            code: e.code(),
             symbol: self.text(e.symbol),
             name: self.text(e.name),
-            digits: e.digits,
-            common: e.common,
-            symbol_edges: e.edges,
+            digits: e.digits(),
+            common: e.common(),
+            symbol_edges: e.edges(),
         }
     }
 
@@ -473,16 +539,26 @@ impl Locale {
             return table.get(usize::from(self.facts.own));
         }
         table
-            .binary_search_by_key(&code, |e| e.code)
+            .binary_search_by_key(&code, Entry::code)
             .ok()
             .map(|i| &table[i])
     }
 
+    /// The dates' patterns, names and words.
+    pub(crate) const fn dates(&self) -> &Dates {
+        &self.facts.dates
+    }
+
+    /// The text every span points into.
+    pub(crate) fn arena(&self) -> &str {
+        &self.facts.text
+    }
+
     pub(crate) fn text(&self, span: Span) -> &str {
-        let start = span.start as usize;
+        let start = usize::from(span.start);
         self.facts
             .text
-            .get(start..start + span.len as usize)
+            .get(start..start + usize::from(span.len))
             .unwrap_or_default()
     }
 
@@ -717,7 +793,98 @@ fn ascii_raw() -> RawFacts {
             style("¤ ", "", "-"),
         ],
         currency: "XXX".to_owned(),
+        patterns: (ASCII_PATTERNS.iter())
+            .map(|&(key, pattern)| (key.to_owned(), pattern.to_owned()))
+            .collect(),
+        months: names(&MONTHS, usize::MAX),
+        months_short: names(&MONTHS, 3),
+        months_standalone: names(&MONTHS, usize::MAX),
+        months_standalone_short: names(&MONTHS, 3),
+        months_standalone_narrow: names(&MONTHS, 1),
+        weekdays: names(&WEEKDAYS, usize::MAX),
+        weekdays_short: names(&WEEKDAYS, 3),
+        weekdays_narrow: names(&WEEKDAYS, 1),
+        weekdays_standalone: names(&WEEKDAYS, usize::MAX),
+        weekdays_standalone_short: names(&WEEKDAYS, 3),
+        weekdays_standalone_narrow: names(&WEEKDAYS, 1),
+        am: "AM".to_owned(),
+        pm: "PM".to_owned(),
+        eras: vec!["BC".to_owned(), "AD".to_owned()],
+        eras_long: vec!["Before Christ".to_owned(), "Anno Domini".to_owned()],
+        first_weekday: 2,
+        min_days_in_first_week: 4,
+        relative_named: (RELATIVE_NAMED.iter())
+            .map(|&day| (day, english_day(day, true)))
+            .collect(),
+        relative_numeric: (RELATIVE_DAYS.iter())
+            .map(|&day| (day, english_day(day, false)))
+            .collect(),
         ..RawFacts::default()
+    }
+}
+
+/// [`Locale::ascii`]'s dates: ISO 8601 for the numeric date, the 24-hour
+/// clock, and English names in day-month-year order.
+const ASCII_PATTERNS: [(&str, &str); 12] = [
+    ("date.short", "yyyy-MM-dd"),
+    ("date.medium", "d MMM y"),
+    ("date.long", "d MMMM y"),
+    ("date.full", "EEEE, d MMMM y"),
+    ("tpl.MMMd", "d MMM"),
+    ("tpl.yMMM", "MMM y"),
+    ("tpl.y", "y"),
+    ("tpl.EEE", "EEE"),
+    ("tpl.EEEE", "EEEE"),
+    ("time.short", "HH:mm"),
+    ("time.medium", "HH:mm:ss"),
+    ("datetime.medium", "d MMM y, HH:mm"),
+];
+
+/// The English months.
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// The English weekdays, Sunday first.
+const WEEKDAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
+/// Each name's first `letters` letters.
+fn names(list: &[&str], letters: usize) -> Vec<String> {
+    list.iter()
+        .map(|n| n.chars().take(letters).collect())
+        .collect()
+}
+
+/// `day` days from today in English, at the start of a sentence: by name
+/// where English has one (`named`), else in numbers.
+fn english_day(day: i8, named: bool) -> String {
+    match (day, named) {
+        (-1, true) => "Yesterday".to_owned(),
+        (0, _) => "Today".to_owned(),
+        (1, true) => "Tomorrow".to_owned(),
+        (-1, false) => "1 day ago".to_owned(),
+        (1, false) => "In 1 day".to_owned(),
+        (..0, _) => format!("{} days ago", day.unsigned_abs()),
+        _ => format!("In {day} days"),
     }
 }
 
@@ -725,11 +892,13 @@ fn ascii_raw() -> RawFacts {
 fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallbacks) {
     let mut taken = Fallbacks::NONE;
     let mut text = String::with_capacity(text_size(raw));
+    // Past 64 KB a string is left out (empty); only currency names, pushed
+    // last, can reach it.
     let mut push = |s: &str| {
-        let span = Span {
-            start: text.len() as u32,
-            len: s.len() as u32,
-        };
+        if text.len() + s.len() > TEXT_MAX {
+            return Span::default();
+        }
+        let span = Span::new(text.len(), s.len());
         text.push_str(s);
         span
     };
@@ -737,6 +906,9 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
     let language = push(&raw.language);
     let region = push(&raw.region);
     let (signs, sign_chars) = own_signs(raw, &mut push);
+    // Dates first: a pattern's literals must sit in the first 64 KB.
+    let (dates, date_fallbacks) = date::derive(raw, &mut push);
+    taken |= date_fallbacks;
 
     // Digits: ten consecutive code points from a zero KUI writes.
     let mut digits = digit_system(&raw.digits).unwrap_or_else(|| {
@@ -808,24 +980,9 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         };
     }
 
+    let compact = compact_suffixes(raw, compact, &mut push);
     let currencies = currency_table(raw, &mut push);
     let currency = Currency::parse(&raw.currency).unwrap_or(Currency::NONE);
-
-    let compact = match compact {
-        // A suffix past the room beside the style's text: none.
-        Compact::Set(Some(suffixes))
-            if suffixes
-                .iter()
-                .any(|s| s.len() > AFFIX_MAX - AFFIX_TEXT_MAX) =>
-        {
-            None
-        }
-        Compact::Set(Some(suffixes)) => Some(suffixes.each_ref().map(|s| push(s))),
-        Compact::Set(None) => None,
-        Compact::ByRegion => (raw.language == "en"
-            && COMPACT_REGIONS.contains(&raw.region.as_str()))
-        .then(|| ["K", "M", "B", "T"].map(&mut push)),
-    };
 
     // The numbers' marks as written, after every fallback.
     let [decimal, grouping] = marks[0];
@@ -849,6 +1006,7 @@ fn derive(raw: &RawFacts, force: Fallbacks, compact: &Compact) -> (Locale, Fallb
         own: own_index(&currencies, currency),
         currencies,
         compact,
+        dates,
         text: {
             text.shrink_to_fit();
             text
@@ -875,6 +1033,58 @@ fn text_size(raw: &RawFacts) -> usize {
             .map(|c| c.symbol.len() + c.name.len())
             .sum::<usize>()
         + 6 * 4 * AFFIX_TEXT_MAX
+        + date_text_size(raw)
+}
+
+/// The compact suffixes (`K`, `M`, `B`, `T`) as `compact` sets them, placed
+/// with `push`; none where a suffix is past the room beside the style's
+/// text.
+fn compact_suffixes(
+    raw: &RawFacts,
+    compact: &Compact,
+    push: &mut impl FnMut(&str) -> Span,
+) -> Option<[Span; 4]> {
+    match compact {
+        Compact::Set(Some(suffixes))
+            if suffixes
+                .iter()
+                .any(|s| s.len() > AFFIX_MAX - AFFIX_TEXT_MAX) =>
+        {
+            None
+        }
+        Compact::Set(Some(suffixes)) => Some(suffixes.each_ref().map(|s| push(s))),
+        Compact::Set(None) => None,
+        Compact::ByRegion => (raw.language == "en"
+            && COMPACT_REGIONS.contains(&raw.region.as_str()))
+        .then(|| ["K", "M", "B", "T"].map(push)),
+    }
+}
+
+/// The dates' text, about: names, relative words and each pattern's
+/// literals at most twice (a form's own and its fallback's).
+fn date_text_size(raw: &RawFacts) -> usize {
+    let lists = [
+        &raw.months,
+        &raw.months_short,
+        &raw.months_standalone,
+        &raw.months_standalone_short,
+        &raw.months_standalone_narrow,
+        &raw.weekdays,
+        &raw.weekdays_short,
+        &raw.weekdays_narrow,
+        &raw.weekdays_standalone,
+        &raw.weekdays_standalone_short,
+        &raw.weekdays_standalone_narrow,
+        &raw.eras,
+        &raw.eras_long,
+    ];
+    let names: usize = lists.iter().flat_map(|l| l.iter()).map(String::len).sum();
+    let relative: usize = (raw.relative_named.iter())
+        .chain(&raw.relative_numeric)
+        .map(|(_, t)| t.len())
+        .sum();
+    let patterns: usize = raw.patterns.iter().map(|(_, p)| p.len()).sum();
+    names + raw.am.len() + raw.pm.len() + relative + 2 * patterns
 }
 
 /// The minus, plus and percent signs as the locale writes them on their
@@ -899,28 +1109,31 @@ fn own_signs(raw: &RawFacts, push: &mut impl FnMut(&str) -> Span) -> ([Span; 3],
 /// the table does not list it.
 fn own_index(currencies: &[Entry], currency: Currency) -> u16 {
     currencies
-        .binary_search_by_key(&currency, |e| e.code)
+        .binary_search_by_key(&currency, Entry::code)
         .ok()
         .and_then(|i| u16::try_from(i).ok())
         .unwrap_or(u16::MAX)
 }
 
 /// The currency table: each code KUI reads, sorted, once, at its size.
+/// The symbols are placed first, then the names: the last text a locale
+/// places, so the names alone can pass the 64 KB a span reaches.
 fn currency_table(raw: &RawFacts, push: &mut impl FnMut(&str) -> Span) -> Vec<Entry> {
-    let mut currencies: Vec<Entry> = Vec::with_capacity(raw.currencies.len());
-    currencies.extend(raw.currencies.iter().filter_map(|c| {
-        Some(Entry {
-            code: Currency::parse(&c.code)?,
-            digits: c.digits.min(MAX_SCALE),
-            common: c.common,
-            edges: c.symbol_edges,
-            symbol: push(&c.symbol),
-            name: push(&c.name),
+    let mut listed: Vec<(Currency, &CurrencyFacts)> = (raw.currencies.iter())
+        .filter_map(|c| Some((Currency::parse(&c.code)?, c)))
+        .collect();
+    listed.sort_by_key(|&(code, _)| code);
+    listed.dedup_by_key(|&mut (code, _)| code);
+    let mut currencies: Vec<Entry> = (listed.iter())
+        .map(|&(code, c)| {
+            let mut entry = Entry::new(code, c.digits, c.common, c.symbol_edges);
+            entry.symbol = push(&c.symbol);
+            entry
         })
-    }));
-    currencies.sort_by_key(|e| e.code);
-    currencies.dedup_by_key(|e| e.code);
-    currencies.shrink_to_fit();
+        .collect();
+    for (entry, (_, c)) in currencies.iter_mut().zip(&listed) {
+        entry.name = push(&c.name);
+    }
     currencies
 }
 
@@ -1115,5 +1328,50 @@ fn fallback_style(
         primary,
         secondary,
         iso: money,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// §6.1's memory row: four bytes a span, twelve a currency.
+    #[test]
+    fn a_span_is_4_bytes_and_an_entry_12() {
+        assert_eq!((size_of::<Span>(), size_of::<Entry>()), (4, 12));
+        let entry = Entry::new(Currency::code(*b"KWD"), 3, true, [false, true]);
+        let read = (entry.code(), entry.digits(), entry.common(), entry.edges());
+        assert_eq!(read, (Currency::code(*b"KWD"), 3, true, [false, true]));
+        let entry = Entry::new(Currency::code(*b"ZZZ"), 99, false, [true, false]);
+        let read = (entry.code(), entry.digits(), entry.common(), entry.edges());
+        assert_eq!(
+            read,
+            (Currency::code(*b"ZZZ"), MAX_SCALE, false, [true, false])
+        );
+    }
+
+    /// The 64 KB of text a locale keeps: every shipped fixture is within
+    /// it, so nothing is left out (past it, the currency names would be).
+    #[cfg(feature = "testing")]
+    #[test]
+    fn every_fixture_keeps_its_text_whole() {
+        for id in crate::testing::FIXTURE_IDS {
+            let raw = crate::testing::fixture(id).raw;
+            let locale = Locale::from_raw(&raw).0;
+            println!("{id}: {} bytes of text", locale.facts.text.len());
+            let mut seen = Vec::new();
+            for c in &raw.currencies {
+                let Some(code) = Currency::parse(&c.code) else {
+                    continue;
+                };
+                if seen.contains(&code) {
+                    continue;
+                }
+                seen.push(code);
+                let info = locale.currency_info(code);
+                assert_eq!(info.map(|i| i.name), Some(c.name.as_str()), "{id} {code}");
+            }
+            assert!(!seen.is_empty(), "{id}: no currencies");
+        }
     }
 }

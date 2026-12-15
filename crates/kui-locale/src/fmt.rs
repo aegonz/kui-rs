@@ -244,7 +244,7 @@ impl Fmt {
                 (_, Some((code, entry))) => {
                     // The table clamps its decimals to MAX_SCALE; KUI's own
                     // defaults are at most 3.
-                    let digits = entry.map_or_else(|| code.default_digits(), |e| e.digits);
+                    let digits = entry.map_or_else(|| code.default_digits(), Entry::digits);
                     (digits, digits)
                 }
                 (Kind::Percent, _) => (0, 2),
@@ -470,7 +470,9 @@ fn put_affixes(
         (None, _) => None,
         (Some(_), CurrencyDisplay::Hidden) => Some(("", [true, true])),
         (Some((_, entry)), CurrencyDisplay::Symbol) if !style.iso => {
-            Some(entry.map_or((code, [false, false]), |e| (locale.text(e.symbol), e.edges)))
+            Some(entry.map_or((code, [false, false]), |e| {
+                (locale.text(e.symbol), e.edges())
+            }))
         }
         (Some(_), _) => Some((code, [false, false])),
     };

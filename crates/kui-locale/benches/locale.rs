@@ -32,12 +32,23 @@
 //! - `locale/fold_cmp`: two 16-character Latin texts that fold alike but
 //!   for their last character, compared folded.
 //!
+//! - `locale/format_date_numeric`: en_US's numeric date as a figure
+//!   (`1/15/26`), the day changing each call.
+//! - `locale/format_date_long`: de_DE's long date in words (`15. Januar
+//!   2026`), the day changing each call.
+//! - `locale/format_time`: en_US's time to the second as a figure
+//!   (`9:05:07` + NNBSP + `AM`), the second changing each call.
+//! - `locale/relative_day`: en_US's words for a day from today, the
+//!   offset going round −35 to +35 (named days, numbers, and none).
+//!
 //! Each format row is one `Fmt::figure` from a locale derived from its
 //! fixture, the value changing each call. Each prints one `[alloc-totals]` record over a
 //! fixed sample after a warm-up, so its counts are exact; the gate holds
 //! them at none. Wall time is advisory (ADR-001), reviewed against the
 //! note's bars (40 ns and 60 ns; 150 ns for a parse, 1 µs for the twelve
-//! prefixes; 80 ns and 200 ns for a search, 100 ns for a comparison).
+//! prefixes; 80 ns and 200 ns for a search, 100 ns for a comparison; 60
+//! ns and 120 ns for the dates, 50 ns for the time, 30 ns for relative
+//! days).
 
 use std::hint::black_box;
 use std::time::Duration;
@@ -47,7 +58,8 @@ use kui_counters::alloc::{Counting, Snapshot};
 use kui_locale::fold::{self, Needle};
 use kui_locale::testing::fixture;
 use kui_locale::{
-    Currency, Figure, Fixed, Fmt, Locale, NumberParse, Partial, check_partial, parse_number,
+    CivilDate, CivilDateTime, Currency, DateForm, Figure, Fixed, Fmt, Locale, NumberParse, Partial,
+    check_partial, date, date_figure, parse_number, relative_day,
 };
 use kui_perf_schema::AllocTotals;
 
@@ -286,12 +298,82 @@ fn folding(c: &mut Criterion) {
     group.finish();
 }
 
+/// 2026-01-15 09:05:07 local, as nanoseconds from 1970.
+const MORNING_NS: i64 = 1_768_467_907_000_000_000;
+const NS_PER_DAY: i64 = 86_400_000_000_000;
+
+fn dates(c: &mut Criterion) {
+    let mut group = c.benchmark_group("locale");
+    let en = Locale::from_raw(&fixture("en_US").raw).0;
+    let de = Locale::from_raw(&fixture("de_DE").raw).0;
+    let at = |ns: i64| CivilDateTime::from_local_ns(MORNING_NS + ns);
+    assert_eq!(
+        date_figure(at(0), DateForm::Numeric, &en).map(|f| f.to_string()),
+        Some("1/15/26".to_owned())
+    );
+    assert_eq!(date(at(0), DateForm::Long, &de).as_str(), "15. Januar 2026");
+    let numeric = |i: usize| {
+        black_box(date_figure(
+            black_box(at(i as i64 % 400 * NS_PER_DAY)),
+            DateForm::Numeric,
+            &en,
+        ))
+    };
+    let long = |i: usize| {
+        black_box(date(
+            black_box(at(i as i64 % 400 * NS_PER_DAY)),
+            DateForm::Long,
+            &de,
+        ))
+    };
+    let time = |i: usize| {
+        black_box(date_figure(
+            black_box(at(i as i64 % 86_400 * 1_000_000_000)),
+            DateForm::TimeSeconds,
+            &en,
+        ))
+    };
+    let today = at(0).date();
+    let relative = |i: usize| {
+        let day = CivilDate::from_days(today.days() + i as i64 % 71 - 35).unwrap_or(today);
+        black_box(relative_day(black_box(day), today, &en))
+    };
+    let rows: [(&str, &dyn Fn(usize)); 4] = [
+        ("format_date_numeric", &|i| {
+            numeric(i);
+        }),
+        ("format_date_long", &|i| {
+            long(i);
+        }),
+        ("format_time", &|i| {
+            time(i);
+        }),
+        ("relative_day", &|i| {
+            relative(i);
+        }),
+    ];
+    for (name, row) in rows {
+        let mut warm = false;
+        group.bench_function(name, |b| {
+            if !std::mem::replace(&mut warm, true) {
+                sample(name, row);
+            }
+            let mut i = 0;
+            b.iter(|| {
+                i += 1;
+                row(i);
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(3))
         .sample_size(20);
-    targets = locale, parsing, folding
+    targets = locale, parsing, folding, dates
 );
 criterion_main!(benches);
