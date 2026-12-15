@@ -169,8 +169,9 @@ pub struct PrewarmCounts {
     pub unread: u64,
     /// Planned frames that went without a pre-warm, by cause.
     pub unwarmed: UnwarmedCounts,
-    /// Frames whose first submit waited for a pre-warm's commit to end
-    /// (F-841 D8).
+    /// Frames that started while their pre-warm was being committed, and
+    /// so waited for it to end: before their first submit (F-841 D8), or
+    /// at their end when they built nothing to present (F-914).
     pub start_waits: u64,
     /// Planned frames not warmed because the window's previous frame was
     /// predicted still on the GPU at their decide, or to have left it less
@@ -896,9 +897,10 @@ mod metal {
     impl PrewarmFeed for PrewarmFeeder {
         /// A held cell is a commit under way, for a frame that gave up its
         /// wait ([`super::COMMIT_WAIT_MAX`]; one that built nothing to
-        /// present waits at its end first, F-914): a blocking lock would hold the frame thread for as long as that
-        /// commit, so it is no buffer, and the next frame is armed at its
-        /// start if at all (F-883). In every other call the hook is done
+        /// present waits at its end first, F-914): a blocking lock would
+        /// hold the frame thread for as long as that commit, so it is no
+        /// buffer, and the next frame is armed at its start if at all
+        /// (F-883). In every other call the hook is done
         /// with the cell: a frame planned again, or parked, is armed again
         /// only once its commit was released, after the lock.
         fn fill(&mut self) -> bool {
