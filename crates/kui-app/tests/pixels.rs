@@ -157,48 +157,86 @@ fn root_row(scale: f32) -> RowLocal {
     RowLocal::new(None, RowKind::Affine).with_affine([[scale, 0.0], [0.0, scale], [0.0, 0.0]])
 }
 
+/// A line [`Strokes`] draws: its ends, its stroke and colour, and the
+/// record bits the stroke stands for, written out here (not read from the
+/// stroke) for the oracle's line.
+struct Line {
+    a: [f32; 2],
+    b: [f32; 2],
+    stroke: Stroke,
+    color: Color,
+    cap: LineCap,
+    dash: u8,
+    snap: bool,
+}
+
 /// The lines [`Strokes`] draws (1.13 D-line): each cap, each built-in
-/// dash, snapped and not, a diagonal, off-grid ends, and a lone point.
-const STROKES: [([f32; 2], [f32; 2], Stroke, Color); 6] = [
-    (
-        [20.0, 30.0],
-        [220.0, 30.0],
-        Stroke::new(3.0).cap(LineCap::Round).dash(Dash::DASHED),
-        Color::rgb(220, 40, 40),
-    ),
-    (
-        [20.0, 50.0],
-        [200.0, 110.0],
-        Stroke::new(2.0).cap(LineCap::Square).unsnapped(),
-        Color::rgb(40, 200, 80),
-    ),
-    (
-        [240.3, 40.0],
-        [240.3, 140.0],
-        Stroke::new(1.5).dash(Dash::DOTTED).unsnapped(),
-        Color::rgb(40, 90, 230),
-    ),
-    (
-        [20.0, 130.25],
-        [220.0, 130.25],
-        Stroke::new(2.0)
+/// dash, snapped and not, a diagonal and a lone point. At 2x each
+/// axis-aligned line but the diagonal is a whole number of pixels wide on
+/// a centre half a pixel off where snapping puts it, and each but the last
+/// starts 0.3 px off a pixel edge: snapping one that should not, or not
+/// snapping one that should, moves it half a pixel across and its first
+/// end by 0.3 px.
+const STROKES: [Line; 6] = [
+    Line {
+        a: [20.15, 30.25],
+        b: [220.0, 30.25],
+        stroke: Stroke::new(3.0).cap(LineCap::Round).dash(Dash::DASHED),
+        color: Color::rgb(220, 40, 40),
+        cap: LineCap::Round,
+        dash: 1,
+        snap: true,
+    },
+    Line {
+        a: [20.0, 50.0],
+        b: [200.0, 110.0],
+        stroke: Stroke::new(2.0).cap(LineCap::Square).unsnapped(),
+        color: Color::rgb(40, 200, 80),
+        cap: LineCap::Square,
+        dash: 0,
+        snap: false,
+    },
+    Line {
+        a: [240.25, 40.15],
+        b: [240.25, 140.0],
+        stroke: Stroke::new(1.0).dash(Dash::DOTTED).unsnapped(),
+        color: Color::rgb(40, 90, 230),
+        cap: LineCap::Butt,
+        dash: 2,
+        snap: false,
+    },
+    Line {
+        a: [20.15, 130.25],
+        b: [220.0, 130.25],
+        stroke: Stroke::new(2.0)
             .cap(LineCap::Round)
             .dash(Dash::DASH_DOT)
             .unsnapped(),
-        Color::rgba(240, 200, 20, 200),
-    ),
-    (
-        [20.0, 150.6],
-        [220.0, 150.6],
-        Stroke::new(2.5).cap(LineCap::Square).dash(Dash::DOTTED),
-        Color::rgb(200, 60, 200),
-    ),
-    (
-        [270.0, 30.0],
-        [270.0, 30.0],
-        Stroke::new(6.0).cap(LineCap::Round),
-        Color::rgb(250, 250, 250),
-    ),
+        color: Color::rgba(240, 200, 20, 200),
+        cap: LineCap::Round,
+        dash: 3,
+        snap: false,
+    },
+    // Square caps on dashes four widths long and two apart: each dash
+    // grows by a width, and the gaps stay a width wide.
+    Line {
+        a: [20.15, 150.25],
+        b: [220.0, 150.25],
+        stroke: Stroke::new(2.0).cap(LineCap::Square).dash(Dash::DASHED),
+        color: Color::rgb(200, 60, 200),
+        cap: LineCap::Square,
+        dash: 1,
+        snap: true,
+    },
+    Line {
+        a: [270.0, 30.0],
+        b: [270.0, 30.0],
+        stroke: Stroke::new(6.0).cap(LineCap::Round),
+        color: Color::rgb(250, 250, 250),
+        cap: LineCap::Round,
+        dash: 0,
+        snap: true,
+    },
 ];
 
 /// The window's root: one child with a segment of its own that strokes
@@ -212,8 +250,8 @@ struct Stroker;
 
 impl Body for Stroker {
     fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
-        for (a, b, stroke, color) in STROKES {
-            cx.stroke_line(a, b, stroke, Paint::Literal(color));
+        for line in &STROKES {
+            cx.stroke_line(line.a, line.b, line.stroke, Paint::Literal(line.color));
         }
     }
 }
@@ -251,11 +289,12 @@ fn stroke_line_draws_its_caps_dashes_and_unsnapped_lines() {
     )];
     let items: Vec<Item> = STROKES
         .iter()
-        .map(|&(a, b, stroke, color)| {
-            let snap = if stroke.snap { flags::SNAP } else { 0 };
-            LineRec::new(a, b, stroke.width, Paint::Literal(color), RowIndex::ZERO)
-                .with_cap(stroke.cap)
-                .with_dash(stroke.dash.id())
+        .map(|line| {
+            let snap = if line.snap { flags::SNAP } else { 0 };
+            let color = Paint::Literal(line.color);
+            LineRec::new(line.a, line.b, line.stroke.width, color, RowIndex::ZERO)
+                .with_cap(line.cap)
+                .with_dash(line.dash)
                 .with_common_flags(snap)
                 .into()
         })

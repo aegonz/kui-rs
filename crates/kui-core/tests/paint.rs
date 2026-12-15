@@ -2356,7 +2356,7 @@ fn each_shaped_verb_alone_pads_its_run_as_it_snaps() {
     let snapped = AA_PAD_PX + SNAP_PAD_PX;
     // A square cap reaches the half width's diagonal past each end.
     let corner = std::f32::consts::SQRT_2;
-    let cases: [Case; 9] = [
+    let cases: [Case; 10] = [
         (
             |cx| cx.outer_shadow(FACE, CORNERS, DROP),
             KindId::Quad,
@@ -2416,6 +2416,16 @@ fn each_shaped_verb_alone_pads_its_run_as_it_snaps() {
             KindId::Line,
             [-corner, -corner, 30.0 + corner, 10.0 + corner],
             AA_PAD_PX,
+        ),
+        // Snapped and square-capped: the caps' reach and the snap's pad.
+        (
+            |cx| {
+                let stroke = Stroke::new(2.0).cap(LineCap::Square);
+                cx.stroke_line([0.0, 21.5], [40.0, 21.5], stroke, Paint::slot(6));
+            },
+            KindId::Line,
+            [-corner, 21.5 - corner, 40.0 + corner, 21.5 + corner],
+            snapped,
         ),
     ];
     let mut w = Window::new();

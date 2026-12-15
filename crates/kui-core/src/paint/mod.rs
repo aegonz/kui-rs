@@ -58,7 +58,7 @@ use kui_records::{
 
 use crate::node::{LabelChange, NodeFlags, NodeId, NodeTable, RecordReserve, Unmounted};
 use crate::time::{NO_WAKE, PaintTime};
-pub use kui_records::{GradientAngle, LineCap, QuadRadii, ShadowShape};
+pub use kui_records::{DashEntry, GradientAngle, LineCap, QuadRadii, ShadowShape};
 pub use kui_types::CornerRadii;
 use slots::LocalSlots;
 pub use slots::SlotStats;
