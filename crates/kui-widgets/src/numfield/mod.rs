@@ -27,6 +27,15 @@
 //!   on Escape or uncommitted `FocusLost`: a value nobody confirmed is never
 //!   committed. Outside entry mode a step commits at once, and only when it
 //!   moves the value or commits a draft (F-645).
+//! - **Enter and a default button:** a field keeps Enter, so a number's Enter
+//!   never presses a confirm. In an open sheet or alert (the field's own) a
+//!   valid commit passes the press on, so the same Enter presses the default
+//!   button with the new number in, as does an Enter with nothing typed; an
+//!   invalid draft keeps it and shows its error. There an Escape with
+//!   nothing to put back asks the sheet. A sheet with no default button
+//!   lets the press go on past it, as from a plain text field. "Open" means
+//!   the field's own root is a modal pop-up that is not closing: on the page
+//!   while a closed sheet fades out, the field keeps Enter.
 //! - **Zero literal colours:** every quad and glyph resolves through
 //!   [`crate::Look`] palette [`Token`]s, `Part::SUNKEN`, `Part::FIELD_RING`
 //!   (`Finish::Neutral` for focus, `Finish::Negative` for error), and
@@ -1876,8 +1885,11 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
             return Handled::Yes;
         }
 
-        // 2. Bare Enter commits if valid (and clears focus in entry mode);
-        //    never bubbles to a ticket confirm, and held repeats fire nothing.
+        // 2. Bare Enter commits if valid (and clears focus in entry mode).
+        //    Outside a sheet or alert it never reaches a default button;
+        //    inside one a clean commit passes it on, so the same press
+        //    presses the default with the new number in. Held repeats fire
+        //    nothing.
         if key == Key::Named(NamedKey::Enter) && modifiers.is_empty() {
             if !repeat {
                 let (steps, draft) = {
@@ -1903,6 +1915,9 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
                             if leave_on_commit {
                                 cx.lease().focus(None);
                             }
+                            if crate::popup::in_open_modal(cx) {
+                                return Handled::No;
+                            }
                         }
                         Err(err) => {
                             let _ = source.update(cx.lease(), |field, marks| {
@@ -1920,8 +1935,17 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
         }
 
         // 3. Bare Escape reverts dirty edits and clears focus in entry mode.
+        //    In a sheet or alert, one with nothing to put back is the modal's:
+        //    it asks it.
         if key == Key::Named(NamedKey::Escape) && modifiers.is_empty() {
-            if leave_on_commit {
+            let dirty_or_err = {
+                let lease = cx.lease();
+                source.get(lease).is_some_and(|state| {
+                    let v = state.get(lease);
+                    v.dirty || v.error.is_some()
+                })
+            };
+            if leave_on_commit && (dirty_or_err || !crate::popup::in_open_modal(cx)) {
                 if !repeat {
                     self.entry_committed = false;
                     let _ = source.update(cx.lease(), |field, marks| {
@@ -1932,13 +1956,6 @@ impl<Src, Stp, OnCom, Blk, Stl> NumFieldBody<Src, Stp, OnCom, Blk, Stl> {
                 }
                 return Handled::Yes;
             }
-            let dirty_or_err = {
-                let lease = cx.lease();
-                source.get(lease).is_some_and(|state| {
-                    let v = state.get(lease);
-                    v.dirty || v.error.is_some()
-                })
-            };
             if dirty_or_err {
                 if !repeat {
                     let _ = source.update(cx.lease(), |field, marks| {

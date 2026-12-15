@@ -16,11 +16,11 @@ mod tests;
 
 use std::time::Instant;
 
-use kui_core::node::NodeId;
+use kui_core::node::{NodeFlags, NodeId};
 pub use kui_core::overlay::{
     Anchor, Dismiss, Edge, Focus, Hits, Motion, Place, PopupSpec, Reason, Side, Tier,
 };
-use kui_core::phase::{Action, Lease};
+use kui_core::phase::{Action, EventCx, Lease};
 use kui_types::Align;
 
 pub(crate) use host::{HostBody, HostProps, PanelBody};
@@ -31,6 +31,25 @@ pub(crate) use surface::PopoverBody;
 use crate::button::Click;
 use crate::feel::PopupMetrics;
 use crate::segmented::BoolSource;
+
+/// Whether `cx`'s node is in an open sheet or alert: its root is a
+/// [`NodeFlags::MODAL`] pop-up root that is not closing
+/// ([`NodeFlags::INERT`]). False on the page while a closed one fades out,
+/// and in a popover opened from one, whose keys end at its own root. A
+/// field asks it on Enter and Escape only.
+pub(crate) fn in_open_modal(cx: &mut EventCx<'_>) -> bool {
+    if !cx.modal() {
+        return false;
+    }
+    let node = cx.node();
+    let nodes = cx.lease().nodes();
+    (nodes.ancestors(node).last())
+        .and_then(|root| nodes.node(root))
+        .is_some_and(|root| {
+            let flags = root.flags();
+            flags.contains(NodeFlags::MODAL) && !flags.contains(NodeFlags::INERT)
+        })
+}
 
 /// A pop-up's kind and rules: its [`PopupSpec`] and the action its
 /// dismissal fires.
@@ -144,7 +163,12 @@ impl<S, M> Popup<S, M> {
         Self::modal(Edge::Center, on_dismiss)
     }
 
-    /// An alert at the window's centre: a sheet's rules ([`Self::sheet`]).
+    /// An alert at the window's centre, laid out and blocking as a sheet
+    /// ([`Self::sheet`]), but a cancel does not only ask: Escape answers
+    /// it through the core
+    /// ([`kui_core::phase::Lease::answer_modal`]), so it is inert at once
+    /// and closes, its `on_dismiss` hearing [`Reason::Cancel`], and nothing
+    /// after the Escape in that dispatch reaches its buttons.
     /// [`crate::Alert`] is one with a message and buttons.
     #[must_use]
     pub const fn alert(on_dismiss: Action<S, M, Dismissed>) -> Self {
