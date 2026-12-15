@@ -1897,7 +1897,7 @@ impl App {
         open.follow_system_preferences();
         // The input settings as the window opens: sent before any input,
         // and only when the OS's differ from the core's own.
-        open.follow_input_preferences();
+        open.follow_input_preferences(InputPreferences::read());
         Ok(open)
     }
 
@@ -2191,18 +2191,16 @@ impl Open {
         }
     }
 
-    /// Read the OS input settings and give the loop
-    /// `InputPreferencesChanged` when they differ from the last it took
-    /// (F-928): as the window opens, and after the first press each time
-    /// it becomes key ([`input_read`]), on the main thread, never on a
-    /// frame.
-    /// Only a closed channel (the window ending) refuses the event; a full
-    /// one keeps it in order.
-    fn follow_input_preferences(&mut self) {
+    /// Give the loop `InputPreferencesChanged` when `now`, the OS input
+    /// settings just read, differ from the last it took (F-928): all of
+    /// them as the window opens and after the first press each time it
+    /// becomes key, Full Keyboard Access alone after a Tab's first key-down
+    /// ([`input_read`]); on the main thread, never on a frame or ahead of a
+    /// press. Only a closed channel (the window ending) refuses the event; a
+    /// full one keeps it in order.
+    fn follow_input_preferences(&mut self, now: InputPreferences) {
         let mut last = self.input_preferences;
-        if sync_input_preferences(&mut last, InputPreferences::read(), |event| {
-            self.send(event)
-        }) {
+        if sync_input_preferences(&mut last, now, |event| self.send(event)) {
             self.input_preferences = last;
         }
     }
@@ -2246,24 +2244,61 @@ fn sync_system_preferences(
     taken
 }
 
+/// What of the OS input settings the window reads once a window event is
+/// sent ([`input_read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reread {
+    /// Nothing.
+    Nothing,
+    /// All of them: the first press since the window became key.
+    All,
+    /// Full Keyboard Access alone, one property read: a Tab's first
+    /// key-down, as Control-F7 turns it on or off with the window key.
+    KeyboardAccess,
+}
+
 /// What the window does about the OS input settings at `event`, given
-/// whether a read is `due`: whether it reads them once `event` is sent, and
-/// whether one is due after it. Becoming key makes one due (System
-/// Settings held the key window while they changed); the next press, a
-/// pointer button's or a key's, reads them after it is sent; losing key
-/// first drops it, as the next key gain makes it due again. A read just
-/// after a setting changed asks the preferences daemon (about half a
-/// millisecond on an M-series Mac, against a third of a microsecond for an
-/// unchanged one), so it never runs ahead of the press that made the window
-/// key: that press reads the settings the core already had.
-fn input_read(due: bool, event: &WindowEvent) -> (bool, bool) {
-    let pressed = match event {
-        WindowEvent::Focused(focused) => return (false, *focused),
-        WindowEvent::MouseInput { state, .. } => state.is_pressed(),
-        WindowEvent::KeyboardInput { event, .. } => event.state.is_pressed(),
-        _ => false,
+/// whether a full read is `due`: what it reads once `event` is sent
+/// ([`reread`]), and whether a full read is due after it. Becoming key
+/// makes one due (System Settings held the key window while they changed);
+/// the next press, a pointer button's or a key's, reads them after it is
+/// sent; losing key first drops it, as the next key gain makes it due
+/// again. A read just after a setting changed asks the preferences daemon
+/// (about half a millisecond on an M-series Mac, against a third of a
+/// microsecond for an unchanged one), so it never runs ahead of a press:
+/// the press that made the window key, and the first Tab after Control-F7,
+/// read the settings the core already had.
+fn input_read(due: bool, event: &WindowEvent) -> (Reread, bool) {
+    let (pressed, tab) = match event {
+        WindowEvent::Focused(focused) => return (Reread::Nothing, *focused),
+        WindowEvent::MouseInput { state, .. } => (state.is_pressed(), false),
+        WindowEvent::KeyboardInput { event, .. } => (
+            event.state.is_pressed(),
+            tab_down(event.state, event.repeat, &event.logical_key),
+        ),
+        _ => (false, false),
     };
-    (due && pressed, due && !pressed)
+    (reread(due, pressed, tab), due && !pressed)
+}
+
+/// What a window event reads once sent: all the settings at a press when a
+/// full read is `due`; otherwise Full Keyboard Access alone at a Tab's
+/// first key-down (`tab`); otherwise nothing.
+fn reread(due: bool, pressed: bool, tab: bool) -> Reread {
+    if due && pressed {
+        Reread::All
+    } else if tab {
+        Reread::KeyboardAccess
+    } else {
+        Reread::Nothing
+    }
+}
+
+/// Whether a key event is a Tab's first key-down: pressed, not a
+/// `repeat`, of `key`.
+fn tab_down(state: winit::event::ElementState, repeat: bool, key: &winit::keyboard::Key) -> bool {
+    use winit::keyboard::{Key, NamedKey};
+    state.is_pressed() && !repeat && *key == Key::Named(NamedKey::Tab)
 }
 
 /// Send `InputPreferencesChanged` through `send` when `now` differs from
@@ -2351,7 +2386,8 @@ impl ApplicationHandler<Notice> for App {
             ));
         }
         // A window that became key reads the OS input settings again after
-        // its first press is sent ([`input_read`]; F-928).
+        // its first press is sent, and a Tab reads Full Keyboard Access
+        // after it is sent ([`input_read`]; F-928, B-pop2).
         let (read, due) = input_read(open.input_preferences_due, &event);
         open.input_preferences_due = due;
         // The translator first, while the OS event is current: it stamps
@@ -2363,8 +2399,13 @@ impl ApplicationHandler<Notice> for App {
             host.tag_focus_loss(open.calls.host_id(), &mut input);
             open.send(input);
         }
-        if read {
-            open.follow_input_preferences();
+        match read {
+            Reread::All => open.follow_input_preferences(InputPreferences::read()),
+            Reread::KeyboardAccess => {
+                let now = open.input_preferences.reread_full_keyboard_access();
+                open.follow_input_preferences(now);
+            }
+            Reread::Nothing => {}
         }
         if let (WindowEvent::Focused(focused), Some(text)) = (&event, &open.text) {
             text.focus_changed(*focused);
@@ -3730,6 +3771,7 @@ mod tests {
             InputPreferences::default(),
             InputPreferences {
                 scroll_track_jumps: true,
+                ..InputPreferences::default()
             },
         );
         let mut last = off;
@@ -3784,17 +3826,17 @@ mod tests {
         let press = mouse(ElementState::Pressed);
         assert_eq!(
             input_read(false, &WindowEvent::Focused(true)),
-            (false, true),
+            (Reread::Nothing, true),
             "the key gain makes a read due and reads nothing yet"
         );
         assert_eq!(
             input_read(true, &press),
-            (true, false),
+            (Reread::All, false),
             "the press reads, once"
         );
         assert_eq!(
             input_read(false, &press),
-            (false, false),
+            (Reread::Nothing, false),
             "no read due, none made"
         );
         for other in [
@@ -3807,13 +3849,45 @@ mod tests {
             WindowEvent::CloseRequested,
             WindowEvent::Focused(true),
         ] {
-            assert_eq!(input_read(true, &other), (false, true), "{other:?}");
+            assert_eq!(
+                input_read(true, &other),
+                (Reread::Nothing, true),
+                "{other:?}"
+            );
         }
         assert_eq!(
             input_read(true, &WindowEvent::Focused(false)),
-            (false, false),
+            (Reread::Nothing, false),
             "a loss of key drops the read"
         );
+    }
+
+    /// A Tab's first key-down counts as a Tab (Control-F7 changes Full
+    /// Keyboard Access with the window key); its repeat, its key-up and
+    /// another key do not.
+    #[test]
+    fn a_tab_key_down_reads_the_settings() {
+        use winit::event::ElementState::{Pressed, Released};
+        use winit::keyboard::{Key, NamedKey};
+        let tab = Key::Named(NamedKey::Tab);
+        assert!(tab_down(Pressed, false, &tab));
+        assert!(!tab_down(Pressed, true, &tab), "a repeat");
+        assert!(!tab_down(Released, false, &tab), "the key-up");
+        assert!(!tab_down(Pressed, false, &Key::Named(NamedKey::Enter)));
+        assert!(!tab_down(Pressed, false, &Key::Character("\t".into())));
+    }
+
+    /// A press reads all the settings when a full read is due (the first
+    /// press since the key gain, a Tab included); otherwise a Tab's first
+    /// key-down reads Full Keyboard Access alone, and any other event
+    /// nothing.
+    #[test]
+    fn a_tab_reads_keyboard_access_and_a_due_press_reads_all() {
+        assert_eq!(reread(true, true, false), Reread::All);
+        assert_eq!(reread(true, true, true), Reread::All, "a due Tab reads all");
+        assert_eq!(reread(false, true, true), Reread::KeyboardAccess);
+        assert_eq!(reread(false, true, false), Reread::Nothing, "another press");
+        assert_eq!(reread(true, false, false), Reread::Nothing, "no press");
     }
 
     /// The renderer clears to the background as the palette holds it:
