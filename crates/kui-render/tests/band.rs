@@ -1907,7 +1907,8 @@ impl DimScene {
 
     /// Under the modal (outside its quad and the tooltip) every pixel is
     /// the plain one dimmed; the modal's quad, and the tooltip over it, are
-    /// the plain ones.
+    /// the plain ones; the tooltip past the modal's edge is undimmed over
+    /// the dimmed base, so far from both the plain and the dimmed picture.
     fn expect_split(&self, got: &[u8], what: &str) {
         let lit = |x, y| within(DIM_MODAL, x, y) || within(DIM_ABOVE, x, y);
         let (under, at) = common::worst_over(
@@ -1927,9 +1928,19 @@ impl DimScene {
             DIM_W,
             |x, y| within(DIM_MODAL, x, y),
         );
+        assert_eq!(
+            over, 0,
+            "{what}: the modal and the tooltip over it, off at {at:?}"
+        );
+        let (x, y) = (112, 112);
+        assert!(within(DIM_ABOVE, x, y) && !within(DIM_MODAL, x, y));
+        let tip = pixel_at(got, DIM_W, x, y);
+        let plain = self.plain_at(x, y);
+        let dimmed = common::dimmed_px(plain, DIM_KEEP);
+        let off = |a: [u8; 4], b: [u8; 4]| (0..3).map(|c| a[c].abs_diff(b[c])).max();
         assert!(
-            over <= 1,
-            "{what}: the modal and the tooltip over it, {over} off at {at:?}"
+            off(tip, plain) >= Some(8) && off(tip, dimmed) >= Some(8),
+            "{what}: the tooltip past the modal {tip:?}, plain {plain:?}, dimmed {dimmed:?}"
         );
     }
 }
@@ -2062,6 +2073,12 @@ fn a_dim_stays_owed_until_a_composite_draws_it() {
         .wait(&index, READ_BOUND)
         .expect("the capture completes");
     assert!(window.has_band_work(), "a capture does not pay it");
+    window.apply(&FrameDelta::new());
+    window.render(&target);
+    assert!(
+        window.has_band_work(),
+        "still owed after a capture and a render: the capture left the debt itself"
+    );
     composite_and_note(&shared, &mut window, &target, &onto);
     assert!(!window.has_band_work(), "the composite paid it");
     let dimmed = pixel_at(&read_drawable(&shared, &onto), 32, 16, 16);
@@ -2070,4 +2087,33 @@ fn a_dim_stays_owed_until_a_composite_draws_it() {
         (0..4).all(|c| dimmed[c].abs_diff(want[c]) <= 1),
         "{dimmed:?} against {want:?}"
     );
+    window.apply(&FrameDelta::new());
+    window.render(&target);
+    assert!(
+        !window.has_band_work(),
+        "paid: a resting dim owes no composite on later frames"
+    );
+}
+
+/// A present composite between a dim's apply and its render (an owed
+/// repaint, say) draws the new amount with the band's old split and pays
+/// the dim; the render after it builds the new split, which owes a
+/// composite of its own.
+#[test]
+fn a_new_split_owes_a_composite_after_one_drew_the_dim_early() {
+    let mut scene = DimScene::new();
+    let mut delta = FrameDelta::new();
+    delta.set_base_dim(1.0 - DIM_KEEP, Some(seg_id(2)));
+    scene.window.apply(&delta);
+    composite_and_note(&scene.shared, &mut scene.window, &scene.target, &scene.onto);
+    scene.window.render(&scene.target);
+    assert_eq!(scene.window.band_draw_count(), 3, "split at the modal");
+    assert!(
+        scene.window.has_band_work(),
+        "the new split owes a composite"
+    );
+    composite_and_note(&scene.shared, &mut scene.window, &scene.target, &scene.onto);
+    assert!(!scene.window.has_band_work(), "the composite paid it");
+    let got = read_drawable(&scene.shared, &scene.onto);
+    scene.expect_split(&got, "a composite before the render");
 }

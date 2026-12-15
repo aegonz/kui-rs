@@ -292,7 +292,8 @@ pub struct SurfaceGeometry {
 /// segment changes, and its end (0) or the next modal in the delta that
 /// removes that segment (until then the band under it is drawn undimmed
 /// while the base stays dim); send it again with a FULL delta whose table
-/// it points into.
+/// it points into; and count the frame that carries it as a shown change
+/// (it changes the picture even when nothing else in the delta does).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct BaseDim {
     /// From 0 (no dim) to 1 (black), in linear light: the colour is

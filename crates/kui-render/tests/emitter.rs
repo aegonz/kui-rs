@@ -2119,7 +2119,10 @@ fn a_delta_without_a_planned_time_panics_while_emitters_live() {
 /// it covers the base: outside the modal's quad every pixel is the
 /// undimmed composite's at `1 - dim` of its linear colour (an `Over` burst
 /// and an `Add` ring, drawn with the emitter's dimmed pipeline); the
-/// modal's quad, drawn after them, is as it was.
+/// modal's quad, drawn after them, is as it was. The modal's first segment
+/// is an emitter, drawn straight after the dimmed ones with no quad
+/// between (so only the emitter's own pipeline key tells the two apart):
+/// it is drawn undimmed, over the dimmed base.
 #[test]
 fn a_modal_dim_covers_the_emitters_under_it() {
     let shared = common::shared();
@@ -2170,8 +2173,24 @@ fn a_modal_dim_covers_the_emitters_under_it() {
             ),
         ],
     );
+    // The modal's first segment: a ring left of its quad.
+    let ring_box = [0u32, 80, 40, 120];
+    push_emitters(
+        &mut delta,
+        2,
+        Layer::Overlay,
+        20,
+        &[sample_ring(
+            [20.0, 100.0],
+            1,
+            EmitterBlend::Over,
+            start_ns,
+            200,
+            RowIndex::ZERO,
+        )],
+    );
     let modal = [40u32, 80, 104, 120];
-    let mut seg = delta.begin_segment(header(2, Layer::Overlay, 20));
+    let mut seg = delta.begin_segment(header(3, Layer::Overlay, 21));
     seg.push(&[QuadRec::new(
         modal.map(|edge| edge as f32),
         Paint::Literal(Color::rgb(230, 230, 210)),
@@ -2189,6 +2208,9 @@ fn a_modal_dim_covers_the_emitters_under_it() {
     let plain = read_drawable(&shared, &onto);
     let lit = count_changed_in_rect(&plain, px, base, 0, 0, px, 72);
     assert!(lit > 100, "the emitters drew ({lit} pixels)");
+    let [r0, r1, r2, r3] = ring_box;
+    let ring_lit = count_changed_in_rect(&plain, px, base, r0, r1, r2, r3);
+    assert!(ring_lit > 50, "the modal's ring drew ({ring_lit} pixels)");
     assert!(
         plain.chunks(4).all(|p| p[..3].iter().all(|&c| c < 255)),
         "nothing clamps in the undimmed picture"
@@ -2208,24 +2230,36 @@ fn a_modal_dim_covers_the_emitters_under_it() {
 
     let keep = 0.6_f32;
     let [x0, y0, x1, y1] = modal;
-    let (mut under, mut over) = (0u8, 0u8);
+    let (mut under, mut over, mut ring) = (0u8, 0u8, 0u8);
     for y in 0..px {
         for x in 0..px {
             let (was, now) = (pixel_at(&plain, px, x, y), pixel_at(&dimmed, px, x, y));
+            let want = [
+                linear_to_srgb_u8(srgb_u8_to_linear(was[0]) * keep),
+                linear_to_srgb_u8(srgb_u8_to_linear(was[1]) * keep),
+                linear_to_srgb_u8(srgb_u8_to_linear(was[2]) * keep),
+                was[3],
+            ];
+            let off_dimmed = (0..4).map(|c| want[c].abs_diff(now[c])).max().unwrap_or(0);
             if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
                 over = over.max((0..4).map(|c| was[c].abs_diff(now[c])).max().unwrap_or(0));
+            } else if (r0..r2).contains(&x) && (r1..r3).contains(&y) {
+                // Undimmed over the dimmed base: brighter than the dimmed
+                // picture where the ring draws.
+                ring = ring.max(off_dimmed);
             } else {
-                let want = [
-                    linear_to_srgb_u8(srgb_u8_to_linear(was[0]) * keep),
-                    linear_to_srgb_u8(srgb_u8_to_linear(was[1]) * keep),
-                    linear_to_srgb_u8(srgb_u8_to_linear(was[2]) * keep),
-                    was[3],
-                ];
-                under = under.max((0..4).map(|c| want[c].abs_diff(now[c])).max().unwrap_or(0));
+                under = under.max(off_dimmed);
             }
         }
     }
-    println!("emitters under a 0.4 dim: worst {under} levels off; the modal {over}");
+    println!(
+        "emitters under a 0.4 dim: worst {under} levels off; the modal {over}; the modal's \
+         ring {ring} off the dimmed picture"
+    );
+    assert!(
+        ring >= 8,
+        "the modal's ring is undimmed: only {ring} levels off the dimmed picture"
+    );
     // Each particle's blend rounds to 8 bits on both sides.
     assert!(
         under <= 3,
