@@ -1121,6 +1121,10 @@ mod appkit {
 /// type has a value; [`RunSession::launch`] only warns when the options ask
 /// for a session.
 #[cfg(not(all(feature = "session", target_os = "macos")))]
+#[expect(
+    clippy::uninhabited_references,
+    reason = "no value of these types exists, so no reference to one does: each match is never reached"
+)]
 mod standin {
     use std::path::Path;
     use std::time::Instant;

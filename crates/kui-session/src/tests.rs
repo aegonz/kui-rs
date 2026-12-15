@@ -647,10 +647,7 @@ fn a_set_saved_from_the_visible_frame_is_skipped() {
     let key = key.as_str().expect("a key").to_owned();
     let display = &mut data["windows"]["main"]["placements"]["sets"][&key]["display"];
     display["visible"] = display["size"].take();
-    display
-        .as_object_mut()
-        .expect("a display")
-        .remove("size");
+    display.as_object_mut().expect("a display").remove("size");
     let file: SessionFile = serde_json::from_value(data).expect("loads");
     let main = file.window("main").expect("main");
     assert!(main.placements.sets.is_empty(), "an old set was read");
