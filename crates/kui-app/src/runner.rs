@@ -126,6 +126,7 @@ use kui_core::phase::{Body, Config};
 use kui_frame::GpuPrewarm;
 use kui_frame::link_thread::{LinkHandle, LinkThread};
 use kui_host::app::app_events::AppEventSink;
+use kui_host::app::background::BackgroundWatch;
 use kui_host::app::clipboard::{ClipboardService, SystemClipboardService};
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::host_calls::{
@@ -700,6 +701,7 @@ where
         signals,
         open: None,
         session,
+        background: crate::persist::watch_background(),
         result: Ok(()),
     };
     // The app event route's Apple Events (a link with one of the app's
@@ -851,6 +853,11 @@ struct App {
     /// scope, applied as the window opens, finished at its first frame;
     /// `None` when the run has none.
     session: Option<RunSession>,
+    /// Starts the stores' pending saves when the app resigns active or
+    /// hides ([`crate::persist::watch_background`]): made at launch,
+    /// dropped as the close begins ([`App::close`]). `None` without the
+    /// `session` feature and off macOS.
+    background: Option<BackgroundWatch>,
     result: Result<(), RunError>,
 }
 
@@ -1935,8 +1942,12 @@ impl App {
     /// detach it, let the window go ([`end`]), and exit. The exit's budget
     /// ends where the close's bound does ([`App::exit_by`]).
     fn close(&mut self, event_loop: &ActiveEventLoop, wait: Duration) {
-        // The exit has begun: app events from here on are dropped.
+        // The exit has begun: app events from here on are dropped, and the
+        // app going to the background no longer nudges the stores' saves
+        // (the exit flush saves them; a nudge then would only cost the save
+        // thread one more pass).
         self.host.app_events().close();
+        self.background = None;
         if let Some(mut open) = self.open.take() {
             // A close that no request began (the UI thread ended or died):
             // the session's last capture, before the window hides.
@@ -2440,8 +2451,9 @@ impl ApplicationHandler<Notice> for App {
         if let (WindowEvent::Focused(focused), Some(text)) = (&event, &open.text) {
             text.focus_changed(*focused);
         }
-        // Losing the keyboard or being covered starts the stores' pending
-        // saves now (design 1.12 §3.5).
+        // Being covered starts the stores' pending saves now (design 1.12
+        // §3.5); the app going to the background does too, from its own
+        // notifications (`App::background`).
         if crate::persist::saves_soon(&event) {
             probe!("save-soon cause={event:?}");
             crate::persist::save_soon();

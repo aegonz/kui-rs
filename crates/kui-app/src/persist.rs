@@ -62,29 +62,46 @@ pub(crate) fn flush_at_exit() {
     }
 }
 
-/// Whether `event` starts every pending save now (`save_soon`): the window
-/// lost the keyboard (the app was deactivated, or a sheet, a panel or
-/// another of the app's windows took the keyboard),
-/// or it was covered (hidden, minimized, on another space, behind other
-/// windows). Each narrows what a force quit would lose, and keeps App Nap
-/// from stretching a hidden app's pending save. A false one costs only the
-/// nudge: it skips the quiet period of a save that is pending anyway, and
-/// starts none that is not. (An app-level resign-active on the host route
-/// would be exact: F-868.)
+/// Whether the window event `event` starts every pending save now
+/// (`save_soon`): the window was covered (minimized, on another space,
+/// wholly behind other windows, the screen locked). The app going to the
+/// background starts them too ([`watch_background`]). A window losing the
+/// keyboard does not: a sheet, a panel or another of the app's windows
+/// taking it leaves the app active and in front, and the app's resigning
+/// active is its own notification.
+///
+/// Each narrows what a force quit would lose, and keeps App Nap from
+/// stretching a hidden app's pending save. One that was not needed costs
+/// only the nudge: it skips the quiet period of a save that is pending
+/// anyway, and starts none that is not.
 pub(crate) const fn saves_soon(event: &winit::event::WindowEvent) -> bool {
-    matches!(
-        event,
-        winit::event::WindowEvent::Focused(false) | winit::event::WindowEvent::Occluded(true)
-    )
+    matches!(event, winit::event::WindowEvent::Occluded(true))
 }
 
 /// Starts every pending save now, skipping the quiet period, not the
-/// write. Nothing happens when no store has opened (one atomic load) or
-/// none is dirty; otherwise one short lock and one unpark of the save
-/// thread. Main thread, on a window event: never on the frame path.
+/// write. With no store opened yet, one atomic load; after that, one short
+/// lock and one unpark of the save thread, which finds nothing to do when
+/// no store is dirty. Main thread, on a window event or the app going to
+/// the background: never on the frame path.
 pub(crate) fn save_soon() {
     #[cfg(feature = "session")]
     kui_persist::save_all_soon();
+}
+
+/// Starts every pending save each time the app resigns active or hides,
+/// for as long as the returned watch is kept. The run keeps it from launch
+/// until its close begins. `None` without the `session` feature (no
+/// observer at all) and off macOS.
+///
+/// Several nudges for one gesture (a hide also resigns active, and covers
+/// the window) fold into one more pass of the save thread.
+#[must_use = "the watch observes only while it is kept"]
+pub(crate) fn watch_background() -> Option<kui_host::app::background::BackgroundWatch> {
+    if cfg!(feature = "session") {
+        kui_host::app::background::BackgroundWatch::install(|_| save_soon())
+    } else {
+        None
+    }
 }
 
 /// Gives kui-persist's save thread kui-host's scheduling class
@@ -146,17 +163,18 @@ pub(crate) mod tests {
             .map(|(_, took)| took)
     }
 
-    /// The window events that start the pending saves: losing the
-    /// keyboard and being covered; their opposites and the rest do not.
+    /// The window event that starts the pending saves: being covered.
+    /// Losing the keyboard to a sheet, a panel or another of the app's
+    /// windows does not, nor do the opposites and the rest.
     #[test]
-    fn losing_the_keyboard_or_being_covered_saves_soon() {
+    fn being_covered_saves_soon_and_losing_the_keyboard_does_not() {
         use winit::event::WindowEvent;
 
         use super::saves_soon;
 
-        assert!(saves_soon(&WindowEvent::Focused(false)));
         assert!(saves_soon(&WindowEvent::Occluded(true)));
         for event in [
+            WindowEvent::Focused(false),
             WindowEvent::Focused(true),
             WindowEvent::Occluded(false),
             WindowEvent::CloseRequested,

@@ -529,45 +529,84 @@ fn hung_update() {
     std::mem::forget(store);
 }
 
-/// The window's losing the keyboard, or its being covered, starts a
-/// pending save now, though the store's quiet period is ten minutes. The
-/// control: with no such event, the change is not saved meanwhile.
+/// The app going to the background (it resigns active, or it hides) and
+/// the window's being covered each start a pending save now, though the
+/// store's quiet period is ten minutes. The controls: with no such event
+/// the change is not saved meanwhile; nor when the window only loses the
+/// keyboard (a sheet, a panel or another of the app's windows took it), nor
+/// after the watch has dropped.
 #[test]
-fn losing_the_keyboard_or_being_covered_saves_now() {
+fn the_background_or_being_covered_saves_now() {
     in_child("soon");
 }
 
-/// Sends `event` the way the runner's window handler does, then waits for
-/// `dir`'s store to hold `value`.
-fn nudged(event: &winit::event::WindowEvent, dir: &TempDir, value: &Other) {
+/// Sends `event` the way the runner's window handler does.
+fn window_event(event: &winit::event::WindowEvent) {
     if crate::persist::saves_soon(event) {
         crate::persist::save_soon();
     }
+}
+
+/// Waits for `dir`'s store to hold `value`, after `what`.
+fn saved_soon(what: &str, dir: &TempDir, value: &Other) {
     let since = Instant::now();
     while on_disk::<Other>(&dir.0).as_ref() != Some(value) {
         assert!(
             since.elapsed() < Duration::from_secs(10),
-            "{event:?} saved soon"
+            "{what} did not save soon"
         );
         thread::sleep(Duration::from_millis(5));
     }
 }
 
+/// Checks, 300 ms after `what`, that `dir`'s store still holds `value`.
+fn not_saved(what: &str, dir: &TempDir, value: Option<&Other>) {
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        on_disk::<Other>(&dir.0).as_ref(),
+        value,
+        "{what} saved the pending change"
+    );
+}
+
 fn soon() {
+    use kui_host::app::background::{Background, post};
     use winit::event::WindowEvent;
 
     let dir = TempDir::new("soon");
     let store = open::<Other>(&dir);
     store.set(Other { n: 1 });
-    thread::sleep(Duration::from_millis(300));
-    assert_eq!(
-        on_disk::<Other>(&dir.0),
-        None,
-        "the control: not saved on its own"
+    not_saved("nothing (the control)", &dir, None);
+    window_event(&WindowEvent::Focused(false));
+    not_saved("losing the keyboard", &dir, None);
+    // The watch as the run makes it at launch.
+    let watch = crate::persist::watch_background();
+    if cfg!(target_os = "macos") {
+        assert!(watch.is_some(), "no background watch with the session");
+        post(Background::Deactivated);
+        saved_soon("resigning active", &dir, &Other { n: 1 });
+        store.set(Other { n: 2 });
+        post(Background::Hidden);
+        saved_soon("hiding", &dir, &Other { n: 2 });
+    } else {
+        assert!(watch.is_none(), "a background watch off macOS");
+        store.set(Other { n: 2 });
+    }
+    store.set(Other { n: 3 });
+    window_event(&WindowEvent::Occluded(true));
+    saved_soon("being covered", &dir, &Other { n: 3 });
+    // As the run's close drops it (by its place's end, not `drop(..)`: off
+    // macOS the watch holds nothing, `clippy::drop_non_drop`).
+    {
+        let _dropped = watch;
+    }
+    store.set(Other { n: 4 });
+    post(Background::Deactivated);
+    not_saved(
+        "resigning active after the watch dropped",
+        &dir,
+        Some(&Other { n: 3 }),
     );
-    nudged(&WindowEvent::Focused(false), &dir, &Other { n: 1 });
-    store.set(Other { n: 2 });
-    nudged(&WindowEvent::Occluded(true), &dir, &Other { n: 2 });
 }
 
 /// Whether the save thread ran a pull: its scheduling class then.
