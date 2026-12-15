@@ -1402,7 +1402,10 @@ impl<S: State> Widget for SelectionNode<S> {
     }
 
     fn make() -> SelectionBody<S> {
-        SelectionBody(PhantomData)
+        SelectionBody {
+            pitch: [f32::NAN; 3],
+            _state: PhantomData,
+        }
     }
 }
 
@@ -1412,9 +1415,15 @@ impl<S: State> Widget for SelectionNode<S> {
 /// independent of keyboard focus, with zero chassis rows and one reserve per
 /// table: the one selected slot's record is reserved at mount, so a selection
 /// never grows the delta (the contract's MT-14 test 11 holds by
-/// construction). Reads only `sel_rect` in `Paint`, so moving the selection
-/// repaints this node alone (a slot reads no look).
-pub struct SelectionBody<S>(PhantomData<fn(&S)>);
+/// construction). Reads only `sel_rect` (which holds its slot's position)
+/// and the window's base in `Paint`, so moving the selection repaints this
+/// node alone (a slot reads no look).
+pub struct SelectionBody<S> {
+    /// The row height and scale the snapped pitch was last made for, and
+    /// the pitch.
+    pitch: [f32; 3],
+    _state: PhantomData<fn(&S)>,
+}
 
 impl<S: State> Body for SelectionBody<S> {
     fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
@@ -1430,13 +1439,21 @@ impl<S: State> Body for SelectionBody<S> {
         let props = rd.widget::<SelectionNode<S>>();
         let table = rd.field(props.table);
         let sel = *rd.local(table.sel_rect_local());
-        if sel.slot == u16::MAX {
+        if sel.slot == u16::MAX || sel.pos == FREE {
             return;
         }
-        // The slot's box, as Rows places the slot.
-        let Some([y0, y1]) = slot_box(rd, table, sel.slot, props.row_h, cx.scale()) else {
-            return;
-        };
+        // The slot's box, as Rows places the slot (`slot_box`), from the
+        // position the selection holds.
+        let scale = cx.scale();
+        if self.pitch[0].to_bits() != props.row_h.to_bits()
+            || self.pitch[1].to_bits() != scale.to_bits()
+        {
+            self.pitch = [props.row_h, scale, snap_pitch(props.row_h, scale)];
+        }
+        let pitch = self.pitch[2];
+        let base = *rd.local(table.list_ref().base_local());
+        let y0 = pos_y(sel.pos, base, pitch);
+        let y1 = y0 + pitch;
         if y0 >= size.height || y1 <= 0.0 {
             return;
         }
@@ -1940,6 +1957,7 @@ where
                         band: 0,
                         pressed,
                         action,
+                        pos: FREE,
                     },
                 );
             } else {
@@ -2000,6 +2018,7 @@ where
                         band: 0,
                         pressed: true,
                         action,
+                        pos: FREE,
                     },
                 );
             }

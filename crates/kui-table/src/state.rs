@@ -227,6 +227,10 @@ pub(crate) struct SlotRect {
     /// Hovered or pressed row action's id (`None` over the row body). Any
     /// `u8` is a valid id, so no value stands for "none".
     pub(crate) action: Option<u8>,
+    /// The selection's: the position its slot shows, kept by every realize
+    /// ([`FREE`] for none, and on the hover, whose Paint reads the layout),
+    /// so its Paint reads no layout.
+    pub(crate) pos: u32,
 }
 
 impl SlotRect {
@@ -235,6 +239,7 @@ impl SlotRect {
         band: 0,
         pressed: false,
         action: None,
+        pos: FREE,
     };
 }
 
@@ -2269,6 +2274,7 @@ impl TableState {
                     band,
                     pressed: false,
                     action: None,
+                    pos: self.layout.current()[i],
                 },
             );
         } else {
