@@ -1,0 +1,388 @@
+//! Tab and the arrows among real controls: a `FocusScope` of buttons, Full
+//! Keyboard Access off, a pop-up of buttons alone, the node a pop-up's
+//! content names for the focus, and a Tab order of a container's own.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use kui_core::cells::{ByPtr, Local};
+use kui_core::input::{Input, Key, Modifiers, NamedKey, Pending, Stamp, Text};
+use kui_core::layout::Size;
+use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind};
+use kui_core::phase::{Action, ActionCx, Body, Config, MeasureCx, Phases, Rd, StateId, lane};
+use kui_records::{DeltaCapacity, FrameDelta};
+use kui_widgets::popup::Reason;
+use kui_widgets::{
+    AppRoot, Button, Component, Dismissed, FocusScope, Lay, Popup, PopupState, Ui, Widget,
+};
+
+const DELTA: DeltaCapacity = DeltaCapacity {
+    arena_bytes: 64 << 10,
+    segments: 64,
+    runs: 256,
+    edits: 64,
+    ids: 64,
+};
+
+kui_core::state! {
+    struct Page {
+        open: Local<PopupState>,
+        heard: Local<Option<Reason>>,
+        clicks: Local<u32>,
+    }
+}
+
+/// A 40x20 box Tab always stops at, as at a text field.
+#[derive(PartialEq)]
+struct Field;
+
+struct FieldBody;
+
+impl Body for FieldBody {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.constraints().constrain(Size::new(40.0, 20.0))
+    }
+}
+
+impl Widget for Field {
+    type Body = FieldBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            flags: NodeFlags::FOCUSABLE,
+            ..MountSpec::new(NodeKind::new(1))
+        }
+    }
+
+    fn make() -> FieldBody {
+        FieldBody
+    }
+}
+
+/// A key for the node named `name`.
+fn id(name: &str) -> u64 {
+    name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// The nodes by name, as the page's views name them.
+type Names = Arc<Mutex<HashMap<&'static str, NodeId>>>;
+
+/// What the page holds between its first field and its last.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Middle {
+    /// Three buttons in a scope.
+    Tools(FocusScope),
+    /// Two fields, and the Tab order that puts the second first.
+    Swapped,
+    /// An alert of two buttons, the second named for the focus.
+    Alert,
+    /// A row of three, the middle one a row of two scopes.
+    Nested,
+    /// A sheet of three fields, the last in a column of its own, which the
+    /// content names for the focus.
+    Sheet,
+}
+
+#[derive(PartialEq)]
+struct PageView {
+    st: StateId<Page>,
+    middle: Middle,
+    names: ByPtr<Arc<Mutex<HashMap<&'static str, NodeId>>>>,
+}
+
+fn clicked(cx: &mut ActionCx<'_>, st: StateId<Page>, (): (), (): ()) {
+    cx.update(st, |page, marks| {
+        page.clicks.edit(marks, |clicks| *clicks += 1);
+    });
+}
+
+fn dismissed(cx: &mut ActionCx<'_>, st: StateId<Page>, (): (), heard: Dismissed) {
+    cx.update(st, |page, marks| {
+        page.heard.set(marks, Some(heard.reason));
+        page.open.edit(marks, |open| {
+            open.dismissed(heard.generation);
+        });
+    });
+}
+
+impl PageView {
+    fn named(&self, name: &'static str, node: Option<NodeId>) -> Option<NodeId> {
+        self.names
+            .lock()
+            .unwrap()
+            .insert(name, node.expect("a mount"));
+        node
+    }
+
+    fn field(&self, ui: &mut Ui<'_>, name: &'static str) -> Option<NodeId> {
+        self.named(name, ui.add(Field.key(id(name))))
+    }
+
+    fn button(&self, ui: &mut Ui<'_>, name: &'static str) -> Option<NodeId> {
+        let button = Button::new(Action::new(self.st, (), clicked));
+        self.named(name, ui.add(button.key(id(name))))
+    }
+}
+
+impl Component for PageView {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let open = *ui.read(&ui.state(self.st).open);
+        let on_dismiss = Action::new(self.st, (), dismissed);
+        ui.column().show(|ui| {
+            let first = self.field(ui, "first");
+            match self.middle {
+                Middle::Tools(scope) => {
+                    ui.focus_scope(scope).show(|ui| {
+                        for name in ["one", "two", "three"] {
+                            self.button(ui, name);
+                        }
+                    });
+                }
+                Middle::Nested => {
+                    ui.focus_scope(FocusScope::row()).show(|ui| {
+                        self.button(ui, "one");
+                        ui.focus_scope(FocusScope::row()).show(|ui| {
+                            self.button(ui, "x");
+                            self.button(ui, "y");
+                        });
+                        self.button(ui, "three");
+                    });
+                }
+                Middle::Swapped => {
+                    self.field(ui, "a");
+                    let b = self.field(ui, "b");
+                    ui.tab_order([first, b]);
+                }
+                Middle::Alert => {
+                    ui.popup(&open, Popup::alert(on_dismiss)).show(|ui| {
+                        self.button(ui, "cancel");
+                        let ok = self.button(ui, "ok");
+                        ui.initial_focus(ok);
+                    });
+                }
+                Middle::Sheet => {
+                    ui.popup(&open, Popup::sheet(on_dismiss)).show(|ui| {
+                        self.field(ui, "a");
+                        self.field(ui, "b");
+                        ui.column().show(|ui| {
+                            let c = self.field(ui, "c");
+                            ui.initial_focus(c);
+                        });
+                    });
+                }
+            }
+            self.field(ui, "last");
+        });
+    }
+}
+
+struct Window {
+    phases: Phases,
+    delta: FrameDelta,
+    pending: Pending,
+    st: StateId<Page>,
+    names: Names,
+}
+
+impl Window {
+    fn new(middle: Middle) -> Self {
+        let mut unrooted = Phases::unrooted(Config::default(), || {}, |_| {});
+        unrooted.set_viewport(400, 400, 1.0);
+        let (themes, st) = {
+            let mut lease = unrooted.lease();
+            let themes = kui_widgets::probe::THEME.install(&mut lease);
+            let st = lease.insert_state(|cx| Page {
+                open: cx.local(PopupState::new()),
+                heard: cx.local(None),
+                clicks: cx.local(0),
+            });
+            (themes, st)
+        };
+        let names = Names::default();
+        let view = PageView {
+            st,
+            middle,
+            names: ByPtr::new(Arc::clone(&names)),
+        };
+        let mut window = Self {
+            phases: unrooted.root(AppRoot::new(themes, view)),
+            delta: FrameDelta::with_capacity(DELTA),
+            pending: Pending::new(),
+            st,
+            names,
+        };
+        window.settle();
+        window
+    }
+
+    /// Two frames, each with its re-test, as a window runs them.
+    fn settle(&mut self) {
+        for _ in 0..2 {
+            self.phases.frame(false, &mut self.delta);
+            self.delta.reset();
+            let now = Instant::now();
+            self.phases.rehover(now);
+            self.phases.dispatch(&mut self.pending, now);
+        }
+    }
+
+    /// The name of the focused node, `"?"` for one with none.
+    fn focused(&self) -> Option<&'static str> {
+        let focus = self.phases.focused()?;
+        let names = self.names.lock().unwrap();
+        let name = names.iter().find(|(_, node)| **node == focus);
+        Some(name.map_or("?", |(name, _)| *name))
+    }
+
+    /// The focus after `key`, pressed and let go.
+    fn key(&mut self, key: NamedKey) -> Option<&'static str> {
+        self.key_with(key, Modifiers::NONE)
+    }
+
+    fn key_with(&mut self, key: NamedKey, modifiers: Modifiers) -> Option<&'static str> {
+        for pressed in [true, false] {
+            self.pending.push(Input::Key {
+                key: Key::Named(key),
+                code: None,
+                pressed,
+                repeat: false,
+                modifiers,
+                text: Text::EMPTY,
+                command: None,
+                stamp: Stamp::at(Instant::now()),
+            });
+        }
+        self.phases.dispatch(&mut self.pending, Instant::now());
+        self.settle();
+        self.focused()
+    }
+
+    fn open(&mut self) {
+        let st = self.st;
+        self.phases
+            .lease()
+            .update(st, |page, marks| page.open.edit(marks, PopupState::open));
+        self.settle();
+    }
+
+    fn clicks(&mut self) -> u32 {
+        let lease = self.phases.lease();
+        *lease.state(self.st).unwrap().clicks.get(&lease)
+    }
+
+    /// The reason the pop-up's owner heard last.
+    fn heard(&mut self) -> Option<Reason> {
+        let lease = self.phases.lease();
+        *lease.state(self.st).unwrap().heard.get(&lease)
+    }
+}
+
+/// A row of buttons is one Tab stop: the arrows, Home and End move among
+/// them, a button's own key still presses it, the other axis's arrows do
+/// nothing, and Tab comes back to the one it left.
+#[test]
+fn a_row_of_buttons_is_one_tab_stop() {
+    use NamedKey::{ArrowDown, ArrowLeft, ArrowRight, End, Home, Space, Tab};
+    let mut w = Window::new(Middle::Tools(FocusScope::row().gap(4.0)));
+    assert_eq!(w.key(Tab), Some("first"));
+    assert_eq!(w.key(Tab), Some("one"));
+    assert_eq!(w.key(ArrowRight), Some("two"));
+    assert_eq!(w.key(ArrowDown), Some("two"), "not its axis");
+    assert_eq!(w.key(Space), Some("two"));
+    assert_eq!(w.clicks(), 1);
+    assert_eq!(w.key(End), Some("three"));
+    assert_eq!(w.key(ArrowRight), Some("three"), "it does not go round");
+    assert_eq!(w.key_with(ArrowLeft, Modifiers::SUPER), Some("three"));
+    assert_eq!(w.key(ArrowLeft), Some("two"));
+    assert_eq!(w.key(Tab), Some("last"));
+    assert_eq!(w.key_with(Tab, Modifiers::SHIFT), Some("two"));
+    assert_eq!(w.key(Home), Some("one"));
+    assert_eq!(w.key_with(Tab, Modifiers::SHIFT), Some("first"));
+}
+
+/// A column takes the up and down arrows, and one that wraps goes round.
+#[test]
+fn a_column_wraps_when_told_to() {
+    use NamedKey::{ArrowDown, ArrowRight, ArrowUp, Tab};
+    let mut w = Window::new(Middle::Tools(FocusScope::column().wrap()));
+    w.key(Tab);
+    assert_eq!(w.key(Tab), Some("one"));
+    assert_eq!(w.key(ArrowUp), Some("three"));
+    assert_eq!(w.key(ArrowDown), Some("one"));
+    assert_eq!(w.key(ArrowRight), Some("one"), "not its axis");
+}
+
+/// Full Keyboard Access off, Tab passes a scope of buttons.
+#[test]
+fn without_full_keyboard_access_tab_passes_buttons() {
+    let mut w = Window::new(Middle::Tools(FocusScope::row()));
+    w.phases.set_full_keyboard_access(false);
+    assert_eq!(w.key(NamedKey::Tab), Some("first"));
+    assert_eq!(w.key(NamedKey::Tab), Some("last"));
+    assert_eq!(w.key(NamedKey::Tab), Some("first"));
+}
+
+/// An alert of buttons alone, with Full Keyboard Access off, takes the
+/// focus on its own root, the button its content named too: Escape asks its
+/// owner, Tab moves nothing, and its close gives the focus back. On, the
+/// named button has the focus.
+#[test]
+fn an_alert_of_buttons_alone_takes_the_focus() {
+    let mut w = Window::new(Middle::Alert);
+    w.phases.set_full_keyboard_access(false);
+    assert_eq!(w.key(NamedKey::Tab), Some("first"));
+    w.open();
+    let root = w.phases.focused();
+    assert_eq!(w.focused(), Some("?"), "none of the page's, nor a button");
+    assert_eq!(w.key(NamedKey::Tab), Some("?"));
+    assert_eq!(w.phases.focused(), root, "there is no stop to go to");
+    assert_eq!(w.key(NamedKey::Escape), Some("first"), "given back");
+    assert_eq!(w.heard(), Some(Reason::Cancel));
+    w.phases.set_full_keyboard_access(true);
+    w.open();
+    assert_eq!(w.focused(), Some("ok"));
+    assert_eq!(w.key(NamedKey::Tab), Some("cancel"));
+    assert_eq!(w.key(NamedKey::Tab), Some("ok"));
+}
+
+/// A scope in a scope is one member of it: the arrows go on to the outer
+/// scope at the inner one's ends, and come back to where they left it.
+#[test]
+fn a_scope_in_a_scope_hands_the_arrows_on_at_its_ends() {
+    use NamedKey::{ArrowLeft, ArrowRight, Tab};
+    let mut w = Window::new(Middle::Nested);
+    w.key(Tab);
+    assert_eq!(w.key(Tab), Some("one"));
+    assert_eq!(w.key(ArrowRight), Some("x"));
+    assert_eq!(w.key(ArrowRight), Some("y"));
+    assert_eq!(w.key(ArrowRight), Some("three"), "on past the inner end");
+    assert_eq!(w.key(ArrowRight), Some("three"), "the outer end stops");
+    assert_eq!(w.key(ArrowLeft), Some("y"), "back where it left");
+    assert_eq!(w.key(ArrowLeft), Some("x"));
+    assert_eq!(w.key(ArrowLeft), Some("one"));
+    assert_eq!(w.key(Tab), Some("last"));
+}
+
+/// A sheet opens with the focus in the field its content named, however
+/// deep; Tab goes on from there.
+#[test]
+fn a_sheet_opens_at_the_field_its_content_named() {
+    let mut w = Window::new(Middle::Sheet);
+    w.key(NamedKey::Tab);
+    w.open();
+    assert_eq!(w.focused(), Some("c"));
+    assert_eq!(w.key(NamedKey::Tab), Some("a"));
+    assert_eq!(w.key(NamedKey::Tab), Some("b"));
+    assert_eq!(w.key(NamedKey::Escape), Some("first"));
+}
+
+/// A container's own Tab order puts its nodes first, then the rest.
+#[test]
+fn a_view_puts_its_fields_in_its_own_order() {
+    let mut w = Window::new(Middle::Swapped);
+    let lap: Vec<_> = (0..5).filter_map(|_| w.key(NamedKey::Tab)).collect();
+    assert_eq!(lap, ["first", "b", "a", "last", "first"]);
+}

@@ -316,7 +316,13 @@ fn fixed_flags_come_from_the_mount_and_set_flags_keeps_them() {
     let mut t = NodeTable::new();
     let fixed = NodeFlags::OVERLAY | NodeFlags::ORIGIN | NodeFlags::PAINTS;
     assert_eq!(
-        fixed | NodeFlags::WAKES | NodeFlags::WALL | NodeFlags::MODAL | NodeFlags::HOTKEYS,
+        fixed
+            | NodeFlags::WAKES
+            | NodeFlags::WALL
+            | NodeFlags::MODAL
+            | NodeFlags::HOTKEYS
+            | NodeFlags::FOCUS_SCOPE
+            | NodeFlags::IN_SCOPE,
         NodeFlags::AT_MOUNT
     );
     let flags = |t: &NodeTable, id| t.node(id).unwrap().flags();

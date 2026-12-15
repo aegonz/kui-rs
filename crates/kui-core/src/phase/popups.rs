@@ -74,7 +74,7 @@ use std::time::Instant;
 use kui_records::{FrameDelta, RowIndex, RowKind, RowLocal};
 use kui_types::{Align, Point, Rect, Size};
 
-use super::dispatch::{has, hidden, tab_stop};
+use super::dispatch::has;
 use super::overlay::Planted;
 use super::{Body, MEASURE, Phases, Tree, dirty};
 use crate::anim::{Curve, FIRST_FRAME_LEAD};
@@ -240,8 +240,8 @@ struct Popup {
     /// Re-declared with only its anchor rect moved on the same node: the
     /// placement `fresh` owes keeps its side while it fits (F-838).
     keep_side: bool,
-    /// Its opening asked the focus into it (a stop was found): with no
-    /// live focus at its close, it gives the focus back.
+    /// Its opening asked the focus into it: with no live focus at its
+    /// close, it gives the focus back.
     took: bool,
     /// Its enter while it comes in, its exit while it fades; at rest
     /// otherwise.
@@ -342,7 +342,7 @@ impl Popups {
         })
     }
 
-    fn by_root(&self, root: NodeId) -> Option<usize> {
+    pub(super) fn by_root(&self, root: NodeId) -> Option<usize> {
         self.list.iter().position(|popup| popup.root == Some(root))
     }
 
@@ -525,6 +525,7 @@ impl Tree {
             || under
             || old.hits != spec.hits
             || old.modal != spec.modal
+            || old.focus != spec.focus
         {
             popups.list.remove(i);
             popups.recount();
@@ -628,6 +629,11 @@ impl Tree {
         let mut flags = mount.flags | NodeFlags::OVERLAY;
         if spec.hits == Hits::Block || spec.modal {
             flags |= NodeFlags::POINTER;
+        }
+        if spec.focus == Focus::Into {
+            // It takes the focus when its content cannot, and is no Tab
+            // stop.
+            flags |= NodeFlags::FOCUSABLE | NodeFlags::IN_SCOPE;
         }
         if spec.modal {
             flags |= NodeFlags::MODAL | NodeFlags::KEYS;
@@ -2114,8 +2120,8 @@ impl Phases {
     /// The close of the pop-up rooted at `root`, before it unmounts or
     /// fades: when the focus is inside it (logically), or nowhere (none,
     /// or a node gone) for a pop-up that `took` the focus (its opening
-    /// asked it in: a tooltip, a toast, a list, or one that found no stop,
-    /// never gives a focus it did not take), the focus is asked back to
+    /// asked it in: a tooltip, a toast or a list never gives a focus it did
+    /// not take), the focus is asked back to
     /// `ret`, else to `anchor`, the first that can take it (`FOCUSABLE`, so
     /// mounted; laid out; outside the pop-up and every fading one; not
     /// under a modal root but this one). The ask is the weakest
@@ -2161,9 +2167,9 @@ impl Phases {
 
     /// Pop-up `i`'s opening placement is written: it keeps the focus as
     /// its return target and, unless [`Focus::Keep`], asks for the focus
-    /// into its content, laid out now: the node keyed so, or its first
-    /// Tab stop. The ask lands at the re-test after the frame, after a
-    /// modal root's clear. A focus that went with a pop-up closed in this
+    /// into its content, laid out now: the node the content named, or its
+    /// first Tab stop, or with none its root. The ask lands at the re-test
+    /// after the frame, after a modal root's clear. A focus that went with a pop-up closed in this
     /// frame hands on the target that close gives back, and a focus in a
     /// pop-up on its way out (a menu a sheet's opening closed) that
     /// pop-up's own return target.
@@ -2188,37 +2194,17 @@ impl Phases {
         if let Some(popups) = self.tree.popups_mut() {
             popups.list[i].ret = ret;
         }
-        let keyed = match focus {
-            Focus::Keep => return,
-            Focus::Into => None,
-            Focus::Key(key) => self.stop_in(root, Some(key)),
-        };
-        if let Some(to) = keyed.or_else(|| self.stop_in(root, None)) {
-            self.ask_focus(Some(to));
-            if let Some(popups) = self.tree.popups_mut() {
-                popups.list[i].took = true;
-            }
+        if focus == Focus::Keep {
+            return;
         }
-    }
-
-    /// The first node that takes the focus (`FOCUSABLE`, a Tab stop, not
-    /// hidden) in `root`'s tree, in Tab order; with `key`, the root's own
-    /// child with that reconcile key (keys are a parent's own, so only
-    /// that level is searched).
-    fn stop_in(&self, root: NodeId, key: Option<u64>) -> Option<NodeId> {
-        let tree = &self.tree;
-        let takes = |node: NodeId| {
-            has(&tree.table, node, NodeFlags::FOCUSABLE)
-                && tab_stop(tree, node)
-                && !hidden(tree, node)
-        };
-        match key {
-            Some(key) => tree
-                .table
-                .children(root)?
-                .into_iter()
-                .find(|&node| tree.keyed.key(node) == Some(key) && takes(node)),
-            None => tree.table.preorder(root)?.find(|&node| takes(node)),
+        let to = self
+            .tree
+            .initial_focus(root, self.scope_skip())
+            .or_else(|| self.tab_walk(root, None, false))
+            .unwrap_or(root);
+        self.ask_focus(Some(to));
+        if let Some(popups) = self.tree.popups_mut() {
+            popups.list[i].took = true;
         }
     }
 }

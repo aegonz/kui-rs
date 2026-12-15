@@ -10,7 +10,8 @@ use kui_records::DeltaCapacity;
 
 use super::*;
 use crate::input::{
-    BlurCause, Button, CursorIcon, Input, Key, Modifiers, Pending, Point, Stamp, WheelPhase,
+    BlurCause, Button, CursorIcon, Input, Key, Modifiers, NamedKey, Pending, Point, ScopeStep,
+    Stamp, WheelPhase,
 };
 
 pub(super) type Log = Arc<Mutex<Vec<String>>>;
@@ -54,6 +55,9 @@ pub(super) struct Pad {
     /// When not empty, it handles none of the events whose log line (after
     /// its name) starts with this.
     pub(super) passes: &'static str,
+    /// When set, the arrows, Home and End step the focus in its scope,
+    /// going round or not, logged as "name steps true" when it moved.
+    pub(super) steps: Option<bool>,
     /// Its cursor.
     pub(super) cursor: Option<CursorIcon>,
     /// Its cursor within 4 points of its right edge, when it has one.
@@ -201,6 +205,29 @@ impl Body for Pad {
         {
             cx.lease().unmount(node).unwrap();
         }
+        if let (
+            Some(wrap),
+            Event::Key {
+                key, pressed: true, ..
+            },
+        ) = (self.steps, event)
+        {
+            let step = match key {
+                Key::Named(NamedKey::ArrowRight) => Some(ScopeStep::Next),
+                Key::Named(NamedKey::ArrowLeft) => Some(ScopeStep::Back),
+                Key::Named(NamedKey::Home) => Some(ScopeStep::First),
+                Key::Named(NamedKey::End) => Some(ScopeStep::Last),
+                _ => None,
+            };
+            if let Some(step) = step {
+                let moved = cx.focus_step_in_scope(step, wrap);
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} steps {moved}", self.name));
+                return Handled::Yes;
+            }
+        }
         if !self.only.is_empty() {
             return if short(event).starts_with(self.only) {
                 Handled::Yes
@@ -334,6 +361,7 @@ impl Win {
             unmounts_on: ("", None),
             only: "",
             passes: "",
+            steps: None,
             captures_on: "",
             cursor: None,
             edge: None,

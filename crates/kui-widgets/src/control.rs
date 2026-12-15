@@ -14,7 +14,8 @@ use crate::text::Text;
 /// Mount specification for an interactive control with optional label text:
 /// reads base reserve, owned rows, and segment settings from `chassis`, adds
 /// any widget-owned `extra_quads` and optional label glyph run reserve, and
-/// sets pointer/cursor/focusable flags.
+/// sets pointer/cursor/focusable flags: a Tab stop only with Full Keyboard
+/// Access, as a control is ([`NodeFlags::TAB_CONTROL`]).
 pub(crate) fn control_spec(
     kind: NodeKind,
     chassis: ChassisSpec,
@@ -23,7 +24,7 @@ pub(crate) fn control_spec(
     label: Option<&(Text, StyleId)>,
 ) -> MountSpec {
     let flags = if enabled {
-        NodeFlags::POINTER | NodeFlags::CURSOR | NodeFlags::FOCUSABLE
+        NodeFlags::POINTER | NodeFlags::CURSOR | NodeFlags::FOCUSABLE | NodeFlags::TAB_CONTROL
     } else {
         NodeFlags::POINTER | NodeFlags::CURSOR
     };

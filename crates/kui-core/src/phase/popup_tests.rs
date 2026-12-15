@@ -62,6 +62,8 @@ struct Pop {
     focus: Focus,
     /// Its content names two more nodes after its panel, keyed 2 and 3.
     second: bool,
+    /// Its content names this one of the two, by its key, for the focus.
+    first: Option<u64>,
     /// Its root takes the keys with no focus ([`NodeFlags::KEYS`]).
     keys: bool,
     /// Its exit in milliseconds, a fade ([`PopupSpec::exit`]), and its
@@ -106,6 +108,7 @@ impl Pop {
             hears: true,
             focus: Focus::Keep,
             second: false,
+            first: None,
             keys: false,
             exit: 0,
             enter: Motion::NONE,
@@ -296,11 +299,14 @@ fn declare(
             if pop.second {
                 for (key, name) in [(2, "second"), (3, "third")] {
                     let made = Arc::clone(log);
-                    content
+                    let node = content
                         .child_with(key, leaf_spec(), Panel::sized([40.0, 20.0]), || {
                             Leaf::new(name, &made)
                         })
                         .expect("a node");
+                    if pop.first == Some(key) {
+                        content.initial_focus(node);
+                    }
                 }
             }
             if let Some(tier) = pop.inner {
@@ -1690,8 +1696,8 @@ fn lines(log: &[String], start: &str) -> Vec<String> {
 
 /// A pop-up with [`Focus::Into`] takes the focus into its first Tab stop at
 /// its opening, once laid out, and keeps the focus it took as its return
-/// target; its close gives the focus back. [`Focus::Key`] takes the
-/// node with that key, and [`Focus::Keep`] leaves the focus.
+/// target; its close gives the focus back. A node its content named takes
+/// it in place of that stop, and [`Focus::Keep`] leaves the focus.
 #[test]
 fn a_pop_up_takes_the_focus_in_and_gives_it_back() {
     let mut w = Win::new(Some([20.0, 20.0]), vec![]);
@@ -1712,7 +1718,11 @@ fn a_pop_up_takes_the_focus_in_and_gives_it_back() {
     w.settle();
     assert_eq!(w.focused(), Some(anchor), "given back at its close");
 
-    w.set_pops(vec![into(2, Focus::Key(2))]);
+    let named = Pop {
+        first: Some(2),
+        ..into(2, Focus::Into)
+    };
+    w.set_pops(vec![named]);
     w.settle();
     let root = w.only_root();
     let second = w
@@ -1722,7 +1732,7 @@ fn a_pop_up_takes_the_focus_in_and_gives_it_back() {
         .and_then(|kids| kids.into_iter().nth(1));
     assert!(
         second.is_some() && w.focused() == second,
-        "into the keyed node"
+        "into the node it named"
     );
     w.set_pops(vec![]);
     w.settle();
@@ -1731,6 +1741,46 @@ fn a_pop_up_takes_the_focus_in_and_gives_it_back() {
     w.set_pops(vec![into(3, Focus::Keep)]);
     w.settle();
     assert_eq!(w.focused(), Some(anchor), "kept");
+}
+
+/// A pop-up whose content has no Tab stop takes the focus on its root, so
+/// its keys reach it, and its close gives the focus back. Tab from the root
+/// finds no stop and stays; the root is no stop of the content's.
+#[test]
+fn a_pop_up_with_no_tab_stop_takes_the_focus_on_its_root() {
+    acts(|acts| acts.plain = true);
+    let mut w = Win::new(Some([20.0, 20.0]), vec![]);
+    let anchor = w.anchor();
+    w.phases.lease().focus(Some(anchor));
+    w.send(&[]);
+    w.set_pops(vec![Pop {
+        focus: Focus::Into,
+        ..Pop::new(1)
+    }]);
+    w.settle();
+    let root = w.only_root();
+    assert_eq!(w.focused(), Some(root));
+    w.send(&press(Key::Named(NamedKey::Tab)));
+    assert_eq!(w.focused(), Some(root), "no stop to go to");
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.focused(), Some(anchor), "given back at its close");
+
+    let second = Pop {
+        focus: Focus::Into,
+        second: true,
+        ..Pop::new(2)
+    };
+    w.set_pops(vec![second]);
+    w.settle();
+    let root = w.only_root();
+    let kids = w.phases.nodes().children(root).expect("mounted");
+    let nodes: Vec<_> = kids.into_iter().collect();
+    assert_eq!(w.focused(), Some(nodes[1]), "past the panel");
+    w.send(&press(Key::Named(NamedKey::Tab)));
+    assert_eq!(w.focused(), Some(nodes[2]));
+    w.send(&press(Key::Named(NamedKey::Tab)));
+    assert_eq!(w.focused(), Some(nodes[1]), "round, and never to the root");
 }
 
 /// A close gives the focus back only when the focus was inside the pop-up
@@ -3765,33 +3815,32 @@ fn a_menu_swapped_for_a_sheet_hands_on_its_return_target() {
     }
 }
 
-/// A pop-up that found no stop for the focus it asked in gives none back
-/// at its close when nothing is focused.
+/// A pop-up that keeps the focus out gives none back at its close when
+/// nothing is focused; one that took it gives it back from nowhere, the one
+/// with no stop, whose root took it, too.
 #[test]
 fn a_pop_up_that_took_no_focus_gives_none_back() {
-    acts(|acts| acts.plain = true);
     let mut w = Win::new(Some([20.0, 20.0]), vec![]);
-    w.set_pops(vec![Pop {
-        focus: Focus::Into,
-        ..Pop::new(1)
-    }]);
+    w.set_pops(vec![Pop::new(1)]);
     w.settle();
-    assert_eq!(w.focused(), None, "no stop in it");
+    assert_eq!(w.focused(), None, "it keeps the focus out");
     w.set_pops(vec![]);
     w.settle();
     assert_eq!(w.focused(), None, "the anchor gets none");
-    // One that took the focus gives it back from nowhere.
-    acts(|acts| acts.plain = false);
-    w.set_pops(vec![Pop {
-        focus: Focus::Into,
-        ..Pop::new(2)
-    }]);
-    w.settle();
-    w.phases.lease().focus(None);
-    w.send(&[]);
-    w.set_pops(vec![]);
-    w.settle();
-    assert_eq!(w.focused(), Some(w.anchor()), "it took the focus");
+    for (key, plain) in [(2, false), (3, true)] {
+        acts(|acts| acts.plain = plain);
+        w.set_pops(vec![Pop {
+            focus: Focus::Into,
+            ..Pop::new(key)
+        }]);
+        w.settle();
+        assert!(w.focused().is_some(), "{key}: it took the focus");
+        w.phases.lease().focus(None);
+        w.send(&[]);
+        w.set_pops(vec![]);
+        w.settle();
+        assert_eq!(w.focused(), Some(w.anchor()), "{key}: given back");
+    }
 }
 
 /// A restore waiting for a node of the pop-up now closing (an inner

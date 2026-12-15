@@ -13,6 +13,7 @@ use kui_core::phase::{Body, Kids, Lens, LensAt, Memo, Named, Rd, State, StateId,
 
 use crate::clip::Clip;
 use crate::container::{Container, GridLayout, Tracks};
+use crate::focus_scope::FocusScope;
 use crate::key;
 use crate::kinds;
 use crate::look::{Look, Mute, Themed};
@@ -536,6 +537,35 @@ impl<'k> Ui<'k> {
         }
     }
 
+    /// Children that are one Tab stop together, the arrow keys moving among
+    /// them ([`FocusScope`]): a toolbar, a group of buttons.
+    #[inline(always)]
+    pub const fn focus_scope(&mut self, scope: FocusScope) -> Node<'_, 'k, FocusScope> {
+        Node::new(self, scope)
+    }
+
+    /// Give the pop-up whose content this is `node` to focus when it opens,
+    /// in place of its first Tab stop: what [`Self::add`] returned for a
+    /// field in it, from the content or from a component in it. The last one
+    /// named before it opens counts; `None`, and a call outside a pop-up, do
+    /// nothing.
+    pub fn initial_focus(&mut self, node: Option<NodeId>) {
+        if let Some(node) = node {
+            self.kids.initial_focus(node);
+        }
+    }
+
+    /// A Tab order of its own for the container whose children this builder
+    /// names: `order` first, as [`Self::add`] returned them, then its other
+    /// stops in tree order. Name it in each Build that names the children;
+    /// an empty one goes back to the tree's order.
+    pub fn tab_order<I: IntoIterator<Item = Option<NodeId>>>(&mut self, order: I)
+    where
+        I::IntoIter: Clone,
+    {
+        self.kids.tab_order(order.into_iter().flatten());
+    }
+
     /// The pop-up root of `popup` at generation `generation`, named at
     /// `at` with id `id`, and its panel with `children` in it: the root's
     /// spec under the look's pop-up metrics, `KEYS` when it takes the
@@ -759,8 +789,9 @@ fn refused(at: &Location<'_>, error: NodeError) {
 }
 
 /// Stops a debug build when a rebind's spec gives other flags fixed at
-/// mount ([`kui_core::node::NodeFlags::AT_MOUNT`]: `OVERLAY`, and the
-/// segment's `ORIGIN` and `PAINTS`) than the node's: the node keeps its
+/// mount ([`kui_core::node::NodeFlags::AT_MOUNT`]: `OVERLAY`, the
+/// segment's `ORIGIN` and `PAINTS`, `FOCUS_SCOPE` and `IN_SCOPE`) than the
+/// node's: the node keeps its
 /// own, so the new props would be ignored without a word. A widget keys
 /// itself by what decides them, so a change remounts it. A release build
 /// does not check.
@@ -990,8 +1021,8 @@ impl<W: Widget> IntoNode for Hinted<W> {}
 ///
 /// Any [`Container`] (the built-in ones and an app's own, through
 /// [`Ui::container`]), and [`GridLayout`], [`Surface`], [`ClippedSurface`],
-/// [`Scroll`] and [`Clip`], each with zero runtime dispatch. Sealed beyond
-/// those.
+/// [`Scroll`], [`Clip`] and [`FocusScope`], each with zero runtime
+/// dispatch. Sealed beyond those.
 pub trait ParentNode: sealed::ParentNode {}
 
 impl<C: Container> ParentNode for C {}
@@ -1000,6 +1031,7 @@ impl ParentNode for Surface {}
 impl ParentNode for ClippedSurface {}
 impl<A: ScrollAt> ParentNode for Scroll<A> {}
 impl ParentNode for Clip {}
+impl ParentNode for FocusScope {}
 
 #[expect(
     clippy::inline_always,
@@ -1015,6 +1047,7 @@ mod sealed {
     use super::{Hinted, Site, Ui};
     use crate::clip::{Clip, ClipBody};
     use crate::container::{Container, GridLayout, Laid, LaidGrid};
+    use crate::focus_scope::{FocusScope, FocusScopeBody};
     use crate::kinds;
     use crate::look::Themed;
     use crate::scroll::{Scroll, ScrollAt};
@@ -1137,6 +1170,21 @@ mod sealed {
             children: impl FnOnce(&mut Ui<'_>),
         ) -> Option<NodeId> {
             ui.show_scroll(Site { key, at, data }, self, children)
+        }
+    }
+
+    impl ParentNode for FocusScope {
+        #[inline(always)]
+        fn show_at(
+            self,
+            ui: &mut Ui<'_>,
+            key: u64,
+            at: &'static Location<'static>,
+            data: ParentData,
+            children: impl FnOnce(&mut Ui<'_>),
+        ) -> Option<NodeId> {
+            let site = Site { key, at, data };
+            ui.show_nested(site, Self::spec(), self, || FocusScopeBody, children)
         }
     }
 

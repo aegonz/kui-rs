@@ -162,6 +162,8 @@ pub(crate) struct Overlay {
     pub(super) focus: super::focus_read::FocusReads,
     /// The states its nodes own.
     pub(super) owners: Owners,
+    /// What its focus scopes and Tab orders keep ([`super::scope`]).
+    pub(super) scopes: super::scope::Scopes,
 }
 
 /// What a node's [`Body::init`] gets: where it makes the states it owns.

@@ -102,6 +102,7 @@ mod control;
 mod divider;
 pub mod feel;
 mod field;
+mod focus_scope;
 pub mod fx;
 mod key;
 mod keymap;
@@ -233,6 +234,7 @@ pub use field::{
     DEFAULT_FIELD_MAX_BYTES, DEFAULT_FIELD_RESERVE, DEFAULT_FIELD_WIDTH, FieldAction, FieldSource,
     FieldState, FieldValue, MIN_FIELD_HEIGHT, TextField, TextFieldBody,
 };
+pub use focus_scope::FocusScope;
 pub use fx::{
     AMBIENT_DRIFT_SLOT, Ambient, AmbientKind, Anchor, Blend, EffectRecipe, EffectSet, Emitter,
     FX_EMITTERS, FX_LIFE_MS, FX_PARTICLES, FX_REACH, FxOverride, MIN_AMBIENT_PERIOD_MS, Side,

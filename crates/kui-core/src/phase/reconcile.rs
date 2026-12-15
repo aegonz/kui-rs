@@ -738,6 +738,10 @@ impl Kids<'_> {
         self.parent
     }
 
+    pub(super) const fn tree_mut(&mut self) -> &mut Tree {
+        self.tree
+    }
+
     /// The first state of type `S` the building node made at its init
     /// ([`Body::init`]): the same in every reconcile nested in its Build.
     /// Records no edge, as [`Rd::state`] records none. `None` when it made
