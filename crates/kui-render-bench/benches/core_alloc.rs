@@ -43,6 +43,14 @@
 //!   focusable fields between header and footer fields, Tabbing forward and
 //!   backward across hidden pages and switching the active page each 4-frame
 //!   cycle. Allocates nothing once warm.
+//! - `core/focus_scopes_1k` and `core/focus_scopes_1k_unmarked`
+//!   (`kui_core::ab::FocusScopesLoad`): Tab with Full Keyboard Access off
+//!   past 31 toolbars of 32 controls into a scope of fields, arrow steps in
+//!   it, Tab past 256 labels that take no focus, and Tab and Shift-Tab
+//!   through a row with a Tab order of its own;
+//!   the toolbars marked as controls, so Tab passes each whole, and not, so
+//!   Tab finds each has no member it can take and scans the window again.
+//!   Each allocates nothing once warm.
 //! - `core/oneshot_hidden_64`, the timing check's row of the same name
 //!   (`kui_core::ab::HiddenOneshotLoad`, F-627): 64 live one-shots under a
 //!   hidden pane beside one visible sibling whose `Props` runs every frame.
@@ -80,9 +88,9 @@ use std::time::Duration;
 use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use kui_core::ab::{
-    BoxedLoad, FocusTabsLoad, HiddenOneshotLoad, KeyRouteDeadlineLoad, KeyRouteHotkeysLoad,
-    KeyRouteLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, PaintKind, PaintLoad,
-    PaintWakeKind, PaintWakeLoad, TextLoad,
+    BoxedLoad, FocusScopesLoad, FocusTabsLoad, HiddenOneshotLoad, KeyRouteDeadlineLoad,
+    KeyRouteHotkeysLoad, KeyRouteLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad,
+    PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, TextLoad,
 };
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
@@ -197,6 +205,16 @@ fn core_alloc(c: &mut Criterion) {
         kui_text::testing::plex_sans_over_host,
     );
     focus_tabs_row(&mut group);
+    focus_scopes_row(
+        &mut group,
+        "focus_scopes_1k",
+        FocusScopesLoad::focus_scopes_1k,
+    );
+    focus_scopes_row(
+        &mut group,
+        "focus_scopes_1k_unmarked",
+        FocusScopesLoad::unmarked,
+    );
     hidden_oneshot_row(&mut group);
     for (id, kind) in [
         ("loop_scroll_outside", LoopOutsideKind::Scroll),
@@ -378,6 +396,35 @@ fn focus_tabs_row(group: &mut BenchmarkGroup<'_, WallTime>) {
         b.iter(|| {
             *k += 1;
             black_box(load.frame(*k))
+        });
+    });
+}
+
+/// A focus scope row `core/<id>`, `make`'s window: its counts over
+/// [`SAMPLE_FRAMES`] frames after [`WAKE_WARMUP`] (a whole number of its
+/// 4-frame cycles), then one frame timed.
+fn focus_scopes_row(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    id: &'static str,
+    make: fn() -> FocusScopesLoad,
+) {
+    let mut held: Option<(FocusScopesLoad, u64)> = None;
+    group.bench_function(id, move |b| {
+        let (load, k) = held.get_or_insert_with(|| {
+            let mut load = make();
+            let totals = sample(WAKE_WARMUP, |k| {
+                black_box(load.frame(k));
+            });
+            let name = format!("core/{id}");
+            eprintln!(
+                "{}",
+                kui_perf_schema::format_alloc_totals_line(&name, &totals)
+            );
+            (load, WAKE_WARMUP + SAMPLE_FRAMES)
+        });
+        b.iter(|| {
+            black_box(load.frame(*k));
+            *k += 1;
         });
     });
 }

@@ -4363,7 +4363,8 @@ impl Phases {
             before
         } else {
             let mut first = None;
-            let mut past = false;
+            // With no focus, the first stop is the pick: the scan ends there.
+            let mut past = focus.is_none();
             let mut after = None;
             for node in order {
                 if Some(node) == focus {

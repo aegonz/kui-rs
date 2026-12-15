@@ -26,8 +26,8 @@ use crate::anim::{Activity, Curve, LoopSpec, LoopWave, PerceptualQuantum};
 use crate::cells::{Changes, Latest, LatestTx, Local, Rows, Shared, SharedTx};
 use crate::inbox::{Budget, Inbox, InboxTx, Never};
 use crate::input::{
-    Button, Event, Handled, Input, Key, KeyCode, Modifiers, NamedKey, Pass, Pending, Point, Stamp,
-    Text,
+    Button, Event, Handled, Input, Key, KeyCode, Modifiers, NamedKey, Pass, Pending, Point,
+    ScopeStep, Stamp, Text,
 };
 use crate::layout::{
     Align2, BoxProps, Constraints, Cross as LayoutCross, Flex, Grid, ParentData, Size, SizedBox,
@@ -2506,14 +2506,13 @@ impl Body for TabDeck {
 /// page (`1` or `2`) is measured at a time, leaving three pages (750 fields)
 /// hidden around it. Each 4-frame cycle:
 /// - `k % 4 == 0`: clicks the header and presses Tab forward across the
-///   leading hidden page(s) into the active page's first field
-///   (`tab_past_hidden(false)`).
+///   leading hidden page(s) into the active page's first field (a hidden
+///   first pick: the second scan, `tab_walk`, passes the hidden pages).
 /// - `k % 4 == 1`: clicks the footer and presses Shift-Tab backward across
-///   the trailing hidden page(s) into the active page's last field
-///   (`tab_past_hidden(true)`).
+///   the trailing hidden page(s) into the active page's last field (the
+///   same, backwards).
 /// - `k % 4 == 2`: presses Tab forward from the active page's last field
-///   across the trailing hidden page(s) to the footer
-///   (`tab_past_hidden(false)`).
+///   across the trailing hidden page(s) to the footer (the same).
 /// - `k % 4 == 3`: clicks the active page's first field, then switches the
 ///   active tab (`1 <-> 2`), hiding the focused page and showing the other
 ///   so `frame` unmeasures the hidden subtree and `rehover` runs
@@ -2687,6 +2686,270 @@ impl FocusTabsLoad {
                 });
             }
         }
+        let shown = self.phases.frame(false, &mut self.delta).shown;
+        self.delta.reset();
+        self.phases.rehover(self.now);
+        u64::from(shown) + u64::from(self.phases.focused().is_some())
+    }
+}
+
+/// [`FocusScopesLoad`]'s root: each child one row high, one under another.
+struct Stacked;
+
+impl Body for Stacked {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let row = Constraints::loose(Size::new(FocusScopesLoad::COLUMNS as f32 * PITCH, PITCH));
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            cx.measure(at, row);
+            child = cx.next_sibling(at);
+        }
+        cx.constraints().max
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let (mut child, mut y) = (cx.first_child(), 0.0);
+        while let Some(at) = child {
+            cx.place(at, 0.0, y);
+            y += PITCH;
+            child = cx.next_sibling(at);
+        }
+    }
+}
+
+/// A focus scope in one row: the left and right arrows, Home and End.
+struct ScopeRow(Board);
+
+impl Body for ScopeRow {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        self.0.measure(rd, cx)
+    }
+
+    fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        self.0.place(rd, cx);
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let Event::Key {
+            key: Key::Named(key),
+            pressed: true,
+            ..
+        } = *event
+        else {
+            return Handled::No;
+        };
+        let step = match key {
+            NamedKey::ArrowRight => ScopeStep::Next,
+            NamedKey::ArrowLeft => ScopeStep::Back,
+            NamedKey::Home => ScopeStep::First,
+            NamedKey::End => ScopeStep::Last,
+            _ => return Handled::No,
+        };
+        cx.focus_step_in_scope(step, false);
+        Handled::Yes
+    }
+}
+
+/// `core/focus_scopes_1k`'s window and frame: Tab with Full Keyboard Access
+/// off (as macOS starts), past focus scopes of controls, into a scope of
+/// fields and through a row with a Tab order of its own.
+///
+/// Between a header field and a footer field: 31 toolbars, each a scope
+/// of 32 controls (992 in all); a scope of 32 fields (the choices); 8 rows
+/// of 32 labels, which take no focus (256 in all); a row of 8 fields whose
+/// Tab order is theirs reversed. Each 4-frame cycle:
+/// - `k % 4 == 0`: clicks the header and presses Tab: past the toolbars
+///   into the choices, at the one the focus left last.
+/// - `k % 4 == 1`: presses Home, then the right arrow: two steps in the
+///   choices.
+/// - `k % 4 == 2`: presses Tab: out of the choices, past the labels, into
+///   the row, at its order's first (its last field).
+/// - `k % 4 == 3`: presses Tab, then Shift-Tab, along the row's order.
+///
+/// Its toolbars say they are controls (`TAB_CONTROL` on the scope), so
+/// Tab passes each whole; [`Self::unmarked`] leaves that out, and Tab finds
+/// each toolbar has no member it can take.
+pub struct FocusScopesLoad {
+    phases: Phases,
+    pending: Pending,
+    delta: FrameDelta,
+    /// The one clock sample every dispatch takes.
+    now: Instant,
+}
+
+impl FocusScopesLoad {
+    /// Toolbars between the header and the choices.
+    const TOOLBARS: usize = 31;
+    /// Controls in a toolbar, fields in the choices: one row each.
+    const COLUMNS: usize = 32;
+    /// Fields in the ordered row.
+    const ORDERED: usize = 8;
+    /// Rows of labels between the choices and the ordered row: the nodes
+    /// with no focus that Tab passes after the focus, as most of a window's
+    /// nodes are.
+    const LABELS: usize = 8;
+
+    /// `core/focus_scopes_1k`: the window, laid out once, its toolbars
+    /// scopes of controls.
+    #[must_use]
+    pub fn focus_scopes_1k() -> Self {
+        Self::new(NodeFlags::TAB_CONTROL)
+    }
+
+    /// The same window with its toolbars not marked as controls.
+    #[must_use]
+    pub fn unmarked() -> Self {
+        Self::new(NodeFlags::NONE)
+    }
+
+    /// The window; each toolbar's scope takes `toolbar` besides the scope's
+    /// own flags.
+    ///
+    /// # Panics
+    ///
+    /// Never: the root takes every row and field.
+    fn new(toolbar: NodeFlags) -> Self {
+        let rows = Self::TOOLBARS + 4 + Self::LABELS;
+        let config = Config {
+            cells: 64,
+            nodes: (Self::TOOLBARS + Self::LABELS) * (Self::COLUMNS + 1)
+                + Self::COLUMNS
+                + Self::ORDERED
+                + 64,
+            rows: 64,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, Stacked);
+        phases.set_full_keyboard_access(false);
+        phases.set_viewport(
+            Self::COLUMNS as u32 * PITCH as u32,
+            rows as u32 * PITCH as u32,
+            1.0,
+        );
+        Self::mount(&mut phases.lease(), toolbar);
+        let mut load = Self {
+            phases,
+            pending: Pending::new(),
+            delta: FrameDelta::with_capacity(DeltaCapacity {
+                arena_bytes: 4 << 10,
+                segments: 8,
+                runs: 8,
+                edits: 8,
+                ids: 8,
+            }),
+            now: Instant::now(),
+        };
+        let _ = load.phases.frame(false, &mut load.delta);
+        load.delta.reset();
+        load.phases.rehover(load.now);
+        load
+    }
+
+    /// The window's nodes under the root.
+    fn mount(lease: &mut Lease<'_>, toolbar: NodeFlags) {
+        let root = lease.root();
+        lease
+            .set_flags(root, NodeFlags::KEYS)
+            .expect("root takes KEYS");
+        let field = NodeFlags::POINTER | NodeFlags::FOCUSABLE | NodeFlags::CLICK_FOCUS;
+        let scope = NodeFlags::FOCUS_SCOPE | NodeFlags::FOCUSABLE | NodeFlags::KEYS;
+        Self::fields(lease, root, 1, field);
+        for _ in 0..Self::TOOLBARS {
+            let bar = Self::row(lease, scope | toolbar);
+            Self::fields(lease, bar, Self::COLUMNS, field | NodeFlags::TAB_CONTROL);
+        }
+        let choices = Self::row(lease, scope);
+        Self::fields(lease, choices, Self::COLUMNS, field);
+        for _ in 0..Self::LABELS {
+            let labels = Self::row(lease, NodeFlags::NONE);
+            Self::fields(lease, labels, Self::COLUMNS, NodeFlags::NONE);
+        }
+        let ordered = Self::row(lease, NodeFlags::NONE);
+        let mut order = Self::fields(lease, ordered, Self::ORDERED, field);
+        order.reverse();
+        lease.set_tab_order(ordered, &order);
+        Self::fields(lease, root, 1, field);
+    }
+
+    /// A row under the root: a scope when `flags` say so.
+    fn row(lease: &mut Lease<'_>, flags: NodeFlags) -> NodeId {
+        let root = lease.root();
+        let spec = MountSpec {
+            flags,
+            ..MountSpec::new(NodeKind::new(2))
+        };
+        let board = Board {
+            columns: Self::COLUMNS,
+        };
+        let row = if flags.contains(NodeFlags::FOCUS_SCOPE) {
+            lease.mount(Some(root), At::End, spec, ScopeRow(board))
+        } else {
+            lease.mount(Some(root), At::End, spec, board)
+        };
+        row.expect("a row mounts")
+    }
+
+    /// `n` fields with `flags` under `at`.
+    fn fields(lease: &mut Lease<'_>, at: NodeId, n: usize, flags: NodeFlags) -> Vec<NodeId> {
+        let spec = MountSpec {
+            flags,
+            ..MountSpec::new(NodeKind::new(1))
+        };
+        (0..n)
+            .map(|_| lease.mount(Some(at), At::End, spec, Tile))
+            .collect::<Result<_, _>>()
+            .expect("a field mounts")
+    }
+
+    fn push_key(&mut self, key: NamedKey, modifiers: Modifiers, stamp: Stamp) {
+        for pressed in [true, false] {
+            self.pending.push(Input::Key {
+                key: Key::Named(key),
+                code: None,
+                pressed,
+                repeat: false,
+                modifiers,
+                text: Text::EMPTY,
+                command: None,
+                stamp,
+            });
+        }
+    }
+
+    /// Frame `k`; returns whether it showed plus whether a node has the
+    /// focus, summed into nothing the frame reads.
+    #[inline]
+    pub fn frame(&mut self, k: u64) -> u64 {
+        let stamp = Stamp::at(self.now);
+        let none = Modifiers::NONE;
+        match k % 4 {
+            0 => {
+                let (button, at) = (Button::Primary, Point::new(5.0, 5.0));
+                self.pending.push(Input::Down {
+                    button,
+                    at,
+                    modifiers: none,
+                    stamp,
+                });
+                self.pending.push(Input::Up {
+                    button,
+                    at,
+                    modifiers: none,
+                    stamp,
+                });
+                self.push_key(NamedKey::Tab, none, stamp);
+            }
+            1 => {
+                self.push_key(NamedKey::Home, none, stamp);
+                self.push_key(NamedKey::ArrowRight, none, stamp);
+            }
+            2 => self.push_key(NamedKey::Tab, none, stamp),
+            _ => {
+                self.push_key(NamedKey::Tab, none, stamp);
+                self.push_key(NamedKey::Tab, Modifiers::SHIFT, stamp);
+            }
+        }
+        self.phases.dispatch(&mut self.pending, self.now);
         let shown = self.phases.frame(false, &mut self.delta).shown;
         self.delta.reset();
         self.phases.rehover(self.now);
@@ -5072,18 +5335,19 @@ mod tests {
 
     use super::{
         BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
-        DecoratedFrame, DecoratedTextLoad, EQUAL, FocusLoad, FocusTabsLoad, FreshKind,
-        FreshPaintLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HIDDEN_ONESHOTS, HiddenOneshotLoad,
-        HitLoad, ICONS, IconLoad, KeyRouteDeadlineLoad, KeyRouteLoad, LABELS, LOOP_NODES,
-        LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, NOTE_EVERY, NumericDecoratedLoad,
-        PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad, PaintTextLoad,
-        PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad,
-        TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED, grid_lines, resize_width, strip_quads,
+        DecoratedFrame, DecoratedTextLoad, EQUAL, FocusLoad, FocusScopesLoad, FocusTabsLoad,
+        FreshKind, FreshPaintLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HIDDEN_ONESHOTS,
+        HiddenOneshotLoad, HitLoad, ICONS, IconLoad, KeyRouteDeadlineLoad, KeyRouteLoad, LABELS,
+        LOOP_NODES, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, NOTE_EVERY,
+        NumericDecoratedLoad, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind,
+        PaintLoad, PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad,
+        RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED,
+        grid_lines, resize_width, strip_quads,
     };
     use kui_records::KindId;
 
     use crate::input::Point;
-    use crate::node::NodeId;
+    use crate::node::{NodeFlags, NodeId};
     use crate::phase::{MEASURE, PAINT, PLACE, PROPS};
 
     fn fonts() -> Arc<FontLibrary> {
@@ -5999,9 +6263,49 @@ mod tests {
         }
     }
 
+    /// `core/focus_scopes_1k` Tabs past its toolbars into the choices, steps
+    /// in them, and goes through the ordered row by its order; unmarked
+    /// toolbars give the same focus.
+    #[test]
+    fn the_focus_scopes_load_passes_its_toolbars_and_follows_the_order() {
+        let loads = [
+            (FocusScopesLoad::focus_scopes_1k(), true),
+            (FocusScopesLoad::unmarked(), false),
+        ];
+        for (mut load, marked) in loads {
+            let root = load.phases.root();
+            let rows: Vec<_> = load.phases.nodes().children(root).unwrap().iter().collect();
+            assert_eq!(
+                rows.len(),
+                FocusScopesLoad::TOOLBARS + 4 + FocusScopesLoad::LABELS
+            );
+            let bar = load.phases.nodes().node(rows[1]).unwrap().flags();
+            assert_eq!(bar.contains(NodeFlags::TAB_CONTROL), marked);
+            let kids = |load: &FocusScopesLoad, at: usize| -> Vec<NodeId> {
+                load.phases
+                    .nodes()
+                    .children(rows[at])
+                    .unwrap()
+                    .iter()
+                    .collect()
+            };
+            let choices = kids(&load, FocusScopesLoad::TOOLBARS + 1);
+            let ordered = kids(
+                &load,
+                FocusScopesLoad::TOOLBARS + 2 + FocusScopesLoad::LABELS,
+            );
+            for (k, at) in [(0, 0), (1, 1), (2, 7), (3, 7), (4, 1), (5, 1), (6, 7)] {
+                load.frame(k);
+                let want = if k % 4 < 2 { choices[at] } else { ordered[at] };
+                assert_eq!(load.phases.focused(), Some(want), "frame {k}");
+            }
+        }
+    }
+
     /// `core/focus_tabs_1k` Tabs forward and backward across hidden pages,
     /// and hides the focused page while showing the next page each cycle,
-    /// exercising both `tab_past_hidden` and `check_hidden` (F-626).
+    /// exercising both `tab_walk` (Tab's second scan, past hidden nodes) and
+    /// `check_hidden` (F-626).
     #[test]
     fn the_focus_tabs_load_tabs_across_hidden_pages_and_hides_and_shows() {
         let mut load = FocusTabsLoad::focus_tabs_1k();

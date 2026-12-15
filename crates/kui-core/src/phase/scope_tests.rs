@@ -239,6 +239,29 @@ fn without_full_keyboard_access_tab_passes_the_controls() {
     assert_eq!(after(&mut w, Tab), Some(search), "the member it left");
 }
 
+/// A scope of controls is one: with Full Keyboard Access off Tab passes it
+/// whole, a field in it too; on, Tab enters it; a program reaches the field
+/// either way.
+#[test]
+fn a_scope_of_controls_is_passed_whole_without_full_keyboard_access() {
+    let (mut w, root) = window();
+    let first = w.add(root, "first", BOX, how(FOCUSABLE));
+    let bar = scope(&mut w, root, "bar", false);
+    let flags = SCOPE | FOCUSABLE | KEYS | CONTROL;
+    w.phases.lease().set_flags(bar, flags).unwrap();
+    let field = w.add(bar, "field", BOX, how(FOCUSABLE));
+    let last = w.add(root, "last", BOX, how(FOCUSABLE));
+    w.frame();
+    w.phases.set_full_keyboard_access(false);
+    ask(&mut w, Some(first));
+    assert_eq!(after(&mut w, NamedKey::Tab), Some(last), "passed whole");
+    assert_eq!(back(&mut w), Some(first));
+    assert_eq!(ask(&mut w, Some(bar)), Some(field), "a program reaches it");
+    w.phases.set_full_keyboard_access(true);
+    ask(&mut w, Some(first));
+    assert_eq!(after(&mut w, NamedKey::Tab), Some(field));
+}
+
 /// A focused member that goes, unmounted or hidden, leaves the focus to
 /// another member of its scope; with none left, to the scope itself.
 #[test]
@@ -264,6 +287,42 @@ fn a_focused_member_that_goes_leaves_the_focus_in_its_scope() {
     w.frame();
     w.phases.rehover(w.now);
     assert_eq!(w.phases.focused(), Some(bar), "no member left");
+}
+
+/// Tab from a focus a frame hid, before the re-test that would move it:
+/// it counts from where the focus sits (its scope, or itself in a listed
+/// container) and stops at no hidden node.
+#[test]
+fn tab_from_a_hidden_focus_counts_from_its_place() {
+    let (mut w, root) = window();
+    let fa = w.add(root, "fa", BOX, how(FOCUSABLE));
+    let page = w.add(root, "page", BOX, PLAIN);
+    let bar = scope(&mut w, page, "bar", false);
+    w.add(bar, "a", BOX, how(FOCUSABLE));
+    let b = w.add(bar, "b", BOX, how(FOCUSABLE));
+    let form = w.add(page, "form", BOX, PLAIN);
+    let c = w.add(form, "c", BOX, how(FOCUSABLE));
+    let d = w.add(form, "d", BOX, how(FOCUSABLE));
+    let fb = w.add(root, "fb", BOX, how(FOCUSABLE));
+    w.phases.lease().set_tab_order(form, &[d, c]);
+    let from = |w: &mut Win, focus: NodeId, backwards: bool| {
+        w.hide(root, 1, false);
+        w.frame();
+        w.phases.rehover(w.now);
+        assert_eq!(ask(w, Some(focus)), Some(focus));
+        w.hide(root, 1, true);
+        w.frame();
+        assert_eq!(w.phases.focused(), Some(focus), "not re-tested yet");
+        if backwards {
+            back(w)
+        } else {
+            after(w, NamedKey::Tab)
+        }
+    };
+    assert_eq!(from(&mut w, b, false), Some(fb), "out of a hidden scope");
+    assert_eq!(from(&mut w, b, true), Some(fa));
+    assert_eq!(from(&mut w, d, false), Some(fb), "out of a hidden order");
+    assert_eq!(from(&mut w, d, true), Some(fa));
 }
 
 /// A container's own Tab order: the nodes listed first, wherever they are
@@ -528,6 +587,11 @@ fn tab_goes_where_the_rules_say_over_random_trees() {
             let mut flags = NodeFlags::NONE;
             if rng.chance(25) {
                 flags |= SCOPE | FOCUSABLE;
+                // A scope of controls, which Tab passes whole with Full
+                // Keyboard Access off.
+                if rng.chance(30) {
+                    flags |= CONTROL;
+                }
             } else if rng.chance(75) {
                 flags |= FOCUSABLE;
                 if rng.chance(40) {

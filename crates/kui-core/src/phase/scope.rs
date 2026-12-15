@@ -14,7 +14,10 @@
 //!
 //! **Full Keyboard Access** is the macOS setting that lets Tab reach every
 //! control. Off, Tab passes the [`NodeFlags::TAB_CONTROL`] nodes, and a
-//! scope whose members are all such ones.
+//! scope whose members are all such ones. A scope that carries the flag
+//! itself (a toolbar marked as controls) is passed by the first scan, as a
+//! control is; an unmarked one is picked, found to have no member it can
+//! take, and passed by the second.
 //!
 //! **A Tab order of a container's own** ([`super::Kids::tab_order`]) puts
 //! some of its descendants first, in an order given; the rest follow in tree

@@ -1,6 +1,7 @@
-//! Tab and the arrows among real controls: a `FocusScope` of buttons, Full
-//! Keyboard Access off, a pop-up of buttons alone, the node a pop-up's
-//! content names for the focus, and a Tab order of a container's own.
+//! Tab and the arrows among real controls: a `FocusScope` of buttons, a
+//! field in one, Full Keyboard Access off, a pop-up of buttons alone, the
+//! node a pop-up's content names for the focus, and a Tab order of a
+//! container's own.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -33,9 +34,12 @@ kui_core::state! {
     }
 }
 
-/// A 40x20 box Tab always stops at, as at a text field.
+/// A 40x20 box Tab always stops at, as at a text field; one that `types`
+/// takes plain keys as one does ([`NodeFlags::TEXT_ENTRY`]).
 #[derive(PartialEq)]
-struct Field;
+struct Field {
+    types: bool,
+}
 
 struct FieldBody;
 
@@ -49,8 +53,13 @@ impl Widget for Field {
     type Body = FieldBody;
 
     fn spec(&self) -> MountSpec {
+        let types = if self.types {
+            NodeFlags::TEXT_ENTRY
+        } else {
+            NodeFlags::NONE
+        };
         MountSpec {
-            flags: NodeFlags::FOCUSABLE,
+            flags: NodeFlags::FOCUSABLE | types,
             ..MountSpec::new(NodeKind::new(1))
         }
     }
@@ -84,6 +93,8 @@ enum Middle {
     /// A sheet of three fields, the last in a column of its own, which the
     /// content names for the focus.
     Sheet,
+    /// A column scope of a button, a field that types and a button.
+    Form,
 }
 
 #[derive(PartialEq)]
@@ -118,7 +129,7 @@ impl PageView {
     }
 
     fn field(&self, ui: &mut Ui<'_>, name: &'static str) -> Option<NodeId> {
-        self.named(name, ui.add(Field.key(id(name))))
+        self.named(name, ui.add(Field { types: false }.key(id(name))))
     }
 
     fn button(&self, ui: &mut Ui<'_>, name: &'static str) -> Option<NodeId> {
@@ -161,6 +172,13 @@ impl Component for PageView {
                         self.button(ui, "cancel");
                         let ok = self.button(ui, "ok");
                         ui.initial_focus(ok);
+                    });
+                }
+                Middle::Form => {
+                    ui.focus_scope(FocusScope::column()).show(|ui| {
+                        self.button(ui, "one");
+                        self.named("text", ui.add(Field { types: true }.key(id("text"))));
+                        self.button(ui, "three");
                     });
                 }
                 Middle::Sheet => {
@@ -315,14 +333,24 @@ fn a_column_wraps_when_told_to() {
     assert_eq!(w.key(ArrowRight), Some("one"), "not its axis");
 }
 
-/// Full Keyboard Access off, Tab passes a scope of buttons.
+/// Full Keyboard Access off, Tab passes a scope of buttons, one that says
+/// they are controls the same way; on, Tab gives either its first.
 #[test]
 fn without_full_keyboard_access_tab_passes_buttons() {
-    let mut w = Window::new(Middle::Tools(FocusScope::row()));
-    w.phases.set_full_keyboard_access(false);
-    assert_eq!(w.key(NamedKey::Tab), Some("first"));
-    assert_eq!(w.key(NamedKey::Tab), Some("last"));
-    assert_eq!(w.key(NamedKey::Tab), Some("first"));
+    for scope in [FocusScope::row(), FocusScope::row().controls()] {
+        let mut w = Window::new(Middle::Tools(scope));
+        let one = w.names.lock().unwrap()["one"];
+        let nodes = w.phases.nodes();
+        let bar = nodes.node(one).unwrap().parent().unwrap();
+        let marked = nodes.node(bar).unwrap().flags();
+        assert_eq!(marked.contains(NodeFlags::TAB_CONTROL), scope.controls);
+        w.phases.set_full_keyboard_access(false);
+        assert_eq!(w.key(NamedKey::Tab), Some("first"));
+        assert_eq!(w.key(NamedKey::Tab), Some("last"), "{scope:?}");
+        assert_eq!(w.key(NamedKey::Tab), Some("first"));
+        w.phases.set_full_keyboard_access(true);
+        assert_eq!(w.key(NamedKey::Tab), Some("one"), "{scope:?}");
+    }
 }
 
 /// An alert of buttons alone, with Full Keyboard Access off, takes the
@@ -385,4 +413,26 @@ fn a_view_puts_its_fields_in_its_own_order() {
     let mut w = Window::new(Middle::Swapped);
     let lap: Vec<_> = (0..5).filter_map(|_| w.key(NamedKey::Tab)).collect();
     assert_eq!(lap, ["first", "b", "a", "last", "first"]);
+}
+
+/// A field in a column scope keeps the up and down arrows, Home and End:
+/// the scope takes none of its keys while it has the focus, and Tab leaves
+/// it.
+#[test]
+fn a_field_in_a_scope_keeps_its_keys() {
+    use NamedKey::{ArrowDown, ArrowUp, End, Home, Tab};
+    let mut w = Window::new(Middle::Form);
+    w.key(Tab);
+    assert_eq!(w.key(Tab), Some("one"));
+    assert_eq!(w.key(ArrowDown), Some("text"));
+    assert_eq!(w.key(ArrowDown), Some("text"), "the field keeps it");
+    assert_eq!(w.key(ArrowUp), Some("text"));
+    assert_eq!(w.key(End), Some("text"));
+    assert_eq!(w.key(Home), Some("text"));
+    assert_eq!(w.key(Tab), Some("last"));
+    assert_eq!(
+        w.key_with(Tab, Modifiers::SHIFT),
+        Some("text"),
+        "back where it left"
+    );
 }
