@@ -367,9 +367,9 @@ mod tests {
         let length = (to[0] - from[0]).hypot(to[1] - from[1]);
         let along = [(to[0] - from[0]) / length, (to[1] - from[1]) / length];
         let at = |t: f64| [from[0] + along[0] * t, from[1] + along[1] * t];
-        let pieces: Vec<_> = (0u32..)
+        let count = (length / (on + off)).ceil() as u32;
+        let pieces: Vec<_> = (0..count)
             .map(|k| f64::from(k) * (on + off))
-            .take_while(|&start| start < length)
             .map(|start| (at(start), at((start + on).min(length))))
             .collect();
         let inside = |x: f64, y: f64| {
@@ -382,7 +382,7 @@ mod tests {
             })
         };
         const GRID: u32 = 16;
-        let exact = |x: u32, y: u32| {
+        let exact = |x: i32, y: i32| {
             let hits = (0..GRID * GRID)
                 .filter(|i| {
                     let (i, j) = (f64::from(i % GRID), f64::from(i / GRID));
