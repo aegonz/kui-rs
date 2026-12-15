@@ -231,7 +231,9 @@ impl NodeFlags {
             | Self::MODAL.0
             | Self::HOTKEYS.0
             | Self::WAKES.0
-            | Self::WALL.0,
+            | Self::WALL.0
+            | Self::FOCUS_SCOPE.0
+            | Self::IN_SCOPE.0,
     );
     /// The node edits text. While it has the focus, the host routes keys
     /// through its text system, and the text and editing commands the
@@ -293,6 +295,24 @@ impl NodeFlags {
     /// inside the field (such as its stepper) keeps the focus. Dynamic
     /// (not in [`Self::AT_MOUNT`]).
     pub const BLUR_OUTSIDE: Self = Self(1 << 17);
+    /// The node is a focus scope: the `FOCUSABLE` nodes below it are one Tab
+    /// stop together, as in a toolbar or a radio list. Tab gives the focus
+    /// to the one that had it when it last left the scope, else to the
+    /// first, and from inside leaves them all; the node's body moves it
+    /// among them ([`crate::phase::EventCx::focus_step_in_scope`], on an
+    /// arrow key usually, for which it sets [`Self::KEYS`]). Mount it with
+    /// [`Self::FOCUSABLE`]: it is the stop, and without it Tab reaches none
+    /// of its members (clearing it later disables the scope). It hands on
+    /// every focus it is given. Fixed at mount.
+    pub const FOCUS_SCOPE: Self = Self(1 << 18);
+    /// Tab passes the node, `FOCUSABLE` or not: it is below a
+    /// [`Self::FOCUS_SCOPE`] node, whose one stop it shares. Every node
+    /// mounted below one has it. A table root may be mounted with it, to
+    /// take the focus a program gives it and be no Tab stop (a pop-up's
+    /// does); the nodes below that root are as they would be without it. On
+    /// any other node the mount takes it from the parent alone. Fixed at
+    /// mount.
+    pub const IN_SCOPE: Self = Self(1 << 19);
     /// The node made states at its init ([`crate::phase::Body::init`]):
     /// they are freed at its unmount. Set by the core, never by a mount or
     /// [`NodeTable::set_flags`], which keep it as it is
@@ -302,6 +322,13 @@ impl NodeFlags {
     /// takes no pointer input while its dismissal waits for its delivery
     /// ([`crate::overlay`]). Set by the core ([`Self::CORE_SET`]).
     pub const INERT: Self = Self(1 << 21);
+    /// The node is a control that Tab reaches only with Full Keyboard
+    /// Access on ([`crate::phase::Phases::set_full_keyboard_access`]): a
+    /// button, a checkbox, a segmented control. A text field, a list and a
+    /// table, which Tab always reaches, do not set it. A program's focus and
+    /// a focus scope's steps reach it either way. Dynamic (not in
+    /// [`Self::AT_MOUNT`]).
+    pub const TAB_CONTROL: Self = Self(1 << 22);
     /// The node declared a pop-up that is still in the window's table
     /// ([`crate::phase::Kids::portal`]): the end of its Build closes the
     /// ones it did not name, and its unmount closes them all. Set by the
@@ -1250,8 +1277,17 @@ impl NodeTable {
         if flags.contains(NodeFlags::WALL) {
             flags.insert(NodeFlags::WAKES);
         }
-        if parent != NIL && self.flags[parent as usize].contains(NodeFlags::OVERLAY) {
-            flags.insert(NodeFlags::OVERLAY);
+        if parent != NIL {
+            flags.remove(NodeFlags::IN_SCOPE);
+            let up = self.flags[parent as usize];
+            if up.contains(NodeFlags::OVERLAY) {
+                flags.insert(NodeFlags::OVERLAY);
+            }
+            if up.intersects(NodeFlags::FOCUS_SCOPE | NodeFlags::IN_SCOPE)
+                && (up.contains(NodeFlags::FOCUS_SCOPE) || self.parent[parent as usize] != NIL)
+            {
+                flags.insert(NodeFlags::IN_SCOPE);
+            }
         }
         if parent == NIL {
             flags.insert(NodeFlags::ORIGIN);

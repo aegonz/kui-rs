@@ -110,6 +110,7 @@
 //! into the delta: see [`crate::paint`].
 
 mod action;
+mod by_node;
 mod commands;
 mod controls;
 mod cx;
@@ -126,6 +127,7 @@ mod owners;
 mod pool;
 mod popups;
 mod reconcile;
+mod scope;
 mod seat;
 mod state;
 mod text;
@@ -1411,6 +1413,9 @@ impl Tree {
         self.dry[index] = Dry::default();
         self.boxes.on_mount(index);
         self.work.dry_used[index] = false;
+        if spec.flags.contains(NodeFlags::FOCUS_SCOPE) {
+            self.made_scope(node);
+        }
         if self
             .table
             .node(node)
@@ -6824,6 +6829,8 @@ mod overflow_tests;
 mod owned_tests;
 #[cfg(all(test, not(loom)))]
 mod popup_tests;
+#[cfg(all(test, not(loom)))]
+mod scope_tests;
 #[cfg(all(test, not(loom)))]
 mod seat_tests;
 #[cfg(all(test, not(loom)))]

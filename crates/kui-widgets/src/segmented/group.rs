@@ -1561,7 +1561,7 @@ where
 
     fn spec(&self) -> MountSpec {
         let flags = if self.enabled && (self.preset_cap > 0 || self.has_custom) {
-            NodeFlags::FOCUSABLE
+            NodeFlags::FOCUSABLE | NodeFlags::TAB_CONTROL
         } else {
             NodeFlags::NONE
         };

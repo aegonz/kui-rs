@@ -94,15 +94,13 @@ pub enum Focus {
     /// It stays where it is: a combo box's list (its field drives it), a
     /// tooltip, a toast.
     Keep,
-    /// Into the pop-up's first Tab stop, after its first layout: a menu, a
-    /// popover, a sheet.
+    /// Into the pop-up, after its first layout: a menu, a popover, a sheet.
+    /// To the node its content named
+    /// ([`crate::phase::Kids::initial_focus`]), when that can take it, else
+    /// to its first Tab stop. With none (an alert of buttons alone, Full
+    /// Keyboard Access off) to its root, so that its keys still reach it,
+    /// and its close still gives the focus back.
     Into,
-    /// Into the root's own child with this reconcile key, after its first
-    /// layout; its first Tab stop when no such node can take the focus.
-    /// Only the root's own children are searched (keys are a parent's
-    /// own), so a node inside the panel, such as a sheet's default button,
-    /// is not reached by its key.
-    Key(u64),
 }
 
 /// Whether a pop-up takes the pointer everywhere in the window.
@@ -301,8 +299,8 @@ pub struct PopupSpec {
 }
 
 // Copied by value at each naming, and with its entry by the anchor pass:
-// a field that grows it is a cost on both.
-const _: () = assert!(size_of::<PopupSpec>() == 144);
+// a field that grows it is a cost on both. A debug `NodeId` carries a tag.
+const _: () = assert!(size_of::<PopupSpec>() == if cfg!(debug_assertions) { 128 } else { 124 });
 
 /// How a pop-up comes in or goes ([`PopupSpec::enter`],
 /// [`PopupSpec::exit`]), drawn by the core on its placement row.

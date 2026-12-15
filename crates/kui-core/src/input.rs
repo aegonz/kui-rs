@@ -976,6 +976,20 @@ pub enum Step {
     Back,
 }
 
+/// A step among the members of a focus scope
+/// ([`crate::phase::EventCx::focus_step_in_scope`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScopeStep {
+    /// To the next member in tree order.
+    Next,
+    /// To the one before.
+    Back,
+    /// To the first member.
+    First,
+    /// To the last.
+    Last,
+}
+
 /// What moved the key focus ([`Event::FocusGained`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FocusCause {

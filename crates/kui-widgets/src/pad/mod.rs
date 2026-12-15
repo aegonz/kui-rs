@@ -1361,7 +1361,7 @@ where
         }
         let mut flags = NodeFlags::POINTER | NodeFlags::CURSOR | NodeFlags::WAKES;
         if self.pad.enabled {
-            flags |= NodeFlags::FOCUSABLE;
+            flags |= NodeFlags::FOCUSABLE | NodeFlags::TAB_CONTROL;
         }
         if self.pad.hold.duration_ms() > 0 {
             flags |= NodeFlags::GESTURES;

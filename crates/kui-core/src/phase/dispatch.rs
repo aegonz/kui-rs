@@ -138,7 +138,9 @@
 //! is a stop unless an ancestor is hidden), wrapping once (with no focus:
 //! the first, or last, in the last root with `KEYS` or `MODAL`, or else
 //! in the window's first root). So a modal root keeps the focus that is
-//! in it. That is O(the root's nodes), on that key's frame only.
+//! in it. That is O(the root's nodes), on that key's frame only. A focus
+//! scope is one stop, a control is one only with Full Keyboard Access, and
+//! a container may put its stops in an order of its own (see `scope`).
 //!
 //! **Gestures.** They follow the first button of a press, on its target,
 //! by the OS's stamps, and bubble up the target's `POINTER` ancestors as
@@ -313,7 +315,7 @@
 //! focus: O(1) each for a node that had a layout. A focus move reads the
 //! new focus's layout once. No key, press, wheel or move checks more than
 //! before; Tab tests only its pick for hidden, and scans again only when
-//! the pick is hidden.
+//! the pick is hidden (`scope` has the other two cases).
 //! Nothing here allocates once the chain, the scan's path, the focus and
 //! gesture paths and the index's stack have held as many entries as they
 //! hold now; the chain and the paths hold 64 from the start, and the stack
@@ -906,6 +908,8 @@ const INPUT_FOCUS_TAKES_TEXT: u8 = 1 << 3;
 /// A node holds a deadline ([`HeldKeys::node_deadlines`]): kept inline so
 /// an idle window reads no box.
 const INPUT_HAS_DEADLINES: u8 = 1 << 4;
+/// Full Keyboard Access is off ([`Phases::set_full_keyboard_access`]).
+const INPUT_NO_TAB_CONTROLS: u8 = 1 << 5;
 
 /// The pointer's state between dispatches.
 #[derive(Debug)]
@@ -994,7 +998,7 @@ pub(super) struct InputState {
     text_dropped: u64,
     /// Packed booleans (`INPUT_BEEP`, `INPUT_COPIED`,
     /// `INPUT_FOCUS_ORIGINS_STALE`, `INPUT_FOCUS_TAKES_TEXT`,
-    /// `INPUT_HAS_DEADLINES`).
+    /// `INPUT_HAS_DEADLINES`, `INPUT_NO_TAB_CONTROLS`).
     flags: u8,
     /// The focused node when it takes text, as last seen: inline, since
     /// each delivered event compares it and each Place, Paint and Props
@@ -1008,6 +1012,20 @@ pub(super) struct InputState {
 }
 
 impl InputState {
+    /// Whether Tab reaches every control
+    /// ([`Phases::set_full_keyboard_access`]).
+    pub(super) const fn tab_controls(&self) -> bool {
+        self.flags & INPUT_NO_TAB_CONTROLS == 0
+    }
+
+    pub(super) const fn set_tab_controls(&mut self, on: bool) {
+        if on {
+            self.flags &= !INPUT_NO_TAB_CONTROLS;
+        } else {
+            self.flags |= INPUT_NO_TAB_CONTROLS;
+        }
+    }
+
     pub(super) fn new() -> Self {
         Self {
             pointer: None,
@@ -1514,9 +1532,8 @@ pub(super) fn tab_stop(tree: &Tree, node: NodeId) -> bool {
 /// walk up stops at the first node with a layout (shown) or that a frame
 /// passed over without one (hidden): O(1) for a node that had a layout,
 /// O(the new nodes above it) for one that awaits its first. Out of line:
-/// Tab calls it for its pick when that has no layout (and its rare second
-/// scan for an uncommitted focus), and only a hide, a mount or a focus ask
-/// reach it otherwise.
+/// Tab calls it for its pick when that has no layout, and only a hide, a
+/// mount, a focus ask or Tab's rare second scan reach it otherwise.
 #[cold]
 #[inline(never)]
 pub(super) fn hidden(tree: &Tree, node: NodeId) -> bool {
@@ -1588,6 +1605,15 @@ pub(super) fn has(table: &NodeTable, node: NodeId, flag: NodeFlags) -> bool {
     table
         .node(node)
         .is_some_and(|node| node.flags().contains(flag))
+}
+
+/// Whether `node` is `FOCUSABLE` and has no flag of `skip`
+/// ([`Phases::tab_skip`]): one test of its flags.
+fn stops(table: &NodeTable, node: NodeId, skip: NodeFlags) -> bool {
+    let of = NodeFlags::FOCUSABLE.bits() | skip.bits();
+    table
+        .node(node)
+        .is_some_and(|node| node.flags().bits() & of == NodeFlags::FOCUSABLE.bits())
 }
 
 impl Phases {
@@ -2914,9 +2940,14 @@ impl Phases {
         let Some(to) = self.tab_pick(Some(from), step == Step::Back) else {
             return false;
         };
+        self.ask_key_focus(to);
+        true
+    }
+
+    /// Ask for the focus to move to `to`, as a key moves it: visible.
+    pub(super) const fn ask_key_focus(&mut self, to: NodeId) {
         self.input.asked = Asked::To(to, FocusCause::Keyboard);
         self.input.armed = true;
-        true
     }
 
     /// `node`, mounted, asked for the capture with a button held. Out of
@@ -3656,6 +3687,8 @@ impl Phases {
     /// the text owner is followed (`ime`).
     fn set_focus(&mut self, to: Option<NodeId>, by: FocusCause, stamp: Stamp, now: Instant) {
         let from = self.tree.focus;
+        // A focus scope hands the focus on to one of its members.
+        let to = to.map(|node| self.tree.scope_target(node));
         if from == to {
             return;
         }
@@ -3696,8 +3729,9 @@ impl Phases {
         {
             self.focus_gate(from, to);
         }
-        if from.is_some() {
+        if let Some(from) = from {
             self.unmark_owner(stamp, now);
+            self.tree.scope_focus_left(from, to);
         }
         let visible = match by {
             FocusCause::Keyboard => true,
@@ -4026,11 +4060,13 @@ impl Phases {
     /// as it did before hidden nodes were passed, so its loop tests no more
     /// than that (a test for hidden in the loop cost the `core/focus_1k`
     /// workload 8 % more instructions a frame, F-619). Only its pick is
-    /// tested: a hidden pick (one a parent's run passed over, or one under
-    /// such a node: Tab into a tab's hidden page) asks for a second scan
-    /// that passes every hidden node. Both pick the same node whenever the
-    /// first pick is not hidden, since the second scan's stops are the
-    /// first's less the hidden ones.
+    /// tested ([`Self::tab_settle`]): a hidden pick (one a parent's run
+    /// passed over, or one under such a node: Tab into a tab's hidden page)
+    /// asks for a second scan that passes every hidden node. Both pick the
+    /// same node whenever the pick stands (`scope`'s `tab_settle`), since
+    /// the second scan's stops are the first's less the hidden ones and the
+    /// scopes with no member, in another order only under a container with
+    /// an order of its own.
     #[inline(never)]
     fn tab(&mut self, back: bool, stamp: Stamp, now: Instant) {
         let to = self.tab_pick(self.tree.focus, back);
@@ -4042,28 +4078,36 @@ impl Phases {
     /// Tab's pick from `focus` (see [`Self::tab`]).
     fn tab_pick(&self, focus: Option<NodeId>, back: bool) -> Option<NodeId> {
         let table = &self.tree.table;
-        let scope = match focus {
-            Some(node) => table.ancestors(node).last(),
-            None => Some(self.key_root().unwrap_or(self.root)),
+        let root = match focus {
+            Some(node) => table.ancestors(node).last()?,
+            None => self.key_root().unwrap_or(self.root),
         };
-        let order = scope.and_then(|root| table.preorder(root))?;
+        let order = table.preorder(root)?;
+        // From inside a focus scope, Tab counts from the scope.
+        let focus = focus.map(|node| self.tree.tab_place(node));
+        let skip = self.tab_skip();
         let to = if back {
-            let (mut last, mut before) = (None, None);
-            let mut past = false;
-            for node in order {
+            // The last stop before the focus; with none before it (or no
+            // focus), the last of all.
+            let mut order = order;
+            let (mut before, mut past) = (None, false);
+            for node in order.by_ref() {
                 if Some(node) == focus {
-                    if before.is_some() {
-                        break;
-                    }
                     past = true;
-                } else if has(table, node, NodeFlags::FOCUSABLE) && tab_stop(&self.tree, node) {
-                    last = Some(node);
-                    if !past {
+                    break;
+                }
+                if stops(table, node, skip) && tab_stop(&self.tree, node) {
+                    before = Some(node);
+                }
+            }
+            if past && before.is_none() {
+                for node in order {
+                    if stops(table, node, skip) && tab_stop(&self.tree, node) {
                         before = Some(node);
                     }
                 }
             }
-            before.or(last)
+            before
         } else {
             let mut first = None;
             let mut past = false;
@@ -4071,91 +4115,22 @@ impl Phases {
             for node in order {
                 if Some(node) == focus {
                     past = true;
-                } else if has(table, node, NodeFlags::FOCUSABLE) && tab_stop(&self.tree, node) {
+                } else if (past || first.is_none())
+                    // Before the focus only the first stop counts: the
+                    // others are passed untested.
+                    && stops(table, node, skip)
+                    && tab_stop(&self.tree, node)
+                {
                     if past {
                         after = Some(node);
                         break;
                     }
-                    if first.is_none() {
-                        first = Some(node);
-                    }
+                    first = Some(node);
                 }
             }
             after.or(first)
         };
-        if let Some(node) = to
-            && self.tree.entries[node.index() as usize].committed.is_none()
-            && hidden(&self.tree, node)
-        {
-            return self.tab_past_hidden(focus, back);
-        }
-        to
-    }
-
-    /// Tab's second scan, when the first picked a hidden node: the same
-    /// scan skipping every hidden subtree with
-    /// [`crate::slots::Preorder::skip_children`]. A copy of the first's loop,
-    /// so that loop stays as it was before hidden nodes were passed.
-    #[cold]
-    #[inline(never)]
-    fn tab_past_hidden(&self, focus: Option<NodeId>, back: bool) -> Option<NodeId> {
-        let table = &self.tree.table;
-        let scope = match focus {
-            Some(node) => table.ancestors(node).last(),
-            None => Some(self.key_root().unwrap_or(self.root)),
-        };
-        let mut order = scope.and_then(|root| table.preorder(root))?;
-        let focus_hidden = focus.is_some_and(|node| {
-            self.tree.entries[node.index() as usize].committed.is_none() && hidden(&self.tree, node)
-        });
-        let (mut first, mut last, mut before, mut after) = (None, None, None, None);
-        let mut past = false;
-        while let Some(node) = order.next() {
-            let index = node.index() as usize;
-            let committed = self.tree.entries[index].committed.is_some();
-            if !committed && self.tree.dry[index].built.since_mount() {
-                // Hiding clears every descendant's layout, so no node below a
-                // hidden one is a shown stop. If the current focus sits inside
-                // this hidden subtree (hidden before rehover, or focused on
-                // trust), advance `past` before stepping over the subtree.
-                if focus_hidden
-                    && !past
-                    && let Some(focused) = focus
-                    && table.ancestors(focused).any(|up| up == node)
-                {
-                    if back && before.is_some() {
-                        break;
-                    }
-                    past = true;
-                }
-                order.skip_children();
-                continue;
-            }
-            if Some(node) == focus {
-                if back && before.is_some() {
-                    break;
-                }
-                past = true;
-            } else if has(table, node, NodeFlags::FOCUSABLE)
-                && (!committed || has_area(&self.tree.rects[index]))
-            {
-                first = first.or(Some(node));
-                last = Some(node);
-                if !past {
-                    before = Some(node);
-                } else if after.is_none() {
-                    after = Some(node);
-                    if !back {
-                        break;
-                    }
-                }
-            }
-        }
-        if back {
-            before.or(last)
-        } else {
-            after.or(first)
-        }
+        self.tab_settle(to?, (root, focus), back)
     }
 
     /// A hit test at `at` into the next chain: the roots in turn (see the

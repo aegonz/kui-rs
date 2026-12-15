@@ -315,6 +315,28 @@ fn idle_window_does_no_work_initially_and_after_interactions() {
     );
 }
 
+/// With Full Keyboard Access off, as macOS ships, Tab passes the buttons
+/// and goes from field to field.
+#[test]
+fn tab_passes_the_buttons_without_full_keyboard_access() {
+    let env = Env::PANEL.with_viewport(Viewport {
+        width: 1280,
+        height: 800,
+        scale: 1.0,
+    });
+    let (mut harness, _, _, _) = spawn_app(env, None);
+    let w = locate_widgets(&harness);
+    harness
+        .core_mut()
+        .phases_mut()
+        .set_full_keyboard_access(false);
+    for node in [w.name_field.0, w.note_field.0, w.name_field.0] {
+        harness.key_named(NamedKey::Tab, Modifiers::NONE);
+        harness.step();
+        assert_eq!(harness.core().phases().focused(), Some(node));
+    }
+}
+
 #[test]
 fn tab_focus_order_editing_and_form_submission() {
     let env = Env::PANEL.with_viewport(Viewport {

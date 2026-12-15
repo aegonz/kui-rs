@@ -2205,3 +2205,116 @@ fn closing_a_pop_up_allocates_nothing() {
     }
     assert_eq!(measured, 0, "32 close frames allocated {measured}");
 }
+
+/// A 100 x 20 box, its children stacked below each other in it.
+struct Strip;
+
+impl Body for Strip {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let mut child = cx.first_child();
+        while let Some(at) = child {
+            cx.measure(at, Constraints::loose(Size::new(100.0, 20.0)));
+            child = cx.next_sibling(at);
+        }
+        Size::new(100.0, 20.0)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut kui_core::phase::PlaceCx<'_>) {
+        let (mut child, mut y) = (cx.first_child(), 0.0);
+        while let Some(at) = child {
+            cx.place(at, 0.0, y);
+            y += 20.0;
+            child = cx.next_sibling(at);
+        }
+    }
+}
+
+/// Tab into a focus scope, out of it and back allocates nothing, the first
+/// time too: the scope's place for the member it is left on was made at its
+/// mount.
+#[test]
+fn tab_through_a_focus_scope_allocates_nothing_the_first_time() {
+    use kui_core::input::{Input, Key, Modifiers, NamedKey, Pending, Stamp, Text};
+    let planted = allocations(|| {
+        std::hint::black_box(Box::new(0_u64));
+    });
+    assert_eq!(planted, 1, "positive control: counting allocator works");
+
+    let mut phases = Phases::new(Config::default(), || {}, Strip);
+    phases.set_viewport(800, 600, 1.0);
+    let mut delta = FrameDelta::new();
+    let field = MountSpec {
+        flags: NodeFlags::FOCUSABLE,
+        ..MountSpec::new(NodeKind::new(1))
+    };
+    let scope = MountSpec {
+        flags: NodeFlags::FOCUSABLE | NodeFlags::FOCUS_SCOPE,
+        ..MountSpec::new(NodeKind::new(2))
+    };
+    let root = phases.root();
+    let (first, second) = {
+        let mut lease = phases.lease();
+        lease.set_flags(root, NodeFlags::KEYS).expect("mounted");
+        let first = lease
+            .mount(Some(root), At::End, field, Strip)
+            .expect("a field");
+        let second = lease
+            .mount(Some(root), At::End, field, Strip)
+            .expect("a field");
+        let bar = lease
+            .mount(Some(root), At::End, scope, Strip)
+            .expect("a scope");
+        for _ in 0..3 {
+            lease
+                .mount(Some(bar), At::End, field, Strip)
+                .expect("a member");
+        }
+        lease
+            .mount(Some(root), At::End, field, Strip)
+            .expect("a field");
+        (first, second)
+    };
+    phases.frame(false, &mut delta);
+    delta.reset();
+    let mut pending = Pending::new();
+    let mut press = |phases: &mut Phases, key: NamedKey, modifiers: Modifiers| {
+        for pressed in [true, false] {
+            pending.push(Input::Key {
+                key: Key::Named(key),
+                code: None,
+                pressed,
+                repeat: false,
+                modifiers,
+                text: Text::EMPTY,
+                command: None,
+                stamp: Stamp::at(Instant::now()),
+            });
+        }
+        phases.dispatch(&mut pending, Instant::now());
+    };
+    // Warm: Tab between the two fields before the scope, never into it.
+    phases.lease().focus(Some(first));
+    for _ in 0..8 {
+        press(&mut phases, NamedKey::Tab, Modifiers::NONE);
+        press(&mut phases, NamedKey::Tab, Modifiers::SHIFT);
+    }
+    assert_eq!(phases.focused(), Some(first));
+    press(&mut phases, NamedKey::Tab, Modifiers::NONE);
+    assert_eq!(phases.focused(), Some(second));
+    let measured = allocations(|| {
+        // Into the scope, out past it, back in and out the other way.
+        for (key, modifiers) in [
+            (NamedKey::Tab, Modifiers::NONE),
+            (NamedKey::Tab, Modifiers::NONE),
+            (NamedKey::Tab, Modifiers::SHIFT),
+            (NamedKey::Tab, Modifiers::SHIFT),
+        ] {
+            press(&mut phases, key, modifiers);
+        }
+    });
+    assert_eq!(phases.focused(), Some(second), "out the way it came in");
+    assert_eq!(
+        measured, 0,
+        "the first Tabs through a scope allocated {measured}"
+    );
+}

@@ -51,8 +51,8 @@ use kui_theme_rubber::{RUBBER, THEME};
 use kui_theme_trough::{CERAMIC_FIELD, CLOUD, CYAN, GLACIER, PLUM};
 use kui_widgets::{
     Ambient, AmbientKind, Anchor, Blend, Button, Click, Component, Cue, EffectRecipe, EffectSet,
-    Elevation, Emitter, Feel, FeelId, Finish, Label, Lay, OnToggle, PaletteId, Root, SchemeId,
-    Sprite, State, States, Themes, Toggle, Token, Ui, Widget, WidgetProps,
+    Elevation, Emitter, Feel, FeelId, Finish, FocusScope, Label, Lay, OnToggle, PaletteId, Root,
+    SchemeId, Sprite, State, States, Themes, Toggle, Token, Ui, Widget, WidgetProps,
 };
 
 use crate::showcase::{CLEAR_SLOT, follow_system};
@@ -1115,7 +1115,8 @@ impl Component for AmbientsPanel {
                 });
                 ui.sized(SizedBox::height(KEY_ROW_H)).key(1).show(|ui| {
                     if on {
-                        ui.row().gap(6.0).show(|ui| {
+                        // One Tab stop: the arrows move between them.
+                        ui.focus_scope(FocusScope::row().gap(6.0)).show(|ui| {
                             ui.add(Button::labeled("Drift", LABEL, ()).fx_also(&DRIFT_FX));
                             ui.add(Button::labeled("Pulse", LABEL, ()).fx_also(&PULSE_FX));
                         });
