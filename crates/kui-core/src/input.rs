@@ -743,7 +743,11 @@ pub enum Event<'a> {
     },
     /// The pointer came over the node.
     Enter,
-    /// The pointer left the node, or the window.
+    /// The pointer left the node, or the window, or the node unmounted
+    /// while the pointer was over it. An unmounted node hears it from its
+    /// kept body at the next check after the delivery that unmounted it
+    /// (see [`crate::node::NodeFlags::HOVERED`]): with no size, and what it
+    /// asks (a capture, the focus, a reveal, a cursor) is dropped.
     Leave,
     /// A press this node holds is over without its release: the node lets
     /// go, with no activation, and hears nothing more of that press.
@@ -942,6 +946,7 @@ const _: () = assert!(size_of::<Event<'static>>() <= 32);
 impl Event<'_> {
     /// This event with its position from `origin`.
     #[must_use]
+    #[inline]
     pub(crate) fn relative_to(self, origin: Point) -> Self {
         match self {
             Self::Move { at } => Self::Move { at: at - origin },

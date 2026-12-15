@@ -6406,8 +6406,9 @@ impl Lease<'_> {
     /// changes nothing, nor does a hidden one (a parent's run did not
     /// measure it) unless a frame is wanted, which may show it: then it
     /// lands on trust, and the hover re-test after that frame moves it on
-    /// if the node is still hidden. A focus event's handler cannot ask. It
-    /// asks for no frame: the focus handlers' writes do. The focus it moves
+    /// if the node is still hidden. A focus event's handler cannot ask, nor
+    /// can an unmounted node's [`Event::Leave`] handler (see
+    /// [`NodeFlags::HOVERED`]). It asks for no frame: the focus handlers' writes do. The focus it moves
     /// is the program's ([`crate::input::FocusCause::Program`]), from a
     /// handler or outside one.
     pub fn focus(&mut self, to: Option<NodeId>) {

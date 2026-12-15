@@ -66,10 +66,13 @@ impl Body for Spot {
 
 /// A node whose every Build asks for a call ([`BuildCx::hear_next`]) and
 /// that logs its Builds and what it hears; with `again`, hearing marks its
-/// own Build, so it asks in every frame.
+/// own Build, so it asks in every frame. Hearing unmounts `unmounts` and
+/// asks the focus for `focuses`, when set.
 struct Asker {
     log: Lines,
     again: bool,
+    unmounts: Option<NodeId>,
+    focuses: Option<NodeId>,
 }
 
 impl Body for Asker {
@@ -89,6 +92,12 @@ impl Body for Asker {
         assert_eq!(cx.pass(), Pass::Direct, "to its node alone");
         assert_eq!(*at, cx.now(), "at the dispatch's clock sample");
         self.log.lock().unwrap().push("asker heard".to_owned());
+        if let Some(node) = self.unmounts {
+            cx.lease().unmount(node).unwrap();
+        }
+        if let Some(node) = self.focuses {
+            cx.lease().focus(Some(node));
+        }
         if self.again {
             let node = cx.node();
             cx.lease().dirty(node, LaneBits::from_bits(1 << BUILD));
@@ -173,6 +182,8 @@ fn asker(w: &mut Win, again: bool) -> NodeId {
     let body = Asker {
         log: Arc::clone(&w.log),
         again,
+        unmounts: None,
+        focuses: None,
     };
     mount_at(w, [0.0, 0.0], NodeFlags::NONE, body)
 }
@@ -436,6 +447,37 @@ fn a_build_hears_the_next_dispatch_once() {
     );
     assert!(!w.phases.wants_frame());
     assert!(w.send(&[]).is_empty(), "once");
+}
+
+/// F-819: a hovered node a call's handler unmounts hears its `Leave` before
+/// the focus that handler asked moves.
+#[test]
+fn a_hovered_node_a_calls_handler_unmounts_hears_leave_before_the_focus() {
+    let mut w = Win::new();
+    let s = spot(&mut w, "s", [100.0, 100.0, 50.0, 50.0]);
+    let root = w.root();
+    let focusable = As {
+        flags: NodeFlags::FOCUSABLE,
+        ..PLAIN
+    };
+    let f = w.add(root, "f", [300.0, 300.0, 10.0, 10.0], focusable);
+    w.frame();
+    assert_eq!(w.send(&[mv(120.0, 120.0)]), ["s enter by move"]);
+    let body = Asker {
+        log: Arc::clone(&w.log),
+        again: false,
+        unmounts: Some(s),
+        focuses: Some(f),
+    };
+    mount_at(&mut w, [0.0, 0.0], NodeFlags::NONE, body);
+    w.frame();
+    assert_eq!(w.take(), ["asker built"]);
+    let log = w.send(&[]);
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert_eq!(log[0], "asker heard");
+    assert!(log[1].starts_with("s leave"), "{log:?}");
+    assert!(log[2].starts_with("f gained"), "{log:?}");
+    assert_eq!(w.phases.focused(), Some(f));
 }
 
 /// A node whose call marks its Build again asks in every frame, so its

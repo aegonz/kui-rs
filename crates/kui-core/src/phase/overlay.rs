@@ -318,6 +318,8 @@ pub(crate) struct Overlay {
     /// The window's key homes: the nodes a key goes to first while nothing
     /// has the focus ([`Lease::set_key_home`], F-932).
     pub(super) key_homes: KeyHomes,
+    /// The hovered nodes that unmounted, to hear `Leave` (F-819).
+    pub(super) left_hovered: LeftHovered,
 }
 
 /// How many key homes a window keeps ([`Lease::set_key_home`]): naming a
@@ -387,6 +389,25 @@ impl KeyHomes {
     /// The ones named, the newest first.
     pub(super) fn newest_first(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.0.iter().rev().flatten().copied()
+    }
+}
+
+/// Room made for the hovered nodes that unmount between two checks, at the
+/// first (F-819): a hover chain is a path, and its gone part rarely passes
+/// a few nodes. Past it the list grows.
+const LEFT_HOVERED_ROOM: usize = 16;
+
+/// Hovered nodes that unmounted, deepest first, with their bodies (`None`
+/// while the body runs: [`Tree::drop_gone`] brings it): each hears `Leave`
+/// at the next check ([`NodeFlags::HOVERED`]).
+#[derive(Default)]
+pub(super) struct LeftHovered(pub(super) Vec<(NodeId, Option<Box<dyn Body>>)>);
+
+impl std::fmt::Debug for LeftHovered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(node, _)| node))
+            .finish()
     }
 }
 
@@ -677,8 +698,40 @@ impl Tree {
     pub(super) fn drop_gone(&mut self, node: NodeId, body: Box<dyn Body>) {
         if let Some(overlay) = self.overlay.as_deref_mut() {
             overlay.owners.leave(node);
+            // A hovered node whose own handler unmounted it: its body waits
+            // for its `Leave` (F-819).
+            if let Some(entry) = overlay
+                .left_hovered
+                .0
+                .iter_mut()
+                .find(|entry| entry.0 == node && entry.1.is_none())
+            {
+                entry.1 = Some(body);
+                return;
+            }
         }
         self.unseat(body);
+    }
+
+    /// A hovered node unmounted ([`NodeFlags::HOVERED`]): its body is kept
+    /// for the `Leave` it hears at the next check
+    /// (`Phases::leave_gone_owed`), instead of going back to the pool. A
+    /// body that is running (its own handler unmounted it) comes at
+    /// [`Self::drop_gone`]. The walk reports children before their parent,
+    /// so the list is deepest first.
+    #[cold]
+    #[inline(never)]
+    fn keep_hovered(
+        overlay: &mut Option<Box<Overlay>>,
+        bodies: &mut [Option<Box<dyn Body>>],
+        node: NodeId,
+    ) {
+        let body = bodies.get_mut(node.index() as usize).and_then(Option::take);
+        let left = &mut overlay.get_or_insert_with(Box::default).left_hovered.0;
+        if left.capacity() == 0 {
+            left.reserve(LEFT_HOVERED_ROOM);
+        }
+        left.push((node, body));
     }
 
     /// The first state of type `S` that `node`, which is mounted, made at
@@ -707,11 +760,12 @@ impl Tree {
     /// [`NodeFlags::OWNS_STATE`] has its states queued, unless its body is
     /// running ([`Tree::drop_gone`] queues them once it is done: a handler
     /// that unmounts its own node still reads them); a pop-up's owner or
-    /// anchor is noted, for the walk's end ([`Tree::settle_popups`]).
+    /// anchor is noted, for the walk's end ([`Tree::settle_popups`]); a
+    /// hovered node's body is kept for its `Leave` ([`Self::keep_hovered`]).
     #[inline]
     pub(super) fn gone_hooks(
         overlay: &mut Option<Box<Overlay>>,
-        bodies: &[Option<Box<dyn Body>>],
+        bodies: &mut [Option<Box<dyn Body>>],
         flags: NodeFlags,
         node: NodeId,
     ) {
@@ -725,6 +779,10 @@ impl Tree {
         }
         if flags.intersects(NodeFlags::POPUP_OWNER | NodeFlags::POPUP_ANCHOR) {
             Self::note_gone_popups(overlay, flags);
+        }
+        // After the states' check, which reads whether the body is in.
+        if flags.contains(NodeFlags::HOVERED) {
+            Self::keep_hovered(overlay, bodies, node);
         }
     }
 }

@@ -1317,6 +1317,26 @@ fn a_pop_up_opened_against_a_hidden_anchor_is_never_drawn() {
     assert_eq!(run(true), None, "planted: drawn with no placement row");
 }
 
+/// F-819: a hovered panel whose pop-up a dispatch with no input dismisses
+/// hears its `Leave` in that dispatch, right after the dismissal.
+#[test]
+fn a_hovered_panel_hears_leave_at_a_dismissal_with_no_input() {
+    let mut win = Win::new(Some([50.0, 50.0]), vec![Pop::new(1)]);
+    let root = win.only_root();
+    let at = win.placed(root).0;
+    win.take();
+    win.send(&[mv(at.x + 5.0, at.y + 5.0)]);
+    assert!(win.take().iter().any(|line| line == "panel enter"));
+    win.set_anchor(None);
+    win.frame();
+    win.take();
+    win.send(&[]);
+    assert_eq!(win.take(), ["dismiss 1 AnchorGone", "panel leave"]);
+    assert!(!win.phases.nodes().contains(root));
+    win.send(&[]);
+    assert!(win.take().is_empty(), "once");
+}
+
 /// A handler's unmount of an anchor dismisses its pop-up after that
 /// input, before the next: the release that follows the press does not
 /// reach the inert root's panel, which held the pointer.
@@ -1330,9 +1350,16 @@ fn a_handlers_unmount_of_an_anchor_dismisses_before_the_next_input() {
     win.take();
     let (x, y) = (at.x + 5.0, at.y + 5.0);
     win.send(&[down(x, y), up(x, y)]);
+    // The panel was hovered: it hears its `Leave` as its root goes, right
+    // after the dismissal (F-819); the release reaches no panel.
     assert_eq!(
         win.take(),
-        ["panel enter", "panel down", "dismiss 1 AnchorGone"]
+        [
+            "panel enter",
+            "panel down",
+            "dismiss 1 AnchorGone",
+            "panel leave"
+        ]
     );
     assert!(!win.phases.nodes().contains(root));
     assert_eq!(win.stats().latched, 1);

@@ -334,6 +334,16 @@ impl NodeFlags {
     /// any other node the mount takes it from the parent alone. Fixed at
     /// mount.
     pub const IN_SCOPE: Self = Self(1 << 19);
+    /// The node is in the hover chain ([`crate::phase::Phases::hovered`]).
+    /// A hovered node that unmounts hears [`crate::input::Event::Leave`]
+    /// from its body, kept until the next check: right after the delivery
+    /// that unmounted it (an input's, a deadline's, a focus move's, a
+    /// dismissal's, a hover change's), and for an unmount outside any
+    /// handler at the latest before the next input or at the host's
+    /// re-test after the next frame (F-819). By then the states it made at
+    /// its init are freed. Set and cleared by the core
+    /// ([`Self::CORE_SET`]).
+    pub const HOVERED: Self = Self(1 << 23);
     /// The node made states at its init ([`crate::phase::Body::init`]):
     /// they are freed at its unmount. Set by the core, never by a mount or
     /// [`NodeTable::set_flags`], which keep it as it is
@@ -373,11 +383,12 @@ impl NodeFlags {
             | Self::INERT.0
             | Self::POPUP_OWNER.0
             | Self::POPUP_ANCHOR.0
-            | Self::READS_FOCUS.0,
+            | Self::READS_FOCUS.0
+            | Self::HOVERED.0,
     );
     /// The core-set flags an unmount's walk acts on, one test a gone node.
     pub(crate) const GONE_HOOKS: Self =
-        Self(Self::OWNS_STATE.0 | Self::POPUP_OWNER.0 | Self::POPUP_ANCHOR.0);
+        Self(Self::OWNS_STATE.0 | Self::POPUP_OWNER.0 | Self::POPUP_ANCHOR.0 | Self::HOVERED.0);
 
     /// The bits `bits`.
     #[must_use]
@@ -1174,19 +1185,26 @@ impl NodeTable {
     /// Set (`on`) or clear `flags`, core-set ones ([`NodeFlags::CORE_SET`]),
     /// on `id`. False when it is not mounted.
     pub(crate) fn set_core_flags(&mut self, id: NodeId, flags: NodeFlags, on: bool) -> bool {
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        self.set_core_flags_at(index, flags, on);
+        true
+    }
+
+    /// [`Self::set_core_flags`] on the mounted node at `index`, which the
+    /// caller looked up.
+    #[inline]
+    pub(crate) fn set_core_flags_at(&mut self, index: u32, flags: NodeFlags, on: bool) {
         debug_assert!(
             NodeFlags::CORE_SET.contains(flags),
             "{flags:?} is not the core's own"
         );
-        let Some(index) = self.index_of(id) else {
-            return false;
-        };
         if on {
             self.flags[index as usize].insert(flags);
         } else {
             self.flags[index as usize].remove(flags);
         }
-        true
     }
 
     /// Replace `id`'s record reserve; returns the old one. The same reserve

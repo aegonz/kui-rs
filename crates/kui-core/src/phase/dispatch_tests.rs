@@ -12,7 +12,7 @@ use kui_records::DeltaCapacity;
 use super::*;
 use crate::input::{
     BlurCause, Button, CursorIcon, Input, Key, Modifiers, NamedKey, Pending, Point, ScopeStep,
-    Stamp, WheelPhase,
+    Stamp, Text, WheelPhase,
 };
 
 pub(super) type Log = Arc<Mutex<Vec<String>>>;
@@ -76,6 +76,11 @@ pub(super) struct Pad {
     /// When not empty, it asks [`EventCx::reveal`] for its rect `[1, 2, 3,
     /// 4]` on the events whose log line (after its name) starts with this.
     pub(super) reveals_on: &'static str,
+    /// Its `Enter` and `Leave` lines carry its origin.
+    pub(super) origins: bool,
+    /// On the events whose log line (after its name) starts with `.0`, it
+    /// hands its capture on to `.1` ([`EventCx::pass_capture`]).
+    pub(super) passes_on: (&'static str, Option<NodeId>),
     log: Log,
 }
 
@@ -204,6 +209,10 @@ impl Body for Pad {
                 let at = cx.origin();
                 format!("{} {} @{} {}", self.name, short(event), at.x, at.y)
             }
+            Event::Enter | Event::Leave if self.origins => {
+                let at = cx.origin();
+                format!("{} {} @{} {}", self.name, short(event), at.x, at.y)
+            }
             _ => format!("{} {}", self.name, short(event)),
         };
         self.log.lock().unwrap().push(line);
@@ -228,6 +237,12 @@ impl Body for Pad {
             && short(event).starts_with(on)
         {
             cx.lease().unmount(node).unwrap();
+        }
+        if let (on, Some(to)) = self.passes_on
+            && !on.is_empty()
+            && short(event).starts_with(on)
+        {
+            let _ = cx.pass_capture(to);
         }
         if let Event::Reveal { at, size } = *event {
             return match self.on_reveal {
@@ -403,6 +418,8 @@ impl Win {
             skips: 0,
             on_reveal: OnReveal::Pass,
             reveals_on: "",
+            origins: false,
+            passes_on: ("", None),
             log: Arc::clone(log),
         }
     }
@@ -991,7 +1008,9 @@ fn a_press_whose_target_unmounts_is_cancelled() {
 }
 
 /// A stale id on the hover chain reaches nothing, even when its slot
-/// holds a new node.
+/// holds a new node: the node that left hears its `Leave` from its own kept
+/// body (F-819), and the new node in its slot hears nothing until the
+/// pointer enters it.
 #[test]
 fn a_stale_hover_target_reaches_nothing() {
     let mut w = Win::new();
@@ -1004,7 +1023,569 @@ fn a_stale_hover_target_reaches_nothing() {
     let new = w.add(root, "new", [500.0, 500.0, 100.0, 100.0], TAKES);
     assert_eq!(new.index(), old.index(), "the slot is reused");
     w.frame();
-    assert!(w.send(&[mv(900.0, 900.0)]).is_empty());
+    assert_eq!(w.send(&[mv(900.0, 900.0)]), ["old leave"]);
+    assert_eq!(w.send(&[mv(550.0, 550.0)]), ["new enter", "new move 50 50"]);
+}
+
+/// F-819: a hovered subtree that unmounts hears `Leave` once, deepest
+/// first, before the next input, from its kept bodies; the rest of the
+/// chain hears nothing new.
+#[test]
+fn a_hovered_node_that_unmounts_hears_leave_once() {
+    let mut w = Win::new();
+    let root = w.root();
+    let a = w.add(root, "a", [0.0, 0.0, 500.0, 500.0], TAKES);
+    let b = w.add(a, "b", [10.0, 10.0, 200.0, 200.0], TAKES);
+    w.add(b, "c", [10.0, 10.0, 50.0, 50.0], TAKES);
+    w.frame();
+    w.send(&[mv(25.0, 25.0)]);
+    w.phases.lease().unmount(b).unwrap();
+    w.phases.lease().body_mut::<Pad>(a).unwrap().kids.clear();
+    w.frame();
+    assert_eq!(
+        w.send(&[mv(400.0, 400.0)]),
+        ["c leave", "b leave", "a move 400 400"]
+    );
+    assert_eq!(w.send(&[mv(401.0, 401.0)]), ["a move 401 401"]);
+    assert_eq!(w.phases.hovered().collect::<Vec<_>>(), [a]);
+}
+
+/// F-819: a node whose own handler unmounts it while hovered hears its
+/// `Leave` after that input, in the same dispatch, once.
+#[test]
+fn a_node_that_unmounts_itself_hears_leave() {
+    let mut w = Win::new();
+    let root = w.root();
+    let row = w.add(root, "row", [0.0, 0.0, 300.0, 50.0], HANDLES);
+    w.phases.lease().body_mut::<Pad>(row).unwrap().unmounts_on = ("down", Some(row));
+    w.frame();
+    w.send(&[mv(10.0, 10.0)]);
+    assert_eq!(w.send(&[down(10.0, 10.0)]), ["row down 10 10", "row leave"]);
+    assert!(w.send(&[up(10.0, 10.0)]).is_empty(), "once");
+    assert!(w.send(&[mv(20.0, 20.0)]).is_empty(), "once");
+}
+
+/// F-819: the flag is set before `Enter` runs: a node whose `Enter` handler
+/// unmounts it hears its `Leave` after that input.
+#[test]
+fn a_node_that_unmounts_itself_on_enter_hears_leave() {
+    let mut w = Win::new();
+    let root = w.root();
+    let row = w.add(root, "row", [0.0, 0.0, 300.0, 50.0], TAKES);
+    w.phases.lease().body_mut::<Pad>(row).unwrap().unmounts_on = ("enter", Some(row));
+    w.frame();
+    assert_eq!(w.send(&[mv(10.0, 10.0)]), ["row enter", "row leave"]);
+    assert!(w.send(&[mv(20.0, 20.0)]).is_empty(), "once");
+}
+
+/// F-819: the flag is cleared before `Leave` runs: a node whose `Leave`
+/// handler unmounts it hears no second one.
+#[test]
+fn a_node_that_unmounts_itself_on_leave_hears_one() {
+    let mut w = Win::new();
+    let root = w.root();
+    let d = w.add(root, "d", [300.0, 300.0, 100.0, 100.0], TAKES);
+    w.add(root, "e", [0.0, 0.0, 100.0, 100.0], TAKES);
+    w.phases.lease().body_mut::<Pad>(d).unwrap().unmounts_on = ("leave", Some(d));
+    w.frame();
+    w.send(&[mv(350.0, 350.0)]);
+    assert_eq!(
+        w.send(&[mv(50.0, 50.0)]),
+        ["d leave", "e enter", "e move 50 50"]
+    );
+}
+
+/// F-819: an unmount the hover chain never reached delivers nothing, and a
+/// node the pointer left before its unmount hears no second `Leave`.
+#[test]
+fn an_unmount_off_the_chain_delivers_nothing() {
+    let mut w = Win::new();
+    let root = w.root();
+    let d = w.add(root, "d", [300.0, 300.0, 100.0, 100.0], TAKES);
+    w.add(root, "e", [0.0, 0.0, 100.0, 100.0], TAKES);
+    w.frame();
+    w.send(&[mv(350.0, 350.0)]);
+    assert_eq!(
+        w.send(&[mv(50.0, 50.0)]),
+        ["d leave", "e enter", "e move 50 50"]
+    );
+    w.phases.lease().unmount(d).unwrap();
+    // The root places its children by order: e keeps its place.
+    w.phases
+        .lease()
+        .body_mut::<Pad>(root)
+        .unwrap()
+        .kids
+        .remove(0);
+    w.frame();
+    assert_eq!(w.send(&[mv(51.0, 51.0)]), ["e move 51 51"]);
+}
+
+/// F-819: what a gone node asks while it hears its `Leave` is dropped: it
+/// takes no capture (the node under the pointer hears the move), and its
+/// lease's focus ask lands nowhere.
+#[test]
+fn a_gone_nodes_asks_are_dropped() {
+    let mut w = Win::new();
+    let root = w.root();
+    let row = w.add(root, "row", [0.0, 0.0, 300.0, 50.0], TAKES);
+    let focusable = As {
+        flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
+        ..PLAIN
+    };
+    let other = w.add(root, "other", [400.0, 400.0, 200.0, 200.0], focusable);
+    {
+        let mut lease = w.phases.lease();
+        let pad = lease.body_mut::<Pad>(row).unwrap();
+        pad.captures_on = "leave";
+        pad.leases_focus = ("leave", Some(other));
+    }
+    w.frame();
+    w.send(&[mv(10.0, 10.0)]);
+    w.phases.lease().unmount(row).unwrap();
+    // The root places its children by order: other keeps its place.
+    w.phases
+        .lease()
+        .body_mut::<Pad>(root)
+        .unwrap()
+        .kids
+        .remove(0);
+    w.frame();
+    assert_eq!(
+        w.send(&[mv(500.0, 500.0)]),
+        ["row leave", "other enter", "other move 100 100"]
+    );
+    assert_eq!(w.phases.captor(), None);
+    assert_eq!(w.phases.focused(), None);
+}
+
+/// F-819: a kept body's `Leave` handler that unmounts another hovered node
+/// adds it to the list, and it hears in the same check.
+#[test]
+fn a_leave_that_unmounts_another_hovered_node_is_heard_at_once() {
+    let mut w = Win::new();
+    let root = w.root();
+    let a = w.add(root, "a", [0.0, 0.0, 500.0, 500.0], TAKES);
+    let b = w.add(a, "b", [10.0, 10.0, 200.0, 200.0], TAKES);
+    let c = w.add(b, "c", [10.0, 10.0, 50.0, 50.0], TAKES);
+    w.phases.lease().body_mut::<Pad>(c).unwrap().unmounts_on = ("leave", Some(a));
+    w.frame();
+    w.send(&[mv(25.0, 25.0)]);
+    w.phases.lease().unmount(b).unwrap();
+    assert_eq!(w.send(&[mv(26.0, 26.0)]), ["c leave", "b leave", "a leave"]);
+    assert_eq!(w.phases.hovered().count(), 0);
+}
+
+/// F-819: a `Leave` a hover change sends, whose handler unmounts a hovered
+/// ancestor: the ancestor hears its own after that input, and the node
+/// that was joining under it hears nothing.
+#[test]
+fn a_leave_in_a_hover_change_that_unmounts_a_hovered_ancestor() {
+    let mut w = Win::new();
+    let root = w.root();
+    let a = w.add(root, "a", [0.0, 0.0, 500.0, 500.0], TAKES);
+    let b = w.add(a, "b", [10.0, 10.0, 100.0, 100.0], TAKES);
+    w.add(a, "d", [300.0, 300.0, 100.0, 100.0], TAKES);
+    w.phases.lease().body_mut::<Pad>(b).unwrap().unmounts_on = ("leave", Some(a));
+    w.frame();
+    w.send(&[mv(20.0, 20.0)]);
+    assert_eq!(w.send(&[mv(350.0, 350.0)]), ["b leave", "a leave"]);
+    assert!(w.send(&[mv(351.0, 351.0)]).is_empty(), "once");
+}
+
+/// F-819: a hovered ancestor a hover change's `Leave` unmounts hears its own
+/// next, deepest first, from its origin on the old chain, before the node
+/// that joins beside it hears its `Enter`.
+#[test]
+fn a_leave_that_unmounts_an_ancestor_beside_the_new_chain() {
+    let mut w = Win::new();
+    let root = w.root();
+    let a = w.add(root, "a", [20.0, 30.0, 200.0, 200.0], TAKES);
+    let b = w.add(a, "b", [10.0, 10.0, 50.0, 50.0], TAKES);
+    w.add(root, "d", [300.0, 300.0, 100.0, 100.0], TAKES);
+    {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Pad>(a).unwrap().origins = true;
+        lease.body_mut::<Pad>(b).unwrap().unmounts_on = ("leave", Some(a));
+    }
+    w.frame();
+    w.send(&[mv(40.0, 50.0)]);
+    assert_eq!(
+        w.send(&[mv(350.0, 350.0)]),
+        ["b leave", "a leave @20 30", "d enter", "d move 50 50"]
+    );
+}
+
+/// F-819: as the pointer leaves the window, a hovered ancestor a `Leave`
+/// unmounts hears its own next, from its origin, before the live node above
+/// it.
+#[test]
+fn a_leave_with_the_window_that_unmounts_an_ancestor() {
+    let mut w = Win::new();
+    let root = w.root();
+    let top = w.add(root, "top", [0.0, 0.0, 500.0, 500.0], TAKES);
+    let a = w.add(top, "a", [20.0, 30.0, 200.0, 200.0], TAKES);
+    let b = w.add(a, "b", [10.0, 10.0, 50.0, 50.0], TAKES);
+    {
+        let mut lease = w.phases.lease();
+        lease.body_mut::<Pad>(a).unwrap().origins = true;
+        lease.body_mut::<Pad>(b).unwrap().unmounts_on = ("leave", Some(a));
+    }
+    w.frame();
+    w.send(&[mv(40.0, 50.0)]);
+    assert_eq!(
+        w.send(&[Input::Leave { stamp: stamp() }]),
+        ["b leave", "a leave @20 30", "top leave"]
+    );
+}
+
+/// F-819: a joining node whose `Enter` unmounts it hears its `Leave` before
+/// the move goes on to its parent.
+#[test]
+fn a_node_that_unmounts_itself_on_enter_hears_leave_before_the_move() {
+    let mut w = Win::new();
+    let root = w.root();
+    let p = w.add(root, "p", [0.0, 0.0, 300.0, 300.0], HANDLES);
+    let row = w.add(p, "row", [0.0, 0.0, 300.0, 50.0], TAKES);
+    w.phases.lease().body_mut::<Pad>(row).unwrap().unmounts_on = ("enter", Some(row));
+    w.frame();
+    assert_eq!(
+        w.send(&[mv(10.0, 10.0)]),
+        ["p enter", "row enter", "row leave", "p move 10 10"]
+    );
+}
+
+/// F-819: a hovered node a deadline's handler unmounts hears its `Leave`
+/// before the input the deadline fired ahead of.
+#[test]
+fn a_hovered_node_a_deadline_unmounts_hears_leave_before_the_input() {
+    let mut w = Win::new();
+    let root = w.root();
+    let row = w.add(root, "row", [0.0, 0.0, 300.0, 50.0], TAKES);
+    let keys = As {
+        flags: NodeFlags::KEYS | NodeFlags::FOCUSABLE,
+        handles: true,
+        ..PLAIN
+    };
+    let timer = w.add(root, "timer", [400.0, 400.0, 10.0, 10.0], keys);
+    w.phases.lease().body_mut::<Pad>(timer).unwrap().unmounts_on = ("deadline", Some(row));
+    w.frame();
+    w.send(&[mv(10.0, 10.0)]);
+    w.phases.lease().focus(Some(timer));
+    w.phases.rehover(w.now);
+    w.take();
+    assert!(w.phases.lease().arm_deadline(timer, Some(w.now)));
+    let log = w.send(&[Input::Key {
+        key: Key::Named(NamedKey::Enter),
+        code: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+        text: Text::EMPTY,
+        command: None,
+        stamp: stamp(),
+    }]);
+    assert_eq!(log[..2], ["timer deadline", "row leave"], "{log:?}");
+    assert!(log[2].starts_with("timer key"), "{log:?}");
+}
+
+/// F-819: a hovered node a `Cancel` handler unmounts (the press's target
+/// went) hears its `Leave` before the input that follows.
+#[test]
+fn a_hovered_node_a_cancel_unmounts_hears_leave_before_the_input() {
+    let mut w = Win::new();
+    let root = w.root();
+    let p = w.add(root, "p", [0.0, 0.0, 300.0, 300.0], HANDLES);
+    let row = w.add(p, "row", [0.0, 0.0, 300.0, 50.0], TAKES);
+    let keys = As {
+        flags: NodeFlags::KEYS | NodeFlags::FOCUSABLE,
+        handles: true,
+        ..PLAIN
+    };
+    let k = w.add(root, "k", [400.0, 400.0, 10.0, 10.0], keys);
+    w.phases.lease().body_mut::<Pad>(p).unwrap().unmounts_on = ("cancel", Some(p));
+    w.frame();
+    w.send(&[mv(10.0, 10.0), down(10.0, 10.0)]);
+    w.phases.lease().focus(Some(k));
+    w.phases.rehover(w.now);
+    w.phases.lease().unmount(row).unwrap();
+    w.take();
+    let log = w.send(&[Input::Key {
+        key: Key::Named(NamedKey::Enter),
+        code: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+        text: Text::EMPTY,
+        command: None,
+        stamp: stamp(),
+    }]);
+    assert_eq!(log[..3], ["row leave", "p cancel", "p leave"], "{log:?}");
+    assert!(log[3].starts_with("k key"), "{log:?}");
+}
+
+/// F-819: a down's handler that unmounts its hovered node and asks the
+/// focus for another: the gone node hears its `Leave` before the focus
+/// moves.
+#[test]
+fn a_gone_nodes_leave_comes_before_the_focus_its_input_asked() {
+    let mut w = Win::new();
+    let root = w.root();
+    let row = w.add(root, "row", [0.0, 0.0, 300.0, 50.0], HANDLES);
+    let focusable = As {
+        flags: NodeFlags::FOCUSABLE,
+        ..PLAIN
+    };
+    let other = w.add(root, "other", [400.0, 400.0, 20.0, 20.0], focusable);
+    {
+        let mut lease = w.phases.lease();
+        let pad = lease.body_mut::<Pad>(row).unwrap();
+        pad.leases_focus = ("down", Some(other));
+        pad.unmounts_on = ("down", Some(row));
+    }
+    w.frame();
+    w.send(&[mv(10.0, 10.0)]);
+    let log = w.send(&[down(10.0, 10.0)]);
+    assert_eq!(log[..2], ["row down 10 10", "row leave"], "{log:?}");
+    assert!(log[2].starts_with("other gained"), "{log:?}");
+    assert_eq!(w.phases.focused(), Some(other));
+}
+
+/// F-819: what a node a handler unmounted asks in its `Leave` (a capture,
+/// a focus through its lease) is dropped at once, not held by the gone node
+/// until the next input's check; the same lease ask from a live node's
+/// `Leave` lands.
+#[test]
+fn a_gone_nodes_lease_focus_is_dropped() {
+    fn win() -> (Win, NodeId) {
+        let mut w = Win::new();
+        let root = w.root();
+        let row = w.add(root, "row", [0.0, 0.0, 300.0, 50.0], HANDLES);
+        let focusable = As {
+            flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE,
+            ..PLAIN
+        };
+        let other = w.add(root, "other", [400.0, 400.0, 200.0, 200.0], focusable);
+        {
+            let mut lease = w.phases.lease();
+            let pad = lease.body_mut::<Pad>(row).unwrap();
+            pad.unmounts_on = ("down", Some(row));
+            pad.captures_on = "leave";
+            pad.leases_focus = ("leave", Some(other));
+        }
+        w.frame();
+        w.send(&[mv(10.0, 10.0)]);
+        (w, other)
+    }
+    let (mut w, other) = win();
+    w.send(&[mv(500.0, 500.0)]);
+    assert_eq!(w.phases.focused(), Some(other), "a live node's ask lands");
+    let (mut w, _) = win();
+    assert_eq!(w.send(&[down(10.0, 10.0)]), ["row down 10 10", "row leave"]);
+    assert_eq!(w.phases.captor(), None);
+    w.send(&[up(10.0, 10.0)]);
+    assert_eq!(w.phases.focused(), None, "the gone node's ask is dropped");
+}
+
+/// F-819: a focus a live `Leave` handler asks through its lease, still
+/// waiting when a hovered node it unmounted hears its own `Leave` and asks
+/// another, lands; the gone node's does not.
+#[test]
+fn a_live_focus_ask_outlives_a_gone_nodes() {
+    let mut w = Win::new();
+    let root = w.root();
+    let a = w.add(root, "a", [0.0, 0.0, 200.0, 200.0], TAKES);
+    let b = w.add(a, "b", [10.0, 10.0, 50.0, 50.0], TAKES);
+    w.add(root, "d", [300.0, 300.0, 100.0, 100.0], TAKES);
+    let focusable = As {
+        flags: NodeFlags::FOCUSABLE,
+        ..PLAIN
+    };
+    let live_pick = w.add(root, "g", [600.0, 0.0, 10.0, 10.0], focusable);
+    let gone_pick = w.add(root, "h", [700.0, 0.0, 10.0, 10.0], focusable);
+    {
+        let mut lease = w.phases.lease();
+        let pad = lease.body_mut::<Pad>(b).unwrap();
+        pad.leases_focus = ("leave", Some(live_pick));
+        pad.unmounts_on = ("leave", Some(a));
+        lease.body_mut::<Pad>(a).unwrap().leases_focus = ("leave", Some(gone_pick));
+    }
+    w.frame();
+    w.send(&[mv(20.0, 20.0)]);
+    assert_eq!(
+        Win::only(&w.send(&[mv(350.0, 350.0)]), "leave"),
+        ["b leave", "a leave"]
+    );
+    assert_eq!(w.phases.focused(), Some(live_pick));
+}
+
+/// F-819: a captor that unmounts while it holds the pointer, and hears its
+/// `Leave` before its capture ends (a second button's focus move, whose
+/// `FocusLost` handler unmounts it), cannot hand its capture on there.
+#[test]
+fn a_gone_captors_leave_cannot_pass_its_capture() {
+    let mut w = Win::new();
+    let root = w.root();
+    let holds = As {
+        flags: NodeFlags::POINTER | NodeFlags::FOCUSABLE | NodeFlags::CLICK_FOCUS,
+        ..CAPTURES
+    };
+    let c = w.add(root, "c", [0.0, 0.0, 300.0, 50.0], holds);
+    let other = w.add(root, "other", [400.0, 400.0, 100.0, 100.0], TAKES);
+    let focusable = As {
+        flags: NodeFlags::FOCUSABLE,
+        ..PLAIN
+    };
+    let f = w.add(root, "f", [600.0, 0.0, 50.0, 50.0], focusable);
+    w.phases.lease().body_mut::<Pad>(c).unwrap().passes_on = ("leave", Some(other));
+    w.frame();
+    w.send(&[mv(10.0, 10.0), down(10.0, 10.0)]);
+    assert_eq!(w.phases.captor(), Some(c), "control: it holds the pointer");
+    w.phases.lease().focus(Some(f));
+    w.send(&[]);
+    assert_eq!(w.phases.focused(), Some(f));
+    w.phases.lease().body_mut::<Pad>(f).unwrap().unmounts_on = ("lost", Some(c));
+    let log = w.send(&[Input::Down {
+        button: Button::Secondary,
+        at: Point::new(10.0, 10.0),
+        modifiers: Modifiers::NONE,
+        stamp: stamp(),
+    }]);
+    assert!(log.iter().any(|line| line == "c leave"), "{log:?}");
+    assert_ne!(w.phases.captor(), Some(other), "{log:?}");
+}
+
+/// F-819: a node the pointer left with the window hears no second `Leave`
+/// at its unmount.
+#[test]
+fn a_node_left_with_the_window_hears_no_second_leave() {
+    let mut w = Win::new();
+    let root = w.root();
+    let row = w.add(root, "row", [0.0, 0.0, 300.0, 50.0], TAKES);
+    w.frame();
+    w.send(&[mv(10.0, 10.0)]);
+    assert_eq!(w.send(&[Input::Leave { stamp: stamp() }]), ["row leave"]);
+    w.phases.lease().unmount(row).unwrap();
+    w.frame();
+    assert!(w.send(&[mv(500.0, 500.0)]).is_empty());
+}
+
+/// F-819: a hovered captor that unmounts hears `Leave` once, and its
+/// capture ends.
+#[test]
+fn a_hovered_captor_that_unmounts_hears_leave_once() {
+    let mut w = Win::new();
+    let root = w.root();
+    let row = w.add(root, "row", [0.0, 0.0, 300.0, 50.0], CAPTURES);
+    w.frame();
+    w.send(&[mv(10.0, 10.0), down(10.0, 10.0)]);
+    assert_eq!(w.phases.captor(), Some(row), "positive control");
+    w.phases.lease().unmount(row).unwrap();
+    w.frame();
+    let log = w.send(&[up(10.0, 10.0)]);
+    assert_eq!(Win::only(&log, "row"), ["row leave"]);
+    assert_eq!(w.phases.captor(), None);
+    assert!(w.send(&[mv(20.0, 20.0)]).is_empty(), "once");
+}
+
+/// F-819: a node that unmounts itself with a hovered child: both hear
+/// `Leave` after that input, the child first.
+#[test]
+fn a_self_unmount_with_a_hovered_child_leaves_deepest_first() {
+    let mut w = Win::new();
+    let root = w.root();
+    let row = w.add(root, "row", [0.0, 0.0, 300.0, 50.0], HANDLES);
+    w.add(row, "cell", [0.0, 0.0, 100.0, 50.0], TAKES);
+    w.phases.lease().body_mut::<Pad>(row).unwrap().unmounts_on = ("down", Some(row));
+    w.frame();
+    w.send(&[mv(10.0, 10.0)]);
+    let log = w.send(&[down(10.0, 10.0)]);
+    assert_eq!(Win::only(&log, "leave"), ["cell leave", "row leave"]);
+    assert!(w.send(&[up(10.0, 10.0)]).is_empty(), "once");
+}
+
+/// A 300 x 50 row that makes one state at its init and writes to it on its
+/// `Leave`, logging whether the write landed; with `own` it unmounts itself
+/// on a down.
+struct Owning {
+    st: Option<StateId<u32>>,
+    own: bool,
+    log: Log,
+}
+
+impl Body for Owning {
+    fn init(&mut self, cx: &mut InitCx<'_>) {
+        self.st = cx.state(|_| 0);
+    }
+
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(300.0, 50.0)
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        match event {
+            Event::Leave => {
+                let landed = self
+                    .st
+                    .and_then(|st| cx.update(st, |n, _| *n += 1))
+                    .is_some();
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("row leave landed {landed}"));
+            }
+            Event::Down { .. } if self.own => {
+                let node = cx.node();
+                cx.lease().unmount(node).unwrap();
+            }
+            _ => {}
+        }
+        Handled::No
+    }
+}
+
+/// F-819: a gone node hears its `Leave` after its own states are freed:
+/// its write to one does nothing, nothing panics, and the window's states
+/// go back to their count, whether a lease or its own handler unmounted it.
+#[test]
+fn a_gone_nodes_write_to_its_freed_state_does_nothing() {
+    for own in [false, true] {
+        let mut w = Win::new();
+        let root = w.root();
+        let base = w.phases.state_count();
+        let spec = MountSpec {
+            flags: NodeFlags::POINTER,
+            ..MountSpec::new(NodeKind::new(1)).init()
+        };
+        let body = Owning {
+            st: None,
+            own,
+            log: Arc::clone(&w.log),
+        };
+        let row = w
+            .phases
+            .lease()
+            .mount(Some(root), At::End, spec, body)
+            .unwrap();
+        w.frame();
+        assert_eq!(w.phases.state_count(), base + 1, "own {own}: made at init");
+        w.send(&[mv(10.0, 10.0)]);
+        let log = if own {
+            // Heard after the down that unmounted it.
+            w.send(&[down(10.0, 10.0)])
+        } else {
+            // Heard at the next input's check.
+            w.phases.lease().unmount(row).unwrap();
+            w.frame();
+            w.send(&[mv(11.0, 11.0)])
+        };
+        assert_eq!(
+            Win::only(&log, "leave"),
+            ["row leave landed false"],
+            "own {own}"
+        );
+        assert_eq!(w.phases.state_count(), base, "own {own}: freed");
+    }
 }
 
 /// With no focus, a key goes to the last root with `KEYS`: a tooltip root

@@ -1463,6 +1463,9 @@ impl Phases {
                 );
             }
         }
+        // A hovered node a call's handler unmounted hears its `Leave` now,
+        // before the focus it asked moves (F-819).
+        self.leave_gone_owed(Stamp::at(now), now);
     }
 
     /// After `owner`'s Build, in a window whose table holds an entry: when
@@ -1780,15 +1783,13 @@ impl Phases {
     /// The dismissals found since the last delivery, in open order:
     /// [`Event::Dismiss`] to each root ([`crate::input::Pass::Direct`]).
     /// A pop-up with an exit then fades out, latched, its root mounted and
-    /// inert ([`Life::Closing`]); one with none unmounts and is latched. A
-    /// focus its handler asked for is the caller's to take.
+    /// inert ([`Life::Closing`]); one with none unmounts and is latched.
+    /// Then the hovered nodes that went hear their `Leave` (F-819). A focus
+    /// its handler asked for is the caller's to take.
     #[cold]
     #[inline(never)]
     pub(super) fn deliver_dismissals(&mut self, stamp: Stamp, now: Instant) {
-        loop {
-            let Some(popups) = self.tree.popups_mut() else {
-                return;
-            };
+        while let Some(popups) = self.tree.popups_mut() {
             let Some((i, reason)) = popups.list.iter().enumerate().find_map(|(i, popup)| {
                 if let Life::Owed(reason) = popup.life {
                     Some((i, reason))
@@ -1796,7 +1797,7 @@ impl Phases {
                     None
                 }
             }) else {
-                return;
+                break;
             };
             let popup = popups.list[i];
             let anchor = popup.spec.anchor;
@@ -1821,7 +1822,7 @@ impl Phases {
                 continue;
             }
             let Some(popups) = self.tree.popups_mut() else {
-                return;
+                break;
             };
             let popup = &mut popups.list[i];
             popup.life = Life::Latched;
@@ -1847,6 +1848,10 @@ impl Phases {
                 }
             }
         }
+        // A hovered node a dismissal's handler unmounted, or that went with
+        // its pop-up, hears its `Leave` now, before the focus it asked moves
+        // (F-819).
+        self.leave_gone_owed(stamp, now);
     }
 
     /// Whether `popup`, closing now, plays an exit ([`Self::exit_of`]).
