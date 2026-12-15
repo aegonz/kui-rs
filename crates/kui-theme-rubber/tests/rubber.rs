@@ -12,8 +12,8 @@ use kui_widgets::fx::EffectSet;
 use kui_widgets::panels;
 use kui_widgets::theme::{ALL, CHROME_TOKENS, Srgb};
 use kui_widgets::{
-    Button, Component, Feel, Finish, Look, Part, PartDraw, Position, Scheme, State, Token, Ui,
-    Widget, WidgetProps, paint_part,
+    Button, Component, Feel, Finish, Look, Part, PartDraw, Position, Scheme, State, Token, Tone,
+    Ui, Widget, WidgetProps, notice_ink, paint_part,
 };
 
 /// Every part the feel styles: catalog 0's, then the panels catalog's
@@ -1019,15 +1019,13 @@ fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
 /// (1.2 A4), until the PR of each control that draws one gives Soft Rubber
 /// its look. The list only shrinks: styling a part on it fails the test
 /// below until the part leaves the list.
-const UNSTYLED: [Part; 8] = [
+const UNSTYLED: [Part; 6] = [
     Part::TRACK,
     Part::FILL,
     Part::THUMB,
     Part::CHECK,
     Part::RADIO,
     Part::TOOLTIP,
-    Part::NOTICE,
-    Part::SKELETON,
 ];
 
 /// Soft Rubber gives a row of its own to every catalog-0 part but the ones on
@@ -1110,4 +1108,27 @@ fn rubber_styles_the_popover_card_and_its_text_reads() {
     assert!(RUBBER.styles(Part::POPOVER));
     assert!(RUBBER.fits());
     assert_popover_text_reads(&RUBBER, &[DARK_TITANIUM]);
+}
+
+/// A notice's glyph and text take [`notice_ink`] of its tone: each NOTICE
+/// recipe's ink is that ink, so they read on the face it draws.
+#[test]
+fn rubber_notice_inks_are_the_widgets() {
+    // A muted notice shares the plain face and takes the muted ink on it.
+    for tone in [
+        Tone::Plain,
+        Tone::Accent,
+        Tone::Positive,
+        Tone::Negative,
+        Tone::Warning,
+    ] {
+        assert_eq!(
+            RUBBER
+                .recipe(Part::NOTICE, tone.finish())
+                .look(State::Idle)
+                .ink,
+            notice_ink(tone),
+            "{tone:?}"
+        );
+    }
 }

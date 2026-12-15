@@ -106,6 +106,7 @@ pub mod feel;
 mod field;
 mod focus_scope;
 pub mod fx;
+mod glyph_key;
 mod icon;
 mod key;
 mod keymap;
@@ -115,6 +116,7 @@ mod look;
 pub mod menu;
 #[cfg(feature = "metrics")]
 pub mod metrics;
+mod notice;
 mod numfield;
 mod pad;
 pub mod panels;
@@ -126,6 +128,7 @@ pub mod probe;
 mod readout;
 mod scroll;
 mod segmented;
+mod skeleton;
 mod spacer;
 mod spinner;
 mod surface;
@@ -191,6 +194,9 @@ pub(crate) mod kinds {
         SPINNER = 34;
         BUSY_BAR = 35;
         ICON = 36;
+        SKELETON = 37;
+        NOTICE = 38;
+        GLYPH_KEY = 39;
         MENU_ROWS = 41;
         MENU_HIGHLIGHT = 42;
     }
@@ -252,6 +258,7 @@ pub use fx::{
     FX_EMITTERS, FX_LIFE_MS, FX_PARTICLES, FX_REACH, FxOverride, MIN_AMBIENT_PERIOD_MS, Side,
     SoundId, Sprite, States,
 };
+pub use glyph_key::{GlyphKey, GlyphKeyBody};
 pub use icon::{GLYPHS, Glyph, GlyphRoles, Icon, IconBody, IconSize, IconSource, paint_icon};
 #[doc(hidden)]
 pub use key::key_at;
@@ -268,6 +275,7 @@ pub use look::{
     GlyphsRef, LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps,
     unregistered_reads,
 };
+pub use notice::{EmptyView, NOTICE_INSETS, Notice, notice_ink};
 pub use numfield::{
     DEFAULT_NUM_FIELD_CHARS, NUM_TEXT_CAP, NumCommit, NumError, NumField, NumFieldBody,
     NumFieldSource, NumFieldState, NumFieldValue, NumSelection, NumText, STEPPER_HOLD_DELAY,
@@ -295,6 +303,7 @@ pub use segmented::{
     HintList, IndexSource, MAX_SEGMENTS, MaskSource, OnSelect, Seg, Segmented, SegmentedBody,
     SegmentedState, SegmentedStore, StripPageKeyBody, Variant,
 };
+pub use skeleton::{MAX_SKELETON_ROWS, Skeleton, SkeletonBody};
 pub use spacer::{Spacer, SpacerBody};
 pub use spinner::{BusyBar, BusyBarBody, Spinner, SpinnerBody};
 pub use surface::{

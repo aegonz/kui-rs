@@ -1,9 +1,10 @@
-//! Status chips, LEDs and outcome readouts.
+//! Status chips, LEDs, outcome readouts, notices and loading blocks.
 
-use kui_widgets::Token;
 use kui_widgets::feel::{
-    Corners, Fill, GradientAngle, Layer, MOTIONS, Press, Recipe, Shade, StateLook, Transition,
+    Corners, Fill, GradientAngle, Layer, Layout, MOTIONS, Press, Recipe, Shade, Size, StateLook,
+    Transition,
 };
+use kui_widgets::{NOTICE_INSETS, Token};
 
 use crate::kernel::BAY_LAYOUT;
 use crate::widgets::{HINT_LAYOUT, LED_LAYOUT, plain_part};
@@ -222,4 +223,89 @@ pub(crate) static TROUGH_READOUT_NEG: Recipe = readout_recipe(
             token: Token::Danger,
         },
     ],
+);
+
+// Notices: a status chip's machined face at a strip's size. Each ink is the
+// one `kui_widgets::notice_ink` gives the notice's glyph and text on that
+// face.
+
+/// A notice's room: the widget's own padding ([`NOTICE_INSETS`]), which a
+/// notice keeps whatever its recipe says (its build cannot read the recipe).
+static NOTICE_LAYOUT: Layout = Layout {
+    insets: NOTICE_INSETS,
+    min: Size::ZERO,
+};
+
+/// A notice face of the tone whose face runs `from` to `to` under `sheen`.
+const fn notice_layers(from: Token, to: Token, sheen: Token) -> [Layer; 2] {
+    [
+        Layer::Face(Fill::Gradient {
+            angle: GradientAngle::deg(180.0),
+            from,
+            to,
+        }),
+        Layer::Inner(Shade::new(0.0, 1.0, 0.0, sheen)),
+    ]
+}
+
+static NOTICE_LAYERS_NEUTRAL: [Layer; 2] =
+    notice_layers(Token::RaiseHi, Token::RaiseLo, Token::RaiseRim);
+static NOTICE_LAYERS_PRIMARY: [Layer; 2] =
+    notice_layers(Token::AccentHi, Token::AccentLo, Token::PrimaryRim);
+static NOTICE_LAYERS_POS: [Layer; 2] =
+    notice_layers(Token::PositiveHi, Token::PositiveLo, Token::PositiveSheen);
+static NOTICE_LAYERS_NEG: [Layer; 2] =
+    notice_layers(Token::NegativeHi, Token::NegativeLo, Token::NegativeSheen);
+static NOTICE_LAYERS_WARN: [Layer; 2] =
+    notice_layers(Token::WarningHi, Token::WarningLo, Token::WarningSheen);
+
+pub(crate) static TROUGH_NOTICE: Recipe = plain_part(
+    8.0,
+    1.0,
+    Token::Hairline,
+    Token::Text,
+    &NOTICE_LAYERS_NEUTRAL,
+    &NOTICE_LAYOUT,
+);
+pub(crate) static TROUGH_NOTICE_PRIMARY: Recipe = plain_part(
+    8.0,
+    1.0,
+    Token::PrimaryRim,
+    Token::AccentInk,
+    &NOTICE_LAYERS_PRIMARY,
+    &NOTICE_LAYOUT,
+);
+pub(crate) static TROUGH_NOTICE_POS: Recipe = plain_part(
+    8.0,
+    1.0,
+    Token::Hairline,
+    Token::PositiveInk,
+    &NOTICE_LAYERS_POS,
+    &NOTICE_LAYOUT,
+);
+pub(crate) static TROUGH_NOTICE_NEG: Recipe = plain_part(
+    8.0,
+    1.0,
+    Token::Hairline,
+    Token::NegativeInk,
+    &NOTICE_LAYERS_NEG,
+    &NOTICE_LAYOUT,
+);
+pub(crate) static TROUGH_NOTICE_WARN: Recipe = plain_part(
+    8.0,
+    1.0,
+    Token::Hairline,
+    Token::WarningInk,
+    &NOTICE_LAYERS_WARN,
+    &NOTICE_LAYOUT,
+);
+
+/// A loading block: a flat bay, still.
+pub(crate) static TROUGH_SKELETON: Recipe = plain_part(
+    4.0,
+    0.0,
+    Token::Clear,
+    Token::Muted,
+    &[Layer::Face(Fill::Flat(Token::Bay))],
+    &kui_widgets::catalog::room::NONE,
 );

@@ -37,8 +37,9 @@ use crate::widgets::segments::{
 };
 use crate::widgets::status::{
     RUBBER_CHIP, RUBBER_CHIP_NEG, RUBBER_CHIP_POS, RUBBER_CHIP_PRIMARY, RUBBER_CHIP_WARN,
-    RUBBER_LED, RUBBER_LED_NEG, RUBBER_LED_POS, RUBBER_LED_PRIMARY, RUBBER_LED_WARN,
-    RUBBER_READOUT, RUBBER_READOUT_NEG, RUBBER_READOUT_POS,
+    RUBBER_LED, RUBBER_LED_NEG, RUBBER_LED_POS, RUBBER_LED_PRIMARY, RUBBER_LED_WARN, RUBBER_NOTICE,
+    RUBBER_NOTICE_NEG, RUBBER_NOTICE_POS, RUBBER_NOTICE_PRIMARY, RUBBER_NOTICE_WARN,
+    RUBBER_READOUT, RUBBER_READOUT_NEG, RUBBER_READOUT_POS, RUBBER_SKELETON,
 };
 
 /// Soft Rubber's default scrollbar metrics: 6 pt pill track/thumb inset 2 pt
@@ -166,6 +167,17 @@ pub static RUBBER: Feel = Feel::new(
         &RUBBER_READOUT,
     ]),
 )
+.row(
+    Part::NOTICE,
+    PartRow::of([
+        &RUBBER_NOTICE,
+        &RUBBER_NOTICE_PRIMARY,
+        &RUBBER_NOTICE_POS,
+        &RUBBER_NOTICE_NEG,
+        &RUBBER_NOTICE_WARN,
+    ]),
+)
+.part(Part::SKELETON, &RUBBER_SKELETON)
 .with_catalog(&PANELS);
 
 /// Compile-time budget check: Soft Rubber stays within `kui-widgets`'s part caps.
