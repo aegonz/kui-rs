@@ -3,10 +3,13 @@
 //!
 //! Each is one leaf in the overlay band, the layer drawn straight onto the
 //! window's drawable, over the retained picture. While its wait is on and
-//! shown, its Paint asks for the next frame's. So a step runs that Paint
-//! (and the bar's Props) and draws the band again; nothing is built,
-//! measured or placed, and the retained picture is not redrawn. A covered
-//! window, or a figure scrolled out of view, asks for no frame.
+//! shown, its Paint asks for a frame at its next change: the next refresh
+//! for the turning spinner, the next device pixel for the bar's moving
+//! part. So a step runs that Paint (and the bar's Props) and draws the band
+//! again; nothing is built, measured or placed, and the retained picture is
+//! not redrawn. A covered window, a figure scrolled out of view or with no
+//! room to draw in asks for no frame; one under an opaque pop-up of its own
+//! window still does.
 
 mod bar;
 mod wait;

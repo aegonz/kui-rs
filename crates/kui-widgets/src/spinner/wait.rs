@@ -134,9 +134,13 @@ impl Wait {
                     cx.repaint_at(now + (step - into));
                 }
             }
+            // While it fades in, every refresh is another strength.
             Pace::Pixels(travel) if strength >= 1.0 => {
-                if let Some(next) = travel.next_change_after(at, 1.0) {
-                    cx.repaint_at(now + next);
+                match travel.next_change_after(at, 1.0) {
+                    Some(next) => cx.repaint_at(now + next),
+                    // A travel under a pixel, which its figure should have
+                    // made `Still`: never a figure that stops.
+                    None => cx.repaint_next_frame(),
                 }
             }
             Pace::Refresh | Pace::Pixels(_) | Pace::Still => cx.repaint_next_frame(),

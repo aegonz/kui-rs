@@ -50,6 +50,9 @@ enum Show {
     Two,
     /// A bar this wide, or in a row, which gives it no width.
     Bar(Option<f32>),
+    /// A bar 20 points wide, after the default delay: its part moves a
+    /// pixel every few refreshes, so pacing by the pixel would skip most.
+    BarAfterDelay,
 }
 
 #[derive(PartialEq)]
@@ -86,6 +89,13 @@ impl Component for View {
                 if *ui.read(&ui.state(self.st).second) {
                     ui.add(at_once);
                 }
+            }
+            Show::BarAfterDelay => {
+                ui.sized(SizedBox::fixed(Size::new(20.0, 20.0))).show(|ui| {
+                    ui.column().show(|ui| {
+                        ui.add(BusyBar::new().active(busy));
+                    });
+                });
             }
             Show::Bar(width) => {
                 let bar = BusyBar::new().after(Duration::ZERO).active(busy);
@@ -640,7 +650,8 @@ fn a_size_with_no_room_for_the_figure_draws_nothing_and_asks_nothing() {
 
 /// Its moving part goes there and back in whole device pixels, by its rows
 /// alone, and it asks for a frame only when that part reaches another
-/// pixel: at a refresh it skips, a recheck finds nothing to draw.
+/// pixel: at every refresh it is where a bar shown afresh at that sample
+/// is.
 #[test]
 fn the_bar_travels_there_and_back_on_its_rows_alone() {
     let mut window = Window::now(Show::Bar(Some(BAR)));
@@ -662,12 +673,14 @@ fn the_bar_travels_there_and_back_on_its_rows_alone() {
         let made = window.frame(at);
         if made == [0; 5] {
             skipped += 1;
-            let sample = FrameInstant::from_input(window.t0 + at);
-            assert_eq!(window.phases.recheck_paint_at(sample), vec![], "at {at:?}");
         } else {
             assert_eq!(made, only(1, true), "at {at:?}");
             paints += 1;
         }
+        let mut fresh = Window::new(Show::Bar(Some(BAR)), window.t0, 2.0);
+        fresh.set_busy(true);
+        let _ = fresh.frame(at);
+        assert_eq!(window.quads(), fresh.quads(), "at {at:?}");
         assert_eq!(
             window
                 .phases
@@ -707,6 +720,26 @@ fn the_bar_travels_there_and_back_on_its_rows_alone() {
     window.set_busy(false);
     let _ = window.frame(at + REFRESH);
     assert_eq!((window.quads(), window.wake()), (vec![], None), "off");
+}
+
+/// While it fades in after its delay, every refresh is a Paint: each is
+/// another strength. Then it goes by the pixel.
+#[test]
+fn the_bar_fades_in_at_every_refresh() {
+    let mut window = Window::now(Show::BarAfterDelay);
+    window.set_busy(true);
+    assert_eq!(window.frame(10 * MS), only(1, false));
+    assert_eq!(window.wake(), Some(310 * MS));
+    let mut at = 310 * MS;
+    let mut last = -1.0;
+    while at < 505 * MS {
+        assert_eq!(window.frame(at), only(1, true), "at {at:?}");
+        let quads = window.quads();
+        let strength = quads[quads.len() - 1].2;
+        assert!(strength > last && strength < 1.0, "{strength} at {at:?}");
+        last = strength;
+        at += REFRESH;
+    }
 }
 
 /// In a row it has no width: it draws nothing and asks for nothing. Too
