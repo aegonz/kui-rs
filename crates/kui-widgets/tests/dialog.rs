@@ -912,13 +912,15 @@ fn under_a_fading_alert_the_one_below_answers() {
     }
 }
 
-/// Escape, then Enter, in one dispatch: Escape answers the alert, so the
-/// Enter runs nothing, on a focused Delete with Full Keyboard Access on
-/// and at the root's default with it off; the alert closes once, with
-/// Cancel (F-944).
+/// Escape, then Enter: Escape answers the alert, so the Enter runs
+/// nothing, on a focused Delete with Full Keyboard Access on and at the
+/// root's default with it off; the alert closes once, with Cancel (F-944).
+/// In one dispatch, and in two before a frame (a window dispatches what
+/// waits before an app event): the answer holds for the alert's life, not
+/// for a dispatch, as a sheet's ask does.
 #[test]
-fn escape_then_enter_in_one_dispatch_runs_nothing() {
-    for fka in [true, false] {
+fn escape_then_enter_on_an_alert_runs_nothing() {
+    for (fka, split) in [(true, false), (false, false), (true, true), (false, true)] {
         let shows = if fka {
             Shows::Destructive
         } else {
@@ -935,11 +937,27 @@ fn escape_then_enter_in_one_dispatch_runs_nothing() {
             assert_eq!(w.phases.focused(), Some(w.node("alert")), "its root");
         }
         w.push_key(NamedKey::Escape);
-        w.push_key(NamedKey::Enter);
-        w.phases.dispatch(&mut w.pending, Instant::now());
+        if split {
+            let t = Instant::now();
+            w.phases.dispatch(&mut w.pending, t);
+            w.push_key(NamedKey::Enter);
+            // A later sample, as the next dispatch has.
+            let mut later = Instant::now();
+            while later <= t {
+                later = Instant::now();
+            }
+            w.phases.dispatch(&mut w.pending, later);
+        } else {
+            w.push_key(NamedKey::Enter);
+            w.phases.dispatch(&mut w.pending, Instant::now());
+        }
         w.settle();
-        assert_eq!(w.deleted(), None, "no Delete, fka {fka}");
-        assert_eq!(w.page(|p| &p.confirms), 0, "no default, fka {fka}");
+        assert_eq!(w.deleted(), None, "no Delete, fka {fka}, split {split}");
+        assert_eq!(
+            w.page(|p| &p.confirms),
+            0,
+            "no default, fka {fka}, split {split}"
+        );
         assert_eq!(w.page(|p| &p.reason), Some(Reason::Cancel));
         assert_eq!(w.page(|p| &p.dismissals), 1, "once, fka {fka}");
         assert!(!w.open_alert());
