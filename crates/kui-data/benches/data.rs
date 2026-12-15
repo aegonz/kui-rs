@@ -29,6 +29,8 @@
 //!   order (counted), 0 allocations; a forced copy's time printed beside it.
 //!
 //! The frames are `kui_data::ab`'s, the timing check's `data/` workloads.
+//! Each row is built and counted at its first call, so a run that does not
+//! select a row (a filtered one, a listing) builds and reports nothing.
 
 use std::hint::black_box;
 use std::sync::mpsc;
@@ -136,15 +138,21 @@ fn burst_utility(c: &mut Criterion) {
     let (answer, answered) = mpsc::channel::<Duration>();
     let thread = std::thread::spawn(move || {
         let set = kui_data::testing::set_utility_qos();
-        let mut load = Load::new("data/burst_3000_1m").expect("a data workload");
-        let totals = sample_allocs(WARMUP_ITERS_1M, SAMPLE_ITERS_1M, || {
-            load.prepare();
-            black_box(load.step());
-        });
-        report(NAME, &totals, true);
-        eprintln!("{NAME}: utility QoS set: {set}");
+        // Made, and counted, at the first ask: a run that does not select
+        // the row builds and reports nothing.
+        let mut held: Option<Load> = None;
         while let Ok(iters) = asked.recv() {
-            if answer.send(timed(&mut load, iters)).is_err() {
+            let load = held.get_or_insert_with(|| {
+                let mut load = Load::new("data/burst_3000_1m").expect("a data workload");
+                let totals = sample_allocs(WARMUP_ITERS_1M, SAMPLE_ITERS_1M, || {
+                    load.prepare();
+                    black_box(load.step());
+                });
+                report(NAME, &totals, true);
+                eprintln!("{NAME}: utility QoS set: {set}");
+                load
+            });
+            if answer.send(timed(load, iters)).is_err() {
                 break;
             }
         }
@@ -216,7 +224,6 @@ fn load_100k(c: &mut Criterion) {
     let rows: Vec<Row> = (0..N).map(|_| rng.row()).collect();
     let mut keys = Vec::with_capacity(N as usize);
     let mut shown = Box::<Publication>::default();
-    let mut drain = Duration::ZERO;
     let mut load = |drain: &mut Duration| {
         let changes = Changes::new(64, || {});
         let mut table = RowTable::new(&changes, Capacity::new(N, N), 64);
@@ -235,11 +242,18 @@ fn load_100k(c: &mut Criterion) {
         *drain += start.elapsed();
         black_box(shown.count());
     };
-    let totals = sample_allocs(2, 8, || load(&mut drain));
-    report(NAME, &totals, false);
-    eprintln!("{NAME}: UI drain {} ns", drain.as_nanos() / 10);
+    let mut counted = false;
     let mut group = c.benchmark_group("data");
     group.bench_function("load_100k", |b| {
+        // Counted at the first call: a run that does not select the row
+        // reports nothing.
+        if !counted {
+            counted = true;
+            let mut drain = Duration::ZERO;
+            let totals = sample_allocs(2, 8, || load(&mut drain));
+            report(NAME, &totals, false);
+            eprintln!("{NAME}: UI drain {} ns", drain.as_nanos() / 10);
+        }
         b.iter(|| {
             let mut ignored = Duration::ZERO;
             load(&mut ignored);
@@ -248,13 +262,31 @@ fn load_100k(c: &mut Criterion) {
     group.finish();
 }
 
+/// `data/take_into`'s name.
+const TAKE_INTO: &str = "data/take_into";
+
 /// `data/take_into`: the UI's apply, without and with the nudge.
 fn take_into(c: &mut Criterion) {
-    const NAME: &str = "data/take_into";
-    let mut quiet = TakeInto::new(false);
-    let totals = sample_allocs(WARMUP_ITERS, SAMPLE_ITERS * 100, || quiet.step());
-    report(NAME, &totals, true);
-    // The arm with the nudge: counted and timed beside the row.
+    let mut held: Option<TakeInto> = None;
+    let mut group = c.benchmark_group("data");
+    group.bench_function("take_into", |b| {
+        // Made, and counted, at the first call: a run that does not select
+        // the row builds and reports nothing.
+        let quiet = held.get_or_insert_with(|| {
+            let mut quiet = TakeInto::new(false);
+            let totals = sample_allocs(WARMUP_ITERS, SAMPLE_ITERS * 100, || quiet.step());
+            report(TAKE_INTO, &totals, true);
+            nudged_beside();
+            quiet
+        });
+        b.iter(|| quiet.step());
+    });
+    group.finish();
+}
+
+/// `data/take_into`'s arm with the nudge: counted and timed beside the row.
+fn nudged_beside() {
+    const NAME: &str = TAKE_INTO;
     let mut nudged = TakeInto::new(true);
     let totals = sample_allocs(WARMUP_ITERS, SAMPLE_ITERS, || {
         nudged.prepare();
@@ -280,9 +312,6 @@ fn take_into(c: &mut Criterion) {
         applies[applies.len() / 2].as_nanos(),
         applies[applies.len() * 99 / 100].as_nanos(),
     );
-    let mut group = c.benchmark_group("data");
-    group.bench_function("take_into", |b| b.iter(|| quiet.step()));
-    group.finish();
 }
 
 criterion_group!(
