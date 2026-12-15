@@ -1143,6 +1143,33 @@ fn a_press_with_no_deadline_left_pages_once() {
     assert_eq!(FIRED.get(), 0, "no other node's deadline moved");
 }
 
+/// Seven deadlines held by others and the press's own: each beat frees the
+/// press's slot as it fires, so its re-arm finds it and the beat goes on
+/// (F-930: a re-arm refused would leave the press waiting, as at the thumb).
+#[test]
+fn a_press_in_a_crowded_window_keeps_its_beat() {
+    let mut win = Window::new(crowded);
+    let far = win.now + Duration::from_hours(1);
+    for name in ["a", "b", "c", "d", "e", "f", "g"] {
+        let mut lease = win.phases.lease();
+        assert!(lease.arm_deadline(node(name), Some(far)), "{name}");
+    }
+    let inner = win.ids.inner;
+    let press = win.bar(215.0, 190.0);
+    win.down(press, NONE);
+    assert_eq!(win.at(inner), [0.0, 175.0]);
+    assert_eq!(win.armed(), Some(500));
+    // The window is full: one more ask is refused.
+    assert!(!win.phases.lease().arm_deadline(node("h"), Some(far)));
+    win.wait(500);
+    assert_eq!(win.at(inner), [0.0, 350.0]);
+    assert_eq!(win.armed(), Some(50), "the beat re-armed in its own slot");
+    win.wait(50);
+    assert_eq!(win.at(inner), [0.0, 525.0]);
+    win.up(press);
+    assert_eq!(FIRED.get(), 0, "no other node's deadline moved");
+}
+
 /// The defaults: the keys on, no focus of its own.
 #[test]
 fn the_keys_are_on_and_the_focus_off_by_default() {

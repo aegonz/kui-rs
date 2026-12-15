@@ -828,6 +828,21 @@ struct Hop {
     origin: Point,
 }
 
+/// The reveal's cold side, in the window's [`super::overlay::Overlay`]
+/// (F-925): an [`EventCx::reveal`] not yet walked, a key's focus that waits
+/// for its first layout, and the path a walk from a node other than the
+/// focus reads.
+#[derive(Debug, Default)]
+pub(super) struct Reveals {
+    /// The node that asked, and the rect in its coordinates.
+    ask: Option<(NodeId, Point, Size)>,
+    /// A key moved the focus to a node with no layout yet: it is revealed
+    /// at the re-test that gives it one.
+    focus: bool,
+    /// The asking node's ancestors, nearest first, with their origins.
+    path: Vec<Hop>,
+}
+
 /// Packed pass + optional physical key code for coordinate-free key/command
 /// deliveries, keeping [`Phases::deliver_key`] inside register arguments.
 #[derive(Debug, Clone, Copy)]
@@ -988,8 +1003,9 @@ pub(super) struct InputState {
     cursor_owed: bool,
     /// The last input that tells the modality was a key press (not a
     /// modifier or lock key alone); a button press clears it. A `Program`
-    /// focus is visible by it.
-    key_modality: bool,
+    /// focus is visible by it, and a pop-up's first focus is a key's move
+    /// by it (F-925).
+    pub(super) key_modality: bool,
     /// Timestamp of the last non-synthetic user activity seen by
     /// [`Phases::dispatch`] or [`Phases::note_user_input`], kept inline so
     /// dispatch never touches `Box<AnimTable>` when no ambient loops exist.
@@ -1349,6 +1365,28 @@ impl<'a> EventCx<'a> {
         }
     }
 
+    /// Ask the scrolls around this node to show the rect at `at`, `size`
+    /// big, in this node's coordinates: [`Event::Reveal`] goes to its
+    /// ancestors that scroll ([`NodeFlags::SCROLLS_X`],
+    /// [`NodeFlags::SCROLLS_Y`]), nearest first, until one answers
+    /// [`Handled::Yes`] with nothing handed on. It lands at the end of the
+    /// dispatch or re-test whose handler asked, on the last frame's layout,
+    /// and a later ask replaces it. Asked in a `FocusGained` that a key's
+    /// move delivered, it is the rect that move reveals, in place of the
+    /// whole node. From a `Reveal` handler it hands the rect on, as the
+    /// moved content now holds it: the walk goes on from this node's parent
+    /// with it. A key's focus move asks it for the new focus by itself.
+    pub fn reveal(&mut self, at: Point, size: Size) {
+        let node = self.node;
+        self.lease
+            .phases
+            .tree
+            .overlay
+            .get_or_insert_with(Box::default)
+            .reveal
+            .ask = Some((node, at, size));
+    }
+
     /// Ask for [`Event::Deadline`] at `at`, to this node alone, once,
     /// replacing this node's earlier ask; `None` cancels. It fires in time
     /// order among the input: before an input stamped after it, or at the
@@ -1631,6 +1669,8 @@ impl Phases {
         // Unarmed, nothing waits: no press, so no long press, and no
         // deadline (`settled`).
         if pending.is_empty() && !(self.input.armed && self.armed_without_input(now)) {
+            // A reveal the focus or dismiss handlers above asked.
+            self.take_reveal_ask(now);
             return;
         }
         let mut user_active = false;
@@ -1664,7 +1704,11 @@ impl Phases {
             self.input.armed =
                 self.input.gesture.is_some() || self.input.flags & INPUT_HAS_DEADLINES != 0;
         }
-        // An anchor a deadline's handler unmounted: its pop-up hears it now.
+        // A handler's reveal (F-925), before the dismissals its own
+        // handlers may owe.
+        self.take_reveal_ask(now);
+        // An anchor a deadline's or a reveal's handler unmounted: its
+        // pop-up hears it now.
         self.dismiss_owed(now);
         debug_assert!(
             !self.input.asked.waits() && self.settled(),
@@ -1946,6 +1990,14 @@ impl Phases {
     /// test. Call it after the frame's present, or before the next dispatch
     /// when it had none; a second call with nothing new does nothing.
     pub fn rehover(&mut self, now: Instant) {
+        self.retest(now);
+        // A reveal its handlers asked (F-925), on this frame's layout.
+        self.take_reveal_ask(now);
+    }
+
+    /// [`Self::rehover`]'s re-test.
+    #[inline]
+    fn retest(&mut self, now: Instant) {
         // One test of the table's gate byte, as before the focus readers.
         if self.popups_rehover() {
             self.rehover_popups(now);
@@ -1986,6 +2038,9 @@ impl Phases {
         // passed over (or the check before it may have left on trust).
         if std::mem::take(&mut self.layout.hid) {
             self.check_hidden(stamp, now);
+            if self.tree.overlay.as_ref().is_some_and(|o| o.reveal.focus) {
+                self.reveal_waiting_focus(stamp, now);
+            }
         }
         if self.input.captor.is_none()
             && let Some(at) = self.input.pointer
@@ -3775,10 +3830,180 @@ impl Phases {
                 self.deliver(hop, &gained, stamp, now, false);
             }
         }
+        // A key's move shows the new focus in what scrolls around it
+        // (F-925); a pointer's is under the pointer, a program's stays
+        // where it is. A reveal's handler cannot ask the focus either.
+        if let Some(o) = self.tree.overlay.as_mut()
+            && o.reveal.focus
+        {
+            o.reveal.focus = false;
+        }
+        if by == FocusCause::Keyboard {
+            self.reveal_focus(stamp, now);
+        }
         self.input.asked = asked;
         // Again after the handlers, which may have unmounted `to`.
         self.sync_focus_takes_text();
         self.follow_owner();
+    }
+
+    /// Reveal the focus in the scrolls around it: at once on its layout, or
+    /// at the re-test that gives it one. Nothing scrolls around it: one test
+    /// of each ancestor's flags.
+    fn reveal_focus(&mut self, stamp: Stamp, now: Instant) {
+        let Some(node) = self.tree.focus else {
+            return;
+        };
+        let scrolls = NodeFlags::SCROLLS_X | NodeFlags::SCROLLS_Y;
+        let table = &self.tree.table;
+        if !self.input.focus_path.iter().skip(1).any(|hop| {
+            table
+                .node(hop.node)
+                .is_some_and(|n| n.flags().intersects(scrolls))
+        }) {
+            return;
+        }
+        let index = node.index() as usize;
+        if self.tree.entries[index].committed.is_none() {
+            self.tree
+                .overlay
+                .get_or_insert_with(Box::default)
+                .reveal
+                .focus = true;
+            return;
+        }
+        self.ensure_focus_origins();
+        let Some(&hop) = self.input.focus_path.first() else {
+            return;
+        };
+        // A rect its `FocusGained` handler asked for, or the whole node.
+        let own =
+            (self.tree.overlay.as_mut()).and_then(|o| o.reveal.ask.take_if(|ask| ask.0 == node));
+        let (at, size) = match own {
+            Some((_, at, size)) => (Point::new(hop.origin.x + at.x, hop.origin.y + at.y), size),
+            None => (hop.origin, rect_size(&self.tree.rects[index])),
+        };
+        self.reveal_walk(true, at, size, stamp, now);
+    }
+
+    /// [`Event::Reveal`] for the rect at `at` (from the window's origin),
+    /// `size` big, to the ancestors that scroll on the focus path (`focus`)
+    /// or on the reveal's own path, nearest first: until one answers
+    /// [`Handled::Yes`] with no rect handed on. A handler that hands one on
+    /// ([`EventCx::reveal`]) has the walk go on from its parent with it. An
+    /// ask of another node's that waits is kept for its own walk.
+    #[cold]
+    #[inline(never)]
+    fn reveal_walk(&mut self, focus: bool, at: Point, size: Size, stamp: Stamp, now: Instant) {
+        let scrolls = NodeFlags::SCROLLS_X | NodeFlags::SCROLLS_Y;
+        let held = self.tree.overlay.as_mut().and_then(|o| o.reveal.ask.take());
+        let (mut at, mut size) = (at, size);
+        let mut i = 1;
+        while let Some(hop) = self.reveal_hop(focus, i) {
+            i += 1;
+            if !self
+                .tree
+                .table
+                .node(hop.node)
+                .is_some_and(|n| n.flags().intersects(scrolls))
+            {
+                continue;
+            }
+            let (handled, _) = self.deliver(hop, &Event::Reveal { at, size }, stamp, now, false);
+            let on = (self.tree.overlay.as_mut())
+                .and_then(|o| o.reveal.ask.take())
+                .filter(|&(node, ..)| node == hop.node);
+            match on {
+                Some((_, a, s)) => {
+                    (at, size) = (Point::new(hop.origin.x + a.x, hop.origin.y + a.y), s);
+                }
+                None if handled == Handled::Yes => break,
+                None => {}
+            }
+        }
+        if held.is_some()
+            && let Some(o) = self.tree.overlay.as_mut()
+        {
+            o.reveal.ask = held;
+        }
+    }
+
+    /// The `i`th hop of a reveal's walk: on the focus path (`focus`) or on
+    /// the reveal's own path.
+    fn reveal_hop(&self, focus: bool, i: usize) -> Option<Hop> {
+        if focus {
+            self.input.focus_path.get(i).copied()
+        } else {
+            let o = self.tree.overlay.as_ref()?;
+            o.reveal.path.get(i).copied()
+        }
+    }
+
+    /// Walk an [`EventCx::reveal`] asked outside a walk, from its node's
+    /// parent up. Out of line: one load when none waits.
+    #[inline]
+    fn take_reveal_ask(&mut self, now: Instant) {
+        if self
+            .tree
+            .overlay
+            .as_ref()
+            .is_some_and(|o| o.reveal.ask.is_some())
+        {
+            self.walk_reveal_ask(now);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn walk_reveal_ask(&mut self, now: Instant) {
+        let Some(overlay) = self.tree.overlay.as_mut() else {
+            return;
+        };
+        let Some((node, at, size)) = overlay.reveal.ask.take() else {
+            return;
+        };
+        // Gone, or not laid out yet: nothing to show.
+        if !self.tree.table.contains(node)
+            || self.tree.entries[node.index() as usize].committed.is_none()
+        {
+            return;
+        }
+        let mut path = std::mem::take(&mut overlay.reveal.path);
+        fill_path(&self.tree, node, &mut path);
+        // The ask is in the node's coordinates: from the window's origin now.
+        let at = path.first().map_or(at, |hop| {
+            Point::new(hop.origin.x + at.x, hop.origin.y + at.y)
+        });
+        if let Some(o) = self.tree.overlay.as_mut() {
+            o.reveal.path = path;
+        }
+        // A reveal's handler cannot ask the focus.
+        let asked = self.input.asked;
+        self.reveal_walk(false, at, size, Stamp::at(now), now);
+        self.input.asked = asked;
+    }
+
+    /// A key's focus that waited for its first layout: revealed now that it
+    /// has one ([`Self::reveal_focus`]).
+    #[cold]
+    #[inline(never)]
+    fn reveal_waiting_focus(&mut self, stamp: Stamp, now: Instant) {
+        let Some(node) = self.tree.focus else {
+            if let Some(o) = self.tree.overlay.as_mut() {
+                o.reveal.focus = false;
+            }
+            return;
+        };
+        if self.tree.entries[node.index() as usize].committed.is_none() {
+            return;
+        }
+        if let Some(o) = self.tree.overlay.as_mut() {
+            o.reveal.focus = false;
+        }
+        self.fill_focus_path(node);
+        let asked = self.input.asked;
+        self.reveal_focus(stamp, now);
+        self.input.asked = asked;
     }
 
     /// Rebuild the focus path from `node` and mark its origins fresh.

@@ -777,6 +777,8 @@ pub enum Event<'a> {
     ///   (a move, a button, a wheel, a click, a drag's start, a long press,
     ///   an enter or a leave) is `Pointer`, and a cancel's is
     ///   [`FocusCause::Program`];
+    /// - a pop-up's first focus is `Keyboard` while the last input that
+    ///   tells the modality was a key, and `Program` otherwise;
     /// - a lease's ask ([`crate::phase::Lease::focus`], from a handler or
     ///   outside one) and the fallback when the focused node unmounts or
     ///   hides are `Program`.
@@ -907,6 +909,25 @@ pub enum Event<'a> {
         /// Why it closed.
         reason: crate::overlay::Reason,
     },
+    /// Show the rect at `at`, `size` big, of a node inside this one: to
+    /// the ancestors that scroll ([`crate::node::NodeFlags::SCROLLS_X`],
+    /// [`crate::node::NodeFlags::SCROLLS_Y`]), nearest first, after a key
+    /// moved the focus there or a handler asked
+    /// ([`crate::phase::EventCx::reveal`]). `at` is in this node's
+    /// coordinates, on the last frame's layout. A scroll that can show more
+    /// of it moves the least that does (its start, when it is bigger than
+    /// the view) and answers [`Handled::Yes`]. It hands on, through
+    /// [`crate::phase::EventCx::reveal`] in its own coordinates, the rect
+    /// as its moved content now holds it, cut to its view: the walk goes on
+    /// from its parent with that rect, whatever it answered. A scroll that
+    /// answers [`Handled::Yes`] and hands on nothing ends the walk; one that
+    /// answers [`Handled::No`] passes the rect on as it came.
+    Reveal {
+        /// The rect's top left.
+        at: Point,
+        /// Its size.
+        size: crate::layout::Size,
+    },
 }
 
 // Each hop of a chain gets its own copy, moved to its origin: `Text` holds
@@ -961,6 +982,10 @@ impl Event<'_> {
             Self::LongPress { button, at } => Self::LongPress {
                 button,
                 at: at - origin,
+            },
+            Self::Reveal { at, size } => Self::Reveal {
+                at: at - origin,
+                size,
             },
             other => other,
         }
@@ -1025,7 +1050,8 @@ impl Event<'_> {
             | Self::FocusGained { .. }
             | Self::FocusLost
             | Self::Deadline { .. }
-            | Self::Dismiss { .. } => FocusCause::Program,
+            | Self::Dismiss { .. }
+            | Self::Reveal { .. } => FocusCause::Program,
         }
     }
 }
