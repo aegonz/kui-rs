@@ -350,8 +350,9 @@ mod tests {
     }
 
     #[test]
-    fn a_fine_round_capped_dashed_line_lands_where_a_native_one_does() {
+    fn a_fine_round_capped_dashed_line_lands_where_the_exact_one_does() {
         // About 10 degrees, 2 px wide, round caps, the first built-in dash.
+        let (from, to) = ([3.0f64, 4.2], [57.0f64, 13.7]);
         let dashed = line([3.0, 4.2], [57.0, 13.7], 2.0)
             .with_cap(LineCap::Round)
             .with_dash(1);
@@ -359,15 +360,51 @@ mod tests {
         let frame = PixelRect::frame(64, 20);
         let native = dashed.coverage(frame, Sampling::Native);
         let fine = dashed.coverage(frame, Sampling::Fine);
-        // Ink and its centre (x, y) under each sampling.
-        let (mut ink, mut moment) = ([0.0f64; 2], [[0.0f64; 2]; 2]);
-        let mut worst = 0.0f32;
+        // The exact picture: each dash a capsule of radius 1 around its
+        // piece of the line, the pattern from the line's start; each pixel
+        // the share of a 16 x 16 grid of points inside one.
+        let [on, off] = [f64::from(dashed.dashes[0]), f64::from(dashed.dashes[1])];
+        let length = (to[0] - from[0]).hypot(to[1] - from[1]);
+        let along = [(to[0] - from[0]) / length, (to[1] - from[1]) / length];
+        let at = |t: f64| [from[0] + along[0] * t, from[1] + along[1] * t];
+        let pieces: Vec<_> = (0u32..)
+            .map(|k| f64::from(k) * (on + off))
+            .take_while(|&start| start < length)
+            .map(|start| (at(start), at((start + on).min(length))))
+            .collect();
+        let inside = |x: f64, y: f64| {
+            pieces.iter().any(|&(a, b)| {
+                let ab = [b[0] - a[0], b[1] - a[1]];
+                let t = (((x - a[0]) * ab[0] + (y - a[1]) * ab[1])
+                    / (ab[0] * ab[0] + ab[1] * ab[1]))
+                    .clamp(0.0, 1.0);
+                (x - a[0] - t * ab[0]).hypot(y - a[1] - t * ab[1]) <= 1.0
+            })
+        };
+        const GRID: u32 = 16;
+        let exact = |x: u32, y: u32| {
+            let hits = (0..GRID * GRID)
+                .filter(|i| {
+                    let (i, j) = (f64::from(i % GRID), f64::from(i / GRID));
+                    let step = 1.0 / f64::from(GRID);
+                    inside(
+                        f64::from(x) + (i + 0.5) * step,
+                        f64::from(y) + (j + 0.5) * step,
+                    )
+                })
+                .count();
+            hits as f64 / f64::from(GRID * GRID)
+        };
+        // Ink and its centre (x, y): exact, fine, native.
+        let (mut ink, mut moment) = ([0.0f64; 3], [[0.0f64; 2]; 3]);
         for y in 0..frame.bottom {
             for x in 0..frame.right {
-                let (n, f) = (native.at(x, y), fine.at(x, y));
-                worst = worst.max((n - f).abs() * 255.0);
-                for (k, v) in [n, f].into_iter().enumerate() {
-                    let v = f64::from(v);
+                let values = [
+                    exact(x, y),
+                    f64::from(fine.at(x, y)),
+                    f64::from(native.at(x, y)),
+                ];
+                for (k, v) in values.into_iter().enumerate() {
                     ink[k] += v;
                     moment[k][0] += v * (f64::from(x) + 0.5);
                     moment[k][1] += v * (f64::from(y) + 0.5);
@@ -375,18 +412,19 @@ mod tests {
             }
         }
         let centre = |k: usize| [moment[k][0] / ink[k], moment[k][1] / ink[k]];
-        let (n, f) = (centre(0), centre(1));
+        let (e, f, n) = (centre(0), centre(1), centre(2));
         println!(
-            "fine against native: worst pixel {worst:.1} levels, ink {:.3} and {:.3} px, \
-             centre ({:.4}, {:.4}) and ({:.4}, {:.4})",
-            ink[0], ink[1], n[0], n[1], f[0], f[1]
+            "dashed line: ink exact {:.3}, fine {:.3}, native {:.3} px; centre exact \
+             ({:.4}, {:.4}), fine ({:.4}, {:.4}), native ({:.4}, {:.4})",
+            ink[0], ink[1], ink[2], e[0], e[1], f[0], f[1], n[0], n[1]
         );
-        assert!(ink[1] > 40.0, "dashes drawn: {} px", ink[1]);
-        assert!(worst <= 48.0, "worst pixel {worst:.1} levels");
-        assert!((ink[0] - ink[1]).abs() <= 0.02 * ink[1], "{ink:?}");
-        // A shift of one texel (1/8 px) would read 0.125.
+        assert_eq!(pieces.len(), 5, "five dashes, the last cut by the end");
+        assert!((ink[0] - ink[1]).abs() <= 0.01 * ink[0], "{ink:?}");
+        // A dash pattern or texel shift of 1/8 px would read about 0.12;
+        // the exact grid's own error is about 0.005 (calibration: fine
+        // 0.004 from it, native 0.076 on x).
         for axis in 0..2 {
-            assert!((n[axis] - f[axis]).abs() <= 0.05, "{n:?} {f:?}");
+            assert!((e[axis] - f[axis]).abs() <= 0.02, "{e:?} {f:?}");
         }
     }
 

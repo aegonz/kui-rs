@@ -473,7 +473,9 @@ mod tests {
         assert!((report.mean_edge() - 30.0).abs() < 1e-9);
         assert!(report.mean_failed && !report.passed, "{report}");
         assert!(
-            report.to_string().contains("mean is over its bound"),
+            report
+                .to_string()
+                .contains("a frame's edge mean, 30.00 levels, is over its bound"),
             "{report}"
         );
         // The same frame with no mean bound passes on its worst pixel.
