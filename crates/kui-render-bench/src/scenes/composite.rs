@@ -416,8 +416,9 @@ impl CompositeOnly {
 /// (`Outcome::IdenticalComposite`, zero base redraw), composites target + band
 /// onto the drawable, submits, and notes the band submission.
 ///
-/// With [`BandFigure::Spokes`] it is `render/spinner_tick`: the same frames
-/// with a spinner's eight lines in the quad's place.
+/// Made by [`BandTick::with_figure`] with [`BandFigure::Spokes`], it is
+/// `render/spinner_tick`: the same frames with a spinner's eight lines in the
+/// quad's place.
 pub struct BandTick {
     shared: Arc<DeviceShared>,
     figure: BandFigure,
@@ -462,8 +463,17 @@ fn turned(spokes: &[LineRec; 8], tick: u32) -> [LineRec; 8] {
 
 impl BandTick {
     /// Build the 2,000-row retained target plus four overlay-band segments on
-    /// `shared` and complete the initial full frame.
-    pub fn new(shared: &Arc<DeviceShared>, figure: BandFigure) -> Self {
+    /// `shared` and complete the initial full frame; each frame rewrites one
+    /// quad.
+    ///
+    /// The timing check builds a branch with its base's `ab` driver, which
+    /// calls this: it keeps its one argument.
+    pub fn new(shared: &Arc<DeviceShared>) -> Self {
+        Self::with_figure(shared, BandFigure::Quad)
+    }
+
+    /// [`BandTick::new`], each frame writing `figure`.
+    pub fn with_figure(shared: &Arc<DeviceShared>, figure: BandFigure) -> Self {
         let list = ListScene::new(ListSize::Rows2k);
         let mut cfg = list.config();
         cfg.max_rows = cfg.max_rows.max(16);
