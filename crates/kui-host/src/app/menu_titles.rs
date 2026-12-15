@@ -32,7 +32,11 @@
 //! window's titles show when it becomes key, with no change of
 //! format. Undo's and Redo's prefix is AppKit's localized one, from one
 //! `NSUndoManager` the bar keeps (`undoMenuTitleForUndoActionName:`); off
-//! macOS it is English, "Undo Move" (`english_edit_title`).
+//! macOS it is English, "Undo Move" (`english_edit_title`). An empty name
+//! shows the declared title, "Undo" or "Redo", as the bar is built:
+//! AppKit's title for an empty name leaves the name's place empty, which
+//! reads wrong where the name does not come last (a "%@を取り消す" format
+//! gives "を取り消す").
 //!
 //! **Cost.** A step that changed no title: none here (the window reads one
 //! inline byte). A change: one lock held for the changed entries' copies
@@ -199,6 +203,12 @@ impl std::fmt::Debug for MenuTitles {
     }
 }
 
+/// Undo's or Redo's title as the bar declares it, and as it shows for an
+/// empty action name.
+pub(crate) const fn edit_title(undo: bool) -> &'static str {
+    if undo { "Undo" } else { "Redo" }
+}
+
 /// Undo's or Redo's title for the action `name`, as the menu shows it off
 /// macOS.
 ///
@@ -207,7 +217,7 @@ impl std::fmt::Debug for MenuTitles {
 /// this exists for its test only.
 #[cfg(any(test, not(target_os = "macos")))]
 pub fn english_edit_title(undo: bool, name: &str) -> String {
-    let verb = if undo { "Undo" } else { "Redo" };
+    let verb = edit_title(undo);
     if name.is_empty() {
         verb.to_owned()
     } else {
@@ -235,6 +245,8 @@ pub struct TitleCounts {
     pub locks: u32,
     /// Titles composed.
     pub composed: u32,
+    /// Titles AppKit's formatter made (Undo's or Redo's with a name).
+    pub formatted: u32,
     /// `setTitle:` calls.
     pub set_titles: u32,
 }
@@ -248,6 +260,7 @@ impl std::ops::Sub for TitleCounts {
             loads: self.loads - earlier.loads,
             locks: self.locks - earlier.locks,
             composed: self.composed - earlier.composed,
+            formatted: self.formatted - earlier.formatted,
             set_titles: self.set_titles - earlier.set_titles,
         }
     }
@@ -256,7 +269,13 @@ impl std::ops::Sub for TitleCounts {
 #[cfg(feature = "testing")]
 thread_local! {
     static COUNTS: std::cell::Cell<TitleCounts> = const {
-        std::cell::Cell::new(TitleCounts { loads: 0, locks: 0, composed: 0, set_titles: 0 })
+        std::cell::Cell::new(TitleCounts {
+            loads: 0,
+            locks: 0,
+            composed: 0,
+            formatted: 0,
+            set_titles: 0,
+        })
     };
 }
 
@@ -293,12 +312,11 @@ mod mac {
     use objc2_app_kit_03::{NSMenu, NSMenuItem};
     use objc2_foundation_03::{NSString, NSUndoManager};
 
-    use super::MenuTitles;
+    use super::{MenuTitles, edit_title};
     use crate::app::menu::with_hint;
-    use crate::ns_string::utf8_of;
 
     /// What an item shows when the window set no title: Undo's or Redo's
-    /// prefix alone, or a retitled item's declared title and hint.
+    /// declared title, or a retitled item's declared title and hint.
     #[derive(Clone, Copy, Debug)]
     enum Declared {
         /// Undo (`true`) or Redo.
@@ -449,7 +467,7 @@ mod mac {
     }
 
     /// The title `declared` shows with `text`: Undo's and Redo's from
-    /// AppKit's formatter (the prefix alone, trimmed, for an empty name), a
+    /// AppKit's formatter (the declared title for an empty name), a
     /// retitled item's text (its declared title when empty) and hint.
     fn compose(
         declared: Declared,
@@ -458,21 +476,18 @@ mod mac {
         mtm: MainThreadMarker,
     ) -> Retained<NSString> {
         match declared {
+            // An empty name: the title the bar declared, not the formatter's
+            // with the name's place left empty (module docs).
+            Declared::Edit(undo) if text.is_empty() => NSString::from_str(edit_title(undo)),
             Declared::Edit(undo) => {
+                count!(formatted);
                 let formatter = formatter.get_or_insert_with(|| NSUndoManager::new(mtm));
                 let name = NSString::from_str(text);
-                let title = if undo {
+                if undo {
                     formatter.undoMenuTitleForUndoActionName(&name)
                 } else {
                     formatter.redoMenuTitleForUndoActionName(&name)
-                };
-                if !text.is_empty() {
-                    return title;
                 }
-                // The formatter keeps the space before an empty name
-                // ("Undo "): the prefix alone is the trimmed title, read
-                // checked.
-                utf8_of(&title, |text| NSString::from_str(text.trim())).unwrap_or(title)
             }
             Declared::App { title, hint } => {
                 let title = if text.is_empty() { title } else { text };

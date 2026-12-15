@@ -16,7 +16,8 @@
 //! - `retitle_on_change_only`: a published "Categorize" shows as AppKit's
 //!   formatter titles it ("Undo Categorize" in English) at the next open,
 //!   with one lock and one `setTitle:`; a second open with no change makes
-//!   none; an empty name shows the prefix alone;
+//!   none; an empty name shows the declared title ("Undo"), which no
+//!   formatter makes;
 //! - `retitle_follows_newest`: two publishes between opens show the
 //!   second; an open in the middle of a publish (its entries written, its
 //!   generation not yet bumped) shows the one before, and the next open
@@ -276,6 +277,7 @@ mod mac {
         loads: 0,
         locks: 0,
         composed: 0,
+        formatted: 0,
         set_titles: 0,
     };
 
@@ -294,7 +296,7 @@ mod mac {
     const ARMS: [Fire; 3] = [Fire::Menu, Fire::Item, Fire::Send];
 
     /// A published action name shows at the next open, once; an empty one
-    /// shows the prefix alone.
+    /// shows the declared title.
     fn retitle_on_change_only(t: &mut Fixture) {
         let categorize = t.undo_title("Categorize");
         assert!(
@@ -311,6 +313,7 @@ mod mac {
                 loads: 4,
                 locks: 1,
                 composed: 1,
+                formatted: 1,
                 set_titles: 1,
             },
             "one load per retitled item, one lock, Undo's title alone"
@@ -322,10 +325,21 @@ mod mac {
             TitleCounts { loads: 4, ..NONE },
             "open_unchanged: no lock, no title call"
         );
+        // An empty name shows the declared title, with no formatter's
+        // title made: its "%@" left empty reads wrong where the name does
+        // not come last.
         t.publish(0b01, &[(UNDO, "")]);
+        let counts = t.open();
+        assert_eq!(title(&t.undo), "Undo", "the declared title");
+        assert_eq!(title(&t.redo), "Redo", "Redo's untouched");
+        assert_eq!((counts.composed, counts.formatted), (1, 0));
+        t.publish(0b11, &[(REDO, "Move")]);
         t.open();
-        assert_eq!(title(&t.undo), t.undo_title(""), "the prefix alone");
-        assert_eq!(title(&t.redo), t.redo_title(""), "Redo's untouched");
+        assert_eq!(title(&t.redo), t.redo_title("Move"));
+        t.publish(0b11, &[(REDO, "")]);
+        let counts = t.open();
+        assert_eq!(title(&t.redo), "Redo", "an empty Redo name");
+        assert_eq!((counts.composed, counts.formatted), (1, 0));
         t.publish(0b11, &[(REDO, "Categorize")]);
         t.open();
         assert_eq!(title(&t.redo), t.redo_title("Categorize"), "Redo's name");
@@ -551,6 +565,7 @@ mod mac {
                 locks: 1,
                 composed: 1,
                 set_titles: 1,
+                ..NONE
             },
             "open_changed: Sync's title alone"
         );
