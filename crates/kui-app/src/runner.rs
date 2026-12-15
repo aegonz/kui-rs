@@ -1121,6 +1121,9 @@ struct Open {
     /// The OS input settings the loop was last given (F-928); the core's
     /// own (all off) until the first is taken.
     input_preferences: InputPreferences,
+    /// The window became key and has not read the OS input settings since:
+    /// its next press reads them once it is sent ([`input_read`]).
+    input_preferences_due: bool,
     /// The window's scale, as winit last reported it.
     scale: f64,
     /// The close asked the loop to end: the main thread gives up waiting
@@ -1862,6 +1865,7 @@ impl App {
             low_power: appearance.low_power,
             _preferences: preferences,
             input_preferences: InputPreferences::default(),
+            input_preferences_due: false,
             scale,
             closing: None,
             close_begun,
@@ -2174,8 +2178,9 @@ impl Open {
 
     /// Read the OS input settings and give the loop
     /// `InputPreferencesChanged` when they differ from the last it took
-    /// (F-928): as the window opens and as it becomes key
-    /// ([`reads_input_preferences`]), on the main thread, never on a frame.
+    /// (F-928): as the window opens, and after the first press each time
+    /// it becomes key ([`input_read`]), on the main thread, never on a
+    /// frame.
     /// Only a closed channel (the window ending) refuses the event; a full
     /// one keeps it in order.
     fn follow_input_preferences(&mut self) {
@@ -2226,10 +2231,24 @@ fn sync_system_preferences(
     taken
 }
 
-/// Whether `event` has the window read the OS input settings before it
-/// goes on: the window became key.
-fn reads_input_preferences(event: &WindowEvent) -> bool {
-    matches!(event, WindowEvent::Focused(true))
+/// What the window does about the OS input settings at `event`, given
+/// whether a read is `due`: whether it reads them once `event` is sent, and
+/// whether one is due after it. Becoming key makes one due (System
+/// Settings held the key window while they changed); the next press, a
+/// pointer button's or a key's, reads them after it is sent; losing key
+/// first drops it, as the next key gain makes it due again. A read just
+/// after a setting changed asks the preferences daemon (about half a
+/// millisecond on an M-series Mac, against a third of a microsecond for an
+/// unchanged one), so it never runs ahead of the press that made the window
+/// key: that press reads the settings the core already had.
+fn input_read(due: bool, event: &WindowEvent) -> (bool, bool) {
+    let pressed = match event {
+        WindowEvent::Focused(focused) => return (false, *focused),
+        WindowEvent::MouseInput { state, .. } => state.is_pressed(),
+        WindowEvent::KeyboardInput { event, .. } => event.state.is_pressed(),
+        _ => false,
+    };
+    (due && pressed, due && !pressed)
 }
 
 /// Send `InputPreferencesChanged` through `send` when `now` differs from
@@ -2314,12 +2333,10 @@ impl ApplicationHandler<Notice> for App {
                 open.calls.host_id()
             ));
         }
-        // A window that becomes key reads the OS input settings first, so
-        // the press that made it key reads what changed meanwhile in System
-        // Settings, which held the key window (F-928).
-        if reads_input_preferences(&event) {
-            open.follow_input_preferences();
-        }
+        // A window that became key reads the OS input settings again after
+        // its first press is sent ([`input_read`]; F-928).
+        let (read, due) = input_read(open.input_preferences_due, &event);
+        open.input_preferences_due = due;
         // The translator first, while the OS event is current: it stamps
         // the input and keeps the modifiers, the cursor and the scale.
         let translated = open.translator.translate(&event, &mut clock.borrow_mut());
@@ -2328,6 +2345,9 @@ impl ApplicationHandler<Notice> for App {
             // knows it, the translator does not.
             host.tag_focus_loss(open.calls.host_id(), &mut input);
             open.send(input);
+        }
+        if read {
+            open.follow_input_preferences();
         }
         if let (WindowEvent::Focused(focused), Some(text)) = (&event, &open.text) {
             text.focus_changed(*focused);
@@ -3714,18 +3734,52 @@ mod tests {
         );
     }
 
-    /// The window reads the input settings as it becomes key, and at no
-    /// other window event: not a loss of key, a redraw or a close.
+    /// A window that becomes key reads the input settings after its first
+    /// press (F-928): the key gain makes a read due, the press reads them
+    /// once, a release, a move, a redraw or a close keeps the read waiting,
+    /// and a loss of key drops it.
     #[test]
-    fn the_settings_are_read_at_key_gain() {
-        assert!(reads_input_preferences(&WindowEvent::Focused(true)));
+    fn the_settings_are_read_after_the_first_press_at_key_gain() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::{DeviceId, ElementState, MouseButton};
+        let mouse = |state| WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button: MouseButton::Left,
+        };
+        let press = mouse(ElementState::Pressed);
+        assert_eq!(
+            input_read(false, &WindowEvent::Focused(true)),
+            (false, true),
+            "the key gain makes a read due and reads nothing yet"
+        );
+        assert_eq!(
+            input_read(true, &press),
+            (true, false),
+            "the press reads, once"
+        );
+        assert_eq!(
+            input_read(false, &press),
+            (false, false),
+            "no read due, none made"
+        );
         for other in [
-            WindowEvent::Focused(false),
+            mouse(ElementState::Released),
+            WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position: PhysicalPosition::new(4.0, 4.0),
+            },
             WindowEvent::RedrawRequested,
             WindowEvent::CloseRequested,
+            WindowEvent::Focused(true),
         ] {
-            assert!(!reads_input_preferences(&other), "{other:?}");
+            assert_eq!(input_read(true, &other), (false, true), "{other:?}");
         }
+        assert_eq!(
+            input_read(true, &WindowEvent::Focused(false)),
+            (false, false),
+            "a loss of key drops the read"
+        );
     }
 
     /// The renderer clears to the background as the palette holds it:

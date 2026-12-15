@@ -1,6 +1,7 @@
 //! The OS input settings' window side, headless (F-928):
 //! `WindowEvent::InputPreferencesChanged` reaching the core through the real
-//! window loop, as the runner sends it when the window becomes key.
+//! window loop, as the runner sends it after the first press once the
+//! window becomes key.
 //!
 //! - A press reads the scroll-track setting the last event gave
 //!   (`EventCx::scroll_track_jumps`); a window pages until told otherwise.
@@ -10,8 +11,8 @@
 //! - A setting alone builds no frame, and one that changes nothing does
 //!   nothing.
 //!
-//! Reading the setting from the OS and when (the open, each key gain) is
-//! the runner's (`reads_input_preferences`, `sync_input_preferences`) and
+//! Reading the setting from the OS and when (the open, the first press at
+//! each key gain) is the runner's (`input_read`, `sync_input_preferences`) and
 //! kui-host's (`InputPreferences::read`); the read at the open and the
 //! key's meaning on a real Mac are an owner-attended check. The arm's
 //! frame for input that came before a change is not asserted here: that
