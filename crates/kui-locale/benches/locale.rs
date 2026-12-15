@@ -22,6 +22,11 @@
 //!
 //! - `locale/fold_contains_ascii`: a 6-character query, folded once, found
 //!   at the end of a 64-character ASCII text.
+//! - `locale/fold_contains_ascii_short`: the same query at the end of a
+//!   16-character ASCII text, so a short text pays no more than before.
+//! - `locale/fold_contains_ascii_none`: a 5-character query not in the
+//!   64-character text, whose last word holds its first letter twice: the
+//!   whole text read.
 //! - `locale/fold_contains_latin`: the same in a 64-character French text
 //!   with accents, the query written with them too (`Brûlée`).
 //! - `locale/fold_cmp`: two 16-character Latin texts that fold alike but
@@ -232,9 +237,12 @@ fn parsing(c: &mut Criterion) {
     group.finish();
 }
 
-/// The search rows' texts: 64 characters each, the query at the end.
+/// The search rows' texts: 64 characters each, the query at the end (the
+/// short row's text: 16 characters; the missing query: in no text).
 const ASCII_TEXT: &str = "Fresh bread, cheese and olives from the market by the old window";
 const ASCII_QUERY: &str = "WINDOW";
+const SHORT_TEXT: &str = "Close the window";
+const MISSING_QUERY: &str = "WAGON";
 const LATIN_TEXT: &str = "Au menu ce soir: café noir, tarte aux pêches et une crème brûlée";
 const LATIN_QUERY: &str = "Brûlée";
 /// The comparison row's texts: 16 characters each.
@@ -245,13 +253,16 @@ fn folding(c: &mut Criterion) {
         assert_eq!((text.chars().count(), query.chars().count()), (64, 6));
     }
     assert!(CMP.iter().all(|t| t.chars().count() == 16));
+    assert_eq!(SHORT_TEXT.len(), 16);
     let mut group = c.benchmark_group("locale");
-    for (name, text, query) in [
-        ("fold_contains_ascii", ASCII_TEXT, ASCII_QUERY),
-        ("fold_contains_latin", LATIN_TEXT, LATIN_QUERY),
+    for (name, text, query, found) in [
+        ("fold_contains_ascii", ASCII_TEXT, ASCII_QUERY, true),
+        ("fold_contains_ascii_short", SHORT_TEXT, ASCII_QUERY, true),
+        ("fold_contains_ascii_none", ASCII_TEXT, MISSING_QUERY, false),
+        ("fold_contains_latin", LATIN_TEXT, LATIN_QUERY, true),
     ] {
         let needle = Needle::new(query).expect("a short query");
-        assert!(needle.found_in(text), "{name}");
+        assert_eq!(needle.found_in(text), found, "{name}");
         let mut warm = false;
         group.bench_function(name, |b| {
             if !std::mem::replace(&mut warm, true) {

@@ -395,9 +395,44 @@ impl Needle {
         }
         if haystack.is_ascii() {
             // An ASCII text folds to ASCII only.
-            return self.ascii && self.scan(ascii(haystack));
+            return self.ascii && self.scan_ascii(haystack.as_bytes());
         }
         self.scan(chars(haystack))
+    }
+
+    /// [`Self::scan`] over an ASCII text: where no match is under way, the
+    /// bytes that cannot start one are skipped eight at a time.
+    fn scan_ascii(&self, haystack: &[u8]) -> bool {
+        let len = usize::from(self.len);
+        // The query is ASCII here (`self.ascii`): its first character is
+        // a byte.
+        let Ok(first) = u8::try_from(self.folded[0]) else {
+            return false;
+        };
+        let mut k = 0;
+        let mut i = 0;
+        while i < haystack.len() {
+            if k == 0 {
+                let Some(at) = next_start(haystack, i, first) else {
+                    return false;
+                };
+                k = 1;
+                i = at + 1;
+            } else {
+                let h = char::from(haystack[i].to_ascii_lowercase());
+                // `k` stays below `len`, at most `MAX`: the mask only
+                // spares the bounds checks.
+                while k > 0 && self.folded[k & (Self::MAX - 1)] != h {
+                    k = usize::from(self.resume[(k - 1) & (Self::MAX - 1)]);
+                }
+                k += usize::from(self.folded[k & (Self::MAX - 1)] == h);
+                i += 1;
+            }
+            if k == len {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline]
@@ -424,6 +459,35 @@ impl Needle {
         }
         false
     }
+}
+
+/// The first byte from `from` that folds to `first` (an ASCII character,
+/// lower case if a letter), read eight bytes a word: a letter matches
+/// in either case, any other byte only as itself.
+#[inline]
+fn next_start(haystack: &[u8], from: usize, first: u8) -> Option<usize> {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
+    // A lower-case letter `l` is `b | 0x20` for `b` its two cases only (bit
+    // 0x20 set in `l`); any other byte is compared as written.
+    let case_bit = if first.is_ascii_lowercase() { 0x20 } else { 0 };
+    let case = u64::from_ne_bytes([case_bit; 8]);
+    let want = u64::from_ne_bytes([first; 8]);
+    let (words, tail) = haystack.get(from..)?.as_chunks::<8>();
+    let mut at = from;
+    for &word in words {
+        let x = (u64::from_le_bytes(word) | case) ^ want;
+        // A byte of `x` is zero where the text's byte folds to `first`.
+        // The lowest flag is exact: a false one only follows a true one.
+        let zero = x.wrapping_sub(ONES) & !x & HIGHS;
+        if zero != 0 {
+            return Some(at + (zero.trailing_zeros() / 8) as usize);
+        }
+        at += 8;
+    }
+    tail.iter()
+        .position(|&b| b | case_bit == first)
+        .map(|i| at + i)
 }
 
 #[cfg(test)]

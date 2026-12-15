@@ -150,6 +150,80 @@ fn needle_agrees_with_a_plain_search() {
     }
 }
 
+/// Whether `text` holds `query`, by a plain search over the folded
+/// characters.
+fn plain_search(query: &str, text: &str) -> bool {
+    let q: Vec<char> = fold::chars(query).collect();
+    let t: Vec<char> = fold::chars(text).collect();
+    t.windows(q.len()).any(|w| w == q)
+}
+
+/// The ASCII path, which skips eight bytes at a time to where a match may
+/// start, agrees with a plain search over the folded characters, for random
+/// queries and texts of letters in either case and of bytes one case bit
+/// away from a query's first byte that is no letter (`1` and U+0011, a space
+/// and NUL, `@` and a backtick, `[` and `{`, `_` and DEL), which never start
+/// one.
+#[test]
+fn the_ascii_path_agrees_with_a_plain_search() {
+    const BYTES: &[u8] = b"aAbBzZ1\x11 \x00@`[{_\x7f";
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    let mut pick = |most: u64, least: u64| -> String {
+        let n = least + rng.next() % (most - least + 1);
+        (0..n)
+            .map(|_| char::from(BYTES[(rng.next() % BYTES.len() as u64) as usize]))
+            .collect()
+    };
+    let mut hits = 0;
+    for _ in 0..50_000 {
+        let query = pick(3, 1);
+        let text = pick(40, 0);
+        let found = plain_search(&query, &text);
+        let needle = Needle::new(&query).expect("short");
+        assert_eq!(needle.found_in(&text), found, "{query:?} in {text:?}");
+        hits += usize::from(found);
+    }
+    assert!(hits > 5_000 && hits < 45_000, "anchor: {hits} hits");
+}
+
+/// The ASCII path finds a match that starts at every place of a 40-byte
+/// text, across the words' edges, and none where the text holds only bytes
+/// one case bit from the query's first (or a letter's neighbour): a text of
+/// pairs of such a byte and `x`, then the same with the query's own first
+/// byte and `x` at each place.
+#[test]
+fn the_ascii_path_finds_a_start_at_every_place() {
+    for (query, start, near) in [
+        ("wx", b'W', b'V'),
+        ("wx", b'w', b'v'),
+        ("1x", b'1', 0x11),
+        (" x", b' ', 0),
+        ("@x", b'@', b'`'),
+        ("`x", b'`', b'@'),
+        ("{x", b'{', b'['),
+        ("[x", b'[', b'{'),
+        ("\x7fx", 0x7f, b'_'),
+        ("_x", b'_', 0x7f),
+    ] {
+        let pairs: Vec<u8> = [near, b'x'].repeat(20);
+        let needle = Needle::new(query).expect("short");
+        for at in (0..40).map(Some).chain([None]) {
+            let mut text = pairs.clone();
+            if let Some(at) = at {
+                text[at] = start;
+                if let Some(next) = text.get_mut(at + 1) {
+                    *next = b'x';
+                }
+            }
+            let text = String::from_utf8(text).expect("ASCII");
+            // Found where the start has an `x` after it.
+            let known = at.is_some_and(|at| at + 1 < 40);
+            assert_eq!(plain_search(query, &text), known, "{query:?} in {text:?}");
+            assert_eq!(needle.found_in(&text), known, "{query:?} in {text:?}");
+        }
+    }
+}
+
 /// Test 23: folded order, the raw order (code points) breaking ties.
 #[test]
 fn fold_cmp_orders() {
