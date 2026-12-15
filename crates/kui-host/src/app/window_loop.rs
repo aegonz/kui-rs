@@ -3332,13 +3332,17 @@ mod tests {
     }
 
     /// A [`prewarmed`] rig whose GPU takes 8 ms a frame, its last frame's
-    /// long done at the next one's start, which is marked.
+    /// long done at the next one's start, which is marked. Nothing is owed
+    /// before it: the first frame's presented reading, due 4 refreshes after
+    /// its present, would come first and be armed plain.
     fn marked_far_off() -> (Rig, Instant) {
         let mut rig = prewarmed();
         for id in 1_000..1_064 {
             rig.window_loop.pacer.on_gpu_time(id, 8_000_000);
         }
         rig.window_loop.last_submit_ns = 0;
+        rig.window_loop.presented.reading_due = None;
+        assert_eq!(rig.window_loop.retry.due(), None, "no retry owed");
         let start = rig.clock.now() + Duration::from_millis(100);
         rig.window_loop.wait_start(start);
         assert_eq!(rig.link.lock().start, Some(ticket(&rig)), "marked");
@@ -3833,7 +3837,10 @@ mod tests {
         let presented = rig.presented().len();
         rig.pointer(x);
         rig.settle();
-        for _ in 0..4 {
+        // The slots space a window's frames apart: in this rig the third of
+        // three pointer frames in a row ran six ticks after its move, with
+        // the pre-warm on or off.
+        for _ in 0..12 {
             if rig.presented().len() > presented {
                 break;
             }

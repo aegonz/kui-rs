@@ -1040,6 +1040,8 @@ mod metal {
         /// frames the share leaves out.
         #[test]
         fn the_hook_commits_an_armed_frame_within_its_leads_only() {
+            #[cfg(feature = "metrics")]
+            use std::time::Duration;
             use std::time::Instant;
 
             use kui_frame::link_thread::{FrameStartHook, PREWARM_MIN_LEAD};
