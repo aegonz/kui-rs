@@ -21,8 +21,8 @@ use kui_core::time::FrameInstant;
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, QuadRec};
 use kui_table::{
     By, Cell, Col, Cursor, HoverBody, Level, NO_KEY, Nav, NavOutcome, Picked, RowAct, RowAction,
-    RowHit, RowInk, RowKey, RowsBody, Shown, Slot, SlotRowBody, Source, Table, TableAction,
-    TableBody, TableHeadBody, TableState, Tone,
+    RowHit, RowInk, RowKey, RowsBody, RowsChange, Shown, Slot, SlotRowBody, Source, Table,
+    TableAction, TableBody, TableHeadBody, TableState, Tone,
 };
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::feel::{
@@ -3761,4 +3761,64 @@ fn paints_inside_its_reserve(cols: &'static [Col]) {
     // The empty line.
     write_rows(&mut phases, st, &[], &mut delta);
     check(&phases, "empty");
+}
+
+/// Write `rows`, saying what changed, and run a frame.
+fn write_rows_as(
+    phases: &mut Phases,
+    st: StateId<Shelf>,
+    rows: &[u32],
+    change: RowsChange,
+    delta: &mut FrameDelta,
+) {
+    phases.lease().update(st, |s, marks| {
+        s.table
+            .set_rows_as(marks, rows.iter().copied().map(Slot::row), change);
+    });
+    delta.reset();
+    phases.frame(false, delta);
+}
+
+/// A caller that says what changed scrolls the same whether the rows
+/// fit the pool or not. Row 0 moved to the end shifts every other row up
+/// one, with no swap among the rows a 12-slot pool realizes, so `set_rows`
+/// alone would read a re-sort only where every row is realized.
+#[test]
+fn a_said_change_scrolls_alike_whatever_the_pool() {
+    for slots in [64_u16, 12] {
+        let (mut phases, st, _, _, mut delta) = mount_interactive(
+            40,
+            slots,
+            (0..40_u32).map(Slot::row),
+            (400, 120), // head 20 + scroll viewport 100 (5 visible rows)
+            &kui_widgets::probe::THEME,
+            &[],
+        );
+        let top = |phases: &mut Phases| {
+            let lease = phases.lease();
+            lease.state(st).expect("shelf").table.pos(&lease).row
+        };
+        wheel(
+            &mut phases,
+            Point::new(50.0, 10.0),
+            -400.0,
+            Instant::now(),
+            &mut delta,
+        );
+        assert_eq!(top(&mut phases), 20);
+        let moved: Vec<u32> = (1..40).chain([0]).collect();
+        write_rows_as(&mut phases, st, &moved, RowsChange::Reordered, &mut delta);
+        assert_eq!(
+            top(&mut phases),
+            20,
+            "{slots} slots: a said re-sort keeps the position"
+        );
+        let back: Vec<u32> = (0..40).collect();
+        write_rows_as(&mut phases, st, &back, RowsChange::Shifted, &mut delta);
+        assert_eq!(
+            top(&mut phases),
+            21,
+            "{slots} slots: a said shift keeps the top row's key on top"
+        );
+    }
 }

@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use kui_core::input::{Button as PointerButton, Event, Handled, Key, Modifiers, NamedKey, Stamp};
 use kui_core::layout::{Align, Align2, Axis, Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, RecordReserve, SegmentSpec};
-use kui_core::phase::{Body, BuildCx, EventCx, MeasureCx, PaintCx, PlaceCx, Rd, State, lane};
+use kui_core::phase::{Body, BuildCx, EventCx, Lens, MeasureCx, PaintCx, PlaceCx, Rd, State, lane};
 use kui_records::KindId;
 use kui_text::StyleId;
 use kui_widgets::feel::Position;
@@ -18,6 +18,7 @@ use kui_widgets::{
     WidgetInput, WidgetProps, paint_part,
 };
 
+use crate::fed::FedSource;
 use crate::kinds;
 use crate::state::{
     By, Cell, CellFn, Col, Cursor, FREE, InkFn, Level, NO_KEY, Nav, NavKeys, NavOutcome, Picked,
@@ -157,6 +158,27 @@ impl<S, R> Table<S, R> {
             on_activate: (),
             on_action: (),
         }
+    }
+}
+
+impl<S, R> Table<S, R> {
+    /// A worker-ordered table over fixed `cols`: [`Self::new`] with the
+    /// state `table` names (a [`TableState::fed`]) and the rows of `fed`
+    /// ([`FedSource`]), which live in a row table and show through the
+    /// app's slot cells.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    #[must_use]
+    pub const fn fed(
+        cols: &'static [Col],
+        table: Lens<S, TableState>,
+        fed: &'static FedSource<S, R>,
+        cell: CellFn<R>,
+        ink: InkFn<S, R>,
+    ) -> Self {
+        Self::new(cols, Source::fed(table, fed), cell, ink)
     }
 }
 
@@ -550,7 +572,8 @@ where
             TableKeyAction::Nav(verb) => {
                 let mut outcome = NavOutcome::Empty;
                 cx.update(lens.state(), |s, marks| {
-                    outcome = lens.get_mut(s).nav(marks, verb);
+                    outcome = lens.get_mut(s).nav_at(marks, verb);
+                    table.source.settle(s, marks);
                 });
                 if let NavOutcome::Moved(cursor) = outcome {
                     table.on_pick.fire(
@@ -630,7 +653,7 @@ where
         let mut rows_node = None;
         // Its keys are the table's own: the cursor's, from a focused
         // control in a cell too.
-        ui.scroll(TableScroll(table.source.table))
+        ui.scroll(TableScroll(table.source))
             .vertical()
             .scroll_keys(false)
             .scrollbar(table.scrollbar)
@@ -750,7 +773,7 @@ where
                 }
                 // A wheel that bubbles to the table itself (over the head):
                 // the rows' own move, which realizes what it brings in.
-                let at = TableScroll(table.source.table);
+                let at = TableScroll(table.source);
                 let moved = cx
                     .update(at.state(), |s, marks| {
                         at.scroll_by(s, marks, ScrollAxes::Vertical, [0.0, -delta.y])[1]
@@ -1141,14 +1164,27 @@ where
         // realize (it grew), or a reveal that waited for it, is realized at
         // this Build's boundary, in F-132's round, before Measure and Place
         // run (at the port's Place boundary it would move slots after Place).
+        // A fed table's slots that a writer outside the table re-keyed
+        // (`owed`) are settled here too, before any slot paints.
         let st = rd.field(rows.source.table);
-        if *rd.local(st.past_pool_local())
-            && let Some(c) = cx.constraints()
-        {
-            let vh = c.min.height;
-            let lens = rows.source.table;
-            cx.update(lens.state(), move |s, marks| {
-                lens.get_mut(s).realize_for(marks, vh);
+        let fed = rows.source.fed_source().is_some();
+        if fed {
+            let _ = rd.local(st.owed_local());
+        }
+        // The constraints are read past the pool only: a table its pool
+        // covers builds on no resize.
+        let vh = if *rd.local(st.past_pool_local()) {
+            cx.constraints().map(|c| c.min.height)
+        } else {
+            None
+        };
+        if vh.is_some() || fed {
+            let source = rows.source;
+            cx.update(source.table.state(), move |s, marks| {
+                if let Some(vh) = vh {
+                    source.table.get_mut(s).realize_for(marks, vh);
+                }
+                source.settle(s, marks);
             });
         }
     }
@@ -1584,7 +1620,7 @@ impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
         if key == NO_KEY {
             return;
         }
-        let row = rd.local((props.source.row)(state, key));
+        let row = rd.local(props.source.row_cell(state, hover.slot, key));
         if (props.ink)(rd, state, row).level == Level::Blank {
             return;
         }
@@ -1915,11 +1951,12 @@ where
     fn handle_primary_down(
         &mut self,
         cx: &mut EventCx<'_>,
-        table_lens: kui_core::phase::Lens<S, TableState>,
+        source: Source<S, R>,
         slot: u16,
         at_x: f32,
         on_pick: P,
     ) -> Handled {
+        let table_lens = source.table;
         // A down starts a new press: drop one a press that got no click left
         // (a chord, a long press).
         self.pressed = None;
@@ -1966,6 +2003,8 @@ where
                     },
                 );
             }
+            // A fed table's watch may have let the old cursor's row go.
+            source.settle(s, marks);
         });
         if hit_key == NO_KEY {
             self.last_click = None;
@@ -2143,7 +2182,7 @@ where
             return;
         }
 
-        let row = rd.local((props.source.row)(state, key));
+        let row = rd.local(props.source.row_cell(state, props.slot, key));
         let row_ink = (props.ink)(rd, state, row);
         self.last_level = row_ink.level;
         self.last_key = key;
@@ -2278,7 +2317,7 @@ where
                 button: PointerButton::Primary,
                 at,
                 ..
-            } => self.handle_primary_down(cx, table_lens, slot, at.x, on_pick),
+            } => self.handle_primary_down(cx, props.source, slot, at.x, on_pick),
             Event::Up {
                 button: PointerButton::Primary,
                 at,

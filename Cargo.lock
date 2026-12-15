@@ -1704,6 +1704,7 @@ dependencies = [
  "kui-app",
  "kui-core",
  "kui-counters",
+ "kui-data",
  "kui-perf-schema",
  "kui-records",
  "kui-table",

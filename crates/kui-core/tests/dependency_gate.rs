@@ -37,8 +37,9 @@
 //!   widgets and the core's closure ([`DASHBOARD_ALLOWED`]), no theme crate
 //!   (it names no look) and no GPU or window crate; neither the widgets nor
 //!   the core reach it.
-//! - **The table** (`kui-table`): its closure reaches the widgets and the
-//!   core's closure ([`TABLE_ALLOWED`]) and nothing above the widgets, no
+//! - **The table** (`kui-table`): its closure reaches the widgets, the
+//!   core's closure and the data worker ([`TABLE_ALLOWED`]: a fed table's
+//!   order is the worker's) and nothing above the widgets, no
 //!   GPU or window crate, and no `kui-time` by a direct edge (the clock
 //!   comes only through the widgets); the widgets do not reach it, and
 //!   neither do the core or the host. Its timing frames (`ab`) stay behind
@@ -419,11 +420,13 @@ const DASHBOARD_ALLOWED: &[&str] = &[
 ];
 
 /// The KUI crates `kui-table`'s closure may reach besides what the
-/// widgets reach ([`kui_above_widgets`]): the widgets and the core's
-/// closure (`kui-time` is reached only transitively through `kui-widgets`,
+/// widgets reach ([`kui_above_widgets`]): the widgets, the core's closure
+/// and the data worker, whose publications order a fed table (design 1.5
+/// §3.6.3; `kui-time` is reached only transitively through `kui-widgets`,
 /// never directly named by `kui-table`, MT-D3 §3.1).
 const TABLE_ALLOWED: &[&str] = &[
     "kui-core",
+    "kui-data",
     "kui-records",
     "kui-text",
     "kui-types",

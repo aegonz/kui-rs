@@ -15,12 +15,15 @@ workspace = true
 
 [features]
 # The table's tick (the `ab` module) and test-only reads. Off by default;
-# kui-table's own tests and benches and kui-render-bench turn it on.
-testing = []
+# kui-table's own tests and benches and kui-render-bench turn it on. The fed
+# table's frames turn the data worker's loop by hand (kui-data's `testing`).
+testing = ["kui-data/testing"]
 
-# Strictly core closure + kui-widgets (MT-D3 §3.1; never kui-actions or kui-time directly).
+# Strictly core closure + kui-widgets + kui-data (MT-D3 §3.1; design 1.5 §3.6; never kui-actions or kui-time directly).
 [dependencies]
 kui-core.workspace = true
+# A fed table's order: the data worker's publications (design 1.5 §3.6.3).
+kui-data.workspace = true
 # The const checks on its node kinds (`catalog::distinct`, `within`).
 kui-types.workspace = true
 kui-records.workspace = true
@@ -31,6 +34,8 @@ kui-widgets.workspace = true
 criterion.workspace = true
 kui-app = { workspace = true, features = ["testing"] }
 kui-counters.workspace = true
+# The fed table's tests turn the worker's loop by hand (`testing`).
+kui-data = { workspace = true, features = ["testing"] }
 kui-perf-schema.workspace = true
 kui-text = { workspace = true, features = ["testing"] }
 # The `testing` feature for this crate's own tests and benches.
