@@ -1006,7 +1006,8 @@ fn locales_and_their_facts() {
 /// Raw facts an app makes whose text, currency names aside, passes the
 /// 64 KB a locale holds give `ascii`'s locale, every style and date form
 /// reported: a sign or a symbol is never left empty (a negative amount
-/// written with no minus).
+/// written with no minus). Digits and marks other than ASCII's are
+/// reported too.
 #[test]
 fn other_text_past_64_kb_gives_the_ascii_locale() {
     let mut raw = fixture("en_US").raw;
@@ -1024,10 +1025,16 @@ fn other_text_past_64_kb_gives_the_ascii_locale() {
         text(Fmt::money(fx(-12_345, 1), USD), &full),
         "-USD 1,234.50"
     );
-    // Digits other than ASCII are reported too.
     raw.digits = fixture("ar_EG").raw.digits;
     let (_, taken) = Locale::from_raw(&raw);
     assert_eq!(taken, every | Fallbacks::DIGITS);
+    raw.digits = fixture("en_US").raw.digits;
+    let de = fixture("de_DE").raw;
+    raw.currency_decimal = de.currency_decimal;
+    raw.currency_grouping = de.currency_grouping;
+    let (german, taken) = Locale::from_raw(&raw);
+    assert_eq!(taken, every | Fallbacks::MARKS);
+    assert_eq!(text(Fmt::number(fx(-12_345, 1)), &german), "-1,234.5");
 }
 
 /// A span reaches the first 64 KB of a locale's text: the currency names
