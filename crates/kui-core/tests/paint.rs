@@ -6,7 +6,9 @@
 use kui_core::cells::Local;
 use kui_core::layout::Size;
 use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind, RecordReserve, SegmentSpec};
-use kui_core::paint::{Border, CornerRadii, GradientAngle, PaintStats, Shadow};
+use kui_core::paint::{
+    Border, CornerRadii, Dash, GradientAngle, LineCap, PaintStats, Shadow, Stroke,
+};
 #[cfg(feature = "mutants")]
 use kui_core::phase::EdgeMutant;
 use kui_core::phase::{
@@ -2110,6 +2112,108 @@ fn the_shaped_verbs_record_at_the_node_s_base() {
     assert_eq!(w.quads(node)[6], ring.with_border(Paint::slot(9), 3.0));
 }
 
+/// A body that strokes five lines (1.13 D-line): `stroke_line`'s plain
+/// stroke, then one with each cap, built-in dash and snap choice.
+struct Stroked;
+
+/// The strokes [`Stroked`] draws, in its order.
+const STROKES: [([f32; 2], [f32; 2], Stroke); 5] = [
+    ([0.0, 21.5], [40.0, 21.5], Stroke::new(2.0)),
+    (
+        [0.0, 0.0],
+        [30.0, 10.0],
+        Stroke::new(2.0).cap(LineCap::Round).unsnapped(),
+    ),
+    (
+        [0.0, 5.0],
+        [30.0, 5.0],
+        Stroke::new(1.5).cap(LineCap::Square).dash(Dash::DASHED),
+    ),
+    (
+        [2.0, 0.0],
+        [2.0, 18.0],
+        Stroke::new(1.0).dash(Dash::DOTTED).unsnapped(),
+    ),
+    (
+        [0.0, 12.0],
+        [36.0, 13.0],
+        Stroke::new(3.0).cap(LineCap::Round).dash(Dash::DASH_DOT),
+    ),
+];
+
+impl Body for Stroked {
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        for (a, b, stroke) in STROKES {
+            cx.stroke_line(a, b, stroke, Paint::slot(6));
+        }
+    }
+}
+
+/// `stroke_line` records one line each, at the node's base (3, 4): the
+/// plain stroke is `draw_line`'s record; a cap, a built-in dash and no
+/// snap each set their own bits, and nothing else.
+#[test]
+fn stroke_line_records_its_caps_dashes_and_snap() {
+    let mut w = Window::new();
+    let root = w.root();
+    let parent = w.mount(
+        root,
+        container(),
+        Tile {
+            at: vec![[3.0, 4.0]],
+            ..Tile::default()
+        },
+    );
+    let spec = MountSpec {
+        reserve: RecordReserve::NONE.records(KindId::Line, STROKES.len() as u32),
+        ..leaf()
+    };
+    let node = w
+        .phases
+        .lease()
+        .mount(Some(parent), At::End, spec, Stroked)
+        .expect("a mount");
+    w.frame();
+    let row = row(root, &w.phases);
+    let at = |a: [f32; 2]| [a[0] + 3.0, a[1] + 4.0];
+    let line = |(a, b, width): ([f32; 2], [f32; 2], f32)| {
+        LineRec::new(at(a), at(b), width, Paint::slot(6), row)
+    };
+    let snap = flags::SNAP;
+    let want = [
+        line(([0.0, 21.5], [40.0, 21.5], 2.0)).with_common_flags(snap),
+        line(([0.0, 0.0], [30.0, 10.0], 2.0)).with_cap(LineCap::Round),
+        line(([0.0, 5.0], [30.0, 5.0], 1.5))
+            .with_cap(LineCap::Square)
+            .with_dash(1)
+            .with_common_flags(snap),
+        line(([2.0, 0.0], [2.0, 18.0], 1.0)).with_dash(2),
+        line(([0.0, 12.0], [36.0, 13.0], 3.0))
+            .with_cap(LineCap::Round)
+            .with_dash(3)
+            .with_common_flags(snap),
+    ];
+    let lines = w.lines(node);
+    assert_eq!(lines, want);
+    let caps: Vec<_> = lines.iter().map(|line| (line.cap(), line.dash())).collect();
+    assert_eq!(
+        caps,
+        [
+            (Some(LineCap::Butt), 0),
+            (Some(LineCap::Round), 0),
+            (Some(LineCap::Square), 1),
+            (Some(LineCap::Butt), 2),
+            (Some(LineCap::Round), 3),
+        ]
+    );
+    assert_eq!(
+        Dash::DASH_DOT.entry(),
+        kui_records::DashEntry::DASH_DOT,
+        "a dash's id is its built-in entry's"
+    );
+    assert_eq!(Dash::default(), Dash::SOLID);
+}
+
 /// A sigma not above 0, NaN included, records 0: a hard edge, not the
 /// blur a negative sigma's magnitude would give in the renderer. Each
 /// such sigma records the same bits, so after the first the cutoff shows
@@ -2250,7 +2354,9 @@ impl Body for Draws {
 fn each_shaped_verb_alone_pads_its_run_as_it_snaps() {
     type Case = (fn(&mut PaintCx<'_>), KindId, [f32; 4], f32);
     let snapped = AA_PAD_PX + SNAP_PAD_PX;
-    let cases: [Case; 7] = [
+    // A square cap reaches the half width's diagonal past each end.
+    let corner = std::f32::consts::SQRT_2;
+    let cases: [Case; 9] = [
         (
             |cx| cx.outer_shadow(FACE, CORNERS, DROP),
             KindId::Quad,
@@ -2292,6 +2398,24 @@ fn each_shaped_verb_alone_pads_its_run_as_it_snaps() {
             KindId::Line,
             [0.0, 0.0, 0.0, 20.0],
             snapped + 0.5,
+        ),
+        (
+            |cx| {
+                let stroke = Stroke::new(2.0).cap(LineCap::Round).dash(Dash::DOTTED);
+                cx.stroke_line([0.0, 21.5], [40.0, 21.5], stroke, Paint::slot(6));
+            },
+            KindId::Line,
+            [-1.0, 20.5, 41.0, 22.5],
+            snapped,
+        ),
+        (
+            |cx| {
+                let stroke = Stroke::new(2.0).cap(LineCap::Square).unsnapped();
+                cx.stroke_line([0.0, 0.0], [30.0, 10.0], stroke, Paint::slot(6));
+            },
+            KindId::Line,
+            [-corner, -corner, 30.0 + corner, 10.0 + corner],
+            AA_PAD_PX,
         ),
     ];
     let mut w = Window::new();

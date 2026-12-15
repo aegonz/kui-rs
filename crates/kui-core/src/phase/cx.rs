@@ -31,7 +31,7 @@ use crate::node::{
 };
 use crate::numeric::{MAX_NUM_BYTES, Num};
 use crate::paint::slots::LocalSlots;
-use crate::paint::{Border, Scratch, Shadow};
+use crate::paint::{Border, Scratch, Shadow, Stroke};
 use crate::slots::At;
 use crate::time::FrameInstant;
 use crate::visits::Visits;
@@ -2304,6 +2304,22 @@ impl PaintCx<'_> {
         let line = self
             .line(a, b, 1.0, paint)
             .with_common_flags(flags::SNAP | flags::PIXEL_FIXED);
+        *self.scratch.slot() = line;
+    }
+
+    /// Draw a line from `a` to `b` (local points) with `stroke`: its
+    /// width, its caps (on each dash too), a built-in dash pattern, and
+    /// whether it snaps as [`Self::draw_line`]'s lines do. A line with
+    /// `a == b` draws its cap's shape: nothing with butt caps, a square or
+    /// a disc otherwise. [`Stroke::new`]'s line is [`Self::draw_line`]'s.
+    #[inline]
+    pub fn stroke_line(&mut self, a: [f32; 2], b: [f32; 2], stroke: Stroke, paint: Paint) {
+        let snap = if stroke.snap { flags::SNAP } else { 0 };
+        let line = self
+            .line(a, b, stroke.width, paint)
+            .with_cap(stroke.cap)
+            .with_dash(stroke.dash.id())
+            .with_common_flags(snap);
         *self.scratch.slot() = line;
     }
 
