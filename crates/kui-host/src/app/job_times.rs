@@ -94,9 +94,10 @@ impl Table {
     }
 }
 
-/// The main thread's job times so far ([`MainJobTimes`]): relaxed loads,
-/// from any thread. The fields are read one by one, not as one snapshot: a
-/// read while a job is kept can see its count without its time.
+/// The main thread's job times so far ([`MainJobTimes`]).
+///
+/// Relaxed loads, from any thread, one field at a time: a read while a job
+/// is kept can see its count without its time.
 #[must_use]
 pub fn main_job_times() -> MainJobTimes {
     TABLE.read()
