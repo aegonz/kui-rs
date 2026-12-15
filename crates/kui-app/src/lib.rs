@@ -51,9 +51,47 @@
 #[global_allocator]
 static TEST_ALLOCATOR: kui_counters::alloc::Counting = kui_counters::alloc::Counting::untagged();
 
+/// A placement probe line (`probe-placement`, [`probe`]): its arguments
+/// are evaluated only when lines are written. Without the feature it
+/// expands to nothing.
+#[cfg(feature = "probe-placement")]
+macro_rules! probe {
+    ($($text:tt)*) => {
+        if $crate::probe::on() {
+            $crate::probe::line(format_args!($($text)*))
+        }
+    };
+}
+
+/// A placement probe line (`probe-placement`); without the feature it
+/// expands to nothing, and its arguments are not evaluated.
+#[cfg(not(feature = "probe-placement"))]
+macro_rules! probe {
+    ($($text:tt)*) => {
+        ()
+    };
+}
+
+/// Without the feature, a probe line's arguments are not evaluated: no
+/// clock read, no format, nothing.
+#[cfg(all(test, not(feature = "probe-placement")))]
+mod probe_off {
+    #[test]
+    fn a_probe_line_evaluates_nothing() {
+        let evaluated = std::cell::Cell::new(false);
+        probe!("{}", {
+            evaluated.set(true);
+            0
+        });
+        assert!(!evaluated.get());
+    }
+}
+
 mod drawing;
 mod glyphs;
 mod persist;
+#[cfg(feature = "probe-placement")]
+pub mod probe;
 mod runner;
 mod scope;
 mod session;
