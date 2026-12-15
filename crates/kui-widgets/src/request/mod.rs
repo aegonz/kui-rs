@@ -14,7 +14,7 @@ use std::time::Duration;
 use kui_core::cells::Local;
 use kui_core::layout::Align2;
 use kui_core::node::NodeId;
-use kui_core::phase::{Lease, Lens, State, StateId};
+use kui_core::phase::{ErasedStateId, Lease, Lens, State, StateId};
 use kui_core::remote::{Failure, Reach, Remote, ReqId};
 use kui_text::StyleId;
 
@@ -223,22 +223,23 @@ pub enum StatusAt {
 }
 
 kui_core::state! {
-    /// The request a press on Retry started, with the remote cell it
-    /// was started on: its spinner shows at once and its key looks
-    /// blocked while that very request is pending. A number, not a flag,
-    /// so it never needs clearing; with its cell, so a presenter given
-    /// another remote never takes that one's request for the press. An
-    /// app that starts its numbers again on the same cell (a new `Call`),
-    /// or puts a new state in the place of a removed one (whose cell may
-    /// take the removed cell's source id), may see one automatic request
-    /// taken for a press until it settles.
+    /// The request a press on Retry started, with the state and the
+    /// remote cell it was started on: its spinner shows at once and its
+    /// key looks blocked while that very request is pending. A number,
+    /// not a flag, so it never needs clearing; with its state and cell, so
+    /// a presenter given another remote, or a state put in the place of a
+    /// removed one (whose cell may take the removed cell's source id),
+    /// never takes that one's request for the press. An app that starts
+    /// its numbers again on the same cell (a new `Call`) may see one
+    /// automatic request taken for a press until it settles.
     struct Pressed {
         req: Local<Option<Started>>,
     }
 }
 
-/// A request, by the remote cell it was started on and its number.
-type Started = (u32, ReqId);
+/// A request, by the state and the remote cell it was started on, and its
+/// number.
+type Started = (ErasedStateId, u32, ReqId);
 
 /// A press on Retry: the app's action, then the number of the request it
 /// started. A press while that request is pending does nothing.
@@ -272,7 +273,8 @@ where
     fn pending(&self, lease: &Lease<'_>) -> Option<Started> {
         let state = lease.state(self.remote.state())?;
         let cell = self.remote.get(state);
-        Some((cell.src(), cell.get(lease).pending()?))
+        let req = cell.get(lease).pending()?;
+        Some((self.remote.state().erased(), cell.src(), req))
     }
 
     /// A press: nothing while the request it started is still pending,
@@ -589,7 +591,7 @@ where
 
     fn view(&self, ui: &mut Ui<'_>) {
         let cell = ui.field(self.remote);
-        let src = cell.src();
+        let (state, src) = (self.remote.state().erased(), cell.src());
         let remote = ui.read(cell);
         let pressed = ui.own::<Pressed>();
         let by_press = *ui.read(&ui.state(pressed).req);
@@ -601,7 +603,7 @@ where
         // The request a press on Retry started: its spinner at once.
         let answering = remote
             .pending()
-            .is_some_and(|req| by_press == Some((src, req)));
+            .is_some_and(|req| by_press == Some((state, src, req)));
         let after = if answering {
             Duration::ZERO
         } else {

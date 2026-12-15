@@ -195,8 +195,9 @@ impl<A: BoolSource> Spinner<A> {
     /// On while `active` says so: a `bool`, or a lens on a `bool` cell,
     /// which turns it on and off without a Build. Each turn on that a frame
     /// sees starts a new wait, with its delay: off and on again before the
-    /// next frame is the same wait. Off, it keeps its place and draws
-    /// nothing.
+    /// next frame is the same wait, and so is a new source that is on while
+    /// it is (a state swapped mid-request), so a spinner already showing does
+    /// not flicker. Off, it keeps its place and draws nothing.
     #[must_use]
     pub fn active<B: BoolSource>(self, active: B) -> Spinner<B> {
         Spinner {
