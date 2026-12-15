@@ -146,7 +146,7 @@ use kui_types::{CheckedBar, ImeSnapshotLocal};
 pub use crate::paint::PaintMutant;
 pub use action::{Action, ActionCx, Reducer};
 pub use cx::{BuildCx, Marks, MeasureCx, PaintCx, PinSet, PlaceCx, PropsCx, Rd, SemanticsCx};
-pub use dispatch::{CursorCx, EventCx, TextInputCx};
+pub use dispatch::{CursorCx, EventCx, LastInput, TextInputCx};
 #[cfg(feature = "mutants")]
 pub use edges::EdgeMutant;
 pub use hit::HitIndex;
@@ -157,9 +157,9 @@ pub use measure::LayoutMutant;
 pub use memo::Memo;
 #[cfg(feature = "mutants")]
 pub use memo::MemoMutant;
-pub use overlay::InitCx;
 #[cfg(feature = "mutants")]
 pub use overlay::PopupMutant;
+pub use overlay::{InitCx, MAX_HEARD, MAX_WINDOW_STATES};
 #[cfg(feature = "mutants")]
 pub use reconcile::ReconcileMutant;
 pub use reconcile::{AlwaysRebuild, Kids, Named};
@@ -3648,7 +3648,7 @@ impl Phases {
         // this Props, or layout, moved, in this frame, before the loops'
         // and wakes' checks. Pop-ups owed a dismissal are hidden in the
         // frame that owes them, and moving ones take this frame's pose.
-        // One load of the table's gate byte in a frame with none.
+        // One load of the table's gate bits in a frame with none.
         if self.popup_gates() != 0 {
             if self.popups_open() {
                 ran |= self.follow_popups(full, delta);
@@ -6884,6 +6884,8 @@ mod focus_tests;
 mod gesture_tests;
 #[cfg(all(test, not(loom)))]
 mod hit_tests;
+#[cfg(all(test, not(loom)))]
+mod hooks_tests;
 #[cfg(all(test, not(loom)))]
 mod hotkey_tests;
 #[cfg(all(test, not(loom)))]

@@ -7,6 +7,15 @@
 //! arms its toast's expiry when it shows it). The table, its firing order
 //! and its clearing live with the input (`dispatch.rs`, "Deadlines").
 //!
+//! **Hooks for the controls a window shows once** (a tooltip host, a toast
+//! host): the room a pop-up may use ([`Lease::popup_room`]), the user's
+//! last press and wheel ([`Lease::last_input`]), a window's one value of a
+//! type ([`Lease::window_state`]), and a call at a dispatch with no input,
+//! at the next one ([`super::BuildCx::hear_next`]) or once no modal pop-up
+//! is open ([`Lease::hear_after_modal`]). Their data lives in the cold box
+//! below, so a window that never uses them pays nothing but the input
+//! fold's two bits.
+//!
 //! **Owned state** (the "remember" hook): a node mounted with
 //! [`MountSpec::init`](crate::node::MountSpec::init) runs its body's
 //! [`Body::init`] once, at its first Build and before it, where
@@ -22,8 +31,10 @@
 //! unmounted while its body runs (its own handler or lane unmounts it)
 //! keeps its states until the body is done.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::time::Instant;
+
+use kui_types::Rect;
 
 use super::memo::Memos;
 use super::owners::Owners;
@@ -77,6 +88,14 @@ pub enum PopupMutant {
 
 #[cfg(feature = "mutants")]
 pub(super) use PopupMutant as Planted;
+
+/// The nodes that may wait for a call at once ([`super::BuildCx::hear_next`],
+/// [`Lease::hear_after_modal`]): a window's few hosts (its toasts, its
+/// tooltip) need one each.
+pub const MAX_HEARD: usize = 8;
+
+/// The values a window keeps, one a type ([`Lease::set_window_state`]).
+pub const MAX_WINDOW_STATES: usize = 4;
 
 /// The mutants' names, which compile to nothing without the feature.
 #[cfg(not(feature = "mutants"))]
@@ -169,6 +188,78 @@ impl Lease<'_> {
     pub fn modal_asked(&self, node: NodeId, now: Instant) -> bool {
         self.phases.modal_asked(node, now)
     }
+
+    /// The part of the window a pop-up may use, in points from the
+    /// window's origin: the rectangle every placement keeps a panel in. A
+    /// control that sizes what it opens (a long menu over its button) fits
+    /// it to this, so its fit and the core's placement agree; the
+    /// placement also keeps each panel its spec's margin
+    /// ([`crate::overlay::Place::margin`]) inside it. It follows the
+    /// viewport at once: after a resize, before that resize's frame.
+    #[must_use]
+    pub fn popup_room(&self) -> Rect {
+        self.phases.popup_room()
+    }
+
+    /// The window's one value of type `T` ([`Self::set_window_state`]),
+    /// found by type: how a node finds a service another node keeps for
+    /// the whole window (a tooltip finds its window's tooltip host).
+    /// `None` when none was set.
+    #[must_use]
+    pub fn window_state<T: Send + 'static>(&self) -> Option<&T> {
+        self.phases.tree.window_value()
+    }
+
+    /// The window's value of type `T`, to change.
+    #[must_use]
+    pub fn window_state_mut<T: Send + 'static>(&mut self) -> Option<&mut T> {
+        self.phases.tree.window_value_mut()
+    }
+
+    /// Keep `value` as the window's one value of type `T`, handing back
+    /// the one it replaces. The value is the window's, not a node's: it
+    /// stays until taken ([`Self::take_window_state`]). A host's Build sets
+    /// it ([`super::BuildCx::set_window_state`]). At most
+    /// [`MAX_WINDOW_STATES`] types a window: a new type past them is
+    /// refused and handed back (`Err`), and a debug build stops there. The
+    /// first value of a type allocates its box; the window's list is made
+    /// once, at its first.
+    ///
+    /// # Errors
+    ///
+    /// `value` itself, when the window keeps [`MAX_WINDOW_STATES`] other
+    /// types.
+    pub fn set_window_state<T: Send + 'static>(&mut self, value: T) -> Result<Option<T>, T> {
+        self.phases.tree.set_window_value(value)
+    }
+
+    /// Remove the window's value of type `T`, and return it.
+    pub fn take_window_state<T: Send + 'static>(&mut self) -> Option<T> {
+        self.phases.tree.take_window_value()
+    }
+
+    /// Ask for one [`Event::Deadline`](crate::input::Event::Deadline) to
+    /// `node` at the first dispatch after the last modal pop-up (a sheet or
+    /// an alert) has gone, its fade out included, stamped with that
+    /// dispatch's clock sample: for a node whose clock must not run under
+    /// one (a toast's life). It waits with no frame and no wake; the going
+    /// of the last one, nested ones included, owes it, heard at the next
+    /// settle of a dispatch as [`super::BuildCx::hear_next`]'s call is. An
+    /// ask of either kind while `node` waits keeps one call, the sooner.
+    ///
+    /// False, keeping nothing, when no modal pop-up is mounted (as
+    /// [`EventCx::modal`] tells: act now), when `node` is not mounted, or
+    /// when [`MAX_HEARD`] other nodes wait (a debug build stops there). So
+    /// a call never asks for itself.
+    #[must_use = "false keeps nothing: act now"]
+    pub fn hear_after_modal(&mut self, node: NodeId) -> bool {
+        let table = &self.phases.tree.table;
+        if !table.contains(node) || !table.has_modal() {
+            return false;
+        }
+        let frame = self.phases.number;
+        self.phases.tree.hear(node, true, frame)
+    }
 }
 
 impl EventCx<'_> {
@@ -214,6 +305,14 @@ pub(crate) struct Overlay {
     pub(super) reveal: super::dispatch::Reveals,
     /// The children it put to sleep or woke ([`super::sleep`]).
     pub(super) pages: super::sleep::Pages,
+    /// The clock sample of the dispatch that last delivered a press (a
+    /// key's, a menu's command) ([`Lease::last_input`]): kept here, not
+    /// inline, so the window's hot state keeps its size.
+    pub(super) pressed: Option<Instant>,
+    /// The same for a wheel.
+    pub(super) wheeled: Option<Instant>,
+    /// The window's values, one a type ([`Lease::window_state`]).
+    pub(super) values: Vec<(TypeId, Box<dyn Any + Send>)>,
 }
 
 /// What a node's [`Body::init`] gets: where it makes the states it owns.
@@ -417,6 +516,55 @@ impl Phases {
             .overlay
             .as_deref()
             .map_or(0, |overlay| overlay.owners.room())
+    }
+}
+
+impl Tree {
+    /// The window's value of type `T` ([`Lease::window_state`]).
+    pub(super) fn window_value<T: Send + 'static>(&self) -> Option<&T> {
+        let overlay = self.overlay.as_deref()?;
+        let (_, value) = overlay
+            .values
+            .iter()
+            .find(|(id, _)| *id == TypeId::of::<T>())?;
+        (**value).downcast_ref()
+    }
+
+    pub(super) fn window_value_mut<T: Send + 'static>(&mut self) -> Option<&mut T> {
+        let overlay = self.overlay.as_deref_mut()?;
+        let (_, value) = overlay
+            .values
+            .iter_mut()
+            .find(|(id, _)| *id == TypeId::of::<T>())?;
+        (**value).downcast_mut()
+    }
+
+    /// [`Lease::set_window_state`]: makes the cold box at the first.
+    #[cold]
+    pub(super) fn set_window_value<T: Send + 'static>(&mut self, value: T) -> Result<Option<T>, T> {
+        if let Some(old) = self.window_value_mut::<T>() {
+            return Ok(Some(std::mem::replace(old, value)));
+        }
+        let values = &mut self.overlay.get_or_insert_with(Box::default).values;
+        let room = values.len() < MAX_WINDOW_STATES;
+        debug_assert!(
+            room,
+            "the window keeps {MAX_WINDOW_STATES} values, one a type: {} refused",
+            std::any::type_name::<T>()
+        );
+        if !room {
+            return Err(value);
+        }
+        values.reserve_exact(MAX_WINDOW_STATES - values.len());
+        values.push((TypeId::of::<T>(), Box::new(value)));
+        Ok(None)
+    }
+
+    pub(super) fn take_window_value<T: Send + 'static>(&mut self) -> Option<T> {
+        let values = &mut self.overlay.as_deref_mut()?.values;
+        let at = values.iter().position(|(id, _)| *id == TypeId::of::<T>())?;
+        let (_, value) = values.swap_remove(at);
+        value.downcast::<T>().ok().map(|value| *value)
     }
 }
 

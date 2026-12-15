@@ -1233,3 +1233,14 @@ fn an_overlay_change_keeps_the_overlay_fixed_at_mount() {
     assert!(old.contains(NodeFlags::OVERLAY));
     assert_eq!(overlay(&w, menu), Some(true), "OVERLAY is fixed at mount");
 }
+
+/// Every input flag is one bit, and no two share one.
+#[test]
+fn every_input_flag_is_its_own_bit() {
+    let mut seen = 0_u8;
+    for flag in super::dispatch::INPUT_FLAGS {
+        assert_eq!(flag.count_ones(), 1, "{flag:#010b} is one bit");
+        assert_eq!(seen & flag, 0, "{flag:#010b} is taken twice");
+        seen |= flag;
+    }
+}

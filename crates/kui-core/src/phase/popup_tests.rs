@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kui_records::{DeltaCapacity, FrameDelta, RowIndex, RowKind, RowLocal};
+use kui_types::Rect;
 
 use super::overlay::Planted;
 use super::*;
@@ -496,9 +497,9 @@ impl Panel {
     }
 }
 
-/// A sized node that logs its presses, releases and hover; a panel reads
-/// the tick, may declare a pop-up beside itself, and may unmount a node
-/// when pressed.
+/// A sized node that logs its presses, releases, hover and calls; a panel
+/// reads the tick, may declare a pop-up beside itself, and may unmount a
+/// node when pressed.
 struct Leaf {
     name: &'static str,
     log: Log,
@@ -553,6 +554,7 @@ impl Body for Leaf {
             Event::Up { .. } => "up",
             Event::Enter => "enter",
             Event::Leave => "leave",
+            Event::Deadline { .. } => "deadline",
             Event::Key { pressed: true, .. } if acts.more => "key",
             Event::Wheel { phase, .. } if acts.more => {
                 push(&self.log, format!("{} wheel {phase:?}", self.name));
@@ -4121,4 +4123,133 @@ fn a_pop_up_opened_from_a_key_gives_its_focus_as_a_key_move() {
     w.set_pops(vec![pop]);
     w.settle();
     assert_eq!(gained(&w), ["panel gained Program"]);
+}
+
+/// The room a pop-up may use ([`Lease::popup_room`]) is the rectangle its
+/// placement keeps a panel in, at the viewport now: a panel with room to
+/// spare opens where its rules put it, and once a resize leaves it too
+/// little it is shifted to the room's right edge. The room follows the
+/// resize at once, before the resize's frame.
+#[test]
+fn popup_room_is_the_placements_bounds() {
+    // The anchor spans 460..500 across the window, 120..140 down; the
+    // panel, 100 wide, opens below it from its left edge.
+    let mut w = Win::new(Some([360.0, 20.0]), vec![Pop::new(1)]);
+    let panel = w.only_root();
+    let room = w.phases.lease().popup_room();
+    assert_eq!(room, Rect::from_xywh(0.0, 0.0, 1000.0, 800.0));
+    assert_eq!(
+        w.placed(panel),
+        (Point::new(460.0, 140.0), Side::Below),
+        "room to spare"
+    );
+
+    w.phases.set_viewport(520, 800, 1.0);
+    let room = w.phases.lease().popup_room();
+    assert_eq!(
+        room,
+        Rect::from_xywh(0.0, 0.0, 520.0, 800.0),
+        "at once, before the frame"
+    );
+    w.frame();
+    let (at, side) = w.placed(panel);
+    assert_eq!(side, Side::Below);
+    assert_eq!(at.x + 100.0, room.right(), "shifted to the room's edge");
+}
+
+/// A call after the modal pop-ups ([`Lease::hear_after_modal`]) asks for
+/// no frame and no wake while a sheet is up, comes once after the last of
+/// two nested sheets closes (not after the first), and comes at the next
+/// dispatch when none is open.
+#[test]
+fn a_call_after_the_modals_waits_for_the_last_close() {
+    let outer = Pop {
+        modal: true,
+        tier: Tier::Modal,
+        aim: Aim::Window(Edge::Center),
+        inner: Some(Tier::Modal),
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![outer]);
+    w.send(&[]);
+    w.settle();
+    assert_eq!(w.stats().open, 2, "a sheet, and a sheet in it");
+    let anchor = w.anchor();
+    w.take();
+    assert!(!w.phases.wants_frame(), "control: the window idles");
+
+    assert!(w.phases.lease().hear_after_modal(anchor));
+    assert!(!w.phases.wants_frame(), "no frame while a sheet is up");
+    assert_eq!(w.phases.next_deadline(), None, "and no wake");
+    w.send(&[]);
+    assert!(lines(&w.take(), "anchor deadline").is_empty());
+
+    w.set_pops(vec![Pop {
+        inner: None,
+        ..outer
+    }]);
+    w.settle();
+    assert_eq!(w.stats().open, 1, "the inner sheet closed");
+    assert!(!w.phases.wants_frame(), "the outer one is still up");
+    w.send(&[]);
+    assert!(
+        lines(&w.take(), "anchor deadline").is_empty(),
+        "not after the first close"
+    );
+
+    w.set_pops(vec![]);
+    w.settle();
+    assert_eq!(w.stats().open, 0);
+    assert!(w.phases.wants_frame(), "the last close owes the call");
+    w.send(&[]);
+    assert_eq!(lines(&w.take(), "anchor deadline"), ["anchor deadline"]);
+    assert!(!w.phases.wants_frame());
+    w.send(&[]);
+    assert!(lines(&w.take(), "anchor deadline").is_empty(), "once");
+
+    assert!(
+        !w.phases.lease().hear_after_modal(anchor),
+        "none open: act now"
+    );
+    assert!(!w.phases.wants_frame(), "nothing kept");
+    w.send(&[]);
+    assert!(lines(&w.take(), "anchor deadline").is_empty());
+}
+
+/// A sheet fading out is still up for a call after the modals, as
+/// `EventCx::modal` tells: the call waits for its root to go.
+#[test]
+fn a_call_after_the_modals_waits_for_a_fading_sheet() {
+    let sheet = Pop {
+        modal: true,
+        tier: Tier::Modal,
+        aim: Aim::Window(Edge::Center),
+        exit: 100,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![sheet]);
+    w.send(&[]);
+    w.settle();
+    let anchor = w.anchor();
+    let start = Instant::now();
+    w.set_pops(vec![]);
+    w.frame_at(false, start);
+    assert_eq!(w.stats().closing, 1, "control: it fades");
+    w.take();
+    assert!(
+        w.phases.lease().hear_after_modal(anchor),
+        "a fading sheet is up"
+    );
+    w.send_at(&[], start);
+    assert!(
+        lines(&w.take(), "anchor deadline").is_empty(),
+        "not while it fades"
+    );
+    w.frame_at(false, after(start, 60));
+    w.frame_at(false, after(start, 160));
+    w.phases.rehover(after(start, 160));
+    assert_eq!(w.stats(), PopupStats::default(), "its root went");
+    assert!(w.phases.wants_frame(), "its going owes the call");
+    w.send_at(&[], after(start, 170));
+    assert_eq!(lines(&w.take(), "anchor deadline"), ["anchor deadline"]);
 }

@@ -586,7 +586,7 @@ fn a_focus_in_a_pop_up_counts_inside_the_node_that_declared_it() {
     );
 }
 
-/// A host move waits in the table's gate byte for the re-test's compare,
+/// A host move waits in the table's gate bits for the re-test's compare,
 /// whatever else the frame does to the table: another row's pop-up that
 /// opens, or closes, in the same frame counts the table again and keeps
 /// it. Each row takes each part, so the count comes after the move in one
