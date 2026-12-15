@@ -56,6 +56,7 @@ pub(crate) use timer::GpuTimer;
 use std::ops::Range;
 
 use kui_records::KindId;
+pub use layers::{CutFallback, CutFallbacks};
 use layers::{LayerInput, LayerReport, Layering};
 pub(crate) use lists::Item;
 #[cfg(feature = "testing")]
@@ -185,6 +186,12 @@ pub struct EncodeStats {
     pub groups_kept: u64,
     /// The layering's fallbacks to layering whole ([`FrameReport::layer_fallbacks`](crate::FrameReport::layer_fallbacks)).
     pub layer_fallbacks: u64,
+    /// Structural frames that patched the last cut in the store's windows
+    /// ([`FrameReport::cut_patched`](crate::FrameReport::cut_patched)).
+    pub cuts_patched: u64,
+    /// Structural frames that cut the painter list again, by why they did
+    /// not patch ([`FrameReport::cut_fallback`](crate::FrameReport::cut_fallback)).
+    pub cut_fallbacks: CutFallbacks,
     /// Bytes written to the order ring.
     pub order_bytes: u64,
     /// Order-list writes staged: a whole list because the GPU was still
@@ -299,6 +306,9 @@ impl Prepared {
         report.groups_kept = layers.kept;
         report.layer_fallbacks = layers.fallbacks;
         report.layer_queries = layers.queries;
+        report.cut_patched = layers.patched;
+        report.cut_fallback = layers.fallback;
+        report.groups_moved = layers.moved;
     }
 }
 
@@ -563,6 +573,10 @@ impl Encoder {
         self.stats.entries_carried += u64::from(prepared.layers.carried);
         self.stats.groups_kept += u64::from(prepared.layers.kept);
         self.stats.layer_fallbacks += u64::from(prepared.layers.fallbacks);
+        self.stats.cuts_patched += u64::from(prepared.layers.patched);
+        if let Some(why) = prepared.layers.fallback {
+            self.stats.cut_fallbacks.note(why);
+        }
         if changes.structure || prepared.layers.changed {
             // Built again exactly, as after any structural or layer change.
             self.stale_again(false);
@@ -684,6 +698,13 @@ impl Encoder {
         self.mode == EncodeMode::Layered
     }
 
+    /// Every structural frame cuts the painter list again, none patches
+    /// the last cut (F-771 step 4a). For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn set_cuts_only(&mut self, on: bool) {
+        self.layering.cuts_only = on;
+    }
+
     /// Each painter entry's absolute layer.
     #[cfg(feature = "testing")]
     pub(crate) fn layers(&self) -> &[u32] {
@@ -702,6 +723,33 @@ impl Encoder {
     #[cfg(feature = "testing")]
     pub(crate) fn kept_based(&self) -> u32 {
         self.layering.kept_based()
+    }
+
+    /// The window groups the last patched cut kept whole. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn window_kept(&self) -> u32 {
+        self.layering.window_kept()
+    }
+
+    /// Of those, the top groups with a base and a child. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn window_tops_based(&self) -> u32 {
+        self.layering.window_tops_based()
+    }
+
+    /// The old child groups the last patched cut vacated. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn window_departed(&self) -> u32 {
+        self.layering.window_departed()
+    }
+
+    /// Each painter entry's epoch (its group's; 0 for a barrier). For
+    /// tests.
+    #[cfg(feature = "testing")]
+    pub(crate) fn epochs(&self) -> Vec<u32> {
+        (0..self.layering.layer.len() as u32)
+            .map(|p| self.layering.epoch_of(p))
+            .collect()
     }
 
     /// The buckets the lists' last build sized. For tests.

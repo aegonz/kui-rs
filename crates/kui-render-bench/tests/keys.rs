@@ -5,7 +5,8 @@
 //! 10,000-key board alike, and layers no group whole; a hover tick carries
 //! and keeps the key groups too; a frame drawn in its damaged rects builds
 //! no draw lists and writes no order bytes, and the store splices a key's
-//! changed run count into its painter list without a walk (F-771); and a
+//! changed run count into its painter list without a walk (F-771), and a
+//! press patches the last cut in its key's window (F-771 step 4a); and a
 //! board's frames allocate nothing past the first lap of the pointer's
 //! path (F-813). Needs the Metal adapter; never skipped.
 
@@ -69,6 +70,9 @@ fn a_press_layers_under_200_offsets_a_frame_on_either_board_with_no_fallback() {
                 "{}",
                 report.line()
             );
+            // Every press patches the last cut in the key's window, none
+            // cuts the board again (F-771 step 4a).
+            assert_eq!(report.cuts_patched, u64::from(FRAMES), "{}", report.line());
         }
     }
 }

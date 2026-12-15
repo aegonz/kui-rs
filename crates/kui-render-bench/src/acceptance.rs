@@ -233,6 +233,15 @@ pub struct PhaseReport {
     pub layer_fallbacks: u64,
     pub entries_carried: u64,
     pub groups_kept: u64,
+    /// The structural frames that patched the last cut in their windows
+    /// instead of cutting again ([`FrameReport::cut_patched`]), and the
+    /// groups those patches moved ([`FrameReport::groups_moved`]), over
+    /// the measured frames (F-771 step 4a).
+    pub cuts_patched: u64,
+    pub groups_moved: u64,
+    /// The structural frames that cut again instead, by reason, in
+    /// [`kui_render::CutFallback::ALL`]'s order.
+    pub cut_fallbacks: [u64; kui_render::CutFallback::ALL.len()],
     /// The store's live and high-water bytes after the phase.
     pub live_bytes: u64,
     pub high_water_bytes: u64,
@@ -257,9 +266,52 @@ pub struct PhaseReport {
 }
 
 impl PhaseReport {
+    /// [`Self::cut_fallbacks`] as `Reason:count` joined by `+`, or `none`.
+    fn cut_fallbacks_text(&self) -> String {
+        let text: Vec<String> = kui_render::CutFallback::ALL
+            .iter()
+            .zip(self.cut_fallbacks)
+            .filter(|&(_, count)| count > 0)
+            .map(|(why, count)| format!("{why:?}:{count}"))
+            .collect();
+        if text.is_empty() {
+            "none".to_owned()
+        } else {
+            text.join("+")
+        }
+    }
+
     /// `Wgpu` allocations per measured frame.
     pub fn wgpu_allocs_per_frame(&self) -> f64 {
         self.wgpu_allocs as f64 / f64::from(self.frames.max(1))
+    }
+
+    /// Add a measured frame's renderer report; `ring_bytes` is what the
+    /// uploader took for the order ring that frame.
+    fn take_drawn(&mut self, drawn: &FrameReport, ring_bytes: u64) {
+        self.ordered_instances = drawn.ordered_instances;
+        self.lists_built += u64::from(drawn.lists_built);
+        self.lists_patched += u64::from(drawn.lists_patched);
+        self.lists_built_deferred += u64::from(drawn.lists_built_deferred);
+        self.order_bytes += drawn.order_bytes;
+        self.order_mismatches += u64::from(ring_bytes != order_bytes(drawn) + drawn.damage_bytes);
+        self.damage_pixels += drawn.damage_pixels;
+        self.footprint_writes += u64::from(drawn.footprint_writes);
+        self.layer_writes += u64::from(drawn.layer_writes);
+        self.entries_walked += u64::from(drawn.entries_walked);
+        self.max_layer_writes = self.max_layer_writes.max(drawn.layer_writes);
+        self.layer_fallbacks += u64::from(drawn.layer_fallbacks);
+        self.entries_carried += u64::from(drawn.entries_carried);
+        self.groups_kept += u64::from(drawn.groups_kept);
+        self.cuts_patched += u64::from(drawn.cut_patched);
+        self.groups_moved += u64::from(drawn.groups_moved);
+        if let Some(why) = drawn.cut_fallback {
+            let at = kui_render::CutFallback::ALL
+                .iter()
+                .position(|&reason| reason == why)
+                .expect("every reason is listed");
+            self.cut_fallbacks[at] += 1;
+        }
     }
 
     /// The window's counters over the phase, from `before` to `after`, and
@@ -318,7 +370,8 @@ impl PhaseReport {
              order_mismatches={} footprint_writes={} layer_writes={} entries_walked={} \
              max_layer_writes={} layer_fallbacks={} entries_carried={} groups_kept={} live_bytes={} high_water_bytes={} peak_held_bytes={} render={} partial_frames={} \
              identical_frames={} full_frames={} overflow_frames={} large_frames={} \
-             damage_px_per_partial={} color_draws={}",
+             damage_px_per_partial={} color_draws={} cuts_patched={} groups_moved={} \
+             cut_fallbacks={}",
             self.family,
             self.scene,
             self.phase.name(),
@@ -375,6 +428,9 @@ impl PhaseReport {
             self.large_frames,
             self.damage_pixels / self.partial_frames.max(1),
             self.color_draws,
+            self.cuts_patched,
+            self.groups_moved,
+            self.cut_fallbacks_text(),
         )
     }
 }
@@ -640,6 +696,9 @@ impl SceneRun {
             layer_fallbacks: 0,
             entries_carried: 0,
             groups_kept: 0,
+            cuts_patched: 0,
+            groups_moved: 0,
+            cut_fallbacks: [0; kui_render::CutFallback::ALL.len()],
             live_bytes: 0,
             high_water_bytes: 0,
             peak_held_bytes: 0,
@@ -720,21 +779,7 @@ impl SceneRun {
             report.color_draws = frame.report.color_draws;
             report.instances = frame.instances;
             let drawn = frame.report;
-            report.ordered_instances = drawn.ordered_instances;
-            report.lists_built += u64::from(drawn.lists_built);
-            report.lists_patched += u64::from(drawn.lists_patched);
-            report.lists_built_deferred += u64::from(drawn.lists_built_deferred);
-            report.order_bytes += drawn.order_bytes;
-            report.order_mismatches +=
-                u64::from(ring_bytes != order_bytes(&drawn) + drawn.damage_bytes);
-            report.damage_pixels += drawn.damage_pixels;
-            report.footprint_writes += u64::from(drawn.footprint_writes);
-            report.layer_writes += u64::from(drawn.layer_writes);
-            report.entries_walked += u64::from(drawn.entries_walked);
-            report.max_layer_writes = report.max_layer_writes.max(drawn.layer_writes);
-            report.layer_fallbacks += u64::from(drawn.layer_fallbacks);
-            report.entries_carried += u64::from(drawn.entries_carried);
-            report.groups_kept += u64::from(drawn.groups_kept);
+            report.take_drawn(&drawn, ring_bytes);
             times[0].push(micros(frame.apply));
             times[1].push(micros(frame.cpu));
             times[2].push(micros(frame.poll));

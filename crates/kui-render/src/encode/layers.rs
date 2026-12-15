@@ -94,6 +94,10 @@ use crate::store::{
     BARRIER, NO_CONTAINER, PRun, PainterChanges, Rows, RunInfo, Window, compose, map_box, viewport,
 };
 
+mod patch;
+
+pub use patch::{CutFallback, CutFallbacks};
+
 const S: usize = DRAWN.len();
 /// The container of rows under no Affine, Scroll or Clip row: device pixels.
 pub(crate) const ROOT: u32 = u32::MAX;
@@ -104,6 +108,8 @@ const NO_GROUP: u32 = u32::MAX;
 const CANDIDATE: u32 = u32::MAX - 1;
 /// No painter entry: the end of a row's list ([`Layering::row_entries`]).
 const NO_ENTRY: u32 = u32::MAX;
+/// A painter entry on no row list ([`Layering::row_of`]).
+const NO_ROW: u32 = u32::MAX;
 /// Marks a group in an entry word.
 const GROUP: u32 = 1 << 31;
 /// A profile slot with no run of that kind.
@@ -683,6 +689,16 @@ pub(crate) struct LayerReport {
     /// entries seeded or vacated, a run left it on a cut, or a marked pass
     /// past a quarter of its entries).
     pub(crate) fallbacks: u32,
+    /// A structural update patched the last cut in its windows instead of
+    /// cutting the painter list again (F-771 step 4a).
+    pub(crate) patched: bool,
+    /// A structural update that cut the painter list again: why it did not
+    /// patch the last cut.
+    pub(crate) fallback: Option<CutFallback>,
+    /// Groups a patched cut moved to another index or whose entries it
+    /// moved (between windows whose shifts do not cancel), each fixed in
+    /// place.
+    pub(crate) moved: u32,
 }
 
 /// What the layering reads from the store.
@@ -704,8 +720,8 @@ pub(crate) struct LayerInput<'a> {
     pub(crate) windows: Option<&'a [Window]>,
 }
 
-/// The painter entries of one row, in painter order
-/// ([`Layering::row_entries`]).
+/// The painter entries of one row: in painter order after a cut, as a set
+/// after a patched cut ([`Layering::row_entries`]).
 #[derive(Debug, Clone)]
 pub(crate) struct RowEntries<'a> {
     next: &'a [u32],
@@ -750,11 +766,26 @@ pub(crate) struct Layering {
     /// The painter entries by row, as lists written on structural frames
     /// ([`Self::index_rows`]): row `r`'s first entry is `row_head[r]`
     /// ([`NO_ENTRY`] for none), and entry `p`'s next on its row
-    /// `row_next[p]`, in painter order. `rows_used` holds the rows with an
-    /// entry, the only heads the next index resets.
+    /// `row_next[p]` (its previous `row_prev[p]`), in painter order after a
+    /// cut; a patched cut puts an entry it moves at its new row's head, as
+    /// nothing reads a row's entries in order. `rows_used` holds the rows
+    /// with an entry, the only heads the next index resets (and, after a
+    /// patched cut, rows it emptied).
     row_head: Vec<u32>,
     row_next: Vec<u32>,
+    row_prev: Vec<u32>,
     rows_used: Vec<u32>,
+    /// Per painter index: the row its list holds it on ([`NO_ROW`]: on
+    /// none), so a patched cut can take an entry off the list of a row its
+    /// run left (the store rewrites the run in place, F-771 step 4a); and,
+    /// by row, as bits, the rows `rows_used` holds, so a row a patch fills
+    /// again is pushed once. `row_of`, `row_prev` and the bits are filled
+    /// from the lists by the first patch after a cut
+    /// ([`Self::link_rows`], `rows_linked`), not by the cut: a frame that
+    /// cuts again pays nothing for them.
+    row_of: Vec<u32>,
+    row_listed: Vec<u64>,
+    rows_linked: bool,
     /// An incremental update's work, per group: seeds, the range of
     /// `touched` its pass filled, and whether it was layered whole.
     seed_count: Vec<u32>,
@@ -772,14 +803,27 @@ pub(crate) struct Layering {
     /// its children's).
     work: Vec<u64>,
     rebase: Vec<u64>,
-    /// Each container's groups in cut order, as a chain: `chain_head` by
-    /// [`chain_slot`], `chain_next` by group. Built on the first
-    /// incremental update after a cut that needs it (`chained`), and
-    /// cleared at the next cut through `chain_used`, the slots it set.
+    /// Each container's groups, as a chain: `chain_head` by
+    /// [`chain_slot`], `chain_next` by group (in cut order; a patched cut
+    /// puts the groups it opens at their chain's head, as nothing reads a
+    /// chain in order). Built on the first incremental update after a cut
+    /// that needs it (`chained`), and cleared at the next cut through
+    /// `chain_used`, the slots it set.
     chain_head: Vec<u32>,
     chain_next: Vec<u32>,
     chain_used: Vec<u32>,
     chained: bool,
+    /// Each group's previous one in its container's chain, so a patched
+    /// cut takes a group off its chain in O(1); and, by slot, as bits, the
+    /// slots `chain_used` holds (F-771 step 4a). Filled from the chains by
+    /// the first patch after they are built ([`Self::link_chains`],
+    /// `chains_linked`), not by the chaining: a frame that cuts again pays
+    /// nothing for them.
+    chain_prev: Vec<u32>,
+    chain_listed: Vec<u64>,
+    chains_linked: bool,
+    /// A patched cut's scratch (F-771 step 4a, [`patch`]).
+    patch: patch::Patch,
     /// Updates so far.
     now: u64,
     /// The update in progress is incremental.
@@ -812,7 +856,9 @@ pub(crate) struct Layering {
     /// with its old footprint as `prev`.
     old_groups: Vec<Group>,
     old_off: Vec<i32>,
-    /// Per group: the last cut's group it carries, or [`NO_GROUP`].
+    /// Per group: the last cut's group it carries, or [`NO_GROUP`]. After a
+    /// patched cut, only its window groups' hold (nothing reads the others'
+    /// before the next cut writes them).
     carry: Vec<u32>,
     /// Per segment: the stretch of the last cut's groups whose keys are in
     /// it, as (first, end) (a segment's groups are cut one after another,
@@ -855,6 +901,7 @@ pub(crate) struct Layering {
     /// container and cached under the group's key (the last three one test
     /// in effect: the store resets the cache of a run it marks stale, and a
     /// clean run of another group's key changes this group's identities).
+    /// After a patched cut, only its window groups' hold.
     clean: Vec<bool>,
     /// Per group, as bits: kept whole from the last cut (F-764 A2). A group
     /// whose last-cut group (found as [`Self::carry`] finds a child, or a
@@ -866,9 +913,12 @@ pub(crate) struct Layering {
     /// child is done. A child whose entry footprint or profile changes
     /// seeds it as an incremental update does ([`Self::settle`]), and the
     /// group then takes an incremental visit (its entries identical and its
-    /// runs clean, the visit's footing holds).
+    /// runs clean, the visit's footing holds). A patched cut keeps every
+    /// group but its window groups so (F-771 step 4a): those it layers, or
+    /// keeps whole as a cut would.
     keep: Vec<u64>,
-    /// Per group of the cut, as bits: it has a child group entry.
+    /// Per group of the cut, as bits: it has a child group entry. After a
+    /// patched cut, only its window groups' hold.
     parents: Vec<u64>,
     /// The structural update in progress keeps groups ([`Self::keep`]).
     cutting: bool,
@@ -890,6 +940,23 @@ pub(crate) struct Layering {
     /// For tests ([`Self::kept_based`]).
     #[cfg(feature = "testing")]
     visited: Vec<u64>,
+    /// The window groups the last patched cut kept whole (a test's
+    /// positive control, F-771 step 4a).
+    #[cfg(feature = "testing")]
+    window_kept: u32,
+    /// Of those, the top groups (their parent outside the windows) whose
+    /// carried base is not 0 and that hold a child group.
+    #[cfg(feature = "testing")]
+    window_tops_based: u32,
+    /// The old child groups the last patched cut carried nowhere whose
+    /// entry footprints it vacated in their old parents' containers.
+    #[cfg(feature = "testing")]
+    window_departed: u32,
+    /// Every structural update cuts the painter list again, none patches
+    /// the last cut (F-771 step 4a). For tests: a window that only cuts is
+    /// what a patching one must equal.
+    #[cfg(feature = "testing")]
+    pub(crate) cuts_only: bool,
     built: bool,
     /// Earlier entries of their stretch the full pass checked an entry
     /// against ([`Self::layer_stretch`]): a cost the layers do not show,
@@ -1032,6 +1099,16 @@ impl Layering {
         self.departed.clear();
         self.departed_over = false;
         if structure {
+            // The last cut patched in the store's windows when they allow
+            // it (F-771 step 4a), else cut again.
+            if changes.reset || !self.built {
+                report.fallback = Some(CutFallback::Reset);
+            } else if !self.cuts_only() {
+                match self.patch_cut(painter, runs, vacated, reshaped, windows, &mut report) {
+                    Ok(()) => return report,
+                    Err(why) => report.fallback = Some(why),
+                }
+            }
             self.build_groups(painter, runs, max_rows);
         }
         // Layer every group whole after a reset, or when the vacated
@@ -1209,6 +1286,18 @@ impl Layering {
         self.layer.truncate(len);
     }
 
+    /// Whether every structural update cuts again ([`Self::cuts_only`]).
+    const fn cuts_only(&self) -> bool {
+        #[cfg(feature = "testing")]
+        {
+            self.cuts_only
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            false
+        }
+    }
+
     /// Each epoch's highest absolute layer, computed exactly when an update
     /// from the changed groups only raised it (F-771 step 3): the lists'
     /// build reads it. One pass over the layers, an epoch's entries at a
@@ -1228,6 +1317,25 @@ impl Layering {
         }
         let last = self.barriers.len();
         self.max_layer[last] = self.layer[from..].iter().copied().max().unwrap_or(0);
+    }
+
+    /// The window groups the last patched cut kept whole. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn window_kept(&self) -> u32 {
+        self.window_kept
+    }
+
+    /// Of [`Self::window_kept`], the top groups with a base and a child.
+    /// For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn window_tops_based(&self) -> u32 {
+        self.window_tops_based
+    }
+
+    /// The old child groups the last patched cut vacated. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn window_departed(&self) -> u32 {
+        self.window_departed
     }
 
     /// Groups the last cut kept whole, not rebased by it or by an update
@@ -1695,8 +1803,10 @@ impl Layering {
         self.settle(g, foot, top, bot, report);
     }
 
-    /// The painter entries of the runs on row `row`, in painter order, as
-    /// of the last structural update (none past the row index).
+    /// The painter entries of the runs on row `row` as of the last
+    /// structural update (none past the row index): in painter order after
+    /// a cut; after a patched cut an entry it moved is at the head, so
+    /// callers read the list as a set.
     pub(crate) fn row_entries(&self, row: u32) -> RowEntries<'_> {
         RowEntries {
             next: &self.row_next,
@@ -2172,6 +2282,15 @@ impl Layering {
     /// or [`NO_GROUP`]: found under its key (the group after the last match
     /// first, `next`), with the same container, and either both roots or
     /// both children of parents of one key and container.
+    ///
+    /// Inlined in both callers, a cut's group loop and a patch's: called
+    /// from two places, it was no longer inlined in the cut's loop, which
+    /// cost every hovered key's cut a call per group (F-771 step 4a).
+    #[expect(
+        clippy::inline_always,
+        reason = "called by the cut's group loop and the patch: outlined, it read on every hover's cut"
+    )]
+    #[inline(always)]
     fn find_old(&self, g: usize, next: &mut usize) -> u32 {
         let (key, parent, container) = {
             let group = &self.groups[g];
@@ -2220,6 +2339,13 @@ impl Layering {
     /// base, never its offsets, so an effect window that opens keeps the
     /// groups past it; such a cut computes the bases and absolute layers
     /// whole ([`Self::can_rebase`]).
+    ///
+    /// Inlined in both callers, as [`Self::find_old`] is.
+    #[expect(
+        clippy::inline_always,
+        reason = "called by the cut's group loop and the patch: outlined, it read on every hover's cut"
+    )]
+    #[inline(always)]
     fn keep_whole(&mut self, g: usize, o: usize) -> bool {
         let (group, old) = (self.groups[g], self.old_groups[o]);
         let (lo, hi) = (group.first as usize, group.end as usize);
@@ -2273,18 +2399,30 @@ impl Layering {
         self.whole.resize(groups, false);
         self.work.resize(groups.div_ceil(64), 0);
         self.rebase.resize(groups.div_ceil(64), 0);
-        // The last cut's chain, cleared through the heads it set.
+        // The last cut's chain, cleared through the heads it set (and the
+        // bits a patch's links set, [`Self::link_chains`]).
         for &slot in &self.chain_used {
             self.chain_head[slot as usize] = NO_GROUP;
         }
+        if self.chains_linked {
+            for &slot in &self.chain_used {
+                self.chain_listed[slot as usize / 64] = 0;
+            }
+        }
+        self.chains_linked = false;
         self.chain_used.clear();
         if self.chain_head.len() != max_rows + 1 {
             self.chain_head.clear();
             self.chain_head.resize(max_rows + 1, NO_GROUP);
+            self.chain_listed.clear();
+            self.chain_listed.resize((max_rows + 1).div_ceil(64), 0);
         }
         self.chain_next.clear();
         self.chain_next.reserve(groups);
         self.chain_used.reserve(groups);
+        // Headroom for the patched cuts until the next cut (F-771 4a): a
+        // patch that would pass a capacity falls back to a cut instead.
+        self.headroom(groups, entries);
         self.uncarried.clear();
         self.uncarried.reserve(groups);
         self.chained = false;
@@ -2319,17 +2457,31 @@ impl Layering {
             for &row in &self.rows_used {
                 self.row_head[row as usize] = NO_ENTRY;
             }
+            // The bits a patch's links set ([`Self::link_rows`]).
+            if self.rows_linked {
+                for &row in &self.rows_used {
+                    self.row_listed[row as usize / 64] = 0;
+                }
+            }
         } else {
             // The first index, or a new row capacity (fixed per window).
             self.row_head.clear();
             self.row_head.resize(max_rows, NO_ENTRY);
+            self.row_listed.clear();
+            self.row_listed.resize(max_rows.div_ceil(64), 0);
         }
         self.rows_used.clear();
-        self.rows_used.reserve(painter.len().min(max_rows));
+        // Room for the rows a patched cut's entries move onto (F-771 4a).
+        self.rows_used
+            .reserve(painter.len().min(max_rows) + painter.len() / 8 + 64);
         // An entry whose row is past the table is on no list, so its slot
         // is never read: only growth is filled.
         if self.row_next.len() < painter.len() {
             self.row_next.resize(painter.len(), NO_ENTRY);
+        }
+        // Room for the links the first patch fills, by painter entry.
+        for list in [&mut self.row_of, &mut self.row_prev] {
+            list.reserve(painter.len().saturating_sub(list.len()));
         }
         for (p, entry) in painter.iter().enumerate().rev() {
             let row = runs[entry.run as usize].row;
@@ -2341,6 +2493,7 @@ impl Layering {
                 *head = p as u32;
             }
         }
+        self.rows_linked = false;
         // What the next index's reset relies on: every head set is a row
         // used (a full walk, in debug builds only).
         debug_assert_eq!(
