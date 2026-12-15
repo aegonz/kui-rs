@@ -880,3 +880,51 @@ impl OracleScene {
         report
     }
 }
+
+/// A pixel's colour bytes (sRGB, any channel order with alpha last) at
+/// `keep` of their linear value, alpha as is: what a modal's dim of
+/// `1 - keep` makes of it (C-dim).
+pub fn dimmed_px(pixel: [u8; 4], keep: f32) -> [u8; 4] {
+    let dim = |byte: u8| {
+        let s = f32::from(byte) / 255.0;
+        let linear = if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        } * keep;
+        let s = if linear <= 0.003_130_8 {
+            linear * 12.92
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    [dim(pixel[0]), dim(pixel[1]), dim(pixel[2]), pixel[3]]
+}
+
+/// The worst channel difference between `got` and `want(x, y)` over the
+/// pixels of a `width`-wide RGBA8-sized buffer that `inside` picks, and
+/// the first pixel at it.
+pub fn worst_over(
+    got: &[u8],
+    want: impl Fn(u32, u32) -> [u8; 4],
+    width: u32,
+    inside: impl Fn(u32, u32) -> bool,
+) -> (u8, Option<(u32, u32)>) {
+    let height = (got.len() / 4) as u32 / width;
+    let mut worst = (0, None);
+    for y in 0..height {
+        for x in (0..width).filter(|&x| inside(x, y)) {
+            let at = ((y * width + x) * 4) as usize;
+            let wanted = want(x, y);
+            let off = (0..4)
+                .map(|c| got[at + c].abs_diff(wanted[c]))
+                .max()
+                .unwrap_or(0);
+            if off > worst.0 {
+                worst = (off, Some((x, y)));
+            }
+        }
+    }
+    worst
+}

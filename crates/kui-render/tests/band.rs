@@ -1773,141 +1773,147 @@ fn band_gradient_quad_draws_full_against_the_oracle() {
     }
 }
 
-/// A pixel's colour bytes (sRGB, `[b, g, r, a]`) at `keep` of their linear
-/// value, its alpha as is: what a modal's dim of `1 - keep` makes of it.
-fn dimmed_px(pixel: [u8; 4], keep: f32) -> [u8; 4] {
-    let dim = |byte: u8| {
-        let s = f32::from(byte) / 255.0;
-        let linear = if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        } * keep;
-        let s = if linear <= 0.003_130_8 {
-            linear * 12.92
-        } else {
-            1.055 * linear.powf(1.0 / 2.4) - 0.055
-        };
-        (s * 255.0).round().clamp(0.0, 255.0) as u8
-    };
-    [dim(pixel[0]), dim(pixel[1]), dim(pixel[2]), pixel[3]]
+/// The modal-dim scene (C-dim, design 1.3 §3.9 and flow 15) on a 128 x 128
+/// window, drawn and composited once undimmed. Base; a line (key 3) and a
+/// toast (key 5) under the modal; an empty segment (key 15); the modal's
+/// quad (key 20); a tooltip above it (key 30). The toast, the modal's quad
+/// and the tooltip are one kind with adjacent instances, so they join in
+/// one item, and only the split keeps the toast out of the modal's.
+struct DimScene {
+    shared: Arc<DeviceShared>,
+    window: WindowRenderer,
+    target: RetainedTarget,
+    onto: wgpu::Texture,
+    plain: Vec<u8>,
 }
 
-/// The worst channel difference between `got` and `want` over the pixels
-/// `inside` picks, with the first pixel at it.
-fn worst_over(
-    got: &[u8],
-    want: impl Fn(u32, u32) -> [u8; 4],
-    width: u32,
-    inside: impl Fn(u32, u32) -> bool,
-) -> (u8, Option<(u32, u32)>) {
-    let height = (got.len() / 4) as u32 / width;
-    let mut worst = (0, None);
-    for y in 0..height {
-        for x in (0..width).filter(|&x| inside(x, y)) {
-            let (have, wanted) = (pixel_at(got, width, x, y), want(x, y));
-            let off = (0..4)
-                .map(|c| have[c].abs_diff(wanted[c]))
-                .max()
-                .unwrap_or(0);
-            if off > worst.0 {
-                worst = (off, Some((x, y)));
-            }
+const DIM_W: u32 = 128;
+const DIM_TOAST: [f32; 4] = [8.0, 8.0, 56.0, 40.0];
+const DIM_MODAL: [f32; 4] = [32.0, 48.0, 96.0, 104.0];
+const DIM_ABOVE: [f32; 4] = [88.0, 96.0, 120.0, 120.0];
+const DIM_KEEP: f32 = 0.6;
+
+fn within([x0, y0, x1, y1]: [f32; 4], x: u32, y: u32) -> bool {
+    (x as f32) >= x0 && (x as f32) < x1 && (y as f32) >= y0 && (y as f32) < y1
+}
+
+impl DimScene {
+    fn new() -> Self {
+        let shared = common::shared();
+        let (w, h) = (DIM_W, DIM_W);
+        let (mut window, target) = common::window(&shared, w, h);
+        let onto = drawable(&shared, w, h);
+        let mut delta = FrameDelta::new();
+        delta.flags.insert(DeltaFlags::FULL);
+        delta.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
+        let base = [0.0, 0.0, w as f32, h as f32];
+        push_quad_seg(
+            &mut delta,
+            0,
+            Layer::Base,
+            0,
+            base,
+            Color::rgb(200, 120, 40),
+            RowIndex::ZERO,
+        );
+        let toast = Color::rgba(30, 160, 90, 200);
+        push_quad_seg(
+            &mut delta,
+            1,
+            Layer::Overlay,
+            5,
+            DIM_TOAST,
+            toast,
+            RowIndex::ZERO,
+        );
+        let mut seg = delta.begin_segment(header(5, Layer::Overlay, 3));
+        seg.push(&[LineRec::new(
+            [8.0, 44.0],
+            [60.0, 44.0],
+            2.0,
+            Paint::Literal(Color::rgb(240, 220, 60)),
+            RowIndex::ZERO,
+        )]);
+        seg.finish();
+        delta.begin_segment(header(4, Layer::Overlay, 15)).finish();
+        let modal = Color::rgb(235, 235, 220);
+        push_quad_seg(
+            &mut delta,
+            2,
+            Layer::Overlay,
+            20,
+            DIM_MODAL,
+            modal,
+            RowIndex::ZERO,
+        );
+        let above = Color::rgba(40, 60, 230, 180);
+        push_quad_seg(
+            &mut delta,
+            3,
+            Layer::Overlay,
+            30,
+            DIM_ABOVE,
+            above,
+            RowIndex::ZERO,
+        );
+        window.apply(&delta);
+        assert_eq!(window.render(&target).outcome, Outcome::Full);
+        assert_eq!(
+            window.band_draw_count(),
+            2,
+            "the line; the toast, the modal and the tooltip joined"
+        );
+        composite_and_note(&shared, &mut window, &target, &onto);
+        let plain = read_drawable(&shared, &onto);
+        Self {
+            shared,
+            window,
+            target,
+            onto,
+            plain,
         }
     }
-    worst
-}
 
-/// A modal's dim (C-dim, design 1.3 §3.9 and flow 15): the base and the
-/// band items under the topmost modal take `1 - dim` of their linear
-/// colour; the modal and what lies above it are drawn as they were. A dim
-/// change alone owes a composite and redraws nothing; a delta without the
-/// rider keeps the dim; a modal whose first segment is empty still splits
-/// the band where it starts; a dim with no modal leaves the band alone;
-/// and a dim of 0 composites exactly what a window that never had one
-/// does.
-#[test]
-fn a_modal_dim_covers_the_base_and_the_band_under_the_modal_only() {
-    let shared = common::shared();
-    let (w, h) = (128u32, 128u32);
-    let (mut window, target) = common::window(&shared, w, h);
-    let onto = drawable(&shared, w, h);
-    // Base; a toast (key 5); an empty segment (key 15); the modal's quad
-    // (key 20); a tooltip above it (key 30). The toast and the modal's
-    // quad are one kind with adjacent instances, so only the split keeps
-    // them in two items.
-    let toast = [8.0, 8.0, 56.0, 40.0];
-    let modal = [32.0, 48.0, 96.0, 104.0];
-    let above = [88.0, 96.0, 120.0, 120.0];
-    let mut delta = FrameDelta::new();
-    delta.flags.insert(DeltaFlags::FULL);
-    delta.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
-    push_quad_seg(
-        &mut delta,
-        0,
-        Layer::Base,
-        0,
-        [0.0, 0.0, w as f32, h as f32],
-        Color::rgb(200, 120, 40),
-        RowIndex::ZERO,
-    );
-    push_quad_seg(
-        &mut delta,
-        1,
-        Layer::Overlay,
-        5,
-        toast,
-        Color::rgba(30, 160, 90, 200),
-        RowIndex::ZERO,
-    );
-    delta.begin_segment(header(4, Layer::Overlay, 15)).finish();
-    push_quad_seg(
-        &mut delta,
-        2,
-        Layer::Overlay,
-        20,
-        modal,
-        Color::rgb(235, 235, 220),
-        RowIndex::ZERO,
-    );
-    push_quad_seg(
-        &mut delta,
-        3,
-        Layer::Overlay,
-        30,
-        above,
-        Color::rgba(40, 60, 230, 180),
-        RowIndex::ZERO,
-    );
-    window.apply(&delta);
-    assert_eq!(window.render(&target).outcome, Outcome::Full);
-    composite_and_note(&shared, &mut window, &target, &onto);
-    let plain = read_drawable(&shared, &onto);
-
-    let within = |[x0, y0, x1, y1]: [f32; 4], x: u32, y: u32| {
-        (x as f32) >= x0 && (x as f32) < x1 && (y as f32) >= y0 && (y as f32) < y1
-    };
-    let keep = 0.6;
-    let dim_to = |window: &mut WindowRenderer, amount: f32, modal_id: Option<SegmentId>| {
+    /// Apply a dim of `amount` from `modal`, render (nothing redrawn), and
+    /// composite: the drawable's bytes. The composite allocates nothing of
+    /// kui-render's own.
+    fn dim(&mut self, amount: f32, modal: Option<SegmentId>) -> Vec<u8> {
         let mut delta = FrameDelta::new();
-        delta.set_base_dim(amount, modal_id);
-        window.apply(&delta);
+        delta.set_base_dim(amount, modal);
+        self.window.apply(&delta);
         assert_eq!(
-            window.render(&target).outcome,
+            self.window.render(&self.target).outcome,
             Outcome::IdenticalComposite,
             "a dim redraws nothing"
         );
-        assert!(window.has_band_work(), "a dim change owes a composite");
-        composite_and_note(&shared, window, &target, &onto);
-        assert!(!window.has_band_work(), "the composite paid it");
-        read_drawable(&shared, &onto)
-    };
-    let expect_split = |got: &[u8], what: &str| {
-        let lit = |x, y| within(modal, x, y) || within(above, x, y);
-        let (under, at) = worst_over(
+        assert!(self.window.has_band_work(), "a dim change owes a composite");
+        let before = own_alloc_snapshot();
+        let mut enc = encoder(&self.shared);
+        self.window.composite(&mut enc, &self.target, &self.onto);
+        assert_eq!(
+            own_alloc_snapshot(),
+            before,
+            "a dimmed composite allocates nothing"
+        );
+        let index = submit(&self.shared, enc);
+        self.window.note_band_submission(index);
+        assert!(!self.window.has_band_work(), "the composite paid it");
+        read_drawable(&self.shared, &self.onto)
+    }
+
+    fn plain_at(&self, x: u32, y: u32) -> [u8; 4] {
+        pixel_at(&self.plain, DIM_W, x, y)
+    }
+
+    /// Under the modal (outside its quad and the tooltip) every pixel is
+    /// the plain one dimmed; the modal's quad, and the tooltip over it, are
+    /// the plain ones.
+    fn expect_split(&self, got: &[u8], what: &str) {
+        let lit = |x, y| within(DIM_MODAL, x, y) || within(DIM_ABOVE, x, y);
+        let (under, at) = common::worst_over(
             got,
-            |x, y| dimmed_px(pixel_at(&plain, w, x, y), keep),
-            w,
+            |x, y| common::dimmed_px(self.plain_at(x, y), DIM_KEEP),
+            DIM_W,
             |x, y| !lit(x, y),
         );
         // Two roundings to 8 bits on each side where the toast blends.
@@ -1915,72 +1921,103 @@ fn a_modal_dim_covers_the_base_and_the_band_under_the_modal_only() {
             under <= 2,
             "{what}: under the modal, {under} levels off at {at:?}"
         );
-        let (over, at) = worst_over(
+        let (over, at) = common::worst_over(
             got,
-            |x, y| pixel_at(&plain, w, x, y),
-            w,
-            |x, y| within(modal, x, y) && !within(above, x, y),
-        );
-        assert_eq!(over, 0, "{what}: the modal is undimmed, off at {at:?}");
-        // The tooltip blends over the modal (undimmed) and over the dimmed
-        // base: undimmed where it covers the modal.
-        let (top, at) = worst_over(
-            got,
-            |x, y| pixel_at(&plain, w, x, y),
-            w,
-            |x, y| within(above, x, y) && within(modal, x, y),
+            |x, y| self.plain_at(x, y),
+            DIM_W,
+            |x, y| within(DIM_MODAL, x, y),
         );
         assert!(
-            top <= 1,
-            "{what}: the tooltip over the modal, {top} off at {at:?}"
+            over <= 1,
+            "{what}: the modal and the tooltip over it, {over} off at {at:?}"
         );
-    };
+    }
+}
 
-    // The toast lies under the modal; the dim reaches the clear colour
-    // nowhere here (the target covers the drawable).
-    let dimmed = dim_to(&mut window, 1.0 - keep, Some(seg_id(2)));
-    expect_split(&dimmed, "modal at its quad");
-    let toast_px = pixel_at(&dimmed, w, 20, 20);
-    assert_ne!(toast_px, pixel_at(&plain, w, 20, 20), "the toast is dimmed");
+/// A modal's dim (C-dim): the base, a toast and a line under the topmost
+/// modal take `1 - dim` of their linear colour; the modal and the tooltip
+/// above it are drawn as they were. A dim change alone owes a composite,
+/// redraws nothing and allocates nothing; it splits the band where the
+/// modal starts (one more item: the toast no longer joins the modal), an
+/// empty first segment included; a delta without the rider keeps it.
+#[test]
+fn a_modal_dim_covers_the_base_and_the_band_under_the_modal_only() {
+    let mut scene = DimScene::new();
+    let dimmed = scene.dim(1.0 - DIM_KEEP, Some(seg_id(2)));
+    assert_eq!(scene.window.band_draw_count(), 3, "split at the modal");
+    scene.expect_split(&dimmed, "modal at its quad");
+    assert_ne!(
+        pixel_at(&dimmed, DIM_W, 20, 20),
+        scene.plain_at(20, 20),
+        "the toast is dimmed"
+    );
+    assert_ne!(
+        pixel_at(&dimmed, DIM_W, 30, 44),
+        scene.plain_at(30, 44),
+        "the line is dimmed"
+    );
 
     // A delta without the rider keeps the dim.
     let mut quiet = FrameDelta::new();
     quiet.target = kui_records::PresentTime { host_ns: 1 };
-    window.apply(&quiet);
-    window.render(&target);
-    composite_and_note(&shared, &mut window, &target, &onto);
-    assert_eq!(read_drawable(&shared, &onto), dimmed, "the dim is kept");
+    scene.window.apply(&quiet);
+    scene.window.render(&scene.target);
+    composite_and_note(&scene.shared, &mut scene.window, &scene.target, &scene.onto);
+    assert_eq!(
+        read_drawable(&scene.shared, &scene.onto),
+        dimmed,
+        "the dim is kept"
+    );
 
     // The modal starts at its empty segment: the same split.
-    let empty_first = dim_to(&mut window, 1.0 - keep, Some(seg_id(4)));
-    expect_split(&empty_first, "modal at an empty segment");
+    let empty_first = scene.dim(1.0 - DIM_KEEP, Some(seg_id(4)));
+    assert_eq!(scene.window.band_draw_count(), 3);
+    scene.expect_split(&empty_first, "modal at an empty segment");
+}
 
-    // No modal: the base alone dims, the band is drawn as it was.
-    let base_only = dim_to(&mut window, 1.0 - keep, None);
-    let (band, at) = worst_over(
+/// A dim that names no modal, or a modal id of another generation, dims
+/// the base alone: the opaque modal quad is drawn as it was and the toast
+/// is the plain toast over the dimmed base (brighter than the dimmed
+/// toast). Back to 0, the composite is exactly the undimmed one.
+#[test]
+fn a_dim_without_its_modal_dims_the_base_alone_and_0_is_no_dim() {
+    let mut scene = DimScene::new();
+    let base_only = scene.dim(1.0 - DIM_KEEP, None);
+    assert_eq!(scene.window.band_draw_count(), 2, "no split");
+    let (modal, at) = common::worst_over(
         &base_only,
-        |x, y| pixel_at(&plain, w, x, y),
-        w,
-        |x, y| (within(toast, x, y) || within(modal, x, y)) && !within(above, x, y),
+        |x, y| scene.plain_at(x, y),
+        DIM_W,
+        |x, y| within(DIM_MODAL, x, y) && !within(DIM_ABOVE, x, y),
     );
-    assert_eq!(band, 0, "no modal: the band is undimmed, off at {at:?}");
+    assert_eq!(
+        modal, 0,
+        "no modal: the modal quad is undimmed, off at {at:?}"
+    );
+    let (base, at) = common::worst_over(
+        &base_only,
+        |x, y| common::dimmed_px(scene.plain_at(x, y), DIM_KEEP),
+        DIM_W,
+        |x, y| x < 4 && y > 64,
+    );
     assert!(
-        worst_over(
-            &base_only,
-            |x, y| dimmed_px(pixel_at(&plain, w, x, y), keep),
-            w,
-            |x, y| x < 4 && y > 64
-        )
-        .0 <= 1,
-        "no modal: the base is dimmed"
+        base <= 1,
+        "no modal: the base is dimmed, {base} off at {at:?}"
+    );
+    let toast = pixel_at(&base_only, DIM_W, 20, 20);
+    let dimmed_toast = common::dimmed_px(scene.plain_at(20, 20), DIM_KEEP);
+    assert!(
+        (0..3).all(|c| toast[c] >= dimmed_toast[c]) && toast != dimmed_toast,
+        "no modal: the toast is not dimmed ({toast:?} against {dimmed_toast:?})"
     );
 
-    // A modal id of another generation at that index names no segment.
     let stale = SegmentId::new(2, 7).expect("small segment id");
-    let stale_px = dim_to(&mut window, 1.0 - keep, Some(stale));
-    assert_eq!(stale_px, base_only, "a stale modal splits nothing");
+    assert_eq!(
+        scene.dim(1.0 - DIM_KEEP, Some(stale)),
+        base_only,
+        "a stale modal splits nothing"
+    );
 
-    // Back to 0: exactly the undimmed picture.
-    let undimmed = dim_to(&mut window, 0.0, Some(seg_id(2)));
-    assert_eq!(undimmed, plain, "a dim of 0 is no dim");
+    let undimmed = scene.dim(0.0, Some(seg_id(2)));
+    assert_eq!(undimmed, scene.plain, "a dim of 0 is no dim");
 }
