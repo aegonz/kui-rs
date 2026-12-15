@@ -1,11 +1,12 @@
 //! The operating system's input settings a window's handlers follow
 //! (F-928): today the scroll bar's track-click choice.
 //!
-//! The app reads them as the window opens and again each time it becomes
-//! key: the settings change in System Settings, which takes the key window
-//! from the app, so a window that becomes key again reads what changed
-//! there. A change made while the window stays key (a `defaults write` from
-//! a script) is read at its next key gain.
+//! The app reads them as the window opens and again after the first press
+//! each time it becomes key: the settings change in System Settings, which
+//! takes the key window from the app, so a window that becomes key again
+//! reads what changed there, and its first press reads what the core had.
+//! A change made while the window stays key (a `defaults write` from a
+//! script) is read after the first press at its next key gain.
 
 /// The OS input settings a window's handlers read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -20,8 +21,10 @@ pub struct InputPreferences {
 impl InputPreferences {
     /// Read them now: on macOS from the user's defaults (thread-safe; a
     /// lookup along the defaults' search list, which may wait on its lock
-    /// or refresh from the preferences daemon, so the app reads it only at
-    /// a window's open and key gain, never on a frame); elsewhere the
+    /// or, just after a change, ask the preferences daemon: about half a
+    /// millisecond, so the app reads it only at a window's open and after
+    /// the first press at a key gain, never on a frame or ahead of a
+    /// press); elsewhere the
     /// defaults (all off).
     #[must_use]
     pub fn read() -> Self {
