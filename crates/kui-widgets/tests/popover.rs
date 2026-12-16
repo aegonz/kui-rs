@@ -7,10 +7,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kui_core::cells::{ByPtr, Local};
-use kui_core::input::{Input, Key, Modifiers, NamedKey, Pending, Stamp, Text};
+use kui_core::input::{Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Stamp, Text};
 use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind};
-use kui_core::phase::{Action, ActionCx, Body, Config, Lens, MeasureCx, Phases, Rd, StateId, lane};
+use kui_core::overlay::Reason;
+use kui_core::phase::{
+    Action, ActionCx, Body, Config, EventCx, Lens, MeasureCx, Phases, Rd, StateId, lane,
+};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_widgets::popup::Anchor;
 use kui_widgets::{AppRoot, Button, Component, Lay, Popover, Popup, PopupState, Ui, Widget};
@@ -28,6 +31,8 @@ kui_core::state! {
         popover: Local<PopupState>,
         inner: Local<PopupState>,
         outer: Local<PopupState>,
+        /// How many times the popover's Enter ran ([`Content::Enters`]).
+        enters: Local<u32>,
     }
 }
 
@@ -58,6 +63,46 @@ impl Widget for Field {
     }
 }
 
+/// A 40x20 box Tab stops at whose Enter closes the pop-up holding it
+/// ([`EventCx::dismiss`]) and goes on: a node that passes the key on.
+#[derive(PartialEq)]
+struct Closer;
+
+struct CloserBody;
+
+impl Body for CloserBody {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.constraints().constrain(Size::new(40.0, 20.0))
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if let Event::Key {
+            key: Key::Named(NamedKey::Enter),
+            pressed: true,
+            ..
+        } = *event
+        {
+            assert!(cx.dismiss(Reason::Chosen), "its popover is open");
+        }
+        Handled::No
+    }
+}
+
+impl Widget for Closer {
+    type Body = CloserBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            flags: NodeFlags::FOCUSABLE,
+            ..MountSpec::new(NodeKind::new(2))
+        }
+    }
+
+    fn make() -> CloserBody {
+        CloserBody
+    }
+}
+
 /// A key for the node named `name`.
 fn id(name: &str) -> u64 {
     name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -78,6 +123,9 @@ enum Content {
     Deep,
     /// A field, and the alert `inner` declared inside the content.
     Asks,
+    /// A field and a [`Closer`], in a popover whose Enter
+    /// ([`Popup::on_enter`]) counts.
+    Enters,
 }
 
 #[derive(PartialEq)]
@@ -90,6 +138,10 @@ struct PageView {
 }
 
 fn pressed(_cx: &mut ActionCx<'_>, _st: StateId<Page>, (): (), (): ()) {}
+
+fn entered(cx: &mut ActionCx<'_>, st: StateId<Page>, (): (), (): ()) {
+    cx.update(st, |page, marks| page.enters.edit(marks, |n| *n += 1));
+}
 
 impl PageView {
     fn named(&self, name: &'static str, node: Option<NodeId>) -> Option<NodeId> {
@@ -132,6 +184,18 @@ impl Component for PageView {
                 return;
             };
             let closed = PopupState::closer(Page::popover(self.st));
+            if self.content == Content::Enters {
+                let popup = Popup::popover(Anchor::node(anchor), closed)
+                    .on_enter(Action::new(self.st, (), entered), true);
+                ui.popup(&popover, popup).show(|ui| {
+                    ui.popover(Popover::new()).show(|ui| {
+                        self.field(ui, "inside");
+                        self.named("closer", ui.add(Closer.key(id("closer"))));
+                    });
+                });
+                self.field(ui, "last");
+                return;
+            }
             ui.popup(&popover, Popup::popover(Anchor::node(anchor), closed))
                 .show(|ui| {
                     let mut card = Popover::new();
@@ -160,6 +224,7 @@ impl Component for PageView {
                             });
                             self.named("column", column);
                         }
+                        Content::Enters => unreachable!("declared above"),
                         Content::Asks => {
                             self.field(ui, "inside");
                             self.alert(ui, inner, Page::inner(self.st));
@@ -197,6 +262,7 @@ impl Window {
                 popover: cx.local(PopupState::new()),
                 inner: cx.local(PopupState::new()),
                 outer: cx.local(PopupState::new()),
+                enters: cx.local(0),
             });
             (themes, st)
         };
@@ -269,6 +335,12 @@ impl Window {
         self.phases.dispatch(&mut self.pending, Instant::now());
         self.settle();
         self.focused()
+    }
+
+    /// How many times the popover's Enter ran.
+    fn enters(&mut self) -> u32 {
+        let lease = self.phases.lease();
+        *lease.state(self.st).unwrap().enters.get(&lease)
     }
 
     /// Open the pop-up whose state `field` reaches.
@@ -386,4 +458,27 @@ fn an_alert_from_inside_keeps_the_popover_one_from_the_page_closes_it() {
     w.open(|page| &mut page.outer);
     assert!(w.is_open(|page| &page.outer));
     assert!(!w.is_open(|page| &page.popover), "asked from the page");
+}
+
+/// F-999: a popover's Enter (`Popup::on_enter`) runs while it is open,
+/// and not once it closed earlier in the same input: a node in it that
+/// closes it on Enter and passes the key on leaves the popover's root, now
+/// inert, nothing to run. The control: a field that passes Enter runs it,
+/// and the popover stays open.
+#[test]
+fn a_popover_closed_earlier_in_the_same_input_runs_no_enter() {
+    let mut w = Window::new(Content::Enters);
+    w.open(|page| &mut page.popover);
+    w.focus("inside");
+    assert_eq!(w.focused(), Some("inside"));
+    w.key(NamedKey::Enter);
+    assert_eq!(w.enters(), 1, "control: Enter runs it");
+    assert!(
+        w.is_open(|page| &page.popover),
+        "control: and it stays open"
+    );
+    w.focus("closer");
+    w.key(NamedKey::Enter);
+    assert!(!w.is_open(|page| &page.popover), "the closer closed it");
+    assert_eq!(w.enters(), 1, "the same Enter runs nothing after it");
 }

@@ -267,10 +267,11 @@ impl<S, M, E> Popup<S, M, E> {
     /// control or text field took it) and `enabled` reads true: the default
     /// button's action, of a sheet or an alert. While `enabled` reads false
     /// the key is taken and does nothing; a held key runs it once (its
-    /// repeats do nothing). A modal pop-up asked to close (a sheet's
-    /// Escape) takes the key and runs nothing until the next frame, and one
-    /// already answered or closing (closed earlier in the same input) takes
-    /// it and runs nothing ([`kui_core::phase::Lease::modal_takes_answer`]).
+    /// repeats do nothing). A pop-up closed earlier in the same input
+    /// (dismissed, answered or fading) takes the key and runs nothing, and
+    /// a modal one asked to close (a sheet's Escape) takes it and runs
+    /// nothing until the next frame
+    /// ([`kui_core::phase::Lease::modal_takes_answer`]).
     /// `enabled` is `true`, or a
     /// `bool` cell read when the key is pressed; `()` reads false, so it
     /// never runs.
