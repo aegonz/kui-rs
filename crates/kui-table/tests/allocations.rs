@@ -307,19 +307,7 @@ fn setup_screen(
     let mut delta = FrameDelta::with_capacity(DeltaCapacity::STARTING);
     phases.frame(true, &mut delta);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let landed = {
-            let engine = phases.text_mut().expect("text engine");
-            engine.drain_numeric();
-            engine.numeric(figures).is_some()
-        };
-        if landed {
-            break;
-        }
-        assert!(Instant::now() < deadline, "NumericFace did not land");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    kui_table::ab::wait_for_numeric(&mut phases, figures);
     delta.reset();
     phases.frame(false, &mut delta);
     (phases, state, delta)

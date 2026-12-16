@@ -3,7 +3,7 @@
 use std::cell::Cell as StdCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use kui_app::testing::{Env, Harness};
 use kui_core::cells::Local;
@@ -16,6 +16,7 @@ use kui_core::phase::{
     PlaceCx, Rd, StateId, TextConfig, lane,
 };
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, Paint, Paint32, QuadRec};
+use kui_table::ab::wait_for_numeric;
 use kui_table::{
     Cell, Col, Cursor, HoverBody, Level, MAX_SLOTS, NO_KEY, RowInk, RowKey, RowsBody,
     SelectionBody, Shown, Slot, SlotLook, SlotRowBody, Source, Table, TableBody, TableHeadBody,
@@ -178,22 +179,6 @@ fn make_styles() -> Styles {
         declared,
         figures,
         text,
-    }
-}
-
-fn wait_for_numeric(phases: &mut Phases, figures: StyleId) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let landed = {
-            let engine = phases.text_mut().expect("text engine");
-            engine.drain_numeric();
-            engine.numeric(figures).is_some()
-        };
-        if landed {
-            break;
-        }
-        assert!(Instant::now() < deadline, "NumericFace table did not land");
-        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
