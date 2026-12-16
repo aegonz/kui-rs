@@ -1135,7 +1135,7 @@ fn remembered_values_read_by_name() {
             "ok": true, "list": { "row": 1200, "within": 3.5 },
             "far": { "row": 1, "within": 1e300 },
         },
-        "remember_seen": { "a": 4, "list": "late" },
+        "remember_seen": { "a": 4, "list": "late", "b/x": 2, "gone": 3 },
         "runs": 9,
     }))
     .expect("loads");
@@ -1158,6 +1158,44 @@ fn remembered_values_read_by_name() {
         ]
     );
     assert_eq!(window.runs, 9);
+    assert_eq!(
+        window.remember_seen.keys().collect::<Vec<_>>(),
+        ["a", "b/x"],
+        "a last claim with no value stayed"
+    );
+}
+
+/// The remembered values' last claims and the run count are optional
+/// fields added to the file without a version change: a file without them
+/// loads with every last claim 0 and no runs (never an error), and a file
+/// with them keeps them, and any field this build does not know, through a
+/// save.
+#[test]
+fn a_file_without_the_run_fields_loads_and_one_with_them_keeps_them() {
+    let without: WindowSession =
+        serde_json::from_value(json!({ "remember": { "a": 1 }, "epoch": 2 })).expect("loads");
+    assert_eq!(
+        without.remembered().collect::<Vec<_>>(),
+        [("a", 0, Remembered::Int(1), 0)]
+    );
+    assert_eq!(without.runs, 0);
+    assert!(without.remember_seen.is_empty());
+    let with: WindowSession = serde_json::from_value(json!({
+        "remember": { "a": 1 },
+        "remember_seen": { "a": 3 },
+        "runs": 3,
+        "later": "kept",
+    }))
+    .expect("loads");
+    assert_eq!(
+        with.remembered().collect::<Vec<_>>(),
+        [("a", 0, Remembered::Int(1), 3)]
+    );
+    assert_eq!(with.runs, 3);
+    let saved = serde_json::to_value(&with).expect("writes");
+    assert_eq!(saved["remember_seen"], json!({ "a": 3 }));
+    assert_eq!(saved["runs"], json!(3));
+    assert_eq!(saved["later"], json!("kept"));
 }
 
 /// A value set is written under its entry name with its last claim, and
@@ -1181,6 +1219,7 @@ fn remembered_values_write_by_name_and_read_back() {
     window.set_remembered("gone", 0, Some(Remembered::Int(1)), 6);
     window.set_remembered("gone", 0, None, 0);
     window.set_remembered("nan", 0, Some(Remembered::Num(f64::NAN)), 6);
+    window.set_remembered("open", 0, Some(Remembered::Num(f64::INFINITY)), 9);
     window.runs = 7;
     let text = serde_json::to_string(&window).expect("writes");
     let back: WindowSession = serde_json::from_str(&text).expect("reads");

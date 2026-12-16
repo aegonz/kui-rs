@@ -2016,12 +2016,11 @@ fn remembered_values_round_trip_and_unclaimed_ones_stay() {
             window.runs = 3;
         });
         run.at_exit(true);
-        run.flush();
+        run.flush_within(Duration::from_mins(2));
     }
     let (mut run, _) = open(dir.path());
     let _ = run.resolve(&host, None, None);
     let restored = run.restored_values();
-    assert_eq!(restored.run, 4);
     let mut phases = Phases::new(Config::default(), || {}, ());
     restored.restore(&mut phases.lease());
     let split = phases.lease().remember_slot(SPLIT, 0);
@@ -2036,7 +2035,7 @@ fn remembered_values_round_trip_and_unclaimed_ones_stay() {
     );
     assert!(copied);
     (share.changed)();
-    run.flush();
+    run.flush_within(Duration::from_mins(2));
     let (values, runs) = run.read(|file| {
         let window = file.window("main").expect("the role");
         let values: Vec<_> = window
@@ -2074,7 +2073,7 @@ fn an_evicted_value_leaves_the_file() {
             window.runs = 10;
         });
         run.at_exit(true);
-        run.flush();
+        run.flush_within(Duration::from_mins(2));
     }
     let (mut run, _) = open(dir.path());
     let _ = run.resolve(&host, None, None);
@@ -2094,7 +2093,7 @@ fn an_evicted_value_leaves_the_file() {
         )
     );
     (share.changed)();
-    run.flush();
+    run.flush_within(Duration::from_mins(2));
     let (has_seven, tab, count) = run.read(|file| {
         let window = file.window("main").expect("the role");
         (
@@ -2106,4 +2105,37 @@ fn an_evicted_value_leaves_the_file() {
     assert!(!has_seven, "the evicted value stayed");
     assert_eq!(tab, Some(Value::from(3)));
     assert_eq!(count, 256);
+}
+
+/// A last claim past the file's run count (a file edited by hand) reads as
+/// the last run's: at the cap it ties with the values the last run
+/// claimed, and the lowest place goes first, instead of staying the
+/// freshest for that many launches.
+#[test]
+fn a_last_claim_past_the_run_count_reads_as_the_last_runs() {
+    let dir = TempDir::new("seen-ahead");
+    let host = FakeHost::on_a(F1);
+    let names: Vec<String> = (0..256).map(|at| format!("view.{at:03}")).collect();
+    {
+        let (mut run, _) = open(dir.path());
+        let _ = run.resolve(&host, None, None);
+        run.edit(|file| {
+            let window = file.window_mut("main");
+            for (at, name) in names.iter().enumerate() {
+                let seen = if at == 0 { 99 } else { 10 };
+                window.set_remembered(name, 0, Some(Remembered::Int(1)), seen);
+            }
+            window.runs = 10;
+        });
+        run.at_exit(true);
+        run.flush_within(Duration::from_mins(2));
+    }
+    let (mut run, _) = open(dir.path());
+    let _ = run.resolve(&host, None, None);
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    run.restored_values().restore(&mut phases.lease());
+    let tab = phases
+        .lease()
+        .remember_slot(RememberKey::new("ledger.tab"), 0);
+    assert_eq!(tab.index(), 0, "the claim did not take view.000's place");
 }

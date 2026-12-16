@@ -105,7 +105,7 @@ pub(crate) use run::{PlacementHost, SessionRun, WindowPlacement, placement_attri
 )]
 mod run {
     use std::path::Path;
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
 
     use kui_core::phase::{RememberChange, RememberHandOff};
@@ -202,6 +202,9 @@ mod run {
         role: String,
         epoch: u32,
     ) -> Pull<SessionFile> {
+        // This run's number, read at the first hand-over: the last run's,
+        // plus one. The values the window was handed came from that file.
+        let run = OnceLock::new();
         Box::new(move |file: &mut SessionFile| {
             #[cfg(test)]
             super::tests::step(&role, super::tests::Step::Pull);
@@ -209,18 +212,17 @@ mod run {
                 let mut handed = handed(&remembered);
                 if !handed.is_empty() {
                     let window = file.window_mut(&role);
+                    let run = *run.get_or_init(|| window.runs.saturating_add(1));
                     window.epoch = epoch;
-                    window.runs = window.runs.max(handed.run());
+                    window.runs = window.runs.max(run);
+                    // Each value handed over was claimed this run.
                     handed.drain(|change| match change {
                         RememberChange::Drop { key, sub } => {
                             window.set_remembered(key, sub, None, 0);
                         }
-                        RememberChange::Set {
-                            key,
-                            sub,
-                            value,
-                            seen,
-                        } => window.set_remembered(key, sub, value, seen),
+                        RememberChange::Set { key, sub, value } => {
+                            window.set_remembered(key, sub, value, run);
+                        }
                     });
                 }
             }
@@ -639,22 +641,21 @@ mod run {
             if !self.writes {
                 return Restored::default();
             }
-            self.session.store.read(|file| {
-                file.window(&self.role)
-                    .map(|window| Restored {
-                        run: window.runs.saturating_add(1),
-                        values: window
-                            .remembered()
-                            .map(|(key, sub, value, seen)| {
-                                (key.to_owned().into(), sub, value, seen)
-                            })
-                            .collect(),
-                    })
-                    .unwrap_or(Restored {
-                        run: 1,
-                        values: Vec::new(),
-                    })
-            })
+            let values = self.session.store.read(|file| {
+                file.window(&self.role).map(|window| {
+                    window
+                        .remembered()
+                        // A last claim past the run count (a file edited by
+                        // hand) reads as the last run's.
+                        .map(|(key, sub, value, seen)| {
+                            (key.to_owned().into(), sub, value, seen.min(window.runs))
+                        })
+                        .collect()
+                })
+            });
+            Restored {
+                values: values.unwrap_or_default(),
+            }
         }
 
         /// Where the window hands its remembered values over, for a session

@@ -2,11 +2,12 @@
 //!
 //! - `session/remember_write`: one write by slot, its value changed each
 //!   time (an equal value marks nothing): no search, no allocation;
-//! - `session/capture_dirty_1`: the window's end-of-step take with one
-//!   entry written, copied into the session's hand-off (its key already
-//!   there): no allocation. Each timed take follows an untimed write. A
-//!   runner's window takes the hand-off's lock around it, uncontended
-//!   except while the session's pull drains it.
+//! - `session/capture_dirty_1`: the window's end-of-step hand-over with one
+//!   entry written, as a runner's window does it: the hand-off's lock
+//!   (uncontended here, as it is except while the session's pull drains
+//!   it), the take into the hand-off (its key already there), and the
+//!   session's change mark: no allocation. Each timed hand-over follows an
+//!   untimed write.
 //!
 //! Each prints one `[alloc-totals]` record over a fixed sample after a
 //! warm-up, so its counts are exact; both rows' gate is none
@@ -14,6 +15,8 @@
 //! an A/A band. The rows are not seeded here.
 
 use std::hint::black_box;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use criterion::{Criterion, criterion_group, criterion_main};
@@ -33,10 +36,12 @@ const SAMPLE: u64 = 65_536;
 const COLS: RememberKey = RememberKey::new("ledger.cols");
 
 /// A window with 32 remembered values claimed, its hand-off holding
-/// their keys.
+/// their keys, and the session's change mark (a count, for the store's
+/// touch).
 struct Window {
     phases: Phases,
-    hand_off: RememberHandOff,
+    hand_off: Mutex<RememberHandOff>,
+    marks: AtomicU32,
     slot: Slot,
 }
 
@@ -54,7 +59,8 @@ impl Window {
         hand_off.drain(|_| {});
         Self {
             phases,
-            hand_off,
+            hand_off: Mutex::new(hand_off),
+            marks: AtomicU32::new(0),
             slot: slots[17],
         }
     }
@@ -68,11 +74,25 @@ impl Window {
             .remember(black_box(self.slot), Remembered::Num(i as f64));
     }
 
-    /// One write, then the end-of-step take.
+    /// The end-of-step hand-over: the gate, the lock, the take, and the
+    /// change mark when it copied (as the runner's window does).
+    #[inline]
+    fn hand_over(&mut self) {
+        let phases = black_box(&mut self.phases);
+        if phases.remembered_changed() {
+            let copied = phases
+                .take_remembered(&mut self.hand_off.lock().unwrap_or_else(PoisonError::into_inner));
+            if copied {
+                self.marks.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// One write, then the end-of-step hand-over.
     #[inline]
     fn capture(&mut self, i: u64) {
         self.write(i);
-        black_box(black_box(&mut self.phases).take_remembered(&mut self.hand_off));
+        self.hand_over();
     }
 }
 
@@ -129,7 +149,7 @@ fn session(c: &mut Criterion) {
                 i += 1;
                 window.write(i);
                 let start = Instant::now();
-                black_box(black_box(&mut window.phases).take_remembered(&mut window.hand_off));
+                window.hand_over();
                 spent += start.elapsed();
             }
             spent

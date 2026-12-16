@@ -108,18 +108,18 @@ impl std::fmt::Debug for RememberShare {
 }
 
 /// The remembered values the last run saved for a window, given to its
-/// table before its setup claims any ([`Lease::restore_remembered`]): this
-/// run's number, and each value's key, sub-index, value and last claim.
+/// table before its setup claims any ([`Lease::restore_remembered`]): each
+/// value's key, sub-index, value and last claim.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Restored {
-    pub(crate) run: u32,
     pub(crate) values: Vec<(Cow<'static, str>, u16, Remembered, u32)>,
 }
 
 impl Restored {
     /// The values into `lease`'s window: before its setup's first claim.
+    /// None makes no table.
     pub(crate) fn restore(self, lease: &mut Lease<'_>) {
-        lease.restore_remembered(self.run, self.values);
+        lease.restore_remembered(self.values);
     }
 }
 
