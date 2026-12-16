@@ -68,8 +68,9 @@ impl Session {
 /// Dropping it leaves the file (a launch that panics must leave it): the
 /// app layer finishes it once the first frame has presented with the
 /// restored state, and on an exit before that, or the next launch starts
-/// from the defaults.
-#[derive(Debug)]
+/// from the defaults. A clone names the same file: finishing either removes
+/// it.
+#[derive(Debug, Clone)]
 pub struct LaunchMarker {
     path: PathBuf,
 }

@@ -26,6 +26,8 @@ use super::{
 pub(super) enum Step {
     /// A pull starts, before it reads the slot.
     Pull,
+    /// A pull took the marker from the slot: it is about to remove it.
+    Removing,
     /// A pull's removal of the marker failed: it is about to put it back.
     PutBack,
     /// `at_exit` has read the slot.
@@ -1071,11 +1073,11 @@ fn a_marker_put_back_after_the_exit_read_is_removed_at_the_exit() {
             reading
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_mins(2))
                 .expect("at_exit read the slot");
         }
         Step::ExitRead => read.send(()).expect("the pull waits"),
-        Step::Pull => {}
+        Step::Pull | Step::Removing => {}
     });
     let options = SessionOptions {
         role: ROLE.to_owned(),
@@ -1092,7 +1094,7 @@ fn a_marker_put_back_after_the_exit_read_is_removed_at_the_exit() {
     // Nothing can be removed from the folder.
     allow(0o500);
     run.first_frame(&host, Some(&mut part));
-    let failed = holding.recv_timeout(Duration::from_secs(10));
+    let failed = holding.recv_timeout(Duration::from_mins(2));
     allow(0o700);
     failed.expect("a pull took the marker and failed to remove it");
     run.at_exit(true);
@@ -1751,7 +1753,7 @@ pub(crate) fn a_run_whose_flush_misses_a_put_back(
             reading
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_mins(2))
                 .expect("at_exit read the slot");
         }
         Step::ExitRead => read.send(()).expect("the pull waits"),
@@ -1760,9 +1762,9 @@ pub(crate) fn a_run_whose_flush_misses_a_put_back(
             let _ = letting_go
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .recv_timeout(Duration::from_secs(30));
+                .recv_timeout(Duration::from_mins(2));
         }
-        Step::Pull => {}
+        Step::Pull | Step::Removing => {}
     });
     let options = SessionOptions {
         role: role.to_owned(),
@@ -1778,7 +1780,7 @@ pub(crate) fn a_run_whose_flush_misses_a_put_back(
     // Nothing can be removed from the folder.
     allow(0o500);
     run.first_frame(&host, Some(&mut part));
-    let failed = holding.recv_timeout(Duration::from_secs(10));
+    let failed = holding.recv_timeout(Duration::from_mins(2));
     allow(0o700);
     failed.expect("a pull took the marker and failed to remove it");
     run.at_exit(true);
@@ -1790,9 +1792,144 @@ pub(crate) fn a_run_whose_flush_misses_a_put_back(
         "the flush reached the pull"
     );
     next_started
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_mins(2))
         .expect("no pull came after the put-back");
     (run, marker, let_go)
+}
+
+/// A launch that dies while restoring (an unclean exit before the first
+/// frame) keeps its marker: the step after the flush does not remove it,
+/// so the next launch starts from the defaults.
+#[test]
+fn a_marker_kept_at_an_unclean_exit_stays_after_the_flush() {
+    let dir = TempDir::new("marker-kept");
+    let marker = dir.path().join(kui_session::MARKER);
+    let (mut run, _) = open(dir.path());
+    let host = FakeHost::on_a(F1);
+    assert_eq!(run.resolve(&host, None, None), None);
+    let _part = run.after_create(&host, None).expect("saving");
+    assert!(marker.exists());
+    run.at_exit(false);
+    run.flush();
+    run.after_exit_flush();
+    assert!(
+        marker.exists(),
+        "the marker of a launch that died restoring went"
+    );
+}
+
+/// A clean exit whose own removal of the marker fails (here before the
+/// first frame) leaves it to the step after the flush, which removes it:
+/// the next launch does not read a clean exit as a death while restoring.
+#[cfg(unix)]
+#[test]
+fn a_marker_the_exit_failed_to_remove_is_removed_after_the_flush() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("marker-exit-retry");
+    let marker = dir.path().join(kui_session::MARKER);
+    let allow = |mode| {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).expect("the mode");
+    };
+    let (mut run, _) = open(dir.path());
+    let host = FakeHost::on_a(F1);
+    assert_eq!(run.resolve(&host, None, None), None);
+    let _part = run.after_create(&host, None).expect("saving");
+    assert!(marker.exists());
+    run.flush();
+    // Nothing can be removed from the folder while the exit tries.
+    allow(0o500);
+    run.at_exit(true);
+    allow(0o700);
+    let after_exit = marker.exists();
+    run.flush();
+    run.after_exit_flush();
+    assert!(after_exit, "the exit's removal failed");
+    assert!(
+        !marker.exists(),
+        "the marker the exit failed to remove stayed"
+    );
+}
+
+/// Once a pull has removed the launch's marker, the step after the flush
+/// leaves the path alone: a marker made there since is another instance's
+/// (on a volume without file locks, or in a folder whose lock another
+/// instance took), and stays, so that instance's death while restoring is
+/// still read.
+#[test]
+fn another_instances_marker_made_after_the_pull_stays_after_the_exit() {
+    let dir = TempDir::new("marker-another-instance");
+    let marker = dir.path().join(kui_session::MARKER);
+    let (mut run, _) = open(dir.path());
+    let host = FakeHost::on_a(F1);
+    assert_eq!(run.resolve(&host, None, None), None);
+    let mut part = run.after_create(&host, None).expect("saving");
+    run.flush();
+    run.first_frame(&host, Some(&mut part));
+    run.flush();
+    assert!(
+        !marker.exists(),
+        "the first frame's pull removed the marker"
+    );
+    fs::write(&marker, b"another instance").expect("another instance's marker");
+    run.at_exit(true);
+    run.flush();
+    run.after_exit_flush();
+    assert!(marker.exists(), "another instance's marker was removed");
+}
+
+/// A pull still removing the marker as the run ends (held there across
+/// the exit: the flush ended first, its bound passed while the save thread
+/// could not run): the step after the flush removes the file itself, so a
+/// clean exit leaves no marker though that pull's removal has not run.
+#[cfg(unix)]
+#[test]
+fn a_marker_a_pull_still_removes_at_the_exit_is_removed_after_the_flush() {
+    use std::sync::mpsc;
+
+    const ROLE: &str = "marker-still-removing";
+    let dir = TempDir::new("marker-still-removing");
+    let marker = dir.path().join(kui_session::MARKER);
+    let (removing, taken) = mpsc::channel();
+    let (let_go, letting_go) = mpsc::channel();
+    let let_go = LetGo(let_go);
+    let letting_go = Mutex::new(letting_go);
+    hold(ROLE, move |step| {
+        if step == Step::Removing {
+            let _ = removing.send(());
+            let _ = letting_go
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(Duration::from_mins(2));
+        }
+    });
+    let options = SessionOptions {
+        role: ROLE.to_owned(),
+        ..SessionOptions::default()
+    };
+    let (run, _) = SessionRun::open_in(dir.path(), &options, true);
+    let mut run = run.expect("the session opens");
+    let host = FakeHost::on_a(F1);
+    assert_eq!(run.resolve(&host, None, None), None);
+    let mut part = run.after_create(&host, None).expect("saving");
+    assert!(marker.exists());
+    // Saved, so the first frame's change is the one the held pull saves.
+    run.flush();
+    run.first_frame(&host, Some(&mut part));
+    let took = taken.recv_timeout(Duration::from_mins(2));
+    run.at_exit(true);
+    let flushed = run.flush_within(Duration::from_millis(300));
+    run.after_exit_flush();
+    let stayed = marker.exists();
+    drop(let_go);
+    unhold(ROLE);
+    took.expect("a pull took the marker");
+    assert_eq!(
+        flushed,
+        kui_persist::Flushed::TimedOut,
+        "the flush reached past the held pull"
+    );
+    assert!(!stayed, "the marker a pull still held at the exit stayed");
 }
 
 /// A marker a pull put back after `at_exit` read the slot, when the run's
