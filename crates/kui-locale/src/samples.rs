@@ -274,11 +274,17 @@ pub const HELD_OUT_RANGES: [(Civil, Civil); 7] = [
 ///
 /// `locale` is `raw`'s, derived with `taken`. What a named fallback
 /// already explains is left be: a style or form that fell back; every
-/// number style when the digits or the marks fell back, and every form
-/// when the digits did; and a form whose pattern took a fallback in place
-/// (a flexible day period as AM or PM, a dropped field). A key with no
-/// golden is not compared. Ranges and relative words are not checked
-/// here.
+/// number style when the digits fell back, the money styles when the
+/// marks did, and the decimal and percent styles too unless their own
+/// pair of marks derived; every form when the digits fell back; and a
+/// form whose pattern took a fallback in place (a flexible day period as
+/// AM or PM, a dropped field), which a second fault in that form would
+/// hide. A key with no golden is not compared. Ranges and relative words
+/// are not checked here.
+///
+/// The clocks agree: a forced form with a clock (the time, the time with
+/// seconds, the date and time) forces the others with it, so the app
+/// never writes one time in the 12-hour clock and another in ISO 8601's.
 #[must_use]
 pub fn check<'g>(
     raw: &RawFacts,
@@ -290,7 +296,12 @@ pub fn check<'g>(
     let same = |key: String, out: &dyn std::fmt::Display| {
         golden(&key).is_none_or(|want| out.to_string() == want)
     };
-    if !taken.intersects(Fallbacks::DIGITS.union(Fallbacks::MARKS)) {
+    // The numbers' own marks derived even when the money pair did not (a
+    // money decimal mark a figure cannot hold takes the numbers' marks).
+    let numbers_marks = raw.decimal.chars().eq([locale.decimal()])
+        && (raw.grouping.chars().eq([locale.grouping()])
+            || (raw.grouping.is_empty() && locale.grouping() == '\0'));
+    if !taken.contains(Fallbacks::DIGITS) && (!taken.contains(Fallbacks::MARKS) || numbers_marks) {
         for (key, list, fallback, percent) in [
             ("decimal", &NUMBERS[..], Fallbacks::DECIMAL, false),
             ("percent", &PERCENTS[..], Fallbacks::PERCENT, true),
@@ -309,6 +320,8 @@ pub fn check<'g>(
                 differ |= fallback;
             }
         }
+    }
+    if !taken.intersects(Fallbacks::DIGITS.union(Fallbacks::MARKS)) {
         let own = raw.currency.as_str();
         let codes = MONEY_CODES
             .iter()
@@ -360,7 +373,37 @@ pub fn check<'g>(
             }
         }
     }
+    let clocks = [DateForm::Time, DateForm::TimeSeconds, DateForm::DateTime];
+    if clocks
+        .iter()
+        .any(|&form| differ.contains(Fallbacks::date(form)))
+    {
+        for form in clocks {
+            if !taken.contains(Fallbacks::date(form)) {
+                differ |= Fallbacks::date(form);
+            }
+        }
+    }
     differ
+}
+
+/// `raw` derived, checked against the OS's `golden` output for the
+/// sample set with [`check`], and derived again with the fallbacks the
+/// check names: the locale, every fallback it took, and the ones the
+/// check forced (empty when the first derivation writes what the OS
+/// writes).
+#[must_use]
+pub fn derive_checked<'g>(
+    raw: &RawFacts,
+    golden: &dyn Fn(&str) -> Option<&'g str>,
+) -> (Locale, Fallbacks, Fallbacks) {
+    let (derived, taken) = Locale::from_raw(raw);
+    let forced = check(raw, &derived, taken, golden);
+    if forced.is_empty() {
+        return (derived, taken, forced);
+    }
+    let (locale, fallbacks) = Locale::from_raw_with(raw, forced);
+    (locale, fallbacks, forced)
 }
 
 #[cfg(test)]
