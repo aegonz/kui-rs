@@ -41,7 +41,7 @@ use super::owners::Owners;
 use super::state::{ErasedStateId, Freed, Owned, State, StateCx, StateId, States};
 use super::{Body, EventCx, Lease, Phases, Rd, Tree, lane};
 use crate::input::Step;
-use crate::node::{NodeFlags, NodeId};
+use crate::node::{NodeFlags, NodeId, NodeTable};
 use crate::overlay::Reason;
 
 /// A planted pop-up layer bug (`mutants`), so the pop-up flows' tests can
@@ -321,12 +321,15 @@ pub(crate) struct Overlay {
 }
 
 /// How many key homes a window keeps ([`Lease::set_key_home`]): naming a
-/// fifth drops the oldest.
+/// fifth frees the places of the unmounted ones, and drops the oldest only
+/// when all four are still mounted.
 pub const MAX_KEY_HOMES: usize = 4;
 
-/// The key homes named and not unmounted, oldest first and the newest
-/// last, with no gap. Inline: naming one never allocates beyond the cold
-/// side itself.
+/// The key homes named, oldest first and the newest last, with no gap.
+/// An unmounted one keeps its place, its id stale: a key passes over it
+/// (the table no longer names it), and a naming that needs its place frees
+/// it, so an unmount pays nothing for key homes. Inline: naming one never
+/// allocates beyond the cold side itself.
 #[derive(Debug, Default)]
 pub(super) struct KeyHomes([Option<NodeId>; MAX_KEY_HOMES]);
 
@@ -336,10 +339,25 @@ impl KeyHomes {
         self.0[0].is_none()
     }
 
-    /// Name `node` the newest, moving it there if it was named already;
-    /// with four named, the oldest goes.
-    fn name(&mut self, node: NodeId) {
+    /// The newest named, mounted or not.
+    fn newest(&self) -> Option<NodeId> {
+        self.0.iter().rev().find_map(|&id| id)
+    }
+
+    /// Name `node` the newest, moving it there if it was named already.
+    /// With four named, the ones `table` no longer mounts go first, in
+    /// place, and the oldest goes only when all four are mounted. Out of
+    /// line and cold: a build that names the newest again does not come
+    /// here ([`Tree::name_key_home`]). Two main scrolls built in turn do,
+    /// at each build, with no purge: a node named already leaves first, so
+    /// the four are never all taken.
+    #[cold]
+    #[inline(never)]
+    fn name(&mut self, node: NodeId, table: &NodeTable) {
         self.leave(node);
+        if self.0[MAX_KEY_HOMES - 1].is_some() {
+            self.retain(|id| table.contains(id));
+        }
         let ids = &mut self.0;
         if ids[MAX_KEY_HOMES - 1].is_some() {
             ids.rotate_left(1);
@@ -628,32 +646,25 @@ impl Tree {
 impl Tree {
     /// Name `node` the newest key home when `on`, if it is mounted; off,
     /// drop it if it is one ([`Lease::set_key_home`]). Off never makes the
-    /// cold side.
+    /// cold side. Naming the newest again, as a main scroll's every build
+    /// does, is a load and up to four compares.
     pub(super) fn name_key_home(&mut self, node: NodeId, on: bool) {
         if on {
             if self.table.contains(node) {
                 let overlay = self.overlay.get_or_insert_with(Box::default);
-                overlay.key_homes.name(node);
+                if overlay.key_homes.newest() != Some(node) {
+                    overlay.key_homes.name(node, &self.table);
+                }
             }
         } else if let Some(overlay) = self.overlay.as_deref_mut() {
             overlay.key_homes.leave(node);
         }
     }
 
-    /// The key homes, when one is named.
+    /// The key homes, when one is named (mounted or not).
     pub(super) fn key_homes(&self) -> Option<&KeyHomes> {
         let homes = &self.overlay.as_deref()?.key_homes;
         (!homes.is_empty()).then_some(homes)
-    }
-
-    /// Drop the key homes no longer mounted: each unmount's end.
-    pub(super) fn drop_gone_key_homes(&mut self) {
-        if let Some(overlay) = self.overlay.as_deref_mut()
-            && !overlay.key_homes.is_empty()
-        {
-            let table = &self.table;
-            overlay.key_homes.retain(|node| table.contains(node));
-        }
     }
 
     /// `node` left while its body was out of the tree (its own lane or
