@@ -39,11 +39,15 @@
 //! [`POLL`] would hardly ever find it free, so it would wait for that
 //! process's whole run (past [`WAIT`], it would run beside it). So a waiter
 //! writes its pid into the file beside the lock (`<lock>.waiting`) at each
-//! poll, and a process that takes the lock afresh while another's pid was
-//! written there within [`YIELD`] first waits, at most [`YIELD`], until the
-//! waiter has taken it (the waiter then removes its pid): the waiter's next
-//! poll finds the lock free. A stopped waiter writes nothing, and after
-//! [`YIELD`] nobody waits for it.
+//! poll, as the last step before its sleep, and a process that takes the
+//! lock afresh while another's pid was written there within [`YIELD`] first
+//! waits, at most [`YIELD`], until the waiter has taken it (the waiter then
+//! removes its pid): the waiter's next try, a [`POLL`] after its write,
+//! finds the lock free. A turn that went unused for all of [`YIELD`] (the
+//! waiter is stopped or gone, was late, or its file's time is ahead of the
+//! clock) removes the entry it was given for, unless the waiter wrote it
+//! again meanwhile: a waiter that still waits writes it again at its next
+//! poll, and nobody waits for one that does not.
 //!
 //! The files are plain files a test process creates: a symbolic link at
 //! either path makes the section go on without the lock rather than write
@@ -93,8 +97,9 @@ const GAP: Duration = Duration::from_millis(250);
 
 /// The longest a process that takes the lock afresh waits for a waiter
 /// that wrote itself beside the lock that recently (see the module's doc):
-/// two of a waiter's polls.
-pub const YIELD: Duration = Duration::from_millis(100);
+/// three of a waiter's polls, so a waiter whose next try comes up to two
+/// polls late (a slow `ps`, a loaded machine) still has its turn.
+pub const YIELD: Duration = Duration::from_millis(150);
 
 /// The process that held the lock, as it wrote itself into the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,8 +241,14 @@ pub fn hold_at(path: &Path, what: &str, wait: Duration) -> GpuSection {
         );
     }
     let yielding = Instant::now();
+    let given = entry(&waiting);
     while waited_for(&waiting) && yielding.elapsed() < YIELD {
         std::thread::sleep(POLL / 5);
+    }
+    if yielding.elapsed() >= YIELD && given.is_some() && entry(&waiting) == given {
+        // The whole turn went unused, and the waiter has not written
+        // itself again since: the entry no longer costs each take a turn.
+        let _ = std::fs::remove_file(&waiting);
     }
     let file = match OpenOptions::new()
         .read(true)
@@ -264,6 +275,9 @@ pub fn hold_at(path: &Path, what: &str, wait: Duration) -> GpuSection {
         match file.try_lock() {
             Ok(()) => {
                 write_holder(&file);
+                // Another waiter may write itself between the read and the
+                // removal; it loses that entry, and writes it again at its
+                // next poll.
                 if std::fs::read_to_string(&waiting)
                     .is_ok_and(|pid| pid.trim() == std::process::id().to_string())
                 {
@@ -282,9 +296,7 @@ pub fn hold_at(path: &Path, what: &str, wait: Duration) -> GpuSection {
                     what: what.to_owned(),
                 };
             }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                let _ = std::fs::write(&waiting, std::process::id().to_string());
-            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
             Err(std::fs::TryLockError::Error(error)) => {
                 return went_on(path, what, WentOn::Unlockable(error.to_string()));
             }
@@ -311,6 +323,9 @@ pub fn hold_at(path: &Path, what: &str, wait: Duration) -> GpuSection {
         if counted >= wait {
             return went_on(path, what, WentOn::Waited(counted));
         }
+        // Last before the sleep, so the next try comes a poll after it,
+        // well inside a holder's turn ([`YIELD`]).
+        let _ = std::fs::write(&waiting, std::process::id().to_string());
         std::thread::sleep(POLL);
         let now = Instant::now();
         counted += now.duration_since(last).min(GAP);
@@ -328,6 +343,13 @@ fn waiting_path(path: &Path) -> PathBuf {
 /// Whether `path` is a symbolic link.
 fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// The waiting file's entry, its pid and when it was written; `None` while
+/// there is none.
+fn entry(waiting: &Path) -> Option<(String, std::time::SystemTime)> {
+    let at = std::fs::metadata(waiting).ok()?.modified().ok()?;
+    Some((std::fs::read_to_string(waiting).ok()?, at))
 }
 
 /// Whether another process wrote itself into `waiting` within [`YIELD`].

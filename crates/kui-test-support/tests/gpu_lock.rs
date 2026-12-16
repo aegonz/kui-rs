@@ -215,16 +215,19 @@ fn holding(lock: &Path, ready: &Path) -> Reaped {
 /// Starts a `role` worker on `lock`, its sections recorded in `sections`
 /// when given, and waits until it holds the lock.
 fn holding_as(role: &str, lock: &Path, ready: &Path, sections: Option<&Path>) -> Reaped {
-    let worker = Reaped(spawn(role, lock, sections, Some(ready)));
-    let started = Instant::now();
-    while !ready.exists() {
-        assert!(
-            started.elapsed() < Duration::from_mins(1),
-            "the worker never held the lock"
-        );
+    let mut worker = Reaped(spawn(role, lock, sections, Some(ready)));
+    // Counted in polls, not the wall clock: a quiet fence may stop this
+    // test. 6,000 polls of 10 ms: a minute awake, at least.
+    for _ in 0..6_000 {
+        if ready.exists() {
+            return worker;
+        }
+        if let Ok(Some(status)) = worker.0.try_wait() {
+            panic!("the worker ended before it held the lock: {status}");
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
-    worker
+    panic!("the worker never held the lock");
 }
 
 /// A holder that runs is waited for; past the wait's bound, the section
@@ -308,9 +311,10 @@ fn a_chain_of_sections_gives_a_waiter_its_turn() {
 /// has written itself beside it within [`gpu_lock::YIELD`] waits for that
 /// waiter first, for [`gpu_lock::YIELD`] at most: here all of it, as this
 /// waiter never takes the lock. Its file's time is ahead of the clock, so
-/// it reads as just written through the whole turn, as a waiter's polls
-/// keep it. Without the turn the chain test's waiter could still get in
-/// by chance; this one cannot.
+/// it reads as just written through the whole turn. Without the turn the
+/// chain test's waiter could still get in by chance; this one cannot. The
+/// turn went unused, so its entry is gone after it: the next take does not
+/// wait for it again.
 #[test]
 fn a_fresh_take_waits_for_a_waiter_beside_the_lock_first() {
     let dir = scratch("yield");
@@ -326,9 +330,11 @@ fn a_fresh_take_waits_for_a_waiter_beside_the_lock_first() {
     let section = hold_at(&lock, "after a waiter", Duration::ZERO);
     let took = started.elapsed();
     let locked = section.locked();
+    let entry_left = waiting.exists();
     drop(section);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(locked, "the lock was free: {took:?}");
+    assert!(!entry_left, "the unused turn's entry stayed");
     assert!(
         took >= gpu_lock::YIELD,
         "the fresh take waited {took:?} for the waiter, not its turn of {:?}",
