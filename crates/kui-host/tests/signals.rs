@@ -26,6 +26,14 @@
 //!   the process at once;
 //! - the control: with no watch, `SIGINT` ends the process before the
 //!   child prints anything after it.
+//!
+//! A child's waits count its own running, not the wall clock ([`Running`]):
+//! the train's timing check and window runs stop lane test runs (SIGSTOP)
+//! for minutes, child and parent together, and a wall-clock wait would run
+//! out in the stop. So a child waits up to a minute of its running for what
+//! must come (a call back, the signal that ends it), which a healthy case
+//! gets in milliseconds, and lets two seconds of its running pass where it
+//! checks that nothing more comes.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -76,12 +84,85 @@ mod mac {
         assert_eq!(sent, 0, "kill({signal_number})");
     }
 
-    /// Wait until `done` holds, or two seconds pass.
-    fn wait_until(done: impl Fn() -> bool) {
-        let until = Instant::now() + Duration::from_secs(2);
-        while !done() && Instant::now() < until {
+    /// The most one poll of [`Running`] counts.
+    const POLL_MOST: Duration = Duration::from_millis(100);
+
+    /// How long a child waits for what must come: a call back, or the
+    /// signal that ends it (milliseconds, when the case holds).
+    const MUST_COME: Duration = Duration::from_mins(1);
+
+    /// How long a child lets pass to see that nothing more comes.
+    const NOTHING_MORE: Duration = Duration::from_secs(2);
+
+    /// The time this process ran, read from its own polls: each adds the
+    /// time since the last, but at most [`POLL_MOST`], so a stop (SIGSTOP
+    /// and SIGCONT) counts as one poll.
+    struct Running {
+        last: Instant,
+        ran: Duration,
+    }
+
+    impl Running {
+        fn new() -> Self {
+            Self::since(Instant::now())
+        }
+
+        fn since(start: Instant) -> Self {
+            Self {
+                last: start,
+                ran: Duration::ZERO,
+            }
+        }
+
+        /// The time run so far, this poll's share added.
+        fn poll(&mut self) -> Duration {
+            self.poll_at(Instant::now())
+        }
+
+        /// [`Running::poll`] at `now`.
+        fn poll_at(&mut self, now: Instant) -> Duration {
+            self.ran += now.saturating_duration_since(self.last).min(POLL_MOST);
+            self.last = now;
+            self.ran
+        }
+    }
+
+    /// The children's clock, on instants the test moves: a gap of ten
+    /// minutes (a stop) counts as [`POLL_MOST`], the gaps around it whole.
+    fn a_stop_counts_as_one_poll() {
+        let start = Instant::now();
+        let mut running = Running::since(start);
+        let ms = Duration::from_millis;
+        assert_eq!(running.poll_at(start + ms(5)), ms(5));
+        let resumed = start + ms(5) + Duration::from_mins(10);
+        assert_eq!(running.poll_at(resumed), ms(5) + POLL_MOST);
+        assert_eq!(running.poll_at(resumed + ms(5)), ms(10) + POLL_MOST);
+        println!("test signals::a_stop_counts_as_one_poll ... ok");
+    }
+
+    /// Wait until `done` holds, or `within` of this process's running
+    /// ([`Running`]) passes.
+    fn wait_until_within(within: Duration, done: impl Fn() -> bool) {
+        let mut running = Running::new();
+        while !done() && running.poll() < within {
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Wait for what must come: until `done` holds, or [`MUST_COME`].
+    fn wait_until(done: impl Fn() -> bool) {
+        wait_until_within(MUST_COME, done);
+    }
+
+    /// Let [`NOTHING_MORE`] of this process's running pass.
+    fn let_pass() {
+        wait_until_within(NOTHING_MORE, || false);
+    }
+
+    /// Wait for the signal that ends this process; past [`MUST_COME`] it
+    /// returns and the case prints that it survived.
+    fn wait_to_be_ended() {
+        wait_until_within(MUST_COME, || false);
     }
 
     /// Print `line` and flush it, so the parent reads it even if the next
@@ -139,18 +220,18 @@ mod mac {
                 send(first);
                 wait_until(|| calls.load(Ordering::Relaxed) == 1);
                 assert_eq!(calls.load(Ordering::Relaxed), 1, "the first called back");
-                wait_until(|| false);
+                let_pass();
                 assert_eq!(calls.load(Ordering::Relaxed), 1, "once");
                 say("alive after the first");
                 send(SIGINT);
-                wait_until(|| false);
+                wait_to_be_ended();
                 say("survived the second");
             }
             "coalesced" => {
                 let (_quit, _calls) = watch();
                 send(SIGINT);
                 send(SIGINT);
-                wait_until(|| false);
+                wait_to_be_ended();
                 say("survived two");
             }
             "blocked" => {
@@ -163,7 +244,7 @@ mod mac {
                     send(SIGINT);
                 });
                 // The main thread is blocked, as by an exit hook that hangs.
-                std::thread::sleep(Duration::from_secs(3));
+                wait_to_be_ended();
                 say("survived blocked");
             }
             "armed" => {
@@ -171,7 +252,7 @@ mod mac {
                 quit.arm();
                 say("armed");
                 send(SIGINT);
-                std::thread::sleep(Duration::from_secs(2));
+                wait_to_be_ended();
                 say("survived armed");
             }
             "child-default" => {
@@ -217,13 +298,13 @@ mod mac {
                 drop(quit);
                 say("dropped");
                 send(SIGINT);
-                std::thread::sleep(Duration::from_secs(2));
+                wait_to_be_ended();
                 say("survived after the drop");
             }
             "control" => {
                 say("unwatched");
                 send(SIGINT);
-                std::thread::sleep(Duration::from_secs(2));
+                wait_to_be_ended();
                 say("survived unwatched");
             }
             other => more(other),
@@ -239,11 +320,11 @@ mod mac {
                 quit.arm();
                 say("armed");
                 send(SIGTERM);
-                wait_until(|| false);
+                let_pass();
                 assert_eq!(calls.load(Ordering::Relaxed), 0, "absorbed, no call back");
                 say("alive after a term");
                 send(SIGTERM);
-                std::thread::sleep(Duration::from_secs(2));
+                wait_to_be_ended();
                 say("survived two terms");
             }
             "taken-back" => {
@@ -257,7 +338,7 @@ mod mac {
                     send(SIGINT);
                     send(SIGTERM);
                 }
-                wait_until(|| false);
+                let_pass();
                 assert!(CUSTOM.load(Ordering::Relaxed), "the app's handler ran");
                 assert_eq!(calls.load(Ordering::Relaxed), 0, "neither was counted");
                 say("taken back");
@@ -302,6 +383,7 @@ mod mac {
             child(&case);
             return;
         }
+        a_stop_counts_as_one_poll();
         let once = "called back\nalive after the first\n";
         check(
             "a_second_sigint_ends_the_process",
@@ -390,6 +472,6 @@ mod mac {
             Some(SIGINT),
             "an unwatched SIGINT ends the process",
         );
-        println!("test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+        println!("test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
     }
 }
