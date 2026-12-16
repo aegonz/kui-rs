@@ -10,17 +10,22 @@ use std::time::Instant;
 
 use kui_core::cells::Local;
 use kui_core::input::{
-    Event, Handled, Input, Key, Modifiers, NamedKey, Pass, Pending, Stamp, Text,
+    Button as Pointer, Event, Handled, Input, Key, Modifiers, NamedKey, Pass, Pending, Point,
+    Stamp, Text,
 };
+use kui_core::layout::Size;
 use kui_core::node::{CatalogId, MountSpec, NodeFlags, NodeId, NodeKind};
 use kui_core::numeric::Fixed;
-use kui_core::phase::{Action, ActionCx, Body, Config, EventCx, Phases, StateId, TextConfig};
+use kui_core::overlay::Reason;
+use kui_core::phase::{
+    Action, ActionCx, Body, Config, EventCx, MeasureCx, Phases, Rd, StateId, TextConfig, lane,
+};
 use kui_core::slots::At;
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
 use kui_widgets::{
     AppRoot, Component, DialogText, Dismissed, FieldState, NumField, NumFieldState, PopupState,
-    Sheet, TextField, Ui,
+    Sheet, TextField, Ui, Widget,
 };
 
 const DELTA: DeltaCapacity = DeltaCapacity {
@@ -117,12 +122,63 @@ impl Component for FormScreen {
                 let spec = Sheet::new("Edit", self.text, Action::new(form, (), ask))
                     .confirm("Save", Action::new(form, (), save))
                     .cancel("Cancel");
-                ui.sheet(&sheet, spec).show(|ui| self.fields(ui));
+                ui.sheet(&sheet, spec).show(|ui| {
+                    self.fields(ui);
+                    ui.add(Grip);
+                });
                 ui.add(NumField::of(Form::page(form), self.style));
             } else {
                 self.fields(ui);
             }
         });
+    }
+}
+
+/// A 40x20 grip in the sheet that takes the pointer at a press, and so
+/// hears each key first while it holds it (it has `KEYS`): at an Enter
+/// it closes its sheet, as a chosen answer, and passes the key on.
+#[derive(PartialEq)]
+struct Grip;
+
+struct GripBody;
+
+impl Body for GripBody {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.constraints().constrain(Size::new(40.0, 20.0))
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        match *event {
+            Event::Down { .. } => {
+                cx.capture();
+                Handled::Yes
+            }
+            Event::Key {
+                key: Key::Named(NamedKey::Enter),
+                pressed: true,
+                ..
+            } => {
+                let (node, now) = (cx.node(), cx.now());
+                assert!(cx.lease().answer_modal(node, Reason::Chosen, now));
+                Handled::No
+            }
+            _ => Handled::No,
+        }
+    }
+}
+
+impl Widget for Grip {
+    type Body = GripBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            flags: NodeFlags::KEYS | NodeFlags::POINTER,
+            ..MountSpec::new(NodeKind::new(1))
+        }
+    }
+
+    fn make() -> GripBody {
+        GripBody
     }
 }
 
@@ -290,6 +346,51 @@ impl Window {
         }
         found.append(&mut page);
         found
+    }
+
+    /// The sheet's grip: the one node under the sheet's root (the last
+    /// root) with `KEYS` and `POINTER` that is no root.
+    fn grip(&self) -> NodeId {
+        let nodes = self.phases.nodes();
+        let both = NodeFlags::KEYS | NodeFlags::POINTER;
+        let mut found = Vec::new();
+        let mut stack = vec![nodes.roots().iter().next_back().expect("the sheet's root")];
+        while let Some(node) = stack.pop() {
+            let entry = nodes.node(node).expect("mounted");
+            if entry.parent().is_some() && entry.flags().contains(both) {
+                found.push(node);
+            }
+            stack.extend(nodes.children(node).expect("mounted").iter());
+        }
+        assert_eq!(found.len(), 1, "one grip");
+        found[0]
+    }
+
+    /// `node`'s middle, in the window.
+    fn middle(&self, node: NodeId) -> Point {
+        let [x, y, w, h] = self.phases.abs_rect(node).expect("laid out");
+        // `abs_rect` leaves out the offsets an ancestor gives its children:
+        // a pop-up's root places its panel with one.
+        let [dx, dy] = (self.phases.nodes().ancestors(node).skip(1)).fold([0.0, 0.0], |at, up| {
+            let [ox, oy] = self.phases.child_offset(up);
+            [at[0] + ox, at[1] + oy]
+        });
+        Point::new(x + dx + 0.5 * w, y + dy + 0.5 * h)
+    }
+
+    /// The pointer pressed on the grip, and held.
+    fn hold_grip(&mut self) {
+        let at = self.middle(self.grip());
+        let stamp = Stamp::at(Instant::now());
+        self.pending.push(Input::Move { at, stamp });
+        self.pending.push(Input::Down {
+            button: Pointer::Primary,
+            at,
+            modifiers: Modifiers::NONE,
+            stamp,
+        });
+        self.phases.dispatch(&mut self.pending, Instant::now());
+        self.settle();
     }
 
     fn focus(&mut self, field: usize) {
@@ -464,6 +565,45 @@ fn a_held_enter_saves_once_and_shift_enter_not_at_all() {
     assert_eq!(w.form(|f| &f.saves), 1, "the press, not its repeats");
     w.send_with(Key::Named(NamedKey::Enter), "", Modifiers::SHIFT, 0);
     assert_eq!(w.form(|f| &f.saves), 1);
+}
+
+/// A held Enter in a text field saves the sheet once, from one in entry
+/// mode and from a plain one: its repeats run nothing (F-981).
+#[test]
+fn a_held_enter_in_a_text_field_saves_once() {
+    let mut w = Window::new(true);
+    w.focus(NAME);
+    w.type_text("pot");
+    w.send_with(Key::Named(NamedKey::Enter), "", Modifiers::NONE, 3);
+    assert_eq!(w.form(|f| &f.saves), 1, "the press, not its repeats");
+    assert_eq!(w.form(|f| &f.saved), Some(saved("100", "3", "pot")));
+    w.focus(PLAIN);
+    w.send_with(Key::Named(NamedKey::Enter), "", Modifiers::NONE, 3);
+    assert_eq!(
+        w.form(|f| &f.saves),
+        2,
+        "a plain field's press, not its repeats"
+    );
+    assert_eq!(w.enters(), 0, "the sheet took each");
+}
+
+/// A field whose sheet closed earlier in the same input keeps its Enter,
+/// as a field on the page does (F-981). The grip holds the pointer, so it
+/// hears the Enter first: it closes the sheet, whose root turns inert at
+/// once, and passes the key on to the focused field, which finds no open
+/// sheet. So the Enter commits the field, saves nothing and reaches no
+/// hotkey.
+#[test]
+fn a_field_keeps_enter_once_its_sheet_closed_in_the_same_input() {
+    let mut w = Window::new(true);
+    w.hold_grip();
+    w.focus(AMOUNT);
+    w.type_text("250");
+    w.key(NamedKey::Enter);
+    assert_eq!(w.form(|f| &f.asks), 1, "control: the grip closed the sheet");
+    assert_eq!(w.form(|f| &f.saves), 0, "the field kept the Enter");
+    assert_eq!(w.enters(), 0, "and it reached no hotkey");
+    assert_eq!(w.texts().0, "250", "it committed");
 }
 
 /// While a closed sheet fades out, a number field on the page keeps Enter

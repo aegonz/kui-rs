@@ -174,7 +174,11 @@ impl<S, M, C> Sheet<S, M, C> {
     }
 
     /// Whether its default button takes a press and Enter (`true` until
-    /// told). A view that reads the form's validity passes it here.
+    /// told). A view that reads the form's validity passes it here. It is
+    /// the last build's value: an Enter in a field commits the field and
+    /// goes on to the default in one press, so a value that Enter commits
+    /// cannot turn the default off for that press. A `click` that must
+    /// refuse such a value checks the form itself.
     #[must_use]
     pub fn confirm_enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
