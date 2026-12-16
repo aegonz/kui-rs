@@ -28,8 +28,10 @@ serde.workspace = true
 serde_json.workspace = true
 
 # The crate's own tests and the bench rows only: none of them reaches the
-# dependency gate, which reads normal dependencies.
-[dev-dependencies]
+# dependency gate, which reads normal dependencies. Only builds outside loom
+# use them: the loom model (`tests/loom_mark.rs`) names none of them, so a
+# `--cfg loom` build stays small.
+[target.'cfg(not(loom))'.dev-dependencies]
 # The crate's own tests build with `testing` (the benches too: it only
 # counts the save thread's passes).
 kui-persist = { path = ".", features = ["testing"] }
@@ -38,6 +40,12 @@ kui-counters.workspace = true
 # The rows' `[alloc-totals]` lines.
 kui-perf-schema.workspace = true
 criterion.workspace = true
+
+# The loom model of the change mark (`tests/loom_mark.rs`), which only a
+# `RUSTFLAGS="--cfg loom"` build compiles. The version kui-data's and
+# kui-tokio's models use, so the lock file gains no package.
+[target.'cfg(loom)'.dev-dependencies]
+loom = { version = "=0.7.2", features = ["checkpoint"] }
 
 # `persist/*` for `cargo perfcheck` (design 1.12 §6): a set while dirty and
 # from clean, the longest store-lock hold, a 64 KB save at each durability,

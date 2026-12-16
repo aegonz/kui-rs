@@ -1590,6 +1590,7 @@ dependencies = [
  "kui-counters",
  "kui-perf-schema",
  "kui-persist",
+ "loom",
  "serde",
  "serde_json",
 ]
