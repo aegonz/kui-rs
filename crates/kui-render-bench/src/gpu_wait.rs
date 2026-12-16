@@ -170,7 +170,9 @@ mod tests {
     use super::*;
 
     /// A submission the GPU finishes at once ends the wait at once, with
-    /// no line: the bound is never reached.
+    /// no line: the bound is never reached. The wait runs on a thread of
+    /// its own, timed here as it times itself ([`Waited`]), so a stop of
+    /// the test run counts a [`GAP`], not its length.
     #[test]
     fn a_wait_returns_when_its_submission_is_done() {
         let shared = DeviceShared::new(&DeviceOptions::default())
@@ -181,9 +183,13 @@ mod tests {
         let index = shared
             .submit(encoder.finish())
             .expect("a live device submits");
-        let start = Instant::now();
-        submission(&shared, &index, "an empty submission");
-        assert!(start.elapsed() < WAIT);
+        let mut timed = Waited::start();
+        let wait = std::thread::spawn(move || submission(&shared, &index, "an empty submission"));
+        while !wait.is_finished() {
+            assert!(timed.read() < WAIT, "the wait ran to its bound");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        wait.join().expect("the wait returns");
     }
 
     /// Under [`WAIT`], no wait fails, and the controls are not read.

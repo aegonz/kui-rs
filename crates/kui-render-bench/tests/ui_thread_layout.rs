@@ -8,7 +8,7 @@
 //! overflow first in a dev build.
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kui_core::layout::Size;
 use kui_core::node::{MountSpec, NodeKind};
@@ -59,7 +59,31 @@ fn lay_out_chain(nodes: usize) -> [f32; 4] {
     phases.rect(leaf).expect("a mounted node")
 }
 
-/// Run `body` on a UI thread as kui-host spawns one, and join it.
+/// `rx`'s value, waiting up to a minute of this loop's own running (each
+/// gap between its polls counted up to 100 ms, so a stop of the test run
+/// counts as one gap); `None` if the sender is gone or the minute ran out.
+fn counted_recv<T>(rx: &mpsc::Receiver<T>) -> Option<T> {
+    let (mut last, mut ran) = (Instant::now(), Duration::ZERO);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(value) => return Some(value),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let now = Instant::now();
+        ran += now
+            .saturating_duration_since(last)
+            .min(Duration::from_millis(100));
+        last = now;
+        if ran >= Duration::from_mins(1) {
+            return None;
+        }
+    }
+}
+
+/// Run `body` on a UI thread as kui-host spawns one, and join it: after
+/// its value came ([`counted_recv`]), so the join waits only for a thread
+/// that has nothing left to run.
 fn on_a_ui_thread<T: Send + 'static>(
     name: &str,
     body: impl FnOnce() -> T + Send + 'static,
@@ -75,8 +99,9 @@ fn on_a_ui_thread<T: Send + 'static>(
             let _ = tx.send(body());
         })
         .expect("a UI thread");
+    let value = counted_recv(&rx);
     let exit = handle.join_within(Duration::from_secs(30));
-    (exit, rx.try_recv().ok())
+    (exit, value)
 }
 
 /// A chain at the cap lays out on the UI thread, down to its end.
