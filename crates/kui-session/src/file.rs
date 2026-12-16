@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use kui_persist::Persisted;
+use kui_types::Remembered;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -80,6 +81,15 @@ pub struct WindowSession {
     /// Remembered view values by entry name (a key, or `key/<sub>`): JSON
     /// numbers, booleans, or `{"row": n, "within": x}`.
     pub remember: BTreeMap<String, Value>,
+    /// The last run that claimed each remembered value, by entry name: at
+    /// the window's cap, the value claimed longest ago gives its place to a
+    /// new one.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub remember_seen: BTreeMap<String, u32>,
+    /// The window's last run that remembered a value: a run's number is
+    /// the last one's plus one.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub runs: u32,
     /// Fields this build does not know, kept.
     #[serde(flatten)]
     extra: Map<String, Value>,
@@ -102,38 +112,127 @@ impl<'de> Deserialize<'de> for WindowSession {
         let remember = match map.remove("remember") {
             Some(Value::Object(remember)) => remember
                 .into_iter()
-                .filter(|(_, value)| remembered(value))
+                .filter(|(_, value)| remembered(value).is_some())
                 .collect(),
             _ => BTreeMap::new(),
         };
+        let remember_seen = match map.remove("remember_seen") {
+            Some(Value::Object(seen)) => entries(seen),
+            _ => BTreeMap::new(),
+        };
+        let runs = map
+            .remove("runs")
+            .and_then(|runs| serde_json::from_value(runs).ok())
+            .unwrap_or_default();
         Ok(Self {
             placements,
             epoch,
             remember,
+            remember_seen,
+            runs,
             extra: map,
         })
     }
 }
 
-/// Whether `value` is a remembered value: a number, a boolean, or a row
-/// position `{"row": n, "within": x}` (`n` fits a `u32`).
-fn remembered(value: &Value) -> bool {
-    match value {
-        Value::Bool(_) => true,
-        Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
-        Value::Object(position) => {
-            position.len() == 2
-                && position
-                    .get("row")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|row| u32::try_from(row).is_ok())
-                && position
-                    .get("within")
-                    .and_then(Value::as_f64)
-                    .is_some_and(f64::is_finite)
-        }
-        _ => false,
+impl WindowSession {
+    /// The window's remembered values: each entry's key, sub-index, value
+    /// and last claim (0 when none was saved), in name order. An entry
+    /// whose name is not a key or `key/<sub>` (`sub` from 1, written
+    /// plainly) is skipped.
+    pub fn remembered(&self) -> impl Iterator<Item = (&str, u16, Remembered, u32)> {
+        self.remember.iter().filter_map(|(name, value)| {
+            let (key, sub) = entry_name(name)?;
+            let seen = self.remember_seen.get(name).copied().unwrap_or_default();
+            Some((key, sub, remembered(value)?, seen))
+        })
     }
+
+    /// `key`'s value `sub` to `value`, last claimed in run `seen`; `None`
+    /// forgets it.
+    pub fn set_remembered(&mut self, key: &str, sub: u16, value: Option<Remembered>, seen: u32) {
+        let name = name_of(key, sub);
+        match value.and_then(to_value) {
+            Some(value) => {
+                self.remember_seen.insert(name.clone(), seen);
+                self.remember.insert(name, value);
+            }
+            None => {
+                self.remember.remove(&name);
+                self.remember_seen.remove(&name);
+            }
+        }
+    }
+
+    /// Every remembered value forgotten (the app's epoch changed).
+    pub fn forget_remembered(&mut self) {
+        self.remember.clear();
+        self.remember_seen.clear();
+    }
+}
+
+/// The entry name of `key`'s value `sub`: the key for 0, `key/<sub>`
+/// otherwise.
+fn name_of(key: &str, sub: u16) -> String {
+    if sub == 0 {
+        key.to_owned()
+    } else {
+        format!("{key}/{sub}")
+    }
+}
+
+/// The key and sub-index an entry name stands for, when it is one
+/// [`name_of`] writes.
+fn entry_name(name: &str) -> Option<(&str, u16)> {
+    let (key, sub) = match name.split_once('/') {
+        None => (name, 0),
+        Some((key, sub)) => {
+            let sub: u16 = sub.parse().ok()?;
+            // One spelling per entry: no "/0", no leading zero or sign.
+            (sub != 0 && name_of(key, sub) == name).then_some((key, sub))?
+        }
+    };
+    (!key.is_empty()).then_some((key, sub))
+}
+
+/// `value` as a remembered value: a JSON integer that fits an `i64` is an
+/// [`Int`](Remembered::Int), any other finite number a
+/// [`Num`](Remembered::Num), a boolean a [`Bool`](Remembered::Bool), and
+/// `{"row": n, "within": x}` (`n` fits a `u32`, `x` a finite `f32`) a
+/// [`Row`](Remembered::Row).
+fn remembered(value: &Value) -> Option<Remembered> {
+    let value = match value {
+        Value::Bool(flag) => Remembered::Bool(*flag),
+        Value::Number(n) => n.as_i64().map_or_else(
+            || Remembered::Num(n.as_f64().unwrap_or(f64::NAN)),
+            Remembered::Int,
+        ),
+        Value::Object(position) if position.len() == 2 => Remembered::Row {
+            row: u32::try_from(position.get("row")?.as_u64()?).ok()?,
+            within: position.get("within")?.as_f64()? as f32,
+        },
+        _ => return None,
+    };
+    value.is_finite().then_some(value)
+}
+
+/// The file's form of `value`; `None` when a number in it is not finite.
+fn to_value(value: Remembered) -> Option<Value> {
+    if !value.is_finite() {
+        return None;
+    }
+    Some(match value {
+        Remembered::Num(number) => serde_json::Number::from_f64(number)?.into(),
+        Remembered::Int(number) => number.into(),
+        Remembered::Bool(flag) => flag.into(),
+        Remembered::Row { row, within } => {
+            serde_json::json!({ "row": row, "within": f64::from(within) })
+        }
+    })
+}
+
+const fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// The entries of `map` that parse as `T`; the rest are skipped.

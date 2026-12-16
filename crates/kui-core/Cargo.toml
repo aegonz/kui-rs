@@ -76,3 +76,9 @@ loom = { version = "=0.7.2", features = ["checkpoint"] }
 [[bench]]
 name = "undo"
 harness = false
+
+# The remembered values' rows for `cargo perfcheck` (design 1.12 §6): one
+# write by slot, and the end-of-step take of one written value.
+[[bench]]
+name = "session"
+harness = false

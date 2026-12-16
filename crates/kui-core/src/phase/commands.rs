@@ -24,6 +24,7 @@
 //! (`undo`). A step reads one inline byte to know whether anything in it
 //! changed, and never the box when nothing did.
 
+mod remember;
 #[cfg(test)]
 mod tests;
 mod titles;
@@ -31,6 +32,8 @@ mod undo;
 
 use kui_types::{CheckedBar, CommandId, MenuText};
 
+use self::remember::RememberTable;
+pub use self::remember::{RememberChange, RememberHandOff};
 use self::titles::TitleSet;
 use self::undo::AppUndo;
 use super::cx::{Marks, PropsCx};
@@ -57,11 +60,14 @@ const WARNED: u8 = 1 << 4;
 /// runs whatever changed: a modal root's mount, close or unmount moves no
 /// mark of its own.
 const SAW_MODAL: u8 = 1 << 5;
+/// [`CommandBits::flags`]: a remembered value changed since the window
+/// last took them ([`Phases::take_remembered`]).
+const REMEMBER: u8 = 1 << 6;
 
 /// The window's app-level state, behind one box in its menu words
-/// (`CommandBits`): its run-time menu titles and its app undo hub. Made at
-/// the first write that needs it and kept for the window's life, so a
-/// window allocates it at most once.
+/// (`CommandBits`): its run-time menu titles, its app undo hub and its
+/// remembered values. Made at the first write that needs it and kept for
+/// the window's life, so a window allocates it at most once.
 #[derive(Debug, Default)]
 pub(crate) struct WindowApp {
     /// The run-time menu titles.
@@ -69,6 +75,8 @@ pub(crate) struct WindowApp {
     /// The app undo hub, the window's undo sequence and the focused field's
     /// report.
     undo: AppUndo,
+    /// The window's remembered values.
+    remember: RememberTable,
 }
 
 /// A window's enabled and checked words.
@@ -92,7 +100,7 @@ pub(crate) struct CommandBits {
     /// window's first hand-over carries them whatever ran before it.
     dirty: bool,
     /// What the app box holds that changed since the window last took it
-    /// ([`TITLES`], [`UNDO`], [`DROPS`]), the hub's state ([`RUNNING`],
+    /// ([`TITLES`], [`UNDO`], [`DROPS`], [`REMEMBER`]), the hub's state ([`RUNNING`],
     /// [`WARNED`]) and the last compose's ([`SAW_MODAL`]), read inline, so a
     /// step that changed nothing reads no box.
     flags: u8,

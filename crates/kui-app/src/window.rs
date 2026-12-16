@@ -1,8 +1,9 @@
 //! The UI core of a kui-core window: [`CoreWindow`].
 
+use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kui_core::anim::MotionMode;
@@ -10,7 +11,7 @@ use kui_core::cells::{Changes, Feed};
 use kui_core::host::HostJob;
 use kui_core::input::{self, BlurCause, Input, Pending, Point, Stamp, Text, TextInput, WheelPhase};
 use kui_core::node::{NodeId, NodeTable};
-use kui_core::phase::{Body, Config, Lease, Phases};
+use kui_core::phase::{Body, Config, Lease, Phases, RememberHandOff};
 use kui_core::visits::Visits;
 #[cfg(feature = "metrics")]
 use kui_frame::PaceCounts;
@@ -29,7 +30,7 @@ use kui_host::input::{
 use kui_host::window::{SystemAppearance, SystemColorScheme};
 use kui_records::{DeltaCapacity, FrameDelta, PresentTime};
 use kui_render::WindowConfig;
-use kui_types::Color;
+use kui_types::{Color, Remembered};
 use winit::window::CursorIcon;
 
 use crate::drawing::{Drawable, Drawing, Drawn, Present};
@@ -82,6 +83,44 @@ pub struct Viewport {
     pub height: u32,
     /// Device pixels per point.
     pub scale: f32,
+}
+
+/// Where a window's remembered values go for its session to save: the
+/// hand-off its session's pull drains on the save thread, and the session
+/// store's change mark (it saves after its debounce). The window copies
+/// into the hand-off at the end of each step that changed a value.
+#[cfg_attr(
+    not(any(feature = "session", feature = "testing")),
+    allow(
+        dead_code,
+        reason = "made by the session's run and the harness only: without either, no window has one"
+    )
+)]
+pub(crate) struct RememberShare {
+    pub(crate) hand_off: Arc<Mutex<RememberHandOff>>,
+    pub(crate) changed: Box<dyn Fn() + Send>,
+}
+
+impl std::fmt::Debug for RememberShare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RememberShare").finish_non_exhaustive()
+    }
+}
+
+/// The remembered values the last run saved for a window, given to its
+/// table before its setup claims any ([`Lease::restore_remembered`]): this
+/// run's number, and each value's key, sub-index, value and last claim.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Restored {
+    pub(crate) run: u32,
+    pub(crate) values: Vec<(Cow<'static, str>, u16, Remembered, u32)>,
+}
+
+impl Restored {
+    /// The values into `lease`'s window: before its setup's first claim.
+    pub(crate) fn restore(self, lease: &mut Lease<'_>) {
+        lease.restore_remembered(self.run, self.values);
+    }
 }
 
 /// A kui-core window's UI core. See the crate doc.
@@ -148,6 +187,9 @@ pub struct CoreWindow {
     /// it has one, and the host requests app code started (the hand-off,
     /// [`Self::hand_off_jobs`]).
     host_calls: Option<Arc<HostCallCell>>,
+    /// Where the window's remembered values go for its session to save,
+    /// when it has one ([`Self::with_remembered`]).
+    remembered: Option<RememberShare>,
     /// The hand-off's buffer: the outbox's take swaps into it and the
     /// cell's hand-off drains it, so both keep their capacity and a steady
     /// stream of requests allocates nothing here.
@@ -1093,6 +1135,10 @@ impl CoreWindow {
     /// [`Self::new`], opening with the OS `appearance` (`F-219`): setup
     /// reads it ([`SetupCx::appearance`]), and Reduce Motion caps the
     /// window's motion before setup runs, so no call in it lifts the cap.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one literal naming each of the window's fields, after its setup run with and without metrics"
+    )]
     pub fn new_with_appearance<B: Body>(
         viewport: Viewport,
         wake: &Arc<WakeSlot>,
@@ -1188,6 +1234,7 @@ impl CoreWindow {
             ingests: 0,
             ingested: 0,
             host_calls: None,
+            remembered: None,
             host_jobs: Vec::new(),
             appearance,
             on_appearance,
@@ -1274,6 +1321,38 @@ impl CoreWindow {
     #[cfg(feature = "metrics")]
     pub fn set_frame_probe(&mut self, probe: FrameProbe) {
         self.probe = Some(probe);
+    }
+
+    /// The remembered values the step changed, copied into the session's
+    /// hand-off, and the session told it changed (it saves after its
+    /// debounce): one compare of an inline byte when none changed, and no
+    /// lock.
+    fn hand_remembered(&mut self) {
+        if let Some(share) = &self.remembered
+            && self.phases.remembered_changed()
+        {
+            let copied = {
+                let mut hand_off = share
+                    .hand_off
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.phases.take_remembered(&mut hand_off)
+            };
+            if copied {
+                (share.changed)();
+            }
+        }
+    }
+
+    /// This window, handing the remembered values that change
+    /// ([`Lease::remember`]) to its session: those its setup wrote now,
+    /// then each step's at the step's end, and the last at the close,
+    /// after the close handlers.
+    #[must_use]
+    pub(crate) fn with_remembered(mut self, share: RememberShare) -> Self {
+        self.remembered = Some(share);
+        self.hand_remembered();
+        self
     }
 
     /// This window, sending its cursor to the host through `calls` each
@@ -2441,6 +2520,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
     fn hand_off(&mut self) {
         self.phases.compose_edit_menu();
         self.send_host_calls();
+        self.hand_remembered();
         self.phases.free_undo_drops();
     }
 
@@ -2454,6 +2534,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
             handler(&mut self.phases.lease());
         }
         self.send_host_calls();
+        self.hand_remembered();
     }
 
     /// A background colour the host has not been given yet (`F-219`): the

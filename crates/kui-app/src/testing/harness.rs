@@ -1,7 +1,9 @@
 //! [`Harness`]: a kui-core window stepped one refresh at a time, and
 //! [`CompositeHarness`]: one that composites each frame on the GPU.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -9,7 +11,7 @@ use kui_core::cells::{Latest, LatestTx, Shared, SharedTx, Words};
 use kui_core::host::{HostJob, HostOutbox};
 use kui_core::input::{BlurCause, KeyCode, Modifiers as CoreModifiers, NamedKey};
 use kui_core::node::{LaneBits, NodeId};
-use kui_core::phase::{Body, Config, Lease};
+use kui_core::phase::{Body, Config, Lease, RememberChange, RememberHandOff};
 use kui_core::time::{FrameInstant, WallAnchor, WallSource};
 use kui_core::visits::Visits;
 use kui_counters::alloc::Snapshot;
@@ -37,11 +39,11 @@ use kui_records::FrameDelta;
 use kui_render::regions::AllocRegion;
 use kui_render::{DeviceShared, RetainedTarget};
 use kui_text::FontLibrary;
-use kui_types::{Color, Command, Size};
+use kui_types::{Color, Command, RememberKey, Remembered, Size};
 
 use crate::drawing::clear_colour;
 use crate::glyphs::{self, GlyphWorker};
-use crate::window::Tap;
+use crate::window::{RememberShare, Restored, Tap};
 use crate::{CoreWindow, Drawing, SetupCx, Viewport, WindowOptions};
 
 /// Refreshes a new or busy harness may take to settle: its frame, two
@@ -500,6 +502,13 @@ pub struct Harness {
     glyphs: Option<GlyphWorker>,
     #[cfg(feature = "metrics")]
     timings: std::sync::Arc<kui_host::metrics::window_timings::WindowTimings>,
+    /// The window's remembered values as it hands them over, as a
+    /// runner's session takes them ([`Self::session_snapshot`]).
+    remembered: Arc<Mutex<RememberHandOff>>,
+    /// The session change marks the window gave ([`Self::session_marks`]).
+    remember_marks: Arc<AtomicU32>,
+    /// The values a session would hold, by key and sub-index.
+    session: BTreeMap<(String, u16), Remembered>,
 }
 
 impl Harness {
@@ -639,6 +648,34 @@ impl Harness {
         Self::make(env.for_options(&options), options.config, root, None)
     }
 
+    /// [`Self::with_options`], the window's session holding `values` (key,
+    /// sub-index, value) from a last run, as a runner restores them before
+    /// the app's setup ([`Lease::restored`]). The harness never opens the
+    /// disk: what the window then remembers reads back through
+    /// [`Self::session_snapshot`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    pub fn with_restored<B: Body>(
+        env: Env,
+        options: WindowOptions,
+        values: impl IntoIterator<Item = (RememberKey, u16, Remembered)>,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
+    ) -> Self {
+        let restored = Restored {
+            run: 2,
+            values: values
+                .into_iter()
+                .map(|(key, sub, value)| (Cow::Borrowed(key.name()), sub, value, 1))
+                .collect(),
+        };
+        Self::with_options(env, options, move |setup| {
+            restored.restore(setup);
+            root(setup)
+        })
+    }
+
     /// [`Self::with_options`], with `tap` called with every frame's delta
     /// from the first ([`CoreWindow::tap`]).
     ///
@@ -695,6 +732,17 @@ impl Harness {
         let mut attached_timings = None;
         let mut opened_on = env.background;
         let host = Arc::new(FakeHost::new());
+        let remembered = Arc::new(Mutex::new(RememberHandOff::default()));
+        let remember_marks = Arc::new(AtomicU32::new(0));
+        let share = RememberShare {
+            hand_off: Arc::clone(&remembered),
+            changed: Box::new({
+                let marks = Arc::clone(&remember_marks);
+                move || {
+                    marks.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        };
         let (host_calls, _wakes) = HostCallCell::counting_routed(
             kui_host::window::WindowId::next(),
             Arc::clone(&host) as Arc<dyn JobRoute>,
@@ -716,7 +764,8 @@ impl Harness {
                 drawing,
             )
             .with_max_drawable_px(env.max_drawable_px)
-            .with_host_calls(Arc::clone(&host_calls));
+            .with_host_calls(Arc::clone(&host_calls))
+            .with_remembered(share);
             if let Some(bg) = env.background {
                 core = core.with_background(bg);
             }
@@ -781,6 +830,9 @@ impl Harness {
             glyphs: None,
             #[cfg(feature = "metrics")]
             timings,
+            remembered,
+            remember_marks,
+            session: BTreeMap::new(),
         };
         harness.settle();
         harness
@@ -1377,6 +1429,41 @@ impl Harness {
     /// ([`Self::with_attached`]).
     pub fn menu_words(&self) -> &CommandWords {
         self.host_calls.commands()
+    }
+
+    /// The remembered values a runner's session would hold now, by key and
+    /// sub-index: the restored ones ([`Self::with_restored`]) the window
+    /// claimed or wrote, and each value it handed over since, as the
+    /// session's pull takes them (a dropped key is gone). The window hands
+    /// a step's changes over at the step's end.
+    pub fn session_snapshot(&mut self) -> &BTreeMap<(String, u16), Remembered> {
+        let session = &mut self.session;
+        self.remembered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(|change| match change {
+                RememberChange::Drop { key, sub } => {
+                    session.remove(&(key.to_owned(), sub));
+                }
+                RememberChange::Set {
+                    key, sub, value, ..
+                } => match value {
+                    Some(value) => {
+                        session.insert((key.to_owned(), sub), value);
+                    }
+                    None => {
+                        session.remove(&(key.to_owned(), sub));
+                    }
+                },
+            });
+        &self.session
+    }
+
+    /// How many times the window told its session a remembered value
+    /// changed (a runner's session then saves after its debounce): once per
+    /// step that changed any, none for a step that changed none.
+    pub fn session_marks(&self) -> u32 {
+        self.remember_marks.load(Ordering::Relaxed)
     }
 
     /// Resize the window to `(width_px, height_px)` device pixels at the

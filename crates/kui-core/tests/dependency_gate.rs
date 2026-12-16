@@ -112,9 +112,10 @@
 //!   kui-persist.
 //! - **The session** (`kui-session`, roadmap 1.12): window placement and
 //!   view state, kept in one kui-persist store. It depends on exactly
-//!   [`SESSION_DIRECT`] and reaches no KUI crate but kui-persist, no GPU,
-//!   window or objc2 crate, no async runtime and no `libc`: the app layer
-//!   reads the displays and applies what it resolves. Only the app depends
+//!   [`SESSION_DIRECT`] and reaches no KUI crate but kui-persist and
+//!   kui-types (the remembered values' type), no GPU, window or objc2
+//!   crate, no async runtime and no `libc`: the app layer reads the
+//!   displays and applies what it resolves. Only the app depends
 //!   on it ([`SESSION_DEPENDANTS`]), through its `session` feature.
 //! - **The async edge** (k-design §6, R8, R10; ADR-049 lane K): `kui-tokio`
 //!   is the one crate that reaches tokio. The core, the host, the frame
@@ -2587,17 +2588,18 @@ fn only_the_app_depends_on_kui_session() {
 
 /// The session's direct normal dependencies: exactly these. It is one
 /// kui-persist store; its types and its entry-by-entry load use serde and
-/// serde_json (`crates/kui-session/Cargo.toml`).
-const SESSION_DIRECT: &[&str] = &["kui-persist", "serde", "serde_json"];
+/// serde_json, and its remembered values convert to and from kui-types'
+/// `Remembered` (`crates/kui-session/Cargo.toml`).
+const SESSION_DIRECT: &[&str] = &["kui-persist", "kui-types", "serde", "serde_json"];
 
 /// What the session's line finds in `graph`: each KUI crate but
-/// kui-persist, each GPU, window or objc2 crate, each async runtime crate
-/// and `libc` that `kui-session` reaches.
+/// kui-persist and kui-types, each GPU, window or objc2 crate, each async
+/// runtime crate and `libc` that `kui-session` reaches.
 fn session_offences(graph: &Graph) -> Vec<String> {
     reached(graph, "kui-session")
         .into_iter()
         .filter(|name| {
-            (graph.members.contains_key(name) && name != "kui-persist")
+            (graph.members.contains_key(name) && name != "kui-persist" && name != "kui-types")
                 || gpu_or_window(name)
                 || RUNTIME_CRATES.contains(&name.as_str())
                 || name == "libc"
@@ -2606,7 +2608,7 @@ fn session_offences(graph: &Graph) -> Vec<String> {
 }
 
 /// kui-session is a kui-persist store and pure placement logic: no window,
-/// no runtime, no other KUI crate. The controls: planted edges to the core,
+/// no runtime, no other KUI crate but kui-types' plain values. The controls: planted edges to the core,
 /// a window crate, the runtime and libc are each found.
 #[test]
 fn kui_session_reaches_only_kui_persist_and_serde() {
