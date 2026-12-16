@@ -896,6 +896,7 @@ mod tests {
         "table/sorted_ticks_300",
         "table/resort_apply_100k",
         "table/scroll_in_window_1m",
+        "table/arrow_fed_100k",
         "data/resort_100k",
         "data/merge_ticks_300_100k",
         "data/burst_3000_1m",

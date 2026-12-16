@@ -24,6 +24,10 @@
 //! - [`FedScrollLoad`]: `table/scroll_in_window_1m`, a scroll of a point
 //!   inside the realized window of a fed table over 1,000,000 rows, which
 //!   writes only the port's and its bar's rows.
+//! - [`FedArrowLoad`]: `table/arrow_fed_100k`, an arrow key (`Source::nav`)
+//!   on a fed table over 100,000 rows, the cursor walking inside the
+//!   reveal's margin, so nothing scrolls: it repaints only the selection
+//!   node.
 
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
@@ -32,6 +36,7 @@ use std::time::{Duration, Instant};
 use kui_core::cells::{Capacity, Local, RowSlots, RowTable, RowTableTx};
 use kui_core::inbox::{Inbox, Never};
 use kui_core::layout::{Align, Axis};
+use kui_core::node::NodeId;
 use kui_core::numeric::Num;
 use kui_core::phase::{
     BUILD, Config, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, Rd, StateId, TextConfig, Untracked,
@@ -48,7 +53,7 @@ use kui_widgets::{Component, ScrollAt, ScrollAxes, Theme, Ui};
 
 use crate::fed::{FedParts, FedSource};
 use crate::state::TableScroll;
-use crate::{Cell, Col, Level, RowInk, Source, Table, TableState, Tone};
+use crate::{Cell, Col, Level, Nav, RowInk, Source, Table, TableState, Tone};
 
 /// A row's height in logical points.
 const ROW_H: f32 = 20.0;
@@ -478,6 +483,12 @@ impl Rig {
     fn select(&mut self, key: u32) {
         let _ = self.source.select(&mut self.phases.lease(), Some(key), 0);
         self.frame();
+    }
+
+    /// Move the cursor as an arrow key does, through the table's sugar,
+    /// which settles. No frame.
+    fn nav(&mut self, verb: Nav) {
+        let _ = self.source.nav(&mut self.phases.lease(), verb);
     }
 
     /// The top row.
@@ -983,5 +994,114 @@ impl FedScrollLoad {
     /// If one shows the blank or another key's row.
     pub fn assert_shown(&mut self) {
         self.rig.assert_shown(SMALL_ROWS, "a scroll in the window");
+    }
+}
+
+/// The row [`FedArrowLoad`] scrolls to, and the first and last rows its
+/// cursor walks: 2 rows inside the 10 in view, so the 2-row reveal never
+/// scrolls.
+const ARROW_TOP: u32 = 50_000;
+const ARROW_WALK: (u32, u32) = (ARROW_TOP + 2, ARROW_TOP + SMALL_ROWS - 3);
+
+/// An arrow key on a fed table over 100,000 rows: 24 slots, 10 rows in
+/// view, at its middle (see the module doc).
+pub struct FedArrowLoad {
+    rig: Rig,
+    /// The selection node: the one node each step repaints.
+    selection: NodeId,
+    /// The cursor's position, and whether it walks down.
+    pos: u32,
+    down: bool,
+}
+
+impl FedArrowLoad {
+    /// Mount over 100,000 rows, scroll to row 50,000, select the row at
+    /// the walk's start and settle.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within its waits, or row 50,000
+    /// is not reached.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        let mut rig = Rig::new(
+            theme,
+            fonts,
+            100_000,
+            SMALL_POOL,
+            Cols::Eight,
+            (960, SMALL_H),
+        );
+        rig.scroll_to(ARROW_TOP);
+        let key = rig.key_at(ARROW_WALK.0);
+        rig.select(key);
+        assert_eq!(rig.top(), ARROW_TOP, "the walk's first row needs no reveal");
+        let selection = super::find_body::<crate::table::SelectionBody<Shelf>>(&rig.phases)
+            .expect("the table mounts its selection node");
+        Self {
+            rig,
+            selection,
+            pos: ARROW_WALK.0,
+            down: true,
+        }
+    }
+
+    /// One arrow (down, or up at the walk's end), then the frame. Returns
+    /// the frame's Paint visits (1).
+    ///
+    /// # Panics
+    ///
+    /// If the frame ran any Build, Measure, Place or Props visit, or did
+    /// not repaint exactly the selection node into one segment.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        if self.pos >= ARROW_WALK.1 {
+            self.down = false;
+        } else if self.pos <= ARROW_WALK.0 {
+            self.down = true;
+        }
+        let verb = if self.down { Nav::Down } else { Nav::Up };
+        self.pos = if self.down {
+            self.pos + 1
+        } else {
+            self.pos - 1
+        };
+        self.rig.nav(verb);
+        let v = self.rig.frame();
+        assert_eq!(
+            [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PROPS)],
+            [0; 4],
+            "an arrow inside the reveal's margin runs no Build, Measure, Place or Props"
+        );
+        assert_eq!(
+            v.lane(PAINT),
+            1,
+            "an arrow repaints only the selection node"
+        );
+        let segments = self.rig.delta.segments();
+        assert!(
+            segments.len() == 1 && segments[0].id.index() == self.selection.index(),
+            "an arrow emits only the selection node's segment"
+        );
+        v.lane(PAINT)
+    }
+
+    /// Assert the cursor is on the walk's row, which shows its key's
+    /// newest row, as does every row in view. Not timed.
+    ///
+    /// # Panics
+    ///
+    /// If the cursor is elsewhere, or a row shows the blank or another
+    /// key's row.
+    pub fn assert_shown(&mut self) {
+        let key = self.rig.key_at(self.pos);
+        assert_eq!(
+            self.rig.cursor(),
+            Some(key),
+            "the cursor is on row {}",
+            self.pos
+        );
+        assert_eq!(self.rig.top(), ARROW_TOP, "nothing scrolled");
+        self.rig.assert_shown(SMALL_ROWS, "an arrow");
     }
 }

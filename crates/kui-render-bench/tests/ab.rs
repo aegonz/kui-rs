@@ -219,7 +219,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          frames, which allocates until kui-text's shape cache follows (design 1.5 §10); \
          table/thumb_drag_100k_30x20 gates the table's share)\n\
          table/fling_100k_8col\ntable/sorted_ticks_300\ntable/resort_apply_100k\n\
-         table/scroll_in_window_1m\n\
+         table/scroll_in_window_1m\ntable/arrow_fed_100k\n\
          data/resort_100k\ndata/merge_ticks_300_100k\ndata/burst_3000_1m\ndata/totals_only_1m\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
          render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
@@ -427,7 +427,8 @@ fn the_table_workload_allocates_nothing_once_warm() {
             "table/fling_100k_8col",
             "table/sorted_ticks_300",
             "table/resort_apply_100k",
-            "table/scroll_in_window_1m"
+            "table/scroll_in_window_1m",
+            "table/arrow_fed_100k"
         ]
     );
     for run in &runs {

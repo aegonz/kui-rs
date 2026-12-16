@@ -28,6 +28,10 @@
 //!   `table/resort_apply_100k` and `table/scroll_in_window_1m`, each a frame
 //!   of a table whose rows a data worker orders (`kui_table::ab`'s module
 //!   doc says what each does).
+//! - `table/arrow_fed_100k`: per frame an arrow key (`Source::nav`) on a fed
+//!   24-slot table over 100,000 rows, 10 rows shown, inside the reveal's
+//!   margin, then the frame, which repaints only the selection node: the
+//!   fed table's `table/arrow`.
 //!
 //! The frames are `kui_table::ab`'s, as the `widgets/` workloads' are
 //! kui-widgets' (base's copy of this file is built against head's crates),
@@ -38,8 +42,8 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use kui_table::ab::{
-    Arm, ArrowLoad, Drag, DragLoad, FedScrollLoad, FlingLoad, ResortLoad, ScrollLoad, ShiftLoad,
-    StepLoad, TickLoad, TicksLoad,
+    Arm, ArrowLoad, Drag, DragLoad, FedArrowLoad, FedScrollLoad, FlingLoad, ResortLoad, ScrollLoad,
+    ShiftLoad, StepLoad, TickLoad, TicksLoad,
 };
 
 use super::cells::measure;
@@ -79,6 +83,8 @@ const TICKS: &str = "table/sorted_ticks_300";
 const RESORT: &str = "table/resort_apply_100k";
 /// A scroll inside a fed table's window.
 const FED_SCROLL: &str = "table/scroll_in_window_1m";
+/// An arrow key on a fed table.
+const FED_ARROW: &str = "table/arrow_fed_100k";
 
 /// The workloads, in report order: a slice, as [`super::cells::NAMES`]
 /// explains.
@@ -100,6 +106,7 @@ pub const NAMES: &[&str] = &[
     TICKS,
     RESORT,
     FED_SCROLL,
+    FED_ARROW,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -192,6 +199,10 @@ fn run_fed(name: &str, advisory: bool) -> Option<WorkloadRun> {
         }
         FED_SCROLL => {
             let mut load = FedScrollLoad::new(theme, fonts());
+            Box::new(move || load.step())
+        }
+        FED_ARROW => {
+            let mut load = FedArrowLoad::new(theme, fonts());
             Box::new(move || load.step())
         }
         _ => return None,
