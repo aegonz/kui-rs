@@ -291,13 +291,17 @@ fn drawn(shared: &Arc<DeviceShared>, style: GlyphStyle) -> (AtlasStats, Vec<u8>)
     );
     let target = RetainedTarget::new(shared, TARGET.0, TARGET.1);
     window.apply(&grid.full());
-    // First uses past the apply's wait land at a later one.
-    let start = Instant::now();
+    // First uses past the apply's wait land at a later one: a minute of
+    // this loop's own running, each gap between its polls counted up to
+    // 100 ms, so a stop of the test run counts as one gap.
+    let (mut last, mut ran) = (Instant::now(), Duration::ZERO);
     while window.counters().glyphs.pending > 0 {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "{style:?}: the rasters land"
-        );
+        let now = Instant::now();
+        ran += now
+            .saturating_duration_since(last)
+            .min(Duration::from_millis(100));
+        last = now;
+        assert!(ran < Duration::from_mins(1), "{style:?}: the rasters land");
         std::thread::sleep(Duration::from_millis(1));
         window.apply(&FrameDelta::new());
     }
