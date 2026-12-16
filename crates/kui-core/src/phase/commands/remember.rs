@@ -4,13 +4,13 @@
 //!
 //! The table lives in the window's app box ([`WindowApp`](super::WindowApp)),
 //! made at a restore of saved values or at the first claim, and kept for
-//! the window's life; a window that remembers nothing has none. It holds at most [`CAP`]
-//! entries. A claim searches it once (in setup); a read or a write goes by
-//! the slot, with no search and no allocation. A write that changes an
-//! entry marks it and the inline flag, so a step that changed nothing reads
-//! one byte and no box; the window copies the marked entries into its
-//! [`RememberHandOff`] at the end of the step that wrote them
-//! ([`Phases::take_remembered`]).
+//! the window's life; a window that remembers nothing has none. It holds
+//! at most [`CAP`] entries. A claim searches it once (in setup, or a node's
+//! init); a read or a write goes by the slot, with no search and no
+//! allocation. A write that changes an entry marks it and the inline flag,
+//! so a step that changed nothing reads one byte and no box; the window
+//! copies the marked entries into its [`RememberHandOff`] at the end of the
+//! step that wrote them ([`Phases::take_remembered`]).
 //!
 //! Each restored entry keeps the last run that claimed it; the session
 //! stamps this run on each entry it is handed (every one was claimed this
@@ -25,7 +25,7 @@ use std::borrow::Cow;
 use kui_types::{RememberKey, Remembered, Slot};
 
 use super::{CommandBits, REMEMBER};
-use crate::phase::{EventCx, Lease, Phases};
+use crate::phase::{EventCx, InitCx, Lease, Phases};
 
 /// The most values a window remembers.
 pub(crate) const CAP: usize = 256;
@@ -352,8 +352,9 @@ impl CommandBits {
 
 /// The window's remembered values, from a handler or a setup.
 impl Lease<'_> {
-    /// Claim the slot of `key`'s value `sub` for this run: once, in setup,
-    /// for each value the view remembers (several per key through `sub`,
+    /// Claim the slot of `key`'s value `sub` for this run: once, in setup
+    /// or in the node's init ([`InitCx::remember_slot`]), for each value
+    /// the view remembers (several per key through `sub`,
     /// one per column, say). Reads and writes then go by the slot, with no
     /// search. A key the last run saved gives the slot its value
     /// ([`Self::restored`]).
@@ -415,6 +416,35 @@ impl Lease<'_> {
         if bits.remembered_mut().restore(entries) {
             bits.flags |= REMEMBER;
         }
+    }
+}
+
+/// The window's remembered values, from a node's init: it claims its
+/// values there and reads them before its first Build, so its first frame
+/// is built from them.
+impl InitCx<'_> {
+    /// [`Lease::remember_slot`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Lease::remember_slot`].
+    pub fn remember_slot(&mut self, key: RememberKey, sub: u16) -> Slot {
+        self.remembered.remember_claim(key, sub)
+    }
+
+    /// [`Lease::restored`].
+    #[must_use]
+    pub fn restored(&self, slot: Slot) -> Option<Remembered> {
+        self.remembered.remember_read(slot)
+    }
+
+    /// [`Lease::remember`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Lease::remember`].
+    pub fn remember(&mut self, slot: Slot, value: Remembered) {
+        self.remembered.remember_write(slot, value);
     }
 }
 
@@ -481,8 +511,12 @@ mod tests {
 
     use kui_types::{RememberKey, Remembered, Slot};
 
+    use kui_records::{DeltaCapacity, FrameDelta};
+
     use super::{CAP, RememberChange, RememberHandOff};
-    use crate::phase::{Config, Phases};
+    use crate::node::{MountSpec, NodeKind};
+    use crate::phase::{Body, Config, InitCx, Phases};
+    use crate::slots::At;
 
     const SPLIT: RememberKey = RememberKey::new("ledger.split");
     const COLS: RememberKey = RememberKey::new("ledger.cols");
@@ -706,5 +740,66 @@ mod tests {
         phases
             .lease()
             .restore_remembered(restored(&[("ledger.cols", 0, Remembered::Int(1), 1)]));
+    }
+
+    /// A node that remembers its split: it claims and reads it at its
+    /// init, and writes the next one there.
+    struct Split {
+        read: Option<Remembered>,
+    }
+
+    impl Body for Split {
+        fn init(&mut self, cx: &mut InitCx<'_>) {
+            let slot = cx.remember_slot(SPLIT, 0);
+            self.read = cx.restored(slot);
+            cx.remember(slot, Remembered::Num(0.5));
+        }
+    }
+
+    /// A node's init claims the value the last run saved and reads it
+    /// before its first Build (design 1.12 §3.8, 1.3 P1's `InitCx`), and
+    /// what it writes there is taken at the step's end.
+    #[test]
+    fn a_nodes_init_reads_its_restored_value_before_its_first_build() {
+        const SPLIT_VIEW: NodeKind = NodeKind::new(3);
+        let mut phases = phases();
+        let mut hand_off = RememberHandOff::default();
+        phases.lease().restore_remembered(restored(&[(
+            "ledger.split",
+            0,
+            Remembered::Num(0.28),
+            2,
+        )]));
+        let root = phases.root();
+        let node = phases
+            .lease()
+            .mount(
+                Some(root),
+                At::End,
+                MountSpec::new(SPLIT_VIEW).init(),
+                Split { read: None },
+            )
+            .expect("mounts");
+        let delta = DeltaCapacity {
+            arena_bytes: 4 << 10,
+            segments: 8,
+            runs: 8,
+            edits: 8,
+            ids: 8,
+        };
+        phases.frame(false, &mut FrameDelta::with_capacity(delta));
+        assert_eq!(
+            phases.body::<Split>(node).expect("the split").read,
+            Some(Remembered::Num(0.28)),
+            "the init did not read the restored value"
+        );
+        assert_eq!(
+            taken(&mut phases, &mut hand_off),
+            Some(vec![(
+                "ledger.split".to_owned(),
+                0,
+                Some(Some(Remembered::Num(0.5)))
+            )])
+        );
     }
 }
