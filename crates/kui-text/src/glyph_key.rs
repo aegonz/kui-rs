@@ -350,4 +350,53 @@ mod tests {
         }
         assert_eq!(kui_types::SUBPIXEL_BINS, 4, "cosmic-text's four bins");
     }
+
+    /// A key named again ([`GlyphKey::placed`]) or put at a new weight
+    /// ([`GlyphKey::weighted`]) holds the words [`GlyphKey::of`] gives
+    /// cosmic-text's key with that face or weight, over every bin, every
+    /// raster flag and the weights' ends; a weight leaves the variant as
+    /// it was (F-966: a glyph's kept key is patched this way).
+    #[test]
+    fn a_patched_key_is_the_key_of_its_patched_glyph() {
+        let bins = [
+            SubpixelBin::Zero,
+            SubpixelBin::One,
+            SubpixelBin::Two,
+            SubpixelBin::Three,
+        ];
+        let flags = (0..8)
+            .map(|bit| CacheKeyFlags::from_bits_truncate(1 << bit))
+            .chain([CacheKeyFlags::empty(), CacheKeyFlags::all()]);
+        let mut checked = 0;
+        for flags in flags {
+            for (x_bin, y_bin) in bins.into_iter().zip(bins.into_iter().rev()) {
+                let key = CacheKey {
+                    x_bin,
+                    y_bin,
+                    flags,
+                    font_weight: fontdb::Weight(400),
+                    ..cosmic(fontdb::ID::dummy())
+                };
+                for (tag, face) in [(1, 0), (7, 3), (u32::MAX, 0xfffe)] {
+                    let named = GlyphKey::of(0, NO_FACE, &key).placed(tag, face);
+                    assert_eq!(named, GlyphKey::of(tag, face, &key), "{key:?}");
+                    for weight in [1, 400, 700, 1000, u16::MAX] {
+                        let weight = fontdb::Weight(weight);
+                        let at = CacheKey {
+                            font_weight: weight,
+                            ..key
+                        };
+                        assert_eq!(named.weighted(weight), GlyphKey::of(tag, face, &at));
+                        assert_eq!(
+                            named.with_variant(5).weighted(weight),
+                            GlyphKey::of(tag, face, &at).with_variant(5),
+                            "the variant kept"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 10 * 4 * 3 * 5, "anchor");
+    }
 }
