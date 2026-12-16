@@ -28,7 +28,7 @@
 
 use std::time::{Duration, Instant};
 
-use kui_types::icon::{IconId, IconWeight};
+use kui_types::icon::{IconId, IconWeight, IconWeights};
 use rustc_hash::FxHashSet;
 
 use crate::color_glyph::ColorClass;
@@ -340,7 +340,7 @@ pub struct DeclaredStyles {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PrewarmIcon {
     id: IconId,
-    weight: IconWeight,
+    weights: IconWeights,
     /// Its em in logical points.
     points: f32,
 }
@@ -355,13 +355,17 @@ impl DeclaredStyles {
         }
     }
 
-    /// Raster icon `id` in `weight`, `points` logical points to the em,
-    /// before each window's first frame, at the window's scale
-    /// ([`TextEngine::prewarm_glyphs`]), so the first paint of it waits on
-    /// no raster. It declares no style, and an icon the window's library
-    /// lacks is left out.
-    pub fn prewarm_icon(&mut self, id: IconId, weight: IconWeight, points: f32) {
-        self.icons.push(PrewarmIcon { id, weight, points });
+    /// Raster icon `id`, `points` logical points to the em, before each
+    /// window's first frame, at the window's scale and in the weight of
+    /// `weights` its size there takes ([`TextEngine::prewarm_glyphs`]), so
+    /// the first paint of it waits on no raster. It declares no style, and
+    /// an icon the window's library lacks is left out.
+    pub fn prewarm_icon(&mut self, id: IconId, weights: impl Into<IconWeights>, points: f32) {
+        self.icons.push(PrewarmIcon {
+            id,
+            weights: weights.into(),
+            points,
+        });
     }
 
     /// Declare `style` and return its id: an equal style's id when one was
@@ -443,8 +447,16 @@ impl TextEngine {
         engine.declared = declared.styles.len() as u32;
         engine.prewarm_icons = (declared.icons.iter())
             .filter_map(|icon| {
-                let held = library.unsized_icon(icon.id, icon.weight)?;
-                Some((held, icon.points))
+                // Each weight, or Regular where the set lacks it, as an
+                // icon is drawn (kui-widgets' `paint_icon`).
+                let in_weight = |weight| {
+                    (library.unsized_icon(icon.id, weight))
+                        .or_else(|| library.unsized_icon(icon.id, IconWeight::Regular))
+                };
+                let held = [icon.weights.regular, icon.weights.small].map(in_weight);
+                held.iter()
+                    .any(Option::is_some)
+                    .then_some((held, icon.points))
             })
             .collect();
         engine.prewarm_decorations();
@@ -523,11 +535,16 @@ impl TextEngine {
         }
         // No character is drawn from an icon's face, so no key above is
         // one of these. Two sizes can round to one.
-        for &(icon, points) in &self.prewarm_icons {
+        for &([regular, small], points) in &self.prewarm_icons {
             let px = icon_em_px(points, scale);
-            if px == 0 {
+            let icon = if px < IconWeights::SMALL_EM {
+                small
+            } else {
+                regular
+            };
+            let Some(icon) = icon.filter(|_| px > 0) else {
                 continue;
-            }
+            };
             let (key, _) = icon.at(px);
             if held.insert(key) {
                 out.push(key);
