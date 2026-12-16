@@ -16,7 +16,9 @@ pub fn mix_add_scalar(dst: &mut [f32], src: &[f32], gain: f32) {
 }
 
 /// Scalar linearly ramped accumulate:
-/// `dst[i] = dst[i] + src[i] * (start_gain + step_gain * i)`.
+/// `dst[i] = dst[i] + src[i] * (start_gain + step_gain * i)`. The active
+/// kernel off `aarch64`; on it, the NEON twin's oracle for the tests.
+#[cfg(any(test, feature = "testing", not(target_arch = "aarch64")))]
 #[inline]
 pub fn mix_add_ramp_scalar(dst: &mut [f32], src: &[f32], start_gain: f32, step_gain: f32) {
     for (i, (d, &s)) in dst.iter_mut().zip(src.iter()).enumerate() {
@@ -83,7 +85,7 @@ pub fn mix_add_neon(dst: &mut [f32], src: &[f32], gain: f32) {
     }
 }
 
-/// `aarch64` NEON ramped accumulate twin, bit-exact with [`mix_add_ramp_scalar`].
+/// `aarch64` NEON ramped accumulate twin, bit-exact with `mix_add_ramp_scalar`.
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
 #[inline]

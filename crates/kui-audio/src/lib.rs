@@ -13,6 +13,19 @@
 //!   fifth loop slot with a voice of its own, until the app stops it.
 
 #![deny(unsafe_code)]
+// With the stub backend (every target but macOS, or macOS under the
+// `force-stub` test switch) and without the fakes, nothing drives the
+// device paths, so most of the crate is unused there. No macOS build that
+// ships is in this set: it keeps every warning. When another target gets a
+// real backend, narrow this with `platform::open_default_backend`'s cfg.
+#![cfg_attr(
+    all(
+        not(test),
+        not(feature = "testing"),
+        any(not(target_os = "macos"), feature = "force-stub")
+    ),
+    allow(dead_code, unused_imports)
+)]
 
 mod bank;
 mod core;
@@ -22,6 +35,10 @@ mod resample;
 mod ring;
 mod state;
 mod sync;
+// The fakes, for this crate's tests and benches and what asks for its
+// `testing` feature. Not API.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
 pub mod testing;
 mod trace;
 mod wav;
@@ -304,6 +321,7 @@ impl Audio {
         })
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn open_with_backend(
         config: AudioConfig,
         initial_state: RunState,
@@ -312,6 +330,7 @@ impl Audio {
         Self::open_with_factory(config, move |_| (initial_state, backend))
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn open_manual(
         config: AudioConfig,
         initial_state: RunState,

@@ -142,6 +142,12 @@
 //! - **The pacer's reading context** (F-807): `kui-frame`'s `metrics` (what
 //!   each reading was read with) enables nothing, and only `kui-host`'s
 //!   `metrics` asks for it, for the same reason.
+//! - **The audio fakes** (F-1033): `kui-audio`'s `testing` module (its
+//!   fake output, device and property source, and the mixer's comparison
+//!   hooks) builds only under its `testing` feature or its own tests, and
+//!   only its own dev-dependency (its tests and benches) and the facade's
+//!   `testing` ask for that feature. The facade's `audio` alone builds no
+//!   fake, and its `testing` alone builds no kui-audio.
 //!
 //! Each line has a control: a walk that found nothing would fail it rather
 //! than pass.
@@ -833,6 +839,95 @@ fn the_table_keeps_its_timing_frames_behind_testing() {
     assert!(
         verify_testing_gated_mod(&lib_src, "pub mod ab;"),
         "pub mod ab; in kui-table/src/lib.rs must stay gated by #[cfg(any(test, feature = \"testing\"))]"
+    );
+}
+
+/// kui-audio's fakes (`testing`) build only for its own tests and for what
+/// asks for its `testing` feature, as the table's timing frames do.
+#[test]
+fn the_audio_keeps_its_fakes_behind_testing() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let lib_src = std::fs::read_to_string(root.join("crates/kui-audio/src/lib.rs"))
+        .expect("read kui-audio's lib.rs");
+    assert!(
+        verify_testing_gated_mod(&lib_src, "pub mod testing;"),
+        "pub mod testing; in kui-audio/src/lib.rs must stay gated by #[cfg(any(test, feature = \"testing\"))]"
+    );
+}
+
+/// Only kui-audio's own dev-dependency (its tests and benches) and the
+/// facade's `testing` ask for kui-audio's `testing`: no normal or build
+/// edge and no other feature. The controls are those two asks.
+#[test]
+fn only_tests_and_the_facades_testing_ask_for_the_audio_fakes() {
+    let asks = feature_asks(metadata(), "kui-audio", "testing");
+    let own = ("kui-audio".to_owned(), "dev dependency".to_owned());
+    let facade = ("kui".to_owned(), "feature testing".to_owned());
+    assert!(asks.contains(&own) && asks.contains(&facade), "{asks:?}");
+    let shipped: Vec<_> = asks
+        .iter()
+        .filter(|ask| **ask != own && **ask != facade)
+        .collect();
+    assert!(
+        shipped.is_empty(),
+        "the audio fakes reach a shipped build: {shipped:?}"
+    );
+}
+
+/// The facade's resolved features over normal and build edges (what an
+/// app that names those features ships): `audio` alone builds kui-audio
+/// with no fake, `audio` with `testing` builds the fakes (the forward is
+/// live), and `testing` alone builds no kui-audio (the `?`). `cargo tree`
+/// prints a package's features with `{f}`; `-e features` would not show
+/// the ones the root package's own features forward.
+#[test]
+fn the_facades_audio_builds_no_fake() {
+    // kui-audio's feature list on each line `cargo tree` prints for it,
+    // as `default,testing`; empty when the build has no kui-audio.
+    let audio_features = |features: &str| -> Vec<String> {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        let output = Command::new(cargo)
+            .args(["tree", "--offline", "--manifest-path"])
+            .arg(&manifest)
+            .args(["-p", "kui", "--features", features])
+            .args(["-e", "normal,build", "-f", "{p} [{f}]", "--prefix", "none"])
+            .output()
+            .expect("run cargo tree on kui");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.starts_with("kui-audio v"))
+            .map(|line| {
+                let line = line.trim_end_matches(" (*)");
+                let (_, list) = line.rsplit_once(" [").expect("a feature list");
+                list.trim_end_matches(']').to_owned()
+            })
+            .collect()
+    };
+    let has_fakes = |list: &String| list.split(',').any(|feature| feature == "testing");
+    let audio = audio_features("audio");
+    assert!(
+        !audio.is_empty(),
+        "control: the facade's audio builds no kui-audio"
+    );
+    assert!(
+        !audio.iter().any(has_fakes),
+        "audio alone builds the fakes: {audio:?}"
+    );
+    let both = audio_features("audio,testing");
+    assert!(
+        !both.is_empty() && both.iter().all(has_fakes),
+        "testing does not forward: {both:?}"
+    );
+    let testing = audio_features("testing");
+    assert!(
+        testing.is_empty(),
+        "testing alone builds kui-audio: {testing:?}"
     );
 }
 
@@ -2034,7 +2129,8 @@ fn kui_tokio_takes_tonic_only_under_its_feature() {
 /// gives a renamed `krate`, or one of `krate`'s own features naming it), or
 /// one of `krate`'s targets whose required-features name it. kui-tokio's
 /// `readings` (S2), kui-types' `metrics` (F-584), kui-frame's `metrics`
-/// (F-807) and the facade's `tonic` (F-616) are read with it.
+/// (F-807), the facade's `tonic` (F-616) and kui-audio's `testing`
+/// (F-1033) are read with it.
 fn feature_asks(metadata: &Value, krate: &str, feature: &str) -> Vec<(String, String)> {
     let mut asks = Vec::new();
     for package in metadata["packages"].as_array().expect("packages") {

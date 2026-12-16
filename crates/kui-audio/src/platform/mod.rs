@@ -7,7 +7,9 @@ pub(crate) mod stub;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(any(test, feature = "testing"))]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::state::{OutputLatency, Protocol, RunState};
@@ -55,12 +57,14 @@ pub const fn interpret_ui_sound_pref(raw: Option<UiSoundPref>) -> bool {
 pub(crate) const UI_SOUND_REREAD_NS: u64 = 2_000_000_000;
 
 /// Lock-free signal block shared with hardware property listeners (and
-/// `FakePropertySource`).
+/// `FakePropertySource`). Only the fakes build one today.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) struct ListenerSignals {
     flags: AtomicU32,
     shared: Arc<Shared>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl ListenerSignals {
     pub(crate) fn new(shared: Arc<Shared>) -> Self {
         Self {

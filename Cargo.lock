@@ -1432,6 +1432,7 @@ name = "kui-audio"
 version = "1.0.0-alpha.1"
 dependencies = [
  "criterion",
+ "kui-audio",
  "kui-counters",
  "kui-frame",
  "kui-perf-schema",
