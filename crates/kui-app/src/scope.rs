@@ -335,34 +335,39 @@ mod tests {
         LaterFuture(later)
     }
 
+    /// A bound only a wait that is never woken reaches.
+    const NO_HURRY: Duration = Duration::from_mins(2);
+
     /// The wait parks until the answer's waker unparks it: it returns the
-    /// answer well before its bound.
+    /// answer well before its bound (in counted time, which a stopped or
+    /// loaded machine does not run out: [`crate::test_time`]).
     #[test]
     fn a_wait_gets_an_answer_another_thread_gives() {
-        let started = Instant::now();
-        let answer = wait_on(
-            answered_after(Duration::from_millis(20)),
-            Duration::from_secs(10),
-        );
+        let (answer, took) = crate::test_time::counted(|| {
+            wait_on(answered_after(Duration::from_millis(20)), NO_HURRY)
+        });
         assert_eq!(answer, Some(7));
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "woken by the answer, not by the bound"
+            took < NO_HURRY / 2,
+            "woken by the answer, not by the bound: {took:?} counted"
         );
     }
 
-    /// An answer slower than the bound: `None` once the bound has passed.
+    /// An answer that does not come within the bound (the test gives it
+    /// only after the wait): `None` once the bound has passed, and not far
+    /// past it.
     #[test]
     fn a_wait_past_its_bound_gives_none() {
+        let later = Arc::new(Mutex::new(Later::default()));
         let started = Instant::now();
-        let answer = wait_on(
-            answered_after(Duration::from_secs(2)),
-            Duration::from_millis(30),
-        );
+        let (answer, counted) = crate::test_time::counted(|| {
+            wait_on(LaterFuture(Arc::clone(&later)), Duration::from_millis(30))
+        });
         assert_eq!(answer, None);
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(30), "{took:?}");
-        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert!(counted < Duration::from_secs(5), "{counted:?} counted");
+        later.lock().unwrap().answer = Some(7);
     }
 
     /// At exit the main side has stopped: a main-thread request answers
@@ -389,18 +394,20 @@ mod tests {
             (cx.reason(), cx.closed_cleanly()),
             (ExitReason::Signal, false)
         );
-        let started = Instant::now();
-        let open = handle.request(OpenUrl::web("https://a.example"));
-        assert_eq!(
-            cx.wait(open, Duration::from_secs(5)),
-            Some(Err(HostError::Closed))
-        );
-        let activate = cx.wait(handle.request(Activate), Duration::from_secs(5));
+        let ((open, activate), took) = crate::test_time::counted(|| {
+            let open = handle.request(OpenUrl::web("https://a.example"));
+            let open = cx.wait(open, NO_HURRY);
+            (open, cx.wait(handle.request(Activate), NO_HURRY))
+        });
+        assert_eq!(open, Some(Err(HostError::Closed)));
         assert_eq!(activate, Some(Err(HostError::Closed)));
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            took < NO_HURRY / 2,
+            "answered at once, not at the bound: {took:?} counted"
+        );
         executor.drain();
         assert_eq!(ran.get(), 0, "nothing ran on the main side");
-        assert!(executor.stop_worker(Duration::from_secs(1)));
+        assert!(executor.stop_worker(NO_HURRY));
     }
 
     /// The launch scope's identity is its handle's: a headless executor's
@@ -427,6 +434,6 @@ mod tests {
         );
         executor.stop_main();
         executor.drain();
-        assert!(executor.stop_worker(Duration::from_secs(1)));
+        assert!(executor.stop_worker(NO_HURRY));
     }
 }
