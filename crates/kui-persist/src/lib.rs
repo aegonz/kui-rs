@@ -74,7 +74,8 @@
 //!
 //! [`flush_all`] saves every store's changes now and waits, within a bound
 //! and taking no store's lock ([`Store::flush`] does it for one store);
-//! [`save_all_soon`] starts every pending save now; [`set_thread_hook`]
+//! [`save_all_soon`] starts every pending save now (with none pending, one
+//! atomic load and nothing else); [`set_thread_hook`]
 //! gives the save thread a function to run first (KUI's app layer sets its
 //! scheduling class there). When the last handle of a store drops with a
 //! change unsaved, the save thread saves it at once and then frees the

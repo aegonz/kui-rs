@@ -120,7 +120,8 @@ pub(crate) enum Written {
 }
 
 /// Stores that hold a change the save thread has not written; a flush of
-/// every store returns at once while it is 0 and no sync is owed.
+/// every store returns at once while it is 0 and no sync is owed, and
+/// [`save_all_soon`] while it is 0.
 pub(crate) static DIRTY_STORES: AtomicUsize = AtomicUsize::new(0);
 
 struct Saver {
@@ -389,7 +390,18 @@ pub(crate) fn withdraw(file: &Path, wanted: u64) -> bool {
 }
 
 /// Saves every change now, skipping the quiet periods (not the writes).
+///
+/// While no store holds an unsaved change it returns at once: one atomic
+/// load, no lock, and no wake of the save thread.
 pub fn save_all_soon() {
+    // A store going dirty on another thread at this moment may still read
+    // as clean here. Its first change wakes the save thread itself (after
+    // the count goes up), so skipping the nudge then costs only the skip of
+    // that change's quiet period: it saves when the period ends. A change
+    // the calling thread made before the call is always counted.
+    if DIRTY_STORES.load(Ordering::Acquire) == 0 {
+        return;
+    }
     if let Some(saver) = SAVER.get() {
         lock(&saver.state).soon = true;
         saver.thread.unpark();
