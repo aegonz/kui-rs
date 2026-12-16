@@ -420,6 +420,9 @@ pub struct InitCx<'a> {
     props: Option<&'a dyn Any>,
     /// The states made so far at this init, in order.
     made: &'a mut Owned,
+    /// The window's command bits, where its remembered values live (design
+    /// 1.12 §3.8): a node claims and reads its own at its init.
+    pub(super) remembered: &'a mut super::commands::CommandBits,
 }
 
 impl<'a> InitCx<'a> {
@@ -477,6 +480,7 @@ impl<'a> InitCx<'a> {
             memos: &mut *self.memos,
             props: self.props,
             made: &mut *self.made,
+            remembered: &mut *self.remembered,
         }
     }
 
@@ -517,6 +521,7 @@ impl Phases {
             memos: &mut self.memos,
             props: None,
             made: &mut made,
+            remembered: &mut self.marks.commands,
         });
         if !made.is_empty() {
             self.tree.table.set_owns_state(node);
