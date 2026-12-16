@@ -8,11 +8,23 @@
 //! that way. Both give upper bounds: a starved poller counts less, never
 //! more. A lower bound is read on the wall clock, which a stop only
 //! lengthens.
+//!
+//! A test whose purpose is a wall-clock bound asserts it only under
+//! [`strict`]: the merge train's timing check runs the tests on its strict
+//! list with `KUI_TIMING_STRICT=1`, on a quiet machine, with nothing
+//! stopped. Every other run asserts the test's
+//! orderings and a loose bound in counted time.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Whether this run asserts wall-clock bounds: `KUI_TIMING_STRICT=1`,
+/// which only the timing check's quiet run sets.
+pub(crate) fn strict() -> bool {
+    std::env::var_os("KUI_TIMING_STRICT").is_some_and(|value| value == "1")
+}
 
 /// The most one poll of [`Running`] counts.
 pub(crate) const POLL_MOST: Duration = Duration::from_secs(1);
