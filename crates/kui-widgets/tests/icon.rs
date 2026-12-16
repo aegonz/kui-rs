@@ -63,13 +63,30 @@ static WITH_OTHER: Feel = FEEL.derive("other").with_glyphs(&OTHER);
 
 fn fonts() -> Arc<FontLibrary> {
     static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
-    Arc::clone(LIB.get_or_init(|| {
-        let builder = FontLibrary::builder()
-            .system_fonts(SystemFonts::None)
-            .font_data(PLEX_SANS)
-            .default_family(PLEX_SANS_FAMILY);
-        Arc::new(builder.icon_sets(&[&MARKS]).build())
-    }))
+    Arc::clone(LIB.get_or_init(|| library(&MARKS)))
+}
+
+/// The test icons in the bold weight alone, as a theme that names only
+/// Bold links Phosphor.
+static BOLD_ONLY: IconSet = IconSet {
+    id: CatalogId::ICONS,
+    name: "bold only",
+    faces: [None, TEST_ICONS.faces[0], None],
+    codes: TEST_ICONS.codes,
+    licence: TEST_ICONS.licence,
+};
+
+fn bold_only() -> Arc<FontLibrary> {
+    static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
+    Arc::clone(LIB.get_or_init(|| library(&BOLD_ONLY)))
+}
+
+fn library(set: &'static IconSet) -> Arc<FontLibrary> {
+    let builder = FontLibrary::builder()
+        .system_fonts(SystemFonts::None)
+        .font_data(PLEX_SANS)
+        .default_family(PLEX_SANS_FAMILY);
+    Arc::new(builder.icon_sets(&[set]).build())
 }
 
 kui_core::state! {
@@ -146,7 +163,11 @@ struct Window {
 
 impl Window {
     fn new(feel: &'static Feel, show: Show, scale: f32) -> Self {
-        let text = TextConfig::new(fonts(), DeclaredStyles::new());
+        Self::with_fonts(feel, show, scale, fonts())
+    }
+
+    fn with_fonts(feel: &'static Feel, show: Show, scale: f32, fonts: Arc<FontLibrary>) -> Self {
+        let text = TextConfig::new(fonts, DeclaredStyles::new());
         let config = Config::default().with_text(text);
         let mut unrooted = Phases::unrooted(config, || {}, |_| {});
         unrooted.set_viewport((200.0 * scale) as u32, (200.0 * scale) as u32, scale);
@@ -320,42 +341,101 @@ fn a_feel_switch_draws_only_the_icons_it_picks() {
     assert_eq!(window.frame(), [0, 0, 0, 2, 0]);
 }
 
-/// A role whose set has neither the feel's weight nor a Regular face is
-/// found before a window opens, as it would draw nothing.
+/// A role whose set the fonts were not built with is found before a window
+/// opens, as it would draw nothing; a set that lacks the feel's weight but
+/// has another is drawn in that one, so nothing is missing.
 #[test]
 fn its_roles_are_checked_against_the_fonts() {
     assert_eq!(ONE.missing_in(&fonts()), None);
-    static BOLD_ONLY: IconSet = IconSet {
-        id: CatalogId::ICONS,
-        name: "bold only",
-        faces: [None, TEST_ICONS.faces[0], None],
-        codes: TEST_ICONS.codes,
-        licence: TEST_ICONS.licence,
-    };
     static BOLD_ROLES: GlyphRoles = GlyphRoles::new(&[&BOLD_ONLY], WEIGHTS, roles(1));
-    let builder = FontLibrary::builder()
+    assert_eq!(
+        BOLD_ROLES.missing_in(&bold_only()),
+        None,
+        "the regular weight, drawn in Bold"
+    );
+    let no_icons = FontLibrary::builder()
         .system_fonts(SystemFonts::None)
         .font_data(PLEX_SANS)
-        .default_family(PLEX_SANS_FAMILY);
-    let bold_only = builder.icon_sets(&[&BOLD_ONLY]).build();
+        .default_family(PLEX_SANS_FAMILY)
+        .build();
     assert_eq!(
-        BOLD_ROLES.missing_in(&bold_only),
+        ONE.missing_in(&no_icons),
         Some((Glyph::ALL[0], IconWeight::Regular)),
-        "the regular weight, with no Regular to fall back to"
+        "a set the fonts do not hold"
     );
-    static SMALL_ONLY: GlyphRoles = GlyphRoles::new(
-        &[&BOLD_ONLY],
-        IconWeights {
-            regular: IconWeight::Bold,
-            small: IconWeight::Bold,
-        },
-        roles(1),
-    );
-    assert_eq!(
-        SMALL_ONLY.missing_in(&bold_only),
-        None,
-        "Bold alone is drawn"
-    );
+}
+
+/// A weight the icon's set lacks is drawn in the nearest it has: Regular,
+/// then Bold, then Fill. Under a theme that links Bold alone, an icon
+/// asked for in Regular or Fill is drawn in Bold.
+#[test]
+fn a_weight_the_set_lacks_is_drawn_in_the_nearest_it_has() {
+    let at = |weight| Window::with_fonts(&WITH_ONE, Show::Weight(weight), 2.0, bold_only()).icon();
+    let in_bold = bold_only()
+        .icon(mark(0), IconWeight::Bold, 32)
+        .expect("held")
+        .key;
+    for weight in [IconWeight::Regular, IconWeight::Bold, IconWeight::Fill] {
+        assert_eq!(at(weight), in_bold, "{weight:?}");
+    }
+}
+
+/// A fallback changes the look with no error, so it is logged at debug
+/// level: once for each icon and weight asked for, however often it is
+/// drawn. (A release build caps the level at warn, so says nothing.) The
+/// once-only list is the process's, so this is the one test here that
+/// draws a fallback with debug logging on; the others log nothing and
+/// leave the list as it was.
+#[cfg(debug_assertions)]
+#[test]
+fn a_fallback_is_logged_once_for_each_icon_and_weight() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+    /// Counts the icon module's debug lines, on this thread alone: every
+    /// call asks it, so another test's thread, with no subscriber, logs
+    /// nothing.
+    struct Count;
+    impl Subscriber for Count {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::DEBUG
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if event.metadata().target().starts_with("kui_widgets::icon") {
+                FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+    tracing::subscriber::with_default(Count, || {
+        let draw = |weight| {
+            let _ = Window::with_fonts(&WITH_ONE, Show::Weight(weight), 2.0, bold_only());
+        };
+        draw(IconWeight::Bold);
+        assert_eq!(
+            FALLBACKS.load(Ordering::Relaxed),
+            0,
+            "Bold is the set's own"
+        );
+        draw(IconWeight::Regular);
+        draw(IconWeight::Regular);
+        assert_eq!(FALLBACKS.load(Ordering::Relaxed), 1, "Regular, once");
+        draw(IconWeight::Fill);
+        draw(IconWeight::Regular);
+        assert_eq!(FALLBACKS.load(Ordering::Relaxed), 2, "Fill, once more");
+    });
 }
 
 /// A change of its cell draws the one icon again.

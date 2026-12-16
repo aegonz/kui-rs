@@ -32,6 +32,9 @@ kui-records.workspace = true
 kui-text.workspace = true
 # The theme's background colour.
 kui-types.workspace = true
+# One debug line when an icon falls back to a weight its set has (capped at
+# warn in release builds, so none there); kui-text already reaches it.
+tracing.workspace = true
 
 [dev-dependencies]
 # The overflow counter (`Visits::overflows`) the clip and scroll tests read.
