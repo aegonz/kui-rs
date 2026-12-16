@@ -150,7 +150,8 @@ fn always_loop_keeps_playing_hidden_with_zero_stops_and_bounded_control_wakes() 
 
 #[test]
 fn sleeping_is_allowed_is_written_on_change_not_at_every_running_wake() {
-    let (audio, mut src) = open_property_source(Duration::from_millis(80));
+    let clock = Clock::new();
+    let (audio, mut src) = open_property_source_on(Duration::from_millis(80), &clock);
     load_always_bank(&audio);
     let tx = audio.tx();
     let id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
@@ -165,16 +166,23 @@ fn sleeping_is_allowed_is_written_on_change_not_at_every_running_wake() {
     let wakes_start = audio.control_wakes();
     // About 5 idle_tails of running wakes, a callback every 10 ms.
     for _ in 0..40 {
-        std::thread::sleep(Duration::from_millis(10));
-        let t = kui_frame::timings::stamp_ns(Instant::now());
+        std::thread::sleep(TICK);
+        let t = clock.step(TICK);
         let _ = src.drive_callback(t, t, true);
     }
+    // No callback for 600 ms of the wall clock while the scripted clock
+    // holds: what a stop of the machine or a starved test thread looks like
+    // to the control thread. Its 500 ms stall check reads the clock, so it
+    // finds nothing to restart.
+    std::thread::sleep(Duration::from_millis(600));
+    let t = clock.now();
+    let _ = src.drive_callback(t, t, true);
     let wakes = audio.control_wakes() - wakes_start;
     assert!(wakes >= 3, "the control thread woke while running: {wakes}");
     assert_eq!(
         audio.stats().stall_restarts,
         stalls,
-        "a stall restart ran (this thread was starved for 500 ms): its stop and start write too"
+        "a stall restart ran: its stop and start write too"
     );
     assert_eq!(
         src.sleeping_allowed_writes(),
@@ -185,7 +193,7 @@ fn sleeping_is_allowed_is_written_on_change_not_at_every_running_wake() {
     // The loop stops: a change, so the next running wake writes 1 (and the
     // idle stop that follows writes 1 again).
     tx.stop_loop(id);
-    let t = kui_frame::timings::stamp_ns(Instant::now());
+    let t = clock.step(TICK);
     let _ = src.drive_callback(t, t, true);
     assert!(
         wait_sleeping_allowed(&src, true, Duration::from_secs(1)),
@@ -195,7 +203,8 @@ fn sleeping_is_allowed_is_written_on_change_not_at_every_running_wake() {
 
 #[test]
 fn sleeping_is_allowed_flips_at_running_wakes_while_the_output_stays_running() {
-    let (audio, mut src) = open_property_source(Duration::from_millis(80));
+    let clock = Clock::new();
+    let (audio, mut src) = open_property_source_on(Duration::from_millis(80), &clock);
     load_always_bank(&audio);
     audio.hold_warm(true);
     assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
@@ -209,17 +218,17 @@ fn sleeping_is_allowed_flips_at_running_wakes_while_the_output_stays_running() {
     let tx = audio.tx();
     let id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
     for _ in 0..30 {
-        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let t = clock.step(TICK);
         let _ = src.drive_callback(t, t, true);
         if src.last_sleeping_allowed() == Some(false) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(TICK);
     }
     assert_eq!(
         audio.stats().stall_restarts,
         stalls,
-        "a stall restart ran (this thread was starved for 500 ms): its stop and start write too"
+        "a stall restart ran: its stop and start write too"
     );
     assert_eq!(src.last_sleeping_allowed(), Some(false));
     assert_eq!(src.sleeping_allowed_writes(), writes + 1);
@@ -227,17 +236,17 @@ fn sleeping_is_allowed_flips_at_running_wakes_while_the_output_stays_running() {
     // The loop stops; the output stays held warm, so a running wake writes 1.
     tx.stop_loop(id);
     for _ in 0..30 {
-        let t = kui_frame::timings::stamp_ns(Instant::now());
+        let t = clock.step(TICK);
         let _ = src.drive_callback(t, t, true);
         if src.last_sleeping_allowed() == Some(true) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(TICK);
     }
     assert_eq!(
         audio.stats().stall_restarts,
         stalls,
-        "a stall restart ran (this thread was starved for 500 ms): its stop and start write too"
+        "a stall restart ran: its stop and start write too"
     );
     assert_eq!(src.last_sleeping_allowed(), Some(true));
     assert_eq!(src.sleeping_allowed_writes(), writes + 2);
@@ -253,7 +262,8 @@ fn sleeping_is_allowed_flips_at_running_wakes_while_the_output_stays_running() {
 /// writing (F-765).
 #[test]
 fn a_refused_sleeping_write_is_tried_again_at_the_next_running_wake_then_not() {
-    let (audio, mut src) = open_property_source(Duration::from_millis(80));
+    let clock = Clock::new();
+    let (audio, mut src) = open_property_source_on(Duration::from_millis(80), &clock);
     load_always_bank(&audio);
     audio.hold_warm(true);
     assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
@@ -267,8 +277,8 @@ fn a_refused_sleeping_write_is_tried_again_at_the_next_running_wake_then_not() {
     let refused_from = src.sleeping_allowed_writes();
     let wakes_from = audio.control_wakes();
     for _ in 0..30 {
-        std::thread::sleep(Duration::from_millis(10));
-        let t = kui_frame::timings::stamp_ns(Instant::now());
+        std::thread::sleep(TICK);
+        let t = clock.step(TICK);
         let _ = src.drive_callback(t, t, true);
     }
     let tries = src.sleeping_allowed_writes() - refused_from;
@@ -285,15 +295,15 @@ fn a_refused_sleeping_write_is_tried_again_at_the_next_running_wake_then_not() {
     let landed = src.sleeping_allowed_writes();
     let wakes_from = audio.control_wakes();
     for _ in 0..30 {
-        std::thread::sleep(Duration::from_millis(10));
-        let t = kui_frame::timings::stamp_ns(Instant::now());
+        std::thread::sleep(TICK);
+        let t = clock.step(TICK);
         let _ = src.drive_callback(t, t, true);
     }
     assert!(audio.control_wakes() - wakes_from >= 2, "the thread woke");
     assert_eq!(
         audio.stats().stall_restarts,
         stalls,
-        "a stall restart ran (this thread was starved for 500 ms): its stop and start write too"
+        "a stall restart ran: its stop and start write too"
     );
     assert_eq!(
         src.sleeping_allowed_writes(),
@@ -304,49 +314,80 @@ fn a_refused_sleeping_write_is_tried_again_at_the_next_running_wake_then_not() {
 
 /// A running output reads the UI-sound setting at its start, then at most
 /// once a reread period, not at every wake; a changed setting shows within
-/// one period and one wake (F-765).
+/// one period and one wake (F-765). The period passes on the scripted clock,
+/// which the test holds and steps (F-996).
 #[test]
 fn a_running_output_rereads_the_ui_sound_setting_once_a_period() {
-    let (audio, mut src) = open_property_source(Duration::from_millis(40));
-    src.set_ui_sound_reread(Duration::from_millis(250));
+    let clock = Clock::new();
+    let (audio, mut src) = open_property_source_on(Duration::from_millis(40), &clock);
+    let period = Duration::from_millis(250);
+    src.set_ui_sound_reread(period);
     load_always_bank(&audio);
     audio.hold_warm(true);
     assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
     assert!(audio.ui_sounds_enabled());
     let stalls = audio.stats().stall_restarts;
     let reads_from = src.ui_sound_reads();
+
+    // The clock holds: the control thread wakes (every 40 ms of the wall
+    // clock) but no period passes, so no wake reads.
     let wakes_from = audio.control_wakes();
-    let from = Instant::now();
+    let mut ticks = 0;
+    while audio.control_wakes() - wakes_from < 8 && ticks < MOST_TICKS {
+        std::thread::sleep(TICK);
+        let t = clock.now();
+        let _ = src.drive_callback(t, t, true);
+        ticks += 1;
+    }
+    let wakes = audio.control_wakes() - wakes_from;
+    assert!(wakes >= 8, "{wakes} wakes in {ticks} ticks");
+    assert_eq!(
+        src.ui_sound_reads(),
+        reads_from,
+        "a read with no period passed on the clock, over {wakes} wakes"
+    );
+
+    // 800 ms on the clock, a tick at a time: three periods pass.
+    let from = clock.now();
+    let wakes_from = audio.control_wakes();
     for _ in 0..80 {
-        std::thread::sleep(Duration::from_millis(10));
-        let t = kui_frame::timings::stamp_ns(Instant::now());
+        std::thread::sleep(TICK);
+        let t = clock.step(TICK);
         let _ = src.drive_callback(t, t, true);
     }
-    let elapsed = from.elapsed();
+    let passed = Duration::from_nanos(clock.now() - from);
     let reads = src.ui_sound_reads() - reads_from;
     let wakes = audio.control_wakes() - wakes_from;
-    let periods = (elapsed.as_millis() / 250) as usize;
+    let periods = (passed.as_millis() / period.as_millis()) as usize;
     assert_eq!(
         audio.stats().stall_restarts,
         stalls,
-        "a stall restart ran (this thread was starved for 500 ms): its start reads too"
+        "a stall restart ran: its start reads too"
     );
-    assert!(wakes >= 8, "{wakes} wakes in {elapsed:?}");
+    assert!(wakes >= 8, "{wakes} wakes in {passed:?} on the clock");
     assert!(
         (1..=periods + 1).contains(&reads),
-        "{reads} reads in {elapsed:?} at one a 250 ms period ({wakes} wakes)"
+        "{reads} reads in {passed:?} on the clock at one a period ({wakes} wakes)"
     );
 
+    // The setting changes; the clock moves on a period and a tick, then
+    // holds: a wake shows the change.
     src.set_ui_sounds_pref(Some(kui_audio::testing::UiSoundPref::Bool(false)));
-    let deadline = Instant::now() + Duration::from_millis(600);
-    while audio.ui_sounds_enabled() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-        let t = kui_frame::timings::stamp_ns(Instant::now());
+    let changed_at = clock.now();
+    let most = u64::try_from((period + TICK).as_nanos()).expect("a short period");
+    let mut ticks = 0;
+    while audio.ui_sounds_enabled() && ticks < MOST_TICKS {
+        std::thread::sleep(TICK);
+        if clock.now() - changed_at < most {
+            clock.step(TICK);
+        }
+        let t = clock.now();
         let _ = src.drive_callback(t, t, true);
+        ticks += 1;
     }
     assert!(
         !audio.ui_sounds_enabled(),
-        "the change shows within a period"
+        "the change shows within a period on the clock ({ticks} ticks)"
     );
 }
 
@@ -1504,7 +1545,49 @@ fn always_loop_with_no_free_tail_is_cut_and_counted() {
 // start (the fade would replay a sound the app already ended)
 // ---------------------------------------------------------------------------
 
+/// The step a test moves [`Clock`] by, beside each sleep of the same length.
+const TICK: Duration = Duration::from_millis(10);
+
+/// The most ticks a test waits for a wake or a read: at least a minute of
+/// sleeps, and a stop of the machine counts as one tick.
+const MOST_TICKS: u32 = 6_000;
+
+/// A scripted clock (stamp-domain ns, from 1 s) for
+/// [`open_property_source_on`]: the control thread's 500 ms stall check and
+/// its UI-sound reread read it, so time passes for them only as the test
+/// steps it. A stop of the test process (a timing check's freeze, both
+/// threads stopped together) or a starved test thread moves neither (F-996).
+struct Clock(Arc<AtomicU64>);
+
+impl Clock {
+    fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(1_000_000_000)))
+    }
+
+    fn now(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Moves the clock on by `by`; returns the new time.
+    fn step(&self, by: Duration) -> u64 {
+        let by = u64::try_from(by.as_nanos()).expect("a short step");
+        self.0.fetch_add(by, Ordering::AcqRel) + by
+    }
+}
+
 fn open_property_source(idle_tail: Duration) -> (Audio, FakePropertySource) {
+    open_property_source_with(idle_tail, None)
+}
+
+/// [`open_property_source`] on `clock`.
+fn open_property_source_on(idle_tail: Duration, clock: &Clock) -> (Audio, FakePropertySource) {
+    open_property_source_with(idle_tail, Some(Arc::clone(&clock.0)))
+}
+
+fn open_property_source_with(
+    idle_tail: Duration,
+    clock: Option<Arc<AtomicU64>>,
+) -> (Audio, FakePropertySource) {
     let dev = FakeDeviceSpec {
         id: 10,
         alive: true,
@@ -1520,15 +1603,15 @@ fn open_property_source(idle_tail: Duration) -> (Audio, FakePropertySource) {
             sample_rate: 48_000,
         },
     };
-    FakePropertySource::open(
-        AudioConfig {
-            frames: 128,
-            idle_tail,
-            ..Default::default()
-        },
-        Some(dev),
-        None,
-    )
+    let config = AudioConfig {
+        frames: 128,
+        idle_tail,
+        ..Default::default()
+    };
+    match clock {
+        None => FakePropertySource::open(config, Some(dev), None),
+        Some(clock) => FakePropertySource::open_scripted(config, Some(dev), None, clock),
+    }
     .expect("open FakePropertySource")
 }
 
