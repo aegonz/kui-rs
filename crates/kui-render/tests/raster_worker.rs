@@ -15,7 +15,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ use kui_records::{
     SegmentId, SlotRef,
 };
 use kui_render::{
-    DeviceOptions, DeviceShared, Outcome, Raster, RasterOut, RasterSource, RasterStop,
+    ApplyReport, DeviceOptions, DeviceShared, Outcome, Raster, RasterOut, RasterSource, RasterStop,
     RetainedTarget, WindowConfig, WindowRenderer,
 };
 use kui_types::Color;
@@ -284,22 +284,154 @@ fn covered([x, y]: [usize; 2]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Wait up to 10 s for `done`.
+/// The most one poll gap adds to counted time ([`Running`], [`Ticker`]):
+/// a stop of the test run (a timing check's freeze stops it whole) counts
+/// as one gap.
+const GAP_MOST: Duration = Duration::from_millis(100);
+
+/// How long a wait for something that must come may run, in counted time.
+const MUST_COME: Duration = Duration::from_mins(1);
+
+/// Time counted by its own polls: each adds the time since the one before,
+/// at most [`GAP_MOST`].
+struct Running {
+    last: Instant,
+    ran: Duration,
+}
+
+impl Running {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            ran: Duration::ZERO,
+        }
+    }
+
+    fn poll(&mut self) -> Duration {
+        self.poll_at(Instant::now())
+    }
+
+    fn poll_at(&mut self, now: Instant) -> Duration {
+        self.ran += now.saturating_duration_since(self.last).min(GAP_MOST);
+        self.last = now;
+        self.ran
+    }
+}
+
+/// Counted time: short gaps count whole, and a ten-minute one (the run
+/// stopped and resumed) counts as one [`GAP_MOST`].
+#[test]
+fn a_stop_counts_as_one_gap() {
+    let mut running = Running::new();
+    let start = running.last;
+    let ms = Duration::from_millis;
+    assert_eq!(running.poll_at(start + ms(5)), ms(5));
+    let resumed = start + ms(5) + Duration::from_mins(10);
+    assert_eq!(running.poll_at(resumed), ms(5) + GAP_MOST);
+    assert_eq!(running.poll_at(resumed + ms(5)), ms(10) + GAP_MOST);
+}
+
+/// Wait up to [`MUST_COME`] of counted time for `done`.
 fn eventually(what: &str, mut done: impl FnMut() -> bool) {
-    let start = Instant::now();
+    let mut running = Running::new();
     while !done() {
-        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        assert!(running.poll() < MUST_COME, "{what}");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
 
+/// Counts the time a call runs on a thread of its own, polling every
+/// millisecond ([`Running`]) and once more after the stop, so a call that
+/// ran `t` without being stopped counts at least `t`. The window's wait
+/// for its first uses is wall-clock time, which a stop of the test run
+/// cuts short; this tells such a wait from one that ran its bound.
+struct Ticker {
+    counted: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl Ticker {
+    fn start() -> Self {
+        let counted = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (count, stopped) = (Arc::clone(&counted), Arc::clone(&stop));
+        // Counted from here, not from the thread's start.
+        let mut running = Running::new();
+        let thread = std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(1));
+                let ran = running.poll().as_nanos();
+                count.store(u64::try_from(ran).unwrap_or(u64::MAX), Ordering::Release);
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        Self {
+            counted,
+            stop,
+            thread,
+        }
+    }
+
+    /// The counted time since the start.
+    fn stop(self) -> Duration {
+        self.stop.store(true, Ordering::Release);
+        self.thread.join().expect("the ticker returns");
+        Duration::from_nanos(self.counted.load(Ordering::Acquire))
+    }
+}
+
+/// `window`'s apply of `delta`, and whether a wait in it was cut short: it
+/// timed out within less counted time than `bound`, the window's first-use
+/// wait, as only a stop of the test run (or a wall clock that jumped) can
+/// make it. A try whose wait was cut says nothing.
+fn uncut_apply(
+    window: &mut WindowRenderer,
+    delta: &FrameDelta,
+    bound: Duration,
+) -> (ApplyReport, bool) {
+    let timed_out = window.counters().glyphs.timed_out;
+    let ticker = Ticker::start();
+    let applied = window.apply(delta);
+    let counted = ticker.stop();
+    let cut = window.counters().glyphs.timed_out > timed_out && counted < bound;
+    (applied, cut)
+}
+
+/// Tries `attempt` until one returns `Some`, at most four times: a try
+/// returns `None` when a wait in it was cut short ([`uncut_apply`]).
+fn until_uncut(mut attempt: impl FnMut() -> Option<()>) {
+    for tried in 1..=4 {
+        if attempt().is_some() {
+            return;
+        }
+        eprintln!("a first-use wait was cut short by a stop (try {tried} of 4)");
+    }
+    panic!("a first-use wait was cut short in all 4 tries");
+}
+
+/// The first-use wait of a window whose wait must end by a wake, long
+/// before it runs out.
+const WOKEN_WITHIN: Duration = Duration::from_secs(5);
+
 #[test]
 fn a_first_use_lands_within_the_apply_that_assigned_it() {
+    until_uncut(a_first_use_lands_once);
+}
+
+/// One try of [`a_first_use_lands_within_the_apply_that_assigned_it`]: `None` when a wait was cut short by a stop.
+fn a_first_use_lands_once() -> Option<()> {
     let mut rig = Rig::new(&DeviceOptions::default(), true);
     // A wait far past the worker's raster: it ends when the raster lands.
-    let mut window = rig.window(Duration::from_secs(5));
+    let mut window = rig.window(WOKEN_WITHIN);
     let target = RetainedTarget::new(&rig.shared, 48, 32);
-    let applied = window.apply(&draw(&[(0, key(COVERAGE, 0), [10.0, 20.0])], true));
+    let first = draw(&[(0, key(COVERAGE, 0), [10.0, 20.0])], true);
+    let (applied, cut) = uncut_apply(&mut window, &first, WOKEN_WITHIN);
+    if cut {
+        return None;
+    }
     assert_eq!(applied.slot_bytes, 16, "it landed in this apply");
     assert_eq!(window.render(&target).outcome, Outcome::Full);
     // The worker may be done before the apply's end: then nothing is
@@ -339,7 +471,11 @@ fn a_first_use_lands_within_the_apply_that_assigned_it() {
     assert!(!window.set_glyph_waker(|| {}), "one waker a window");
     // A new glyph whose raster lands within its apply damages its run
     // alone.
-    let applied = window.apply(&draw(&[(1, key(COVERAGE, 1), [30.0, 20.0])], false));
+    let second = draw(&[(1, key(COVERAGE, 1), [30.0, 20.0])], false);
+    let (applied, cut) = uncut_apply(&mut window, &second, WOKEN_WITHIN);
+    if cut {
+        return None;
+    }
     assert_eq!(applied.slot_bytes, 16);
     assert!(
         matches!(window.render(&target).outcome, Outcome::Damaged(_)),
@@ -350,77 +486,88 @@ fn a_first_use_lands_within_the_apply_that_assigned_it() {
     // A stopped worker returns, and no window waits for its first uses.
     rig.stop();
     let waited = window.counters().glyphs.waited;
-    let start = Instant::now();
     window.apply(&draw(&[(2, key(COVERAGE, 2), [10.0, 30.0])], false));
-    assert!(start.elapsed() < Duration::from_secs(1), "no wait");
     let glyphs = window.counters().glyphs;
-    assert_eq!((glyphs.waited, glyphs.pending), (waited, 1), "{glyphs:?}");
+    assert_eq!(
+        (glyphs.waited, glyphs.pending),
+        (waited, 1),
+        "no wait: {glyphs:?}"
+    );
     assert_eq!(rig.shared.glyph_atlas_stats().queued, 1, "it stays queued");
     assert!(
         rig.shared.raster_worker().is_some(),
         "a stopped worker's device takes another"
     );
+    Some(())
 }
 
 #[test]
 fn a_stop_ends_a_window_s_wait_and_no_window_waits_after_it() {
+    until_uncut(a_stop_ends_once);
+}
+
+/// One try of [`a_stop_ends_a_window_s_wait_and_no_window_waits_after_it`]: `None` when a wait was cut short by a stop.
+fn a_stop_ends_once() -> Option<()> {
     // The worker is held inside its chunk while the window waits; the
     // stop wakes the window long before its 5 s, and the next first use
     // does not wait for the stopping worker.
     let mut rig = Rig::new(&DeviceOptions::default(), false);
-    let mut window = rig.window(Duration::from_secs(5));
+    let mut window = rig.window(WOKEN_WITHIN);
     let shared = Arc::clone(&rig.shared);
     let stop = rig.stop.clone();
     let stopper = std::thread::spawn(move || {
         eventually("the window waits", || shared.glyph_windows_waiting() == 1);
         stop.stop();
     });
-    let start = Instant::now();
-    window.apply(&draw(&[(0, key(COVERAGE, 0), [10.0, 20.0])], true));
-    let took = start.elapsed();
+    let first = draw(&[(0, key(COVERAGE, 0), [10.0, 20.0])], true);
+    let (_, cut) = uncut_apply(&mut window, &first, WOKEN_WITHIN);
     stopper.join().expect("the stop is asked for");
-    assert!(took < Duration::from_secs(2), "woken by the stop: {took:?}");
+    if cut {
+        return None;
+    }
     let glyphs = window.counters().glyphs;
     assert_eq!(
         (glyphs.waited, glyphs.timed_out, glyphs.overflow),
         (1, 0, 1),
-        "{glyphs:?}"
+        "woken by the stop: {glyphs:?}"
     );
     // The worker is still inside its chunk.
-    let start = Instant::now();
     window.apply(&draw(&[(1, key(COVERAGE, 1), [30.0, 20.0])], false));
-    assert!(start.elapsed() < Duration::from_secs(2), "no wait");
-    assert_eq!(window.counters().glyphs.waited, 1);
+    assert_eq!(window.counters().glyphs.waited, 1, "no wait");
     rig.stop();
+    Some(())
 }
 
 #[test]
 fn a_waiting_window_is_woken_when_its_last_raster_lands() {
+    until_uncut(a_waiting_window_once);
+}
+
+/// One try of [`a_waiting_window_is_woken_when_its_last_raster_lands`]: `None` when a wait was cut short by a stop.
+fn a_waiting_window_once() -> Option<()> {
     // The worker is held until the window is inside its wait; then both
     // rasters land within it, and the wait ends long before its 5 s.
     let rig = Rig::new(&DeviceOptions::default(), false);
-    let mut window = rig.window(Duration::from_secs(5));
+    let mut window = rig.window(WOKEN_WITHIN);
     let gate = Arc::clone(&rig.gate);
     let shared = Arc::clone(&rig.shared);
     let opener = std::thread::spawn(move || {
         eventually("the window waits", || shared.glyph_windows_waiting() == 1);
         gate.set(true);
     });
-    let start = Instant::now();
-    let applied = window.apply(&draw(
+    let both = draw(
         &[
             (0, key(COVERAGE, 0), [10.0, 20.0]),
             (1, key(COVERAGE, 1), [30.0, 20.0]),
         ],
         true,
-    ));
-    let took = start.elapsed();
-    opener.join().expect("the gate opens");
-    assert_eq!(applied.slot_bytes, 32, "both landed in this apply");
-    assert!(
-        took < Duration::from_secs(2),
-        "woken, not timed out: {took:?}"
     );
+    let (applied, cut) = uncut_apply(&mut window, &both, WOKEN_WITHIN);
+    opener.join().expect("the gate opens");
+    if cut {
+        return None;
+    }
+    assert_eq!(applied.slot_bytes, 32, "both landed in this apply");
     let glyphs = window.counters().glyphs;
     assert_eq!(
         (
@@ -433,6 +580,7 @@ fn a_waiting_window_is_woken_when_its_last_raster_lands() {
         (1, 0, 2, 0, 0),
         "{glyphs:?}"
     );
+    Some(())
 }
 
 #[test]
@@ -626,17 +774,32 @@ fn assign(keys: &[GlyphKeyBits], generation: u8, full: bool) -> FrameDelta {
 
 #[test]
 fn first_uses_no_slot_wants_go_behind_the_wanted_ones_and_no_window_waits_on_them() {
+    until_uncut(first_uses_no_slot_wants_once);
+}
+
+/// One try of
+/// [`first_uses_no_slot_wants_go_behind_the_wanted_ones_and_no_window_waits_on_them`]:
+/// `None` when a wait was cut short by a stop.
+fn first_uses_no_slot_wants_once() -> Option<()> {
     // The worker is held on a prewarm key while 300 slots are assigned
     // new keys, and then, before the worker reaches them, all one other
     // key: more abandoned first uses than one look under the lock takes.
+    // The window waits 1 s: the first apply's wait runs out (its keys are
+    // behind the held one), and the second's ends when the wanted key
+    // lands, which a loaded machine may delay well past a few
+    // milliseconds.
     let rig = Rig::new(&DeviceOptions::default(), false);
-    let mut window = rig.window(Duration::from_millis(50));
+    let wait = Duration::from_secs(1);
+    let mut window = rig.window(wait);
     let held = key(COVERAGE, 200);
     let gone: Vec<_> = (0..300).map(|n| key(COVERAGE, 300 + n)).collect();
     let wanted = key(COVERAGE, 201);
     assert_eq!(rig.shared.prewarm_glyphs([held]), 1);
     eventually("the worker holds the prewarm key", || rig.gate.held() == 1);
-    window.apply(&assign(&gone, 1, true));
+    let (_, cut) = uncut_apply(&mut window, &assign(&gone, 1, true), wait);
+    if cut {
+        return None;
+    }
     let counted = window.counters().glyphs;
     assert_eq!(
         (counted.timed_out, counted.pending),
@@ -650,8 +813,11 @@ fn first_uses_no_slot_wants_go_behind_the_wanted_ones_and_no_window_waits_on_the
         eventually("the window waits", || shared.glyph_windows_waiting() == 1);
         gate.set(true);
     });
-    window.apply(&assign(&[wanted; 300], 2, false));
+    let (_, cut) = uncut_apply(&mut window, &assign(&[wanted; 300], 2, false), wait);
     opener.join().expect("the gate opens");
+    if cut {
+        return None;
+    }
     let counted = window.counters().glyphs;
     assert_eq!(
         (
@@ -670,6 +836,7 @@ fn first_uses_no_slot_wants_go_behind_the_wanted_ones_and_no_window_waits_on_the
     assert_eq!(log[..2], [held, wanted], "the wanted key first");
     assert_eq!(log[2..], gone, "the abandoned ones last, as prewarm");
     assert_eq!(rig.shared.glyph_atlas_stats().abandoned, 300);
+    Some(())
 }
 
 #[test]
@@ -778,6 +945,13 @@ fn an_rgba_raster_is_padded_by_whole_texels_placed_and_drawn_in_its_own_colour()
 
 #[test]
 fn a_worker_dropped_unstopped_detaches_and_its_stopper_stops_no_later_one() {
+    until_uncut(a_worker_dropped_once);
+}
+
+/// One try of
+/// [`a_worker_dropped_unstopped_detaches_and_its_stopper_stops_no_later_one`]:
+/// `None` when a wait was cut short by a stop.
+fn a_worker_dropped_once() -> Option<()> {
     let shared = common::device(&DeviceOptions::default());
     let first = shared.raster_worker().expect("the device's first worker");
     assert!(shared.raster_worker().is_none(), "one worker a device");
@@ -785,7 +959,7 @@ fn a_worker_dropped_unstopped_detaches_and_its_stopper_stops_no_later_one() {
     let mut window = WindowRenderer::new(
         &shared,
         WindowConfig {
-            first_use_wait: Duration::from_secs(5),
+            first_use_wait: WOKEN_WITHIN,
             ..common::small_config()
         },
     );
@@ -796,18 +970,17 @@ fn a_worker_dropped_unstopped_detaches_and_its_stopper_stops_no_later_one() {
         eventually("the window waits", || probe.glyph_windows_waiting() == 1);
         drop(first);
     });
-    let start = Instant::now();
-    window.apply(&draw(&[(0, key(COVERAGE, 0), [10.0, 20.0])], true));
+    let first = draw(&[(0, key(COVERAGE, 0), [10.0, 20.0])], true);
+    let (_, cut) = uncut_apply(&mut window, &first, WOKEN_WITHIN);
     dropper.join().expect("the worker is dropped");
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "the drop ended the wait"
-    );
+    if cut {
+        return None;
+    }
     let glyphs = window.counters().glyphs;
     assert_eq!(
         (glyphs.waited, glyphs.timed_out, glyphs.pending),
         (1, 0, 1),
-        "{glyphs:?}"
+        "the drop ended the wait: {glyphs:?}"
     );
     // With no worker no window waits.
     window.apply(&draw(&[(1, key(COVERAGE, 1), [30.0, 20.0])], false));
@@ -824,11 +997,16 @@ fn a_worker_dropped_unstopped_detaches_and_its_stopper_stops_no_later_one() {
     };
     let thread = std::thread::spawn(move || second.run(source));
     stale.stop();
-    let applied = window.apply(&draw(&[(2, key(COVERAGE, 2), [10.0, 30.0])], false));
+    let third = draw(&[(2, key(COVERAGE, 2), [10.0, 30.0])], false);
+    let (applied, cut) = uncut_apply(&mut window, &third, WOKEN_WITHIN);
     stop.stop();
     thread.join().expect("the worker returns");
+    if cut {
+        return None;
+    }
     assert_eq!(applied.slot_bytes, 48, "all three landed in that apply");
     assert_eq!(window.counters().glyphs.pending, 0);
+    Some(())
 }
 
 #[test]
@@ -906,9 +1084,9 @@ fn long_fling_past_4mb_never_bricks_glyph_heap_and_visible_text_renders() {
         stats.queued == 0 && window.counters().glyphs.pending == 0 || window.wants_glyph_landing()
     });
     // Collect any remaining late landings until pending reaches 0.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut running = Running::new();
     while window.counters().glyphs.pending > 0 {
-        assert!(Instant::now() < deadline, "visible glyphs timed out");
+        assert!(running.poll() < MUST_COME, "visible glyphs timed out");
         if window.wants_glyph_landing() {
             window.apply(&FrameDelta::new());
         } else {
