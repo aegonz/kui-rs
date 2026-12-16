@@ -20,3 +20,16 @@ workspace = true
 # dependencies to an exact list (`LEAF_DIRECT`).
 [dependencies]
 kui-types.workspace = true
+
+# One feature a weight, each linking that face: a crate names the weights it
+# draws (the workspace dependency turns the defaults off), so an app that
+# links one theme carries no face the theme never draws. With none on, the
+# crate does not build: a set with no face draws nothing.
+[features]
+default = ["regular", "bold", "fill"]
+# Phosphor Regular, 68,208 bytes.
+regular = []
+# Phosphor Bold, 67,372 bytes.
+bold = []
+# Phosphor Fill, 59,568 bytes.
+fill = []

@@ -34,7 +34,10 @@ const LICENSE_PIN: &str = "687fbe52d0eb5c2353eca27a4037e889145ee0b584d3b1abf6758
 #[test]
 fn phosphor_checksums() {
     for (weight, pin) in PINS {
-        let face = (PHOSPHOR.face(weight)).unwrap_or_else(|| panic!("{weight:?}: no face"));
+        // A weight this build does not link has no face (the test below).
+        let Some(face) = PHOSPHOR.face(weight) else {
+            continue;
+        };
         assert_eq!(
             hex(&sha256(face)),
             pin,
@@ -48,6 +51,37 @@ fn phosphor_checksums() {
         hex(&sha256(names.as_bytes())),
         NAMES_PIN,
         "src/names.rs is not the pinned output of tools/icons/subset.sh"
+    );
+}
+
+/// Each weight's face is linked exactly when its feature is on, and one at
+/// least is (the crate does not build with none).
+#[test]
+fn a_face_is_linked_by_its_weights_feature() {
+    let linked = [
+        (IconWeight::Regular, cfg!(feature = "regular")),
+        (IconWeight::Bold, cfg!(feature = "bold")),
+        (IconWeight::Fill, cfg!(feature = "fill")),
+    ];
+    for (weight, on) in linked {
+        assert_eq!(PHOSPHOR.face(weight).is_some(), on, "{weight:?}");
+    }
+    assert!(linked.iter().any(|&(_, on)| on));
+}
+
+/// The workspace's dependency on this crate turns its default weights off,
+/// so each crate's own features decide the faces an app links: with the
+/// defaults on, every crate that names one weight would link all three.
+#[test]
+fn the_workspace_turns_the_default_weights_off() {
+    let manifest = include_str!("../../../Cargo.toml");
+    let lines: Vec<&str> = manifest
+        .lines()
+        .filter(|line| line.starts_with("kui-icons"))
+        .collect();
+    assert_eq!(
+        lines,
+        ["kui-icons = { path = \"crates/kui-icons\", default-features = false }"]
     );
 }
 
@@ -71,7 +105,10 @@ fn licence_present() {
 fn the_set_names_distinct_private_use_code_points() {
     assert_eq!(PHOSPHOR.id, CatalogId::ICONS);
     for weight in [IconWeight::Regular, IconWeight::Bold, IconWeight::Fill] {
-        let face = (PHOSPHOR.face(weight)).unwrap_or_else(|| panic!("{weight:?}: no face"));
+        // A weight this build does not link has no face (the test below).
+        let Some(face) = PHOSPHOR.face(weight) else {
+            continue;
+        };
         assert_eq!(face[..4], [0, 1, 0, 0], "{weight:?}: not a TrueType face");
     }
     let codes = PHOSPHOR.codes;
