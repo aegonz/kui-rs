@@ -367,6 +367,10 @@ impl LinkControl for CountedLink {
         self.link.arm_deadline(at);
     }
 
+    fn arm_frame_start(&self, at: Instant, start: u64) {
+        self.link.arm_frame_start(at, start);
+    }
+
     fn disarm_deadline(&self) {
         self.link.disarm_deadline();
     }
@@ -3828,5 +3832,78 @@ mod tests {
         assert_eq!(run_refused(Some("d"), None).as_deref(), Some("d"));
         assert_eq!(run_refused(None, Some("g")).as_deref(), Some("g"));
         assert_eq!(run_refused(Some("d"), Some("g")).as_deref(), Some("d; g"));
+    }
+
+    /// The window's link hands each paced start's mark to the link it
+    /// wraps: on a link thread of its own, a hook registered with it runs
+    /// once for each start marked. It once armed only the deadline, and a
+    /// pre-warm hook on it never ran (F-1069).
+    #[test]
+    fn the_counted_link_marks_each_start_for_the_hook() {
+        use std::sync::mpsc;
+
+        use kui_frame::link_thread::FrameStartHook;
+        use kui_frame::{DeadlineGrid, LinkSink, LinkTick};
+
+        struct Fired(Mutex<mpsc::Sender<Instant>>);
+        impl LinkSink for Fired {
+            fn tick(&self, _tick: LinkTick) {}
+            fn deadline(&self, at: Instant) {
+                let _ = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send(at);
+            }
+        }
+        #[derive(Default)]
+        struct Starts(Mutex<Vec<u64>>);
+        impl FrameStartHook for Starts {
+            fn before_start(&self, start: u64, _lead_ns: i64) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(start);
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let sink: Arc<dyn LinkSink> = Arc::new(Fired(Mutex::new(tx)));
+        let hook = Arc::new(Starts::default());
+        let thread = LinkThread::spawn("kui-first-light-test-link");
+        // A plain entry whose fire comes on a pass after the last start's.
+        let (after_tx, after_rx) = mpsc::channel();
+        let after_sink: Arc<dyn LinkSink> = Arc::new(Fired(Mutex::new(after_tx)));
+        let after = thread.register(
+            Box::new(DeadlineGrid::new(PERIOD, Arc::clone(&after_sink))),
+            after_sink,
+        );
+        let source = Box::new(DeadlineGrid::new(PERIOD, Arc::clone(&sink)));
+        let link = CountedLink {
+            link: thread.register_with_hook(
+                source,
+                sink,
+                Arc::clone(&hook) as Arc<dyn FrameStartHook>,
+            ),
+            bridge: Arc::new(Bridge::default()),
+            keep: false,
+        };
+        let marks = 20_u64;
+        for start in 1..=marks {
+            link.arm_frame_start(Instant::now() + 3 * MS, start);
+            rx.recv_timeout(Duration::from_mins(2))
+                .expect("the start's deadline fired: only a failing run waits the 2 min out");
+        }
+        // A mark found at its fire runs its hook after the fire, on the same
+        // pass: the plain entry's fire, armed now, comes on a later one.
+        after.arm_deadline(Instant::now());
+        after_rx
+            .recv_timeout(Duration::from_mins(2))
+            .expect("the plain entry's deadline fired");
+        let starts = hook
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(starts, (1..=marks).collect::<Vec<_>>());
     }
 }

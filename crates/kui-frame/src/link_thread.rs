@@ -139,6 +139,44 @@ const MIN_MEASURED_WAIT: Duration = Duration::from_micros(500);
 
 /// What a window's frame loop drives on its link. [`LinkHandle`] is the
 /// production implementation; tests script their own.
+///
+/// Every method is required. A link that wraps another forwards each one,
+/// [`Self::arm_frame_start`] included: a wrapper that armed only the
+/// deadline would mark no start, and the window's [`FrameStartHook`] would
+/// never run (F-1069).
+///
+/// ```
+/// use std::time::{Duration, Instant};
+/// use kui_frame::link_thread::{LinkControl, LinkHandle};
+///
+/// struct Wrapper(LinkHandle);
+///
+/// impl LinkControl for Wrapper {
+///     fn start(&self) { self.0.start(); }
+///     fn stop(&self) { self.0.stop(); }
+///     fn arm_deadline(&self, at: Instant) { self.0.arm_deadline(at); }
+///     fn arm_frame_start(&self, at: Instant, start: u64) { self.0.arm_frame_start(at, start); }
+///     fn disarm_deadline(&self) { self.0.disarm_deadline(); }
+///     fn set_period(&self, period: Duration) { self.0.set_period(period); }
+/// }
+/// ```
+///
+/// The same wrapper without the mark does not compile:
+///
+/// ```compile_fail,E0046
+/// use std::time::{Duration, Instant};
+/// use kui_frame::link_thread::{LinkControl, LinkHandle};
+///
+/// struct Wrapper(LinkHandle);
+///
+/// impl LinkControl for Wrapper {
+///     fn start(&self) { self.0.start(); }
+///     fn stop(&self) { self.0.stop(); }
+///     fn arm_deadline(&self, at: Instant) { self.0.arm_deadline(at); }
+///     fn disarm_deadline(&self) { self.0.disarm_deadline(); }
+///     fn set_period(&self, period: Duration) { self.0.set_period(period); }
+/// }
+/// ```
 pub trait LinkControl: Send {
     /// Start the source: ticks begin (the grid's first one period later).
     fn start(&self);
@@ -153,11 +191,9 @@ pub trait LinkControl: Send {
     /// pacer lets it start ([`crate::Pacer::decide_with`]), with nothing
     /// else due before it. A link may wake the GPU just before it (F-841).
     /// `start` is the caller's name for it, handed to the window's
-    /// [`FrameStartHook`] as it is. By default it only arms the deadline.
-    fn arm_frame_start(&self, at: Instant, start: u64) {
-        let _ = start;
-        self.arm_deadline(at);
-    }
+    /// [`FrameStartHook`] as it is. A link with no hook to run (a fake)
+    /// treats it as [`Self::arm_deadline`] and may drop the mark.
+    fn arm_frame_start(&self, at: Instant, start: u64);
     /// Drop the armed deadline, if any, so it never fires. A deadline
     /// that already came due may have reached the sink.
     fn disarm_deadline(&self);
@@ -1525,6 +1561,61 @@ mod tests {
                 .calls()
                 .iter()
                 .all(|&(_, lead)| lead <= ns(PREWARM_MAX_LEAD)),
+            "{:?}",
+            hooks.calls()
+        );
+    }
+
+    /// A link wrapping the handle, forwarding every method, runs the
+    /// window's hook once for each start it marks (F-1069: a wrapper that
+    /// only armed the deadline marked no start, and ran no hook).
+    #[test]
+    fn a_wrapper_that_forwards_the_mark_runs_a_hook_for_each_start() {
+        struct Forwarding(LinkHandle);
+        impl LinkControl for Forwarding {
+            fn start(&self) {
+                self.0.start();
+            }
+            fn stop(&self) {
+                self.0.stop();
+            }
+            fn arm_deadline(&self, at: Instant) {
+                self.0.arm_deadline(at);
+            }
+            fn arm_frame_start(&self, at: Instant, start: u64) {
+                self.0.arm_frame_start(at, start);
+            }
+            fn disarm_deadline(&self) {
+                self.0.disarm_deadline();
+            }
+            fn set_period(&self, period: Duration) {
+                self.0.set_period(period);
+            }
+        }
+        let thread = LinkThread::spawn("kui-link-test-forwarding");
+        let log = Arc::new(Log::default());
+        let hooks = Arc::new(Hooks::default());
+        let link: Box<dyn LinkControl> = Box::new(Forwarding(thread.register_with_hook(
+            idle_source(&log),
+            log.clone(),
+            hooks.clone(),
+        )));
+        let marker = Marker::register(&thread);
+        let marks = 40_u64;
+        for start in 1..=marks {
+            link.arm_frame_start(Instant::now() + Duration::from_millis(3), start);
+            let fired = usize::try_from(start).expect("small");
+            assert_eq!(
+                log.wait_deadlines(fired).len(),
+                fired,
+                "start {start} fired"
+            );
+        }
+        marker.pass_beyond(Instant::now());
+        let starts: Vec<u64> = hooks.calls().iter().map(|&(start, _)| start).collect();
+        assert_eq!(
+            starts,
+            (1..=marks).collect::<Vec<_>>(),
             "{:?}",
             hooks.calls()
         );

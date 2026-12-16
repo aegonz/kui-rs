@@ -4065,6 +4065,8 @@ mod tests {
             fn start(&self) {}
             fn stop(&self) {}
             fn arm_deadline(&self, _at: Instant) {}
+            // No link thread and no hook: a mark has nowhere to go.
+            fn arm_frame_start(&self, _at: Instant, _start: u64) {}
             fn disarm_deadline(&self) {}
             fn set_period(&self, _period: Duration) {}
         }
