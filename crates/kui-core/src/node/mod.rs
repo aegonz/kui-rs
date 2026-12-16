@@ -340,7 +340,7 @@ impl NodeFlags {
     /// that unmounted it (an input's, a deadline's, a focus move's, a
     /// dismissal's, a hover change's), and for an unmount outside any
     /// handler at the latest before the next input or at the host's
-    /// re-test after the next frame (F-819). By then the states it made at
+    /// re-test after the next frame. By then the states it made at
     /// its init are freed. Set and cleared by the core
     /// ([`Self::CORE_SET`]).
     pub const HOVERED: Self = Self(1 << 23);

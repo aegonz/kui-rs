@@ -785,7 +785,7 @@ fn a_keys_captor_that_unmounts_itself_lets_the_focus_hear_keys() {
     click(&mut w, 10.0, 10.0);
     w.send(&[down(210.0, 210.0), mv(230.0, 210.0)]);
     // The pointer is over the grip: it hears its `Leave` after the key
-    // that unmounted it (F-819).
+    // that unmounted it.
     assert_eq!(
         press(&mut w, esc, Modifiers::NONE),
         [r#"grip key Named(Escape) "" @200 200"#, "grip leave"]
@@ -951,7 +951,7 @@ fn an_unmounted_focus_falls_to_the_deepest_live_focusable_on_its_path() {
     assert!(w.take().is_empty(), "it waits for the frame");
     w.frame();
     w.phases.rehover(w.now);
-    // The hovered field hears its `Leave` first (F-819).
+    // The hovered field hears its `Leave` first.
     assert_eq!(
         w.take(),
         ["field leave", "card gained Program hidden @100 100"]
@@ -1203,7 +1203,7 @@ fn a_handlers_own_focus_wins_and_an_earlier_ask_outlives_a_down() {
 /// An ask for a node that unmounts before it lands changes nothing; an
 /// ask made while the focus is stale (its node unmounted) moves it with no
 /// `FocusLost` and no fallback, after the hovered node that unmounted
-/// hears its `Leave` (F-819).
+/// hears its `Leave`.
 #[test]
 fn a_lease_ask_for_a_gone_node_and_one_from_a_stale_focus() {
     let mut w = Win::new();
@@ -2090,7 +2090,7 @@ fn handled_tab_whose_holder_unmounts_never_leaks_repeats_to_focus_cycle() {
     click(&mut w, 10.0, 70.0);
     assert_eq!(w.phases.focused(), Some(popup_a));
     // The click left the pointer over popup_a: it hears its `Leave` after
-    // the press that unmounted it (F-819).
+    // the press that unmounted it.
     assert_eq!(
         w.send(&[key_at(TAB, true, false)]),
         [r#"popup_a key Named(Tab) "" @0 60"#, "popup_a leave"]
@@ -2119,7 +2119,7 @@ fn handled_tab_whose_holder_unmounts_never_leaks_repeats_to_focus_cycle() {
     w.phases.lease().unmount(popup_b).unwrap();
     w.frame();
     // The pointer is over popup_b: its `Leave` at the repeat's check is
-    // all the repeat delivers (F-819).
+    // all the repeat delivers.
     assert_eq!(
         w.send(&[key_at(TAB, true, true)]),
         ["popup_b leave"],
@@ -2736,7 +2736,7 @@ fn a_reveal_asked_in_a_re_test_is_walked_there() {
     );
 }
 
-/// F-819: a hovered node that a focus handler, or a reveal's handler,
+/// A hovered node that a focus handler, or a reveal's handler,
 /// unmounts in the host's re-test hears its `Leave` in that re-test, also
 /// when the re-test has nothing else to do (it ran once since the frame).
 #[test]
@@ -2776,7 +2776,7 @@ fn a_hovered_node_a_re_tests_handler_unmounts_hears_leave_there() {
     }
 }
 
-/// F-819: a hovered captor that a re-test's `Reveal` handler unmounts (a
+/// A hovered captor that a re-test's `Reveal` handler unmounts (a
 /// key's focus got its first layout) hears its `Leave` in that re-test,
 /// though the captor keeps the chain from being tested there.
 #[test]
@@ -2810,7 +2810,7 @@ fn a_hovered_captor_a_waiting_reveal_unmounts_hears_leave_in_the_re_test() {
     assert_eq!(w.take(), ["outer reveal 7 9 40x30", "row leave"]);
 }
 
-/// F-819: a down whose focus move's `FocusLost` handler unmounts hovered
+/// A down whose focus move's `FocusLost` handler unmounts hovered
 /// nodes under the pointer: they hear their `Leave` before the down goes
 /// up the chain to the live node above them.
 #[test]
@@ -2832,7 +2832,7 @@ fn a_hovered_node_a_downs_focus_move_unmounts_hears_leave_before_the_down() {
     );
 }
 
-/// F-819: a hovered node that a wheel sequence's `Cancelled` handler
+/// A hovered node that a wheel sequence's `Cancelled` handler
 /// unmounts, when a frame hid the sequence's node, hears its `Leave` right
 /// after the cancel, before the hidden focus falls (the check after a
 /// sequence's cancel).
@@ -2875,7 +2875,7 @@ fn a_hovered_node_a_hidden_scrolls_cancel_unmounts_hears_leave_before_the_focus_
     assert!(!w.phases.hovered().any(|node| node == list), "{log:?}");
 }
 
-/// F-819: a gone node that asks a reveal in its `Leave` does not take the
+/// A gone node that asks a reveal in its `Leave` does not take the
 /// place of the reveal a live handler asked in the same input.
 #[test]
 fn a_gone_nodes_reveal_keeps_a_live_ones() {

@@ -1009,7 +1009,7 @@ fn a_press_whose_target_unmounts_is_cancelled() {
 
 /// A stale id on the hover chain reaches nothing, even when its slot
 /// holds a new node: the node that left hears its `Leave` from its own kept
-/// body (F-819), and the new node in its slot hears nothing until the
+/// body, and the new node in its slot hears nothing until the
 /// pointer enters it.
 #[test]
 fn a_stale_hover_target_reaches_nothing() {
@@ -1027,7 +1027,7 @@ fn a_stale_hover_target_reaches_nothing() {
     assert_eq!(w.send(&[mv(550.0, 550.0)]), ["new enter", "new move 50 50"]);
 }
 
-/// F-819: a hovered subtree that unmounts hears `Leave` once, deepest
+/// A hovered subtree that unmounts hears `Leave` once, deepest
 /// first, before the next input, from its kept bodies; the rest of the
 /// chain hears nothing new.
 #[test]
@@ -1050,7 +1050,7 @@ fn a_hovered_node_that_unmounts_hears_leave_once() {
     assert_eq!(w.phases.hovered().collect::<Vec<_>>(), [a]);
 }
 
-/// F-819: a node whose own handler unmounts it while hovered hears its
+/// A node whose own handler unmounts it while hovered hears its
 /// `Leave` after that input, in the same dispatch, once.
 #[test]
 fn a_node_that_unmounts_itself_hears_leave() {
@@ -1065,7 +1065,7 @@ fn a_node_that_unmounts_itself_hears_leave() {
     assert!(w.send(&[mv(20.0, 20.0)]).is_empty(), "once");
 }
 
-/// F-819: the flag is set before `Enter` runs: a node whose `Enter` handler
+/// The flag is set before `Enter` runs: a node whose `Enter` handler
 /// unmounts it hears its `Leave` after that input.
 #[test]
 fn a_node_that_unmounts_itself_on_enter_hears_leave() {
@@ -1078,7 +1078,7 @@ fn a_node_that_unmounts_itself_on_enter_hears_leave() {
     assert!(w.send(&[mv(20.0, 20.0)]).is_empty(), "once");
 }
 
-/// F-819: the flag is cleared before `Leave` runs: a node whose `Leave`
+/// The flag is cleared before `Leave` runs: a node whose `Leave`
 /// handler unmounts it hears no second one.
 #[test]
 fn a_node_that_unmounts_itself_on_leave_hears_one() {
@@ -1095,7 +1095,7 @@ fn a_node_that_unmounts_itself_on_leave_hears_one() {
     );
 }
 
-/// F-819: an unmount the hover chain never reached delivers nothing, and a
+/// An unmount the hover chain never reached delivers nothing, and a
 /// node the pointer left before its unmount hears no second `Leave`.
 #[test]
 fn an_unmount_off_the_chain_delivers_nothing() {
@@ -1121,7 +1121,7 @@ fn an_unmount_off_the_chain_delivers_nothing() {
     assert_eq!(w.send(&[mv(51.0, 51.0)]), ["e move 51 51"]);
 }
 
-/// F-819: what a gone node asks while it hears its `Leave` is dropped: it
+/// What a gone node asks while it hears its `Leave` is dropped: it
 /// takes no capture (the node under the pointer hears the move), and its
 /// lease's focus ask lands nowhere.
 #[test]
@@ -1159,7 +1159,7 @@ fn a_gone_nodes_asks_are_dropped() {
     assert_eq!(w.phases.focused(), None);
 }
 
-/// F-819: a kept body's `Leave` handler that unmounts another hovered node
+/// A kept body's `Leave` handler that unmounts another hovered node
 /// adds it to the list, and it hears in the same check.
 #[test]
 fn a_leave_that_unmounts_another_hovered_node_is_heard_at_once() {
@@ -1176,7 +1176,7 @@ fn a_leave_that_unmounts_another_hovered_node_is_heard_at_once() {
     assert_eq!(w.phases.hovered().count(), 0);
 }
 
-/// F-819: a `Leave` a hover change sends, whose handler unmounts a hovered
+/// A `Leave` a hover change sends, whose handler unmounts a hovered
 /// ancestor: the ancestor hears its own after that input, and the node
 /// that was joining under it hears nothing.
 #[test]
@@ -1193,7 +1193,7 @@ fn a_leave_in_a_hover_change_that_unmounts_a_hovered_ancestor() {
     assert!(w.send(&[mv(351.0, 351.0)]).is_empty(), "once");
 }
 
-/// F-819: a hovered ancestor a hover change's `Leave` unmounts hears its own
+/// A hovered ancestor a hover change's `Leave` unmounts hears its own
 /// next, deepest first, from its origin on the old chain, before the node
 /// that joins beside it hears its `Enter`.
 #[test]
@@ -1216,7 +1216,7 @@ fn a_leave_that_unmounts_an_ancestor_beside_the_new_chain() {
     );
 }
 
-/// F-819: as the pointer leaves the window, a hovered ancestor a `Leave`
+/// As the pointer leaves the window, a hovered ancestor a `Leave`
 /// unmounts hears its own next, from its origin, before the live node above
 /// it.
 #[test]
@@ -1239,7 +1239,7 @@ fn a_leave_with_the_window_that_unmounts_an_ancestor() {
     );
 }
 
-/// F-819: a joining node whose `Enter` unmounts it hears its `Leave` before
+/// A joining node whose `Enter` unmounts it hears its `Leave` before
 /// the move goes on to its parent.
 #[test]
 fn a_node_that_unmounts_itself_on_enter_hears_leave_before_the_move() {
@@ -1255,7 +1255,7 @@ fn a_node_that_unmounts_itself_on_enter_hears_leave_before_the_move() {
     );
 }
 
-/// F-819: a hovered node a deadline's handler unmounts hears its `Leave`
+/// A hovered node a deadline's handler unmounts hears its `Leave`
 /// before the input the deadline fired ahead of.
 #[test]
 fn a_hovered_node_a_deadline_unmounts_hears_leave_before_the_input() {
@@ -1289,7 +1289,7 @@ fn a_hovered_node_a_deadline_unmounts_hears_leave_before_the_input() {
     assert!(log[2].starts_with("timer key"), "{log:?}");
 }
 
-/// F-819: a hovered node a `Cancel` handler unmounts (the press's target
+/// A hovered node a `Cancel` handler unmounts (the press's target
 /// went) hears its `Leave` before the input that follows.
 #[test]
 fn a_hovered_node_a_cancel_unmounts_hears_leave_before_the_input() {
@@ -1324,7 +1324,7 @@ fn a_hovered_node_a_cancel_unmounts_hears_leave_before_the_input() {
     assert!(log[3].starts_with("k key"), "{log:?}");
 }
 
-/// F-819: a down's handler that unmounts its hovered node and asks the
+/// A down's handler that unmounts its hovered node and asks the
 /// focus for another: the gone node hears its `Leave` before the focus
 /// moves.
 #[test]
@@ -1351,7 +1351,7 @@ fn a_gone_nodes_leave_comes_before_the_focus_its_input_asked() {
     assert_eq!(w.phases.focused(), Some(other));
 }
 
-/// F-819: what a node a handler unmounted asks in its `Leave` (a capture,
+/// What a node a handler unmounted asks in its `Leave` (a capture,
 /// a focus through its lease) is dropped at once, not held by the gone node
 /// until the next input's check; the same lease ask from a live node's
 /// `Leave` lands.
@@ -1387,7 +1387,7 @@ fn a_gone_nodes_lease_focus_is_dropped() {
     assert_eq!(w.phases.focused(), None, "the gone node's ask is dropped");
 }
 
-/// F-819: a focus a live `Leave` handler asks through its lease, still
+/// A focus a live `Leave` handler asks through its lease, still
 /// waiting when a hovered node it unmounted hears its own `Leave` and asks
 /// another, lands; the gone node's does not.
 #[test]
@@ -1419,7 +1419,7 @@ fn a_live_focus_ask_outlives_a_gone_nodes() {
     assert_eq!(w.phases.focused(), Some(live_pick));
 }
 
-/// F-819: a captor that unmounts while it holds the pointer, and hears its
+/// A captor that unmounts while it holds the pointer, and hears its
 /// `Leave` before its capture ends (a second button's focus move, whose
 /// `FocusLost` handler unmounts it), cannot hand its capture on there.
 #[test]
@@ -1455,7 +1455,7 @@ fn a_gone_captors_leave_cannot_pass_its_capture() {
     assert_ne!(w.phases.captor(), Some(other), "{log:?}");
 }
 
-/// F-819: a node the pointer left with the window hears no second `Leave`
+/// A node the pointer left with the window hears no second `Leave`
 /// at its unmount.
 #[test]
 fn a_node_left_with_the_window_hears_no_second_leave() {
@@ -1470,7 +1470,7 @@ fn a_node_left_with_the_window_hears_no_second_leave() {
     assert!(w.send(&[mv(500.0, 500.0)]).is_empty());
 }
 
-/// F-819: a hovered captor that unmounts hears `Leave` once, and its
+/// A hovered captor that unmounts hears `Leave` once, and its
 /// capture ends.
 #[test]
 fn a_hovered_captor_that_unmounts_hears_leave_once() {
@@ -1488,7 +1488,7 @@ fn a_hovered_captor_that_unmounts_hears_leave_once() {
     assert!(w.send(&[mv(20.0, 20.0)]).is_empty(), "once");
 }
 
-/// F-819: a node that unmounts itself with a hovered child: both hear
+/// A node that unmounts itself with a hovered child: both hear
 /// `Leave` after that input, the child first.
 #[test]
 fn a_self_unmount_with_a_hovered_child_leaves_deepest_first() {
@@ -1544,7 +1544,7 @@ impl Body for Owning {
     }
 }
 
-/// F-819: a gone node hears its `Leave` after its own states are freed:
+/// A gone node hears its `Leave` after its own states are freed:
 /// its write to one does nothing, nothing panics, and the window's states
 /// go back to their count, whether a lease or its own handler unmounted it.
 #[test]

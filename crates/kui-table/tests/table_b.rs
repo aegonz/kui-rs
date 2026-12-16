@@ -3025,7 +3025,7 @@ fn set_gate(phases: &mut Phases, gate: StateId<Gate>, shown: u8, delta: &mut Fra
 /// Hover slot 1 of shelf A, take A off the table (`away`: 1 swaps the
 /// mounted table to shelf B, 2 unmounts it), move the pointer to where the
 /// head is, and show A again. A dropped its pointer slot and hover as it
-/// left (an unmounted table's hovered slot hears `Leave`, F-819; a swap's
+/// left (an unmounted table's hovered slot hears `Leave`; a swap's
 /// Place forgets the old source's), and the first Place that shows it
 /// again drops any left. It draws no hover the pointer is not over, and an
 /// insert with the pointer elsewhere shows the new rows at the top.
@@ -3066,7 +3066,7 @@ fn a_table_shown_again_forgets_its_old_pointer(away: u8) {
     );
 }
 
-/// An unmounted table's hovered slot hears `Leave` (F-819); remounted, the
+/// An unmounted table's hovered slot hears `Leave`; remounted, the
 /// table shows no pointer of its last mount.
 #[test]
 fn a_remounted_table_forgets_the_pointer_of_its_last_mount() {
@@ -3080,13 +3080,13 @@ fn a_source_swapped_back_forgets_the_pointer_it_had() {
     a_table_shown_again_forgets_its_old_pointer(1);
 }
 
-/// F-819: hover slot 1 of shelf A, take A off the table (`away` as above),
+/// Hover slot 1 of shelf A, take A off the table (`away` as above),
 /// and write two rows above A's top while it is not shown, the pointer
 /// still where it was, with no input between: only the host's re-test
 /// after the frame, which runs after every present. A's pointer went as it
 /// left (the unmount's `Leave` comes at that re-test; a swap's Place
 /// forgets it), so the write anchors on nothing: shown again, A is at
-/// offset 0 with the new top row in view. Before F-819 the write anchored
+/// offset 0 with the new top row in view. Before a gone node heard its `Leave`, the write anchored
 /// on the stale pointer and A came back scrolled until the user scrolled.
 fn a_write_while_away_anchors_on_nothing(away: u8) {
     let (mut phases, gate, [a, _], mut delta) = mount_gated();
@@ -3112,14 +3112,14 @@ fn a_write_while_away_anchors_on_nothing(away: u8) {
     );
 }
 
-/// F-819: a write to an unmounted table does not anchor on the pointer it
+/// A write to an unmounted table does not anchor on the pointer it
 /// had when it unmounted.
 #[test]
 fn a_write_while_unmounted_anchors_on_nothing() {
     a_write_while_away_anchors_on_nothing(2);
 }
 
-/// F-819: a write to a source swapped away does not anchor on the pointer
+/// A write to a source swapped away does not anchor on the pointer
 /// it had when the swap took it off the table.
 #[test]
 fn a_write_while_swapped_away_anchors_on_nothing() {

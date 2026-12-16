@@ -1079,7 +1079,7 @@ pub struct RowsBody<S, R, P = (), A = (), RA = ()> {
     /// after a source swap, drop the pointer slot and the hover the new
     /// table kept from when this mount did not show it; after a swap the
     /// old table's are dropped too (a swapped-away table gets no `Leave`;
-    /// an unmounted one does, F-819).
+    /// an unmounted one does).
     placed_for: Option<kui_core::phase::Lens<S, TableState>>,
     /// Each slot's node, by slot index, as the last Build mounted them.
     slot_nodes: Vec<Option<NodeId>>,
@@ -1276,7 +1276,7 @@ where
             // over this node, which shows it no more and heard no `Leave`
             // (its props changed; it stayed). A `set_rows` made while that
             // source is not shown must not anchor on them. A table that
-            // unmounted hovered hears its `Leave` (F-819), but at the next
+            // unmounted hovered hears its `Leave`, but at the next
             // check, so a write made before it still anchored; a fresh
             // mount drops the new source's pointer and hover for that.
             // Either way they are from before this node showed it. A table

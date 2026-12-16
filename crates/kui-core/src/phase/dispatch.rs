@@ -1831,8 +1831,7 @@ impl Phases {
     pub fn dispatch(&mut self, pending: &mut Pending, now: Instant) {
         if self.input.asked.waits() {
             // A lease's ask from outside any handler: the next input sees
-            // it, after a hovered node unmounted there hears its `Leave`
-            // (F-819).
+            // it, after a hovered node unmounted there hears its `Leave`.
             self.leave_gone_owed(Stamp::at(now), now);
             self.take_asked(Stamp::at(now), now);
         }
@@ -1888,8 +1887,8 @@ impl Phases {
                 self.input.gesture.is_some() || self.input.flags & INPUT_HAS_DEADLINES != 0;
         }
         // A handler's reveal (F-925), before the dismissals its own
-        // handlers may owe. Every handler run here hears its own check
-        // (F-819): a deadline's, a focus move's, a reveal walk's.
+        // handlers may owe. Every handler run here hears its own check:
+        // a deadline's, a focus move's, a reveal walk's.
         self.take_reveal_ask(now);
         self.dismiss_owed(now);
         debug_assert!(
@@ -2386,7 +2385,7 @@ impl Phases {
         self.marks.commands.begin_input(serial);
         self.deliver_input(input, arena, stamp, now);
         // A hovered node this input's handlers unmounted hears its `Leave`
-        // now, before the focus they asked moves (F-819).
+        // now, before the focus they asked moves.
         self.leave_gone_owed(stamp, now);
         if self.input.armed {
             self.take_asked(stamp, now);
@@ -2462,7 +2461,7 @@ impl Phases {
                 }
             }
             // A hovered node the deadline's handler unmounted hears its
-            // `Leave` before the input that follows (F-819).
+            // `Leave` before the input that follows.
             self.leave_gone_owed(stamp, now);
             if self.input.asked.waits() {
                 self.take_asked(stamp, now);
@@ -3243,7 +3242,7 @@ impl Phases {
     /// ([`EventCx::pass_capture`]): kept until the event settles.
     pub(super) fn pass_capture_from(&mut self, from: NodeId, to: NodeId) -> bool {
         // A captor that unmounted (its `Leave` runs at a check that may
-        // come before its capture ends, F-819) hands nothing on.
+        // come before its capture ends) hands nothing on.
         if self.input.captor != Some(from)
             || !self.tree.table.contains(from)
             || !self.tree.table.contains(to)
@@ -3353,7 +3352,7 @@ impl Phases {
         self.input.pressed_by = None;
         self.end_capture(stamp, now);
         // A hovered node a `Cancel` handler unmounted hears its `Leave`
-        // now (F-819).
+        // now.
         self.leave_gone_owed(stamp, now);
         [to, long, drag]
     }
@@ -3469,7 +3468,7 @@ impl Phases {
     }
 
     /// Each hovered node that unmounted since the last check hears
-    /// [`Event::Leave`] from its kept body, deepest first (F-819), and the
+    /// [`Event::Leave`] from its kept body, deepest first, and the
     /// body goes back to the pool. Its node is gone: it has no size, its
     /// origin is the chain's last for it, and what it asks (a capture, the
     /// focus, a cursor, a reveal) is dropped, while what a live handler
@@ -3953,7 +3952,7 @@ impl Phases {
             self.deliver(hop, &event, stamp, now, false);
         }
         // A hovered node a `Cancelled` handler unmounted hears its `Leave`
-        // now, in a re-test or a pop-up's exit too (F-819).
+        // now, in a re-test or a pop-up's exit too.
         self.leave_gone_owed(stamp, now);
     }
 
@@ -4216,7 +4215,7 @@ impl Phases {
         self.sync_focus_takes_text();
         self.follow_owner();
         // A hovered node a focus or reveal handler unmounted hears its
-        // `Leave` now (F-819).
+        // `Leave` now.
         self.leave_gone_owed(stamp, now);
     }
 
@@ -4354,8 +4353,7 @@ impl Phases {
         let asked = self.input.asked;
         self.reveal_walk(false, at, size, Stamp::at(now), now);
         self.input.asked = asked;
-        // A hovered node a reveal's handler unmounted hears its `Leave` now
-        // (F-819).
+        // A hovered node a reveal's handler unmounted hears its `Leave` now.
         self.leave_gone_owed(Stamp::at(now), now);
     }
 
@@ -4382,7 +4380,7 @@ impl Phases {
         self.input.asked = asked;
         // A hovered node a `Reveal` handler unmounted hears its `Leave`
         // now, also in a re-test whose captor keeps the chain from its own
-        // check (F-819).
+        // check.
         self.leave_gone_owed(stamp, now);
     }
 
@@ -4420,7 +4418,7 @@ impl Phases {
     /// deepest first, then `Enter` to those that joined, shallowest first.
     fn hover(&mut self, at: Point, stamp: Stamp, now: Instant) {
         // The gone nodes leave first: a node that joins hears its `Enter`
-        // after every node that left (F-819).
+        // after every node that left.
         self.leave_gone_owed(stamp, now);
         self.test(at);
         let common = self
@@ -4433,7 +4431,7 @@ impl Phases {
         // An enter and a leave change no text: no owner check. A hovered
         // node a `Leave` handler unmounts hears its own next, from the
         // chain that still holds its origin: deepest first, before any
-        // `Enter` (F-819).
+        // `Enter`.
         for i in (common..self.input.hover.len()).rev() {
             let hop = self.input.hover[i];
             self.deliver_hover(hop, &Event::Leave, stamp, now, false);
@@ -4500,7 +4498,7 @@ impl Phases {
     fn leave_all(&mut self, stamp: Stamp, now: Instant) {
         self.leave_gone_owed(stamp, now);
         // A leave changes no text: no owner check. A hovered node a `Leave`
-        // handler unmounts hears its own next, deepest first (F-819).
+        // handler unmounts hears its own next, deepest first.
         for i in (0..self.input.hover.len()).rev() {
             let hop = self.input.hover[i];
             self.deliver_hover(hop, &Event::Leave, stamp, now, false);
