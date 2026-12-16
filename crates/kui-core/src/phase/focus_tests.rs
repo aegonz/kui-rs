@@ -2832,6 +2832,49 @@ fn a_hovered_node_a_downs_focus_move_unmounts_hears_leave_before_the_down() {
     );
 }
 
+/// F-819: a hovered node that a wheel sequence's `Cancelled` handler
+/// unmounts, when a frame hid the sequence's node, hears its `Leave` right
+/// after the cancel, before the hidden focus falls (the check after a
+/// sequence's cancel).
+#[test]
+fn a_hovered_node_a_hidden_scrolls_cancel_unmounts_hears_leave_before_the_focus_falls() {
+    let mut w = Win::new();
+    let root = w.root();
+    let card = w.add(
+        root,
+        "card",
+        [0.0, 0.0, 500.0, 500.0],
+        how(FOCUSABLE | KEYS, false),
+    );
+    let pane = w.add(card, "pane", [0.0, 0.0, 400.0, 400.0], PLAIN);
+    let inner = w.add(pane, "field", [10.0, 10.0, 100.0, 30.0], field());
+    let list = w.add(pane, "list", [0.0, 100.0, 300.0, 200.0], HANDLES);
+    w.phases.lease().body_mut::<Pad>(list).unwrap().unmounts_on = ("wheel 0", Some(list));
+    w.frame();
+    click(&mut w, 25.0, 25.0);
+    assert_eq!(w.phases.focused(), Some(inner));
+    w.phases.rehover(w.now);
+    w.send(&[mv(150.0, 150.0)]);
+    let began = Input::Wheel {
+        delta: Point::new(0.0, 1.0),
+        phase: WheelPhase::Began,
+        stamp: stamp(),
+    };
+    w.send(&[began]);
+    w.take();
+    w.hide(card, 0, true);
+    w.frame();
+    w.phases.rehover(w.now);
+    let log = w.take();
+    let at = |line: &str| log.iter().position(|l| l.starts_with(line));
+    let cancelled = at("list wheel 0").expect("control: the sequence's node hears its cancel");
+    assert!(log[cancelled].ends_with("Cancelled"), "control: {log:?}");
+    let gained = at("card gained").expect("control: the hidden focus falls");
+    assert_eq!(at("list leave"), Some(cancelled + 1), "{log:?}");
+    assert!(cancelled + 1 < gained, "{log:?}");
+    assert!(!w.phases.hovered().any(|node| node == list), "{log:?}");
+}
+
 /// F-819: a gone node that asks a reveal in its `Leave` does not take the
 /// place of the reveal a live handler asked in the same input.
 #[test]
