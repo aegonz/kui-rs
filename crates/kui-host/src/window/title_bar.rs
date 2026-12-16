@@ -13,11 +13,17 @@
 //! button comes up, so the window hears the pointer taken (KUI's
 //! `Input::Cancel`), which ends the press there.
 //!
-//! The host first checks that the primary button is still down
-//! ([`button_still_down`]): a quick flick can end before the request runs,
-//! and a drag started then would stick to the pointer. With the button
-//! up, or no press kept, it does nothing and the press ends by its own
-//! button-up.
+//! The host first checks, in order ([`drag_refusal`]), that a press is
+//! kept, that the primary button is still down ([`button_still_down`]; a
+//! quick flick can end before the request runs, and a drag started then
+//! would stick to the pointer), and that the window can move (not full
+//! screen, `isMovable`). When one fails it does nothing, logs which at
+//! debug level, and the press ends by its own button-up.
+//!
+//! The request does not name its press: a release and a new press (on a
+//! button, say) that both reach the main thread before the request would
+//! move the window from the new press. That takes the UI thread a frame or
+//! more behind the pointer, mid-gesture (F-950).
 //!
 //! **The double-click** ([`TitleBarAction`](kui_types::host::TitleBarAction)).
 //! The setting is the global default `AppleActionOnDoubleClick`, read when
@@ -66,6 +72,44 @@ impl DoubleClick {
     }
 }
 
+/// The check a window drag failed ([`drag_refusal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragRefusal {
+    /// No primary press is kept: none came, or it ended or was used up.
+    NoKeptPress,
+    /// The primary button is up: the press ended before the request ran.
+    ButtonUp,
+    /// No AppKit window to move: off the main thread, or gone.
+    NoWindow,
+    /// The window cannot move: it is full screen, or not movable.
+    NotMovable,
+}
+
+/// The first check a window drag fails, in the host's order, or `None`
+/// when the press may be handed over.
+///
+/// The checks: a press is `kept`, the primary button is down in `pressed`
+/// ([`button_still_down`]), and the window is `movable` (`None`: no AppKit
+/// window; `Some(false)`: full screen or not movable).
+#[must_use]
+pub const fn drag_refusal(
+    kept: bool,
+    pressed: usize,
+    movable: Option<bool>,
+) -> Option<DragRefusal> {
+    if !kept {
+        Some(DragRefusal::NoKeptPress)
+    } else if !button_still_down(pressed) {
+        Some(DragRefusal::ButtonUp)
+    } else {
+        match movable {
+            None => Some(DragRefusal::NoWindow),
+            Some(false) => Some(DragRefusal::NotMovable),
+            Some(true) => None,
+        }
+    }
+}
+
 /// Whether the primary button is down in `pressed`, AppKit's
 /// `pressedMouseButtons` (bit 0 the primary button).
 #[must_use]
@@ -81,7 +125,7 @@ mod macos {
     use objc2_app_kit_03::{NSEvent, NSWindowStyleMask};
     use objc2_foundation_03::{NSUserDefaults, ns_string};
 
-    use super::{DoubleClick, WindowAllows, button_still_down};
+    use super::{DoubleClick, WindowAllows, drag_refusal};
     use crate::ns_string::utf8_of;
     use crate::window::placement::ns_window;
     use crate::window::text_view::TextView;
@@ -91,27 +135,29 @@ mod macos {
     ///
     /// The press is `text`'s kept mouse-down, handed over while the primary
     /// button is still down and the window can move (not full screen,
-    /// `isMovable`). Once handed over, AppKit owns the press (it returns
+    /// `isMovable`): [`drag_refusal`]'s checks, the one that fails logged
+    /// at debug level. Once handed over, AppKit owns the press (it returns
     /// nothing to say otherwise): the window should hear the pointer taken.
     /// The kept press is used up either way.
     ///
     /// The request does not name its press: a release and a new press
     /// (on a button, say) that both reach the main thread before the
     /// request would move the window from the new press. That takes the UI
-    /// thread a frame or more behind the pointer, mid-gesture.
+    /// thread a frame or more behind the pointer, mid-gesture (F-950).
     pub fn drag_window(window: &winit::window::Window, text: Option<&TextView>) -> bool {
-        let Some(down) = text.and_then(TextView::take_kept_down) else {
-            return false;
-        };
-        if !button_still_down(NSEvent::pressedMouseButtons()) {
-            return false;
-        }
-        let Some(ns) = ns_window(window) else {
-            return false;
-        };
-        if ns.styleMask().contains(NSWindowStyleMask::FullScreen) || !ns.isMovable() {
+        let down = text.and_then(TextView::take_kept_down);
+        let ns = ns_window(window);
+        let movable = ns
+            .as_ref()
+            .map(|ns| !ns.styleMask().contains(NSWindowStyleMask::FullScreen) && ns.isMovable());
+        let pressed = NSEvent::pressedMouseButtons();
+        if let Some(refusal) = drag_refusal(down.is_some(), pressed, movable) {
+            tracing::debug!(?refusal, "a window drag was refused");
             return false;
         }
+        let (Some(down), Some(ns)) = (down, ns) else {
+            return false;
+        };
         ns.performWindowDragWithEvent(&down);
         true
     }
@@ -201,6 +247,45 @@ mod tests {
         for setting in [None, Some("Maximize"), Some("Minimize"), Some("None")] {
             assert_eq!(DoubleClick::of(setting, full), DoubleClick::Nothing);
         }
+    }
+
+    /// A drag is handed over only with a press kept, the primary button
+    /// down and the window movable; otherwise the first check that fails,
+    /// in that order, names the refusal.
+    #[test]
+    fn a_drag_names_the_first_check_it_fails() {
+        let down = 0b1;
+        assert_eq!(drag_refusal(true, down, Some(true)), None, "handed over");
+        assert_eq!(
+            drag_refusal(false, down, Some(true)),
+            Some(DragRefusal::NoKeptPress)
+        );
+        assert_eq!(
+            drag_refusal(true, 0, Some(true)),
+            Some(DragRefusal::ButtonUp),
+            "released before the request ran"
+        );
+        assert_eq!(
+            drag_refusal(true, 0b10, Some(true)),
+            Some(DragRefusal::ButtonUp),
+            "only the secondary"
+        );
+        assert_eq!(drag_refusal(true, down, None), Some(DragRefusal::NoWindow));
+        assert_eq!(
+            drag_refusal(true, down, Some(false)),
+            Some(DragRefusal::NotMovable),
+            "full screen or not movable"
+        );
+        assert_eq!(
+            drag_refusal(false, 0, None),
+            Some(DragRefusal::NoKeptPress),
+            "the first that fails"
+        );
+        assert_eq!(
+            drag_refusal(true, 0, Some(false)),
+            Some(DragRefusal::ButtonUp),
+            "the button before the window"
+        );
     }
 
     /// The drag starts only with the primary button down: a press already

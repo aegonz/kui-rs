@@ -24,8 +24,12 @@
 //! responder is its text view, which answers Edit's items, the app's
 //! items, the window's Minimize and Close, and the Enter Full Screen item
 //! AppKit adds (`toggleFullScreen:`) ([`crate::window::text_view`]); a
-//! key panel's field editor takes Cut,
-//! Copy and Paste. An app's item sends `kuiCommand:` with its tag
+//! key panel's field editor takes Cut, Copy and Paste. Where AppKit binds
+//! that item to Globe-F (🌐F, as on macOS 27), Control-Command-F holds no
+//! item: the menu search refuses it and it reaches the window as a key, so
+//! a person's Control-Command-F does nothing there; the bar follows the
+//! system and adds no alias ([`kui_types::RESERVED_CHORDS`] keeps the
+//! chord free for versions that still bind it). An app's item sends `kuiCommand:` with its tag
 //! ([`ItemTag`]), and shows its hint after its title, "Buy (B)"
 //! ([`shown_title`]). The view greys an item the window disabled and checks
 //! one the window checked, by the words the window publishes for it
