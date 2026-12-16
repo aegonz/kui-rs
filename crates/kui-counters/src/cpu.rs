@@ -236,7 +236,10 @@ mod tests {
     /// While another thread spins, the measured thread's lowest count over
     /// seven readings matches its lowest count alone, and the process scope
     /// does count the other thread's work. Noise only adds, so the lowest of
-    /// several readings is compared, never a single reading.
+    /// several readings is compared, never a single reading. A reading
+    /// counts as beside the worker only if one of the worker's rounds ended
+    /// inside it: on a starved run the worker may not run at all through a
+    /// reading, and such a reading would compare alone with alone.
     ///
     /// The worker sleeps briefly between short spins and counts its rounds.
     /// The process scope adds a thread's counts only when it is switched out
@@ -251,10 +254,12 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-        /// The readings each scope takes at least.
+        /// The readings each scope takes at least: beside the worker, ones
+        /// that hold at least one of its rounds.
         const READINGS: usize = 7;
-        /// The readings beside the worker a run takes at most, waiting for
-        /// one that holds three of its rounds: a count, not a time.
+        /// The readings a run takes at most beside the worker, waiting for
+        /// seven that hold one of its rounds and one that holds three: a
+        /// count, not a time.
         const MOST_READINGS: usize = 2_000;
 
         /// [`instructions_for`], and how many rounds `rounds` counted inside
@@ -281,18 +286,24 @@ mod tests {
         };
         let mut beside = Vec::new();
         let mut with_worker = None;
+        let mut taken = 0;
         while beside.len() < READINGS || with_worker.is_none() {
             assert!(
-                beside.len() < MOST_READINGS,
-                "no reading of {MOST_READINGS} held three of the worker's rounds \
-                 ({} rounds in all)",
+                taken < MOST_READINGS,
+                "of {MOST_READINGS} readings, {} held one of the worker's rounds and \
+                 {} three ({} rounds in all)",
+                beside.len(),
+                usize::from(with_worker.is_some()),
                 rounds.load(Ordering::SeqCst)
             );
+            taken += 1;
             let (reading, worker_rounds) = reading_with(&rounds);
             if worker_rounds >= 3 && with_worker.is_none() {
                 with_worker = Some(reading);
             }
-            beside.push(reading);
+            if worker_rounds >= 1 {
+                beside.push(reading);
+            }
         }
         stop.store(true, Ordering::Relaxed);
         worker.join().unwrap();

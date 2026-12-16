@@ -945,9 +945,14 @@ mod tests {
     ///
     /// B's grid runs with its first tick an hour out, so a thread that
     /// parked on B's grid alone would hold A's deadline far past the polled
-    /// wait; a stop (the quiet fence) or load only delays A's.
+    /// wait; a stop (the quiet fence) or load only delays A's. A's deadline
+    /// is armed `A_LEAD` ahead, so the thread takes the arm and parks
+    /// before it: armed a few ms ahead, a late wake could find it already
+    /// due and fire it on the arm's wake alone, whatever the park.
     #[test]
     fn registrations_on_one_thread_stay_independent() {
+        /// How far ahead A's deadline is armed.
+        const A_LEAD: Duration = Duration::from_millis(100);
         let thread = LinkThread::spawn("kui-link-test-two-windows");
         let (log_a, log_b) = (Arc::new(Log::default()), Arc::new(Log::default()));
         let handle_a = thread.register(
@@ -968,7 +973,7 @@ mod tests {
         assert_eq!(log_a.deadline_count(), 0, "A's sink gets none of B's");
 
         handle_b.start();
-        let at = Instant::now() + Duration::from_millis(3);
+        let at = Instant::now() + A_LEAD;
         handle_a.arm_deadline(at);
         assert!(
             wait_until(|| log_a.deadline_count() >= 1),
