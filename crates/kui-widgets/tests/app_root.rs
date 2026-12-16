@@ -10,7 +10,7 @@ use kui_core::node::NodeId;
 use kui_core::phase::{BUILD, Config, Phases, StateId};
 use kui_core::visits::Visits;
 use kui_records::{DeltaCapacity, FrameDelta};
-use kui_widgets::{AppRoot, Component, SurfaceBody, Theme, Ui};
+use kui_widgets::{AppRoot, Component, SurfaceBody, Theme, TipHostBody, Ui};
 
 const THEME: Theme = kui_widgets::probe::THEME;
 
@@ -100,8 +100,8 @@ fn the_deck_fills_the_window_and_the_view_is_laid_out_loose_beside_it() {
         let kids = children(&phases, root);
         assert_eq!(
             kids.len(),
-            2,
-            "scale {scale}: the deck and the view's one node"
+            3,
+            "scale {scale}: the deck, the view's one node and the tooltip host"
         );
         let deck = kids[0];
         assert!(
@@ -119,9 +119,20 @@ fn the_deck_fills_the_window_and_the_view_is_laid_out_loose_beside_it() {
             Some([0.0, 0.0, 30.0, 30.0]),
             "scale {scale}: the view's node is loose, at its own size"
         );
+        let host = kids[2];
+        assert!(
+            phases.body::<TipHostBody>(host).is_some(),
+            "the window's tooltip host comes last"
+        );
+        assert!(children(&phases, host).is_empty(), "no tooltip open");
+        assert_eq!(
+            phases.rect(host),
+            Some([0.0, 0.0, 0.0, 0.0]),
+            "scale {scale}: the host takes no room"
+        );
 
         // Control: under a `Root` the same view is laid out the same way,
-        // with no deck.
+        // with no deck and no tooltip host.
         let (bare, _) = window(scale, |st, themes| themes.root(Square(st)));
         let bare_kids = children(&bare, bare.root());
         assert_eq!(bare_kids.len(), 1);
@@ -130,7 +141,7 @@ fn the_deck_fills_the_window_and_the_view_is_laid_out_loose_beside_it() {
 }
 
 #[test]
-fn a_change_the_view_reads_costs_one_deck_compare_more_than_under_a_root() {
+fn a_change_the_view_reads_costs_two_compares_more_than_under_a_root() {
     let (mut app, app_st) = window(1.0, |st, themes| AppRoot::new(themes, Square(st)));
     let (mut bare, bare_st) = window(1.0, |st, themes| themes.root(Square(st)));
     for side in [50.0, 20.0, 50.0] {
@@ -146,8 +157,8 @@ fn a_change_the_view_reads_costs_one_deck_compare_more_than_under_a_root() {
         }
         assert_eq!(
             with_deck.compares(),
-            without.compares() + 1,
-            "side {side}: the deck's props are compared once"
+            without.compares() + 2,
+            "side {side}: the deck's and the tooltip host's props are compared once each"
         );
         let kids = children(&app, app.root());
         assert_eq!(app.rect(kids[0]), Some([0.0, 0.0, 640.0, 400.0]));
@@ -172,7 +183,11 @@ impl Component for Pair {
 fn every_top_node_of_the_view_is_loose_at_the_origin_over_the_deck() {
     let (phases, _) = window(1.0, |_, themes| AppRoot::new(themes, Pair));
     let kids = children(&phases, phases.root());
-    assert_eq!(kids.len(), 3, "the deck and the view's two nodes");
+    assert_eq!(
+        kids.len(),
+        4,
+        "the deck, the view's two nodes and the tooltip host"
+    );
     assert_eq!(phases.rect(kids[0]), Some([0.0, 0.0, 640.0, 400.0]));
     assert_eq!(phases.rect(kids[1]), Some([0.0, 0.0, 30.0, 60.0]));
     assert_eq!(phases.rect(kids[2]), Some([0.0, 0.0, 90.0, 20.0]));
