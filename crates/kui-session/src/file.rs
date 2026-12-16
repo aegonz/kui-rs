@@ -1,6 +1,7 @@
 //! The session file: windows by role, each with its placements and its
 //! remembered view values, loaded entry by entry.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use kui_persist::Persisted;
@@ -116,10 +117,12 @@ impl<'de> Deserialize<'de> for WindowSession {
                 .collect(),
             _ => BTreeMap::new(),
         };
-        let remember_seen = match map.remove("remember_seen") {
+        let mut remember_seen: BTreeMap<String, u32> = match map.remove("remember_seen") {
             Some(Value::Object(seen)) => entries(seen),
             _ => BTreeMap::new(),
         };
+        // A last claim whose value is gone (or was skipped) goes too.
+        remember_seen.retain(|name, _| remember.contains_key(name));
         let runs = map
             .remove("runs")
             .and_then(|runs| serde_json::from_value(runs).ok())
@@ -149,18 +152,27 @@ impl WindowSession {
     }
 
     /// `key`'s value `sub` to `value`, last claimed in run `seen`; `None`
-    /// forgets it.
+    /// forgets it. A value that is not finite (no JSON form) is ignored:
+    /// the one held stays. A value already held is replaced in place.
     pub fn set_remembered(&mut self, key: &str, sub: u16, value: Option<Remembered>, seen: u32) {
         let name = name_of(key, sub);
-        match value.and_then(to_value) {
-            Some(value) => {
-                self.remember_seen.insert(name.clone(), seen);
-                self.remember.insert(name, value);
-            }
-            None => {
-                self.remember.remove(&name);
-                self.remember_seen.remove(&name);
-            }
+        let Some(value) = value else {
+            self.remember.remove(&*name);
+            self.remember_seen.remove(&*name);
+            return;
+        };
+        let Some(value) = to_value(value) else {
+            return;
+        };
+        if let Some(held) = self.remember.get_mut(&*name) {
+            *held = value;
+        } else {
+            self.remember.insert(name.clone().into_owned(), value);
+        }
+        if let Some(held) = self.remember_seen.get_mut(&*name) {
+            *held = seen;
+        } else {
+            self.remember_seen.insert(name.into_owned(), seen);
         }
     }
 
@@ -171,13 +183,13 @@ impl WindowSession {
     }
 }
 
-/// The entry name of `key`'s value `sub`: the key for 0, `key/<sub>`
-/// otherwise.
-fn name_of(key: &str, sub: u16) -> String {
+/// The entry name of `key`'s value `sub`: the key for 0 (no allocation),
+/// `key/<sub>` otherwise.
+fn name_of(key: &str, sub: u16) -> Cow<'_, str> {
     if sub == 0 {
-        key.to_owned()
+        Cow::Borrowed(key)
     } else {
-        format!("{key}/{sub}")
+        Cow::Owned(format!("{key}/{sub}"))
     }
 }
 

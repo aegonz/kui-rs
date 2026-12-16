@@ -664,7 +664,6 @@ impl Harness {
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
     ) -> Self {
         let restored = Restored {
-            run: 2,
             values: values
                 .into_iter()
                 .map(|(key, sub, value)| (Cow::Borrowed(key.name()), sub, value, 1))
@@ -1445,9 +1444,7 @@ impl Harness {
                 RememberChange::Drop { key, sub } => {
                     session.remove(&(key.to_owned(), sub));
                 }
-                RememberChange::Set {
-                    key, sub, value, ..
-                } => match value {
+                RememberChange::Set { key, sub, value } => match value {
                     Some(value) => {
                         session.insert((key.to_owned(), sub), value);
                     }

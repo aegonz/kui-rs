@@ -3,8 +3,8 @@
 //! the changed entries into for its session.
 //!
 //! The table lives in the window's app box ([`WindowApp`](super::WindowApp)),
-//! made at the restore or the first claim and kept for the window's life;
-//! a window that remembers nothing has none. It holds at most [`CAP`]
+//! made at a restore of saved values or at the first claim, and kept for
+//! the window's life; a window that remembers nothing has none. It holds at most [`CAP`]
 //! entries. A claim searches it once (in setup); a read or a write goes by
 //! the slot, with no search and no allocation. A write that changes an
 //! entry marks it and the inline flag, so a step that changed nothing reads
@@ -12,11 +12,13 @@
 //! [`RememberHandOff`] at the end of the step that wrote them
 //! ([`Phases::take_remembered`]).
 //!
-//! Each entry keeps the last run that claimed it. Entries no view claimed
-//! this run (a tab never opened) are kept, so an unvisited view keeps its
-//! value; at the cap, a new claim takes the place of the entry whose last
-//! claim is oldest among those not claimed this run, so keys renamed across
-//! app versions age out instead of filling the table.
+//! Each restored entry keeps the last run that claimed it; the session
+//! stamps this run on each entry it is handed (every one was claimed this
+//! run). Entries no view claimed this run (a tab never opened) are kept, so
+//! an unvisited view keeps its value; at the cap, a new claim takes the
+//! place of the entry whose last claim is oldest among those not claimed
+//! this run, so keys renamed across app versions age out instead of
+//! filling the table.
 
 use std::borrow::Cow;
 
@@ -54,7 +56,7 @@ fn places(bits: Bits) -> impl Iterator<Item = usize> {
 }
 
 /// One remembered value: its key and sub-index, its value (`None` until
-/// written or restored), and the last run that claimed it.
+/// written or restored), and, restored, the last run that claimed it.
 #[derive(Clone, Debug)]
 struct Entry {
     key: Cow<'static, str>,
@@ -68,56 +70,57 @@ struct Entry {
 #[derive(Debug, Default)]
 pub(super) struct RememberTable {
     entries: Vec<Entry>,
-    /// Bit `i`: entry `i` changed (its value, its last claim, or its key)
-    /// since the last take.
+    /// Bit `i`: entry `i` changed (its value, its first claim this run, or
+    /// its key) since the last take. Only an entry claimed this run is
+    /// marked, so an entry the hand-off mirrors keeps its place and its
+    /// key for the run: no claim takes its place.
     dirty: Bits,
-    /// Bit `i`: entry `i`'s key is not the one the hand-off holds there (a
-    /// new claim, a claim that took an entry's place, or a restored entry
-    /// the hand-off has not seen).
-    renamed: Bits,
     /// Bit `i`: entry `i` was claimed this run.
     claimed: Bits,
-    /// The keys whose entries a claim took the place of since the last
-    /// take: the session forgets them.
+    /// The keys no longer remembered since the last take (a claim took
+    /// their entry's place, or the restore left them out): the session
+    /// forgets them.
     evicted: Vec<(Cow<'static, str>, u16)>,
-    /// This run's number: the last run's, plus one; 0 in a window no
-    /// session restored (it saves nothing, so its claims' runs are moot).
-    run: u32,
 }
 
 impl RememberTable {
     /// The table the last run left: `entries` (key, sub-index, value, last
     /// claim), at most [`CAP`] of them, the most recently claimed kept.
+    /// Those left out (past the cap, or a value that is not finite) are
+    /// evicted, for the session to forget; whether there are any.
     fn restore(
         &mut self,
-        run: u32,
         entries: impl IntoIterator<Item = (Cow<'static, str>, u16, Remembered, u32)>,
-    ) {
-        self.run = run;
+    ) -> bool {
+        debug_assert!(
+            self.claimed == Bits::default(),
+            "restore_remembered after a claim: the slots it gave would name other values"
+        );
         self.entries.clear();
-        self.entries.extend(
-            entries
-                .into_iter()
-                .filter(|(_, _, value, _)| value.is_finite())
-                .map(|(key, sub, value, seen)| Entry {
+        self.evicted.clear();
+        for (key, sub, value, seen) in entries {
+            if value.is_finite() {
+                self.entries.push(Entry {
                     key,
                     sub,
                     value: Some(value),
                     seen,
-                }),
-        );
+                });
+            } else {
+                self.evicted.push((key, sub));
+            }
+        }
         if self.entries.len() > CAP {
             self.entries
                 .sort_by_key(|entry| std::cmp::Reverse(entry.seen));
-            self.entries.truncate(CAP);
+            self.evicted.extend(
+                self.entries
+                    .drain(CAP..)
+                    .map(|entry| (entry.key, entry.sub)),
+            );
         }
         self.dirty = Bits::default();
-        self.claimed = Bits::default();
-        self.renamed = Bits::default();
-        self.evicted.clear();
-        for at in 0..self.entries.len() {
-            set(&mut self.renamed, at);
-        }
+        !self.evicted.is_empty()
     }
 
     /// The slot of `key`'s value `sub`, claimed for this run: its entry,
@@ -133,13 +136,20 @@ impl RememberTable {
             key: Cow::Borrowed(key.name()),
             sub,
             value: None,
-            seen: self.run,
+            seen: 0,
         };
         let at = match found {
-            Some(at) => at,
+            Some(at) => {
+                // A restored key (read from the file) gives way to the
+                // view's static one: its string is freed, and the take's
+                // copy of the entry allocates nothing.
+                if let Cow::Owned(_) = self.entries[at].key {
+                    self.entries[at].key = Cow::Borrowed(key.name());
+                }
+                at
+            }
             None if self.entries.len() < CAP => {
                 self.entries.push(fresh);
-                set(&mut self.renamed, self.entries.len() - 1);
                 self.entries.len() - 1
             }
             None => {
@@ -154,17 +164,16 @@ impl RememberTable {
                 };
                 let old = std::mem::replace(&mut self.entries[at], fresh);
                 self.evicted.push((old.key, old.sub));
-                set(&mut self.renamed, at);
                 set(&mut self.dirty, at);
                 set(&mut self.claimed, at);
                 return (Some(at), true);
             }
         };
-        set(&mut self.claimed, at);
-        let entry = &mut self.entries[at];
-        let changed = entry.seen != self.run || found.is_none();
+        // The first claim this run marks the entry, so the session stamps
+        // this run on it: its value is not stale.
+        let changed = !bit(&self.claimed, at);
         if changed {
-            entry.seen = self.run;
+            set(&mut self.claimed, at);
             set(&mut self.dirty, at);
         }
         (Some(at), changed)
@@ -188,36 +197,33 @@ impl RememberTable {
         true
     }
 
-    /// The changed entries copied into `into`, and the marks cleared;
-    /// whether there were any.
+    /// The changed entries and the evicted keys moved into `into`, and the
+    /// marks cleared; whether there were any.
     fn take(&mut self, into: &mut RememberHandOff) -> bool {
         let dirty = std::mem::take(&mut self.dirty);
-        if dirty == Bits::default() {
+        if dirty == Bits::default() && self.evicted.is_empty() {
             return false;
         }
-        into.run = self.run;
         into.drops.append(&mut self.evicted);
         for at in places(dirty) {
             let entry = &self.entries[at];
             if into.entries.len() <= at {
                 into.entries.resize_with(at + 1, || None);
             }
-            let handed = &mut into.entries[at];
-            if let Some(handed) = handed.as_mut()
-                && !bit(&self.renamed, at)
-            {
-                // The hand-off holds this entry's key: the value moves alone.
-                handed.value = entry.value;
-                handed.seen = entry.seen;
-            } else {
-                // The key the hand-off held here, if any, was evicted, and
-                // went with `evicted`.
-                *handed = Some(entry.clone());
+            match &mut into.entries[at] {
+                Some(handed) => {
+                    // A marked entry was claimed this run, so no claim took
+                    // its place: the hand-off holds its key, and the value
+                    // moves alone.
+                    debug_assert!(
+                        handed.sub == entry.sub && handed.key == entry.key,
+                        "remembered entry {at}: its key changed while the hand-off mirrored it"
+                    );
+                    handed.value = entry.value;
+                }
+                handed @ None => *handed = Some(entry.clone()),
             }
             set(&mut into.pending, at);
-        }
-        for (word, done) in self.renamed.iter_mut().zip(dirty) {
-            *word &= !done;
         }
         true
     }
@@ -228,18 +234,19 @@ impl RememberTable {
 /// The window copies them out of its table at the end of each step that
 /// changed them ([`Phases::take_remembered`]). It mirrors the table entry
 /// by entry, so a copy moves values, not keys, and allocates nothing once
-/// the mirror holds the keys.
+/// the mirror holds the keys. The mirror's room for all 256 entries (about
+/// 12 KiB) is made with the hand-off, for every saving session, a window
+/// that remembers nothing included: so no copy allocates under the lock on
+/// the UI thread.
 #[derive(Debug)]
 pub struct RememberHandOff {
     /// The table's entries as last copied, by slot.
     entries: Vec<Option<Entry>>,
     /// Bit `i`: entry `i` was copied since the last drain.
     pending: Bits,
-    /// Keys whose entries another claim took the place of: their values
-    /// are no longer remembered. Its first eviction allocates it.
+    /// Keys no longer remembered (another claim took their entry's place,
+    /// or the restore left them out). Its first eviction allocates it.
     drops: Vec<(Cow<'static, str>, u16)>,
-    /// The run that copied them.
-    run: u32,
 }
 
 impl Default for RememberHandOff {
@@ -248,7 +255,6 @@ impl Default for RememberHandOff {
             entries: Vec::with_capacity(CAP),
             pending: Bits::default(),
             drops: Vec::new(),
-            run: 0,
         }
     }
 }
@@ -264,7 +270,7 @@ pub enum RememberChange<'a> {
         sub: u16,
     },
     /// `key`'s value `sub` is `value` (`None`: claimed, but never written),
-    /// last claimed in run `seen`.
+    /// and it was claimed this run.
     Set {
         /// The value's key.
         key: &'a str,
@@ -272,18 +278,10 @@ pub enum RememberChange<'a> {
         sub: u16,
         /// The value.
         value: Option<Remembered>,
-        /// The last run that claimed it.
-        seen: u32,
     },
 }
 
 impl RememberHandOff {
-    /// The run that copied the changes.
-    #[must_use]
-    pub const fn run(&self) -> u32 {
-        self.run
-    }
-
     /// Whether a change waits to be drained.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -303,7 +301,6 @@ impl RememberHandOff {
                     key: &entry.key,
                     sub: entry.sub,
                     value: entry.value,
-                    seen: entry.seen,
                 });
             }
         }
@@ -395,19 +392,29 @@ impl Lease<'_> {
         self.phases.marks.commands.remember_write(slot, value);
     }
 
-    /// The values the last run saved, before the window's setup claims
-    /// any: run `run`'s table. The runner calls it.
+    /// The values the last run saved (key, sub-index, value, the last run
+    /// that claimed it), before the window's setup claims any: the runner
+    /// calls it. None makes no table; those past the cap (the stalest) and
+    /// any value that is not finite are left out, and the session forgets
+    /// them.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, after a claim: the slots it gave would name other
+    /// values.
     #[doc(hidden)]
     pub fn restore_remembered(
         &mut self,
-        run: u32,
         entries: impl IntoIterator<Item = (Cow<'static, str>, u16, Remembered, u32)>,
     ) {
-        self.phases
-            .marks
-            .commands
-            .remembered_mut()
-            .restore(run, entries);
+        let mut entries = entries.into_iter().peekable();
+        if entries.peek().is_none() {
+            return;
+        }
+        let bits = &mut self.phases.marks.commands;
+        if bits.remembered_mut().restore(entries) {
+            bits.flags |= REMEMBER;
+        }
     }
 }
 
@@ -422,7 +429,8 @@ impl EventCx<'_> {
         self.lease().remember_slot(key, sub)
     }
 
-    /// [`Lease::restored`].
+    /// [`Lease::restored`] (through the handler's lease, so `&mut`).
+    #[must_use]
     pub fn restored(&mut self, slot: Slot) -> Option<Remembered> {
         self.lease().restored(slot)
     }
@@ -484,7 +492,7 @@ mod tests {
     }
 
     /// A change as the session takes it: `None` for a dropped key.
-    type Change = (String, u16, Option<Option<Remembered>>, u32);
+    type Change = (String, u16, Option<Option<Remembered>>);
 
     /// What a take hands over now: each change, as the pull drains them.
     fn taken(phases: &mut Phases, hand_off: &mut RememberHandOff) -> Option<Vec<Change>> {
@@ -494,13 +502,8 @@ mod tests {
         let mut changes = Vec::new();
         hand_off.drain(|change| {
             changes.push(match change {
-                RememberChange::Drop { key, sub } => (key.to_owned(), sub, None, 0),
-                RememberChange::Set {
-                    key,
-                    sub,
-                    value,
-                    seen,
-                } => (key.to_owned(), sub, Some(value), seen),
+                RememberChange::Drop { key, sub } => (key.to_owned(), sub, None),
+                RememberChange::Set { key, sub, value } => (key.to_owned(), sub, Some(value)),
             });
         });
         Some(changes)
@@ -514,12 +517,13 @@ mod tests {
             .map(|&(key, sub, value, seen)| (Cow::Borrowed(key), sub, value, seen))
     }
 
-    /// A window that remembers nothing has no box, and a step pays one
-    /// compare: nothing is taken.
+    /// A window that remembers nothing has no box, though its session
+    /// restored nothing, and a step pays one compare: nothing is taken.
     #[test]
     fn a_window_that_remembers_nothing_takes_nothing() {
         let mut phases = phases();
         let mut hand_off = RememberHandOff::default();
+        phases.lease().restore_remembered(std::iter::empty());
         assert!(!phases.remembered_changed());
         assert!(!phases.take_remembered(&mut hand_off));
         assert!(phases.marks.commands.app.is_none(), "a box was made");
@@ -533,13 +537,10 @@ mod tests {
     fn a_claim_finds_its_restored_value_and_marks_its_run() {
         let mut phases = phases();
         let mut hand_off = RememberHandOff::default();
-        phases.lease().restore_remembered(
-            5,
-            restored(&[
-                ("ledger.cols", 1, Remembered::Int(88), 4),
-                ("ledger.split", 0, Remembered::Num(0.28), 3),
-            ]),
-        );
+        phases.lease().restore_remembered(restored(&[
+            ("ledger.cols", 1, Remembered::Int(88), 4),
+            ("ledger.split", 0, Remembered::Num(0.28), 3),
+        ]));
         assert!(!phases.remembered_changed(), "the restore marked a change");
         let slot = phases.lease().remember_slot(SPLIT, 0);
         assert_eq!(phases.lease().restored(slot), Some(Remembered::Num(0.28)));
@@ -550,19 +551,13 @@ mod tests {
         assert_eq!(
             taken(&mut phases, &mut hand_off),
             Some(vec![
-                (
-                    "ledger.cols".to_owned(),
-                    1,
-                    Some(Some(Remembered::Int(88))),
-                    5
-                ),
+                ("ledger.cols".to_owned(), 1, Some(Some(Remembered::Int(88)))),
                 (
                     "ledger.split".to_owned(),
                     0,
-                    Some(Some(Remembered::Num(0.28))),
-                    5
+                    Some(Some(Remembered::Num(0.28)))
                 ),
-                ("ledger.cols".to_owned(), 2, Some(None), 5),
+                ("ledger.cols".to_owned(), 2, Some(None)),
             ])
         );
         assert_eq!(phases.lease().remember_slot(SPLIT, 0), slot);
@@ -584,14 +579,12 @@ mod tests {
             .collect();
         assert!(taken(&mut phases, &mut hand_off).is_some());
         phases.lease().remember(slots[1], Remembered::Num(120.0));
-        // Run 0: nothing restored this window.
         assert_eq!(
             taken(&mut phases, &mut hand_off),
             Some(vec![(
                 "ledger.cols".to_owned(),
                 1,
-                Some(Some(Remembered::Num(120.0))),
-                0
+                Some(Some(Remembered::Num(120.0)))
             )])
         );
         phases.lease().remember(slots[1], Remembered::Num(120.0));
@@ -626,7 +619,7 @@ mod tests {
                 (name, 0, Remembered::Int(at as i64), seen)
             })
             .collect();
-        phases.lease().restore_remembered(500, restored(&values));
+        phases.lease().restore_remembered(restored(&values));
         // This run claims view.9 (so it is kept), then a new key.
         let nine = phases.lease().remember_slot(RememberKey::new(names[9]), 0);
         assert_eq!(phases.lease().restored(nine), Some(Remembered::Int(9)));
@@ -640,13 +633,8 @@ mod tests {
         assert_eq!(
             taken(&mut phases, &mut hand_off),
             Some(vec![
-                ("view.7".to_owned(), 0, None, 0),
-                (
-                    "ledger.tab".to_owned(),
-                    0,
-                    Some(Some(Remembered::Int(2))),
-                    500
-                ),
+                ("view.7".to_owned(), 0, None),
+                ("ledger.tab".to_owned(), 0, Some(Some(Remembered::Int(2)))),
             ])
         );
         assert_eq!(phases.lease().restored(nine), Some(Remembered::Int(9)));
@@ -674,7 +662,8 @@ mod tests {
     }
 
     /// A restore of more than [`CAP`] values keeps the most recently
-    /// claimed, and a value that is not finite is not restored.
+    /// claimed, and a value that is not finite is not restored: the session
+    /// forgets both.
     #[test]
     fn a_restore_keeps_the_newest_values_and_no_value_not_finite() {
         let names: Vec<&'static str> = (0..=CAP)
@@ -687,8 +676,35 @@ mod tests {
             .collect();
         values.push(("bad", 0, Remembered::Num(f64::INFINITY), 9_999));
         let mut phases = phases();
-        phases.lease().restore_remembered(9_999, restored(&values));
+        let mut hand_off = RememberHandOff::default();
+        phases.lease().restore_remembered(restored(&values));
+        assert_eq!(
+            taken(&mut phases, &mut hand_off),
+            Some(vec![
+                ("bad".to_owned(), 0, None),
+                ("old.0".to_owned(), 0, None),
+            ]),
+            "the restore did not leave out the value not finite and the oldest"
+        );
+        let bad = phases.lease().remember_slot(RememberKey::new("bad"), 0);
+        assert_eq!(
+            phases.lease().restored(bad),
+            None,
+            "a value not finite was kept"
+        );
         let oldest = phases.lease().remember_slot(RememberKey::new(names[0]), 0);
         assert_eq!(phases.lease().restored(oldest), None, "the oldest was kept");
+    }
+
+    /// A restore after a claim would move the values under the slots it
+    /// gave: a debug build panics.
+    #[test]
+    #[should_panic(expected = "restore_remembered after a claim")]
+    fn a_restore_after_a_claim_panics() {
+        let mut phases = phases();
+        let _ = phases.lease().remember_slot(SPLIT, 0);
+        phases
+            .lease()
+            .restore_remembered(restored(&[("ledger.cols", 0, Remembered::Int(1), 1)]));
     }
 }
