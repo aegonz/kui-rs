@@ -4447,27 +4447,67 @@ mod tests {
     /// the run's last steps return, within what is left of the exit's
     /// budget. With none left, the one still queued answers `Lost` and the
     /// one running is detached, its answer still to come.
+    ///
+    /// The outcome rests on orderings, not times, so a loaded machine
+    /// cannot change it: with no budget, the running job is held until the
+    /// run's last steps have returned, so the other is still queued when
+    /// the drain gives up; with a budget, the jobs are not held and the
+    /// budget is one only a drain that never ends reaches (a test run
+    /// stopped for longer inside the drain still can). There the jobs'
+    /// 40 ms makes it likely, not certain, that the drain has work left to
+    /// wait for: a drain given no budget fails it almost always.
     #[test]
     fn the_worker_drains_what_the_hook_sent_within_the_budget() {
+        use std::sync::{Condvar, Mutex};
+
         use kui_types::host::{HostError, HostReply};
 
-        use std::sync::atomic::{AtomicU32, Ordering};
+        /// The longest any step here waits: only a drain or a job that
+        /// never ends reaches it.
+        const NO_HURRY: Duration = Duration::from_mins(1);
 
-        /// Each job counts its start, then takes 40 ms.
-        fn slow_executor(started: Arc<AtomicU32>) -> Rc<ProcessExecutor> {
+        /// Where the jobs wait until the test opens it.
+        #[derive(Default)]
+        struct Gate {
+            open: Mutex<bool>,
+            opened: Condvar,
+        }
+
+        impl Gate {
+            fn open(&self) {
+                *self.open.lock().expect("not poisoned") = true;
+                self.opened.notify_all();
+            }
+
+            fn pass(&self) {
+                let mut open = self.open.lock().expect("not poisoned");
+                while !*open {
+                    open = self.opened.wait(open).expect("not poisoned");
+                }
+            }
+        }
+
+        /// Each job says it started, passes `gate`, takes 40 ms (so the
+        /// drain has work to wait for), and answers `Done`.
+        fn gated_executor(started: mpsc::Sender<()>, gate: Arc<Gate>) -> Rc<ProcessExecutor> {
             ProcessExecutor::with_wake(
                 Arc::new(NoWake),
                 Box::new(drop),
                 Box::new(move |job: kui_types::host::HostJob| {
-                    started.fetch_add(1, Ordering::SeqCst);
+                    let _ = started.send(());
+                    gate.pass();
                     thread::sleep(Duration::from_millis(40));
                     job.answer(Ok(HostReply::Done));
                 }),
             )
         }
-        for (count, left) in [(3, Duration::from_secs(2)), (2, Duration::ZERO)] {
-            let started = Arc::new(AtomicU32::new(0));
-            let executor = slow_executor(Arc::clone(&started));
+        for (count, left) in [(3, NO_HURRY), (2, Duration::ZERO)] {
+            let gate = Arc::new(Gate::default());
+            if !left.is_zero() {
+                gate.open();
+            }
+            let (started_tx, started) = mpsc::channel();
+            let executor = gated_executor(started_tx, Arc::clone(&gate));
             let seam = Arc::clone(executor.seam());
             let (answers, answered) = mpsc::channel();
             let hook: ExitHook = Box::new(move |_: &mut ExitCx<'_>| {
@@ -4475,22 +4515,21 @@ mod tests {
                     JobRoute::worker(&*seam, worker_job(&answers));
                 }
                 // The first runs as the hook returns; the rest wait.
-                let since = Instant::now();
-                while started.load(Ordering::SeqCst) == 0 {
-                    assert!(since.elapsed() < Duration::from_secs(2), "it started");
-                    thread::sleep(Duration::from_millis(1));
-                }
+                started.recv_timeout(NO_HURRY).expect("it started");
             });
             end_run(&executor, Some(hook), Ending::default(), left, false);
             if left.is_zero() {
-                let mut got: Vec<_> = (0..count)
-                    .map(|_| answered.recv_timeout(Duration::from_secs(2)))
-                    .collect();
-                got.sort_by_key(|answer| matches!(answer, Ok(Ok(_))));
+                // The drain gave up with the first job still held.
                 assert_eq!(
-                    got,
-                    [Ok(Err(HostError::Lost)), Ok(Ok(HostReply::Done))],
-                    "no budget: the queued one is lost, the running one ends"
+                    answered.try_recv(),
+                    Ok(Err(HostError::Lost)),
+                    "no budget: the queued one is lost"
+                );
+                gate.open();
+                assert_eq!(
+                    answered.recv_timeout(NO_HURRY),
+                    Ok(Ok(HostReply::Done)),
+                    "no budget: the running one ends"
                 );
             } else {
                 let got: Vec<_> = answered.try_iter().collect();
