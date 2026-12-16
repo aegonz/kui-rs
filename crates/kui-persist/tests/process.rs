@@ -256,6 +256,7 @@ fn flush_all_save_all_soon_and_the_thread_hook() {
     a_flush_on_the_save_thread_returns_at_once(dir, &view, manual);
     flush_all_reports_failures(dir, settings, manual);
     idle_costs_nothing();
+    a_nudge_wakes_the_thread_only_for_a_change(dir, &view);
     let ratio = flush_all_reports_a_lost_lock(dir, manual);
     a_changed_read_only_store_is_never_clean(dir, manual, &ratio);
 }
@@ -402,6 +403,59 @@ fn idle_costs_nothing() {
         save_thread_passes() - before,
         0,
         "the save thread woke while every store was idle"
+    );
+}
+
+fn a_nudge_wakes_the_thread_only_for_a_change(dir: &Path, view: &Store<View>) {
+    // With every store saved, save_all_soon wakes nothing: the thread runs
+    // no pass for it. Each nudge comes with the thread parked (as an app's
+    // does: a window covered or the app sent to the background), and its
+    // time on the calling thread is printed.
+    let flushed = flush_all(Duration::from_secs(10));
+    assert!(
+        matches!(flushed, Flushed::Saved | Flushed::Clean),
+        "{flushed:?}"
+    );
+    thread::sleep(Duration::from_millis(200));
+    let before = save_thread_passes();
+    let mut took: Vec<Duration> = (0..40)
+        .map(|_| {
+            thread::sleep(Duration::from_millis(3));
+            let start = Instant::now();
+            save_all_soon();
+            start.elapsed()
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(200));
+    let passes = save_thread_passes() - before;
+    took.sort_unstable();
+    eprintln!(
+        "a clean nudge: fastest {:?}, median {:?}, slowest {:?} over {}; save thread passes {passes}",
+        took[0],
+        took[took.len() / 2],
+        took[took.len() - 1],
+        took.len(),
+    );
+    assert_eq!(
+        passes, 0,
+        "save_all_soon woke the save thread with every store saved"
+    );
+
+    // With a change pending (its quiet period an hour), one nudge is one
+    // pass, and it saves the change now.
+    view.set(View { scroll: 60 });
+    thread::sleep(Duration::from_millis(200));
+    let before = save_thread_passes();
+    save_all_soon();
+    assert!(
+        wait_until(Duration::from_secs(3), || data(dir, "view")["scroll"] == 60),
+        "save_all_soon did not save the pending change"
+    );
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        save_thread_passes() - before,
+        1,
+        "a nudge with a change pending is one pass"
     );
 }
 
