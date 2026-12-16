@@ -40,6 +40,9 @@ image.workspace = true
 kui-render = { path = ".", features = ["testing", "readback-diagnostics"] }
 # The pixel oracle the kinds are judged against.
 kui-oracle.workspace = true
+# The busy-pass tests take turns with other processes' GPU tests (one GPU
+# section at a time on the machine).
+kui-test-support.workspace = true
 # tiny-skia, the flat-quad test's own oracle.
 resvg.workspace = true
 # The noop backend runs the degraded-route test with no GPU.

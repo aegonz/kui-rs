@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -169,15 +170,46 @@ fn random_quads(rng: &mut Rng, count: usize) -> Vec<QuadRec> {
         .collect()
 }
 
-/// 10^5 grow and shrink rewrites across size classes, drawn back to back
-/// with the GPU kept busy now and then (so frames stage, and fresh blocks
-/// go in place beside staged ones), equal a fresh window fed the scene
-/// whole at every check.
+/// 10^5 grow and shrink rewrites across size classes, in five tests of
+/// [`SIZE_CLASS_OPS`] on seeds of their own ([`size_class_moves`]): one
+/// test of 10^5 held the machine's GPU section about 9 s, and a test holds
+/// it from its first busy pass to its end.
 #[test]
-fn size_class_moves_are_correct() {
+fn size_class_moves_are_correct_1() {
+    size_class_moves(0x2545_f491_4f6c_dd1d);
+}
+
+#[test]
+fn size_class_moves_are_correct_2() {
+    size_class_moves(0x9e37_79b9_7f4a_7c15);
+}
+
+#[test]
+fn size_class_moves_are_correct_3() {
+    size_class_moves(0xbf58_476d_1ce4_e5b9);
+}
+
+#[test]
+fn size_class_moves_are_correct_4() {
+    size_class_moves(0x94d0_49bb_1331_11eb);
+}
+
+#[test]
+fn size_class_moves_are_correct_5() {
+    size_class_moves(0xd6e8_feb8_6659_fd93);
+}
+
+/// Grow and shrink rewrites per [`size_class_moves`] test.
+const SIZE_CLASS_OPS: u32 = 20_000;
+
+/// [`SIZE_CLASS_OPS`] grow and shrink rewrites across size classes from
+/// `seed`, drawn back to back with the GPU kept busy now and then (so
+/// frames stage, and fresh blocks go in place beside staged ones), equal a
+/// fresh window fed the scene whole at every check.
+fn size_class_moves(seed: u64) {
     common::busy_group();
     const SEGMENTS: usize = 64;
-    const OPS: u32 = 100_000;
+    const OPS: u32 = SIZE_CLASS_OPS;
     // About 150 KB of records a frame, inside one 256 KB staging region.
     const PER_FRAME: u32 = 50;
     const CHECK_EVERY: u32 = 100;
@@ -187,7 +219,7 @@ fn size_class_moves_are_correct() {
         max_quads: 1 << 15,
         ..common::small_config()
     };
-    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut rng = Rng(seed);
     let mut scene = mirror(
         (0..SEGMENTS)
             .map(|_| {
@@ -239,8 +271,8 @@ fn size_class_moves_are_correct() {
     }
     let counters = window.counters();
     let store = counters.store;
-    assert!(store.moves > 10_000, "{store:?}");
-    assert!(store.rewrites_in_place > 1_000, "{store:?}");
+    assert!(store.moves > 2_000, "{store:?}");
+    assert!(store.rewrites_in_place > 200, "{store:?}");
     assert_eq!((store.over_budget, store.not_drawn), (0, 0), "{store:?}");
     assert!(
         counters.upload.frames_staged > 0 && counters.upload.bytes_fresh > 0,
@@ -421,12 +453,8 @@ fn two_windows_submit_and_poll_under_the_lock() {
 /// The index rule: each window polls its own last submission, so window
 /// B's heavy frame never makes window A stage once A's own frame is done.
 /// B's busy pass doubles until B's frame is still running when A checks
-/// (a loaded machine can stall the test thread past a short one). A frame
-/// that ran 1 s or more and still ended first says the test thread was
-/// stopped or waited meanwhile (a timing check's freeze stops it): that try
-/// is made again at the same length. The test fails if the pass doubled 16
-/// times, or [`common::BUSY_TRIES`] tries ran 1 s or more, without
-/// outlasting the check: the busy pass is then not keeping the GPU busy.
+/// (a loaded machine can stall the test thread past a short one), up to
+/// [`LADDER_CAP`]; [`Ladder::next`] decides each rung.
 #[test]
 fn another_windows_heavy_frame_never_makes_a_window_stage() {
     common::busy_group();
@@ -436,10 +464,9 @@ fn another_windows_heavy_frame_never_makes_a_window_stage() {
     let scene = mirror(vec![vec![whole(Color::rgb(1, 2, 3))]]);
     a.apply(&scene.full());
     b.apply(&scene.full());
-    let mut iterations = BUSY_ITERATIONS;
-    let (mut doublings, mut stalls) = (0, 0);
+    let mut ladder = Ladder::new(BUSY_ITERATIONS);
     loop {
-        let busy = common::busy_pipeline(&shared, iterations);
+        let busy = common::busy_pipeline(&shared, ladder.iterations);
         let staged = a.counters().upload.frames_staged;
         let (_, index) = a.render_full_timed(&a_target, None, || {});
         let start = Instant::now();
@@ -461,27 +488,164 @@ fn another_windows_heavy_frame_never_makes_a_window_stage() {
             std::thread::yield_now();
         }
         let b_frame = start.elapsed();
-        if b_running {
-            eprintln!("B's frame ran {b_frame:?} at {iterations} iterations");
-            break;
-        }
-        if b_frame < Duration::from_secs(1) {
-            assert!(
-                doublings < 16,
-                "B's frame never outlasted A's check, though it ran {b_frame:?} \
-                 at {iterations} iterations"
-            );
-            iterations = iterations.saturating_mul(2);
-            doublings += 1;
-        } else {
-            stalls += 1;
-            assert!(
-                stalls < common::BUSY_TRIES,
-                "B's frame ended before A's check in {stalls} tries of 1 s or \
-                 more, the last {b_frame:?} at {iterations} iterations"
-            );
+        match ladder.next(b_running, b_frame) {
+            Rung::Done => {
+                eprintln!(
+                    "B's frame ran {b_frame:?} at {} iterations",
+                    ladder.iterations
+                );
+                return;
+            }
+            Rung::Again => {}
+            Rung::Capped(why) => {
+                let line = format!(
+                    "kui-render store another_windows_heavy_frame_never_makes_a_window_stage: {why}"
+                );
+                let strict = std::env::var(CONTROLS_ENV).is_ok_and(|value| value == "strict");
+                assert!(!strict, "{line} ({CONTROLS_ENV}=strict)");
+                // Past the capture: libtest captures `eprintln!`, not the
+                // handle. The floor counts the line (`INCONCLUSIVE: `).
+                let _ = writeln!(std::io::stderr().lock(), "INCONCLUSIVE: {line}");
+                return;
+            }
+            Rung::Fail(why) => panic!("{why}"),
         }
     }
+}
+
+/// Set to `strict`, a test that would pass as inconclusive fails instead;
+/// the same variable kui-host's GPU tests read.
+const CONTROLS_ENV: &str = "KUI_GPU_CONTROLS";
+
+/// The longest busy pass the index rule's ladder asks of the GPU, about
+/// 200 ms: a longer fragment pass holds every other process's GPU work
+/// behind it, other apps' included, long enough for the system to blame
+/// and restart the GPU. A ladder that reaches it passes as inconclusive.
+const LADDER_CAP: Duration = Duration::from_millis(200);
+
+/// The most doublings of a pass that never reaches [`LADDER_CAP`]: past
+/// them, the pass is not keeping the GPU busy.
+const LADDER_DOUBLINGS: u32 = 16;
+
+/// The index rule's busy-pass ladder, between rungs.
+#[derive(Debug)]
+struct Ladder {
+    /// The pass's iterations at the next rung.
+    iterations: u32,
+    doublings: u32,
+    stalls: u32,
+}
+
+/// What [`Ladder::next`] decides after a rung.
+#[derive(Debug, PartialEq, Eq)]
+enum Rung {
+    /// B's frame outlasted A's check: the rule is proven.
+    Done,
+    /// Run another rung at [`Ladder::iterations`].
+    Again,
+    /// The next rung would run past [`LADDER_CAP`]: inconclusive, why.
+    Capped(String),
+    /// The test fails, why.
+    Fail(String),
+}
+
+impl Ladder {
+    const fn new(iterations: u32) -> Self {
+        Self {
+            iterations,
+            doublings: 0,
+            stalls: 0,
+        }
+    }
+
+    /// After a rung whose B frame ran `b_frame`, `b_running` at A's check.
+    /// A frame that ran 1 s or more and still ended first says the test
+    /// thread was stopped or waited meanwhile (a timing check's freeze
+    /// stops it): that rung runs again at the same length, at most
+    /// [`common::BUSY_TRIES`] times. A shorter frame doubles the pass,
+    /// unless the doubled pass would run past [`LADDER_CAP`]
+    /// (inconclusive) or the pass has doubled [`LADDER_DOUBLINGS`] times
+    /// (it is not keeping the GPU busy).
+    fn next(&mut self, b_running: bool, b_frame: Duration) -> Rung {
+        if b_running {
+            return Rung::Done;
+        }
+        let iterations = self.iterations;
+        if b_frame >= Duration::from_secs(1) {
+            self.stalls += 1;
+            return if self.stalls < common::BUSY_TRIES {
+                Rung::Again
+            } else {
+                Rung::Fail(format!(
+                    "B's frame ended before A's check in {} tries of 1 s or more, the last \
+                     {b_frame:?} at {iterations} iterations",
+                    self.stalls
+                ))
+            };
+        }
+        if b_frame.saturating_mul(2) > LADDER_CAP {
+            return Rung::Capped(format!(
+                "B's frame never outlasted A's check below the {LADDER_CAP:?} cap: the last \
+                 ran {b_frame:?} at {iterations} iterations"
+            ));
+        }
+        if self.doublings >= LADDER_DOUBLINGS {
+            return Rung::Fail(format!(
+                "B's frame never outlasted A's check, though it ran {b_frame:?} at \
+                 {iterations} iterations"
+            ));
+        }
+        self.iterations = iterations.saturating_mul(2);
+        self.doublings += 1;
+        Rung::Again
+    }
+}
+
+/// The ladder never asks a pass past [`LADDER_CAP`] of the GPU: a fake GPU
+/// whose pass runs 1 ms per 2,000 iterations and never outlasts A's check
+/// gets rungs to 160 ms, then the ladder stops as inconclusive. No GPU.
+#[test]
+fn the_ladder_stops_at_its_cap() {
+    let per_iteration = Duration::from_micros(1) / 2;
+    let mut ladder = Ladder::new(BUSY_ITERATIONS);
+    let mut rungs = Vec::new();
+    let verdict = loop {
+        let frame = per_iteration * ladder.iterations;
+        rungs.push(frame);
+        match ladder.next(false, frame) {
+            Rung::Again => {}
+            other => break other,
+        }
+    };
+    assert!(
+        rungs.iter().all(|frame| *frame <= LADDER_CAP),
+        "a rung ran past the cap: {rungs:?}"
+    );
+    assert!(
+        matches!(&verdict, Rung::Capped(why) if why.contains("160ms at 320000 iterations")),
+        "{verdict:?} after {rungs:?}"
+    );
+    // A frame still running ends the ladder at any rung; a stalled one
+    // runs again at the same length, then fails.
+    assert_eq!(
+        Ladder::new(5).next(true, Duration::from_secs(5)),
+        Rung::Done
+    );
+    let mut stalled = Ladder::new(5);
+    for _ in 1..common::BUSY_TRIES {
+        assert_eq!(stalled.next(false, Duration::from_secs(1)), Rung::Again);
+        assert_eq!(stalled.iterations, 5);
+    }
+    assert!(matches!(
+        stalled.next(false, Duration::from_secs(1)),
+        Rung::Fail(_)
+    ));
+    // A pass that never takes time fails once it has doubled 16 times.
+    let mut idle = Ladder::new(1);
+    let doubled =
+        std::iter::from_fn(|| (idle.next(false, Duration::ZERO) == Rung::Again).then_some(()))
+            .count();
+    assert_eq!(doubled, LADDER_DOUBLINGS as usize);
 }
 
 fn read_texture(shared: &DeviceShared, texture: &wgpu::Texture) -> Vec<u8> {

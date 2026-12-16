@@ -1517,6 +1517,7 @@ dependencies = [
  "concurrent-queue",
  "kui-frame",
  "kui-locale",
+ "kui-test-support",
  "kui-types",
  "loom",
  "objc2 0.6.5",
@@ -1646,6 +1647,7 @@ dependencies = [
  "kui-oracle",
  "kui-records",
  "kui-render",
+ "kui-test-support",
  "kui-types",
  "pollster",
  "resvg",
@@ -1714,6 +1716,10 @@ dependencies = [
  "kui-types",
  "kui-widgets",
 ]
+
+[[package]]
+name = "kui-test-support"
+version = "1.0.0-alpha.1"
 
 [[package]]
 name = "kui-text"

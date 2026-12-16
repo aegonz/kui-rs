@@ -891,6 +891,7 @@ mod tests {
         let _device_lock = METAL_DEVICE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gpu = super::super::gpu_wait::gpu_section();
         let root = CALayer::new();
         let tap = DrawableTap::new();
         let layer = WindowLayer::new(&root, Some(Arc::clone(&tap)));
@@ -1022,17 +1023,22 @@ mod tests {
         queue: wgpu::Queue,
         layer: objc2_06::rc::Retained<super::super::metal_layer::WindowLayer>,
         _root: objc2_06::rc::Retained<objc2_quartz_core_03::CALayer>,
+        /// The machine's GPU section, for the surface's life (F-1029).
+        _gpu: kui_test_support::gpu_lock::GpuSection,
     }
 
     /// A [`BareSurface`] made with `extra_usages`. Without a Metal adapter
     /// it fails, unless `KUI_SKIP_METAL_TESTS=1` asks it to skip, which it
     /// says for `test` and returns `None`. Its caller holds
-    /// [`METAL_DEVICE`] from before this call until the surface drops.
+    /// [`METAL_DEVICE`] from before this call until the surface drops; the
+    /// surface holds the machine's GPU section.
     #[cfg(target_os = "macos")]
     fn bare_surface(extra_usages: wgpu::TextureUsages, test: &str) -> Option<BareSurface> {
         use objc2_quartz_core_03::CALayer;
 
         use super::super::metal_layer::{DrawableTap, WindowLayer, test_surface_on};
+
+        let gpu = super::super::gpu_wait::gpu_section();
 
         let root = CALayer::new();
         let tap = DrawableTap::new();
@@ -1076,6 +1082,7 @@ mod tests {
             queue,
             layer,
             _root: root,
+            _gpu: gpu,
         })
     }
 
@@ -1339,6 +1346,7 @@ mod tests {
             queue,
             layer,
             _root,
+            _gpu,
         } = bare;
         let mut window = window.with_sync_word().with_gpu_end(GpuEndSource::Sentinel);
         let word = window.sync_word().expect("a Metal device makes a word");
@@ -1483,6 +1491,7 @@ mod tests {
             queue,
             layer,
             _root,
+            _gpu,
         } = bare;
         assert_eq!(window.gpu_end(), GpuEndSource::DEFAULT, "the default");
         let mut window = window.with_sync_word().with_gpu_end(source);
@@ -1645,6 +1654,7 @@ mod tests {
             queue: _queue,
             layer,
             _root,
+            _gpu,
         } = bare;
         assert_eq!(
             window.gpu_end(),
@@ -1818,6 +1828,7 @@ mod tests {
             queue,
             layer,
             _root,
+            _gpu,
         } = bare;
         assert_eq!(
             window.format().block_copy_size(None),
@@ -1945,6 +1956,7 @@ mod tests {
             queue: _queue,
             layer,
             _root,
+            _gpu,
         } = bare;
         let frame = CopyFrame::new(&device, window.format());
 

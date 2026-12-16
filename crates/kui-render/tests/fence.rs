@@ -13,7 +13,14 @@ use kui_records::{FrameDelta, Paint, QuadRec, RowIndex, SegmentId, flags};
 use kui_render::{DeviceOptions, RetainedTarget};
 use kui_types::Color;
 
-const SIZE: u32 = 1024;
+/// The target's side. Each busy pass covers the target: at 512² and
+/// [`BUSY_ITERATIONS`] it runs about 37 ms on an idle GPU (1024² ran about
+/// 150 ms, long enough to hold other processes' GPU work behind it). Each
+/// test's order proof stands whatever the pass's length: a try counts only
+/// when its pass was still running after the check it proves
+/// ([`common::running`], or the unreported loss), so a shorter pass can
+/// make a try say nothing, never pass a wrong one.
+const SIZE: u32 = 512;
 /// Enough spinning that frame n is still running when frame n+1 starts.
 const BUSY_ITERATIONS: u32 = 20_000;
 
@@ -247,6 +254,12 @@ fn a_frame_refused_once() -> Option<()> {
     Some(())
 }
 
+/// A square from `from` to `to` of the target's side, both ways.
+fn span(from: f32, to: f32) -> [f32; 4] {
+    let side = SIZE as f32;
+    [from * side, from * side, to * side, to * side]
+}
+
 /// Two overlapping translucent quads, segment 0 keyed `keys[0]` and
 /// segment 1 `keys[1]`: which draws over the other is the order list.
 fn two_quads(keys: [u64; 2]) -> Mirror {
@@ -258,8 +271,8 @@ fn two_quads(keys: [u64; 2]) -> Mirror {
     };
     Mirror {
         segments: vec![
-            quad([100.0, 100.0, 600.0, 600.0], Color::rgba(220, 20, 60, 160)),
-            quad([300.0, 300.0, 800.0, 800.0], Color::rgba(10, 200, 120, 160)),
+            quad(span(0.1, 0.6), Color::rgba(220, 20, 60, 160)),
+            quad(span(0.3, 0.8), Color::rgba(10, 200, 120, 160)),
         ],
         keys: keys.to_vec(),
         palette: Vec::new(),
