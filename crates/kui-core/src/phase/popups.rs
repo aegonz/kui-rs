@@ -453,10 +453,11 @@ impl Popups {
     }
 
     /// Whether a modal pop-up's root (a sheet's or an alert's) is mounted:
-    /// open, owed its dismissal or fading out, as
-    /// [`super::EventCx::modal`] tells. A call after the modals waits for
-    /// the last to go, so that a host that asks while it sees one is not
-    /// called while it still sees one.
+    /// open, owed its dismissal or fading out. A call after the modals
+    /// waits for the last to go, so that a host that asks while it sees
+    /// one is not called while it still sees one. Pop-ups only: a `MODAL`
+    /// root mounted outside them, which [`super::EventCx::modal`] counts
+    /// too, is none here.
     fn modal_open(&self) -> bool {
         self.list
             .iter()
@@ -594,6 +595,12 @@ impl Tree {
         if let Some(popups) = self.popups_mut() {
             popups.gates &= !GATE_HOST_MOVED;
         }
+    }
+
+    /// Whether a modal pop-up's root is mounted ([`Popups::modal_open`]):
+    /// what a call after the modals waits for, read by its ask too.
+    pub(super) fn modal_popup_mounted(&self) -> bool {
+        self.popups().is_some_and(Popups::modal_open)
     }
 
     /// `node` asks for one [`Event::Deadline`] at a dispatch: at the next
