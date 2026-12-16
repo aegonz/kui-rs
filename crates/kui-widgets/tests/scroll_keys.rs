@@ -1193,6 +1193,50 @@ fn option_with_shift_swaps_the_two() {
     win.up(press);
 }
 
+/// A scroll 200 points wide over 1,000, with its bar along the bottom: its
+/// track runs from 2 to 198, its thumb is 39.2 long and travels 156.8 over a
+/// range of 800 points. A page is 175.
+fn across(ui: &mut Ui<'_>, ids: Ids) {
+    let size = SizedBox::fixed(Size::new(200.0, 220.0));
+    ui.sized(size).show(|ui| {
+        let scroll = ui.scroll(ids.inner).horizontal().scrollbar(true);
+        scroll.show(|ui| {
+            ui.add(Spacer::fixed(Size::new(1_000.0, 200.0)));
+        });
+    });
+}
+
+/// The horizontal track under both settings: a plain press pages and an
+/// Option press jumps by default, and the two swap when the setting jumps.
+#[test]
+fn a_press_on_a_horizontal_track_pages_or_jumps_as_set() {
+    for jumps in [false, true] {
+        for option in [false, true] {
+            let mut win = Window::new(across);
+            win.phases.set_scroll_track_jumps(jumps);
+            let inner = win.ids.inner;
+            let press = win.bar(120.0, 215.0);
+            win.down(press, if option { ALT } else { NONE });
+            let case = format!("setting jumps: {jumps}, Option: {option}");
+            if jumps == option {
+                assert_eq!(win.at(inner), [175.0, 0.0], "pages ({case})");
+                assert_eq!(win.armed(), Some(500), "{case}");
+            } else {
+                // The thumb's start at 120 - 19.6 = 100.4, 98.4 of its
+                // 156.8 travel.
+                let [x, y] = win.at(inner);
+                assert!(
+                    (x - 98.4 / 156.8 * 800.0).abs() < 0.01,
+                    "jumps ({case}): {x}"
+                );
+                assert_eq!(y, 0.0, "{case}");
+                assert_eq!(win.armed(), None, "{case}");
+            }
+            win.up(press);
+        }
+    }
+}
+
 /// A plain press that pages goes on paging when the setting turns to jump
 /// while it is held: a press reads the setting at its down.
 #[test]

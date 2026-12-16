@@ -29,8 +29,9 @@
 //! A down on the track beside the thumb does what the system's scroll bar
 //! setting, "Click in the scroll bar to", says
 //! ([`EventCx::scroll_track_jumps`]). Option held, with other keys or
-//! without, swaps the two, as on macOS's own scroll bars; Shift alone
-//! changes nothing. Paging (macOS's default) moves a page toward the press
+//! without, swaps the two; Shift alone changes nothing. That is KUI's own
+//! rule for now: it is meant to match macOS's own scroll bars, and no one
+//! has yet checked it against them. Paging (macOS's default) moves a page toward the press
 //! (a down past the track's ends moves nothing) and takes the pointer:
 //! held, it pages again after 500 ms and then each 50 ms, until the thumb
 //! is at the pointer. A pointer that moves on past the thumb, the way the
