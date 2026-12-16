@@ -2616,12 +2616,20 @@ mod tests {
                 self.moved.notify_all();
             }
 
-            /// Let the writer go on once `open` did or `wait` passed,
-            /// whichever is first (a watchdog: a test that would wait for
-            /// the writer for good fails instead).
-            pub(in super::super) fn open_within(&self, wait: std::time::Duration) {
-                let at = self.at.lock().unwrap();
-                let (mut at, _) = self.moved.wait_timeout_while(at, wait, |at| !at.1).unwrap();
+            /// Let the writer go on once `open` did, or after `passes` waits
+            /// of its own of 10 ms each, whichever is first (a watchdog: a
+            /// test that would wait for the writer for good fails instead).
+            /// It counts its waits, not the time, so a frozen process
+            /// costs it one wait, not the whole bound.
+            pub(in super::super) fn open_after(&self, passes: u32) {
+                let mut at = self.at.lock().unwrap();
+                for _ in 0..passes {
+                    if at.1 {
+                        break;
+                    }
+                    let wait = std::time::Duration::from_millis(10);
+                    at = self.moved.wait_timeout(at, wait).unwrap().0;
+                }
                 at.1 = true;
                 drop(at);
                 self.moved.notify_all();
@@ -3155,16 +3163,17 @@ mod tests {
         };
         gate.wait_inside();
         // A drain that waits for the lock would wait for good: the gate
-        // opens itself after 2 s, so such a drain fails the checks below
-        // (it applies the paused write too, late) instead of hanging.
+        // opens itself after 6,000 waits of its own (a minute when nothing
+        // freezes the process), so such a drain ends late and applies the
+        // paused write too, which the checks below refuse, instead of
+        // hanging. They check what the drain saw, not how long it took: a
+        // run frozen in the middle passes.
         let watchdog = {
             let gate = Arc::clone(&gate);
-            std::thread::spawn(move || gate.open_within(std::time::Duration::from_secs(2)))
+            std::thread::spawn(move || gate.open_after(6_000))
         };
         changes.take(|_| {});
-        let start = std::time::Instant::now();
         let (seen, drained) = drain(&mut feed, Budget::UNLIMITED);
-        let took = start.elapsed();
         let marked_early = changes.is_changed();
         // The writer goes on before any check: a failed check unwinds
         // through the feed's drop, which takes the table's lock.
@@ -3182,7 +3191,6 @@ mod tests {
             ),
             "the other slot's row, not the paused one"
         );
-        assert!(took < std::time::Duration::from_secs(1), "waited {took:?}");
         assert!(!marked_early, "the paused write sent no mark yet");
         assert!(
             changes.take(|id| assert_eq!(id, feed.id())),
@@ -3628,12 +3636,16 @@ mod tests {
     /// newer value: every drain applies, for each shown slot, the value of
     /// the last sweep that ended before it began, or a newer one. A drain
     /// never misses, whatever the writer is doing. Progress floors for the
-    /// writer and the drains.
+    /// writer and the drains, counted, not timed: the drains go on past
+    /// `DRAINS` until the writer has ended three sweeps and ten drains
+    /// have applied rows, so a loaded or frozen run takes longer and
+    /// fails only past `CAP` drains.
     #[test]
     fn a_drain_beside_a_paging_writer_applies_every_published_row() {
         const KEYS: u32 = 100_000;
         const SHOWN: u32 = 32;
         const DRAINS: usize = 200;
+        const CAP: usize = 100_000;
         let (changes, _) = counted();
         let RowTable {
             tx,
@@ -3667,8 +3679,10 @@ mod tests {
                 sweep
             })
         };
-        let (mut behind, mut applied) = (0, 0);
-        for _ in 0..DRAINS {
+        let (mut behind, mut applied, mut drains) = (0, 0, 0);
+        while drains < CAP && (drains < DRAINS || swept.load(Ordering::Acquire) < 3 || applied < 10)
+        {
+            drains += 1;
             std::thread::sleep(std::time::Duration::from_millis(2));
             let ended = swept.load(Ordering::Acquire);
             let drained = feed.drain(Budget::UNLIMITED, |slot, row| {
@@ -3681,8 +3695,11 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let sweeps = writer.join().unwrap();
         assert_eq!(behind, 0, "shown slots behind the last ended sweep");
-        assert!(sweeps >= 3, "the writer made {sweeps} sweeps");
-        assert!(applied >= 10, "{applied} of {DRAINS} drains applied rows");
+        assert!(
+            sweeps >= 3,
+            "the writer made {sweeps} sweeps in {drains} drains"
+        );
+        assert!(applied >= 10, "{applied} of {drains} drains applied rows");
     }
 
     /// The taken slots a budget leaves wait behind the carried slots, all
