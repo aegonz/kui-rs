@@ -25,7 +25,7 @@ use common::{ScreenWidgets, collect_window_rects, locate_widgets, snapshot, spaw
 use kui::core::node::NodeId;
 use kui::core::phase::{BUILD, MEASURE, PLACE};
 use kui::prelude::*;
-use kui::testing::{Env, Harness, Modifiers, NamedKey, Tapped, shared_font_library};
+use kui::testing::{Env, Harness, Modifiers, NamedKey, Tapped, fonts_for};
 use kui::theme::{ChromeBlock, Look, Scheme, Srgb, Themes};
 use kui::types::srgb8_to_linear;
 use kui::widgets::AppRoot;
@@ -110,7 +110,8 @@ fn app_window_on<C: Component>(
     app: App,
     root: impl FnOnce(&mut Setup<'_, '_>) -> C,
 ) -> (Harness, Themes) {
-    let app = app.fonts(shared_font_library());
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts);
     let mut themes = None;
     let harness = Harness::with_options(PIXELS_1X, app.options(), |cx| {
         app.setup(cx, |cx| {
@@ -132,7 +133,7 @@ fn switch_to_light(harness: &mut Harness, themes: Themes) {
 
 #[test]
 fn the_window_s_background_its_clear_and_its_bg_slot_are_one_colour() {
-    let options = app().fonts(shared_font_library()).options();
+    let options = app().fonts(fonts_for(&app())).options();
     assert_eq!(options.title, "KUI reference");
     assert!(options.resizable, "M1 window must be resizable");
     assert_eq!(options.size, WINDOW_SIZE);
@@ -198,7 +199,7 @@ fn after_a_scheme_switch_the_ground_shows_the_new_scheme_s_background() {
     // fixed, the clear colour, the old ground, stays.
     let bare_window = |clear_slot| {
         let options = app()
-            .fonts(shared_font_library())
+            .fonts(fonts_for(&app()))
             .clear_slot(clear_slot)
             .options();
         let mut bare_themes = None;
@@ -711,7 +712,7 @@ fn scripted_100k_ops_incremental_equals_fresh() {
     const RESIZE_HOLDOUT_OPS: usize = 48;
 
     let _guard = glyph_lock();
-    let fonts = shared_font_library();
+    let fonts = fonts_for(&app());
     let env = Env::PANEL
         .with_viewport(Viewport {
             width: 1080,
@@ -828,7 +829,7 @@ fn scripted_100k_ops_incremental_equals_fresh() {
 
 fn check_scroll_clip_at_scale(scale: f32) {
     let _guard = glyph_lock();
-    let fonts = shared_font_library();
+    let fonts = fonts_for(&app());
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -934,7 +935,9 @@ fn scroll_viewport_clips_labels_pixel_exact_at_1x_and_2x() {
 
 #[test]
 fn no_blank_window_from_root_alone() {
-    let app = app().fonts(shared_font_library());
+    let app = app();
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts);
     let env = Env::PANEL.with_viewport(Viewport {
         width: 1280,
         height: 800,

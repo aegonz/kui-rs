@@ -315,7 +315,44 @@ pub use kui_core::state;
 /// kui-app's headless harness: a window stepped one refresh at a time
 /// through kui-host's real window loop, on a scripted clock.
 #[cfg(feature = "testing")]
-pub use kui_app::testing;
+pub mod testing {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use kui_text::testing::{PLEX_SANS, PLEX_SANS_FAMILY};
+    use kui_text::{FontLibrary, SystemFonts};
+
+    pub use kui_app::testing::*;
+
+    /// The bundled face with the icon sets `app` draws from
+    /// ([`App::icon_sets`](crate::App::icon_sets)), for
+    /// [`App::fonts`](crate::App::fonts).
+    ///
+    /// It is the same on every machine. A test process builds one for each
+    /// list of sets, and shares it.
+    ///
+    /// # Panics
+    ///
+    /// Never: the bundled face and a theme's sets build.
+    pub fn fonts_for(app: &crate::App) -> Arc<FontLibrary> {
+        static BUILT: Mutex<Vec<Arc<FontLibrary>>> = Mutex::new(Vec::new());
+        let sets = app.icon_sets();
+        let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = built.iter().find(|fonts| {
+            fonts.icon_sets().len() == sets.len()
+                && (fonts.icon_sets().zip(&sets)).all(|(held, set)| std::ptr::eq(held, *set))
+        });
+        if let Some(fonts) = held {
+            return Arc::clone(fonts);
+        }
+        let builder = FontLibrary::builder()
+            .system_fonts(SystemFonts::None)
+            .font_data(PLEX_SANS)
+            .default_family(PLEX_SANS_FAMILY);
+        let fonts = Arc::new(builder.icon_sets(&sets).build());
+        built.push(Arc::clone(&fonts));
+        fonts
+    }
+}
 
 /// What an app names: `use kui::prelude::*`.
 pub mod prelude {
@@ -368,6 +405,10 @@ pub mod prelude {
         ScrollAxes, ScrollState, Spacer, Spinner, Surface, Text, TextField, Theme, Toggle, Token,
         Tone, Tracks,
     };
+    // An icon: one of a set's ([`IconId`](kui_types::icon::IconId)) or
+    // the feel's glyph for a role, at a step size (kui-widgets, kui-types).
+    pub use kui_types::icon::{IconId, IconWeight};
+    pub use kui_widgets::{Glyph, Icon, IconSize};
     // The containers a view lays its nodes out in, how they align and fit
     // their children, and a child's place in its parent's layout
     // (kui-core).
@@ -388,6 +429,10 @@ pub mod theme {
         AccentBlock, ChromeBlock, Feel, FeelId, Look, Palette, PaletteId, Scheme, SchemeId, Theme,
         Themes,
     };
+    // A feel's icons: the set each glyph role draws from, and its weights
+    // (kui-widgets, kui-types).
+    pub use kui_types::icon::{IconSet, IconWeights};
+    pub use kui_widgets::{GLYPHS, GlyphRoles};
 }
 
 /// What an app names to declare its own parts and give them looks: its
@@ -484,4 +529,7 @@ pub mod body {
     // state a recipe is read for, the colour roles, and the interpreter
     // that draws a recipe (kui-widgets).
     pub use kui_widgets::{Finish, Look, Part, PartDraw, State, Token, paint_part};
+    // An icon at any step size, in the ink its part's call returned
+    // (kui-widgets).
+    pub use kui_widgets::paint_icon;
 }

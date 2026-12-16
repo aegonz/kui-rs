@@ -13,7 +13,7 @@
 use std::sync::{Arc, Mutex};
 
 use kui::prelude::*;
-use kui::testing::{Env, Harness, shared_font_library};
+use kui::testing::{Env, Harness, fonts_for};
 use kui::theme::{Scheme, SchemeId, Srgb, Themes};
 
 /// A light scheme: the default theme's with a light background.
@@ -32,7 +32,9 @@ impl Component for Blank {
 /// it between the theme's scheme and [`LIGHT`]; `log` records the other
 /// handlers.
 fn window(scheme: SystemColorScheme, log: &Arc<Mutex<Vec<String>>>) -> (Harness, Themes, SchemeId) {
-    let app = App::new(kui::theme_rubber::THEME).fonts(shared_font_library());
+    let app = App::new(kui::theme_rubber::THEME);
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts);
     let (before, after) = (Arc::clone(log), Arc::clone(log));
     let mut handles = None;
     let harness = Harness::with_options(
@@ -88,7 +90,9 @@ fn a_window_opening_light_holds_the_light_scheme_from_its_first_frame() {
 /// opening: the window settles at once on the OS scheme.
 #[test]
 fn a_crossfade_set_first_does_not_fade_the_opening() {
-    let app = App::new(kui::theme_rubber::THEME).fonts(shared_font_library());
+    let app = App::new(kui::theme_rubber::THEME);
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts);
     let harness = Harness::with_options(
         Env::PANEL
             .with_system_color_scheme(SystemColorScheme::Light)

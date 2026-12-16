@@ -26,7 +26,7 @@ use common::collect_window_rects;
 use kui::core::input::Modifiers;
 use kui::core::node::NodeFlags;
 use kui::prelude::*;
-use kui::testing::{Env, Harness, shared_font_library};
+use kui::testing::{Env, Harness, fonts_for};
 use kui::tokio::{Call, Refused, Scope, Serve};
 use kui::widgets::AppRoot;
 use kui_reference::{AppStyles, app};
@@ -220,7 +220,9 @@ fn a_click_shows_pending_in_its_frame_and_the_reply_on_a_later_one() {
         .build()
         .expect("a runtime");
     let handle = runtime.handle().clone();
-    let app = app().fonts(shared_font_library());
+    let app = app();
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts);
     let mut harness = Harness::with_options(Env::PANEL, app.options(), |cx| {
         app.setup(cx, |cx| {
             let (auth, replies, server) = kui::tokio::call(cx.changes());
