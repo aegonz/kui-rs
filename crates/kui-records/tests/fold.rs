@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 use kui_records::{
     ARENA_BUDGET_BYTES, BaseDim, DeltaCapacity, DeltaFlags, FoldBudget, FrameDelta, GlyphKeyBits,
-    KindId, Layer, LineRec, Paint, PaletteEntry, PropId, QuadRec, Riders, RowIndex, RowKind,
-    RowLocal, SegmentHeader, SegmentId, SlotRef, SurfaceGeometry,
+    KindId, Layer, LineRec, Paint, PaletteEntry, PropId, QuadRec, RangeId, Riders, RowIndex,
+    RowKind, RowLocal, SegmentHeader, SegmentId, SlotRef, SurfaceGeometry,
 };
 
 /// Room for every delta these tests build: a fold that would pass a
@@ -48,7 +48,15 @@ struct Model {
     palette: BTreeMap<u32, [f32; 4]>,
     /// The slot table: slot index to (generation, key words).
     slots: BTreeMap<u32, (u8, [u32; 4])>,
+    /// Range index to its live write.
+    ranges: BTreeMap<u32, ModelRange>,
+    /// Highest generation seen at each range index and whether it was freed.
+    range_state: BTreeMap<u32, (u32, bool)>,
 }
+
+/// A live range as the model holds it: generation, plot row, base's y,
+/// whether it is in the band, and its points.
+type ModelRange = (u32, PropId, f32, bool, Vec<[f32; 2]>);
 
 /// The drawing thread's apply, in the order `FrameDelta` documents.
 fn apply(model: &mut Model, delta: &FrameDelta) {
@@ -62,6 +70,8 @@ fn apply(model: &mut Model, delta: &FrameDelta) {
         model.row_state.clear();
         model.palette.clear();
         model.slots.clear();
+        model.ranges.clear();
+        model.range_state.clear();
     }
     for rekey in delta.rekeys() {
         if let Some(segment) = model.segments.get_mut(&rekey.id.index())
@@ -137,6 +147,46 @@ fn apply(model: &mut Model, delta: &FrameDelta) {
             (assign.slot.generation(), assign.key.words()),
         );
     }
+    apply_ranges(model, delta);
+}
+
+/// The range part of [`apply`]: frees, then writes, as rows apply.
+fn apply_ranges(model: &mut Model, delta: &FrameDelta) {
+    for id in delta.freed_ranges() {
+        let (cur_gen, _) = model
+            .range_state
+            .get(&id.index())
+            .copied()
+            .unwrap_or((0, false));
+        if id.generation() >= cur_gen {
+            model
+                .range_state
+                .insert(id.index(), (id.generation(), true));
+            model.ranges.remove(&id.index());
+        }
+    }
+    for write in delta.ranges() {
+        let (cur_gen, freed) = model
+            .range_state
+            .get(&write.id.index())
+            .copied()
+            .unwrap_or((0, false));
+        if write.id.generation() > cur_gen || (write.id.generation() == cur_gen && !freed) {
+            model
+                .range_state
+                .insert(write.id.index(), (write.id.generation(), false));
+            model.ranges.insert(
+                write.id.index(),
+                (
+                    write.id.generation(),
+                    write.plot,
+                    write.base_y,
+                    write.in_band,
+                    delta.range_points(write).to_vec(),
+                ),
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,6 +209,15 @@ enum Op {
     Slot(u32, u8, u32),
     /// Drop the whole slot table.
     ResetSlots,
+    /// Write range (index, generation) whole: this many points of this
+    /// value.
+    Range(u32, u32, u32, u32),
+    /// Free range (index, generation).
+    FreeRange(u32, u32),
+}
+
+fn range_id(index: u32, generation: u32) -> RangeId {
+    RangeId::new(index, generation).expect("24-bit index")
 }
 
 fn seg(index: u32, generation: u32) -> SegmentId {
@@ -224,6 +283,20 @@ fn build_into(delta: &mut FrameDelta, flags: DeltaFlags, ops: &[Op]) {
                     .expect("a glyph slot");
             }
             Op::ResetSlots => delta.reset_slots(),
+            Op::Range(index, generation, count, value) => {
+                let points: Vec<[f32; 2]> = (0..count).map(|i| [i as f32, value as f32]).collect();
+                let plot = PropId::new(value % 7, 1).expect("24-bit index");
+                delta
+                    .write_range(
+                        range_id(index, generation),
+                        plot,
+                        value as f32,
+                        &points,
+                        value % 2 == 1,
+                    )
+                    .expect("fits");
+            }
+            Op::FreeRange(index, generation) => delta.free_range(range_id(index, generation)),
         }
     }
 }
@@ -910,6 +983,10 @@ struct App {
     palette: BTreeMap<u16, f32>,
     /// Glyph slot index to (generation, key word) of every live assignment.
     slots: BTreeMap<u32, (u8, u32)>,
+    /// Range index to (generation, count, value) of the live ranges.
+    ranges: BTreeMap<u32, (u32, u32, u32)>,
+    next_range_generation: BTreeMap<u32, u32>,
+    dead_ranges: Vec<(u32, u32)>,
 }
 
 impl App {
@@ -940,7 +1017,62 @@ impl App {
                 .iter()
                 .map(|(&index, &(generation, word))| Op::Slot(index, generation, word)),
         );
+        // And writes every live range whole.
+        ops.extend(
+            self.ranges
+                .iter()
+                .map(|(&index, &(generation, count, value))| {
+                    Op::Range(index, generation, count, value)
+                }),
+        );
         ops
+    }
+
+    /// A range write (of the live generation, a new one, or over the live
+    /// occupant), a free, or a stale write or free of a retired generation.
+    fn range_op(&mut self, rng: &mut Rng) -> Option<Op> {
+        let index = rng.below(5);
+        let (count, value) = (rng.below(7), rng.below(1000));
+        match rng.below(5) {
+            0 | 1 => {
+                let generation = match self.ranges.get(&index) {
+                    Some(&(g, _, _)) => g,
+                    None => {
+                        let g = *self.next_range_generation.entry(index).or_insert(1);
+                        self.next_range_generation.insert(index, g + 1);
+                        g
+                    }
+                };
+                self.ranges.insert(index, (generation, count, value));
+                Some(Op::Range(index, generation, count, value))
+            }
+            2 => {
+                let (generation, _, _) = self.ranges.remove(&index)?;
+                self.dead_ranges.push((index, generation));
+                Some(Op::FreeRange(index, generation))
+            }
+            3 => {
+                if let Some((old, _, _)) = self.ranges.get(&index).copied() {
+                    self.dead_ranges.push((index, old));
+                }
+                let generation = *self.next_range_generation.entry(index).or_insert(1);
+                self.next_range_generation.insert(index, generation + 1);
+                self.ranges.insert(index, (generation, count, value));
+                Some(Op::Range(index, generation, count, value))
+            }
+            _ => {
+                if self.dead_ranges.is_empty() {
+                    return None;
+                }
+                let (dead_i, dead_g) =
+                    self.dead_ranges[rng.below(self.dead_ranges.len() as u32) as usize];
+                if rng.below(2) == 0 {
+                    Some(Op::Range(dead_i, dead_g, count, value))
+                } else {
+                    Some(Op::FreeRange(dead_i, dead_g))
+                }
+            }
+        }
     }
 
     fn row_op(&mut self, rng: &mut Rng) -> Option<Op> {
@@ -1079,6 +1211,11 @@ impl App {
                 ops.push(Op::Slot(index, generation, word));
             }
         }
+        for _ in 0..rng.below(4) {
+            if let Some(op) = self.range_op(rng) {
+                ops.push(op);
+            }
+        }
         ops
     }
 }
@@ -1185,6 +1322,46 @@ fn passing_the_budget_overflows_until_a_full_delta() {
         &accumulated,
         "after the overflow",
     );
+}
+
+/// A fold whose range writes or frees would pass the older delta's room
+/// overflows instead of growing a list.
+#[test]
+fn range_lists_past_their_room_overflow_the_fold() {
+    let room = DeltaCapacity {
+        edits: 2,
+        ..TEST_CAPACITY
+    };
+    let plot = PropId::new(1, 1).expect("24-bit index");
+    let points = [[0.0_f32, 1.0]; 4];
+    let ranges = |ids: &[u32]| {
+        let mut delta = FrameDelta::new();
+        for &index in ids {
+            delta
+                .write_range(range_id(index, 1), plot, 0.0, &points, false)
+                .expect("fits");
+        }
+        delta
+    };
+    let mut older = FrameDelta::with_capacity(room);
+    assert!(!older.absorb_newer(&ranges(&[0, 1])).overflowed);
+    assert_eq!(older.ranges().len(), 2);
+    assert!(
+        older.absorb_newer(&ranges(&[2])).overflowed,
+        "a third range"
+    );
+    assert!(older.flags.contains(DeltaFlags::OVERFLOWED));
+    assert!(
+        older.ranges().is_empty(),
+        "an overflow keeps no range write"
+    );
+
+    let mut older = FrameDelta::with_capacity(room);
+    let mut frees = FrameDelta::new();
+    for index in 0..3 {
+        frees.free_range(range_id(index, 1));
+    }
+    assert!(older.absorb_newer(&frees).overflowed, "three frees");
 }
 
 #[test]

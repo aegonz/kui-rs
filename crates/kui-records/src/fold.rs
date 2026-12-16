@@ -14,8 +14,8 @@ use crate::delta::{ARENA_BUDGET_BYTES, DeltaFlags, FrameDelta, Run, SegmentWrite
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FoldReport {
     /// The newer delta's entries replayed: rekeys, removals, segment
-    /// writes, runs, order edits, row removals, rows, palette writes and slot
-    /// assignments.
+    /// writes, runs, order edits, row removals, rows, palette writes, slot
+    /// assignments, range frees and range writes.
     pub entries: usize,
     /// Bytes copied into the accumulated arena.
     pub bytes_copied: usize,
@@ -89,13 +89,15 @@ impl FrameDelta {
     ///
     /// `newer` is replayed onto this delta in its apply order (rekeys,
     /// removals, writes, order edits, rows, palette writes, slot
-    /// assignments) through the builder's own rules, so each of its entries
+    /// assignments, range frees and writes) through the builder's own
+    /// rules, so each of its entries
     /// costs O(1) lookups plus the copy of its bytes, and this delta's size
     /// never enters the cost. A rekey folded after this delta's moves may
     /// no longer keep the order against the state before them; the drawing
     /// thread's check catches that and applies the rekeys as order edits.
     /// Superseded
-    /// runs and bytes stay here as garbage until the shell is reset. The
+    /// runs and bytes stay here as garbage until the shell is reset, but a
+    /// range written again reuses its space here when its points fit. The
     /// sequence number and target come from `newer`; each rider is
     /// `newer`'s when it has one.
     ///
@@ -110,7 +112,8 @@ impl FrameDelta {
     /// - **The fold never allocates.** If replaying `newer` would pass
     ///   `budget_bytes` or the capacity of the arena, of any list (runs,
     ///   segment writes, removals, order edits, rekeys, rows, palette
-    ///   writes, slot assignments) or of the private indexes, the changes
+    ///   writes, slot assignments, range writes and frees) or of the
+    ///   private indexes, the changes
     ///   are dropped and the result is
     ///   [`DeltaFlags::OVERFLOWED`]: riders only, until a FULL delta is
     ///   absorbed. The one exception is a delta emptied by a FULL `newer`:
@@ -118,7 +121,6 @@ impl FrameDelta {
     ///   end, and a delta built past its shell was already counted when it
     ///   was built ([`FrameDelta::arena_over_budget`]).
     pub fn absorb_newer_within(&mut self, newer: &Self, budget_bytes: usize) -> FoldReport {
-        debug_assert!(newer.ranges().is_empty(), "range writes are not built yet");
         self.seq = newer.seq;
         self.target = newer.target;
         self.riders.absorb_newer(&newer.riders);
@@ -191,6 +193,15 @@ impl FrameDelta {
         for &assign in &newer.slots {
             self.put_slot(assign);
         }
+        for &id in &newer.freed_ranges {
+            self.free_range(id);
+        }
+        for write in &newer.ranges {
+            let points = newer.range_points(write);
+            // The newer write was built within `u32::MAX` points.
+            let _ = self.write_range(write.id, write.plot, write.base_y, points, write.in_band);
+            report.bytes_copied += size_of_val(points);
+        }
         report.entries += newer.rekeys.len()
             + newer.removed.len()
             + newer.segments.len()
@@ -198,7 +209,9 @@ impl FrameDelta {
             + newer.removed_rows.len()
             + newer.rows.len()
             + newer.palette.len()
-            + newer.slots.len();
+            + newer.slots.len()
+            + newer.freed_ranges.len()
+            + newer.ranges.len();
         report
     }
 
@@ -234,6 +247,16 @@ impl FrameDelta {
                 self.palette.len(),
                 newer.palette.len(),
                 self.palette.capacity(),
+            )
+            && fits(
+                self.ranges.len(),
+                newer.ranges.len(),
+                self.ranges.capacity(),
+            )
+            && fits(
+                self.freed_ranges.len(),
+                newer.freed_ranges.len(),
+                self.freed_ranges.capacity(),
             )
             && self.index_holds(newer)
             && self.slots_hold(newer)

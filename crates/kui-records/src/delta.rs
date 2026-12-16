@@ -13,7 +13,7 @@ use bytemuck::Pod;
 use crate::arena::AlignedArena;
 use crate::color::PaletteEntry;
 use crate::footprint::{AA_PAD_PX, Fold, Footprint, GivenBounds, RunFootprint, union};
-use crate::handles::{GLYPH_SLOTS, PropId, RowIndex, SegmentId, SlotRef};
+use crate::handles::{GLYPH_SLOTS, PropId, RangeId, RowIndex, SegmentId, SlotRef};
 use crate::record::{KindId, Record};
 use crate::row::RowLocal;
 use crate::slots::{GlyphKeyBits, SlotAssign, SlotAssignError};
@@ -260,12 +260,63 @@ pub struct PaletteWrite {
     pub offset: u32,
 }
 
-/// A series range write. Reserved: it cannot be built yet, and every delta
-/// carries none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A series range's whole write: its points, the base's y and the plot row
+/// they are drawn under.
+///
+/// A point is x and y as `f32`, after the plot's base is taken off. The
+/// points are at `offset` in the arena, `count` of them, in the space of
+/// `room` points that the write found there: a later write of the same
+/// range in this delta (or in a fold) reuses that space when it fits.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RangeWrite {
-    _reserved: (),
+    /// The range.
+    pub id: RangeId,
+    /// The plot row: its clip box is the plot's box, and its affine maps
+    /// the points to the screen.
+    pub plot: PropId,
+    /// The plot base's y, in data units, which the shader takes off a
+    /// baseline and a gradient's positions.
+    pub base_y: f32,
+    /// How many points.
+    pub count: u32,
+    /// Where the points start in the arena (a multiple of 16).
+    pub offset: u32,
+    /// How many points the space at `offset` holds.
+    room: u32,
+    /// Whether the range's node draws in the overlay band, so the write
+    /// marks the band to be drawn again.
+    pub in_band: bool,
 }
+
+impl RangeWrite {
+    /// The bytes of `count` points.
+    pub const fn bytes(&self) -> usize {
+        self.count as usize * size_of::<[f32; 2]>()
+    }
+}
+
+/// The most points one series range holds: the drawing thread's points
+/// slab at its largest (128 MiB of points).
+pub const RANGE_MAX_POINTS: u32 = 1 << 24;
+
+/// The points of a whole range write past [`RANGE_MAX_POINTS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeTooLong {
+    /// How many points were given.
+    pub count: usize,
+}
+
+impl std::fmt::Display for RangeTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a range of {} points passes {RANGE_MAX_POINTS}",
+            self.count
+        )
+    }
+}
+
+impl std::error::Error for RangeTooLong {}
 
 /// A window's new logical size and scale, riding a delta.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -348,7 +399,8 @@ pub struct DeltaCapacity {
     /// Runs. An accumulated delta keeps superseded runs as garbage, so
     /// this bounds how many it holds before the vector grows.
     pub runs: usize,
-    /// Removals, order edits, row writes and palette writes, each.
+    /// Removals, order edits, row writes, palette writes, range writes and
+    /// range frees, each.
     pub edits: usize,
     /// The largest segment or row index expected, plus one: the private
     /// index's length, and the rekey list's, since an index has at most
@@ -379,10 +431,14 @@ struct Index {
     epoch: u32,
     segments: Vec<SegmentSlot>,
     props: Vec<PropSlot>,
+    /// Range indexes' entries: a write and a free, as a row's.
+    ranges: Vec<PropSlot>,
     /// One past the largest segment index entered since the reset.
     segment_bound: usize,
     /// One past the largest row index entered since the reset.
     prop_bound: usize,
+    /// One past the largest range index entered since the reset.
+    range_bound: usize,
 }
 
 /// A segment index's entries in one delta. Each is a position in its
@@ -425,9 +481,34 @@ impl Index {
             epoch: 1,
             segments: Vec::with_capacity(ids),
             props: Vec::with_capacity(ids),
+            ranges: Vec::with_capacity(ids),
             segment_bound: 0,
             prop_bound: 0,
+            range_bound: 0,
         }
+    }
+
+    fn range(&self, index: u32) -> PropSlot {
+        match self.ranges.get(index as usize) {
+            Some(slot) if slot.epoch == self.epoch => *slot,
+            _ => STALE_PROP,
+        }
+    }
+
+    fn range_mut(&mut self, index: u32) -> &mut PropSlot {
+        let i = index as usize;
+        self.range_bound = self.range_bound.max(i + 1);
+        if i >= self.ranges.len() {
+            self.ranges.resize(i + 1, STALE_PROP);
+        }
+        let slot = &mut self.ranges[i];
+        if slot.epoch != self.epoch {
+            *slot = PropSlot {
+                epoch: self.epoch,
+                ..STALE_PROP
+            };
+        }
+        slot
     }
 
     fn segment(&self, index: u32) -> SegmentSlot {
@@ -478,17 +559,21 @@ impl Index {
 
     /// Whether entering every index `other` entered needs no growth.
     fn holds(&self, other: &Self) -> bool {
-        other.segment_bound <= self.segments.capacity() && other.prop_bound <= self.props.capacity()
+        other.segment_bound <= self.segments.capacity()
+            && other.prop_bound <= self.props.capacity()
+            && other.range_bound <= self.ranges.capacity()
     }
 
     fn reset(&mut self) {
         self.segment_bound = 0;
         self.prop_bound = 0;
+        self.range_bound = 0;
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             // Once every 2^32 resets: stale stamps could match again.
             self.segments.fill(STALE_SEGMENT);
             self.props.fill(STALE_PROP);
+            self.ranges.fill(STALE_PROP);
             self.epoch = 1;
         }
     }
@@ -566,8 +651,8 @@ impl SlotIndex {
 /// order. If [`DeltaFlags::OVERFLOWED`] is set, it applies only the
 /// riders, requests a RESYNC and stops (the flag's doc has the protocol).
 /// If [`DeltaFlags::FULL`] is set, it first drops every segment, every
-/// row and its slot table (the delta writes the whole palette and assigns
-/// every live glyph slot). Then:
+/// row, every range and its slot table (the delta writes the whole palette,
+/// writes every live range whole and assigns every live glyph slot). Then:
 /// 1. rekeys that keep the order: each applies only if the live
 ///    generation equals its own. No rekey survives in a delta beside a
 ///    removal that covers it, so rekeys and removals write the same keys
@@ -587,7 +672,12 @@ impl SlotIndex {
 /// 6. palette writes, in list order;
 /// 7. slot assignments: if [`DeltaFlags::SLOTS_RESET`] is set, the whole
 ///    slot table is dropped first; then each assignment sets its slot
-///    (each index at most once).
+///    (each index at most once);
+/// 8. range frees (each frees whatever is live at its index with a
+///    generation not newer than its own), then range writes (each applies
+///    unless a newer generation or a free of the same generation is
+///    already at that index), as rows do. A write replaces the range's
+///    points whole.
 ///
 /// Building a delta by a sequence of calls means the same as applying
 /// those calls one by one in that order, and so does
@@ -619,7 +709,8 @@ pub struct FrameDelta {
     pub(crate) rows: Vec<RowWrite>,
     pub(crate) removed_rows: Vec<PropId>,
     pub(crate) palette: Vec<PaletteWrite>,
-    ranges: Vec<RangeWrite>,
+    pub(crate) ranges: Vec<RangeWrite>,
+    pub(crate) freed_ranges: Vec<RangeId>,
     pub(crate) slots: Vec<SlotAssign>,
     index: Index,
     slot_index: SlotIndex,
@@ -691,6 +782,7 @@ impl FrameDelta {
             removed_rows: Vec::new(),
             palette: Vec::new(),
             ranges: Vec::new(),
+            freed_ranges: Vec::new(),
             slots: Vec::new(),
             index: Index::new(0),
             slot_index: SlotIndex::new(false),
@@ -710,6 +802,8 @@ impl FrameDelta {
             rows: Vec::with_capacity(capacity.edits),
             removed_rows: Vec::with_capacity(capacity.edits),
             palette: Vec::with_capacity(capacity.edits),
+            ranges: Vec::with_capacity(capacity.edits),
+            freed_ranges: Vec::with_capacity(capacity.edits),
             slots: Vec::with_capacity(GLYPH_SLOTS as usize),
             index: Index::new(capacity.ids),
             slot_index: SlotIndex::new(true),
@@ -729,7 +823,8 @@ impl FrameDelta {
     }
 
     /// Drop every segment, run, removal, order edit, rekey, row, range
-    /// write and slot assignment, keeping the palette writes and the arena.
+    /// write and free, and slot assignment, keeping the palette writes and
+    /// the arena.
     pub(crate) fn clear_changes(&mut self) {
         self.segments.clear();
         self.runs.clear();
@@ -738,7 +833,10 @@ impl FrameDelta {
         self.rekeys.clear();
         self.rows.clear();
         self.removed_rows.clear();
-        self.ranges.clear();
+        if self.has_range_changes() {
+            self.ranges.clear();
+            self.freed_ranges.clear();
+        }
         self.index.reset();
         self.clear_slots();
     }
@@ -954,6 +1052,95 @@ impl FrameDelta {
         }
     }
 
+    /// Write range `id` whole: `points` (x and y after the plot's base is
+    /// taken off), drawn under the plot row `plot`, with the base's y.
+    /// `in_band` says the range's node draws in the overlay band.
+    ///
+    /// Replaces an earlier write of the same index in this delta unless
+    /// that write carries a newer generation, in the earlier write's arena
+    /// space when the points fit there, and drops an earlier free of a
+    /// strictly older generation. A stale write (generation older than this
+    /// delta's write, or not newer than this delta's free) is ignored.
+    pub fn write_range(
+        &mut self,
+        id: RangeId,
+        plot: PropId,
+        base_y: f32,
+        points: &[[f32; 2]],
+        in_band: bool,
+    ) -> Result<(), RangeTooLong> {
+        let count = u32::try_from(points.len())
+            .ok()
+            .filter(|&count| count <= RANGE_MAX_POINTS)
+            .ok_or(RangeTooLong {
+                count: points.len(),
+            })?;
+        let slot = self.index.range(id.index());
+        if slot.write != NONE && self.ranges[slot.write as usize].id.generation() > id.generation()
+        {
+            return Ok(());
+        }
+        if slot.remove != NONE {
+            if self.freed_ranges[slot.remove as usize].generation() >= id.generation() {
+                return Ok(());
+            }
+            self.drop_range_free(slot.remove);
+        }
+        let earlier = (slot.write != NONE).then(|| self.ranges[slot.write as usize]);
+        let (offset, room) = match earlier {
+            Some(old) if count <= old.room => {
+                self.bytes.overwrite(old.offset, points);
+                (old.offset, old.room)
+            }
+            // A push pads to 16 bytes: two points.
+            _ => (self.bytes.push(points), count.div_ceil(2) * 2),
+        };
+        let write = RangeWrite {
+            id,
+            plot,
+            base_y,
+            count,
+            offset,
+            room,
+            in_band,
+        };
+        if slot.write != NONE {
+            self.ranges[slot.write as usize] = write;
+        } else {
+            let at = self.ranges.len() as u32;
+            self.ranges.push(write);
+            self.index.range_mut(id.index()).write = at;
+        }
+        Ok(())
+    }
+
+    /// Free whatever range is live at `id`'s index with a generation not
+    /// newer than `id`'s. Drops this delta's write of the index when its
+    /// generation is not newer either; an index keeps at most one free, of
+    /// the newest generation asked for, and never carries both a write and
+    /// a free.
+    pub fn free_range(&mut self, id: RangeId) {
+        let slot = self.index.range(id.index());
+        if slot.remove != NONE
+            && self.freed_ranges[slot.remove as usize].generation() >= id.generation()
+        {
+            return;
+        }
+        if slot.write != NONE {
+            if self.ranges[slot.write as usize].id.generation() > id.generation() {
+                return;
+            }
+            self.drop_range_write(slot.write);
+        }
+        if slot.remove != NONE {
+            self.freed_ranges[slot.remove as usize] = id;
+        } else {
+            let at = self.freed_ranges.len() as u32;
+            self.freed_ranges.push(id);
+            self.index.range_mut(id.index()).remove = at;
+        }
+    }
+
     /// Write `entries` into the palette from slot `first`, and set
     /// [`DeltaFlags::PALETTE`].
     pub fn write_palette(
@@ -1101,9 +1288,20 @@ impl FrameDelta {
         bytemuck::cast_slice(&self.bytes.as_bytes()[start..start + write.count as usize * 16])
     }
 
-    /// The series range writes (always empty for now).
+    /// The range writes, in no particular order (each index at most once).
     pub fn ranges(&self) -> &[RangeWrite] {
         &self.ranges
+    }
+
+    /// A range write's points.
+    pub fn range_points(&self, write: &RangeWrite) -> &[[f32; 2]] {
+        let start = write.offset as usize;
+        bytemuck::cast_slice(&self.bytes.as_bytes()[start..start + write.bytes()])
+    }
+
+    /// The range frees, in no particular order (each index at most once).
+    pub fn freed_ranges(&self) -> &[RangeId] {
+        &self.freed_ranges
     }
 
     /// The glyph slot assignments, in no particular order (each index at
@@ -1122,6 +1320,20 @@ impl FrameDelta {
         self.bytes.len() as usize > ARENA_BUDGET_BYTES
     }
 
+    /// Whether the delta writes or frees a range: one test, so a window
+    /// with no chart pays one load for the range lists (every write or free
+    /// enters its index, and an index entered keeps an entry in one list).
+    #[inline]
+    pub fn has_range_changes(&self) -> bool {
+        let any = self.index.range_bound != 0;
+        debug_assert_eq!(
+            any,
+            !(self.ranges.is_empty() && self.freed_ranges.is_empty()),
+            "a range index entered keeps a write or a free"
+        );
+        any
+    }
+
     /// Whether the delta changes nothing.
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
@@ -1131,6 +1343,7 @@ impl FrameDelta {
             && self.rows.is_empty()
             && self.removed_rows.is_empty()
             && self.palette.is_empty()
+            && !self.has_range_changes()
             && self.slots.is_empty()
             && self.flags == DeltaFlags::EMPTY
             && self.riders == Riders::default()
@@ -1236,6 +1449,25 @@ impl FrameDelta {
         if let Some(moved) = self.removed_rows.get(at as usize) {
             let index = moved.index();
             self.index.prop_mut(index).remove = at;
+        }
+    }
+
+    /// Drop a range write; its arena bytes stay as garbage.
+    fn drop_range_write(&mut self, at: u32) {
+        let dropped = self.ranges.swap_remove(at as usize);
+        self.index.range_mut(dropped.id.index()).write = NONE;
+        if let Some(moved) = self.ranges.get(at as usize) {
+            let index = moved.id.index();
+            self.index.range_mut(index).write = at;
+        }
+    }
+
+    fn drop_range_free(&mut self, at: u32) {
+        let dropped = self.freed_ranges.swap_remove(at as usize);
+        self.index.range_mut(dropped.index()).remove = NONE;
+        if let Some(moved) = self.freed_ranges.get(at as usize) {
+            let index = moved.index();
+            self.index.range_mut(index).remove = at;
         }
     }
 }
@@ -2232,6 +2464,128 @@ mod tests {
                 count: 2
             })
         );
+    }
+
+    fn range(index: u32, generation: u32) -> RangeId {
+        RangeId::new(index, generation).expect("24-bit index")
+    }
+
+    fn points(n: u32, value: f32) -> Vec<[f32; 2]> {
+        (0..n).map(|i| [i as f32, value]).collect()
+    }
+
+    #[test]
+    fn a_range_past_the_most_points_is_refused_and_writes_nothing() {
+        let plot = PropId::new(2, 1).expect("24-bit index");
+        let mut delta = FrameDelta::new();
+        // Zeroed, so the pages are never touched: the length is refused first.
+        let past = vec![[0.0_f32; 2]; RANGE_MAX_POINTS as usize + 1];
+        assert_eq!(
+            delta.write_range(range(5, 1), plot, 0.0, &past, false),
+            Err(RangeTooLong { count: past.len() })
+        );
+        assert!(delta.ranges().is_empty());
+        assert!(delta.arena().is_empty());
+    }
+
+    #[test]
+    fn range_changes_are_one_test_that_follows_the_lists() {
+        let plot = PropId::new(2, 1).expect("24-bit index");
+        let mut delta = FrameDelta::new();
+        assert!(!delta.has_range_changes() && delta.is_empty());
+        delta
+            .write_range(range(3, 1), plot, 0.0, &points(4, 1.0), false)
+            .expect("fits");
+        assert!(delta.has_range_changes() && !delta.is_empty());
+        // A free of the written index drops the write and keeps the free.
+        delta.free_range(range(3, 1));
+        assert!(delta.ranges().is_empty() && delta.freed_ranges().len() == 1);
+        assert!(delta.has_range_changes() && !delta.is_empty());
+        delta.reset();
+        assert!(!delta.has_range_changes() && delta.is_empty());
+        assert!(delta.ranges().is_empty() && delta.freed_ranges().is_empty());
+        delta.free_range(range(4, 2));
+        assert!(delta.has_range_changes());
+        delta.clear_changes();
+        assert!(!delta.has_range_changes() && delta.freed_ranges().is_empty());
+    }
+
+    #[test]
+    fn a_range_written_again_replaces_the_first_in_its_space_when_it_fits() {
+        let plot = PropId::new(2, 1).expect("24-bit index");
+        let mut delta = FrameDelta::new();
+        delta
+            .write_range(range(5, 1), plot, 100.0, &points(5, 1.0), false)
+            .expect("fits");
+        let first = delta.ranges()[0];
+        assert_eq!(
+            (first.count, first.room),
+            (5, 6),
+            "a push pads to two points"
+        );
+        let arena = delta.arena().len();
+        delta
+            .write_range(range(5, 1), plot, 50.0, &points(6, 2.0), true)
+            .expect("fits");
+        assert_eq!(delta.ranges().len(), 1);
+        let write = delta.ranges()[0];
+        assert_eq!(
+            (write.offset, write.count, write.base_y, write.in_band),
+            (first.offset, 6, 50.0, true),
+            "six points fit the first write's space"
+        );
+        assert_eq!(delta.arena().len(), arena, "no bytes pushed");
+        assert_eq!(delta.range_points(&write), points(6, 2.0));
+        delta
+            .write_range(range(5, 1), plot, 50.0, &points(7, 3.0), false)
+            .expect("fits");
+        let longer = delta.ranges()[0];
+        assert!(longer.offset >= arena, "seven points do not fit: pushed");
+        assert_eq!(delta.range_points(&longer), points(7, 3.0));
+        delta
+            .write_range(range(5, 0), plot, 0.0, &points(1, 9.0), false)
+            .expect("fits");
+        assert_eq!(delta.ranges()[0], longer, "an older generation is ignored");
+        assert!(!delta.is_empty());
+    }
+
+    #[test]
+    fn a_range_free_takes_writes_of_its_generation_and_keeps_newer_ones() {
+        let plot = PropId::new(2, 1).expect("24-bit index");
+        let mut delta = FrameDelta::new();
+        delta
+            .write_range(range(3, 1), plot, 0.0, &points(2, 1.0), false)
+            .expect("fits");
+        delta.free_range(range(3, 1));
+        assert!(delta.ranges().is_empty());
+        assert_eq!(delta.freed_ranges(), [range(3, 1)]);
+        delta
+            .write_range(range(3, 1), plot, 0.0, &points(2, 1.0), false)
+            .expect("fits");
+        assert!(
+            delta.ranges().is_empty(),
+            "a write not newer than the free is stale"
+        );
+        delta
+            .write_range(range(3, 2), plot, 0.0, &points(2, 1.0), false)
+            .expect("fits");
+        assert_eq!(delta.ranges().len(), 1);
+        assert!(
+            delta.freed_ranges().is_empty(),
+            "a newer write drops the free"
+        );
+        delta.free_range(range(3, 1));
+        assert_eq!(
+            delta.ranges().len(),
+            1,
+            "an older free keeps the newer write"
+        );
+        delta.free_range(range(3, 2));
+        delta.free_range(range(3, 2));
+        assert!(delta.ranges().is_empty());
+        assert_eq!(delta.freed_ranges(), [range(3, 2)], "one free an index");
+        delta.reset();
+        assert!(delta.is_empty() && delta.freed_ranges().is_empty());
     }
 
     #[test]

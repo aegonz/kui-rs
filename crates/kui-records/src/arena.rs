@@ -48,6 +48,18 @@ impl AlignedArena {
         offset
     }
 
+    /// Write `items`' bytes at `offset`, over bytes already written. The
+    /// bytes after them up to the next multiple of 16 keep what they held.
+    ///
+    /// # Panics
+    /// If they would pass the bytes written so far.
+    pub(crate) fn overwrite<T: Pod>(&mut self, offset: u32, items: &[T]) {
+        let bytes: &[u8] = bytemuck::cast_slice(items);
+        let start = offset as usize;
+        let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut self.blocks);
+        dst[start..start + bytes.len()].copy_from_slice(bytes);
+    }
+
     /// The bytes written so far.
     pub fn as_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.blocks)
