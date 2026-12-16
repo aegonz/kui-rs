@@ -15,14 +15,20 @@
 //! The arrow keys, Home, End, Page Up and Page Down put the keys in charge
 //! on the next row that can be picked, and reveal it. Enter and Space pick
 //! the highlighted row where the port shows it; the keys' row scrolled
-//! away (by the bar), they bring it back instead. A menu-bar command or a
+//! away (by the bar), they bring it back instead. A letter, with Shift or
+//! nothing held, is typed ahead: the keys go to the first row that can be
+//! picked whose label starts with the word, from the key stamps alone (no
+//! timer); a held letter types once, and while a word is being typed Space
+//! is a letter, not a pick. A menu-bar command or a
 //! Command or Control chord closes the menu and is not handled, so it goes
 //! on to the window's hotkeys; a modifier key's own press or release, and a
 //! held command's repeat, close nothing. A modifier already held when the
 //! menu took the keys (a Control-click's Control) is no part of a key:
 //! with it still held, the arrows move and Enter picks; pressed again, it
-//! makes a chord. A menu-bar command still closes the menu, whatever was
-//! held at the opening. A hotkey node that preempts
+//! makes a chord. A key the rows leave while a Command or a Control held
+//! from the opening is down is still a chord to the person holding it: it
+//! closes the menu and goes on. A menu-bar command still closes the menu,
+//! whatever was held at the opening. A hotkey node that preempts
 //! (`MountSpec::hotkeys_preempt`) hears a chord first: one it handles never
 //! reaches the menu, which stays open (a limit).
 
@@ -38,7 +44,11 @@ use kui_text::StyleId;
 use super::items::MenuRows;
 use super::layout::Step;
 use super::list::{PortView, Sizing, highlighted};
-use super::{CHECK_COLUMN, END_PADDING, INSET, InCharge, MenuItems, MenuState, RowKind, RowMask};
+use super::shortcut::{KeyRules, shortcut_text};
+use super::typeahead::{TypeAhead, Typed};
+use super::{
+    CHECK_COLUMN, END_PADDING, INSET, InCharge, MenuItems, MenuState, RowKind, RowMask, TRAIL,
+};
 use crate::kinds;
 use crate::look::{Look, WidgetInput, WidgetProps};
 use crate::theme::{Token, Tone};
@@ -89,6 +99,7 @@ where
             seen: None,
             pressed: false,
             stale: Modifiers::NONE,
+            ahead: TypeAhead::default(),
             _props: PhantomData,
         }
     }
@@ -96,12 +107,14 @@ where
 
 /// The rows' body: the list its Place last saw, to follow the keys' row
 /// to its value when the list changes while the menu is open, whether a
-/// primary press on the rows waits for its release, and the modifiers
-/// held since before the rows took the keys.
+/// primary press on the rows waits for its release, the modifiers held
+/// since before the rows took the keys, and the word typed ahead.
 pub(crate) struct RowsBody<S, M, T> {
     seen: Option<MenuItems<T>>,
     pressed: bool,
     stale: Modifiers,
+    /// The word typed ahead so far.
+    ahead: TypeAhead,
     _props: PhantomData<fn() -> (S, M)>,
 }
 
@@ -233,10 +246,33 @@ where
                 pressed: true,
                 repeat,
                 modifiers,
+                text,
                 ..
             } => {
                 self.stale = both(self.stale, modifiers);
-                key_down(cx, rows, key, repeat, without(modifiers, self.stale))
+                let chord = is_chord(modifiers);
+                let modifiers = without(modifiers, self.stale);
+                let at = cx.stamp().os;
+                let handled = match typed_char(key, text, modifiers, self.ahead.typing(at)) {
+                    // A held letter types it once.
+                    Some(_) if repeat => Handled::Yes,
+                    Some(c) => {
+                        type_ahead(cx, rows, &mut self.ahead, c, at);
+                        Handled::Yes
+                    }
+                    None => {
+                        self.ahead.clear();
+                        key_down(cx, rows, key, repeat, modifiers)
+                    }
+                };
+                // A key the rows leave, with a Command or a Control held
+                // from before they took the keys (a Command-click, then
+                // K), is a chord to the person holding it: as any chord,
+                // it closes the menu before it goes on.
+                if chord && handled == Handled::No {
+                    let _ = cx.dismiss(Reason::Key);
+                }
+                handled
             }
             Event::FocusGained { .. } => {
                 // What is held now was pressed before the rows took the
@@ -274,7 +310,7 @@ where
     M: Copy + PartialEq + Send + 'static,
     T: Copy + PartialEq + Send + Sync + 'static,
 {
-    if modifiers.contains(Modifiers::SUPER) || modifiers.contains(Modifiers::CONTROL) {
+    if is_chord(modifiers) {
         // A chord no menu bar owns: as a menu-bar command. Its repeats
         // never come here: the core sends a repeat only to the node that
         // handled its press, and the rows handle no chord.
@@ -324,6 +360,57 @@ where
         reveal(cx, &rows.items.rows, row);
     }
     Handled::Yes
+}
+
+/// The letter a key types ahead (§5.5), if any: what it typed, one
+/// character that is no control, with no modifier but Shift. A space is a
+/// letter only while a word is being typed (`typing`); else it picks.
+fn typed_char(key: Key, text: &str, modifiers: Modifiers, typing: bool) -> Option<char> {
+    if !without(modifiers, Modifiers::SHIFT).is_empty() {
+        return None;
+    }
+    let mut chars = text.chars();
+    let c = chars.next().filter(|c| !c.is_control())?;
+    if chars.next().is_some() || (matches!(key, Key::Named(NamedKey::Space)) && !typing) {
+        return None;
+    }
+    (c != ' ' || typing).then_some(c)
+}
+
+/// The letter `c`, typed at `at`: the keys' row goes to the label the word
+/// finds, if any.
+fn type_ahead<S, M, T>(
+    cx: &mut EventCx<'_>,
+    rows: &Rows<S, M, T>,
+    ahead: &mut TypeAhead,
+    c: char,
+    at: std::time::Instant,
+) where
+    S: Send + 'static,
+    M: Copy + PartialEq + Send + 'static,
+    T: Copy + PartialEq + Send + Sync + 'static,
+{
+    let list = &rows.items.rows;
+    let from = current(cx, rows);
+    let found = ahead.typed(
+        c,
+        at,
+        from,
+        list.labels.len(),
+        |row| list.labels[row].as_str(),
+        |row| list.layout.selectable(row, rows.enabled),
+    );
+    if let Typed::Row(to) = found {
+        let _ = cx.update(rows.st, |state, marks| {
+            state.in_charge.set(marks, InCharge::Keys(to));
+        });
+        reveal(cx, list, to);
+    }
+}
+
+/// Whether `modifiers` make a chord of a key: Command or Control held.
+const fn is_chord(modifiers: Modifiers) -> bool {
+    modifiers.contains(Modifiers::SUPER) || modifiers.contains(Modifiers::CONTROL)
 }
 
 /// A modifier or lock key: pressed or released alone, it asks nothing of
@@ -492,9 +579,10 @@ struct Draw {
 }
 
 /// Every row of `rows`: labels after the check column, in their tone (a
-/// heading muted, a row that cannot be picked dimmed), separators as a
-/// hairline. The checked rows' column is kept empty until the check glyph
-/// exists (the glyph roles' PR).
+/// heading muted, a row that cannot be picked dimmed), an item's shortcut
+/// muted and ending [`TRAIL`] before the highlight's right edge, separators
+/// as a hairline. The checked rows' column is kept empty until the check
+/// glyph exists (the glyph roles' PR).
 fn paint_rows(cx: &mut PaintCx<'_>, rows: &MenuRows, draw: Draw) {
     let width = cx.size().width;
     let _checked = draw.checked;
@@ -537,6 +625,23 @@ fn paint_rows(cx: &mut PaintCx<'_>, rows: &MenuRows, draw: Draw) {
                     Align2::LEFT_CENTER,
                     draw.look.paint(token),
                 );
+                if kind == RowKind::Item
+                    && let Some(&Some(shortcut)) = rows.shortcuts.get(row)
+                {
+                    let ink = if draw.enabled.get(row) {
+                        Tone::Muted.ink()
+                    } else {
+                        Token::MutedDim
+                    };
+                    cx.text_str_within(
+                        [width - INSET - TRAIL, middle],
+                        shortcut_text(shortcut, KeyRules::HERE).as_str(),
+                        draw.style,
+                        f32::INFINITY,
+                        Align2::RIGHT_CENTER,
+                        draw.look.paint(ink),
+                    );
+                }
             }
         }
     }

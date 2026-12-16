@@ -190,9 +190,12 @@ fn the_widest_label_is_measured_once_per_style_and_scale() {
         width
     };
     let style = StyleId::at(3);
-    assert_eq!(items.rows.widest(1, style, 2.0, &mut measure), 14.0);
+    assert_eq!(items.rows.widest(1, style, 2.0, &mut measure).label, 14.0);
     assert_eq!(measured.get(), 2, "the separator is not measured");
-    assert_eq!(items.clone().rows.widest(1, style, 2.0, &mut measure), 14.0);
+    assert_eq!(
+        items.clone().rows.widest(1, style, 2.0, &mut measure).label,
+        14.0
+    );
     assert_eq!(
         measured.get(),
         2,
@@ -209,7 +212,10 @@ fn the_widest_label_is_measured_once_per_style_and_scale() {
     // A ninth key replaces the oldest; every answer stays right.
     for index in 5..12 {
         assert_eq!(
-            items.rows.widest(1, StyleId::at(index), 2.0, &mut measure),
+            items
+                .rows
+                .widest(1, StyleId::at(index), 2.0, &mut measure)
+                .label,
             14.0
         );
     }
@@ -219,6 +225,44 @@ fn the_widest_label_is_measured_once_per_style_and_scale() {
     assert_eq!(measured.get(), measured_before, "the newest are kept");
     let _ = items.rows.widest(1, style, 2.0, &mut measure);
     assert_eq!(measured.get(), measured_before + 2, "the oldest went");
+}
+
+/// The shortcuts' texts are measured with the labels, as this platform
+/// writes them, and kept with them; a list with none has no column.
+#[test]
+fn the_widest_shortcut_is_kept_beside_the_widest_label() {
+    use kui_types::{Modifiers, Shortcut, ShortcutKey};
+
+    use crate::menu::{KeyRules, shortcut_text};
+
+    let copy = Shortcut::new(ShortcutKey::Char('c'), Modifiers::PRIMARY);
+    let wide = Shortcut::new(
+        ShortcutKey::Char('v'),
+        Modifiers::PRIMARY | Modifiers::ALT | Modifiers::SHIFT,
+    );
+    let items = MenuItems::new([
+        MenuItem::new("Copy", 0_u8).shortcut(copy),
+        MenuItem::new("Paste and match", 1).shortcut(wide),
+        MenuItem::new("Plain", 2),
+    ]);
+    let mut texts = Vec::new();
+    #[allow(clippy::cast_precision_loss, reason = "short texts")]
+    let widest = items.rows.widest(1, StyleId::at(0), 1.0, |text| {
+        texts.push(text.to_owned());
+        text.chars().count() as f32
+    });
+    let wide_text = shortcut_text(wide, KeyRules::HERE);
+    #[allow(clippy::cast_precision_loss, reason = "short texts")]
+    let wide_width = wide_text.as_str().chars().count() as f32;
+    assert_eq!(widest.label, 15.0);
+    assert_eq!(widest.shortcut, wide_width);
+    assert_eq!(texts.len(), 5, "three labels and two shortcuts: {texts:?}");
+    assert!(texts.iter().any(|text| text == wide_text.as_str()));
+    let plain = MenuItems::new([MenuItem::new("Plain", 0_u8)]);
+    assert_eq!(
+        plain.rows.widest(1, StyleId::at(0), 1.0, |_| 3.0).shortcut,
+        0.0
+    );
 }
 
 /// Two threads (two windows' UI threads) measure one list at once, each in
@@ -236,7 +280,9 @@ fn two_threads_keep_their_own_widths() {
             let rows = &items.rows;
             scope.spawn(move || {
                 for _ in 0..100 {
-                    let width = rows.widest(styles, style, 1.0, |label| label.len() as f32 * unit);
+                    let width = rows
+                        .widest(styles, style, 1.0, |label| label.len() as f32 * unit)
+                        .label;
                     assert_eq!(width, 14.0 * unit, "styles {styles}");
                 }
             });

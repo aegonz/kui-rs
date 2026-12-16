@@ -244,6 +244,14 @@ impl<S, M, E> Popup<S, M, E> {
         self
     }
 
+    /// Closed by `more` too, beside its preset's rules: a menu button's
+    /// menu adds [`Dismiss::RESIZE`] (design 1.4 §4.4).
+    #[must_use]
+    pub(crate) const fn dismiss_also(mut self, more: Dismiss) -> Self {
+        self.spec.dismiss = self.spec.dismiss.with(more);
+        self
+    }
+
     /// Where the focus goes when it opens, in place of its preset's. Read
     /// when it mounts: declared open again with another rule, it keeps the
     /// keys it mounted with until it closes.

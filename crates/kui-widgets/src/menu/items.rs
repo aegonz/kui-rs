@@ -10,6 +10,7 @@ use kui_text::StyleId;
 use kui_types::{MenuText, Shortcut};
 
 use super::layout::Layout;
+use super::shortcut::{KeyRules, shortcut_text};
 use super::{MAX_ROWS, RowMask};
 use crate::theme::Tone;
 
@@ -156,8 +157,9 @@ impl fmt::Debug for MenuRows {
 }
 
 impl MenuRows {
-    /// The widest of the labels, as `measure` gives a label's width in
-    /// `style` at `scale` in the window whose styles are `styles`
+    /// The widest of the labels and of the shortcuts' texts (this
+    /// platform's, [`KeyRules::HERE`]), as `measure` gives a text's width
+    /// in `style` at `scale` in the window whose styles are `styles`
     /// ([`kui_core::phase::MeasureCx::styles_id`]): measured at the first
     /// call for that key, then kept (up to eight keys; a ninth replaces the
     /// oldest). Locked only around the look-up and the keep, never around
@@ -169,7 +171,7 @@ impl MenuRows {
         style: StyleId,
         scale: f32,
         measure: impl FnMut(&str) -> f32,
-    ) -> f32 {
+    ) -> Widest {
         let key = WidestKey {
             styles,
             style,
@@ -189,15 +191,29 @@ impl MenuRows {
         self.widest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn measure_widest(&self, mut measure: impl FnMut(&str) -> f32) -> f32 {
-        let mut widest = 0.0_f32;
+    fn measure_widest(&self, mut measure: impl FnMut(&str) -> f32) -> Widest {
+        let mut widest = Widest::default();
         for (row, label) in self.labels.iter().enumerate() {
-            if self.layout.kind(row) != Some(RowKind::Separator) && !label.as_str().is_empty() {
-                widest = widest.max(measure(label.as_str()));
+            let kind = self.layout.kind(row);
+            if kind != Some(RowKind::Separator) && !label.as_str().is_empty() {
+                widest.label = widest.label.max(measure(label.as_str()));
+            }
+            if kind == Some(RowKind::Item)
+                && let Some(&Some(shortcut)) = self.shortcuts.get(row)
+            {
+                let text = shortcut_text(shortcut, KeyRules::HERE);
+                widest.shortcut = widest.shortcut.max(measure(text.as_str()));
             }
         }
         widest
     }
+}
+
+/// The widest label's width and the widest shortcut's, 0 with none.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct Widest {
+    pub(crate) label: f32,
+    pub(crate) shortcut: f32,
 }
 
 /// What a kept width was measured under: a window's styles, a style of
@@ -209,23 +225,24 @@ struct WidestKey {
     scale: u32,
 }
 
-/// The widest label's widths a list keeps, by [`WidestKey`].
+/// The widest label's and shortcut's widths a list keeps, by
+/// [`WidestKey`].
 #[derive(Debug, Default)]
 struct KeptWidths {
-    entries: [Option<(WidestKey, f32)>; 8],
+    entries: [Option<(WidestKey, Widest)>; 8],
     /// The entry the next new key replaces, when all are taken: the oldest.
     next: usize,
 }
 
 impl KeptWidths {
-    fn find(&self, key: WidestKey) -> Option<f32> {
+    fn find(&self, key: WidestKey) -> Option<Widest> {
         self.entries
             .iter()
             .flatten()
             .find_map(|&(at, width)| (at == key).then_some(width))
     }
 
-    fn keep(&mut self, key: WidestKey, width: f32) {
+    fn keep(&mut self, key: WidestKey, width: Widest) {
         let at = if let Some(at) = self
             .entries
             .iter()
@@ -314,7 +331,7 @@ impl<T: Copy> MenuItems<T> {
             shortcuts.push(item.shortcut);
             values.push(item.value);
         }
-        let reserve = reserve(&kinds, &labels);
+        let reserve = reserve(&kinds, &labels, &shortcuts);
         Self {
             rows: Arc::new(MenuRows {
                 layout: Layout::new(kinds.into_boxed_slice()),
@@ -366,6 +383,12 @@ impl<T> MenuItems<T> {
         self.values.iter().position(|v| v.as_ref() == Some(value))
     }
 
+    /// Whether a row can be picked with `enabled`: an item (no heading or
+    /// separator) that `enabled` has on.
+    pub(crate) fn can_pick(&self, enabled: RowMask) -> bool {
+        (0..self.len()).any(|row| self.rows.layout.selectable(row, enabled))
+    }
+
     /// A mask with every item on whose value `on` accepts: which rows can
     /// be picked now, or which carry a check. Separators and headings are
     /// off.
@@ -402,13 +425,17 @@ impl<T> fmt::Debug for MenuItems<T> {
     }
 }
 
-/// The records the rows of `kinds` with `labels` draw: one glyph run per
-/// label, at most a glyph per byte, and one run of quads for the
-/// separators.
-fn reserve(kinds: &[RowKind], labels: &[MenuText]) -> RecordReserve {
+/// The records the rows of `kinds` with `labels` and `shortcuts` draw: one
+/// glyph run per label and per item's shortcut, at most a glyph per byte,
+/// and one run of quads for the separators.
+fn reserve(
+    kinds: &[RowKind],
+    labels: &[MenuText],
+    shortcuts: &[Option<Shortcut>],
+) -> RecordReserve {
     let mut reserve = RecordReserve::NONE;
     let mut lines = 0;
-    for (kind, label) in kinds.iter().zip(labels) {
+    for ((kind, label), shortcut) in kinds.iter().zip(labels).zip(shortcuts) {
         match kind {
             RowKind::Separator => lines += 1,
             RowKind::Item | RowKind::Heading => {
@@ -416,6 +443,14 @@ fn reserve(kinds: &[RowKind], labels: &[MenuText]) -> RecordReserve {
                 let bytes = label.as_str().len() as u32;
                 reserve = reserve.glyph_run(bytes);
             }
+        }
+        if *kind == RowKind::Item
+            && let Some(shortcut) = *shortcut
+        {
+            let text = shortcut_text(shortcut, KeyRules::HERE);
+            #[allow(clippy::cast_possible_truncation, reason = "at most 40 bytes")]
+            let bytes = text.as_str().len() as u32;
+            reserve = reserve.glyph_run(bytes);
         }
     }
     reserve.records(KindId::Quad, lines)
