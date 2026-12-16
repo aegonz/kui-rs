@@ -2576,7 +2576,36 @@ impl ApplicationHandler<Notice> for App {
             session.at_exit(self.ending.clean && !died);
         }
         let left = drain_budget(self.exit_by, Instant::now());
-        end_run(&self.host, self.exit.take(), self.ending, left, terminating);
+        end_run_with_session(
+            self.session.as_ref(),
+            &self.host,
+            self.exit.take(),
+            self.ending,
+            left,
+            terminating,
+        );
+    }
+}
+
+/// [`end_run`], then the session's last look at its launch marker
+/// ([`RunSession::after_exit_flush`]), which comes after the run's flush,
+/// also when the exit hook panicked: that panic goes on after the look.
+fn end_run_with_session(
+    session: Option<&RunSession>,
+    host: &ProcessExecutor,
+    hook: Option<ExitHook>,
+    ending: Ending,
+    left: Duration,
+    terminating: bool,
+) {
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        end_run(host, hook, ending, left, terminating);
+    }));
+    if let Some(session) = session {
+        session.after_exit_flush();
+    }
+    if let Err(panic) = ended {
+        std::panic::resume_unwind(panic);
     }
 }
 

@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use kui_host::window::placement::{Frame, HostScreen, HostWindow, PlacementEvent};
@@ -19,6 +20,51 @@ use super::{
     AtExit, LastLaunch, PlacementHost, SessionOptions, SessionRun, WindowPlacement, marker_at_exit,
     placement_attributes,
 };
+
+/// A step of a run's marker that a test holds ([`hold`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Step {
+    /// A pull starts, before it reads the slot.
+    Pull,
+    /// A pull's removal of the marker failed: it is about to put it back.
+    PutBack,
+    /// `at_exit` has read the slot.
+    ExitRead,
+}
+
+type Hold = Arc<dyn Fn(Step) + Send + Sync>;
+
+/// The holds, by the run's role: each test that holds a step uses a role
+/// of its own, so the save thread's pulls for other tests' runs pass.
+static HOLDS: Mutex<Vec<(String, Hold)>> = Mutex::new(Vec::new());
+
+/// Runs `at` at each [`Step`] of the run whose role is `role`, until
+/// [`unhold`].
+#[cfg(unix)]
+fn hold(role: &str, at: impl Fn(Step) + Send + Sync + 'static) {
+    let mut holds = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
+    holds.push((role.to_owned(), Arc::new(at)));
+}
+
+#[cfg(unix)]
+fn unhold(role: &str) {
+    let mut holds = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
+    holds.retain(|(held, _)| held != role);
+}
+
+/// Called at each [`Step`] (test builds only): runs the hold for `role`,
+/// if a test set one.
+pub(super) fn step(role: &str, step: Step) {
+    let at = HOLDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(held, _)| held == role)
+        .map(|(_, at)| Arc::clone(at));
+    if let Some(at) = at {
+        at(step);
+    }
+}
 
 struct TempDir(PathBuf);
 
@@ -988,12 +1034,64 @@ fn a_marker_that_stayed_is_removed_at_the_exit() {
     assert!(marker.exists(), "the folder was still writable");
     allow(0o700);
     run.at_exit(true);
-    // A pull already under way (the save thread's retry, or another test's
-    // flush of every store) may hold the marker's removal until it ends;
-    // the change mark makes the flush pull once more, after it.
-    run.edit(|_| {});
     run.flush();
     assert!(!marker.exists(), "the marker was given up");
+}
+
+/// A pull whose removal of the marker failed puts it back after `at_exit`
+/// read the slot and found none: the exit's flush still removes it, so the
+/// next launch does not read that this one died. The pull is held at its
+/// put-back until `at_exit` has read the slot.
+#[cfg(unix)]
+#[test]
+fn a_marker_put_back_after_the_exit_read_is_removed_at_the_exit() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+
+    const ROLE: &str = "marker-put-back";
+    let dir = TempDir::new("marker-put-back");
+    let marker = dir.path().join(kui_session::MARKER);
+    let allow = |mode| {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).expect("the mode");
+    };
+    let (held, holding) = mpsc::channel();
+    let (read, reading) = mpsc::channel();
+    let reading = Mutex::new(reading);
+    hold(ROLE, move |step| match step {
+        Step::PutBack => {
+            held.send(()).expect("the test waits");
+            reading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(Duration::from_secs(10))
+                .expect("at_exit read the slot");
+        }
+        Step::ExitRead => read.send(()).expect("the pull waits"),
+        Step::Pull => {}
+    });
+    let options = SessionOptions {
+        role: ROLE.to_owned(),
+        ..SessionOptions::default()
+    };
+    let (run, _) = SessionRun::open_in(dir.path(), &options, true);
+    let mut run = run.expect("the session opens");
+    let host = FakeHost::on_a(F1);
+    assert_eq!(run.resolve(&host, None, None), None);
+    let mut part = run.after_create(&host, None).expect("saving");
+    assert!(marker.exists());
+    // Saved, so the first frame's change is the one the held pull saves.
+    run.flush();
+    // Nothing can be removed from the folder.
+    allow(0o500);
+    run.first_frame(&host, Some(&mut part));
+    let failed = holding.recv_timeout(Duration::from_secs(10));
+    allow(0o700);
+    failed.expect("a pull took the marker and failed to remove it");
+    run.at_exit(true);
+    run.flush();
+    let stayed = marker.exists();
+    unhold(ROLE);
+    assert!(!stayed, "the marker put back after the exit's read stayed");
 }
 
 /// Values remembered under another epoch are dropped at launch, not taken
@@ -1513,4 +1611,108 @@ fn session_off_touches_nothing() {
         String::from_utf8_lossy(&output.stdout).contains("off: true Off"),
         "{output:?}"
     );
+}
+
+/// Lets a held pull go when dropped, however the test ends: the save
+/// thread is the process's, shared with every other test.
+pub(crate) struct LetGo(std::sync::mpsc::Sender<()>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// A run, in `dir`, at the end of its exit's `at_exit`, whose marker a pull
+/// put back after `at_exit` read the slot, with every pull after that
+/// put-back held at its start until the [`LetGo`] drops: a flush cannot
+/// reach a pull, and times out. The first pull is held at its put-back
+/// until `at_exit` has read the slot; when this returns, the next pull has
+/// started, so the put-back is done. The marker's path comes back too.
+#[cfg(unix)]
+pub(crate) fn a_run_whose_flush_misses_a_put_back(
+    dir: &Path,
+    role: &str,
+) -> (SessionRun, PathBuf, LetGo) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    let marker = dir.join(kui_session::MARKER);
+    let allow = |mode| {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).expect("the mode");
+    };
+    let (held, holding) = mpsc::channel();
+    let (read, reading) = mpsc::channel();
+    let (next, next_started) = mpsc::channel();
+    let (let_go, letting_go) = mpsc::channel();
+    let let_go = LetGo(let_go);
+    let reading = Mutex::new(reading);
+    let letting_go = Mutex::new(letting_go);
+    let put_back = AtomicBool::new(false);
+    hold(role, move |step| match step {
+        Step::PutBack => {
+            put_back.store(true, Ordering::Release);
+            held.send(()).expect("the test waits");
+            reading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(Duration::from_secs(10))
+                .expect("at_exit read the slot");
+        }
+        Step::ExitRead => read.send(()).expect("the pull waits"),
+        Step::Pull if put_back.load(Ordering::Acquire) => {
+            let _ = next.send(());
+            let _ = letting_go
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(Duration::from_secs(30));
+        }
+        Step::Pull => {}
+    });
+    let options = SessionOptions {
+        role: role.to_owned(),
+        ..SessionOptions::default()
+    };
+    let (run, _) = SessionRun::open_in(dir, &options, true);
+    let mut run = run.expect("the session opens");
+    let host = FakeHost::on_a(F1);
+    assert_eq!(run.resolve(&host, None, None), None);
+    let mut part = run.after_create(&host, None).expect("saving");
+    assert!(marker.exists());
+    run.flush();
+    // Nothing can be removed from the folder.
+    allow(0o500);
+    run.first_frame(&host, Some(&mut part));
+    let failed = holding.recv_timeout(Duration::from_secs(10));
+    allow(0o700);
+    failed.expect("a pull took the marker and failed to remove it");
+    run.at_exit(true);
+    // The change at_exit made asks for one more save; its pull is held.
+    let flushed = run.flush_within(Duration::from_millis(300));
+    assert_eq!(
+        flushed,
+        kui_persist::Flushed::TimedOut,
+        "the flush reached the pull"
+    );
+    next_started
+        .recv_timeout(Duration::from_secs(10))
+        .expect("no pull came after the put-back");
+    (run, marker, let_go)
+}
+
+/// A marker a pull put back after `at_exit` read the slot, when the run's
+/// flush does not reach the next pull (here it times out: that pull is held
+/// at its start), is removed by the step after the flush.
+#[cfg(unix)]
+#[test]
+fn a_marker_the_exit_flush_did_not_reach_is_removed_after_it() {
+    const ROLE: &str = "marker-after-flush";
+    let dir = TempDir::new("marker-after-flush");
+    let (run, marker, let_go) = a_run_whose_flush_misses_a_put_back(dir.path(), ROLE);
+    run.after_exit_flush();
+    let stayed = marker.exists();
+    drop(let_go);
+    unhold(ROLE);
+    assert!(!stayed, "the marker the flush did not reach stayed");
 }
