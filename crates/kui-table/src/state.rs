@@ -774,8 +774,8 @@ impl Book {
     /// [`Self::follow_fed`] after a move of the cursor alone, the book not
     /// stale: every slot shows what the last walk gave it, and only the
     /// watch can move, so only the slot it leaves and the one it takes are
-    /// followed, in the walk's order (F-1027). One lookup when the cursor's
-    /// row is in the window and was before.
+    /// followed, in the walk's order. One lookup when the cursor's row is in
+    /// the window and was before.
     fn follow_watch(&mut self, cursor: Cursor, range: &Range<u32>) {
         debug_assert!(!self.stale, "a stale book follows in full");
         let Order::Fed(publication) = &self.order else {
@@ -1809,7 +1809,7 @@ impl TableState {
         // the window or come into it. (The one other writer of the cursor,
         // a publication's apply, realizes in full, which follows.)
         // Unless the book is stale, the slots show what the last walk gave
-        // them, and only the watch can move (F-1027).
+        // them, and only the watch can move.
         let book = self.book.get_mut();
         if matches!(book.order, Order::Fed(_)) {
             let range = book.realized.clone();
