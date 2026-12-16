@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use kui_table::ab::{Drag, DragLoad, FedScrollLoad, FlingLoad, ResortLoad, TicksLoad};
+use kui_table::ab::{
+    Drag, DragLoad, FedArrowLoad, FedScrollLoad, FlingLoad, ResortLoad, TicksLoad,
+};
 
 /// The rows the 30-row scenes show.
 const SCENE_ROWS: u64 = 30;
@@ -104,4 +106,10 @@ fn fed_frames_hold_their_gates() {
         })
         .collect();
     eprintln!("scroll in the window, Props {props:?}");
+    // Past both ends of the walk and back: each step asserts its one Paint.
+    let mut arrow = FedArrowLoad::new(theme, fonts());
+    for _ in 0..12 {
+        assert_eq!(arrow.step(), 1, "an arrow repaints the selection node");
+        arrow.assert_shown();
+    }
 }
