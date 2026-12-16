@@ -1543,8 +1543,6 @@ fn a_modal_change_mounts_a_new_root() {
 /// An answer closes the modal pop-up holding its node, once: false for a
 /// node in none (the page, a menu), for a second answer, and for a
 /// closing pop-up; under a closing front, the one below still answers.
-/// Asked to close, it takes no answer in that dispatch (its clock sample);
-/// an ask at another sample, a timer's or a reply's, holds nothing later.
 #[test]
 fn an_answer_closes_its_own_modal_pop_up_once() {
     let modal = |key| Pop {
@@ -1554,17 +1552,16 @@ fn an_answer_closes_its_own_modal_pop_up_once() {
         aim: Aim::Window(Edge::Center),
         ..Pop::new(key)
     };
-    let t = Instant::now();
     let mut w = Win::new(Some([20.0, 20.0]), vec![Pop::new(3)]);
     let anchor = w.anchor();
     let in_menu = w.panel(w.only_root());
     let mut lease = w.phases.lease();
     assert!(
-        !lease.answer_modal(anchor, Reason::Chosen, t),
+        !lease.answer_modal(anchor, Reason::Chosen),
         "no modal pop-up"
     );
     assert!(
-        !lease.answer_modal(in_menu, Reason::Chosen, t),
+        !lease.answer_modal(in_menu, Reason::Chosen),
         "a menu is not one"
     );
     assert_eq!(w.popup_roots().len(), 1, "the menu stays");
@@ -1575,19 +1572,19 @@ fn an_answer_closes_its_own_modal_pop_up_once() {
     let anchor = w.anchor();
     let mut lease = w.phases.lease();
     assert!(
-        !lease.answer_modal(anchor, Reason::Chosen, t),
+        !lease.answer_modal(anchor, Reason::Chosen),
         "the page is in none"
     );
     assert!(
-        lease.answer_modal(in_upper, Reason::Chosen, t),
+        lease.answer_modal(in_upper, Reason::Chosen),
         "control: the front"
     );
     assert!(
-        !lease.answer_modal(in_upper, Reason::Chosen, t),
+        !lease.answer_modal(in_upper, Reason::Chosen),
         "answered once"
     );
     assert!(
-        !lease.answer_modal(upper, Reason::Cancel, t),
+        !lease.answer_modal(upper, Reason::Cancel),
         "its root, the same"
     );
 
@@ -1601,32 +1598,61 @@ fn an_answer_closes_its_own_modal_pop_up_once() {
     w.frame_at(false, start);
     assert!(w.phases.nodes().contains(upper), "control: fading");
     let mut lease = w.phases.lease();
-    assert!(!lease.answer_modal(in_upper, Reason::Chosen, t), "closing");
+    assert!(!lease.answer_modal(in_upper, Reason::Chosen), "closing");
     assert!(
-        lease.answer_modal(in_lower, Reason::Chosen, t),
+        lease.answer_modal(in_lower, Reason::Chosen),
         "the one below"
     );
-    assert!(!lease.answer_modal(in_lower, Reason::Chosen, t), "once");
+    assert!(!lease.answer_modal(in_lower, Reason::Chosen), "once");
+}
 
-    // Asked to close at `t` (a sheet's cancel): no answer at `t`, the other
-    // modal unaffected; at a later sample (the next frame's dispatch, or a
-    // timer's or a reply's ask at its own) the ask holds nothing.
-    let later = t + Duration::from_millis(8);
+/// Asked to close (a sheet's cancel), a modal pop-up takes no answer until
+/// the next frame begins, in any dispatch before it, the other modal
+/// unaffected; the ask asks for that frame. After it the ask holds nothing,
+/// a later ask clears it, and a wrap of the frame numbers back to its own
+/// leaves it over.
+#[test]
+fn a_modal_ask_holds_until_the_next_frame() {
+    let modal = |key| Pop {
+        tier: Tier::Modal,
+        modal: true,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(key)
+    };
     let mut w = Win::new(Some([20.0, 20.0]), vec![modal(1), modal(2)]);
     let (in_lower, in_upper) = (w.panel(w.root_of(1)), w.panel(w.root_of(2)));
     let anchor = w.anchor();
+    w.frame();
+    assert!(!w.phases.wants_frame(), "control: at rest");
+    assert!(!w.phases.lease().ask_modal(anchor), "the page is in none");
+    assert!(!w.phases.wants_frame(), "an ask of none asks no frame");
     let mut lease = w.phases.lease();
-    assert!(!lease.ask_modal(anchor, t), "the page is in none");
-    assert!(lease.ask_modal(in_lower, t), "control: an open modal");
-    assert!(lease.modal_asked(in_lower, t) && !lease.modal_asked(in_upper, t));
-    assert!(!lease.answer_modal(in_lower, Reason::Chosen, t), "asked");
-    assert!(!lease.modal_asked(in_lower, later), "a later dispatch");
-    assert!(lease.ask_modal(in_upper, later), "control: another ask");
-    assert!(!lease.modal_asked(in_lower, later), "the old ask is over");
-    assert!(
-        lease.answer_modal(in_lower, Reason::Chosen, later),
-        "answers"
-    );
+    assert!(lease.ask_modal(in_lower), "control: an open modal");
+    assert!(lease.modal_asked(in_lower) && !lease.modal_asked(in_upper));
+    assert!(!lease.answer_modal(in_lower, Reason::Chosen), "asked");
+    assert!(w.phases.wants_frame(), "the ask asks for its frame");
+    // A dispatch runs and ends nothing: only a frame's start does.
+    w.send_at(&[], Instant::now());
+    let mut lease = w.phases.lease();
+    assert!(lease.modal_asked(in_lower), "after a dispatch, before it");
+    assert!(!lease.answer_modal(in_lower, Reason::Chosen), "still asked");
+    w.frame();
+    assert!(!w.phases.wants_frame(), "one frame");
+    let mut lease = w.phases.lease();
+    assert!(!lease.modal_asked(in_lower), "the frame ends it");
+    assert!(lease.ask_modal(in_upper), "control: another ask");
+    assert!(!lease.modal_asked(in_lower), "the old ask is over");
+    assert!(lease.answer_modal(in_lower, Reason::Chosen), "answers");
+
+    // The frame numbers wrap back to the ask's.
+    let mut w = Win::new(Some([20.0, 20.0]), vec![modal(1)]);
+    let in_lower = w.panel(w.root_of(1));
+    w.phases.number = 1;
+    assert!(w.phases.lease().ask_modal(in_lower), "control: asked");
+    w.phases.number = u32::MAX;
+    w.frame();
+    assert_eq!(w.phases.number, 1, "control: wrapped to the ask's");
+    assert!(!w.phases.lease().modal_asked(in_lower), "over");
 }
 
 /// A pop-up's root unmounted by hand leaves the table at once, open or
@@ -4310,9 +4336,7 @@ fn a_call_after_the_modals_comes_after_an_answered_sheet() {
         "control: not while it is up"
     );
     assert!(
-        w.phases
-            .lease()
-            .answer_modal(in_sheet, Reason::Chosen, Instant::now()),
+        w.phases.lease().answer_modal(in_sheet, Reason::Chosen),
         "control: answered"
     );
     let mut heard = Vec::new();
@@ -4345,9 +4369,7 @@ fn a_call_after_the_modals_comes_while_a_closed_sheet_stays_named() {
     w.take();
     assert!(w.phases.lease().hear_after_modal(anchor));
     assert!(
-        w.phases
-            .lease()
-            .answer_modal(in_sheet, Reason::Chosen, Instant::now()),
+        w.phases.lease().answer_modal(in_sheet, Reason::Chosen),
         "control: answered"
     );
     let mut heard = Vec::new();

@@ -62,11 +62,11 @@ impl<S, M: PartialEq, E: PartialEq> PartialEq for HostProps<S, M, E> {
 /// a press on itself, the scrim, swallowed, and closing it when its rules
 /// hold [`Dismiss::OUTSIDE_PRESS`]; a cancel the content left unhandled
 /// closing it ([`Dismiss::CANCEL`]), or, modal, only asking (an alert's
-/// answering it: closed, and answered by nothing else in that dispatch); Tab or
-/// Shift-Tab, in a menu, closing it and stepping on from its anchor; Enter
-/// the content left unhandled running its `enter` (a sheet's or an alert's
-/// default button), taken and unused while that is off; its dismissal fired
-/// as its `on_dismiss`. A held key's repeats ask nothing.
+/// answering it: closed, and answered by nothing else before it is gone);
+/// Tab or Shift-Tab, in a menu, closing it and stepping on from its anchor;
+/// Enter the content left unhandled running its `enter` (a sheet's or an
+/// alert's default button), taken and unused while that is off; its
+/// dismissal fired as its `on_dismiss`. A held key's repeats ask nothing.
 pub(crate) struct HostBody<S, M, E>(PhantomData<Types<S, M, E>>);
 
 /// The types a [`HostBody`] reads its props as, held by type alone.
@@ -146,18 +146,18 @@ impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static, E: Click> Body for
             }
             Ask::Cancel if !props.rules.contains(Dismiss::CANCEL) => return Handled::No,
             // An alert's cancel answers it: it closes, and nothing else
-            // answers it in this dispatch (a focused button's Enter after
+            // answers it before it is gone (a focused button's Enter after
             // Escape runs nothing). Its dismissal is heard after the input.
             Ask::Cancel if props.modal && props.answers => {
-                let (node, now) = (cx.node(), cx.now());
-                cx.lease().answer_modal(node, Reason::Cancel, now);
+                let node = cx.node();
+                cx.lease().answer_modal(node, Reason::Cancel);
             }
             // A sheet's cancel asks: noted in the core, so nothing answers
-            // it in this dispatch (Escape then Enter runs no confirm).
+            // it until the next frame (Escape then Enter runs no confirm).
             Ask::Cancel if props.modal => {
-                let (node, now) = (cx.node(), cx.now());
+                let node = cx.node();
                 let lease = cx.lease();
-                let _ = lease.ask_modal(node, now);
+                let _ = lease.ask_modal(node);
                 let reason = Reason::Cancel;
                 lease.fire(&props.on_dismiss, Dismissed { reason, generation });
             }
@@ -170,10 +170,15 @@ impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static, E: Click> Body for
             // repeats only to the node that took the press, so one held
             // from before the pop-up opened never comes here.)
             Ask::Enter { repeat: true } => {}
+            // A sheet asked to close takes no confirm until the next frame
+            // builds its owner's answer: the key is taken, and runs nothing.
             Ask::Enter { repeat: false } => {
                 if let Some(enter) = props.enter {
-                    let (node, now) = (cx.node(), cx.now());
-                    enter.click_from(cx.lease(), node, now);
+                    let node = cx.node();
+                    let lease = cx.lease();
+                    if !(props.modal && lease.modal_asked(node)) {
+                        enter.click_from(lease, node);
+                    }
                 }
             }
             Ask::Tab(_) if !props.tab_steps => return Handled::No,

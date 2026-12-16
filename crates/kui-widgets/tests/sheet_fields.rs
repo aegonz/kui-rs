@@ -158,8 +158,8 @@ impl Body for GripBody {
                 pressed: true,
                 ..
             } => {
-                let (node, now) = (cx.node(), cx.now());
-                assert!(cx.lease().answer_modal(node, Reason::Chosen, now));
+                let node = cx.node();
+                assert!(cx.lease().answer_modal(node, Reason::Chosen));
                 Handled::No
             }
             _ => Handled::No,
@@ -432,6 +432,27 @@ impl Window {
         self.send(Key::Named(key), "");
     }
 
+    /// Each of `keys` pressed and let go, all in one dispatch, then two
+    /// frames.
+    fn keys_at_once(&mut self, keys: &[NamedKey]) {
+        for &key in keys {
+            for pressed in [true, false] {
+                self.pending.push(Input::Key {
+                    key: Key::Named(key),
+                    code: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                    text: Text::EMPTY,
+                    command: None,
+                    stamp: Stamp::at(Instant::now()),
+                });
+            }
+        }
+        self.phases.dispatch(&mut self.pending, Instant::now());
+        self.settle();
+    }
+
     fn type_text(&mut self, text: &str) {
         for c in text.chars() {
             self.send(Key::Character(c), c.encode_utf8(&mut [0; 4]));
@@ -642,6 +663,30 @@ fn on_a_page_the_fields_keep_enter() {
     w.key(NamedKey::Enter);
     assert_eq!(w.texts(), ("250".into(), "7".into(), "pot".into()));
     assert_eq!(w.enters(), 0, "no Enter passed a field");
+}
+
+/// An Escape that asks the sheet, then an Enter in a field, in one
+/// dispatch: the field commits and passes the Enter on, and the sheet,
+/// asked to close, takes it and saves nothing. After the frame that builds
+/// the owner's answer (here, the sheet stays open), Enter saves again.
+#[test]
+fn an_enter_after_the_sheets_escape_saves_nothing_until_a_frame() {
+    let mut w = Window::new(true);
+    for field in [AMOUNT, NAME] {
+        let (asks, saves) = (w.form(|f| &f.asks), w.form(|f| &f.saves));
+        w.focus(field);
+        w.keys_at_once(&[NamedKey::Escape, NamedKey::Enter]);
+        assert_eq!(w.form(|f| &f.asks), asks + 1, "field {field}: asked");
+        assert_eq!(w.form(|f| &f.saves), saves, "field {field}: held");
+        assert_eq!(w.enters(), 0, "field {field}: the sheet took it");
+        w.focus(field);
+        w.key(NamedKey::Enter);
+        assert_eq!(
+            w.form(|f| &f.saves),
+            saves + 1,
+            "field {field}: a frame later"
+        );
+    }
 }
 
 /// Escape in an edited field puts the old value back (a field in entry

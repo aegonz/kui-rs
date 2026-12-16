@@ -11,8 +11,6 @@
 //! the owner closes it; an alert's Escape answers it through the core and
 //! closes it, with the same reason.
 
-use std::time::Instant;
-
 use kui_core::node::NodeId;
 use kui_core::overlay::Reason;
 use kui_core::phase::{Action, Lease};
@@ -75,17 +73,16 @@ impl DialogText {
 /// - **Cancel and Escape only ask**: they fire `on_dismiss` with
 ///   [`Reason::Cancel`], so an app can ask about unsaved edits first.
 ///   [`crate::PopupState::closer`] closes at once. After an ask, confirm
-///   (its button or Enter) runs nothing for the rest of that dispatch (the
-///   input handled at one clock sample, [`kui_core::phase::Lease::ask_modal`]):
-///   Escape then Enter in one dispatch never confirms after a cancel the
-///   app takes; a sheet the app keeps open takes the next Enter. A
-///   decision made inside `on_dismiss` is covered whole. Two inputs can
-///   reach two dispatches before the frame that builds the app's answer
-///   (a window dispatches what waits before an app event, and dispatches
-///   each input as it comes while it is covered): an Enter in the second
-///   confirms. An app that decides later (it awaits something before it
-///   closes or keeps the sheet) turns confirm off
-///   ([`Self::confirm_enabled`]) while it decides.
+///   (its button or Enter) runs nothing until the next frame, the one that
+///   builds the app's answer ([`kui_core::phase::Lease::ask_modal`]):
+///   Escape then Enter never confirms after a cancel the app takes, in one
+///   dispatch or in two before that frame; a sheet the app keeps open
+///   takes the next Enter after it. A covered window runs no frame, so
+///   its sheet takes no confirm after a cancel until it shows again. A
+///   decision made inside `on_dismiss` is covered whole. An app that
+///   decides later (it awaits something before it closes or keeps the
+///   sheet) turns confirm off ([`Self::confirm_enabled`]) while it
+///   decides.
 /// - It starts at its content's first Tab stop, or the field the content
 ///   names ([`crate::Ui::initial_focus`]); with Full Keyboard Access off and
 ///   no field, on its root, where Enter and Escape still work.
@@ -329,13 +326,13 @@ enum Role {
 ///   [`Reason::Cancel`]), which must close its state, as
 ///   [`crate::PopupState::closer`] does.
 /// - **It is answered once an opening.** A second press or Enter before it
-///   is gone (two in one dispatch) runs nothing.
+///   is gone (two in one dispatch, or in two) runs nothing.
 /// - **A button answers its own alert**, the one it is in: a press held on
 ///   it while another alert opens over it answers it, not the new one; a
 ///   press on it while the one above it fades answers it.
 /// - **Escape always closes it** ([`Reason::Cancel`]), also when it draws
 ///   no Cancel; its main action does not run, and nothing else answers it
-///   after it (Escape then Enter in one dispatch runs no button). An alert
+///   after it (Escape then Enter runs no button). An alert
 ///   that must be answered reads the reason in `on_dismiss`.
 /// - With a destructive button there is no default, so a reflex Enter does
 ///   nothing; one with no Cancel gets one.
@@ -577,8 +574,8 @@ const fn order() -> [Slot; 4] {
 }
 
 /// A sheet's confirm, from its button or Enter: it runs unless the sheet
-/// was asked to close in this dispatch ([`Lease::modal_asked`]), so Escape
-/// then Enter in one dispatch runs no confirm after the cancel. Its plain
+/// was asked to close since the last frame ([`Lease::modal_asked`]), so
+/// Escape then Enter runs no confirm after the cancel. Its plain
 /// [`Click::click`], with no node, is unguarded: nothing calls it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Unasked<C>(C);
@@ -588,9 +585,9 @@ impl<C: Click> Click for Unasked<C> {
         self.0.click(lease);
     }
 
-    fn click_from(&self, lease: &mut Lease<'_>, node: NodeId, now: Instant) {
-        if !lease.modal_asked(node, now) {
-            self.0.click_from(lease, node, now);
+    fn click_from(&self, lease: &mut Lease<'_>, node: NodeId) {
+        if !lease.modal_asked(node) {
+            self.0.click_from(lease, node);
         }
     }
 }
@@ -599,8 +596,8 @@ impl<C: Click> Click for Unasked<C> {
 /// (its button's node, or the root's for Enter): the first answer of an
 /// opening closes that alert ([`Lease::answer_modal`]) and runs `click`, if
 /// any, and the alert's root then fires `on_dismiss` with the reason; a
-/// later one in the same dispatch (a second Enter or press before the alert
-/// is gone, or any after Escape) does nothing. A sheet's Cancel only asks:
+/// later one (a second Enter or press before the alert is gone, or any
+/// after Escape) does nothing. A sheet's Cancel only asks:
 /// it fires `on_dismiss` with `dismissed`, as Escape does.
 #[derive(Debug)]
 pub(crate) struct Closing<C, S, M> {
@@ -677,15 +674,15 @@ impl<C: Click, S: Send + 'static, M: Copy + PartialEq + Send + 'static> Click fo
 
     /// An alert's answer from `node`: it answers the alert holding `node`
     /// (not the one in front), once an opening. A sheet's Cancel asks, and
-    /// the sheet then takes no answer in this dispatch.
-    fn click_from(&self, lease: &mut Lease<'_>, node: NodeId, now: Instant) {
+    /// the sheet then takes no answer until the next frame.
+    fn click_from(&self, lease: &mut Lease<'_>, node: NodeId) {
         if !self.answers {
-            let _ = lease.ask_modal(node, now);
+            let _ = lease.ask_modal(node);
             lease.fire(&self.on_dismiss, self.dismissed);
-        } else if lease.answer_modal(node, self.dismissed.reason, now)
+        } else if lease.answer_modal(node, self.dismissed.reason)
             && let Some(click) = &self.click
         {
-            click.click_from(lease, node, now);
+            click.click_from(lease, node);
         }
     }
 }

@@ -5081,6 +5081,7 @@ impl Phases {
                 dry.built.forget_frames();
             }
             self.tree.hits.wrapped();
+            self.tree.popups_wrapped();
             self.number = 1;
         }
         self.layout.frame = self.number;
