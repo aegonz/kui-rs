@@ -288,9 +288,10 @@ mod mac {
         );
     }
 
-    pub fn main() {
-        let start = Instant::now();
-        if std::env::args().nth(1).is_some_and(|a| a == "--time-cold") {
+    /// `--time-cold` and `--time-cold-check`: a fresh process's first read
+    /// and the same read again, printed; whether `mode` was one of them.
+    fn time_cold(start: Instant, mode: &str) -> bool {
+        if mode == "--time-cold" {
             // The process's first read, then the same read again.
             let cold = Instant::now();
             drop(read_raw(None));
@@ -302,12 +303,9 @@ mod mac {
                 start,
                 format_args!("time.cold read_raw {cold:.2} ms, then {warm:.2} ms"),
             );
-            return;
+            return true;
         }
-        if std::env::args()
-            .nth(1)
-            .is_some_and(|a| a == "--time-cold-check")
-        {
+        if mode == "--time-cold-check" {
             let cold = Instant::now();
             let read = read_locale(None);
             let cold = cold.elapsed().as_secs_f64() * 1e3;
@@ -324,6 +322,14 @@ mod mac {
                     fallbacks.join(", ")
                 ),
             );
+            return true;
+        }
+        false
+    }
+
+    pub fn main() {
+        let start = Instant::now();
+        if time_cold(start, &std::env::args().nth(1).unwrap_or_default()) {
             return;
         }
         let once = std::env::args().nth(1).is_some_and(|a| a == "--once");
