@@ -88,6 +88,9 @@ objc2-quartz-core-03.workspace = true
 kui-frame = { workspace = true, features = ["testing"] }
 # The `locale_capture` example writes kui-locale's fixtures.
 kui-locale = { workspace = true, features = ["testing"] }
+# The GPU tests take turns with other processes' (one GPU section at a
+# time on the machine).
+kui-test-support.workspace = true
 pollster.workspace = true
 serde_json.workspace = true
 

@@ -33,6 +33,8 @@ kui-records = { path = "crates/kui-records" }
 kui-render = { path = "crates/kui-render" }
 kui-sync = { path = "crates/kui-sync" }
 kui-table = { path = "crates/kui-table" }
+# Test support: a dev-dependency only, never a normal one.
+kui-test-support = { path = "crates/kui-test-support" }
 kui-text = { path = "crates/kui-text" }
 kui-time = { path = "crates/kui-time" }
 kui-tokio = { path = "crates/kui-tokio" }

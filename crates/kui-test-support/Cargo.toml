@@ -1,0 +1,17 @@
+[package]
+name = "kui-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Support for KUI's tests, as a dev-dependency only: one GPU-heavy test section at a time on the machine"
+license.workspace = true
+repository.workspace = true
+keywords = ["testing", "gpu", "kui"]
+categories = ["development-tools::testing"]
+publish = false
+
+[lints]
+workspace = true
+
+# No dependencies. KUI's crates name this one as a dev-dependency only,
+# never a normal one, so no build that ships carries it.

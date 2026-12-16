@@ -105,6 +105,57 @@ pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
     note_stall(what, waited.read());
 }
 
+/// The machine's GPU section for the calling test, named for its thread
+/// (libtest names it for the test): its frames never run beside another
+/// process's GPU-heavy test (F-1029). The section is shared by the
+/// process's own sections, so inside the process [`super::METAL_DEVICE`]
+/// keeps them apart: the caller holds it, from before this call to the
+/// run's end, and this checks that someone does.
+#[cfg(target_os = "macos")]
+pub(crate) fn gpu_section() -> kui_test_support::gpu_lock::GpuSection {
+    assert!(
+        matches!(
+            super::METAL_DEVICE.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ),
+        "take METAL_DEVICE before the GPU section"
+    );
+    let test = std::thread::current();
+    kui_test_support::gpu_lock::hold(test.name().unwrap_or("a kui-host GPU test"))
+}
+
+/// A Metal command buffer's failure, for a GPU test's message (F-1029):
+/// when it was read (Unix seconds, to find it in the system log), and its
+/// error's domain, code and description. The description names the
+/// kernel's cause: a hang this buffer caused
+/// (`kIOGPUCommandBufferCallbackErrorHang`), or a buffer discarded as an
+/// innocent victim of another's (`...InnocentVictim`).
+#[cfg(target_os = "macos")]
+pub(crate) fn buffer_error(
+    buffer: &objc2_06::runtime::ProtocolObject<dyn objc2_metal_03::MTLCommandBuffer>,
+) -> String {
+    use objc2_metal_03::MTLCommandBuffer as _;
+
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |since| since.as_secs_f64());
+    let Some(error) = buffer.error() else {
+        return format!(
+            "at unix {at:.3}: status {:?}, no error object",
+            buffer.status()
+        );
+    };
+    let text = |string: &objc2_foundation_03::NSString| {
+        crate::ns_string::utf8_of(string, str::to_owned).unwrap_or_default()
+    };
+    format!(
+        "at unix {at:.3}: {} code {}: {}",
+        text(&error.domain()),
+        error.code(),
+        text(&error.localizedDescription())
+    )
+}
+
 /// Wait until every submission on `device` has completed, polling it in
 /// spans of [`POLL`]. `what` names the wait.
 ///

@@ -722,9 +722,14 @@ fn a_plain_window_notes_no_band(shared: &Arc<DeviceShared>, base_color: Color) {
 fn band_submission_is_fenced_once() -> Option<()> {
     let shared = common::shared();
     const SIZE: u32 = 1024;
+    // The busy pass's own target: at 512² it runs about 37 ms on an idle
+    // GPU (at 1024², about 150 ms). The try counts only when the pass was
+    // still running after the apply it proves (`common::running`), so a
+    // shorter pass can make a try say nothing, never pass a wrong one.
+    const BUSY_SIDE: u32 = 512;
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (mut win, target) = common::window(&shared, SIZE, SIZE);
-    let busy_target = RetainedTarget::new(&shared, SIZE, SIZE);
+    let busy_target = RetainedTarget::new(&shared, BUSY_SIDE, BUSY_SIDE);
 
     let base_color = Color::rgb(15, 25, 45);
     let (old, new) = (Color::rgb(220, 20, 60), Color::rgb(10, 200, 120));

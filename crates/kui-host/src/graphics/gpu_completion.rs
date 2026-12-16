@@ -425,6 +425,60 @@ mod metal {
         WrongWord,
     }
 
+    /// How an entry's buffers finished ([`read_buffers`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Buffers {
+        /// One has not finished.
+        Running,
+        /// One ended in error: the entry gives no sample.
+        Errored,
+        /// Every one completed: their latest end and earliest start (host
+        /// ns; the start `u64::MAX` when not read or none stamped), and
+        /// whether every end was stamped.
+        Completed {
+            end_ns: u64,
+            start_ns: u64,
+            stamped: bool,
+        },
+    }
+
+    /// An entry's `buffers`, read newest first: [`Buffers::Running`] at the
+    /// first that has not finished, [`Buffers::Errored`] at the first that
+    /// ended in error, else their ends (`end`) and, with `start`, their
+    /// starts. A buffer's times are read only once its `status` says it
+    /// completed: an errored buffer's never are, so it never feeds a
+    /// sample (F-1029).
+    pub(super) fn read_buffers<B>(
+        buffers: impl Iterator<Item = B>,
+        status: impl Fn(&B) -> MTLCommandBufferStatus,
+        end: impl Fn(&B) -> u64,
+        start: Option<impl Fn(&B) -> u64>,
+    ) -> Buffers {
+        let (mut end_ns, mut start_ns, mut stamped) = (0, u64::MAX, true);
+        for buffer in buffers {
+            let state = status(&buffer);
+            if state == MTLCommandBufferStatus::Error {
+                return Buffers::Errored;
+            }
+            if state != MTLCommandBufferStatus::Completed {
+                return Buffers::Running;
+            }
+            // 0 means the completion has not reached the CPU yet; `status`
+            // says it has, so a 0 is skipped, not waited on.
+            let ended = end(&buffer);
+            stamped &= ended != 0;
+            end_ns = end_ns.max(ended);
+            if let Some(start) = &start {
+                start_ns = earlier_start(start_ns, start(&buffer));
+            }
+        }
+        Buffers::Completed {
+            end_ns,
+            start_ns,
+            stamped,
+        }
+    }
+
     /// The earlier of `start_ns`, the earliest start so far (`u64::MAX`
     /// before any), and `start`, one buffer's GPU start (host ns); a start
     /// of 0 (no stamp yet) leaves it.
@@ -937,33 +991,24 @@ mod metal {
         /// is in flight.
         fn read_front(&self) -> Option<Finished> {
             let sentinel = self.in_flight.front()?;
-            let mut end_ns = 0;
-            let mut stamped = true;
             // The frame's own buffers' earliest start (a sentinel's start
             // says nothing about the frame's).
             let read_start = READ_LATE_START && matches!(sentinel.ends, Ends::Frame(_));
-            let mut start_ns = u64::MAX;
             // Newest first: the likeliest still to run.
-            for buffer in sentinel.ends.buffers().iter().rev() {
-                let status = buffer.status();
-                if status == MTLCommandBufferStatus::Completed {
-                    // 0 means the completion has not reached the CPU yet;
-                    // `status` says it has, so a 0 is skipped, not waited on.
-                    let end = secs_to_host_ns(buffer.GPUEndTime());
-                    stamped &= end != 0;
-                    end_ns = end_ns.max(end);
-                    if read_start {
-                        start_ns = earlier_start(start_ns, secs_to_host_ns(buffer.GPUStartTime()));
-                    }
-                } else if status == MTLCommandBufferStatus::Error {
-                    return Some(Finished::Errored);
-                } else {
-                    return None;
-                }
-            }
-            if !stamped {
-                return Some(Finished::Unstamped);
-            }
+            let (end_ns, start_ns) = match read_buffers(
+                sentinel.ends.buffers().iter().rev(),
+                |buffer| buffer.status(),
+                |buffer| secs_to_host_ns(buffer.GPUEndTime()),
+                read_start
+                    .then_some(|buffer: &&CommandBuffer| secs_to_host_ns(buffer.GPUStartTime())),
+            ) {
+                Buffers::Running => return None,
+                Buffers::Errored => return Some(Finished::Errored),
+                Buffers::Completed { stamped: false, .. } => return Some(Finished::Unstamped),
+                Buffers::Completed {
+                    end_ns, start_ns, ..
+                } => (end_ns, start_ns),
+            };
             if let Some(check) = sentinel.check {
                 let Some(sync) = self.sync.as_ref().filter(|sync| sync.id == check.word) else {
                     return Some(Finished::Errored);
@@ -1042,6 +1087,24 @@ mod metal {
         ) -> GpuCostSample {
             self.commit_after_submit(frame_id, submitted_ns);
             self.after_present_call()
+        }
+
+        /// Fail with each errored buffer in flight's error
+        /// ([`crate::graphics::gpu_wait::buffer_error`]): a test reads its
+        /// buffers' times once settled, and an errored one has none.
+        ///
+        /// # Panics
+        ///
+        /// When a buffer in flight ended in error.
+        pub(crate) fn assert_no_errors(&self, what: &str) {
+            let errors: Vec<String> = self
+                .in_flight
+                .iter()
+                .flat_map(|sentinel| sentinel.ends.buffers().iter())
+                .filter(|buffer| buffer.status() == MTLCommandBufferStatus::Error)
+                .map(|buffer| crate::graphics::gpu_wait::buffer_error(buffer))
+                .collect();
+            assert!(errors.is_empty(), "{what}: a buffer errored: {errors:?}");
         }
 
         /// Whether every buffer in flight has finished.
@@ -1593,6 +1656,7 @@ pub(crate) mod tests {
         let _device_lock = METAL_DEVICE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gpu = crate::graphics::gpu_wait::gpu_section();
         let (device, queue) = match metal_device() {
             Ok(pair) => pair,
             Err(reason) => {
@@ -1880,6 +1944,7 @@ pub(crate) mod tests {
         let _device_lock = METAL_DEVICE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gpu = crate::graphics::gpu_wait::gpu_section();
         let (_device, queue) = match metal_device() {
             Ok(pair) => pair,
             Err(reason) => {
@@ -1917,6 +1982,7 @@ pub(crate) mod tests {
         let _device_lock = METAL_DEVICE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gpu = crate::graphics::gpu_wait::gpu_section();
         let (_device, queue) = match metal_device() {
             Ok(pair) => pair,
             Err(reason) => {
@@ -1976,6 +2042,86 @@ pub(crate) mod tests {
             }),
             "the newest cost names its own frame"
         );
+    }
+
+    /// An entry with a buffer that ended in error gives no sample, wherever
+    /// that buffer is and whatever the others read, once none runs before
+    /// it; its times are never read (F-1029). Every order of up to three
+    /// buffers, each completed (stamped or not), errored or running.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_errored_buffer_never_feeds_a_sample() {
+        use std::cell::Cell;
+
+        use objc2_metal_03::MTLCommandBufferStatus as Status;
+
+        use super::metal::{Buffers, read_buffers};
+
+        /// A fake buffer: its status, end and start.
+        #[derive(Clone, Copy, Debug)]
+        struct Fake(Status, u64, u64);
+        let kinds = [
+            Fake(Status::Completed, 9_000, 4_000),
+            Fake(Status::Completed, 0, 0),
+            Fake(Status::Error, 7_000, 2_000),
+            Fake(Status::Scheduled, 0, 0),
+        ];
+        let mut entries: Vec<Vec<Fake>> = Vec::new();
+        for len in 1..=3 {
+            for mut code in 0..kinds.len().pow(len) {
+                entries.push(
+                    (0..len)
+                        .map(|_| {
+                            let kind = kinds[code % kinds.len()];
+                            code /= kinds.len();
+                            kind
+                        })
+                        .collect(),
+                );
+            }
+        }
+        assert_eq!(entries.len(), 4 + 16 + 64);
+        for entry in &entries {
+            let errored_read = Cell::new(false);
+            let read = |fake: &&Fake, value: u64| {
+                if fake.0 == Status::Error {
+                    errored_read.set(true);
+                }
+                value
+            };
+            let got = read_buffers(
+                entry.iter(),
+                |fake| fake.0,
+                |fake| read(fake, fake.1),
+                Some(|fake: &&Fake| read(fake, fake.2)),
+            );
+            assert!(
+                !errored_read.get(),
+                "an errored buffer's times were read: {entry:?}"
+            );
+            let first_unfinished = entry.iter().find(|fake| fake.0 != Status::Completed);
+            let expected = match first_unfinished.map(|fake| fake.0) {
+                Some(Status::Error) => Buffers::Errored,
+                Some(_) => Buffers::Running,
+                None => Buffers::Completed {
+                    end_ns: entry.iter().map(|fake| fake.1).max().unwrap_or(0),
+                    start_ns: entry
+                        .iter()
+                        .map(|fake| fake.2)
+                        .filter(|&start| start != 0)
+                        .min()
+                        .unwrap_or(u64::MAX),
+                    stamped: entry.iter().all(|fake| fake.1 != 0),
+                },
+            };
+            assert_eq!(got, expected, "{entry:?}");
+            if entry.iter().any(|fake| fake.0 == Status::Error) {
+                assert!(
+                    !matches!(got, Buffers::Completed { .. }),
+                    "an entry with an errored buffer gave a sample: {entry:?}"
+                );
+            }
+        }
     }
 
     /// A frame's late start is its buffers' earliest stamped GPU start

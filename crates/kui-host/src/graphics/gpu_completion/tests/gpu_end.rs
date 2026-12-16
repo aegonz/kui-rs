@@ -80,12 +80,16 @@ struct Rig {
     word: Option<wgpu::Buffer>,
     /// The raw frame's draw that writes the ring's word.
     draw: Option<SyncDraw>,
+    /// The machine's GPU section, for the run (F-1029). Last, so it ends
+    /// after the ring and the device it drops.
+    _gpu: kui_test_support::gpu_lock::GpuSection,
 }
 
 impl Rig {
     /// A ring reading `source`, with a sync word when `sync`; `None`
     /// without a Metal device.
     fn new(source: GpuEndSource, sync: bool) -> Option<Self> {
+        let gpu = crate::graphics::gpu_wait::gpu_section();
         let (device, queue) = match metal_device() {
             Ok(pair) => pair,
             Err(reason) => {
@@ -129,6 +133,7 @@ impl Rig {
             ring,
             word,
             draw,
+            _gpu: gpu,
         })
     }
 
@@ -175,6 +180,7 @@ impl Rig {
     /// Wait until every buffer the ring holds in flight has finished.
     fn settle(&self) {
         crate::graphics::gpu_wait::until("the ring's buffers complete", || self.ring.settled());
+        self.ring.assert_no_errors("the ring's buffers");
     }
 
     /// The newest in-flight buffer's GPU start and end, once settled.
@@ -1530,6 +1536,7 @@ fn a_pre_encoded_ring_holds_one_unenqueued_sentinel_and_keeps_it_when_full() {
     let _device_lock = METAL_DEVICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _gpu = crate::graphics::gpu_wait::gpu_section();
     let (_device, queue) = match metal_device() {
         Ok(pair) => pair,
         Err(reason) => {
@@ -1563,6 +1570,7 @@ fn a_pre_encoded_ring_holds_one_unenqueued_sentinel_and_keeps_it_when_full() {
     ring.set_source(GpuEndSource::PreEncodedSentinel);
     drop(hold);
     crate::graphics::gpu_wait::until("the sentinels complete", || ring.settled());
+    ring.assert_no_errors("the sentinels");
     ring.commit_after_submit(Some(99), GpuCompletion::submit_returned());
     assert_eq!(ring.held_status(), None, "the held sentinel is committed");
     assert_eq!(ring.in_flight(), 1, "the full ring was read first");

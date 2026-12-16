@@ -60,10 +60,10 @@ use objc2_06::runtime::ProtocolObject;
 use objc2_foundation_03::NSString;
 use objc2_metal_03::{
     MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat,
-    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin,
+    MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect,
-    MTLStoreAction, MTLTexture,
+    MTLSize, MTLStoreAction, MTLTexture,
 };
 
 use super::{GpuCompletion, GpuEndSource, METAL_DEVICE, PASSES, metal_device, skip_without_metal};
@@ -287,7 +287,12 @@ pub(super) fn times(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> (u64, u64)
 pub(super) fn wait_completed(buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
     gpu_wait::until("the buffer completes", || {
         let status = buffer.status();
-        assert_ne!(status, MTLCommandBufferStatus::Error, "the buffer errored");
+        assert_ne!(
+            status,
+            MTLCommandBufferStatus::Error,
+            "the buffer errored {}",
+            gpu_wait::buffer_error(buffer)
+        );
         status == MTLCommandBufferStatus::Completed
     });
 }
@@ -317,6 +322,7 @@ fn run(arm: Arm) -> Option<Vec<Reading>> {
     let _device_lock = METAL_DEVICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _gpu = gpu_wait::gpu_section();
     let (device, queue) = match metal_device() {
         Ok(pair) => pair,
         Err(reason) => {
@@ -398,6 +404,7 @@ fn run(arm: Arm) -> Option<Vec<Reading>> {
             times(buffer)
         } else {
             gpu_wait::until("the sentinel completes", || ring.settled());
+            ring.assert_no_errors("the sentinel");
             // This frame's poll popped the last frame's sentinel: one left.
             ring.times_in_flight()[0].expect("the ring's sentinel completed")
         };
@@ -606,4 +613,80 @@ fn a_sync_word_sentinel_waits_for_its_frames_last_pass() {
         Arm::UnrelatedCopy,
         copies_and_waits,
     );
+}
+
+/// How long the stand-in frame runs on the GPU with nothing of this
+/// process's beside it (F-1029: against the GPU's hang watchdog): its span
+/// over [`SPAN_FRAMES`] frames committed one at a time, alone and then
+/// followed by a copy of its 16 MiB target (as the wgpu frame's `Copy`
+/// shape does), printed. Run alone: `--ignored --exact`.
+#[test]
+#[ignore = "probe: run alone"]
+fn probe_the_stand_in_frame_s_gpu_span() {
+    const SPAN_FRAMES: usize = 200;
+    let _device_lock = METAL_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _gpu = gpu_wait::gpu_section();
+    let (device, queue) = match metal_device() {
+        Ok(pair) => pair,
+        Err(reason) => {
+            skip_without_metal(&reason);
+            return;
+        }
+    };
+    // SAFETY: the raw queue and textures are only retained and used to
+    // encode and commit work; none is destroyed.
+    let raw_queue = unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }
+        .map(|hal| hal.as_raw().retain())
+        .expect("a Metal queue");
+    let (from, to) = (target(&device), target(&device));
+    let raw = |texture: &wgpu::Texture| {
+        // SAFETY: as above.
+        unsafe { texture.as_hal::<wgpu::hal::api::Metal>() }
+            .map(|hal| hal.raw_handle().retain())
+            .expect("a Metal texture")
+    };
+    let (raw_from, raw_to) = (raw(&from), raw(&to));
+    for copy in [false, true] {
+        let mut spans = Vec::with_capacity(SPAN_FRAMES);
+        for _ in 0..SPAN_FRAMES {
+            let buffer = autoreleasepool(|_| {
+                let buffer = raw_queue.commandBuffer().expect("a command buffer");
+                encode_frame(&buffer, &raw_from, None);
+                if copy {
+                    let blit = buffer.blitCommandEncoder().expect("a blit encoder");
+                    let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+                    let size = MTLSize {
+                        width: 2048,
+                        height: 2048,
+                        depth: 1,
+                    };
+                    // SAFETY: both textures are 2048 x 2048 Bgra8 with one
+                    // slice and level, and outlive the run.
+                    unsafe {
+                        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                            &raw_from, 0, 0, origin, size, &raw_to, 0, 0, origin,
+                        );
+                    }
+                    blit.endEncoding();
+                }
+                buffer.commit();
+                buffer
+            });
+            wait_completed(&buffer);
+            let (start, end) = times(&buffer);
+            spans.push(end.saturating_sub(start));
+        }
+        spans.sort_unstable();
+        let us = |ns: u64| ns as f64 / 1_000.0;
+        eprintln!(
+            "SPAN(kui-host stand_in): copy={copy} frames={SPAN_FRAMES} GPU span µs min {:.1} \
+             p50 {:.1} p99 {:.1} max {:.1}",
+            us(spans[0]),
+            us(spans[SPAN_FRAMES / 2]),
+            us(spans[SPAN_FRAMES * 99 / 100]),
+            us(spans[SPAN_FRAMES - 1])
+        );
+    }
 }

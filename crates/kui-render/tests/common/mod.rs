@@ -97,13 +97,26 @@ impl Group {
         } else {
             holds.shared += 1;
         }
-        Hold { alone }
+        drop(holds);
+        // Alone, the test draws busy passes: it then takes the machine's
+        // GPU section too, after the group, so one thread of this binary
+        // at most waits for it.
+        let gpu = alone.then(|| {
+            let test = std::thread::current();
+            kui_test_support::gpu_lock::hold(test.name().unwrap_or("a busy test"))
+        });
+        Hold { alone, _gpu: gpu }
     }
 }
 
 /// The calling test's hold on [`GROUP`], given back when its thread ends.
 struct Hold {
     alone: bool,
+    /// A test alone in the group holds the machine's GPU section
+    /// ([`kui_test_support::gpu_lock`]) to its end: its busy passes run on
+    /// the GPU from their submit until the test's last read, so they never
+    /// run beside another process's. Dropped after the group is given back.
+    _gpu: Option<kui_test_support::gpu_lock::GpuSection>,
 }
 
 impl Drop for Hold {
@@ -143,8 +156,8 @@ pub fn shared() -> Arc<DeviceShared> {
 /// hold it alone.
 pub fn busy_group() {
     HOLD.with_borrow_mut(|hold| match hold {
-        Some(Hold { alone: true }) => {}
-        Some(Hold { alone: false }) => {
+        Some(Hold { alone: true, .. }) => {}
+        Some(Hold { alone: false, .. }) => {
             panic!("call common::busy_group() first in the test, before it takes the shared device")
         }
         None => *hold = Some(GROUP.take(true)),
@@ -481,7 +494,7 @@ pub fn assert_cut(name: &str, open: &RgbaImage, cut: &RgbaImage, clip: [f32; 4],
 pub fn busy_pipeline(shared: &DeviceShared, iterations: u32) -> wgpu::RenderPipeline {
     assert!(
         iterations < BUSY_ALONE_FROM
-            || HOLD.with_borrow(|hold| matches!(hold, Some(Hold { alone: true }))),
+            || HOLD.with_borrow(|hold| matches!(hold, Some(Hold { alone: true, .. }))),
         "a busy pass of {iterations} iterations outside the GPU group: call \
          common::busy_group() first in the test"
     );
