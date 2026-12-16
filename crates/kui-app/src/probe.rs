@@ -188,6 +188,41 @@ pub(crate) fn screens(list: &[kui_host::window::placement::HostScreen]) -> Strin
     text
 }
 
+/// The sub-spans of one span, as ` <name>_ns=<ns>` words: each
+/// [`Laps::lap`] is the time from the last one (or the start) to it. A
+/// lap's own formatting is in none of them (the next starts after it); the
+/// whole span, read apart, holds it.
+#[derive(Debug)]
+pub(crate) struct Laps {
+    at: Instant,
+    text: String,
+}
+
+impl Laps {
+    pub(crate) fn start() -> Self {
+        Self {
+            at: Instant::now(),
+            text: String::new(),
+        }
+    }
+
+    /// Nothing while no lines are written.
+    pub(crate) fn lap(&mut self, name: &str) {
+        if !on() {
+            return;
+        }
+        let ns = self.at.elapsed().as_nanos();
+        let _ = write!(self.text, " {name}_ns={ns}");
+        self.at = Instant::now();
+    }
+}
+
+impl fmt::Display for Laps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
 /// A frame as `x,y,w,h`.
 pub(crate) fn frame(frame: kui_host::window::placement::Frame) -> String {
     format!("{},{},{},{}", frame.x, frame.y, frame.w, frame.h)

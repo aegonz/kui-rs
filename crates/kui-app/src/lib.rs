@@ -63,6 +63,24 @@ macro_rules! probe {
     };
 }
 
+/// A probe sub-span's end (`probe-placement`): `lap!(laps, "name")` on a
+/// [`probe::Laps`]. Without the feature it expands to nothing.
+#[cfg(feature = "probe-placement")]
+macro_rules! lap {
+    ($laps:expr, $name:literal) => {
+        $laps.lap($name)
+    };
+}
+
+/// Without the feature, a sub-span's end is nothing. Only the session's
+/// placement has sub-spans.
+#[cfg(all(feature = "session", not(feature = "probe-placement")))]
+macro_rules! lap {
+    ($($text:tt)*) => {
+        ()
+    };
+}
+
 /// A placement probe line (`probe-placement`); without the feature it
 /// expands to nothing, and its arguments are not evaluated.
 #[cfg(not(feature = "probe-placement"))]

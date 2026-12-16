@@ -14,16 +14,20 @@
 //! from what the one before saved; `P` is the main display, `D` the one
 //! whose refresh is 150 Hz or more:
 //!
-//! - `fresh`: opens at the default place, dragged to a corner of `P`.
+//! - `fresh`: opens at the default place, dragged right and back eight
+//!   times, then to a corner of `P`.
 //! - `normal-p`: reopens there; zoomed by the zoom button.
-//! - `zoomed-p`: reopens zoomed; unzoomed by the button, then ⌃⌘F.
-//! - `full-p`: reopens in full screen; ⌃⌘F out, then dragged onto `D`.
+//! - `zoomed-p`: reopens zoomed; unzoomed by the button, then Globe-F.
+//! - `full-p`: reopens in full screen; Globe-F out, then dragged onto `D`.
 //! - `normal-d`, `zoomed-d`, `full-d`: the same three on `D`; `full-d`
 //!   ends dragged back onto `P`, half off its left edge.
-//! - `half-off`: reopens half off the edge; another app takes the keyboard
-//!   (Finder), the app comes back, hides and shows again; closed by ⌘W.
-//! - `slow-store`: its own store's save takes 1.5 s, changed just before
-//!   ⌘Q, so the exit's flush reaches its 500 ms bound.
+//! - `half-off`: saved half off the edge, reopens wholly inside it; another
+//!   app takes the keyboard (Finder), the app comes back, hides and shows
+//!   again, its own store changed before each; dragged across the edge `P`
+//!   shares with `D` (most of it on `P`); closed by ⌘W.
+//! - `slow-store`: reopens from across the two displays, wholly on `P`.
+//!   Its own store's save takes 1.5 s, changed just before ⌘Q, so the
+//!   exit's flush reaches its 500 ms bound.
 //! - `abort`: the process ends (exit code 86, no exit work: as a crash
 //!   ends it, without the crash report's dialog) after the placement was
 //!   applied, before the first frame (no drive).
@@ -145,9 +149,12 @@ mod drive {
 
     /// The probe's own store: what the slow-store arm makes slow.
     #[derive(Debug, Default, Serialize, Deserialize)]
+    #[serde(default)]
     struct ProbeState {
         launches: u64,
         arm: String,
+        /// Changes made just before a step that should start the saves now.
+        nudged: u64,
     }
 
     impl Persisted for ProbeState {
@@ -369,6 +376,14 @@ mod drive {
                 let _ = STORE.set(store);
             }
             Err(error) => probe::line(format_args!("probe-store error={error}")),
+        }
+    }
+
+    /// A change to the probe's store, before the drive's step `before`.
+    fn dirty_store(before: &str) {
+        if let Some(store) = STORE.get() {
+            store.update(|state| state.nudged += 1);
+            probe::line(format_args!("probe-store dirtied before={before}"));
         }
     }
 
@@ -687,6 +702,7 @@ mod drive {
             match self.arm {
                 Arm::Fresh => {
                     let p = self.screen("p", Snap::p)?;
+                    self.shuffle("shuffle", 8)?;
                     self.drag_to("drag-to-corner", (p.visible.x + 120.0, p.visible.y + 80.0))?;
                 }
                 Arm::NormalP | Arm::NormalD => self.zoom_click("zoom", true)?,
@@ -705,7 +721,12 @@ mod drive {
                     self.drag_onto("drag-onto-p", p)?;
                     self.half_off("half-off-left", p)?;
                 }
-                Arm::HalfOff => self.focus_and_cover()?,
+                Arm::HalfOff => {
+                    self.focus_and_cover()?;
+                    let p = self.screen("p", Snap::p)?;
+                    let d = self.screen("d", Snap::d)?;
+                    self.across("across-p-d", p, d)?;
+                }
                 Arm::SlowStore => {
                     self.step("change-store", None)?;
                     if let Some(store) = STORE.get() {
@@ -834,16 +855,14 @@ mod drive {
             self.settle(&format!("{name}-settled"))
         }
 
-        /// ⌃⌘F, and the window then is in full screen or not, as `on`
-        /// says. If the key changed nothing in 6 s (a key posted to a
+        /// Globe-F (`f` with the Fn flag, no Command: the key AppKit gives
+        /// the Window menu's Enter Full Screen item on this macOS; ⌃⌘F does
+        /// nothing there), and the window then is in full screen or not, as
+        /// `on` says. If the key changed nothing in 6 s (a key posted to a
         /// process may not reach its menu), the menu item's action is sent
         /// instead (`toggleFullScreen:`), and the line says so.
         fn full_screen_key(&self, name: &str, on: bool) -> Result<(), Stop> {
-            self.key(
-                name,
-                KEY_F,
-                CGEventFlags::MaskControl | CGEventFlags::MaskCommand,
-            )?;
+            self.key(name, KEY_F, CGEventFlags::MaskSecondaryFn)?;
             let done = format!("{name}-done");
             if self
                 .wait(&done, Duration::from_secs(6), |snap| snap.full_screen == on)
@@ -859,6 +878,65 @@ mod drive {
                 self.wait(&done, Duration::from_secs(6), |snap| snap.full_screen == on)?;
             }
             self.settle(&format!("{name}-settled"))
+        }
+
+        /// `times` quick drags by the title bar, 200 points right and back
+        /// by turns (an even count ends where it began), then one settle:
+        /// more captures in drags for the run's capture read, which a drag
+        /// gives only a few of.
+        fn shuffle(&self, name: &str, times: u32) -> Result<(), Stop> {
+            for turn in 0..times {
+                let aim = self.aim(name, title_bar)?;
+                let by = if turn % 2 == 0 { 200.0 } else { -200.0 };
+                drag(
+                    &aim,
+                    &Drag {
+                        to: (aim.0.0 + by, aim.0.1),
+                        hold: Duration::ZERO,
+                    },
+                    &self.look(None)?.screens,
+                );
+                sleep(Duration::from_millis(200));
+            }
+            self.settle(&format!("{name}-settled"))
+        }
+
+        /// A drag that leaves the window across the edge `main` and `other`
+        /// share, about 60% of it on `main` and 40% on `other`, so the screen
+        /// AppKit gives it (the one with the larger part) is `main`. Along the edge it
+        /// stays where it is, kept inside both displays' span.
+        fn across(&self, name: &str, main: Screen, other: Screen) -> Result<(), Stop> {
+            let snap = self.look(None)?;
+            let window = snap.frame.ok_or_else(|| format!("{name}: no window"))?;
+            let (near, far) = (main.frame, other.frame);
+            let along = |lo: f64, hi: f64, at: f64, len: f64| at.min(hi - len).max(lo);
+            let to = if (far.y + far.h - near.y).abs() < 1.0
+                || (near.y + near.h - far.y).abs() < 1.0
+            {
+                // Above or below: the edge is a row.
+                let (lo, hi) = (near.x.max(far.x), (near.x + near.w).min(far.x + far.w));
+                let left = along(lo, hi, window.x, window.w);
+                let top = if far.y < near.y {
+                    near.y - 0.4 * window.h
+                } else {
+                    near.y + near.h - 0.6 * window.h
+                };
+                (left, top)
+            } else if (far.x + far.w - near.x).abs() < 1.0 || (near.x + near.w - far.x).abs() < 1.0
+            {
+                // Beside: the edge is a column.
+                let (lo, hi) = (near.y.max(far.y), (near.y + near.h).min(far.y + far.h));
+                let top = along(lo, hi, window.y, window.h);
+                let left = if far.x < near.x {
+                    near.x - 0.4 * window.w
+                } else {
+                    near.x + near.w - 0.6 * window.w
+                };
+                (left, top)
+            } else {
+                return Err(format!("{name}: the displays share no edge"));
+            };
+            self.drag_to(name, to)
         }
 
         /// A drag by the title bar that brings the window's top-left to
@@ -937,7 +1015,10 @@ mod drive {
 
         /// Another app takes the keyboard (the window loses it), the app
         /// comes back, then hides (the window is covered) and shows again.
+        /// The probe's store is changed before each, so each nudge of the
+        /// saves has a save to start (its quiet period outlasts the arm).
         fn focus_and_cover(&self) -> Result<(), Stop> {
+            dirty_store("focus-to-finder");
             self.step("focus-to-finder", None)?;
             osascript(
                 "tell application \"System Events\" to set frontmost of process \"Finder\" to true",
@@ -950,6 +1031,7 @@ mod drive {
                 snap.active && snap.key
             })?;
             sleep(SETTLE);
+            dirty_store("hide");
             self.step("hide", None)?;
             let _ = on_main(|mtm| NSApplication::sharedApplication(mtm).hide(None));
             self.wait("hidden", Duration::from_secs(5), |snap| !snap.visible)?;

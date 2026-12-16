@@ -99,7 +99,11 @@ pub(crate) fn save_soon() {
 #[must_use = "the watch observes only while it is kept"]
 pub(crate) fn watch_background() -> Option<kui_host::app::background::BackgroundWatch> {
     if cfg!(feature = "session") {
-        kui_host::app::background::BackgroundWatch::install(|_| save_soon())
+        kui_host::app::background::BackgroundWatch::install(|cause| {
+            probe!("save-soon cause={cause:?}");
+            let _ = cause;
+            save_soon();
+        })
     } else {
         None
     }

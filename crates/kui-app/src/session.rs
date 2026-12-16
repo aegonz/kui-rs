@@ -525,6 +525,10 @@ mod run {
         /// ([`after_exit_flush`](Self::after_exit_flush)). Once a pull has
         /// removed it, it is not used: the path may be another instance's.
         exit_marker: Option<LaunchMarker>,
+        /// The probe's sub-spans of the resolve, the after-create or the
+        /// capture under way.
+        #[cfg(feature = "probe-placement")]
+        laps: crate::probe::Laps,
     }
 
     impl std::fmt::Debug for SessionRun {
@@ -613,6 +617,8 @@ mod run {
                         armed: false,
                         first_frame: false,
                         exit_marker: None,
+                        #[cfg(feature = "probe-placement")]
+                        laps: crate::probe::Laps::start(),
                     };
                     (Some(run), last_launch)
                 }
@@ -740,6 +746,10 @@ mod run {
                 return None;
             }
             self.applying = Some(Instant::now());
+            #[cfg(feature = "probe-placement")]
+            {
+                self.laps = crate::probe::Laps::start();
+            }
             self.session.arm();
             self.armed = true;
             if let Some(marker) = self.session.marker.take() {
@@ -747,8 +757,11 @@ mod run {
                 lock(&self.slot).marker = Some(marker);
             }
             self.drop_another_epoch();
+            lap!(self.laps, "arm");
             self.refresh_screens(host);
+            lap!(self.laps, "screens");
             self.inset = host.inset(self.resizable).unwrap_or(0.0);
+            lap!(self.laps, "inset");
             let min_outer = min.map_or(
                 Size {
                     w: 0.0,
@@ -774,6 +787,7 @@ mod run {
                     kui_session::resolve(&window.placements, &self.facts, min_outer, max_outer)
                 })
             });
+            lap!(self.laps, "resolve");
             #[cfg(feature = "probe-placement")]
             self.probe_resolved(resolved.as_ref());
             let resolved = resolved?;
@@ -797,8 +811,9 @@ mod run {
                     let id = self.screens.get(resolved.screen).map(|screen| screen.id);
                     let (f, r) = (resolved.frame, resolved.restore);
                     probe!(
-                        "resolve ns={ns} screen_id={id:?} matched={:?} state={:?} \
+                        "resolve ns={ns}{} screen_id={id:?} matched={:?} state={:?} \
                          frame={},{},{},{} restore={},{},{},{} inset={}",
+                        self.laps,
                         resolved.matched,
                         resolved.state,
                         f.x,
@@ -812,7 +827,7 @@ mod run {
                         self.inset,
                     );
                 }
-                None => probe!("resolve ns={ns} none: default placement"),
+                None => probe!("resolve ns={ns}{} none: default placement", self.laps),
             }
         }
 
@@ -853,7 +868,12 @@ mod run {
             }
             #[cfg(feature = "probe-placement")]
             let started = Instant::now();
+            #[cfg(feature = "probe-placement")]
+            {
+                self.laps = crate::probe::Laps::start();
+            }
             let window = host.window()?;
+            lap!(self.laps, "window");
             let given = window.frame;
             // A window that is not resizable keeps its own size.
             let asked = opening.map(|opening| {
@@ -889,6 +909,7 @@ mod run {
                 }
                 _ => window,
             };
+            lap!(self.laps, "set");
             let kept = asked.is_none_or(|asked| !self.moved_from(frame, asked));
             if !kept {
                 tracing::warn!(
@@ -926,17 +947,20 @@ mod run {
             if zoom_asked {
                 host.zoom();
             }
+            lap!(self.laps, "zoom");
             // The zoom's notifications, so the seed stands.
             self.take(host, &mut part);
+            lap!(self.laps, "take");
             self.applied = self
                 .applying
                 .take()
                 .map_or(Duration::ZERO, |at| at.elapsed());
             probe!(
-                "after-create ns={} applied_ns={} asked={} given={} kept={kept} frame={} screen={} \
-                 zoom_asked={zoom_asked} full_screen_asked={full_screen_asked}",
+                "after-create ns={} applied_ns={}{} asked={} given={} kept={kept} frame={} \
+                 screen={} zoom_asked={zoom_asked} full_screen_asked={full_screen_asked}",
                 started.elapsed().as_nanos(),
                 self.applied.as_nanos(),
+                self.laps,
                 opening.map_or_else(|| "none".to_owned(), |o| crate::probe::frame(o.outer)),
                 crate::probe::frame(given),
                 crate::probe::frame(frame),
@@ -1092,8 +1116,9 @@ mod run {
                 let (started, before, generation) = (Instant::now(), part.last, self.generation);
                 self.capture(host, part);
                 probe!(
-                    "capture at=turn ns={} wrote={} last={:?}",
+                    "capture at=turn ns={}{} wrote={} last={:?}",
                     started.elapsed().as_nanos(),
+                    self.laps,
                     part.last != before,
                     part.last,
                 );
@@ -1170,15 +1195,23 @@ mod run {
         /// One capture: the window read once, the restore frame settled,
         /// the screens read again when the window's or the set changed, and
         /// the placement written to the slot when it differs from the last.
+        /// The probe's sub-spans are those three: `window`, `screens` and
+        /// `write` (the slot and the store's touch; absent when nothing
+        /// was written).
         ///
         /// Both frames are saved against the window's screen. A restore
         /// frame from another one, or from this one at another place (a
         /// display unplugged or moved in full screen), goes to the same
         /// place on it.
         fn capture(&mut self, host: &dyn PlacementHost, part: &mut WindowPlacement) {
+            #[cfg(feature = "probe-placement")]
+            {
+                self.laps = crate::probe::Laps::start();
+            }
             let Some(window) = host.window() else {
                 return;
             };
+            lap!(self.laps, "window");
             let frame = window.frame;
             part.tracker.frame(frame);
             let zoomed = self.resizable && window.zoomed;
@@ -1197,6 +1230,7 @@ mod run {
                 part.screen = Some(on);
                 part.display = window.display;
             }
+            lap!(self.laps, "screens");
             let Some(index) = self.index_of(on) else {
                 return;
             };
@@ -1268,6 +1302,7 @@ mod run {
                 slot.changed = true;
             }
             self.session.store.touch();
+            lap!(self.laps, "write");
         }
 
         /// The close's start, before the window hides: the last capture,
@@ -1280,8 +1315,9 @@ mod run {
             let (started, before, generation) = (Instant::now(), part.last, self.generation);
             self.capture(host, part);
             probe!(
-                "capture at=before-hide ns={} wrote={} last={:?}",
+                "capture at=before-hide ns={}{} wrote={} last={:?}",
                 started.elapsed().as_nanos(),
+                self.laps,
                 part.last != before,
                 part.last,
             );
