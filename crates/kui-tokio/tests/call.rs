@@ -36,8 +36,14 @@ use kui_core::phase::{Config, StateId, Untracked};
 use kui_tokio::outbox::{self, Rejected};
 use kui_tokio::{Call, Failure, Refused, Remote, Reply, ReqId, Scope, Serve};
 use kui_types::FramePath;
+use timing::{MUST_COME, Running, Ticker, recv, settle, strict};
 
-const SOON: Duration = Duration::from_secs(2);
+mod timing;
+
+/// What removing a state may take, in counted time, on any run: far above
+/// the strict run's wall bound, far below a wait on the wedged runtime,
+/// which never ends.
+const LOOSE: Duration = Duration::from_secs(2);
 
 type Found = Remote<String, String>;
 
@@ -145,14 +151,14 @@ fn found(harness: &mut Harness, st: StateId<Search>) -> Found {
 
 /// Step the window until its remote is not pending.
 fn settled(harness: &mut Harness, st: StateId<Search>) -> Found {
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     loop {
         harness.step();
         let now = found(harness, st);
         if !now.is_pending() {
             return now;
         }
-        assert!(Instant::now() < until, "still pending: {now:?}");
+        assert!(running.poll() < MUST_COME, "still pending: {now:?}");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -272,8 +278,8 @@ fn a_search_superseded_five_times_shows_the_last_result_and_never_fails_full() {
 
 /// The reply inbox holds one reply: a second that lands before the window
 /// applies the first folds into it, and the newer request's is kept, so the
-/// remote settles on the request it waits for. Unexercised (and passing)
-/// when the first reply is slower than the sleeps below.
+/// remote settles on the request it waits for. Each reply is pushed by the
+/// end of the server's turn that answered it, which [`settle`] waits for.
 #[test]
 fn two_replies_before_an_apply_keep_the_newer() {
     let runtime = workers(2);
@@ -287,11 +293,11 @@ fn two_replies_before_an_apply_keep_the_newer() {
     });
     // No step between the starts, so neither reply is applied.
     assert_eq!(start(&mut harness, st, "a"), Ok(ReqId::new(1)));
-    answers.recv_timeout(SOON).expect("the first run");
-    std::thread::sleep(Duration::from_millis(20));
+    recv(&answers).expect("the first run");
+    settle(&runtime);
     assert_eq!(start(&mut harness, st, "b"), Ok(ReqId::new(2)));
-    answers.recv_timeout(SOON).expect("the second run");
-    std::thread::sleep(Duration::from_millis(20));
+    recv(&answers).expect("the second run");
+    settle(&runtime);
     assert_eq!(settled(&mut harness, st), ready(2, "b!"));
 }
 
@@ -317,9 +323,7 @@ fn cancel_drops_the_run_in_flight_and_restores_the_value_shown() {
     assert_eq!(try_start(&mut harness, st, "x"), Ok(ReqId::new(1)));
     assert_eq!(settled(&mut harness, st), ready(1, "x!"));
     assert_eq!(start(&mut harness, st, "slow"), Ok(ReqId::new(2)));
-    run_started
-        .recv_timeout(SOON)
-        .expect("the slow run started");
+    recv(&run_started).expect("the slow run started");
     // One in flight, and a second set beside it: unread at the cancel, or
     // taken (it then supersedes the first, and runs until the cancel).
     assert_eq!(start(&mut harness, st, "slow"), Ok(ReqId::new(3)));
@@ -331,17 +335,20 @@ fn cancel_drops_the_run_in_flight_and_restores_the_value_shown() {
         ready(3, "x!"),
         "nothing pending, the value shown kept"
     );
-    let until = Instant::now() + SOON;
+    // A run that took request 3 just as the cancel landed entered in the
+    // turn that took it, and a later turn drops it: wait for any turn in
+    // progress, then for no run alive, then for the turn that dropped the
+    // last; then none may be alive, and the frames apply what came.
+    settle(&runtime);
+    let mut running = Running::new();
     while alive() > 0 {
-        assert!(Instant::now() < until, "a run outlived the cancel");
+        assert!(running.poll() < MUST_COME, "a run outlived the cancel");
         std::thread::sleep(Duration::from_millis(1));
     }
+    settle(&runtime);
     for _ in 0..20 {
         harness.step();
-        std::thread::sleep(Duration::from_millis(1));
     }
-    // A run that took request 3 just as the cancel landed has entered by
-    // now: none may be alive.
     assert_eq!(alive(), 0, "every run the server started has dropped");
     assert_eq!(
         found(&mut harness, st),
@@ -484,7 +491,7 @@ fn a_superseded_run_that_panics_as_it_drops_answers_the_new_request_lost() {
         }
     });
     assert_eq!(start(&mut harness, st, "a"), Ok(ReqId::new(1)));
-    run_started.recv_timeout(SOON).expect("run a started");
+    recv(&run_started).expect("run a started");
     assert_eq!(start(&mut harness, st, "b"), Ok(ReqId::new(2)));
     assert_eq!(
         settled(&mut harness, st),
@@ -508,9 +515,7 @@ fn a_request_unread_when_the_server_ends_is_answered_lost() {
         let _ = started.send(());
         let _ = gate.recv();
     });
-    worker_started
-        .recv_timeout(SOON)
-        .expect("the worker is held");
+    recv(&worker_started).expect("the worker is held");
     let (mut harness, st) = window(&runtime, Serve::default(), echo);
     assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
     harness.edit(|lease| {
@@ -541,22 +546,20 @@ fn a_cancel_after_the_server_has_gone_is_refused_closed_and_its_lost_lands() {
         let _ = started.send(());
         let _ = gate.recv();
     });
-    worker_started
-        .recv_timeout(SOON)
-        .expect("the worker is held");
+    recv(&worker_started).expect("the worker is held");
     let (mut harness, st) = window(&runtime, Serve::default(), echo);
     assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
     harness.edit(|lease| {
         lease.update(st, |s, _| s.tasks.get_mut().cancel());
     });
     let _ = release.send(());
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     while harness.edit(|lease| {
         let s = lease.state(st).expect("the state");
         s.tasks.get(lease).live()
     }) > 0
     {
-        assert!(Instant::now() < until, "the server's task lived on");
+        assert!(running.poll() < MUST_COME, "the server's task lived on");
         std::thread::sleep(Duration::from_millis(1));
     }
     let before = revision(&mut harness, st);
@@ -595,22 +598,20 @@ fn a_read_started_after_the_server_has_gone_leaves_a_pending_request_for_its_ans
         let _ = started.send(());
         let _ = gate.recv();
     });
-    worker_started
-        .recv_timeout(SOON)
-        .expect("the worker is held");
+    recv(&worker_started).expect("the worker is held");
     let (mut harness, st) = window(&runtime, Serve::default(), echo);
     assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
     harness.edit(|lease| {
         lease.update(st, |s, _| s.tasks.get_mut().cancel());
     });
     let _ = release.send(());
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     while harness.edit(|lease| {
         let s = lease.state(st).expect("the state");
         s.tasks.get(lease).live()
     }) > 0
     {
-        assert!(Instant::now() < until, "the server's task lived on");
+        assert!(running.poll() < MUST_COME, "the server's task lived on");
         std::thread::sleep(Duration::from_millis(1));
     }
     let before = revision(&mut harness, st);
@@ -710,13 +711,13 @@ fn a_server_that_has_gone_refuses_the_next_start_closed_changing_nothing() {
     harness.edit(|lease| {
         lease.update(st, |s, _| s.tasks.get_mut().cancel());
     });
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     while harness.edit(|lease| {
         let s = lease.state(st).expect("the state");
         s.tasks.get(lease).live()
     }) > 0
     {
-        assert!(Instant::now() < until, "the server's task lived on");
+        assert!(running.poll() < MUST_COME, "the server's task lived on");
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(try_start(&mut harness, st, "b"), Err(Refused::Closed));
@@ -818,23 +819,21 @@ fn removing_the_state_drops_every_reply_payload() {
                     .expect("sent");
             });
         });
-        let until = Instant::now() + SOON;
+        let mut running = Running::new();
         while n < 6 && pending(&mut harness) {
-            assert!(Instant::now() < until, "request {n} still pending");
+            assert!(running.poll() < MUST_COME, "request {n} still pending");
             harness.step();
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     while made.load(Ordering::SeqCst) < 6 {
-        assert!(Instant::now() < until, "the last run never started");
+        assert!(running.poll() < MUST_COME, "the last run never started");
         std::thread::sleep(Duration::from_millis(1));
     }
     harness.edit(|lease| assert!(lease.remove_state(st)));
     for n in 0..6 {
-        drops
-            .recv_timeout(SOON)
-            .unwrap_or_else(|_| panic!("only {n} of 6 payloads dropped"));
+        recv(&drops).unwrap_or_else(|_| panic!("only {n} of 6 payloads dropped"));
     }
 }
 
@@ -852,7 +851,9 @@ kui_core::state! {
 /// on a thread marked `Ui`, each sending an order and starting a call: the
 /// first four orders land and the rest are refused `Full`, the first start
 /// is pending and the rest are refused `Busy`, each in its own frame; every
-/// step returns, and removing the state returns at once.
+/// step returns, and removing the state returns at once: within 100 ms on
+/// the timing check's strict run, and within [`LOOSE`] in counted time,
+/// which a stop of the machine does not run out, on every run.
 #[test]
 fn a_wedged_runtime_never_stalls_the_ui() {
     let runtime = workers(1);
@@ -862,9 +863,7 @@ fn a_wedged_runtime_never_stalls_the_ui() {
         let _ = started.send(());
         let _ = gate.recv();
     });
-    worker_started
-        .recv_timeout(SOON)
-        .expect("the worker is held");
+    recv(&worker_started).expect("the worker is held");
     let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
     let st = harness.edit(|lease| {
         let (call, replies, server) = kui_tokio::call(lease.changes());
@@ -910,13 +909,21 @@ fn a_wedged_runtime_never_stalls_the_ui() {
         }
         harness.step();
     }
+    let ticker = Ticker::start();
     let removed = Instant::now();
     harness.edit(|lease| assert!(lease.remove_state(st)));
+    let counted = ticker.now();
     assert!(
-        removed.elapsed() < Duration::from_millis(100),
-        "removing the state waited: {:?}",
-        removed.elapsed()
+        counted < LOOSE,
+        "removing the state waited {counted:?} counted"
     );
+    if strict() {
+        assert!(
+            removed.elapsed() < Duration::from_millis(100),
+            "removing the state waited: {:?}",
+            removed.elapsed()
+        );
+    }
     drop(ui);
     let _ = release.send(());
 }
@@ -954,9 +961,9 @@ fn a_start_in_a_frame_holds_the_servers_wake_unless_the_call_is_direct() {
             }
             if direct {
                 assert_eq!(held, 0, "a direct call holds nothing");
-                let until = Instant::now() + SOON;
+                let mut running = Running::new();
                 while runs.load(Ordering::SeqCst) == 0 {
-                    assert!(Instant::now() < until, "the direct start never ran");
+                    assert!(running.poll() < MUST_COME, "the direct start never ran");
                     std::thread::sleep(Duration::from_millis(1));
                 }
             } else {
