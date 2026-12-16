@@ -340,23 +340,39 @@ fn mount(
     phases.frame(true, &mut delta);
 
     // Wait for `figures`' numeric table to land before any step.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let landed = {
-            let engine = phases.text_mut().expect("text engine installed");
-            engine.drain_numeric();
-            engine.numeric(figures).is_some()
-        };
-        if landed {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the numeric table did not land");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_for_numeric(&mut phases, figures);
     // Settle the waiter's repaint once the numeric table has landed.
     delta.reset();
     phases.frame(false, &mut delta);
     (phases, delta, state)
+}
+
+/// The waits of 1 ms [`wait_for_numeric`] counts before it gives up: at
+/// least a minute of waiting while the process runs.
+const NUMERIC_WAITS: u32 = 60_000;
+
+/// Wait for `figures`' numeric table, which the text engine's worker
+/// proves off this thread, to land (F-996).
+///
+/// It counts its waits of 1 ms and reads no clock. A stop of the whole
+/// process, such as a quiet fence's `SIGSTOP`, adds no wait, however long
+/// it lasts; a table that never lands still fails, after
+/// [`NUMERIC_WAITS`] waits.
+///
+/// # Panics
+///
+/// When the table has not landed after [`NUMERIC_WAITS`] waits, or when
+/// `phases` has no text engine.
+pub fn wait_for_numeric(phases: &mut Phases, figures: StyleId) {
+    for _ in 0..NUMERIC_WAITS {
+        let engine = phases.text_mut().expect("text engine installed");
+        engine.drain_numeric();
+        if engine.numeric(figures).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("the numeric table did not land in {NUMERIC_WAITS} waits of 1 ms");
 }
 
 /// The table's tick, mounted and settled (see the module doc).

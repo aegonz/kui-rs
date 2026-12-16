@@ -18,6 +18,7 @@ use kui_core::phase::{
     PROPS, PaintCx, Phases, PlaceCx, Rd, StateId, TextConfig, lane,
 };
 use kui_records::{DeltaCapacity, FrameDelta, QuadRec};
+use kui_table::ab::wait_for_numeric;
 use kui_table::{
     By, Cell, Col, Cursor, Level, ListPos, NO_KEY, Nav, NavKeys, NavOutcome, Picked, Pivot,
     PivotSide, RowHit, RowInk, RowKey, RowsBody, SelectionBody, Shown, Slot, SlotRowBody, Source,
@@ -147,22 +148,6 @@ fn make_styles() -> Styles {
         declared,
         figures,
         text,
-    }
-}
-
-fn wait_for_numeric(phases: &mut Phases, figures: StyleId) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let landed = {
-            let engine = phases.text_mut().expect("text engine");
-            engine.drain_numeric();
-            engine.numeric(figures).is_some()
-        };
-        if landed {
-            break;
-        }
-        assert!(Instant::now() < deadline, "NumericFace table did not land");
-        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
