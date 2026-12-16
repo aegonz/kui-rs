@@ -95,10 +95,12 @@ pub const WAIT: Duration = Duration::from_mins(2);
 /// does not spend its [`WAIT`] while it is stopped.
 const GAP: Duration = Duration::from_millis(250);
 
-/// The longest a process that takes the lock afresh waits for a waiter
-/// that wrote itself beside the lock that recently (see the module's doc):
-/// three of a waiter's polls, so a waiter whose next try comes up to two
-/// polls late (a slow `ps`, a loaded machine) still has its turn.
+/// A waiter's turn: how long a fresh take waits for a recent waiter.
+///
+/// A recent waiter wrote itself beside the lock within this time (see the
+/// module's doc). It is three of a waiter's polls, so a waiter whose next
+/// try comes up to two polls late (a slow `ps`, a loaded machine) still has
+/// its turn.
 pub const YIELD: Duration = Duration::from_millis(150);
 
 /// The process that held the lock, as it wrote itself into the file.
