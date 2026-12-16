@@ -89,8 +89,9 @@ const TEXTS: [&str; 22] = [
     include_str!("../testing/ar_SA.facts"),
 ];
 
-/// The fallbacks `pattern` (the OS's syntax) takes in place when the
-/// forms' compiler reads it for `loc`: a flexible day period written as AM
+/// The fallbacks `pattern` (the OS's syntax) takes in place for `loc`.
+///
+/// What the forms' compiler writes otherwise: a flexible day period as AM
 /// or PM, a field KUI does not write. Empty when it compiles as it is, or
 /// not at all. The self-check's rule for a form it leaves be.
 #[must_use]

@@ -387,11 +387,12 @@ pub fn check<'g>(
     differ
 }
 
-/// `raw` derived, checked against the OS's `golden` output for the
-/// sample set with [`check`], and derived again with the fallbacks the
-/// check names: the locale, every fallback it took, and the ones the
-/// check forced (empty when the first derivation writes what the OS
-/// writes).
+/// `raw` derived, checked and derived again with what the check forced.
+///
+/// [`check`] compares the first derivation with the OS's `golden` output
+/// for the sample set; the fallbacks it names are derived again. Returns
+/// the locale, every fallback it took, and the ones the check forced
+/// (empty when the first derivation writes what the OS writes).
 #[must_use]
 pub fn derive_checked<'g>(
     raw: &RawFacts,
