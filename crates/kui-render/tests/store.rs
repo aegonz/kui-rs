@@ -43,16 +43,56 @@ fn all_pixels(pixels: &[u8], color: Color) -> bool {
         .all(|p| p == [color.b, color.g, color.r, color.a])
 }
 
-/// A frame the GPU is still running when this returns: the busy pass, then
-/// the window's draws, with a copy of what it drew queued behind it.
+/// A frame the GPU is still running when this returns: a busy pass in a
+/// submission of its own ([`common::lead_busy`]), the window's frame behind
+/// it, and a copy of what it drew queued behind that. The lead's index
+/// tells a check whether the frame was still running ([`common::running`]).
 fn busy_frame(
     window: &mut WindowRenderer,
     target: &RetainedTarget,
     busy: &wgpu::RenderPipeline,
     shared: &DeviceShared,
-) -> kui_render::Readback {
-    window.render_full_after(target, |encoder| busy_pass(encoder, busy, target));
-    target.copy_out(shared)
+) -> (kui_render::Readback, wgpu::SubmissionIndex) {
+    let lead = common::lead_busy(shared, busy, target);
+    window.render_full(target);
+    (target.copy_out(shared), lead)
+}
+
+/// The retry: a try that found its busy pass ended is made again, so a
+/// test whose first two passes ended first passes on its third.
+#[test]
+fn until_busy_tries_again_after_a_pass_that_ended_first() {
+    let mut tries = 0;
+    let done = common::until_busy(|| {
+        tries += 1;
+        (tries == 3).then_some(tries)
+    });
+    assert_eq!(done, 3);
+}
+
+/// A test whose every pass ended first fails: the pass keeps nothing busy.
+#[test]
+#[should_panic(expected = "the busy pass ended before the check in all")]
+fn until_busy_fails_when_every_pass_ended_first() {
+    common::until_busy(|| None::<()>);
+}
+
+/// The probe: a busy pass is running when asked right after its submit
+/// (tried again if not, as the tests do), and once waited for it is not.
+#[test]
+fn running_tells_a_busy_pass_from_a_finished_one() {
+    common::busy_group();
+    let shared = common::shared();
+    let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
+    let target = RetainedTarget::new(&shared, SIZE, SIZE);
+    let lead = common::until_busy(|| {
+        let lead = common::lead_busy(&shared, &busy, &target);
+        common::running(&shared, &lead).then_some(lead)
+    });
+    shared
+        .wait(&lead, Duration::from_secs(10))
+        .expect("the busy pass completes");
+    assert!(!common::running(&shared, &lead), "a finished pass runs");
 }
 
 /// The GPU-delayed readback: a block freed while a running frame reads it
@@ -62,6 +102,12 @@ fn busy_frame(
 #[test]
 fn a_freed_block_waits_for_the_frame_that_reads_it() {
     common::busy_group();
+    common::until_busy(a_freed_block_waits_once);
+}
+
+/// One try of [`a_freed_block_waits_for_the_frame_that_reads_it`]: `None` when
+/// the busy pass had ended by its check.
+fn a_freed_block_waits_once() -> Option<()> {
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (mut window, target) = common::window(&shared, SIZE, SIZE);
@@ -75,7 +121,7 @@ fn a_freed_block_waits_for_the_frame_that_reads_it() {
     assert!(all_pixels(&target.read_pixels(&shared), old));
 
     assert!(window.begin_frame(), "the GPU is idle");
-    let frame_n = busy_frame(&mut window, &target, &busy, &shared);
+    let (frame_n, lead) = busy_frame(&mut window, &target, &busy, &shared);
     // Frame n+1: segment 0 goes, a new segment of one record takes its
     // place in painter's order.
     let mut delta = FrameDelta::new();
@@ -83,6 +129,9 @@ fn a_freed_block_waits_for_the_frame_that_reads_it() {
     let next = mirror(vec![Vec::new(), vec![whole(new)]]);
     next.write_segment(&mut delta, 1);
     let report = window.apply(&delta);
+    if !common::running(&shared, &lead) {
+        return None;
+    }
     assert!(!report.in_place, "frame n was still running");
     window.render_full(&target);
     assert!(
@@ -96,6 +145,7 @@ fn a_freed_block_waits_for_the_frame_that_reads_it() {
     let store = window.counters().store;
     assert_eq!(store.frees, 1);
     assert_eq!(store.retiring_bytes, 0, "retired once the GPU caught up");
+    Some(())
 }
 
 fn random_quads(rng: &mut Rng, count: usize) -> Vec<QuadRec> {
@@ -371,10 +421,12 @@ fn two_windows_submit_and_poll_under_the_lock() {
 /// The index rule: each window polls its own last submission, so window
 /// B's heavy frame never makes window A stage once A's own frame is done.
 /// B's busy pass doubles until B's frame is still running when A checks
-/// (a loaded machine can stall the test thread past a short one). The test
-/// fails if B's frame ran 1 s or more, or the pass doubled 16 times,
-/// without outlasting the check: the busy pass is then not keeping the GPU
-/// busy.
+/// (a loaded machine can stall the test thread past a short one). A frame
+/// that ran 1 s or more and still ended first says the test thread was
+/// stopped or waited meanwhile (a timing check's freeze stops it): that try
+/// is made again at the same length. The test fails if the pass doubled 16
+/// times, or [`common::BUSY_TRIES`] tries ran 1 s or more, without
+/// outlasting the check: the busy pass is then not keeping the GPU busy.
 #[test]
 fn another_windows_heavy_frame_never_makes_a_window_stage() {
     common::busy_group();
@@ -385,7 +437,8 @@ fn another_windows_heavy_frame_never_makes_a_window_stage() {
     a.apply(&scene.full());
     b.apply(&scene.full());
     let mut iterations = BUSY_ITERATIONS;
-    for doubling in 0.. {
+    let (mut doublings, mut stalls) = (0, 0);
+    loop {
         let busy = common::busy_pipeline(&shared, iterations);
         let staged = a.counters().upload.frames_staged;
         let (_, index) = a.render_full_timed(&a_target, None, || {});
@@ -412,12 +465,22 @@ fn another_windows_heavy_frame_never_makes_a_window_stage() {
             eprintln!("B's frame ran {b_frame:?} at {iterations} iterations");
             break;
         }
-        assert!(
-            b_frame < Duration::from_secs(1) && doubling < 16,
-            "B's frame never outlasted A's check, though it ran {b_frame:?} \
-             at {iterations} iterations"
-        );
-        iterations = iterations.saturating_mul(2);
+        if b_frame < Duration::from_secs(1) {
+            assert!(
+                doublings < 16,
+                "B's frame never outlasted A's check, though it ran {b_frame:?} \
+                 at {iterations} iterations"
+            );
+            iterations = iterations.saturating_mul(2);
+            doublings += 1;
+        } else {
+            stalls += 1;
+            assert!(
+                stalls < common::BUSY_TRIES,
+                "B's frame ended before A's check in {stalls} tries of 1 s or \
+                 more, the last {b_frame:?} at {iterations} iterations"
+            );
+        }
     }
 }
 
@@ -477,6 +540,12 @@ fn texels(rng: &mut Rng, width: u32, height: u32) -> Vec<u8> {
 #[test]
 fn texture_writes_take_the_staging_ring() {
     common::busy_group();
+    common::until_busy(texture_writes_once);
+}
+
+/// One try of [`texture_writes_take_the_staging_ring`]: `None` when the busy
+/// pass had ended by its check.
+fn texture_writes_once() -> Option<()> {
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (mut window, target) = common::window(&shared, SIZE, SIZE);
@@ -505,8 +574,12 @@ fn texture_writes_take_the_staging_ring() {
     assert_eq!(upload.frames_staged, 0, "texture copies stage no frame");
 
     // A staged frame: a 9 × 5 patch at (50, 30).
-    busy_frame(&mut window, &target, &busy, &shared);
-    assert!(!window.begin_frame(), "the busy frame is still running");
+    let (_, lead) = busy_frame(&mut window, &target, &busy, &shared);
+    let begun = window.begin_frame();
+    if !common::running(&shared, &lead) {
+        return None;
+    }
+    assert!(!begun, "the busy frame is still running");
     let patch = texels(&mut rng, 9, 5);
     assert!(window.write_texture(&TextureWrite {
         texture: &texture,
@@ -568,6 +641,7 @@ fn texture_writes_take_the_staging_ring() {
     queued.render_full(&queued_target);
     assert_eq!(read_texture(&forced, &texture), data);
     assert_eq!(queued.counters().upload.staged_copies, 0);
+    Some(())
 }
 
 fn texture_descriptor() -> wgpu::TextureDescriptor<'static> {
@@ -612,6 +686,12 @@ fn idle(window: &mut WindowRenderer) {
 #[test]
 fn a_staged_frame_flushes_rather_than_waits() {
     common::busy_group();
+    common::until_busy(a_staged_frame_flushes_once);
+}
+
+/// One try of [`a_staged_frame_flushes_rather_than_waits`]: `None` when the
+/// busy pass had ended by its check.
+fn a_staged_frame_flushes_once() -> Option<()> {
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (mut window, target) = common::window(&shared, SIZE, SIZE);
@@ -625,13 +705,17 @@ fn a_staged_frame_flushes_rather_than_waits() {
     window.render_full(&target);
     let picture = target.read_pixels(&shared);
     idle(&mut window);
-    let frame_n = busy_frame(&mut window, &target, &busy, &shared);
+    let (frame_n, lead) = busy_frame(&mut window, &target, &busy, &shared);
     let before = window.counters().upload;
 
     scene.segments[0] = vec![whole(Color::rgb(1, 2, 250))];
     let mut delta = FrameDelta::new();
     scene.write_segment(&mut delta, 0);
-    assert!(!window.apply(&delta).in_place, "frame n is running");
+    let first = window.apply(&delta);
+    if !common::running(&shared, &lead) {
+        return None;
+    }
+    assert!(!first.in_place, "frame n is running");
     let small = texture(&shared);
     let mut expected = vec![0; 61 * 37 * 4];
     let texel = wgpu::Extent3d {
@@ -685,7 +769,11 @@ fn a_staged_frame_flushes_rather_than_waits() {
         scene.write_segment(&mut delta, index);
     }
     let copies = window.counters().upload.staged_copies;
-    assert!(!window.apply(&delta).in_place, "still staged: no wait");
+    let second = window.apply(&delta);
+    if !common::running(&shared, &lead) {
+        return None;
+    }
+    assert!(!second.in_place, "still staged: no wait");
     let flushed = window.counters().upload.staged_copies;
     window.render_full(&target);
 
@@ -712,6 +800,7 @@ fn a_staged_frame_flushes_rather_than_waits() {
     );
     assert_eq!(read_texture(&shared, &small), expected);
     assert_eq!(read_texture(&shared, &large), large_data);
+    Some(())
 }
 
 /// A staged write that outgrows every region of the ring waits for the GPU
@@ -721,6 +810,12 @@ fn a_staged_frame_flushes_rather_than_waits() {
 #[test]
 fn a_staged_write_larger_than_a_region_waits_for_the_gpu() {
     common::busy_group();
+    common::until_busy(a_staged_write_larger_once);
+}
+
+/// One try of [`a_staged_write_larger_than_a_region_waits_for_the_gpu`]: `None`
+/// when the busy pass had ended by its check.
+fn a_staged_write_larger_once() -> Option<()> {
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (mut window, target) = common::window(&shared, SIZE, SIZE);
@@ -731,12 +826,16 @@ fn a_staged_write_larger_than_a_region_waits_for_the_gpu() {
     window.render_full(&target);
     let picture = target.read_pixels(&shared);
     idle(&mut window);
-    let frame_n = busy_frame(&mut window, &target, &busy, &shared);
+    let (frame_n, lead) = busy_frame(&mut window, &target, &busy, &shared);
     let before = window.counters().upload;
     // The same count, new quads: a stale rewrite of the whole block.
     scene.segments[0] = random_quads(&mut rng, 6_000);
     let mut delta = FrameDelta::new();
     scene.write_segment(&mut delta, 0);
+    // Asked just before the apply, which itself waits for frame n.
+    if !common::running(&shared, &lead) {
+        return None;
+    }
     assert!(!window.apply(&delta).in_place, "frame n is running");
     window.render_full(&target);
     let upload = window.counters().upload;
@@ -760,6 +859,7 @@ fn a_staged_write_larger_than_a_region_waits_for_the_gpu() {
         ),
         0
     );
+    Some(())
 }
 
 /// A staged frame whose writes all land in fresh blocks takes no
@@ -769,6 +869,12 @@ fn a_staged_write_larger_than_a_region_waits_for_the_gpu() {
 #[test]
 fn a_fresh_only_frame_never_waits() {
     common::busy_group();
+    common::until_busy(a_fresh_only_frame_once);
+}
+
+/// One try of [`a_fresh_only_frame_never_waits`]: `None` when a busy pass had
+/// ended by its check.
+fn a_fresh_only_frame_once() -> Option<()> {
     let shared = common::shared();
     // Each busy frame outlasts the CPU's next few frames.
     let busy = common::busy_pipeline(&shared, 4 * BUSY_ITERATIONS);
@@ -786,14 +892,19 @@ fn a_fresh_only_frame_never_waits() {
     // segment 0 while the frame before runs, so each takes one of the
     // three ring regions. All four keep the GPU busy.
     assert!(window.begin_frame(), "the GPU is idle");
-    busy_frame(&mut window, &target, &busy, &shared);
+    // The busy passes ahead of frames A to D.
+    let mut leads = vec![busy_frame(&mut window, &target, &busy, &shared).1];
     let mut delta = FrameDelta::new();
     for blue in [250, 251, 252] {
         scene.segments[0] = vec![whole(Color::rgb(1, 2, blue))];
         delta.reset();
         scene.write_segment(&mut delta, 0);
-        assert!(!window.apply(&delta).in_place, "the frame before runs");
-        busy_frame(&mut window, &target, &busy, &shared);
+        let report = window.apply(&delta);
+        if !common::running(&shared, leads.last().expect("the frame before")) {
+            return None;
+        }
+        assert!(!report.in_place, "the frame before runs");
+        leads.push(busy_frame(&mut window, &target, &busy, &shared).1);
     }
     let before = window.counters().upload;
     assert_eq!(before.frames_staged - start.frames_staged, 3, "{before:?}");
@@ -810,6 +921,9 @@ fn a_fresh_only_frame_never_waits() {
     scene.write_segment(&mut delta, 1);
     delta.write_row(common::root_prop(), scene.root);
     let report = window.apply(&delta);
+    if !common::running(&shared, &leads[3]) {
+        return None;
+    }
     window.render_full(&target);
     let after = window.counters().upload;
     assert!(!report.in_place, "frame D runs: E is staged");
@@ -827,6 +941,10 @@ fn a_fresh_only_frame_never_waits() {
     scene.segments[0] = vec![whole(Color::rgb(1, 2, 253))];
     delta.reset();
     scene.write_segment(&mut delta, 0);
+    // Asked just before the apply, which itself waits for C.
+    if !common::running(&shared, &leads[2]) {
+        return None;
+    }
     assert!(!window.apply(&delta).in_place, "frame E runs behind D");
     window.render_full(&target);
     let control = window.counters().upload;
@@ -840,6 +958,7 @@ fn a_fresh_only_frame_never_waits() {
         ),
         0
     );
+    Some(())
 }
 
 /// Two applies on one staged frame: a staged rewrite of a segment, then
@@ -852,27 +971,34 @@ fn two_applies_on_one_staged_frame() {
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (old, new) = (Color::rgb(220, 20, 60), Color::rgb(0, 255, 0));
     for round in 0..20 {
-        let (mut window, target) = common::window(&shared, SIZE, SIZE);
-        let mut scene = mirror(vec![vec![whole(old)], Vec::new()]);
-        window.apply(&scene.full());
-        window.render_full(&target);
-        idle(&mut window);
-        let frame_n = busy_frame(&mut window, &target, &busy, &shared);
-        scene.segments[0] = vec![whole(Color::rgb(1, 2, 250))];
-        let mut delta = FrameDelta::new();
-        scene.write_segment(&mut delta, 0);
-        assert!(!window.apply(&delta).in_place, "round {round}");
-        delta.reset();
-        delta.remove_segment(SegmentId::new(0, 0).expect("id"));
-        scene.segments[1] = vec![whole(new)];
-        scene.write_segment(&mut delta, 1);
-        window.apply(&delta);
-        window.render_full(&target);
-        assert!(all_pixels(&frame_n.read(&shared), old), "round {round}");
-        assert!(
-            all_pixels(&target.read_pixels(&shared), new),
-            "round {round}"
-        );
+        common::until_busy(|| {
+            let (mut window, target) = common::window(&shared, SIZE, SIZE);
+            let mut scene = mirror(vec![vec![whole(old)], Vec::new()]);
+            window.apply(&scene.full());
+            window.render_full(&target);
+            idle(&mut window);
+            let (frame_n, lead) = busy_frame(&mut window, &target, &busy, &shared);
+            scene.segments[0] = vec![whole(Color::rgb(1, 2, 250))];
+            let mut delta = FrameDelta::new();
+            scene.write_segment(&mut delta, 0);
+            let report = window.apply(&delta);
+            if !common::running(&shared, &lead) {
+                return None;
+            }
+            assert!(!report.in_place, "round {round}");
+            delta.reset();
+            delta.remove_segment(SegmentId::new(0, 0).expect("id"));
+            scene.segments[1] = vec![whole(new)];
+            scene.write_segment(&mut delta, 1);
+            window.apply(&delta);
+            window.render_full(&target);
+            assert!(all_pixels(&frame_n.read(&shared), old), "round {round}");
+            assert!(
+                all_pixels(&target.read_pixels(&shared), new),
+                "round {round}"
+            );
+            Some(())
+        });
     }
 }
 
@@ -885,36 +1011,48 @@ fn a_full_free_queue_waits_and_is_counted() {
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let mut rng = Rng(9);
     for (pending, waits) in [(2, 1), (64, 0)] {
-        let config = WindowConfig {
-            max_pending_frees: pending,
-            ..common::small_config()
-        };
-        let mut window = WindowRenderer::new(&shared, config);
-        let target = RetainedTarget::new(&shared, SIZE, SIZE);
-        let mut scene = mirror((0..8).map(|_| random_quads(&mut rng, 1)).collect());
-        window.apply(&scene.full());
-        window.render_full(&target);
-        idle(&mut window);
-        busy_frame(&mut window, &target, &busy, &shared);
-        assert!(!window.begin_frame(), "frame n is running");
-        // Six segments grow from one record to two: six frees.
-        let mut delta = FrameDelta::new();
-        for index in 0..6 {
-            scene.segments[index] = random_quads(&mut rng, 2);
-            scene.write_segment(&mut delta, index);
-        }
-        window.apply(&delta);
-        window.render_full(&target);
-        let store = window.counters().store;
-        assert_eq!(store.free_queue_waits, waits, "a queue of {pending}");
-        assert_eq!(
-            differing(
-                &target.read_pixels(&shared),
-                &fresh_picture(&shared, &scene, config)
-            ),
-            0,
-            "a queue of {pending}"
-        );
+        common::until_busy(|| {
+            let config = WindowConfig {
+                max_pending_frees: pending,
+                ..common::small_config()
+            };
+            let mut window = WindowRenderer::new(&shared, config);
+            let target = RetainedTarget::new(&shared, SIZE, SIZE);
+            let mut scene = mirror((0..8).map(|_| random_quads(&mut rng, 1)).collect());
+            window.apply(&scene.full());
+            window.render_full(&target);
+            idle(&mut window);
+            let (_, lead) = busy_frame(&mut window, &target, &busy, &shared);
+            let begun = window.begin_frame();
+            if !common::running(&shared, &lead) {
+                return None;
+            }
+            assert!(!begun, "frame n is running");
+            // Six segments grow from one record to two: six frees.
+            let mut delta = FrameDelta::new();
+            for index in 0..6 {
+                scene.segments[index] = random_quads(&mut rng, 2);
+                scene.write_segment(&mut delta, index);
+            }
+            // Asked just before the apply, which itself waits for frame n
+            // when the queue is short.
+            if !common::running(&shared, &lead) {
+                return None;
+            }
+            window.apply(&delta);
+            window.render_full(&target);
+            let store = window.counters().store;
+            assert_eq!(store.free_queue_waits, waits, "a queue of {pending}");
+            assert_eq!(
+                differing(
+                    &target.read_pixels(&shared),
+                    &fresh_picture(&shared, &scene, config)
+                ),
+                0,
+                "a queue of {pending}"
+            );
+            Some(())
+        });
     }
 }
 

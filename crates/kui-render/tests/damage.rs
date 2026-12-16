@@ -2292,15 +2292,18 @@ fn a_light_busy_pass_needs_no_gpu_group() {
 }
 
 /// Keeps the GPU busy: a pass long enough to outlast the next few frames,
-/// so the window's next submission waits behind it.
-fn keep_busy(shared: &DeviceShared) {
+/// so the window's next submission waits behind it. Its index, for
+/// [`common::running`].
+fn keep_busy(shared: &DeviceShared) -> wgpu::SubmissionIndex {
     let busy = common::busy_pipeline(shared, 200_000);
     let busy_target = target();
     let mut encoder = shared
         .device()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     common::busy_pass(&mut encoder, &busy, &busy_target);
-    shared.submit(encoder.finish());
+    shared
+        .submit(encoder.finish())
+        .expect("a live device submits")
 }
 
 fn wait_done(window: &mut WindowRenderer) {
@@ -2316,6 +2319,13 @@ fn wait_done(window: &mut WindowRenderer) {
 #[test]
 fn a_block_freed_by_an_identical_frame_is_retired_without_a_later_submit() {
     common::busy_group();
+    common::until_busy(a_block_freed_once);
+}
+
+/// One try of
+/// [`a_block_freed_by_an_identical_frame_is_retired_without_a_later_submit`]:
+/// `None` when the busy pass had ended by its check.
+fn a_block_freed_once() -> Option<()> {
     let shared = common::shared();
     let mut pair = Pair::new(config(CLEAR));
     let mut delta = one_quad(0, [20.0, 20.0, 60.0, 50.0]);
@@ -2323,7 +2333,7 @@ fn a_block_freed_by_an_identical_frame_is_retired_without_a_later_submit() {
     pair.apply(&delta);
     assert_eq!(pair.render().outcome, Outcome::Full);
     wait_done(&mut pair.damaged);
-    keep_busy(&shared);
+    let busy = keep_busy(&shared);
     // A frame submitted behind the busy pass.
     delta.reset();
     write_quad(&mut delta, 0, [20.0, 20.0, 60.0, 50.0], BLUE);
@@ -2332,6 +2342,9 @@ fn a_block_freed_by_an_identical_frame_is_retired_without_a_later_submit() {
     delta.reset();
     delta.remove_segment(segment_id(1));
     let applied = pair.damaged.apply(&delta);
+    if !common::running(&shared, &busy) {
+        return None;
+    }
     assert!(!applied.in_place, "the GPU was busy: the frame is staged");
     let alone = pair.damaged.counters().damage.copies_alone;
     let report = pair.damaged.render(&pair.a);
@@ -2341,14 +2354,16 @@ fn a_block_freed_by_an_identical_frame_is_retired_without_a_later_submit() {
         alone,
         "nothing submitted"
     );
-    assert!(
-        pair.damaged.counters().store.retiring_bytes > 0,
-        "the freed block waits"
-    );
+    let retiring = pair.damaged.counters().store.retiring_bytes;
+    if !common::running(&shared, &busy) {
+        return None;
+    }
+    assert!(retiring > 0, "the freed block waits");
     wait_done(&mut pair.damaged);
     delta.reset();
     pair.damaged.apply(&delta);
     assert_eq!(pair.damaged.counters().store.retiring_bytes, 0);
+    Some(())
 }
 
 /// A 4 by 4 texture no kind samples, and a write of all of it.
@@ -2388,6 +2403,12 @@ fn whole_write(texture: &wgpu::Texture) -> TextureWrite<'_> {
 #[test]
 fn a_frame_awaiting_a_resync_ends_its_frame() {
     common::busy_group();
+    common::until_busy(a_frame_awaiting_a_resync_once);
+}
+
+/// One try of [`a_frame_awaiting_a_resync_ends_its_frame`]: `None` when the
+/// busy pass had ended by its check.
+fn a_frame_awaiting_a_resync_once() -> Option<()> {
     let shared = common::shared();
     let mut pair = Pair::new(config(CLEAR));
     pair.apply(&one_quad(0, [20.0, 20.0, 60.0, 50.0]));
@@ -2396,7 +2417,7 @@ fn a_frame_awaiting_a_resync_ends_its_frame() {
     pair.damaged.simulate_content_loss();
     let waiting = pair.render();
     assert!(waiting.awaiting_resync, "{waiting:?}");
-    keep_busy(&shared);
+    let busy = keep_busy(&shared);
     let texture = unsampled_texture(&shared);
     assert!(pair.damaged.write_texture(&whole_write(&texture)));
     let waiting = pair.render();
@@ -2405,6 +2426,9 @@ fn a_frame_awaiting_a_resync_ends_its_frame() {
     write_quad(&mut full, 0, [20.0, 20.0, 60.0, 50.0], BLUE);
     full.flags.insert(DeltaFlags::FULL);
     let applied = pair.damaged.apply(&full);
+    if !common::running(&shared, &busy) {
+        return None;
+    }
     assert!(
         !applied.in_place,
         "a fresh completion check saw the texture copy still running"
@@ -2413,6 +2437,7 @@ fn a_frame_awaiting_a_resync_ends_its_frame() {
     pair.reference.apply(&full);
     assert_eq!(pair.render().outcome, Outcome::Full);
     assert_eq!(pair.differing(), 0);
+    Some(())
 }
 
 /// A frame that awaits a resync ends the frame it began, so the next frame
@@ -2503,6 +2528,12 @@ fn a_texture_write_no_kind_samples_damages_nothing() {
 #[test]
 fn a_damage_area_still_read_is_staged() {
     common::busy_group();
+    common::until_busy(a_damage_area_still_read_once);
+}
+
+/// One try of [`a_damage_area_still_read_is_staged`]: `None` when the busy pass
+/// had ended by its check.
+fn a_damage_area_still_read_once() -> Option<()> {
     let shared = common::shared();
     let mut pair = Pair::new(config(CLEAR));
     let mut delta = one_quad(0, [20.0, 20.0, 60.0, 50.0]);
@@ -2518,7 +2549,9 @@ fn a_damage_area_still_read_is_staged() {
         .device()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     common::busy_pass(&mut encoder, &busy, &busy_target);
-    shared.submit(encoder.finish());
+    let lead = shared
+        .submit(encoder.finish())
+        .expect("a live device submits");
     let before = pair.damaged.counters().encode.order_staged;
     for frame in 0..6u8 {
         delta.reset();
@@ -2531,8 +2564,12 @@ fn a_damage_area_still_read_is_staged() {
         assert!(report.damage_bytes > 0);
     }
     let staged = pair.damaged.counters().encode.order_staged - before;
+    if staged == 0 && !common::running(&shared, &lead) {
+        return None;
+    }
     assert!(staged > 0, "no damage list was staged behind the busy GPU");
     assert_eq!(pair.differing(), 0);
+    Some(())
 }
 
 /// A frame that does not read the full lists (drawn in rects, or not

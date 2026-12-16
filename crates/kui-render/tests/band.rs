@@ -683,18 +683,14 @@ fn band_only_tick_skips_retained_pass_and_allocates_nothing() {
 #[test]
 fn band_submission_is_fenced() {
     common::busy_group();
-    let shared = common::shared();
-    const SIZE: u32 = 1024;
-    let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
-    let (mut win, target) = common::window(&shared, SIZE, SIZE);
-    let busy_target = RetainedTarget::new(&shared, SIZE, SIZE);
+    common::until_busy(band_submission_is_fenced_once);
+}
 
-    let base_color = Color::rgb(15, 25, 45);
-    let (old, new) = (Color::rgb(220, 20, 60), Color::rgb(10, 200, 120));
-
-    // Non-band window: `note_band_submission` returns `false` with zero work.
-    let (mut plain_win, plain_target) = common::window(&shared, 64, 64);
-    let plain_onto = drawable(&shared, 64, 64);
+/// A window without a band: `note_band_submission` returns `false` with
+/// zero work (part of [`band_submission_is_fenced`]).
+fn a_plain_window_notes_no_band(shared: &Arc<DeviceShared>, base_color: Color) {
+    let (mut plain_win, plain_target) = common::window(shared, 64, 64);
+    let plain_onto = drawable(shared, 64, 64);
     let mut plain_full = FrameDelta::new();
     plain_full.flags.insert(DeltaFlags::FULL);
     plain_full.write_row(root_prop(), root_row(1.0, 0.0, 0.0));
@@ -709,9 +705,9 @@ fn band_submission_is_fenced() {
     );
     plain_win.apply(&plain_full);
     assert_eq!(plain_win.render(&plain_target).outcome, Outcome::Full);
-    let mut plain_enc = encoder(&shared);
+    let mut plain_enc = encoder(shared);
     plain_win.composite(&mut plain_enc, &plain_target, &plain_onto);
-    let plain_idx = submit(&shared, plain_enc);
+    let plain_idx = submit(shared, plain_enc);
     assert!(
         !plain_win.note_band_submission(plain_idx.clone()),
         "non-band composite must return false from note_band_submission"
@@ -719,6 +715,21 @@ fn band_submission_is_fenced() {
     shared
         .wait(&plain_idx, READ_BOUND)
         .expect("plain composite completes");
+}
+
+/// One try of [`band_submission_is_fenced`]: `None` when the busy pass had
+/// ended by its check.
+fn band_submission_is_fenced_once() -> Option<()> {
+    let shared = common::shared();
+    const SIZE: u32 = 1024;
+    let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
+    let (mut win, target) = common::window(&shared, SIZE, SIZE);
+    let busy_target = RetainedTarget::new(&shared, SIZE, SIZE);
+
+    let base_color = Color::rgb(15, 25, 45);
+    let (old, new) = (Color::rgb(220, 20, 60), Color::rgb(10, 200, 120));
+
+    a_plain_window_notes_no_band(&shared, base_color);
 
     let mut full = FrameDelta::new();
     full.flags.insert(DeltaFlags::FULL);
@@ -759,7 +770,7 @@ fn band_submission_is_fenced() {
         "band composite must return true from note_band_submission"
     );
     assert!(
-        !win.note_band_submission(idx_n),
+        !win.note_band_submission(idx_n.clone()),
         "second note_band_submission without a new band composite is a no-op returning false"
     );
     let copy_n = DrawableCopy::queue(&shared, &drawable_n);
@@ -775,6 +786,9 @@ fn band_submission_is_fenced() {
         RowIndex::ZERO,
     );
     let rep_busy = win.apply(&delta_new);
+    if !common::running(&shared, &idx_n) {
+        return None;
+    }
     assert_eq!(win.render(&target).outcome, Outcome::IdenticalComposite);
     let idx_n1 = composite_and_note(&shared, &mut win, &target, &drawable_n1);
 
@@ -812,6 +826,7 @@ fn band_submission_is_fenced() {
         .wait(&idx_n2, READ_BOUND)
         .expect("Frame N+2 completes");
     assert!(all_pixels(&read_drawable(&shared, &drawable_n2), old));
+    Some(())
 }
 
 /// Across 40 consecutive frames that free retained blocks while a band segment
