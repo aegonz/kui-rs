@@ -1,7 +1,9 @@
 //! Captures kui-locale's fixtures (roadmap 1.9): for each of
 //! `kui_locale::testing::FIXTURE_IDS`, the OS's raw facts, its output for
 //! the sample set and its answers to the capture's questions, written as
-//! `<id>.facts` into kui-locale's `testing` folder (or the folder given).
+//! `<id>.facts` into kui-locale's `testing` folder (or the folder given),
+//! and reports each one's fallbacks and what kui-locale's self-check
+//! would force.
 //!
 //! ```text
 //! cargo run -p kui-host --example locale_capture [-- <folder>]
@@ -17,6 +19,7 @@ fn main() -> std::process::ExitCode {
 
     use kui_host::app::locale_source::{os_version, read_goldens, read_probes, read_raw};
     use kui_locale::testing::{FIXTURE_IDS, Fixture};
+    use kui_locale::{Fallbacks, Locale, samples};
 
     let folder = std::env::args_os().nth(1).map_or_else(
         || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../kui-locale/testing"),
@@ -39,11 +42,20 @@ fn main() -> std::process::ExitCode {
             eprintln!("{}: {e}", path.display());
             return std::process::ExitCode::FAILURE;
         }
+        // The fixture report: the fallbacks the derivation takes and the
+        // ones the self-check would force (none, for a fixture KUI writes
+        // as the OS does).
+        let (locale, taken) = Locale::from_raw(&fixture.raw);
+        let golden = |key: &str| fixture.goldens.get(key).map(String::as_str);
+        let checked = samples::check(&fixture.raw, &locale, taken, &golden);
+        let names = |f: Fallbacks| f.names().collect::<Vec<_>>().join(", ");
         println!(
-            "{id}: {} currencies, {} goldens, {} probes -> {}",
+            "{id}: {} currencies, {} goldens, {} probes, fallbacks [{}], checked [{}] -> {}",
             fixture.raw.currencies.len(),
             fixture.goldens.len(),
             fixture.probes.len(),
+            names(taken),
+            names(checked),
             path.display()
         );
     }

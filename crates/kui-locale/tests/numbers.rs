@@ -80,11 +80,11 @@ fn goldens_match() {
             }
         }
     }
-    // 19 fixtures × (numbers, percentages, two money styles in the seven
-    // codes) and the own currencies past the seven: KRW, RUB, SEK, THB,
-    // CAD, EGP.
+    // 22 fixtures × (numbers, percentages, two money styles in the seven
+    // codes) and the own currencies past the seven: KRW (twice: ko_KR and
+    // its ISO 8601 calendar), RUB, SEK, THB, CAD, EGP, SAR.
     let per = NUMBERS.len() + PERCENTS.len() + 2 * MONEY.len() * MONEY_CODES.len();
-    assert_eq!(checked, 19 * per + 6 * 2 * MONEY.len());
+    assert_eq!(checked, 22 * per + 8 * 2 * MONEY.len());
 }
 
 /// A small, fixed random source.

@@ -78,13 +78,16 @@ fn goldens_match() {
             }
         }
     }
-    // 19 fixtures × 13 dates × 12 forms, and the 8 templates and styles no
+    // 22 fixtures × 13 dates × 12 forms, and the 8 templates and styles no
     // form reads (date-time short, the other templates).
-    assert_eq!(forms, 19 * 13 * 12);
-    assert_eq!(templates, 19 * 13 * 8);
+    let fixtures = FIXTURE_IDS.len();
+    assert_eq!(fixtures, 22);
+    assert_eq!(forms, fixtures * 13 * 12);
+    assert_eq!(templates, fixtures * 13 * 8);
     // Numeric dates and both times as figures, but where a letter or a
-    // bidi mark sits between the numbers: ar_EG's dates (U+200F).
-    assert!(figures > 19 * 13 * 2, "{figures}");
+    // bidi mark sits between the numbers: ar_EG's and ar_SA's dates
+    // (U+200F).
+    assert!(figures > fixtures * 13 * 2, "{figures}");
 }
 
 /// Test 26: a time is a figure, its day period an affix: en_US writes
@@ -184,7 +187,7 @@ fn relative_days() {
             assert_eq!(words(i64::from(day), &loc), want, "{id}: {day}");
         }
     }
-    assert_eq!(named, 19 * 5);
+    assert_eq!(named, FIXTURE_IDS.len() * 5);
     // Five hours west of UTC, 23:30 on the 14th is the 15th in UTC: the
     // local day before today.
     let offset = -5 * 3_600;
