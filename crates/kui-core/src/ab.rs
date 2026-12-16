@@ -39,8 +39,8 @@ use crate::node::{
 use crate::numeric::{Num, NumBuf};
 use crate::paint::{PaintStats, SlotStats};
 use crate::phase::{
-    Body, BuildCx, Config, EventCx, Lease, MEASURE, Marks, MeasureCx, Memo, PLACE, PROPS, PaintCx,
-    Phases, PlaceCx, PropsCx, Rd, StateId, TextConfig, WakeStats, lane,
+    BUILD, Body, BuildCx, Config, EventCx, Lease, MEASURE, Marks, MeasureCx, Memo, PLACE, PROPS,
+    PaintCx, Phases, PlaceCx, PropsCx, Rd, StateId, TextConfig, WakeStats, lane,
 };
 use crate::slots::At;
 use crate::visits::Visits;
@@ -3171,6 +3171,264 @@ impl Default for KeyRouteDeadlineLoad {
     }
 }
 
+/// How many key homes a `core/key_route_unfocused*` window names, and
+/// which of them hears a key with nothing focused (F-932).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnfocusedHomes {
+    /// `core/key_route_unfocused`: none named; a press goes to the key root.
+    None,
+    /// `core/key_route_unfocused_home`: one named, which hears a press
+    /// first, then the key root.
+    One,
+    /// `core/key_route_unfocused_homes_4`: four named, the three newest on
+    /// sleeping pages (a tab view's hidden pages), so a press passes over
+    /// them to the oldest, then the key root.
+    FourOldestHears,
+    /// `core/key_route_unfocused_stale_4`: four named, then unmounted, with
+    /// no naming since to free their places: a press passes over the four
+    /// stale ids to the key root.
+    FourStale,
+}
+
+/// A tab view's deck for [`KeyRouteUnfocusedLoad`]: shows its first page
+/// and puts the others to sleep, as a tab view puts its hidden pages.
+struct KeyHomeDeck {
+    pages: [Option<NodeId>; KeyRouteUnfocusedLoad::HOMES],
+}
+
+impl Body for KeyHomeDeck {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        for (i, page) in self.pages.into_iter().enumerate() {
+            if let Some(page) = page {
+                cx.set_child_awake(page, i == 0);
+            }
+        }
+    }
+
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        if let Some(page) = self.pages[0] {
+            cx.measure(page, cx.constraints());
+        }
+        Size::new(PITCH, PITCH)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        if let Some(page) = self.pages[0] {
+            cx.place(page, 0.0, 0.0);
+        }
+    }
+}
+
+/// `core/key_route_unfocused*`'s window and frame (F-932's no-focus route,
+/// booked with F-1012): what a key press costs with nothing focused, by
+/// the key homes a window names ([`UnfocusedHomes`]).
+///
+/// [`KeyRouteLoad`]'s root and six alternating `KEYS` and plain wrappers,
+/// then a deck of four pages, each holding one `KEYS` leaf nine levels
+/// deep; only the first page is awake. Nothing is focused. Each frame
+/// dispatches the same unhandled key press and release as
+/// [`KeyRouteLoad::frame`]: the press goes to the key home that may hear
+/// it, if any, at its walked origin, then to the root; its unrecorded
+/// release goes to no node. Each frame checks, in debug builds, that the
+/// press took its row's route, so a row cannot measure an empty path.
+pub struct KeyRouteUnfocusedLoad {
+    phases: Phases,
+    pending: Pending,
+    root: NodeId,
+    homes: [NodeId; Self::HOMES],
+    which: UnfocusedHomes,
+    /// Frames dispatched: each one's press reaches the root.
+    frames: u64,
+    /// The one clock sample every dispatch takes.
+    now: Instant,
+}
+
+impl KeyRouteUnfocusedLoad {
+    /// The deck's pages, and the most key homes a window keeps.
+    const HOMES: usize = 4;
+
+    /// The window for `which`, laid out once, with its homes named (and,
+    /// for [`UnfocusedHomes::FourStale`], unmounted) and nothing focused.
+    ///
+    /// # Panics
+    ///
+    /// Never: the tree has 16 nodes and capacity for 64.
+    #[must_use]
+    pub fn new(which: UnfocusedHomes) -> Self {
+        let config = Config {
+            cells: 16,
+            nodes: 64,
+            rows: 16,
+            ..Config::default()
+        };
+        let mut phases = Phases::new(config, || {}, KeyRouteNode { keys: 0 });
+        phases.set_viewport(64, 64, 1.0);
+        let root = phases.root();
+        phases
+            .lease()
+            .set_flags(root, NodeFlags::KEYS)
+            .expect("root takes KEYS");
+        let mut parent = root;
+        for depth in 0..KeyRouteLoad::WRAPPERS {
+            let flags = if depth.is_multiple_of(2) {
+                NodeFlags::KEYS
+            } else {
+                NodeFlags::NONE
+            };
+            let spec = MountSpec {
+                flags,
+                ..MountSpec::new(NodeKind::new(1))
+            };
+            parent = phases
+                .lease()
+                .mount(Some(parent), At::End, spec, KeyRouteNode { keys: 0 })
+                .expect("wrapper mounts");
+        }
+        let deck_spec = MountSpec::new(NodeKind::new(3));
+        let deck = phases
+            .lease()
+            .mount(
+                Some(parent),
+                At::End,
+                deck_spec,
+                KeyHomeDeck {
+                    pages: [None; Self::HOMES],
+                },
+            )
+            .expect("the deck mounts");
+        let mut pages = [None; Self::HOMES];
+        let homes = std::array::from_fn(|i| {
+            let page = phases
+                .lease()
+                .mount(
+                    Some(deck),
+                    At::End,
+                    MountSpec::new(NodeKind::new(1)),
+                    KeyRouteNode { keys: 0 },
+                )
+                .expect("a page mounts");
+            pages[i] = Some(page);
+            let home_spec = MountSpec {
+                flags: NodeFlags::KEYS,
+                ..MountSpec::new(NodeKind::new(2))
+            };
+            phases
+                .lease()
+                .mount(Some(page), At::End, home_spec, KeyRouteNode { keys: 0 })
+                .expect("a home mounts")
+        });
+        {
+            let mut lease = phases.lease();
+            lease
+                .body_mut::<KeyHomeDeck>(deck)
+                .expect("the deck's body")
+                .pages = pages;
+            lease.dirty(deck, LaneBits::from_bits(1 << BUILD));
+        }
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 4 << 10,
+            segments: 8,
+            runs: 8,
+            edits: 8,
+            ids: 8,
+        });
+        let now = Instant::now();
+        let _ = phases.frame(false, &mut delta);
+        delta.reset();
+        phases.rehover(now);
+        let named: &[NodeId] = match which {
+            UnfocusedHomes::None => &[],
+            UnfocusedHomes::One => &homes[..1],
+            UnfocusedHomes::FourOldestHears | UnfocusedHomes::FourStale => &homes,
+        };
+        for &home in named {
+            phases.lease().set_key_home(home, true);
+        }
+        if which == UnfocusedHomes::FourStale {
+            for home in homes {
+                phases.lease().unmount(home).expect("a home unmounts");
+            }
+            let _ = phases.frame(false, &mut delta);
+            delta.reset();
+        }
+        let mut pending = Pending::new();
+        phases.dispatch(&mut pending, now);
+        Self {
+            phases,
+            pending,
+            root,
+            homes,
+            which,
+            frames: 0,
+            now,
+        }
+    }
+
+    /// The key home a press would go to now ([`Lease::key_home`]).
+    #[must_use]
+    pub fn key_home(&mut self) -> Option<NodeId> {
+        self.phases.lease().key_home()
+    }
+
+    /// Keys `node` has heard, or `None` once it is unmounted.
+    fn keys(&self, node: NodeId) -> Option<u64> {
+        self.phases.body::<KeyRouteNode>(node).map(|n| n.keys)
+    }
+
+    /// Whether every press so far took this row's route: each reached the
+    /// root, the hearing home (the oldest named) heard each first, and no
+    /// other home heard one.
+    fn took_its_route(&self, root_keys: u64) -> bool {
+        let hears = match self.which {
+            UnfocusedHomes::One | UnfocusedHomes::FourOldestHears => Some(self.homes[0]),
+            UnfocusedHomes::None | UnfocusedHomes::FourStale => None,
+        };
+        let homes_heard = self.homes.iter().all(|&home| {
+            let want = if Some(home) == hears { self.frames } else { 0 };
+            self.keys(home).is_none_or(|keys| keys == want)
+        });
+        let stale_gone = self.which != UnfocusedHomes::FourStale
+            || self.homes.iter().all(|&home| self.keys(home).is_none());
+        root_keys == self.frames
+            && homes_heard
+            && stale_gone
+            && hears.is_none_or(|home| self.keys(home) == Some(self.frames))
+    }
+
+    /// Frame `k`: one unhandled key press and release with nothing
+    /// focused; returns the root's cumulative key count. Debug builds check
+    /// the press's route.
+    #[inline]
+    pub fn frame(&mut self, _k: u64) -> u64 {
+        let stamp = Stamp::at(self.now);
+        for pressed in [true, false] {
+            self.pending.push(Input::Key {
+                key: Key::Character('x'),
+                code: Some(KeyCode::KEY_X),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+                text: Text::EMPTY,
+                command: None,
+                stamp,
+            });
+        }
+        self.phases.dispatch(&mut self.pending, self.now);
+        self.frames += 1;
+        let keys = self
+            .phases
+            .body::<KeyRouteNode>(self.root)
+            .map_or(0, |node| node.keys);
+        debug_assert!(
+            self.took_its_route(keys),
+            "{:?}: a press did not take its route (root heard {keys} of {})",
+            self.which,
+            self.frames
+        );
+        keys
+    }
+}
+
 /// Focused field node for `core/key_route_typing` (handles plain keys) and
 /// `core/key_route_both` (declines so the press reaches `Pass::LastStop`).
 struct KeyRouteFieldNode {
@@ -5337,12 +5595,13 @@ mod tests {
         BURST, CHAIN_CELLS, CHARTS, CHUNKS, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
         DecoratedFrame, DecoratedTextLoad, EQUAL, FocusLoad, FocusScopesLoad, FocusTabsLoad,
         FreshKind, FreshPaintLoad, GRID_COLUMNS, GRID_ROWS, GridLoad, HIDDEN_ONESHOTS,
-        HiddenOneshotLoad, HitLoad, ICONS, IconLoad, KeyRouteDeadlineLoad, KeyRouteLoad, LABELS,
-        LOOP_NODES, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, NOTE_EVERY,
-        NumericDecoratedLoad, PAINT_TEXT_CHANGE_EVERY, PAINT_TEXT_LABELS, PRICES, PaintKind,
-        PaintLoad, PaintTextLoad, PaintWakeKind, PaintWakeLoad, RESIZE_JUMP, ReconcileLoad,
-        RowsLoad, TICK_EVERY, TextLoad, TextStep, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED,
-        grid_lines, resize_width, strip_quads,
+        HiddenOneshotLoad, HitLoad, ICONS, IconLoad, KeyRouteDeadlineLoad, KeyRouteLoad,
+        KeyRouteUnfocusedLoad, LABELS, LOOP_NODES, LayoutLoad, LayoutStep, LoopOutsideKind,
+        LoopOutsideLoad, NOTE_EVERY, NumericDecoratedLoad, PAINT_TEXT_CHANGE_EVERY,
+        PAINT_TEXT_LABELS, PRICES, PaintKind, PaintLoad, PaintTextLoad, PaintWakeKind,
+        PaintWakeLoad, RESIZE_JUMP, ReconcileLoad, RowsLoad, TICK_EVERY, TextLoad, TextStep,
+        UnfocusedHomes, WAKE_NODES, WAKE_ONESHOTS, WAKE_SCROLLED, grid_lines, resize_width,
+        strip_quads,
     };
     use kui_records::KindId;
 
@@ -6360,6 +6619,44 @@ mod tests {
             "unhandled press reaches root; its unrecorded release goes to no node"
         );
         assert_eq!(load.frame(1), 2);
+    }
+
+    /// `core/key_route_unfocused*` (F-932): with nothing focused, a press
+    /// goes to the root alone with no key home named or with four stale
+    /// ones, through the one home named first, and through the oldest of
+    /// four when the three newest sleep; each frame's own debug check holds
+    /// the route, and the homes' and root's counts say the same here.
+    #[test]
+    fn the_unfocused_key_route_loads_take_their_routes() {
+        for which in [
+            UnfocusedHomes::None,
+            UnfocusedHomes::One,
+            UnfocusedHomes::FourOldestHears,
+            UnfocusedHomes::FourStale,
+        ] {
+            let mut load = KeyRouteUnfocusedLoad::new(which);
+            assert_eq!(load.phases.focused(), None, "{which:?}");
+            let hears = match which {
+                UnfocusedHomes::One | UnfocusedHomes::FourOldestHears => Some(load.homes[0]),
+                UnfocusedHomes::None | UnfocusedHomes::FourStale => None,
+            };
+            assert_eq!(load.key_home(), hears, "{which:?}");
+            for k in 0..64 {
+                assert_eq!(
+                    load.frame(k),
+                    k + 1,
+                    "{which:?}: the press reaches the root"
+                );
+            }
+            for (i, &home) in load.homes.iter().enumerate() {
+                let want = match which {
+                    UnfocusedHomes::FourStale => None,
+                    _ if Some(home) == hears => Some(64),
+                    _ => Some(0),
+                };
+                assert_eq!(load.keys(home), want, "{which:?}: home {i}");
+            }
+        }
     }
 
     /// `core/key_route_deadline` (1.3 P0) moves the pointer over its leaf
