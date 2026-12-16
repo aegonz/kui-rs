@@ -21,6 +21,7 @@
 //! higher than a label of the same style that starts with text.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kui_text::{
     ALPHABET, DeclaredStyles, FontLibrary, GlyphKey, GlyphPlace, GlyphRasterizer, NumericFace,
@@ -151,6 +152,9 @@ struct NodePins {
 /// numeric waiter bitset, cached numeric ink envelopes, and what preparing the
 /// engine cost.
 pub(crate) struct WindowText {
+    /// The engine's number, no other window's: its [`StyleId`]s name its
+    /// own styles ([`super::MeasureCx::styles_id`]).
+    pub(crate) id: u64,
     pub(crate) engine: TextEngine,
     pub(crate) slots: LocalSlots,
     pub(crate) scratch: String,
@@ -210,6 +214,9 @@ pub(crate) struct WindowText {
     pin_gone: Vec<NodeId>,
 }
 
+/// The next window engine's number ([`WindowText::id`]); 0 is none.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 impl WindowText {
     /// The engine `config` describes, prepared on the calling thread, with
     /// per-node handle slots pre-sized for `nodes` nodes and the numeric proof
@@ -220,6 +227,7 @@ impl WindowText {
         let seen_landed_count = engine.numeric_landed_count();
         let seen_declared_gen = engine.numeric_declared_gen();
         let mut wt = Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             engine,
             slots: LocalSlots::new(),
             scratch: String::with_capacity(256),

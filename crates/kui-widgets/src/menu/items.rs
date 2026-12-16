@@ -2,8 +2,7 @@
 //! shared (design 1.4 §5.1).
 
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use kui_core::node::RecordReserve;
 use kui_records::KindId;
@@ -133,10 +132,9 @@ pub(crate) struct MenuRows {
     pub(crate) reserve: RecordReserve,
     /// Items past [`MAX_ROWS`] left out.
     cut: usize,
-    /// The widest label's width, one entry per text style and scale: the
-    /// style's index plus one in the top 16 bits, the scale in 64ths in
-    /// the next 16, the width's `f32` bits in the low 32; 0 is empty.
-    widest: [AtomicU64; 4],
+    /// The widest label's width, kept per window's styles, text style and
+    /// scale ([`Self::widest`]).
+    widest: Mutex<KeptWidths>,
 }
 
 impl PartialEq for MenuRows {
@@ -159,39 +157,36 @@ impl fmt::Debug for MenuRows {
 
 impl MenuRows {
     /// The widest of the labels, as `measure` gives a label's width in
-    /// `style` at `scale`: measured at the first call for that style and
-    /// scale, then kept (up to four pairs; a fifth replaces one). Every
-    /// caller measures the same width, so two that race store one value.
+    /// `style` at `scale` in the window whose styles are `styles`
+    /// ([`kui_core::phase::MeasureCx::styles_id`]): measured at the first
+    /// call for that key, then kept (up to eight keys; a ninth replaces the
+    /// oldest). Locked only around the look-up and the keep, never around
+    /// the measure: two windows' threads may measure one list, and both
+    /// keep one width.
     pub(crate) fn widest(
         &self,
+        styles: u64,
         style: StyleId,
         scale: f32,
         measure: impl FnMut(&str) -> f32,
     ) -> f32 {
-        let key = cache_key(style, scale);
-        if let Some(key) = key {
-            for slot in &self.widest {
-                let entry = slot.load(Ordering::Relaxed);
-                if entry >> 32 == key {
-                    #[allow(clippy::cast_possible_truncation, reason = "the width's low 32 bits")]
-                    return f32::from_bits(entry as u32);
-                }
-            }
+        let key = WidestKey {
+            styles,
+            style,
+            scale: scale.to_bits(),
+        };
+        // The lock is let go before the measure, and taken again to keep.
+        let kept = self.kept().find(key);
+        if let Some(width) = kept {
+            return width;
         }
         let width = self.measure_widest(measure);
-        if let Some(key) = key {
-            let entry = key << 32 | u64::from(width.to_bits());
-            let stored = self.widest.iter().any(|slot| {
-                slot.compare_exchange(0, entry, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            });
-            if !stored {
-                #[allow(clippy::cast_possible_truncation, reason = "two bits of the key")]
-                let at = (key ^ key >> 16) as usize & 3;
-                self.widest[at].store(entry, Ordering::Relaxed);
-            }
-        }
+        self.kept().keep(key, width);
         width
+    }
+
+    fn kept(&self) -> MutexGuard<'_, KeptWidths> {
+        self.widest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn measure_widest(&self, mut measure: impl FnMut(&str) -> f32) -> f32 {
@@ -205,21 +200,45 @@ impl MenuRows {
     }
 }
 
-/// The cache's key for `style` at `scale`: none for a style index or a
-/// scale out of its 16 bits each.
-fn cache_key(style: StyleId, scale: f32) -> Option<u64> {
-    let index = u64::try_from(style.index()).ok()?.checked_add(1)?;
-    let sixty_fourths = (scale * 64.0).round();
-    if index > 0xFFFF || !(1.0..=65_535.0).contains(&sixty_fourths) {
-        return None;
+/// What a kept width was measured under: a window's styles, a style of
+/// them and a scale (its bits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WidestKey {
+    styles: u64,
+    style: StyleId,
+    scale: u32,
+}
+
+/// The widest label's widths a list keeps, by [`WidestKey`].
+#[derive(Debug, Default)]
+struct KeptWidths {
+    entries: [Option<(WidestKey, f32)>; 8],
+    /// The entry the next new key replaces, when all are taken: the oldest.
+    next: usize,
+}
+
+impl KeptWidths {
+    fn find(&self, key: WidestKey) -> Option<f32> {
+        self.entries
+            .iter()
+            .flatten()
+            .find_map(|&(at, width)| (at == key).then_some(width))
     }
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "checked above"
-    )]
-    let scale = sixty_fourths as u64;
-    Some(index << 16 | scale)
+
+    fn keep(&mut self, key: WidestKey, width: f32) {
+        let at = if let Some(at) = self
+            .entries
+            .iter()
+            .position(|entry| entry.is_none_or(|(at, _)| at == key))
+        {
+            at
+        } else {
+            let at = self.next;
+            self.next = (at + 1) % self.entries.len();
+            at
+        };
+        self.entries[at] = Some((key, width));
+    }
 }
 
 /// A menu's rows, at most [`MAX_ROWS`]: plain data made once and shared.
@@ -230,8 +249,8 @@ fn cache_key(style: StyleId, scale: f32) -> Option<u64> {
 /// allocation and the compare. Lists that come from data belong in a state
 /// cell or a memo.
 ///
-/// The widest label is measured once per text style and scale and kept in
-/// the list, for every menu and button that shows it, in every window.
+/// The widest label is measured once per window, text style and scale and
+/// kept in the list, for every menu and button that shows it there.
 ///
 /// Past [`MAX_ROWS`] rows a debug build stops; a release build leaves the
 /// rest out and counts them ([`Self::cut`]). Above that many choices a
