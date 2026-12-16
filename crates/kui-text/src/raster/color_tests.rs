@@ -1071,7 +1071,8 @@ fn only_the_bitmap_face_s_glyphs_are_snapped_on_every_platform() {
 /// run's baseline and tag after every change the engine makes at shape
 /// time: the face named, the weight its face draws, a bitmap glyph's snap
 /// to a whole pixel. Over letter-spaced lines that wrap, at a weight the
-/// static faces do not draw, at two scales.
+/// static faces do not draw, at two scales, and again with lines
+/// `max_lines` hides (whose runs only this test reads).
 #[test]
 fn a_glyph_s_kept_place_is_its_shape_s_after_every_shape_time_change() {
     let library = plain_and_bitmap_library();
@@ -1082,10 +1083,16 @@ fn a_glyph_s_kept_place_is_its_shape_s_after_every_shape_time_change() {
         .letter_spacing(0.37)
         .bold();
     let (mut snapped, mut rewritten, mut glyphs, mut lines) = (0, 0, 0, 0);
-    for scale in [1.0, 2.0] {
-        let shaped = engine
-            .shape_style("aaɐa bbbɐ caɐa dɐdd eeɐ", &style, Some(60), scale)
-            .clone();
+    let mut hidden = 0;
+    let wrapped = "aaɐa bbbɐ caɐa dɐdd eeɐ";
+    let passes = [
+        (wrapped, Some(60), 1.0, style),
+        (wrapped, Some(60), 2.0, style),
+        ("aaɐa\ndɐdd eeɐ", None, 1.0, style.max_lines(1)),
+    ];
+    for (text, width, scale, style) in passes {
+        let shaped = engine.shape_style(text, &style, width, scale).clone();
+        hidden += shaped.glyph_runs().len() - shaped.displayed_runs().len();
         for run in shaped.glyph_runs() {
             lines += 1;
             let each = (run.glyphs().iter()).map(|glyph| glyph.locate(run.line_y(), run.tag));
@@ -1100,6 +1107,7 @@ fn a_glyph_s_kept_place_is_its_shape_s_after_every_shape_time_change() {
         }
     }
     assert!(lines >= 4, "anchor: the lines wrap ({lines} at two scales)");
+    assert!(hidden >= 1, "anchor: a run max_lines hides is read");
     assert!(snapped >= 8, "anchor: {snapped} bitmap glyphs snapped");
     assert!(
         rewritten == glyphs,

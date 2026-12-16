@@ -292,8 +292,8 @@ impl GlyphRun {
     /// ```
     ///
     /// Each place was worked out when the shape was made and kept as the
-    /// engine named its face and weight (F-966): a paint makes no
-    /// cosmic-text call per glyph.
+    /// engine named its face and weight and snapped a bitmap glyph to a
+    /// whole pixel (F-966): a paint makes no cosmic-text call per glyph.
     #[inline]
     pub fn located(&self) -> impl ExactSizeIterator<Item = (GlyphKey, [i32; 2])> + '_ {
         self.glyphs.iter().map(|glyph| {
@@ -665,6 +665,9 @@ mod tests {
                             (0, pen.round() as i32),
                             "{size} px, pen {pen}"
                         );
+                        // The snap keeps the place it moved the glyph to
+                        // (F-966).
+                        assert_eq!(moved.place, (key, at), "{size} px, pen {pen}: kept");
                         assert_eq!((moved.glyph.x, moved.glyph.w), (x, w));
                         checked += 1;
                     }
