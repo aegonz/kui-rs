@@ -167,7 +167,9 @@ impl Window {
                 counts: ByPtr::new(Arc::clone(&counts)),
             },
         ));
-        let base = phases.state_count();
+        // The window's states, and the one its tooltip host makes as it
+        // mounts.
+        let base = phases.state_count() + 1;
         let mut window = Self {
             phases,
             delta: FrameDelta::with_capacity(DELTA),
