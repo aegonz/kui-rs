@@ -147,10 +147,10 @@ fn a_named_fallback_is_not_forced_further() {
     );
 
     // A quarter (a field KUI does not write) dropped with its literal.
-    let mut f = with_pattern(fixture("en_US"), "date.full", "EEEE, MMMM d, y QQQ");
+    let mut f = with_pattern(fixture("en_US"), "date.full", "EEEE, MMMM d, y QQQQ");
     for i in 0..13 {
         let key = format!("date.full.{i}");
-        let golden = format!("{} Q1", f.goldens[&key]);
+        let golden = format!("{} 1st quarter", f.goldens[&key]);
         f.goldens.insert(key, golden);
     }
     let (_, taken) = Locale::from_raw(&f.raw);

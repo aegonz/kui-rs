@@ -1,5 +1,5 @@
 //! The sample set: the values the OS formats for a fixture's goldens, so
-//! the formats derived from [`RawFacts`](crate::RawFacts) can be checked
+//! the formats derived from [`RawFacts`] can be checked
 //! against the OS's own output on any platform.
 //!
 //! **The sample rule.** The OS formats doubles, KUI exact decimals. Every
@@ -265,10 +265,12 @@ pub const HELD_OUT_RANGES: [(Civil, Civil); 7] = [
     (at(2008, 9, 1, 12, 0, 0), at(2009, 2, 3, 12, 0, 0)),
 ];
 
-/// The self-check (design note §3.3): the number styles and date and time
-/// forms whose output from `locale` differs from the OS's `golden` (by
-/// golden key, without the `golden.` prefix) for any sample: the
-/// fallbacks a host forces with [`Locale::from_raw_with`].
+/// The self-check (design note §3.3): the fallbacks a host forces with
+/// [`Locale::from_raw_with`].
+///
+/// They are the number styles and the date and time forms whose output
+/// from `locale` differs from the OS's `golden` (by golden key, without the
+/// `golden.` prefix) for any sample.
 ///
 /// `locale` is `raw`'s, derived with `taken`. What a named fallback
 /// already explains is left be: a style or form that fell back; every
