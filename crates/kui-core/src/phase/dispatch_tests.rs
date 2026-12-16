@@ -1324,8 +1324,9 @@ fn with_no_focus_a_key_goes_to_the_key_home_first() {
 }
 
 /// A window keeps four key homes, the newest first: naming one again makes
-/// it the newest, a fifth drops the oldest, and an unmounted one leaves its
-/// place, so homes that come and go (sheets) never push out the first.
+/// it the newest, a fifth drops the oldest, and an unmounted one gives up
+/// its place when a naming needs it, so homes that come and go (sheets)
+/// never push out the first.
 #[test]
 fn a_window_keeps_four_key_homes_the_newest_first() {
     let mut w = Win::new();
@@ -1370,12 +1371,81 @@ fn a_window_keeps_four_key_homes_the_newest_first() {
     );
 }
 
+/// Unmounted key homes hear nothing and keep their places until a naming
+/// needs one: four named and unmounted pass every key to the root, the
+/// stale ids naming no node that took their slots, and a fifth named after
+/// them frees all four and hears. The mounted ones keep their order when
+/// the places of unmounted ones between them are freed.
+#[test]
+fn unmounted_key_homes_hear_nothing_and_a_fifth_takes_their_places() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, NodeFlags::KEYS).unwrap();
+    let gone =
+        ["g1", "g2", "g3", "g4"].map(|name| w.add(root, name, [0.0, 0.0, 10.0, 10.0], KEYS_ONLY));
+    w.frame();
+    for &home in &gone {
+        w.phases.lease().set_key_home(home, true);
+    }
+    assert_eq!(press_a(&mut w)[0], heard_a("g4", "0 0"));
+    for &home in &gone {
+        w.phases.lease().unmount(home).unwrap();
+    }
+    w.frame();
+    let root_a = heard_a("root", "0 0");
+    assert_eq!(press_a(&mut w), slice::from_ref(&root_a), "stale homes");
+    assert_eq!(w.phases.lease().key_home(), None);
+    let named = |w: &Win| -> Vec<NodeId> {
+        w.phases
+            .tree
+            .key_homes()
+            .map(|homes| homes.newest_first().collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        named(&w).len(),
+        4,
+        "an unmount pays nothing: the places stay"
+    );
+
+    // A new node takes a gone one's slot; the stale id does not name it.
+    let fifth = w.add(root, "fifth", [0.0, 0.0, 10.0, 10.0], KEYS_ONLY);
+    w.frame();
+    assert!(
+        gone.iter().any(|home| home.index() == fifth.index()),
+        "a slot is reused"
+    );
+    assert_eq!(press_a(&mut w), slice::from_ref(&root_a), "a reused slot");
+    w.phases.lease().set_key_home(fifth, true);
+    assert_eq!(named(&w), [fifth], "the four places freed");
+    assert_eq!(press_a(&mut w), [heard_a("fifth", "0 0"), root_a]);
+
+    // Live, gone, live, gone, then a new one: the live keep their order.
+    let [l1, x1, l2, x2, l3] = ["l1", "x1", "l2", "x2", "l3"]
+        .map(|name| w.add(root, name, [0.0, 0.0, 10.0, 10.0], KEYS_ONLY));
+    w.frame();
+    for home in [l1, x1, l2, x2] {
+        w.phases.lease().set_key_home(home, true);
+    }
+    assert_eq!(
+        named(&w),
+        [x2, l2, x1, l1],
+        "the fifth dropped as the oldest"
+    );
+    for home in [x1, x2] {
+        w.phases.lease().unmount(home).unwrap();
+    }
+    w.frame();
+    w.phases.lease().set_key_home(l3, true);
+    assert_eq!(named(&w), [l3, l2, l1], "the live in their order");
+}
+
 /// The key home hears no key while a node has the focus, while it is
 /// hidden, below a modal root, in a closing (inert) root, or while it holds
 /// the key as its captor (it heard it first), and no older one hears it
 /// then, so its press and repeats name one node. One inside the modal root
 /// hears; each time the newest may not hear, the one before it does, and
-/// an unmount drops it.
+/// an unmounted one hears nothing.
 #[test]
 fn the_key_home_hears_no_key_from_a_focus_hidden_under_a_modal_or_inert() {
     let mut w = Win::new();

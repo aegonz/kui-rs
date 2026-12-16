@@ -1873,9 +1873,6 @@ impl Tree {
             debug_assert_eq!(loop_below, 0, "unmounted loops without anim or band flags");
         }
         self.work.unmounted(&self.table, count);
-        // The key homes in it leave with it (F-932): once an unmount, so no
-        // input pays for it.
-        self.drop_gone_key_homes();
         self.restructures += 1;
         self.mark_parent(parent, Change::Other);
         // A pop-up's root unmounted by hand (a lease, its own handler): its
@@ -6422,9 +6419,10 @@ impl Lease<'_> {
     /// before the last root with [`NodeFlags::KEYS`], as macOS sends keys
     /// to a window's main scroll view. The window keeps the last
     /// [`MAX_KEY_HOMES`] named, the newest first: naming one again makes it
-    /// the newest, and naming a fifth drops the oldest, which hears again
-    /// only when it is named again. The order is the order of naming, not
-    /// of roots.
+    /// the newest, and naming a fifth frees the places of the unmounted
+    /// ones and, with all four still mounted, drops the oldest, which hears
+    /// again only when it is named again. The order is the order of naming,
+    /// not of roots.
     ///
     /// A key goes to the newest that may hear one: mounted with `KEYS`,
     /// shown (not hidden or asleep), in no closing (inert) root, and in no
@@ -6442,9 +6440,11 @@ impl Lease<'_> {
     /// what it handles, they do not hear (a preempting hotkey still hears
     /// first). A focus anywhere takes the keys first, a pop-up root's own
     /// included (a sheet with no Tab stop focuses its root, so a key home
-    /// in it hears nothing while it is open). An unmount drops it.
-    /// A node not mounted is not named. A Build names one through
-    /// [`Kids::set_key_home`], as a main scroll does each time it builds.
+    /// in it hears nothing while it is open). An unmounted one hears
+    /// nothing, and its place is freed at a naming that needs it, so an
+    /// unmount pays nothing for it. A node not mounted is not named. A
+    /// Build names one through [`Kids::set_key_home`], as a main scroll
+    /// does each time it builds.
     pub fn set_key_home(&mut self, node: NodeId, on: bool) {
         self.phases.tree.name_key_home(node, on);
     }

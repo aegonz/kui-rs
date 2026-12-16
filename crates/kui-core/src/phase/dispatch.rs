@@ -4443,6 +4443,21 @@ impl Phases {
         if self.tree.focus.is_some() {
             return self.keys_along(0, heard, event, code, stamp, now);
         }
+        self.unfocused_route(heard, event, code, stamp, now)
+    }
+
+    /// [`Self::past_captor`] with no focus: the key home, then the last
+    /// root with `KEYS`. Out of line, so the focused route keeps its own
+    /// size.
+    #[inline(never)]
+    fn unfocused_route(
+        &mut self,
+        heard: Option<NodeId>,
+        event: &Event<'_>,
+        code: Option<KeyCode>,
+        stamp: Stamp,
+        now: Instant,
+    ) -> Option<NodeId> {
         let kp = KeyPass {
             pass: Pass::Route,
             key_code: code,
