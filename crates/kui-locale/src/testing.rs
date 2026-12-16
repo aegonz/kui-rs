@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
 use crate::raw::{CurrencyFacts, NumberStyle, RawFacts, StyleFacts};
-use crate::{CivilDateTime, DateText, Locale};
+use crate::{CivilDateTime, DateText, Fallbacks, Locale};
 
 /// The identifiers of the checked-in fixtures.
 ///
@@ -88,6 +88,15 @@ const TEXTS: [&str; 22] = [
     include_str!("../testing/ko_KR@calendar=iso8601.facts"),
     include_str!("../testing/ar_SA.facts"),
 ];
+
+/// The fallbacks `pattern` (the OS's syntax) takes in place when the
+/// forms' compiler reads it for `loc`: a flexible day period written as AM
+/// or PM, a field KUI does not write. Empty when it compiles as it is, or
+/// not at all. The self-check's rule for a form it leaves be.
+#[must_use]
+pub fn reported(pattern: &str, loc: &Locale) -> Fallbacks {
+    crate::date::reported(pattern, loc)
+}
 
 /// `pattern` (the OS's syntax) compiled for `loc` and written for `at`.
 ///

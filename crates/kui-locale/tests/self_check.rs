@@ -3,7 +3,7 @@
 //! differs from the OS's goldens, a host derives those again as their
 //! fallbacks, and what a named fallback already explains is left be.
 
-use kui_locale::samples::check;
+use kui_locale::samples::{check, derive_checked};
 use kui_locale::testing::{FIXTURE_IDS, Fixture, fixture};
 use kui_locale::{CivilDate, CivilDateTime, Currency, DateForm, Fallbacks, Fmt, Locale, date};
 
@@ -30,6 +30,11 @@ fn with_pattern(mut f: Fixture, key: &str, pattern: &str) -> Fixture {
     slot.1 = pattern.to_owned();
     f
 }
+
+/// The forms with a clock, which the self-check forces together.
+const CLOCKS: Fallbacks = Fallbacks::date(DateForm::Time)
+    .union(Fallbacks::date(DateForm::TimeSeconds))
+    .union(Fallbacks::date(DateForm::DateTime));
 
 fn at(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> CivilDateTime {
     CivilDateTime::new(
@@ -64,13 +69,11 @@ fn a_differing_golden_forces_its_fallback() {
         // The locale's own currency, past the seven sampled codes.
         ("ko_KR", "money.KRW.2", Fallbacks::CURRENCY),
         ("de_DE", "date.long.4", Fallbacks::date(DateForm::Long)),
-        ("de_DE", "time.short.0", Fallbacks::date(DateForm::Time)),
+        // A form with a clock forces the others with it.
+        ("de_DE", "time.short.0", CLOCKS),
         ("fr_FR", "tpl.MMMd.3", Fallbacks::date(DateForm::MonthDay)),
-        (
-            "ja_JP",
-            "datetime.medium.5",
-            Fallbacks::date(DateForm::DateTime),
-        ),
+        ("ja_JP", "datetime.medium.5", CLOCKS),
+        ("en_US", "time.medium.2", CLOCKS),
     ];
     for (id, key, want) in cases {
         let f = with_golden(fixture(id), key, "not what KUI writes");
@@ -104,6 +107,49 @@ fn a_differing_golden_forces_its_fallback() {
     assert_eq!(date(day, DateForm::Long, &forced).as_str(), "15.01.2026");
     let (forced, _) = Locale::from_raw_with(&de, Fallbacks::date(DateForm::Time));
     assert_eq!(date(day, DateForm::Time, &forced).as_str(), "15:04");
+}
+
+/// The clocks agree: one differing time in a 12-hour locale forces the
+/// time, the time with seconds and the date and time together, so no
+/// form keeps the 12-hour clock beside another in ISO 8601's, and the
+/// locale says so.
+#[test]
+fn the_clocks_fall_back_together() {
+    let f = with_golden(fixture("en_US"), "time.short.0", "not what KUI writes");
+    let (locale, fallbacks, forced) =
+        derive_checked(&f.raw, &|key| f.goldens.get(key).map(String::as_str));
+    assert_eq!(forced, CLOCKS);
+    assert!(fallbacks.contains(CLOCKS), "{fallbacks:?}");
+    assert!(!locale.hour12(), "the locale reads its forced time");
+    let day = at(2026, 1, 15, 15, 4);
+    for form in [DateForm::Time, DateForm::TimeSeconds, DateForm::DateTime] {
+        let text = date(day, form, &locale);
+        assert!(
+            !text.as_str().contains("PM") && text.as_str().contains("15:04"),
+            "{form:?}: {}",
+            text.as_str()
+        );
+    }
+    // A clean read forces nothing and keeps the 12-hour clock.
+    let f = fixture("en_US");
+    let (locale, _, forced) = derive_checked(&f.raw, &|key| f.goldens.get(key).map(String::as_str));
+    assert_eq!(forced, Fallbacks::NONE);
+    assert!(locale.hour12());
+}
+
+/// A money pair of marks a figure cannot hold falls back to the numbers'
+/// marks; the numbers' own pair still derived, so the decimal and percent
+/// styles are still checked.
+#[test]
+fn a_money_mark_fallback_still_checks_the_numbers() {
+    let mut f = fixture("en_US");
+    f.raw.currency_decimal = "$".to_owned();
+    let (_, taken) = Locale::from_raw(&f.raw);
+    assert!(taken.contains(Fallbacks::MARKS), "{taken:?}");
+    let f = with_golden(f, "decimal.3", "not what KUI writes");
+    let forced = checked(&f);
+    assert!(forced.contains(Fallbacks::DECIMAL), "{forced:?}");
+    assert!(!forced.contains(Fallbacks::CURRENCY), "{forced:?}");
 }
 
 /// A golden the OS did not give is not compared, and a style that fell
