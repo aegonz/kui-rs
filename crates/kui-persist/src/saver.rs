@@ -121,7 +121,9 @@ pub(crate) enum Written {
 
 /// Stores that hold a change the save thread has not written; a flush of
 /// every store returns at once while it is 0 and no sync is owed, and
-/// [`save_all_soon`] while it is 0.
+/// [`save_all_soon`] while it is 0. Kept by a store's change mark
+/// (`mark.rs`): never below the stores unsaved, and above it only while a
+/// step is under way.
 pub(crate) static DIRTY_STORES: AtomicUsize = AtomicUsize::new(0);
 
 struct Saver {

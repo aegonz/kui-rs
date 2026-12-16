@@ -128,11 +128,13 @@
 mod envelope;
 mod fs;
 mod load;
+mod mark;
 mod registry;
 mod saver;
 #[cfg(test)]
 mod shim;
 mod store;
+mod sync;
 #[cfg(target_vendor = "apple")]
 mod sys;
 mod write;

@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Prefs, TempDir, envelope_of, eventually, open, prefs, save, saved_size};
+use super::{Prefs, TempDir, envelope_of, eventually, manual, open, prefs, save, saved_size};
 use crate::fs::Op;
 use crate::saver::{Closed, Due, Job, Mode, Outcome, Tick, enlist};
 use crate::shim::{Call, Recorder};
@@ -127,6 +127,75 @@ fn a_stuck_writer_holds_up_no_other_store() {
     );
     assert_eq!(flushing.join().expect("the flusher"), Flushed::Saved);
     assert_eq!(saved_size(&dir), Some(2));
+}
+
+/// A `touch` takes no lock a save holds: while a save's pull is held, a
+/// touch on another thread returns. The save under way read its change
+/// count before its pull, so the store stays unsaved after it, and the next
+/// flush runs the pull again and writes what the source holds then (a save
+/// that read its count after the pull would take the touch as saved, and
+/// the file would keep 1). No clock decides: the pull is let go only after
+/// the touch returned, or the wait for it gave up. The waits are long, as
+/// they only end a failing run (a touch that waits for the pull waits for
+/// good): the pull waits longer than the touch's wait, so a touch that
+/// waited cannot return in time when the pull gives up.
+#[test]
+fn a_touch_does_not_wait_for_a_save() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, PoisonError};
+
+    let dir = TempDir::new("touch-no-wait");
+    let source = Arc::new(AtomicU32::new(1));
+    let (entered, entered_rx) = mpsc::channel::<()>();
+    let (let_go, let_go_rx) = mpsc::channel::<()>();
+    let gate = Mutex::new(Some((entered, let_go_rx)));
+    let read = Arc::clone(&source);
+    let pull: crate::Pull<Prefs> = Box::new(move |p| {
+        p.font_size = read.load(Ordering::Relaxed);
+        // The first pull waits for the test; the ones after pass.
+        let first = gate.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((entered, let_go)) = first {
+            entered.send(()).expect("the test waits");
+            let_go
+                .recv_timeout(Duration::from_mins(2))
+                .expect("the test lets the pull go");
+        }
+    });
+    let (store, _) = Store::<Prefs>::open_with_pull(dir.path(), manual(), pull).expect("open");
+    store.touch();
+    let for_flush = store.clone();
+    let flushing = thread::spawn(move || for_flush.flush(Duration::from_mins(3)));
+    entered_rx
+        .recv_timeout(Duration::from_mins(1))
+        .expect("a save's pull started");
+    source.store(2, Ordering::Relaxed);
+    let for_touch = store.clone();
+    let (touched, touched_rx) = mpsc::channel::<()>();
+    let touching = thread::spawn(move || {
+        for_touch.touch();
+        touched.send(()).expect("the test waits");
+    });
+    let returned = touched_rx.recv_timeout(Duration::from_mins(1)).is_ok();
+    let_go.send(()).expect("let the pull go");
+    touching.join().expect("the toucher");
+    assert!(returned, "a touch waited for a save's pull");
+    assert_eq!(
+        flushing.join().expect("the flusher"),
+        Flushed::Saved,
+        "the held save"
+    );
+    // The held save may already be followed by the next one (a flush pass
+    // that settles the folder's sync): either way the file ends at 2.
+    let flushed = store.flush(Duration::from_mins(1));
+    assert!(
+        matches!(flushed, Flushed::Saved | Flushed::Clean),
+        "{flushed:?}"
+    );
+    assert_eq!(
+        envelope_of(&dir, "prefs.json")["data"]["font_size"],
+        2,
+        "the touch during the save was taken as saved by it"
+    );
 }
 
 /// A save that is not the thread's own (here `save_now`) also ends the
