@@ -801,11 +801,22 @@ fn a_chord_or_a_menu_command_closes_the_menu_and_goes_on() {
             command: None,
             stamp: Window::stamp(),
         };
-        w.push(match case {
-            "Command-K" => chord(Modifiers::SUPER),
-            "Control-K" => chord(Modifiers::CONTROL),
-            _ => Window::command(Command::Copy, false),
-        });
+        // A chord's modifier is pressed first, as a host sends it.
+        match case {
+            "Command-K" => {
+                w.push(Window::key_input(NamedKey::Super, true, Modifiers::SUPER));
+                w.push(chord(Modifiers::SUPER));
+            }
+            "Control-K" => {
+                w.push(Window::key_input(
+                    NamedKey::Control,
+                    true,
+                    Modifiers::CONTROL,
+                ));
+                w.push(chord(Modifiers::CONTROL));
+            }
+            _ => w.push(Window::command(Command::Copy, false)),
+        }
         w.dispatch();
         w.settle();
         assert!(!w.is_open(), "{case}: closed");
@@ -817,6 +828,71 @@ fn a_chord_or_a_menu_command_closes_the_menu_and_goes_on() {
             assert_eq!(heard, [(Pass::LastStop, 'k')], "{case}: it went on");
         }
     }
+}
+
+/// F-986: a modifier already held when the menu took the keys (a
+/// Control-click's Control, or Command, or Shift) makes no chord: with it
+/// still held the arrows move and Enter picks. Pressed again (its other
+/// key), or let go and then held with a key, a Control or a Command makes
+/// one: the menu closes and the key goes on; a Shift leaves the arrows to
+/// the window. A chord whose modifier came with no press of its own (an
+/// edge the host never sent) is still one.
+#[test]
+fn a_modifier_held_from_the_opening_makes_no_chord() {
+    for (key, held, chord) in [
+        (NamedKey::Control, Modifiers::CONTROL, true),
+        (NamedKey::Super, Modifiers::SUPER, true),
+        (NamedKey::Shift, Modifiers::SHIFT, false),
+    ] {
+        for then in ["Enter", "again", "let go"] {
+            let mut w = Window::new(Options::default());
+            w.push(Input::Modifiers {
+                modifiers: held,
+                stamp: Window::stamp(),
+            });
+            w.dispatch();
+            let rows = w.open();
+            let at = format!("{key:?}, then {then}");
+            w.push(Window::key_input(NamedKey::ArrowDown, true, held));
+            w.push(Window::key_input(NamedKey::ArrowDown, false, held));
+            w.dispatch();
+            w.frame();
+            assert!(w.is_open(), "{at}: held from the opening");
+            assert_eq!(w.highlight(rows), Some(top_of(0)), "{at}: it moved");
+            match then {
+                "Enter" => w.push(Window::key_input(NamedKey::Enter, true, held)),
+                "again" => w.push(Window::key_input(key, true, held)),
+                _ => w.push(Window::key_input(key, false, Modifiers::NONE)),
+            }
+            if then != "Enter" {
+                w.push(Window::key_input(NamedKey::ArrowDown, true, held));
+            }
+            w.dispatch();
+            w.settle();
+            if then == "Enter" {
+                assert_eq!(w.picked(), [0], "{at}: Enter picks");
+                assert!(!w.is_open(), "{at}: picked");
+            } else if chord {
+                assert!(!w.is_open(), "{at}: a chord");
+                assert!(w.picked().is_empty(), "{at}: nothing picked");
+            } else {
+                assert!(w.is_open(), "{at}: no chord");
+                assert_eq!(w.highlight(rows), Some(top_of(0)), "{at}: not moved");
+            }
+        }
+    }
+    // The chord's modifier with no press edge: nothing was held at the
+    // opening, so it is one.
+    let mut w = Window::new(Options::default());
+    let _rows = w.open();
+    w.push(Window::key_input(
+        NamedKey::ArrowDown,
+        true,
+        Modifiers::CONTROL,
+    ));
+    w.dispatch();
+    w.settle();
+    assert!(!w.is_open(), "no edge: still a chord");
 }
 
 /// A press and a release after a wheel in the same batch pick the row

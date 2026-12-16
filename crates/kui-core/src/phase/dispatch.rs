@@ -1363,6 +1363,14 @@ impl<'a> EventCx<'a> {
         self.lease.phases.input.keys.fresh
     }
 
+    /// The modifiers held, as the host last told ([`Input::Modifiers`]):
+    /// what a node that takes the focus finds already held (a menu opened
+    /// by a Control-click finds Control).
+    #[must_use]
+    pub const fn held_modifiers(&self) -> Modifiers {
+        self.lease.phases.input.keys.mods.held
+    }
+
     /// The node's props: what its parent's reconcile bound it to
     /// ([`super::Kids::child`]), or `None` when a reconcile did not make
     /// the node. The read is untracked, since input runs in no lane: a

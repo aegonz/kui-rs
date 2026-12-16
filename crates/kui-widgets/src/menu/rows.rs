@@ -18,7 +18,11 @@
 //! away (by the bar), they bring it back instead. A menu-bar command or a
 //! Command or Control chord closes the menu and is not handled, so it goes
 //! on to the window's hotkeys; a modifier key's own press or release, and a
-//! held command's repeat, close nothing. A hotkey node that preempts
+//! held command's repeat, close nothing. A modifier already held when the
+//! menu took the keys (a Control-click's Control) is no part of a key:
+//! with it still held, the arrows move and Enter picks; pressed again, it
+//! makes a chord. A menu-bar command still closes the menu, whatever was
+//! held at the opening. A hotkey node that preempts
 //! (`MountSpec::hotkeys_preempt`) hears a chord first: one it handles never
 //! reaches the menu, which stays open (a limit).
 
@@ -84,17 +88,20 @@ where
         RowsBody {
             seen: None,
             pressed: false,
+            stale: Modifiers::NONE,
             _props: PhantomData,
         }
     }
 }
 
 /// The rows' body: the list its Place last saw, to follow the keys' row
-/// to its value when the list changes while the menu is open, and whether
-/// a primary press on the rows waits for its release.
+/// to its value when the list changes while the menu is open, whether a
+/// primary press on the rows waits for its release, and the modifiers
+/// held since before the rows took the keys.
 pub(crate) struct RowsBody<S, M, T> {
     seen: Option<MenuItems<T>>,
     pressed: bool,
+    stale: Modifiers,
     _props: PhantomData<fn() -> (S, M)>,
 }
 
@@ -205,14 +212,36 @@ where
                 }
                 Handled::No
             }
+            // A modifier's own press or release asks nothing of the rows.
+            // A press makes it part of a key again; a key whose modifiers
+            // lack one held from before tells it was let go. Its own flag
+            // may be in `modifiers` or not, as the host sends it.
+            Event::Key {
+                key,
+                pressed,
+                modifiers,
+                ..
+            } if is_modifier(key) => {
+                self.stale = both(self.stale, modifiers);
+                if pressed {
+                    self.stale = without(self.stale, modifier_of(key));
+                }
+                Handled::No
+            }
             Event::Key {
                 key,
                 pressed: true,
                 repeat,
                 modifiers,
                 ..
-            } => key_down(cx, rows, key, repeat, modifiers),
+            } => {
+                self.stale = both(self.stale, modifiers);
+                key_down(cx, rows, key, repeat, without(modifiers, self.stale))
+            }
             Event::FocusGained { .. } => {
+                // What is held now was pressed before the rows took the
+                // keys: no part of a key while it stays held.
+                self.stale = cx.held_modifiers();
                 // The focus's reveal is the highlighted row, or else what
                 // the port shows now: never the whole list, which would
                 // scroll a menu opened scrolled back to its top.
@@ -245,10 +274,6 @@ where
     M: Copy + PartialEq + Send + 'static,
     T: Copy + PartialEq + Send + Sync + 'static,
 {
-    if is_modifier(key) {
-        // A modifier's own edge, its flag in `modifiers` on some hosts.
-        return Handled::No;
-    }
     if modifiers.contains(Modifiers::SUPER) || modifiers.contains(Modifiers::CONTROL) {
         // A chord no menu bar owns: as a menu-bar command. Its repeats
         // never come here: the core sends a repeat only to the node that
@@ -316,6 +341,45 @@ const fn is_modifier(key: Key) -> bool {
                 | NamedKey::ScrollLock
         )
     )
+}
+
+/// The four modifiers, each with its key.
+const MODIFIERS: [(NamedKey, Modifiers); 4] = [
+    (NamedKey::Shift, Modifiers::SHIFT),
+    (NamedKey::Control, Modifiers::CONTROL),
+    (NamedKey::Alt, Modifiers::ALT),
+    (NamedKey::Super, Modifiers::SUPER),
+];
+
+/// The modifier `key` is; none for a lock key.
+fn modifier_of(key: Key) -> Modifiers {
+    MODIFIERS
+        .iter()
+        .find_map(|&(named, bit)| (key == Key::Named(named)).then_some(bit))
+        .unwrap_or(Modifiers::NONE)
+}
+
+/// The modifiers in both `a` and `b`.
+fn both(a: Modifiers, b: Modifiers) -> Modifiers {
+    let mut out = Modifiers::NONE;
+    for (_, bit) in MODIFIERS {
+        if a.contains(bit) && b.contains(bit) {
+            out |= bit;
+        }
+    }
+    out
+}
+
+/// The modifiers in `a` and not in `b`: a key's, less those held from
+/// before the rows took the keys.
+fn without(a: Modifiers, b: Modifiers) -> Modifiers {
+    let mut out = Modifiers::NONE;
+    for (_, bit) in MODIFIERS {
+        if a.contains(bit) && !b.contains(bit) {
+            out |= bit;
+        }
+    }
+    out
 }
 
 /// The pointer's place beside the rows' width: no row is under it.

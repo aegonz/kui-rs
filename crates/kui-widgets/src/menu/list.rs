@@ -53,8 +53,10 @@ kui_core::state! {
 /// nothing, so a second Enter picks again). Enter picks the highlighted
 /// row where the port shows it; a release picks only after a press on the
 /// rows. A menu-bar command, or a chord with Command or Control, closes the
-/// menu with `Reason::Key` and goes on to the window's hotkeys. Tab and
-/// Escape are the pop-up's.
+/// menu with `Reason::Key` and goes on to the window's hotkeys; a modifier
+/// already held when the menu took the keys (a Control-click's Control) is
+/// no part of a chord until it is pressed again. Tab and Escape are the
+/// pop-up's.
 ///
 /// A change to the enabled or checked rows while the menu is open builds
 /// the list again and runs the rows' and the highlight's lanes that read
