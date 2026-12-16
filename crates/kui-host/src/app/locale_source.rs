@@ -99,10 +99,11 @@ pub struct LocaleRead {
     pub calendar: String,
 }
 
-/// `id`'s locale (the current one with the user's overrides when `None`),
-/// derived from its raw facts and checked against the OS (design note
-/// §3.3). Blocking: a reader thread calls it, never the main thread or a
-/// frame.
+/// `id`'s locale, derived from its raw facts and checked against the OS
+/// (design note §3.3).
+///
+/// `None` reads the current locale with the user's overrides. Blocking: a
+/// reader thread calls it, never the main thread or a frame.
 ///
 /// One read of the raw facts and of the OS's output for kui-locale's
 /// sample set, from the same locale; then [`Locale::from_raw`], and
