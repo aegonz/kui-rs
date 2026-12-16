@@ -19,12 +19,13 @@ pub use panels::PANELS;
 pub use scheme::{DARK_TITANIUM, PERSIMMON, accent_row};
 
 use kui_widgets::feel::{Curve, Kernel, PartRow, PopupMetrics, PopupMotion, ScrollMetrics};
-use kui_widgets::{Feel, Part, Theme};
+use kui_widgets::{Feel, Finish, Part, Theme};
 
 use crate::kernel::{
     FIELD_RING, FOCUS_RING, RUBBER_BAY, RUBBER_DECK, RUBBER_DOME, RUBBER_FLOAT, RUBBER_KEY,
     RUBBER_NEGATIVE, RUBBER_POSITIVE, RUBBER_RAISED,
 };
+use crate::widgets::controls::{RUBBER_CHECK, RUBBER_CHECK_PRIMARY};
 use crate::widgets::keys::{RUBBER_HINT, RUBBER_MICRO_KEY, RUBBER_STRIP_KEY};
 use crate::widgets::popups::{RUBBER_MENU_ITEM, RUBBER_POPOVER, RUBBER_TOOLTIP};
 use crate::widgets::rows::{
@@ -179,6 +180,8 @@ pub static RUBBER: Feel = Feel::new(
     ]),
 )
 .part(Part::SKELETON, &RUBBER_SKELETON)
+.part(Part::CHECK, &RUBBER_CHECK)
+.with(Part::CHECK, Finish::Primary, &RUBBER_CHECK_PRIMARY)
 .with_catalog(&PANELS);
 
 /// Compile-time budget check: Soft Rubber stays within `kui-widgets`'s part caps.

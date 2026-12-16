@@ -1558,8 +1558,8 @@ fn min_refused_diff_pixels(
 #[test]
 fn oracle_pixels_for_every_distinct_recipe_state_position_and_feel() {
     let swatches = distinct_matrix_swatches();
-    // 47 unpositioned distinct (part, finish) × 7 states + 12 positioned × 7 × 4 × 2 = 1001.
-    assert_eq!(swatches.len(), 47 * 7 + 12 * 7 * 4 * 2);
+    // 49 unpositioned distinct (part, finish) × 7 states + 12 positioned × 7 × 4 × 2 = 1015.
+    assert_eq!(swatches.len(), 49 * 7 + 12 * 7 * 4 * 2);
 
     let probe_light = Theme::new(CERAMIC_FIELD, PERSIMMON, &probe::FEEL);
     let trough_light = THEME_LIGHT;
@@ -1695,7 +1695,8 @@ fn assert_rubber_dark_and_light_matrix_differ(swatches: &[RunSwatch], dark: &The
         .count();
     assert!(
         diff > 10_000,
-        "RUBBER dark vs light must differ materially across the 987-swatch matrix"
+        "RUBBER dark vs light must differ materially across the {}-swatch matrix",
+        swatches.len()
     );
 }
 
@@ -1826,13 +1827,7 @@ fn oracle_refused_pixels_differ_across_finishes_schemes_positions_and_scales() {
 /// (1.2 A4), until the PR of each control that draws one gives CNC Trough
 /// its look. The list only shrinks: styling a part on it fails the test
 /// below until the part leaves the list.
-const UNSTYLED: [Part; 5] = [
-    Part::TRACK,
-    Part::FILL,
-    Part::THUMB,
-    Part::CHECK,
-    Part::RADIO,
-];
+const UNSTYLED: [Part; 4] = [Part::TRACK, Part::FILL, Part::THUMB, Part::RADIO];
 
 /// CNC Trough gives a row of its own to every catalog-0 part but the ones on
 /// [`UNSTYLED`], to none of those, and to every part of the panels catalog
@@ -1932,6 +1927,26 @@ fn trough_styles_the_tooltip_card_with_one_drop_and_its_text_reads() {
         .count();
     assert_eq!(drops, 1, "one outer drop");
     assert_card_text_reads(&TROUGH, Part::TOOLTIP, &[CERAMIC_FIELD, MACHINED_DARK]);
+}
+
+/// A checkbox's box is styled in both its finishes, in its part's room:
+/// off and on are two recipes, on draws its glyph in the accent's ink, and
+/// a disabled box, on or off, mutes its glyph.
+#[test]
+fn trough_styles_the_checkbox() {
+    assert!(TROUGH.styles(Part::CHECK));
+    assert!(TROUGH.fits());
+    let off = TROUGH.recipe(Part::CHECK, Finish::Neutral);
+    let on = TROUGH.recipe(Part::CHECK, Finish::Primary);
+    assert!(!std::ptr::eq(off, on), "off and on are two recipes");
+    for state in [State::Idle, State::Hover, State::Pressed, State::Selected] {
+        assert_eq!(on.look(state).ink, Token::AccentInk, "{state:?}");
+    }
+    assert_eq!(off.look(State::Selected).ink, Token::AccentInk);
+    for recipe in [off, on] {
+        assert_eq!(recipe.look(State::Disabled).ink, Token::Muted);
+        assert_eq!(recipe.layout.min, Size::new(18.0, 18.0));
+    }
 }
 
 /// A notice's glyph and text take [`notice_ink`] of its tone: each NOTICE

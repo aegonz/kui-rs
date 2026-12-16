@@ -12,6 +12,8 @@
 //! that did less stops instead of reading as faster.
 //!
 //! `widgets/feel_switch_parts` switches the feel over every part, and
+//! `widgets/feel_switch_generic` over the generic set's (the parts later
+//! controls draw: the checkbox's first), and
 //! `widgets/declared_part_paint_1k` with its `_styled` and `_lent` arms
 //! repaints 1,000 tiles painting `KEY`, an app catalog's part the feel
 //! styles, and one whose row `KEY` lends (`kui_widgets::ab::DeclaredArm`).
@@ -143,6 +145,12 @@ fn widgets_alloc(c: &mut Criterion) {
         &mut group,
         "feel_switch_parts",
         FeelSwitchPartsLoad::new,
+        FeelSwitchPartsLoad::frame,
+    );
+    row(
+        &mut group,
+        "feel_switch_generic",
+        FeelSwitchPartsLoad::generic,
         FeelSwitchPartsLoad::frame,
     );
     row(

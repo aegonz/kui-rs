@@ -870,6 +870,7 @@ mod tests {
         "widgets/scheme_fade_start_1k",
         "widgets/scheme_fade_frame_1k",
         "widgets/feel_switch_parts",
+        "widgets/feel_switch_generic",
         "widgets/declared_part_paint_1k",
         "widgets/declared_part_paint_1k_styled",
         "widgets/declared_part_paint_1k_lent",

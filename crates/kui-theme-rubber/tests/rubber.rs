@@ -1019,13 +1019,7 @@ fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
 /// (1.2 A4), until the PR of each control that draws one gives Soft Rubber
 /// its look. The list only shrinks: styling a part on it fails the test
 /// below until the part leaves the list.
-const UNSTYLED: [Part; 5] = [
-    Part::TRACK,
-    Part::FILL,
-    Part::THUMB,
-    Part::CHECK,
-    Part::RADIO,
-];
+const UNSTYLED: [Part; 4] = [Part::TRACK, Part::FILL, Part::THUMB, Part::RADIO];
 
 /// Soft Rubber gives a row of its own to every catalog-0 part but the ones on
 /// [`UNSTYLED`], to none of those, and to every part of the panels catalog
@@ -1125,6 +1119,26 @@ fn rubber_styles_the_tooltip_card_with_one_drop_and_its_text_reads() {
         .count();
     assert_eq!(drops, 1, "one outer drop");
     assert_card_text_reads(&RUBBER, Part::TOOLTIP, &[DARK_TITANIUM]);
+}
+
+/// A checkbox's box is styled in both its finishes, in its part's room:
+/// off and on are two recipes, on draws its glyph in the accent's ink, and
+/// a disabled box, on or off, mutes its glyph.
+#[test]
+fn rubber_styles_the_checkbox() {
+    assert!(RUBBER.styles(Part::CHECK));
+    assert!(RUBBER.fits());
+    let off = RUBBER.recipe(Part::CHECK, Finish::Neutral);
+    let on = RUBBER.recipe(Part::CHECK, Finish::Primary);
+    assert!(!std::ptr::eq(off, on), "off and on are two recipes");
+    for state in [State::Idle, State::Hover, State::Pressed, State::Selected] {
+        assert_eq!(on.look(state).ink, Token::AccentInk, "{state:?}");
+    }
+    assert_eq!(off.look(State::Selected).ink, Token::AccentInk);
+    for recipe in [off, on] {
+        assert_eq!(recipe.look(State::Disabled).ink, Token::Muted);
+        assert_eq!(recipe.layout.min, Size::new(18.0, 18.0));
+    }
 }
 
 /// A notice's glyph and text take [`notice_ink`] of its tone: each NOTICE

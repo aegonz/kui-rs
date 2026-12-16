@@ -5,6 +5,7 @@
 use kui_widgets::Token;
 use kui_widgets::feel::{CornerRadii, EdgeInsets, Layer, Layout, Recipe, Shade, Size, StateLook};
 
+pub(crate) mod controls;
 pub(crate) mod keys;
 pub(crate) mod popups;
 pub(crate) mod rows;

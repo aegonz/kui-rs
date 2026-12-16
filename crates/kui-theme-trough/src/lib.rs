@@ -22,12 +22,13 @@ pub use panels::PANELS;
 pub use scheme::{CERAMIC_FIELD, CLOUD, CYAN, GLACIER, MACHINED_DARK, PERSIMMON, PLUM, accent_row};
 
 use kui_widgets::feel::{Curve, Kernel, PartRow, PopupMetrics, PopupMotion, ScrollMetrics};
-use kui_widgets::{Feel, Part, Theme};
+use kui_widgets::{Feel, Finish, Part, Theme};
 
 use crate::kernel::{
     TROUGH_BAY, TROUGH_DECK, TROUGH_FIELD_RING, TROUGH_FLOAT, TROUGH_FOCUS_RING, TROUGH_KEY,
     TROUGH_NEGATIVE, TROUGH_POSITIVE, TROUGH_PRIMARY, TROUGH_RAISED,
 };
+use crate::widgets::controls::{TROUGH_CHECK, TROUGH_CHECK_PRIMARY};
 use crate::widgets::keys::{TROUGH_HINT, TROUGH_MICRO_KEY, TROUGH_STRIP_KEY};
 use crate::widgets::popups::{TROUGH_MENU_ITEM, TROUGH_POPOVER, TROUGH_TOOLTIP};
 use crate::widgets::rows::{
@@ -183,6 +184,8 @@ pub static TROUGH: Feel = Feel::new(
     ]),
 )
 .part(Part::SKELETON, &TROUGH_SKELETON)
+.part(Part::CHECK, &TROUGH_CHECK)
+.with(Part::CHECK, Finish::Primary, &TROUGH_CHECK_PRIMARY)
 .with_catalog(&PANELS);
 
 /// Compile-time budget check: CNC Trough stays within `kui-widgets`'s part caps.

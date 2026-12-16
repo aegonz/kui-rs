@@ -847,3 +847,20 @@ fn feel_switch_parts_allocates_nothing_and_same_feel_visits_zero() {
         "positive control: switching to the same feel visits 0 nodes"
     );
 }
+
+/// `widgets/feel_switch_generic`: the generic set's 10 parts in every
+/// finish (50 tiles) switch feel with 0 allocations and a Paint of every
+/// tile, and a switch to the same feel visits 0 nodes.
+#[test]
+fn feel_switch_generic_allocates_nothing_and_same_feel_visits_zero() {
+    let mut load = FeelSwitchPartsLoad::generic();
+    assert_eq!(load.tile_count(), 50);
+    for _ in 0..8 {
+        load.frame();
+    }
+    let (allocs, folded) = allocations(|| (0..8).map(|_| load.frame()).sum::<u64>());
+    assert_eq!(allocs, 0, "warm feel_switch_generic allocates 0");
+    assert!(folded > 0, "every switch painted all 50 tiles");
+    let (same_allocs, same_visits) = allocations(|| load.same_feel_frame());
+    assert_eq!((same_allocs, same_visits), (0, Visits::default()));
+}

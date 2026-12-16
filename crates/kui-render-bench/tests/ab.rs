@@ -213,7 +213,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          widgets/feel_switch_1k\nwidgets/feel_override_1k\nwidgets/scheme_switch_1k\n\
          widgets/reconcile_10k_equal\nwidgets/release_ease_1k\n\
          widgets/scheme_fade_start_1k\nwidgets/scheme_fade_frame_1k\n\
-         widgets/feel_switch_parts\n\
+         widgets/feel_switch_parts\nwidgets/feel_switch_generic\n\
          widgets/declared_part_paint_1k\nwidgets/declared_part_paint_1k_styled\n\
          widgets/declared_part_paint_1k_lent\nwidgets/room_paint_switch\n\
          widgets/spinner_tick\nwidgets/busy_bar_tick\n\
@@ -548,6 +548,7 @@ fn the_widgets_workloads_allocate_nothing_once_warm() {
             "widgets/scheme_fade_start_1k",
             "widgets/scheme_fade_frame_1k",
             "widgets/feel_switch_parts",
+            "widgets/feel_switch_generic",
             "widgets/declared_part_paint_1k",
             "widgets/declared_part_paint_1k_styled",
             "widgets/declared_part_paint_1k_lent",

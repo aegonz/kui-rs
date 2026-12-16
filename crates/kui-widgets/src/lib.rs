@@ -94,7 +94,9 @@
 pub mod ab;
 mod button;
 pub mod catalog;
+mod change;
 pub mod chassis;
+mod check;
 mod chip;
 mod clip;
 mod container;
@@ -203,6 +205,7 @@ pub(crate) mod kinds {
         REQUEST_STATUS = 40;
         MENU_ROWS = 41;
         MENU_HIGHLIGHT = 42;
+        CHECKBOX = 43;
         TIP = 44;
         TIP_HOST = 45;
         TOOLTIP = 46;
@@ -244,7 +247,9 @@ pub use button::{
     Button, ButtonBody, Click, CueTrigger, CueWatch, Interaction, Response, button_state,
 };
 pub use catalog::{Catalog, WIDGETS};
+pub use change::{Bind, Change, OnChange, Put};
 pub use chassis::{CUES, Cue, Cues};
+pub use check::{Checkbox, CheckboxBody};
 pub use chip::{
     Chip, ChipBody, ChipCell, ChipSource, ChipValue, Led, LedBody, ToneCell, ToneSource,
     chip_word_ink,

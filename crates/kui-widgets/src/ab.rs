@@ -1867,6 +1867,78 @@ static PARTS_SWITCH: Feel = {
 
 const _: () = assert!(PARTS_SWITCH.fits());
 
+// `widgets/feel_switch_generic`: the generic set (1.2 A4) on a board of
+// its own, all 10 parts on it from the first, so the 26-part row above
+// keeps its count and a later control moves neither row's.
+
+/// The generic set: the parts later controls draw.
+static GENERIC_PARTS: [Part; GENERIC_PART_COUNT] = [
+    Part::TRACK,
+    Part::FILL,
+    Part::THUMB,
+    Part::CHECK,
+    Part::RADIO,
+    Part::MENU_ITEM,
+    Part::POPOVER,
+    Part::TOOLTIP,
+    Part::NOTICE,
+    Part::SKELETON,
+];
+
+/// How many parts the generic set holds.
+const GENERIC_PART_COUNT: usize = 10;
+
+/// The generic board's recipes: for each feel (0 installed, 1 the
+/// switch's), part and finish, the probe's recipe of the part in its own
+/// room. The switch's draws a wider radius and an `AccentRing` border, as
+/// [`PARTS_SWITCH_RECIPES`] does for a box, in the same room.
+#[allow(clippy::large_stack_arrays)]
+static GENERIC_RECIPES: [[[Recipe; FINISHES]; GENERIC_PART_COUNT]; 2] = {
+    let base = *probe::FEEL.recipe(Part::KEY, Finish::Neutral);
+    let mut out = [[[base; FINISHES]; GENERIC_PART_COUNT]; 2];
+    let mut p = 0;
+    while p < GENERIC_PART_COUNT {
+        let part = GENERIC_PARTS[p];
+        let mut f = 0;
+        while f < FINISHES {
+            let mut r = *probe::FEEL.recipe(part, Finish::ALL[f]);
+            r.layout = part.room();
+            out[0][p][f] = r;
+            r.radius = Corners::all(7.0);
+            r.border_w = 1.5;
+            r.states[State::Idle as usize].border = Token::AccentRing;
+            out[1][p][f] = r;
+            f += 1;
+        }
+        p += 1;
+    }
+    out
+};
+
+/// Feel `at`'s row of the generic set's part `p`.
+const fn generic_row(at: usize, p: usize) -> PartRow {
+    let r = &GENERIC_RECIPES[at][p];
+    PartRow::of([&r[0], &r[1], &r[2], &r[3], &r[4]])
+}
+
+/// The probe's feel with a row of its own for every part of the generic
+/// set: feel `at` of [`GENERIC_RECIPES`].
+const fn generic_feel(name: &'static str, at: usize) -> Feel {
+    let mut feel = probe::FEEL.derive(name);
+    let mut p = 0;
+    while p < GENERIC_PART_COUNT {
+        feel = feel.row(GENERIC_PARTS[p], generic_row(at, p));
+        p += 1;
+    }
+    feel
+}
+
+/// The generic board's installed feel, and the one it switches to.
+static GENERIC_INSTALLED: Feel = generic_feel("bench generic", 0);
+static GENERIC_SWITCH: Feel = generic_feel("bench generic switch", 1);
+
+const _: () = assert!(GENERIC_INSTALLED.fits() && GENERIC_SWITCH.fits());
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PartBenchTile {
     part: Part,
@@ -1938,11 +2010,16 @@ impl Component for PartsBoard {
 /// `widgets/feel_switch_parts` (`MT-D6 §11` item 11): switches a scope holding
 /// every [`Part`] of catalog 0 and the panels catalog (registered).
 ///
+/// [`Self::generic`] is `widgets/feel_switch_generic`, the generic set's
+/// board.
+///
 /// Mounts all 26 [`Part`]s across all 5 [`Finish`]es (plus all 4 [`Position`]s
 /// × 2 [`Axis`]es on every positioned part = 235 tiles). Every switch frame
 /// asserts zero Build/Measure/Place visits, exact Paint visits equal to the
 /// tile count, and every tile segment written again.
 pub struct FeelSwitchPartsLoad {
+    /// The row's name, for the asserts.
+    name: &'static str,
     phases: Phases,
     delta: FrameDelta,
     themes: Themes,
@@ -1964,8 +2041,29 @@ impl FeelSwitchPartsLoad {
     /// layouts).
     #[must_use]
     pub fn with_feels(theme: Theme, other_feel: &'static Feel) -> Self {
+        Self::mount("feel_switch_parts", &theme, other_feel, &BENCH_PARTS)
+    }
+
+    /// `widgets/feel_switch_generic`: the 10 parts of the generic set in all
+    /// 5 finishes (50 tiles), under the probe's theme with a row of its own
+    /// for each, alternating against a feel with a distinct recipe for every
+    /// `(Part, Finish)` in the same room.
+    #[must_use]
+    pub fn generic() -> Self {
+        let theme = Theme::new(probe::SCHEME, probe::PALETTE, &GENERIC_INSTALLED);
+        Self::mount(
+            "feel_switch_generic",
+            &theme,
+            &GENERIC_SWITCH,
+            &GENERIC_PARTS,
+        )
+    }
+
+    /// Mount `parts` in every finish (and every position and axis of a
+    /// positioned part) under `theme`, and alternate against `other_feel`.
+    fn mount(name: &'static str, theme: &Theme, other_feel: &'static Feel, parts: &[Part]) -> Self {
         let mut tiles = Vec::with_capacity(235);
-        for &part in &BENCH_PARTS {
+        for &part in parts {
             for finish in Finish::ALL {
                 if part.positioned() {
                     for position in [
@@ -2018,6 +2116,7 @@ impl FeelSwitchPartsLoad {
         phases.frame(true, &mut delta);
         delta.reset();
         Self {
+            name,
             phases,
             delta,
             themes,
@@ -2027,7 +2126,8 @@ impl FeelSwitchPartsLoad {
         }
     }
 
-    /// Number of mounted part tiles (`235`: 115 unpositioned + 120 positioned).
+    /// Number of mounted part tiles (`235`: 115 unpositioned + 120
+    /// positioned; `50` on the generic board).
     #[must_use]
     pub const fn tile_count(&self) -> usize {
         self.tiles
@@ -2049,20 +2149,21 @@ impl FeelSwitchPartsLoad {
         } else {
             FeelId::INSTALLED
         };
+        let name = self.name;
         assert!(
             self.themes.set_feel(&mut self.phases.lease(), target),
-            "each feel_switch_parts frame flips feel"
+            "each {name} frame flips feel"
         );
         self.phases.frame(false, &mut self.delta);
         let visits = self.phases.visits().since(before);
         let want = self.tiles as u64;
-        assert_eq!(visits.lane(BUILD), 0, "feel_switch_parts runs 0 Build");
-        assert_eq!(visits.lane(MEASURE), 0, "feel_switch_parts runs 0 Measure");
-        assert_eq!(visits.lane(PLACE), 0, "feel_switch_parts runs 0 Place");
+        assert_eq!(visits.lane(BUILD), 0, "{name} runs 0 Build");
+        assert_eq!(visits.lane(MEASURE), 0, "{name} runs 0 Measure");
+        assert_eq!(visits.lane(PLACE), 0, "{name} runs 0 Place");
         assert_eq!(
             visits.lane(PAINT),
             want,
-            "feel_switch_parts paints every mounted part tile"
+            "{name} paints every mounted part tile"
         );
         assert_eq!(
             self.delta.segments().len(),

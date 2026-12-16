@@ -73,8 +73,8 @@ use kui_types::icon::{IconSet, IconWeight};
 use kui_types::{Modifiers, NamedKey, Shortcut, ShortcutKey, Size};
 use kui_widgets::menu::{MenuButton, MenuItem, MenuItems, RowMask};
 use kui_widgets::{
-    BusyBar, Button, Component, Elevation, Glyph, Icon, IconSize, Label, Lay, Loading, OnToggle,
-    Request, RequestView, Spinner, Themes, Toggle, Token, Ui,
+    BusyBar, Button, Checkbox, Component, Elevation, Glyph, Icon, IconSize, Label, Lay, Loading,
+    OnToggle, Request, RequestView, Spinner, Themes, Toggle, Token, Ui,
 };
 use showcase::Catalog;
 
@@ -139,6 +139,9 @@ kui_core::state! {
         motion: Local<MotionMode>,
         /// The last row a menu button picked, 0 for none yet.
         picked: Local<u32>,
+        /// The checkboxes' values.
+        sounds: Local<bool>,
+        updates: Local<bool>,
     }
 }
 
@@ -583,6 +586,29 @@ impl Gallery {
 }
 
 impl Gallery {
+    /// Checkboxes: bound to the page's cells, mixed, disabled, and one with
+    /// no label.
+    fn checks(&self, ui: &mut Ui<'_>) {
+        let st = self.st;
+        let (sounds, updates) = (Controls::sounds(st), Controls::updates(st));
+        panel(
+            ui,
+            5,
+            "Checkbox: off and on, mixed, disabled, no label",
+            |ui| {
+                ui.add(Checkbox::bind(sounds).label("Play sounds", LABEL));
+                ui.add(Checkbox::bind(updates).label("Check for updates", LABEL));
+                ui.add(Checkbox::of(false, ()).mixed(true).label("Some", LABEL));
+                ui.add(
+                    Checkbox::bind(sounds)
+                        .label("Disabled", LABEL)
+                        .enabled(false),
+                );
+                ui.add(Checkbox::bind(updates));
+            },
+        );
+    }
+
     /// A request a scripted server answers, and its keys; on its tour,
     /// its states in turn.
     fn request(ui: &mut Ui<'_>, st: StateId<Story>, tour: bool) {
@@ -637,6 +663,7 @@ impl Component for Gallery {
                         ui.column().gap(12.0).show(|ui| {
                             self.waits(ui);
                             self.menus(ui);
+                            self.checks(ui);
                         });
                         ui.column().gap(12.0).show(|ui| {
                             Self::marks(ui);
@@ -756,7 +783,7 @@ fn main() -> ExitCode {
     options.size = match (args.only, args.tour) {
         (Some(_), _) => Size::new(360.0, 120.0),
         (None, true) => Size::new(480.0, 260.0),
-        // About 1,140 by 580 points by the panels' own numbers (the menu
+        // About 1,140 by 660 points by the panels' own numbers (the menu
         // buttons' row the widest, the left column the tallest), with room
         // for text that measures larger.
         (None, false) => Size::new(1200.0, 720.0),
@@ -785,6 +812,8 @@ fn main() -> ExitCode {
             waiting: c.local(true),
             motion: c.local(MotionMode::Full),
             picked: c.local(0),
+            sounds: c.local(true),
+            updates: c.local(false),
         });
         let shows = match (args.only, &handle) {
             (Some(only), _) => Shows::Only(only),

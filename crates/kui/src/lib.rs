@@ -411,7 +411,7 @@ pub mod prelude {
     // The window's state, its fields that are not cells, and its updates
     // (kui-core).
     pub use kui_core::phase::{
-        Action, ActionCx, Lease, Lens, LensAt, Marks, Memo, StateId, Untracked,
+        Action, ActionCx, Lease, Lens, LensAt, LensAtMut, Marks, Memo, StateId, Untracked,
     };
     // One request's state, which a view reads and a call drives, why one
     // failed, and whether its server can be reached (kui-core; the calls
@@ -457,6 +457,9 @@ pub mod prelude {
     // and its status line (kui-widgets; its `Loading` choice is named from
     // there, too general a name for every app's scope).
     pub use kui_widgets::{Request, RequestView, StatusAt};
+    // A form control's value: a checkbox, bound to a cell or handing each
+    // change to the app (kui-widgets).
+    pub use kui_widgets::{Change, Checkbox};
     // An icon: one of a set's ([`IconId`](kui_types::icon::IconId); the
     // default theme's set is `kui::icons`, a constant per icon) or the
     // feel's glyph for a role, at a step size (kui-widgets, kui-types).

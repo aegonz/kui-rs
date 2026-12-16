@@ -87,6 +87,10 @@ const SCHEME_FADE_FRAME: &str = "widgets/scheme_fade_frame_1k";
 /// allocations (`MT-D6 §11` item 11).
 const FEEL_SWITCH_PARTS: &str = "widgets/feel_switch_parts";
 
+/// The generic set's 10 parts × 5 finishes (the parts later controls draw)
+/// switching feel with 0 allocations ([`FeelSwitchPartsLoad::generic`]).
+const FEEL_SWITCH_GENERIC: &str = "widgets/feel_switch_generic";
+
 /// A part read in each registered catalog: name and arm.
 const DECLARED: &[(&str, DeclaredArm)] = &[
     ("widgets/declared_part_paint_1k", DeclaredArm::Key),
@@ -143,6 +147,7 @@ pub const NAMES: &[&str] = &[
     SCHEME_FADE_START,
     SCHEME_FADE_FRAME,
     FEEL_SWITCH_PARTS,
+    FEEL_SWITCH_GENERIC,
     DECLARED[0].0,
     DECLARED[1].0,
     DECLARED[2].0,
@@ -252,8 +257,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
             black_box(load.frame());
         });
     }
-    if name == FEEL_SWITCH_PARTS {
-        let mut load = FeelSwitchPartsLoad::new();
+    if name == FEEL_SWITCH_PARTS || name == FEEL_SWITCH_GENERIC {
+        let mut load = if name == FEEL_SWITCH_PARTS {
+            FeelSwitchPartsLoad::new()
+        } else {
+            FeelSwitchPartsLoad::generic()
+        };
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });
