@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use kui::app::CoreWindow;
 use kui::core::node::{NodeFlags, NodeId, NodeKind};
 use kui::prelude::*;
-use kui::testing::{Env, Harness, Tapped, shared_font_library, tap};
+use kui::testing::{Env, Harness, Tapped, fonts_for, tap};
 use kui::theme::Themes;
 use kui::widgets::AppRoot;
 use kui_reference::{Reference, app, format_count};
@@ -161,7 +161,9 @@ pub fn spawn_app(
     env: Env,
     snap: Option<&AppSnapshot>,
 ) -> (Harness, Reference, Themes, Arc<Mutex<Tapped>>) {
-    let app = app().fonts(shared_font_library());
+    let app = app();
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts);
     let tapped = Arc::new(Mutex::new(Tapped::default()));
     let mut themes = None;
     let harness = Harness::tapped_with_options(

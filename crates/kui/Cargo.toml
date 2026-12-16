@@ -18,7 +18,7 @@ default = ["default-theme", "clock"]
 # Soft Rubber default theme bundle, as `kui::theme_rubber`.
 default-theme = ["dep:kui-theme-rubber"]
 # kui-app's headless harness, as `kui::testing`.
-testing = ["kui-app/testing"]
+testing = ["kui-app/testing", "kui-text/testing"]
 # kui-widgets' count of the node table's refusals, as
 # `kui::widgets::metrics`.
 metrics = ["kui-widgets/metrics"]

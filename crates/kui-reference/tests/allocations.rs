@@ -14,7 +14,7 @@ use common::{locate_widgets, snapshot};
 use kui::prelude::*;
 use kui::testing::{
     ALLOC_WARM_UP, AllocRegion, Counting, Env, Harness, Modifiers, NamedKey, Snapshot,
-    counting_allocator, shared_font_library,
+    counting_allocator, fonts_for,
 };
 use kui::widgets::AppRoot;
 use kui_reference::{Reference, app, format_count};
@@ -31,7 +31,7 @@ fn app_and_own(counts: Snapshot) -> (u64, u64) {
 
 #[test]
 fn steady_hover_tab_counter_scroll_typing_and_live_resize_allocate_nothing() {
-    let fonts = shared_font_library();
+    let fonts = fonts_for(&app());
     let app = app().fonts(Arc::clone(&fonts));
     let env = Env::PANEL
         .with_viewport(Viewport {

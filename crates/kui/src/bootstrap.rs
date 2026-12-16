@@ -18,8 +18,11 @@ use kui_app::{
 };
 use kui_core::phase::Config;
 use kui_text::{FontLibrary, FontLibraryBuilder, StyleId, SystemFonts, TextStyle};
+use kui_types::icon::IconSet;
 use kui_types::{CheckedBar, Size};
-use kui_widgets::{AppRoot, Catalog, ChromeBlock, Component, SchemeId, Theme, Themes, Token};
+use kui_widgets::{
+    AppRoot, Catalog, ChromeBlock, Component, GlyphRoles, SchemeId, Theme, Themes, Token,
+};
 
 /// The palette slot an [`App`]'s background follows by default (`F-350`).
 ///
@@ -167,7 +170,10 @@ impl App {
     }
 
     /// Fonts other than the curated system set, which a window opens with
-    /// when no other is given (tests pass the bundled face).
+    /// when no other is given (tests pass the bundled face). They hold the
+    /// icon sets of the theme and of the app's catalogs
+    /// ([`FontLibraryBuilder::icon_sets`]), which the curated set is given
+    /// by itself.
     pub fn fonts(mut self, fonts: Arc<FontLibrary>) -> Self {
         self.fonts = Some(fonts);
         self
@@ -253,10 +259,36 @@ impl App {
     ///
     /// # Panics
     ///
-    /// When two of the app's styles are equal ([`Self::styles`]).
+    /// When two of the app's styles are equal ([`Self::styles`]), the
+    /// app's [`Self::fonts`] lack an icon set of its theme or its catalogs,
+    /// or they cannot draw an icon its theme's glyph roles name
+    /// ([`GlyphRoles::missing_in`]).
     #[must_use]
     pub fn options(&self) -> WindowOptions {
-        let fonts = self.fonts.clone().unwrap_or_else(system_fonts);
+        let sets = self.icon_sets();
+        let fonts = match &self.fonts {
+            Some(fonts) => {
+                for set in &sets {
+                    assert!(
+                        fonts.icon_sets().any(|held| std::ptr::eq(held, *set)),
+                        "App::fonts: the fonts lack icon set {:?}, which the theme or a catalog \
+                         of the app's draws from: give it to FontLibraryBuilder::icon_sets",
+                        set.name
+                    );
+                }
+                Arc::clone(fonts)
+            }
+            None => system_fonts(&sets),
+        };
+        if let Some(roles) = self.theme.feel().glyphs()
+            && let Some((glyph, weight)) = roles.missing_in(&fonts)
+        {
+            panic!(
+                "the theme's glyph role {glyph:?} names {:?}, which its set cannot draw in \
+                 {weight:?} nor in Regular",
+                roles.icon(glyph)
+            );
+        }
         let text = self.theme.text_config(fonts, &self.styles);
         WindowOptions {
             title: self.title.clone(),
@@ -275,6 +307,29 @@ impl App {
             gpu_prewarm: self.gpu_prewarm,
             session: None,
         }
+    }
+
+    /// The icon sets the window draws from: the theme's, then each
+    /// registered catalog's, each once. Each carries its licence's text,
+    /// which an app that ships the set shows or ships with itself.
+    #[must_use]
+    pub fn icon_sets(&self) -> Vec<&'static IconSet> {
+        let mut sets: Vec<&'static IconSet> = Vec::new();
+        let theme = self.theme.feel().glyphs().map_or(&[][..], GlyphRoles::sets);
+        let catalogs = self.catalogs.iter().flat_map(|catalog| catalog.icons());
+        for &set in theme.iter().chain(catalogs) {
+            if !sets.iter().any(|known| std::ptr::eq(*known, set)) {
+                sets.push(set);
+            }
+        }
+        sets
+    }
+
+    /// Each icon set's name and the licence its faces ship under
+    /// ([`Self::icon_sets`]), for the app's notices: an app that ships a
+    /// set shows its licence or ships it beside itself.
+    pub fn licences(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        (self.icon_sets().into_iter()).map(|set| (set.name, set.licence))
     }
 
     /// The window's root, which [`Self::run`] builds as its window opens:
@@ -369,16 +424,21 @@ impl DerefMut for Setup<'_, '_> {
     }
 }
 
-/// The curated system fonts, built once per process.
-fn system_fonts() -> Arc<FontLibrary> {
+/// The curated system fonts with icon sets `sets`, built once per process
+/// for the first list asked for; another list builds its own.
+fn system_fonts(sets: &[&'static IconSet]) -> Arc<FontLibrary> {
     static FONTS: OnceLock<Arc<FontLibrary>> = OnceLock::new();
-    Arc::clone(FONTS.get_or_init(|| {
-        Arc::new(
-            FontLibraryBuilder::default()
-                .system_fonts(SystemFonts::Curated)
-                .build(),
-        )
-    }))
+    let build = || {
+        let builder = FontLibraryBuilder::default().system_fonts(SystemFonts::Curated);
+        Arc::new(builder.icon_sets(sets).build())
+    };
+    let first = FONTS.get_or_init(build);
+    let same = first.icon_sets().len() == sets.len()
+        && first
+            .icon_sets()
+            .zip(sets)
+            .all(|(held, set)| std::ptr::eq(held, *set));
+    if same { Arc::clone(first) } else { build() }
 }
 
 #[cfg(all(test, feature = "default-theme"))]
@@ -396,7 +456,9 @@ mod tests {
     const THEME: Theme = kui_theme_rubber::THEME;
 
     fn no_fonts() -> Arc<kui_text::FontLibrary> {
-        Arc::new(FontLibraryBuilder::default().build())
+        let builder = FontLibraryBuilder::default();
+        let icons = THEME.feel().glyphs().expect("the theme's icons");
+        Arc::new(builder.icon_sets(icons.sets()).build())
     }
 
     #[test]

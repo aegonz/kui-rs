@@ -14,7 +14,7 @@ use kui::body::{Body, CatalogId, MountSpec, NodeKind, PaintCx, Rd, Widget, Widge
 use kui::catalog::{Catalog, PartId, PartSpec, room};
 use kui::core::node::SegmentSpec;
 use kui::prelude::*;
-use kui::testing::{Env, Harness, shared_font_library};
+use kui::testing::{Env, Harness, fonts_for};
 use kui::widgets::feel::Recipe;
 use kui::widgets::panels;
 use kui::widgets::{Finish, Part};
@@ -87,9 +87,9 @@ static TWIN: Catalog = Catalog::new(CatalogId::PANELS, "twin", &[], &TWIN_SPECS)
 /// Rubber's row for it.
 #[test]
 fn a_registered_catalog_draws_the_theme_row() {
-    let app = App::new(kui::theme_rubber::THEME)
-        .fonts(shared_font_library())
-        .catalog(&panels::CATALOG);
+    let app = App::new(kui::theme_rubber::THEME);
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts).catalog(&panels::CATALOG);
     let _harness = open(&app);
     let seen = std::mem::take(
         &mut *SEEN
@@ -116,10 +116,9 @@ fn a_registered_catalog_draws_the_theme_row() {
 #[test]
 #[should_panic(expected = "one owner per catalog id")]
 fn two_catalogs_with_one_id_stop_the_setup() {
-    let app = App::new(kui::theme_rubber::THEME)
-        .fonts(shared_font_library())
-        .catalog(&panels::CATALOG)
-        .catalog(&TWIN);
+    let app = App::new(kui::theme_rubber::THEME);
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts).catalog(&panels::CATALOG).catalog(&TWIN);
     let _harness = open(&app);
 }
 
@@ -129,6 +128,8 @@ fn two_catalogs_with_one_id_stop_the_setup() {
 #[test]
 #[should_panic(expected = "its catalog is not registered")]
 fn an_unregistered_catalog_stops_a_debug_build() {
-    let app = App::new(kui::theme_rubber::THEME).fonts(shared_font_library());
+    let app = App::new(kui::theme_rubber::THEME);
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts);
     let _harness = open(&app);
 }

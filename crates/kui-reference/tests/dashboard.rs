@@ -11,13 +11,15 @@ use std::collections::HashMap;
 use kui::core::node::NodeId;
 use kui::dashboard::{Tier, TileFrameBody, TileKind};
 use kui::prelude::*;
-use kui::testing::{Env, Harness, shared_font_library};
+use kui::testing::{Env, Harness, fonts_for};
 use kui_reference::app;
 use kui_reference::monitor::{Monitor, MonitorTiles, TILES};
 
 /// The monitor in a window `width` points wide, after its first step.
 fn monitor(width: u32) -> Harness {
-    let app = app().fonts(shared_font_library());
+    let app = app();
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts);
     let env = Env::PANEL.with_viewport(Viewport {
         width,
         height: 800,
