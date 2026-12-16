@@ -584,7 +584,7 @@ pub enum Drag {
     /// `table/thumb_drag_100k_30x20`: seeded random fractions, 20 columns.
     Random,
     /// `table/thumb_drag_cold_100k` and `_1m`: down through rows never shown,
-    /// [`COLD_STEP`] rows a frame, 20 columns.
+    /// `COLD_STEP` rows a frame, 20 columns.
     Cold,
     /// `table/thumb_drag_text_100k`: [`Self::Random`] with 2 `Ref` text
     /// columns of 100,000 names.
