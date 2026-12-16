@@ -577,10 +577,15 @@ mod tests {
     /// A key-down's time the caller holds stamps as the current event's
     /// would, off the main thread too: 5 ms before now reads 5 ms before
     /// the receipt. A time that is none falls back to the receipt, and the
-    /// order bound holds across both.
+    /// order bound holds across both. A stop of the test process between
+    /// the key's time and its stamp ages the time past the bound, and the
+    /// stamp falls back to the receipt: a try whose stamp was read long
+    /// after it began is made again, on a fresh clock.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_held_key_time_stamps_with_no_current_event() {
+        /// Tries made before the test gives up on one not stopped.
+        const TRIES: u32 = 20;
         use kui_frame::vsync::macos::host_time::host_now_ns;
 
         use crate::input::{EventTimestamp, KeyTime};
@@ -591,9 +596,18 @@ mod tests {
         // 5 ms offset, so the key's time is after it in a fresh process.
         let _ = EventTimestamp::now();
         std::thread::sleep(Duration::from_millis(10));
-        let mut clock = EventClock::new();
-        let at = KeyTime::from_secs(host_now_ns() as f64 / 1e9 - 0.005);
-        let stamp = clock.stamp_key(OsInputKind::Key, at);
+        let mut tries = 0;
+        let (mut clock, at, stamp) = loop {
+            assert!(tries < TRIES, "every try of {TRIES} was stopped");
+            tries += 1;
+            let mut clock = EventClock::new();
+            let began = Instant::now();
+            let at = KeyTime::from_secs(host_now_ns() as f64 / 1e9 - 0.005);
+            let stamp = clock.stamp_key(OsInputKind::Key, at);
+            if stamp.received.saturating_duration_since(began) < Duration::from_millis(100) {
+                break (clock, at, stamp);
+            }
+        };
         let early = stamp.received.saturating_duration_since(stamp.instant);
         assert!(
             early >= Duration::from_millis(4) && early <= MAX_OS_EVENT_AGE,

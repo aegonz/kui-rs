@@ -390,18 +390,23 @@ impl<const N: usize> SeqWords<N> {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::{REGISTERED, WakeBits};
+    use crate::counted;
 
-    /// How long a parked waiter waits for a signal's unpark before the test
-    /// counts it lost. A delivered unpark ends the park at once, so only a
-    /// failing run spends it. The test judges the clock before it reads the
-    /// word again, because a lost unpark leaves the signal's bit set by the
-    /// time the park times out. The price is a wall-clock bound, not a race:
-    /// a signaller descheduled for about the whole bound after its 20 ms
-    /// sleep signals at the deadline or after it, and fails the test too.
-    const LOST: Duration = Duration::from_secs(5);
+    /// The longest park the tests ask for: only a failing run (a park a
+    /// signal did not end, or a lost unpark) spends it.
+    const PARK: Duration = Duration::from_mins(2);
+
+    /// The bound a park's return is judged by, in time counted over the
+    /// call ([`counted`]): a stop of the test process counts at most a
+    /// poll gap's cap, so only a park nothing ended reaches it. A try a
+    /// stop spoiled (a minute on the wall, less counted, where a park that
+    /// ran out could hide) is made again. The tests judge each park before
+    /// they read the word again, as a lost unpark leaves the signal's bit
+    /// set by the time the park runs out.
+    const LATE: Duration = Duration::from_mins(1);
 
     /// The registration bit never reaches a caller. Once a wait has
     /// registered the thread, `pending` and the word `clear` returns leave
@@ -411,6 +416,12 @@ mod tests {
     /// its reads.
     #[test]
     fn the_registration_bit_never_reaches_a_caller() {
+        counted::unspoiled(registration_try);
+    }
+
+    /// One try of [`the_registration_bit_never_reaches_a_caller`]; `None`
+    /// when a stop spoiled it.
+    fn registration_try() -> Option<()> {
         const LOW: u32 = 1 << 0;
         const HIGH: u32 = 1 << 30;
         let wake = Arc::new(WakeBits::new());
@@ -432,16 +443,20 @@ mod tests {
                 wake.signal(HIGH);
             })
         };
-        let end = Instant::now() + LOST;
         while wake.pending() == 0 {
-            std::thread::park_timeout(end.saturating_duration_since(Instant::now()));
+            let ((), took) = counted::while_running(|| std::thread::park_timeout(PARK));
+            if took.spoiled(LATE) {
+                signaller.join().expect("signaller");
+                return None;
+            }
             assert!(
-                Instant::now() < end,
+                took.counted < LATE,
                 "a signal after a full clear did not unpark the registered waiter"
             );
         }
         assert_eq!(wake.clear(!0), HIGH, "the later signal's bit, alone");
         signaller.join().expect("signaller");
+        Some(())
     }
 
     /// Bit 31 is the word's own, so a signal that names it is a caller's

@@ -377,8 +377,8 @@ fn pool<R>(work: impl FnOnce() -> R) -> R {
 mod tests {
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::Ordering;
-    use std::time::Instant;
 
+    use kui_frame::counted;
     use kui_types::host::{Executor, HostReply, HostRequest, OpenUrl, ReplySink, Ticket};
 
     use super::*;
@@ -423,16 +423,19 @@ mod tests {
         log.lock().unwrap().clone()
     }
 
-    /// Wait up to two seconds for `done`.
-    fn wait_for(mut done: impl FnMut() -> bool) -> bool {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(2) {
-            if done() {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        done()
+    /// How long a test waits for what must come, in counted time
+    /// ([`counted`]): a stop of the test process does not spend it, and
+    /// only a failing run waits it out.
+    const WAIT: Duration = Duration::from_mins(1);
+
+    /// The bound of a stop that must end in time: wall time, as the stop
+    /// waits on its own clock, so a minute, which a stop of the test
+    /// process rarely outlasts; only a failing run waits it out.
+    const STOP: Duration = Duration::from_mins(1);
+
+    /// Wait up to [`WAIT`] for `done`.
+    fn wait_for(done: impl FnMut() -> bool) -> bool {
+        counted::until(WAIT, done)
     }
 
     /// A worker whose jobs count their start (`started`), wait for the
@@ -503,7 +506,7 @@ mod tests {
                 .iter()
                 .all(|name| name == "kui-host-worker")
         );
-        assert!(worker.stop(Duration::from_secs(1)));
+        assert!(worker.stop(STOP));
     }
 
     /// A job queued with others while the thread was parked is still
@@ -536,7 +539,7 @@ mod tests {
         push(&worker, cancel(t2));
         open(&gate);
         assert!(wait_for(|| answers(&log).len() == 2));
-        assert!(worker.stop(Duration::from_secs(1)));
+        assert!(worker.stop(STOP));
         assert_eq!(answers(&log)[1], (t1, Ok(())));
         assert_eq!(answers(&log).len(), 2, "the second answered nothing");
         assert!(
@@ -563,7 +566,7 @@ mod tests {
         push(&worker, third);
         open(&gate);
         assert!(wait_for(|| answers(&log).len() == 2));
-        assert!(worker.stop(Duration::from_secs(1)));
+        assert!(worker.stop(STOP));
         assert_eq!(
             answers(&log),
             [(t1, Ok(())), (t3, Ok(()))],
@@ -591,7 +594,7 @@ mod tests {
         push(&worker, after);
         assert!(wait_for(|| answers(&log).len() == 2));
         assert_eq!(answers(&log), [(tb, Err(HostError::Lost)), (ta, Ok(()))]);
-        assert!(worker.stop(Duration::from_secs(1)));
+        assert!(worker.stop(STOP));
     }
 
     /// A panic payload whose own drop panics.
@@ -634,7 +637,7 @@ mod tests {
         let threads = threads.lock().unwrap().clone();
         assert_eq!(threads.len(), 2);
         assert_eq!(threads[0], threads[1], "one thread ran both");
-        assert!(worker.stop(Duration::from_secs(1)));
+        assert!(worker.stop(STOP));
     }
 
     /// A push inside a held-wake scope (a UI thread's iteration) holds its
@@ -643,20 +646,24 @@ mod tests {
     fn a_push_in_a_held_scope_wakes_the_worker_as_the_scope_ends() {
         let log = Log::default();
         let (worker, _threads) = recording(None);
-        // The thread is made, and parks, before the scope opens.
+        // The thread is made, and parks, before the scope opens: the
+        // making's wake leaves a token its first park takes at once, so
+        // the second park is the one with nothing to take (F-787).
         push(&worker, job(&log));
-        assert!(wait_for(|| answers(&log).len() == 1));
+        assert!(wait_for(|| answers(&log).len() == 1 && worker.parks() >= 2));
         let held = job(&log);
         let ticket = held.ticket;
         {
             let _scope = wake_defer::scope();
             push(&worker, held);
+            assert_eq!(wake_defer::counts().held, 1, "the push's unpark is held");
             thread::sleep(Duration::from_millis(30));
-            assert_eq!(answers(&log).len(), 1, "the unpark is held");
+            assert_eq!(answers(&log).len(), 1, "the job waits for the unpark");
+            assert_eq!(worker.parks(), 2, "still in its park");
         }
         assert!(wait_for(|| answers(&log).len() == 2));
         assert_eq!(answers(&log)[1], (ticket, Ok(())));
-        assert!(worker.stop(Duration::from_secs(1)));
+        assert!(worker.stop(STOP));
     }
 
     /// Stop ends the thread after its current job: the jobs queued behind
@@ -706,7 +713,7 @@ mod tests {
         let tl = late.ticket;
         push(&worker, late);
         assert_eq!(answers(&log)[1], (tl, Err(HostError::Closed)));
-        thread::sleep(Duration::from_millis(200));
+        assert!(wait_for(|| ended(&worker)), "it ends with no stop waiting");
         assert!(worker.stop(Duration::ZERO), "ended during the first step");
     }
 
@@ -726,8 +733,8 @@ mod tests {
         }));
         let log = Log::default();
         push(&worker, job(&log));
-        assert_eq!(classes.recv_timeout(Duration::from_secs(2)), Ok(true));
-        assert!(worker.stop(Duration::from_secs(1)));
+        assert_eq!(classes.recv_timeout(STOP), Ok(true));
+        assert!(worker.stop(STOP));
     }
 
     /// A push from a frame-path thread (a window's UI thread) that finds
@@ -761,7 +768,7 @@ mod tests {
             assert!(!worker.push(job(&log)));
         }
         assert!(wait_for(|| answers(&log).len() == 3));
-        assert!(worker.stop(Duration::from_secs(1)));
+        assert!(worker.stop(STOP));
     }
 
     /// The main pass makes no thread when no job waits.
@@ -802,7 +809,7 @@ mod tests {
                 open(&gate);
             })
         };
-        assert!(worker.stop(Duration::from_secs(2)), "drained in time");
+        assert!(worker.stop(STOP), "drained in time");
         opener.join().unwrap();
         assert_eq!(answers(&log), tickets.map(|ticket| (ticket, Ok(()))));
         assert_eq!(threads.lock().unwrap().len(), 3, "all three ran");
@@ -826,7 +833,7 @@ mod tests {
             assert!(worker.push(queued));
         }
         assert!(!worker.has_thread());
-        assert!(worker.stop(Duration::from_secs(2)));
+        assert!(worker.stop(STOP));
         assert_eq!(answers(&log), [(ticket, Ok(()))]);
         assert_eq!(threads.lock().unwrap().len(), 1);
     }
@@ -851,7 +858,7 @@ mod tests {
         assert!(wait_for(|| answers(&log).len() == 2));
         assert_eq!(answers(&log), tickets.map(|ticket| (ticket, Ok(()))));
         assert_eq!(threads.lock().unwrap().len(), 2);
-        assert!(worker.stop(Duration::from_secs(1)));
+        assert!(worker.stop(STOP));
     }
 
     /// A frame-path request cancelled before the main pass came leaves no
@@ -1031,7 +1038,7 @@ mod tests {
         push(&worker, gone);
         push(&worker, after);
         assert!(wait_for(|| answers(&log).len() == 2));
-        assert!(worker.stop(Duration::from_secs(1)));
+        assert!(worker.stop(STOP));
         let tickets: Vec<Ticket> = answers(&log).iter().map(|(ticket, _)| *ticket).collect();
         assert_eq!(tickets, expected);
         assert_eq!(threads.lock().unwrap().len(), 2, "two jobs ran");

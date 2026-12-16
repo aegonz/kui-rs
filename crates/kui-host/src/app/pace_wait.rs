@@ -343,9 +343,14 @@ mod tests {
     /// leave them out, and only when it has room for them; the time they
     /// take comes out of the sleep, and the call is still made at its
     /// deadline. A late frame's wait (its call's instant has passed) has no
-    /// room: it leaves them held for the present call's return.
+    /// room: it leaves them held for the present call's return. Each wait
+    /// is judged by the room its own first clock read saw, so a stop of
+    /// the process before that read only makes a try with no room, which
+    /// is made again.
     #[test]
     fn a_wait_with_room_wakes_what_is_held_after_its_first_clock_read() {
+        /// Waits made before the test gives up on one having room.
+        const TRIES: u32 = 20;
         wake_defer::enable();
         let slow = std::sync::Arc::new(Slow {
             spin: Duration::from_millis(1),
@@ -366,11 +371,30 @@ mod tests {
         let waited = wait.until(Instant::now() + Duration::from_micros(500));
         assert!(!waited.flushed);
         assert_eq!((woke(), wake_defer::counts().held), (None, 1));
-        // 5 ms left: room.
-        let deadline = Instant::now() + Duration::from_millis(5);
-        let waited = wait.until(deadline);
-        assert!(Instant::now() >= deadline, "the call is not made early");
-        assert!(waited.flushed);
+        // 5 ms left: room, unless a stop took it before the first read.
+        let mut tries = 0;
+        let waited = loop {
+            assert!(tries < TRIES, "no wait of {TRIES} had room");
+            tries += 1;
+            let deadline = Instant::now() + Duration::from_millis(5);
+            let waited = wait.until(deadline);
+            assert!(Instant::now() >= deadline, "the call is not made early");
+            let room = deadline
+                .checked_duration_since(waited.from)
+                .is_some_and(|left| flush_room(left, 1));
+            assert_eq!(
+                waited.flushed, room,
+                "woken as its first read had room: {waited:?}"
+            );
+            if waited.flushed {
+                break waited;
+            }
+            assert_eq!(
+                (woke(), wake_defer::counts().held),
+                (None, 1),
+                "no room: held"
+            );
+        };
         let woke = woke().expect("woken in the wait");
         assert!(
             waited.from <= woke,

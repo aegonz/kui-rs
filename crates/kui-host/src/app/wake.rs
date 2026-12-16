@@ -494,8 +494,9 @@ mod tests {
 
     /// How long a store or a take on another thread may take before it
     /// counts as blocked. Neither ever waits, so only a failing run spends
-    /// it.
-    const BLOCKED: Duration = Duration::from_secs(5);
+    /// it: a minute of wall time, as the waits run on their own clocks,
+    /// which a stop of the test process rarely outlasts.
+    const BLOCKED: Duration = Duration::from_mins(1);
 
     /// Run `op` on another thread. `None` when it has not returned within
     /// [`BLOCKED`].
