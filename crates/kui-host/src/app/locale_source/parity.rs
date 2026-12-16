@@ -8,15 +8,17 @@
 //! most 15 significant digits (13 for a ratio the OS multiplies by 100),
 //! a rounding tie only at no decimals (x.5, exact in binary) and none in
 //! a percentage, and no value that rounds to zero (KUI's sign rule for a
-//! rounded zero is its own). What a named fallback explains is not
-//! compared, as in the self-check: a style or form that fell back, every
-//! style when the digits or marks did, every form when the digits did,
-//! and a form whose pattern has a flexible day period or a field KUI does
-//! not write.
+//! rounded zero is its own). No locale read may take the digits' or the
+//! marks' fallback. What a named fallback explains is not compared, as in
+//! the self-check: a form that fell back, and a form whose pattern takes
+//! a fallback in place (a flexible day period, a field KUI does not
+//! write), by kui-locale's own rule. Numbers, money and dates are counted
+//! apart, each with its own floor.
 
 use std::fmt::Write as _;
 
 use kui_locale::samples;
+use kui_locale::testing::reported;
 use kui_locale::{
     CivilDate, CivilDateTime, Currency, DateForm, Fallbacks, Fixed, Fmt, Locale, NumberStyle, date,
 };
@@ -125,30 +127,26 @@ fn value(rng: &mut Rng, digits: u32, decimals: u8, percent: bool) -> Fixed {
     }
 }
 
-/// Whether `pattern` has a field KUI writes otherwise than the OS (a
-/// flexible day period) or not at all, outside quotes.
-fn has_named_fallback(pattern: &str) -> bool {
-    let mut quoted = false;
-    pattern.chars().any(|c| {
-        if c == '\'' {
-            quoted = !quoted;
-            return false;
-        }
-        !quoted && c.is_ascii_alphabetic() && !"GyMLdEcahHKkmsS".contains(c)
-    })
+/// What a comparison writes, each counted apart.
+#[derive(Clone, Copy)]
+enum Kind {
+    Numbers,
+    Money,
+    Dates,
 }
 
 /// The mismatches of one locale, the first few written out.
 #[derive(Default)]
 struct Report {
-    compared: usize,
+    /// The values compared, by [`Kind`].
+    compared: [usize; 3],
     differ: usize,
     first: String,
 }
 
 impl Report {
-    fn compare(&mut self, what: impl FnOnce() -> String, kui: &str, os: &str) {
-        self.compared += 1;
+    fn compare(&mut self, kind: Kind, what: impl FnOnce() -> String, kui: &str, os: &str) {
+        self.compared[kind as usize] += 1;
         if kui != os {
             self.differ += 1;
             if self.differ <= 5 {
@@ -172,7 +170,12 @@ fn styles(reader: &Reader, locale: &Locale, rng: &mut Rng, report: &mut Report) 
             };
             let kui = fmt.decimals(decimals, decimals).figure(locale).to_string();
             let os = format_fixed(&f, v, decimals);
-            report.compare(|| format!("{style:?} {v:?} at {decimals}"), &kui, &os);
+            report.compare(
+                Kind::Numbers,
+                || format!("{style:?} {v:?} at {decimals}"),
+                &kui,
+                &os,
+            );
         }
     }
 }
@@ -204,7 +207,7 @@ fn money(
                 };
                 let kui = money.figure(locale).to_string();
                 let os = format_fixed(&f, v, digits);
-                report.compare(|| format!("{style:?} {code} {v:?}"), &kui, &os);
+                report.compare(Kind::Money, || format!("{style:?} {code} {v:?}"), &kui, &os);
             }
         }
     }
@@ -231,7 +234,7 @@ fn dates(reader: &Reader, locale: &Locale, taken: Fallbacks, rng: &mut Rng, repo
     for form in DateForm::ALL {
         let f = form_formatter(reader, form);
         let pattern = text_of(&f.dateFormat());
-        if taken.contains(Fallbacks::date(form)) || has_named_fallback(&pattern) {
+        if taken.contains(Fallbacks::date(form)) || !reported(&pattern, locale).is_empty() {
             continue;
         }
         for _ in 0..DATES {
@@ -266,7 +269,12 @@ fn dates(reader: &Reader, locale: &Locale, taken: Fallbacks, rng: &mut Rng, repo
             )]
             let instant = NSDate::dateWithTimeIntervalSince1970(civil.unix_seconds() as f64);
             let os = text_of(&f.stringFromDate(&instant));
-            report.compare(|| format!("{form:?} {civil:?}"), kui.as_str(), &os);
+            report.compare(
+                Kind::Dates,
+                || format!("{form:?} {civil:?}"),
+                kui.as_str(),
+                &os,
+            );
         }
     }
 }
@@ -276,7 +284,7 @@ fn dates(reader: &Reader, locale: &Locale, taken: Fallbacks, rng: &mut Rng, repo
 #[test]
 fn os_parity() {
     let mut failed = String::new();
-    let mut compared = 0;
+    let mut compared = [0; 3];
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     for id in IDS {
         let report = autoreleasepool(|_| {
@@ -284,7 +292,10 @@ fn os_parity() {
             let raw = reader.raw();
             let (locale, taken) = Locale::from_raw(&raw);
             let mut report = Report::default();
-            if !taken.intersects(Fallbacks::DIGITS | Fallbacks::MARKS) {
+            if taken.intersects(Fallbacks::DIGITS | Fallbacks::MARKS) {
+                let _ = writeln!(report.first, "  the digits or marks fell back: {taken:?}");
+                report.differ += 1;
+            } else {
                 let mut codes: Vec<String> = COMMON.iter().map(|&c| c.to_owned()).collect();
                 if !raw.currency.is_empty() && !codes.contains(&raw.currency) {
                     codes.push(raw.currency.clone());
@@ -297,29 +308,38 @@ fn os_parity() {
                     let count = VALUES_EVERY_CURRENCY;
                     money(&reader, &locale, &every, count, &mut rng, &mut report);
                 }
-            }
-            if !taken.contains(Fallbacks::DIGITS) {
                 dates(&reader, &locale, taken, &mut rng, &mut report);
             }
             report
         });
+        let [numbers, money, dates] = report.compared;
         println!(
-            "{id}: {} compared, {} differ",
-            report.compared, report.differ
+            "{id}: {numbers} numbers, {money} money, {dates} dates compared, {} differ",
+            report.differ
         );
-        compared += report.compared;
+        for (sum, count) in compared.iter_mut().zip(report.compared) {
+            *sum += count;
+        }
         if report.differ > 0 {
-            let _ = writeln!(
-                failed,
-                "{id}: {} of {} differ\n{}",
-                report.differ, report.compared, report.first
-            );
+            let _ = writeln!(failed, "{id}: {} differ\n{}", report.differ, report.first);
         }
     }
     assert!(failed.is_empty(), "{failed}");
+    let [numbers, money, dates] = compared;
     println!(
-        "os_parity: {compared} values compared in {} locales",
+        "os_parity: {} values compared in {} locales ({numbers} numbers, {money} money, \
+         {dates} dates)",
+        numbers + money + dates,
         IDS.len()
     );
-    assert!(compared > IDS.len() * 4 * VALUES, "{compared}");
+    // Each kind's floor: every locale's two number styles; both money
+    // styles in the ten common currencies; at least 9 of the 12 forms (a
+    // locale skips only a form with a flexible day period or a field KUI
+    // does not write).
+    assert_eq!(numbers, IDS.len() * 2 * VALUES, "numbers");
+    assert!(
+        money >= IDS.len() * 2 * COMMON.len() * VALUES,
+        "money {money}"
+    );
+    assert!(dates >= IDS.len() * 9 * DATES, "dates {dates}");
 }

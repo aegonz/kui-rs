@@ -26,7 +26,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use kui_locale::samples::{self, Civil, Style};
-use kui_locale::{CurrencyFacts, Fallbacks, Fixed, Locale, NumberStyle, RawFacts, StyleFacts};
+use kui_locale::{
+    CurrencyFacts, DateForm, Fallbacks, Fixed, Locale, NumberStyle, RawFacts, StyleFacts,
+};
 use objc2_06::Message;
 use objc2_06::rc::{Retained, autoreleasepool};
 use objc2_06::runtime::NSObjectProtocol;
@@ -57,7 +59,18 @@ pub fn read_raw(id: Option<&str>) -> RawFacts {
 /// `kui_locale::samples`). Blocking.
 #[must_use]
 pub fn read_goldens(id: Option<&str>) -> Vec<(String, String)> {
-    autoreleasepool(|_| Reader::new(id).goldens())
+    autoreleasepool(|_| Reader::new(id).goldens(Goldens::All))
+}
+
+/// Which goldens a [`Reader`] formats.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Goldens {
+    /// Every sample: a fixture's capture and the tests.
+    All,
+    /// Only those [`samples::check`] compares: the number styles, money,
+    /// and the date and time forms; not the ranges, nor the styles and
+    /// templates no form reads.
+    Checked,
 }
 
 /// The OS's answers to the capture's questions in `id`'s locale (the
@@ -86,6 +99,8 @@ pub fn read_probes(id: Option<&str>) -> Vec<(String, String)> {
 }
 
 /// A locale read, derived and checked: what a reader thread hands the app.
+#[derive(Debug)]
+#[non_exhaustive]
 pub struct LocaleRead {
     /// The locale KUI formats with.
     pub locale: Locale,
@@ -93,7 +108,7 @@ pub struct LocaleRead {
     pub fallbacks: Fallbacks,
     /// The ones the self-check forced: the styles and forms the OS writes
     /// otherwise than the derivation does.
-    pub checked: Fallbacks,
+    pub forced: Fallbacks,
     /// The locale's calendar (`gregorian`, `buddhist`). KUI's dates are
     /// Gregorian whatever it is.
     pub calendar: String,
@@ -105,31 +120,44 @@ pub struct LocaleRead {
 /// `None` reads the current locale with the user's overrides. Blocking: a
 /// reader thread calls it, never the main thread or a frame.
 ///
-/// One read of the raw facts and of the OS's output for kui-locale's
-/// sample set, from the same locale; then [`Locale::from_raw`], and
-/// [`samples::check`] names the styles and forms the OS writes otherwise,
-/// which are derived again as their fallbacks. A read that took a fallback
-/// is logged once per identifier and set of fallbacks, and a calendar that
-/// is not Gregorian once per calendar, for the process.
+/// One read of the raw facts and of the OS's output for the samples the
+/// check compares, from the same locale; then [`samples::derive_checked`]:
+/// [`Locale::from_raw`], and [`samples::check`] names the styles and forms
+/// the OS writes otherwise, which are derived again as their fallbacks. A
+/// read that took a fallback is logged once per identifier and set of
+/// fallbacks (a warning when the check forced one, else information: a
+/// fallback the design names, such as a flexible day period written as AM
+/// or PM), and a calendar that is not Gregorian once per calendar, for the
+/// process.
 #[must_use]
 pub fn read_locale(id: Option<&str>) -> LocaleRead {
     autoreleasepool(|_| {
         let reader = Reader::new(id);
         let raw = reader.raw();
-        let goldens: HashMap<String, String> = reader.goldens().into_iter().collect();
-        let (locale, fallbacks, checked) =
-            derive_checked(&raw, &|key| goldens.get(key).map(String::as_str));
+        let goldens: HashMap<String, String> =
+            reader.goldens(Goldens::Checked).into_iter().collect();
+        let (locale, fallbacks, forced) =
+            samples::derive_checked(&raw, &|key| goldens.get(key).map(String::as_str));
         if !fallbacks.is_empty() {
             let names: Vec<&str> = fallbacks.names().collect();
             let names = names.join(", ");
             if first_time(&FALLBACKS_LOGGED, &format!("{} {names}", raw.id)) {
-                let checked: Vec<&str> = checked.names().collect();
-                tracing::warn!(
-                    id = raw.id,
-                    fallbacks = names,
-                    checked = checked.join(", "),
-                    "the locale's formats take fallbacks"
-                );
+                let forced_names: Vec<&str> = forced.names().collect();
+                let forced_names = forced_names.join(", ");
+                if forced.is_empty() {
+                    tracing::info!(
+                        id = raw.id,
+                        fallbacks = names,
+                        "the locale's formats take the fallbacks the design names"
+                    );
+                } else {
+                    tracing::warn!(
+                        id = raw.id,
+                        fallbacks = names,
+                        forced = forced_names,
+                        "the OS writes some of the locale's formats otherwise: they fall back"
+                    );
+                }
             }
         }
         if raw.calendar != "gregorian" && first_time(&CALENDARS_LOGGED, &raw.calendar) {
@@ -141,26 +169,10 @@ pub fn read_locale(id: Option<&str>) -> LocaleRead {
         LocaleRead {
             locale,
             fallbacks,
-            checked,
+            forced,
             calendar: raw.calendar,
         }
     })
-}
-
-/// `raw` derived, checked against the OS's `golden` output for the
-/// sample set, and derived again with the fallbacks the check names: the
-/// locale, every fallback it took, and the ones the check forced.
-fn derive_checked<'g>(
-    raw: &RawFacts,
-    golden: &dyn Fn(&str) -> Option<&'g str>,
-) -> (Locale, Fallbacks, Fallbacks) {
-    let (derived, taken) = Locale::from_raw(raw);
-    let checked = samples::check(raw, &derived, taken, golden);
-    if checked.is_empty() {
-        return (derived, taken, checked);
-    }
-    let (locale, fallbacks) = Locale::from_raw_with(raw, checked);
-    (locale, fallbacks, checked)
 }
 
 /// The identifiers and fallbacks [`read_locale`] logged.
@@ -428,7 +440,10 @@ impl Reader {
         f
     }
 
-    fn goldens(&self) -> Vec<(String, String)> {
+    fn goldens(&self, which: Goldens) -> Vec<(String, String)> {
+        // A date style or template some form reads (`date.short`,
+        // `tpl.MMMd`).
+        let read = |key: &str| DateForm::ALL.iter().any(|form| form.key() == key);
         let mut out = Vec::new();
         for (style, list) in [
             (NumberStyle::Decimal, &samples::NUMBERS[..]),
@@ -472,14 +487,24 @@ impl Reader {
             }
         }
         for &(form, date_form, time_form) in &samples::DATE_STYLES {
+            if which == Goldens::Checked && !read(form) {
+                continue;
+            }
             let f = self.dates();
             f.setDateStyle(date_style(date_form));
             f.setTimeStyle(date_style(time_form));
             push_dates(&mut out, form, &f);
         }
         for template in samples::TEMPLATES {
+            let key = format!("tpl.{template}");
+            if which == Goldens::Checked && !read(&key) {
+                continue;
+            }
             let f = self.template(template);
-            push_dates(&mut out, &format!("tpl.{template}"), &f);
+            push_dates(&mut out, &key, &f);
+        }
+        if which == Goldens::Checked {
+            return out;
         }
         let f = self.intervals();
         for skeleton in samples::RANGE_SKELETONS {
@@ -608,19 +633,25 @@ fn date_formatter(
 /// `fa_AF`). So every read forces it, whatever the calendar: under the
 /// Gregorian calendar the forced read is the plain one. The identifier
 /// carries no 24-hour setting, so the hours are set from the cycle the
-/// locale's own `jm` writes. A forced locale that would not be Gregorian
-/// or would read another region is not used: `locale` is, logged once per
-/// identifier.
+/// locale's own `jm` writes. A forced locale that would not be Gregorian,
+/// would read another region or would write another clock is not used:
+/// `locale` is, logged once per identifier.
+///
+/// One OS data limit: `fa_AF`'s Gregorian templates are in the US order
+/// (`M/d/y`, `MMM d, y`) beside its day-first styles (`d MMM y`), so its
+/// month-day and medium date differ in order. The rule that forces only
+/// templates carrying an era or a cyclic or related year was measured
+/// against this one (design note, amendments of 2026-12-16) and left two
+/// other locales unforced; a test pins `fa_AF`'s output.
 fn gregorian_templates(
     locale: &NSLocale,
     calendar: &NSCalendar,
     zone: &NSTimeZone,
 ) -> Retained<NSLocale> {
-    let jm = date_formatter(locale, calendar, zone);
-    jm.setLocalizedDateFormatFromTemplate(&NSString::from_str("jm"));
-    let id = forced_id(&locale.localeIdentifier(), &text_of(&jm.dateFormat()));
+    let own = jm_pattern(locale, calendar, zone);
+    let id = forced_id(&locale.localeIdentifier(), &own);
     let forced = NSLocale::localeWithLocaleIdentifier(&id);
-    if forced_holds(locale, &forced) {
+    if forced_holds(locale, &forced, &own, &jm_pattern(&forced, calendar, zone)) {
         return forced;
     }
     let id = text_of(&locale.localeIdentifier());
@@ -632,6 +663,13 @@ fn gregorian_templates(
         );
     }
     Message::retain(locale)
+}
+
+/// The pattern `locale` writes a time in, hours and minutes (`jm`).
+fn jm_pattern(locale: &NSLocale, calendar: &NSCalendar, zone: &NSTimeZone) -> String {
+    let f = date_formatter(locale, calendar, zone);
+    f.setLocalizedDateFormatFromTemplate(&NSString::from_str("jm"));
+    text_of(&f.dateFormat())
 }
 
 /// `id` with its `calendar` keyword set to `gregorian` and its `hours` to
@@ -686,8 +724,10 @@ fn hour_cycle(pattern: &str) -> Option<&'static str> {
 }
 
 /// Whether `forced` is what the templates need of `locale`: Gregorian,
-/// with `locale`'s region override (`rg=`) and region code.
-fn forced_holds(locale: &NSLocale, forced: &NSLocale) -> bool {
+/// with `locale`'s region override (`rg=`) and region code, and the clock
+/// its time pattern (`forced_jm`) writes the one `locale`'s (`own_jm`)
+/// does.
+fn forced_holds(locale: &NSLocale, forced: &NSLocale, own_jm: &str, forced_jm: &str) -> bool {
     let id = text_of(&forced.localeIdentifier());
     let region_override = |id: &str| {
         let keywords = id.split_once('@').map_or("", |(_, k)| k);
@@ -701,6 +741,7 @@ fn forced_holds(locale: &NSLocale, forced: &NSLocale) -> bool {
         .is_some_and(|(_, k)| k.split(';').any(|k| k == "calendar=gregorian"))
         && region_override(&id) == region_override(&text_of(&locale.localeIdentifier()))
         && region(forced) == region(locale)
+        && hour_cycle(forced_jm) == hour_cycle(own_jm)
 }
 
 /// The identifiers whose forced template locale was refused.
@@ -1002,16 +1043,21 @@ mod tests {
                     &locale.localeIdentifier(),
                     "h:mm a",
                 ));
-                assert!(forced_holds(&locale, &id_made), "{id}");
+                assert!(forced_holds(&locale, &id_made, "h:mm a", "h:mm a"), "{id}");
+                // Another clock is refused.
+                assert!(!forced_holds(&locale, &id_made, "HH:mm", "h:mm a"), "{id}");
             }
             // Another region is refused, and so is a dropped override.
             let us = NSLocale::localeWithLocaleIdentifier(&NSString::from_str("en_US@rg=dezzzz"));
             let other = NSLocale::localeWithLocaleIdentifier(&NSString::from_str(
                 "en_US@calendar=gregorian",
             ));
-            assert!(!forced_holds(&us, &other));
+            assert!(!forced_holds(&us, &other, "HH:mm", "HH:mm"));
             let plain = NSLocale::localeWithLocaleIdentifier(&NSString::from_str("en_US"));
-            assert!(!forced_holds(&plain, &plain), "not Gregorian by keyword");
+            assert!(
+                !forced_holds(&plain, &plain, "h:mm a", "h:mm a"),
+                "not Gregorian by keyword"
+            );
         });
     }
 
@@ -1064,6 +1110,13 @@ mod tests {
             let gregorian = read_raw(Some(&in_calendar(id, "gregorian")));
             let week = (gregorian.first_weekday, gregorian.min_days_in_first_week);
             let gregorian = beside_the_calendar(gregorian);
+            // The identifier as it is, whatever calendar its region has
+            // (ar_SA's is Islamic, th_TH's Buddhist): the same facts.
+            assert_eq!(
+                beside_the_calendar(read_raw(Some(id))),
+                gregorian,
+                "{id} as it is"
+            );
             for calendar in &CALENDARS[1..] {
                 let raw = read_raw(Some(&in_calendar(id, calendar)));
                 // The keyword took (`ethioaa` reads as
@@ -1093,10 +1146,12 @@ mod tests {
         assert_eq!(reads, FIXTURE_IDS.len() * 16);
     }
 
-    /// The sweep, about 200 reads (17 calendars × 13 base locales): every
-    /// forced template locale holds (Gregorian, the region kept), and its
-    /// templates are the Gregorian read's, so none carries an era or a
-    /// cyclic year the Gregorian read has not.
+    /// The sweep, 238 reads (17 calendars × 14 base locales, and each base
+    /// as it is): every forced template locale holds (Gregorian, the
+    /// region kept), and its templates are the Gregorian read's, so none
+    /// carries an era or a cyclic year the Gregorian read has not; and each
+    /// checked read forces nothing, so the goldens under a keyword are the
+    /// derivation's too.
     #[test]
     fn every_calendar_reads_the_gregorian_templates() {
         let bases = [
@@ -1108,6 +1163,10 @@ mod tests {
             "th_TH",
             "ar_SA",
             "fa_IR",
+            // An OS data limit, forced all the same (design note,
+            // amendments of 2026-12-16): its Gregorian templates are in
+            // the US order.
+            "fa_AF",
             "he_IL",
             "zh_CN",
             "zh_TW",
@@ -1123,19 +1182,50 @@ mod tests {
         for base in bases {
             autoreleasepool(|_| {
                 let gregorian = templates(&Reader::new(Some(&in_calendar(base, "gregorian"))));
+                assert_eq!(
+                    templates(&Reader::new(Some(base))),
+                    gregorian,
+                    "{base} as it is"
+                );
                 for calendar in CALENDARS {
                     let reader = Reader::new(Some(&in_calendar(base, calendar)));
+                    let own = jm_pattern(&reader.locale, &reader.calendar, &reader.utc);
+                    let forced =
+                        jm_pattern(&reader.templates, &reader.template_calendar, &reader.utc);
                     assert!(
-                        forced_holds(&reader.locale, &reader.templates),
-                        "{base} {calendar}: {}",
+                        forced_holds(&reader.locale, &reader.templates, &own, &forced),
+                        "{base} {calendar}: {} ({own} | {forced})",
                         text_of(&reader.templates.localeIdentifier())
                     );
                     assert_eq!(templates(&reader), gregorian, "{base} {calendar}");
+                    let read = read_locale(Some(&in_calendar(base, calendar)));
+                    assert_eq!(read.forced, Fallbacks::NONE, "{base} {calendar}");
                     reads += 1;
                 }
             });
         }
-        assert_eq!(reads, 221);
+        assert_eq!(reads, 238);
+    }
+
+    /// An OS data limit, pinned (design note, amendments of 2026-12-16):
+    /// `fa_AF` (Persian by its region) has Gregorian templates in the US
+    /// order beside its day-first styles, so its month-day and medium date
+    /// differ in order. Should this fail, the OS changed: measure the rule
+    /// that forces only templates with an era or a cyclic or related year
+    /// again.
+    #[test]
+    fn fa_af_has_us_ordered_gregorian_templates() {
+        let raw = read_raw(Some("fa_AF"));
+        let pattern = |key: &str| {
+            (raw.patterns.iter())
+                .find(|(k, _)| k == key)
+                .map(|(_, p)| p.as_str())
+        };
+        assert_eq!(raw.calendar, "persian");
+        assert_eq!(pattern("date.medium"), Some("d MMM y"));
+        assert_eq!(pattern("tpl.yMd"), Some("M/d/y"));
+        assert_eq!(pattern("tpl.yMMMd"), Some("MMM d, y"));
+        assert_eq!(pattern("tpl.MMMd"), Some("MMM d"));
     }
 
     /// Under the current locale, with the user's settings: the forced
@@ -1175,7 +1265,7 @@ mod tests {
     fn a_locale_read_is_derived_and_checked() {
         let us = read_locale(Some("en_US"));
         assert_eq!(us.fallbacks, Fallbacks::NONE);
-        assert_eq!(us.checked, Fallbacks::NONE);
+        assert_eq!(us.forced, Fallbacks::NONE);
         assert_eq!(
             (us.locale.id(), us.calendar.as_str()),
             ("en_US", "gregorian")
@@ -1192,12 +1282,12 @@ mod tests {
             "{:?}",
             taiwan.fallbacks
         );
-        assert_eq!(taiwan.checked, Fallbacks::NONE);
+        assert_eq!(taiwan.forced, Fallbacks::NONE);
         assert!(taiwan.locale.hour12());
         // Saudi Arabia's own calendar is Islamic: Gregorian dates still.
         let saudi = read_locale(Some("ar_SA"));
         assert_ne!(saudi.calendar, "gregorian");
-        assert_eq!(saudi.checked, Fallbacks::NONE);
+        assert_eq!(saudi.forced, Fallbacks::NONE);
     }
 
     /// A style the OS writes otherwise is derived again as its fallback:
@@ -1208,17 +1298,17 @@ mod tests {
         use kui_locale::testing::fixture;
         use kui_locale::{Fixed, Fmt};
         let mut india = fixture("en_IN");
-        let (_, _, checked) = derive_checked(&india.raw, &|key| {
+        let (_, _, forced) = samples::derive_checked(&india.raw, &|key| {
             india.goldens.get(key).map(String::as_str)
         });
-        assert_eq!(checked, Fallbacks::NONE);
+        assert_eq!(forced, Fallbacks::NONE);
         india
             .goldens
             .insert("decimal.5".to_owned(), "not what KUI writes".to_owned());
-        let (locale, fallbacks, checked) = derive_checked(&india.raw, &|key| {
+        let (locale, fallbacks, forced) = samples::derive_checked(&india.raw, &|key| {
             india.goldens.get(key).map(String::as_str)
         });
-        assert_eq!(checked, Fallbacks::DECIMAL);
+        assert_eq!(forced, Fallbacks::DECIMAL);
         assert!(fallbacks.contains(Fallbacks::DECIMAL), "{fallbacks:?}");
         let lakhs = Fmt::number(Fixed::new(1_234_567, 0)).figure(&locale);
         assert_eq!(lakhs.to_string(), "1,234,567", "primary grouping only");
