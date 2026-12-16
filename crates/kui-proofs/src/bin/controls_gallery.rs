@@ -6,6 +6,9 @@
 //! menu with shortcuts and a heading, one whose rows can mostly not be
 //! picked, one with nothing to pick, and a 60-row one cut by the window).
 //!
+//! Its marks panels show the feel's glyph roles at 12 and 16 points,
+//! beside text of those sizes, to judge thin strokes at 1x and 2x.
+//!
 //! Its request panel shows a list a scripted server answers: in 0.7 s,
 //! every third request failing. Its keys refresh the list, take the link
 //! offline and back, and stop the service, so each of the presenter's
@@ -70,8 +73,8 @@ use kui_types::icon::{IconSet, IconWeight};
 use kui_types::{Modifiers, NamedKey, Shortcut, ShortcutKey, Size};
 use kui_widgets::menu::{MenuButton, MenuItem, MenuItems, RowMask};
 use kui_widgets::{
-    BusyBar, Button, Component, Elevation, Glyph, Label, Lay, Loading, OnToggle, Request,
-    RequestView, Spinner, Themes, Toggle, Token, Ui,
+    BusyBar, Button, Component, Elevation, Glyph, Icon, IconSize, Label, Lay, Loading, OnToggle,
+    Request, RequestView, Spinner, Themes, Toggle, Token, Ui,
 };
 use showcase::Catalog;
 
@@ -541,6 +544,45 @@ impl Gallery {
         );
     }
 
+    /// The feel's marks at 12 points beside a caption and at 16 beside
+    /// body text, where a thin stroke breaks up first: for a look at 1x and
+    /// at 2x, in both feels.
+    fn marks(ui: &mut Ui<'_>) {
+        let (first, rest) = Glyph::ALL.split_at(Glyph::ALL.len().div_ceil(2));
+        for (key, size, style, caption) in [
+            (
+                6,
+                IconSize::S12,
+                CAPTION,
+                "Marks at 12 points, beside a caption",
+            ),
+            (
+                7,
+                IconSize::S16,
+                LABEL,
+                "Marks at 16 points, beside body text",
+            ),
+        ] {
+            let marks = |ui: &mut Ui<'_>, glyphs: &[Glyph]| {
+                for (key, &glyph) in (0_u64..).zip(glyphs) {
+                    ui.add(Icon::new(glyph).size(size).key(key));
+                }
+            };
+            panel(ui, key, caption, |ui| {
+                ui.column().gap(8.0).show(|ui| {
+                    ui.row().gap(8.0).show(|ui| marks(ui, first));
+                    ui.row().gap(8.0).show(|ui| marks(ui, rest));
+                    ui.row().gap(4.0).cross(Cross::Center).show(|ui| {
+                        ui.add(Icon::new(Glyph::Search).size(size).ink(Token::Muted));
+                        ui.add(Label::text("Search the list", style));
+                    });
+                });
+            });
+        }
+    }
+}
+
+impl Gallery {
     /// A request a scripted server answers, and its keys; on its tour,
     /// its states in turn.
     fn request(ui: &mut Ui<'_>, st: StateId<Story>, tour: bool) {
@@ -596,9 +638,10 @@ impl Component for Gallery {
                             self.waits(ui);
                             self.menus(ui);
                         });
-                        ui.column()
-                            .gap(12.0)
-                            .show(|ui| Self::request(ui, story, false));
+                        ui.column().gap(12.0).show(|ui| {
+                            Self::marks(ui);
+                            Self::request(ui, story, false);
+                        });
                     });
                 }
             });
