@@ -432,9 +432,11 @@ mod run {
         inset: f64,
         armed: bool,
         first_frame: bool,
-        /// The launch's marker, as made: its file is removed after the
-        /// run's flush, whatever a pull did with it
-        /// ([`after_exit_flush`](Self::after_exit_flush)).
+        /// The launch's marker, as made: a second name for the file a pull
+        /// may hold, so the step after the run's flush can remove it while a
+        /// pull is still removing it
+        /// ([`after_exit_flush`](Self::after_exit_flush)). Once a pull has
+        /// removed it, it is not used: the path may be another instance's.
         exit_marker: Option<LaunchMarker>,
     }
 
@@ -1069,9 +1071,10 @@ mod run {
         /// At exit, before the run's last steps: the marker is removed
         /// here, on the main thread (the run is ending), or kept
         /// ([`super::marker_at_exit`]). The run's flush then saves the
-        /// placement. A removal here that fails puts the marker back, to be
-        /// removed after the flush ([`after_exit_flush`](Self::after_exit_flush)),
-        /// or by the flush's own pull.
+        /// placement. A removal here that fails puts the marker back, marked
+        /// to be finished: the flush's own pull removes it when the flush
+        /// saves (something else changed the store), and the step after the
+        /// flush ([`after_exit_flush`](Self::after_exit_flush)) otherwise.
         ///
         /// A pull may be removing the marker right now, and put it back
         /// after this read if the removal fails. The store is then marked

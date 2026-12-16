@@ -1810,7 +1810,7 @@ fn a_marker_kept_at_an_unclean_exit_stays_after_the_flush() {
     let _part = run.after_create(&host, None).expect("saving");
     assert!(marker.exists());
     run.at_exit(false);
-    run.flush();
+    run.flush_within(Duration::from_mins(2));
     run.after_exit_flush();
     assert!(
         marker.exists(),
@@ -1836,19 +1836,53 @@ fn a_marker_the_exit_failed_to_remove_is_removed_after_the_flush() {
     assert_eq!(run.resolve(&host, None, None), None);
     let _part = run.after_create(&host, None).expect("saving");
     assert!(marker.exists());
-    run.flush();
+    run.flush_within(Duration::from_mins(2));
     // Nothing can be removed from the folder while the exit tries.
     allow(0o500);
     run.at_exit(true);
     allow(0o700);
     let after_exit = marker.exists();
-    run.flush();
+    run.flush_within(Duration::from_mins(2));
     run.after_exit_flush();
     assert!(after_exit, "the exit's removal failed");
     assert!(
         !marker.exists(),
         "the marker the exit failed to remove stayed"
     );
+}
+
+/// A clean exit whose own removal of the marker fails puts it back marked
+/// to be finished: when the run's flush saves (here a remembered value
+/// changed the store), that save's pull removes it, before the step after
+/// the flush.
+#[cfg(unix)]
+#[test]
+fn a_marker_the_exit_failed_to_remove_goes_with_the_flushs_pull() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("marker-exit-pull");
+    let marker = dir.path().join(kui_session::MARKER);
+    let allow = |mode| {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).expect("the mode");
+    };
+    let (mut run, _) = open(dir.path());
+    let host = FakeHost::on_a(F1);
+    assert_eq!(run.resolve(&host, None, None), None);
+    let _part = run.after_create(&host, None).expect("saving");
+    run.flush_within(Duration::from_mins(2));
+    allow(0o500);
+    run.at_exit(true);
+    allow(0o700);
+    let after_exit = marker.exists();
+    run.edit(|file| {
+        let window = file.window_mut("main");
+        window.remember.insert("ledger.tab".to_owned(), 2.into());
+    });
+    run.flush_within(Duration::from_mins(2));
+    let after_flush = marker.exists();
+    run.after_exit_flush();
+    assert!(after_exit, "the exit's removal failed");
+    assert!(!after_flush, "the flush's pull did not remove the marker");
 }
 
 /// Once a pull has removed the launch's marker, the step after the flush
@@ -1864,16 +1898,16 @@ fn another_instances_marker_made_after_the_pull_stays_after_the_exit() {
     let host = FakeHost::on_a(F1);
     assert_eq!(run.resolve(&host, None, None), None);
     let mut part = run.after_create(&host, None).expect("saving");
-    run.flush();
+    run.flush_within(Duration::from_mins(2));
     run.first_frame(&host, Some(&mut part));
-    run.flush();
+    run.flush_within(Duration::from_mins(2));
     assert!(
         !marker.exists(),
         "the first frame's pull removed the marker"
     );
     fs::write(&marker, b"another instance").expect("another instance's marker");
     run.at_exit(true);
-    run.flush();
+    run.flush_within(Duration::from_mins(2));
     run.after_exit_flush();
     assert!(marker.exists(), "another instance's marker was removed");
 }
@@ -1914,7 +1948,7 @@ fn a_marker_a_pull_still_removes_at_the_exit_is_removed_after_the_flush() {
     let mut part = run.after_create(&host, None).expect("saving");
     assert!(marker.exists());
     // Saved, so the first frame's change is the one the held pull saves.
-    run.flush();
+    run.flush_within(Duration::from_mins(2));
     run.first_frame(&host, Some(&mut part));
     let took = taken.recv_timeout(Duration::from_mins(2));
     run.at_exit(true);
