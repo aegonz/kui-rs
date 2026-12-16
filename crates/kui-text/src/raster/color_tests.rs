@@ -1066,6 +1066,47 @@ fn only_the_bitmap_face_s_glyphs_are_snapped_on_every_platform() {
     assert!(plain_bins.len() >= 2, "anchor: {plain_bins:?}");
 }
 
+/// Each glyph's kept place (F-966: worked out when the shape is made, so a
+/// paint calls no cosmic-text per glyph) is the one its shape gives at its
+/// run's baseline and tag after every change the engine makes at shape
+/// time: the face named, the weight its face draws, a bitmap glyph's snap
+/// to a whole pixel. Over letter-spaced lines that wrap, at a weight the
+/// static faces do not draw, at two scales.
+#[test]
+fn a_glyph_s_kept_place_is_its_shape_s_after_every_shape_time_change() {
+    let library = plain_and_bitmap_library();
+    let mut engine = TextEngine::new(&library);
+    let bitmap = face_of(&mut engine, "ɐ", &TextStyle::default());
+    let style = TextStyle::default()
+        .font_size(13.3)
+        .letter_spacing(0.37)
+        .bold();
+    let (mut snapped, mut rewritten, mut glyphs, mut lines) = (0, 0, 0, 0);
+    for scale in [1.0, 2.0] {
+        let shaped = engine
+            .shape_style("aaɐa bbbɐ caɐa dɐdd eeɐ", &style, Some(60), scale)
+            .clone();
+        for run in shaped.glyph_runs() {
+            lines += 1;
+            let each = (run.glyphs().iter()).map(|glyph| glyph.locate(run.line_y(), run.tag));
+            for (kept, shaped) in run.located().zip(each) {
+                assert_eq!(kept, shaped, "at {scale}x on the run at {}", run.line_y());
+                let (key, _) = kept;
+                assert_ne!(key.library_tag(), 0, "a tag named");
+                snapped += usize::from(key.face_index() == bitmap);
+                rewritten += usize::from(key.weight() != 700);
+                glyphs += 1;
+            }
+        }
+    }
+    assert!(lines >= 4, "anchor: the lines wrap ({lines} at two scales)");
+    assert!(snapped >= 8, "anchor: {snapped} bitmap glyphs snapped");
+    assert!(
+        rewritten == glyphs,
+        "anchor: {rewritten} of {glyphs} glyphs keyed at their static face's weight"
+    );
+}
+
 /// Only the displayed lines mark a shape as having colour faces: a colour
 /// bitmap glyph on a line `max_lines` hides leaves it on the plain
 /// pipeline. On every platform (the Apple Color Emoji case is

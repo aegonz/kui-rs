@@ -53,14 +53,27 @@ pub(crate) fn cluster_count(glyphs: &[LayoutGlyph]) -> usize {
         .map_or(0, |(index, _)| index + 1)
 }
 
-/// Shaped glyph metadata whose physical placement is resolved at render time.
+/// Shaped glyph metadata, with its key and whole-pixel place worked out
+/// when the shape is made.
 #[derive(Debug, Clone)]
 pub struct PositionedGlyph {
     /// Glyph metadata from text shaping. Its `metadata` word, which this
     /// crate never sets on a span, holds the face's index in the library's
     /// face table instead ([`Self::face`]): a glyph keeps its size.
     glyph: LayoutGlyph,
+    /// [`Self::locate`] for its run's baseline and tag, kept as the glyph
+    /// changes ([`Self::set_face`], [`Self::set_weight`],
+    /// [`Self::snap_to_pixel`]), so a paint reads it with no cosmic-text
+    /// call ([`GlyphRun::located`], F-966): 24 bytes a glyph.
+    place: (GlyphKey, [i32; 2]),
 }
+
+// A glyph's kept place (its key and whole-pixel offset) costs 24 bytes
+// beside cosmic-text's glyph in each cached shape.
+const _: () = assert!(
+    size_of::<PositionedGlyph>() == size_of::<LayoutGlyph>() + 24,
+    "a glyph's kept place is 24 bytes"
+);
 
 impl PositionedGlyph {
     /// Create from a cosmic-text LayoutGlyph shifted right by `x_offset`
@@ -71,9 +84,14 @@ impl PositionedGlyph {
     /// accumulates exactly across clusters; rounding happens only when
     /// [`Self::locate`] resolves the final pixel position + subpixel
     /// bin, identical to untracked glyphs.
-    /// Its face index is [`NO_FACE`] until the engine that shaped it sets
-    /// it ([`Self::set_face`]).
-    pub(crate) fn from_layout_glyph_tracked(glyph: &LayoutGlyph, x_offset: f32) -> Self {
+    /// Its face index is [`NO_FACE`] and its key's tag 0 until the engine
+    /// that shaped it sets them ([`Self::set_face`]); `line_y` is its
+    /// run's baseline, for its place.
+    pub(crate) fn from_layout_glyph_tracked(
+        glyph: &LayoutGlyph,
+        x_offset: f32,
+        line_y: f32,
+    ) -> Self {
         let mut glyph = glyph.clone();
         glyph.x += x_offset;
         debug_assert_eq!(
@@ -81,7 +99,12 @@ impl PositionedGlyph {
             "span metadata is taken by the face index"
         );
         glyph.metadata = usize::from(NO_FACE);
-        Self { glyph }
+        let physical = glyph.physical((0.0, line_y), 1.0);
+        let place = (
+            GlyphKey::of(0, NO_FACE, &physical.cache_key),
+            [physical.x, physical.y],
+        );
+        Self { glyph, place }
     }
 
     /// The face's index in its library's face table: [`NO_FACE`] for a
@@ -92,10 +115,12 @@ impl PositionedGlyph {
         self.glyph.metadata as u16
     }
 
-    /// Set the face's index in its library's face table.
+    /// Set the face's index in the face table of the library tagged `tag`,
+    /// the tag its run gets.
     #[inline]
-    pub(crate) const fn set_face(&mut self, face: u16) {
+    pub(crate) const fn set_face(&mut self, tag: u32, face: u16) {
         self.glyph.metadata = face as usize;
+        self.place.0 = self.place.0.placed(tag, face);
     }
 
     /// Put the glyph's pen on the nearest whole pixel, so [`Self::locate`]
@@ -106,8 +131,9 @@ impl PositionedGlyph {
     /// its advance and its x (carets, hit tests) stay. The engine that
     /// shapes the glyph calls this once, when the shape is made. A glyph
     /// whose new offset would not be finite (at a subnormal size, or from a
-    /// pen or offset that is not) keeps its offset.
-    pub(crate) fn snap_to_pixel(&mut self) {
+    /// pen or offset that is not) keeps its offset. `line_y` and `tag` are
+    /// its run's, for its place.
+    pub(crate) fn snap_to_pixel(&mut self, line_y: f32, tag: u32) {
         let size = self.glyph.font_size;
         if size == 0.0 || !size.is_finite() {
             return;
@@ -118,6 +144,7 @@ impl PositionedGlyph {
         let offset = (pen.round() - self.glyph.x) / size;
         if offset.is_finite() {
             self.glyph.x_offset = offset;
+            self.place = self.locate(line_y, tag);
         }
     }
 
@@ -127,6 +154,7 @@ impl PositionedGlyph {
     #[inline]
     pub(crate) const fn set_weight(&mut self, weight: fontdb::Weight) {
         self.glyph.font_weight = weight;
+        self.place.0 = self.place.0.weighted(weight);
     }
 
     /// The glyph as cosmic-text laid it out, letter spacing applied.
@@ -262,11 +290,20 @@ impl GlyphRun {
     ///     run.glyphs().len()
     /// }
     /// ```
+    ///
+    /// Each place was worked out when the shape was made and kept as the
+    /// engine named its face and weight (F-966): a paint makes no
+    /// cosmic-text call per glyph.
     #[inline]
     pub fn located(&self) -> impl ExactSizeIterator<Item = (GlyphKey, [i32; 2])> + '_ {
-        self.glyphs
-            .iter()
-            .map(|glyph| glyph.locate(self.line_y, self.tag))
+        self.glyphs.iter().map(|glyph| {
+            debug_assert_eq!(
+                glyph.place,
+                glyph.locate(self.line_y, self.tag),
+                "a glyph's kept place is its shape's"
+            );
+            glyph.place
+        })
     }
 }
 
@@ -368,6 +405,7 @@ impl ShapedText {
                     PositionedGlyph::from_layout_glyph_tracked(
                         glyph,
                         letter_spacing * visual_index as f32,
+                        run.line_y,
                     )
                 })
                 .collect();
@@ -620,7 +658,7 @@ mod tests {
                             .font_size
                             .mul_add(moved.glyph.x_offset, moved.glyph.x);
                         let (x, w) = (moved.glyph.x, moved.glyph.w);
-                        moved.snap_to_pixel();
+                        moved.snap_to_pixel(run.line_y, run.tag);
                         let (key, at) = moved.locate(run.line_y, run.tag);
                         assert_eq!(
                             (key.x_bin(), at[0]),
@@ -656,7 +694,7 @@ mod tests {
                 moved.glyph.font_size = size;
                 moved.glyph.x = x;
                 moved.glyph.x_offset = 0.0;
-                moved.snap_to_pixel();
+                moved.snap_to_pixel(run.line_y, run.tag);
                 assert_eq!(moved.glyph.x_offset, 0.0, "{size} px at {x}");
                 let (_, at) = moved.locate(run.line_y, run.tag);
                 assert_eq!(at[0], x.floor() as i32, "{size} px at {x}");
@@ -672,7 +710,7 @@ mod tests {
             moved.glyph.font_size = 13.0;
             moved.glyph.x = x;
             moved.glyph.x_offset = offset;
-            moved.snap_to_pixel();
+            moved.snap_to_pixel(run.line_y, run.tag);
             assert_eq!(
                 moved.glyph.x_offset.to_bits(),
                 offset.to_bits(),
@@ -1072,7 +1110,7 @@ mod tests {
 
         let non_empty = ShapedText {
             glyph_runs: vec![GlyphRun {
-                glyphs: vec![PositionedGlyph::from_layout_glyph_tracked(glyph, 0.0)],
+                glyphs: vec![PositionedGlyph::from_layout_glyph_tracked(glyph, 0.0, 14.0)],
                 line_y: 14.0,
                 tag: 0,
             }],
@@ -1101,6 +1139,7 @@ mod tests {
         let glyph = PositionedGlyph::from_layout_glyph_tracked(
             run.glyphs.first().expect("text should produce a glyph"),
             0.0,
+            run.line_y,
         );
 
         let origin = glyph.physical((0.0, run.line_y));

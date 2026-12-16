@@ -82,6 +82,26 @@ impl GlyphKey {
         ])
     }
 
+    /// This key with its face named again: the face at `face` in the table
+    /// of the library tagged `tag`. [`Self::of`] with the same cosmic-text
+    /// key gives the same words.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn placed(self, tag: u32, face: u16) -> Self {
+        let [_, glyph, size, rest] = self.0;
+        Self([tag, (face as u32) << 16 | (glyph & 0xffff), size, rest])
+    }
+
+    /// This key at `weight`: [`Self::of`] of the cosmic-text key with that
+    /// weight gives the same words.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn weighted(self, weight: fontdb::Weight) -> Self {
+        let [tag, glyph, size, rest] = self.0;
+        let low = rest & ((1 << WEIGHT_SHIFT) - 1);
+        Self([tag, glyph, size, low | (weight.0 as u32) << WEIGHT_SHIFT])
+    }
+
     /// The key's words, which [`Self::from_bits`] takes back.
     #[must_use]
     pub const fn to_bits(self) -> [u32; 4] {
