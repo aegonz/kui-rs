@@ -752,6 +752,43 @@ fn a_list_steps_by_whole_rows() {
     assert_eq!(win.list_y(), 175.0);
 }
 
+/// A list 200 points high that is the window's main scroll, over rows
+/// that take no focus (F-991).
+fn main_list(ui: &mut Ui<'_>, ids: Ids) {
+    let size = SizedBox::fixed(Size::new(200.0, 200.0));
+    ui.sized(size).show(|ui| {
+        let rows = ui.list(List::of(ids.list).main()).row(
+            |ui, _, ()| {
+                let _ = ui.add(Leaf("row", NodeFlags::NONE));
+            },
+            (),
+        );
+        note("list", rows.show());
+    });
+}
+
+/// A main list takes the keys with nothing focused and moves by whole
+/// rows, as a focused one does; a list that is not main hears none.
+#[test]
+fn a_main_list_takes_the_keys_with_nothing_focused() {
+    let mut win = Window::new(main_list);
+    assert_eq!(win.phases.focused(), None);
+    assert_eq!(win.phases.lease().key_home(), Some(node("list")));
+    win.tap(DOWN, NONE);
+    assert_eq!(win.list_y(), PITCH);
+    win.tap(PAGE_DOWN, NONE);
+    assert_eq!(win.list_y(), 10.0 * PITCH);
+    win.tap(Key::Named(NamedKey::End), NONE);
+    assert_eq!(win.list(), (1.0, LIST_ROWS));
+    win.tap(Key::Named(NamedKey::Home), NONE);
+    assert_eq!(win.list_y(), 0.0);
+
+    let mut win = Window::new(list);
+    assert_eq!(win.phases.lease().key_home(), None, "not main");
+    win.tap(DOWN, NONE);
+    assert_eq!(win.list_y(), 0.0, "no focus, not main: nothing hears it");
+}
+
 /// A key held in a focused row goes on after the row left the window: its
 /// row stays mounted, so the press keeps its holder.
 #[test]

@@ -95,6 +95,9 @@ pub struct List<A: ListAt = StateId<ListState>> {
     /// Whether it takes the key focus itself (`false` by default): see
     /// [`Scroll::focusable`].
     pub focusable: bool,
+    /// Whether it is the window's main scroll (`false` by default): see
+    /// [`Self::main`].
+    pub main: bool,
 }
 
 impl<A: ListAt> List<A> {
@@ -107,6 +110,7 @@ impl<A: ListAt> List<A> {
             scrollbar: false,
             scroll_keys: true,
             focusable: false,
+            main: false,
         }
     }
 
@@ -139,6 +143,18 @@ impl<A: ListAt> List<A> {
         self.focusable = on;
         self
     }
+
+    /// Make it the window's main scroll ([`Scroll::main`]): while nothing
+    /// has the key focus, the keys that scroll it ([`Self::scroll_keys`])
+    /// move it by whole rows, as macOS sends keys to a window's main scroll
+    /// view. Each build names the list the window's newest key home; the
+    /// last main list or scroll built hears, and when it unmounts, sleeps,
+    /// is hidden or goes under a sheet, the one built before it hears again.
+    #[must_use]
+    pub const fn main(mut self) -> Self {
+        self.main = true;
+        self
+    }
 }
 
 impl<'k> Ui<'k> {
@@ -155,6 +171,7 @@ impl<'k> Ui<'k> {
             Some(elevation) => node.chassis(elevation),
             None => node,
         };
+        let node = if list.main { node.main() } else { node };
         ListNode {
             node,
             state: list.state,
