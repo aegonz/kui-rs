@@ -26,7 +26,10 @@
 //!   checked feel key is the feel the window holds.
 //! - **Motion mode**: `Full`, `Calm` and `Off` ([`Themes::set_motion`]).
 //! - **Pop-ups**: a key that opens a popover (its enter and exit motions)
-//!   holding a caption, a toggle and a Done key.
+//!   holding a caption, a toggle and a Done key, and beside it three keys
+//!   with tooltips (the delay, the warm-up from one to the next, a long
+//!   tip at once). The window is on a plain [`Root`], so its view adds the
+//!   [`TipHost`] itself.
 //! - **Lone ticks** (`--lone`, [`opened`]): a lane under the ambients whose
 //!   dot steps once for each tick its inbox takes ([`LoneTick`]), so each
 //!   tick is one small frame.
@@ -59,8 +62,8 @@ use kui_theme_trough::{CERAMIC_FIELD, CLOUD, CYAN, GLACIER, PLUM};
 use kui_widgets::{
     Ambient, AmbientKind, Anchor, Blend, Button, Click, Component, Cue, EffectRecipe, EffectSet,
     Elevation, Emitter, Feel, FeelId, Finish, FocusScope, Label, Lay, OnToggle, PaletteId, Popover,
-    Popup, PopupState, Root, SchemeId, Sprite, State, States, Themes, Toggle, Token, Ui, Widget,
-    WidgetProps,
+    Popup, PopupState, Root, SchemeId, Sprite, State, States, Themes, TipHost, Toggle, Token, Ui,
+    Widget, WidgetProps,
 };
 
 use crate::showcase::{CLEAR_SLOT, follow_system};
@@ -69,12 +72,16 @@ use crate::showcase::{CLEAR_SLOT, follow_system};
 const LABEL: StyleId = StyleId::at(0);
 /// A caption line and a lane's name: 11 pt, one line.
 const CAPTION: StyleId = StyleId::at(1);
+/// A tooltip's text: 11 pt, at most four lines.
+const TIP: StyleId = StyleId::at(2);
 
-/// The window's text styles, in the order of [`LABEL`] and [`CAPTION`].
-fn styles() -> [TextStyle; 2] {
+/// The window's text styles, in the order of [`LABEL`], [`CAPTION`] and
+/// [`TIP`].
+fn styles() -> [TextStyle; 3] {
     [
         TextStyle::default().font_size(13.0).max_lines(1),
         TextStyle::default().font_size(11.0).max_lines(1),
+        TextStyle::default().font_size(11.0).max_lines(4),
     ]
 }
 
@@ -978,6 +985,8 @@ impl Component for Gallery {
                 });
             });
         });
+        // The window's tooltips: an AppRoot would add it.
+        ui.add(TipHost);
     }
 }
 
@@ -1296,11 +1305,40 @@ impl Component for PopupsPanel {
                             });
                         });
                     });
+                    // Tooltips: the delay, the warm-up to the next key, a long one at once.
+                    let tried = Action::new(state, TipKey, tip_key);
+                    let tip = ui.tip("Shows half a second after the pointer rests here.", TIP);
+                    tip.show(|ui| {
+                        ui.add(Button::labeled("Rest here", LABEL, tried));
+                    });
+                    let tip = ui.tip("Moved here from a tip, this one shows at once.", TIP);
+                    tip.show(|ui| {
+                        ui.add(Button::labeled("Then here", LABEL, tried));
+                    });
+                    let long = ui.tip(LONG_TIP, TIP).delay(Duration::ZERO);
+                    long.show(|ui| {
+                        ui.add(Button::labeled("Long, at once", LABEL, tried));
+                    });
                 });
             },
         );
     }
 }
+
+/// A long tooltip: it wraps inside its card, at most 280 points wide, and
+/// [`TIP`] keeps it to four lines.
+const LONG_TIP: &str = "A long tip wraps inside its card, which is at most 280 points wide, \
+                        and its style keeps it to four lines: this one shows with no delay, \
+                        and the rest of its text, past the fourth line, is cut short at the \
+                        card's last line.";
+
+/// The tooltip keys' message: a type of their own, so the motion proof,
+/// which finds keys by type, does not count them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TipKey;
+
+/// A tooltip key's press: nothing; the key is there for its tip.
+fn tip_key(_cx: &mut ActionCx<'_>, _st: StateId<GalleryState>, _key: TipKey, (): ()) {}
 
 /// The palettes' names, in [`Catalog::palettes`]' order.
 const PALETTES: [&str; 5] = ["Persimmon", "Glacier", "Plum", "Cloud", "Cyan"];

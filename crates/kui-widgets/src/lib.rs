@@ -135,6 +135,7 @@ mod surface;
 mod text;
 pub mod theme;
 mod themes;
+mod tip;
 mod toggle;
 mod ui;
 mod widget;
@@ -199,6 +200,9 @@ pub(crate) mod kinds {
         GLYPH_KEY = 39;
         MENU_ROWS = 41;
         MENU_HIGHLIGHT = 42;
+        TIP = 44;
+        TIP_HOST = 45;
+        TOOLTIP = 46;
     }
 
     /// The panels catalog's kinds ([`CatalogId::PANELS`]): the action pad
@@ -313,6 +317,7 @@ pub use surface::{
 pub use text::{InlineText, InlineTextFull, Text};
 pub use theme::{AccentBlock, ChromeBlock, Palette, Scheme, Token, Tone};
 pub use themes::{FeelId, PaletteId, SchemeId, ThemeState, ThemeWrite, Themes};
+pub use tip::{TIP_DELAY, TIP_MAX_WIDTH, TIP_WARM, Tip, TipHost, TipHostBody};
 pub use toggle::{OnToggle, Toggle, ToggleBody, toggle_state};
 pub use ui::{Hinted, IntoNode, Lay, Node, ParentNode, PopupNode, Ui};
 pub use widget::{AppRoot, Component, OwnCx, Root, View, Widget};

@@ -2242,7 +2242,8 @@ impl Phases {
     /// pop-up's root, logically ([`Tree::logically_in`]: its own pop-ups
     /// too), and its anchor: the anchor node's tree, or only the anchor
     /// rect for a rect anchor, so a click on another cell of a table
-    /// closes a cell's editor.
+    /// closes a cell's editor. A [`Tier::Tooltip`] pop-up's anchor is not
+    /// inside: a press on the control a tooltip names closes it.
     #[cold]
     #[inline(never)]
     pub(super) fn press_gate(
@@ -2265,6 +2266,9 @@ impl Phases {
         let within = |node: NodeId| target.is_some_and(|target| tree.logically_in(target, node));
         if popup.root.is_some_and(within) {
             return true;
+        }
+        if popup.spec.tier == Tier::Tooltip {
+            return false;
         }
         match popup.spec.anchor {
             Anchor::Node { node, rect: None } => within(node),

@@ -1,4 +1,5 @@
-//! The pop-ups' surfaces: the popover's card, and a menu's highlight.
+//! The pop-ups' surfaces: the popover's card, a menu's highlight and a
+//! tooltip's card.
 
 use kui_widgets::Token;
 use kui_widgets::feel::{
@@ -47,4 +48,28 @@ pub(crate) static TROUGH_MENU_ITEM: Recipe = Recipe::uniform(
         layers: &[Layer::Face(Fill::Flat(Token::RowHover))],
     },
     &Layout::NONE,
+);
+
+/// A tooltip's padding: 8 points across, 4 down.
+static TOOLTIP_LAYOUT: Layout = Layout {
+    insets: EdgeInsets::symmetric(8.0, 4.0),
+    min: Size::ZERO,
+};
+
+/// A tooltip's card (`Part::TOOLTIP`): a small float card (radius 4.0,
+/// `FloatRim` border, the flat `FloatHi` face) with the tight drop alone. A
+/// tooltip is small and short-lived, and the deep drop of the popover's card
+/// would shade a box several times its size.
+pub(crate) static TROUGH_TOOLTIP: Recipe = Recipe::uniform(
+    CornerRadii::all(4.0),
+    1.0,
+    StateLook {
+        border: Token::FloatRim,
+        ink: Token::Text,
+        layers: &[
+            Layer::Outer(Shade::new(0.0, 2.0, 4.0, Token::FloatShadowTight)),
+            Layer::Face(Fill::Flat(Token::FloatHi)),
+        ],
+    },
+    &TOOLTIP_LAYOUT,
 );
