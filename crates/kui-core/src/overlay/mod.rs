@@ -194,7 +194,9 @@ pub struct Dismiss(u16);
 impl Dismiss {
     /// No rule.
     pub const NONE: Self = Self(0);
-    /// A press outside the pop-up.
+    /// A press outside the pop-up. Its anchor counts as inside (a press
+    /// on a menu's button), except a [`Tier::Tooltip`] pop-up's: a press on
+    /// the control a tooltip names closes it.
     pub const OUTSIDE_PRESS: Self = Self(1);
     /// Escape, or ⌘., while it holds the focus.
     pub const CANCEL: Self = Self(1 << 1);
