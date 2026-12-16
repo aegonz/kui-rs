@@ -28,6 +28,9 @@
 //! `widgets/busy_bar_tick` moves one busy bar on that page, a frame at each
 //! of its wakes (`kui_widgets::ab::BusyBarLoad`).
 //!
+//! `widgets/icon_paint_1k` draws 1,000 icon widgets again, each frame
+//! another icon (`kui_widgets::ab::IconPaintLoad`).
+//!
 //! Each row prints one `[alloc-totals]` record over a fixed sample of frames
 //! after a warm-up, so its counts are exact; kui-widgets'
 //! `tests/allocations.rs` asserts the same frames allocate nothing.
@@ -41,8 +44,8 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
 use kui_widgets::ab::{
-    BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, OwnedChurnLoad,
-    RebindLoad, RebindStep, SpinnerLoad,
+    BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, IconPaintLoad,
+    OwnedChurnLoad, RebindLoad, RebindStep, SpinnerLoad,
 };
 use kui_widgets::menu::ab::MenuHoverLoad;
 
@@ -73,22 +76,21 @@ fn sample<T>(mut frame: impl FnMut() -> T) -> AllocTotals {
     }
 }
 
-/// One row: the load is made on the first call, so listing the rows builds
-/// nothing.
-fn row(
-    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
-    name: &str,
-    step: RebindStep,
-) {
+/// Criterion's group of wall-time rows.
+type Group<'a> = criterion::BenchmarkGroup<'a, criterion::measurement::WallTime>;
+
+/// One row, `widgets/<name>`: its load is made on the first call (`make`),
+/// so listing the rows builds nothing; that call prints its allocation
+/// counts, then Criterion times one `frame`.
+fn row<L, T>(group: &mut Group<'_>, name: &str, make: impl Fn() -> L, frame: fn(&mut L) -> T) {
     let id = format!("widgets/{name}");
-    let mut load: Option<RebindLoad> = None;
+    let mut load: Option<L> = None;
     group.bench_function(name, move |b| {
         let load = match &mut load {
             Some(load) => load,
             empty => {
-                let fonts = Arc::new(kui_text::testing::plex_sans());
-                let mut load = RebindLoad::with_theme(step, fonts, kui_theme_rubber::THEME);
-                let totals = sample(|| load.frame());
+                let mut load = make();
+                let totals = sample(|| frame(&mut load));
                 eprintln!(
                     "{}",
                     kui_perf_schema::format_alloc_totals_line(&id, &totals)
@@ -96,125 +98,74 @@ fn row(
                 empty.insert(load)
             }
         };
-        b.iter(|| black_box(load.frame()));
+        b.iter(|| black_box(frame(load)));
     });
+}
+
+/// A rebind row's load, on the rubber theme.
+fn rebind(step: RebindStep) -> RebindLoad {
+    let fonts = Arc::new(kui_text::testing::plex_sans());
+    RebindLoad::with_theme(step, fonts, kui_theme_rubber::THEME)
+}
+
+/// `widgets/icon_paint_1k`'s load: IBM Plex Sans and kui-text's test icon
+/// set.
+fn icons() -> IconPaintLoad {
+    let fonts = kui_text::FontLibrary::builder()
+        .system_fonts(kui_text::SystemFonts::None)
+        .font_data(kui_text::testing::PLEX_SANS)
+        .default_family(kui_text::testing::PLEX_SANS_FAMILY)
+        .icon_sets(&[&kui_text::testing::TEST_ICONS])
+        .build();
+    IconPaintLoad::new(Arc::new(fonts), kui_text::testing::TEST_ICONS.id)
 }
 
 fn widgets_alloc(c: &mut Criterion) {
     let mut group = c.benchmark_group("widgets");
-    row(&mut group, "rebind_1k_buttons", RebindStep::Equal);
+    let equal = || rebind(RebindStep::Equal);
+    row(&mut group, "rebind_1k_buttons", equal, RebindLoad::frame);
+    let one = || rebind(RebindStep::OneChanged);
     row(
         &mut group,
         "rebind_1k_buttons_one_changed",
-        RebindStep::OneChanged,
+        one,
+        RebindLoad::frame,
     );
-    let mut churn: Option<OwnedChurnLoad> = None;
-    group.bench_function("owned_state_churn_100", move |b| {
-        let load = match &mut churn {
-            Some(load) => load,
-            empty => {
-                let mut load = OwnedChurnLoad::new();
-                let totals = sample(|| load.frame());
-                eprintln!(
-                    "{}",
-                    kui_perf_schema::format_alloc_totals_line(
-                        "widgets/owned_state_churn_100",
-                        &totals
-                    )
-                );
-                empty.insert(load)
-            }
-        };
-        b.iter(|| black_box(load.frame()));
-    });
-    let mut parts: Option<FeelSwitchPartsLoad> = None;
-    group.bench_function("feel_switch_parts", move |b| {
-        let load = match &mut parts {
-            Some(load) => load,
-            empty => {
-                let mut load = FeelSwitchPartsLoad::new();
-                let totals = sample(|| load.frame());
-                eprintln!(
-                    "{}",
-                    kui_perf_schema::format_alloc_totals_line("widgets/feel_switch_parts", &totals)
-                );
-                empty.insert(load)
-            }
-        };
-        b.iter(|| black_box(load.frame()));
-    });
-    let mut spinner: Option<SpinnerLoad> = None;
-    group.bench_function("spinner_tick", move |b| {
-        let load = match &mut spinner {
-            Some(load) => load,
-            empty => {
-                let mut load = SpinnerLoad::new();
-                let totals = sample(|| load.frame());
-                eprintln!(
-                    "{}",
-                    kui_perf_schema::format_alloc_totals_line("widgets/spinner_tick", &totals)
-                );
-                empty.insert(load)
-            }
-        };
-        b.iter(|| black_box(load.frame()));
-    });
-    let mut bar: Option<BusyBarLoad> = None;
-    group.bench_function("busy_bar_tick", move |b| {
-        let load = match &mut bar {
-            Some(load) => load,
-            empty => {
-                let mut load = BusyBarLoad::new();
-                let totals = sample(|| load.frame());
-                eprintln!(
-                    "{}",
-                    kui_perf_schema::format_alloc_totals_line("widgets/busy_bar_tick", &totals)
-                );
-                empty.insert(load)
-            }
-        };
-        b.iter(|| black_box(load.frame()));
-    });
+    row(
+        &mut group,
+        "owned_state_churn_100",
+        OwnedChurnLoad::new,
+        OwnedChurnLoad::frame,
+    );
+    row(
+        &mut group,
+        "feel_switch_parts",
+        FeelSwitchPartsLoad::new,
+        FeelSwitchPartsLoad::frame,
+    );
+    row(
+        &mut group,
+        "spinner_tick",
+        SpinnerLoad::new,
+        SpinnerLoad::frame,
+    );
+    row(
+        &mut group,
+        "busy_bar_tick",
+        BusyBarLoad::new,
+        BusyBarLoad::frame,
+    );
+    row(&mut group, "icon_paint_1k", icons, IconPaintLoad::frame);
     for (name, arm) in [
         ("declared_part_paint_1k", DeclaredArm::Key),
         ("declared_part_paint_1k_styled", DeclaredArm::Styled),
         ("declared_part_paint_1k_lent", DeclaredArm::Lent),
     ] {
-        let id = format!("widgets/{name}");
-        let mut load: Option<DeclaredPartPaintLoad> = None;
-        group.bench_function(name, move |b| {
-            let load = match &mut load {
-                Some(load) => load,
-                empty => {
-                    let mut load = DeclaredPartPaintLoad::new(arm);
-                    let totals = sample(|| load.frame());
-                    eprintln!(
-                        "{}",
-                        kui_perf_schema::format_alloc_totals_line(&id, &totals)
-                    );
-                    empty.insert(load)
-                }
-            };
-            b.iter(|| black_box(load.frame()));
-        });
+        let declared = move || DeclaredPartPaintLoad::new(arm);
+        row(&mut group, name, declared, DeclaredPartPaintLoad::frame);
     }
-    let mut menu: Option<MenuHoverLoad> = None;
-    group.bench_function("menu_hover_40", move |b| {
-        let load = match &mut menu {
-            Some(load) => load,
-            empty => {
-                let fonts = Arc::new(kui_text::testing::plex_sans());
-                let mut load = MenuHoverLoad::new(40, fonts);
-                let totals = sample(|| load.frame());
-                eprintln!(
-                    "{}",
-                    kui_perf_schema::format_alloc_totals_line("widgets/menu_hover_40", &totals)
-                );
-                empty.insert(load)
-            }
-        };
-        b.iter(|| black_box(load.frame()));
-    });
+    let menu = || MenuHoverLoad::new(40, Arc::new(kui_text::testing::plex_sans()));
+    row(&mut group, "menu_hover_40", menu, MenuHoverLoad::frame);
     group.finish();
 }
 

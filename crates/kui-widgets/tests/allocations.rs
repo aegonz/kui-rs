@@ -24,8 +24,8 @@ use kui_core::visits::Visits;
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_widgets::ab::{
-    BuilderLoad, BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad, KEYS,
-    OwnedChurnLoad, RebindLoad, RebindStep, SpinnerLoad, ThemeLoad, ThemeStep,
+    BuilderLoad, BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad,
+    IconPaintLoad, KEYS, OwnedChurnLoad, RebindLoad, RebindStep, SpinnerLoad, ThemeLoad, ThemeStep,
 };
 use kui_widgets::catalog::{Catalog, PartId, PartSpec, room};
 use kui_widgets::feel::{CatalogLook, PartRow, Recipe};
@@ -384,6 +384,22 @@ fn the_widgets_rows_allocate_nothing() {
     let mut load = BusyBarLoad::new();
     let (allocs, folded) = allocations(|| (0..240).map(|_| load.frame()).sum::<u64>());
     assert_eq!(allocs, 0, "240 steps of a busy bar");
+    assert!(folded > 0);
+    let fonts = kui_text::FontLibrary::builder()
+        .system_fonts(kui_text::SystemFonts::None)
+        .font_data(kui_text::testing::PLEX_SANS)
+        .default_family(kui_text::testing::PLEX_SANS_FAMILY)
+        .icon_sets(&[&kui_text::testing::TEST_ICONS])
+        .build();
+    let mut load = IconPaintLoad::new(std::sync::Arc::new(fonts), kui_text::testing::TEST_ICONS.id);
+    for _ in 0..8 {
+        load.frame();
+    }
+    let (allocs, folded) = allocations(|| (0..8).map(|_| load.frame()).sum::<u64>());
+    assert_eq!(
+        allocs, 0,
+        "icon_paint: each icon drawn again in another icon"
+    );
     assert!(folded > 0);
 }
 
