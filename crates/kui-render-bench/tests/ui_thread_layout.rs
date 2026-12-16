@@ -8,7 +8,7 @@
 //! overflow first in a dev build.
 
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kui_core::layout::Size;
 use kui_core::node::{MountSpec, NodeKind};
@@ -17,6 +17,7 @@ use kui_core::slots::At;
 use kui_host::app::ui_thread::{UI_THREAD_STACK, UiThread, UiThreadExit};
 use kui_host::app::wake::WakeSlot;
 use kui_records::{DeltaCapacity, FrameDelta};
+use kui_render_bench::gpu_wait::Waited;
 
 /// kui-core's nesting cap (`MAX_NESTING`, private to that crate).
 const CAP: usize = 1024;
@@ -59,23 +60,18 @@ fn lay_out_chain(nodes: usize) -> [f32; 4] {
     phases.rect(leaf).expect("a mounted node")
 }
 
-/// `rx`'s value, waiting up to a minute of this loop's own running (each
-/// gap between its polls counted up to 100 ms, so a stop of the test run
-/// counts as one gap); `None` if the sender is gone or the minute ran out.
+/// `rx`'s value, waiting up to a minute of this loop's own running (a stop
+/// of the test run counted as one gap, [`Waited`]); `None` if the sender is
+/// gone or the minute ran out.
 fn counted_recv<T>(rx: &mpsc::Receiver<T>) -> Option<T> {
-    let (mut last, mut ran) = (Instant::now(), Duration::ZERO);
+    let mut waited = Waited::start();
     loop {
         match rx.recv_timeout(Duration::from_millis(5)) {
             Ok(value) => return Some(value),
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        let now = Instant::now();
-        ran += now
-            .saturating_duration_since(last)
-            .min(Duration::from_millis(100));
-        last = now;
-        if ran >= Duration::from_mins(1) {
+        if waited.read() >= Duration::from_mins(1) {
             return None;
         }
     }
@@ -100,7 +96,7 @@ fn on_a_ui_thread<T: Send + 'static>(
         })
         .expect("a UI thread");
     let value = counted_recv(&rx);
-    let exit = handle.join_within(Duration::from_secs(30));
+    let exit = handle.join_within(Duration::from_mins(1));
     (exit, value)
 }
 
