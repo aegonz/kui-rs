@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use kui_test_support::gpu_lock::{
     self, GpuSection, Holder, LOCK_ENV, SECTIONS_ENV, WentOn, hold_at, overlaps, sections,
@@ -20,9 +20,10 @@ const PROCESSES: usize = 3;
 /// A section's work: a sleep, no GPU.
 const WORK: Duration = Duration::from_millis(5);
 /// Sections a `chain` worker runs back to back, each [`CHAIN_WORK`] long.
-/// Its gaps are a few microseconds: a waiter that only tried every
-/// 50 ms would land in one about once in a thousand tries.
-const CHAIN: u32 = 50;
+/// It lets go for well under a millisecond between them: a waiter that
+/// only tried every 50 ms would land in one by chance, rarely (in about
+/// one run in ten of a copy without the turns, on a loaded machine).
+const CHAIN: usize = 50;
 const CHAIN_WORK: Duration = Duration::from_millis(100);
 
 /// A fresh directory for one test's files.
@@ -171,9 +172,10 @@ fn a_stopped_holder_is_passed_at_once_and_remembered() {
         .status()
         .expect("kill runs");
     assert!(stopped.success(), "the worker stopped");
-    let passing = Instant::now();
+    // A section that waited would go on as `Waited`, after the 20 s: the
+    // reason, not the wall clock, says it went on at once (a quiet fence
+    // may stop this test too).
     let first: GpuSection = hold_at(&lock, "a stopped holder", Duration::from_secs(20));
-    let took = passing.elapsed();
     let second = hold_at(&lock, "a stopped holder again", Duration::from_secs(20));
     // Another process, on the machine's lock (here `LOCK_ENV`'s), passes it
     // too, and says so on its stderr.
@@ -187,10 +189,6 @@ fn a_stopped_holder_is_passed_at_once_and_remembered() {
         matches!(first.went_on(), Some(WentOn::Stopped(Holder { pid: holder, .. })) if *holder == pid),
         "went on past the stopped worker, pid {pid}: {:?}",
         first.went_on()
-    );
-    assert!(
-        took < Duration::from_secs(10),
-        "passed at once, not after {took:?}"
     );
     let said = String::from_utf8_lossy(&passing.stderr);
     assert!(passing.status.success(), "the passing worker: {said}");
@@ -211,12 +209,13 @@ fn a_stopped_holder_is_passed_at_once_and_remembered() {
 
 /// Starts a `hold` worker on `lock` and waits until it holds it.
 fn holding(lock: &Path, ready: &Path) -> Reaped {
-    holding_as("hold", lock, ready)
+    holding_as("hold", lock, ready, None)
 }
 
-/// Starts a `role` worker on `lock` and waits until it holds it.
-fn holding_as(role: &str, lock: &Path, ready: &Path) -> Reaped {
-    let worker = Reaped(spawn(role, lock, None, Some(ready)));
+/// Starts a `role` worker on `lock`, its sections recorded in `sections`
+/// when given, and waits until it holds the lock.
+fn holding_as(role: &str, lock: &Path, ready: &Path, sections: Option<&Path>) -> Reaped {
+    let worker = Reaped(spawn(role, lock, sections, Some(ready)));
     let started = Instant::now();
     while !ready.exists() {
         assert!(
@@ -277,25 +276,62 @@ fn sections_of_one_process_share_its_hold() {
 }
 
 /// A process that takes sections back to back (letting go for an instant
-/// between them) gives a waiter its turn: the waiter holds the lock long
-/// before the chain's 5 s end, not after it.
+/// between them) gives a waiter its turn: the waiter holds the lock while
+/// most of the chain's sections are still to run, not at its end. Counted
+/// in the chain's sections, not the wall clock: a quiet fence stops both
+/// processes alike.
 #[test]
 fn a_chain_of_sections_gives_a_waiter_its_turn() {
     let dir = scratch("turns");
-    let (lock, ready) = (dir.join("gpu.lock"), dir.join("ready"));
-    let chain = holding_as("chain", &lock, &ready);
+    let (lock, ready, record) = (
+        dir.join("gpu.lock"),
+        dir.join("ready"),
+        dir.join("sections"),
+    );
+    let chain = holding_as("chain", &lock, &ready, Some(&record));
     std::thread::sleep(Duration::from_millis(200));
-    let started = Instant::now();
     let section = hold_at(&lock, "a waiter", Duration::from_mins(1));
-    let took = started.elapsed();
+    // Each of the chain's sections writes its line before it lets go.
+    let before = std::fs::read_to_string(&record).map_or(0, |text| sections(&text).len());
     let locked = section.locked();
     drop(section);
     drop(chain);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(locked, "the waiter went on without the lock");
     assert!(
-        took < Duration::from_secs(2),
-        "the waiter had its turn only after {took:?}, of a chain of {:?}",
-        CHAIN_WORK * CHAIN
+        before < CHAIN / 2,
+        "the waiter had its turn only after {before} of the chain's {CHAIN} sections"
+    );
+}
+
+/// A process that takes the lock afresh while another process's waiter
+/// has written itself beside it within [`gpu_lock::YIELD`] waits for that
+/// waiter first, for [`gpu_lock::YIELD`] at most: here all of it, as this
+/// waiter never takes the lock. Its file's time is ahead of the clock, so
+/// it reads as just written through the whole turn, as a waiter's polls
+/// keep it. Without the turn the chain test's waiter could still get in
+/// by chance; this one cannot.
+#[test]
+fn a_fresh_take_waits_for_a_waiter_beside_the_lock_first() {
+    let dir = scratch("yield");
+    let (lock, waiting) = (dir.join("gpu.lock"), dir.join("gpu.lock.waiting"));
+    // Pid 1 (launchd) never runs this test.
+    std::fs::write(&waiting, "1").expect("the waiting file");
+    std::fs::File::options()
+        .write(true)
+        .open(&waiting)
+        .and_then(|file| file.set_modified(SystemTime::now() + Duration::from_mins(1)))
+        .expect("the waiting file's time");
+    let started = Instant::now();
+    let section = hold_at(&lock, "after a waiter", Duration::ZERO);
+    let took = started.elapsed();
+    let locked = section.locked();
+    drop(section);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(locked, "the lock was free: {took:?}");
+    assert!(
+        took >= gpu_lock::YIELD,
+        "the fresh take waited {took:?} for the waiter, not its turn of {:?}",
+        gpu_lock::YIELD
     );
 }

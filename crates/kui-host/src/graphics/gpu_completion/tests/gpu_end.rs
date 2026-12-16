@@ -80,9 +80,11 @@ struct Rig {
     word: Option<wgpu::Buffer>,
     /// The raw frame's draw that writes the ring's word.
     draw: Option<SyncDraw>,
-    /// The machine's GPU section, for the run (F-1029). Last, so it ends
-    /// after the ring and the device it drops.
-    _gpu: kui_test_support::gpu_lock::GpuSection,
+    /// The machine's GPU section, for the run's GPU work (F-1029): let go
+    /// only while none of the run's work is on the GPU
+    /// ([`Self::sleep_without_the_gpu`]). Last, so it ends after the ring
+    /// and the device it drops.
+    _gpu: Option<kui_test_support::gpu_lock::GpuSection>,
 }
 
 impl Rig {
@@ -133,8 +135,26 @@ impl Rig {
             ring,
             word,
             draw,
-            _gpu: gpu,
+            _gpu: Some(gpu),
         })
+    }
+
+    /// Sleep `idle` without the machine's GPU section, and take it again
+    /// (F-1029): a held sentinel's half second is a sleep, with every
+    /// buffer of the run settled and the held one not yet enqueued, so
+    /// another process's GPU test may run meanwhile. A zero `idle` keeps
+    /// the section.
+    fn sleep_without_the_gpu(&mut self, idle: Duration) {
+        if idle.is_zero() {
+            return;
+        }
+        assert!(
+            self.ring.settled(),
+            "the run's buffers are settled before the section goes"
+        );
+        self._gpu = None;
+        std::thread::sleep(idle);
+        self._gpu = Some(crate::graphics::gpu_wait::gpu_section());
     }
 
     /// Zero the word and the ring's copy of it, with nothing in flight.
@@ -257,7 +277,7 @@ fn pre_encoded_run(frames: usize, held_for: Duration) -> Option<Vec<PreEncoded>>
         // The held sentinel was encoded at the last frame's present call (or
         // when the source was set): before this frame's buffer and before
         // the word is zeroed.
-        std::thread::sleep(held_for);
+        rig.sleep_without_the_gpu(held_for);
         rig.reset_word();
         let (commands, frame_buffer) = rig.frame(value, true);
         let held_before_submit = rig.ring.held_status();
