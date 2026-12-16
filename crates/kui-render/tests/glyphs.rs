@@ -2498,6 +2498,13 @@ fn a_new_glyph_damages_its_run_and_a_late_landing_redraws_whole() {
 #[test]
 fn a_slot_reassigned_while_the_gpu_draws_the_frame_before_is_staged() {
     common::busy_group();
+    common::until_busy(a_slot_reassigned_once);
+}
+
+/// One try of
+/// [`a_slot_reassigned_while_the_gpu_draws_the_frame_before_is_staged`]: `None`
+/// when the busy pass had ended by its check.
+fn a_slot_reassigned_once() -> Option<()> {
     // Frame n keeps the GPU busy, then shows raster 0 in slot 0. Frame n+1
     // assigns the slot to raster 1, at the next generation, while frame n
     // still runs: the slot entry's write is staged, so frame n still draws
@@ -2536,9 +2543,8 @@ fn a_slot_reassigned_while_the_gpu_draws_the_frame_before_is_staged() {
         window.begin_frame(),
         "the GPU is idle: frame n writes in place"
     );
-    window.render_full_after(&target, |encoder| {
-        common::busy_pass(encoder, &busy, &target)
-    });
+    let lead = common::lead_busy(&shared, &busy, &target);
+    window.render_full(&target);
     let frame_n = target.copy_out(&shared);
     let mut delta = FrameDelta::new();
     delta
@@ -2548,6 +2554,9 @@ fn a_slot_reassigned_while_the_gpu_draws_the_frame_before_is_staged() {
     scene.slots[0] = (slot.reused().generation(), 1);
     scene.write_segment(&mut delta, 0);
     let report = window.apply(&delta);
+    if !common::running(&shared, &lead) {
+        return None;
+    }
     assert_eq!(report.slot_bytes, 16);
     window.render_full(&target);
     assert!(
@@ -2561,6 +2570,7 @@ fn a_slot_reassigned_while_the_gpu_draws_the_frame_before_is_staged() {
         .oracle()
         .compare(&drawn(target.read_pixels(&shared)), OracleTolerance::EXACT);
     assert!(report.passed, "frame n+1 drew raster 1: {report}");
+    Some(())
 }
 
 #[test]

@@ -243,6 +243,12 @@ fn scroll_subpx_does_zero_geom_calls_and_uploads_zero_rows() {
 #[test]
 fn staged_out_of_dfs_rows_coalesce_into_single_upload_copy() {
     common::busy_group();
+    common::until_busy(staged_rows_coalesce_once);
+}
+
+/// One try of [`staged_out_of_dfs_rows_coalesce_into_single_upload_copy`]:
+/// `None` when the busy pass had ended by its check.
+fn staged_rows_coalesce_once() -> Option<()> {
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, 20_000);
     let (w, h) = (256u32, 256u32);
@@ -307,9 +313,8 @@ fn staged_out_of_dfs_rows_coalesce_into_single_upload_copy() {
 
     // Keep the GPU busy so the next apply takes the staged upload path.
     assert!(window.begin_frame());
-    window.render_full_after(&target, |encoder| {
-        common::busy_pass(encoder, &busy, &target)
-    });
+    let lead = common::lead_busy(&shared, &busy, &target);
+    window.render_full(&target);
 
     let copies_before = window.counters().upload.staged_copies;
     let geom_before = window.row_geom_calls();
@@ -319,6 +324,9 @@ fn staged_out_of_dfs_rows_coalesce_into_single_upload_copy() {
         RowLocal::new(Some(at(0)), RowKind::Affine).with_translation(18.0, 4.0),
     );
     let applied = window.apply(&pan);
+    if !common::running(&shared, &lead) {
+        return None;
+    }
     window.render_full(&target);
 
     assert!(
@@ -350,4 +358,5 @@ fn staged_out_of_dfs_rows_coalesce_into_single_upload_copy() {
         0,
         "coalesced staged row upload must match fresh render byte-for-byte"
     );
+    Some(())
 }

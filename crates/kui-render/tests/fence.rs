@@ -45,6 +45,12 @@ fn all_pixels(pixels: &[u8], color: Color) -> bool {
 #[test]
 fn fence_blocks_in_place_write_when_gpu_busy() {
     common::busy_group();
+    common::until_busy(fence_blocks_once);
+}
+
+/// One try of [`fence_blocks_in_place_write_when_gpu_busy`]: `None` when the
+/// busy pass had ended by its check.
+fn fence_blocks_once() -> Option<()> {
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let (mut window, target) = common::window(&shared, SIZE, SIZE);
@@ -57,19 +63,23 @@ fn fence_blocks_in_place_write_when_gpu_busy() {
         "the first frame draws"
     );
 
-    // Frame n: the busy pass, then the quad, in one command buffer; a copy
-    // of what frame n drew is queued right behind it.
+    // Frame n: a busy pass in a submission of its own, then the quad
+    // behind it; a copy of what frame n drew is queued right behind that.
     assert!(
         window.begin_frame(),
         "the GPU is idle: frame n writes in place"
     );
-    window.render_full_after(&target, |encoder| busy_pass(encoder, &busy, &target));
+    let lead = common::lead_busy(&shared, &busy, &target);
+    window.render_full(&target);
     let frame_n = target.copy_out(&shared);
 
     // Frame n+1 rewrites the quad while frame n is still on the GPU.
     let mut delta = FrameDelta::new();
     one_quad(new).write_segment(&mut delta, 0);
     let report = window.apply(&delta);
+    if !common::running(&shared, &lead) {
+        return None;
+    }
     window.render_full(&target);
 
     assert!(
@@ -93,6 +103,7 @@ fn fence_blocks_in_place_write_when_gpu_busy() {
     window.render_full(&target);
     assert!(all_pixels(&target.read_pixels(&shared), old));
     assert_eq!(window.counters().upload.frames_staged, 1);
+    Some(())
 }
 
 #[test]
@@ -190,6 +201,12 @@ fn device_lost_stops_writes() {
 #[test]
 fn a_frame_refused_by_an_unreported_destroy_reports_the_loss() {
     common::busy_group();
+    common::until_busy(a_frame_refused_once);
+}
+
+/// One try of [`a_frame_refused_by_an_unreported_destroy_reports_the_loss`]:
+/// `None` when the busy pass had ended by its check.
+fn a_frame_refused_once() -> Option<()> {
     // Its own device: destroying the shared one would end the other tests.
     let shared = common::device(&DeviceOptions::default());
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
@@ -202,10 +219,17 @@ fn a_frame_refused_by_an_unreported_destroy_reports_the_loss() {
     shared.device().destroy();
     assert!(!shared.is_lost(), "no poll has reported the loss yet");
 
-    // The busy frame still runs, so the rewrite is staged.
+    // The busy frame still runs, so the rewrite is staged. Had the busy
+    // frame ended first (the test thread stopped meanwhile), the apply's
+    // poll would have found the queue empty and reported the loss: such a
+    // try says nothing.
     let mut delta = FrameDelta::new();
     one_quad(Color::rgb(10, 200, 120)).write_segment(&mut delta, 0);
-    assert!(!window.apply(&delta).in_place, "the rewrite is staged");
+    let applied = window.apply(&delta);
+    if shared.is_lost() {
+        return None;
+    }
+    assert!(!applied.in_place, "the rewrite is staged");
     let report = window.render_full(&target);
     assert!(
         report.device_lost,
@@ -220,6 +244,7 @@ fn a_frame_refused_by_an_unreported_destroy_reports_the_loss() {
     assert_eq!(window.counters().upload.frames_staged, 1);
     let next = window.render_full(&target);
     assert!(next.device_lost, "the next frame is lost too: {next:?}");
+    Some(())
 }
 
 /// Two overlapping translucent quads, segment 0 keyed `keys[0]` and
@@ -250,6 +275,12 @@ fn two_quads(keys: [u64; 2]) -> Mirror {
 #[test]
 fn order_list_never_lands_in_a_running_frame() {
     common::busy_group();
+    common::until_busy(order_list_once);
+}
+
+/// One try of [`order_list_never_lands_in_a_running_frame`]: `None` when the
+/// busy pass had ended by its check.
+fn order_list_once() -> Option<()> {
     let shared = common::shared();
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
     let orders = [[1, 0], [0, 1]];
@@ -271,6 +302,7 @@ fn order_list_never_lands_in_a_running_frame() {
     let targets: Vec<RetainedTarget> = (0..4)
         .map(|_| RetainedTarget::new(&shared, SIZE, SIZE))
         .collect();
+    let mut lead = None;
     for (frame, target) in targets.iter().enumerate() {
         let keys = orders[(frame + 1) % 2];
         let mut delta = FrameDelta::new();
@@ -278,14 +310,16 @@ fn order_list_never_lands_in_a_running_frame() {
             delta.set_order_key(SegmentId::new(index as u32, 0).expect("small"), key);
         }
         window.apply(&delta);
-        let report = if frame == 0 {
-            window.render_full_after(target, |encoder| busy_pass(encoder, &busy, target))
-        } else {
-            window.render_full(target)
-        };
+        if frame == 0 {
+            lead = Some(common::lead_busy(&shared, &busy, target));
+        }
+        let report = window.render_full(target);
         assert!(report.lists_built, "frame {frame}");
     }
     let staged = window.counters().encode.order_staged;
+    if staged == 0 && !common::running(&shared, lead.as_ref().expect("frame 0's busy pass")) {
+        return None;
+    }
     for (frame, target) in targets.iter().enumerate() {
         assert!(
             target.read_pixels(&shared) == expected[(frame + 1) % 2],
@@ -293,4 +327,5 @@ fn order_list_never_lands_in_a_running_frame() {
         );
     }
     assert!(staged > 0, "the fourth frame's list was staged");
+    Some(())
 }

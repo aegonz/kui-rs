@@ -1080,6 +1080,12 @@ fn emitter_60_ticks_skip_retained_pass_and_allocate_nothing() {
 #[test]
 fn emitter_submission_is_fenced_and_slab_grows() {
     common::busy_group();
+    common::until_busy(emitter_submission_is_fenced_once);
+}
+
+/// One try of [`emitter_submission_is_fenced_and_slab_grows`]: `None` when the
+/// busy pass had ended by its check.
+fn emitter_submission_is_fenced_once() -> Option<()> {
     let shared = common::shared();
     const SIZE: u32 = 512;
     let busy = common::busy_pipeline(&shared, BUSY_ITERATIONS);
@@ -1130,7 +1136,7 @@ fn emitter_submission_is_fenced_and_slab_grows() {
     let idx_n = shared
         .submit(enc_n.finish())
         .expect("a live device submits");
-    assert!(win.note_band_submission(idx_n));
+    assert!(win.note_band_submission(idx_n.clone()));
     let copy_n = DrawableCopy::queue(&shared, &drawable_n);
 
     // Rewrite emitter in place while Frame N composite is still in flight.
@@ -1138,6 +1144,9 @@ fn emitter_submission_is_fenced_and_slab_grows() {
     delta_green.target = PresentTime { host_ns: eval_ns };
     push_emitters(&mut delta_green, 1, Layer::Overlay, 0, &[ring_slot(2)]);
     let rep_busy = win.apply(&delta_green);
+    if !common::running(&shared, &idx_n) {
+        return None;
+    }
     assert!(!rep_busy.in_place, "in-flight composite must force staging");
     assert_eq!(win.render(&target).outcome, Outcome::IdenticalComposite);
     let idx_n1 = composite_and_note(&shared, &mut win, &target, &drawable_n1);
@@ -1194,6 +1203,7 @@ fn emitter_submission_is_fenced_and_slab_grows() {
     );
 
     verify_emitter_parts_growth_is_counted(&mut win, &target, start_ns, eval_ns);
+    Some(())
 }
 
 /// R4-4ab M9: eight more emitter segments grow the band's emitter-part list

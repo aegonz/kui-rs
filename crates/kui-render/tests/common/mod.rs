@@ -561,6 +561,59 @@ pub fn busy_pass(
     pass.draw(0..3, 0..1);
 }
 
+/// A busy pass ([`busy_pass`]) into `target`, in a submission of its own:
+/// its index, for [`running`]. A frame submitted after it is not done while
+/// it runs (the device counts submissions done in order), so a window's
+/// check sees that frame running.
+pub fn lead_busy(
+    shared: &DeviceShared,
+    pipeline: &wgpu::RenderPipeline,
+    target: &RetainedTarget,
+) -> wgpu::SubmissionIndex {
+    let mut encoder = shared
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    busy_pass(&mut encoder, pipeline, target);
+    shared
+        .submit(encoder.finish())
+        .expect("a live device submits")
+}
+
+/// Whether submission `index` is still running: one zero-timeout poll.
+/// Asked right after a check, `true` proves that everything submitted from
+/// `index` on was still running at the check; `false` proves nothing (the
+/// GPU may have finished while the test thread was stopped, as a timing
+/// check's freeze stops it, or waited for a core).
+pub fn running(shared: &DeviceShared, index: &wgpu::SubmissionIndex) -> bool {
+    match shared.wait(index, std::time::Duration::ZERO) {
+        Ok(()) => false,
+        Err(wgpu::PollError::Timeout) => true,
+        Err(error) => panic!("polling a busy pass: {error}"),
+    }
+}
+
+/// How many tries [`until_busy`] makes.
+pub const BUSY_TRIES: u32 = 4;
+
+/// Runs `attempt` until it returns `Some`. A test whose check needs a busy
+/// pass still running asks [`running`] right after the check and returns
+/// `None` when the pass had ended: that try says nothing of the code under
+/// test, and the next starts over on a fresh window. Fails after
+/// [`BUSY_TRIES`] tries that each found the pass ended: then the pass is not
+/// keeping the GPU busy.
+pub fn until_busy<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+    for tried in 1..=BUSY_TRIES {
+        if let Some(done) = attempt() {
+            return done;
+        }
+        eprintln!("the busy pass ended before the check (try {tried} of {BUSY_TRIES})");
+    }
+    panic!(
+        "the busy pass ended before the check in all {BUSY_TRIES} tries: it is not keeping the \
+         GPU busy"
+    );
+}
+
 /// A target's pixels (B, G, R, A) reordered to R, G, B, A.
 pub fn to_rgba(mut pixels: Vec<u8>) -> Vec<u8> {
     for pixel in pixels.chunks_exact_mut(4) {
