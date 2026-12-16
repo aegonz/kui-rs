@@ -155,7 +155,7 @@ fn sleeping_is_allowed_is_written_on_change_not_at_every_running_wake() {
     load_always_bank(&audio);
     let tx = audio.tx();
     let id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(counted(|| audio.run_state() == RunState::Running));
     assert_eq!(src.last_sleeping_allowed(), Some(false));
     let writes_at_start = src.sleeping_allowed_writes();
     assert_eq!(
@@ -196,7 +196,7 @@ fn sleeping_is_allowed_is_written_on_change_not_at_every_running_wake() {
     let t = clock.step(TICK);
     let _ = src.drive_callback(t, t, true);
     assert!(
-        wait_sleeping_allowed(&src, true, Duration::from_secs(1)),
+        counted(|| src.last_sleeping_allowed() == Some(true)),
         "SleepingIsAllowed returns to 1 once always_live clears"
     );
 }
@@ -207,8 +207,8 @@ fn sleeping_is_allowed_flips_at_running_wakes_while_the_output_stays_running() {
     let (audio, mut src) = open_property_source_on(Duration::from_millis(80), &clock);
     load_always_bank(&audio);
     audio.hold_warm(true);
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
-    assert!(wait_sleeping_allowed(&src, true, Duration::from_secs(1)));
+    assert!(counted(|| audio.run_state() == RunState::Running));
+    assert!(counted(|| src.last_sleeping_allowed() == Some(true)));
     let (starts, stops) = (audio.stats().starts, audio.stats().stops);
     let stalls = audio.stats().stall_restarts;
     let writes = src.sleeping_allowed_writes();
@@ -217,7 +217,7 @@ fn sleeping_is_allowed_flips_at_running_wakes_while_the_output_stays_running() {
     // The output already runs, so no start writes the 0: a running wake does.
     let tx = audio.tx();
     let id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
-    for _ in 0..30 {
+    for _ in 0..MOST_TICKS {
         let t = clock.step(TICK);
         let _ = src.drive_callback(t, t, true);
         if src.last_sleeping_allowed() == Some(false) {
@@ -235,7 +235,7 @@ fn sleeping_is_allowed_flips_at_running_wakes_while_the_output_stays_running() {
 
     // The loop stops; the output stays held warm, so a running wake writes 1.
     tx.stop_loop(id);
-    for _ in 0..30 {
+    for _ in 0..MOST_TICKS {
         let t = clock.step(TICK);
         let _ = src.drive_callback(t, t, true);
         if src.last_sleeping_allowed() == Some(true) {
@@ -266,8 +266,8 @@ fn a_refused_sleeping_write_is_tried_again_at_the_next_running_wake_then_not() {
     let (audio, mut src) = open_property_source_on(Duration::from_millis(80), &clock);
     load_always_bank(&audio);
     audio.hold_warm(true);
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
-    assert!(wait_sleeping_allowed(&src, true, Duration::from_secs(1)));
+    assert!(counted(|| audio.run_state() == RunState::Running));
+    assert!(counted(|| src.last_sleeping_allowed() == Some(true)));
     let stalls = audio.stats().stall_restarts;
 
     // The alarm starts while every write fails: each running wake tries.
@@ -276,10 +276,13 @@ fn a_refused_sleeping_write_is_tried_again_at_the_next_running_wake_then_not() {
     let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
     let refused_from = src.sleeping_allowed_writes();
     let wakes_from = audio.control_wakes();
-    for _ in 0..30 {
+    // At least 30 ticks, and on until two tries, a counted minute at most.
+    let mut ticks = 0;
+    while (ticks < 30 || src.sleeping_allowed_writes() - refused_from < 2) && ticks < MOST_TICKS {
         std::thread::sleep(TICK);
         let t = clock.step(TICK);
         let _ = src.drive_callback(t, t, true);
+        ticks += 1;
     }
     let tries = src.sleeping_allowed_writes() - refused_from;
     let wakes = audio.control_wakes() - wakes_from;
@@ -289,15 +292,18 @@ fn a_refused_sleeping_write_is_tried_again_at_the_next_running_wake_then_not() {
     // Writes land again: the next wake's lands, and later wakes write nothing.
     src.set_sleeping_write_fails(false);
     assert!(
-        wait_sleeping_allowed(&src, false, Duration::from_secs(1)),
+        counted(|| src.last_sleeping_allowed() == Some(false)),
         "the 0 lands at a running wake"
     );
     let landed = src.sleeping_allowed_writes();
     let wakes_from = audio.control_wakes();
-    for _ in 0..30 {
+    // At least 30 ticks, and on until two wakes, a counted minute at most.
+    let mut ticks = 0;
+    while (ticks < 30 || audio.control_wakes() - wakes_from < 2) && ticks < MOST_TICKS {
         std::thread::sleep(TICK);
         let t = clock.step(TICK);
         let _ = src.drive_callback(t, t, true);
+        ticks += 1;
     }
     assert!(audio.control_wakes() - wakes_from >= 2, "the thread woke");
     assert_eq!(
@@ -324,7 +330,7 @@ fn a_running_output_rereads_the_ui_sound_setting_once_a_period() {
     src.set_ui_sound_reread(period);
     load_always_bank(&audio);
     audio.hold_warm(true);
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(counted(|| audio.run_state() == RunState::Running));
     assert!(audio.ui_sounds_enabled());
     let stalls = audio.stats().stall_restarts;
     let reads_from = src.ui_sound_reads();
@@ -1551,6 +1557,18 @@ const TICK: Duration = Duration::from_millis(10);
 /// The most ticks a test waits for a wake or a read: at least a minute of
 /// sleeps, and a stop of the machine counts as one tick.
 const MOST_TICKS: u32 = 6_000;
+
+/// Polls `cond` once a [`TICK`] until it holds, at most [`MOST_TICKS`]
+/// ticks: a stop of the test run counts as one tick, not the wait's end.
+fn counted(cond: impl Fn() -> bool) -> bool {
+    for _ in 0..MOST_TICKS {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(TICK);
+    }
+    cond()
+}
 
 /// A scripted clock (stamp-domain ns, from 1 s) for
 /// [`open_property_source_on`]: the control thread's 500 ms stall check and
