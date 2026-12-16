@@ -84,6 +84,9 @@ pub enum Glyph {
     Disclosure,
     /// An open section, or a choice that opens a list.
     DisclosureOpen,
+    /// A choice of one among several, chosen in a list that opens over it:
+    /// up and down marks.
+    Selector,
     /// Back, or the page before.
     Back,
     /// Forward, or the page after.
@@ -127,6 +130,7 @@ impl Glyph {
     pub const ALL: [Self; GLYPHS] = [
         Self::Disclosure,
         Self::DisclosureOpen,
+        Self::Selector,
         Self::Back,
         Self::Forward,
         Self::Close,

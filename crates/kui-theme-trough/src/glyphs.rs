@@ -16,6 +16,7 @@ pub static TROUGH_GLYPHS: GlyphRoles = GlyphRoles::new(
     [
         (Glyph::Disclosure, icons::CARET_RIGHT),
         (Glyph::DisclosureOpen, icons::CARET_DOWN),
+        (Glyph::Selector, icons::CARET_UP_DOWN),
         (Glyph::Back, icons::CARET_LEFT),
         (Glyph::Forward, icons::CARET_RIGHT),
         (Glyph::Close, icons::X),
@@ -36,3 +37,18 @@ pub static TROUGH_GLYPHS: GlyphRoles = GlyphRoles::new(
         (Glyph::Drag, icons::DOTS_SIX_VERTICAL),
     ],
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pop-up's mark is the up and down carets, not the menu's one caret.
+    #[test]
+    fn the_selector_is_the_up_and_down_carets() {
+        assert_eq!(TROUGH_GLYPHS.icon(Glyph::Selector), icons::CARET_UP_DOWN);
+        assert_ne!(
+            TROUGH_GLYPHS.icon(Glyph::Selector),
+            TROUGH_GLYPHS.icon(Glyph::DisclosureOpen)
+        );
+    }
+}
