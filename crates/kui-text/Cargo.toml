@@ -63,8 +63,8 @@ unicode-script = "0.5.8"
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
 # The icon set KUI ships, whose every icon the icon tables are tested over.
 # A leaf over kui-types, so this crate still reaches no other KUI crate
-# outside its tests.
-kui-icons.workspace = true
+# outside its tests. Every weight: the tables are tested in each.
+kui-icons = { workspace = true, features = ["regular", "bold", "fill"] }
 # The table the shape cache had before its own (F-353): the control its
 # no-rehash timing must see rehash.
 hashbrown.workspace = true

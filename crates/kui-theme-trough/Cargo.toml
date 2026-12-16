@@ -15,7 +15,9 @@ workspace = true
 
 [dependencies]
 kui-core.workspace = true
-kui-icons.workspace = true
+# The icon set, in the weights its glyph roles name only (F-993; the
+# glyphs module's test holds this line to them).
+kui-icons = { workspace = true, features = ["regular", "bold"] }
 kui-types.workspace = true
 kui-widgets.workspace = true
 
