@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use cosmic_text::CacheKeyFlags;
 use kui_icons::{PHOSPHOR, PLUS, USER_GEAR};
 use kui_types::catalog::CatalogId;
-use kui_types::icon::{IconId, IconSet, IconWeight};
+use kui_types::icon::{IconId, IconSet, IconWeight, IconWeights};
 
 use super::{IconGlyph, WEIGHTS, icon_em_px};
 use crate::library::tests::{PLEX, TUFFY, bundled};
@@ -635,6 +635,42 @@ fn the_glyph_prewarm_gives_the_icons_a_paint_asks_for() {
     let both = prewarmed(&styled, 2.0);
     let (first, last) = both.split_at(characters.len());
     assert_eq!((first, last), (&characters[..], &asked(2.0)[..1]));
+}
+
+/// An icon prewarmed in two weights takes the one its em in device pixels
+/// takes: the small weight for 12 points at 1x, the regular at 2x. A
+/// weight the set lacks is prewarmed in Regular, as it is drawn.
+#[test]
+fn the_glyph_prewarm_picks_the_weight_by_device_em() {
+    let weights = IconWeights {
+        regular: IconWeight::Regular,
+        small: IconWeight::Bold,
+    };
+    let keys = |library: &FontLibrary, id: IconId, scale: f32| {
+        let mut declared = DeclaredStyles::new();
+        declared.prewarm_icon(id, weights, 12.0);
+        let (mut engine, _) = TextEngine::prepared(library, &declared);
+        let mut keys = Vec::new();
+        engine.prewarm_glyphs(scale, &mut keys);
+        keys
+    };
+    let key =
+        |library: &FontLibrary, id, weight, em| library.icon(id, weight, em).expect("held").key;
+    let phosphor = library_with(&[&PHOSPHOR]);
+    assert_eq!(
+        keys(&phosphor, USER_GEAR, 1.0),
+        [key(&phosphor, USER_GEAR, IconWeight::Bold, 12)]
+    );
+    assert_eq!(
+        keys(&phosphor, USER_GEAR, 2.0),
+        [key(&phosphor, USER_GEAR, IconWeight::Regular, 24)]
+    );
+    let regular_only = library_with(&[set_of([Some(&IconFace::default()), None, None])]);
+    let icon = test_icon(0);
+    assert_eq!(
+        keys(&regular_only, icon, 1.0),
+        [key(&regular_only, icon, IconWeight::Regular, 12)]
+    );
 }
 
 /// The committed test face is what the writer writes. To rewrite it after

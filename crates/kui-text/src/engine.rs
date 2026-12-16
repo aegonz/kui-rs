@@ -395,8 +395,9 @@ pub struct TextEngine {
     /// styles are ids `0..declared`.
     pub(crate) declared: u32,
     /// The icons [`Self::prewarm_glyphs`] gives beside the declared
-    /// styles' glyphs, each with its em in points.
-    pub(crate) prewarm_icons: Vec<(crate::icons::UnsizedIcon, f32)>,
+    /// styles' glyphs: each in its regular and its small weight
+    /// ([`kui_types::icon::IconWeights`]), and its em in points.
+    pub(crate) prewarm_icons: Vec<([Option<crate::icons::UnsizedIcon>; 2], f32)>,
     undeclared_scans: u32,
     /// Lookups of a style id past the table ([`Self::unknown_styles`]).
     /// A `Cell`: the engine is not `Sync`, and `&self` lookups count too.

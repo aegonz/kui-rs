@@ -37,6 +37,46 @@ pub enum IconWeight {
     Fill,
 }
 
+/// The weights icons are drawn in: one, and another for the smallest.
+///
+/// A stroke drawn for 16 pixels is thinner than a pixel in 12. Small is
+/// counted in device pixels ([`Self::SMALL_EM`]), so a 12 point icon is
+/// small on a 1x display and not on a 2x one, and a window moved between
+/// them draws each as it should.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IconWeights {
+    /// From [`Self::SMALL_EM`] device pixels up.
+    pub regular: IconWeight,
+    /// Below it.
+    pub small: IconWeight,
+}
+
+impl IconWeights {
+    /// The em, in device pixels, from which an icon is no longer small.
+    pub const SMALL_EM: u16 = 16;
+
+    /// The weight of an icon whose em is `em_px` device pixels.
+    #[inline]
+    #[must_use]
+    pub const fn at(self, em_px: u16) -> IconWeight {
+        if em_px < Self::SMALL_EM {
+            self.small
+        } else {
+            self.regular
+        }
+    }
+}
+
+impl From<IconWeight> for IconWeights {
+    /// `weight` at every size.
+    fn from(weight: IconWeight) -> Self {
+        Self {
+            regular: weight,
+            small: weight,
+        }
+    }
+}
+
 /// An outline font whose glyphs are icons, in up to three weights.
 ///
 /// Declare a set as `static`: a set is its address, and a `const` set has
