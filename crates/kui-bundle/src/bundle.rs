@@ -517,7 +517,7 @@ function run(schemes) {
 }"#;
 
 /// How long [`apps_opening`] waits for its answer (about 0.1-0.4 s) before
-/// it gives up.
+/// it gives up, counted as [`output_within`] counts.
 const WHICH_APP_LIMIT: Duration = Duration::from_secs(5);
 
 /// The app LaunchServices opens each of `schemes`' links with, in order
@@ -529,6 +529,9 @@ const WHICH_APP_LIMIT: Duration = Duration::from_secs(5);
 /// registers a copy that claims its schemes, so this may be a stale copy
 /// from another (the host-seam note's risk 2); the tool prints it after
 /// registering ([`scheme_lines`]).
+///
+/// The 5 s are of the tool's own running, counted by the wait's polls: a
+/// stopped run (such as Ctrl-Z or a test fence) counts as one poll.
 pub fn apps_opening(schemes: &[String]) -> Result<Vec<Option<PathBuf>>, Error> {
     if schemes.is_empty() {
         return Ok(Vec::new());
@@ -562,9 +565,44 @@ fn read_apps(text: &str, count: usize) -> Option<Vec<Option<PathBuf>>> {
         .collect()
 }
 
-/// [`run`], waiting at most `limit` for `command` to exit: past it the
-/// child is killed and the call fails. Its output is read once it has
-/// exited, so it must fit the pipes (a few lines).
+/// How often [`output_within`] looks at its child: well under
+/// [`POLL_MOST`], so a run nothing stops counts its wall-clock time whole.
+const POLL: Duration = Duration::from_millis(5);
+
+/// The most one of [`output_within`]'s polls counts toward its limit.
+const POLL_MOST: Duration = Duration::from_millis(100);
+
+/// The time a waiter has waited, counted by its own polls: each adds the
+/// time since the one before, but at most [`POLL_MOST`]. A process stopped
+/// and resumed with its child (Ctrl-Z, or a test run that a timing check's
+/// fence stops for minutes) counts little of the stop, so the
+/// child's answer, due a moment after the resume, is still awaited; a child
+/// that never answers runs the limit out all the same.
+struct Waited {
+    last: Instant,
+    total: Duration,
+}
+
+impl Waited {
+    fn since(start: Instant) -> Self {
+        Self {
+            last: start,
+            total: Duration::ZERO,
+        }
+    }
+
+    /// The time waited by `now`, this poll's share added.
+    fn at(&mut self, now: Instant) -> Duration {
+        self.total += now.saturating_duration_since(self.last).min(POLL_MOST);
+        self.last = now;
+        self.total
+    }
+}
+
+/// [`run`], waiting at most `limit` for `command` to exit, in the time its
+/// own polls count ([`Waited`]): past it the child is killed and the call
+/// fails. Its output is read once it has exited, so it must fit the pipes
+/// (a few lines).
 fn output_within(what: &str, command: &mut Command, limit: Duration) -> Result<Output, Error> {
     let mut child = command
         .stdin(Stdio::null())
@@ -572,7 +610,7 @@ fn output_within(what: &str, command: &mut Command, limit: Duration) -> Result<O
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::io(format!("starting {what}"), e))?;
-    let started = Instant::now();
+    let mut waited = Waited::since(Instant::now());
     let status = loop {
         if let Some(status) = child
             .try_wait()
@@ -580,7 +618,7 @@ fn output_within(what: &str, command: &mut Command, limit: Duration) -> Result<O
         {
             break status;
         }
-        if started.elapsed() > limit {
+        if waited.at(Instant::now()) > limit {
             // Best effort: the error below is what matters.
             let _ = child.kill();
             let _ = child.wait();
@@ -589,7 +627,7 @@ fn output_within(what: &str, command: &mut Command, limit: Duration) -> Result<O
                 detail: format!("no answer within {limit:?}"),
             });
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(POLL);
     };
     let mut output = Output {
         status,
@@ -698,7 +736,10 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    use super::{below_floor, in_temporary_folder, output_within, read_apps, scheme_lines};
+    use super::{
+        POLL, POLL_MOST, WHICH_APP_LIMIT, Waited, below_floor, in_temporary_folder, output_within,
+        read_apps, scheme_lines,
+    };
     use crate::macho::MacosVersion;
 
     /// A binary below the floor is refused with the deployment target to
@@ -812,8 +853,9 @@ mod tests {
     }
 
     /// A tool that answers in time gives its output; one that does not is
-    /// killed at the limit and the call fails, long before it would have
-    /// exited.
+    /// killed at the limit and the call fails, an hour before it would have
+    /// exited: the call returning at all says so, with no wall-clock bound
+    /// (a test run stopped for minutes would run one out).
     #[test]
     fn a_slow_tool_is_given_up_at_the_limit() {
         let output = output_within(
@@ -824,16 +866,59 @@ mod tests {
         .expect("in time");
         assert_eq!(output.stdout, b"answer\n");
 
-        let started = Instant::now();
         let late = output_within(
             "sleep",
-            Command::new("/bin/sleep").arg("5"),
+            Command::new("/bin/sleep").arg("3600"),
             Duration::from_millis(50),
         );
-        assert!(late.is_err(), "{late:?}");
+        match late {
+            Err(crate::Error::Tool { what, detail }) => {
+                assert_eq!(what, "sleep");
+                assert_eq!(detail, "no answer within 50ms");
+            }
+            other => panic!("not given up at the limit: {other:?}"),
+        }
+    }
+
+    /// The wait counts its own polls' gaps, each at most [`POLL_MOST`]: a
+    /// gap of ten minutes (the waiter stopped and resumed) counts as one
+    /// poll's most, and the gaps around it count whole.
+    #[test]
+    fn a_stop_counts_as_one_poll_at_most() {
+        let start = Instant::now();
+        let mut waited = Waited::since(start);
+        let ms = Duration::from_millis;
+        assert_eq!(waited.at(start + ms(5)), ms(5));
+        assert_eq!(
+            waited.at(start + ms(5) + Duration::from_mins(10)),
+            ms(5) + POLL_MOST
+        );
+        assert_eq!(
+            waited.at(start + ms(10) + Duration::from_mins(10)),
+            ms(10) + POLL_MOST
+        );
+        // A reading that goes back adds nothing.
+        assert_eq!(waited.at(start), ms(10) + POLL_MOST);
+    }
+
+    /// With nothing stopped, the counted wait is the wall-clock one: polled
+    /// every [`POLL`] on a clock the test moves, a child that never answers
+    /// runs [`WHICH_APP_LIMIT`] out between the limit and one poll past it.
+    #[test]
+    fn a_plain_hang_ends_at_the_limit() {
+        let start = Instant::now();
+        let mut waited = Waited::since(start);
+        let mut now = start;
+        let ended = loop {
+            now += POLL;
+            if waited.at(now) > WHICH_APP_LIMIT {
+                break now - start;
+            }
+            assert!(now - start < Duration::from_mins(1), "never ran out");
+        };
         assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "killed at the limit"
+            ended > WHICH_APP_LIMIT && ended <= WHICH_APP_LIMIT + POLL,
+            "{ended:?}"
         );
     }
 }
