@@ -1,6 +1,7 @@
 //! Deterministic unit and headless tests for `kui-audio` AU-1a (MT-D5 §5 tests
 //! 2-headless, 3, 4, 5, 6, 7, 8-headless and 10).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1278,7 +1279,7 @@ fn four_concurrent_producers_never_lose_commands() {
 
 #[test]
 fn concurrent_drive_callback_and_audio_drop_never_races() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
 
     // Exercise both live control-thread drop (`FakeOutput::open`) and direct
     // manual-mode drop (`FakeOutput::open_manual`) against concurrent
@@ -1350,6 +1351,165 @@ fn concurrent_drive_callback_and_audio_drop_never_races() {
     }
 }
 
+/// The most a poll gap adds to [`Running`]: a stop of the machine (a timing
+/// check's freeze, a debugger) between two polls counts as this.
+const POLL_MOST: Duration = Duration::from_millis(100);
+
+/// How long, of a test's own running, it waits for what must come.
+const MUST_COME: Duration = Duration::from_mins(1);
+
+/// A test's own running time: the sum of its polls' gaps, each counted up to
+/// [`POLL_MOST`], so a stop of the whole process (child and parent stopped
+/// together) can neither run a wait out nor end it early (F-996).
+struct Running {
+    last: Instant,
+    ran: Duration,
+}
+
+impl Running {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            ran: Duration::ZERO,
+        }
+    }
+
+    /// The time run so far, this poll's share added.
+    fn poll(&mut self) -> Duration {
+        let now = Instant::now();
+        self.ran += now.saturating_duration_since(self.last).min(POLL_MOST);
+        self.last = now;
+        self.ran
+    }
+}
+
+/// Whether this is the timing check's strict run (`KUI_TIMING_STRICT=1`, in
+/// its quiet window): wall-clock bounds that are a test's purpose hold only
+/// there (the tests on its strict list).
+fn strict() -> bool {
+    std::env::var_os("KUI_TIMING_STRICT").is_some_and(|v| v == "1")
+}
+
+/// Wait, for up to [`MUST_COME`] of this test's own running, until `done`.
+fn until(mut done: impl FnMut() -> bool) -> bool {
+    let mut running = Running::new();
+    while running.poll() < MUST_COME {
+        if done() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
+/// How many tries
+/// [`idle_stop_fires_one_idle_tail_after_the_last_sound_on_the_scripted_clock`]
+/// makes before a try that says nothing fails it.
+const STOP_TRIES: u32 = 4;
+
+/// The widest gap between two of a try's callbacks that still proves no stop
+/// was given up for want of one: a stop waits for a callback for two buffer
+/// periods plus 1 ms of the wall clock (2 x 128 frames at 48 kHz: about
+/// 6.3 ms), then goes back to running and starts its idle tail again.
+const CALLBACK_GAP_MOST: Duration = Duration::from_millis(5);
+
+/// The output stops one idle tail after its last sound, not two, on a
+/// scripted clock the control thread reads: the test steps it 10 ms at a
+/// time and lets the control thread check at each step, so the stop's step is
+/// exact (F-793, F-996). The stop itself waits a few milliseconds of the wall
+/// clock for a callback to take it; a try in which the test's callbacks came
+/// further apart than that (a stop of the machine, a long wait for a core)
+/// says nothing, and the test makes it again.
+#[test]
+fn idle_stop_fires_one_idle_tail_after_the_last_sound_on_the_scripted_clock() {
+    for tried in 1..=STOP_TRIES {
+        let (stopped_at, widest) = idle_stop_on_the_scripted_clock_once();
+        if stopped_at == Some(8) {
+            return;
+        }
+        assert!(
+            widest >= CALLBACK_GAP_MOST,
+            "the output stops at the tick one idle tail (80ms, 8 ticks) after its last sound: \
+             it stopped at {stopped_at:?}, its callbacks never more than {widest:?} apart"
+        );
+        eprintln!(
+            "callbacks {widest:?} apart could have given the stop up (try {tried} of {STOP_TRIES})"
+        );
+    }
+    panic!("in all {STOP_TRIES} tries the callbacks came too far apart to take a stop");
+}
+
+/// One try of
+/// [`idle_stop_fires_one_idle_tail_after_the_last_sound_on_the_scripted_clock`]:
+/// the tick the output stopped at (`None`: not in 30), and the widest gap
+/// between two of its callbacks after the last sound.
+fn idle_stop_on_the_scripted_clock_once() -> (Option<u32>, Duration) {
+    let idle_tail = Duration::from_millis(80);
+    let tick_ns = 10_000_000;
+    let clock = Arc::new(AtomicU64::new(1_000_000_000));
+    let (audio, mut fake) = FakeOutput::open(
+        AudioConfig {
+            ring: 64,
+            frames: 128,
+            idle_tail,
+            ..Default::default()
+        },
+        FakeOutputConfig {
+            scripted_clock: Some(Arc::clone(&clock)),
+            ..Default::default()
+        },
+    )
+    .expect("open");
+    load_standard_bank(&audio);
+    let tx = audio.tx();
+
+    // `ALERT_0` is 512 frames: four callbacks of 128, the fourth its last
+    // sound, all at the clock's start.
+    assert_eq!(tx.play(ALERT_0), Sent::Queued);
+    assert!(
+        until(|| fake.run_state() == RunState::Running),
+        "the output starts"
+    );
+    let start = clock.load(Ordering::Acquire);
+    for n in 1..=4 {
+        let (_, _, r) = fake.drive_callback(start, start, true);
+        assert_eq!(r.active_voices, u32::from(n < 4), "callback {n}");
+    }
+
+    // Each tick: the clock moves 10 ms, and silent callbacks come (about one
+    // a millisecond, as a device's would, to take a stop) while the control
+    // thread checks (two wakes: the second begins after the first's check,
+    // and a stop's, ended).
+    let mut last = Instant::now();
+    let mut widest = Duration::ZERO;
+    let mut callback = |fake: &mut FakeOutput, now: u64| {
+        let at = Instant::now();
+        widest = widest.max(at.saturating_duration_since(last));
+        last = at;
+        let _ = fake.drive_callback(now, now, true);
+    };
+    for step in 1..=30_u32 {
+        let now = clock.fetch_add(tick_ns, Ordering::AcqRel) + tick_ns;
+        callback(&mut fake, now);
+        let wakes = audio.control_wakes();
+        let mut running = Running::new();
+        while audio.control_wakes() < wakes + 2 {
+            assert!(running.poll() < MUST_COME, "the control thread wakes");
+            fake.wake_control();
+            thread::sleep(Duration::from_millis(1));
+            callback(&mut fake, now);
+        }
+        if fake.run_state() != RunState::Running {
+            return (Some(step), widest);
+        }
+    }
+    (None, widest)
+}
+
+/// [`idle_stop_fires_one_idle_tail_after_the_last_sound_on_the_scripted_clock`]
+/// on the wall clock, the control thread parked for an idle tail as it is in
+/// use. It always checks the output stops; the stop's time (one idle tail,
+/// not two) only on the timing check's strict run.
 #[test]
 fn idle_stop_fires_at_one_idle_tail_not_two() {
     let idle_tail = Duration::from_millis(80);
@@ -1367,7 +1527,10 @@ fn idle_stop_fires_at_one_idle_tail_not_two() {
     // leave `io_active == true` and cause the control thread to park for
     // `idle_tail`.
     assert_eq!(tx.play(ALERT_0), Sent::Queued);
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(
+        until(|| fake.run_state() == RunState::Running),
+        "the output starts"
+    );
 
     for _ in 0..3 {
         let t_ns = stamp_ns(Instant::now());
@@ -1384,9 +1547,9 @@ fn idle_stop_fires_at_one_idle_tail_not_two() {
     assert_eq!(r_done.active_voices, 0, "ALERT_0 must finish on callback 4");
 
     // Drive silent callbacks using real `stamp_ns` until `RunState::Stopped`.
-    let deadline = done_instant + Duration::from_millis(300);
+    let mut running = Running::new();
     let mut stopped_at = None;
-    while Instant::now() < deadline {
+    while running.poll() < MUST_COME {
         if fake.run_state() == RunState::Stopped {
             stopped_at = Some(Instant::now());
             break;
@@ -1399,12 +1562,14 @@ fn idle_stop_fires_at_one_idle_tail_not_two() {
     let elapsed = stopped_at
         .expect("output must stop after idle_tail")
         .saturating_duration_since(done_instant);
-    assert!(
-        elapsed >= Duration::from_millis(60),
-        "stopped too early ({elapsed:?} < 60ms for idle_tail={idle_tail:?})"
-    );
-    assert!(
-        elapsed < Duration::from_millis(135),
-        "idle stop stretched near 2x idle_tail ({elapsed:?} >= 135ms for idle_tail={idle_tail:?})"
-    );
+    if strict() {
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "stopped too early ({elapsed:?} < 60ms for idle_tail={idle_tail:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(135),
+            "idle stop stretched near 2x idle_tail ({elapsed:?} >= 135ms for idle_tail={idle_tail:?})"
+        );
+    }
 }

@@ -628,6 +628,9 @@ struct FakeHalShared {
     state: Mutex<FakeHalState>,
     signals: ListenerSignals,
     gate: FakeShared,
+    /// [`FakePropertySource::open_scripted`]'s clock; `None` reads the real
+    /// one.
+    scripted_clock: Option<Arc<AtomicU64>>,
 }
 
 struct FakeHal {
@@ -637,6 +640,13 @@ struct FakeHal {
 impl HalClient for FakeHal {
     fn take_listener_flags(&mut self) -> u32 {
         self.shared.signals.take_flags()
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.shared
+            .scripted_clock
+            .as_ref()
+            .map_or_else(|| stamp_ns(Instant::now()), |c| c.load(Ordering::Acquire))
     }
 
     fn on_resample_hook(&self) -> Option<Arc<dyn Fn(u32) + Send + Sync>> {
@@ -841,6 +851,28 @@ impl FakePropertySource {
         initial_device: Option<FakeDeviceSpec>,
         ui_sounds_pref: Option<UiSoundPref>,
     ) -> Result<(Audio, Self), AudioError> {
+        Self::open_on(config, initial_device, ui_sounds_pref, None)
+    }
+
+    /// [`FakePropertySource::open`] on a scripted monotonic clock
+    /// (stamp-domain ns) that the control thread reads for its stall check
+    /// and the UI-sound reread: time passes for them only as the test moves
+    /// `clock`, so a stopped or starved test process restarts nothing.
+    pub fn open_scripted(
+        config: AudioConfig,
+        initial_device: Option<FakeDeviceSpec>,
+        ui_sounds_pref: Option<UiSoundPref>,
+        clock: Arc<AtomicU64>,
+    ) -> Result<(Audio, Self), AudioError> {
+        Self::open_on(config, initial_device, ui_sounds_pref, Some(clock))
+    }
+
+    fn open_on(
+        config: AudioConfig,
+        initial_device: Option<FakeDeviceSpec>,
+        ui_sounds_pref: Option<UiSoundPref>,
+        scripted_clock: Option<Arc<AtomicU64>>,
+    ) -> Result<(Audio, Self), AudioError> {
         let mut devices = BTreeMap::new();
         let default_device = initial_device.map(|d| {
             devices.insert(d.id, d);
@@ -878,6 +910,7 @@ impl FakePropertySource {
                 }),
                 signals: ListenerSignals::new(Arc::clone(&shared)),
                 gate: FakeShared::new(config, &fake_cfg),
+                scripted_clock: scripted_clock.clone(),
             });
             captured_hal = Some(Arc::clone(&hal_shared));
             let hal = FakeHal { shared: hal_shared };
