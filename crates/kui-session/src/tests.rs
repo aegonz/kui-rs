@@ -208,9 +208,10 @@ fn resolve_fallback_clamps() {
 }
 
 /// A frame is kept relative to its display: a new arrangement of the
-/// displays keeps the window's place on its display. On a display matched
-/// and of the same size, a window parked partly off an edge stays there,
-/// its title bar reachable; at another resolution it comes back inside.
+/// displays keeps the window's place on its display. A window parked
+/// partly off an edge comes back inside the visible frame, to the nearest
+/// edges, its size kept: on its display at the same size as at another
+/// resolution.
 #[test]
 fn relative_to_the_display() {
     let screens = [laptop(), dell()];
@@ -237,12 +238,20 @@ fn relative_to_the_display() {
     assert_eq!((resolved.screen, resolved.matched), (0, Matched::Uuid));
     assert_eq!(resolved.frame, rect(-2460.0, 125.0, 1180.0, 788.0));
 
-    // Parked partly off the right edge and the bottom: kept, but with its
-    // title bar on the display.
+    // Parked partly off the right edge and the bottom: inside, against
+    // both.
     let parked = placed(&screens, 1, rect(3712.0, 925.0, 1180.0, 788.0));
     let resolved = resolve(&parked, &screens, NO_MIN, NO_MAX).expect("a placement");
-    assert_eq!(resolved.frame, rect(3712.0, 925.0, 1180.0, 788.0));
-    // At another resolution it comes back fully inside.
+    assert_eq!(
+        resolved.frame,
+        rect(
+            1512.0 + 2560.0 - 1180.0,
+            25.0 + 1415.0 - 788.0,
+            1180.0,
+            788.0
+        )
+    );
+    // At another resolution too.
     let coarser = [
         laptop(),
         ScreenFacts {
@@ -262,9 +271,12 @@ fn relative_to_the_display() {
         rect(1512.0 + 2550.0, 25.0 - 10.0, 1180.0, 788.0),
     );
     let resolved = resolve(&off, &screens, NO_MIN, NO_MAX).expect("a placement");
-    assert_eq!(resolved.frame, rect(1512.0 + 2520.0, 25.0, 1180.0, 788.0));
-    // Off the left side and below the bottom: 40 points of its title bar
-    // stay on the display, and the title bar stays above the bottom.
+    assert_eq!(
+        resolved.frame,
+        rect(1512.0 + 2560.0 - 1180.0, 25.0, 1180.0, 788.0)
+    );
+    // Off the left side and below the bottom: inside, against the left
+    // edge and the bottom.
     let low = placed(
         &screens,
         1,
@@ -273,7 +285,7 @@ fn relative_to_the_display() {
     let resolved = resolve(&low, &screens, NO_MIN, NO_MAX).expect("a placement");
     assert_eq!(
         resolved.frame,
-        rect(1512.0 + 40.0 - 1180.0, 25.0 + 1415.0 - 28.0, 1180.0, 788.0)
+        rect(1512.0, 25.0 + 1415.0 - 788.0, 1180.0, 788.0)
     );
     // A minimum size larger than the frame saved: grown, in place.
     let small = placed(&screens, 1, rect(1612.0, 125.0, 800.0, 600.0));
@@ -327,11 +339,12 @@ fn reopened(saved: &[ScreenFacts], frame: Rect, now: &[ScreenFacts]) -> Rect {
 }
 
 /// The Dock takes a point more or less from launch to launch, as an app's
-/// icon joins it: a window as tall as it may be above it, and one against
-/// its side, open where they were. Under a taller menu bar the title bar
-/// is just below it, the rest as it was.
+/// icon joins it: a window against its side opens where it was, and one as
+/// tall as it may be above it opens a point shorter. Under a taller menu
+/// bar the title bar is just below it, the window shorter by as much; a
+/// window lower down opens where it was.
 #[test]
-fn a_dock_that_grew_a_point_leaves_the_window() {
+fn a_dock_that_grew_a_point_keeps_the_window_inside() {
     let tall = rect(1512.0, 25.0, 1280.0, 1335.0);
     assert_eq!(
         reopened(
@@ -339,8 +352,8 @@ fn a_dock_that_grew_a_point_leaves_the_window() {
             tall,
             &docked_at(Side::Bottom, 81.0, 25.0)
         ),
-        tall,
-        "a point of the Dock's at the bottom moved the window"
+        rect(tall.x, tall.y, tall.w, tall.h - 1.0),
+        "a point of the Dock's at the bottom left the window under it"
     );
     let beside = rect(1583.0, 25.0, 1200.0, 800.0);
     assert_eq!(
@@ -358,7 +371,7 @@ fn a_dock_that_grew_a_point_leaves_the_window() {
             tall,
             &docked_at(Side::Bottom, 80.0, 38.0)
         ),
-        rect(tall.x, 38.0, tall.w, tall.h),
+        rect(tall.x, 38.0, tall.w, tall.h - 13.0),
         "the title bar is not just below the menu bar"
     );
     let lower = rect(1612.0, 300.0, 1180.0, 788.0);
@@ -373,50 +386,60 @@ fn a_dock_that_grew_a_point_leaves_the_window() {
     );
 }
 
-/// The Dock went from the bottom to the left side: a window that fills the
-/// width, and one parked partly off the right edge and the bottom, open
-/// where they were, their title bars on the part the Dock leaves.
+/// The Dock went from the bottom to the left side: a window that filled
+/// the width narrows to the part the Dock leaves, and one parked partly off
+/// the right edge and the bottom comes back inside.
 #[test]
-fn a_dock_at_another_side_leaves_the_window() {
-    for frame in [
-        rect(1512.0, 25.0, 2560.0, 1335.0),
-        rect(3712.0, 925.0, 1180.0, 788.0),
-    ] {
+fn a_dock_at_another_side_keeps_the_window_inside() {
+    let cases = [
+        (
+            rect(1512.0, 25.0, 2560.0, 1335.0),
+            rect(1512.0 + 80.0, 25.0, 2560.0 - 80.0, 1335.0),
+        ),
+        (
+            rect(3712.0, 925.0, 1180.0, 788.0),
+            rect(
+                1512.0 + 2560.0 - 1180.0,
+                25.0 + 1415.0 - 788.0,
+                1180.0,
+                788.0,
+            ),
+        ),
+    ];
+    for (frame, want) in cases {
         assert_eq!(
             reopened(
                 &docked_at(Side::Bottom, 80.0, 25.0),
                 frame,
                 &docked_at(Side::Left, 80.0, 25.0)
             ),
-            frame,
-            "the Dock at another side moved the window"
+            want,
+            "the Dock at another side left the window outside"
         );
     }
 }
 
-/// A window parked off the left or the right edge with 40 points of its
-/// title bar showing: a Dock now at that side moves it out by the Dock's
-/// width, so the 40 points show beside the Dock; a Dock at the other side
-/// leaves it.
+/// A window parked off the left or the right edge comes back inside,
+/// beside a Dock now at that side.
 #[test]
-fn a_side_dock_keeps_a_parked_title_bar_reachable() {
+fn a_side_dock_keeps_a_parked_window_beside_it() {
     let bottom = docked_at(Side::Bottom, 80.0, 25.0);
     let off_left = rect(1512.0 + 40.0 - 1180.0, 125.0, 1180.0, 788.0);
     let off_right = rect(1512.0 + 2560.0 - 40.0, 125.0, 1180.0, 788.0);
     assert_eq!(
         reopened(&bottom, off_left, &docked_at(Side::Left, 80.0, 25.0)),
-        rect(off_left.x + 80.0, 125.0, 1180.0, 788.0),
-        "parked off the left: not out from a Dock at the left"
+        rect(1512.0 + 80.0, 125.0, 1180.0, 788.0),
+        "parked off the left: not beside a Dock at the left"
     );
     assert_eq!(
         reopened(&bottom, off_right, &docked_at(Side::Left, 80.0, 25.0)),
-        off_right,
-        "parked off the right: moved by a Dock at the left"
+        rect(1512.0 + 2560.0 - 1180.0, 125.0, 1180.0, 788.0),
+        "parked off the right: not against the right edge"
     );
     assert_eq!(
         reopened(&bottom, off_right, &docked_at(Side::Right, 80.0, 25.0)),
-        rect(off_right.x - 80.0, 125.0, 1180.0, 788.0),
-        "parked off the right: not out from a Dock at the right"
+        rect(1512.0 + 2560.0 - 80.0 - 1180.0, 125.0, 1180.0, 788.0),
+        "parked off the right: not beside a Dock at the right"
     );
 }
 
@@ -452,9 +475,9 @@ fn another_resolution_keeps_the_window_beside_a_side_dock() {
 
 /// A window that opens narrower or shorter than its saved frame (not
 /// resizable, at its own size, or under a lower maximum) keeps its own
-/// title bar reachable, on both paths.
+/// frame inside the visible frame, on its display as on another.
 #[test]
-fn a_narrower_window_keeps_its_title_bar_reachable() {
+fn a_narrower_window_opens_inside() {
     let screens = [laptop(), dell()];
     let fixed = Size { w: 600.0, h: 400.0 };
     let parked = placed(
@@ -465,8 +488,8 @@ fn a_narrower_window_keeps_its_title_bar_reachable() {
     let resolved = resolve(&parked, &screens, fixed, fixed).expect("a placement");
     assert_eq!(
         resolved.frame,
-        rect(1512.0 + 40.0 - 600.0, 125.0, 600.0, 400.0),
-        "its title bar is off the display"
+        rect(1512.0, 125.0, 600.0, 400.0),
+        "not inside its display"
     );
     let only = [ScreenFacts {
         main: true,

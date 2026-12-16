@@ -285,11 +285,12 @@ fn the_marker_at_exit_is_kept_only_for_a_launch_that_died_restoring() {
 }
 
 /// Test 58: on its matched display, a frame partly off the display's
-/// edge reaches the window's attributes as saved; on a display that is
-/// gone it is moved onto the main one; a window that is not resizable
-/// takes its position only.
+/// edge reaches the window's attributes moved inside the visible frame,
+/// against the edge, its size kept; on a display that is gone it is moved
+/// onto the main one; a window that is not resizable takes its position
+/// only.
 #[test]
-fn matched_display_not_clamped() {
+fn matched_display_clamped() {
     let facts_a = [facts(&screen(1, "A", A, true))];
     let key = DisplaySetKey::of(&facts_a);
     // Half off the right edge of A, in global points.
@@ -303,8 +304,12 @@ fn matched_display_not_clamped() {
     let resolved = kui_session::resolve(&placements, &facts_a, min, NO_MAX).expect("a placement");
     assert_eq!(resolved.matched, Matched::Uuid);
     let opening = placement_attributes(&resolved, INSET, true, None, None);
-    assert_eq!(opening.outer, off, "the builder moved a matched frame");
-    assert_eq!(opening.position, (1300.0, 153.0));
+    assert_eq!(
+        opening.outer,
+        Frame::new(1512.0 - 900.0, 125.0, 900.0, 628.0),
+        "a matched frame is not inside the visible frame"
+    );
+    assert_eq!(opening.position, (1512.0 - 900.0, 153.0));
     assert_eq!(opening.size, Some((900.0, 600.0)));
 
     // The same placement with only another display connected: clamped
@@ -657,12 +662,15 @@ fn a_full_screen_entry_that_never_starts_leaves_a_normal_window() {
 }
 
 /// A window in full screen when the run ends opens again behind the same
-/// restore frame, half off the edge, though in full screen a display's
-/// visible frame is that Space's: taller, and on one with no camera
-/// housing it starts at the display's top.
+/// restore frame, though in full screen a display's visible frame is that
+/// Space's: taller, and on one with no camera housing it starts at the
+/// display's top. Like any restored frame it is fitted into the display's
+/// visible frame and no more: one half off the right edge comes back
+/// against that edge, at its own height and size.
 #[test]
-fn a_restore_frame_from_full_screen_is_not_moved() {
+fn a_restore_frame_from_full_screen_is_only_clamped() {
     let half_off = Frame::new(1300.0, 125.0, 900.0, 628.0);
+    let against_the_edge = Frame::new(1512.0 - 900.0, 125.0, 900.0, 628.0);
     for in_space in [
         Frame::new(0.0, 25.0, 1512.0, 980.0),
         Frame::new(0.0, 0.0, 1512.0, 945.0),
@@ -690,7 +698,7 @@ fn a_restore_frame_from_full_screen_is_not_moved() {
         let (mut run, _) = open(dir.path());
         let opening = run.resolve(&host, None, None).expect("a placement");
         assert!(opening.full_screen);
-        assert_eq!(opening.outer, half_off, "moved, from {in_space:?}");
+        assert_eq!(opening.outer, against_the_edge, "moved, from {in_space:?}");
     }
 }
 
@@ -902,10 +910,10 @@ fn a_change_of_displays_keeps_the_placement_before_it() {
 }
 
 /// A window that is not resizable opens at its own size, given as both
-/// limits: saved wider and parked off the left edge, it keeps 40 points of
-/// its own title bar on the display.
+/// limits: saved wider and parked off the left edge, it opens inside,
+/// against that edge.
 #[test]
-fn a_fixed_size_window_keeps_its_title_bar_on_the_display() {
+fn a_fixed_size_window_opens_inside_the_display() {
     let dir = TempDir::new("fixed-size");
     let parked = Frame::new(50.0 - 900.0, 100.0, 900.0, 628.0);
     let host = FakeHost::on_a(parked);
@@ -925,10 +933,10 @@ fn a_fixed_size_window_keeps_its_title_bar_on_the_display() {
     assert_eq!(opening.size, None, "not resizable: its own size");
     assert_eq!(
         opening.outer,
-        Frame::new(40.0 - 600.0, 100.0, 600.0, 400.0 + INSET),
-        "its title bar is off the display"
+        Frame::new(0.0, 100.0, 600.0, 400.0 + INSET),
+        "not inside the display"
     );
-    assert_eq!(opening.position, (40.0 - 600.0, 100.0 + INSET));
+    assert_eq!(opening.position, (0.0, 100.0 + INSET));
 }
 
 /// The close takes one last capture: a move whose turn has not ended, and
@@ -1377,12 +1385,13 @@ fn a_drag_to_another_display_is_saved_on_it() {
     }
 }
 
-/// Launch after launch, a window opens at the frame it closed at, though
-/// the Dock is read one point smaller as the app starts than once its icon
-/// is in it (recorded: a visible height of 888 points, then 889): with the
-/// Dock at the bottom, a window tiled over the whole height, one parked
-/// partly off the edges, one on the other display and one at half points;
-/// with the Dock at the left, one against it and one parked.
+/// Launch after launch, a window opens at one frame, though the Dock is
+/// read one point smaller as the app starts than once its icon is in it
+/// (recorded: a visible height of 888 points, then 889): with the Dock at
+/// the bottom, a window tiled over the whole height (a point shorter, from
+/// the first launch on), one parked partly off the edges (inside, from the
+/// first launch on), one on the other display and one at half points; with
+/// the Dock at the left, one against it and one parked.
 #[test]
 fn launches_do_not_walk_the_window() {
     let recording = Recording::parse(include_str!("../../tests/data/placement-displays.jsonl"));
@@ -1399,21 +1408,48 @@ fn launches_do_not_walk_the_window() {
             recorded.clone(),
             dock(Frame::new(0.0, 33.0, 1512.0, 889.0)),
             vec![
-                (1, Frame::new(0.0, 33.0, 756.0, 889.0)),
-                (1, parked),
-                (2, Frame::new(2022.0, -1006.0, 900.0, 632.0)),
-                (1, Frame::new(120.5, 182.5, 900.5, 632.5)),
+                (
+                    1,
+                    Frame::new(0.0, 33.0, 756.0, 889.0),
+                    Frame::new(0.0, 33.0, 756.0, 888.0),
+                ),
+                (
+                    1,
+                    parked,
+                    Frame::new(0.0, 33.0 + 888.0 - 632.0, 900.0, 632.0),
+                ),
+                (
+                    2,
+                    Frame::new(2022.0, -1006.0, 900.0, 632.0),
+                    Frame::new(2022.0, -1006.0, 900.0, 632.0),
+                ),
+                (
+                    1,
+                    Frame::new(120.5, 182.5, 900.5, 632.5),
+                    Frame::new(120.5, 182.5, 900.5, 632.5),
+                ),
             ],
         ),
         (
             "the Dock at the left",
             dock(Frame::new(70.0, 33.0, 1442.0, 949.0)),
             dock(Frame::new(71.0, 33.0, 1441.0, 949.0)),
-            vec![(1, Frame::new(71.0, 33.0, 720.0, 949.0)), (1, parked)],
+            vec![
+                (
+                    1,
+                    Frame::new(71.0, 33.0, 720.0, 949.0),
+                    Frame::new(71.0, 33.0, 720.0, 949.0),
+                ),
+                (
+                    1,
+                    parked,
+                    Frame::new(70.0, 33.0 + 949.0 - 632.0, 900.0, 632.0),
+                ),
+            ],
         ),
     ];
     for (case, opens, settled, frames) in cases {
-        for (display, frame) in frames {
+        for (display, frame, opened) in frames {
             let dir = TempDir::new("walk");
             let host = FakeHost::on_a(frame);
             host.display.set(Some(display));
@@ -1436,12 +1472,70 @@ fn launches_do_not_walk_the_window() {
                 host.screens.borrow_mut().clone_from(&settled);
                 host.post(PlacementEvent::ScreensChanged);
                 let _ = run.settle(&host, &mut part);
-                assert_eq!(host.frame.get(), Some(frame), "launch {launch}, {case}");
+                assert_eq!(host.frame.get(), Some(opened), "launch {launch}, {case}");
                 run.at_exit(true);
                 run.flush();
             }
         }
     }
+}
+
+/// The Dock's point bounds the shrink: a window tiled over the whole
+/// height, launched while the visible height reads 888, 889, 888, 889 and
+/// 888 points by turns, changes its height at most once and never grows
+/// past the frame saved: it opens at the smallest visible height it has
+/// met, and keeps it.
+#[test]
+fn a_dock_point_shrinks_a_tiled_window_once() {
+    let recording = Recording::parse(include_str!("../../tests/data/placement-displays.jsonl"));
+    let recorded = recording.screens();
+    let dock = |height: f64| {
+        let mut screens = recorded.clone();
+        screens[0].visible = Frame::new(0.0, 33.0, 1512.0, height);
+        screens
+    };
+    let tiled = Frame::new(0.0, 33.0, 756.0, 889.0);
+    let dir = TempDir::new("dock-point");
+    let host = FakeHost::on_a(tiled);
+    host.screens.borrow_mut().clone_from(&dock(889.0));
+    let (mut run, _) = open(dir.path());
+    let mut part = showing(&mut run, &host);
+    moved(&mut run, &host, &mut part, tiled);
+    run.at_exit(true);
+    run.flush();
+    drop(run);
+    let mut heights = vec![tiled.h];
+    for visible in [888.0, 889.0, 888.0, 889.0, 888.0] {
+        host.screens.borrow_mut().clone_from(&dock(visible));
+        let (mut run, _) = open(dir.path());
+        let opening = run.resolve(&host, None, None).expect("a placement");
+        // AppKit puts the title bar above the content asked for.
+        let ((x, y), (w, h)) = (opening.position, opening.size.expect("a size"));
+        host.frame.set(Some(Frame::new(x, y - INSET, w, h + INSET)));
+        let mut part = run.after_create(&host, Some(&opening)).expect("saving");
+        run.first_frame(&host, Some(&mut part));
+        run.before_hide(&host, &mut part);
+        run.at_exit(true);
+        run.flush();
+        heights.push(host.frame.get().expect("a frame").h);
+    }
+    let changes = heights
+        .windows(2)
+        .filter(|pair| (pair[0] - pair[1]).abs() > f64::EPSILON)
+        .count();
+    assert!(
+        changes <= 1,
+        "the height changed more than once: {heights:?}"
+    );
+    assert!(
+        heights.iter().all(|&h| h <= tiled.h),
+        "the height grew past the frame saved: {heights:?}"
+    );
+    assert_eq!(
+        heights.last(),
+        Some(&888.0),
+        "not the smallest visible height met: {heights:?}"
+    );
 }
 
 /// The child launches of [`restore_crash_guard`].
