@@ -65,13 +65,17 @@ pub const POLL: Duration = Duration::from_millis(100);
 const _: () = assert!(POLL.as_nanos() < GAP.as_nanos());
 
 /// A wait's time awake: wall time, each gap between reads up to [`GAP`].
-struct Waited {
+///
+/// A stop of the test run counts a [`GAP`]. The tests' waits for their own
+/// conditions (rasters that land, a thread's value) count with it too.
+pub struct Waited {
     read: Instant,
     total: Duration,
 }
 
 impl Waited {
-    fn start() -> Self {
+    /// A wait that starts now.
+    pub fn start() -> Self {
         Self {
             read: Instant::now(),
             total: Duration::ZERO,
@@ -79,7 +83,7 @@ impl Waited {
     }
 
     /// The wait's time so far, the gap since the last read counted.
-    fn read(&mut self) -> Duration {
+    pub fn read(&mut self) -> Duration {
         let now = Instant::now();
         self.total = counted(self.total, now.saturating_duration_since(self.read));
         self.read = now;
