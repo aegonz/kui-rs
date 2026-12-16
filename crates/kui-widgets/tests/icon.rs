@@ -380,6 +380,28 @@ fn a_weight_the_set_lacks_is_drawn_in_the_nearest_it_has() {
     }
 }
 
+/// Where the set lacks Regular, Bold comes before Fill: an icon asked for
+/// in Regular is drawn in Bold though the set has Fill too.
+#[test]
+fn bold_comes_before_fill() {
+    static BOLD_AND_FILL: IconSet = IconSet {
+        id: CatalogId::ICONS,
+        name: "bold and fill",
+        faces: [None, TEST_ICONS.faces[0], TEST_ICONS.faces[0]],
+        codes: TEST_ICONS.codes,
+        licence: TEST_ICONS.licence,
+    };
+    let fonts = library(&BOLD_AND_FILL);
+    let key = |weight| fonts.icon(mark(0), weight, 32).expect("held").key;
+    let (bold, fill) = (key(IconWeight::Bold), key(IconWeight::Fill));
+    assert_ne!(bold, fill, "the two weights' keys are told apart");
+    let regular = Show::Weight(IconWeight::Regular);
+    assert_eq!(
+        Window::with_fonts(&WITH_ONE, regular, 2.0, fonts).icon(),
+        bold
+    );
+}
+
 /// A fallback changes the look with no error, so it is logged at debug
 /// level: once for each icon and weight asked for, however often it is
 /// drawn. (A release build caps the level at warn, so says nothing.) The

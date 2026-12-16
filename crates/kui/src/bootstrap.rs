@@ -312,8 +312,8 @@ impl App {
             && let Some((glyph, weight)) = roles.missing_in(&fonts)
         {
             panic!(
-                "the theme's glyph role {glyph:?} names {:?}, which its set cannot draw in \
-                 {weight:?} nor in Regular",
+                "the theme's glyph role {glyph:?} names {:?}, which the fonts cannot draw in \
+                 {weight:?} nor in any weight its set falls back to (Regular, Bold, Fill)",
                 roles.icon(glyph)
             );
         }
