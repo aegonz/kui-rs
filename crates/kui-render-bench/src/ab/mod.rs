@@ -58,7 +58,9 @@ use std::process::Command as Process;
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use compare::{Limits, Round, Rule, Stage, WorkloadRun, describe, judged_by_floor, select};
+use compare::{
+    Ceiling, Limits, Round, Rule, Stage, WorkloadRun, describe, judged_by_floor, select,
+};
 
 /// The instruction limit, in percent of base's frame-thread instructions per
 /// frame: above the A/A noise with a margin (the A/B check notes,
@@ -102,6 +104,30 @@ const POOLED_FLOOR_QUANTILE: f64 = 0.25;
 /// (the A/B check notes, "The floor").
 const OFF_THREAD_ALPHA_PCT: f64 = 5.0;
 
+/// What a workload over its ceiling means, and the way past it.
+fn over_budget(ceiling: &Ceiling) -> String {
+    format!(
+        "{} is over its budget of {:.0} frame-thread instructions a frame ({}). A change that \
+         must cross it raises the bar in src/ab/render.rs (CEILINGS) in the same PR and states \
+         `ceiling-change: {} {:.0} -> <new>, <reason>`; its own check still reads base's bar, so \
+         it merges only as an override (the A/B check notes, \"The rules\")",
+        ceiling.workload, ceiling.bar, ceiling.source, ceiling.workload, ceiling.bar,
+    )
+}
+
+/// A line for each workload over its ceiling in both comparisons.
+fn over_budgets(text: &mut String, name: &str, both: &[(String, Rule)]) {
+    for (workload, _) in both.iter().filter(|(_, rule)| *rule == Rule::Ceiling) {
+        let ceiling = LIMITS
+            .ceilings
+            .iter()
+            .find(|c| c.workload == workload.as_str());
+        if let Some(ceiling) = ceiling {
+            let _ = writeln!(text, "{name}: {}", over_budget(ceiling));
+        }
+    }
+}
+
 /// The limits every comparison uses. They are fixed in the tool, not taken
 /// from the command line: the script runs base's copy of the tool, so a PR
 /// cannot loosen the limits it is judged by.
@@ -113,6 +139,7 @@ const LIMITS: Limits = Limits {
     replicate: REPLICATE_PCT / 100.0,
     pooled_floor_quantile: POOLED_FLOOR_QUANTILE,
     off_thread_alpha: OFF_THREAD_ALPHA_PCT / 100.0,
+    ceilings: render::CEILINGS,
 };
 
 /// How many rounds each step of a comparison runs.
@@ -648,6 +675,7 @@ fn comparison(
                 plan.max_pooled
             );
         }
+        over_budgets(text, name, &both);
         let _ = writeln!(
             text,
             "{name}: result: FAIL in both comparisons: {}",
@@ -1353,6 +1381,64 @@ mod tests {
         assert!(error.contains("global allocator"), "{error}");
         // The refusal leaves process counting off: it never reads zeros.
         assert!(kui_counters::alloc::process().is_none());
+    }
+
+    /// Design 1.4 M2: an open 40-row menu's hover step over 200,000
+    /// frame-thread instructions a frame fails twice and is a regression,
+    /// though base reads the same; on the bar it passes.
+    #[test]
+    fn the_band_menu_over_its_ceiling_is_a_regression() {
+        let dir = scratch_dir("ceiling-fail");
+        // 100 frames a run: 20_000_100 is 200,001 a frame.
+        let mut fake = Scripted::new(&["w0", "render/band_menu_40"], |_, _, w| match w {
+            "render/band_menu_40" => run(w, 20_000_100, 50),
+            _ => run(w, 1_000_000, 50),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Regression, "{text}");
+        assert!(
+            text.contains(
+                "kui-ab: result: FAIL in both comparisons: render/band_menu_40 (ceiling)"
+            ),
+            "{text}"
+        );
+        // The failure names the budget's source and the way past it.
+        assert!(
+            text.contains(
+                "kui-ab: render/band_menu_40 is over its budget of 200000 frame-thread \
+                 instructions a frame (design 1.4 M2). A change that must cross it raises the bar \
+                 in src/ab/render.rs (CEILINGS) in the same PR and states `ceiling-change: \
+                 render/band_menu_40 200000 -> <new>, <reason>`; its own check still reads base's \
+                 bar, so it merges only as an override (the A/B check notes, \"The rules\")"
+            ),
+            "{text}"
+        );
+        // Comparison 2 runs six rounds of the row alone.
+        assert_eq!(fake.calls.len(), 24, "{text}");
+        assert!(
+            fake.calls[12..]
+                .iter()
+                .all(|(_, w)| w == &vec!["render/band_menu_40".to_owned()])
+        );
+        // Over in comparison 1 only: no regression, and no word of the budget.
+        let dir = scratch_dir("ceiling-once");
+        let mut fake = Scripted::new(&["w0", "render/band_menu_40"], |_, call, w| match w {
+            "render/band_menu_40" if call < 6 => run(w, 20_000_100, 50),
+            "render/band_menu_40" => run(w, 20_000_000, 50),
+            _ => run(w, 1_000_000, 50),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Pass, "{text}");
+        assert_eq!(fake.calls.len(), 24, "two comparisons: {text}");
+        assert!(!text.contains("over its budget"), "{text}");
+        let dir = scratch_dir("ceiling-on");
+        let mut fake = Scripted::new(&["w0", "render/band_menu_40"], |_, _, w| match w {
+            "render/band_menu_40" => run(w, 20_000_000, 50),
+            _ => run(w, 1_000_000, 50),
+        });
+        let (status, text) = fake.compare_in(&dir);
+        assert_eq!(status, Status::Pass, "{text}");
+        assert_eq!(fake.calls.len(), 12, "one comparison: {text}");
     }
 
     #[test]

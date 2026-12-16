@@ -18,6 +18,7 @@ pub mod glyphs;
 pub mod keys;
 pub mod lines;
 pub mod list;
+pub mod menu;
 pub mod neumorphic;
 pub mod neumorphic_keys;
 pub mod quads;
@@ -63,6 +64,7 @@ pub fn all() -> impl Iterator<Item = &'static SceneEntry> {
         .chain(quads_timed::SCENES)
         .chain(composite::SCENES)
         .chain(fx::SCENES)
+        .chain(menu::SCENES)
 }
 
 /// The scene called `name`.

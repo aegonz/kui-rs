@@ -1,5 +1,6 @@
 //! The frames of `kui-render-bench ab`'s `widgets/menu_hover_*` workloads
-//! and perfcheck's `widgets/menu_hover_40` (design 1.4 §10, M2). Not API.
+//! and perfcheck's `widgets/menu_hover_40` (design 1.4 §10, M2), and the
+//! window `render/band_menu_40` draws. Not API.
 //!
 //! A menu is open over a small page, and each frame moves the pointer to
 //! the next row it shows, there and back. Each frame asserts what it did,
@@ -18,14 +19,14 @@ use kui_core::phase::{
     Action, ActionCx, BUILD, Config, MEASURE, PAINT, PLACE, PROPS, Phases, StateId, TextConfig,
 };
 use kui_core::visits::Visits;
-use kui_records::{DeltaCapacity, FrameDelta};
+use kui_records::{DeltaCapacity, FrameDelta, RowWrite};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 
 use super::{END_PADDING, ITEM_HEIGHT, MenuItem, MenuItems, MenuList};
 use crate::popup::Anchor;
 use crate::{Button, Component, Popover, Popup, PopupState, Ui};
 
-/// The window: 400 x 1,200 points at 1x, room for a 40-row menu whole.
+/// The window: 400 x 1,200 pixels at 1x, room for a 40-row menu whole.
 const VIEW: (u32, u32, f32) = (400, 1_200, 1.0);
 /// The time between frames.
 const FRAME: Duration = Duration::from_micros(6_061);
@@ -111,6 +112,9 @@ pub struct MenuHoverLoad {
     /// The row the pointer is on, and the way it goes next.
     at: usize,
     down: bool,
+    /// Every row the frames before the first timed one wrote, in order:
+    /// [`Self::full`] writes them beside the replay.
+    kept: Vec<RowWrite>,
 }
 
 impl MenuHoverLoad {
@@ -123,6 +127,17 @@ impl MenuHoverLoad {
     /// take the focus, or the port shows fewer than two rows.
     #[must_use]
     pub fn new(count: u32, fonts: Arc<FontLibrary>) -> Self {
+        Self::with_view(count, fonts, VIEW)
+    }
+
+    /// [`Self::new`] in a window of `view`: its width and height in pixels
+    /// and its scale.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    #[must_use]
+    pub fn with_view(count: u32, fonts: Arc<FontLibrary>, view: (u32, u32, f32)) -> Self {
         let mut styles = DeclaredStyles::new();
         let style = styles.declare(&TextStyle::default().font_size(13.0));
         let config = Config {
@@ -132,7 +147,7 @@ impl MenuHoverLoad {
         }
         .with_text(TextConfig::new(fonts, styles));
         let mut unrooted = Phases::unrooted(config, || {}, |_| {});
-        unrooted.set_viewport(VIEW.0, VIEW.1, VIEW.2);
+        unrooted.set_viewport(view.0, view.1, view.2);
         let (themes, st) = {
             let mut lease = unrooted.lease();
             let themes = crate::probe::THEME.install(&mut lease);
@@ -154,6 +169,7 @@ impl MenuHoverLoad {
             middles: Vec::new(),
             at: 0,
             down: true,
+            kept: Vec::new(),
         };
         load.settle();
         load.phases
@@ -186,6 +202,27 @@ impl MenuHoverLoad {
         self.middles.len()
     }
 
+    /// The window as it stands, as one FULL delta for a drawing side.
+    ///
+    /// [`Phases::replay`], then the rows the frames before the first timed
+    /// one wrote, which the replay does not (node-owned rows: the
+    /// pop-up's motion, the highlight's place).
+    #[must_use]
+    pub fn full(&self) -> FrameDelta {
+        let mut delta = FrameDelta::new();
+        self.phases.replay(&mut delta);
+        for write in &self.kept {
+            delta.write_row(write.id, write.row);
+        }
+        delta
+    }
+
+    /// The last frame's delta.
+    #[must_use]
+    pub const fn delta(&self) -> &FrameDelta {
+        &self.delta
+    }
+
     /// One frame and its re-test at the next sample; its visits.
     fn run(&mut self) -> Visits {
         self.now += FRAME;
@@ -201,6 +238,7 @@ impl MenuHoverLoad {
     fn settle(&mut self) {
         for _ in 0..SETTLE {
             let v = self.run();
+            self.kept.extend_from_slice(self.delta.rows());
             self.phases.dispatch(&mut self.pending, self.now);
             if lanes(v) == [0; 5] && self.delta.rows().is_empty() {
                 return;

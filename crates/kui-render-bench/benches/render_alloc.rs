@@ -37,7 +37,12 @@
 //! 1,000 or 10,000 labelled keys in a scroll port, each frame a pointer
 //! hovering the next key or pressing it (a key's runs onto a motion row and
 //! another's back), drawn with `render`; their `own` rows count the
-//! phases' allocations too, and they warm for two laps of the path.
+//! phases' allocations too, and they warm for two laps of the path. And
+//! an open 40-row menu's hover step in the band,
+//! `render/band_menu_40/<backend>/{own,wgpu}` (design 1.4 M2): each frame
+//! the window's highlight step, the delta applied, the target skipped and
+//! the band composited; its `own` row counts the window's allocations too,
+//! and it warms for two laps of its path.
 //!
 //! Each row draws fenced frames (each after the last has completed, so
 //! every write is in place and the counts repeat exactly) and prints one
@@ -67,6 +72,7 @@ use kui_render_bench::scenes::glyphs::{GlyphLabels, GlyphStyle};
 use kui_render_bench::scenes::keys::{KeyScene, KeyStep, PATH};
 use kui_render_bench::scenes::lines::LineGrid;
 use kui_render_bench::scenes::list::{ListScene, ListSize, ListStyle};
+use kui_render_bench::scenes::menu::BandMenu;
 use kui_render_bench::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
 use kui_render_bench::scenes::{MakeGrid, SceneGrid};
 
@@ -340,6 +346,63 @@ fn fx_row(
     });
 }
 
+/// One menu row: `render/band_menu_<count>/<backend>/<name>` over
+/// [`BandMenu`]'s hover steps, after two laps of its path (each lap the
+/// rows the port shows, there and back), sampled and timed as
+/// [`composite_row`] does. The `own` row counts [`AllocRegion::None`] too:
+/// the window's phases run untagged.
+fn menu_row(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    count: u32,
+    region: AllocRegion,
+    name: &str,
+) {
+    let id = format!("band_menu_{count}/{BACKEND}/{name}");
+    let full_id = format!("render/{id}");
+    let mut run: Option<BandMenu> = None;
+    group.bench_function(id, move |b| {
+        let run = match &mut run {
+            Some(run) => run,
+            empty => {
+                let mut run = BandMenu::new(shared(), count);
+                for _ in 0..4 * run.shown() {
+                    run.wait();
+                    run.frame();
+                }
+                let start = AllocSnapshot::now();
+                for _ in 0..SAMPLE_FRAMES {
+                    run.wait();
+                    run.frame();
+                }
+                let total = AllocSnapshot::now().since(start);
+                let counts = counts_in(&total, region, true);
+                let totals = AllocTotals {
+                    iters: SAMPLE_FRAMES,
+                    allocs: counts.allocs,
+                    deallocs: counts.deallocs,
+                    alloc_bytes: counts.alloc_bytes,
+                    dealloc_bytes: counts.dealloc_bytes,
+                };
+                eprintln!(
+                    "{}",
+                    kui_perf_schema::format_alloc_totals_line(&full_id, &totals)
+                );
+                empty.insert(run)
+            }
+        };
+        b.iter_custom(|iters| {
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..iters {
+                run.wait();
+                let start = std::time::Instant::now();
+                run.frame();
+                elapsed += start.elapsed();
+            }
+            elapsed
+        });
+    });
+}
+
 const REGIONS: [(AllocRegion, &str); 2] = [(AllocRegion::Own, "own"), (AllocRegion::Wgpu, "wgpu")];
 
 fn render_alloc(c: &mut Criterion) {
@@ -429,6 +492,9 @@ fn render_alloc(c: &mut Criterion) {
         for (region, name) in REGIONS {
             fx_row(&mut group, kind, region, name);
         }
+    }
+    for (region, name) in REGIONS {
+        menu_row(&mut group, 40, region, name);
     }
     let keys: [(&str, MakeGrid); 4] = [
         ("key_hover_1k", || {
