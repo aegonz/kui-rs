@@ -648,7 +648,9 @@ fn a_nav_key_settles_in_its_handler() {
 
 /// A fed table whose viewport grows past the rows it realized realizes and
 /// settles the new rows at Rows' Build: each shows its key's row in the
-/// first frame.
+/// first frame. A pool of 24 realizes 24 rows first, which 16 shown rows
+/// fit; with a pool of 64, a viewport of 32 rows needs rows past those it
+/// realized at mount.
 #[test]
 fn a_grown_viewport_shows_its_new_rows_in_one_frame() {
     let mut fed = Fed::new(1_000, 24);
@@ -658,6 +660,17 @@ fn a_grown_viewport_shows_its_new_rows_in_one_frame() {
     fed.frame();
     fed.assert_rows_shown(16);
     for i in 0..16 {
+        assert!(fed.placed(fed.keys[i]).is_some(), "row {i} placed");
+    }
+    let mut fed = Fed::new(1_000, 64);
+    let realized = (0..64).take_while(|&i| fed.placed(fed.keys[i]).is_some());
+    let realized = realized.count();
+    assert!(realized < 32, "control: {realized} rows realized at mount");
+    // 31 rows under the head, and a part of the 32nd.
+    fed.phases.set_viewport(400, 640, 1.0);
+    fed.frame();
+    fed.assert_rows_shown(32);
+    for i in 0..32 {
         assert!(fed.placed(fed.keys[i]).is_some(), "row {i} placed");
     }
 }
