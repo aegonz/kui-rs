@@ -469,7 +469,9 @@ mod run {
         asked: Option<Frame>,
         /// A frame AppKit put the window at instead of the one asked for:
         /// no capture of it in the normal state is saved, so the saved
-        /// placement stays until the window's frame or state changes.
+        /// placement stays until the window's frame or state changes. Any
+        /// change releases it, also one AppKit makes later (the visible
+        /// frame settling): that frame is then saved.
         held: Option<Frame>,
     }
 
@@ -900,7 +902,13 @@ mod run {
             let full_screen_asked = opening.is_some_and(|opening| opening.full_screen);
             let normal = !(zoom_asked || full_screen_asked);
             let mut part = WindowPlacement {
-                tracker: RestoreTracker::seeded(frame),
+                // A zoomed or full-screen window AppKit did not keep at its
+                // restore frame keeps the one asked for, so the saved
+                // placement stays.
+                tracker: RestoreTracker::seeded(match asked {
+                    Some(asked) if !kept && !normal => asked,
+                    _ => frame,
+                }),
                 events: Vec::new(),
                 screen,
                 display,

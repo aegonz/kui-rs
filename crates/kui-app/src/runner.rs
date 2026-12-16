@@ -1178,6 +1178,8 @@ struct Open {
     _scroll_observer: Option<ScrollTrackJumpsObserver>,
     /// The window's scale, as winit last reported it.
     scale: f64,
+    /// A stale scale change was just dropped ([`scale_step`]).
+    scale_dropped: bool,
     /// The close asked the loop to end: the main thread gives up waiting
     /// for the UI thread at this instant.
     closing: Option<Instant>,
@@ -1706,8 +1708,9 @@ impl App {
                 .map_err(|error| OpenError::Window(Box::new(error)))?,
         );
         probe!("create-window ns={}", creating.elapsed().as_nanos());
-        // Hidden still: the frame AppKit gave seeds the restore frame, and a
-        // saved zoom is made now.
+        // Hidden still: the frame asked for is set if AppKit gave another,
+        // the frame read back seeds the restore frame, and a saved zoom is
+        // made now.
         let mut placement = session
             .as_deref_mut()
             .and_then(|session| session.made(&window, opening.as_ref()));
@@ -1957,6 +1960,7 @@ impl App {
             input_preferences: InputPreferences::default(),
             _scroll_observer: scroll_observer,
             scale,
+            scale_dropped: false,
             closing: None,
             close_begun,
             calls,
@@ -2101,6 +2105,49 @@ fn stale_scale(scale_factor: f64, now: f64) -> bool {
     (scale_factor - now).abs() > f64::EPSILON
 }
 
+/// What the runner does with a window event, past winit's stale scale
+/// change ([`stale_scale`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScaleStep {
+    /// The event goes to the loop as winit gives it.
+    Forward,
+    /// A stale scale change: dropped, so the window keeps its scale.
+    Drop,
+    /// The resize winit sends right after a scale change, from the same
+    /// call and sized at that change's scale: after a dropped change it
+    /// goes to the loop at the window's own size and scale instead.
+    WindowSize,
+}
+
+/// The step for one window event. `scale_change` is a scale change's
+/// scale, `resize` whether the event is a resize, `now` reads the
+/// window's scale (for a scale change only), and `dropped` carries a
+/// dropped change to the next event, which clears it.
+fn scale_step(
+    scale_change: Option<f64>,
+    resize: bool,
+    now: impl FnOnce() -> f64,
+    dropped: &mut bool,
+) -> ScaleStep {
+    let after_dropped = std::mem::take(dropped);
+    if let Some(scale) = scale_change
+        && stale_scale(scale, now())
+    {
+        *dropped = true;
+        return ScaleStep::Drop;
+    }
+    if resize && after_dropped {
+        ScaleStep::WindowSize
+    } else {
+        ScaleStep::Forward
+    }
+}
+
+/// A window's geometry from its content size in points and its scale.
+fn points_geometry(size: LogicalSize<f64>, scale: f64) -> WindowGeometry {
+    WindowGeometry::new(Size::new(size.width as f32, size.height as f32), scale)
+}
+
 /// The host event for a winit event that is the window's occlusion, size
 /// or scale; `None` for any other. `scale` is the window's scale as winit
 /// last reported it, and a scale change updates it. `points` reads the
@@ -2122,12 +2169,8 @@ fn host_event(
         }),
         WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
             *scale = scale_factor;
-            let size = points();
             Some(HostEvent::ScaleFactorChanged {
-                geometry: WindowGeometry::new(
-                    Size::new(size.width as f32, size.height as f32),
-                    scale_factor,
-                ),
+                geometry: points_geometry(points(), scale_factor),
             })
         }
         WindowEvent::ThemeChanged(theme) => Some(HostEvent::ThemeChanged {
@@ -2233,19 +2276,41 @@ impl Open {
             text.window_moved();
         }
         let window = &self.window;
-        if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = *event
-            && stale_scale(scale_factor, window.scale_factor())
-        {
-            probe!(
-                "scale-change dropped scale={scale_factor} now={}",
-                window.scale_factor()
-            );
-            return;
-        }
         // Both reads are the window's own, taken together.
-        let host = host_event(event, &mut self.scale, || {
-            window.inner_size().to_logical(window.scale_factor())
-        });
+        let points = || window.inner_size().to_logical(window.scale_factor());
+        let scale_change = match *event {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => Some(scale_factor),
+            _ => None,
+        };
+        let resize = matches!(event, WindowEvent::Resized(_));
+        let host = match scale_step(
+            scale_change,
+            resize,
+            || window.scale_factor(),
+            &mut self.scale_dropped,
+        ) {
+            ScaleStep::Drop => {
+                probe!(
+                    "scale-change dropped scale={} now={}",
+                    scale_change.unwrap_or_default(),
+                    window.scale_factor()
+                );
+                return;
+            }
+            ScaleStep::WindowSize => {
+                let size = points();
+                probe!(
+                    "resize after a dropped scale change: points={}x{} scale={}",
+                    size.width,
+                    size.height,
+                    self.scale
+                );
+                Some(HostEvent::Resized {
+                    geometry: points_geometry(size, self.scale),
+                })
+            }
+            ScaleStep::Forward => host_event(event, &mut self.scale, points),
+        };
         if let Some(host) = host {
             self.send(host);
         }
@@ -3871,6 +3936,31 @@ mod tests {
         assert!(stale_scale(1.0, 2.0));
         assert!(!stale_scale(2.0, 2.0), "a change to the scale now");
         assert!(!stale_scale(1.0, 1.0));
+    }
+
+    /// winit sends a scale change, then a resize sized at that change's
+    /// scale. After a stale change (dropped), that resize goes to the loop
+    /// at the window's own size; any event clears it, and a change to the
+    /// scale now leaves its resize as winit gives it.
+    #[test]
+    fn the_resize_after_a_stale_scale_change_takes_the_window_s_size() {
+        let mut dropped = false;
+        let mut step = |change, resize| scale_step(change, resize, || 1.0, &mut dropped);
+        assert_eq!(step(Some(2.0), false), ScaleStep::Drop, "the launch change");
+        assert_eq!(step(None, true), ScaleStep::WindowSize, "its resize, at 2x");
+        assert_eq!(step(None, true), ScaleStep::Forward, "a later resize");
+        assert_eq!(step(Some(2.0), false), ScaleStep::Drop);
+        assert_eq!(step(None, false), ScaleStep::Forward, "another event");
+        assert_eq!(step(None, true), ScaleStep::Forward, "a resize after it");
+        assert_eq!(
+            step(Some(1.0), false),
+            ScaleStep::Forward,
+            "to the scale now"
+        );
+        assert_eq!(step(None, true), ScaleStep::Forward, "and its resize");
+        let geometry = points_geometry(LogicalSize::new(900.0, 600.0), 1.0);
+        assert_eq!(geometry.logical_size, Size::new(900.0, 600.0));
+        assert_eq!(geometry.physical_size(), (900, 600));
     }
 
     /// Occlusion reaches the loop as it is. A redraw request, a close,

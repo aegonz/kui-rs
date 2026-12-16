@@ -743,6 +743,113 @@ fn a_fixed_size_window_made_elsewhere_is_moved_only() {
     );
 }
 
+/// A resizable window AppKit made at the place asked but another size:
+/// the frame asked for is set.
+#[test]
+fn a_resizable_window_given_another_size_is_set() {
+    let dir = TempDir::new("set-size");
+    let on = Frame::new(1612.0, 100.0, 900.0, 628.0);
+    let (host, before) = made_elsewhere(dir.path(), on, Frame::new(1612.0, 100.0, 800.0, 560.0));
+    let (mut run, _) = open(dir.path());
+    let opening = run.resolve(&host, None, None).expect("a placement");
+    let mut part = run.after_create(&host, Some(&opening)).expect("saving");
+    assert_eq!(*host.sets.borrow(), [on], "the size asked for, set once");
+    launch_and_close(&mut run, &host, &mut part);
+    assert_eq!(saved(&run, &host.screens.borrow()), Some(before));
+}
+
+/// A held frame is released by the person's moves: away, then back to
+/// exactly the held frame, each is saved.
+#[test]
+fn a_held_window_moved_away_and_back_is_saved_each_time() {
+    let dir = TempDir::new("held-back");
+    let on = Frame::new(1612.0, 100.0, 900.0, 628.0);
+    let elsewhere = Frame::new(100.0, 238.0, 900.0, 628.0);
+    let (host, before) = made_elsewhere(dir.path(), on, elsewhere);
+    host.refuse_set.set(true);
+    let (mut run, _) = open(dir.path());
+    let opening = run.resolve(&host, None, None).expect("a placement");
+    let mut part = run.after_create(&host, Some(&opening)).expect("saving");
+    launch_and_close(&mut run, &host, &mut part);
+    assert_eq!(saved(&run, &host.screens.borrow()), Some(before), "held");
+    for (frame, what) in [
+        (Frame::new(300.0, 200.0, 900.0, 628.0), "the move away"),
+        (elsewhere, "the move back to the held frame"),
+    ] {
+        moved(&mut run, &host, &mut part, frame);
+        run.flush();
+        assert_eq!(
+            saved(&run, &host.screens.borrow()),
+            Some(("A".to_owned(), rect(frame), WindowState::Normal)),
+            "{what} was not saved"
+        );
+    }
+}
+
+/// A zoom releases a held frame: the zoomed window is saved.
+#[test]
+fn a_zoom_releases_a_held_window() {
+    let dir = TempDir::new("held-zoom");
+    let on = Frame::new(1612.0, 100.0, 900.0, 628.0);
+    let (host, before) = made_elsewhere(dir.path(), on, Frame::new(100.0, 238.0, 900.0, 628.0));
+    host.refuse_set.set(true);
+    let (mut run, _) = open(dir.path());
+    let opening = run.resolve(&host, None, None).expect("a placement");
+    let mut part = run.after_create(&host, Some(&opening)).expect("saving");
+    launch_and_close(&mut run, &host, &mut part);
+    assert_eq!(saved(&run, &host.screens.borrow()), Some(before), "held");
+    host.zoomed.set(true);
+    moved(
+        &mut run,
+        &host,
+        &mut part,
+        Frame::new(0.0, 25.0, 1512.0, 920.0),
+    );
+    run.flush();
+    let state = saved(&run, &host.screens.borrow()).map(|saved| saved.2);
+    assert_eq!(state, Some(WindowState::Zoomed), "the zoom was not saved");
+}
+
+/// A saved zoom whose restore frame AppKit did not keep at open: the
+/// restore frame saved stays the one asked for, not the frame AppKit made
+/// the window at.
+#[test]
+fn a_zoomed_window_appkit_did_not_keep_keeps_its_restore_frame() {
+    let dir = TempDir::new("zoom-refused");
+    let normal = Frame::new(100.0, 100.0, 900.0, 628.0);
+    let zoomed = Frame::new(0.0, 25.0, 1512.0, 920.0);
+    {
+        let host = FakeHost::on_a(normal);
+        let (mut run, _) = open(dir.path());
+        let mut part = showing(&mut run, &host);
+        host.zoomed.set(true);
+        moved(&mut run, &host, &mut part, zoomed);
+        run.at_exit(true);
+        run.flush();
+    }
+    let host = FakeHost::on_a(Frame::new(300.0, 200.0, 900.0, 628.0));
+    host.zoom_to.set(Some(zoomed));
+    host.refuse_set.set(true);
+    let (mut run, _) = open(dir.path());
+    let opening = run.resolve(&host, None, None).expect("a placement");
+    assert!(opening.zoom);
+    let mut part = run.after_create(&host, Some(&opening)).expect("saving");
+    assert_eq!(*host.sets.borrow(), [normal], "the restore frame asked for");
+    assert_eq!(host.zooms.get(), 1, "zoomed while hidden");
+    launch_and_close(&mut run, &host, &mut part);
+    let key = DisplaySetKey::of(&[facts(&screen(1, "A", A, true))]);
+    let restore = run.read(|file| {
+        file.window("main")
+            .and_then(|window| window.placements.sets.get(&key))
+            .map(|placement| (placement.state, placement.restore))
+    });
+    assert_eq!(
+        restore,
+        Some((WindowState::Zoomed, rect(normal))),
+        "the frame AppKit made the window at was saved as its restore frame"
+    );
+}
+
 /// A live resize writes nothing until it ends; then its last frame is
 /// written once.
 #[test]
