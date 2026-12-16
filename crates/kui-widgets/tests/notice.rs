@@ -55,7 +55,7 @@ const WEIGHTS: IconWeights = IconWeights {
     regular: IconWeight::Regular,
     small: IconWeight::Regular,
 };
-static ROLES: GlyphRoles = GlyphRoles::new(&[&TEST_ICONS], WEIGHTS, ROLES_OF);
+static ROLES: GlyphRoles = GlyphRoles::new(&[&TEST_ICONS], WEIGHTS, &ROLES_OF);
 
 /// A face of one flat colour: one quad, whose fill names the finish.
 const fn face(token: Token) -> [Layer; 1] {

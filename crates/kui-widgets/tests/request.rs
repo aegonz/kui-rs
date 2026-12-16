@@ -80,7 +80,7 @@ const WEIGHTS: IconWeights = IconWeights {
     regular: IconWeight::Regular,
     small: IconWeight::Regular,
 };
-static ROLES: GlyphRoles = GlyphRoles::new(&[&TEST_ICONS], WEIGHTS, ROLES_OF);
+static ROLES: GlyphRoles = GlyphRoles::new(&[&TEST_ICONS], WEIGHTS, &ROLES_OF);
 static BLOCK_FACE: [Layer; 1] = [Layer::Face(Fill::Flat(Token::Bay))];
 static BLOCK: Recipe = Recipe::flat(&BLOCK_FACE, Token::Text);
 /// The probe's feel with icons and a flat skeleton block.

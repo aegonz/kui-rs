@@ -21,7 +21,7 @@ pub static RUBBER_GLYPHS: GlyphRoles = GlyphRoles::new(
         regular: IconWeight::Bold,
         small: IconWeight::Bold,
     },
-    [
+    &[
         (Glyph::Disclosure, icons::CARET_RIGHT),
         (Glyph::DisclosureOpen, icons::CARET_DOWN),
         (Glyph::Selector, icons::CARET_UP_DOWN),

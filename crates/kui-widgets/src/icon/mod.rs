@@ -12,6 +12,7 @@ use kui_core::node::{MountSpec, RecordReserve, SegmentSpec};
 use kui_core::phase::{Body, Lens, LensAt, MeasureCx, PaintCx, Rd, State, lane};
 use kui_records::Paint;
 use kui_text::{FontLibrary, icon_em_px};
+use kui_types::catalog::CatalogId;
 use kui_types::icon::{IconId, IconSet, IconWeight, IconWeights};
 
 use crate::kinds;
@@ -23,7 +24,9 @@ use crate::widget::Widget;
 /// The five sizes icons are drawn at, by the em in points.
 ///
 /// Five and no others, so that strokes fall on the grid icon fonts are
-/// drawn on and a window keeps few rasters of each.
+/// drawn on and a window keeps few rasters of each. The set is closed by
+/// design, so a `match` on it may name every size: another size would be a
+/// major version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum IconSize {
     /// 12 points: beside a caption.
@@ -77,8 +80,15 @@ impl IconSize {
 
 /// A mark the controls draw, by what it says: a feel picks the icon
 /// ([`GlyphRoles`]), so a theme's marks are all of one hand.
+///
+/// More roles may come as later controls ask for marks, so the enum is
+/// `non_exhaustive`. A role added with a fallback ([`Self::fallback`]), an
+/// older role whose icon a theme that names none draws in its place, is a
+/// minor version: every theme still builds. A role added with none is a
+/// major version, since every theme must then name its icon.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Glyph {
     /// A closed section, or a menu's way in.
     Disclosure,
@@ -126,6 +136,38 @@ pub enum Glyph {
 }
 
 impl Glyph {
+    /// The role whose icon a feel that names none for this one draws in
+    /// its place, if any: each role's fallback is named here, and on the
+    /// role's own doc. A fallback is an older role, which kui-widgets'
+    /// build checks, so no chain of them loops. Every role so far has
+    /// none, so every feel names each.
+    #[must_use]
+    pub const fn fallback(self) -> Option<Self> {
+        match self {
+            Self::Disclosure
+            | Self::DisclosureOpen
+            | Self::Selector
+            | Self::Back
+            | Self::Forward
+            | Self::Close
+            | Self::Check
+            | Self::Mixed
+            | Self::Search
+            | Self::Clear
+            | Self::Add
+            | Self::Remove
+            | Self::More
+            | Self::Info
+            | Self::Warning
+            | Self::Error
+            | Self::Success
+            | Self::SortUp
+            | Self::SortDown
+            | Self::Menu
+            | Self::Drag => None,
+        }
+    }
+
     /// Every glyph, in order.
     pub const ALL: [Self; GLYPHS] = [
         Self::Disclosure,
@@ -152,7 +194,7 @@ impl Glyph {
     ];
 }
 
-/// How many [`Glyph`]s there are.
+/// How many [`Glyph`]s there are: it grows with each role added.
 pub const GLYPHS: usize = Glyph::Drag as usize + 1;
 
 /// A feel's icons: which icon each [`Glyph`] is, and the weights all its
@@ -167,38 +209,42 @@ pub struct GlyphRoles {
 }
 
 impl GlyphRoles {
-    /// `icons`, each [`Glyph`] once and in its order, from `sets`, drawn in
-    /// `weights`.
+    /// `icons`, each a [`Glyph`] and its icon, from `sets`, drawn in
+    /// `weights`. A role `icons` leaves out takes its fallback's icon
+    /// ([`Glyph::fallback`]), so a feel built before a role was added still
+    /// builds. All of that is settled here, once: the feel holds one icon a
+    /// role, and [`Self::icon`] is one index.
     ///
     /// # Panics
     ///
-    /// At compile time in a `static`, when a glyph is missing or out of
-    /// order, or its icon is in none of `sets`.
+    /// At compile time in a `static`: when `icons` names a role twice,
+    /// leaves out one with no fallback, or names an icon that none of
+    /// `sets` holds.
     #[must_use]
     pub const fn new(
         sets: &'static [&'static IconSet],
         weights: IconWeights,
-        icons: [(Glyph, IconId); GLYPHS],
+        icons: &[(Glyph, IconId)],
     ) -> Self {
-        let mut ids = [icons[0].1; GLYPHS];
+        let mut named = [None; GLYPHS];
         let mut at = 0;
-        while at < GLYPHS {
+        while at < icons.len() {
             let (glyph, id) = icons[at];
             assert!(
-                glyph as usize == at,
-                "a feel's glyph roles name each Glyph once, in its order"
+                named[glyph as usize].is_none(),
+                "a feel's glyph roles name a Glyph twice"
             );
             assert!(
                 held(sets, id),
                 "a feel's glyph role names an icon that none of its sets holds"
             );
-            ids[at] = id;
+            named[glyph as usize] = Some(id);
             at += 1;
         }
         Self {
             sets,
             weights,
-            icons: ids,
+            icons: resolve(&named, &FALLBACKS),
         }
     }
 
@@ -247,6 +293,79 @@ impl GlyphRoles {
                 .map(|weight| (glyph, weight))
         })
     }
+}
+
+/// Each role's fallback, by role, checked as kui-widgets itself builds
+/// ([`older`]), not only in a theme that leaves a role out.
+const FALLBACKS: [Option<Glyph>; GLYPHS] = {
+    let mut fallbacks = [None; GLYPHS];
+    let mut at = 0;
+    while at < GLYPHS {
+        let glyph = Glyph::ALL[at];
+        assert!(
+            glyph as usize == at,
+            "Glyph::ALL names each role at its index"
+        );
+        fallbacks[at] = glyph.fallback();
+        at += 1;
+    }
+    older(fallbacks)
+};
+
+/// `fallbacks`, each an older role than its own, so no chain of them
+/// names a role twice, for every theme at once.
+///
+/// # Panics
+///
+/// When a role falls back to itself or to a newer role.
+const fn older(fallbacks: [Option<Glyph>; GLYPHS]) -> [Option<Glyph>; GLYPHS] {
+    let mut at = 0;
+    while at < GLYPHS {
+        if let Some(fallback) = fallbacks[at] {
+            assert!(
+                (fallback as usize) < at,
+                "a role's fallback is an older role"
+            );
+        }
+        at += 1;
+    }
+    fallbacks
+}
+
+/// One icon a role: the one `named`, or else its fallback's, following
+/// `fallbacks` as far as a named role.
+///
+/// # Panics
+///
+/// When a role is named nowhere along its fallbacks.
+const fn resolve(
+    named: &[Option<IconId>; GLYPHS],
+    fallbacks: &[Option<Glyph>; GLYPHS],
+) -> [IconId; GLYPHS] {
+    // Each is written below, or the build stops.
+    let mut icons = [IconId {
+        set: CatalogId::TEST,
+        index: 0,
+    }; GLYPHS];
+    let mut role = 0;
+    while role < GLYPHS {
+        let mut at = role;
+        // A fallback chain no longer than the roles: one that loops never
+        // reaches a named role.
+        let mut steps = 0;
+        icons[role] = loop {
+            if let Some(id) = named[at] {
+                break id;
+            }
+            match fallbacks[at] {
+                Some(fallback) if steps < GLYPHS => at = fallback as usize,
+                _ => panic!("a feel's glyph roles leave out a Glyph that has no fallback"),
+            }
+            steps += 1;
+        };
+        role += 1;
+    }
+    icons
 }
 
 /// Whether one of `sets` holds `id`.
@@ -501,4 +620,127 @@ fn fell_back(id: IconId, asked: IconWeight, drawn: IconWeight) {
         ?drawn,
         "an icon's set lacks the weight asked for: drawn in the nearest it has"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use kui_text::testing::TEST_ICONS;
+    use kui_types::icon::{IconId, IconSet, IconWeight, IconWeights};
+
+    use super::{FALLBACKS, GLYPHS, Glyph, GlyphRoles, older, resolve};
+
+    const WEIGHTS: IconWeights = IconWeights {
+        regular: IconWeight::Regular,
+        small: IconWeight::Regular,
+    };
+    /// The test set alone: a static, as a feel's sets are.
+    static SETS: [&IconSet; 1] = [&TEST_ICONS];
+
+    fn icon(index: u16) -> IconId {
+        IconId {
+            set: TEST_ICONS.id,
+            index,
+        }
+    }
+
+    /// Every role, each its own icon of four, as a theme names them.
+    fn every() -> Vec<(Glyph, IconId)> {
+        (Glyph::ALL.iter().zip(0_u16..))
+            .map(|(&glyph, at)| (glyph, icon(at % 4)))
+            .collect()
+    }
+
+    /// The roles a feel names are its icons, each at its role's index, in
+    /// any order they are named.
+    #[test]
+    fn each_role_named_is_its_icon_in_any_order() {
+        let mut named = every();
+        named.reverse();
+        let roles = GlyphRoles::new(&SETS, WEIGHTS, &named);
+        for (glyph, id) in every() {
+            assert_eq!(roles.icon(glyph), id, "{glyph:?}");
+        }
+    }
+
+    /// A role a feel leaves out takes its fallback's icon, along a chain
+    /// as far as a named role; the roles named keep their own.
+    #[test]
+    fn a_role_left_out_takes_its_fallbacks_icon() {
+        let mut named = [Some(icon(0)); GLYPHS];
+        let mut fallbacks = [None; GLYPHS];
+        named[Glyph::Selector as usize] = Some(icon(3));
+        // Back falls back to Forward, which falls back to Selector.
+        named[Glyph::Back as usize] = None;
+        named[Glyph::Forward as usize] = None;
+        fallbacks[Glyph::Back as usize] = Some(Glyph::Forward);
+        fallbacks[Glyph::Forward as usize] = Some(Glyph::Selector);
+        // Named, Close keeps its own icon though it has a fallback.
+        named[Glyph::Close as usize] = Some(icon(2));
+        fallbacks[Glyph::Close as usize] = Some(Glyph::Selector);
+        let icons = resolve(&named, &fallbacks);
+        assert_eq!(icons[Glyph::Back as usize], icon(3));
+        assert_eq!(icons[Glyph::Forward as usize], icon(3));
+        assert_eq!(icons[Glyph::Close as usize], icon(2));
+        assert_eq!(icons[Glyph::Disclosure as usize], icon(0));
+    }
+
+    /// Every role so far has no fallback: every feel names each.
+    #[test]
+    fn no_role_has_a_fallback_yet() {
+        assert_eq!(FALLBACKS, [None; GLYPHS]);
+    }
+
+    /// A fallback to an older role is kept as it is.
+    #[test]
+    fn a_fallback_to_an_older_role_is_kept() {
+        let mut fallbacks = [None; GLYPHS];
+        fallbacks[Glyph::Forward as usize] = Some(Glyph::Back);
+        assert_eq!(older(fallbacks), fallbacks);
+    }
+
+    #[test]
+    #[should_panic(expected = "a role's fallback is an older role")]
+    fn a_fallback_to_a_newer_role_is_refused() {
+        let mut fallbacks = [None; GLYPHS];
+        fallbacks[Glyph::Back as usize] = Some(Glyph::Forward);
+        let _ = older(fallbacks);
+    }
+
+    #[test]
+    #[should_panic(expected = "a role's fallback is an older role")]
+    fn a_fallback_to_itself_is_refused() {
+        let mut fallbacks = [None; GLYPHS];
+        fallbacks[Glyph::Back as usize] = Some(Glyph::Back);
+        let _ = older(fallbacks);
+    }
+
+    #[test]
+    #[should_panic(expected = "a feel's glyph roles name a Glyph twice")]
+    fn a_role_named_twice_is_refused() {
+        let mut named = every();
+        named.push((Glyph::Check, icon(1)));
+        let _ = GlyphRoles::new(&SETS, WEIGHTS, &named);
+    }
+
+    #[test]
+    #[should_panic(expected = "a feel's glyph roles leave out a Glyph that has no fallback")]
+    fn a_role_left_out_with_no_fallback_is_refused() {
+        let named: Vec<_> = (every().into_iter())
+            .filter(|&(glyph, _)| glyph != Glyph::Drag)
+            .collect();
+        let _ = GlyphRoles::new(&SETS, WEIGHTS, &named);
+    }
+
+    /// Fallbacks that loop never reach a named role.
+    #[test]
+    #[should_panic(expected = "a feel's glyph roles leave out a Glyph that has no fallback")]
+    fn fallbacks_that_loop_are_refused() {
+        let mut named = [Some(icon(0)); GLYPHS];
+        let mut fallbacks = [None; GLYPHS];
+        named[Glyph::Back as usize] = None;
+        named[Glyph::Forward as usize] = None;
+        fallbacks[Glyph::Back as usize] = Some(Glyph::Forward);
+        fallbacks[Glyph::Forward as usize] = Some(Glyph::Back);
+        let _ = resolve(&named, &fallbacks);
+    }
 }

@@ -56,8 +56,8 @@ const WEIGHTS: IconWeights = IconWeights {
     small: IconWeight::Bold,
 };
 
-static ONE: GlyphRoles = GlyphRoles::new(&[&MARKS], WEIGHTS, roles(1));
-static OTHER: GlyphRoles = GlyphRoles::new(&[&MARKS], WEIGHTS, roles(2));
+static ONE: GlyphRoles = GlyphRoles::new(&[&MARKS], WEIGHTS, &roles(1));
+static OTHER: GlyphRoles = GlyphRoles::new(&[&MARKS], WEIGHTS, &roles(2));
 static WITH_ONE: Feel = FEEL.derive("one").with_glyphs(&ONE);
 static WITH_OTHER: Feel = FEEL.derive("other").with_glyphs(&OTHER);
 
@@ -347,7 +347,7 @@ fn a_feel_switch_draws_only_the_icons_it_picks() {
 #[test]
 fn its_roles_are_checked_against_the_fonts() {
     assert_eq!(ONE.missing_in(&fonts()), None);
-    static BOLD_ROLES: GlyphRoles = GlyphRoles::new(&[&BOLD_ONLY], WEIGHTS, roles(1));
+    static BOLD_ROLES: GlyphRoles = GlyphRoles::new(&[&BOLD_ONLY], WEIGHTS, &roles(1));
     assert_eq!(
         BOLD_ROLES.missing_in(&bold_only()),
         None,
