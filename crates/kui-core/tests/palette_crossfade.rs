@@ -614,7 +614,10 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
 /// dispatch's clock sample, which a Build reads, sits in the painter's
 /// boxed time: 16 bytes. The window's locale facts are one allocation of
 /// 64 bytes, and their three source ids widen the read edges' four
-/// per-source columns by 63 bytes: 127 bytes.
+/// per-source columns by 63 bytes: 127 bytes. The window's series range table
+/// (its ranges, plot rows, counters and the flag every frame tests) sits in the
+/// animations' box: 160 bytes more there, and no allocation until a chart
+/// writes.
 #[test]
 fn a_default_window_is_made_with_a_pinned_room() {
     drop(Phases::new(Config::default(), || {}, ()));
@@ -627,13 +630,13 @@ fn a_default_window_is_made_with_a_pinned_room() {
     #[cfg(all(debug_assertions, not(any(feature = "mutants", feature = "counters"))))]
     assert_eq!(
         room,
-        (93, 3_073_439, 0),
+        (93, 3_073_599, 0),
         "Phases::new(Config::default()): allocations, bytes allocated, bytes freed"
     );
     #[cfg(all(debug_assertions, feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         room,
-        (93, 3_188_135, 0),
+        (93, 3_188_295, 0),
         "Phases::new(Config::default()) under mutants: allocations, bytes allocated, bytes freed"
     );
     let _ = room;

@@ -58,6 +58,8 @@ pub mod overlay;
 pub mod paint;
 #[cfg(not(all(test, loom)))]
 pub mod phase;
+#[cfg(not(all(test, loom)))]
+pub mod range;
 pub mod remote;
 pub mod slots;
 pub mod time;

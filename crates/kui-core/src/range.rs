@@ -1,0 +1,485 @@
+//! Series ranges on the app side: points a node's `Props` body writes
+//! whole, held on the drawing thread and drawn under the node's plot row.
+//!
+//! A node draws a series inside a **plot row**: one of its own rows, a
+//! clip row that holds the plot's box and the map from data to screen
+//! ([`crate::phase::PropsCx::set_plot`]). Its points go up with
+//! [`crate::phase::PropsCx::set_points`], which says what the range should
+//! hold, not what to add: `Props` runs again on full frames and whole
+//! passes, so a call with the revision already sent writes nothing, and
+//! a full frame writes every range whole.
+//!
+//! kui-core keeps no copy of the points: the body still holds what it
+//! last sent. The table keeps each range's id, revision and plot row, and
+//! each plot row's base. A range is made on first use and freed when its
+//! node unmounts.
+
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use kui_records::{FrameDelta, PropId, RANGE_MAX_POINTS, RangeId, RowIndex, RowKind, RowLocal};
+
+use crate::node::{NodeId, NodeRows, NodeTable};
+
+/// A revision of a series' points. Revisions come from one process-wide
+/// counter, so two buffers never share one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Revision(u64);
+
+impl Revision {
+    /// No revision: what a range holds after a broken rule emptied it.
+    /// [`Self::next`] never returns it.
+    pub(crate) const NONE: Self = Self(0);
+
+    /// A revision no earlier call returned.
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// The points a series hands to [`crate::phase::PropsCx::set_points`]: x
+/// and y after the plot's base is taken off, the base, and their revision.
+#[derive(Debug, Clone, Copy)]
+pub struct Points<'a> {
+    /// The points, in data units less the base.
+    pub points: &'a [[f32; 2]],
+    /// The base taken off them: the plot's ([`PlotMap::base`]).
+    pub base: [f32; 2],
+    /// Their revision: a new one each time the points change.
+    pub revision: Revision,
+}
+
+/// A plot: its box in the node's units, the base its series' points are
+/// taken off, and the data ranges the box shows. y grows upward.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlotMap {
+    /// The plot's box, `[x0, y0, x1, y1]` in the node's units.
+    pub rect: [f32; 4],
+    /// The base, in data units: a value an `f32` holds exactly.
+    pub base: [f32; 2],
+    /// The data x at the box's left and right edges.
+    pub x: Range<f64>,
+    /// The data y at the box's bottom and top edges.
+    pub y: Range<f64>,
+}
+
+impl PlotMap {
+    /// The affine from points (data less the base) to the node's units,
+    /// worked in `f64`; `None` when the box or a data range is empty.
+    pub fn affine(&self) -> Option<[[f32; 2]; 3]> {
+        let [x0, y0, x1, y1] = self.rect.map(f64::from);
+        let (dx, dy) = (self.x.end - self.x.start, self.y.end - self.y.start);
+        if !(x0 < x1 && y0 < y1 && dx > 0.0 && dy > 0.0) {
+            return None;
+        }
+        let kx = (x1 - x0) / dx;
+        let ky = (y1 - y0) / dy;
+        let tx = x0 + (f64::from(self.base[0]) - self.x.start) * kx;
+        let ty = y1 - (f64::from(self.base[1]) - self.y.start) * ky;
+        let affine = [[kx as f32, 0.0], [0.0, -ky as f32], [tx as f32, ty as f32]];
+        affine
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite())
+            .then_some(affine)
+    }
+
+    /// The plot row: a clip row with the box and the affine under
+    /// `parent`, or no area and opacity 0 when the plot is empty, so its
+    /// series draw nothing.
+    pub(crate) fn row(&self, parent: Option<RowIndex>) -> RowLocal {
+        let row = RowLocal::new(parent, RowKind::Clip);
+        match self.affine() {
+            Some(affine) => {
+                let mut row = row.with_affine(affine);
+                row.params = self.rect;
+                row
+            }
+            None => {
+                let mut row = row;
+                row.opacity = 0.0;
+                row
+            }
+        }
+    }
+}
+
+/// Counters of the range table.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RangeStats {
+    /// Whole range writes sent.
+    pub writes: u64,
+    /// Point bytes sent.
+    pub point_bytes: u64,
+    /// Calls with a revision already sent: nothing written.
+    pub unchanged: u64,
+    /// Calls that broke a rule (no plot row, a second plot row, another
+    /// base, a row the node does not own): nothing written. A debug build
+    /// panics instead.
+    pub misuse: u64,
+    /// Ranges live now.
+    pub live: u64,
+    /// Frames that looked at the table: zero in a window that never held a
+    /// range or plot row, as a frame with none pays one flag test.
+    pub flushes: u64,
+}
+
+/// A rule a call broke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Misuse {
+    /// The node has no such row.
+    NoRow,
+    /// The row was never set as a plot.
+    NoPlot,
+    /// The range was written under another plot row the node still has.
+    OtherPlot,
+    /// The points' base is not the plot's.
+    OtherBase,
+    /// Its points pass [`RANGE_MAX_POINTS`].
+    TooLong,
+}
+
+/// The node a range call comes from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Owner {
+    pub(crate) node: NodeId,
+    /// Its rows now.
+    pub(crate) rows: NodeRows,
+    /// Whether it is in the overlay band: its range writes mark the band
+    /// changed on the drawing thread.
+    pub(crate) in_band: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Plot {
+    owner: NodeId,
+    row: PropId,
+    base: [f32; 2],
+    /// The row last written, to write it only when it changes.
+    written: RowLocal,
+    /// [`RangeTable::fulls`] as of its last write.
+    synced: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    owner: NodeId,
+    slot: u8,
+    id: RangeId,
+    plot: PropId,
+    revision: Revision,
+    /// The base its points were last written with.
+    base: [f32; 2],
+    /// [`RangeTable::fulls`] as of its last write.
+    synced: u32,
+    /// A debug build's checksum of the points last sent, to catch a
+    /// revision reused for other points.
+    #[cfg(debug_assertions)]
+    checksum: u64,
+}
+
+/// Every live range and plot of a window.
+#[derive(Debug, Default)]
+pub(crate) struct RangeTable {
+    entries: Vec<Entry>,
+    plots: Vec<Plot>,
+    /// Range indexes free for reuse, with the generation last used.
+    free: Vec<RangeId>,
+    /// The next index never used.
+    next_index: u32,
+    /// Ranges freed by an unmount, owed to the next delta.
+    owed: Vec<RangeId>,
+    /// Full frames finished (wrapping). A full frame's drawing thread holds
+    /// only what that frame wrote, so a range or plot row last written
+    /// before the latest full frame (its `synced` behind) is gone there: its
+    /// next call writes it again, though its revision or map is unchanged.
+    /// A full frame pays one increment for it; an incremental frame no scan,
+    /// only one compare in each call beside the revision's or map's.
+    fulls: u32,
+    /// Whether the table holds a range, a plot row or an owed free: set by
+    /// each push, worked out again after the frees. Every frame hook tests
+    /// this one flag, so a window with no chart pays one load and branch.
+    occupied: bool,
+    stats: RangeStats,
+}
+
+impl RangeTable {
+    /// Whether the table holds nothing: no range, plot row or owed free.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        debug_assert_eq!(
+            self.occupied,
+            !(self.entries.is_empty() && self.plots.is_empty() && self.owed.is_empty()),
+            "the occupied flag follows the lists"
+        );
+        !self.occupied
+    }
+
+    /// The counters, with the gauges read now.
+    pub(crate) fn stats(&self) -> RangeStats {
+        RangeStats {
+            live: self.entries.len() as u64,
+            ..self.stats
+        }
+    }
+
+    /// Count a broken rule: a debug build panics.
+    pub(crate) fn misuse(&mut self, node: NodeId, misuse: Misuse) {
+        self.stats.misuse += 1;
+        #[allow(
+            clippy::manual_assert,
+            reason = "it panics only in a debug build; a release build counts"
+        )]
+        if cfg!(debug_assertions) {
+            panic!("{node:?} breaks a series range rule: {misuse:?}");
+        }
+    }
+
+    /// Note `owner`'s plot row `row` with `map`; returns the row and
+    /// whether it changed since the last call (or is new). `own` is the
+    /// node's rows now: a plot row it no longer has (a new block) is
+    /// forgotten. `full`: the call is in a full frame.
+    pub(crate) fn set_plot(
+        &mut self,
+        owner: NodeId,
+        own: NodeRows,
+        row: PropId,
+        map: &PlotMap,
+        parent: Option<RowIndex>,
+        full: bool,
+    ) -> (RowLocal, bool) {
+        let local = map.row(parent);
+        let (fulls, synced) = (self.fulls, self.fulls.wrapping_add(u32::from(full)));
+        let changed = match self.plots.iter_mut().find(|plot| plot.row == row) {
+            Some(plot) if plot.owner == owner => {
+                plot.base = map.base;
+                let changed = plot.synced != fulls || plot.written != local;
+                plot.written = local;
+                plot.synced = synced;
+                changed
+            }
+            Some(plot) => {
+                // The row id was reused by another node: it is a new plot.
+                *plot = Plot {
+                    owner,
+                    row,
+                    base: map.base,
+                    written: local,
+                    synced,
+                };
+                true
+            }
+            None => {
+                self.plots
+                    .retain(|plot| plot.owner != owner || own.iter().any(|id| id == plot.row));
+                self.plots.push(Plot {
+                    owner,
+                    row,
+                    base: map.base,
+                    written: local,
+                    synced,
+                });
+                self.occupied = true;
+                true
+            }
+        };
+        (local, changed)
+    }
+
+    /// Write `owner`'s range `slot` under the plot row `plot`: whole when
+    /// its revision or base is new, its plot row moved (the node's rows
+    /// were given a new block) or `full`, else nothing. The plot row is
+    /// written again first when a full frame left it behind. Returns
+    /// whether it wrote, or the rule broken.
+    pub(crate) fn set_points(
+        &mut self,
+        delta: &mut FrameDelta,
+        owner: Owner,
+        plot: PropId,
+        slot: u8,
+        points: &Points<'_>,
+        full: bool,
+    ) -> Result<bool, Misuse> {
+        let Owner {
+            node: owner,
+            rows: own,
+            in_band,
+        } = owner;
+        let synced = self.fulls.wrapping_add(u32::from(full));
+        let Some(plot_entry) = self
+            .plots
+            .iter_mut()
+            .find(|entry| entry.row == plot && entry.owner == owner)
+        else {
+            return Err(Misuse::NoPlot);
+        };
+        if plot_entry.synced != synced {
+            // A full frame the node skipped left its plot row behind, and a
+            // body that writes the row only on a full frame or a new map
+            // would not write it again: the range, or the empty range a
+            // broken rule writes, would name a row the drawing thread no
+            // longer holds.
+            delta.write_row(plot_entry.row, plot_entry.written);
+            plot_entry.synced = synced;
+        }
+        if plot_entry.base != points.base {
+            return Err(Misuse::OtherBase);
+        }
+        let base_y = plot_entry.base[1];
+        if points.points.len() > RANGE_MAX_POINTS as usize {
+            return Err(Misuse::TooLong);
+        }
+        let at = match self
+            .entries
+            .iter()
+            .position(|entry| entry.owner == owner && entry.slot == slot)
+        {
+            Some(at) => {
+                let entry = self.entries[at];
+                let moved = entry.plot != plot;
+                if moved && own.iter().any(|id| id == entry.plot) {
+                    return Err(Misuse::OtherPlot);
+                }
+                // Written since the latest full frame: still on the drawing
+                // thread.
+                let held = entry.synced == self.fulls;
+                let same = entry.revision == points.revision && entry.base == points.base;
+                if !(full || moved) && held && same {
+                    #[cfg(debug_assertions)]
+                    assert_eq!(
+                        entry.checksum,
+                        checksum(points.points),
+                        "{owner:?} sends other points under revision {:?}",
+                        points.revision
+                    );
+                    self.stats.unchanged += 1;
+                    return Ok(false);
+                }
+                at
+            }
+            None => {
+                let id = self.make_id();
+                self.entries.push(Entry {
+                    owner,
+                    slot,
+                    id,
+                    plot,
+                    revision: points.revision,
+                    base: points.base,
+                    synced: self.fulls,
+                    #[cfg(debug_assertions)]
+                    checksum: 0,
+                });
+                self.occupied = true;
+                self.entries.len() - 1
+            }
+        };
+        debug_assert!(
+            points
+                .points
+                .windows(2)
+                .all(|w| w[1][0] >= w[0][0] || w[0][0].is_nan() || w[1][0].is_nan()),
+            "{owner:?} sends series points whose x goes backwards"
+        );
+        let entry = &mut self.entries[at];
+        delta
+            .write_range(entry.id, plot, base_y, points.points, in_band)
+            .expect("a count within RANGE_MAX_POINTS");
+        entry.plot = plot;
+        entry.revision = points.revision;
+        entry.base = points.base;
+        entry.synced = synced;
+        #[cfg(debug_assertions)]
+        {
+            entry.checksum = checksum(points.points);
+        }
+        self.stats.writes += 1;
+        self.stats.point_bytes += size_of_val(points.points) as u64;
+        Ok(true)
+    }
+
+    /// Empty `owner`'s range `slot`, if it has one, after a broken rule: it
+    /// is written with no points, and its revision forgotten, so the next
+    /// call that keeps the rules writes it whole.
+    pub(crate) fn blank(&mut self, delta: &mut FrameDelta, owner: Owner, slot: u8) {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.owner == owner.node && entry.slot == slot)
+        else {
+            return;
+        };
+        if entry.revision == Revision::NONE {
+            return;
+        }
+        delta
+            .write_range(entry.id, entry.plot, 0.0, &[], owner.in_band)
+            .expect("no points fit");
+        entry.revision = Revision::NONE;
+        self.stats.writes += 1;
+    }
+
+    /// A range id never live before: a freed index at its next generation,
+    /// else a new index.
+    fn make_id(&mut self) -> RangeId {
+        while let Some(old) = self.free.pop() {
+            // An index whose generation reached `u32::MAX` is retired.
+            if let Some(id) = old.reused() {
+                return id;
+            }
+        }
+        let index = self.next_index;
+        self.next_index += 1;
+        RangeId::new(index, 1).expect("fewer than 2^24 live ranges")
+    }
+
+    /// The ranges and plots of nodes no longer in `table`: their ranges'
+    /// frees are owed to the next delta, their indexes freed.
+    pub(crate) fn unmounted(&mut self, table: &NodeTable) {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if table.contains(self.entries[i].owner) {
+                i += 1;
+            } else {
+                let entry = self.entries.swap_remove(i);
+                self.owed.push(entry.id);
+                self.free.push(entry.id);
+            }
+        }
+        self.plots.retain(|plot| table.contains(plot.owner));
+        self.occupied = !(self.entries.is_empty() && self.plots.is_empty() && self.owed.is_empty());
+    }
+
+    /// Write the owed frees into `delta`; returns whether it wrote any. A
+    /// full frame drops every range on the drawing thread, so they are only
+    /// forgotten then, and what it did not write falls behind
+    /// ([`Self::fulls`]).
+    pub(crate) fn flush(&mut self, delta: &mut FrameDelta, full: bool) -> bool {
+        self.stats.flushes += 1;
+        if full {
+            self.fulls = self.fulls.wrapping_add(1);
+        }
+        let wrote = !full && !self.owed.is_empty();
+        if wrote {
+            for &id in &self.owed {
+                delta.free_range(id);
+            }
+        }
+        self.owed.clear();
+        self.occupied = !(self.entries.is_empty() && self.plots.is_empty());
+        wrote
+    }
+}
+
+/// A debug build's checksum of points: FNV-1a over one 64-bit word a
+/// point, so a hover that runs a chart's body again stays cheap. Each step
+/// is a bijection, so two lists of the same count that differ in one point
+/// never match.
+#[cfg(debug_assertions)]
+fn checksum(points: &[[f32; 2]]) -> u64 {
+    points.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &[x, y]| {
+        let word = u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
+        (hash ^ word).wrapping_mul(0x0100_0000_01b3)
+    })
+}

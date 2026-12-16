@@ -32,6 +32,7 @@ use crate::node::{
 use crate::numeric::{MAX_NUM_BYTES, Num};
 use crate::paint::slots::LocalSlots;
 use crate::paint::{Border, Scratch, Shadow, Stroke};
+use crate::range::{Misuse, Owner, PlotMap, Points, RangeStats};
 use crate::slots::At;
 use crate::time::FrameInstant;
 use crate::visits::Visits;
@@ -3570,6 +3571,92 @@ impl PropsCx<'_> {
     #[must_use]
     pub const fn band_stats(&self) -> BandStats {
         self.anim.band.stats()
+    }
+
+    /// Set the node's row `row` as a plot: one clip row that holds the
+    /// plot's box and the map from data to the node's units, under the
+    /// node's origin row. Its series ([`Self::set_points`]) draw inside the
+    /// box, mapped by it. The row is written when the map changes, and on
+    /// a full frame. An empty box or data range hides the series. Only a
+    /// segment root has an origin row; on another node the box and map
+    /// are in the window's units. Call it on every Props run, before the
+    /// plot's series.
+    ///
+    /// Returns whether the node has row `row`.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when the node has no row `row`. A release build
+    /// counts it ([`RangeStats::misuse`]).
+    pub fn set_plot(&mut self, row: usize, map: &PlotMap) -> bool {
+        let Some(id) = self.row(row) else {
+            self.anim.ranges.misuse(self.node, Misuse::NoRow);
+            return false;
+        };
+        let parent = self
+            .origin
+            .and_then(|origin| RowIndex::new(origin.index()).ok());
+        let (local, changed) = self
+            .anim
+            .ranges
+            .set_plot(self.node, self.own, id, map, parent, self.full);
+        if changed || self.full {
+            self.delta.write_row(id, local);
+        }
+        true
+    }
+
+    /// Say what the node's series range `slot` holds: `points`, drawn
+    /// under the plot row `row` ([`Self::set_plot`]). A new revision or
+    /// base, or a full frame, writes the range whole; the revision already
+    /// sent writes nothing, so a body that runs again changes nothing. The
+    /// range is made on first use and freed when the node unmounts. Call
+    /// it on every Props run, after the plot's [`Self::set_plot`]; a plot
+    /// row a skipped full frame left behind is written again here.
+    ///
+    /// Returns whether the points were written.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, when a rule is broken: `row` is no plot row of the
+    /// node, the range was written under another plot row, the points'
+    /// base is not the plot's, or they pass
+    /// [`kui_records::RANGE_MAX_POINTS`]; or when a revision already sent
+    /// brings other points; or when the points written have x going
+    /// backwards. A release build counts a broken rule
+    /// ([`RangeStats::misuse`]) and empties the range, so the series draws
+    /// nothing until a call keeps the rules.
+    pub fn set_points(&mut self, row: usize, slot: u8, points: &Points<'_>) -> bool {
+        let node = self.node;
+        let owner = Owner {
+            node,
+            rows: self.own,
+            in_band: self
+                .table
+                .node(node)
+                .is_some_and(|n| n.flags().contains(NodeFlags::OVERLAY)),
+        };
+        let result = match self.row(row) {
+            Some(plot) => self
+                .anim
+                .ranges
+                .set_points(self.delta, owner, plot, slot, points, self.full),
+            None => Err(Misuse::NoRow),
+        };
+        match result {
+            Ok(wrote) => wrote,
+            Err(misuse) => {
+                self.anim.ranges.misuse(node, misuse);
+                self.anim.ranges.blank(self.delta, owner, slot);
+                false
+            }
+        }
+    }
+
+    /// The window's series range counters.
+    #[must_use]
+    pub fn range_stats(&self) -> RangeStats {
+        self.anim.ranges.stats()
     }
 
     /// Set the coordinate translation applied to this node's descendants

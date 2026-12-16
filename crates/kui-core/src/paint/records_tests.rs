@@ -100,6 +100,14 @@ impl Hash {
         }
         self.debug(&delta.slot_assignments());
         self.debug(&delta.ranges());
+        // Hashed only when present, so the pinned hashes of deltas with
+        // no range stay as they were.
+        for write in delta.ranges() {
+            self.bytes(delta.range_bytes(write));
+        }
+        if !delta.freed_ranges().is_empty() {
+            self.debug(&delta.freed_ranges());
+        }
     }
 }
 

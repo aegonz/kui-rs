@@ -1876,6 +1876,9 @@ impl Tree {
         } else {
             debug_assert_eq!(loop_below, 0, "unmounted loops without anim or band flags");
         }
+        if !self.anim.ranges.is_empty() {
+            self.anim.ranges.unmounted(&self.table);
+        }
         self.work.unmounted(&self.table, count);
         self.restructures += 1;
         self.mark_parent(parent, Change::Other);
@@ -3520,6 +3523,13 @@ impl Phases {
         self.tree.anim.band.stats()
     }
 
+    /// The window's series range counters: writes, bytes, unchanged
+    /// calls, broken rules and live ranges.
+    #[must_use]
+    pub fn range_stats(&self) -> crate::range::RangeStats {
+        self.tree.anim.ranges.stats()
+    }
+
     /// The window-owned overlay-band [`SegmentId`], if lazily allocated by an
     /// accepted [`Band::play`].
     #[must_use]
@@ -3715,6 +3725,8 @@ impl Phases {
         );
         #[cfg(debug_assertions)]
         self.tree.wakes.debug_assert_blocks();
+        // Series ranges freed by unmounts go out with this frame.
+        let freed = !self.tree.anim.ranges.is_empty() && self.tree.anim.ranges.flush(delta, full);
         let Tree {
             table,
             rects,
@@ -3723,11 +3735,11 @@ impl Phases {
         } = &mut self.tree;
         let slots = self.text.as_deref_mut().map(|text| &mut text.slots);
         let published = paint.publish(delta, full, table, rects, self.layout.scale, slots);
-        // The lanes, the pop-ups' placement rows and publish are the
-        // frame's only writers into the delta, which comes in empty (the
-        // window resets it each frame): when none wrote, it changes
-        // nothing, and it is not asked.
-        let shown = full || ((ran || published) && !delta.is_empty());
+        // The lanes, the pop-ups' placement rows, the range frees and
+        // publish are the frame's only writers into the delta, which comes
+        // in empty (the window resets it each frame): when none wrote, it
+        // changes nothing, and it is not asked.
+        let shown = full || ((ran || published || freed) && !delta.is_empty());
         if self.tree.semantics {
             self.pass(SEMANTICS, full, delta);
             self.boundary(SEMANTICS);

@@ -40,6 +40,7 @@ use crate::layout::Size;
 use crate::node::{NodeId, NodeTable};
 use crate::paint::Painter;
 use crate::phase::DemandClass;
+use crate::range::RangeTable;
 use kui_records::PaletteEntry;
 
 /// Suggested opt-in duration of user inactivity (30 s) for callers that choose
@@ -3902,6 +3903,8 @@ pub(crate) struct AnimState {
     pub(crate) table: AnimTable,
     pub(crate) band: BandTable,
     pub(crate) loops: LoopIndex,
+    /// Series ranges and plot rows (`PropsCx::set_points`).
+    pub(crate) ranges: RangeTable,
 }
 
 impl AnimState {
@@ -3910,6 +3913,7 @@ impl AnimState {
             table: AnimTable::new(nodes),
             band: BandTable::new(),
             loops: LoopIndex::new(nodes),
+            ranges: RangeTable::default(),
         }
     }
 
