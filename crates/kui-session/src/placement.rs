@@ -210,8 +210,7 @@ pub struct SavedPlacement {
     pub display: SavedDisplay,
     /// The outer frame (title bar included), relative to the top-left of
     /// the display: a new arrangement of the displays keeps its place on
-    /// its display, and a Dock that moved or grew does not change it
-    /// ([`resolve`] moves a window only to keep its title bar reachable).
+    /// its display ([`resolve`] then fits it into the visible frame).
     pub frame: Rect,
     /// The normal frame behind a zoom or full screen (the frame itself in
     /// the normal state), relative in the same way.
@@ -405,13 +404,6 @@ pub struct Resolved {
     pub matched: Matched,
 }
 
-/// The height of a title bar, in points: a restored frame keeps it below
-/// the top of the visible frame and above its bottom.
-const TITLE_BAR: f64 = 28.0;
-/// How much of a title bar's width a restored frame keeps on its display,
-/// in points, so it can be grabbed.
-const REACH: f64 = 40.0;
-
 /// Where a window of the role opens on `screens`, from its placement for
 /// that display set (else its newest), or `None` when it has none.
 ///
@@ -420,22 +412,18 @@ const REACH: f64 = 40.0;
 /// the same vendor and model; else the one of the same name; else the main
 /// display. Never an index, and never the system's display number.
 ///
-/// On a display found by its UUID, serial or model that kept its size, a
-/// frame no larger than the display is restored as saved, only sized into
-/// `min_size` and `max_size` and moved to keep its title bar reachable:
-/// below the visible frame's top and above its bottom, with at least 40
-/// points of it across inside the visible frame. A window parked partly
-/// off a side or the bottom stays there while its title bar can be
-/// grabbed; a Dock that moved or grew since may cover some of it, as it
-/// does a window that stayed open. Otherwise, and for a frame larger than
-/// the display (one that spanned two, or an edited file's), it is clamped
-/// inside the visible frame and shrunk to fit, never below `min_size`. A
-/// changed scale keeps the frame in points.
+/// The frame opens wholly inside that display's visible frame: sized into
+/// `min_size` and `max_size`, its size kept where it fits and shrunk to fit
+/// where it does not (never below `min_size`), then moved in to the
+/// nearest edges. A window parked partly off an edge opens inside, on its
+/// own display as on any other: AppKit was seen to pull such a window back
+/// on as it was made and again as it was shown, so a frame asked for
+/// inside is one the window keeps. A changed scale keeps the frame in
+/// points.
 ///
 /// `max_size` has infinite sides for no limit. A window that is not
-/// resizable gives its one size as both, so the title bar kept reachable
-/// is the one it opens with. `None` too for a screen whose frames are not
-/// finite.
+/// resizable gives its one size as both, so the frame kept inside is the
+/// one it opens with. `None` too for a screen whose frames are not finite.
 pub fn resolve(
     placements: &Placements,
     screens: &[ScreenFacts],
@@ -456,16 +444,7 @@ pub fn resolve(
     let origin = bounds;
     // The visible frame where the saved frames are: from the same origin.
     let area = visible.moved(-origin.x, -origin.y);
-    let exact = matches!(matched, Matched::Uuid | Matched::Serial | Matched::Model)
-        && saved.display.size == bounds.size();
-    let place = |frame: Rect| {
-        let frame = if exact && fits(frame, bounds.size()) {
-            constrain(frame, area, min_size, max_size)
-        } else {
-            clamp(frame, area, min_size, max_size)
-        };
-        frame.moved(origin.x, origin.y)
-    };
+    let place = |frame: Rect| clamp(frame, area, min_size, max_size).moved(origin.x, origin.y);
     Some(Resolved {
         screen,
         frame: place(saved.frame),
@@ -506,24 +485,6 @@ fn match_display(saved: &SavedDisplay, screens: &[ScreenFacts]) -> (usize, Match
     }
     let main = screens.iter().position(|s| s.main).unwrap_or(0);
     (main, Matched::Main)
-}
-
-/// Whether `frame` is a frame a window could have on `area`: finite, and
-/// no larger.
-fn fits(frame: Rect, area: Size) -> bool {
-    frame.is_finite() && frame.w > 0.0 && frame.h > 0.0 && frame.w <= area.w && frame.h <= area.h
-}
-
-/// `frame`, sized into `min` and `max` (`min` first), then moved only as
-/// far as keeps its title bar reachable on `area`.
-fn constrain(frame: Rect, area: Rect, min: Size, max: Size) -> Rect {
-    let (w, h) = (frame.w.min(max.w).max(min.w), frame.h.min(max.h).max(min.h));
-    let left = area.x + REACH - w;
-    let x = frame.x.clamp(left, (area.x + area.w - REACH).max(left));
-    let y = frame
-        .y
-        .clamp(area.y, area.y + (area.h - TITLE_BAR).max(0.0));
-    Rect { x, y, w, h }
 }
 
 /// `frame` inside `area`: shrunk to fit and to `max`, never below `min`,
