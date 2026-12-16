@@ -271,7 +271,13 @@ impl<S, M, E> Popup<S, M, E> {
     /// (dismissed, answered or fading) takes the key and runs nothing, and
     /// a modal one asked to close (a sheet's Escape) takes it and runs
     /// nothing until the next frame
-    /// ([`kui_core::phase::Lease::modal_takes_answer`]).
+    /// ([`kui_core::phase::Lease::modal_takes_answer`]). One its owner
+    /// closes only through its state ([`PopupState::close`]) stays open
+    /// until the next Build, so Enter later in the same input still runs
+    /// `click`: a control that closes it from an event and must stop that
+    /// closes it first, as a menu row does
+    /// ([`kui_core::phase::EventCx::dismiss`], or for a modal one
+    /// [`kui_core::phase::Lease::answer_modal`]).
     /// `enabled` is `true`, or a
     /// `bool` cell read when the key is pressed; `()` reads false, so it
     /// never runs.

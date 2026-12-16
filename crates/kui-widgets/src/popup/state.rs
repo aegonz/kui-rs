@@ -56,7 +56,11 @@ impl PopupState {
         }
     }
 
-    /// Close it.
+    /// Close it. Its pop-up closes at the next Build, which reads this:
+    /// until then it is open, and Enter in the same input still runs its
+    /// [`crate::Popup::on_enter`]. A control that must stop that closes the
+    /// pop-up from its event first
+    /// ([`kui_core::phase::EventCx::dismiss`]).
     pub const fn close(&mut self) {
         self.open = false;
     }
