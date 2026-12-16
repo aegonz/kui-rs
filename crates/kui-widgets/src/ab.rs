@@ -1197,7 +1197,7 @@ const _: () = assert!(AMBIENT_SWITCH_FEEL.fits());
 ///
 /// A scope of [`SWITCH_KEYS`] keys in rows of 40, one in forty Primary,
 /// whose feel switches each frame between the probe feel (no ambient) and
-/// [`AMBIENT_SWITCH_FEEL`] (a drift on the Primary key).
+/// `AMBIENT_SWITCH_FEEL` (a drift on the Primary key).
 ///
 /// Each switch changes the scope's ambient table and no recipe, so no
 /// Paint or Measure runs: the switch asks one full `Props` pass
@@ -2419,8 +2419,8 @@ impl Component for RoomBoard {
 /// Measure (ADR-055, decision 12), so the row gates that read on the bodies
 /// that make it: the number field (its well's and steppers' rooms), the
 /// strip's page keys and the hint. The rooms do not change, so no lane but
-/// Paint runs; each frame repaints [`ROOM_PAINTS`] nodes and writes
-/// [`ROOM_SEGMENTS`] segments again (asserted, exactly).
+/// Paint runs; each frame repaints `ROOM_PAINTS` nodes and writes
+/// `ROOM_SEGMENTS` segments again (asserted, exactly).
 pub struct RoomPaintLoad {
     phases: Phases,
     delta: FrameDelta,

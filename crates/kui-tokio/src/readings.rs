@@ -5,7 +5,7 @@
 //! Bar 1 compares a send whose consumer is parked with its wake held
 //! (`kui_types::wake_defer`) against the same send with the waker taken by
 //! a minimal capture. The capture is made at the top of the producer's wake
-//! ([`crate::sync::wake`]), after the send's last atomic: with this
+//! (`crate::sync::wake`), after the send's last atomic: with this
 //! thread's flag set ([`set_capture`]), the waker goes into a thread-local
 //! cell ([`take_captured`]) and the wake returns; otherwise the wake goes on
 //! exactly as without the feature. Both arms run the hook, and each arrival
@@ -20,6 +20,11 @@
 //!
 //! [`Layout`] is where the send's words sit, from `Queue::layout`, read
 //! outside any timed span.
+//!
+//! [`set_capture`]: crate::readings::set_capture
+//! [`take_captured`]: crate::readings::take_captured
+//! [`arrivals`]: crate::readings::arrivals
+//! [`Layout`]: crate::readings::Layout
 
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
