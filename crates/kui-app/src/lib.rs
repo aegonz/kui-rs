@@ -97,6 +97,8 @@ pub mod probe;
 mod runner;
 mod scope;
 mod session;
+#[cfg(test)]
+mod test_time;
 mod wall;
 mod window;
 

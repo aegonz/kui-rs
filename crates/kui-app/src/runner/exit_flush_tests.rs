@@ -25,6 +25,7 @@ use super::tests::exit_executor;
 use super::*;
 use crate::persist::PERSIST_FLUSH_BOUND;
 use crate::persist::tests::{flushes, last, last_wait};
+use crate::test_time::{Running, counted};
 
 /// The child's environment variable: the case it runs.
 const CHILD: &str = "KUI_APP_EXIT_FLUSH_CHILD";
@@ -33,39 +34,10 @@ const CHILD: &str = "KUI_APP_EXIT_FLUSH_CHILD";
 const PARENT: &str = "KUI_APP_EXIT_FLUSH_PARENT";
 
 /// How long a child may run before it is killed and its case fails, in
-/// the parent's running time ([`Running`]).
+/// the parent's running time ([`Running`]: a stopped or loaded parent
+/// counts little of a stop, while a child that hangs still fails after
+/// about this).
 const WATCHDOG: Duration = Duration::from_secs(30);
-
-/// The most one of the watchdog's polls counts ([`Running`]).
-const POLL_MOST: Duration = Duration::from_secs(1);
-
-/// The time a process ran, read from its own polls: each adds what passed
-/// since the last, but at most [`POLL_MOST`]. A process stopped for a while
-/// (a test run frozen with SIGSTOP while a timing check runs beside it,
-/// then resumed) or starved on a loaded machine counts little of it, so a
-/// bound read on it holds there, while a child that hangs still fails
-/// after about [`WATCHDOG`].
-struct Running {
-    last: Instant,
-    ran: Duration,
-}
-
-impl Running {
-    fn new() -> Self {
-        Self {
-            last: Instant::now(),
-            ran: Duration::ZERO,
-        }
-    }
-
-    /// The time run so far, this poll's share added.
-    fn poll(&mut self) -> Duration {
-        let now = Instant::now();
-        self.ran += now.duration_since(self.last).min(POLL_MOST);
-        self.last = now;
-        self.ran
-    }
-}
 
 /// What a bounded exit may take past [`PERSIST_FLUSH_BOUND`]: the hook, the
 /// worker's stop and the scheduler, on a loaded machine. The design's row
@@ -73,9 +45,10 @@ impl Running {
 /// exit's time and the flush's own wait.
 const SLACK: Duration = Duration::from_millis(100);
 
-/// A bound on the exit flush's own wait that a loaded machine's scheduler
-/// cannot reach and a flush that overruns its bound on a held store does:
-/// four times [`PERSIST_FLUSH_BOUND`].
+/// A bound on an exit with a held store, in counted time ([`counted`]),
+/// that a loaded machine's scheduler cannot reach and a flush that
+/// overruns its bound on a held store does: four times
+/// [`PERSIST_FLUSH_BOUND`].
 const LOOSE: Duration = PERSIST_FLUSH_BOUND.saturating_mul(4);
 
 /// The child: runs the case [`CHILD`] names, and says it passed. Does
@@ -403,7 +376,7 @@ fn stuck_on_disk(dir: &Path) -> Option<u32> {
 fn saved_then_changed<T: Persisted>(dir: &TempDir, first: T, then: T) -> Store<T> {
     let store = open::<T>(dir);
     store.set(first);
-    assert_eq!(store.flush(Duration::from_secs(10)), Flushed::Saved);
+    assert_eq!(store.flush(Duration::from_mins(1)), Flushed::Saved);
     store.set(then);
     store
 }
@@ -448,7 +421,7 @@ fn bounded() {
 ///
 /// The bound is an order first: the exit returns while the handler is
 /// still stuck, for good, and the flush says it timed out on the store the
-/// handler holds. The flush's own wait is then held to a loose bound
+/// handler holds. The exit is then held to a loose bound in counted time
 /// ([`LOOSE`]); test 31 times the bound closely. The first store's file is
 /// read once it lands: only the exit flush can write it (the quiet periods
 /// are ten minutes), and on a loaded disk it may land after the flush has
@@ -491,9 +464,9 @@ fn slow_close() {
         read.store(cx.closed_cleanly(), Ordering::SeqCst);
     });
     let before = flushes();
-    let took = timed_end(Some(hook), ending, false);
+    let (took, counted_took) = counted(|| timed_end(Some(hook), ending, false));
     println!(
-        "slow_close: the exit took {took:?}, the flush {:?}",
+        "slow_close: the exit took {took:?} ({counted_took:?} counted), the flush {:?}",
         last_wait()
     );
     assert_eq!(
@@ -510,8 +483,10 @@ fn slow_close() {
         !clean.load(Ordering::SeqCst),
         "the hook read an unclean close"
     );
-    let waited = last_wait().expect("the flush's wait");
-    assert!(waited < LOOSE, "the flush overran its bound: {waited:?}");
+    assert!(
+        counted_took < LOOSE,
+        "the exit overran the flush's bound: {counted_took:?} counted"
+    );
     let handed = Note {
         closed: 7,
         hooked: 0,

@@ -4476,19 +4476,26 @@ mod tests {
     /// The worker's drain after the hook (B6): worker requests the hook
     /// sends for their effect, without waiting, are all served by the time
     /// the run's last steps return, within what is left of the exit's
-    /// budget. With none left, the one still queued answers `Lost` and the
-    /// one running is detached, its answer still to come.
+    /// budget. Past the budget, the one still queued answers `Lost` and the
+    /// one running is detached, its answer still to come: with no budget at
+    /// once, and with some when it runs out, never later by more than a
+    /// scheduler's slack.
     ///
-    /// The outcome rests on orderings, not times, so a loaded machine
-    /// cannot change it: with no budget, the running job is held until the
-    /// run's last steps have returned, so the other is still queued when
-    /// the drain gives up; with a budget, the jobs are not held and the
-    /// budget is one only a drain that never ends reaches (a test run
-    /// stopped for longer inside the drain still can). There the jobs'
-    /// 40 ms makes it likely, not certain, that the drain has work left to
-    /// wait for: a drain given no budget fails it almost always.
+    /// The outcome rests on orderings, not times, so a loaded or stopped
+    /// machine cannot change it: past the budget, the running job is held
+    /// until the run's last steps have returned, so the other is still
+    /// queued when the drain gives up, and a drain that waited for the held
+    /// job would find the gate never opening (it gives up after
+    /// `NO_HURRY`, and the case fails rather than hangs). The finite budget
+    /// is timed at least on the wall clock and at most in counted time
+    /// ([`crate::test_time::counted`]). With a budget to spare, the jobs
+    /// are not held and the budget is one only a drain that never ends
+    /// reaches (a test run stopped for longer inside the drain still can);
+    /// the jobs' 40 ms makes it likely, not certain, that the drain has work
+    /// left to wait for.
     #[test]
     fn the_worker_drains_what_the_hook_sent_within_the_budget() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Condvar, Mutex};
 
         use kui_types::host::{HostError, HostReply};
@@ -4497,11 +4504,22 @@ mod tests {
         /// never ends reaches it.
         const NO_HURRY: Duration = Duration::from_mins(1);
 
-        /// Where the jobs wait until the test opens it.
+        /// A budget the drain runs out of while the first job is held.
+        const SOME: Duration = Duration::from_millis(300);
+
+        /// What a drain past [`SOME`] may take beyond it, in counted time:
+        /// far past a loaded machine's scheduler, well short of a drain
+        /// that waits for its jobs.
+        const SLACK: Duration = Duration::from_secs(2);
+
+        /// Where the jobs wait until the test opens it, for [`NO_HURRY`]
+        /// at most.
         #[derive(Default)]
         struct Gate {
             open: Mutex<bool>,
             opened: Condvar,
+            /// Set when a job gave up waiting.
+            gave_up: AtomicBool,
         }
 
         impl Gate {
@@ -4511,10 +4529,18 @@ mod tests {
             }
 
             fn pass(&self) {
-                let mut open = self.open.lock().expect("not poisoned");
-                while !*open {
-                    open = self.opened.wait(open).expect("not poisoned");
+                let open = self.open.lock().expect("not poisoned");
+                let (open, _) = self
+                    .opened
+                    .wait_timeout_while(open, NO_HURRY, |open| !*open)
+                    .expect("not poisoned");
+                if !*open {
+                    self.gave_up.store(true, Ordering::SeqCst);
                 }
+            }
+
+            fn gave_up(&self) -> bool {
+                self.gave_up.load(Ordering::SeqCst)
             }
         }
 
@@ -4532,9 +4558,10 @@ mod tests {
                 }),
             )
         }
-        for (count, left) in [(3, NO_HURRY), (2, Duration::ZERO)] {
+        for (count, left) in [(3, NO_HURRY), (2, Duration::ZERO), (2, SOME)] {
+            let held = left != NO_HURRY;
             let gate = Arc::new(Gate::default());
-            if !left.is_zero() {
+            if !held {
                 gate.open();
             }
             let (started_tx, started) = mpsc::channel();
@@ -4548,19 +4575,35 @@ mod tests {
                 // The first runs as the hook returns; the rest wait.
                 started.recv_timeout(NO_HURRY).expect("it started");
             });
-            end_run(&executor, Some(hook), Ending::default(), left, false);
-            if left.is_zero() {
+            let since = Instant::now();
+            let ((), took) = crate::test_time::counted(|| {
+                end_run(&executor, Some(hook), Ending::default(), left, false);
+            });
+            let wall = since.elapsed();
+            if held {
                 // The drain gave up with the first job still held.
+                assert!(
+                    !gate.gave_up(),
+                    "{left:?}: the drain waited for the held job"
+                );
                 assert_eq!(
                     answered.try_recv(),
                     Ok(Err(HostError::Lost)),
-                    "no budget: the queued one is lost"
+                    "{left:?}: the queued one is lost"
                 );
                 gate.open();
                 assert_eq!(
                     answered.recv_timeout(NO_HURRY),
                     Ok(Ok(HostReply::Done)),
-                    "no budget: the running one ends"
+                    "{left:?}: the running one ends"
+                );
+                assert!(
+                    wall >= left,
+                    "{left:?}: the drain used its budget: {wall:?}"
+                );
+                assert!(
+                    took < left + SLACK,
+                    "{left:?}: the drain overran its budget: {took:?} counted"
                 );
             } else {
                 let got: Vec<_> = answered.try_iter().collect();
@@ -4582,11 +4625,20 @@ mod tests {
     /// still runs, told so by `closed_cleanly`. The control: a quick
     /// handler ends before the join, and the hook reads a clean close and
     /// the handler's work done.
+    ///
+    /// Orderings, not times: the slow handler is held until the hook has
+    /// read, so no stall of the test thread lets it finish first, and the
+    /// control's join waits as long as the thread takes to end.
     #[test]
     fn a_slow_close_handler_leaves_the_hook_an_unclean_close() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        /// The longest the slow handler is held, and the control's join
+        /// waits: only a thread that never ends reaches it.
+        const NO_HURRY: Duration = Duration::from_mins(1);
+
         for slow in [false, true] {
+            let (release_tx, release) = mpsc::channel::<()>();
             let (entered_tx, entered) = mpsc::channel();
             let done = Arc::new(AtomicBool::new(false));
             let handler_done = Arc::clone(&done);
@@ -4603,7 +4655,7 @@ mod tests {
                     cx.on_close(move |_| {
                         let _ = entered_tx.send(());
                         if slow {
-                            thread::sleep(UI_THREAD_EXIT_TIMEOUT * 4);
+                            let _ = release.recv_timeout(NO_HURRY);
                         }
                         handler_done.store(true, Ordering::SeqCst);
                     });
@@ -4624,13 +4676,12 @@ mod tests {
                 .expect("the handler started");
             let mut ending = Ending::default();
             ending.record(ExitReason::Quit);
-            let exit = close_window(
-                handle,
-                Arc::new(()),
-                UI_THREAD_EXIT_TIMEOUT,
-                &mut ending,
-                |_: &()| {},
-            );
+            let wait = if slow {
+                UI_THREAD_EXIT_TIMEOUT
+            } else {
+                NO_HURRY
+            };
+            let exit = close_window(handle, Arc::new(()), wait, &mut ending, |_: &()| {});
             let saw = Arc::new(std::sync::Mutex::new(None));
             let seen = Arc::clone(&saw);
             let hook: ExitHook = Box::new(move |cx: &mut ExitCx<'_>| {
@@ -4639,6 +4690,7 @@ mod tests {
             });
             end_run(&exit_executor(), Some(hook), ending, Duration::ZERO, false);
             let saw = saw.lock().expect("not poisoned").take();
+            let _ = release_tx.send(());
             if slow {
                 assert_eq!(exit, UiThreadExit::Detached);
                 assert_eq!(saw, Some((false, false)), "the handler still runs");
