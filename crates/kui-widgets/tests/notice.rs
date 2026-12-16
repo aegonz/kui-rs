@@ -11,7 +11,8 @@ use kui_core::input::{
 };
 use kui_core::node::NodeId;
 use kui_core::phase::{
-    Action, BUILD, Body, Config, MEASURE, Marks, PAINT, PLACE, PROPS, Phases, StateId, TextConfig,
+    Action, ActionCx, BUILD, Body, Config, Lease, MEASURE, Marks, PAINT, PLACE, PROPS, Phases,
+    StateId, TextConfig,
 };
 use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, Paint, QuadRec};
 use kui_text::testing::{PLEX_SANS, PLEX_SANS_FAMILY, TEST_ICONS};
@@ -21,9 +22,9 @@ use kui_types::icon::{IconId, IconWeight, IconWeights};
 use kui_widgets::feel::{Fill, Layer, PartRow, Recipe};
 use kui_widgets::probe::{FEEL, PALETTE, SCHEME};
 use kui_widgets::{
-    ButtonBody, Component, EmptyView, Feel, GLYPHS, Glyph, GlyphKey, GlyphKeyBody, GlyphRoles,
-    IconBody, LabelBody, NOTICE_HEIGHT, Notice, Part, Skeleton, SkeletonBody, Theme, Themes, Token,
-    Tone, Ui,
+    ButtonBody, Click, Component, EmptyView, Feel, GLYPHS, Glyph, GlyphKey, GlyphKeyBody,
+    GlyphRoles, IconBody, LabelBody, NOTICE_HEIGHT, Notice, Part, Skeleton, SkeletonBody, Theme,
+    Themes, Token, Tone, Ui,
 };
 
 const MS: Duration = Duration::from_millis(1);
@@ -112,6 +113,8 @@ kui_core::state! {
     struct Page {
         closed: Local<u32>,
         acted: Local<u32>,
+        /// The node a node-aware action was last run from.
+        from: Local<Option<NodeId>>,
     }
 }
 
@@ -121,6 +124,32 @@ fn close(page: &mut Page, marks: &mut Marks) {
 
 fn act(page: &mut Page, marks: &mut Marks) {
     page.acted.edit(marks, |acted| *acted += 1);
+}
+
+fn ran_from(cx: &mut ActionCx<'_>, page: StateId<Page>, node: NodeId, (): ()) {
+    cx.update(page, |page, marks| {
+        page.from.set(marks, Some(node));
+    });
+}
+
+fn forget(page: &mut Page, marks: &mut Marks) {
+    page.from.set(marks, None);
+}
+
+/// An action that acts on where it was run, as a dialog's and a pop-up's
+/// guards do: run from a node it keeps the node; run with none it counts
+/// as the plain action.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FromNode(StateId<Page>);
+
+impl Click for FromNode {
+    fn click(&self, lease: &mut Lease<'_>) {
+        lease.fire(&Action::on(self.0, act), ());
+    }
+
+    fn click_from(&self, lease: &mut Lease<'_>, node: NodeId) {
+        lease.fire(&Action::new(self.0, node, ran_from), ());
+    }
 }
 
 /// What the page shows.
@@ -138,6 +167,8 @@ enum Show {
     Bare(bool),
     /// A close key, enabled or not.
     Key(bool),
+    /// A close key whose action acts on where it was run.
+    KeyFromNode,
     /// An empty view with its text and action.
     Empty,
 }
@@ -187,6 +218,11 @@ impl Component for View {
                     ui.add(GlyphKey::new(Glyph::Close, Action::on(st, close)).enabled(enabled));
                 });
             }
+            Show::KeyFromNode => {
+                ui.row().show(|ui| {
+                    ui.add(GlyphKey::new(Glyph::Close, FromNode(st)));
+                });
+            }
             Show::Empty => {
                 ui.add(
                     EmptyView::new(Glyph::Search, "No results", style)
@@ -224,6 +260,7 @@ impl Window {
         let st = lease.insert_state(|cx| Page {
             closed: cx.local(0),
             acted: cx.local(0),
+            from: cx.local(None),
         });
         let mut window = Self {
             phases: unrooted.root(themes.root(View { st, show, style })),
@@ -358,6 +395,14 @@ impl Window {
         let lease = self.phases.lease();
         let page = lease.state(self.st).expect("the page");
         (*page.closed.get(&lease), *page.acted.get(&lease))
+    }
+
+    /// The node a node-aware action was last run from, and forgets it.
+    fn ran_from(&mut self) -> Option<NodeId> {
+        let mut lease = self.phases.lease();
+        let from = *lease.state(self.st).expect("the page").from.get(&lease);
+        lease.fire(&Action::on(self.st, forget), ());
+        from
     }
 }
 
@@ -583,6 +628,25 @@ fn a_glyph_key_draws_its_glyph_and_runs_unless_disabled() {
     let key = window.nodes::<GlyphKeyBody<Action<Page, ()>>>()[0];
     assert_eq!(glyphs(&window, key), 0, "no icons: blank");
     assert!(!window.quads(key).is_empty(), "but a key");
+}
+
+/// A glyph key runs its action from its own node, by a click, Space and
+/// Enter, as a key does: an action that acts on where it was run, as a
+/// dialog's and a pop-up's guards do, sees the key, and its plain run (no
+/// node, no guard) never happens.
+#[test]
+fn a_glyph_key_runs_its_action_from_its_own_node() {
+    let mut window = Window::new(&TESTED, Show::KeyFromNode);
+    let key = window.nodes::<GlyphKeyBody<FromNode>>()[0];
+    window.click(key);
+    assert_eq!(window.ran_from(), Some(key), "a click runs it from the key");
+    window.key(NamedKey::Tab);
+    assert_eq!(window.phases.focused(), Some(key));
+    window.key(NamedKey::Space);
+    assert_eq!(window.ran_from(), Some(key), "and Space");
+    window.key(NamedKey::Enter);
+    assert_eq!(window.ran_from(), Some(key), "and Enter");
+    assert_eq!(window.counts(), (0, 0), "never with no node");
 }
 
 /// An empty view stands its glyph, title, text and action in a column in

@@ -27,7 +27,9 @@ const MIN_SIDE: f32 = 20.0;
 ///
 /// It draws [`Part::MICRO_KEY`] with the glyph on it, in the ink the key's
 /// face gives, and runs `on_click` as a button does: a press and a release
-/// on it, or Space or Enter while it has the focus. Its face does not move:
+/// on it, or Space or Enter while it has the focus, from its own node
+/// ([`Click::click_from`]), so an action that acts on where it was run (a
+/// dialog's or a pop-up's guard) works in it. Its face does not move:
 /// hover and press change its look in the input's own frame. Under a feel
 /// that names no icons it is a blank key, so give it a label nearby where
 /// a theme may have none.
@@ -174,7 +176,8 @@ impl<C: Click> Body for GlyphKeyBody<C> {
             cx.lease().dirty(node, PAINT_LANE);
         }
         if out.activate {
-            on_click.click(cx.lease());
+            let node = cx.node();
+            on_click.click_from(cx.lease(), node);
         }
         out.handled
     }

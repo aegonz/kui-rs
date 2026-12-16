@@ -28,9 +28,14 @@ pub const NOTICE_INSETS: EdgeInsets = EdgeInsets {
     bottom: 6.0,
     left: 12.0,
 };
-/// A bare notice's height ([`Notice::bare`]), in points: a key's least
-/// height in both shipped themes, so a bare notice with an action and one
-/// without stand equally high.
+/// A bare notice's height ([`Notice::bare`]), in points.
+///
+/// It is a key's least height in both shipped themes (their [`Part::KEY`]
+/// layouts' `min`), so a bare notice with an action and one without stand
+/// equally high. It assumes that least height: under a feel whose keys are
+/// taller, the notice stays this high and its action key does not fit it;
+/// under one whose keys are shorter, a bare notice with an action stands
+/// taller than its key.
 pub const NOTICE_HEIGHT: f32 = 30.0;
 /// The space between a notice's glyph, text, action and close key.
 const GAP: f32 = 8.0;
