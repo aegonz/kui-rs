@@ -625,11 +625,59 @@ fn a_click_lets_the_watched_row_go() {
     assert_eq!(fed.shown_row(key), Some(newest));
 }
 
+/// A click that moves the cursor from one watched row to another, both
+/// out of the window, hands the watch over at once: the row it leaves
+/// shows nowhere, so its writes wake nothing, and the row it takes shows,
+/// so its writes wake the window; each then shows its newest row.
+#[test]
+fn a_click_hands_the_watch_from_one_row_to_another() {
+    let mut fed = Fed::new(1_000, 24);
+    let left = fed.keys[4];
+    fed.select(left);
+    fed.frame();
+    fed.wheel(-8_000.0);
+    assert_eq!(fed.placed(left), None, "out of the window, watched");
+    let glass = fed.top_row();
+    // The wheel realizes its window in the handler: the rows on glass are
+    // out of it, and the click hits the 5th of them.
+    fed.wheel_only(-2_000.0);
+    let top = fed.top_row();
+    assert!(
+        top >= glass + 10,
+        "the wheel scrolled past the rows on glass: {glass} -> {top}"
+    );
+    fed.click_only(Point::new(100.0, 20.0 + 4.5 * 20.0));
+    let taken = fed.keys[(glass + 4) as usize];
+    assert_eq!(fed.cursor(), Some(taken), "the row on glass");
+    assert_eq!(fed.placed(taken), None, "out of the window");
+    let wakes = fed.wakes();
+    let newest_left = Row {
+        amount: 42,
+        ..row_of_key(4)
+    };
+    fed.tx.upsert(left, newest_left).unwrap();
+    assert_eq!(fed.wakes(), wakes, "the row the watch left wakes nothing");
+    let newest_taken = Row {
+        amount: 42,
+        ..row_of_key(glass + 4)
+    };
+    fed.tx.upsert(taken, newest_taken).unwrap();
+    assert!(
+        fed.wakes() > wakes,
+        "the row the watch took wakes the window"
+    );
+    fed.frame();
+    assert_eq!(fed.shown_row(taken), Some(newest_taken), "the watched row");
+    fed.wheel(100_000.0);
+    assert!(fed.placed(left).is_some());
+    assert_eq!(fed.shown_row(left), Some(newest_left));
+}
+
 /// A settle the row table refused leaves its slots showing none, blank,
 /// and the book stale. A click before the next frame (it reveals nothing,
 /// so it realizes nothing) follows every slot again, as the realize's walk
 /// does, and its settle shows each row in view before the frame: the
-/// watch-only follow is for a book that is not stale (F-1027).
+/// watch-only follow is for a book that is not stale.
 #[test]
 fn a_click_after_a_refused_settle_names_every_row_again() {
     let mut fed = Fed::new(1_000, 24);
