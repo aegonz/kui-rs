@@ -30,14 +30,41 @@ use crate::{CivilDateTime, DateText, Locale};
 /// Swiss marks (fr_CH: `.` and `'`), a minus after the symbol (nl_NL), a
 /// day period before the time (ko_KR), a time with a dot and U+2212 (fi_FI,
 /// sv_SE), the time the design cites as `HH 'h' mm` (fr_CA; macOS 27.2
-/// writes `HH:mm`) and a calendar that is not Gregorian (th_TH).
-pub const FIXTURE_IDS: [&str; 19] = [
-    "en_US", "en_DE", "en_GB", "de_DE", "de_AT", "de_CH", "fr_FR", "en_IN", "ja_JP", "ar_EG",
-    "ru_RU", "es_ES", "fr_CH", "nl_NL", "ko_KR", "fi_FI", "fr_CA", "sv_SE", "th_TH",
+/// writes `HH:mm`) and a calendar that is not Gregorian (th_TH). Then
+/// three the calendar ruling (2026-12-13) adds, identifiers kept verbatim:
+/// an English (US) user with the region set to Germany
+/// (`en_US@rg=dezzzz`: German marks, US ranges), a calendar keyword that
+/// moves the templates and the day period (`ko_KR@calendar=iso8601`), and
+/// a region whose own calendar changes the templates with no keyword
+/// (ar_SA, Islamic). Their templates are the Gregorian ones, as every
+/// read's.
+pub const FIXTURE_IDS: [&str; 22] = [
+    "en_US",
+    "en_DE",
+    "en_GB",
+    "de_DE",
+    "de_AT",
+    "de_CH",
+    "fr_FR",
+    "en_IN",
+    "ja_JP",
+    "ar_EG",
+    "ru_RU",
+    "es_ES",
+    "fr_CH",
+    "nl_NL",
+    "ko_KR",
+    "fi_FI",
+    "fr_CA",
+    "sv_SE",
+    "th_TH",
+    "en_US@rg=dezzzz",
+    "ko_KR@calendar=iso8601",
+    "ar_SA",
 ];
 
 /// The checked-in fixtures' text, in [`FIXTURE_IDS`]' order.
-const TEXTS: [&str; 19] = [
+const TEXTS: [&str; 22] = [
     include_str!("../testing/en_US.facts"),
     include_str!("../testing/en_DE.facts"),
     include_str!("../testing/en_GB.facts"),
@@ -57,6 +84,9 @@ const TEXTS: [&str; 19] = [
     include_str!("../testing/fr_CA.facts"),
     include_str!("../testing/sv_SE.facts"),
     include_str!("../testing/th_TH.facts"),
+    include_str!("../testing/en_US@rg=dezzzz.facts"),
+    include_str!("../testing/ko_KR@calendar=iso8601.facts"),
+    include_str!("../testing/ar_SA.facts"),
 ];
 
 /// `pattern` (the OS's syntax) compiled for `loc` and written for `at`.

@@ -5,13 +5,15 @@
 //! which notification and what each one changes.
 //!
 //! ```text
-//! cargo run -p kui-host --example locale_probe [-- <seconds> | --once | --time-cold]
+//! cargo run -p kui-host --example locale_probe [-- <seconds> | --once | --time-cold | --time-cold-check]
 //! ```
 //!
 //! It runs the main run loop for `<seconds>` by the wall clock (150 by
 //! default), then prints how many of each notification came; `--once`
 //! prints the facts and the warm read times and exits; `--time-cold` times
-//! a fresh process's first raw read. Each line starts with the wall-clock
+//! a fresh process's first raw read, and `--time-cold-check` its first
+//! checked read (`read_locale`: the raw facts, the OS's sample output and
+//! the self-check), as a reader thread's start read does. Each line starts with the wall-clock
 //! time in UTC and the seconds since the process started; that count stops
 //! while the Mac sleeps, the wall clock does not.
 //!
@@ -57,7 +59,9 @@ mod mac {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     use block2_06::RcBlock;
-    use kui_host::app::locale_source::{os_version, read_goldens, read_probes, read_raw};
+    use kui_host::app::locale_source::{
+        os_version, read_goldens, read_locale, read_probes, read_raw,
+    };
     use kui_locale::NumberStyle;
     use objc2_app_kit_03::{
         NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
@@ -297,6 +301,28 @@ mod mac {
             say(
                 start,
                 format_args!("time.cold read_raw {cold:.2} ms, then {warm:.2} ms"),
+            );
+            return;
+        }
+        if std::env::args()
+            .nth(1)
+            .is_some_and(|a| a == "--time-cold-check")
+        {
+            let cold = Instant::now();
+            let read = read_locale(None);
+            let cold = cold.elapsed().as_secs_f64() * 1e3;
+            let warm = Instant::now();
+            drop(read_locale(None));
+            let warm = warm.elapsed().as_secs_f64() * 1e3;
+            let fallbacks: Vec<&str> = read.fallbacks.names().collect();
+            say(
+                start,
+                format_args!(
+                    "time.cold read_locale {cold:.2} ms, then {warm:.2} ms (id {}, calendar {}, fallbacks [{}])",
+                    read.locale.id(),
+                    read.calendar,
+                    fallbacks.join(", ")
+                ),
             );
             return;
         }
