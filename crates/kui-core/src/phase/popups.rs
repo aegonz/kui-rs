@@ -84,7 +84,7 @@ use kui_types::{Align, Point, Rect, Size};
 
 use super::dispatch::has;
 use super::overlay::{MAX_HEARD, Planted};
-use super::{Body, MEASURE, Phases, Tree, dirty};
+use super::{Body, MEASURE, PROPS, Phases, Tree, dirty};
 use crate::anim::{Curve, FIRST_FRAME_LEAD};
 use crate::input::{BlurCause, Event, Stamp};
 use crate::node::{MountSpec, NodeError, NodeFlags, NodeId, NodeRef, NodeTable};
@@ -251,8 +251,8 @@ struct Popup {
     /// Its opening asked the focus into it: with no live focus at its
     /// close, it gives the focus back.
     took: bool,
-    /// Modal, and asked to close ([`Phases::ask_modal`]) in the dispatch
-    /// [`Popups::ask_epoch`] names: it takes no answer in it.
+    /// Modal, and asked to close ([`Phases::ask_modal`]) since the frame
+    /// [`Popups::ask_frame`] names: it takes no answer until the next.
     cancel_asked: bool,
     /// Its enter while it comes in, its exit while it fades; at rest
     /// otherwise.
@@ -373,10 +373,10 @@ pub(super) struct Popups {
     view: Option<(Size, f32)>,
     latched_names: u32,
     refused: u32,
-    /// The dispatch of the asks its entries' `cancel_asked` hold: its clock
-    /// sample ([`super::EventCx::now`]), which every dispatch of a later
-    /// frame differs from ([`Phases::ask_modal`]).
-    ask_epoch: Option<Instant>,
+    /// The window's frame number when the asks its entries' `cancel_asked`
+    /// hold were made: they hold for every dispatch until the next frame
+    /// begins, which moves the number on ([`Phases::ask_modal`]).
+    ask_frame: Option<u32>,
     /// The nodes that asked for a call, in ask order, one entry a node;
     /// room for [`MAX_HEARD`] reserved at the first, so it never grows.
     heard: Vec<Heard>,
@@ -586,6 +586,13 @@ impl Tree {
         self.overlay
             .as_deref_mut()
             .map(|overlay| &mut overlay.popups)
+    }
+
+    /// The frame numbers wrapped: no modal ask may name a frame to come.
+    pub(super) fn popups_wrapped(&mut self) {
+        if let Some(popups) = self.popups_mut() {
+            popups.ask_frame = None;
+        }
     }
 
     /// The focus readers' compare ran: a host move no longer waits for it
@@ -2341,8 +2348,9 @@ impl Phases {
         open
     }
 
-    /// The open modal pop-up holding `node`: its index in the table.
-    fn open_modal_holding(&self, node: NodeId) -> Option<usize> {
+    /// The open modal pop-up holding `node`: its index in the table, and
+    /// its root.
+    fn open_modal_holding(&self, node: NodeId) -> Option<(usize, NodeId)> {
         let table = &self.tree.table;
         let root = table.ancestors(node).last()?;
         if !table
@@ -2353,27 +2361,27 @@ impl Phases {
         }
         let popups = self.tree.popups()?;
         let i = popups.by_root(root)?;
-        (popups.list[i].life == Life::Open).then_some(i)
+        (popups.list[i].life == Life::Open).then_some((i, root))
     }
 
-    /// Whether the entry at `i` was asked to close in the dispatch at
-    /// `now`.
-    fn asked_at(&self, i: usize, now: Instant) -> bool {
+    /// Whether the entry at `i` was asked to close since the last frame.
+    fn asked(&self, i: usize) -> bool {
+        let frame = Some(self.number);
         self.tree
             .popups()
-            .is_some_and(|popups| popups.list[i].cancel_asked && popups.ask_epoch == Some(now))
+            .is_some_and(|popups| popups.list[i].cancel_asked && popups.ask_frame == frame)
     }
 
     /// Answer the modal pop-up holding `node` ([`super::Lease::answer_modal`]):
-    /// its root, when that is an open modal pop-up's not asked to close in
-    /// the dispatch at `now`, dismissed for `reason` whatever it is. Returns
+    /// its root, when that is an open modal pop-up's not asked to close
+    /// since the last frame, dismissed for `reason` whatever it is. Returns
     /// whether it was: false for one already answered, asked, closing or
     /// gone, and for a node in no modal pop-up.
-    pub(super) fn answer_modal(&mut self, node: NodeId, reason: Reason, now: Instant) -> bool {
-        let Some(i) = self.open_modal_holding(node) else {
+    pub(super) fn answer_modal(&mut self, node: NodeId, reason: Reason) -> bool {
+        let Some((i, _)) = self.open_modal_holding(node) else {
             return false;
         };
-        if self.asked_at(i, now) {
+        if self.asked(i) {
             return false;
         }
         self.tree.owe_popup(i, reason);
@@ -2381,33 +2389,40 @@ impl Phases {
     }
 
     /// Note that the open modal pop-up holding `node` was asked to close
-    /// ([`super::Lease::ask_modal`]) in the dispatch at `now`: in it, the
-    /// pop-up takes no answer. An ask at another clock sample clears the
-    /// table's older asks first. Returns whether `node` is in an open modal
-    /// pop-up.
-    pub(super) fn ask_modal(&mut self, node: NodeId, now: Instant) -> bool {
-        let Some(i) = self.open_modal_holding(node) else {
+    /// ([`super::Lease::ask_modal`]): until the next frame begins it takes
+    /// no answer. An ask after a later frame clears the table's older asks
+    /// first. The ask also marks the pop-up root's Props, so that frame
+    /// comes even when the owner changes nothing, and the ask never outlives
+    /// it. Returns whether `node` is in an open modal pop-up.
+    #[cold]
+    pub(super) fn ask_modal(&mut self, node: NodeId) -> bool {
+        let Some((i, root)) = self.open_modal_holding(node) else {
             return false;
         };
-        let epoch = Some(now);
+        let frame = Some(self.number);
         let Some(popups) = self.tree.popups_mut() else {
             return false;
         };
-        if popups.ask_epoch != epoch {
+        if popups.ask_frame != frame {
             for popup in &mut popups.list {
                 popup.cancel_asked = false;
             }
-            popups.ask_epoch = epoch;
+            popups.ask_frame = frame;
         }
         popups.list[i].cancel_asked = true;
+        // A sleeping root's mark would be parked, asking no frame; no pop-up
+        // root sleeps.
+        debug_assert!(!Tree::asleep(&self.tree.table, root), "{root:?} sleeps");
+        let tree = &mut self.tree;
+        dirty(&mut tree.table, &mut tree.work, root, PROPS);
         true
     }
 
-    /// Whether the open modal pop-up holding `node` was asked to close in
-    /// the dispatch at `now` ([`super::Lease::modal_asked`]).
-    pub(super) fn modal_asked(&self, node: NodeId, now: Instant) -> bool {
+    /// Whether the open modal pop-up holding `node` was asked to close since
+    /// the last frame ([`super::Lease::modal_asked`]).
+    pub(super) fn modal_asked(&self, node: NodeId) -> bool {
         self.open_modal_holding(node)
-            .is_some_and(|i| self.asked_at(i, now))
+            .is_some_and(|(i, _)| self.asked(i))
     }
 
     /// The close of the pop-up rooted at `root`, before it unmounts or

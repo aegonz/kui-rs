@@ -145,48 +145,44 @@ impl Lease<'_> {
     }
 
     /// Answer the modal pop-up that holds `node` (an alert, answered by
-    /// one of its buttons or by its root), in the dispatch at `now`
-    /// ([`EventCx::now`]): it closes for `reason`, whatever the reason, as a
-    /// press outside closes a menu: its root turns inert and hears
-    /// [`crate::input::Event::Dismiss`] after this input, which its body
-    /// hands to its owner. An opening is answered once: true for its first
-    /// answer, false for any later one (a second Enter or press in the same
-    /// dispatch, before it is gone), for one in a dispatch it was asked to
-    /// close in ([`Self::ask_modal`]), and for a node in no open modal
-    /// pop-up. It is the node's own pop-up, not the one in front: a press
-    /// held on a lower alert's button and let go over a newer one answers
-    /// the lower, and so does a press on it while the one above fades.
+    /// one of its buttons or by its root): it closes for `reason`, whatever
+    /// the reason, as a press outside closes a menu: its root turns inert
+    /// and hears [`crate::input::Event::Dismiss`] after this input, which
+    /// its body hands to its owner. An opening is answered once: true for
+    /// its first answer, false for any later one (a second Enter or press
+    /// before it is gone), for one asked to close since the last frame
+    /// ([`Self::ask_modal`]), and for a node in no open modal pop-up. It
+    /// is the node's own pop-up, not the one in front: a press held on a
+    /// lower alert's button and let go over a newer one answers the lower,
+    /// and so does a press on it while the one above fades.
     /// Unlike Escape's [`EventCx::dismiss`], a modal pop-up's
     /// [`Reason::Cancel`] closes it here: its Cancel button was pressed.
-    pub fn answer_modal(&mut self, node: NodeId, reason: Reason, now: Instant) -> bool {
-        self.phases.answer_modal(node, reason, now)
+    pub fn answer_modal(&mut self, node: NodeId, reason: Reason) -> bool {
+        self.phases.answer_modal(node, reason)
     }
 
     /// Note that the modal pop-up holding `node` (a sheet, by Escape or its
-    /// Cancel) was asked to close, in the dispatch at `now`
-    /// ([`EventCx::now`], the frame's clock sample): it stays open, as its
-    /// owner decides, but takes no answer in that dispatch
-    /// ([`Self::modal_asked`], [`Self::answer_modal`]), so a confirm pressed
-    /// after the cancel in the same dispatch runs nothing. Every dispatch of
-    /// a later frame has another sample, so the ask holds for its own
-    /// dispatch only, wherever it came from (a key, a press, a deadline).
-    /// It does not reach a second dispatch before the frame that builds the
-    /// owner's answer (a window's dispatch before an app event, or of each
-    /// input while it is covered, has its own sample): there the owner's
-    /// confirm must read its own state, or be off while it decides.
-    /// A host that dispatches twice at one sample sees it hold across both:
-    /// a test that drives [`super::Phases::dispatch`] itself moves its
-    /// clock between dispatches, as a window's frames do. Returns whether
-    /// `node` is in an open modal pop-up.
-    pub fn ask_modal(&mut self, node: NodeId, now: Instant) -> bool {
-        self.phases.ask_modal(node, now)
+    /// Cancel) was asked to close: it stays open, as its owner decides, but
+    /// takes no answer until the next frame begins ([`Self::modal_asked`],
+    /// [`Self::answer_modal`]), so a confirm pressed after the cancel runs
+    /// nothing before the owner's answer is built: in the same dispatch,
+    /// and in any later one before that frame (a window dispatches what
+    /// waits before an app event, and each input as it comes while it is
+    /// covered). The ask marks the pop-up root's Props, so that frame comes
+    /// even when the owner changes nothing; a window that runs no frame (a
+    /// covered one) keeps the ask until it does. Wherever it came from (a
+    /// key, a press, a deadline), it ends there, also when that frame's
+    /// Builds run past their cap and leave the owner's answer to the next.
+    /// Returns whether `node` is in an open modal pop-up.
+    pub fn ask_modal(&mut self, node: NodeId) -> bool {
+        self.phases.ask_modal(node)
     }
 
-    /// Whether the modal pop-up holding `node` was asked to close in the
-    /// dispatch at `now` ([`Self::ask_modal`]): its confirm waits.
+    /// Whether the modal pop-up holding `node` was asked to close since the
+    /// last frame ([`Self::ask_modal`]): its confirm waits.
     #[must_use]
-    pub fn modal_asked(&self, node: NodeId, now: Instant) -> bool {
-        self.phases.modal_asked(node, now)
+    pub fn modal_asked(&self, node: NodeId) -> bool {
+        self.phases.modal_asked(node)
     }
 
     /// The part of the window a pop-up may use, in points from the

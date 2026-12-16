@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kui_core::cells::{ByPtr, Local};
 use kui_core::input::{
@@ -964,14 +964,17 @@ fn escape_then_enter_on_an_alert_runs_nothing() {
     }
 }
 
-/// Escape, then Enter, in one dispatch on a sheet: the cancel only asks,
-/// and the confirm waits out that dispatch, so a sheet its app closes on
-/// Cancel never confirms after it. This app keeps it open: the next Enter
-/// confirms. With Full Keyboard Access off (Enter from the field, at the
-/// root) and on (on the focused Save).
+/// Escape, then Enter, on a sheet: the cancel only asks, and the confirm
+/// waits for the next frame, the one that builds the app's answer, so a
+/// sheet its app closes on Cancel never confirms after it: in one
+/// dispatch, and in two before that frame (a window dispatches what waits
+/// before an app event, and each input as it comes while it is covered).
+/// This app keeps it open: the next Enter after that frame confirms. With
+/// Full Keyboard Access off (Enter from the field, at the root) and on (on
+/// the focused Save).
 #[test]
-fn a_sheets_confirm_waits_out_the_dispatch_of_its_cancel() {
-    for fka in [false, true] {
+fn a_sheets_confirm_waits_for_the_frame_after_its_cancel() {
+    for (fka, split) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut w = Window::new(Shows::Sheet { enabled: true }, fka);
         w.open(|page| &mut page.sheet);
         if fka {
@@ -981,17 +984,27 @@ fn a_sheets_confirm_waits_out_the_dispatch_of_its_cancel() {
             assert_eq!(w.phases.focused(), Some(save), "control: on Save");
         }
         w.push_key(NamedKey::Escape);
-        w.push_key(NamedKey::Enter);
-        w.phases.dispatch(&mut w.pending, Instant::now());
+        if split {
+            let t = Instant::now();
+            w.phases.dispatch(&mut w.pending, t);
+            w.push_key(NamedKey::Enter);
+            // A later sample, as the next dispatch has.
+            w.phases
+                .dispatch(&mut w.pending, t + Duration::from_millis(1));
+        } else {
+            w.push_key(NamedKey::Enter);
+            w.phases.dispatch(&mut w.pending, Instant::now());
+        }
         w.settle();
-        assert_eq!(w.page(|p| &p.asks), 1, "asked, fka {fka}");
+        let at = format!("fka {fka}, split {split}");
+        assert_eq!(w.page(|p| &p.asks), 1, "asked, {at}");
         assert_eq!(w.page(|p| &p.reason), Some(Reason::Cancel));
-        assert_eq!(w.page(|p| &p.confirms), 0, "no confirm after it, fka {fka}");
+        assert_eq!(w.page(|p| &p.confirms), 0, "no confirm after it, {at}");
         w.key(NamedKey::Enter);
         assert_eq!(
             w.page(|p| &p.confirms),
             1,
-            "kept open: the next Enter, fka {fka}"
+            "kept open: the next Enter, {at}"
         );
     }
 }

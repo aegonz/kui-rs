@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
@@ -214,11 +214,10 @@ pub trait Click: Copy + PartialEq + Send + 'static {
     fn click(&self, lease: &mut Lease<'_>);
 
     /// Run it from `node`, the control activated (a button, a pop-up's
-    /// root), in the dispatch at `now` ([`EventCx::now`]): [`Self::click`]
-    /// unless it acts on where and when it was activated, as an alert's
-    /// button answers its own alert.
-    fn click_from(&self, lease: &mut Lease<'_>, node: NodeId, now: Instant) {
-        let _ = (node, now);
+    /// root): [`Self::click`] unless it acts on where it was activated, as
+    /// an alert's button answers its own alert.
+    fn click_from(&self, lease: &mut Lease<'_>, node: NodeId) {
+        let _ = node;
         self.click(lease);
     }
 }
@@ -1192,8 +1191,8 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
                 |i| button_state(i, enabled, staged, blocked),
             );
             if fired {
-                let (node, now) = (cx.node(), cx.now());
-                on_click.click_from(cx.lease(), node, now);
+                let node = cx.node();
+                on_click.click_from(cx.lease(), node);
             }
             return handled;
         }
@@ -1211,8 +1210,8 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
             |i| button_state(i, enabled, staged, blocked),
         );
         if out.activate {
-            let (node, now) = (cx.node(), cx.now());
-            on_click.click_from(cx.lease(), node, now);
+            let node = cx.node();
+            on_click.click_from(cx.lease(), node);
         }
         out.handled
     }

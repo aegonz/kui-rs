@@ -14,6 +14,7 @@ use kui_core::input::NamedKey;
 use kui_core::layout::Size;
 use kui_core::node::{NodeFlags, NodeId};
 use kui_core::phase::{Action, ActionCx, Config, Marks, Phases, StateId};
+use kui_host::event::WindowEvent;
 use kui_records::{FrameDelta, PropId, RowLocal};
 use kui_text::StyleId;
 use kui_theme_rubber::RUBBER_POPUP_METRICS;
@@ -43,6 +44,9 @@ enum Kind {
     Popover,
     List,
     Sheet,
+    /// A sheet whose Enter runs the page's press (its confirm), with no
+    /// control in it, so Enter reaches its root.
+    SheetEnter,
     /// Two rows, each a plain container with a button and a list from one
     /// call: the first row's is `open`, the second's `other`.
     Rows,
@@ -116,12 +120,19 @@ impl Component for PageView {
                 return;
             };
             let on_dismiss = Action::new(st, (), dismissed);
+            if self.kind == Kind::SheetEnter {
+                let popup = Popup::sheet(on_dismiss).on_enter(Action::on(st, press), true);
+                ui.popup(&open, popup).show(|ui| {
+                    ui.add(Spacer::fixed(Size::new(PANEL[0], PANEL[1])));
+                });
+                return;
+            }
             let anchor = Anchor::node(anchor);
             let popup = match self.kind {
                 Kind::Menu => Popup::menu(anchor, on_dismiss),
                 Kind::Popover => Popup::popover(anchor, on_dismiss),
                 Kind::List | Kind::Rows => Popup::list(anchor, on_dismiss),
-                Kind::Sheet => Popup::sheet(on_dismiss),
+                Kind::Sheet | Kind::SheetEnter => Popup::sheet(on_dismiss),
             };
             // Its panel is the item and room beside it, which takes no
             // press of its own.
@@ -501,6 +512,39 @@ fn a_sheets_cancel_only_asks() {
     assert_eq!(w.roots().len(), 1, "it stays");
     let stats = w.phases().popups();
     assert_eq!((stats.open, stats.latched), (1, 0));
+}
+
+/// A covered window dispatches each input as it comes and runs no frame:
+/// a sheet asked to close by Escape takes no Enter until a frame builds its
+/// owner's answer, here at its exposure, so a cancel the owner takes never
+/// confirms after it; the owner keeps it open, and then Enter confirms.
+/// The control: Enter confirms before the cancel.
+#[test]
+fn a_covered_sheets_cancel_holds_its_enter_until_a_frame() {
+    let mut w = Window::new(Kind::SheetEnter);
+    w.write(|page, marks| {
+        page.closes.set(marks, false);
+        page.open.edit(marks, PopupState::open);
+    });
+    w.key(NamedKey::Enter, Modifiers::NONE);
+    assert_eq!(w.page().1, 1, "control: Enter confirms");
+    w.harness.send(WindowEvent::Occluded { occluded: true });
+    let covered = w.harness.now();
+    w.harness.run_until(covered);
+    let presents = w.harness.presents();
+    w.harness.key_named(NamedKey::Escape, Modifiers::NONE);
+    w.harness.run_until(covered + Duration::from_millis(1));
+    w.harness.key_named(NamedKey::Enter, Modifiers::NONE);
+    w.harness.run_until(covered + Duration::from_millis(2));
+    let (open, presses, heard) = w.page();
+    assert_eq!(heard, Some(Reason::Cancel), "asked");
+    assert_eq!(presses, 1, "no confirm after the cancel");
+    assert!(open.is_open());
+    assert_eq!(w.harness.presents(), presents, "control: no frame, covered");
+    w.harness.send(WindowEvent::Occluded { occluded: false });
+    w.harness.steps(2);
+    w.key(NamedKey::Enter, Modifiers::NONE);
+    assert_eq!(w.page().1, 2, "after a frame, Enter confirms");
 }
 
 /// A held Escape asks a sheet's owner once: its repeats ask nothing.

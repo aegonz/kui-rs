@@ -14,8 +14,6 @@ mod surface;
 #[cfg(test)]
 mod tests;
 
-use std::time::Instant;
-
 use kui_core::node::{NodeFlags, NodeId};
 pub use kui_core::overlay::{
     Anchor, Dismiss, Edge, Focus, Hits, Motion, Place, PopupSpec, Reason, Side, Tier,
@@ -269,8 +267,10 @@ impl<S, M, E> Popup<S, M, E> {
     /// control or text field took it) and `enabled` reads true: the default
     /// button's action, of a sheet or an alert. While `enabled` reads false
     /// the key is taken and does nothing; a held key runs it once (its
-    /// repeats do nothing). `enabled` is `true`, or a `bool` cell read when
-    /// the key is pressed; `()` reads false, so it never runs.
+    /// repeats do nothing). A sheet asked to close (its Escape) takes the
+    /// key and runs nothing until the next frame. `enabled` is `true`, or a
+    /// `bool` cell read when the key is pressed; `()` reads false, so it
+    /// never runs.
     #[must_use]
     pub fn on_enter<C: Click, B: BoolSource>(
         self,
@@ -357,9 +357,9 @@ impl<C: Click, B: BoolSource> Click for OnEnter<C, B> {
         }
     }
 
-    fn click_from(&self, lease: &mut Lease<'_>, node: NodeId, now: Instant) {
+    fn click_from(&self, lease: &mut Lease<'_>, node: NodeId) {
         if self.enabled.peek_bool(lease) {
-            self.click.click_from(lease, node, now);
+            self.click.click_from(lease, node);
         }
     }
 }
