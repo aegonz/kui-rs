@@ -159,7 +159,7 @@ pub use memo::Memo;
 pub use memo::MemoMutant;
 #[cfg(feature = "mutants")]
 pub use overlay::PopupMutant;
-pub use overlay::{InitCx, MAX_HEARD, MAX_WINDOW_STATES};
+pub use overlay::{InitCx, MAX_HEARD, MAX_KEY_HOMES, MAX_WINDOW_STATES};
 #[cfg(feature = "mutants")]
 pub use reconcile::ReconcileMutant;
 pub use reconcile::{AlwaysRebuild, Kids, Named};
@@ -396,7 +396,8 @@ pub trait Body: Any + Send + 'static {
     /// pointer events only with [`NodeFlags::POINTER`], and key events
     /// when it has the focus or, with [`NodeFlags::KEYS`], first when it
     /// holds the pointer's capture, then when it is on the focus's path, or
-    /// when it is the last root with `KEYS` while nothing has the focus. An
+    /// while nothing has the focus, when it is the key home that may hear
+    /// ([`Lease::set_key_home`]), and after it the last root with `KEYS`. An
     /// unhandled event bubbles to the next ancestor that takes it; the
     /// writes are a lease's ([`EventCx::update`]), so they show in this
     /// frame. A reconcile's child reads its props with [`EventCx::props`].
@@ -1872,6 +1873,9 @@ impl Tree {
             debug_assert_eq!(loop_below, 0, "unmounted loops without anim or band flags");
         }
         self.work.unmounted(&self.table, count);
+        // The key homes in it leave with it (F-932): once an unmount, so no
+        // input pays for it.
+        self.drop_gone_key_homes();
         self.restructures += 1;
         self.mark_parent(parent, Change::Other);
         // A pop-up's root unmounted by hand (a lease, its own handler): its
@@ -6411,6 +6415,45 @@ impl Lease<'_> {
     /// handler or outside one.
     pub fn focus(&mut self, to: Option<NodeId>) {
         self.phases.ask_focus(to);
+    }
+
+    /// Name `node` a key home of the window when `on`, or drop it when not
+    /// (F-932): a node a key goes to first while nothing has the focus,
+    /// before the last root with [`NodeFlags::KEYS`], as macOS sends keys
+    /// to a window's main scroll view. The window keeps the last
+    /// [`MAX_KEY_HOMES`] named, the newest first: naming one again makes it
+    /// the newest, and naming a fifth drops the oldest, which hears again
+    /// only when it is named again. The order is the order of naming, not
+    /// of roots.
+    ///
+    /// A key goes to the newest that may hear one: mounted with `KEYS`,
+    /// shown (not hidden or asleep), in no closing (inert) root, and in no
+    /// root below one that carries `KEYS` or [`NodeFlags::MODAL`] (a modal
+    /// root, or a pop-up root that takes keys, hears first, as it does
+    /// with no key home). So when the newest unmounts, sleeps or goes
+    /// under a sheet, the one named before it takes the keys again. A
+    /// newest that heard the key first as its captor passes it to the last
+    /// root, not to an older one, so a press and its repeats name one node.
+    ///
+    /// It hears what the key route carries with no focus: a fresh press, a
+    /// modifier's own key edge and a menu command, at its own origin, and
+    /// the repeats of a press it took. What it does not handle goes on to
+    /// the last root with `KEYS`, then to the last-stop hotkeys, as before;
+    /// what it handles, they do not hear (a preempting hotkey still hears
+    /// first). A focus anywhere takes the keys first, a pop-up root's own
+    /// included (a sheet with no Tab stop focuses its root, so a key home
+    /// in it hears nothing while it is open). An unmount drops it.
+    /// A node not mounted is not named. A Build names one through
+    /// [`Kids::set_key_home`], as a main scroll does each time it builds.
+    pub fn set_key_home(&mut self, node: NodeId, on: bool) {
+        self.phases.tree.name_key_home(node, on);
+    }
+
+    /// The key home a key would go to now if nothing had the focus
+    /// ([`Self::set_key_home`]): the newest named that may hear one.
+    #[must_use]
+    pub fn key_home(&self) -> Option<NodeId> {
+        self.phases.live_key_home(None)
     }
 
     /// Replace `node`'s flags but the ones fixed at mount

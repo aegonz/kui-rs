@@ -838,8 +838,9 @@ pub enum Event<'a> {
     /// way a key goes: to a captor with
     /// [`crate::node::NodeFlags::KEYS`], then the focused node and up its
     /// ancestors with `KEYS` until one handles it, or with no focus the
-    /// last root with `KEYS`. A focus that takes text gets Select All as
-    /// the text command, [`TextEvent::Command`] with
+    /// key home ([`crate::phase::Lease::set_key_home`]), then the last root
+    /// with `KEYS`. A focus that takes text gets Select All as the text
+    /// command, [`TextEvent::Command`] with
     /// [`TextCommand::SelectAll`], so a field handles one form; when it
     /// does not handle it, its ancestors with `KEYS` hear it as this
     /// command, as the Command-A key goes on to them. One no node handles

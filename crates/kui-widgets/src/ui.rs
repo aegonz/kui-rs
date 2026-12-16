@@ -698,6 +698,8 @@ impl<'k> Ui<'k> {
             ScrollFrameBody::<A>::new,
             site.data,
         )?;
+        // The window's key home while it is main ([`Scroll::main`], F-932).
+        self.kids.set_key_home(frame, scroll.main);
         let mut frame_ui = Ui::new(self.kids.nest(frame), rd, look);
         let port = frame_ui.bind(
             PORT_KEY,
@@ -1521,6 +1523,16 @@ impl<A: ScrollAt> Node<'_, '_, Scroll<A>> {
     #[inline]
     pub const fn focusable(mut self, on: bool) -> Self {
         self.parent = self.parent.focusable(on);
+        self
+    }
+
+    /// Make it the window's main scroll ([`Scroll::main`]): while nothing
+    /// has the key focus, its keys scroll it. The last main scroll built
+    /// hears them; when it unmounts, sleeps or goes under a sheet, the one
+    /// built before it hears them again.
+    #[inline]
+    pub const fn main(mut self) -> Self {
+        self.parent = self.parent.main();
         self
     }
 }

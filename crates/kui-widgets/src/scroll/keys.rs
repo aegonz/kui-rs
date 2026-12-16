@@ -1,9 +1,9 @@
 //! The keys that scroll, and how far one step goes.
 //!
 //! A key the controls inside a [`super::Scroll`] left bubbles to its frame,
-//! which reads it with [`scroll_key`] and moves with [`scroll_step`]. An app
-//! that maps a key itself (with no focus, no scroll hears one) calls the
-//! same two.
+//! which reads it with [`scroll_key`] and moves with [`scroll_step`]. With
+//! no focus, only a main scroll ([`super::Scroll::main`]) hears one; an app
+//! that maps a key itself calls the same two.
 
 use kui_core::input::{Key, Modifiers, NamedKey};
 use kui_core::layout::Axis;
