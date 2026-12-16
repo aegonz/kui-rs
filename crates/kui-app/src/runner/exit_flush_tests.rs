@@ -6,9 +6,9 @@
 //! of stores belong to the process, so a case's unsaved or stuck store would
 //! hold up the other tests' exits (each exit's flush would wait for it, and
 //! their worker drains would shift), and a stuck one would outlive its case.
-//! A child that has not ended within [`WATCHDOG`] is killed, and its case
-//! fails (an exit that hangs); a child whose parent is gone ends itself
-//! soon after.
+//! A child that has not ended within [`WATCHDOG`] of the parent's running
+//! time is killed, and its case fails (an exit that hangs); a child whose
+//! parent is gone ends itself soon after.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -29,14 +29,54 @@ use crate::persist::tests::{flushes, last, last_wait};
 /// The child's environment variable: the case it runs.
 const CHILD: &str = "KUI_APP_EXIT_FLUSH_CHILD";
 
-/// How long a child may run before it is killed and its case fails.
+/// The child's environment variable: its parent's process id.
+const PARENT: &str = "KUI_APP_EXIT_FLUSH_PARENT";
+
+/// How long a child may run before it is killed and its case fails, in
+/// the parent's running time ([`Running`]).
 const WATCHDOG: Duration = Duration::from_secs(30);
+
+/// The most one of the watchdog's polls counts ([`Running`]).
+const POLL_MOST: Duration = Duration::from_secs(1);
+
+/// The time a process ran, read from its own polls: each adds what passed
+/// since the last, but at most [`POLL_MOST`]. A process stopped for a while
+/// (a test run frozen with SIGSTOP while a timing check runs beside it,
+/// then resumed) or starved on a loaded machine counts little of it, so a
+/// bound read on it holds there, while a child that hangs still fails
+/// after about [`WATCHDOG`].
+struct Running {
+    last: Instant,
+    ran: Duration,
+}
+
+impl Running {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            ran: Duration::ZERO,
+        }
+    }
+
+    /// The time run so far, this poll's share added.
+    fn poll(&mut self) -> Duration {
+        let now = Instant::now();
+        self.ran += now.duration_since(self.last).min(POLL_MOST);
+        self.last = now;
+        self.ran
+    }
+}
 
 /// What a bounded exit may take past [`PERSIST_FLUSH_BOUND`]: the hook, the
 /// worker's stop and the scheduler, on a loaded machine. The design's row
 /// `exit/flush_bound` gives 5 ms on a quiet one; each case prints the whole
 /// exit's time and the flush's own wait.
 const SLACK: Duration = Duration::from_millis(100);
+
+/// A bound on the exit flush's own wait that a loaded machine's scheduler
+/// cannot reach and a flush that overruns its bound on a held store does:
+/// four times [`PERSIST_FLUSH_BOUND`].
+const LOOSE: Duration = PERSIST_FLUSH_BOUND.saturating_mul(4);
 
 /// The child: runs the case [`CHILD`] names, and says it passed. Does
 /// nothing outside a case's own run.
@@ -46,7 +86,28 @@ fn child() {
         return;
     };
     // A child whose parent was killed inside the watchdog's window has no
-    // one to kill it: a hung case ends itself, failing, soon after.
+    // one to kill it: it ends itself, failing, once it sees the parent gone
+    // (an order, not a time, so a stopped or loaded machine cannot end a
+    // healthy case). The parent names itself, so one gone before the child
+    // first looks counts too. Off Unix, where no parent can be read, after
+    // a wall-clock time, which a stopped machine can cut short (no KUI
+    // target today).
+    #[cfg(unix)]
+    {
+        let parent: u32 = std::env::var(PARENT)
+            .ok()
+            .and_then(|id| id.parse().ok())
+            .expect("the parent named itself");
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(100));
+                if std::os::unix::process::parent_id() != parent {
+                    std::process::exit(3);
+                }
+            }
+        });
+    }
+    #[cfg(not(unix))]
     thread::spawn(|| {
         thread::sleep(WATCHDOG + Duration::from_secs(5));
         std::process::exit(3);
@@ -89,7 +150,8 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<String>
 }
 
 /// Runs `case` in a child process and fails unless it passed: it ended
-/// within [`WATCHDOG`] (else it is killed), with success, saying so.
+/// within [`WATCHDOG`] of this process's running time (else it is killed),
+/// with success, saying so.
 fn in_child(case: &str) {
     let test = concat!(module_path!(), "::child");
     let test = test.split_once("::").map_or(test, |(_, path)| path);
@@ -97,6 +159,7 @@ fn in_child(case: &str) {
         Command::new(std::env::current_exe().expect("the test binary"))
             .args([test, "--exact", "--nocapture", "--test-threads=1"])
             .env(CHILD, case)
+            .env(PARENT, std::process::id().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -105,12 +168,12 @@ fn in_child(case: &str) {
     );
     let out = drain(child.0.stdout.take());
     let err = drain(child.0.stderr.take());
-    let deadline = Instant::now() + WATCHDOG;
+    let mut running = Running::new();
     let status = loop {
         if let Some(status) = child.0.try_wait().expect("the child's status") {
             break Some(status);
         }
-        if Instant::now() >= deadline {
+        if running.poll() >= WATCHDOG {
             let _ = child.0.kill();
             let _ = child.0.wait();
             break None;
@@ -377,9 +440,17 @@ fn bounded() {
 /// Test 32 (`slow_on_close_last_complete`): a close handler past the exit
 /// bound, detached while it still runs: it handed one store its whole
 /// value, then stuck inside a second store's `update`, half done. The hook
-/// reads an unclean close; the exit still flushes, within the bound: the
+/// reads an unclean close; the exit still flushes, and is bounded: the
 /// first store's file holds the last complete hand-over, the second's its
 /// last good save, never the half-written value.
+///
+/// The bound is an order first: the exit returns while the handler is
+/// still stuck, for good, and the flush says it timed out on the store the
+/// handler holds. The flush's own wait is then held to a loose bound
+/// ([`LOOSE`]); test 31 times the bound closely. The first store's file is
+/// read once it lands: only the exit flush can write it (the quiet periods
+/// are ten minutes), and on a loaded disk it may land after the flush has
+/// timed out on the other.
 #[test]
 fn slow_on_close_last_complete() {
     in_child("slow_close");
@@ -406,8 +477,10 @@ fn slow_close() {
             }
         });
     });
+    // The handler says so before it sticks; one that ended first dropped
+    // its sender: the error.
     entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv()
         .expect("the handler reached the second store");
     assert_eq!(exit, UiThreadExit::Detached);
     let clean = Arc::new(AtomicBool::new(true));
@@ -435,15 +508,21 @@ fn slow_close() {
         !clean.load(Ordering::SeqCst),
         "the hook read an unclean close"
     );
-    assert!(took <= PERSIST_FLUSH_BOUND + SLACK, "bounded: {took:?}");
-    assert_eq!(
-        on_disk::<Note>(&dir.0),
-        Some(Note {
-            closed: 7,
-            hooked: 0
-        }),
-        "the last complete hand-over"
-    );
+    let waited = last_wait().expect("the flush's wait");
+    assert!(waited < LOOSE, "the flush overran its bound: {waited:?}");
+    let handed = Note {
+        closed: 7,
+        hooked: 0,
+    };
+    let mut running = Running::new();
+    while on_disk::<Note>(&dir.0).as_ref() != Some(&handed) {
+        assert!(
+            running.poll() < WATCHDOG / 2,
+            "the last complete hand-over: {:?}",
+            on_disk::<Note>(&dir.0)
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(
         on_disk::<Other>(&dir.0),
         Some(Other { n: 1 }),
