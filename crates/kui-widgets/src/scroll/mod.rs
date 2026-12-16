@@ -756,6 +756,9 @@ pub struct Scroll<A: ScrollAt = StateId<ScrollState>> {
     /// Whether it takes the key focus itself (defaults to `false`): see
     /// [`Self::focusable`].
     pub focusable: bool,
+    /// Whether it is the window's main scroll (defaults to `false`): see
+    /// [`Self::main`].
+    pub main: bool,
 }
 
 impl<A: ScrollAt> Scroll<A> {
@@ -770,6 +773,7 @@ impl<A: ScrollAt> Scroll<A> {
             scrollbar: false,
             scroll_keys: true,
             focusable: false,
+            main: false,
         }
     }
 
@@ -836,6 +840,30 @@ impl<A: ScrollAt> Scroll<A> {
     #[must_use]
     pub const fn focusable(mut self, on: bool) -> Self {
         self.focusable = on;
+        self
+    }
+
+    /// Make it the window's main scroll, as macOS sends keys to a window's
+    /// main scroll view: while nothing has the key focus, the keys that
+    /// scroll ([`Self::scroll_keys`]) scroll it (F-932). Each build names its
+    /// frame the window's newest key home
+    /// ([`kui_core::phase::Lease::set_key_home`]), and a build that is not
+    /// main drops it. With several, the last one built hears (the order of
+    /// building, not of pop-ups); when it unmounts, sleeps (a tab view's
+    /// hidden page), is hidden or goes under a sheet or a pop-up that takes
+    /// keys, the one built before it hears again, with no rebuild: the
+    /// window's main scroll takes the keys back when a sheet closes. A
+    /// window keeps the last [`kui_core::phase::MAX_KEY_HOMES`] named: one
+    /// more alive at once pushes the oldest out, which hears again only
+    /// when it builds again. A held key's repeats go to it as the press
+    /// did, so a held Down keeps scrolling. A focus anywhere takes the keys
+    /// first, a pop-up's own included: a sheet with no Tab stop puts the
+    /// focus on its root, so a main scroll in it hears no key while it is
+    /// open. With its keys off it takes none, and a key it leaves goes on
+    /// to the app's last stop.
+    #[must_use]
+    pub const fn main(mut self) -> Self {
+        self.main = true;
         self
     }
 

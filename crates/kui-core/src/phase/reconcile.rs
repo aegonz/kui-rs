@@ -596,6 +596,17 @@ impl Kids<'_> {
         self.prev.map_or(At::Start, At::After)
     }
 
+    /// Name `node` (it should be a child named in this pass) the window's
+    /// newest key home when `on`, or drop it when not
+    /// ([`super::Lease::set_key_home`], F-932): a main scroll names its
+    /// frame each time it builds, and a scroll that is not main drops its
+    /// own. On, the first naming in a window may make its cold side (one
+    /// allocation, once); off it never does, and costs a load and up to
+    /// [`super::MAX_KEY_HOMES`] compares.
+    pub fn set_key_home(&mut self, node: NodeId, on: bool) {
+        self.tree.name_key_home(node, on);
+    }
+
     /// The reconcile of `child`'s children, nested in this one: its calls
     /// name them as [`Self::child`] names this node's, and it ends when it
     /// is dropped, unmounting the children it did not name (reported as

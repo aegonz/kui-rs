@@ -106,10 +106,13 @@
 //! not handle (a body's default). Unless the captor handled it, it goes
 //! on to the focused node, then up its ancestors to each node with
 //! `KEYS`, until one handles it, passing the captor over: a node hears a
-//! key once. With no focus, it goes to the last root with `KEYS` or
-//! [`NodeFlags::MODAL`] (unless that is the captor, and delivering only
-//! when that root carries `KEYS`), so a tooltip root does not silence
-//! the main root's keys and a modal root takes them by carrying it. If
+//! key once. With no focus, it goes first to the newest key home that
+//! may hear it ([`Lease::set_key_home`]: a main scroll's frame, as macOS
+//! sends keys to a window's main scroll view), then to the last root with
+//! `KEYS` or [`NodeFlags::MODAL`] (unless that is the captor or the key
+//! home, and delivering only when that root carries `KEYS`), so a tooltip
+//! root does not silence the main root's keys and a modal root takes them
+//! by carrying it. A key home below such a root hears none. If
 //! the route leaves a fresh press or command unhandled and a hotkey node
 //! is mounted, it gets a final pass with [`Pass::LastStop`] (also with
 //! no focus, and for a command before the beep). When a `MODAL` root
@@ -120,9 +123,9 @@
 //! along the key route: a route-node holder gets repeats only while a
 //! fresh press would still reach it (it is the focus, a `KEYS` ancestor
 //! on the focus path, the `KEYS` captor, or with no focus the `KEYS` key
-//! root), else dropped; its release always reaches the holder while
-//! mounted, even if focus moved or cleared or a `KEYS` or `MODAL` overlay
-//! mounted mid-press. The hotkey node always gets both repeats and
+//! root or the key home that may hear one), else dropped; its release
+//! always reaches the holder while mounted, even if focus moved or cleared
+//! or a `KEYS` or `MODAL` overlay mounted mid-press. The hotkey node always gets both repeats and
 //! release. A press nobody handled, a release with no recorded press, and
 //! the rest of a press whose holder unmounted reach no node (though every
 //! non-modifier release still updates [`EventCx::last_key_up`]). Modifier
@@ -2881,8 +2884,9 @@ impl Phases {
     /// Whether `holder` (a live route node holding a key's press) would
     /// still be reached by a fresh press: it is the `KEYS` captor, the
     /// focus, a `KEYS` ancestor on the focus path, or — with no focus —
-    /// the key root carrying `KEYS` (MT-D2 §3.1): a node the focus left
-    /// hears the release only.
+    /// the key root carrying `KEYS` (MT-D2 §3.1) or the key home that may
+    /// hear one ([`Lease::set_key_home`]): a node the focus left hears the
+    /// release only.
     fn holder_takes_repeat(&self, holder: NodeId) -> bool {
         if self.key_captor() == Some(holder) {
             return true;
@@ -2899,7 +2903,8 @@ impl Phases {
                             .any(|hop| hop.node == holder))
             }
             None => {
-                self.key_root() == Some(holder) && has(&self.tree.table, holder, NodeFlags::KEYS)
+                (self.key_root() == Some(holder) && has(&self.tree.table, holder, NodeFlags::KEYS))
+                    || self.live_key_home(None) == Some(holder)
             }
         }
     }
@@ -4366,7 +4371,8 @@ impl Phases {
     /// command takes: first to the captor when it has `KEYS`; unless it
     /// handled the event, to the focused node, then up its ancestors with
     /// `KEYS` in place until one handles it, passing the captor; with no
-    /// focus, to the last root with `KEYS` unless that is the captor. A
+    /// focus, to the key home ([`Lease::set_key_home`]) when it may hear
+    /// one, then to the last root with `KEYS` unless that is the captor. A
     /// captor that does not handle the event (a body's default) passes it
     /// on. Returns the node that handled it.
     pub(super) fn key_route(
@@ -4421,9 +4427,11 @@ impl Phases {
     }
 
     /// The key route after the captor (`heard`, which passed `event` on):
-    /// the focus path walked in place, or with no focus the last root with
-    /// `KEYS` or `MODAL` (delivering only when it carries `KEYS`, and not
-    /// when it is the captor). Returns the node that handled it.
+    /// the focus path walked in place, or with no focus the key home
+    /// ([`Lease::set_key_home`]) when it may hear one, then the last root
+    /// with `KEYS` or `MODAL` (delivering only when it carries `KEYS`, and
+    /// not when it is the captor or the key home). Returns the node that
+    /// handled it.
     fn past_captor(
         &mut self,
         heard: Option<NodeId>,
@@ -4433,24 +4441,37 @@ impl Phases {
         now: Instant,
     ) -> Option<NodeId> {
         if self.tree.focus.is_some() {
-            self.keys_along(0, heard, event, code, stamp, now)
-        } else if let Some(node) = self
-            .key_root()
-            .filter(|&node| Some(node) != heard && has(&self.tree.table, node, NodeFlags::KEYS))
-        {
+            return self.keys_along(0, heard, event, code, stamp, now);
+        }
+        let kp = KeyPass {
+            pass: Pass::Route,
+            key_code: code,
+        };
+        // With no focus the key home hears it first (F-932), then the last
+        // root with `KEYS`.
+        let home = self.live_key_home(heard);
+        if let Some(node) = home {
+            // Not a root, as the key root is: its origin is walked.
             let hop = Hop {
                 node,
-                origin: Point::ZERO,
-            };
-            let kp = KeyPass {
-                pass: Pass::Route,
-                key_code: code,
+                origin: self.origin_of(node),
             };
             let (handled, _) = self.deliver_key(hop, event, stamp, now, kp);
-            (handled == Handled::Yes).then_some(node)
-        } else {
-            None
+            if handled == Handled::Yes {
+                return Some(node);
+            }
         }
+        let node = self.key_root().filter(|&node| {
+            Some(node) != heard
+                && Some(node) != home
+                && has(&self.tree.table, node, NodeFlags::KEYS)
+        })?;
+        let hop = Hop {
+            node,
+            origin: Point::ZERO,
+        };
+        let (handled, _) = self.deliver_key(hop, event, stamp, now, kp);
+        (handled == Handled::Yes).then_some(node)
     }
 
     /// An event on the key route along `focus_path` in place from index
@@ -4506,6 +4527,55 @@ impl Phases {
     #[cfg(test)]
     pub(in crate::phase) const fn held_keys_size() -> usize {
         size_of::<HeldKeys>()
+    }
+
+    /// The key home that hears a key with no focus ([`Lease::set_key_home`]):
+    /// the newest named that may hear one, unless that is `heard` (the
+    /// captor, which heard it first): then none, and no older one either, so
+    /// a press and its repeats name the same node. One load when none is
+    /// named, two once the window's cold side exists; it runs only on the
+    /// no-focus branch.
+    pub(super) fn live_key_home(&self, heard: Option<NodeId>) -> Option<NodeId> {
+        let homes = self.tree.key_homes()?;
+        homes
+            .newest_first()
+            .find(|&node| self.may_hear_keys(node))
+            .filter(|&node| Some(node) != heard)
+    }
+
+    /// Whether the key home `node` may hear a key: mounted with `KEYS`, its
+    /// root taking keys ([`Self::root_refuses_keys`]), and shown (not
+    /// hidden or asleep).
+    fn may_hear_keys(&self, node: NodeId) -> bool {
+        has(&self.tree.table, node, NodeFlags::KEYS)
+            && !self.root_refuses_keys(node)
+            && !hidden(&self.tree, node)
+    }
+
+    /// Whether `node`'s root is closing (inert), or lies below a root that
+    /// is not closing and carries `KEYS` or `MODAL`: a modal root, or a
+    /// pop-up root that takes keys, which hears a key first, as it does
+    /// with no key home. A walk down the roots above it.
+    fn root_refuses_keys(&self, node: NodeId) -> bool {
+        let table = &self.tree.table;
+        let Some(own) = table.ancestors(node).last() else {
+            return true;
+        };
+        let mut root = table.roots().last();
+        while let Some(at) = root {
+            let Some(entry) = table.node(at) else {
+                return true;
+            };
+            let closing = entry.flags().contains(NodeFlags::INERT);
+            if at == own {
+                return closing;
+            }
+            if !closing && entry.flags().intersects(NodeFlags::KEYS | NodeFlags::MODAL) {
+                return true;
+            }
+            root = entry.prev_sibling();
+        }
+        true
     }
 
     /// The last root with `KEYS` or `MODAL`.

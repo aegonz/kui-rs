@@ -315,6 +315,61 @@ pub(crate) struct Overlay {
     pub(super) wheeled: Option<Instant>,
     /// The window's values, one a type ([`Lease::window_state`]).
     pub(super) values: Vec<(TypeId, Box<dyn Any + Send>)>,
+    /// The window's key homes: the nodes a key goes to first while nothing
+    /// has the focus ([`Lease::set_key_home`], F-932).
+    pub(super) key_homes: KeyHomes,
+}
+
+/// How many key homes a window keeps ([`Lease::set_key_home`]): naming a
+/// fifth drops the oldest.
+pub const MAX_KEY_HOMES: usize = 4;
+
+/// The key homes named and not unmounted, oldest first and the newest
+/// last, with no gap. Inline: naming one never allocates beyond the cold
+/// side itself.
+#[derive(Debug, Default)]
+pub(super) struct KeyHomes([Option<NodeId>; MAX_KEY_HOMES]);
+
+impl KeyHomes {
+    /// Whether none is named: one load.
+    pub(super) const fn is_empty(&self) -> bool {
+        self.0[0].is_none()
+    }
+
+    /// Name `node` the newest, moving it there if it was named already;
+    /// with four named, the oldest goes.
+    fn name(&mut self, node: NodeId) {
+        self.leave(node);
+        let ids = &mut self.0;
+        if ids[MAX_KEY_HOMES - 1].is_some() {
+            ids.rotate_left(1);
+            ids[MAX_KEY_HOMES - 1] = None;
+        }
+        if let Some(slot) = ids.iter_mut().find(|id| id.is_none()) {
+            *slot = Some(node);
+        }
+    }
+
+    /// Drop `node`, if it is named: up to four compares when it is not.
+    fn leave(&mut self, node: NodeId) {
+        if self.0.contains(&Some(node)) {
+            self.retain(|id| id != node);
+        }
+    }
+
+    /// Keep the ones `keep` takes, in their order.
+    fn retain(&mut self, mut keep: impl FnMut(NodeId) -> bool) {
+        let ids = std::mem::replace(&mut self.0, [None; MAX_KEY_HOMES]);
+        let kept = ids.into_iter().flatten().filter(|&id| keep(id));
+        for (slot, id) in self.0.iter_mut().zip(kept) {
+            *slot = Some(id);
+        }
+    }
+
+    /// The ones named, the newest first.
+    pub(super) fn newest_first(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.0.iter().rev().flatten().copied()
+    }
 }
 
 /// What a node's [`Body::init`] gets: where it makes the states it owns.
@@ -571,6 +626,36 @@ impl Tree {
 }
 
 impl Tree {
+    /// Name `node` the newest key home when `on`, if it is mounted; off,
+    /// drop it if it is one ([`Lease::set_key_home`]). Off never makes the
+    /// cold side.
+    pub(super) fn name_key_home(&mut self, node: NodeId, on: bool) {
+        if on {
+            if self.table.contains(node) {
+                let overlay = self.overlay.get_or_insert_with(Box::default);
+                overlay.key_homes.name(node);
+            }
+        } else if let Some(overlay) = self.overlay.as_deref_mut() {
+            overlay.key_homes.leave(node);
+        }
+    }
+
+    /// The key homes, when one is named.
+    pub(super) fn key_homes(&self) -> Option<&KeyHomes> {
+        let homes = &self.overlay.as_deref()?.key_homes;
+        (!homes.is_empty()).then_some(homes)
+    }
+
+    /// Drop the key homes no longer mounted: each unmount's end.
+    pub(super) fn drop_gone_key_homes(&mut self) {
+        if let Some(overlay) = self.overlay.as_deref_mut()
+            && !overlay.key_homes.is_empty()
+        {
+            let table = &self.table;
+            overlay.key_homes.retain(|node| table.contains(node));
+        }
+    }
+
     /// `node` left while its body was out of the tree (its own lane or
     /// handler unmounted it): drop the body, the node's states queued. Out
     /// of line and cold: inlined, the free let the compiler start every

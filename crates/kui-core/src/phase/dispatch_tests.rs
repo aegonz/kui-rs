@@ -3,6 +3,7 @@
 //! up, the hover re-test, stale targets and keys. Its window and nodes
 //! serve the focus, gesture and cursor tests too.
 
+use std::slice;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -1243,4 +1244,388 @@ fn every_input_flag_is_its_own_bit() {
         assert_eq!(seen & flag, 0, "{flag:#010b} is taken twice");
         seen |= flag;
     }
+}
+/// A press of `a`, its repeat (`repeat`), or its release (`!pressed`),
+/// with no text.
+fn key_a_as(pressed: bool, repeat: bool) -> Input {
+    Input::Key {
+        key: Key::Character('a'),
+        code: None,
+        pressed,
+        repeat,
+        modifiers: Modifiers::NONE,
+        text: crate::input::Text::EMPTY,
+        command: None,
+        stamp: stamp(),
+    }
+}
+
+/// A press of `a`, or its repeat.
+fn key_a(repeat: bool) -> Input {
+    key_a_as(true, repeat)
+}
+
+/// `name` heard the key `a`, at the origin `at`.
+fn heard_a(name: &str, at: &str) -> String {
+    format!(r#"{name} key Character('a') "" @{at}"#)
+}
+
+/// What a press of `a` reached, its key lines only.
+fn press_a(w: &mut Win) -> Vec<String> {
+    Win::only(&w.send(&[key_a(false)]), "key")
+}
+
+const KEYS_ONLY: As = As {
+    flags: NodeFlags::KEYS,
+    ..PLAIN
+};
+
+/// With no focus a key goes to the key home first (F-932), then to the
+/// last root with `KEYS` when it passes; it takes its repeat as it takes
+/// its press. Named as the root, the root hears a key once; without
+/// `KEYS` it hears none; a node not mounted is not named.
+#[test]
+fn with_no_focus_a_key_goes_to_the_key_home_first() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, NodeFlags::KEYS).unwrap();
+    let home = w.add(root, "home", [10.0, 20.0, 100.0, 100.0], KEYS_ONLY);
+    w.frame();
+    let (root_a, home_a) = (heard_a("root", "0 0"), heard_a("home", "10 20"));
+    assert_eq!(
+        w.send(&[key_a(false)]),
+        slice::from_ref(&root_a),
+        "none named"
+    );
+    w.phases.lease().set_key_home(home, true);
+    assert_eq!(w.phases.lease().key_home(), Some(home));
+    assert_eq!(
+        w.send(&[key_a(false)]),
+        [home_a.clone(), root_a.clone()],
+        "it passed it on"
+    );
+    w.phases.lease().body_mut::<Pad>(home).unwrap().handles = true;
+    assert_eq!(
+        w.send(&[key_a(false), key_a(true)]),
+        [home_a.clone(), home_a.clone()],
+        "it took the press and its repeat"
+    );
+    w.phases.lease().set_key_home(root, true);
+    assert_eq!(w.send(&[key_a(false)]), slice::from_ref(&root_a), "once");
+    w.phases.lease().set_key_home(root, false);
+    assert_eq!(w.send(&[key_a(false)]), [home_a], "the root dropped");
+    w.phases.lease().set_flags(home, NodeFlags::NONE).unwrap();
+    assert_eq!(w.send(&[key_a(false)]), [root_a], "no KEYS");
+    w.phases.lease().set_key_home(home, false);
+    let gone = w.add(root, "gone", [0.0, 0.0, 10.0, 10.0], KEYS_ONLY);
+    w.phases.lease().unmount(gone).unwrap();
+    w.phases.lease().set_key_home(gone, true);
+    assert!(w.phases.tree.key_homes().is_none(), "none named");
+}
+
+/// A window keeps four key homes, the newest first: naming one again makes
+/// it the newest, a fifth drops the oldest, and an unmounted one leaves its
+/// place, so homes that come and go (sheets) never push out the first.
+#[test]
+fn a_window_keeps_four_key_homes_the_newest_first() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, NodeFlags::KEYS).unwrap();
+    let names = ["a", "b", "c", "d", "e"];
+    let homes = names.map(|name| w.add(root, name, [0.0, 0.0, 10.0, 10.0], KEYS_ONLY));
+    w.frame();
+    for &home in &homes[..4] {
+        w.phases.lease().set_key_home(home, true);
+    }
+    assert_eq!(
+        press_a(&mut w),
+        [heard_a("d", "0 0"), heard_a("root", "0 0")]
+    );
+    w.phases.lease().set_key_home(homes[1], true);
+    assert_eq!(press_a(&mut w)[0], heard_a("b", "0 0"), "named again");
+    w.phases.lease().set_key_home(homes[4], true);
+    assert_eq!(press_a(&mut w)[0], heard_a("e", "0 0"));
+    // The four left are c, d, b and e: without KEYS each is passed over,
+    // and a, the oldest, was dropped.
+    for &home in &homes[1..] {
+        w.phases.lease().set_flags(home, NodeFlags::NONE).unwrap();
+    }
+    assert_eq!(press_a(&mut w), [heard_a("root", "0 0")], "a was dropped");
+
+    // Four homes that mount, are named and unmount leave the first one.
+    let first = homes[0];
+    w.phases.lease().set_key_home(first, true);
+    for name in ["s1", "s2", "s3", "s4"] {
+        let sheet = w.add(root, name, [0.0, 0.0, 10.0, 10.0], KEYS_ONLY);
+        w.frame();
+        w.phases.lease().set_key_home(sheet, true);
+        assert_eq!(press_a(&mut w)[0], heard_a(name, "0 0"));
+        w.phases.lease().unmount(sheet).unwrap();
+        w.frame();
+    }
+    assert_eq!(
+        press_a(&mut w),
+        [heard_a("a", "0 0"), heard_a("root", "0 0")],
+        "the first is still named"
+    );
+}
+
+/// The key home hears no key while a node has the focus, while it is
+/// hidden, below a modal root, in a closing (inert) root, or while it holds
+/// the key as its captor (it heard it first), and no older one hears it
+/// then, so its press and repeats name one node. One inside the modal root
+/// hears; each time the newest may not hear, the one before it does, and
+/// an unmount drops it.
+#[test]
+fn the_key_home_hears_no_key_from_a_focus_hidden_under_a_modal_or_inert() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, NodeFlags::KEYS).unwrap();
+    let home = w.add(root, "home", [0.0, 0.0, 100.0, 100.0], KEYS_ONLY);
+    let field = w.add(
+        root,
+        "field",
+        [0.0, 100.0, 50.0, 50.0],
+        As {
+            flags: NodeFlags::FOCUSABLE,
+            ..PLAIN
+        },
+    );
+    w.frame();
+    w.phases.lease().set_key_home(home, true);
+    let (root_a, home_a) = (heard_a("root", "0 0"), heard_a("home", "0 0"));
+    assert_eq!(press_a(&mut w), [home_a.clone(), root_a.clone()]);
+
+    w.phases.lease().focus(Some(field));
+    assert_eq!(
+        press_a(&mut w),
+        [heard_a("field", "0 100"), root_a.clone()],
+        "the focus's route"
+    );
+    w.phases.lease().focus(None);
+    assert_eq!(press_a(&mut w), [home_a.clone(), root_a.clone()]);
+
+    w.hide(root, 0, true);
+    w.frame();
+    assert_eq!(press_a(&mut w), slice::from_ref(&root_a), "hidden");
+    w.hide(root, 0, false);
+    w.frame();
+    assert_eq!(press_a(&mut w), [home_a.clone(), root_a.clone()]);
+
+    let sheet = w.add_root(
+        "sheet",
+        As {
+            flags: NodeFlags::MODAL | NodeFlags::POINTER | NodeFlags::KEYS,
+            ..PLAIN
+        },
+    );
+    let inside = w.add(sheet, "inside", [0.0, 0.0, 100.0, 100.0], KEYS_ONLY);
+    w.frame();
+    let sheet_a = heard_a("sheet", "0 0");
+    assert_eq!(
+        press_a(&mut w),
+        slice::from_ref(&sheet_a),
+        "below a modal root"
+    );
+    w.phases.lease().set_key_home(inside, true);
+    assert_eq!(
+        press_a(&mut w),
+        [heard_a("inside", "0 0"), sheet_a],
+        "inside the modal root"
+    );
+    w.phases.lease().unmount(sheet).unwrap();
+    w.frame();
+    assert_eq!(
+        press_a(&mut w),
+        [home_a.clone(), root_a.clone()],
+        "the sheet's gone: the one before"
+    );
+
+    let pop = w.add_root("pop", PLAIN);
+    let inner = w.add(pop, "inner", [0.0, 0.0, 100.0, 100.0], KEYS_ONLY);
+    w.frame();
+    w.phases.lease().set_key_home(inner, true);
+    assert_eq!(press_a(&mut w), [heard_a("inner", "0 0"), root_a.clone()]);
+    let closing = w
+        .phases
+        .tree
+        .table
+        .set_core_flags(pop, NodeFlags::INERT, true);
+    assert!(closing, "mounted");
+    assert_eq!(
+        press_a(&mut w),
+        [home_a.clone(), root_a.clone()],
+        "in a closing root: the one before"
+    );
+    w.phases.lease().unmount(pop).unwrap();
+    assert_eq!(w.phases.lease().key_home(), Some(home));
+
+    // A pop-up root that takes keys, above the home, hears first.
+    let menu = w.add_root("menu", KEYS_ONLY);
+    w.frame();
+    assert_eq!(
+        press_a(&mut w),
+        [heard_a("menu", "0 0")],
+        "below a KEYS root"
+    );
+    w.phases.lease().unmount(menu).unwrap();
+    w.frame();
+
+    // Its captor heard it first: it does not hear it again, and an older
+    // home does not hear it either.
+    let older = w.add(root, "older", [100.0, 0.0, 50.0, 50.0], KEYS_ONLY);
+    w.frame();
+    w.phases.lease().set_key_home(older, true);
+    w.phases.lease().set_key_home(home, true);
+    assert_eq!(press_a(&mut w), [home_a.clone(), root_a.clone()]);
+    w.phases
+        .lease()
+        .set_flags(home, NodeFlags::KEYS | NodeFlags::POINTER)
+        .unwrap();
+    w.phases.lease().body_mut::<Pad>(home).unwrap().captures_on = "down";
+    w.frame();
+    let _ = w.send(&[mv(5.0, 5.0), down(5.0, 5.0)]);
+    assert_eq!(press_a(&mut w), [home_a, root_a], "once, as its captor");
+}
+
+/// A held key's repeats go to the key home that took its press while it
+/// may hear one; once a focus arrives they stop, and its release still
+/// reaches it.
+#[test]
+fn a_key_homes_repeats_stop_when_a_focus_arrives() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, NodeFlags::KEYS).unwrap();
+    let home = w.add(
+        root,
+        "home",
+        [0.0, 0.0, 100.0, 100.0],
+        As {
+            flags: NodeFlags::KEYS,
+            handles: true,
+            ..PLAIN
+        },
+    );
+    let field = w.add(
+        root,
+        "field",
+        [0.0, 100.0, 50.0, 50.0],
+        As {
+            flags: NodeFlags::FOCUSABLE,
+            ..PLAIN
+        },
+    );
+    w.frame();
+    w.phases.lease().set_key_home(home, true);
+    let home_a = heard_a("home", "0 0");
+    assert_eq!(press_a(&mut w), slice::from_ref(&home_a));
+    w.phases.lease().focus(Some(field));
+    let log = w.send(&[key_a(true), key_a_as(false, false)]);
+    assert_eq!(Win::only(&log, "key"), [home_a], "the release only");
+}
+
+/// Shows its child `shown` and puts the others to sleep, as a tab view
+/// does.
+struct Deck {
+    shown: usize,
+}
+
+impl Body for Deck {
+    fn build(&mut self, _rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        let pages: Vec<_> = cx
+            .nodes()
+            .children(cx.node())
+            .into_iter()
+            .flatten()
+            .collect();
+        for (i, &page) in pages.iter().enumerate() {
+            cx.set_child_awake(page, i == self.shown);
+        }
+    }
+
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let mut page = cx.first_child();
+        let mut i = 0;
+        while let Some(at) = page {
+            if i == self.shown {
+                cx.measure(
+                    at,
+                    Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
+                );
+            }
+            i += 1;
+            page = cx.next_sibling(at);
+        }
+        Size::new(100.0, 100.0)
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
+        let mut page = cx.first_child();
+        let mut i = 0;
+        while let Some(at) = page {
+            if i == self.shown {
+                cx.place(at, 0.0, 0.0);
+            }
+            i += 1;
+            page = cx.next_sibling(at);
+        }
+    }
+}
+
+/// Two pages of a tab view, each with a key home named when it was first
+/// shown: switched away and back, the first page's home hears again with
+/// nothing named anew, the second's asleep.
+#[test]
+fn a_tab_views_first_page_takes_the_keys_back_with_no_rebuild() {
+    let mut w = Win::new();
+    let root = w.root();
+    w.phases.lease().set_flags(root, NodeFlags::KEYS).unwrap();
+    let deck = w
+        .phases
+        .lease()
+        .mount(
+            Some(root),
+            At::End,
+            MountSpec::new(NodeKind::new(1)),
+            Deck { shown: 0 },
+        )
+        .unwrap();
+    w.phases
+        .lease()
+        .body_mut::<Pad>(root)
+        .unwrap()
+        .kids
+        .push([0.0, 0.0]);
+    let pages = ["page1", "page2"].map(|name| {
+        let pad = Win::pad(&w.log, name, 100.0, 100.0, PLAIN);
+        let spec = MountSpec::new(NodeKind::new(1));
+        w.phases
+            .lease()
+            .mount(Some(deck), At::End, spec, pad)
+            .unwrap()
+    });
+    let home1 = w.add(pages[0], "home1", [0.0, 0.0, 50.0, 50.0], KEYS_ONLY);
+    let home2 = w.add(pages[1], "home2", [0.0, 0.0, 50.0, 50.0], KEYS_ONLY);
+    let show = |w: &mut Win, shown: usize| {
+        {
+            let mut lease = w.phases.lease();
+            lease.body_mut::<Deck>(deck).unwrap().shown = shown;
+            lease.dirty(deck, LaneBits::from_bits(1 << BUILD));
+        }
+        w.frame();
+    };
+    let root_a = heard_a("root", "0 0");
+    w.frame();
+    w.phases.lease().set_key_home(home1, true);
+    assert_eq!(press_a(&mut w), [heard_a("home1", "0 0"), root_a.clone()]);
+    show(&mut w, 1);
+    w.phases.lease().set_key_home(home2, true);
+    assert_eq!(press_a(&mut w), [heard_a("home2", "0 0"), root_a.clone()]);
+    show(&mut w, 0);
+    assert_eq!(
+        press_a(&mut w),
+        [heard_a("home1", "0 0"), root_a],
+        "the first page's, the second asleep"
+    );
+    assert_eq!(w.phases.lease().key_home(), Some(home1));
 }
