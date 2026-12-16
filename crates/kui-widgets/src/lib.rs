@@ -106,6 +106,7 @@ pub mod feel;
 mod field;
 mod focus_scope;
 pub mod fx;
+mod icon;
 mod key;
 mod keymap;
 mod label;
@@ -189,6 +190,7 @@ pub(crate) mod kinds {
         POPOVER = 33;
         SPINNER = 34;
         BUSY_BAR = 35;
+        ICON = 36;
         MENU_ROWS = 41;
         MENU_HIGHLIGHT = 42;
     }
@@ -250,6 +252,7 @@ pub use fx::{
     FX_EMITTERS, FX_LIFE_MS, FX_PARTICLES, FX_REACH, FxOverride, MIN_AMBIENT_PERIOD_MS, Side,
     SoundId, Sprite, States,
 };
+pub use icon::{GLYPHS, Glyph, GlyphRoles, Icon, IconBody, IconSize, IconSource, paint_icon};
 #[doc(hidden)]
 pub use key::key_at;
 pub use keymap::{
@@ -262,7 +265,7 @@ pub use label::{DEFAULT_DYNAMIC_RESERVE, Label, LabelBody, LabelSlot, LabelValue
 #[doc(hidden)]
 pub use label::{LabelCell, LabelLens, LabelSource};
 pub use look::{
-    LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps,
+    GlyphsRef, LayoutRef, Look, Mute, RecipeRef, Scope, Theme, Themed, WidgetInput, WidgetProps,
     unregistered_reads,
 };
 pub use numfield::{

@@ -45,6 +45,7 @@ use kui_records::{KindId, PropId};
 
 use crate::catalog::{Catalog, PartId, PartSpec, Shape, WIDGET_PARTS};
 use crate::fx::EffectSet;
+use crate::icon::GlyphRoles;
 use crate::look::Look;
 use crate::theme::Token;
 
@@ -1149,6 +1150,8 @@ pub struct Feel {
     scroll: ScrollMetrics,
     /// The pop-up metrics ([`Self::popup`]).
     popup: PopupMetrics,
+    /// The icons ([`Self::with_glyphs`]).
+    glyphs: Option<&'static GlyphRoles>,
     still: bool,
     has_ambient: bool,
 }
@@ -1218,6 +1221,7 @@ impl Feel {
             looks_fx: true,
             scroll,
             popup: PopupMetrics::NONE,
+            glyphs: None,
             still: false,
             has_ambient: false,
         };
@@ -1454,6 +1458,12 @@ impl Feel {
         self.popup
     }
 
+    /// This feel's icons ([`Self::with_glyphs`]).
+    #[must_use]
+    pub const fn glyphs(&self) -> Option<&'static GlyphRoles> {
+        self.glyphs
+    }
+
     /// How far the outer shadows of this feel's pop-up bodies reach past
     /// the body, in points, on the side they reach furthest: the
     /// [`Part::FLOAT`], [`Part::POPOVER`], [`Part::TOOLTIP`] and
@@ -1490,6 +1500,7 @@ impl Feel {
             looks_fx: self.looks_fx,
             scroll: self.scroll,
             popup: self.popup,
+            glyphs: self.glyphs,
             still: self.still,
             has_ambient: self.has_ambient,
         }
@@ -1508,6 +1519,16 @@ impl Feel {
     #[must_use]
     pub const fn popup(mut self, metrics: PopupMetrics) -> Self {
         self.popup = metrics;
+        self
+    }
+
+    /// This feel with `roles` for its icons: the icon each
+    /// [`Glyph`](crate::Glyph) is, and the weights every icon is drawn in.
+    /// A feel with none draws no [`Glyph`](crate::Glyph), and its other
+    /// icons in the regular weight.
+    #[must_use]
+    pub const fn with_glyphs(mut self, roles: &'static GlyphRoles) -> Self {
+        self.glyphs = Some(roles);
         self
     }
 

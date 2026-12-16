@@ -28,6 +28,7 @@ use crate::catalog::Catalog;
 use crate::feel::{
     EMPTY, FINISHES, Feel, Finish, Layout, Part, PopupMetrics, Recipe, RowSource, ScrollMetrics,
 };
+use crate::icon::{Glyph, GlyphRoles, IconSize};
 use crate::theme::{self, AccentBlock, ChromeBlock, Palette, Scheme, Token};
 use crate::themes::Themes;
 
@@ -128,6 +129,17 @@ impl PartialEq for LayoutRef {
     }
 }
 
+/// A feel's icons in a scope's cell, compared by address: they are
+/// `'static`, and a feel switch writes the cell only for others.
+#[derive(Debug, Clone, Copy)]
+pub struct GlyphsRef(pub Option<&'static GlyphRoles>);
+
+impl PartialEq for GlyphsRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.map(std::ptr::from_ref) == other.0.map(std::ptr::from_ref)
+    }
+}
+
 kui_core::state! {
     /// A scope: the recipes and layouts its widgets read, as cells, one
     /// slice of cells per registered catalog.
@@ -141,6 +153,8 @@ kui_core::state! {
         scroll: Local<ScrollMetrics>,
         /// The feel's pop-up metrics ([`Feel::popup_metrics`]).
         popup: Local<PopupMetrics>,
+        /// The feel's icons ([`Feel::glyphs`]).
+        glyphs: Local<GlyphsRef>,
         /// The feel it holds now. `Props` reads it untracked for its
         /// effects ([`Look::props_feel`]); [`Scope::hold`]'s full `Props`
         /// pass on an ambient or stillness change covers that read and the
@@ -327,6 +341,7 @@ impl Scope {
             layouts,
             scroll: cx.local(feel.scroll_metrics()),
             popup: cx.local(feel.popup_metrics()),
+            glyphs: cx.local(GlyphsRef(feel.glyphs())),
             held_feel: Untracked::new(feel),
             catalogs: Untracked::new(catalogs),
         }
@@ -390,6 +405,10 @@ impl Scope {
         let next_popup = feel.popup_metrics();
         if prev.popup_metrics() != next_popup {
             self.popup.set(marks, next_popup);
+        }
+        let next_glyphs = GlyphsRef(feel.glyphs());
+        if GlyphsRef(prev.glyphs()) != next_glyphs {
+            self.glyphs.set(marks, next_glyphs);
         }
         if !prev.same_ambient(feel) || prev.is_still() != feel.is_still() {
             marks.request_props_pass();
@@ -742,6 +761,20 @@ impl Look {
         }
     }
 
+    /// The held feel's icons, read in `rd`'s lane: a feel switch that
+    /// changes them re-runs that lane for scope looks, or resolves directly
+    /// with zero cell reads for [`Self::sealed`] looks. `None` for a feel
+    /// that brings none ([`Feel::with_glyphs`]).
+    #[inline]
+    #[must_use]
+    pub fn glyphs<L: Lane>(self, rd: &Rd<'_, L>) -> Option<&'static GlyphRoles> {
+        match self.source {
+            Source::Scope { id, .. } => rd.local(&rd.state(id).glyphs).0,
+            Source::Sealed { feel, .. } => feel.0.glyphs(),
+            Source::Bare { .. } => panic_bare_theme(),
+        }
+    }
+
     /// [`Self::popup_metrics`], or none for a bare look: a pop-up declared
     /// in a view with no theme opens and closes in its frame, at no margin.
     #[inline]
@@ -1076,6 +1109,8 @@ impl Theme {
 
     /// The window's text: `fonts`, and `styles` declared in order, so the
     /// id of style `i` is `kui_text::StyleId::at(i)` (`kui::App::style_id`).
+    /// The feel's icons are rastered before the first frame at the two
+    /// sizes controls draw them, 12 and 16 points.
     ///
     /// # Panics
     ///
@@ -1092,6 +1127,13 @@ impl Theme {
                 "Theme::text_config: style {i} equals style {}: declare each style once",
                 id.index()
             );
+        }
+        if let Some(roles) = self.feel.glyphs() {
+            for glyph in Glyph::ALL {
+                for size in [IconSize::S12, IconSize::S16] {
+                    declared.prewarm_icon(roles.icon(glyph), roles.weights(), size.points());
+                }
+            }
         }
         TextConfig::new(fonts, declared)
     }

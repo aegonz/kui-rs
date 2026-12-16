@@ -11,11 +11,13 @@
 
 #![forbid(unsafe_code)]
 
+mod glyphs;
 mod kernel;
 mod panels;
 mod scheme;
 mod widgets;
 
+pub use glyphs::TROUGH_GLYPHS;
 pub use panels::PANELS;
 pub use scheme::{CERAMIC_FIELD, CLOUD, CYAN, GLACIER, MACHINED_DARK, PERSIMMON, PLUM, accent_row};
 
@@ -96,6 +98,7 @@ pub static TROUGH: Feel = Feel::new(
     TROUGH_SCROLL_METRICS,
 )
 .popup(TROUGH_POPUP_METRICS)
+.with_glyphs(&TROUGH_GLYPHS)
 .part(Part::ROW, &TROUGH_ROW)
 .row(
     Part::ROW_MARK,

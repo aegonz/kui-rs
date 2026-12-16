@@ -1739,6 +1739,7 @@ name = "kui-theme-rubber"
 version = "1.0.0-alpha.1"
 dependencies = [
  "kui-core",
+ "kui-icons",
  "kui-records",
  "kui-types",
  "kui-widgets",
@@ -1750,6 +1751,7 @@ version = "1.0.0-alpha.1"
 dependencies = [
  "kui-core",
  "kui-counters",
+ "kui-icons",
  "kui-oracle",
  "kui-records",
  "kui-text",

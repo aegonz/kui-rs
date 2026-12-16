@@ -431,10 +431,11 @@ const TABLE_ALLOWED: &[&str] = &[
 ];
 
 /// The KUI crates `kui-theme-rubber`'s closure may reach besides what the
-/// widgets reach ([`kui_above_widgets`]): widgets and the core closure
-/// (never GPU, host, app, or facade).
+/// widgets reach ([`kui_above_widgets`]): widgets, the core closure and the
+/// icon set its glyph roles name (never GPU, host, app, or facade).
 const THEME_RUBBER_ALLOWED: &[&str] = &[
     "kui-core",
+    "kui-icons",
     "kui-records",
     "kui-text",
     "kui-types",
@@ -522,6 +523,9 @@ const RENDERERS: &[(&str, &[&str])] = &[
             // widgets and Soft Rubber look, which kui-render does not reach.
             "kui-theme-rubber",
             "kui-widgets",
+            // Through the Soft Rubber look: the icon set its glyph roles
+            // name (an icon's id and a set's faces, plain data).
+            "kui-icons",
             // The `table/` workload's frames (`kui_table::ab`): the bench
             // measures the table's tick, which kui-render does not reach.
             "kui-table",

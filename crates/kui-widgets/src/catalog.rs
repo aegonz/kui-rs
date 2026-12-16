@@ -65,6 +65,7 @@ use std::fmt;
 
 use kui_core::layout::{EdgeInsets, Size};
 use kui_core::node::CatalogId;
+use kui_types::icon::IconSet;
 
 use crate::feel::{FINISHES, Finish, Layout, PARTS, Part};
 
@@ -781,6 +782,7 @@ pub struct Catalog {
     name: &'static str,
     kinds: &'static [(u8, &'static str)],
     parts: &'static [PartSpec],
+    icons: &'static [&'static IconSet],
 }
 
 impl Catalog {
@@ -863,7 +865,23 @@ impl Catalog {
             name,
             kinds,
             parts,
+            icons: &[],
         }
+    }
+
+    /// This catalog with icon sets `sets` of its own: a window that
+    /// registers it loads them (`kui::App::catalog`), so its widgets and the
+    /// app's draw their icons.
+    #[must_use]
+    pub const fn with_icons(mut self, sets: &'static [&'static IconSet]) -> Self {
+        self.icons = sets;
+        self
+    }
+
+    /// Its icon sets ([`Self::with_icons`]).
+    #[must_use]
+    pub const fn icons(&self) -> &'static [&'static IconSet] {
+        self.icons
     }
 
     /// Its id.
