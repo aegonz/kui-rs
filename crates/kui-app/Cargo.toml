@@ -35,7 +35,8 @@ clock = ["dep:kui-time"]
 # runs at user-initiated QoS. Off, kui-app reaches no kui-persist, and an
 # app that opens kui-persist stores itself must call `kui_persist::flush_all`
 # before it exits. On macOS it also keeps the window's placement in
-# kui-session's `session.json` (design 1.12 §3.7: `WindowOptions::session`).
+# kui-session's `session.json` (design 1.12 §3.7: `WindowOptions::session`),
+# and the values its views remember (§3.8: `Lease::remember_slot`).
 session = ["dep:kui-persist", "dep:kui-session"]
 # The placement probe: lines with clock reads around the session's
 # read, its placement's apply and each capture, the save thread's pull, the

@@ -1691,6 +1691,7 @@ name = "kui-session"
 version = "1.0.0-alpha.1"
 dependencies = [
  "kui-persist",
+ "kui-types",
  "serde",
  "serde_json",
 ]

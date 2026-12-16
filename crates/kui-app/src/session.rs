@@ -108,6 +108,7 @@ mod run {
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
+    use kui_core::phase::{RememberChange, RememberHandOff};
     use kui_host::window::placement::{
         Frame, HostScreen, HostWindow, PlacementEvent, RestoreTracker,
     };
@@ -118,6 +119,7 @@ mod run {
     };
 
     use super::{AtExit, LastLaunch, SessionOptions, off_by_env};
+    use crate::window::{RememberShare, Restored};
 
     /// What the steps read of the window and the screens, and ask of
     /// them: AppKit's on macOS ([`crate::runner`]'s), a fake in tests.
@@ -184,14 +186,44 @@ mod run {
         slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The window's remembered values the UI thread handed over, under
+    /// their own lock (the UI thread never holds the store's).
+    fn handed(remembered: &Mutex<RememberHandOff>) -> MutexGuard<'_, RememberHandOff> {
+        remembered.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The pull: on the save thread, under the store's lock, before each
-    /// save. Records the newest placements, and finishes the marker once
-    /// asked: a one-off file removal just after the first frame, outside
-    /// the slot's lock.
-    fn pull(slot: Arc<Mutex<Slot>>, role: String, epoch: u32) -> Pull<SessionFile> {
+    /// save. Records the newest placements and the remembered values the
+    /// window handed over, and finishes the marker once asked: a one-off
+    /// file removal just after the first frame, outside the slot's lock.
+    fn pull(
+        slot: Arc<Mutex<Slot>>,
+        remembered: Arc<Mutex<RememberHandOff>>,
+        role: String,
+        epoch: u32,
+    ) -> Pull<SessionFile> {
         Box::new(move |file: &mut SessionFile| {
             #[cfg(test)]
             super::tests::step(&role, super::tests::Step::Pull);
+            {
+                let mut handed = handed(&remembered);
+                if !handed.is_empty() {
+                    let window = file.window_mut(&role);
+                    window.epoch = epoch;
+                    window.runs = window.runs.max(handed.run());
+                    handed.drain(|change| match change {
+                        RememberChange::Drop { key, sub } => {
+                            window.set_remembered(key, sub, None, 0);
+                        }
+                        RememberChange::Set {
+                            key,
+                            sub,
+                            value,
+                            seen,
+                        } => window.set_remembered(key, sub, value, seen),
+                    });
+                }
+            }
             #[cfg(feature = "probe-placement")]
             let started = Instant::now();
             #[cfg(feature = "probe-placement")]
@@ -410,6 +442,9 @@ mod run {
     pub(crate) struct SessionRun {
         session: kui_session::Session,
         slot: Arc<Mutex<Slot>>,
+        /// The window's remembered values, as its UI thread hands them
+        /// over; the pull drains them.
+        remembered: Arc<Mutex<RememberHandOff>>,
         role: String,
         epoch: u32,
         /// The store saves (not another instance's, read only).
@@ -481,7 +516,13 @@ mod run {
             let _span = tracing::info_span!("session/read").entered();
             let started = Instant::now();
             let slot = Arc::new(Mutex::new(Slot::default()));
-            let pull = pull(Arc::clone(&slot), options.role.clone(), options.epoch);
+            let remembered = Arc::new(Mutex::new(RememberHandOff::default()));
+            let pull = pull(
+                Arc::clone(&slot),
+                Arc::clone(&remembered),
+                options.role.clone(),
+                options.epoch,
+            );
             match kui_session::open_with_pull(dir, STORE, pull) {
                 Ok(session) => {
                     let last_launch = match session.last_launch {
@@ -503,6 +544,7 @@ mod run {
                     let run = Self {
                         session,
                         slot,
+                        remembered,
                         role: options.role.clone(),
                         epoch: options.epoch,
                         writes,
@@ -586,6 +628,46 @@ mod run {
         /// Whether this run's session saves (not another instance's).
         pub(crate) const fn saves(&self) -> bool {
             self.writes
+        }
+
+        /// The window's remembered values the last run saved, for its
+        /// setup to read: after [`Self::resolve`], which drops them when the
+        /// app's epoch changed. None for another instance's session (read
+        /// only), which starts on the defaults as its placement does, or
+        /// after a launch that died restoring (its session set aside).
+        pub(crate) fn restored_values(&self) -> Restored {
+            if !self.writes {
+                return Restored::default();
+            }
+            self.session.store.read(|file| {
+                file.window(&self.role)
+                    .map(|window| Restored {
+                        run: window.runs.saturating_add(1),
+                        values: window
+                            .remembered()
+                            .map(|(key, sub, value, seen)| {
+                                (key.to_owned().into(), sub, value, seen)
+                            })
+                            .collect(),
+                    })
+                    .unwrap_or(Restored {
+                        run: 1,
+                        values: Vec::new(),
+                    })
+            })
+        }
+
+        /// Where the window hands its remembered values over, for a session
+        /// that saves: the pull's hand-off, and the store's change mark.
+        pub(crate) fn remember_share(&self) -> Option<RememberShare> {
+            if !self.writes {
+                return None;
+            }
+            let store = self.session.store.clone();
+            Some(RememberShare {
+                hand_off: Arc::clone(&self.remembered),
+                changed: Box::new(move || store.touch()),
+            })
         }
 
         /// In `resumed` before the window is made: make the launch's
@@ -692,7 +774,7 @@ mod run {
             if another {
                 self.session.store.update(|file| {
                     let window = file.window_mut(&self.role);
-                    window.remember.clear();
+                    window.forget_remembered();
                     window.epoch = self.epoch;
                 });
             }
@@ -1178,6 +1260,7 @@ mod appkit {
 
     use super::run::{Opening, PlacementHost, SessionRun, WindowPlacement};
     use super::{LastLaunch, SessionOptions};
+    use crate::window::{RememberShare, Restored};
 
     /// The window (none before it is made) and its observer.
     struct AppKitPlacement<'a> {
@@ -1347,6 +1430,16 @@ mod appkit {
             self.0.before_hide(&host, part);
         }
 
+        /// [`SessionRun::restored_values`]: after [`Self::opening`].
+        pub(crate) fn restored_values(&self) -> Restored {
+            self.0.restored_values()
+        }
+
+        /// [`SessionRun::remember_share`].
+        pub(crate) fn remember_share(&self) -> Option<RememberShare> {
+            self.0.remember_share()
+        }
+
         /// At exit, before the run's last steps.
         pub(crate) fn at_exit(&self, clean: bool) {
             self.0.at_exit(clean);
@@ -1380,6 +1473,7 @@ mod standin {
     use winit::window::{Window, WindowAttributes};
 
     use super::{LastLaunch, SessionOptions};
+    use crate::window::{RememberShare, Restored};
 
     /// Never made.
     #[derive(Debug)]
@@ -1440,6 +1534,14 @@ mod standin {
         }
 
         pub(crate) fn before_hide(&mut self, _: &Window, _: &mut OpenPlacement) {
+            match *self {}
+        }
+
+        pub(crate) fn restored_values(&self) -> Restored {
+            match *self {}
+        }
+
+        pub(crate) fn remember_share(&self) -> Option<RememberShare> {
             match *self {}
         }
 

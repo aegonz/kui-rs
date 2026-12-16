@@ -19,6 +19,8 @@ workspace = true
 [dependencies]
 # The session is one store.
 kui-persist = { path = "../kui-persist" }
+# The remembered values' type, converted to and from the file's entries.
+kui-types = { path = "../kui-types" }
 # The session's types, and the entry-by-entry load.
 serde.workspace = true
 serde_json.workspace = true

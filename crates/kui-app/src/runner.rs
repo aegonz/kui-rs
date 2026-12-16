@@ -174,7 +174,7 @@ use crate::drawing::{Drawing, clear_colour};
 use crate::glyphs::{self, GlyphWorker};
 use crate::scope::{ExitCx, ExitReason, LaunchCx};
 use crate::session::{OpenPlacement, RunSession, SessionOptions};
-use crate::window::{CoreWindow, SetupCx, Viewport, renderer_config};
+use crate::window::{CoreWindow, Restored, SetupCx, Viewport, renderer_config};
 
 /// What [`run`] opens.
 #[derive(Debug, Clone)]
@@ -671,23 +671,11 @@ where
     let scope = Arc::new(scope(
         &mut LaunchCx::new(&handle).with_last_launch(last_launch),
     ));
-    let for_root = Arc::clone(&scope);
     let mut app = App {
         proxy: event_loop.create_proxy(),
         attributes,
         options,
-        make: Some(Box::new(
-            move |viewport, wake: &Arc<WakeSlot>, config, appearance, drawing| {
-                CoreWindow::new_with_appearance(
-                    viewport,
-                    wake,
-                    config,
-                    appearance,
-                    move |setup| root(setup, &for_root),
-                    Some(drawing),
-                )
-            },
-        )),
+        make: Some(make_core(root, Arc::clone(&scope))),
         instance,
         adapter,
         shared,
@@ -805,9 +793,34 @@ impl HostCallSink for CallsSink {
 }
 
 /// Makes the window's core, on the main thread, from its viewport, its
-/// loop's wake slot, its settings, its opening appearance and its drawing.
-type MakeCore =
-    Box<dyn FnOnce(Viewport, &Arc<WakeSlot>, Config, SystemAppearance, Drawing) -> CoreWindow>;
+/// loop's wake slot, its settings, its opening appearance, its drawing and
+/// the remembered values its session restored (given to the window before
+/// the app's setup reads them).
+type MakeCore = Box<
+    dyn FnOnce(Viewport, &Arc<WakeSlot>, Config, SystemAppearance, Drawing, Restored) -> CoreWindow,
+>;
+
+/// The first window's maker: `root` runs as its setup with the app's
+/// `scope`, after the remembered values its session restored are in the
+/// window's table, so setup reads them.
+fn make_core<S, B>(
+    root: impl FnOnce(&mut SetupCx<'_>, &Arc<S>) -> B + 'static,
+    scope: Arc<S>,
+) -> MakeCore
+where
+    S: Send + Sync + 'static,
+    B: Body,
+{
+    Box::new(
+        move |viewport, wake: &Arc<WakeSlot>, config, appearance, drawing, restored: Restored| {
+            let root = move |setup: &mut SetupCx<'_>| {
+                restored.restore(setup);
+                root(setup, &scope)
+            };
+            CoreWindow::new_with_appearance(viewport, wake, config, appearance, root, Some(drawing))
+        },
+    )
+}
 
 struct App {
     proxy: EventLoopProxy<Notice>,
@@ -1789,12 +1802,28 @@ impl App {
         // The window's text engine is built and prewarmed here, on the main
         // thread (`Phases::new`), and `make` runs the app's setup, which
         // may use it.
-        let mut core = make(first, &wake, options.config.clone(), appearance, drawing)
-            .with_occluded(occluded)
-            .with_max_drawable_px(max_drawable_px)
-            .with_background(options.background)
-            .with_host_calls(Arc::clone(&calls))
-            .with_ime_slot(ime_tx);
+        let restored = session
+            .as_deref()
+            .map(RunSession::restored_values)
+            .unwrap_or_default();
+        let mut core = make(
+            first,
+            &wake,
+            options.config.clone(),
+            appearance,
+            drawing,
+            restored,
+        )
+        .with_occluded(occluded)
+        .with_max_drawable_px(max_drawable_px)
+        .with_background(options.background)
+        .with_host_calls(Arc::clone(&calls))
+        .with_ime_slot(ime_tx);
+        // The values setup wrote go to the session's hand-off now, then
+        // each step's from the UI thread.
+        if let Some(share) = session.as_deref().and_then(RunSession::remember_share) {
+            core = core.with_remembered(share);
+        }
         // A background setup chose (the OS scheme's, say) is painted before
         // the window shows, so it never shows its options' colour first.
         if let Some(color) = core.take_setup_background() {

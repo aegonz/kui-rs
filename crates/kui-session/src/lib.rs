@@ -36,6 +36,17 @@
 //! a window was on is not kept, and a tiled window comes back as a plain
 //! frame.
 //!
+//! # Remembered values
+//!
+//! A window's views remember small values under keys the app chooses
+//! (kui-types' [`Remembered`](kui_types::Remembered)): the file names each
+//! by its key for sub-index 0 and `key/<sub>` otherwise
+//! ([`WindowSession::remembered`], [`WindowSession::set_remembered`]). Each
+//! keeps the last run that claimed it (`remember_seen`, with the window's
+//! run count in `runs`), so a window whose table is full gives the place of
+//! the value claimed longest ago to a new one. A value no view claimed in a
+//! run is kept as it was, and a new `epoch` forgets them all.
+//!
 //! # Loading
 //!
 //! The session loads entry by entry: a window, a display set, a role in

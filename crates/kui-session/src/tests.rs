@@ -9,9 +9,11 @@ use std::time::Duration;
 use kui_persist::{Access, Flushed, Opened, ReadOnly, StoreOptions};
 use serde_json::{Value, json};
 
+use kui_types::Remembered;
+
 use crate::{
     DisplaySetKey, LastLaunch, MARKER, Matched, Placements, Rect, SavedPlacement, ScreenFacts,
-    SessionFile, Size, WindowState, open, resolve,
+    SessionFile, Size, WindowSession, WindowState, open, resolve,
 };
 
 /// A folder of its own for one test, removed on drop.
@@ -1119,4 +1121,92 @@ fn a_launch_that_dies_before_it_arms_is_not_blamed() {
     assert_eq!(fs::read(file("session.json.bad")).expect("kept"), original);
     session.arm();
     session.marker.expect("a marker").finish().expect("finish");
+}
+
+/// A remembered value's entry name is its key for sub-index 0 and
+/// `key/<sub>` otherwise; a name spelled any other way (`a/0`, a leading
+/// zero, a second `/`, no key) is skipped, and the last claim a value has
+/// none of reads as 0.
+#[test]
+fn remembered_values_read_by_name() {
+    let window: WindowSession = serde_json::from_value(json!({
+        "remember": {
+            "a": 0.28, "a/1": 120, "a/0": 5, "a/01": 6, "b/x": 1, "c/2/3": 1, "/1": 1,
+            "ok": true, "list": { "row": 1200, "within": 3.5 },
+            "far": { "row": 1, "within": 1e300 },
+        },
+        "remember_seen": { "a": 4, "list": "late" },
+        "runs": 9,
+    }))
+    .expect("loads");
+    let read: Vec<_> = window.remembered().collect();
+    assert_eq!(
+        read,
+        [
+            ("a", 0, Remembered::Num(0.28), 4),
+            ("a", 1, Remembered::Int(120), 0),
+            (
+                "list",
+                0,
+                Remembered::Row {
+                    row: 1200,
+                    within: 3.5
+                },
+                0
+            ),
+            ("ok", 0, Remembered::Bool(true), 0),
+        ]
+    );
+    assert_eq!(window.runs, 9);
+}
+
+/// A value set is written under its entry name with its last claim, and
+/// reads back as the kind it was written as: a whole number as an `Int`, a
+/// number as a `Num` (`2.0` stays one); `None` forgets it.
+#[test]
+fn remembered_values_write_by_name_and_read_back() {
+    let mut window = WindowSession::default();
+    window.set_remembered("cols", 2, Some(Remembered::Num(2.0)), 7);
+    window.set_remembered("cols", 0, Some(Remembered::Int(120)), 7);
+    window.set_remembered(
+        "list",
+        0,
+        Some(Remembered::Row {
+            row: 3,
+            within: 1.5,
+        }),
+        6,
+    );
+    window.set_remembered("open", 0, Some(Remembered::Bool(false)), 6);
+    window.set_remembered("gone", 0, Some(Remembered::Int(1)), 6);
+    window.set_remembered("gone", 0, None, 0);
+    window.set_remembered("nan", 0, Some(Remembered::Num(f64::NAN)), 6);
+    window.runs = 7;
+    let text = serde_json::to_string(&window).expect("writes");
+    let back: WindowSession = serde_json::from_str(&text).expect("reads");
+    assert_eq!(back, window);
+    let read: Vec<_> = back.remembered().collect();
+    assert_eq!(
+        read,
+        [
+            ("cols", 0, Remembered::Int(120), 7),
+            ("cols", 2, Remembered::Num(2.0), 7),
+            (
+                "list",
+                0,
+                Remembered::Row {
+                    row: 3,
+                    within: 1.5
+                },
+                6
+            ),
+            ("open", 0, Remembered::Bool(false), 6),
+        ]
+    );
+    let json: Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(json["remember"]["cols/2"], json!(2.0));
+    assert_eq!(json["remember_seen"]["cols/2"], json!(7));
+    window.forget_remembered();
+    assert!(window.remembered().next().is_none());
+    assert!(window.remember_seen.is_empty());
 }

@@ -10,10 +10,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use kui_core::phase::{Config, Phases};
 use kui_host::window::placement::{Frame, HostScreen, HostWindow, PlacementEvent};
 use kui_session::{
     DisplaySetKey, Matched, Placements, Rect, SavedPlacement, ScreenFacts, Size, WindowState,
 };
+use kui_types::{RememberKey, Remembered};
 use serde_json::Value;
 
 use super::{
@@ -966,8 +968,8 @@ fn the_close_saves_the_frame_the_window_has() {
 }
 
 /// A second instance (another holds the folder's lock) opens at its
-/// default placement, makes no marker and no window part, and writes
-/// nothing.
+/// default placement and its views on their defaults, makes no marker and
+/// no window part, and writes nothing.
 #[test]
 fn a_second_instance_restores_and_writes_nothing() {
     // Saved in another folder: a process keeps a folder's lock once it has
@@ -978,6 +980,10 @@ fn a_second_instance_restores_and_writes_nothing() {
         let (mut run, _) = open(first.path());
         let mut part = showing(&mut run, &host);
         moved(&mut run, &host, &mut part, F1);
+        run.edit(|file| {
+            let window = file.window_mut("main");
+            window.set_remembered("ledger.tab", 0, Some(Remembered::Int(2)), 1);
+        });
         run.at_exit(true);
         run.flush();
     }
@@ -993,6 +999,14 @@ fn a_second_instance_restores_and_writes_nothing() {
     assert!(!run.saves());
     assert_eq!(run.resolve(&host, None, None), None, "restored a placement");
     assert!(run.after_create(&host, None).is_none(), "it would capture");
+    assert!(
+        run.restored_values().values.is_empty(),
+        "restored remembered values"
+    );
+    assert!(
+        run.remember_share().is_none(),
+        "it would save remembered values"
+    );
     run.first_frame(&host, None);
     run.at_exit(true);
     run.flush();
@@ -1980,4 +1994,116 @@ fn a_marker_the_exit_flush_did_not_reach_is_removed_after_it() {
     drop(let_go);
     unhold(ROLE);
     assert!(!stayed, "the marker the flush did not reach stayed");
+}
+
+/// Test 37 (`unknown_entries_kept`) and the remembered values' way through
+/// the session: the window's table is given the last run's values and the
+/// next run's number; what it writes reaches the file through the pull,
+/// with this run as its last claim; a value no view claimed this run (a
+/// tab never opened) is saved again as it was.
+#[test]
+fn remembered_values_round_trip_and_unclaimed_ones_stay() {
+    const SPLIT: RememberKey = RememberKey::new("ledger.split");
+    let dir = TempDir::new("remember");
+    let host = FakeHost::on_a(F1);
+    {
+        let (mut run, _) = open(dir.path());
+        let _ = run.resolve(&host, None, None);
+        run.edit(|file| {
+            let window = file.window_mut("main");
+            window.set_remembered("ledger.split", 0, Some(Remembered::Num(0.28)), 3);
+            window.set_remembered("inspector.tab", 0, Some(Remembered::Int(2)), 2);
+            window.runs = 3;
+        });
+        run.at_exit(true);
+        run.flush();
+    }
+    let (mut run, _) = open(dir.path());
+    let _ = run.resolve(&host, None, None);
+    let restored = run.restored_values();
+    assert_eq!(restored.run, 4);
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    restored.restore(&mut phases.lease());
+    let split = phases.lease().remember_slot(SPLIT, 0);
+    assert_eq!(phases.lease().restored(split), Some(Remembered::Num(0.28)));
+    phases.lease().remember(split, Remembered::Num(0.5));
+    let share = run.remember_share().expect("a saving session");
+    let copied = phases.take_remembered(
+        &mut share
+            .hand_off
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    assert!(copied);
+    (share.changed)();
+    run.flush();
+    let (values, runs) = run.read(|file| {
+        let window = file.window("main").expect("the role");
+        let values: Vec<_> = window
+            .remembered()
+            .map(|(key, sub, value, seen)| (key.to_owned(), sub, value, seen))
+            .collect();
+        (values, window.runs)
+    });
+    assert_eq!(
+        values,
+        [
+            ("inspector.tab".to_owned(), 0, Remembered::Int(2), 2),
+            ("ledger.split".to_owned(), 0, Remembered::Num(0.5), 4),
+        ]
+    );
+    assert_eq!(runs, 4);
+}
+
+/// Test 69 (`eviction_and_epoch`), the session's half: a value the
+/// window's table evicted is forgotten by the file.
+#[test]
+fn an_evicted_value_leaves_the_file() {
+    let dir = TempDir::new("evicted");
+    let host = FakeHost::on_a(F1);
+    let names: Vec<String> = (0..256).map(|at| format!("view.{at}")).collect();
+    {
+        let (mut run, _) = open(dir.path());
+        let _ = run.resolve(&host, None, None);
+        run.edit(|file| {
+            let window = file.window_mut("main");
+            for (at, name) in names.iter().enumerate() {
+                let seen = if at == 7 { 1 } else { 10 };
+                window.set_remembered(name, 0, Some(Remembered::Int(1)), seen);
+            }
+            window.runs = 10;
+        });
+        run.at_exit(true);
+        run.flush();
+    }
+    let (mut run, _) = open(dir.path());
+    let _ = run.resolve(&host, None, None);
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    run.restored_values().restore(&mut phases.lease());
+    let tab = phases
+        .lease()
+        .remember_slot(RememberKey::new("ledger.tab"), 0);
+    phases.lease().remember(tab, Remembered::Int(3));
+    let share = run.remember_share().expect("a saving session");
+    assert!(
+        phases.take_remembered(
+            &mut share
+                .hand_off
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        )
+    );
+    (share.changed)();
+    run.flush();
+    let (has_seven, tab, count) = run.read(|file| {
+        let window = file.window("main").expect("the role");
+        (
+            window.remember.contains_key("view.7") || window.remember_seen.contains_key("view.7"),
+            window.remember.get("ledger.tab").cloned(),
+            window.remember.len(),
+        )
+    });
+    assert!(!has_seven, "the evicted value stayed");
+    assert_eq!(tab, Some(Value::from(3)));
+    assert_eq!(count, 256);
 }

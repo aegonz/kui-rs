@@ -11,9 +11,10 @@
 //! text system counts in, the keys with a name ([`NamedKey`]), which key
 //! events and shortcuts share, and the menu bar's: the commands a menu
 //! sends and the bar an app declares ([`Menu`], [`check_bar`]), the
-//! catalogs that namespace node kinds ([`catalog`]), icon sets, the fonts
-//! of icons named by index ([`icon`]), and the retained scroll layer's
-//! ring ([`SCROLL_LAYER_RING_PT`]). It also
+//! catalogs that namespace node kinds ([`catalog`]), the remembered values
+//! a window keeps across runs ([`Remembered`]), icon sets, the fonts of
+//! icons named by index ([`icon`]), and the retained scroll layer's ring
+//! ([`SCROLL_LAYER_RING_PT`]). It also
 //! holds `wake_defer`, the UI thread's held task wakes (the host's loop and
 //! kui-tokio only; hidden from the docs). Layout policy is the core's
 //! (`kui-core`), not this crate's. It never depends on another KUI crate,
@@ -29,6 +30,7 @@ pub mod icon;
 mod ime;
 mod key;
 mod menu;
+mod remember;
 pub mod sound;
 mod srgb8;
 mod subpixel;
@@ -48,6 +50,7 @@ pub use menu::{
     Modifiers, PASTE_CEILING, RESERVED_CHORDS, STANDARD_BAR, Shortcut, ShortcutKey, assert_bar,
     check_bar,
 };
+pub use remember::{RememberKey, Remembered, Slot};
 pub use sound::{Clip, Sound, SoundBank, Source};
 pub use srgb8::srgb8_to_linear;
 pub use subpixel::{SUBPIXEL_BINS, subpixel_split};
