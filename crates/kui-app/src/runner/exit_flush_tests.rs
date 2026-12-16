@@ -121,6 +121,8 @@ fn child() {
         "soon" => soon(),
         "class" => class(true),
         "class_control" => class(false),
+        #[cfg(target_os = "macos")]
+        "session_marker" => session_marker(),
         other => panic!("no exit-flush case {other:?}"),
     }
     println!("exit-flush case {case} passed");
@@ -570,6 +572,39 @@ fn hook_panic() {
         );
         assert_eq!(on_disk::<Other>(&dir.0), Some(Other { n: 5 }));
     }
+}
+
+/// The runner's last step: a launch marker a pull put back after
+/// `at_exit` read the slot, which the exit's flush cannot reach (the next
+/// pull is held at its start, so the flush times out), is gone once the
+/// run's last steps return: the session's look after the flush removes it.
+#[cfg(target_os = "macos")]
+#[test]
+fn exit_removes_a_marker_the_flush_missed() {
+    in_child("session_marker");
+}
+
+#[cfg(target_os = "macos")]
+fn session_marker() {
+    let dir = TempDir::new("session_marker");
+    let (run, marker, let_go) =
+        crate::session::tests::a_run_whose_flush_misses_a_put_back(&dir.0, "main");
+    let session = RunSession::from_run(run);
+    let executor = exit_executor();
+    end_run_with_session(
+        Some(&session),
+        &executor,
+        None,
+        Ending::default(),
+        Duration::ZERO,
+        false,
+    );
+    let stayed = marker.exists();
+    drop(let_go);
+    assert!(
+        !stayed,
+        "the exit left a marker a pull put back after at_exit"
+    );
 }
 
 /// Test 66 (`hung_update_does_not_hold_exit`): a thread parked for good
