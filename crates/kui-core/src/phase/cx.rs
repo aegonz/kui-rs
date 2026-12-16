@@ -1165,6 +1165,17 @@ impl<'a> MeasureCx<'a> {
         self.nest.layout.scale
     }
 
+    /// The window's text styles, as a number no other window's has: a
+    /// [`StyleId`] names one style under one number, and maybe another
+    /// under another (each window declares and registers its own). A size
+    /// kept across windows (a list shared by two windows' menus) keys on
+    /// it with the style. Never used again in the process; 0 in a window
+    /// with no text engine.
+    #[must_use]
+    pub fn styles_id(&self) -> u64 {
+        self.nest.text.as_deref().map_or(0, |wt| wt.id)
+    }
+
     /// Ask for the node's own Build to run again in this frame, in the next
     /// layout round (F-132), so a body can choose what it builds from the
     /// constraints it is measured under, without reading them in its

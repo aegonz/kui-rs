@@ -287,6 +287,8 @@ struct Options {
     keys_on: Option<usize>,
     inline: bool,
     probes: Option<bool>,
+    /// The window's one text style's size.
+    font_size: f32,
 }
 
 impl Default for Options {
@@ -299,6 +301,7 @@ impl Default for Options {
             keys_on: None,
             inline: false,
             probes: None,
+            font_size: 13.0,
         }
     }
 }
@@ -319,7 +322,7 @@ struct Window {
 impl Window {
     fn new(options: Options) -> Self {
         let mut styles = DeclaredStyles::new();
-        let style = styles.declare(&TextStyle::default().font_size(13.0));
+        let style = styles.declare(&TextStyle::default().font_size(options.font_size));
         let cfg = Config {
             text: Some(TextConfig::new(library(), styles)),
             ..Config::default()
@@ -893,6 +896,29 @@ fn a_modifier_held_from_the_opening_makes_no_chord() {
     w.dispatch();
     w.settle();
     assert!(!w.is_open(), "no edge: still a chord");
+}
+
+/// F-985: one list shared by two windows whose one style differs (13 and
+/// 20 points, both its first style) is measured in each: the second
+/// window's rows are as wide as its own labels, as with a list of its own,
+/// not as the first window's.
+#[test]
+fn a_list_shared_by_two_windows_is_as_wide_as_each_ones_labels() {
+    let width = |lists: [MenuItems<u32>; 2], font_size| {
+        let mut w = Window::new(Options {
+            lists,
+            font_size,
+            ..Options::default()
+        });
+        let rows = w.open();
+        w.phases.rect(rows).expect("mounted")[2]
+    };
+    let shared = items(12);
+    let small = width([shared.clone(), shared.clone()], 13.0);
+    let large = width([shared.clone(), shared], 20.0);
+    let own = width([items(12), items(12)], 20.0);
+    assert!(own > small + 1.0, "control: {own} wider than {small}");
+    assert_eq!(large, own, "the shared list in the second window");
 }
 
 /// A press and a release after a wheel in the same batch pick the row

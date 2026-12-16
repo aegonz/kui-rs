@@ -173,7 +173,8 @@ fn lists_compare_by_pointer_then_content() {
     assert_ne!(a, toned);
 }
 
-/// The widest label is measured once per style and scale, and kept.
+/// The widest label is measured once per window's styles, style and scale,
+/// and kept.
 #[test]
 fn the_widest_label_is_measured_once_per_style_and_scale() {
     let items = MenuItems::new([
@@ -189,24 +190,66 @@ fn the_widest_label_is_measured_once_per_style_and_scale() {
         width
     };
     let style = StyleId::at(3);
-    assert_eq!(items.rows.widest(style, 2.0, &mut measure), 14.0);
+    assert_eq!(items.rows.widest(1, style, 2.0, &mut measure), 14.0);
     assert_eq!(measured.get(), 2, "the separator is not measured");
-    assert_eq!(items.clone().rows.widest(style, 2.0, &mut measure), 14.0);
+    assert_eq!(items.clone().rows.widest(1, style, 2.0, &mut measure), 14.0);
     assert_eq!(
         measured.get(),
         2,
-        "kept for the style and scale, shared by clones"
+        "kept for the window, style and scale, shared by clones"
     );
-    let _ = items.rows.widest(style, 1.0, &mut measure);
-    let _ = items.rows.widest(StyleId::at(4), 2.0, &mut measure);
-    assert_eq!(measured.get(), 6, "another scale or style measures again");
-    // A fifth key replaces one; every answer stays right.
+    let _ = items.rows.widest(1, style, 1.0, &mut measure);
+    let _ = items.rows.widest(1, StyleId::at(4), 2.0, &mut measure);
+    let _ = items.rows.widest(2, style, 2.0, &mut measure);
+    assert_eq!(
+        measured.get(),
+        8,
+        "another scale, style or window's styles measures again"
+    );
+    // A ninth key replaces the oldest; every answer stays right.
     for index in 5..12 {
         assert_eq!(
-            items.rows.widest(StyleId::at(index), 2.0, &mut measure),
+            items.rows.widest(1, StyleId::at(index), 2.0, &mut measure),
             14.0
         );
     }
+    let measured_before = measured.get();
+    let _ = items.rows.widest(1, StyleId::at(11), 2.0, &mut measure);
+    let _ = items.rows.widest(1, StyleId::at(10), 2.0, &mut measure);
+    assert_eq!(measured.get(), measured_before, "the newest are kept");
+    let _ = items.rows.widest(1, style, 2.0, &mut measure);
+    assert_eq!(measured.get(), measured_before + 2, "the oldest went");
+}
+
+/// Two threads (two windows' UI threads) measure one list at once, each in
+/// its own window's styles: each gets its own width, and both are kept.
+#[test]
+#[allow(clippy::cast_precision_loss, reason = "short labels")]
+fn two_threads_keep_their_own_widths() {
+    let items = MenuItems::new([
+        MenuItem::new("Short", 0_u8),
+        MenuItem::new("A longer label", 1),
+    ]);
+    let style = StyleId::at(0);
+    std::thread::scope(|scope| {
+        for (styles, unit) in [(1_u64, 1.0_f32), (2, 2.0)] {
+            let rows = &items.rows;
+            scope.spawn(move || {
+                for _ in 0..100 {
+                    let width = rows.widest(styles, style, 1.0, |label| label.len() as f32 * unit);
+                    assert_eq!(width, 14.0 * unit, "styles {styles}");
+                }
+            });
+        }
+    });
+    let mut measured = 0;
+    for styles in [1, 2] {
+        let _ = items.rows.widest(styles, style, 1.0, |_| {
+            measured += 1;
+            0.0
+        });
+    }
+    assert_eq!(measured, 0, "both kept");
 }
 
 /// The cap: past it the rest is left out and counted (what a release

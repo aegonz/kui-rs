@@ -217,12 +217,12 @@ impl Sizing {
     /// The list's width: the widest label, the check column, the trail and
     /// both insets; at least the least width; within the constraints. The
     /// labels are measured as the rows draw them, at their whole width,
-    /// once per list, style and scale; a label wider than the room is cut
-    /// by the panel's clip, not shortened with an ellipsis.
+    /// once per list, window, style and scale; a label wider than the room
+    /// is cut by the panel's clip, not shortened with an ellipsis.
     pub(crate) fn width(self, rows: &MenuRows, cx: &mut MeasureCx<'_>) -> f32 {
         let style = self.style;
-        let scale = cx.scale();
-        let widest = rows.widest(style, scale, |label| {
+        let (styles, scale) = (cx.styles_id(), cx.scale());
+        let widest = rows.widest(styles, style, scale, |label| {
             cx.text_within(label, style, f32::INFINITY).size.width
         });
         let c = cx.constraints();
