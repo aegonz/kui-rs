@@ -1,6 +1,7 @@
 //! [`Ui`]: the scoped builder a component's view is written with.
 
 use std::panic::Location;
+use std::time::Duration;
 
 use kui_core::cells::{Latest, Local, Shared, Words};
 use kui_core::layout::{
@@ -10,6 +11,7 @@ use kui_core::layout::{
 use kui_core::node::{MountSpec, NodeError, NodeFlags, NodeId};
 use kui_core::overlay::Focus;
 use kui_core::phase::{Body, Kids, Lens, LensAt, Memo, Named, Rd, State, StateId, lane};
+use kui_text::StyleId;
 
 use crate::button::Click;
 use crate::clip::Clip;
@@ -25,6 +27,8 @@ use crate::scroll::{
     ScrollGripBody, ScrollGripSlotBody, ScrollPort, ScrollPortBody,
 };
 use crate::surface::{ClippedSurface, Elevation, Surface};
+use crate::text::Text;
+use crate::tip::{Tip, TipCard};
 use crate::widget::Widget;
 
 /// The builder a view names its nodes with.
@@ -537,6 +541,20 @@ impl<'k> Ui<'k> {
     #[inline(always)]
     pub const fn popover(&mut self, popover: Popover) -> Node<'_, 'k, Popover> {
         Node::new(self, popover)
+    }
+
+    /// A tooltip around the control [`Node::show`] names ([`Tip`]):
+    /// `text` in `style`, shown below it once the pointer has rested on it.
+    /// The window's [`crate::TipHost`] (an [`crate::AppRoot`]'s) shows it.
+    #[inline(always)]
+    pub fn tip(&mut self, text: impl Into<Text>, style: StyleId) -> Node<'_, 'k, Tip> {
+        Node::new(self, Tip::new(text, style))
+    }
+
+    /// A tooltip's card, its text named with [`Node::show`].
+    #[inline(always)]
+    pub(crate) const fn tip_card(&mut self, card: TipCard) -> Node<'_, 'k, TipCard> {
+        Node::new(self, card)
     }
 
     /// Declare `sheet` while `state` is open ([`Sheet`]): its title, the
@@ -1068,6 +1086,8 @@ impl<A: ScrollAt> ParentNode for Scroll<A> {}
 impl ParentNode for Clip {}
 impl ParentNode for FocusScope {}
 impl ParentNode for Popover {}
+impl ParentNode for Tip {}
+impl ParentNode for TipCard {}
 
 #[expect(
     clippy::inline_always,
@@ -1089,6 +1109,7 @@ mod sealed {
     use crate::popup::{Popover, PopoverBody};
     use crate::scroll::{Scroll, ScrollAt};
     use crate::surface::{ClippedSurface, Surface, SurfaceProps};
+    use crate::tip::{Tip, TipBody, TipCard, TipCardBody};
     use crate::widget::Widget;
 
     pub trait IntoNode {
@@ -1241,6 +1262,44 @@ mod sealed {
             };
             let site = Site { key, at, data };
             ui.show_nested(site, Self::spec(), props, || PopoverBody, children)
+        }
+    }
+
+    impl ParentNode for Tip {
+        #[inline(always)]
+        fn show_at(
+            self,
+            ui: &mut Ui<'_>,
+            key: u64,
+            at: &'static Location<'static>,
+            data: ParentData,
+            children: impl FnOnce(&mut Ui<'_>),
+        ) -> Option<NodeId> {
+            let props = Themed {
+                widget: self,
+                look: ui.look,
+            };
+            let site = Site { key, at, data };
+            ui.show_nested(site, Self::spec(), props, TipBody::default, children)
+        }
+    }
+
+    impl ParentNode for TipCard {
+        #[inline(always)]
+        fn show_at(
+            self,
+            ui: &mut Ui<'_>,
+            key: u64,
+            at: &'static Location<'static>,
+            data: ParentData,
+            children: impl FnOnce(&mut Ui<'_>),
+        ) -> Option<NodeId> {
+            let props = Themed {
+                widget: self,
+                look: ui.look,
+            };
+            let site = Site { key, at, data };
+            ui.show_nested(site, Self::spec(), props, || TipCardBody, children)
         }
     }
 
@@ -1428,6 +1487,16 @@ impl Node<'_, '_, Stack> {
     #[inline]
     pub const fn expand(self) -> Self {
         self.fit(StackFit::Expand)
+    }
+}
+
+impl Node<'_, '_, Tip> {
+    /// It shows `delay` after the pointer enters, in place of
+    /// [`crate::TIP_DELAY`]; zero shows it at once ([`Tip::delay`]).
+    #[inline]
+    pub const fn delay(mut self, delay: Duration) -> Self {
+        self.parent.delay = delay;
+        self
     }
 }
 

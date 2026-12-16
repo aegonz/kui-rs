@@ -2079,6 +2079,29 @@ fn a_press_beside_a_rect_anchor_closes_its_pop_up() {
     assert_eq!(lines(&w.take(), "dismiss"), ["dismiss 1 OutsidePress"]);
 }
 
+/// A tooltip's anchor is not inside it: a press on the control it names
+/// closes it, before the down goes on to the control. A menu's anchor, the
+/// control: inside.
+#[test]
+fn a_press_on_a_tooltips_anchor_closes_it_and_goes_on() {
+    let tip = Pop {
+        tier: Tier::Tooltip,
+        dismiss: Dismiss::OUTSIDE_PRESS,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![tip]);
+    w.take();
+    w.send(&[down(ON_ANCHOR.x, ON_ANCHOR.y)]);
+    let log = w.take();
+    let place = |line: &str| log.iter().position(|seen| seen == line);
+    let (closed, went_on) = (place("dismiss 1 OutsidePress"), place("anchor down"));
+    assert!(
+        closed.is_some() && went_on.is_some() && closed < went_on,
+        "closed, then the down went on: {log:?}"
+    );
+    assert_eq!(w.stats().open, 0);
+}
+
 /// [`Dismiss::ANY_KEY`]: a fresh key press closes a tooltip before it is
 /// routed, and goes on to the focus.
 #[test]

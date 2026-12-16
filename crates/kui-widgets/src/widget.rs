@@ -9,7 +9,7 @@ use kui_core::phase::{
 };
 
 use crate::look::{Look, Mute, Themed, WidgetProps};
-use crate::{Elevation, Themes, Ui};
+use crate::{Elevation, Themes, TipHost, Ui};
 
 /// A node the builder names, with this value its props.
 ///
@@ -341,9 +341,11 @@ impl<C: Component> Body for Root<C> {
 ///
 /// Its Build names one deck [`crate::Surface`] first, which draws the scheme's
 /// [`Token::Bg`](crate::Token::Bg) through the palette, then runs `C`'s
-/// view beside it. The deck alone is committed tight to the window, so it
-/// covers every pixel; the view's top nodes are laid out as under a
-/// [`Root`], loose in the window and stacked at its origin, over the deck.
+/// view beside it, then the window's [`crate::TipHost`] (its tooltips'
+/// host, a leaf with no size). The deck alone is committed tight to the
+/// window, so it covers every pixel; the view's top nodes are laid out as
+/// under a [`Root`], loose in the window and stacked at its origin, over
+/// the deck.
 ///
 /// A window's clear colour follows a palette slot only when the window
 /// binds one (`WindowOptions::clear_slot`, which `kui::App` binds to the
@@ -396,6 +398,7 @@ impl<C: Component> Body for AppRoot<C> {
         let mut ui = Ui::new(cx.kids(), rd, self.look);
         ui.surface(Elevation::Base).show(|_| {});
         self.component.view(&mut ui);
+        ui.add(TipHost);
     }
 
     /// The deck under the window's own constraints (tight to it), and every

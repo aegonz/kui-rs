@@ -1019,13 +1019,12 @@ fn rubber_obeys_mt_d6_test_9_motion_and_test_10_alias_contracts() {
 /// (1.2 A4), until the PR of each control that draws one gives Soft Rubber
 /// its look. The list only shrinks: styling a part on it fails the test
 /// below until the part leaves the list.
-const UNSTYLED: [Part; 6] = [
+const UNSTYLED: [Part; 5] = [
     Part::TRACK,
     Part::FILL,
     Part::THUMB,
     Part::CHECK,
     Part::RADIO,
-    Part::TOOLTIP,
 ];
 
 /// Soft Rubber gives a row of its own to every catalog-0 part but the ones on
@@ -1071,12 +1070,11 @@ fn contrast(a: Srgb, b: Srgb, ground: Srgb) -> f32 {
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
-/// The text a popover's card carries reads on both ends of its face, at
-/// 4.5:1 at least, in every scheme of the theme.
-fn assert_popover_text_reads(feel: &Feel, schemes: &[Scheme]) {
-    let look = feel
-        .recipe(Part::POPOVER, Finish::Neutral)
-        .look(State::Idle);
+/// The text a pop-up's card (`part`: a popover's, a tooltip's) carries
+/// reads on both ends of its face, at 4.5:1 at least, in every scheme of
+/// the theme.
+fn assert_card_text_reads(feel: &Feel, part: Part, schemes: &[Scheme]) {
+    let look = feel.recipe(part, Finish::Neutral).look(State::Idle);
     let faces: Vec<Token> = look
         .layers
         .iter()
@@ -1086,7 +1084,7 @@ fn assert_popover_text_reads(feel: &Feel, schemes: &[Scheme]) {
             _ => Vec::new(),
         })
         .collect();
-    assert!(!faces.is_empty(), "a popover's card has a face");
+    assert!(!faces.is_empty(), "{part:?}'s card has a face");
     for scheme in schemes {
         let value = |token| scheme.value(token).expect("a chrome token");
         let ground = value(Token::Bg);
@@ -1107,7 +1105,26 @@ fn assert_popover_text_reads(feel: &Feel, schemes: &[Scheme]) {
 fn rubber_styles_the_popover_card_and_its_text_reads() {
     assert!(RUBBER.styles(Part::POPOVER));
     assert!(RUBBER.fits());
-    assert_popover_text_reads(&RUBBER, &[DARK_TITANIUM]);
+    assert_card_text_reads(&RUBBER, Part::POPOVER, &[DARK_TITANIUM]);
+}
+
+/// A tooltip's card is styled with one outer drop, the tight one: it shades
+/// less than the popover's card, whose deep drop reaches far past it. Its
+/// text reads.
+#[test]
+fn rubber_styles_the_tooltip_card_with_one_drop_and_its_text_reads() {
+    assert!(RUBBER.styles(Part::TOOLTIP));
+    assert!(RUBBER.fits());
+    let look = RUBBER
+        .recipe(Part::TOOLTIP, Finish::Neutral)
+        .look(State::Idle);
+    let drops = look
+        .layers
+        .iter()
+        .filter(|layer| matches!(layer, Layer::Outer(_)))
+        .count();
+    assert_eq!(drops, 1, "one outer drop");
+    assert_card_text_reads(&RUBBER, Part::TOOLTIP, &[DARK_TITANIUM]);
 }
 
 /// A notice's glyph and text take [`notice_ink`] of its tone: each NOTICE
