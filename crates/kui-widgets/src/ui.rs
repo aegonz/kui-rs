@@ -1275,12 +1275,8 @@ mod sealed {
             data: ParentData,
             children: impl FnOnce(&mut Ui<'_>),
         ) -> Option<NodeId> {
-            let props = Themed {
-                widget: self,
-                look: ui.look,
-            };
             let site = Site { key, at, data };
-            ui.show_nested(site, Self::spec(), props, TipBody::default, children)
+            ui.show_nested(site, Self::spec(), self, TipBody::default, children)
         }
     }
 
@@ -1492,7 +1488,9 @@ impl Node<'_, '_, Stack> {
 
 impl Node<'_, '_, Tip> {
     /// It shows `delay` after the pointer enters, in place of
-    /// [`crate::TIP_DELAY`]; zero shows it at once ([`Tip::delay`]).
+    /// [`crate::TIP_DELAY`]; zero shows it at once when the pointer moved
+    /// onto it (an enter a scroll or a layout caused waits at least
+    /// [`crate::TIP_DELAY`]).
     #[inline]
     pub const fn delay(mut self, delay: Duration) -> Self {
         self.parent.delay = delay;

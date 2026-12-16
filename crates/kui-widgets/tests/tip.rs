@@ -19,7 +19,8 @@ use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::{
-    AppRoot, Button, Component, LabelBody, Lay, ScrollState, Spacer, Ui, Widget, WidgetProps,
+    AppRoot, Button, Component, LabelBody, Lay, ScrollState, Spacer, TIP_DELAY, Ui, Widget,
+    WidgetProps,
 };
 
 #[global_allocator]
@@ -182,8 +183,9 @@ enum Scene {
     /// (`off`), and an outer tip (`outer`) with an inner
     /// one (`inner`) in it, after a gap ([`Shift`]).
     Rows,
-    /// 1,000 rows of 20 points, each with a tip, in a 300x200 scroll.
-    List,
+    /// 1,000 rows of 20 points, each with a tip of this delay, in a
+    /// 300x200 scroll.
+    List(Duration),
     /// A 300-point row of three [`Lined`] controls, the middle one flexed,
     /// each in a tip or not; tight across when `tight`.
     Layout { tips: bool, tight: bool },
@@ -266,13 +268,14 @@ impl Page {
         });
     }
 
-    fn list(&self, ui: &mut Ui<'_>) {
+    fn list(&self, ui: &mut Ui<'_>, delay: Duration) {
         ui.sized(SizedBox::fixed(Size::new(300.0, 200.0)))
             .show(|ui| {
                 ui.scroll(self.scroll).vertical().show(|ui| {
                     ui.column().show(|ui| {
                         for row in 0..1_000_u64 {
-                            ui.tip("row", STYLE).key(row).show(|ui| {
+                            let tip = ui.tip("row", STYLE).key(row).delay(delay);
+                            tip.show(|ui| {
                                 ui.add(Spacer::fixed(Size::new(280.0, 20.0)));
                             });
                         }
@@ -322,7 +325,7 @@ impl Component for Page {
     fn view(&self, ui: &mut Ui<'_>) {
         match self.scene {
             Scene::Rows => self.rows(ui),
-            Scene::List => self.list(ui),
+            Scene::List(delay) => self.list(ui, delay),
             Scene::Layout { tips, tight } => self.layout(ui, tips, tight),
         }
     }
@@ -621,13 +624,24 @@ fn a_press_on_its_control_means_no_tip_until_the_pointer_comes_back() {
     w.button(true, 3_800);
     assert_eq!(w.shown(), None, "a press on its control closes it");
     w.button(false, 3_850);
-    w.move_to("off", 4_000);
-    w.move_off(4_400);
-    w.move_to("off", 5_000);
-    w.run(5_499);
+    w.run(4_500);
+    assert_eq!(
+        w.shown(),
+        None,
+        "and it stays closed while the pointer rests"
+    );
+    w.move_to("off", 4_600);
+    w.move_off(5_000);
+    w.move_to("off", 5_600);
+    w.run(6_099);
     assert_eq!(w.shown(), None);
-    w.run(5_500);
+    w.run(6_100);
     assert_eq!(w.shown(), Some("off"), "a disabled button has a tip");
+    w.move_off(6_200);
+    w.move_to("a", 6_600);
+    w.key(6_700);
+    w.run(7_200);
+    assert_eq!(w.shown(), None, "a key while it waits");
 }
 
 /// E5-3: a control's own deadline still fires under its tip.
@@ -830,11 +844,18 @@ fn an_enter_a_layout_caused_is_never_warm() {
 }
 
 /// M9a and E5-5: a list scrolling under a resting pointer mounts no
-/// tooltip while it scrolls, allocates nothing and keeps one deadline; after the wheel rests,
-/// one tip shows 500 ms after the last wheel.
+/// tooltip while it scrolls, allocates nothing and keeps one deadline;
+/// after the wheel rests, one tip shows 500 ms after the last wheel. Also
+/// for rows whose tips have no delay: an enter the scroll caused waits.
 #[test]
 fn a_list_scrolling_under_a_resting_pointer_shows_no_tip_until_it_rests() {
-    let mut w = Window::new(Scene::List);
+    for delay in [TIP_DELAY, Duration::ZERO] {
+        scroll_rests(delay);
+    }
+}
+
+fn scroll_rests(delay: Duration) {
+    let mut w = Window::new(Scene::List(delay));
     w.move_at(Point::new(100.0, 50.0), 0);
     w.wheel(0.0, WheelPhase::Began, 0);
     let mut ms = 0;

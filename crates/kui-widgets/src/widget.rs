@@ -352,8 +352,9 @@ impl<C: Component> Body for Root<C> {
 /// ambient `Bg`); otherwise it is fixed when the window opens, and without
 /// the deck a scheme switch would leave the old background wherever no
 /// widget draws.
-/// The deck is a leaf whose props never change: a change the view reads
-/// re-runs this root's Build, which compares them once.
+/// The deck and the tooltip host are leaves whose props never change: a
+/// change the view reads re-runs this root's Build, which compares each
+/// once.
 pub struct AppRoot<C> {
     component: C,
     look: Look,

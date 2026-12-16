@@ -24,7 +24,7 @@ use kui_types::Align;
 
 use crate::feel::{Finish, Part, PartDraw, State, paint_part};
 use crate::kinds;
-use crate::look::{Look, Themed, WidgetProps};
+use crate::look::{Themed, WidgetProps};
 use crate::popup::{Anchor, Popup, PopupState};
 use crate::{Label, Text, Ui, Widget};
 
@@ -58,7 +58,8 @@ const TIP_GAP: f32 = 6.0;
 /// - **A press, a key or a held button** while it waits means no tip until
 ///   the pointer leaves and comes back. **A wheel** starts the wait again,
 ///   so a list scrolling under a resting pointer shows nothing until it
-///   rests. An enter that a scroll or a layout caused waits the full delay.
+///   rests. An enter that a scroll or a layout caused waits the full delay,
+///   at least [`TIP_DELAY`] for a tip whose own delay is shorter.
 /// - **Warm:** moving onto another tip within [`TIP_WARM`] after one closed
 ///   as the pointer left it shows the new one at once.
 /// - **Closed** by the pointer leaving, any key, a press, the control
@@ -73,9 +74,9 @@ const TIP_GAP: f32 = 6.0;
 /// without one, a debug build stops when the pointer first enters a tip,
 /// and a release build shows none.
 ///
-/// The card shows the text, style and look the tip had when the pointer
-/// entered it: a change to them while it waits or shows is seen at the
-/// next enter.
+/// The card shows the text and style the tip had when the pointer entered
+/// it (a change to them while it waits or shows is seen at the next
+/// enter), in the window's own look.
 ///
 /// ```
 /// use kui_text::StyleId;
@@ -90,31 +91,22 @@ const TIP_GAP: f32 = 6.0;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tip {
     /// The text it shows.
-    pub text: Text,
+    pub(crate) text: Text,
     /// Its text's style.
-    pub style: StyleId,
+    pub(crate) style: StyleId,
     /// How long the pointer rests before it shows ([`TIP_DELAY`]); zero
     /// shows it at the enter.
-    pub delay: Duration,
+    pub(crate) delay: Duration,
 }
 
 impl Tip {
     /// A tip showing `text` in `style` after [`TIP_DELAY`].
-    #[must_use]
-    pub fn new(text: impl Into<Text>, style: StyleId) -> Self {
+    pub(crate) fn new(text: impl Into<Text>, style: StyleId) -> Self {
         Self {
             text: text.into(),
             style,
             delay: TIP_DELAY,
         }
-    }
-
-    /// It shows `delay` after the enter, in place of [`TIP_DELAY`]; zero
-    /// shows it at once.
-    #[must_use]
-    pub const fn delay(mut self, delay: Duration) -> Self {
-        self.delay = delay;
-        self
     }
 
     /// Its node: a pointer target of kind `TIP` that draws nothing.
@@ -185,7 +177,7 @@ kui_core::state! {
 }
 
 /// The host's [`Tips`]; `None` in a window without one, where a debug
-/// build stops.
+/// build stops, as it does once the host has unmounted.
 fn tips(lease: &Lease<'_>) -> Option<Tips> {
     let tips = lease.window_state::<Tips>().copied();
     debug_assert!(
@@ -193,13 +185,17 @@ fn tips(lease: &Lease<'_>) -> Option<Tips> {
         "a Tip needs its window's TipHost: show the window on an AppRoot (or add a TipHost to its \
          root view)"
     );
+    debug_assert!(
+        tips.is_none_or(|tips| lease.body::<TipHostBody>(tips.host).is_some()),
+        "the window's TipHost unmounted: keep it mounted while the window shows tips"
+    );
     tips
 }
 
 /// A tip heard the pointer enter: it waits, or shows at once (warm, or no
 /// delay).
 fn entered(cx: &mut EventCx<'_>) {
-    let Some(tip) = cx.props::<Themed<Tip>>() else {
+    let Some(tip) = cx.props::<Tip>() else {
         return;
     };
     let (node, now, by_move) = (cx.node(), cx.now(), cx.hover_by_move());
@@ -218,20 +214,30 @@ fn entered(cx: &mut EventCx<'_>) {
             now.saturating_duration_since(left) <= TIP_WARM
                 && input.wheel.is_none_or(|wheel| wheel < left)
         });
-    if (warm || tip.delay.is_zero()) && !input.button_down {
-        body.shown = Some(Shown::of(node, tip));
+    // An enter a scroll or a layout caused waits at least the default, or
+    // a list of zero-delay tips scrolling under the pointer would open one
+    // on every row.
+    let delay = if by_move {
+        tip.delay
+    } else {
+        tip.delay.max(TIP_DELAY)
+    };
+    if (warm || delay.is_zero()) && !input.button_down {
+        body.shown = Some(Shown::of(node, tip, now));
         let _ = lease.arm_deadline(host, None);
         show(lease, st);
         return;
     }
     body.pending = Some(Pending {
         since: now,
-        delay: tip.delay,
-        shown: Shown::of(node, tip),
+        delay,
+        shown: Shown::of(node, tip, now),
     });
-    // All eight deadlines held: no tip this time (shown at once, it would
-    // flicker over a moving pointer).
-    if !lease.arm_deadline(host, Some(now + tip.delay))
+    // All eight deadlines held, or a delay past the clock's end: no tip this
+    // time (shown at once, it would flicker over a moving pointer).
+    if !now
+        .checked_add(delay)
+        .is_some_and(|at| lease.arm_deadline(host, Some(at)))
         && let Some(body) = lease.body_mut::<TipHostBody>(host)
     {
         body.pending = None;
@@ -257,11 +263,14 @@ fn left(cx: &mut EventCx<'_>) {
     if waited {
         body.pending = None;
     }
-    let shown = body.shown.as_ref().is_some_and(|s| s.tip == node);
+    let shown_at = body.shown.as_ref().filter(|s| s.tip == node).map(|s| s.at);
+    let shown = shown_at.is_some();
     if shown {
         body.shown = None;
-        // Warm only when the pointer itself left the tooltip it showed.
-        body.left = (by_move && open.is_open()).then_some(now);
+        // Warm only when the pointer itself left the tooltip it showed, and
+        // only one shown before this dispatch (one a frame may have drawn).
+        body.left =
+            (by_move && open.is_open() && shown_at.is_some_and(|at| at < now)).then_some(now);
     }
     if waited {
         let _ = lease.arm_deadline(host, None);
@@ -292,24 +301,24 @@ struct Pending {
     shown: Shown,
 }
 
-/// A tip's node, and its text, style and look as they were at the
-/// pointer's enter (a tip's props are its own node's, so the host keeps a
-/// copy; the text is shared, not copied).
+/// A tip's node and its text and style as they were at the pointer's
+/// enter (a tip's props are its own node's, so the host keeps a copy; the
+/// text is shared, not copied), and the dispatch that showed it.
 #[derive(Debug)]
 struct Shown {
     tip: NodeId,
     text: Text,
     style: StyleId,
-    look: Look,
+    at: Instant,
 }
 
 impl Shown {
-    fn of(tip: NodeId, props: &Themed<Tip>) -> Self {
+    fn of(tip: NodeId, props: &Tip, at: Instant) -> Self {
         Self {
             tip,
-            text: props.widget.text.share(),
-            style: props.widget.style,
-            look: props.look,
+            text: props.text.share(),
+            style: props.style,
+            at,
         }
     }
 }
@@ -377,12 +386,9 @@ impl Body for TipHostBody {
         let popup = Popup::tooltip(Anchor::node(shown.tip), closed)
             .align(Align::Center)
             .gap(TIP_GAP);
-        // The card takes the look the tip was named under.
         ui.popup(&open, popup).show(|ui| {
-            ui.look(shown.look, |ui| {
-                ui.tip_card(TipCard).show(|ui| {
-                    ui.add(Label::text(shown.text.share(), shown.style));
-                });
+            ui.tip_card(TipCard).show(|ui| {
+                ui.add(Label::text(shown.text.share(), shown.style));
             });
         });
     }
@@ -410,7 +416,8 @@ impl Body for TipHostBody {
         // A wheel since: the wait starts again from it.
         if let Some(wheel) = input.wheel.filter(|&wheel| wheel > pending.since) {
             pending.since = wheel;
-            if cx.arm_deadline(Some(wheel + pending.delay)) {
+            let at = wheel.checked_add(pending.delay);
+            if at.is_some_and(|at| cx.arm_deadline(Some(at))) {
                 self.pending = Some(pending);
             }
             return Handled::Yes;
@@ -421,7 +428,10 @@ impl Body for TipHostBody {
             .body::<TipBody>(pending.shown.tip)
             .is_some_and(|tip| tip.hovered);
         if on_it {
-            self.shown = Some(pending.shown);
+            self.shown = Some(Shown {
+                at: cx.now(),
+                ..pending.shown
+            });
             show(cx.lease(), st);
         }
         Handled::Yes
