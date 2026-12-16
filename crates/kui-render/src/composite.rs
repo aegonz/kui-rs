@@ -174,7 +174,10 @@ pub(crate) const fn covered(target: (u32, u32), drawable: (u32, u32)) -> [u32; 4
 /// `dim` (0 to 1) dims the bottom layer, the clear colour and the band's
 /// first `dimmed` items to `1 - dim` of their colour; 0 records the pass
 /// as it was before the dim existed.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pass's borrowed inputs and the dim, one call site"
+)]
 pub(crate) fn encode(
     encoder: &mut wgpu::CommandEncoder,
     pipelines: &Pipelines,
