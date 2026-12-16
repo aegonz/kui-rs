@@ -135,6 +135,10 @@ struct FakeHost {
     zoom_to: Cell<Option<Frame>>,
     /// The full-screen toggles that reach AppKit.
     toggles: Cell<u32>,
+    /// The frames set, in order.
+    sets: RefCell<Vec<Frame>>,
+    /// AppKit keeps no frame set: the window stays where it is.
+    refuse_set: Cell<bool>,
 }
 
 impl FakeHost {
@@ -150,6 +154,8 @@ impl FakeHost {
             zooms: Cell::new(0),
             zoom_to: Cell::new(None),
             toggles: Cell::new(0),
+            sets: RefCell::new(Vec::new()),
+            refuse_set: Cell::new(false),
         }
     }
 
@@ -188,6 +194,24 @@ impl PlacementHost for FakeHost {
 
     fn full_screen(&self) -> bool {
         self.full_screen.get()
+    }
+
+    /// As AppKit: the window takes the frame, on the screen its top-left
+    /// is on, unless the test refuses it.
+    fn set_frame(&self, frame: Frame) {
+        self.sets.borrow_mut().push(frame);
+        if self.refuse_set.get() {
+            return;
+        }
+        self.frame.set(Some(frame));
+        let screens = self.screens.borrow();
+        let on = screens.iter().find(|screen| {
+            let s = screen.frame;
+            (s.x..s.x + s.w).contains(&frame.x) && (s.y..s.y + s.h).contains(&frame.y)
+        });
+        if let Some(on) = on {
+            self.display.set(Some(on.id));
+        }
     }
 
     fn zoom(&self) {
@@ -591,6 +615,131 @@ fn a_saved_zoom_is_made_while_hidden() {
             h: 628.0
         }),
         "the restore frame is the zoomed one"
+    );
+}
+
+/// The window placed on B, quit there: the saved placement, and a host
+/// whose window AppKit made on A instead, at `elsewhere`.
+fn made_elsewhere(dir: &Path, on: Frame, elsewhere: Frame) -> (FakeHost, SavedOn) {
+    let host = on_b(on);
+    let (mut run, _) = open(dir);
+    let mut part = showing(&mut run, &host);
+    moved(&mut run, &host, &mut part, on);
+    run.at_exit(true);
+    run.flush();
+    let before = saved(&run, &host.screens.borrow()).expect("saved on B");
+    drop(run);
+    host.frame.set(Some(elsewhere));
+    host.display.set(Some(1));
+    (host, before)
+}
+
+type SavedOn = (String, Rect, WindowState);
+
+/// The launch's captures with no act of the person's: the first frame,
+/// the screens read again (the Dock or the menu bar settling), the close's
+/// capture; then a flush.
+fn launch_and_close(run: &mut SessionRun, host: &FakeHost, part: &mut WindowPlacement) {
+    run.first_frame(host, Some(part));
+    host.post(PlacementEvent::ScreensChanged);
+    let _ = run.settle(host, part);
+    run.before_hide(host, part);
+    run.flush();
+}
+
+/// AppKit made the window elsewhere than asked (winit's position at
+/// creation is fitted on screen): the frame asked for is set while the
+/// window is hidden and seeded, and a launch and a quit leave the saved
+/// placement as it was.
+#[test]
+fn a_window_made_elsewhere_is_set_where_resolved() {
+    let dir = TempDir::new("set-at-open");
+    let on = Frame::new(1612.0, 100.0, 900.0, 628.0);
+    let (host, before) = made_elsewhere(dir.path(), on, Frame::new(100.0, 238.0, 900.0, 628.0));
+    let (mut run, _) = open(dir.path());
+    let opening = run.resolve(&host, None, None).expect("a placement");
+    assert_eq!(opening.outer, on);
+    let mut part = run.after_create(&host, Some(&opening)).expect("saving");
+    assert_eq!(*host.sets.borrow(), [on], "the frame asked for, set once");
+    assert_eq!(host.frame.get(), Some(on));
+    launch_and_close(&mut run, &host, &mut part);
+    assert_eq!(part.captured().map(|c| c.0), Some(on), "seeded elsewhere");
+    assert_eq!(saved(&run, &host.screens.borrow()), Some(before));
+    run.at_exit(true);
+    drop(run);
+
+    // Made where asked: nothing is set.
+    let (mut run, _) = open(dir.path());
+    let opening = run.resolve(&host, None, None).expect("a placement");
+    let _ = run.after_create(&host, Some(&opening)).expect("saving");
+    assert_eq!(host.sets.borrow().len(), 1, "a frame set again");
+}
+
+/// AppKit did not keep the frame set at open: the launch's captures do
+/// not save the frame it put the window at, so the next launch asks for
+/// the saved one again; the person's move is saved.
+#[test]
+fn a_frame_appkit_did_not_keep_is_not_saved_until_the_window_changes() {
+    let dir = TempDir::new("set-refused");
+    let on = Frame::new(1612.0, 100.0, 900.0, 628.0);
+    let elsewhere = Frame::new(100.0, 238.0, 900.0, 628.0);
+    let (host, before) = made_elsewhere(dir.path(), on, elsewhere);
+    host.refuse_set.set(true);
+    let (mut run, _) = open(dir.path());
+    let opening = run.resolve(&host, None, None).expect("a placement");
+    let mut part = run.after_create(&host, Some(&opening)).expect("saving");
+    assert_eq!(*host.sets.borrow(), [on]);
+    assert_eq!(host.frame.get(), Some(elsewhere), "AppKit kept its own");
+    launch_and_close(&mut run, &host, &mut part);
+    assert_eq!(
+        saved(&run, &host.screens.borrow()),
+        Some(before),
+        "the frame AppKit put the window at was saved"
+    );
+    let next = Frame::new(300.0, 200.0, 900.0, 628.0);
+    moved(&mut run, &host, &mut part, next);
+    run.flush();
+    assert_eq!(
+        saved(&run, &host.screens.borrow()),
+        Some(("A".to_owned(), rect(next), WindowState::Normal)),
+        "the person's move was not saved"
+    );
+}
+
+/// AppKit kept the frame set at open, then moved the window as it showed:
+/// that frame is not saved either.
+#[test]
+fn a_window_appkit_moves_as_it_shows_is_not_saved() {
+    let dir = TempDir::new("moved-at-show");
+    let on = Frame::new(1612.0, 100.0, 900.0, 628.0);
+    let (host, before) = made_elsewhere(dir.path(), on, Frame::new(100.0, 238.0, 900.0, 628.0));
+    let (mut run, _) = open(dir.path());
+    let opening = run.resolve(&host, None, None).expect("a placement");
+    let mut part = run.after_create(&host, Some(&opening)).expect("saving");
+    assert_eq!(host.frame.get(), Some(on), "set while hidden");
+    host.frame.set(Some(Frame::new(1612.0, 25.0, 900.0, 628.0)));
+    part.frame_changed();
+    launch_and_close(&mut run, &host, &mut part);
+    assert_eq!(saved(&run, &host.screens.borrow()), Some(before));
+}
+
+/// A window that is not resizable keeps its own size: only the position
+/// asked for is set.
+#[test]
+fn a_fixed_size_window_made_elsewhere_is_moved_only() {
+    let dir = TempDir::new("set-fixed");
+    let on = Frame::new(1612.0, 100.0, 900.0, 628.0);
+    let (host, _) = made_elsewhere(dir.path(), on, Frame::new(100.0, 238.0, 600.0, 428.0));
+    let (run, _) = SessionRun::open_in(dir.path(), &SessionOptions::default(), false);
+    let mut run = run.expect("the session opens");
+    let fixed = kui_types::Size::new(600.0, 400.0);
+    let opening = run
+        .resolve(&host, Some(fixed), Some(fixed))
+        .expect("a placement");
+    let _ = run.after_create(&host, Some(&opening)).expect("saving");
+    assert_eq!(
+        *host.sets.borrow(),
+        [Frame::new(opening.outer.x, opening.outer.y, 600.0, 428.0)]
     );
 }
 

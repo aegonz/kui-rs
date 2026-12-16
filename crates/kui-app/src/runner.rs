@@ -2092,6 +2092,15 @@ fn end<W>(
     exit
 }
 
+/// Whether a scale change from winit is stale: its scale is not the
+/// window's now. winit queues one with the scale a window was made at, and
+/// the frame the session sets before the window shows can put it on a
+/// display of another scale; the runner reads the scale after that set.
+/// Dropping the change keeps the scale the window has.
+fn stale_scale(scale_factor: f64, now: f64) -> bool {
+    (scale_factor - now).abs() > f64::EPSILON
+}
+
 /// The host event for a winit event that is the window's occlusion, size
 /// or scale; `None` for any other. `scale` is the window's scale as winit
 /// last reported it, and a scale change updates it. `points` reads the
@@ -2224,6 +2233,15 @@ impl Open {
             text.window_moved();
         }
         let window = &self.window;
+        if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = *event
+            && stale_scale(scale_factor, window.scale_factor())
+        {
+            probe!(
+                "scale-change dropped scale={scale_factor} now={}",
+                window.scale_factor()
+            );
+            return;
+        }
         // Both reads are the window's own, taken together.
         let host = host_event(event, &mut self.scale, || {
             window.inner_size().to_logical(window.scale_factor())
@@ -3842,6 +3860,17 @@ mod tests {
         assert_eq!(geometry.scale_factor, 2.0);
         assert_eq!(geometry.physical_size(), (1600, 1200));
         assert_eq!(scale, 2.0);
+    }
+
+    /// A scale change to another scale than the window's now is stale
+    /// (winit's launch change, after the session's set put the window on a
+    /// display of another scale); one to the scale now is not.
+    #[test]
+    fn a_scale_change_to_another_scale_than_now_is_stale() {
+        assert!(stale_scale(2.0, 1.0), "winit's launch change on the panel");
+        assert!(stale_scale(1.0, 2.0));
+        assert!(!stale_scale(2.0, 2.0), "a change to the scale now");
+        assert!(!stale_scale(1.0, 1.0));
     }
 
     /// Occlusion reaches the loop as it is. A redraw request, a close,

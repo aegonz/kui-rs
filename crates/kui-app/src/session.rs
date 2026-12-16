@@ -135,6 +135,9 @@ mod run {
         /// winit's full-screen state: set from a request on, entered or
         /// not, and from an entry's start; unset once left or failed.
         fn full_screen(&self) -> bool;
+        /// Set the window's outer frame, in global points, y down (at
+        /// open, while the window is hidden).
+        fn set_frame(&self, frame: Frame);
         /// Zoom the window (winit's `set_maximized(true)`).
         fn zoom(&self);
         /// Ask winit for full screen, or for a window. winit drops a
@@ -461,6 +464,13 @@ mod run {
         /// A full screen is entered at the first frame.
         full_screen_asked: bool,
         entering: Option<Entering>,
+        /// The frame asked for at open, for a restored window that opens
+        /// normal: read again at the first frame.
+        asked: Option<Frame>,
+        /// A frame AppKit put the window at instead of the one asked for:
+        /// no capture of it in the normal state is saved, so the saved
+        /// placement stays until the window's frame or state changes.
+        held: Option<Frame>,
     }
 
     impl WindowPlacement {
@@ -821,10 +831,16 @@ mod run {
             }
         }
 
-        /// Once the window is made (hidden): read the frame AppKit gave,
-        /// seed the restore frame with it, and zoom a window saved zoomed
-        /// (the observer sees the zoom). `None` for a session that does not
-        /// save.
+        /// Once the window is made (hidden): set the frame asked for when
+        /// AppKit gave another, read it back, seed the restore frame with
+        /// it, and zoom a window saved zoomed (the observer sees the zoom).
+        /// All before the runner reads the window's scale, display and
+        /// period. `None` for a session that does not save.
+        ///
+        /// AppKit can make a window elsewhere than asked (winit's position
+        /// at creation is fitted on screen), and the session would then
+        /// save that frame with no act of the person's. A frame it does not
+        /// keep after the set is held: see [`WindowPlacement::held`].
         pub(crate) fn after_create(
             &mut self,
             host: &dyn PlacementHost,
@@ -835,24 +851,54 @@ mod run {
             }
             #[cfg(feature = "probe-placement")]
             let started = Instant::now();
+            let window = host.window()?;
+            let given = window.frame;
+            // A window that is not resizable keeps its own size.
+            let asked = opening.map(|opening| {
+                if self.resizable {
+                    opening.outer
+                } else {
+                    Frame {
+                        x: opening.outer.x,
+                        y: opening.outer.y,
+                        ..given
+                    }
+                }
+            });
             let HostWindow {
                 frame,
                 screen,
                 display,
                 ..
-            } = host.window()?;
-            if let Some(opening) = opening {
-                let off = (frame.x - opening.outer.x).abs() + (frame.y - opening.outer.y).abs();
-                if off > 0.5 || (self.resizable && frame != opening.outer) {
-                    tracing::debug!(
-                        asked = ?opening.outer,
-                        given = ?frame,
-                        "the window opened at another frame than its placement's"
+            } = match asked {
+                Some(asked) if self.moved_from(given, asked) => {
+                    #[cfg(feature = "probe-placement")]
+                    let setting = Instant::now();
+                    host.set_frame(asked);
+                    let now = host.window().unwrap_or(window);
+                    probe!(
+                        "set-frame ns={} asked={} given={} read={}",
+                        setting.elapsed().as_nanos(),
+                        crate::probe::frame(asked),
+                        crate::probe::frame(given),
+                        crate::probe::frame(now.frame),
                     );
+                    now
                 }
+                _ => window,
+            };
+            let kept = asked.is_none_or(|asked| !self.moved_from(frame, asked));
+            if !kept {
+                tracing::warn!(
+                    ?asked,
+                    ?frame,
+                    "AppKit did not keep the window's restored frame: the saved placement \
+                     stays until the window changes"
+                );
             }
             let zoom_asked = opening.is_some_and(|opening| opening.zoom);
             let full_screen_asked = opening.is_some_and(|opening| opening.full_screen);
+            let normal = !(zoom_asked || full_screen_asked);
             let mut part = WindowPlacement {
                 tracker: RestoreTracker::seeded(frame),
                 events: Vec::new(),
@@ -866,6 +912,8 @@ mod run {
                 zoom_asked,
                 full_screen_asked,
                 entering: None,
+                asked: asked.filter(|_| normal),
+                held: (!kept && normal).then_some(frame),
             };
             if zoom_asked {
                 host.zoom();
@@ -877,15 +925,45 @@ mod run {
                 .take()
                 .map_or(Duration::ZERO, |at| at.elapsed());
             probe!(
-                "after-create ns={} applied_ns={} asked={} given={} screen={} zoom_asked={zoom_asked} \
-                 full_screen_asked={full_screen_asked}",
+                "after-create ns={} applied_ns={} asked={} given={} kept={kept} frame={} screen={} \
+                 zoom_asked={zoom_asked} full_screen_asked={full_screen_asked}",
                 started.elapsed().as_nanos(),
                 self.applied.as_nanos(),
                 opening.map_or_else(|| "none".to_owned(), |o| crate::probe::frame(o.outer)),
+                crate::probe::frame(given),
                 crate::probe::frame(frame),
                 screen.map_or_else(|| "none".to_owned(), crate::probe::frame),
             );
             Some(part)
+        }
+
+        /// Whether AppKit's `frame` is not the `asked` one: its top-left
+        /// more than half a point off, or, resizable, its size.
+        fn moved_from(&self, frame: Frame, asked: Frame) -> bool {
+            let off = (frame.x - asked.x).abs() + (frame.y - asked.y).abs();
+            let size = (frame.w - asked.w).abs() + (frame.h - asked.h).abs();
+            off > 0.5 || (self.resizable && size > 0.5)
+        }
+
+        /// At the first frame: a window AppKit moved from the frame asked
+        /// for as it showed is held there, as one it did not keep at open.
+        fn hold_if_moved(&self, host: &dyn PlacementHost, part: &mut WindowPlacement) {
+            let Some(asked) = part.asked.take() else {
+                return;
+            };
+            let Some(HostWindow { frame, .. }) = host.window() else {
+                return;
+            };
+            if self.moved_from(frame, asked) && part.held != Some(frame) {
+                tracing::warn!(
+                    ?asked,
+                    ?frame,
+                    "AppKit moved the window from its restored frame as it showed: the saved \
+                     placement stays until the window changes"
+                );
+                probe!("held at=first-frame frame={}", crate::probe::frame(frame));
+                part.held = Some(frame);
+            }
         }
 
         /// Once the window shows: a zoom asked at open that AppKit did not
@@ -930,7 +1008,10 @@ mod run {
                         retried: false,
                     });
                 }
-                Some(part) => self.restored(part),
+                Some(part) => {
+                    self.hold_if_moved(host, part);
+                    self.restored(part);
+                }
                 None => self.finish_marker(),
             }
         }
@@ -1129,6 +1210,15 @@ mod run {
             } else {
                 WindowState::Normal
             };
+            // The frame AppKit put the window at, not the one asked for:
+            // the saved placement stays until the frame or state changes.
+            if let Some(held) = part.held {
+                if state == WindowState::Normal && frame == held {
+                    probe!("capture held");
+                    return;
+                }
+                part.held = None;
+            }
             let restore = part.tracker.restore();
             let restore = match part.settled_on {
                 // It opens normal, at its frame.
@@ -1294,7 +1384,7 @@ mod appkit {
     use std::time::Instant;
 
     use kui_host::window::placement::{
-        self, HostScreen, HostWindow, PlacementEvent, PlacementObserver,
+        self, Frame, HostScreen, HostWindow, PlacementEvent, PlacementObserver,
     };
     use winit::dpi::{LogicalPosition, LogicalSize};
     use winit::window::{Fullscreen, Window, WindowAttributes};
@@ -1325,6 +1415,27 @@ mod appkit {
         fn full_screen(&self) -> bool {
             self.window
                 .is_some_and(|window| window.fullscreen().is_some())
+        }
+
+        /// winit's calls: the content size, then the outer top-left (a
+        /// content size keeps AppKit's bottom-left, so the top-left goes
+        /// last). One `setFrame:display:` through kui-host is the
+        /// alternative.
+        fn set_frame(&self, frame: Frame) {
+            let Some(window) = self.window else {
+                return;
+            };
+            let scale = window.scale_factor();
+            let outer = window.outer_size().to_logical::<f64>(scale);
+            let inner = window.inner_size().to_logical::<f64>(scale);
+            let content = LogicalSize::new(
+                frame.w - (outer.width - inner.width),
+                frame.h - (outer.height - inner.height),
+            );
+            if (content.width - inner.width).abs() + (content.height - inner.height).abs() > 0.5 {
+                let _ = window.request_inner_size(content);
+            }
+            window.set_outer_position(LogicalPosition::new(frame.x, frame.y));
         }
 
         fn zoom(&self) {
