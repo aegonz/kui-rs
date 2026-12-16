@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 
 use kui_core::input::{Event, Handled, Key, Modifiers, NamedKey, Step};
 use kui_core::layout::{Constraints, Size};
-use kui_core::node::NodeId;
+use kui_core::node::{NodeFlags, NodeId};
 use kui_core::overlay::{Dismiss, Reason};
 use kui_core::phase::{Action, Body, EventCx, MeasureCx, Rd, lane};
 
@@ -170,16 +170,26 @@ impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static, E: Click> Body for
             // repeats only to the node that took the press, so one held
             // from before the pop-up opened never comes here.)
             Ask::Enter { repeat: true } => {}
-            // A sheet asked to close takes no confirm until the next frame
-            // builds its owner's answer, and one closed earlier in the same
-            // input (answered by a captor that passed the key on) takes
-            // none: the key is taken, and runs nothing. This gate holds a
-            // custom modal's `on_enter`; a `Sheet`'s confirm checks again.
+            // A pop-up closed earlier in the same input (dismissed, or
+            // answered by a captor that passed the key on: its root inert)
+            // takes the key and runs nothing, and so does a sheet asked to
+            // close, until the next frame builds its owner's answer. This
+            // gate holds every `on_enter`; a `Sheet`'s confirm checks again.
             Ask::Enter { repeat: false } => {
                 if let Some(enter) = props.enter {
                     let node = cx.node();
                     let lease = cx.lease();
-                    if !props.modal || lease.modal_takes_answer(node) {
+                    let takes = if props.modal {
+                        lease.modal_takes_answer(node)
+                    } else {
+                        // The host is the pop-up's root, inert from its
+                        // dismissal on.
+                        lease
+                            .nodes()
+                            .node(node)
+                            .is_some_and(|root| !root.flags().contains(NodeFlags::INERT))
+                    };
+                    if takes {
                         enter.click_from(lease, node);
                     }
                 }
