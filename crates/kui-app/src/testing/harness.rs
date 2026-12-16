@@ -1711,6 +1711,12 @@ impl LinkControl for CompositeLink {
         self.log().armed = Some(at);
     }
 
+    /// The harness has no link thread, so no hook to run: a paced start is
+    /// recorded as its deadline, and the mark is dropped.
+    fn arm_frame_start(&self, at: Instant, _start: u64) {
+        self.arm_deadline(at);
+    }
+
     fn disarm_deadline(&self) {
         self.log().armed = None;
     }
