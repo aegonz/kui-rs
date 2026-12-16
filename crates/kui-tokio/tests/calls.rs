@@ -50,7 +50,7 @@
 //!   folds into is settled, not late (J).
 
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -61,8 +61,14 @@ use kui_core::phase::{Config, StateId, Untracked};
 use kui_tokio::calls::{Ack, Applied, Calls, Row, Rows};
 use kui_tokio::{Failure, Refused, Remote, ReqId, Scope, Serve};
 use kui_types::FramePath;
+use timing::{MUST_COME, Running, Ticker, recv, settle, strict};
 
-const SOON: Duration = Duration::from_secs(2);
+mod timing;
+
+/// What a frame or a state's removal may take, in counted time, on any run:
+/// far above the strict run's wall bounds, far below a wait on the wedged
+/// runtime, which never ends.
+const LOOSE: Duration = Duration::from_secs(2);
 
 /// A press's key (its idempotency key), or a job's id from the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,13 +334,13 @@ impl Rig {
 
     /// Steps the window until the board has applied a stale ack of `req`.
     fn stale(&mut self, req: u64) {
-        let until = Instant::now() + SOON;
+        let mut running = Running::new();
         let want = Applied::Stale {
             req: ReqId::new(req),
         };
         while !self.applied().contains(&want) {
             assert!(
-                Instant::now() < until,
+                running.poll() < MUST_COME,
                 "no stale {req}: {:?}",
                 self.applied()
             );
@@ -361,9 +367,9 @@ impl Rig {
     /// Waits until the board's scope has no task left: the server has
     /// dropped, its acks pushed but not applied.
     fn ended(&mut self) {
-        let until = Instant::now() + SOON;
+        let mut running = Running::new();
         while self.read(|s, lease| s.tasks.get(lease).live()) > 0 {
-            assert!(Instant::now() < until, "the server's task lived on");
+            assert!(running.poll() < MUST_COME, "the server's task lived on");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -383,14 +389,14 @@ impl Rig {
 
     /// Steps the window until `key`'s row is not pending.
     fn settled(&mut self, key: Key) -> Found {
-        let until = Instant::now() + SOON;
+        let mut running = Running::new();
         loop {
             self.harness.step();
             let now = self.found(key).expect("a row");
             if !now.is_pending() {
                 return now;
             }
-            assert!(Instant::now() < until, "{key:?} still pending: {now:?}");
+            assert!(running.poll() < MUST_COME, "{key:?} still pending: {now:?}");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -401,13 +407,17 @@ impl Rig {
 
     /// Steps the window until the server's last ack is applied.
     fn gone(&mut self) {
-        let until = Instant::now() + SOON;
+        let mut running = Running::new();
         while !self
             .applied()
             .iter()
             .any(|applied| matches!(applied, Applied::Gone(_)))
         {
-            assert!(Instant::now() < until, "no last ack: {:?}", self.applied());
+            assert!(
+                running.poll() < MUST_COME,
+                "no last ack: {:?}",
+                self.applied()
+            );
             self.harness.step();
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -423,9 +433,9 @@ impl Rig {
 
 /// Waits until `log` holds `n` entries.
 fn logged<T>(log: &Mutex<Vec<T>>, n: usize) {
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     while log.lock().expect("the log").len() < n {
-        assert!(Instant::now() < until, "fewer than {n} logged");
+        assert!(running.poll() < MUST_COME, "fewer than {n} logged");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -524,9 +534,9 @@ fn entry_cancel_and_re_arm_on_three_contracts_in_flight_none_waits() {
         "C answers past A and B"
     );
     // B's call is running (its canary is alive) when the cancel comes.
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     while started.lock().expect("the log").len() < 3 {
-        assert!(Instant::now() < until, "B's call never started");
+        assert!(running.poll() < MUST_COME, "B's call never started");
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(rig.cancel(Press(2)), Ok(Some(ReqId::new(2))));
@@ -535,11 +545,7 @@ fn entry_cancel_and_re_arm_on_three_contracts_in_flight_none_waits() {
         Some(Remote::Idle),
         "B cancelled, nothing shown"
     );
-    assert_eq!(
-        gone.recv_timeout(SOON).as_deref(),
-        Ok("entry B"),
-        "B's call dropped"
-    );
+    assert_eq!(recv(&gone).as_deref(), Ok("entry B"), "B's call dropped");
     assert_eq!(rig.start(Press(3), "re-arm C"), Ok(ReqId::new(4)));
     assert_eq!(
         rig.found(Press(3)),
@@ -622,14 +628,14 @@ fn each_keys_calls_reach_the_server_in_order_and_its_row_shows_the_last() {
                 let body = format!("1-{round:02}");
                 rig.start(Press(1), &body).expect("a free row");
                 // The server takes it and answers at once; its ack waits.
-                let until = Instant::now() + SOON;
+                let mut running = Running::new();
                 while !started
                     .lock()
                     .expect("the log")
                     .iter()
                     .any(|(_, b)| *b == body)
                 {
-                    assert!(Instant::now() < until, "{body} never started");
+                    assert!(running.poll() < MUST_COME, "{body} never started");
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -804,9 +810,9 @@ fn a_duplicate_is_busy_a_full_table_full_and_the_oldest_settled_row_is_taken() {
     assert_eq!(rig.found(Press(3)), None);
     assert_eq!(rig.read(|s, lease| s.rows.get(lease).iter().count()), 1);
     // a, b, c, then d (taken by now, or soon): each ran once.
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     while started.lock().expect("the log").len() < 4 {
-        assert!(Instant::now() < until, "d never started");
+        assert!(running.poll() < MUST_COME, "d never started");
         std::thread::sleep(Duration::from_millis(1));
     }
     let bodies: Vec<String> = started
@@ -874,11 +880,7 @@ fn learn_refuses_a_key_another_row_holds_and_a_second_second_key() {
     // opens: a call woken before its cancel is taken answers on its own
     // (the round polls the calls in flight first), and would take the
     // permit meant for `again`.
-    assert_eq!(
-        gone.recv_timeout(SOON).as_deref(),
-        Ok("a"),
-        "a's call dropped"
-    );
+    assert_eq!(recv(&gone).as_deref(), Ok("a"), "a's call dropped");
     // A start by the second key runs the handler with the row's first key.
     gates.open(Press(1), 1);
     assert_eq!(rig.start(Job(7), "again"), Ok(ReqId::new(3)));
@@ -962,11 +964,7 @@ fn a_timeout_fails_its_own_row_and_no_other() {
     assert_eq!(rig.settled(Press(2)), ready(2, "fast!"));
     let timed_out = rig.settled(Press(1));
     assert_eq!(timed_out.error(), Some(&Failure::TimedOut), "{timed_out:?}");
-    assert_eq!(
-        gone.recv_timeout(SOON).as_deref(),
-        Ok("slow"),
-        "its call dropped"
-    );
+    assert_eq!(recv(&gone).as_deref(), Ok("slow"), "its call dropped");
     gates.open(Press(1), 1);
     assert_eq!(rig.start(Press(1), "again"), Ok(ReqId::new(3)));
     assert_eq!(rig.settled(Press(1)), ready(3, "again!"));
@@ -1026,15 +1024,12 @@ fn a_stale_ack_settles_nothing_and_the_last_ack_folds_into_a_full_inbox() {
             }
         },
     );
-    // Waits until the server has taken `n` starts, then a little more so
-    // each answer is in the inbox.
+    // Waits until the server has taken `n` starts and its turn has ended,
+    // so each answer is in the inbox (or, for the panic, the server gone,
+    // its last ack pushed).
     let taken = |n: usize| {
-        let until = Instant::now() + SOON;
-        while started.lock().expect("the log").len() < n {
-            assert!(Instant::now() < until, "the server took fewer than {n}");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        logged(&started, n);
+        settle(&runtime);
     };
     for n in 1..=5 {
         assert_eq!(rig.start(Press(1), "first"), Ok(ReqId::new(n)));
@@ -1090,12 +1085,12 @@ fn an_answer_a_full_inbox_refused_lands_once_a_frame_drains_it() {
     for n in 1..=3 {
         assert_eq!(rig.start(Press(1), "first"), Ok(ReqId::new(n)));
         logged(&started, n as usize);
-        std::thread::sleep(Duration::from_millis(20));
+        settle(&runtime);
         assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(n))));
     }
     assert_eq!(rig.start(Press(1), "second"), Ok(ReqId::new(4)));
     logged(&started, 4);
-    std::thread::sleep(Duration::from_millis(20));
+    settle(&runtime);
     assert_eq!(rig.settled(Press(1)), ready(4, "second"));
     assert_eq!(
         rig.applied(),
@@ -1213,17 +1208,17 @@ fn a_soft_cancel_lets_the_call_in_flight_answer_and_a_later_start_fails_closed()
     );
     assert_eq!(rig.start(Press(1), "job"), Ok(ReqId::new(1)));
     // After the call's first poll nothing wakes the server but the cancel.
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     while polls.load(Ordering::SeqCst) == 0 {
-        assert!(Instant::now() < until, "the call was never polled");
+        assert!(running.poll() < MUST_COME, "the call was never polled");
         std::thread::sleep(Duration::from_millis(1));
     }
     let before = polls.load(Ordering::SeqCst);
     rig.update(|s| s.tasks.get_mut().cancel());
     // The cancel's wake: the server closes its queue, then polls the call.
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     while polls.load(Ordering::SeqCst) == before {
-        assert!(Instant::now() < until, "the call was not polled again");
+        assert!(running.poll() < MUST_COME, "the call was not polled again");
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(rig.start(Press(2), "late"), Err(Refused::Closed));
@@ -1277,13 +1272,13 @@ fn a_soft_cancel_applies_a_queued_cancel_and_never_runs_a_queued_start() {
         let _ = worker_held.send(());
         let _ = wait.recv();
     });
-    held.recv_timeout(SOON).expect("the worker is held");
+    recv(&held).expect("the worker is held");
     assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
     assert_eq!(rig.start(Press(2), "b"), Ok(ReqId::new(3)));
     rig.update(|s| s.tasks.get_mut().cancel());
     let _ = release.send(());
     assert_eq!(
-        gone.recv_timeout(SOON).as_deref(),
+        recv(&gone).as_deref(),
         Ok("a"),
         "the queued cancel dropped a's call"
     );
@@ -1320,7 +1315,9 @@ kui_core::state! {
 /// keys 0 and 1 pending and key 2's row settled; then 200 frames on a
 /// thread marked `Ui` each try a cancel and a start, each refused
 /// `Backlog` in its own frame, changing nothing; removing the state returns
-/// at once.
+/// at once. The 50 ms and 100 ms wall bounds hold on the timing check's
+/// strict run; every run bounds each in counted time ([`LOOSE`]), which a
+/// stop of the machine does not run out.
 #[test]
 fn a_wedged_runtime_never_stalls_the_ui() {
     let runtime = workers(1);
@@ -1330,7 +1327,7 @@ fn a_wedged_runtime_never_stalls_the_ui() {
         let _ = worker_held.send(());
         let _ = gate.recv();
     });
-    held.recv_timeout(SOON).expect("the worker is held");
+    recv(&held).expect("the worker is held");
     let mut harness = Harness::with_config(Env::PANEL, Config::default(), ());
     let st = harness.edit(|lease| {
         let (calls, table, acks, server) = kui_tokio::calls::table(lease.changes(), 3);
@@ -1372,9 +1369,11 @@ fn a_wedged_runtime_never_stalls_the_ui() {
         .expect("the state");
     assert!(filled.iter().all(Result::is_ok), "{filled:?}");
     let ui = FramePath::Ui.enter();
+    let ticker = Ticker::start();
     let mut outcomes = Vec::new();
     for frame in 0..200_u32 {
         let began = Instant::now();
+        let counted_from = ticker.now();
         let outcome = harness
             .edit(|lease| {
                 lease.update(st, |s: &mut Wedged, marks| {
@@ -1385,11 +1384,15 @@ fn a_wedged_runtime_never_stalls_the_ui() {
                 })
             })
             .expect("the state");
-        assert!(
-            began.elapsed() < Duration::from_millis(50),
-            "frame {frame} waited {:?}",
-            began.elapsed()
-        );
+        let counted = ticker.now() - counted_from;
+        assert!(counted < LOOSE, "frame {frame} waited {counted:?} counted");
+        if strict() {
+            assert!(
+                began.elapsed() < Duration::from_millis(50),
+                "frame {frame} waited {:?}",
+                began.elapsed()
+            );
+        }
         outcomes.push(outcome);
         harness.step();
     }
@@ -1408,12 +1411,20 @@ fn a_wedged_runtime_never_stalls_the_ui() {
     assert_eq!(pending, 2, "the refused cancels changed nothing");
     assert_eq!(idle, Some(Remote::Idle));
     let removed = Instant::now();
+    let counted_from = ticker.now();
     harness.edit(|lease| assert!(lease.remove_state(st)));
+    let counted = ticker.now() - counted_from;
     assert!(
-        removed.elapsed() < Duration::from_millis(100),
-        "removing the state waited: {:?}",
-        removed.elapsed()
+        counted < LOOSE,
+        "removing the state waited {counted:?} counted"
     );
+    if strict() {
+        assert!(
+            removed.elapsed() < Duration::from_millis(100),
+            "removing the state waited: {:?}",
+            removed.elapsed()
+        );
+    }
     drop(ui);
     let _ = release.send(());
 }
@@ -1456,9 +1467,9 @@ fn a_start_in_a_frame_holds_the_servers_wake_unless_the_calls_are_direct() {
             let ran = || runs.load(std::sync::atomic::Ordering::SeqCst);
             if direct {
                 assert_eq!(held, 0, "direct calls hold nothing");
-                let until = Instant::now() + SOON;
+                let mut running = Running::new();
                 while ran() == 0 {
-                    assert!(Instant::now() < until, "the direct start never ran");
+                    assert!(running.poll() < MUST_COME, "the direct start never ran");
                     std::thread::sleep(Duration::from_millis(1));
                 }
             } else {
@@ -1491,6 +1502,49 @@ fn echo(
     }
 }
 
+/// The tests' counted time on instants the test moves: a gap of ten
+/// minutes (a stop of the machine) counts as [`timing::POLL_MOST`], the
+/// gaps around it whole (F-996).
+#[test]
+fn a_stop_counts_as_one_poll_of_running_time() {
+    let start = Instant::now();
+    let mut running = Running::new();
+    let ms = Duration::from_millis;
+    let first = running.poll_at(start + ms(5));
+    let resumed = start + ms(5) + Duration::from_mins(10);
+    assert_eq!(running.poll_at(resumed) - first, timing::POLL_MOST);
+    assert_eq!(
+        running.poll_at(resumed + ms(5)) - first,
+        timing::POLL_MOST + ms(5)
+    );
+}
+
+/// [`settle`] waits for the turn a worker is in: a task that marks its
+/// start, then runs 200 ms before it marks its end, has ended once settle
+/// returns, however late this thread saw it start (F-996).
+#[test]
+fn settle_waits_for_the_turn_a_worker_is_in() {
+    let runtime = workers(2);
+    let began = Arc::new(AtomicBool::new(false));
+    let ended = Arc::new(AtomicBool::new(false));
+    let (begins, ends) = (Arc::clone(&began), Arc::clone(&ended));
+    runtime.spawn(async move {
+        begins.store(true, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(200));
+        ends.store(true, Ordering::Release);
+    });
+    let mut running = Running::new();
+    while !began.load(Ordering::Acquire) {
+        assert!(running.poll() < MUST_COME, "the task began");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    settle(&runtime);
+    assert!(
+        ended.load(Ordering::Acquire),
+        "settle returned while a worker was still in its turn"
+    );
+}
+
 /// Holds the runtime's one worker until the returned sender sends or drops.
 fn hold(runtime: &tokio::runtime::Runtime) -> mpsc::Sender<()> {
     let (release, wait) = mpsc::channel::<()>();
@@ -1499,7 +1553,7 @@ fn hold(runtime: &tokio::runtime::Runtime) -> mpsc::Sender<()> {
         let _ = worker_held.send(());
         let _ = wait.recv();
     });
-    held.recv_timeout(SOON).expect("the worker is held");
+    recv(&held).expect("the worker is held");
     release
 }
 
@@ -1516,7 +1570,7 @@ fn a_create_cancelled_after_its_call_answered_still_names_its_job() {
     let mut rig = Rig::new(&runtime, 2, Serve::default(), false, echo(&started));
     assert_eq!(rig.start(Press(1), "job-9"), Ok(ReqId::new(1)));
     logged(&started, 1);
-    std::thread::sleep(Duration::from_millis(20));
+    settle(&runtime);
     assert_eq!(
         rig.cancel(Press(1)),
         Ok(Some(ReqId::new(1))),
@@ -1575,7 +1629,7 @@ fn an_answer_waiting_for_a_full_inbox_when_its_cancel_is_taken_is_read_late() {
         let body = format!("job-{n}");
         assert_eq!(rig.start(Press(1), &body), Ok(ReqId::new(n)));
         logged(&started, n as usize);
-        std::thread::sleep(Duration::from_millis(20));
+        settle(&runtime);
         assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(n))));
     }
     assert_eq!(rig.start(Press(1), "job-7"), Ok(ReqId::new(7)));
@@ -1606,12 +1660,12 @@ fn a_late_answer_the_last_ack_folded_into_is_read_late() {
     let mut rig = Rig::new(&runtime, 1, Serve::default(), false, echo(&started));
     assert_eq!(rig.start(Press(1), "job-9"), Ok(ReqId::new(1)));
     logged(&started, 1);
-    std::thread::sleep(Duration::from_millis(20));
+    settle(&runtime);
     assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
     rig.update(|s| s.tasks.get_mut().cancel());
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     while rig.read(|s, lease| s.tasks.get(lease).live()) > 0 {
-        assert!(Instant::now() < until, "the server's task lived on");
+        assert!(running.poll() < MUST_COME, "the server's task lived on");
         std::thread::sleep(Duration::from_millis(5));
     }
     rig.gone();
@@ -1758,7 +1812,7 @@ fn a_cancelled_create_keeps_its_row_for_its_late_answer_and_a_lost_one_until_for
     let mut rig = Rig::new(&runtime, 2, Serve::default(), false, echo_or_slow(&started));
     assert_eq!(rig.start(Press(1), "job-9"), Ok(ReqId::new(1)));
     logged(&started, 1);
-    std::thread::sleep(Duration::from_millis(20));
+    settle(&runtime);
     assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
     assert_eq!(rig.found(Press(1)), Some(Remote::Idle));
     assert_eq!(
@@ -1828,7 +1882,7 @@ fn a_cancelled_rows_final_late_answer_frees_it() {
     let mut rig = Rig::new(&runtime, 1, Serve::default(), false, echo(&started));
     assert_eq!(rig.start(Press(1), "quote"), Ok(ReqId::new(1)));
     logged(&started, 1);
-    std::thread::sleep(Duration::from_millis(20));
+    settle(&runtime);
     assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
     assert_eq!(
         rig.kept(Press(1)),
@@ -1948,7 +2002,7 @@ fn a_settled_answer_the_last_ack_folds_into_is_not_late() {
     assert_eq!(rig.settled(Press(1)), ready(1, "a"));
     assert_eq!(rig.start(Press(1), "b"), Ok(ReqId::new(2)));
     logged(&started, 2);
-    std::thread::sleep(Duration::from_millis(20));
+    settle(&runtime);
     rig.update(|s| s.tasks.get_mut().cancel());
     rig.ended();
     rig.gone();
@@ -1990,7 +2044,7 @@ fn a_re_armed_row_keeps_the_wait_for_its_cancelled_answer() {
     );
     assert_eq!(rig.start(Press(2), "c"), Ok(ReqId::new(3)));
     logged(&started, 3);
-    std::thread::sleep(Duration::from_millis(20));
+    settle(&runtime);
     assert_eq!(rig.cancel(Press(2)), Ok(Some(ReqId::new(3))));
     assert_eq!(rig.start(Press(2), "d"), Ok(ReqId::new(4)), "re-armed");
     assert_eq!(rig.kept(Press(2)), Some(true), "waits for 3's answer");
@@ -2021,7 +2075,7 @@ fn a_stale_apply_on_a_row_that_waits_for_nothing_marks_nothing() {
     });
     assert_eq!(rig.start(Press(1), "a"), Ok(ReqId::new(1)));
     logged(&started, 1);
-    std::thread::sleep(Duration::from_millis(20));
+    settle(&runtime);
     assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
     let before = rig.revision();
     rig.stale(1);
@@ -2042,7 +2096,7 @@ fn calls_made_release_cancelled_free_a_row_at_its_cancel() {
     });
     assert_eq!(rig.start(Press(1), "a"), Ok(ReqId::new(1)));
     logged(&started, 1);
-    std::thread::sleep(Duration::from_millis(20));
+    settle(&runtime);
     assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(1))));
     assert_eq!(rig.kept(Press(1)), Some(false), "free at its cancel");
     assert_eq!(rig.start(Press(2), "b"), Ok(ReqId::new(2)));
@@ -2186,7 +2240,7 @@ fn snap(harness: &mut Harness, st: StateId<Racer>, key: u32) -> Snap {
 /// Steps the window until the server's last ack is applied and no row is
 /// pending; returns every ack applied.
 fn race_settled(harness: &mut Harness, st: StateId<Racer>, round: u64) -> RaceAcks {
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     loop {
         harness.step();
         {
@@ -2200,7 +2254,10 @@ fn race_settled(harness: &mut Harness, st: StateId<Racer>, round: u64) -> RaceAc
                 return acks.clone();
             }
         }
-        assert!(Instant::now() < until, "round {round}: a row never settled");
+        assert!(
+            running.poll() < MUST_COME,
+            "round {round}: a row never settled"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -2393,11 +2450,7 @@ fn a_start_untaken_at_the_hard_cancel_fails_closed_and_the_call_in_flight_lost()
         "b never ran"
     );
     assert_eq!(rig.failed(Press(1)), Failure::Lost);
-    assert_eq!(
-        gone.recv_timeout(SOON).as_deref(),
-        Ok("a"),
-        "a's call dropped"
-    );
+    assert_eq!(recv(&gone).as_deref(), Ok("a"), "a's call dropped");
     let bodies: Vec<String> = started
         .lock()
         .expect("the log")
@@ -2469,20 +2522,20 @@ fn a_drained_closed_behind_a_full_inbox_cut_by_the_hard_cancel_ends_lost() {
     for n in 1..=5 {
         assert_eq!(rig.start(Press(1), "first"), Ok(ReqId::new(n)));
         logged(&started, n as usize);
-        std::thread::sleep(Duration::from_millis(20));
+        settle(&runtime);
         assert_eq!(rig.cancel(Press(1)), Ok(Some(ReqId::new(n))));
     }
     assert_eq!(rig.start(Press(1), "second"), Ok(ReqId::new(6)));
     logged(&started, 6);
-    std::thread::sleep(Duration::from_millis(20));
+    settle(&runtime);
     let release = hold(&runtime);
     assert_eq!(rig.start(Press(2), "never"), Ok(ReqId::new(7)));
     rig.update(|s| s.tasks.get_mut().cancel());
     drop(release);
     // The server's task ends at the hard cancel, the frames untouched.
-    let until = Instant::now() + SOON;
+    let mut running = Running::new();
     while rig.read(|s, lease| s.tasks.get(lease).live()) > 0 {
-        assert!(Instant::now() < until, "the server's task lived on");
+        assert!(running.poll() < MUST_COME, "the server's task lived on");
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
