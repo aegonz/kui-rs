@@ -20,7 +20,9 @@
 //! from 0. A later sample is added at a list's end, so the keys before it
 //! keep their meaning.
 
-use crate::Fixed;
+use crate::{
+    CivilDate, CivilDateTime, Currency, DateForm, Fallbacks, Fixed, Fmt, Locale, RawFacts, date,
+};
 
 /// A number and the decimals it is shown with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -262,6 +264,102 @@ pub const HELD_OUT_RANGES: [(Civil, Civil); 7] = [
     (at(2026, 10, 1, 12, 0, 0), at(2026, 11, 30, 12, 0, 0)),
     (at(2008, 9, 1, 12, 0, 0), at(2009, 2, 3, 12, 0, 0)),
 ];
+
+/// The self-check (design note §3.3): the number styles and date and time
+/// forms whose output from `locale` differs from the OS's `golden` (by
+/// golden key, without the `golden.` prefix) for any sample: the
+/// fallbacks a host forces with [`Locale::from_raw_with`].
+///
+/// `locale` is `raw`'s, derived with `taken`. What a named fallback
+/// already explains is left be: a style or form that fell back; every
+/// number style when the digits or the marks fell back, and every form
+/// when the digits did; and a form whose pattern took a fallback in place
+/// (a flexible day period as AM or PM, a dropped field). A key with no
+/// golden is not compared. Ranges and relative words are not checked
+/// here.
+#[must_use]
+pub fn check<'g>(
+    raw: &RawFacts,
+    locale: &Locale,
+    taken: Fallbacks,
+    golden: &dyn Fn(&str) -> Option<&'g str>,
+) -> Fallbacks {
+    let mut differ = Fallbacks::NONE;
+    let same = |key: String, out: &dyn std::fmt::Display| {
+        golden(&key).is_none_or(|want| out.to_string() == want)
+    };
+    if !taken.intersects(Fallbacks::DIGITS.union(Fallbacks::MARKS)) {
+        for (key, list, fallback, percent) in [
+            ("decimal", &NUMBERS[..], Fallbacks::DECIMAL, false),
+            ("percent", &PERCENTS[..], Fallbacks::PERCENT, true),
+        ] {
+            let differs = !taken.contains(fallback)
+                && list.iter().enumerate().any(|(i, s)| {
+                    let fmt = if percent {
+                        Fmt::percent(s.value)
+                    } else {
+                        Fmt::number(s.value)
+                    };
+                    let fmt = fmt.decimals(s.decimals, s.decimals);
+                    !same(format!("{key}.{i}"), &fmt.figure(locale))
+                });
+            if differs {
+                differ |= fallback;
+            }
+        }
+        let own = raw.currency.as_str();
+        let codes = MONEY_CODES
+            .iter()
+            .copied()
+            .chain((!own.is_empty() && !MONEY_CODES.contains(&own)).then_some(own));
+        for code in codes {
+            let Some(currency) = Currency::parse(code) else {
+                continue;
+            };
+            for (i, &value) in MONEY.iter().enumerate() {
+                let money = Fmt::money(value, currency);
+                if !taken.contains(Fallbacks::CURRENCY)
+                    && !same(format!("money.{code}.{i}"), &money.figure(locale))
+                {
+                    differ |= Fallbacks::CURRENCY;
+                }
+                if !taken.contains(Fallbacks::ACCOUNTING)
+                    && !same(
+                        format!("accounting.{code}.{i}"),
+                        &money.accounting().figure(locale),
+                    )
+                {
+                    differ |= Fallbacks::ACCOUNTING;
+                }
+            }
+        }
+    }
+    if !taken.contains(Fallbacks::DIGITS) {
+        for form in DateForm::ALL {
+            let fallback = Fallbacks::date(form);
+            let pattern = (raw.patterns.iter())
+                .find(|(key, _)| key == form.key())
+                .map_or("", |(_, p)| p.as_str());
+            if taken.contains(fallback) || !crate::date::reported(pattern, locale).is_empty() {
+                continue;
+            }
+            let differs = DATES.iter().enumerate().any(|(i, &c)| {
+                let at = CivilDate::new(c.year, c.month, c.day)
+                    .and_then(|day| CivilDateTime::new(day, c.hour, c.minute, c.second, 0));
+                at.is_some_and(|at| {
+                    !same(
+                        format!("{}.{i}", form.key()),
+                        &date(at, form, locale).as_str(),
+                    )
+                })
+            });
+            if differs {
+                differ |= fallback;
+            }
+        }
+    }
+    differ
+}
 
 #[cfg(test)]
 mod tests {
