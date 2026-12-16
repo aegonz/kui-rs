@@ -4,12 +4,14 @@
 //!
 //! The app reads both once as the window opens. After that the track-click
 //! choice arrives by key-value observing ([`ScrollTrackJumpsObserver`],
-//! F-978): a change made in System Settings, or by a `defaults write`,
-//! reaches the window a few milliseconds later, with no read at a key gain
-//! or a press. Full Keyboard Access is read again after each Tab key-down is
-//! sent: Control-F7 turns it on or off while the app stays key, and the
-//! first Tab after a toggle moves the focus as the core had it. A change
-//! made in System Settings is taken at the next Tab.
+//! F-978), with no read at a key gain or a press: a change by another
+//! process's `defaults write` reaches the window a few milliseconds later
+//! (tested). System Settings writes the same global default and is expected
+//! to arrive the same way; that is not yet confirmed on a Mac. Full
+//! Keyboard Access is read again after each Tab key-down is sent:
+//! Control-F7 turns it on or off while the app stays key, and the first
+//! Tab after a toggle moves the focus as the core had it. A change made in
+//! System Settings is taken at the next Tab.
 
 /// The OS input settings a window's handlers read. The default is what a
 /// window starts with (kui-core's own), so a read equal to it changes
@@ -107,9 +109,10 @@ fn full_keyboard_access() -> bool {
 /// Follows the scroll bar's track-click choice as it changes (F-978).
 ///
 /// It key-value observes the user's defaults: `on_change` is called with
-/// the new choice each time it changes, in another process (System
-/// Settings, `defaults write`) or in this one. Dropping it stops the
-/// observing.
+/// the new choice each time it changes, in another process (a `defaults
+/// write`, tested) or in this one. A change made in System Settings writes
+/// the same global default and is expected to call it too; that is not yet
+/// confirmed on a Mac. Dropping it stops the observing.
 ///
 /// The callback runs on the thread that made the change: for another
 /// process's change, the main thread, through its run loop, a few

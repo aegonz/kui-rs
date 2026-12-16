@@ -284,10 +284,17 @@ pub struct Activate;
 ///
 /// The host does nothing when the button is already up as the request
 /// runs: a quick flick can end first, and a drag started then would stick
-/// to the pointer. Once the system has the press, the window hears the
-/// pointer taken (`Input::Cancel` in kui-core): the press ends there, a
-/// late button-up does nothing, and the next press is a first click.
-/// From a window only: a request with no window answers `NoWindow`.
+/// to the pointer. Nor does it in full screen, or when the window cannot
+/// move. Once the system has the press, the window hears the pointer taken
+/// (`Input::Cancel` in kui-core): the press ends there, a late button-up
+/// does nothing, and the next press is a first click. From a window only:
+/// a request with no window answers `NoWindow`.
+///
+/// The request does not name its press: the host hands over the window's
+/// newest primary press. A release and a new press (on a button, say) that
+/// both reach the host before the request would move the window from the
+/// new press, which takes the app a frame or more behind the pointer,
+/// mid-gesture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DragWindow;
 

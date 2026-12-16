@@ -196,9 +196,11 @@ pub trait MainWindow {
     fn send_focus_lost(&self) {}
     /// Hand the window's press in progress to the system's window drag
     /// ([`DragWindow`](kui_types::host::DragWindow)): its kept primary
-    /// mouse-down, while that button is still down
-    /// (`crate::window::title_bar::drag_window`). Returns whether the
-    /// system took the press. `false` by default (no system window).
+    /// mouse-down, while that button is still down and the window can move
+    /// (`crate::window::title_bar::drag_window`). Returns whether the press
+    /// was handed over; it is refused with no press kept, with the button
+    /// up, in full screen, or when the window is not movable. `false` by
+    /// default (no system window).
     fn drag_window(&self) -> bool {
         false
     }

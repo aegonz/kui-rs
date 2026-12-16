@@ -18,6 +18,12 @@
 //! setting's domain. It is deleted on every way out (a pass, a failure, a
 //! panic, the watchdog), and a run first deletes the keys of runs whose
 //! process is gone.
+//!
+//! Its arguments are read as the harness reads them (`--list`, `--ignored`,
+//! `--exact`, `--skip`, and the value of an option that takes one is not a
+//! filter); that reading checks itself at every run. Every wait counts
+//! ticks, not wall time, so a test frozen by a stop signal (a timing
+//! check's fence) does not spend its waits while stopped.
 
 #[cfg(all(target_os = "macos", feature = "testing"))]
 fn main() {
@@ -39,13 +45,31 @@ mod mac {
     use objc2_foundation_03::{NSDate, NSRunLoop};
 
     const PREFIX: &str = "devKuiTestObserver";
-    /// The longest a change may take to call back (the probe saw 7-12 ms
-    /// on a loaded machine).
-    const WAIT: Duration = Duration::from_secs(5);
-    /// How long a step listens for a call that must not come.
-    const QUIET: Duration = Duration::from_millis(500);
-    /// The whole test's limit: the watchdog deletes the key and exits.
-    const LIMIT: Duration = Duration::from_mins(1);
+    /// One tick of a counted wait. A wait counts ticks, not wall time: a
+    /// stopped process stops counting, and a tick that spans a stop counts
+    /// once.
+    const TICK: Duration = Duration::from_millis(10);
+    /// The longest a change may take to call back, in ticks: 5 s running
+    /// (the probe saw 7-12 ms on a loaded machine).
+    const WAIT: u32 = 500;
+    /// How long a step listens for a call that must not come, in ticks:
+    /// 500 ms running.
+    const QUIET: u32 = 50;
+    /// The whole test's limit, in ticks of the watchdog's own 100 ms: one
+    /// minute running. The watchdog deletes the key and exits.
+    const LIMIT: u32 = 600;
+    /// The watchdog's tick.
+    const WATCHDOG_TICK: Duration = Duration::from_millis(100);
+    /// libtest's options that take a value: the value is not a filter.
+    const VALUED: [&str; 7] = [
+        "--test-threads",
+        "--skip",
+        "--format",
+        "--color",
+        "--logfile",
+        "--shuffle-seed",
+        "-Z",
+    ];
     /// The checks' names, as the harness would list them. They run in one
     /// sequence, on one key.
     const NAMES: [&str; 4] = [
@@ -64,9 +88,11 @@ mod mac {
     }
 
     pub fn run() {
+        check_the_reading();
         // As the harness would: `--list` lists, `--ignored` runs nothing
-        // (none is ignored), and a filter that names none of the checks
-        // runs nothing, so such a run writes no default.
+        // (none is ignored), and filters that leave none of the checks run
+        // nothing, so such a run writes no default. The checks share one
+        // key in one sequence, so one wanted runs them all.
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.iter().any(|arg| arg == "--list") {
             for name in NAMES {
@@ -74,12 +100,7 @@ mod mac {
             }
             return;
         }
-        let filters: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
-        let wanted = filters.is_empty()
-            || NAMES
-                .iter()
-                .any(|name| filters.iter().any(|filter| name.contains(filter.as_str())));
-        if !wanted || args.iter().any(|arg| arg == "--ignored") {
+        if !wanted(&args) || args.iter().any(|arg| arg == "--ignored") {
             println!(
                 "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; {} filtered out",
                 NAMES.len()
@@ -93,9 +114,11 @@ mod mac {
         delete_if_present(&key);
         let watchdog_key = key.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(LIMIT);
+            for _ in 0..LIMIT {
+                std::thread::sleep(WATCHDOG_TICK);
+            }
             delete_if_present(&watchdog_key);
-            eprintln!("bool_default_observer: over {LIMIT:?}; the key is deleted");
+            eprintln!("bool_default_observer: over {LIMIT} ticks running; the key is deleted");
             std::process::exit(1);
         });
 
@@ -182,8 +205,7 @@ mod mac {
         let (dropped, was_dropped) = mpsc::channel();
         ask.send(Ask::Drop(dropped))
             .map_err(|_| "the main thread is gone".to_owned())?;
-        was_dropped
-            .recv_timeout(WAIT)
+        counted(&was_dropped, WAIT)
             .map_err(|_| "the main thread did not drop the observer".to_owned())?;
         defaults(&["write", "-g", key, "-bool", "true"]);
         quiet(called, "after the observer dropped")?;
@@ -192,21 +214,93 @@ mod mac {
         Ok(passed)
     }
 
-    /// The next call is `want`, within [`WAIT`].
+    /// The next message within `ticks` ticks of [`TICK`], counted: a stop
+    /// signal stops the count with the thread.
+    fn counted<T>(from: &Receiver<T>, ticks: u32) -> Result<T, RecvTimeoutError> {
+        for _ in 0..ticks {
+            match from.recv_timeout(TICK) {
+                Ok(got) => return Ok(got),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(gone) => return Err(gone),
+            }
+        }
+        Err(RecvTimeoutError::Timeout)
+    }
+
+    /// The next call is `want`, within [`WAIT`] ticks.
     fn expect(called: &Receiver<bool>, want: bool, what: &str) -> Result<(), String> {
-        match called.recv_timeout(WAIT) {
+        match counted(called, WAIT) {
             Ok(got) if got == want => Ok(()),
             Ok(got) => Err(format!("{what}: called back with {got}, not {want}")),
-            Err(RecvTimeoutError::Timeout) => Err(format!("{what}: no call in {WAIT:?}")),
+            Err(RecvTimeoutError::Timeout) => Err(format!("{what}: no call in {WAIT} ticks")),
             Err(RecvTimeoutError::Disconnected) => Err(format!("{what}: the observer is gone")),
         }
     }
 
-    /// No call comes within [`QUIET`].
+    /// No call comes within [`QUIET`] ticks.
     fn quiet(called: &Receiver<bool>, what: &str) -> Result<(), String> {
-        match called.recv_timeout(QUIET) {
+        match counted(called, QUIET) {
             Ok(got) => Err(format!("{what}: an extra call with {got}")),
             Err(_) => Ok(()),
+        }
+    }
+
+    /// Whether `args` want any of the checks, as the harness reads them: a
+    /// filter is an argument that is not an option or an option's value;
+    /// with none, every check is wanted; `--exact` matches names whole;
+    /// `--skip` leaves out what it matches.
+    fn wanted<S: AsRef<str>>(args: &[S]) -> bool {
+        let mut filters = Vec::new();
+        let mut skips = Vec::new();
+        let mut exact = false;
+        let mut args = args.iter().map(AsRef::as_ref);
+        while let Some(arg) = args.next() {
+            if arg == "--exact" {
+                exact = true;
+            } else if let Some(skip) = arg.strip_prefix("--skip=") {
+                skips.push(skip);
+            } else if VALUED.contains(&arg) {
+                let value = args.next();
+                if arg == "--skip" {
+                    skips.extend(value);
+                }
+            } else if !arg.starts_with('-') {
+                filters.push(arg);
+            }
+        }
+        let matches = |name: &str, pattern: &str| {
+            if exact {
+                name == pattern
+            } else {
+                name.contains(pattern)
+            }
+        };
+        NAMES.iter().any(|name| {
+            (filters.is_empty() || filters.iter().any(|filter| matches(name, filter)))
+                && !skips.iter().any(|skip| matches(name, skip))
+        })
+    }
+
+    /// The argument reading's own checks, at every run (no default is
+    /// written yet): a run that reads its arguments wrong would pass by
+    /// running nothing.
+    fn check_the_reading() {
+        let cases: [(&[&str], bool); 12] = [
+            (&[], true),
+            (&["--test-threads", "4"], true),
+            (&["--test-threads=4"], true),
+            (&["--format", "terse", "--color", "never"], true),
+            (&["-Z", "unstable-options", "--logfile", "x"], true),
+            (&["a_delete"], true),
+            (&["nothing_named_so"], false),
+            (&["--exact", "a_delete"], false),
+            (&["--exact", "a_delete_calls_back_with_false"], true),
+            (&["--skip", "a_"], false),
+            (&["--skip=a_write", "a_write"], false),
+            (&["--skip", "a_write", "a_"], true),
+        ];
+        for (args, want) in cases {
+            assert_eq!(wanted(args), want, "the arguments {args:?}");
         }
     }
 
