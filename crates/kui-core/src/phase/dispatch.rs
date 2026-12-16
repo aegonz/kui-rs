@@ -931,7 +931,10 @@ const INPUT_NO_TAB_CONTROLS: u8 = 1 << 5;
 const INPUT_TRACK_JUMPS: u8 = 1 << 6;
 
 /// The hover re-test after a frame is delivering its `Leave` and `Enter`
-/// ([`EventCx::hover_by_move`]): set around its one hover call only.
+/// ([`EventCx::hover_by_move`]): set from its first check that can end a
+/// capture (whose end re-tests the hover) to its hover call, around the
+/// pop-up exits it retires, and around the pop-up work a dispatch takes on
+/// before its first input.
 const INPUT_REHOVER: u8 = 1 << 7;
 
 /// Every input flag. Each takes its own bit: a new flag joins this list,
@@ -1298,12 +1301,20 @@ impl<'a> EventCx<'a> {
         self.pass
     }
 
-    /// For an [`Event::Enter`] or an [`Event::Leave`]: whether the
-    /// pointer's own input brought it (a move, a press or a release, a
-    /// capture's end), not the hover re-test after a frame that moved,
-    /// resized or restructured what lies under a resting pointer (a scroll
-    /// under it, [`Phases::rehover`]). A tooltip starts its delay for the
-    /// first and waits out the second. True for every other event.
+    /// For an [`Event::Enter`] or an [`Event::Leave`]: true when a
+    /// dispatch's input brought it (a move, a press, a release, a key or a
+    /// blur that ended a capture), false when the hover re-test after a
+    /// frame did. That re-test follows a frame that moved, resized, hid or
+    /// restructured what lies under a resting pointer (a scroll under it,
+    /// [`Phases::rehover`]). A capture it ends gives its hover back as the
+    /// re-test's: its captor unmounted or hidden, or in a pop-up whose exit
+    /// it retired. So does one that a pop-up's dismissal owed by a frame
+    /// ends before a dispatch's first input. A tooltip starts its delay for
+    /// a true one and waits out a false one.
+    ///
+    /// Read it for those two events only: another event the re-test
+    /// delivers (a press's `Cancel`, a focus that falls back) reads false
+    /// as well.
     #[must_use]
     pub const fn hover_by_move(&self) -> bool {
         self.lease.phases.input.flags & INPUT_REHOVER == 0
@@ -1311,7 +1322,9 @@ impl<'a> EventCx<'a> {
 
     /// Whether at least one [`NodeFlags::MODAL`] root is currently mounted,
     /// a closing one too (the keys and the undo route pass a closing one
-    /// over).
+    /// over). A host whose clock must not run under a modal pop-up asks
+    /// [`Lease::hear_after_modal`] and acts on its answer, not on this:
+    /// this counts a `MODAL` root mounted outside the pop-ups too.
     #[must_use]
     pub const fn modal(&self) -> bool {
         self.lease.phases.tree.table.has_modal()
@@ -1818,7 +1831,9 @@ impl Phases {
             self.take_asked(Stamp::at(now), now);
         }
         // Pop-ups dismissed inside a frame hear it before the input.
-        self.dismiss_owed(now);
+        if self.popups_settle() {
+            self.settle_popups_owed(now);
+        }
         // Unarmed, nothing waits: no press, so no long press, and no
         // deadline (`settled`).
         if pending.is_empty() && !(self.input.armed && self.armed_without_input(now)) {
@@ -1894,6 +1909,18 @@ impl Phases {
         if self.popups_settle() {
             self.settle_popups(now);
         }
+    }
+
+    /// [`Self::settle_popups`] at a dispatch's start, before its input:
+    /// what a frame or a lease owed. A capture an exit ends there gives
+    /// back a hover that reads as the re-test's, not the input's
+    /// ([`EventCx::hover_by_move`]).
+    #[cold]
+    #[inline(never)]
+    fn settle_popups_owed(&mut self, now: Instant) {
+        self.input.flags |= INPUT_REHOVER;
+        self.settle_popups(now);
+        self.input.flags &= !INPUT_REHOVER;
     }
 
     /// [`Self::dismiss_owed`]'s work: a dismissal owed, a pop-up fading,
@@ -2227,11 +2254,11 @@ impl Phases {
         }
         let stamp = Stamp::at(now);
         debug_assert!(self.settled(), "a focus ask, a press or a deadline unarmed");
-        // A capture whose captor went ends here: the hover it gives back
-        // is the re-test's, not the pointer's own.
+        // Every `Enter` and `Leave` from here to the hover reads as the
+        // re-test's ([`EventCx::hover_by_move`]): the hover a capture gives
+        // back when its captor went or hid, and the hover itself.
         self.input.flags |= INPUT_REHOVER;
         self.check_live(stamp, now);
-        self.input.flags &= !INPUT_REHOVER;
         let restore = if page_waits {
             self.tree.take_page_focus()
         } else {
@@ -2253,12 +2280,9 @@ impl Phases {
         if self.input.captor.is_none()
             && let Some(at) = self.input.pointer
         {
-            // Its `Enter` and `Leave` read as no move of the pointer's own
-            // ([`EventCx::hover_by_move`]).
-            self.input.flags |= INPUT_REHOVER;
             self.hover(at, stamp, now);
-            self.input.flags &= !INPUT_REHOVER;
         }
+        self.input.flags &= !INPUT_REHOVER;
         self.take_asked(stamp, now);
         self.ask_cursor();
     }
@@ -2290,7 +2314,11 @@ impl Phases {
     fn rehover_popups(&mut self, now: Instant) {
         if self.popups_closing() {
             self.keep_hits();
+            // A capture in an exit it retires ends here: the hover it gives
+            // back is the re-test's ([`EventCx::hover_by_move`]).
+            self.input.flags |= INPUT_REHOVER;
             self.settle_exits(Stamp::at(now), now);
+            self.input.flags &= !INPUT_REHOVER;
         }
         if self.input.asked.waits() {
             self.take_asked(Stamp::at(now), now);

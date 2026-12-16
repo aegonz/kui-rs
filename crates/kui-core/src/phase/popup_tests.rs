@@ -388,6 +388,12 @@ struct Acts {
     unmounts: Option<NodeId>,
     /// A panel logs the cause of a focus it gains.
     gains: bool,
+    /// An `Enter` or a `Leave` is logged with whether the pointer's own
+    /// input brought it ([`EventCx::hover_by_move`]).
+    by_move: bool,
+    /// The anchor's Build asks for a call at the next dispatch
+    /// ([`BuildCx::hear_next`]).
+    hears_next: bool,
 }
 
 impl Acts {
@@ -401,6 +407,8 @@ impl Acts {
         asks: None,
         unmounts: None,
         gains: false,
+        by_move: false,
+        hears_next: false,
     };
 }
 
@@ -516,6 +524,9 @@ impl Leaf {
 
 impl Body for Leaf {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
+        if self.name == "anchor" && ACTS.with(std::cell::Cell::get).hears_next {
+            assert!(cx.hear_next(), "the list has room");
+        }
         let panel = *rd.props::<Panel>();
         let Some(st) = panel.st else {
             return;
@@ -564,7 +575,12 @@ impl Body for Leaf {
             Event::Cancel if acts.more => "cancel",
             _ => return Handled::No,
         };
-        push(&self.log, format!("{} {what}", self.name));
+        let how = match (acts.by_move, event) {
+            (true, Event::Enter | Event::Leave) if cx.hover_by_move() => " by move",
+            (true, Event::Enter | Event::Leave) => " by re-test",
+            _ => "",
+        };
+        push(&self.log, format!("{} {what}{how}", self.name));
         let down = matches!(event, Event::Down { .. });
         if let (true, "panel", Some(reason)) = (down, self.name, acts.choose) {
             let closed = cx.dismiss(reason);
@@ -4216,8 +4232,229 @@ fn a_call_after_the_modals_waits_for_the_last_close() {
     assert!(lines(&w.take(), "anchor deadline").is_empty());
 }
 
-/// A sheet fading out is still up for a call after the modals, as
-/// `EventCx::modal` tells: the call waits for its root to go.
+/// F-994: a node that waits for the modals and asks for the next dispatch
+/// too keeps one call, the sooner, whichever ask came first: it comes at
+/// the next dispatch with the sheet still up, and not again after the
+/// sheet goes.
+#[test]
+fn a_call_asked_both_ways_comes_once_at_the_sooner() {
+    let sheet = Pop {
+        modal: true,
+        tier: Tier::Modal,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(1)
+    };
+    for next_first in [false, true] {
+        let mut w = Win::new(Some([20.0, 20.0]), vec![sheet]);
+        w.send(&[]);
+        w.settle();
+        let anchor = w.anchor();
+        w.take();
+        let ask_next = |w: &mut Win| {
+            acts(|acts| acts.hears_next = true);
+            w.phases
+                .lease()
+                .dirty(anchor, LaneBits::from_bits(1 << BUILD));
+            w.frame();
+            acts(|acts| acts.hears_next = false);
+        };
+        if next_first {
+            ask_next(&mut w);
+        }
+        assert!(
+            w.phases.lease().hear_after_modal(anchor),
+            "next first {next_first}: the sheet is up"
+        );
+        if !next_first {
+            ask_next(&mut w);
+        }
+        w.send(&[]);
+        assert_eq!(
+            lines(&w.take(), "anchor deadline"),
+            ["anchor deadline"],
+            "next first {next_first}: at the next dispatch"
+        );
+        w.set_pops(vec![]);
+        w.settle();
+        assert_eq!(w.stats().open, 0, "control: it closed");
+        w.send(&[]);
+        w.send(&[]);
+        assert!(
+            lines(&w.take(), "anchor deadline").is_empty(),
+            "next first {next_first}: once"
+        );
+    }
+}
+
+/// F-994: a sheet closed by its answer ([`Lease::answer_modal`]), as an
+/// alert's button closes it, owes the call after the modals: it comes
+/// once, after the sheet's root went.
+#[test]
+fn a_call_after_the_modals_comes_after_an_answered_sheet() {
+    let sheet = Pop {
+        modal: true,
+        tier: Tier::Modal,
+        aim: Aim::Window(Edge::Center),
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![sheet]);
+    w.send(&[]);
+    w.settle();
+    let anchor = w.anchor();
+    let in_sheet = w.panel(w.only_root());
+    w.take();
+    assert!(w.phases.lease().hear_after_modal(anchor));
+    w.send(&[]);
+    assert!(
+        lines(&w.take(), "anchor deadline").is_empty(),
+        "control: not while it is up"
+    );
+    assert!(
+        w.phases
+            .lease()
+            .answer_modal(in_sheet, Reason::Chosen, Instant::now()),
+        "control: answered"
+    );
+    let mut heard = Vec::new();
+    for _ in 0..3 {
+        w.send(&[]);
+        w.settle();
+        heard.extend(lines(&w.take(), "anchor deadline"));
+    }
+    assert_eq!(w.stats().open, 0, "it closed");
+    assert_eq!(heard, ["anchor deadline"], "once");
+}
+
+/// F-994: a sheet closed with no fade whose owner still names it (latched,
+/// its root gone) is no modal pop-up: the call after the modals comes, and
+/// a new ask is told to act now.
+#[test]
+fn a_call_after_the_modals_comes_while_a_closed_sheet_stays_named() {
+    let sheet = Pop {
+        modal: true,
+        tier: Tier::Modal,
+        aim: Aim::Window(Edge::Center),
+        hears: false,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![sheet]);
+    w.send(&[]);
+    w.settle();
+    let anchor = w.anchor();
+    let in_sheet = w.panel(w.only_root());
+    w.take();
+    assert!(w.phases.lease().hear_after_modal(anchor));
+    assert!(
+        w.phases
+            .lease()
+            .answer_modal(in_sheet, Reason::Chosen, Instant::now()),
+        "control: answered"
+    );
+    let mut heard = Vec::new();
+    for _ in 0..3 {
+        w.send(&[]);
+        w.settle();
+        heard.extend(lines(&w.take(), "anchor deadline"));
+    }
+    assert_eq!(w.stats().latched, 1, "control: still named, latched");
+    assert!(w.popup_roots().is_empty(), "control: its root went");
+    assert_eq!(heard, ["anchor deadline"], "once");
+    assert!(
+        !w.phases.lease().hear_after_modal(anchor),
+        "a latched sheet is none: act now"
+    );
+}
+
+/// F-994: a capture held in a pop-up whose exit the re-test after a frame
+/// retires (its owner's Build stopped naming it) ends there, and the hover
+/// it gives back reads as the re-test's, not the pointer's own move
+/// ([`EventCx::hover_by_move`]).
+#[test]
+fn a_capture_a_retired_exit_ends_gives_hover_by_re_test() {
+    let pop = Pop {
+        exit: 100,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+    let panel = w.panel(w.only_root());
+    acts(|acts| {
+        acts.more = true;
+        acts.capture = true;
+        acts.pass = Some(panel);
+        acts.by_move = true;
+    });
+    let (x, y) = (ON_ANCHOR.x, ON_ANCHOR.y);
+    w.send(&[mv(x, y), down(x, y)]);
+    w.send(&[mv(x + 1.0, y)]);
+    assert!(
+        w.take().contains(&"anchor passed true".to_owned()),
+        "control: the panel holds it"
+    );
+    // Off the anchor, which the frozen hover chain still holds.
+    w.send(&[mv(x + 1.0, y + 300.0)]);
+    w.take();
+    let start = Instant::now();
+    w.set_pops(vec![]);
+    w.frame_at(false, start);
+    assert_eq!(w.stats().closing, 1, "control: it fades");
+    w.take();
+    w.phases.rehover(start);
+    let log = w.take();
+    assert!(log.contains(&"panel cancel".to_owned()), "retired: {log:?}");
+    assert!(
+        log.contains(&"anchor leave by re-test".to_owned()),
+        "{log:?}"
+    );
+    assert!(!log.iter().any(|line| line.ends_with("by move")), "{log:?}");
+}
+
+/// F-994: a dismissal a frame owes (its anchor moved) is heard at the
+/// next dispatch, before its input. A capture held in that pop-up ends
+/// there, and the hover it gives back reads as the re-test's, not as the
+/// pointer's own move ([`EventCx::hover_by_move`]).
+#[test]
+fn a_capture_an_owed_dismissal_ends_gives_hover_by_re_test() {
+    let pop = Pop {
+        exit: 100,
+        dismiss: Dismiss::ANCHOR_MOVE,
+        ..Pop::new(1)
+    };
+    let mut w = Win::new(Some([20.0, 20.0]), vec![pop]);
+    w.tick();
+    w.frame();
+    let panel = w.panel(w.only_root());
+    acts(|acts| {
+        acts.more = true;
+        acts.capture = true;
+        acts.pass = Some(panel);
+        acts.by_move = true;
+    });
+    let (x, y) = (ON_ANCHOR.x, ON_ANCHOR.y);
+    w.send(&[mv(x, y), down(x, y)]);
+    w.send(&[mv(x + 1.0, y)]);
+    assert!(
+        w.take().contains(&"anchor passed true".to_owned()),
+        "control: the panel holds it"
+    );
+    // Off the anchor, which the frozen hover chain still holds.
+    w.send(&[mv(x + 1.0, y + 300.0)]);
+    w.scroll(4.0);
+    w.settle();
+    assert_eq!(w.stats().owed, 1, "control: owed by the frame");
+    w.take();
+    w.send(&[]);
+    let log = w.take();
+    assert_eq!(w.stats().closing, 1, "control: it fades");
+    assert!(log.contains(&"panel cancel".to_owned()), "{log:?}");
+    assert!(
+        log.contains(&"anchor leave by re-test".to_owned()),
+        "{log:?}"
+    );
+    assert!(!log.iter().any(|line| line.ends_with("by move")), "{log:?}");
+}
+
+/// A sheet fading out is still up for a call after the modals: its root
+/// is still mounted, and the call waits for it to go.
 #[test]
 fn a_call_after_the_modals_waits_for_a_fading_sheet() {
     let sheet = Pop {

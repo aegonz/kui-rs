@@ -247,14 +247,15 @@ impl Lease<'_> {
     /// settle of a dispatch as [`super::BuildCx::hear_next`]'s call is. An
     /// ask of either kind while `node` waits keeps one call, the sooner.
     ///
-    /// False, keeping nothing, when no modal pop-up is mounted (as
-    /// [`EventCx::modal`] tells: act now), when `node` is not mounted, or
-    /// when [`MAX_HEARD`] other nodes wait (a debug build stops there). So
-    /// a call never asks for itself.
+    /// False, keeping nothing, when no modal pop-up's root is mounted (act
+    /// now; a [`NodeFlags::MODAL`] root mounted outside the pop-ups, which
+    /// [`EventCx::modal`] counts too, is not waited for), when `node` is not
+    /// mounted, or when [`MAX_HEARD`] other nodes wait (a debug build stops
+    /// there). So a call never asks for itself.
     #[must_use = "false keeps nothing: act now"]
     pub fn hear_after_modal(&mut self, node: NodeId) -> bool {
-        let table = &self.phases.tree.table;
-        if !table.contains(node) || !table.has_modal() {
+        let tree = &self.phases.tree;
+        if !tree.table.contains(node) || !tree.modal_popup_mounted() {
             return false;
         }
         let frame = self.phases.number;

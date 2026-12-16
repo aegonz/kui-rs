@@ -10,9 +10,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::dispatch_tests::{HANDLES, Pad, Win, down, mv, stamp, up, wheel};
+use super::dispatch_tests::{As, HANDLES, PLAIN, Pad, Win, down, mv, stamp, up, wheel};
+use super::focus_tests::text;
 use super::*;
-use crate::input::{BlurCause, Command, Input, Key, Modifiers, Pass, Text};
+use crate::input::{BlurCause, Command, Input, Key, Modifiers, Pass, Text, TextInput};
 use crate::overlay::PopupStats;
 
 type Lines = Arc<Mutex<Vec<String>>>;
@@ -26,11 +27,13 @@ struct Host(u32);
 struct Other(&'static str);
 
 /// A sized node that takes the pointer and logs its `Enter` and `Leave`,
-/// with whether the pointer's own input brought them.
+/// with whether the pointer's own input brought them; a gripping one
+/// takes a press on it and holds the pointer.
 struct Spot {
     name: &'static str,
     size: Size,
     log: Lines,
+    grips: bool,
 }
 
 impl Body for Spot {
@@ -42,6 +45,10 @@ impl Body for Spot {
         let what = match event {
             Event::Enter => "enter",
             Event::Leave => "leave",
+            Event::Down { .. } if self.grips => {
+                cx.capture();
+                return Handled::Yes;
+            }
             _ => return Handled::No,
         };
         let by = if cx.hover_by_move() {
@@ -126,8 +133,39 @@ fn spot(w: &mut Win, name: &'static str, [x, y, width, height]: [f32; 4]) -> Nod
         name,
         size: Size::new(width, height),
         log: Arc::clone(&w.log),
+        grips: false,
     };
     mount_at(w, [x, y], NodeFlags::POINTER, body)
+}
+
+/// A gripping [`Spot`] at `[x, y, width, height]`.
+fn grip(w: &mut Win, name: &'static str, [x, y, width, height]: [f32; 4]) -> NodeId {
+    let body = Spot {
+        name,
+        size: Size::new(width, height),
+        log: Arc::clone(&w.log),
+        grips: true,
+    };
+    mount_at(w, [x, y], NodeFlags::POINTER, body)
+}
+
+/// A node that logs the call it hears ([`Lease::hear_after_modal`]).
+struct Waiter {
+    log: Lines,
+}
+
+impl Body for Waiter {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(10.0, 10.0)
+    }
+
+    fn event(&mut self, _cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if !matches!(event, Event::Deadline { .. }) {
+            return Handled::No;
+        }
+        self.log.lock().unwrap().push("waiter heard".to_owned());
+        Handled::Yes
+    }
 }
 
 /// An [`Asker`] at the window's origin.
@@ -267,6 +305,102 @@ fn a_re_test_enter_is_not_by_move() {
         ["far leave by move", "near enter by move"],
         "the pointer's own move"
     );
+}
+
+/// F-994: a capture that the re-test after a frame ends gives back a
+/// hover that reads as the re-test's ([`EventCx::hover_by_move`]): its
+/// captor hidden (its parent stopped measuring it, `check_hidden`) or
+/// unmounted (`check_live`), the pointer resting on it.
+#[test]
+fn a_capture_the_re_test_ends_gives_hover_by_re_test() {
+    for unmount in [false, true] {
+        let mut w = Win::new();
+        spot(&mut w, "back", [0.0, 0.0, 500.0, 500.0]);
+        let held = grip(&mut w, "grip", [100.0, 100.0, 50.0, 50.0]);
+        w.frame();
+        assert_eq!(w.send(&[mv(110.0, 110.0)]), ["grip enter by move"]);
+        w.send(&[down(110.0, 110.0)]);
+        assert_eq!(
+            w.phases.captor(),
+            Some(held),
+            "control: it holds the pointer"
+        );
+        if unmount {
+            w.phases.lease().unmount(held).expect("mounted");
+        } else {
+            let root = w.root();
+            w.hide(root, 1, true);
+        }
+        w.frame();
+        w.phases.rehover(w.now);
+        assert_eq!(w.phases.captor(), None, "unmount {unmount}: its end");
+        let log = w.take();
+        assert!(
+            log.contains(&"back enter by re-test".to_owned()),
+            "unmount {unmount}: {log:?}"
+        );
+        assert!(
+            log.iter().all(|line| line.ends_with("by re-test")),
+            "unmount {unmount}: {log:?}"
+        );
+    }
+}
+
+/// F-994: a press the menu took and the text system's input each move
+/// the press's time, as a key's press does; a composition kept as typed
+/// (`Unmark`) does not.
+#[test]
+fn a_menus_take_and_text_are_presses() {
+    let mut w = Win::new();
+    assert!(matches!(
+        w.phases.lease().set_window_state(Host(1)),
+        Ok(None)
+    ));
+    let t0 = w.now;
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    w.now = at(1);
+    w.send(&[Input::MenuTook { stamp: stamp() }]);
+    assert_eq!(last(&mut w).press, Some(at(1)), "a press the menu took");
+    w.now = at(2);
+    w.send(&[text(TextInput::Insert {
+        text: Text::EMPTY,
+        typed: None,
+        replace: None,
+    })]);
+    assert_eq!(last(&mut w).press, Some(at(2)), "text");
+    w.now = at(3);
+    w.send(&[text(TextInput::Unmark)]);
+    assert_eq!(last(&mut w).press, Some(at(2)), "an unmark");
+}
+
+/// F-994: a call after the modals waits for a modal pop-up only. Beside a
+/// `MODAL` root mounted outside the pop-ups (which `EventCx::modal`
+/// counts), with no pop-up, the ask keeps nothing: the host acts now, and
+/// no dispatch calls it.
+#[test]
+fn a_modal_root_outside_the_pop_ups_keeps_no_call() {
+    let mut w = Win::new();
+    let body = Waiter {
+        log: Arc::clone(&w.log),
+    };
+    let node = mount_at(&mut w, [0.0, 0.0], NodeFlags::NONE, body);
+    // A modal root takes the pointer and the keys too, as the table asks.
+    let modal = As {
+        flags: NodeFlags::MODAL | NodeFlags::KEYS | NodeFlags::POINTER,
+        ..PLAIN
+    };
+    w.add_root("modal", modal);
+    w.frame();
+    w.take();
+    assert!(w.phases.modal(), "control: the table counts it");
+    assert!(
+        !w.phases.lease().hear_after_modal(node),
+        "no modal pop-up: act now"
+    );
+    assert!(!w.phases.wants_frame(), "nothing kept");
+    for _ in 0..3 {
+        assert!(w.send(&[]).is_empty(), "no call");
+    }
 }
 
 /// A Build's call ([`BuildCx::hear_next`]) comes once, at the next
