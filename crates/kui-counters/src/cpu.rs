@@ -238,29 +238,66 @@ mod tests {
     /// does count the other thread's work. Noise only adds, so the lowest of
     /// several readings is compared, never a single reading.
     ///
-    /// The worker sleeps briefly between short spins. The process scope adds
-    /// its counts only when it is switched out (module docs), so a worker that never
-    /// blocked could miss all seven intervals of about a millisecond each
-    /// (seen once in the gate train, 2026-11-19).
+    /// The worker sleeps briefly between short spins and counts its rounds.
+    /// The process scope adds a thread's counts only when it is switched out
+    /// (module docs), so a reading holds a whole round of the worker's work
+    /// only if two of its rounds ended inside the reading; three hold two
+    /// rounds, about 1.6 million instructions. Readings go on until one holds
+    /// three, however long the worker takes to start or a stop of the binary
+    /// lasts: a loaded machine can keep it off the CPU through the first
+    /// seven (seen once in the gate train, 2026-11-19).
     #[test]
     fn the_thread_scope_leaves_out_another_threads_work() {
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        /// The readings each scope takes at least.
+        const READINGS: usize = 7;
+        /// The readings beside the worker a run takes at most, waiting for
+        /// one that holds three of its rounds: a count, not a time.
+        const MOST_READINGS: usize = 2_000;
+
+        /// [`instructions_for`], and how many rounds `rounds` counted inside
+        /// the reading.
+        fn reading_with(rounds: &AtomicU64) -> (CpuReading, u64) {
+            let before = CpuReading::start();
+            let from = rounds.load(Ordering::SeqCst);
+            black_box(spin(5_000_000));
+            let to = rounds.load(Ordering::SeqCst);
+            (CpuReading::end().since(before), to - from)
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let rounds = Arc::new(AtomicU64::new(0));
         let worker = {
-            let stop = std::sync::Arc::clone(&stop);
+            let (stop, rounds) = (Arc::clone(&stop), Arc::clone(&rounds));
             std::thread::spawn(move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) {
                     black_box(spin(200_000));
                     std::thread::sleep(std::time::Duration::from_micros(20));
+                    rounds.fetch_add(1, Ordering::SeqCst);
                 }
             })
         };
-        // Let the worker start before the intervals.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let beside: Vec<CpuReading> = (0..7).map(|_| instructions_for(5_000_000)).collect();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut beside = Vec::new();
+        let mut with_worker = None;
+        while beside.len() < READINGS || with_worker.is_none() {
+            assert!(
+                beside.len() < MOST_READINGS,
+                "no reading of {MOST_READINGS} held three of the worker's rounds \
+                 ({} rounds in all)",
+                rounds.load(Ordering::SeqCst)
+            );
+            let (reading, worker_rounds) = reading_with(&rounds);
+            if worker_rounds >= 3 && with_worker.is_none() {
+                with_worker = Some(reading);
+            }
+            beside.push(reading);
+        }
+        stop.store(true, Ordering::Relaxed);
         worker.join().unwrap();
-        let alone: Vec<u64> = (0..7)
-            .map(|_| instructions_for(5_000_000).thread_instructions)
+        let alone: Vec<u64> = (0..READINGS)
+            .map(|_| reading_with(&rounds).0.thread_instructions)
             .collect();
         let lowest_beside = beside.iter().map(|r| r.thread_instructions).min().unwrap();
         let lowest_alone = *alone.iter().min().unwrap();
@@ -270,15 +307,12 @@ mod tests {
             "lowest {lowest_beside} beside the worker against {lowest_alone} alone; \
              beside: {beside:?}; alone: {alone:?}"
         );
-        // The worker ran in at least one interval, and the process scope saw it.
-        let most_other = beside
-            .iter()
-            .map(|r| r.process_instructions - r.thread_instructions)
-            .max()
-            .unwrap();
+        // The process scope saw the worker's rounds in that reading.
+        let with_worker = with_worker.expect("the loop ends on one");
+        let other = with_worker.process_instructions - with_worker.thread_instructions;
         assert!(
-            most_other >= 1_000_000,
-            "the process scope never counted the worker: {beside:?}"
+            other >= 1_000_000,
+            "the process scope missed the worker's rounds: {with_worker:?}"
         );
     }
 

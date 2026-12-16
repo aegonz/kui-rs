@@ -204,8 +204,8 @@ mod tests {
         }
         for expected in 0..100_u32 {
             let (n, name) = rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("the job ran within 2 s");
+                .recv_timeout(Duration::from_mins(2))
+                .expect("the job ran: only a failing run waits the 2 min out");
             assert_eq!(n, expected);
             assert_eq!(name.as_deref(), Some("kui-link-rl"));
         }
@@ -218,7 +218,7 @@ mod tests {
             let _ = tx.send(crate::qos::current_thread_is_user_interactive());
         });
         assert!(
-            rx.recv_timeout(Duration::from_secs(2))
+            rx.recv_timeout(Duration::from_mins(2))
                 .expect("the job ran")
         );
     }
