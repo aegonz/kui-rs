@@ -163,26 +163,31 @@ impl Lease<'_> {
 
     /// Note that the modal pop-up holding `node` (a sheet, by Escape or its
     /// Cancel) was asked to close: it stays open, as its owner decides, but
-    /// takes no answer until the next frame begins ([`Self::modal_asked`],
-    /// [`Self::answer_modal`]), so a confirm pressed after the cancel runs
-    /// nothing before the owner's answer is built: in the same dispatch,
-    /// and in any later one before that frame (a window dispatches what
-    /// waits before an app event, and each input as it comes while it is
-    /// covered). The ask marks the pop-up root's Props, so that frame comes
-    /// even when the owner changes nothing; a window that runs no frame (a
-    /// covered one) keeps the ask until it does. Wherever it came from (a
-    /// key, a press, a deadline), it ends there, also when that frame's
-    /// Builds run past their cap and leave the owner's answer to the next.
+    /// takes no answer until the next frame begins
+    /// ([`Self::modal_takes_answer`], [`Self::answer_modal`]), so a confirm
+    /// pressed after the cancel runs nothing before the owner's answer is
+    /// built: in the same dispatch, and in any later one before that frame
+    /// (a window dispatches what waits before an app event, and each input
+    /// as it comes while it is covered). The ask marks the pop-up root's
+    /// Props, so that frame comes even when the owner changes nothing; a
+    /// window that runs no frame (a covered one) keeps the ask until it
+    /// does. Wherever it came from (a key, a press, a deadline), it ends
+    /// there, also when that frame's Builds run past their cap and leave
+    /// the owner's answer to the next.
     /// Returns whether `node` is in an open modal pop-up.
     pub fn ask_modal(&mut self, node: NodeId) -> bool {
         self.phases.ask_modal(node)
     }
 
-    /// Whether the modal pop-up holding `node` was asked to close since the
-    /// last frame ([`Self::ask_modal`]): its confirm waits.
+    /// Whether the modal pop-up holding `node` takes an answer now, as
+    /// [`Self::answer_modal`] would: it is open, neither answered nor
+    /// closing, and was not asked to close since the last frame
+    /// ([`Self::ask_modal`]). False for a node in no modal pop-up. A
+    /// sheet's confirm runs only then, so one closed earlier in the same
+    /// input (a captor answered it, then passed the key on) runs none.
     #[must_use]
-    pub fn modal_asked(&self, node: NodeId) -> bool {
-        self.phases.modal_asked(node)
+    pub fn modal_takes_answer(&self, node: NodeId) -> bool {
+        self.phases.modal_takes_answer(node)
     }
 
     /// The part of the window a pop-up may use, in points from the

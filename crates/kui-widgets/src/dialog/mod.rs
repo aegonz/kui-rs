@@ -573,10 +573,12 @@ const fn order() -> [Slot; 4] {
     [Slot::Other, Slot::Space, Slot::Cancel, Slot::Main]
 }
 
-/// A sheet's confirm, from its button or Enter: it runs unless the sheet
-/// was asked to close since the last frame ([`Lease::modal_asked`]), so
-/// Escape then Enter runs no confirm after the cancel. Its plain
-/// [`Click::click`], with no node, is unguarded: nothing calls it.
+/// A sheet's confirm, from its button or Enter: it runs only while the
+/// sheet takes an answer ([`Lease::modal_takes_answer`]): not once it was
+/// asked to close since the last frame, so Escape then Enter runs no
+/// confirm after the cancel, and not once it closed (answered earlier in
+/// the same input). Its plain [`Click::click`], with no node, is
+/// unguarded: nothing calls it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Unasked<C>(C);
 
@@ -586,7 +588,7 @@ impl<C: Click> Click for Unasked<C> {
     }
 
     fn click_from(&self, lease: &mut Lease<'_>, node: NodeId) {
-        if !lease.modal_asked(node) {
+        if lease.modal_takes_answer(node) {
             self.0.click_from(lease, node);
         }
     }

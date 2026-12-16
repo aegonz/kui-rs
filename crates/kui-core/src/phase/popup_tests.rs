@@ -1610,7 +1610,7 @@ fn an_answer_closes_its_own_modal_pop_up_once() {
 /// the next frame begins, in any dispatch before it, the other modal
 /// unaffected; the ask asks for that frame. After it the ask holds nothing,
 /// a later ask clears it, and a wrap of the frame numbers back to its own
-/// leaves it over.
+/// leaves it over. Answered, it takes none again: it closes.
 #[test]
 fn a_modal_ask_holds_until_the_next_frame() {
     let modal = |key| Pop {
@@ -1626,23 +1626,36 @@ fn a_modal_ask_holds_until_the_next_frame() {
     assert!(!w.phases.wants_frame(), "control: at rest");
     assert!(!w.phases.lease().ask_modal(anchor), "the page is in none");
     assert!(!w.phases.wants_frame(), "an ask of none asks no frame");
+    assert!(
+        !w.phases.lease().modal_takes_answer(anchor),
+        "none to answer"
+    );
     let mut lease = w.phases.lease();
     assert!(lease.ask_modal(in_lower), "control: an open modal");
-    assert!(lease.modal_asked(in_lower) && !lease.modal_asked(in_upper));
+    assert!(!lease.modal_takes_answer(in_lower) && lease.modal_takes_answer(in_upper));
     assert!(!lease.answer_modal(in_lower, Reason::Chosen), "asked");
     assert!(w.phases.wants_frame(), "the ask asks for its frame");
     // A dispatch runs and ends nothing: only a frame's start does.
     w.send_at(&[], Instant::now());
     let mut lease = w.phases.lease();
-    assert!(lease.modal_asked(in_lower), "after a dispatch, before it");
+    assert!(
+        !lease.modal_takes_answer(in_lower),
+        "after a dispatch, before it"
+    );
     assert!(!lease.answer_modal(in_lower, Reason::Chosen), "still asked");
     w.frame();
     assert!(!w.phases.wants_frame(), "one frame");
     let mut lease = w.phases.lease();
-    assert!(!lease.modal_asked(in_lower), "the frame ends it");
+    assert!(lease.modal_takes_answer(in_lower), "the frame ends it");
     assert!(lease.ask_modal(in_upper), "control: another ask");
-    assert!(!lease.modal_asked(in_lower), "the old ask is over");
+    assert!(lease.modal_takes_answer(in_lower), "the old ask is over");
     assert!(lease.answer_modal(in_lower, Reason::Chosen), "answers");
+    assert!(!lease.modal_takes_answer(in_lower), "answered: it closes");
+    w.frame();
+    assert!(
+        !w.phases.lease().modal_takes_answer(in_lower),
+        "closing, or gone"
+    );
 
     // The frame numbers wrap back to the ask's.
     let mut w = Win::new(Some([20.0, 20.0]), vec![modal(1)]);
@@ -1652,7 +1665,7 @@ fn a_modal_ask_holds_until_the_next_frame() {
     w.phases.number = u32::MAX;
     w.frame();
     assert_eq!(w.phases.number, 1, "control: wrapped to the ask's");
-    assert!(!w.phases.lease().modal_asked(in_lower), "over");
+    assert!(w.phases.lease().modal_takes_answer(in_lower), "over");
 }
 
 /// A pop-up's root unmounted by hand leaves the table at once, open or

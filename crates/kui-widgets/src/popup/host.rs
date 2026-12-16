@@ -171,12 +171,15 @@ impl<S: Send + 'static, M: Copy + PartialEq + Send + 'static, E: Click> Body for
             // from before the pop-up opened never comes here.)
             Ask::Enter { repeat: true } => {}
             // A sheet asked to close takes no confirm until the next frame
-            // builds its owner's answer: the key is taken, and runs nothing.
+            // builds its owner's answer, and one closed earlier in the same
+            // input (answered by a captor that passed the key on) takes
+            // none: the key is taken, and runs nothing. This gate holds a
+            // custom modal's `on_enter`; a `Sheet`'s confirm checks again.
             Ask::Enter { repeat: false } => {
                 if let Some(enter) = props.enter {
                     let node = cx.node();
                     let lease = cx.lease();
-                    if !(props.modal && lease.modal_asked(node)) {
+                    if !props.modal || lease.modal_takes_answer(node) {
                         enter.click_from(lease, node);
                     }
                 }
