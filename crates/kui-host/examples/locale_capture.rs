@@ -47,15 +47,15 @@ fn main() -> std::process::ExitCode {
         // as the OS does).
         let (locale, taken) = Locale::from_raw(&fixture.raw);
         let golden = |key: &str| fixture.goldens.get(key).map(String::as_str);
-        let checked = samples::check(&fixture.raw, &locale, taken, &golden);
+        let forced = samples::check(&fixture.raw, &locale, taken, &golden);
         let names = |f: Fallbacks| f.names().collect::<Vec<_>>().join(", ");
         println!(
-            "{id}: {} currencies, {} goldens, {} probes, fallbacks [{}], checked [{}] -> {}",
+            "{id}: {} currencies, {} goldens, {} probes, fallbacks [{}], forced [{}] -> {}",
             fixture.raw.currencies.len(),
             fixture.goldens.len(),
             fixture.probes.len(),
             names(taken),
-            names(checked),
+            names(forced),
             path.display()
         );
     }

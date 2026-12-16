@@ -323,6 +323,10 @@ fn os_parity() {
         if report.differ > 0 {
             let _ = writeln!(failed, "{id}: {} differ\n{}", report.differ, report.first);
         }
+        // At least 9 of the 12 forms in every locale, not only in sum.
+        if dates < 9 * DATES {
+            let _ = writeln!(failed, "{id}: {dates} dates compared, under 9 forms");
+        }
     }
     assert!(failed.is_empty(), "{failed}");
     let [numbers, money, dates] = compared;
@@ -335,7 +339,7 @@ fn os_parity() {
     // Each kind's floor: every locale's two number styles; both money
     // styles in the ten common currencies; at least 9 of the 12 forms (a
     // locale skips only a form with a flexible day period or a field KUI
-    // does not write).
+    // does not write), also held per locale above.
     assert_eq!(numbers, IDS.len() * 2 * VALUES, "numbers");
     assert!(
         money >= IDS.len() * 2 * COMMON.len() * VALUES,
