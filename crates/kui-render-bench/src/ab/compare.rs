@@ -7,7 +7,7 @@
 //! median ratio minus one, and the spread is the range of the ratios across
 //! rounds. Nothing is stored between comparisons.
 //!
-//! A gating workload fails on any of four rules (`Limits`, [`Rule`]):
+//! A gating workload fails on any of five rules (`Limits`, [`Rule`]):
 //! - instructions: the change is above the limit;
 //! - off-thread work: head's process count minus its frame-thread count
 //!   grew, per frame, by more than the limit times base's frame-thread
@@ -15,7 +15,11 @@
 //! - allocations: head allocates more per frame than base by more than an
 //!   absolute number (the counts repeat exactly);
 //! - bytes: head allocates more bytes per frame than base by more than an
-//!   absolute number.
+//!   absolute number;
+//! - ceiling: head's lowest frame-thread instructions per frame over the
+//!   rounds is above the workload's own budget ([`Ceiling`]), whatever base
+//!   reads: a design bar that small costs, each within the instruction
+//!   limit, cannot wear down. Only the workloads listed have one.
 //!
 //! The renderer's rows (`render/`, [`judged_by_floor`]) are read two more
 //! ways (F-192 Parts B and C; the A/B check notes, "The floor"):
@@ -156,6 +160,19 @@ pub struct Limits {
     /// at most this (each round's growth above the limit no likelier than
     /// not).
     pub off_thread_alpha: f64,
+    /// The workloads' absolute budgets (the ceiling rule).
+    pub ceilings: &'static [Ceiling],
+}
+
+/// A workload's absolute budget: the frame-thread instructions per frame
+/// head's lowest reading over the rounds may reach, in the release build the
+/// check measures, whatever base reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ceiling {
+    pub workload: &'static str,
+    pub bar: f64,
+    /// Where the budget comes from (a design's bar), for the failure message.
+    pub source: &'static str,
 }
 
 /// One round: every workload once on each side.
@@ -213,6 +230,7 @@ pub enum Rule {
     OffThread,
     Allocations,
     Bytes,
+    Ceiling,
 }
 
 impl Rule {
@@ -222,6 +240,7 @@ impl Rule {
             Self::OffThread => "off-thread",
             Self::Allocations => "allocations",
             Self::Bytes => "bytes",
+            Self::Ceiling => "ceiling",
         }
     }
 }
@@ -233,11 +252,12 @@ pub struct Verdict {
     pub off_thread: bool,
     pub allocations: bool,
     pub bytes: bool,
+    pub ceiling: bool,
 }
 
 impl Verdict {
     pub const fn fails(self) -> bool {
-        self.instructions || self.off_thread || self.allocations || self.bytes
+        self.instructions || self.off_thread || self.allocations || self.bytes || self.ceiling
     }
 
     /// The broken rules, in report order.
@@ -247,6 +267,7 @@ impl Verdict {
             (self.off_thread, Rule::OffThread),
             (self.allocations, Rule::Allocations),
             (self.bytes, Rule::Bytes),
+            (self.ceiling, Rule::Ceiling),
         ]
         .into_iter()
         .filter_map(|(broken, rule)| broken.then_some(rule))
@@ -319,6 +340,8 @@ pub struct Row {
     /// (reported, never compared).
     pub base_wall_min: f64,
     pub head_wall_min: f64,
+    /// The workload's ceiling (`Limits::ceilings`), if it has one.
+    pub ceiling: Option<Ceiling>,
     pub verdict: Verdict,
     /// Whether the verdict can fail the comparison (false for an advisory
     /// workload).
@@ -550,6 +573,11 @@ fn row(name: &str, pairs: &[(WorkloadRun, WorkloadRun)], limits: Limits, stage: 
         (true, Stage::Pooled) => floor_change > limits.floor && base_replicated && head_replicated,
     };
     let needed = sign_test_needed(pairs.len(), limits.off_thread_alpha);
+    let ceiling = limits
+        .ceilings
+        .iter()
+        .find(|ceiling| ceiling.workload == name)
+        .copied();
     let verdict = match stage {
         Stage::Pooled => Verdict {
             instructions,
@@ -570,6 +598,9 @@ fn row(name: &str, pairs: &[(WorkloadRun, WorkloadRun)], limits: Limits, stage: 
             off_thread: !(by_floor && stage == Stage::Second) && off.change > off.bar,
             allocations: head_allocs - base_allocs > limits.allocs_per_frame,
             bytes: head_alloc_bytes - base_alloc_bytes > limits.bytes_per_frame,
+            // Head's lowest reading: noise on a loaded machine mostly adds
+            // instructions (The floor).
+            ceiling: ceiling.is_some_and(|ceiling| head_floor > ceiling.bar),
         },
     };
     let min = |values: Vec<f64>| values.into_iter().fold(f64::INFINITY, f64::min);
@@ -602,6 +633,7 @@ fn row(name: &str, pairs: &[(WorkloadRun, WorkloadRun)], limits: Limits, stage: 
         head_published: head_median(&published) as u64,
         base_wall_min: min(pairs.iter().map(|(base, _)| wall(base)).collect()),
         head_wall_min: min(pairs.iter().map(|(_, head)| wall(head)).collect()),
+        ceiling,
         verdict,
         gates: !pairs
             .iter()
@@ -863,6 +895,23 @@ pub fn report(rows: &[Row], limits: Limits, rounds: usize, stage: Stage) -> Stri
             verdict_cell(row),
         );
     }
+    // The pooled stages do not judge a ceiling, and their floor is not the lowest reading.
+    if matches!(stage, Stage::First | Stage::Second) {
+        for row in rows {
+            let Some(ceiling) = row.ceiling else {
+                continue;
+            };
+            let _ = writeln!(
+                out,
+                "ceiling: {} head's lowest {:.0} frame-thread instructions a frame, bar {:.0} ({}; {})",
+                row.workload,
+                row.head_floor,
+                ceiling.bar,
+                if row.verdict.ceiling { "over" } else { "under" },
+                ceiling.source,
+            );
+        }
+    }
     pooled_notes(&mut out, rows, limits, stage);
     let unmeasured: Vec<&str> = rows
         .iter()
@@ -982,6 +1031,7 @@ pub mod tests {
         replicate: 0.003,
         pooled_floor_quantile: 0.25,
         off_thread_alpha: 0.05,
+        ceilings: &[],
     };
 
     /// A run of 100 frames: `instructions` on the frame thread, as many
@@ -1254,6 +1304,80 @@ pub mod tests {
                 head: vec![run(name, h, 50)],
             })
             .collect()
+    }
+
+    /// The ceiling rule: head's lowest frame-thread instructions per frame
+    /// against the workload's own bar, whatever base reads, in both
+    /// comparisons; a workload with no bar has none, and the pooled stages
+    /// leave it to them.
+    #[test]
+    fn a_head_over_its_ceiling_fails_whatever_base_reads() {
+        let limits = Limits {
+            ceilings: &[Ceiling {
+                workload: "render/x",
+                bar: 10_000.0,
+                source: "a test's budget",
+            }],
+            ..LIMITS
+        };
+        // 100 frames: 1_000_000 is 10_000 a frame, on the bar.
+        let on = rounds_of("render/x", &[1_000_000; 3], &[1_000_000; 3]);
+        let rows = compare(&on, limits, Stage::First).unwrap();
+        assert!(!rows[0].fails(), "{rows:?}");
+        assert_eq!(rows[0].ceiling.map(|ceiling| ceiling.bar), Some(10_000.0));
+        // One instruction a frame over, on both sides: no other rule fails.
+        let over = rounds_of("render/x", &[1_000_100; 3], &[1_000_100; 3]);
+        for stage in [Stage::First, Stage::Second] {
+            let row = &compare(&over, limits, stage).unwrap()[0];
+            let ceiling = Verdict {
+                ceiling: true,
+                ..Verdict::default()
+            };
+            assert_eq!(row.verdict, ceiling, "{stage:?}");
+            assert_eq!(row.verdict.label(), "FAIL ceiling");
+        }
+        for stage in [Stage::Pooled, Stage::PooledOffThread] {
+            let rows = compare(&over, limits, stage).unwrap();
+            assert!(!rows[0].fails(), "{stage:?}");
+            // Nor do their reports print it: their floor is not the lowest reading.
+            assert!(
+                !report(&rows, limits, 3, stage).contains("ceiling:"),
+                "{stage:?}"
+            );
+        }
+        // Base's reading does not count: a head on the bar passes over a base
+        // above it.
+        let base_over = rounds_of("render/x", &[1_100_000; 3], &[1_000_000; 3]);
+        let row = &compare(&base_over, limits, Stage::First).unwrap()[0];
+        assert!(!row.fails(), "{row:?}");
+        // Head's lowest reading judges: one quiet round under the bar passes
+        // (comparison 2, where a render row's instructions are the pool's).
+        let noisy = rounds_of(
+            "render/x",
+            &[1_000_000; 3],
+            &[1_200_000, 990_000, 1_200_000],
+        );
+        let row = &compare(&noisy, limits, Stage::Second).unwrap()[0];
+        assert!(!row.verdict.ceiling, "{row:?}");
+        // Another workload has no bar, though its name starts with the one that has.
+        let other = rounds_of("render/x_other", &[2_000_000; 3], &[2_000_000; 3]);
+        let row = &compare(&other, limits, Stage::First).unwrap()[0];
+        assert_eq!(row.ceiling, None);
+        assert!(!row.fails());
+        // The report names the bar and head's reading.
+        let rows = compare(&over, limits, Stage::First).unwrap();
+        let text = report(&rows, limits, 3, Stage::First);
+        assert!(
+            text.contains(
+                "ceiling: render/x head's lowest 10001 frame-thread instructions a frame, \
+                 bar 10000 (over; a test's budget)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("result: FAIL (1 of 1 workloads): render/x (ceiling)"),
+            "{text}"
+        );
     }
 
     #[test]

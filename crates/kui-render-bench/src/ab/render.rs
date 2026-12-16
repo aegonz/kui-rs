@@ -38,6 +38,8 @@
 //! a drawable, nothing drawn into the target. Both are mostly wgpu's, so
 //! a wgpu or vendored-patch bump shows its cost on their rows. Then the
 //! overlay band: a band-only tick (`render/band_tick`, waited and busy),
+//! an open 40-row menu's hover step (`render/band_menu_40`: the window's
+//! highlight step, the band redrawn in the composite),
 //! and 64 live emitters ticking 60 times (`fx/burst_64`: the emitter
 //! schedule's steady tick, its time uniform and 64 emitter draws in the
 //! composite).
@@ -51,7 +53,7 @@
 use kui_counters::cpu::CpuReading;
 use kui_render::{DeviceOptions, DeviceShared};
 
-use super::compare::WorkloadRun;
+use super::compare::{Ceiling, WorkloadRun};
 use super::measure::{Mark, Tally};
 use super::{Tool, cells, data, host, plant, table, widgets};
 use crate::acceptance::{Drawn, SceneRun};
@@ -62,6 +64,7 @@ use crate::scenes::glyphs::{EmojiLabels, GlyphLabels, GlyphStyle, MixedLabels};
 use crate::scenes::keys::{KeyScene, KeyStep};
 use crate::scenes::lines::LineGrid;
 use crate::scenes::list::{ListScene, ListSize, ListStyle};
+use crate::scenes::menu::BandMenu;
 use crate::scenes::quads::{GridSize, Phase, QuadGrid, QuadStyle};
 use crate::scenes::rows::{RowsScene, RowsSize};
 use crate::scenes::widgets::{FeelSwitch, ScrollKeys};
@@ -298,8 +301,24 @@ const BAND_TICK_BUSY: &str = "render/band_tick_busy";
 /// [`BAND_TICK`] with a spinner's eight lines in the quad's place
 /// ([`BandFigure::Spokes`]): what a turning spinner costs the renderer.
 const SPINNER_TICK: &str = "render/spinner_tick";
+/// An open 40-row menu's hover step in the overlay band ([`BandMenu`],
+/// design 1.4 M2's renderer half).
+const BAND_MENU_40: &str = "render/band_menu_40";
 /// 64 live overlay-band emitters ticking ([`BurstTick`], R4-4ab M9).
 const FX_BURST_64: &str = "fx/burst_64";
+
+/// The renderer's absolute budgets (the ceiling rule).
+///
+/// Frame-thread instructions per frame in the release build the check
+/// measures. `render/band_menu_40` holds design 1.4 M2: at most 200,000
+/// (`render/band_tick`'s 140,614 and room for about ten draws); it read about
+/// 170,000 (2026-12-16). A change that must cross a budget raises it here in
+/// the same PR (the A/B check notes, "The rules").
+pub const CEILINGS: &[Ceiling] = &[Ceiling {
+    workload: BAND_MENU_40,
+    bar: 200_000.0,
+    source: "design 1.4 M2",
+}];
 
 /// `kui-render-bench ab`.
 pub const TOOL: Tool = Tool {
@@ -369,6 +388,7 @@ fn names() -> Vec<String> {
             BAND_TICK,
             BAND_TICK_BUSY,
             SPINNER_TICK,
+            BAND_MENU_40,
             FX_BURST_64,
         ])
         .map(str::to_owned)
@@ -424,6 +444,9 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
     .into_iter()
     .filter(|(name, _, _)| selects(selectors, name))
     .map(|(name, figure, wait_between)| run_band_tick(name, figure, wait_between));
+    let menu = std::iter::once(BAND_MENU_40)
+        .filter(|name| selects(selectors, name))
+        .map(|name| run_band_menu(name, 40));
     let fx = std::iter::once(FX_BURST_64)
         .filter(|name| selects(selectors, name))
         .map(run_burst_tick);
@@ -434,6 +457,7 @@ fn run(selectors: &[String]) -> Vec<WorkloadRun> {
         .chain(render)
         .chain(composite)
         .chain(band_tick)
+        .chain(menu)
         .chain(fx)
         .collect()
 }
@@ -626,6 +650,53 @@ fn run_band_tick(name: &str, figure: BandFigure, wait_between: bool) -> Workload
     let span = CpuReading::start();
     for frame in 0..FRAMES {
         if wait_between && frame > 0 {
+            run.wait();
+        }
+        let before = Mark::start();
+        run.frame();
+        plant.frame();
+        let after = Mark::end();
+        plant.helper();
+        tally.add(before, after, 1, 1);
+    }
+    run.wait();
+    tally.span(span, CpuReading::end());
+    plant.finish();
+    assert!(
+        !shared.is_lost(),
+        "{name}: the device was lost: a hollow run"
+    );
+    tally.into_run(name.to_owned(), TOOL.is_advisory(name))
+}
+
+/// Run [`BAND_MENU_40`] as [`run_band_tick`] runs a waited band tick:
+/// [`WARMUP`] and [`FRAMES`] hover steps of a menu of `count` rows, each
+/// started once the last has completed (that wait outside the measured
+/// interval), with one more reading spanning every measured frame and
+/// wait (F-192 Part C).
+///
+/// # Panics
+///
+/// Without a GPU adapter, when a frame did other work than the hover
+/// step's (see [`BandMenu::frame`]), when a frame does not complete in
+/// 10 s, or on a lost device.
+fn run_band_menu(name: &str, count: u32) -> WorkloadRun {
+    let shared = DeviceShared::new(&DeviceOptions::from_env())
+        .unwrap_or_else(|error| panic!("{error}: {name} needs a GPU adapter"));
+    let mut run = BandMenu::new(&shared, count);
+    let mut warmup = plant::Warmup::default();
+    for _ in 0..WARMUP {
+        run.wait();
+        let mark = warmup.start();
+        run.frame();
+        warmup.add(mark);
+    }
+    let mut tally = Tally::default();
+    run.wait();
+    let plant = warmup.plant(FRAMES);
+    let span = CpuReading::start();
+    for frame in 0..FRAMES {
+        if frame > 0 {
             run.wait();
         }
         let before = Mark::start();
@@ -868,8 +939,32 @@ mod tests {
         "render/band_tick",
         "render/band_tick_busy",
         "render/spinner_tick",
+        "render/band_menu_40",
         "fx/burst_64",
     ];
+
+    /// Each bar names a workload of the renderer's, once.
+    #[test]
+    fn every_ceiling_names_a_workload() {
+        for (i, ceiling) in CEILINGS.iter().enumerate() {
+            let workload = ceiling.workload;
+            assert!(names().iter().any(|n| n == workload), "{workload}");
+            assert!(
+                ceiling.bar > 0.0 && !ceiling.source.is_empty(),
+                "{workload}"
+            );
+            assert!(
+                CEILINGS[..i].iter().all(|c| c.workload != workload),
+                "{workload}"
+            );
+        }
+        let band_menu = Ceiling {
+            workload: "render/band_menu_40",
+            bar: 200_000.0,
+            source: "design 1.4 M2",
+        };
+        assert_eq!(CEILINGS, &[band_menu]);
+    }
 
     /// Every workload, in report order.
     #[test]

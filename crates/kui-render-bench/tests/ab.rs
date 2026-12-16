@@ -112,7 +112,31 @@ fn a_render_run_reports_what_the_names_list() {
             "render/band_tick",
             "render/band_tick_busy",
             "render/spinner_tick",
+            "render/band_menu_40",
         ],
+    );
+    // An open menu's hover step in the band (design 1.4 §10, M2's
+    // renderer half) costs at most 200,000 frame-thread instructions a
+    // frame in release, the window's own step included: about 170,000
+    // there (2026-12-16). The timing check holds that bar (its ceiling
+    // rule, `render::CEILINGS`), in the release build it measures. This
+    // test is a smoke check in the profile it is built in, each with its
+    // own bar: the floor's bench profile (thin LTO, 16 codegen units)
+    // counts about 200,000, held under 240,000; the dev profile (opt-level
+    // 1, debug assertions) about 502,000, held under 600,000.
+    let menu = runs
+        .iter()
+        .find(|run| run.workload == "render/band_menu_40")
+        .unwrap();
+    let per_frame = menu.thread_instructions / menu.frames.max(1);
+    let bar = if cfg!(debug_assertions) {
+        600_000
+    } else {
+        240_000
+    };
+    assert!(
+        per_frame <= bar,
+        "render/band_menu_40: {per_frame} frame-thread instructions a frame, over the bar of {bar}"
     );
 }
 
@@ -217,6 +241,7 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          its polls, staged writes and submits do the work of whichever earlier submissions \
          completed (F-867); render/band_tick gates the in-place route of the same scene)\n\
          render/spinner_tick\n\
+         render/band_menu_40\n\
          fx/burst_64\n"
     );
     let _gpu = GPU
