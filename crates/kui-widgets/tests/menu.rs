@@ -198,6 +198,8 @@ struct PageView {
     least: f32,
     enabled: RowMask,
     keys_on: Option<usize>,
+    /// How far down the list opens scrolled.
+    scrolled: f32,
     /// Build an equal first list again at each Build.
     inline: bool,
     /// After the anchor: a focusable probe ("after") and the window's
@@ -248,7 +250,8 @@ impl Component for PageView {
                             let mut list =
                                 MenuList::new(items, self.style, Action::new(self.st, (), pick))
                                     .enabled(enabled)
-                                    .least_width(self.least);
+                                    .least_width(self.least)
+                                    .scrolled(self.scrolled);
                             if let Some(row) = self.keys_on {
                                 list = list.keys_on(row);
                             }
@@ -285,6 +288,7 @@ struct Options {
     least: f32,
     enabled: RowMask,
     keys_on: Option<usize>,
+    scrolled: f32,
     inline: bool,
     probes: Option<bool>,
     /// The window's one text style's size.
@@ -299,6 +303,7 @@ impl Default for Options {
             least: 0.0,
             enabled: RowMask::ALL,
             keys_on: None,
+            scrolled: 0.0,
             inline: false,
             probes: None,
             font_size: 13.0,
@@ -347,6 +352,7 @@ impl Window {
             least: options.least,
             enabled: options.enabled,
             keys_on: options.keys_on,
+            scrolled: options.scrolled,
             inline: options.inline,
             probes: options.probes,
         };
@@ -1228,6 +1234,137 @@ fn a_long_menu_in_a_low_window_reaches_every_row() {
             port.y
         );
     }
+}
+
+/// E2a-10 by the wheel: in the 40-item menu in a window 200 points high,
+/// half-row wheel steps under a pointer resting on the port's last row
+/// bring every later row under it, the last one included, and a click
+/// there picks it (F-986).
+#[test]
+fn a_long_menu_in_a_low_window_reaches_every_row_by_wheel() {
+    let mut w = Window::new(Options {
+        lists: [items(40), items(40)],
+        height: 200,
+        ..Options::default()
+    });
+    let rows = w.open();
+    let (port, port_h) = w.port(rows);
+    // Over the last row once the list is at its end, past the end padding.
+    let rest = Point::new(port.x + 40.0, port.y + port_h - END_PADDING - 3.0);
+    w.move_to(rest);
+    w.dispatch();
+    w.settle();
+    let row_under = |w: &Window| {
+        let top = w.highlight(rows)?;
+        (0..40).find(|&index| (top_of(index) - top).abs() < 0.5)
+    };
+    let first = row_under(&w).expect("a row under the pointer");
+    let mut seen = vec![first];
+    for _ in 0..200 {
+        let before = w.offset(rows);
+        w.push(Window::wheel(-0.5 * ITEM_HEIGHT));
+        w.dispatch();
+        w.settle();
+        if let Some(row) = row_under(&w)
+            && seen.last() != Some(&row)
+        {
+            seen.push(row);
+        }
+        if (w.offset(rows) - before).abs() < 0.01 {
+            break;
+        }
+    }
+    assert_eq!(
+        seen,
+        (first..40).collect::<Vec<_>>(),
+        "every row from {first}"
+    );
+    w.click_at(rest);
+    w.settle();
+    assert_eq!(w.picked(), [39]);
+}
+
+/// A wheel sequence that began over the rows still reaches them once the
+/// pointer has left the port: it scrolls the list, and the place it gives
+/// is out of the port, so no row is highlighted, even where the list goes
+/// on above the port's top (F-986).
+#[test]
+fn a_wheel_that_left_the_port_highlights_no_row() {
+    let mut w = Window::new(Options {
+        lists: [items(40), items(40)],
+        height: 300,
+        ..Options::default()
+    });
+    let rows = w.open();
+    let (port, _) = w.port(rows);
+    let at = Point::new(port.x + 40.0, port.y + top_of(2) + 3.0);
+    w.move_to(at);
+    w.dispatch();
+    w.settle();
+    w.push(Window::wheel(-(top_of(7) - top_of(2))));
+    w.dispatch();
+    w.settle();
+    let scrolled = w.offset(rows);
+    assert!(
+        scrolled > top_of(3),
+        "rows above the port's top: {scrolled}"
+    );
+    assert!(
+        w.highlight(rows).is_some(),
+        "control: the row under the pointer"
+    );
+    let phased = |phase, dy| Input::Wheel {
+        delta: Point::new(0.0, dy),
+        phase,
+        stamp: Window::stamp(),
+    };
+    w.push(phased(WheelPhase::Began, 0.0));
+    w.dispatch();
+    w.move_to(Point::new(at.x, port.y - 10.0));
+    w.dispatch();
+    w.push(phased(WheelPhase::Changed, -ITEM_HEIGHT));
+    w.dispatch();
+    w.settle();
+    assert!(
+        w.offset(rows) > scrolled,
+        "the sequence still scrolls the list: {}",
+        w.offset(rows)
+    );
+    assert_eq!(w.highlight(rows), None, "no row is under the pointer");
+}
+
+/// A menu opened scrolled ([`MenuList::scrolled`]) with no row for the
+/// keys stays where it opened as it takes the focus: the focus's reveal is
+/// what the port shows, not the whole list, which would scroll it back to
+/// its top. Opened with a row for the keys, the reveal is that row
+/// (F-986).
+#[test]
+fn a_menu_opened_scrolled_stays_there_at_the_focus() {
+    let start = top_of(10);
+    let mut w = Window::new(Options {
+        lists: [items(40), items(40)],
+        height: 300,
+        scrolled: start,
+        ..Options::default()
+    });
+    let rows = w.open();
+    let offset = w.offset(rows);
+    assert!((offset - start).abs() < 0.5, "opened at {start}: {offset}");
+    let mut w = Window::new(Options {
+        lists: [items(40), items(40)],
+        height: 300,
+        keys_on: Some(30),
+        ..Options::default()
+    });
+    let rows = w.open();
+    let (_, port_h) = w.port(rows);
+    let offset = w.offset(rows);
+    // Row 30 is item 25: five separators come before it.
+    let top = top_of(25);
+    assert!(
+        offset > 0.0 && offset <= top && top + ITEM_HEIGHT <= offset + port_h,
+        "row 30 in the port: {offset} + {port_h} for {top}"
+    );
 }
 
 /// A list changed while the menu is open: the keys' row follows its value.

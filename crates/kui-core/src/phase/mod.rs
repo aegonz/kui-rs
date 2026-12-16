@@ -2833,8 +2833,9 @@ impl Phases {
     }
 
     /// `node`'s descendant hit-test offset set by [`PropsCx::set_child_offset`]
-    /// (`[0.0, 0.0]` when none or unmounted; for tests and hit-test
-    /// inspection).
+    /// as the last frame set it (`[0.0, 0.0]` when none or unmounted): the
+    /// offset hit-testing used, which a handler reads through
+    /// [`Lease::child_offset`].
     pub fn child_offset(&self, node: NodeId) -> [f32; 2] {
         if !self.tree.table.contains(node) {
             return [0.0, 0.0];
