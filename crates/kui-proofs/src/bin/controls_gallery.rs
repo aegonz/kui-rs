@@ -2,6 +2,10 @@
 //! themes, light and dark, and with motion reduced. It judges nothing and
 //! runs until its window closes.
 //!
+//! The panels: the waits (spinner and busy bar), and the menu buttons (a
+//! menu with shortcuts and a heading, one whose rows can mostly not be
+//! picked, one with nothing to pick, and a 60-row one cut by the window).
+//!
 //! ```text
 //! cargo run -p kui-proofs --release --bin controls_gallery
 //! cargo run -p kui-proofs --release --bin controls_gallery -- --only spinner --seconds 60
@@ -40,10 +44,11 @@ use kui_app::{FrameProbe, SetupCx, run};
 use kui_core::anim::MotionMode;
 use kui_core::cells::Local;
 use kui_core::layout::{Cross, EdgeInsets, SizedBox};
-use kui_core::phase::{Lease, Marks, StateId};
+use kui_core::phase::{Action, ActionCx, Lease, Marks, StateId};
 use kui_frame::timings::{FrameStage, FrameTimings};
 use kui_text::StyleId;
-use kui_types::Size;
+use kui_types::{Modifiers, NamedKey, Shortcut, ShortcutKey, Size};
+use kui_widgets::menu::{MenuButton, MenuItem, MenuItems, RowMask};
 use kui_widgets::{
     BusyBar, Button, Component, Elevation, Label, Lay, OnToggle, Spinner, Themes, Toggle, Token, Ui,
 };
@@ -98,7 +103,43 @@ kui_core::state! {
         /// The waits are on.
         waiting: Local<bool>,
         motion: Local<MotionMode>,
+        /// The last row a menu button picked, 0 for none yet.
+        picked: Local<u32>,
     }
+}
+
+fn picked(cx: &mut ActionCx<'_>, st: StateId<Controls>, (): (), value: u32) {
+    let _ = cx.update(st, |page, marks| page.picked.set(marks, value));
+}
+
+/// The edit menu's rows: a heading, shortcuts, a separator.
+fn edit_items() -> MenuItems<u32> {
+    let primary = |c| Shortcut::char(c, Modifiers::PRIMARY);
+    MenuItems::new([
+        MenuItem::heading("Edit"),
+        MenuItem::new("Undo", 1).shortcut(primary('z')),
+        MenuItem::new("Redo", 2)
+            .shortcut(Shortcut::char('z', Modifiers::PRIMARY | Modifiers::SHIFT)),
+        MenuItem::separator(),
+        MenuItem::new("Cut", 3).shortcut(primary('x')),
+        MenuItem::new("Copy", 4).shortcut(primary('c')),
+        MenuItem::new("Paste", 5).shortcut(primary('v')),
+        MenuItem::new("Delete", 6).shortcut(Shortcut::new(
+            ShortcutKey::Named(NamedKey::Backspace),
+            Modifiers::NONE,
+        )),
+        MenuItem::separator(),
+        MenuItem::new("Select all", 7).shortcut(primary('a')),
+    ])
+}
+
+/// A 60-row menu, taller than the window: type a letter to jump.
+fn long_items() -> MenuItems<u32> {
+    const NAMES: [&str; 12] = [
+        "Amber", "Birch", "Cedar", "Dune", "Ember", "Fern", "Granite", "Harbor", "Iris", "Juniper",
+        "Kelp", "Linen",
+    ];
+    MenuItems::new((0..60).map(|i| MenuItem::new(NAMES[i as usize % NAMES.len()], 100 + i)))
 }
 
 fn flip(page: &mut Controls, marks: &mut Marks) {
@@ -125,6 +166,8 @@ struct Gallery {
     catalog: Catalog,
     st: StateId<Controls>,
     only: Option<Only>,
+    edit: MenuItems<u32>,
+    long: MenuItems<u32>,
 }
 
 /// A captioned row on a raised surface.
@@ -202,6 +245,40 @@ impl Gallery {
     }
 }
 
+impl Gallery {
+    /// The menu buttons, and the last row they picked.
+    fn menus(&self, ui: &mut Ui<'_>) {
+        let st = self.st;
+        let page = ui.state(st);
+        let last = *ui.read(&page.picked);
+        let pick = Action::new(st, (), picked);
+        panel(
+            ui,
+            4,
+            "Menu buttons: Space, Enter, Up or Down opens; type to jump",
+            |ui| {
+                ui.add(MenuButton::new("Edit", &self.edit, LABEL, pick));
+                let some = self.edit.mask(|value| matches!(value, 4 | 7));
+                ui.add(MenuButton::new("Two rows", &self.edit, LABEL, pick).enabled(some));
+                ui.add(MenuButton::new("Nothing", &self.edit, LABEL, pick).enabled(RowMask::NONE));
+                ui.add(MenuButton::new("Sixty rows", &self.long, LABEL, pick).width(140.0));
+                let shown = match last {
+                    0 => "Picked: nothing yet",
+                    1 => "Picked: Undo",
+                    2 => "Picked: Redo",
+                    3 => "Picked: Cut",
+                    4 => "Picked: Copy",
+                    5 => "Picked: Paste",
+                    6 => "Picked: Delete",
+                    7 => "Picked: Select all",
+                    _ => "Picked: a row of the sixty",
+                };
+                ui.add(Label::text(shown, CAPTION).ink(Token::Muted));
+            },
+        );
+    }
+}
+
 impl Component for Gallery {
     fn view(&self, ui: &mut Ui<'_>) {
         ui.padding(EdgeInsets::all(20.0)).show(|ui| {
@@ -219,6 +296,7 @@ impl Component for Gallery {
                 None => {
                     self.keys(ui);
                     self.waits(ui);
+                    self.menus(ui);
                 }
             });
         });
@@ -320,11 +398,14 @@ fn main() -> ExitCode {
         let st = cx.insert_state(|c| Controls {
             waiting: c.local(true),
             motion: c.local(MotionMode::Full),
+            picked: c.local(0),
         });
         catalog.themes.root(Gallery {
             catalog,
             st,
             only: args.only,
+            edit: edit_items(),
+            long: long_items(),
         })
     });
     match opened {
