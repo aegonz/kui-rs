@@ -676,6 +676,7 @@ mod tests {
 
     /// A claim past [`CAP`] values all claimed this run is refused: a debug
     /// build panics.
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "are all claimed this run")]
     fn a_claim_past_the_cap_of_claimed_values_panics() {
@@ -685,14 +686,64 @@ mod tests {
         }
     }
 
+    /// In a release build the claim past [`CAP`] gets the refused slot: it
+    /// reads nothing, a write to it is ignored, and no claimed value moves.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_claim_past_the_cap_is_refused_in_a_release_build() {
+        let mut phases = phases();
+        let mut hand_off = RememberHandOff::default();
+        for sub in 0..CAP as u16 {
+            let slot = phases.lease().remember_slot(COLS, sub);
+            phases.lease().remember(slot, Remembered::Int(sub.into()));
+        }
+        let _ = taken(&mut phases, &mut hand_off);
+        let refused = phases.lease().remember_slot(SPLIT, 0);
+        assert_eq!(refused, Slot::REFUSED);
+        assert_eq!(phases.lease().restored(refused), None);
+        phases.lease().remember(refused, Remembered::Int(-1));
+        assert!(
+            !phases.remembered_changed(),
+            "the refused claim or its write marked a change"
+        );
+        assert_eq!(taken(&mut phases, &mut hand_off), None);
+        let last = phases.lease().remember_slot(COLS, CAP as u16 - 1);
+        assert_eq!(
+            phases.lease().restored(last),
+            Some(Remembered::Int(CAP as i64 - 1))
+        );
+    }
+
     /// Test 54, the write's half (`nan_refused`): a value that is not
     /// finite is refused, a debug build panics.
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "is never remembered")]
     fn a_value_not_finite_is_refused() {
         let mut phases = phases();
         let slot = phases.lease().remember_slot(SPLIT, 0);
         phases.lease().remember(slot, Remembered::Num(f64::NAN));
+    }
+
+    /// In a release build a value that is not finite is ignored: the slot
+    /// keeps its value, and nothing is marked.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn a_value_not_finite_is_ignored_in_a_release_build() {
+        let mut phases = phases();
+        let mut hand_off = RememberHandOff::default();
+        let slot = phases.lease().remember_slot(SPLIT, 0);
+        phases.lease().remember(slot, Remembered::Num(0.28));
+        let _ = taken(&mut phases, &mut hand_off);
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            phases.lease().remember(slot, Remembered::Num(value));
+        }
+        assert!(
+            !phases.remembered_changed(),
+            "a value not finite marked a change"
+        );
+        assert_eq!(taken(&mut phases, &mut hand_off), None);
+        assert_eq!(phases.lease().restored(slot), Some(Remembered::Num(0.28)));
     }
 
     /// A restore of more than [`CAP`] values keeps the most recently
@@ -731,7 +782,9 @@ mod tests {
     }
 
     /// A restore after a claim would move the values under the slots it
-    /// gave: a debug build panics.
+    /// gave: a debug build panics. A release build does not check it (a
+    /// runner restores before the window's setup, and only there).
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "restore_remembered after a claim")]
     fn a_restore_after_a_claim_panics() {
