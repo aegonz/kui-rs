@@ -1005,6 +1005,10 @@ const ARROW_WALK: (u32, u32) = (ARROW_TOP + 2, ARROW_TOP + SMALL_ROWS - 3);
 
 /// An arrow key on a fed table over 100,000 rows: 24 slots, 10 rows in
 /// view, at its middle (see the module doc).
+///
+/// The cursor never leaves the window, so no row is watched: each step
+/// times the selection's follow with no watch to move, and a watch that
+/// moves is not timed.
 pub struct FedArrowLoad {
     rig: Rig,
     /// The selection node: the one node each step repaints.
