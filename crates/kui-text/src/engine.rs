@@ -1852,7 +1852,7 @@ impl TextEngine {
                         index
                     }
                 };
-                glyph.set_face(index);
+                glyph.set_face(self.tag, index);
             }
         }
         shaped.color_faces = color_faces;
@@ -1933,6 +1933,7 @@ impl TextEngine {
     fn snap_bitmap_glyphs(&self, shaped: &mut ShapedText) {
         let mut last: Option<(u16, bool)> = None;
         for run in &mut shaped.glyph_runs {
+            let (line_y, tag) = (run.line_y, run.tag);
             for glyph in &mut run.glyphs {
                 let face = glyph.face();
                 let bitmap = match last {
@@ -1947,7 +1948,7 @@ impl TextEngine {
                     }
                 };
                 if bitmap {
-                    glyph.snap_to_pixel();
+                    glyph.snap_to_pixel(line_y, tag);
                 }
             }
         }
