@@ -781,6 +781,7 @@ mod tests {
         "widgets/room_paint_switch",
         "widgets/spinner_tick",
         "widgets/busy_bar_tick",
+        "widgets/icon_paint_1k",
         "widgets/menu_hover_40",
         "widgets/menu_hover_256",
         "list/scroll_in_window_1k",

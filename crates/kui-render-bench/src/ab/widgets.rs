@@ -30,6 +30,9 @@
 //!   renderer's share.
 //! - `widgets/busy_bar_tick`: one busy bar on that page, a frame at each of
 //!   its wakes: one Paint and one Props, its two rows written.
+//! - `widgets/icon_paint_1k`: a thousand icon widgets at 2x in five
+//!   sizes, bound to one cell; each frame it flips to another icon: one
+//!   Paint and one glyph written for each, and nothing else.
 //! - `widgets/menu_hover_40` and `widgets/menu_hover_256`: a menu of 40
 //!   rows (shown whole) and of 256 (cut by the window) open over a small
 //!   page, the pointer moving to the next row shown each frame: the
@@ -46,8 +49,8 @@ use std::sync::Arc;
 
 use kui_widgets::ab::{
     BuilderLoad, BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad,
-    ReleaseEaseLoad, RoomPaintLoad, SchemeFadeLoad, SchemeFadeStep, SpinnerLoad, ThemeLoad,
-    ThemeStep,
+    IconPaintLoad, ReleaseEaseLoad, RoomPaintLoad, SchemeFadeLoad, SchemeFadeStep, SpinnerLoad,
+    ThemeLoad, ThemeStep,
 };
 use kui_widgets::list::ab::{ListLoad, ListStep};
 use kui_widgets::menu::ab::MenuHoverLoad;
@@ -103,6 +106,9 @@ const MENUS: &[(&str, u32)] = &[
     ("widgets/menu_hover_256", 256),
 ];
 
+/// A thousand icon widgets drawing another icon ([`IconPaintLoad`]).
+const ICON_PAINT: &str = "widgets/icon_paint_1k";
+
 /// The virtual list's rows (design 1.5 §6.1): a scroll inside a step, a
 /// step, a jump and a fling, at three counts whose visits are equal
 /// ([`ListLoad`]).
@@ -136,6 +142,7 @@ pub const NAMES: &[&str] = &[
     ROOM_PAINT,
     SPINNER_TICK,
     BUSY_BAR_TICK,
+    ICON_PAINT,
     MENUS[0].0,
     MENUS[1].0,
     LISTS[0].0,
@@ -203,6 +210,18 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == BUSY_BAR_TICK {
         let mut load = BusyBarLoad::new();
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
+    if name == ICON_PAINT {
+        let fonts = kui_text::FontLibrary::builder()
+            .system_fonts(kui_text::SystemFonts::None)
+            .font_data(kui_text::testing::PLEX_SANS)
+            .default_family(kui_text::testing::PLEX_SANS_FAMILY)
+            .icon_sets(&[&kui_text::testing::TEST_ICONS])
+            .build();
+        let mut load = IconPaintLoad::new(Arc::new(fonts), kui_text::testing::TEST_ICONS.id);
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });

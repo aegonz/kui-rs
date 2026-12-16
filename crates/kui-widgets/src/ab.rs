@@ -27,8 +27,9 @@ use kui_core::phase::{
     SEMANTICS, StateId, TextConfig, lane,
 };
 use kui_core::visits::Visits;
-use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry, PresentTime, RowWrite};
+use kui_records::{DeltaCapacity, FrameDelta, GlyphRec, PaletteEntry, PresentTime, RowWrite};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
+use kui_types::icon::IconId;
 
 use crate::catalog::{Catalog, PartId, PartSpec, Shape, room};
 use crate::chassis::CH_PRESS;
@@ -43,8 +44,8 @@ use crate::probe;
 use crate::theme::{ACCENT_TOKENS, CHROME_TOKENS, ChromeBlock, Scheme, Srgb, Token};
 use crate::themes::{FeelId, SchemeId, Themes};
 use crate::{
-    BusyBar, Button, ButtonBody, Component, Lay, OwnCx, Root, ScrollAxes, ScrollState, Spinner, Ui,
-    Widget,
+    BusyBar, Button, ButtonBody, Component, Icon, IconSize, Lay, OwnCx, Root, ScrollAxes,
+    ScrollState, Spinner, Ui, Widget,
 };
 
 /// The keys on a [`ThemeLoad`]'s board.
@@ -2541,5 +2542,135 @@ impl RoomPaintLoad {
     #[inline]
     pub fn frame(&mut self) -> u64 {
         fold(self.switch())
+    }
+}
+
+/// [`IconPaintLoad`]'s icons.
+pub const ICONS: usize = 1_000;
+
+kui_core::state! {
+    /// [`IconPaintLoad`]'s state.
+    struct Shown {
+        /// Read in Paint by every icon: its flip draws them all again.
+        icon: Local<IconId>,
+    }
+}
+
+/// [`IconPaintLoad`]'s board: 25 rows of 40 icons, bound to one cell, in
+/// the five sizes by turns.
+#[derive(PartialEq)]
+struct IconBoard(StateId<Shown>);
+
+impl Component for IconBoard {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let icon = Shown::icon(self.0);
+        ui.column().gap(2.0).show(|ui| {
+            for row in 0..ICONS / ROW {
+                ui.row().gap(2.0).key(row as u64).show(|ui| {
+                    for i in row * ROW..(row + 1) * ROW {
+                        let size = IconSize::ALL[i % IconSize::ALL.len()];
+                        ui.add(Icon::new(icon).size(size).key(i as u64));
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// `widgets/icon_paint_1k`'s window and frame.
+///
+/// [`ICONS`] icon widgets at 2x on the neutral `probe` theme, bound to one
+/// cell. Each frame flips the cell to the set's other icon: every icon's
+/// Paint runs and is written (one glyph), and no other lane runs (asserted,
+/// exactly).
+pub struct IconPaintLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    shown: StateId<Shown>,
+    set: CatalogId,
+    flipped: bool,
+}
+
+impl IconPaintLoad {
+    /// The board, drawing the first two icons of set `set`, which `fonts`
+    /// holds, past its first frame.
+    ///
+    /// # Panics
+    ///
+    /// When the first frame did not paint every icon, each as one glyph.
+    #[must_use]
+    pub fn new(fonts: Arc<FontLibrary>, set: CatalogId) -> Self {
+        let config = Config {
+            nodes: 2_048,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(fonts, DeclaredStyles::new()));
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(VIEW.0, VIEW.1, 2.0);
+        let (themes, shown) = {
+            let mut lease = unrooted.lease();
+            let themes = probe::THEME.install(&mut lease);
+            let first = IconId { set, index: 0 };
+            let shown = lease.insert_state(|cx| Shown {
+                icon: cx.local(first),
+            });
+            (themes, shown)
+        };
+        let mut phases = unrooted.root(themes.root(IconBoard(shown)));
+        let mut delta = FrameDelta::with_capacity(DeltaCapacity {
+            arena_bytes: 1 << 20,
+            segments: 2_048,
+            runs: 2_048,
+            edits: 2_048,
+            ids: 2_048,
+        });
+        let first = run(&mut phases, &mut delta);
+        assert!(first.lane(PAINT) >= ICONS as u64, "the board painted");
+        let glyphs: usize = (delta.segments().iter())
+            .flat_map(|segment| delta.runs_of(segment))
+            .filter_map(|run| delta.run_records::<GlyphRec>(run))
+            .map(<[GlyphRec]>::len)
+            .sum();
+        assert_eq!(glyphs, ICONS, "each icon is one glyph");
+        delta.reset();
+        Self {
+            phases,
+            delta,
+            shown,
+            set,
+            flipped: false,
+        }
+    }
+
+    /// One frame: the cell flips to the other icon and every icon draws it.
+    ///
+    /// # Panics
+    ///
+    /// When a lane but Paint ran, or Paint or the written segments differ
+    /// from [`ICONS`].
+    #[inline]
+    pub fn frame(&mut self) -> u64 {
+        self.flipped = !self.flipped;
+        let icon = IconId {
+            set: self.set,
+            index: u16::from(self.flipped),
+        };
+        let shown = self.shown;
+        self.phases
+            .lease()
+            .update(shown, |state, marks| state.icon.set(marks, icon));
+        let visits = run(&mut self.phases, &mut self.delta);
+        assert_eq!(
+            [BUILD, MEASURE, PLACE, PROPS].map(|lane| visits.lane(lane)),
+            [0; 4],
+            "icon_paint runs Paint alone"
+        );
+        assert_eq!(
+            (visits.lane(PAINT), self.delta.segments().len()),
+            (ICONS as u64, ICONS),
+            "icon_paint draws and writes every icon again"
+        );
+        self.delta.reset();
+        fold(visits)
     }
 }
