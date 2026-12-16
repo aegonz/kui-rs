@@ -597,6 +597,35 @@ fn a_reopen_gives_up_a_failing_final_save() {
     );
 }
 
+/// A change given up as its store closes is listed as lost before the
+/// store leaves the count of unsaved stores: a flush of every store on
+/// another thread reads the count first and the list after, so at no
+/// instant does it find the count at 0 and the list empty, and answer
+/// Clean, while the change is being given up.
+#[test]
+fn a_change_given_up_is_listed_before_its_store_leaves_the_count() {
+    let dir = TempDir::new("lost-first");
+    let (store, _) = open::<Prefs>(&dir);
+    save(&store, prefs("dark", 13));
+    let faults = Faults::new(dir.path());
+    faults.always(Op::WriteNew, Fault::Error(ENOSPC));
+    store.set(prefs("dusk", 17));
+    drop(store);
+    let (store, _) = open::<Prefs>(&dir);
+    faults.clear();
+    assert_eq!(store.read(Clone::clone), prefs("dark", 13));
+    let file = shim::canonical(dir.path()).join("prefs.json");
+    assert_eq!(
+        saver::listed_when_left(&file),
+        [true],
+        "the store left the count before its loss was listed"
+    );
+    assert_eq!(
+        saver::lost(&file),
+        Some(SaveError::Io(io::ErrorKind::StorageFull))
+    );
+}
+
 /// A store whose last handle dropped with a change unsaved stays on the
 /// save thread's list while it closes: another store's open, which drops
 /// the entries of stores that are gone, keeps it, and a later pass saves

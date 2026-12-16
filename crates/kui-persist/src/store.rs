@@ -835,7 +835,7 @@ impl<T: Persisted> Store<T> {
     #[cfg(test)]
     pub(crate) fn abandon(self) {
         self.shared.handles.fetch_sub(1, Ordering::AcqRel);
-        self.shared.finish(&mut lock(&self.shared.io));
+        self.shared.finish(&mut lock(&self.shared.io), None);
         mem::forget(self);
     }
 }
@@ -1102,13 +1102,13 @@ impl<T: Persisted> Shared<T> {
     /// way, goes to the save thread, which saves it and then closes it.
     fn release(this: &Arc<Self>) {
         if matches!(this.access, Access::ReadOnly(_)) {
-            this.finish(&mut lock(&this.io));
+            this.finish(&mut lock(&this.io), None);
             return;
         }
         if let Some(mut io) = try_lock(&this.io)
             && !mark::dirty(this.mark.load())
         {
-            this.finish(&mut io);
+            this.finish(&mut io, None);
             return;
         }
         this.closing.store(true, Ordering::Release);
@@ -1116,10 +1116,24 @@ impl<T: Persisted> Shared<T> {
     }
 
     /// Retires the store and frees its name; a change still unsaved is
-    /// given up. `_io`: the io lock, held, so no save is under way.
-    fn finish(&self, _io: &mut Io) {
+    /// given up. `lost`: why, when the close gives one up; it is listed for
+    /// the next flush of every store first, before the store leaves the
+    /// count of unsaved stores, which that flush reads before the list.
+    /// `_io`: the io lock, held, so no save is under way.
+    fn finish(&self, _io: &mut Io, lost: Option<SaveError>) {
+        if let Some(error) = lost {
+            saver::lose(&self.paths.main, error);
+        }
         self.closed.store(true, Ordering::Release);
-        self.mark.retire(&DIRTY_STORES);
+        // The tests read the list right before the retire: nothing may
+        // list the loss between the two.
+        #[cfg(test)]
+        let listed = saver::lost(&self.paths.main).is_some();
+        let left = self.mark.retire(&DIRTY_STORES);
+        #[cfg(test)]
+        saver::note_left(&self.paths.main, left, listed);
+        #[cfg(not(test))]
+        let _ = left;
         drop(lock(&self.registration).take());
     }
 }
@@ -1237,7 +1251,7 @@ impl<T: Persisted> Job for Shared<T> {
         }
         let mark = self.mark.load();
         if !mark::dirty(mark) {
-            self.finish(&mut io);
+            self.finish(&mut io, None);
             return Closed::Yes;
         }
         // Refused for good (no handle is left to change the value), or an
@@ -1246,8 +1260,8 @@ impl<T: Persisted> Job for Shared<T> {
             let error = self
                 .last_error()
                 .unwrap_or(SaveError::Io(io::ErrorKind::Other));
-            self.finish(&mut io);
-            return Closed::Lost(error);
+            self.finish(&mut io, Some(error));
+            return Closed::Yes;
         }
         Closed::No
     }

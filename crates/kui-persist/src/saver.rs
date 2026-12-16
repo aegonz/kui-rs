@@ -36,7 +36,9 @@ pub(crate) trait Job: Send + Sync {
     /// attempt that gets the value starts it over.
     fn backoff(&self) -> Duration;
     /// For a store whose last handle dropped: closes it once its change is
-    /// saved, or given up (`give_up`, or a save refused for good).
+    /// saved, or given up (`give_up`, or a save refused for good). A change
+    /// given up is in the lost list ([`lose`]) before the store leaves the
+    /// count of unsaved stores.
     fn try_close(&self, give_up: bool) -> Closed;
 }
 
@@ -45,9 +47,9 @@ pub(crate) trait Job: Send + Sync {
 pub(crate) enum Closed {
     /// Not yet: its change is still to be saved.
     No,
+    /// Closed: its change saved, or given up and listed for the next flush
+    /// of every store.
     Yes,
-    /// Closed with its last change given up, for this reason.
-    Lost(SaveError),
 }
 
 /// A time on the process's clock, in nanoseconds from its start; never 0,
@@ -190,6 +192,15 @@ pub(crate) struct Pass {
 /// report.
 static LOST: Mutex<Vec<(PathBuf, SaveError)>> = Mutex::new(Vec::new());
 
+/// Lists `file`'s change, given up as its store closes, for the next
+/// [`flush_all`] to report. The store calls it before it leaves the count
+/// of unsaved stores ([`DIRTY_STORES`]): a flush reads the count first and
+/// this list after, so it never finds the count at 0 and the list empty
+/// while a change is being given up.
+pub(crate) fn lose(file: &Path, error: SaveError) {
+    lock(&LOST).push((file.to_path_buf(), error));
+}
+
 /// The function the thread runs first, if the app set one.
 static HOOK: Mutex<Option<fn()>> = Mutex::new(None);
 
@@ -318,9 +329,8 @@ pub(crate) fn wake() {
 pub(crate) fn close_later(job: Arc<dyn Job>) {
     // A store that saves made the thread, so it exists.
     let Some(saver) = SAVER.get() else {
-        if let Closed::Lost(e) = job.try_close(true) {
-            lock(&LOST).push((job.file().to_path_buf(), e));
-        }
+        // Closed for good: a change given up is listed by the close.
+        let _ = job.try_close(true);
         return;
     };
     let mut state = lock(&saver.state);
@@ -754,13 +764,8 @@ fn close_done(saver: &Saver, waiting: &[(PathBuf, u64)], tried: impl Fn(&Arc<dyn
     let mut closed: Vec<*const ()> = Vec::new();
     for job in &closing {
         let give_up = tried(job) && give_up.iter().any(|file| file == job.file());
-        match job.try_close(give_up) {
-            Closed::No => {}
-            Closed::Yes => closed.push(Arc::as_ptr(job).cast()),
-            Closed::Lost(e) => {
-                lock(&LOST).push((job.file().to_path_buf(), e));
-                closed.push(Arc::as_ptr(job).cast());
-            }
+        if job.try_close(give_up) == Closed::Yes {
+            closed.push(Arc::as_ptr(job).cast());
         }
     }
     if !closed.is_empty() {
@@ -913,6 +918,33 @@ fn settle_owed(dirs: &[&Path], all: bool) -> Result<bool, SaveError> {
         }
     }
     failed.map_or(Ok(settled), Err)
+}
+
+/// For each store of `file` that left the count of unsaved stores with a
+/// change unsaved: whether that change was listed as lost then, as a flush
+/// on another thread could read the two at that instant (the tests).
+#[cfg(test)]
+static LISTED_WHEN_LEFT: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+
+/// Notes, for [`listed_when_left`], a store of `file` that left the count
+/// of unsaved stores (`left`: it held a change unsaved); `listed`: whether
+/// its loss was listed, read right before it left.
+#[cfg(test)]
+pub(crate) fn note_left(file: &Path, left: bool, listed: bool) {
+    if left {
+        lock(&LISTED_WHEN_LEFT).push((file.to_path_buf(), listed));
+    }
+}
+
+/// For each time a store of `file` left the count of unsaved stores with a
+/// change unsaved, in order: whether its loss was listed by then.
+#[cfg(test)]
+pub(crate) fn listed_when_left(file: &Path) -> Vec<bool> {
+    lock(&LISTED_WHEN_LEFT)
+        .iter()
+        .filter(|(left, _)| left == file)
+        .map(|&(_, listed)| listed)
+        .collect()
 }
 
 /// The change given up for `file` when its store closed, if one was and no
