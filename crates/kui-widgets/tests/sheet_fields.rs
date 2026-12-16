@@ -627,6 +627,20 @@ fn a_field_keeps_enter_once_its_sheet_closed_in_the_same_input() {
     assert_eq!(w.texts().0, "250", "it committed");
 }
 
+/// A plain field passes its Enter on, whether or not its sheet is open:
+/// a sheet the grip closed earlier in the same input runs no default on
+/// it. Its root takes the key, so it reaches no hotkey either.
+#[test]
+fn a_sheet_closed_earlier_in_the_same_input_saves_nothing_on_enter() {
+    let mut w = Window::new(true);
+    w.hold_grip();
+    w.focus(PLAIN);
+    w.key(NamedKey::Enter);
+    assert_eq!(w.form(|f| &f.asks), 1, "control: the grip closed the sheet");
+    assert_eq!(w.form(|f| &f.saves), 0, "a closed sheet saves nothing");
+    assert_eq!(w.enters(), 0, "and the Enter reached no hotkey");
+}
+
 /// While a closed sheet fades out, a number field on the page keeps Enter
 /// again: the press reaches no default and no hotkey.
 #[test]

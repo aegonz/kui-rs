@@ -2418,11 +2418,12 @@ impl Phases {
         true
     }
 
-    /// Whether the open modal pop-up holding `node` was asked to close since
-    /// the last frame ([`super::Lease::modal_asked`]).
-    pub(super) fn modal_asked(&self, node: NodeId) -> bool {
+    /// Whether the modal pop-up holding `node` is open (`Life::Open`:
+    /// neither answered nor closing) and was not asked to close since the
+    /// last frame ([`super::Lease::modal_takes_answer`]).
+    pub(super) fn modal_takes_answer(&self, node: NodeId) -> bool {
         self.open_modal_holding(node)
-            .is_some_and(|(i, _)| self.asked(i))
+            .is_some_and(|(i, _)| !self.asked(i))
     }
 
     /// The close of the pop-up rooted at `root`, before it unmounts or
