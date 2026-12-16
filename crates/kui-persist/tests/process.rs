@@ -136,6 +136,28 @@ fn modes_enforced(dir: &Path) -> bool {
     refused
 }
 
+/// The save thread's pass count once it stops moving: unchanged for
+/// 100 ms, polled every 10 ms, at most 10 s. A loaded machine runs a pass
+/// late; a fixed sleep would read it in the next step's count.
+fn settled_passes() -> u64 {
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut last = save_thread_passes();
+    let mut since = Instant::now();
+    loop {
+        thread::sleep(Duration::from_millis(10));
+        let now = save_thread_passes();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        } else if since.elapsed() >= Duration::from_millis(100) {
+            return now;
+        }
+        assert!(
+            Instant::now() < end,
+            "the save thread's passes never settled"
+        );
+    }
+}
+
 fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + limit;
     while Instant::now() < end {
@@ -396,8 +418,7 @@ fn idle_costs_nothing() {
         matches!(flushed, Flushed::Saved | Flushed::Clean),
         "{flushed:?}"
     );
-    thread::sleep(Duration::from_millis(200));
-    let before = save_thread_passes();
+    let before = settled_passes();
     thread::sleep(Duration::from_millis(1500));
     assert_eq!(
         save_thread_passes() - before,
@@ -416,8 +437,7 @@ fn a_nudge_wakes_the_thread_only_for_a_change(dir: &Path, view: &Store<View>) {
         matches!(flushed, Flushed::Saved | Flushed::Clean),
         "{flushed:?}"
     );
-    thread::sleep(Duration::from_millis(200));
-    let before = save_thread_passes();
+    let before = settled_passes();
     let mut took: Vec<Duration> = (0..40)
         .map(|_| {
             thread::sleep(Duration::from_millis(3));
@@ -426,8 +446,7 @@ fn a_nudge_wakes_the_thread_only_for_a_change(dir: &Path, view: &Store<View>) {
             start.elapsed()
         })
         .collect();
-    thread::sleep(Duration::from_millis(200));
-    let passes = save_thread_passes() - before;
+    let passes = settled_passes() - before;
     took.sort_unstable();
     eprintln!(
         "a clean nudge: fastest {:?}, median {:?}, slowest {:?} over {}; save thread passes {passes}",
@@ -443,17 +462,22 @@ fn a_nudge_wakes_the_thread_only_for_a_change(dir: &Path, view: &Store<View>) {
 
     // With a change pending (its quiet period an hour), one nudge is one
     // pass, and it saves the change now.
+    // The set's own wake runs a pass first (the change is not due for an
+    // hour); the count is read once that pass is over.
+    let unset = settled_passes();
     view.set(View { scroll: 60 });
-    thread::sleep(Duration::from_millis(200));
-    let before = save_thread_passes();
+    assert!(
+        wait_until(Duration::from_secs(10), || save_thread_passes() > unset),
+        "the set did not wake the save thread"
+    );
+    let before = settled_passes();
     save_all_soon();
     assert!(
         wait_until(Duration::from_secs(3), || data(dir, "view")["scroll"] == 60),
         "save_all_soon did not save the pending change"
     );
-    thread::sleep(Duration::from_millis(200));
     assert_eq!(
-        save_thread_passes() - before,
+        settled_passes() - before,
         1,
         "a nudge with a change pending is one pass"
     );
