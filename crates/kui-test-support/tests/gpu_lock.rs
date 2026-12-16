@@ -334,10 +334,10 @@ fn a_fresh_take_waits_for_a_waiter_beside_the_lock_first() {
     drop(section);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(locked, "the lock was free: {took:?}");
-    assert!(!entry_left, "the unused turn's entry stayed");
     assert!(
         took >= gpu_lock::YIELD,
         "the fresh take waited {took:?} for the waiter, not its turn of {:?}",
         gpu_lock::YIELD
     );
+    assert!(!entry_left, "the unused turn's entry stayed");
 }
