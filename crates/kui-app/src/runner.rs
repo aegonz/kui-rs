@@ -3061,6 +3061,22 @@ mod tests {
         assert_eq!(last.as_deref(), Some("command Copy"));
     }
 
+    /// The OS time of a key-down `ago` before now.
+    #[cfg(feature = "testing")]
+    fn key_at(ago: Duration) -> KeyTime {
+        #[cfg(target_os = "macos")]
+        let now = kui_frame::vsync::macos::host_time::host_now_ns() as f64 / 1e9;
+        #[cfg(not(target_os = "macos"))]
+        let now = 1.0;
+        KeyTime::from_secs(now - ago.as_secs_f64())
+    }
+
+    /// How long before its receipt a stamp is.
+    #[cfg(feature = "testing")]
+    fn early(stamp: &kui_host::input::EventTimestamp) -> Duration {
+        stamp.received.saturating_duration_since(stamp.instant)
+    }
+
     /// The view's command goes down the channel as it is, in order, and
     /// takes no number: the next text input is still the first. With no
     /// key-down (a click) it is stamped at its receipt; with one, at the
@@ -3068,104 +3084,120 @@ mod tests {
     /// before it and the press the menu took after it, with no current
     /// event read (this runs off the main thread, where there is none). The
     /// press takes no number either. A warm send allocates nothing, stamped
-    /// either way, and nor does a warm press.
+    /// either way, and nor does a warm press. A try whose keyed sends took
+    /// long enough for the clock to refuse the key's time (a stopped or
+    /// starved run) is made again.
     #[cfg(feature = "testing")]
     #[test]
     fn a_view_command_takes_no_number_and_allocates_nothing() {
         use kui_counters::alloc::Snapshot;
-        /// The OS time of a key-down `ago` before now.
-        fn key_at(ago: Duration) -> KeyTime {
-            #[cfg(target_os = "macos")]
-            let now = kui_frame::vsync::macos::host_time::host_now_ns() as f64 / 1e9;
-            #[cfg(not(target_os = "macos"))]
-            let now = 1.0;
-            KeyTime::from_secs(now - ago.as_secs_f64())
-        }
-        /// How long before its receipt a stamp is.
-        fn early(stamp: &kui_host::input::EventTimestamp) -> Duration {
-            stamp.received.saturating_duration_since(stamp.instant)
-        }
-        let (events, mut rx) = create_window_channel(WakeSlot::new() as Arc<dyn QueueWaker>);
-        let (calls, _) = HostCallCell::counting(HostWindowId::next());
-        let host = MainText {
-            window: Weak::new(),
-            calls,
-            outbox: Rc::new(Outbox::new(events)),
-            clock: Rc::new(RefCell::new(EventClock::new())),
-            numbers: Rc::new(TextNumbers::default()),
-            clipboard: None,
-        };
-        // With `metrics` (the workspace's runs unify it on), an OS time
-        // before the FrameTimings epoch is raised to it, and the first
-        // stamp made pins the epoch. Pin it first, then wait past the key's
-        // 5 ms offset, so the key's time is after it in a fresh process.
-        let _ = kui_host::input::EventTimestamp::now();
-        std::thread::sleep(Duration::from_millis(10));
-        // The keyed sends first: a stamp is never before the one sent
-        // before it, so a receipt sent first would raise the key's time.
-        let before = Instant::now();
-        let key = key_at(Duration::from_millis(5));
-        let commit = TextFrom {
-            key: None,
-            at: Some(key),
-            continues: true,
-        };
-        let unmark = host.send(TextInputEvent::Unmark, commit);
-        host.command(
-            Command::App(kui_types::CommandId(4)),
-            String::new(),
-            0,
-            false,
-            Some(key),
-        );
-        host.menu_took(key);
-        host.command(Command::Copy, String::new(), 0, false, None);
-        let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        let [
-            HostEvent::Input(InputEvent::Text {
-                timestamp: commit, ..
-            }),
-            HostEvent::Input(InputEvent::Command {
-                command: Command::App(kui_types::CommandId(4)),
-                timestamp: second,
-                ..
-            }),
-            HostEvent::Input(InputEvent::MenuTook { timestamp: took }),
-            HostEvent::Input(InputEvent::Command {
-                command: Command::Copy,
-                timestamp: first,
-                ..
-            }),
-        ] = got.as_slice()
-        else {
-            panic!(
-                "the unmark, the command, the press and the click's command, in order: {:?}",
-                got.iter().map(kind).collect::<Vec<_>>()
+        /// How many times the keyed sends are made: a try whose sends took
+        /// [`STALL`] or more (a run stopped or starved between the key's
+        /// time and its stamps) says nothing about how old the stamps are,
+        /// and is made again.
+        const TRIES: u32 = 4;
+        /// Well inside the oldest OS time the clock takes (kui-host's
+        /// `MAX_OS_EVENT_AGE`, 250 ms), less the key's 5 ms.
+        const STALL: Duration = Duration::from_millis(200);
+        let mut tried = 0;
+        let (host, mut rx, unmark, key) = loop {
+            tried += 1;
+            let (events, mut rx) = create_window_channel(WakeSlot::new() as Arc<dyn QueueWaker>);
+            let (calls, _) = HostCallCell::counting(HostWindowId::next());
+            let host = MainText {
+                window: Weak::new(),
+                calls,
+                outbox: Rc::new(Outbox::new(events)),
+                clock: Rc::new(RefCell::new(EventClock::new())),
+                numbers: Rc::new(TextNumbers::default()),
+                clipboard: None,
+            };
+            // With `metrics` (the workspace's runs unify it on), an OS time
+            // before the FrameTimings epoch is raised to it, and the first
+            // stamp made pins the epoch. Pin it first, then wait past the
+            // key's 5 ms offset, so the key's time is after it in a fresh
+            // process.
+            let _ = kui_host::input::EventTimestamp::now();
+            std::thread::sleep(Duration::from_millis(10));
+            // The keyed sends first: a stamp is never before the one sent
+            // before it, so a receipt sent first would raise the key's time.
+            let before = Instant::now();
+            let key = key_at(Duration::from_millis(5));
+            let commit = TextFrom {
+                key: None,
+                at: Some(key),
+                continues: true,
+            };
+            let unmark = host.send(TextInputEvent::Unmark, commit);
+            host.command(
+                Command::App(kui_types::CommandId(4)),
+                String::new(),
+                0,
+                false,
+                Some(key),
             );
-        };
-        assert!(commit.received >= before && second.received >= commit.received);
-        assert!(took.received >= second.received && first.received >= took.received);
-        assert_eq!(first.instant, first.received, "no key-down: its receipt");
-        if cfg!(target_os = "macos") {
-            // At most the oldest OS time the clock takes (kui-host's
-            // `MAX_OS_EVENT_AGE`, 250 ms), so only a stall past it fails.
-            for (stamp, what) in [
-                (commit, "the unmark"),
-                (second, "the command"),
-                (took, "the press"),
-            ] {
-                let early = early(stamp);
-                assert!(
-                    early >= Duration::from_millis(4) && early <= Duration::from_millis(250),
-                    "{what}: the key's OS time, {early:?} before its receipt"
+            host.menu_took(key);
+            let sent = before.elapsed();
+            host.command(Command::Copy, String::new(), 0, false, None);
+            let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            let [
+                HostEvent::Input(InputEvent::Text {
+                    timestamp: commit, ..
+                }),
+                HostEvent::Input(InputEvent::Command {
+                    command: Command::App(kui_types::CommandId(4)),
+                    timestamp: second,
+                    ..
+                }),
+                HostEvent::Input(InputEvent::MenuTook { timestamp: took }),
+                HostEvent::Input(InputEvent::Command {
+                    command: Command::Copy,
+                    timestamp: first,
+                    ..
+                }),
+            ] = got.as_slice()
+            else {
+                panic!(
+                    "the unmark, the command, the press and the click's command, in order: {:?}",
+                    got.iter().map(kind).collect::<Vec<_>>()
+                );
+            };
+            assert!(commit.received >= before && second.received >= commit.received);
+            assert!(took.received >= second.received && first.received >= took.received);
+            assert_eq!(first.instant, first.received, "no key-down: its receipt");
+            if cfg!(target_os = "macos") {
+                if sent >= STALL {
+                    assert!(
+                        tried < TRIES,
+                        "in all {TRIES} tries the keyed sends took {STALL:?} or more"
+                    );
+                    eprintln!(
+                        "the keyed sends took {sent:?}: the stamps' age says nothing \
+                         (try {tried} of {TRIES})"
+                    );
+                    continue;
+                }
+                // At most the oldest OS time the clock takes, so only a
+                // stall past it fails, and a try with one is made again.
+                for (stamp, what) in [
+                    (commit, "the unmark"),
+                    (second, "the command"),
+                    (took, "the press"),
+                ] {
+                    let early = early(stamp);
+                    assert!(
+                        early >= Duration::from_millis(4) && early <= Duration::from_millis(250),
+                        "{what}: the key's OS time, {early:?} before its receipt"
+                    );
+                }
+                assert_eq!(
+                    (second.instant, took.instant),
+                    (commit.instant, commit.instant),
+                    "the command and the press keep the key's time after the unmark"
                 );
             }
-            assert_eq!(
-                (second.instant, took.instant),
-                (commit.instant, commit.instant),
-                "the command and the press keep the key's time after the unmark"
-            );
-        }
+            break (host, rx, unmark, key);
+        };
         assert_eq!(
             host.numbers.next(false),
             TextEntry {
@@ -3472,10 +3504,12 @@ mod tests {
         let (done_tx, done) = mpsc::channel();
         let handle = holding(&window, released, done_tx);
         drop(release);
-        done.recv_timeout(Duration::from_secs(2))
+        crate::test_time::recv(&done, crate::test_time::NO_HURRY)
             .expect("the thread dropped its reference");
         let hidden = Cell::new(false);
-        let exit = end(handle, window, Duration::from_secs(2), |_| hidden.set(true));
+        let exit = end(handle, window, crate::test_time::NO_HURRY, |_| {
+            hidden.set(true);
+        });
         assert_eq!(exit, UiThreadExit::Returned);
         assert!(!hidden.get(), "an ended thread's window is not hidden");
         assert_eq!(
@@ -3500,7 +3534,7 @@ mod tests {
         assert_eq!(exit, UiThreadExit::Detached);
         assert!(hidden.get(), "a detached thread's window is hidden");
         drop(release);
-        done.recv_timeout(Duration::from_secs(2))
+        crate::test_time::recv(&done, crate::test_time::NO_HURRY)
             .expect("the thread dropped its reference");
         assert_eq!(
             dropped.try_recv(),
@@ -3745,9 +3779,11 @@ mod tests {
         assert_eq!(closing, Some(now + UI_THREAD_EXIT_TIMEOUT), "kept");
         assert_eq!(hides.get(), 1, "hidden once");
         assert!(begun.get(), "still marked closing");
-        ended
-            .recv_timeout(Duration::from_secs(2))
+        crate::test_time::recv(&ended, crate::test_time::NO_HURRY)
             .expect("the UI thread ended at the shutdown");
+        // Its completion signal went before the exit notice, so the join
+        // finds it at once, within the real exit bound, however long a stop
+        // came between the two.
         let exit = end(handle, window, UI_THREAD_EXIT_TIMEOUT, |_| {
             unreachable!("an ended thread's window is not hidden again")
         });
@@ -4384,7 +4420,7 @@ mod tests {
         let (after, after_rx) = mpsc::channel();
         JobRoute::worker(&**executor.seam(), worker_job(&after));
         assert_eq!(
-            after_rx.recv_timeout(Duration::from_secs(2)),
+            crate::test_time::recv(&after_rx, crate::test_time::NO_HURRY),
             Ok(Err(HostError::Closed)),
             "the worker stopped"
         );
@@ -4432,7 +4468,7 @@ mod tests {
             );
             JobRoute::worker(&*seam, worker_job(&in_hook));
             assert_eq!(
-                answered.recv_timeout(Duration::from_secs(2)),
+                crate::test_time::recv(&answered, crate::test_time::NO_HURRY),
                 Ok(Ok(HostReply::Done)),
                 "the worker runs while the hook waits"
             );
@@ -4446,7 +4482,7 @@ mod tests {
         let (after, after_rx) = mpsc::channel();
         JobRoute::worker(&**executor.seam(), worker_job(&after));
         assert_eq!(
-            after_rx.recv_timeout(Duration::from_secs(2)),
+            crate::test_time::recv(&after_rx, crate::test_time::NO_HURRY),
             Ok(Err(HostError::Closed)),
             "the worker stopped after the hook"
         );
@@ -4485,14 +4521,15 @@ mod tests {
     /// machine cannot change it: past the budget, the running job is held
     /// until the run's last steps have returned, so the other is still
     /// queued when the drain gives up, and a drain that waited for the held
-    /// job would find the gate never opening (it gives up after
-    /// `NO_HURRY`, and the case fails rather than hangs). The finite budget
-    /// is timed at least on the wall clock and at most in counted time
-    /// ([`crate::test_time::counted`]). With a budget to spare, the jobs
-    /// are not held and the budget is one only a drain that never ends
-    /// reaches (a test run stopped for longer inside the drain still can);
-    /// the jobs' 40 ms makes it likely, not certain, that the drain has work
-    /// left to wait for.
+    /// job would find the gate never opening (it gives up after `NO_HURRY`
+    /// of counted time, so a run stopped while the job is held counts
+    /// little of the stop, and the case fails rather than hangs). The
+    /// finite budget is timed at least on the wall clock and at most in
+    /// counted time ([`crate::test_time::counted`]). With a budget to
+    /// spare, the jobs are not held and the budget is one only a drain that
+    /// never ends reaches (a test run stopped for longer inside the drain's
+    /// 120 ms still can); the jobs' 40 ms makes it likely, not certain, that
+    /// the drain has work left to wait for.
     #[test]
     fn the_worker_drains_what_the_hook_sent_within_the_budget() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -4513,7 +4550,8 @@ mod tests {
         const SLACK: Duration = Duration::from_secs(2);
 
         /// Where the jobs wait until the test opens it, for [`NO_HURRY`]
-        /// at most.
+        /// of counted time at most ([`crate::test_time::Running`]: a run
+        /// stopped while a job is held counts little of the stop).
         #[derive(Default)]
         struct Gate {
             open: Mutex<bool>,
@@ -4529,13 +4567,18 @@ mod tests {
             }
 
             fn pass(&self) {
-                let open = self.open.lock().expect("not poisoned");
-                let (open, _) = self
-                    .opened
-                    .wait_timeout_while(open, NO_HURRY, |open| !*open)
-                    .expect("not poisoned");
-                if !*open {
-                    self.gave_up.store(true, Ordering::SeqCst);
+                let mut running = crate::test_time::Running::new();
+                let mut open = self.open.lock().expect("not poisoned");
+                while !*open {
+                    if running.poll() >= NO_HURRY {
+                        self.gave_up.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    open = self
+                        .opened
+                        .wait_timeout(open, Duration::from_millis(10))
+                        .expect("not poisoned")
+                        .0;
                 }
             }
 
@@ -4573,7 +4616,7 @@ mod tests {
                     JobRoute::worker(&*seam, worker_job(&answers));
                 }
                 // The first runs as the hook returns; the rest wait.
-                started.recv_timeout(NO_HURRY).expect("it started");
+                crate::test_time::recv(&started, NO_HURRY).expect("it started");
             });
             let since = Instant::now();
             let ((), took) = crate::test_time::counted(|| {
@@ -4593,7 +4636,7 @@ mod tests {
                 );
                 gate.open();
                 assert_eq!(
-                    answered.recv_timeout(NO_HURRY),
+                    crate::test_time::recv(&answered, NO_HURRY),
                     Ok(Ok(HostReply::Done)),
                     "{left:?}: the running one ends"
                 );
@@ -4627,18 +4670,19 @@ mod tests {
     /// the handler's work done.
     ///
     /// Orderings, not times: the slow handler is held until the hook has
-    /// read, so no stall of the test thread lets it finish first, and the
-    /// control's join waits as long as the thread takes to end.
+    /// read (or the test unwinds), so no stop of the test run lets it
+    /// finish first, and the control's join comes after the thread's exit
+    /// notice, so it finds the thread ended within the real exit bound
+    /// however long a stop before it.
     #[test]
     fn a_slow_close_handler_leaves_the_hook_an_unclean_close() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        /// The longest the slow handler is held, and the control's join
-        /// waits: only a thread that never ends reaches it.
-        const NO_HURRY: Duration = Duration::from_mins(1);
+        use crate::test_time::{NO_HURRY, recv};
 
         for slow in [false, true] {
             let (release_tx, release) = mpsc::channel::<()>();
+            let (exited_tx, exited) = mpsc::channel();
             let (entered_tx, entered) = mpsc::channel();
             let done = Arc::new(AtomicBool::new(false));
             let handler_done = Arc::clone(&done);
@@ -4655,7 +4699,7 @@ mod tests {
                     cx.on_close(move |_| {
                         let _ = entered_tx.send(());
                         if slow {
-                            let _ = release.recv_timeout(NO_HURRY);
+                            let _ = release.recv();
                         }
                         handler_done.store(true, Ordering::SeqCst);
                     });
@@ -4664,24 +4708,28 @@ mod tests {
             );
             let handle = UiThread {
                 name: "kui-ui-close-test".to_owned(),
-                on_exit: None,
+                on_exit: Some(Box::new(move || {
+                    let _ = exited_tx.send(());
+                })),
                 on_death: None,
             }
             .spawn_with(wake, move || {
                 <CoreWindow as UiCore<()>>::finish(&mut core);
             })
             .expect("spawn");
-            entered
-                .recv_timeout(Duration::from_secs(2))
-                .expect("the handler started");
+            recv(&entered, NO_HURRY).expect("the handler started");
+            if !slow {
+                recv(&exited, NO_HURRY).expect("the quick handler's thread ended");
+            }
             let mut ending = Ending::default();
             ending.record(ExitReason::Quit);
-            let wait = if slow {
-                UI_THREAD_EXIT_TIMEOUT
-            } else {
-                NO_HURRY
-            };
-            let exit = close_window(handle, Arc::new(()), wait, &mut ending, |_: &()| {});
+            let exit = close_window(
+                handle,
+                Arc::new(()),
+                UI_THREAD_EXIT_TIMEOUT,
+                &mut ending,
+                |_: &()| {},
+            );
             let saw = Arc::new(std::sync::Mutex::new(None));
             let seen = Arc::clone(&saw);
             let hook: ExitHook = Box::new(move |cx: &mut ExitCx<'_>| {
