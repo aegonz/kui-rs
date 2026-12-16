@@ -90,3 +90,13 @@ const _: () = assert!(FEEL.fits(), "probe feel stays within its parts' caps");
 
 /// Neutral probe theme bundle.
 pub const THEME: Theme = Theme::new(SCHEME, PALETTE, &FEEL);
+
+/// The instant the wait figures' cycles count from.
+///
+/// A test whose window's clock starts on it (or a whole number of cycles
+/// after) sees each figure at the same place of its turn and breath in
+/// every run, whatever ran before it in the process.
+#[must_use]
+pub fn cycle_epoch() -> std::time::Instant {
+    crate::cycle::instant()
+}
