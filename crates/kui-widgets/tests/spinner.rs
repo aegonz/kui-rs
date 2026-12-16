@@ -3,7 +3,7 @@
 //! pixels. A frame runs at every sample a test names, whether one was asked
 //! for or not, so a Paint counted here is one the widget asked for.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use kui_core::anim::MotionMode;
@@ -17,11 +17,15 @@ use kui_records::{
     DashEntry, DeltaCapacity, FrameDelta, LineCap, LineRec, Paint, PaletteEntry, QuadRec, Record,
     RowLocal, RowResolved,
 };
-use kui_widgets::probe::THEME;
+use kui_widgets::probe::{THEME, cycle_epoch};
 use kui_widgets::{BusyBar, Component, Mute, Spinner, Themes, Token, Ui};
 
 const MS: Duration = Duration::from_millis(1);
 const S: Duration = Duration::from_secs(1);
+/// The breath's period where motion is reduced, and the strengths it steps
+/// through: from full down to 0.45 in twelve steps and back.
+const BREATH: Duration = Duration::from_secs(2);
+const BREATH_STEPS: usize = 13;
 /// A 120 Hz refresh.
 const REFRESH: Duration = Duration::from_nanos(8_333_333);
 /// The bar's width, in points.
@@ -165,8 +169,10 @@ impl Window {
         window
     }
 
+    /// A window at 2x whose clock starts on the wait figures' cycle epoch:
+    /// each frame is at the same place of their cycles in every run.
     fn now(show: Show) -> Self {
-        Self::new(show, Instant::now(), 2.0)
+        Self::new(show, cycle_epoch(), 2.0)
     }
 
     /// One frame sampled at `t0 + at`: the visits of Build, Measure, Place,
@@ -434,9 +440,10 @@ fn it_turns_once_a_second_and_every_figure_is_at_the_same_place() {
 #[test]
 fn a_sample_before_the_first_wait_of_the_process_is_on_the_same_turn() {
     let now = Instant::now();
-    // Shown at once, so the process's first figure is no later than now.
+    // Shown at once, so the cycle epoch has been read by now, here or by
+    // an earlier test.
     let _ = Window::new(Show::Two, now, 2.0);
-    // Earlier than any other test's samples.
+    // Earlier than any other test's samples, and than the epoch.
     let early = now.checked_sub(100 * S).expect("up for longer");
     let mut before = Window::new(Show::Two, early, 2.0);
     let mut after = Window::new(Show::Two, early + 2_000 * S, 2.0);
@@ -550,100 +557,133 @@ fn reducing_motion_stops_a_turning_figure_at_its_next_paint() {
     assert_eq!(window.frame(wake + REFRESH), only(1, false));
 }
 
-/// Crisp on both pixel densities: the figure is the same turned by a
-/// quarter and mirrored, and a slanted spoke is as heavy as a level one.
+/// Crisp on both pixel densities, at every strength the breath shows: the
+/// figure is the same turned by a quarter and mirrored, and a slanted spoke
+/// is as heavy as a level one.
 #[test]
 fn its_spokes_are_even_at_1x_and_2x() {
     for scale in [1.0, 2.0] {
         for size in [12.0, 16.0, 17.0, 24.0, 32.0] {
-            let mut window = Window::new(Show::Sized(size), Instant::now(), scale);
+            // The clock starts on the cycles' epoch, so each frame here is
+            // at the same step of the breath in every run, whatever ran
+            // before it in the process.
+            let mut window = Window::new(Show::Sized(size), cycle_epoch(), scale);
             // Every spoke at one strength.
             window.set_motion(MotionMode::Off);
             let _ = window.frame(3 * S);
-            let wake = window.wake().expect("its next step");
-            let _ = window.frame(wake);
-            let lines = window.lines(0);
-            assert!(lines.iter().all(|line| line.cap() == Some(LineCap::Round)));
-            let (side, red) = window.coverage();
-            assert_eq!(side % 2, 0, "an even side");
-            assert_eq!(side, ((size * scale * 0.5).round() * 2.0) as usize);
-            // The figure is exact: about its centre, spoke `i` turned a
-            // quarter is spoke `i + 2`, and mirrored left to right spoke
-            // `8 - i`, to the last bit a device pixel holds here.
-            let centre = side as f32 / 2.0;
-            let ends = |i: usize| {
-                let [ax, ay, bx, by] = lines[i % 8].ab.map(|v| v * scale - centre);
-                [[ax, ay], [bx, by]]
-            };
-            let near = |p: [[f32; 2]; 2], q: [[f32; 2]; 2]| {
-                (p.as_flattened().iter().zip(q.as_flattened())).all(|(p, q)| (p - q).abs() < 1e-4)
-            };
-            for i in 0..8 {
-                let turned = ends(i).map(|[x, y]| [-y, x]);
-                let mirrored = ends(i).map(|[x, y]| [-x, y]);
-                assert!(
-                    near(turned, ends(i + 2)),
-                    "{size} pt at {scale}x: {i} turned"
-                );
-                assert!(
-                    near(mirrored, ends(8 - i)),
-                    "{size} pt at {scale}x: {i} mirrored"
-                );
-                assert_eq!(lines[i].width, lines[0].width);
+            // One whole breath, step by step.
+            let start = window.wake().expect("its next step");
+            let (mut wake, mut strengths) = (start, BTreeSet::new());
+            while wake < start + BREATH {
+                let _ = window.frame(wake);
+                strengths.insert(window.strengths(0)[0]);
+                spokes_are_even(&window, size, scale);
+                wake = window.wake().expect("its next step");
             }
-            // Its pixels: each pixel's ink goes to the spoke whose direction
-            // is nearest. The level spokes are a quarter turn of each other,
-            // and so are the slanted ones; the level spokes' ink is the same
-            // to the bit. Not so the slanted ones': the reference rasterizer
-            // samples a pixel at fixed offsets, so a cap's edge pixel and its
-            // turned image differ by up to 50 of 255 (pixel by pixel the
-            // figure is not even, though its records are). Their ink may
-            // differ by four such pixels, two caps on each of two spokes, no
-            // more. A spoke one alpha level fainter, the least step its ink
-            // has, is further off than that from 24 points on 2x up.
-            let at = |x: usize, y: usize| red[y * side + x];
-            let mut spokes = [0.0_f32; 8];
-            for y in 0..side {
-                for x in 0..side {
-                    let (dx, dy) = (x as f32 + 0.5 - centre, y as f32 + 0.5 - centre);
-                    let turn = dy.atan2(dx) / std::f32::consts::FRAC_PI_4;
-                    let ink = kui_types::srgb_to_linear(f32::from(at(x, y)) / 255.0);
-                    spokes[(turn.round() as i32).rem_euclid(8) as usize] += ink;
-                }
-            }
-            let edge = kui_types::srgb_to_linear(50.0 / 255.0);
-            for (which, first, slack) in [("level", 0, 1e-3), ("slanted", 1, 4.0 * edge)] {
-                let (low, high) = (spokes.iter().skip(first).step_by(2))
-                    .fold((f32::MAX, 0.0_f32), |(low, high), &ink| {
-                        (low.min(ink), high.max(ink))
-                    });
-                assert!(
-                    high - low <= slack,
-                    "{size} pt at {scale}x: the {which} spokes' ink differs by {}: {spokes:?}",
-                    high - low
-                );
-            }
-            let level = spokes.iter().step_by(2).sum::<f32>();
-            let slanted = spokes.iter().skip(1).step_by(2).sum::<f32>();
-            let ratio = slanted / level;
-            assert!(
-                (0.93..1.07).contains(&ratio),
-                "{size} pt at {scale}x: slanted {slanted} against level {level}"
+            assert_eq!(
+                strengths.len(),
+                BREATH_STEPS,
+                "{size} pt at {scale}x: every step of the breath, {strengths:?}"
             );
         }
     }
+}
+
+/// The figure's records and pixels at the one strength its spokes show.
+fn spokes_are_even(window: &Window, points: f32, scale: f32) {
+    let alpha = window.strengths(0)[0];
+    let lines = window.lines(0);
+    assert!(lines.iter().all(|line| line.cap() == Some(LineCap::Round)));
+    let (side, red) = window.coverage();
+    assert_eq!(side % 2, 0, "an even side");
+    assert_eq!(side, ((points * scale * 0.5).round() * 2.0) as usize);
+    // The figure is exact: about its centre, spoke `i` turned a
+    // quarter is spoke `i + 2`, and mirrored left to right spoke
+    // `8 - i`, to the last bit a device pixel holds here.
+    let centre = side as f32 / 2.0;
+    let ends = |i: usize| {
+        let [ax, ay, bx, by] = lines[i % 8].ab.map(|v| v * scale - centre);
+        [[ax, ay], [bx, by]]
+    };
+    let near = |p: [[f32; 2]; 2], q: [[f32; 2]; 2]| {
+        (p.as_flattened().iter().zip(q.as_flattened())).all(|(p, q)| (p - q).abs() < 1e-4)
+    };
+    for i in 0..8 {
+        let turned = ends(i).map(|[x, y]| [-y, x]);
+        let mirrored = ends(i).map(|[x, y]| [-x, y]);
+        assert!(
+            near(turned, ends(i + 2)),
+            "{points} pt at {scale}x: {i} turned"
+        );
+        assert!(
+            near(mirrored, ends(8 - i)),
+            "{points} pt at {scale}x: {i} mirrored"
+        );
+        assert_eq!(lines[i].width, lines[0].width);
+    }
+    // Its pixels: each pixel's ink goes to the spoke whose direction
+    // is nearest. The level spokes are a quarter turn of each other,
+    // and so are the slanted ones; the level spokes' ink is the same
+    // to the bit. Not so the slanted ones': the reference rasterizer
+    // does not sample a pixel the same way turned a quarter, so a
+    // slanted cap and its turned image cover their edge pixels a little
+    // differently (pixel by pixel the figure is not even, though its
+    // records are). Summed over a spoke, that comes to at most about
+    // 0.2 of one pixel's coverage, at 24 points on 2x and at every step
+    // of the breath: about 0.26 % of a spoke's ink, too little to see.
+    // The ink is the coverage times the spokes' alpha in linear light,
+    // so the slack is a quarter of a pixel's coverage times that alpha.
+    let at = |x: usize, y: usize| red[y * side + x];
+    let mut spokes = [0.0_f32; 8];
+    for y in 0..side {
+        for x in 0..side {
+            let (dx, dy) = (x as f32 + 0.5 - centre, y as f32 + 0.5 - centre);
+            let turn = dy.atan2(dx) / std::f32::consts::FRAC_PI_4;
+            let ink = kui_types::srgb_to_linear(f32::from(at(x, y)) / 255.0);
+            spokes[(turn.round() as i32).rem_euclid(8) as usize] += ink;
+        }
+    }
+    let edges = 0.25 * f32::from(alpha) / 255.0;
+    for (which, first, slack) in [("level", 0, 1e-3), ("slanted", 1, edges)] {
+        let (low, high) = (spokes.iter().skip(first).step_by(2))
+            .fold((f32::MAX, 0.0_f32), |(low, high), &ink| {
+                (low.min(ink), high.max(ink))
+            });
+        assert!(
+            high - low <= slack,
+            "{points} pt at {scale}x, alpha {alpha}: the {which} spokes' ink differs by {}: {spokes:?}",
+            high - low
+        );
+    }
+    // From 24 points on 2x up the slack stays under the least step a
+    // spoke's ink has, one alpha level (a level spoke's ink over its
+    // alpha), so on an even figure a spoke one level fainter fails.
+    if points * scale >= 48.0 {
+        let step = spokes[0] / f32::from(alpha);
+        assert!(
+            edges < step,
+            "{points} pt at {scale}x, alpha {alpha}: a slack of {edges} misses a spoke {step} fainter"
+        );
+    }
+    let level = spokes.iter().step_by(2).sum::<f32>();
+    let slanted = spokes.iter().skip(1).step_by(2).sum::<f32>();
+    let ratio = slanted / level;
+    assert!(
+        (0.93..1.07).contains(&ratio),
+        "{points} pt at {scale}x, alpha {alpha}: slanted {slanted} against level {level}"
+    );
 }
 
 /// Under 8 device pixels across, it draws nothing and asks for nothing.
 #[test]
 fn a_size_with_no_room_for_the_figure_draws_nothing_and_asks_nothing() {
     for size in [0.0, 1.0, 3.0, -4.0, f32::NAN] {
-        let mut window = Window::new(Show::Sized(size), Instant::now(), 2.0);
+        let mut window = Window::new(Show::Sized(size), cycle_epoch(), 2.0);
         assert_eq!((window.lines(0), window.wake()), (vec![], None), "{size}");
         assert_eq!(refreshes(&mut window, 10 * MS, S), [0; 5], "{size}");
     }
     // The control: 4 points is 8 device pixels.
-    let window = Window::new(Show::Sized(4.0), Instant::now(), 2.0);
+    let window = Window::new(Show::Sized(4.0), cycle_epoch(), 2.0);
     assert_eq!(window.lines(0).len(), 8);
     assert!(window.wake().is_some());
 }

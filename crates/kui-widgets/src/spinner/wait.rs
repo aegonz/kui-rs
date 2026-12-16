@@ -1,7 +1,6 @@
 //! When a wait's figure shows, how strong it is and when it changes next:
 //! what [`super::Spinner`] and [`super::BusyBar`] share.
 
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use kui_core::anim::{LoopSpec, LoopWave, MotionMode, PerceptualQuantum};
@@ -152,12 +151,12 @@ impl Wait {
     }
 }
 
-/// Where a cycle of `period` is at `now`, counted from the first figure the
-/// process showed: every figure of a window, and one mounted later, is at
-/// the same place. A `now` before that (a test's clock) counts back.
+/// Where a cycle of `period` is at `now`, counted from the process's cycle
+/// epoch ([`crate::cycle`]): every figure of every window, and one mounted
+/// later, is at the same place. A `now` before it (a test's clock) counts
+/// back.
 fn phase(now: FrameInstant, period: Duration) -> Duration {
-    static FIRST: OnceLock<FrameInstant> = OnceLock::new();
-    let first = *FIRST.get_or_init(|| now);
+    let first = crate::cycle::epoch();
     let period = nanos(period);
     let at = if now >= first {
         nanos(now - first) % period
