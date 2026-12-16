@@ -223,6 +223,8 @@ mod run {
             let (unlinking, unlinked, mut removed) =
                 (Instant::now(), marker.is_some(), marker.is_some());
             if let Some(marker) = marker {
+                #[cfg(test)]
+                super::tests::step(&role, super::tests::Step::Removing);
                 let failed = marker.finish().err();
                 if let Some(error) = &failed {
                     tracing::warn!(%error, "the session's launch marker could not be removed");
@@ -430,6 +432,10 @@ mod run {
         inset: f64,
         armed: bool,
         first_frame: bool,
+        /// The launch's marker, as made: its file is removed after the
+        /// run's flush, whatever a pull did with it
+        /// ([`after_exit_flush`](Self::after_exit_flush)).
+        exit_marker: Option<LaunchMarker>,
     }
 
     impl std::fmt::Debug for SessionRun {
@@ -510,6 +516,7 @@ mod run {
                         inset: 0.0,
                         armed: false,
                         first_frame: false,
+                        exit_marker: None,
                     };
                     (Some(run), last_launch)
                 }
@@ -600,6 +607,7 @@ mod run {
             self.session.arm();
             self.armed = true;
             if let Some(marker) = self.session.marker.take() {
+                self.exit_marker = Some(marker.clone());
                 lock(&self.slot).marker = Some(marker);
             }
             self.drop_another_epoch();
@@ -1061,15 +1069,18 @@ mod run {
         /// At exit, before the run's last steps: the marker is removed
         /// here, on the main thread (the run is ending), or kept
         /// ([`super::marker_at_exit`]). The run's flush then saves the
-        /// placement.
+        /// placement. A removal here that fails puts the marker back, to be
+        /// removed after the flush ([`after_exit_flush`](Self::after_exit_flush)),
+        /// or by the flush's own pull.
         ///
         /// A pull may be removing the marker right now, and put it back
         /// after this read if the removal fails. The store is then marked
         /// changed: that pull read the change count before it took the
         /// marker, so the store stays unsaved after it, and the run's flush
-        /// saves once more. That save's pull removes a marker put back. If
-        /// a change takes the store's lock, it waits for that pull to end:
-        /// at exit, and only in this race.
+        /// saves once more. That save's pull removes a marker put back. The
+        /// change mark takes no lock, so it does not wait for that pull: if
+        /// the flush ends before the pull does, see
+        /// [`after_exit_flush`](Self::after_exit_flush).
         pub(crate) fn at_exit(&self, clean: bool) {
             let (restored, marker, removing) = {
                 let mut slot = lock(&self.slot);
@@ -1089,23 +1100,51 @@ mod run {
             if let Some(marker) = marker {
                 if let Err(error) = marker.finish() {
                     tracing::warn!(%error, "the session's launch marker could not be removed");
+                    // Tried again after the flush, also when the exit came
+                    // before the first frame asked for the removal.
+                    let mut slot = lock(&self.slot);
+                    slot.marker = Some(marker);
+                    slot.finish = true;
                 }
             } else if removing {
                 self.session.store.touch();
             }
         }
 
-        /// After the run's flush: the slot's marker, if a pull put one
-        /// back after [`at_exit`](Self::at_exit) read the slot and the
-        /// flush did not reach the next pull (it timed out, or the store's
-        /// save was refused before its pull), is removed here, so the next
-        /// launch does not read this exit as a death while restoring. Only
-        /// a pull puts a marker back, and a pull takes one only once the
-        /// restore is over, so a marker found here is always to remove.
+        /// After the run's flush (and always after
+        /// [`at_exit`](Self::at_exit)): the launch's marker, while it is
+        /// still this launch's file and to be removed, is removed here, on
+        /// the main thread, so the next launch does not read this exit as a
+        /// death while restoring. A pull may have put the marker back after
+        /// `at_exit` read the slot, the flush not reaching the next pull (it
+        /// timed out, or the store's save was refused before its pull), or
+        /// `at_exit` put it back after its own removal failed. Or a pull may
+        /// still be removing it, the flush having ended first (its bound
+        /// passed while the save thread could not run), and that removal
+        /// may fail or never run as the process ends. A removal of a file
+        /// already gone counts as done, so this and such a pull both end
+        /// well. Once a pull has removed it, the path is left alone: a file
+        /// there now is another instance's (on a volume without file locks,
+        /// or in a folder whose lock another instance took). A marker
+        /// `at_exit` kept is not in the slot, and no pull takes one before
+        /// the restore is over, so a launch that died restoring keeps it.
+        /// Nothing here waits.
         pub(crate) fn after_exit_flush(&self) {
-            let marker = lock(&self.slot).marker.take();
-            probe!("after-exit-flush marker_held={}", marker.is_some());
-            if let Some(marker) = marker
+            let (held, removing) = {
+                let mut slot = lock(&self.slot);
+                (slot.marker.take(), slot.removing)
+            };
+            probe!(
+                "after-exit-flush marker_held={} removing={removing}",
+                held.is_some()
+            );
+            // The launch's file is in the slot (put back), taken by a pull
+            // still removing it (the launch's clone names the same file), or
+            // not this step's: removed, or kept by `at_exit`.
+            let ours = held
+                .as_ref()
+                .or_else(|| self.exit_marker.as_ref().filter(|_| removing));
+            if let Some(marker) = ours
                 && let Err(error) = marker.finish()
             {
                 tracing::warn!(%error, "the session's launch marker could not be removed");
