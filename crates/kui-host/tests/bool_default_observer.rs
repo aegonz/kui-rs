@@ -24,6 +24,11 @@
 //! filter); that reading checks itself at every run. Every wait counts
 //! ticks, not wall time, so a test frozen by a stop signal (a timing
 //! check's fence) does not spend its waits while stopped.
+//!
+//! It prints as the harness does: a line per check that passed, and on a
+//! failure (a check's, a panic's or the watchdog's) the check that was
+//! running, `test <check> ... FAILED`, then a `test result: FAILED.` line;
+//! a failure exits 101, as the harness's does.
 
 #[cfg(all(target_os = "macos", feature = "testing"))]
 fn main() {
@@ -38,6 +43,7 @@ fn main() {
 #[cfg(all(target_os = "macos", feature = "testing"))]
 mod mac {
     use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::time::Duration;
 
@@ -79,6 +85,11 @@ mod mac {
         "a_dropped_observer_calls_nothing",
     ];
 
+    /// How many checks passed: the index in [`NAMES`] of the one running.
+    /// The driving thread counts it; a failure, the watchdog's too, names
+    /// the check it stopped.
+    static PASSED: AtomicUsize = AtomicUsize::new(0);
+
     /// What the driving thread asks of the main thread.
     enum Ask {
         /// Drop the observer, then answer on the channel.
@@ -117,9 +128,10 @@ mod mac {
             for _ in 0..LIMIT {
                 std::thread::sleep(WATCHDOG_TICK);
             }
-            delete_if_present(&watchdog_key);
-            eprintln!("bool_default_observer: over {LIMIT} ticks running; the key is deleted");
-            std::process::exit(1);
+            fail(
+                &watchdog_key,
+                &format!("over {LIMIT} ticks running; the key is deleted"),
+            );
         });
 
         let (calls, called) = mpsc::channel::<bool>();
@@ -185,6 +197,7 @@ mod mac {
         quiet(called, "after the writes")?;
         println!("test a_write_calls_back_with_each_value_once ... ok");
         passed += 1;
+        PASSED.store(passed, Ordering::Relaxed);
 
         defaults(&["write", "-g", key, "-bool", "true"]);
         expect(called, true, "a write of true before the delete")?;
@@ -193,6 +206,7 @@ mod mac {
         quiet(called, "after the delete")?;
         println!("test a_delete_calls_back_with_false ... ok");
         passed += 1;
+        PASSED.store(passed, Ordering::Relaxed);
 
         defaults(&["write", "-g", key, "-string", "YES"]);
         expect(called, true, "a string YES")?;
@@ -201,6 +215,7 @@ mod mac {
         quiet(called, "after the strings")?;
         println!("test a_string_reads_as_the_boolean_read_does ... ok");
         passed += 1;
+        PASSED.store(passed, Ordering::Relaxed);
 
         let (dropped, was_dropped) = mpsc::channel();
         ask.send(Ask::Drop(dropped))
@@ -211,6 +226,7 @@ mod mac {
         quiet(called, "after the observer dropped")?;
         println!("test a_dropped_observer_calls_nothing ... ok");
         passed += 1;
+        PASSED.store(passed, Ordering::Relaxed);
         Ok(passed)
     }
 
@@ -357,10 +373,24 @@ mod mac {
         }
     }
 
+    /// Delete the key, then print the failure as the harness does: the
+    /// check that was running, its reason, and the result line; exit 101.
     fn fail(key: &str, why: &str) -> ! {
         delete_if_present(key);
-        eprintln!("bool_default_observer failed: {why}");
-        println!("test result: FAILED. 0 passed; 1 failed; 0 ignored");
-        std::process::exit(1);
+        let passed = PASSED.load(Ordering::Relaxed);
+        let check = NAMES
+            .get(passed)
+            .copied()
+            .unwrap_or("bool_default_observer");
+        eprintln!("bool_default_observer failed in {check}: {why}");
+        println!("test {check} ... FAILED");
+        println!();
+        println!("failures:");
+        println!("    {check}");
+        println!();
+        println!(
+            "test result: FAILED. {passed} passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
+        );
+        std::process::exit(101);
     }
 }
