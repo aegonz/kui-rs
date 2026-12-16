@@ -31,11 +31,11 @@ clock = ["dep:kui-time"]
 # kui-persist's stores at the run's edges (design 1.12 §3.5-3.6): every
 # store in the process is flushed at the end of a run, on every quit route
 # KUI sees, within `PERSIST_FLUSH_BOUND`; pending saves start at once when
-# the window loses the keyboard or is covered; the save thread runs at
-# user-initiated QoS. Off, kui-app reaches no kui-persist, and an app that
-# opens kui-persist stores itself must call `kui_persist::flush_all` before
-# it exits. On macOS it also keeps the window's placement in kui-session's
-# `session.json` (design 1.12 §3.7: `WindowOptions::session`).
+# the window is covered or the app goes to the background; the save thread
+# runs at user-initiated QoS. Off, kui-app reaches no kui-persist, and an
+# app that opens kui-persist stores itself must call `kui_persist::flush_all`
+# before it exits. On macOS it also keeps the window's placement in
+# kui-session's `session.json` (design 1.12 §3.7: `WindowOptions::session`).
 session = ["dep:kui-persist", "dep:kui-session"]
 # The placement probe: lines with clock reads around the session's
 # read, its placement's apply and each capture, the save thread's pull, the

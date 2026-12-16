@@ -79,10 +79,10 @@ pub(crate) const fn saves_soon(event: &winit::event::WindowEvent) -> bool {
 }
 
 /// Starts every pending save now, skipping the quiet period, not the
-/// write. With no store opened yet, one atomic load; after that, one short
-/// lock and one unpark of the save thread, which finds nothing to do when
-/// no store is dirty. Main thread, on a window event or the app going to
-/// the background: never on the frame path.
+/// write. With no unsaved change, one atomic load: no lock, and no wake of
+/// the save thread; with one, a short lock and one unpark. Main thread, on
+/// a window event or the app going to the background: never on the frame
+/// path.
 pub(crate) fn save_soon() {
     #[cfg(feature = "session")]
     kui_persist::save_all_soon();
@@ -94,7 +94,8 @@ pub(crate) fn save_soon() {
 /// observer at all) and off macOS.
 ///
 /// Several nudges for one gesture (a hide also resigns active, and covers
-/// the window) fold into one more pass of the save thread.
+/// the window) fold into one more pass of the save thread, and none wakes
+/// it while every store is saved.
 #[must_use = "the watch observes only while it is kept"]
 pub(crate) fn watch_background() -> Option<kui_host::app::background::BackgroundWatch> {
     if cfg!(feature = "session") {
