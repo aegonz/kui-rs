@@ -31,19 +31,25 @@
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod ab;
+mod button;
 mod highlight;
 mod items;
 mod layout;
 mod list;
 mod mask;
 mod rows;
+mod shortcut;
 #[cfg(test)]
 mod tests;
+mod typeahead;
 
+pub use button::{MenuButton, MenuButtonState};
 pub use items::{MenuItem, MenuItems, RowKind};
 pub use layout::{END_PADDING, HEADING_HEIGHT, ITEM_HEIGHT, SEPARATOR_HEIGHT, row_height};
 pub use list::{InCharge, MenuList, MenuState};
 pub use mask::RowMask;
+pub use shortcut::{KeyRules, ShortcutText, shortcut_text};
+pub use typeahead::TYPE_AHEAD_GAP;
 
 /// The most rows a menu holds: past it a debug build stops and a release
 /// build leaves the rest out, counted ([`MenuItems::cut`]).
@@ -56,6 +62,10 @@ pub const INSET: f32 = 5.0;
 /// starts [`INSET`] plus this from the panel's left edge.
 pub const CHECK_COLUMN: f32 = 16.0;
 
-/// The space after the widest label, before the highlight's right edge, in
-/// points.
+/// The space after the widest label, or the shortcuts' column, before the
+/// highlight's right edge, in points.
 pub const TRAIL: f32 = 12.0;
+
+/// The least space between the widest label and the shortcuts' column, in
+/// points: a list with a shortcut is this and the widest shortcut wider.
+pub const SHORTCUT_GAP: f32 = 24.0;

@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kui_core::cells::Local;
 use kui_core::input::{
@@ -23,7 +23,11 @@ use kui_core::phase::{
 use kui_core::visits::{LANES, Visits};
 use kui_records::{DeltaCapacity, DeltaFlags, FrameDelta, RowLocal};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
-use kui_widgets::menu::{END_PADDING, ITEM_HEIGHT, MenuItem, MenuItems, MenuList, RowMask};
+use kui_types::{Modifiers as KeyModifiers, Shortcut};
+use kui_widgets::menu::{
+    CHECK_COLUMN, END_PADDING, INSET, ITEM_HEIGHT, KeyRules, MenuButton, MenuItem, MenuItems,
+    MenuList, RowMask, SHORTCUT_GAP, TRAIL, shortcut_text,
+};
 use kui_widgets::popup::Anchor;
 use kui_widgets::{
     AppRoot, Button as PushButton, Component, Lay, Popover, Popup, PopupState, Ui, Widget,
@@ -127,9 +131,9 @@ fn commands() -> Vec<Pass> {
 
 /// A 60 x 30 leaf with `flags`. As the window's hotkey node
 /// (`NodeFlags::HOTKEYS`, preempting when `preempt`), it records each
-/// character it hears; it handles Command-K when it preempts, and at the
-/// last stop a plain character while the focus does not take text, as an
-/// app's one-letter shortcut does. It records each menu command it hears,
+/// character it hears; it handles Command-K when it preempts, and a plain
+/// character while the focus does not take text, as an app's one-letter
+/// shortcut does, at the last stop or preempting. It records each menu command it hears,
 /// and handles none.
 #[derive(PartialEq)]
 struct Probe {
@@ -162,7 +166,10 @@ impl Body for ProbeBody {
         let (pass, takes_text) = (cx.pass(), cx.focus_takes_text());
         HEARD.with_borrow_mut(|heard| heard.push((pass, c, takes_text)));
         let fires = match pass {
-            Pass::Preempt => modifiers == Modifiers::SUPER && c == 'k',
+            Pass::Preempt => {
+                (modifiers == Modifiers::SUPER && c == 'k')
+                    || (modifiers == Modifiers::NONE && !takes_text)
+            }
             Pass::LastStop => modifiers == Modifiers::NONE && !takes_text,
             _ => false,
         };
@@ -205,6 +212,9 @@ struct PageView {
     /// After the anchor: a focusable probe ("after") and the window's
     /// hotkey probe ("hotkeys"), preempting when `Some(true)`.
     probes: Option<bool>,
+    /// A [`MenuButton`] of the first list ("menu button") in place of the
+    /// anchor and its pop-up.
+    button: bool,
 }
 
 impl Component for PageView {
@@ -219,6 +229,12 @@ impl Component for PageView {
             self.enabled.with(usize::from(off), false)
         };
         ui.column().show(|ui| {
+            if self.button {
+                let pick = Action::new(self.st, (), pick);
+                let button = MenuButton::new("Actions", &self.lists[0], self.style, pick);
+                note("menu button", ui.add(button.enabled(enabled)));
+                return;
+            }
             let Some(anchor) = ui.add(PushButton::new(Action::new(self.st, (), press))) else {
                 return;
             };
@@ -291,6 +307,8 @@ struct Options {
     scrolled: f32,
     inline: bool,
     probes: Option<bool>,
+    /// A menu button in place of the anchor ([`PageView::button`]).
+    button: bool,
     /// The window's one text style's size.
     font_size: f32,
 }
@@ -306,6 +324,7 @@ impl Default for Options {
             scrolled: 0.0,
             inline: false,
             probes: None,
+            button: false,
             font_size: 13.0,
         }
     }
@@ -355,6 +374,7 @@ impl Window {
             scrolled: options.scrolled,
             inline: options.inline,
             probes: options.probes,
+            button: options.button,
         };
         let mut window = Self {
             phases: unrooted.root(AppRoot::new(themes, view)),
@@ -526,6 +546,71 @@ impl Window {
         }
         self.dispatch();
         self.frame();
+    }
+
+    /// Press and release `key`, typing `text`, stamped `at` (the key's own
+    /// time, which type-ahead reads), then a frame.
+    fn type_at(&mut self, key: Key, text: &str, at: Instant) {
+        for pressed in [true, false] {
+            let text = if pressed {
+                self.pending.text(text)
+            } else {
+                Text::EMPTY
+            };
+            self.push(Input::Key {
+                key,
+                code: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+                text,
+                command: None,
+                stamp: Stamp::at(at),
+            });
+        }
+        self.dispatch();
+        self.frame();
+    }
+
+    /// `key`'s press (a repeat when `repeat`) or release, with no modifier.
+    fn key_event(key: NamedKey, pressed: bool, repeat: bool) -> Input {
+        let mut input = Self::key_input(key, pressed, Modifiers::NONE);
+        if let Input::Key { repeat: r, .. } = &mut input {
+            *r = repeat;
+        }
+        input
+    }
+
+    /// The menu button's own button: the node under its component.
+    fn menu_button(&self) -> NodeId {
+        let nodes = self.phases.nodes();
+        let children = nodes.children(node("menu button")).expect("mounted");
+        children.first().expect("its button")
+    }
+
+    /// The menu button's button focused, settled.
+    fn focus_menu_button(&mut self) -> NodeId {
+        let button = self.menu_button();
+        self.phases.lease().focus(Some(button));
+        self.dispatch();
+        self.settle();
+        assert_eq!(self.phases.focused(), Some(button));
+        button
+    }
+
+    /// Whether a pop-up is mounted at all, closing or not.
+    fn popup_mounted(&self) -> bool {
+        self.phases.nodes().roots().iter().nth(1).is_some()
+    }
+
+    /// Whether a pop-up is up and not closing.
+    fn popup_up(&self) -> bool {
+        let nodes = self.phases.nodes();
+        nodes.roots().iter().skip(1).any(|root| {
+            nodes
+                .node(root)
+                .is_some_and(|root| !root.flags().contains(NodeFlags::INERT))
+        })
     }
 
     /// A primary press and release at `at`, then a frame.
@@ -840,18 +925,19 @@ fn a_chord_or_a_menu_command_closes_the_menu_and_goes_on() {
 }
 
 /// F-986: a modifier already held when the menu took the keys (a
-/// Control-click's Control, or Command, or Shift) makes no chord: with it
-/// still held the arrows move and Enter picks. Pressed again (its other
-/// key), or let go and then held with a key, a Control or a Command makes
-/// one: the menu closes and the key goes on; a Shift leaves the arrows to
-/// the window. A chord whose modifier came with no press of its own (an
-/// edge the host never sent) is still one.
+/// Control-click's Control, or Command, Shift or Option) makes no chord:
+/// with it still held the arrows move and Enter picks. Pressed again (its
+/// other key), or let go and then held with a key, a Control or a Command
+/// makes one: the menu closes and the key goes on; a Shift or an Option
+/// leaves the arrows to the window. A chord whose modifier came with no
+/// press of its own (an edge the host never sent) is still one.
 #[test]
 fn a_modifier_held_from_the_opening_makes_no_chord() {
     for (key, held, chord) in [
         (NamedKey::Control, Modifiers::CONTROL, true),
         (NamedKey::Super, Modifiers::SUPER, true),
         (NamedKey::Shift, Modifiers::SHIFT, false),
+        (NamedKey::Alt, Modifiers::ALT, false),
     ] {
         for then in ["Enter", "again", "let go"] {
             let mut w = Window::new(Options::default());
@@ -902,6 +988,94 @@ fn a_modifier_held_from_the_opening_makes_no_chord() {
     w.dispatch();
     w.settle();
     assert!(!w.is_open(), "no edge: still a chord");
+}
+
+/// F-1000: a key the menu leaves, made a chord by a Command or a Control
+/// held from the opening (a Command-click, then K), closes the menu before
+/// it goes on, as any chord does; the window's hotkey node hears it at its
+/// last stop. A Shift held from the opening makes no chord: the key goes
+/// on and the menu stays open.
+#[test]
+fn a_chord_made_with_a_modifier_held_from_the_opening_closes_the_menu() {
+    for (held, closes) in [
+        (Modifiers::SUPER, true),
+        (Modifiers::CONTROL, true),
+        (Modifiers::SHIFT, false),
+    ] {
+        let mut w = Window::new(Options {
+            probes: Some(false),
+            ..Options::default()
+        });
+        w.push(Input::Modifiers {
+            modifiers: held,
+            stamp: Window::stamp(),
+        });
+        w.dispatch();
+        let _rows = w.open();
+        let _ = (heard(), fired(), commands());
+        w.push(Input::Key {
+            key: Key::Character('k'),
+            code: None,
+            pressed: true,
+            repeat: false,
+            modifiers: held,
+            text: Text::EMPTY,
+            command: None,
+            stamp: Window::stamp(),
+        });
+        w.dispatch();
+        w.settle();
+        assert_eq!(!w.is_open(), closes, "{held:?} K");
+        assert!(w.picked().is_empty(), "{held:?} K: nothing picked");
+        let heard: Vec<_> = heard().into_iter().map(|(pass, c, _)| (pass, c)).collect();
+        assert_eq!(heard, [(Pass::LastStop, 'k')], "{held:?} K: it went on");
+    }
+}
+
+/// F-1000: a Control held from the opening, let go by a release that still
+/// carries its flag (as a host may send it), stays held from the opening
+/// while the keys carry it: the arrows move. A key without it lets it go;
+/// held again with no edge the host sent, it makes a chord.
+#[test]
+fn a_release_that_keeps_its_flag_and_a_control_held_again_with_no_edge() {
+    let mut w = Window::new(Options::default());
+    w.push(Input::Modifiers {
+        modifiers: Modifiers::CONTROL,
+        stamp: Window::stamp(),
+    });
+    w.dispatch();
+    let rows = w.open();
+    for (key, pressed) in [
+        (NamedKey::ArrowDown, true),
+        (NamedKey::Control, false),
+        (NamedKey::ArrowDown, true),
+    ] {
+        w.push(Window::key_input(key, pressed, Modifiers::CONTROL));
+    }
+    w.dispatch();
+    w.frame();
+    assert!(
+        w.is_open(),
+        "its release kept the flag: still held from before"
+    );
+    assert_eq!(w.highlight(rows), Some(top_of(1)), "both arrows moved");
+    w.push(Window::key_input(
+        NamedKey::ArrowDown,
+        true,
+        Modifiers::NONE,
+    ));
+    w.dispatch();
+    w.frame();
+    assert_eq!(w.highlight(rows), Some(top_of(2)), "a key without it");
+    w.push(Window::key_input(
+        NamedKey::ArrowDown,
+        true,
+        Modifiers::CONTROL,
+    ));
+    w.dispatch();
+    w.settle();
+    assert!(!w.is_open(), "held again with no edge: a chord");
+    assert!(w.picked().is_empty());
 }
 
 /// F-985: one list shared by two windows whose one style differs (13 and
@@ -1367,6 +1541,57 @@ fn a_menu_opened_scrolled_stays_there_at_the_focus() {
     );
 }
 
+/// F-1000: a menu opened scrolled while the last input was a key, so that
+/// its focus comes as a key's move (which the core reveals), stays where
+/// it opened: with no row highlighted, the rows' focus reveals what the
+/// port shows, not the whole list from its top.
+#[test]
+fn a_menu_opened_scrolled_after_a_key_stays_there() {
+    let start = top_of(10);
+    let mut w = Window::new(Options {
+        lists: [items(40), items(40)],
+        height: 300,
+        scrolled: start,
+        ..Options::default()
+    });
+    // A key that does nothing here: the next focus is a key's move.
+    w.key(NamedKey::Escape);
+    let rows = w.open();
+    let offset = w.offset(rows);
+    assert!((offset - start).abs() < 0.5, "opened at {start}: {offset}");
+}
+
+/// M4a in a window (design 1.4 §11): a menu of 60 labels shapes each once
+/// at its first opening, its Measure and its Paint sharing the shapes, and
+/// none when opened again. A second window on the same list shapes them
+/// once in its own engine (F-985).
+#[test]
+fn a_menus_labels_are_shaped_once_in_each_window() {
+    let labels: Vec<String> = (0..60).map(|i| format!("Label number {i}")).collect();
+    let list = MenuItems::new(
+        labels
+            .iter()
+            .zip(0..)
+            .map(|(label, value)| MenuItem::new(label, value)),
+    );
+    let shapes = |w: &Window| w.phases.text().expect("a text engine").shape_invocations();
+    for window in 0..2 {
+        let mut w = Window::new(Options {
+            lists: [list.clone(), list.clone()],
+            ..Options::default()
+        });
+        let before = shapes(&w);
+        let _rows = w.open();
+        assert_eq!(shapes(&w) - before, 60, "window {window}: each label once");
+        w.key(NamedKey::Escape);
+        w.settle();
+        assert!(!w.is_open(), "window {window}: closed");
+        let before = shapes(&w);
+        let _rows = w.open();
+        assert_eq!(shapes(&w) - before, 0, "window {window}: opened again");
+    }
+}
+
 /// A list changed while the menu is open: the keys' row follows its value.
 #[test]
 fn the_keys_row_follows_its_value_when_the_list_changes() {
@@ -1600,8 +1825,10 @@ fn a_one_letter_shortcut_does_not_fire_while_a_menu_is_open() {
     });
     let _rows = w.open();
     let _ = (heard(), fired());
+    // No label starts with it: typed ahead to nothing, it is still the
+    // menu's.
     w.char_key('q', Modifiers::NONE);
-    assert_eq!(heard(), [(Pass::LastStop, 'q', true)]);
+    assert_eq!(heard(), []);
     assert!(fired().is_empty(), "no shortcut while the menu is open");
     assert!(w.is_open(), "a letter leaves the menu open");
     w.key(NamedKey::Escape);
@@ -1975,4 +2202,306 @@ fn a_menu_over_a_page_of_10000_leaves_runs_none_of_them() {
     for (small, large) in small.iter().zip(&large) {
         assert_eq!(small, large, "the same work over 10 and over 10,000 leaves");
     }
+}
+
+/// Row `index`'s top in a list with no separators or headings.
+fn plain_top(index: u32) -> f32 {
+    #[allow(clippy::cast_precision_loss, reason = "small numbers")]
+    let rows = index as f32;
+    END_PADDING + rows * ITEM_HEIGHT
+}
+
+/// E2b-1 (design 1.4 §5.5): letters jump to the first label that starts
+/// with them, ignoring case, by the keys' own times: "ne" within 1 s finds
+/// "New"; after 1.1 s "e" starts again; the same letter goes on to the
+/// next; "new y" takes the space as a letter, and after a pause Space
+/// picks.
+#[test]
+fn letters_typed_ahead_find_a_label_and_a_pause_starts_again() {
+    let labels = ["Open", "New", "New Window", "new yard", "Edit", "Exit"];
+    let list = MenuItems::new(
+        labels
+            .into_iter()
+            .zip(0..)
+            .map(|(l, v)| MenuItem::new(l, v)),
+    );
+    let mut w = Window::new(Options {
+        lists: [list.clone(), list],
+        ..Options::default()
+    });
+    let rows = w.open();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let letter = |c| Key::Character(c);
+    w.type_at(letter('n'), "n", at(0));
+    assert_eq!(w.highlight(rows), Some(plain_top(1)), "n: New");
+    w.type_at(letter('E'), "E", at(900));
+    assert_eq!(w.highlight(rows), Some(plain_top(1)), "ne within 1 s: New");
+    w.type_at(letter('e'), "e", at(2000));
+    assert_eq!(
+        w.highlight(rows),
+        Some(plain_top(4)),
+        "after 1.1 s, e: Edit"
+    );
+    w.type_at(letter('e'), "e", at(2300));
+    assert_eq!(w.highlight(rows), Some(plain_top(5)), "e again: Exit");
+    w.type_at(letter('e'), "e", at(2600));
+    assert_eq!(w.highlight(rows), Some(plain_top(4)), "round to Edit");
+    for (c, ms) in [('n', 5000), ('e', 5100), ('w', 5200)] {
+        w.type_at(letter(c), c.encode_utf8(&mut [0; 4]), at(ms));
+    }
+    w.type_at(Key::Named(NamedKey::Space), " ", at(5300));
+    assert!(w.is_open(), "a space while typing picks nothing");
+    w.type_at(letter('y'), "y", at(5400));
+    assert_eq!(w.highlight(rows), Some(plain_top(3)), "new y: new yard");
+    assert!(w.picked().is_empty());
+    // A letter that finds nothing starts a word all the same: a space
+    // within 1 s of it is a letter, and the keys stay where they were.
+    w.type_at(letter('z'), "z", at(6500));
+    assert_eq!(w.highlight(rows), Some(plain_top(3)), "z finds nothing");
+    w.type_at(Key::Named(NamedKey::Space), " ", at(6900));
+    assert!(w.picked().is_empty(), "a space after z is a letter");
+    w.type_at(Key::Named(NamedKey::Space), " ", at(8000));
+    assert_eq!(w.picked(), [3], "after a pause, Space picks");
+}
+
+/// A held letter types once: its repeats are taken and type nothing, so a
+/// held "s" stays on the first label with it, and never goes on to the
+/// next (two repeats typed would reach "Share").
+#[test]
+fn a_held_letter_types_once() {
+    let labels = ["Open", "Save", "Sort", "Share"];
+    let list = MenuItems::new(
+        labels
+            .into_iter()
+            .zip(0..)
+            .map(|(l, v)| MenuItem::new(l, v)),
+    );
+    let mut w = Window::new(Options {
+        lists: [list.clone(), list],
+        ..Options::default()
+    });
+    let rows = w.open();
+    let start = Instant::now();
+    for (pressed, repeat, ms) in [
+        (true, false, 0),
+        (true, true, 400),
+        (true, true, 450),
+        (false, false, 500),
+    ] {
+        let text = if pressed {
+            w.pending.text("s")
+        } else {
+            Text::EMPTY
+        };
+        w.push(Input::Key {
+            key: Key::Character('s'),
+            code: None,
+            pressed,
+            repeat,
+            modifiers: Modifiers::NONE,
+            text,
+            command: None,
+            stamp: Stamp::at(start + Duration::from_millis(ms)),
+        });
+    }
+    w.dispatch();
+    w.frame();
+    assert_eq!(w.highlight(rows), Some(plain_top(1)), "s held: Save");
+    assert!(w.picked().is_empty());
+}
+
+/// A row with a shortcut widens the list by [`SHORTCUT_GAP`] and the
+/// shortcut's text, measured as a label is: three one-row lists, "Open",
+/// the shortcut's own text as the label, and "Open" with the shortcut.
+#[test]
+fn a_shortcut_widens_the_list_by_the_gap_and_its_text() {
+    let k = Shortcut::char('k', KeyModifiers::PRIMARY);
+    let text = shortcut_text(k, KeyRules::HERE);
+    let width = |list: MenuItems<u32>| {
+        let mut w = Window::new(Options {
+            lists: [list.clone(), list],
+            ..Options::default()
+        });
+        let rows = w.open();
+        w.phases.rect(rows).expect("mounted")[2]
+    };
+    let fixed = INSET + CHECK_COLUMN + TRAIL + INSET;
+    let open = width(MenuItems::new([MenuItem::new("Open", 0)]));
+    let shortcut = width(MenuItems::new([MenuItem::new(text.as_str(), 0)])) - fixed;
+    let both = width(MenuItems::new([MenuItem::new("Open", 0).shortcut(k)]));
+    assert!(shortcut > 0.0, "{text}: {shortcut}");
+    let expected = open + SHORTCUT_GAP + shortcut;
+    assert!(
+        (both - expected).abs() < 0.01,
+        "{both} wide, not {open} + {SHORTCUT_GAP} + {shortcut}"
+    );
+}
+
+/// E2b-2: the list takes the keys as text while it has the focus
+/// (`TEXT_ENTRY`), so a one-letter shortcut, even a preempting one, does
+/// not fire while a letter is typed ahead; the letter moves the highlight.
+#[test]
+fn a_letter_typed_ahead_fires_no_one_letter_shortcut() {
+    let mut w = Window::new(Options {
+        probes: Some(true),
+        ..Options::default()
+    });
+    let rows = w.open();
+    let _ = (heard(), fired());
+    w.char_key('s', Modifiers::NONE);
+    assert!(fired().is_empty(), "no shortcut while typing ahead");
+    assert_eq!(heard(), [(Pass::Preempt, 's', true)]);
+    assert_eq!(w.highlight(rows), Some(top_of(1)), "s: Save as copy");
+    assert!(w.is_open());
+}
+
+/// Design 1.4 §4.3: a menu button opens on the down of Space, Enter, Up
+/// or Down, and keeps that key's repeats and its release: they pick
+/// nothing and move no highlight in the menu.
+#[test]
+fn a_menu_button_opens_on_a_keys_down_and_keeps_the_rest_of_it() {
+    for key in [
+        NamedKey::Space,
+        NamedKey::Enter,
+        NamedKey::ArrowUp,
+        NamedKey::ArrowDown,
+    ] {
+        let mut w = Window::new(Options {
+            button: true,
+            ..Options::default()
+        });
+        let button = w.focus_menu_button();
+        w.push(Window::key_event(key, true, false));
+        w.dispatch();
+        w.settle();
+        assert!(w.popup_up(), "{key:?}'s down opens the menu");
+        assert_ne!(w.phases.focused(), Some(button), "the menu has the keys");
+        for (pressed, repeat) in [(true, true), (true, true), (false, false)] {
+            w.push(Window::key_event(key, pressed, repeat));
+        }
+        w.dispatch();
+        w.settle();
+        assert!(w.popup_up(), "{key:?}'s repeats and release leave it open");
+        // Enter picks the highlighted row: none, unless a repeat moved it.
+        w.key(NamedKey::Enter);
+        w.settle();
+        assert!(w.picked().is_empty(), "{key:?}: no row was highlighted");
+        assert!(w.popup_up());
+    }
+}
+
+/// E2b-3: a pick runs the button's action once with the row's value, and
+/// the menu is closing at the end of that input; a double click on the row
+/// picks once; the focus is back on the button.
+#[test]
+fn a_menu_buttons_pick_runs_its_action_once_then_closes() {
+    let mut w = Window::new(Options {
+        button: true,
+        ..Options::default()
+    });
+    let button = w.focus_menu_button();
+    w.push(Window::key_event(NamedKey::ArrowDown, true, false));
+    w.push(Window::key_event(NamedKey::ArrowDown, false, false));
+    w.dispatch();
+    w.settle();
+    let rows = w.phases.focused().expect("the menu has the keys");
+    let (port, _) = w.port(rows);
+    let row = Point::new(port.x + 40.0, port.y + top_of(2) + 0.5 * ITEM_HEIGHT);
+    w.move_to(row);
+    for pressed in [true, false, true, false] {
+        w.push(Window::button(row, pressed));
+    }
+    w.dispatch();
+    assert_eq!(w.picked(), [2], "picked once, with the row's value");
+    assert!(!w.popup_up(), "closing in the same input");
+    w.settle();
+    assert_eq!(w.picked(), [2]);
+    assert_eq!(w.phases.focused(), Some(button), "the focus is back");
+}
+
+/// Design 1.4 §4.4: with no items, or none that can be picked, the button
+/// draws disabled and opens by no key and no click: no pop-up is mounted,
+/// not even one that its list would close at once.
+#[test]
+fn a_menu_button_with_nothing_to_pick_does_not_open() {
+    let none: [MenuItem<u32>; 0] = [];
+    for (list, enabled) in [
+        (MenuItems::new(none), RowMask::ALL),
+        (items(12), RowMask::NONE),
+    ] {
+        let mut w = Window::new(Options {
+            lists: [list.clone(), list],
+            enabled,
+            button: true,
+            ..Options::default()
+        });
+        let button = w.menu_button();
+        w.phases.lease().focus(Some(button));
+        w.dispatch();
+        w.settle();
+        for key in [NamedKey::Space, NamedKey::Enter, NamedKey::ArrowDown] {
+            w.key(key);
+            assert!(!w.popup_mounted(), "{key:?} opens nothing");
+            w.settle();
+            assert!(!w.popup_up(), "{key:?} opens nothing");
+        }
+        let at = w.origin(button);
+        w.click_at(Point::new(at.x + 5.0, at.y + 5.0));
+        assert!(!w.popup_mounted(), "a click opens nothing");
+        w.settle();
+        assert!(!w.popup_up(), "a click opens nothing");
+    }
+}
+
+/// Design 1.4 §4.4: the app disabling the button while its menu is open
+/// (its one row that can be picked turned off, the keys on it) closes the
+/// menu with no pick, at the dispatch after that frame, with no input (the
+/// test's frame runs one, as a window does); enabled again, the button
+/// opens nothing by itself.
+#[test]
+fn a_menu_button_disabled_while_open_closes_with_no_pick() {
+    let mut w = Window::new(Options {
+        enabled: RowMask::NONE.with(1, true),
+        button: true,
+        ..Options::default()
+    });
+    w.focus_menu_button();
+    w.key(NamedKey::ArrowDown);
+    w.settle();
+    assert!(w.popup_up(), "the menu opened");
+    w.key(NamedKey::ArrowDown);
+    w.settle();
+    let st = w.st;
+    w.phases
+        .lease()
+        .update(st, |page, marks| page.off.edit(marks, |off| *off = 1));
+    w.frame();
+    assert!(!w.popup_up(), "closing at the dispatch after the frame");
+    w.settle();
+    assert!(w.picked().is_empty(), "no pick");
+    w.phases
+        .lease()
+        .update(st, |page, marks| page.off.edit(marks, |off| *off = 0));
+    w.settle();
+    assert!(!w.popup_up(), "enabled again, it opens nothing");
+    assert!(w.picked().is_empty());
+}
+
+/// Design 1.4 §4.4: a resize closes a menu button's menu, with no pick.
+#[test]
+fn a_resize_closes_a_menu_buttons_menu() {
+    let mut w = Window::new(Options {
+        button: true,
+        ..Options::default()
+    });
+    w.focus_menu_button();
+    w.key(NamedKey::ArrowDown);
+    w.settle();
+    assert!(w.popup_up(), "the menu opened");
+    w.phases.set_viewport(400, 590, 1.0);
+    w.frame();
+    assert!(!w.popup_up(), "the resize closes it");
+    w.settle();
+    assert!(w.picked().is_empty(), "no pick");
 }

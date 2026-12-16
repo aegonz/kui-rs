@@ -549,6 +549,8 @@ pub struct Button<C = (), W = (), Stg = (), Blk = (), Hld = ()> {
     /// Whether bare Enter/Space activate this button when focused (`true` by
     /// default).
     pub keys: bool,
+    /// A menu's button ([`Self::opens_menu`]).
+    opens: bool,
     /// Optional pinned per-instance recipe overriding subtree and app feels.
     recipe: Option<RecipeRef>,
     /// Per-instance overlay-band effect override (`.fx` / `.fx_also`).
@@ -572,6 +574,7 @@ impl<C: Click> Button<C, (), (), (), ()> {
             finish: Finish::Neutral,
             enabled: true,
             keys: true,
+            opens: false,
             recipe: None,
             fx: FxOverride::Theme,
             cue_watch: (),
@@ -591,6 +594,7 @@ impl<C: Click> Button<C, (), (), (), ()> {
             finish: Finish::Neutral,
             enabled: true,
             keys: true,
+            opens: false,
             recipe: None,
             fx: FxOverride::Theme,
             cue_watch: (),
@@ -652,6 +656,15 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
         self
     }
 
+    /// A menu's button (design 1.4 §4.3): Space, Up and Down activate it
+    /// on their bare down, as Enter does, and it takes their repeats and
+    /// releases, so the key that opens its menu does nothing more.
+    #[must_use]
+    pub(crate) const fn opens_menu(mut self) -> Self {
+        self.opens = true;
+        self
+    }
+
     /// Draw the [`State::Selected`] staged look from `staged` (`bool`, a `bool`
     /// cell lens, or a [`Timed`] timestamp lens), read in Paint only (`0`
     /// Build/Measure/Place).
@@ -663,6 +676,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
             finish: self.finish,
             enabled: self.enabled,
             keys: self.keys,
+            opens: self.opens,
             recipe: self.recipe,
             fx: self.fx,
             cue_watch: self.cue_watch,
@@ -697,6 +711,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
             finish: self.finish,
             enabled: self.enabled,
             keys: self.keys,
+            opens: self.opens,
             recipe: self.recipe,
             fx: self.fx,
             cue_watch: self.cue_watch,
@@ -719,6 +734,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
             finish: self.finish,
             enabled: self.enabled,
             keys: self.keys,
+            opens: self.opens,
             recipe: self.recipe,
             fx: self.fx,
             cue_watch: self.cue_watch,
@@ -747,6 +763,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
             finish: self.finish,
             enabled: self.enabled,
             keys: self.keys,
+            opens: self.opens,
             recipe: self.recipe,
             fx: self.fx,
             cue_watch: self.cue_watch,
@@ -850,6 +867,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
             finish: self.finish,
             enabled: self.enabled,
             keys: self.keys,
+            opens: self.opens,
             recipe: self.recipe,
             fx: self.fx,
             cue_watch: CueWatch {
@@ -1157,6 +1175,7 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
         let Some(button) = cx.widget::<Button<C, W, Stg, Blk, Hld>>() else {
             return Handled::No;
         };
+        let opens = button.opens;
         let (look, finish, enabled, keys, on_click, pinned, fx, staged_src, blocked_src, hold) = (
             button.look,
             button.finish,
@@ -1171,6 +1190,16 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
         );
         if !keys && matches!(event, Event::Key { .. }) {
             return Handled::No;
+        }
+        if opens
+            && enabled
+            && let Some(open) = opening_key(event)
+        {
+            if open {
+                let node = cx.node();
+                on_click.click_from(cx.lease(), node);
+            }
+            return Handled::Yes;
         }
         let now = FrameInstant::from_input(cx.now());
         let staged = staged_src.peek_staged(cx.lease(), now);
@@ -1220,6 +1249,26 @@ impl<C: Click, W: CueTrigger, Stg: StagedSource, Blk: BoolSource, Hld: HoldSpec>
         let button = cx.widget::<Button<C, W, Stg, Blk, Hld>>()?;
         Some(control_cursor(button.enabled))
     }
+}
+
+/// A menu's button's key ([`Button::opens_menu`]): `Some(true)` for the
+/// first down of Space, Up or Down with no modifier, which opens the menu;
+/// `Some(false)` for such a key's repeat, or for the release of Space, Up
+/// or Down with any modifiers, which the button takes and does nothing
+/// with; `None` for any other key, or a down with a modifier. Enter opens
+/// the menu as it clicks any button.
+fn opening_key(event: &Event<'_>) -> Option<bool> {
+    let Event::Key {
+        key: Key::Named(NamedKey::Space | NamedKey::ArrowUp | NamedKey::ArrowDown),
+        pressed,
+        repeat,
+        modifiers,
+        ..
+    } = *event
+    else {
+        return None;
+    };
+    (modifiers.is_empty() || !pressed).then_some(pressed && !repeat)
 }
 
 /// Outlined so unlabeled buttons (`Button::new`) keep a minimal register frame
