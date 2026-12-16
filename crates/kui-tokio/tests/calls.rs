@@ -70,6 +70,13 @@ mod timing;
 /// runtime, which never ends.
 const LOOSE: Duration = Duration::from_secs(2);
 
+/// The scope's grace where a test holds a call in flight through a soft
+/// cancel: longer than any stop of the test run (a timing check's fence
+/// stops lane runs for minutes), so the hard cancel never comes inside the
+/// window the test holds. A call that never answers still fails on the
+/// counted minute of the wait that follows.
+const GRACE: Duration = Duration::from_mins(10);
+
 /// A press's key (its idempotency key), or a job's id from the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Key {
@@ -1191,7 +1198,7 @@ fn a_soft_cancel_lets_the_call_in_flight_answer_and_a_later_start_fails_closed()
         2,
         Serve::default(),
         false,
-        Duration::from_secs(5),
+        GRACE,
         move |_, body: String| {
             log.lock().expect("the log").push(body.clone());
             let gate = Arc::clone(&gate);
@@ -1260,7 +1267,7 @@ fn a_soft_cancel_applies_a_queued_cancel_and_never_runs_a_queued_start() {
         3,
         Serve::default(),
         false,
-        Duration::from_secs(5),
+        GRACE,
         gated(&gates, &started, &dropped),
     );
     assert_eq!(rig.start(Press(1), "a"), Ok(ReqId::new(1)));
@@ -2266,7 +2273,7 @@ fn race_settled(harness: &mut Harness, st: StateId<Racer>, round: u64) -> RaceAc
 /// refused, and were answered `Closed`.
 fn race_round(runtime: &tokio::runtime::Runtime, round: u64) -> [usize; 3] {
     let ran = Arc::new(Mutex::new(Vec::<u64>::new()));
-    let mut scope = Scope::new(runtime.handle()).with_grace(Duration::from_secs(5));
+    let mut scope = Scope::new(runtime.handle()).with_grace(GRACE);
     let (mut harness, st) = racer(&mut scope, &ran);
     let go = Arc::new(Barrier::new(2));
     let closer = {
@@ -2396,7 +2403,7 @@ fn race_round(runtime: &tokio::runtime::Runtime, round: u64) -> [usize; 3] {
 ///   no row settles `Lost`, since the grace lets every call answer.
 ///
 /// The drained-`Closed` path is reached in some rounds only (a count is
-/// printed, not asserted). The server's drop is not raced here (the 5 s
+/// printed, not asserted). The server's drop is not raced here (the
 /// grace lets every call answer first): its paths are pinned by the
 /// deterministic tests below and the calls' loom model
 /// (`tests/loom_calls.rs`), whose window drains the inbox while the server
