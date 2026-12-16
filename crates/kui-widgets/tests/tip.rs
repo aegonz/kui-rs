@@ -719,7 +719,9 @@ fn a_tip_gone_while_it_waits_or_shows_shows_nothing() {
     let mut w = Window::new(Scene::Rows);
     w.move_to("e", 0);
     w.hide(true, 200);
+    w.take_frames();
     w.run(1_000);
+    assert_eq!(w.take_frames(), 0, "its wait ends with no frame");
     assert_eq!(w.phases.popups().open, 0, "nothing for a tip that left");
     w.hide(false, 1_100);
     w.move_off(1_200);
