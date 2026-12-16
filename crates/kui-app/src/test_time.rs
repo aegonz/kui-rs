@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,13 @@ pub(crate) fn strict() -> bool {
 
 /// The most one poll of [`Running`] counts.
 pub(crate) const POLL_MOST: Duration = Duration::from_secs(1);
+
+/// The longest a test waits for a step that only a hang never takes, in
+/// [`Running`] time: a stopped run counts little of it.
+pub(crate) const NO_HURRY: Duration = Duration::from_mins(1);
+
+/// How long one slice of [`recv`] waits on the wall clock before it polls.
+const SLICE: Duration = Duration::from_millis(10);
 
 /// The time a process ran, read from its own polls: each adds what passed
 /// since the last, but at most [`POLL_MOST`]. A process stopped for a
@@ -71,4 +79,18 @@ pub(crate) fn counted<T>(call: impl FnOnce() -> T) -> (T, Duration) {
     let out = call();
     done.store(true, Ordering::Release);
     (out, poller.join().expect("the poller ends"))
+}
+
+/// `rx.recv_timeout(most)`, with `most` read in [`Running`] time: the wait
+/// is made in short slices, each polled, so a run stopped for minutes while
+/// it waits counts at most [`POLL_MOST`] of the stop, and a message that
+/// never comes still runs it out.
+pub(crate) fn recv<T>(rx: &mpsc::Receiver<T>, most: Duration) -> Result<T, mpsc::RecvTimeoutError> {
+    let mut running = Running::new();
+    loop {
+        match rx.recv_timeout(SLICE) {
+            Err(mpsc::RecvTimeoutError::Timeout) if running.poll() < most => {}
+            got => return got,
+        }
+    }
 }
