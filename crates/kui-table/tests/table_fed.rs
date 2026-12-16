@@ -625,6 +625,57 @@ fn a_click_lets_the_watched_row_go() {
     assert_eq!(fed.shown_row(key), Some(newest));
 }
 
+/// A settle the row table refused leaves its slots showing none, blank,
+/// and the book stale. A click before the next frame (it reveals nothing,
+/// so it realizes nothing) follows every slot again, as the realize's walk
+/// does, and its settle shows each row in view before the frame: the
+/// watch-only follow is for a book that is not stale (F-1027).
+#[test]
+fn a_click_after_a_refused_settle_names_every_row_again() {
+    let mut fed = Fed::new(1_000, 24);
+    fed.frame();
+    kui_table::testing::refuse_assign(true);
+    fed.wheel_only(-2_000.0);
+    kui_table::testing::refuse_assign(false);
+    let top = fed.top_row();
+    assert!(
+        top >= 50,
+        "the wheel scrolled past the rows on glass: {top}"
+    );
+    // The control: the refused settle left the rows in view blank.
+    let blank = (top..top + 10)
+        .filter(|&p| {
+            let key = fed.keys[p as usize];
+            fed.shown_row(key).is_none_or(|row| row == WAITING)
+        })
+        .count();
+    assert_eq!(blank, 10, "the refused settle showed none");
+    // The 5th row under the head, on glass before the wheel.
+    fed.click_only(Point::new(100.0, 20.0 + 4.5 * 20.0));
+    assert_eq!(fed.cursor(), Some(fed.keys[4]), "the row on glass");
+    for p in top..top + 10 {
+        let key = fed.keys[p as usize];
+        assert_eq!(
+            fed.shown_row(key),
+            Some(row_of_key(p)),
+            "row {p} shows before the frame"
+        );
+    }
+    fed.frame();
+    fed.assert_rows_shown(10);
+    // The cursor's row, out of the window, is watched.
+    let newest = Row {
+        amount: 42,
+        ..row_of_key(4)
+    };
+    let wakes = fed.wakes();
+    fed.tx.upsert(fed.keys[4], newest).unwrap();
+    assert!(
+        fed.wakes() > wakes,
+        "the watched row's write wakes the window"
+    );
+}
+
 /// A navigation key on the focused table settles in its handler: the row
 /// it moved the cursor to shows before the frame.
 #[test]

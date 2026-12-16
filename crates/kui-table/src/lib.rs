@@ -85,5 +85,5 @@ pub use table::{RowsBody, SlotRowBody, Table, TableBody, TableHeadBody};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing {
-    pub use crate::fed::hold_row;
+    pub use crate::fed::{hold_row, refuse_assign};
 }
