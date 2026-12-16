@@ -1317,7 +1317,7 @@ fn a_pop_up_opened_against_a_hidden_anchor_is_never_drawn() {
     assert_eq!(run(true), None, "planted: drawn with no placement row");
 }
 
-/// F-819: a hovered panel whose pop-up a dispatch with no input dismisses
+/// A hovered panel whose pop-up a dispatch with no input dismisses
 /// hears its `Leave` in that dispatch, right after the dismissal.
 #[test]
 fn a_hovered_panel_hears_leave_at_a_dismissal_with_no_input() {
@@ -1351,7 +1351,7 @@ fn a_handlers_unmount_of_an_anchor_dismisses_before_the_next_input() {
     let (x, y) = (at.x + 5.0, at.y + 5.0);
     win.send(&[down(x, y), up(x, y)]);
     // The panel was hovered: it hears its `Leave` as its root goes, right
-    // after the dismissal (F-819); the release reaches no panel.
+    // after the dismissal; the release reaches no panel.
     assert_eq!(
         win.take(),
         [

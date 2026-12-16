@@ -318,7 +318,7 @@ pub(crate) struct Overlay {
     /// The window's key homes: the nodes a key goes to first while nothing
     /// has the focus ([`Lease::set_key_home`], F-932).
     pub(super) key_homes: KeyHomes,
-    /// The hovered nodes that unmounted, to hear `Leave` (F-819).
+    /// The hovered nodes that unmounted, to hear `Leave`.
     pub(super) left_hovered: LeftHovered,
 }
 
@@ -393,7 +393,7 @@ impl KeyHomes {
 }
 
 /// Room made for the hovered nodes that unmount between two checks, at the
-/// first (F-819): a hover chain is a path, and its gone part rarely passes
+/// first: a hover chain is a path, and its gone part rarely passes
 /// a few nodes. Past it the list grows.
 const LEFT_HOVERED_ROOM: usize = 16;
 
@@ -699,7 +699,7 @@ impl Tree {
         if let Some(overlay) = self.overlay.as_deref_mut() {
             overlay.owners.leave(node);
             // A hovered node whose own handler unmounted it: its body waits
-            // for its `Leave` (F-819).
+            // for its `Leave`.
             if let Some(entry) = overlay
                 .left_hovered
                 .0

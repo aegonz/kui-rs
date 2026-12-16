@@ -649,7 +649,7 @@ fn a_types_first_unmount_allocates_nothing() {
     );
 }
 
-/// The `Leave`s [`Spot`]s heard (F-819's allocation test).
+/// The `Leave`s [`Spot`]s heard.
 static SPOT_LEAVES: AtomicU32 = AtomicU32::new(0);
 
 /// A 100 x 100 leaf the pointer can hover; it counts its `Leave`s. Sized,
@@ -702,7 +702,7 @@ fn hover_round(phases: &mut Phases, delta: &mut FrameDelta, pending: &mut Pendin
     phases.rehover(now);
 }
 
-/// F-819: hover changes and a hovered node's unmount allocate nothing once
+/// Hover changes and a hovered node's unmount allocate nothing once
 /// warm: the flag's writes, the kept body and its `Leave`, and the list on
 /// the window's cold side, whose room is made at its first use.
 #[test]

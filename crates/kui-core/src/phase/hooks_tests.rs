@@ -449,7 +449,7 @@ fn a_build_hears_the_next_dispatch_once() {
     assert!(w.send(&[]).is_empty(), "once");
 }
 
-/// F-819: a hovered node a call's handler unmounts hears its `Leave` before
+/// A hovered node a call's handler unmounts hears its `Leave` before
 /// the focus that handler asked moves.
 #[test]
 fn a_hovered_node_a_calls_handler_unmounts_hears_leave_before_the_focus() {

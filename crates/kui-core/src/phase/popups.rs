@@ -1464,7 +1464,7 @@ impl Phases {
             }
         }
         // A hovered node a call's handler unmounted hears its `Leave` now,
-        // before the focus it asked moves (F-819).
+        // before the focus it asked moves.
         self.leave_gone_owed(Stamp::at(now), now);
     }
 
@@ -1784,7 +1784,7 @@ impl Phases {
     /// [`Event::Dismiss`] to each root ([`crate::input::Pass::Direct`]).
     /// A pop-up with an exit then fades out, latched, its root mounted and
     /// inert ([`Life::Closing`]); one with none unmounts and is latched.
-    /// Then the hovered nodes that went hear their `Leave` (F-819). A focus
+    /// Then the hovered nodes that went hear their `Leave`. A focus
     /// its handler asked for is the caller's to take.
     #[cold]
     #[inline(never)]
@@ -1849,8 +1849,7 @@ impl Phases {
             }
         }
         // A hovered node a dismissal's handler unmounted, or that went with
-        // its pop-up, hears its `Leave` now, before the focus it asked moves
-        // (F-819).
+        // its pop-up, hears its `Leave` now, before the focus it asked moves.
         self.leave_gone_owed(stamp, now);
     }
 
