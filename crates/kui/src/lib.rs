@@ -48,7 +48,8 @@
 //!   [`App`]'s run loads the zone data on a worker at start.
 //! - With the `audio` feature (off by default), `kui::audio` (kui-audio):
 //!   lock-free audio cues, 32-voice scalar + NEON mixer, offline WAV/sinc bank
-//!   loader and macOS CoreAudio AUHAL output.
+//!   loader and macOS CoreAudio AUHAL output. With `testing` too,
+//!   `kui::audio::testing` adds its fake output and devices for tests.
 //!
 //! Glob the modules, never `kui::*`: that would bring [`core`] into scope,
 //! and a path that starts `core::` would then mean kui-core rather than

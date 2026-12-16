@@ -71,12 +71,16 @@ const K_AUDIO_OBJECT_SYSTEM_OBJECT: AudioObjectID = 1;
 const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = fourcc(b"glob");
 const K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: u32 = fourcc(b"outp");
 const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+#[cfg(any(test, feature = "testing"))]
 const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = fourcc(b"dev#");
 const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = fourcc(b"dOut");
 const K_AUDIO_HARDWARE_PROPERTY_SLEEPING_IS_ALLOWED: u32 = fourcc(b"slep");
 const K_AUDIO_HARDWARE_PROPERTY_SERVICE_RESTARTED: u32 = fourcc(b"srst");
+#[cfg(any(test, feature = "testing"))]
 const K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE: u32 = fourcc(b"tran");
+#[cfg(any(test, feature = "testing"))]
 const K_AUDIO_DEVICE_TRANSPORT_TYPE_BUILT_IN: u32 = fourcc(b"bltn");
+#[cfg(any(test, feature = "testing"))]
 const K_AUDIO_OBJECT_PROPERTY_NAME: u32 = fourcc(b"lnam");
 const K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE: u32 = fourcc(b"nsrt");
 const K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE: u32 = fourcc(b"livn");
@@ -283,6 +287,7 @@ unsafe extern "C" {
     fn CFNumberGetTypeID() -> CFTypeID;
     fn CFNumberGetValue(number: CFTypeRef, the_type: isize, value_ptr: *mut c_void) -> u8;
     fn CFRelease(cf: CFTypeRef);
+    #[cfg(any(test, feature = "testing"))]
     fn CFStringGetCString(
         the_string: CFStringRef,
         buffer: *mut core::ffi::c_char,
@@ -403,6 +408,7 @@ impl MacosDiag {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn reset_timing(&self) {
         self.timing_samples.store(0, Ordering::Relaxed);
         self.min_lead_ns.store(i64::MAX, Ordering::Relaxed);
@@ -414,6 +420,7 @@ impl MacosDiag {
 }
 
 /// Snapshot of real-device macOS callback timing diagnostics for AU-1c tests.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MacosTimingSnapshot {
     pub callbacks: u64,
@@ -1532,6 +1539,7 @@ impl Drop for MacosHal {
 }
 
 /// Result of `macos_probe_stop_barrier` (MT-D5 §5 AU-1c test 10, §8).
+#[cfg(any(test, feature = "testing"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StopBarrierReport {
     pub cycles_completed: usize,
@@ -1545,6 +1553,7 @@ pub struct StopBarrierReport {
 /// Reads the macOS built-in output device's latency terms (`device_ns`,
 /// `stream_ns`, `unit_ns = 0`, `safety_offset_ns`, `out_latency_ns`) without
 /// changing the user's system default output device (MT-D5 §5 AU-1c test 9).
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn read_builtin_output_latency() -> Option<OutputLatency> {
     let addr = prop_addr(
         K_AUDIO_HARDWARE_PROPERTY_DEVICES,
@@ -1616,6 +1625,7 @@ pub(crate) fn read_builtin_output_latency() -> Option<OutputLatency> {
 
 /// Reads `dev`'s output latency terms at its nominal rate and buffer size
 /// (`unit_ns = 0`: no unit is open), without opening or changing anything.
+#[cfg(any(test, feature = "testing"))]
 fn read_device_latency_terms(dev: AudioObjectID) -> OutputLatency {
     let rate = get_prop_f64(
         dev,
@@ -1668,6 +1678,7 @@ fn read_device_latency_terms(dev: AudioObjectID) -> OutputLatency {
 /// The default output device's id, name, transport type and latency terms
 /// (F-766: a real-device proof records them before it measures), or `None`
 /// with no default output.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn read_default_output() -> Option<(u32, String, u32, OutputLatency)> {
     let dev = read_default_output_id()?;
     let transport = get_prop_u32(
@@ -1687,6 +1698,7 @@ pub(crate) fn read_default_output() -> Option<(u32, String, u32, OutputLatency)>
 }
 
 /// The default output device's id, or `None` with no default output.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn read_default_output_id() -> Option<u32> {
     get_prop_u32(
         K_AUDIO_OBJECT_SYSTEM_OBJECT,
@@ -1699,6 +1711,7 @@ pub(crate) fn read_default_output_id() -> Option<u32> {
 }
 
 /// `dev`'s name (`kAudioObjectPropertyName`), empty when it has none.
+#[cfg(any(test, feature = "testing"))]
 fn read_device_name(dev: AudioObjectID) -> String {
     let addr = prop_addr(
         K_AUDIO_OBJECT_PROPERTY_NAME,
@@ -1747,6 +1760,7 @@ fn read_device_name(dev: AudioObjectID) -> String {
 /// callback is actively spinning for `spin_ns`, checking that `Stop` always
 /// returns at or after the spinning callback's exit stamp (MT-D5 §5 AU-1c
 /// test 10). Plays strictly at gain `0.0`.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn probe_stop_barrier(
     cycles: usize,
     spin_ns: u64,

@@ -18,12 +18,21 @@ default = []
 # Forces the platform-free stub backend even on macOS so stub behavior is
 # testable on macOS hosts (MT-D5 §5 AU-1c test 8).
 force-stub = []
+# The fakes (`testing`: FakeOutput, FakePropertySource, FakeHal and the
+# mixer's comparison hooks). Off by default, so no build that ships carries
+# them; this crate's own tests and benches turn it on (the dev-dependency
+# below), and so does the facade's `testing` with its `audio`.
+testing = []
 
 # Direct normal dependencies stay strictly `kui-types` and `kui-frame`
 # (MT-D5 §2.1, §5 AU-1c test 7).
 [dependencies]
 kui-frame.workspace = true
 kui-types.workspace = true
+
+# The `testing` feature for this crate's own tests and benches.
+[dev-dependencies]
+kui-audio = { path = ".", features = ["testing"] }
 
 # Only non-loom builds pull allocation counters and Criterion benchmarks so
 # `--cfg loom` stays minimal and fast.
