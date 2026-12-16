@@ -25,7 +25,7 @@ use super::tests::exit_executor;
 use super::*;
 use crate::persist::PERSIST_FLUSH_BOUND;
 use crate::persist::tests::{flushes, last, last_wait};
-use crate::test_time::{Running, counted};
+use crate::test_time::{Running, counted, strict};
 
 /// The child's environment variable: the case it runs.
 const CHILD: &str = "KUI_APP_EXIT_FLUSH_CHILD";
@@ -39,10 +39,12 @@ const PARENT: &str = "KUI_APP_EXIT_FLUSH_PARENT";
 /// about this).
 const WATCHDOG: Duration = Duration::from_secs(30);
 
-/// What a bounded exit may take past [`PERSIST_FLUSH_BOUND`]: the hook, the
-/// worker's stop and the scheduler, on a loaded machine. The design's row
-/// `exit/flush_bound` gives 5 ms on a quiet one; each case prints the whole
-/// exit's time and the flush's own wait.
+/// What a bounded exit may take past [`PERSIST_FLUSH_BOUND`] on the wall
+/// clock, asserted only under [`strict`] (the timing check's quiet run;
+/// elsewhere [`LOOSE`] holds, in counted time): the hook, the worker's stop
+/// and the scheduler. The design's row `exit/flush_bound` gives 5 ms on a
+/// quiet machine; each case prints the whole exit's time and the flush's
+/// own wait.
 const SLACK: Duration = Duration::from_millis(100);
 
 /// A bound on an exit with a held store, in counted time ([`counted`]),
@@ -382,9 +384,10 @@ fn saved_then_changed<T: Persisted>(dir: &TempDir, first: T, then: T) -> Store<T
 }
 
 /// Test 31 (`flush_bounded`): a store whose save never finishes does not
-/// hold the exit past [`PERSIST_FLUSH_BOUND`] (plus [`SLACK`]); the exit
+/// hold the exit past [`PERSIST_FLUSH_BOUND`] (plus [`SLACK`] on a quiet
+/// machine, under [`strict`]; [`LOOSE`] in counted time on any); the exit
 /// did wait for it, the flush says it timed out, and the file is the last
-/// good save.
+/// good save. On the timing check's strict list.
 #[test]
 fn flush_bounded() {
     in_child("bounded");
@@ -395,9 +398,9 @@ fn bounded() {
     let store = saved_then_changed(&dir, Stuck(1), Stuck(1));
     NEVER.store(true, Ordering::SeqCst);
     store.set(Stuck(2));
-    let took = timed_end(None, Ending::default(), false);
+    let (took, counted_took) = counted(|| timed_end(None, Ending::default(), false));
     println!(
-        "bounded: the exit took {took:?}, the flush {:?} (bound {PERSIST_FLUSH_BOUND:?})",
+        "bounded: the exit took {took:?} ({counted_took:?} counted), the flush {:?} (bound {PERSIST_FLUSH_BOUND:?})",
         last_wait()
     );
     assert_eq!(last(), Some(Flushed::TimedOut));
@@ -405,7 +408,10 @@ fn bounded() {
         took >= PERSIST_FLUSH_BOUND,
         "it waited for the store: {took:?}"
     );
-    assert!(took <= PERSIST_FLUSH_BOUND + SLACK, "bounded: {took:?}");
+    assert!(counted_took < LOOSE, "bounded: {counted_took:?} counted");
+    if strict() {
+        assert!(took <= PERSIST_FLUSH_BOUND + SLACK, "bounded: {took:?}");
+    }
     assert_eq!(stuck_on_disk(&dir.0), Some(1), "the last good save");
     // The save thread stays parked in the value's serialization until the
     // child ends.
@@ -584,7 +590,8 @@ fn session_marker() {
 
 /// Test 66 (`hung_update_does_not_hold_exit`): a thread parked for good
 /// inside a store's `update`, holding its value's lock: the exit returns
-/// within the bound, and the file is the last good save.
+/// within the bound (as test 31 reads it), and the file is the last good
+/// save. On the timing check's strict list.
 #[test]
 fn hung_update_does_not_hold_exit() {
     in_child("hung_update");
@@ -605,15 +612,18 @@ fn hung_update() {
         });
     });
     entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_mins(1))
         .expect("the writer holds the value");
-    let took = timed_end(None, Ending::default(), false);
+    let (took, counted_took) = counted(|| timed_end(None, Ending::default(), false));
     println!(
-        "hung_update: the exit took {took:?}, the flush {:?}",
+        "hung_update: the exit took {took:?} ({counted_took:?} counted), the flush {:?}",
         last_wait()
     );
     assert_eq!(last(), Some(Flushed::TimedOut));
-    assert!(took <= PERSIST_FLUSH_BOUND + SLACK, "bounded: {took:?}");
+    assert!(counted_took < LOOSE, "bounded: {counted_took:?} counted");
+    if strict() {
+        assert!(took <= PERSIST_FLUSH_BOUND + SLACK, "bounded: {took:?}");
+    }
     assert_eq!(on_disk::<Other>(&dir.0), Some(Other { n: 1 }));
     std::mem::forget(store);
 }
