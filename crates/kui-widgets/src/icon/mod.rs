@@ -222,19 +222,22 @@ impl GlyphRoles {
         self.sets
     }
 
-    /// The first role, and the weight, whose icon `fonts` cannot draw in
-    /// that weight nor in Regular, as [`paint_icon`] falls back.
+    /// The first role, and the weight asked for, whose icon `fonts` cannot
+    /// draw in that weight nor in any [`IconWeight::NEAREST`] one, as
+    /// [`paint_icon`] falls back.
     ///
-    /// That is a set with neither the weight nor a Regular face, which
-    /// would draw the icon as nothing (the library refuses a code point its
-    /// faces lack, and [`Self::new`] an index past a set's codes). An app
+    /// The library refuses a set with no face and a code point its faces
+    /// lack, and [`Self::new`] an index past a set's codes, so that is a set
+    /// `fonts` was not built with, whose icons would draw as nothing. An app
     /// checks once, as its window opens.
     #[must_use]
     pub fn missing_in(&self, fonts: &FontLibrary) -> Option<(Glyph, IconWeight)> {
         let em = IconWeights::SMALL_EM;
         let drawn = |id, weight| {
             fonts.icon(id, weight, em).is_some()
-                || fonts.icon(id, IconWeight::Regular, em).is_some()
+                || IconWeight::NEAREST
+                    .iter()
+                    .any(|&nearest| fonts.icon(id, nearest, em).is_some())
         };
         Glyph::ALL.into_iter().find_map(|glyph| {
             let id = self.icon(glyph);
@@ -439,8 +442,12 @@ impl<S: IconSource> Body for IconBody<S> {
 /// This is how a control draws an icon on itself, in the ink its
 /// [`paint_part`](crate::paint_part) returned.
 ///
-/// The weight is `weights`' for the size in device pixels, or Regular where
-/// the icon's set lacks that weight. Returns whether it was drawn: `false`
+/// The weight is `weights`' for the size in device pixels, or, where the
+/// icon's set lacks that weight, the nearest it has: Regular, then Bold,
+/// then Fill ([`IconWeight::NEAREST`]). A set may hold only the weights
+/// its theme names (kui-icons links one face per weight feature). A
+/// fallback changes the look with no error, so the first of each icon and
+/// weight is logged at debug level. Returns whether it was drawn: `false`
 /// in a box smaller than the smallest size, and when the set lacks the
 /// icon.
 pub fn paint_icon(
@@ -457,6 +464,39 @@ pub fn paint_icon(
     };
     let px = size.points();
     let weight = weights.at(icon_em_px(px, cx.scale()));
-    cx.icon(rect, id, weight, px, ink)
-        || (weight != IconWeight::Regular && cx.icon(rect, id, IconWeight::Regular, px, ink))
+    if cx.icon(rect, id, weight, px, ink) {
+        return true;
+    }
+    for nearest in IconWeight::NEAREST {
+        if nearest != weight && cx.icon(rect, id, nearest, px, ink) {
+            fell_back(id, weight, nearest);
+            return true;
+        }
+    }
+    false
+}
+
+/// Log, once per icon and weight asked for, that `id` was drawn in `drawn`
+/// for want of `asked`. With debug logging off it is one level check
+/// (and nothing in a release build: the workspace caps its level at warn
+/// there); with it on, a short lock and scan of the icons said so far.
+#[cold]
+fn fell_back(id: IconId, asked: IconWeight, drawn: IconWeight) {
+    use std::sync::{Mutex, PoisonError};
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    static SAID: Mutex<Vec<(IconId, IconWeight)>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if said.contains(&(id, asked)) {
+        return;
+    }
+    said.push((id, asked));
+    drop(said);
+    tracing::debug!(
+        ?id,
+        ?asked,
+        ?drawn,
+        "an icon's set lacks the weight asked for: drawn in the nearest it has"
+    );
 }

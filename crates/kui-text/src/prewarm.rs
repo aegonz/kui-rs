@@ -447,11 +447,13 @@ impl TextEngine {
         engine.declared = declared.styles.len() as u32;
         engine.prewarm_icons = (declared.icons.iter())
             .filter_map(|icon| {
-                // Each weight, or Regular where the set lacks it, as an
-                // icon is drawn (kui-widgets' `paint_icon`).
+                // Each weight, or the nearest the set has where it lacks
+                // it, as an icon is drawn (kui-widgets' `paint_icon`).
                 let in_weight = |weight| {
-                    (library.unsized_icon(icon.id, weight))
-                        .or_else(|| library.unsized_icon(icon.id, IconWeight::Regular))
+                    library.unsized_icon(icon.id, weight).or_else(|| {
+                        (IconWeight::NEAREST.iter())
+                            .find_map(|&nearest| library.unsized_icon(icon.id, nearest))
+                    })
                 };
                 let held = [icon.weights.regular, icon.weights.small].map(in_weight);
                 held.iter()

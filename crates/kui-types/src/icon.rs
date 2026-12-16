@@ -37,6 +37,14 @@ pub enum IconWeight {
     Fill,
 }
 
+impl IconWeight {
+    /// The weights an icon is drawn in, in order, where its set lacks the
+    /// one asked for: a set may hold only the weights its theme names.
+    /// Paint, the check of a theme's roles and the glyph prewarm all take
+    /// this order, so what is prewarmed is what is drawn.
+    pub const NEAREST: [Self; 3] = [Self::Regular, Self::Bold, Self::Fill];
+}
+
 /// The weights icons are drawn in: one, and another for the smallest.
 ///
 /// A stroke drawn for 16 pixels is thinner than a pixel in 12. Small is

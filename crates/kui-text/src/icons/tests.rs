@@ -639,7 +639,9 @@ fn the_glyph_prewarm_gives_the_icons_a_paint_asks_for() {
 
 /// An icon prewarmed in two weights takes the one its em in device pixels
 /// takes: the small weight for 12 points at 1x, the regular at 2x. A
-/// weight the set lacks is prewarmed in Regular, as it is drawn.
+/// weight the set lacks is prewarmed in the nearest it has
+/// ([`IconWeight::NEAREST`]), as it is drawn: Regular where the set has
+/// it, else Bold.
 #[test]
 fn the_glyph_prewarm_picks_the_weight_by_device_em() {
     let weights = IconWeights {
@@ -671,6 +673,15 @@ fn the_glyph_prewarm_picks_the_weight_by_device_em() {
         keys(&regular_only, icon, 1.0),
         [key(&regular_only, icon, IconWeight::Regular, 12)]
     );
+    let bold_only = library_with(&[set_of([None, Some(&IconFace::default()), None])]);
+    for scale in [1.0, 2.0] {
+        let em = icon_em_px(12.0, scale);
+        assert_eq!(
+            keys(&bold_only, icon, scale),
+            [key(&bold_only, icon, IconWeight::Bold, em)],
+            "{scale}"
+        );
+    }
 }
 
 /// The committed test face is what the writer writes. To rewrite it after

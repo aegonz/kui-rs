@@ -1811,6 +1811,7 @@ dependencies = [
  "kui-text",
  "kui-types",
  "kui-widgets",
+ "tracing",
 ]
 
 [[package]]
