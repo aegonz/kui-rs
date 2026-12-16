@@ -125,6 +125,15 @@
 //!   holding a node deadline an hour away; per frame a pointer move over
 //!   the leaf, then the press and release, every dispatch armed and none
 //!   due (1.3 P0).
+//! - `core/key_route_unfocused`, `_home`, `_homes_4` and `_stale_4`: the
+//!   same press and release with nothing focused (F-932's no-focus route),
+//!   in `core/key_route`'s wrappers over a deck of four pages, each with a
+//!   `KEYS` leaf; only the first page is awake. `unfocused` names no key
+//!   home (the press goes to the root); `home` names the first page's leaf,
+//!   which hears it first; `homes_4` names all four, so the press passes
+//!   over the three sleeping ones to the oldest; `stale_4` names the four
+//!   and unmounts them, so it passes over four stale ids to the root. Each
+//!   checks its route in debug builds.
 //! - `core/reconcile_10k_{equal,one,move,move_down}`: a root that
 //!   reconciles 10,000 keyed children, each bound to a `u64` its Paint
 //!   reads. Per frame the root's Build re-runs and compares every child:
@@ -210,9 +219,9 @@ use kui_core::ab::{
     BoxedLoad, CaretLoad, CellStore, CellStoreEqual, ChainTickArm, ChainTickLoad,
     DecoratedTextLoad, FocusLoad, FocusScopesLoad, FocusTabsLoad, FreshKind, FreshPaintLoad,
     GridLoad, HiddenOneshotLoad, HitLoad, IconLoad, KeyRouteDeadlineLoad, KeyRouteHotkeysLoad,
-    KeyRouteLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad, NumFormatLoad,
-    NumericDecoratedLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad, PaletteLoad,
-    ReconcileLoad, RowsLoad, TextLoad, TextStep,
+    KeyRouteLoad, KeyRouteUnfocusedLoad, LayoutLoad, LayoutStep, LoopOutsideKind, LoopOutsideLoad,
+    NumFormatLoad, NumericDecoratedLoad, PaintKind, PaintLoad, PaintWakeKind, PaintWakeLoad,
+    PaletteLoad, ReconcileLoad, RowsLoad, TextLoad, TextStep, UnfocusedHomes,
 };
 use kui_text::FontLibrary;
 use kui_types::catalog::CatalogId;
@@ -324,6 +333,19 @@ const KEY_ROUTE: &str = "core/key_route";
 const KEY_ROUTE_TYPING: &str = "core/key_route_typing";
 const KEY_ROUTE_BOTH: &str = "core/key_route_both";
 const KEY_ROUTE_DEADLINE: &str = "core/key_route_deadline";
+/// The no-focus key-route workloads: name and the key homes named.
+const KEY_ROUTE_UNFOCUSED: &[(&str, UnfocusedHomes)] = &[
+    ("core/key_route_unfocused", UnfocusedHomes::None),
+    ("core/key_route_unfocused_home", UnfocusedHomes::One),
+    (
+        "core/key_route_unfocused_homes_4",
+        UnfocusedHomes::FourOldestHears,
+    ),
+    (
+        "core/key_route_unfocused_stale_4",
+        UnfocusedHomes::FourStale,
+    ),
+];
 
 /// The reconcile workloads: all children equal, one unequal, one moved
 /// up, one moved down.
@@ -441,6 +463,10 @@ pub const NAMES: &[&str] = &[
     KEY_ROUTE_TYPING,
     KEY_ROUTE_BOTH,
     KEY_ROUTE_DEADLINE,
+    KEY_ROUTE_UNFOCUSED[0].0,
+    KEY_ROUTE_UNFOCUSED[1].0,
+    KEY_ROUTE_UNFOCUSED[2].0,
+    KEY_ROUTE_UNFOCUSED[3].0,
     RECONCILE[0],
     RECONCILE[1],
     RECONCILE[2],
@@ -655,9 +681,15 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
 }
 
 /// The key routing rows ([`KEY_ROUTE`], [`KEY_ROUTE_TYPING`],
-/// [`KEY_ROUTE_BOTH`] and [`KEY_ROUTE_DEADLINE`]); `None` for any other
-/// name.
+/// [`KEY_ROUTE_BOTH`], [`KEY_ROUTE_DEADLINE`] and
+/// [`KEY_ROUTE_UNFOCUSED`]); `None` for any other name.
 fn key_route(name: &str, advisory: bool) -> Option<WorkloadRun> {
+    if let Some(&(_, which)) = KEY_ROUTE_UNFOCUSED.iter().find(|row| row.0 == name) {
+        let mut load = KeyRouteUnfocusedLoad::new(which);
+        return Some(measure(name, advisory, |k| {
+            black_box(load.frame(k));
+        }));
+    }
     if name == KEY_ROUTE {
         let mut load = KeyRouteLoad::new();
         return Some(measure(name, advisory, |k| {

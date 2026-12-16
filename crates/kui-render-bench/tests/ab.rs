@@ -187,6 +187,8 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          core/focus_1k\ncore/focus_tabs_1k\ncore/focus_scopes_1k\n\
          core/focus_scopes_1k_unmarked\ncore/key_route\n\
          core/key_route_typing\ncore/key_route_both\ncore/key_route_deadline\n\
+         core/key_route_unfocused\ncore/key_route_unfocused_home\n\
+         core/key_route_unfocused_homes_4\ncore/key_route_unfocused_stale_4\n\
          core/reconcile_10k_equal\ncore/reconcile_10k_one\ncore/reconcile_10k_move\n\
          core/reconcile_10k_move_down\n\
          core/paint_tick\ncore/paint_equal\ncore/paint_full\n\
@@ -269,7 +271,9 @@ fn the_binary_lists_and_measures_the_render_workloads() {
 /// The hit-test workloads and the focus one, measured through the binary
 /// as the gate does: warm, a pointer move's dispatch, frame and re-test
 /// allocate nothing, and so do a tape's mount and the index's extension, a
-/// move, and a click's or a Tab's focus move.
+/// move, and a click's or a Tab's focus move, and a key press with or with
+/// no focus. The test profile keeps debug checks, so each no-focus row's
+/// frame checks its route here.
 #[test]
 fn the_hit_workloads_allocate_nothing_once_warm() {
     let exe = env!("CARGO_BIN_EXE_kui-render-bench");
@@ -309,7 +313,11 @@ fn the_hit_workloads_allocate_nothing_once_warm() {
             "core/key_route",
             "core/key_route_typing",
             "core/key_route_both",
-            "core/key_route_deadline"
+            "core/key_route_deadline",
+            "core/key_route_unfocused",
+            "core/key_route_unfocused_home",
+            "core/key_route_unfocused_homes_4",
+            "core/key_route_unfocused_stale_4"
         ]
     );
     for run in &runs {
