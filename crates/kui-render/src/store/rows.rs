@@ -1491,6 +1491,26 @@ mod tests {
         assert!(rows.rewritten(1));
     }
 
+    /// A plot row: a clip row whose own affine scales and flips its
+    /// content (data to the node's units) while its box stays in its
+    /// parent's units, unmapped by that affine.
+    #[test]
+    fn a_clip_row_s_box_is_in_its_parent_s_units_and_its_own_map_scales_and_flips() {
+        let mut rows = Rows::new(2);
+        let mut delta = FrameDelta::new();
+        let map = [[2.0, 0.0], [0.0, -1.0], [10.0, 70.0]];
+        let mut plot = RowLocal::new(None, RowKind::Clip).with_affine(map);
+        plot.params = [10.0, 20.0, 210.0, 120.0];
+        delta.write_row(id(0), plot);
+        delta.write_row(id(1), RowLocal::new(Some(at(0)), RowKind::Opacity));
+        rows.apply(&delta);
+        rows.resolve();
+        assert_eq!(rows.resolved[0].clip_box, [10.0, 20.0, 210.0, 120.0]);
+        assert_eq!(rows.resolved[0].affine, map);
+        assert_eq!(rows.resolved[1].affine, map);
+        assert_eq!(rows.resolved[1].clip_box, [10.0, 20.0, 210.0, 120.0]);
+    }
+
     #[test]
     fn clip_row_clips_descendants_without_scroll_rounding() {
         let mut rows = Rows::new(4);

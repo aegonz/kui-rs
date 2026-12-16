@@ -1299,6 +1299,13 @@ impl FrameDelta {
         bytemuck::cast_slice(&self.bytes.as_bytes()[start..start + write.bytes()])
     }
 
+    /// A range write's points as bytes, in whole 16-byte units: an odd
+    /// count ends with one point of padding, whose bytes are not defined.
+    pub fn range_bytes(&self, write: &RangeWrite) -> &[u8] {
+        let start = write.offset as usize;
+        &self.bytes.as_bytes()[start..start + write.count.div_ceil(2) as usize * 16]
+    }
+
     /// The range frees, in no particular order (each index at most once).
     pub fn freed_ranges(&self) -> &[RangeId] {
         &self.freed_ranges

@@ -1116,6 +1116,18 @@ fn window_slab_specs(
             usage: wgpu::BufferUsages::UNIFORM,
             lazy: true,
         },
+        SlabSpec {
+            label: "kui range points",
+            size: u64::from(crate::store::FIRST_POINTS) * crate::store::POINT_BYTES,
+            usage: kind_storage,
+            lazy: true,
+        },
+        SlabSpec {
+            label: "kui range headers",
+            size: u64::from(crate::store::FIRST_HEADERS) * crate::store::HEADER_BYTES,
+            usage: kind_storage,
+            lazy: true,
+        },
     ]
 }
 
@@ -1162,6 +1174,99 @@ fn apply_band_emitters(
         }
         bytes
     };
+}
+
+/// The range part of an apply, at one test: whether the window holds a
+/// range or the delta writes or frees one, the most range header bytes the
+/// apply writes, and its range frees and writes (each may free a block, as
+/// segments' frees and removals do). A window with no chart pays the one
+/// branch.
+#[inline]
+fn range_plan(store: &Store, delta: &FrameDelta) -> (bool, u64, usize) {
+    if store.has_ranges() || delta.has_range_changes() {
+        let changes = delta.freed_ranges().len() + delta.ranges().len();
+        (true, store.range_header_bound(delta), changes)
+    } else {
+        (false, 0, 0)
+    }
+}
+
+/// The palette writes' bytes, for an apply's staging bound.
+#[inline]
+fn palette_bytes(delta: &FrameDelta) -> u64 {
+    delta
+        .palette_writes()
+        .iter()
+        .map(|write| size_of_val(delta.palette_entries(write)) as u64)
+        .sum()
+}
+
+/// Cold apply and upload path for series ranges: never called on windows
+/// that write no range. Points go to their blocks (a fresh block in place,
+/// a block a submission may read through the frame's route), headers
+/// through the frame's route. Nothing binds the slabs yet.
+#[inline(never)]
+fn apply_ranges(
+    shared: &DeviceShared,
+    uploader: &mut Uploader,
+    store: &mut Store,
+    delta: &FrameDelta,
+    frame: Frame,
+    report: &mut ApplyReport,
+) {
+    if delta.has_range_changes() {
+        store.apply_ranges(delta, frame);
+    }
+    let Some(ranges) = store.ranges_mut() else {
+        return;
+    };
+    let (points_grow, headers_grow) = ranges.take_grows();
+    if !ranges.has_writes() && points_grow.is_none() && headers_grow.is_none() {
+        return;
+    }
+    let device = shared.device();
+    uploader.ensure_slab(device, SlabId::Points);
+    uploader.ensure_slab(device, SlabId::RangeHeaders);
+    if let Some(grow) = points_grow {
+        uploader.grow(
+            shared,
+            SlabId::Points,
+            u64::from(grow.records) * crate::store::POINT_BYTES,
+            u64::from(grow.keep) * crate::store::POINT_BYTES,
+        );
+        report.in_place = true;
+    }
+    if let Some(grow) = headers_grow {
+        uploader.grow(
+            shared,
+            SlabId::RangeHeaders,
+            u64::from(grow.records) * crate::store::HEADER_BYTES,
+            u64::from(grow.keep) * crate::store::HEADER_BYTES,
+        );
+        report.in_place = true;
+    }
+    let stale = ranges.has_stale(frame);
+    let mut points = |filter, fresh_route: bool| {
+        let pass = |sink: &mut dyn Sink| ranges.write_points(delta, filter, frame, sink);
+        if fresh_route {
+            uploader.batch_fresh(shared, SlabId::Points, pass)
+        } else {
+            uploader.batch(shared, SlabId::Points, pass)
+        }
+    };
+    report.record_bytes += if report.in_place {
+        points(Filter::All, false)
+    } else {
+        let mut bytes = points(Filter::Fresh, true);
+        if stale {
+            bytes += points(Filter::Stale, false);
+        }
+        bytes
+    };
+    report.record_bytes += uploader.batch(shared, SlabId::RangeHeaders, |sink| {
+        ranges.write_headers(sink)
+    });
+    ranges.written();
 }
 
 /// The window's emitter uniform and 60 s ambient-rebase writes owed for the
@@ -1874,19 +1979,17 @@ impl WindowRenderer {
             // The loss took every row: this FULL delta rewrites the table.
             rows.lose();
         }
-        let palette: u64 = delta
-            .palette_writes()
-            .iter()
-            .map(|write| size_of_val(delta.palette_entries(write)) as u64)
-            .sum();
+        let palette = palette_bytes(delta);
+        let (ranged, range_bound, range_frees) = range_plan(store, delta);
         let bound = u64::from(delta.arena().len())
             + rows.write_bound(delta, full)
             + palette
             + slot_bound * size_of::<kui_records::SlotEntry>() as u64
-            + store.transient_bound();
+            + store.transient_bound()
+            + range_bound;
         // Noted only: the first staged batch takes it.
         uploader.reserve(bound);
-        let frees = delta.removed().len() + delta.segments().len();
+        let frees = delta.removed().len() + delta.segments().len() + range_frees;
         report.in_place = Self::retire_for_apply(shared, uploader, store, frees);
         let frame = Frame {
             fence: uploader.fence(),
@@ -1928,6 +2031,9 @@ impl WindowRenderer {
             if store.emitter_schedule_dirty() {
                 store.sync_emitter_schedule(*planned_time_ns, config.scale);
             }
+        }
+        if ranged {
+            apply_ranges(shared, uploader, store, delta, frame, &mut report);
         }
         for (slot, &slab) in KIND_SLABS.iter().enumerate() {
             if let Some((offset, bytes)) = store.take_transient(slot) {
@@ -2029,6 +2135,15 @@ impl WindowRenderer {
     #[cfg(feature = "testing")]
     pub fn forge_slot_entry(&mut self, index: u32, entry: kui_records::SlotEntry) {
         self.slots.forge(index as usize, entry);
+    }
+
+    /// The series range points slab, once a range was written: for tests
+    /// that copy it out inside a frame ([`Self::render_full_after`]).
+    #[cfg(feature = "testing")]
+    pub fn range_points_buffer(&self) -> Option<wgpu::Buffer> {
+        self.uploader
+            .has_slab(SlabId::Points)
+            .then(|| self.uploader.buffer(SlabId::Points).clone())
     }
 
     /// Overwrite every slab with garbage and forget it was ever written, as

@@ -74,6 +74,10 @@ pub(crate) enum SlabId {
     Emitters = 9,
     /// Overlay-band planned-time uniform (`EmitterGlobals`).
     EmitterGlobals = 10,
+    /// Series range points (`store::RangeStore`).
+    Points = 11,
+    /// Series range headers, 16 bytes a range index.
+    RangeHeaders = 12,
 }
 
 impl SlabId {
@@ -91,10 +95,12 @@ impl SlabId {
         Self::Slots,
         Self::Emitters,
         Self::EmitterGlobals,
+        Self::Points,
+        Self::RangeHeaders,
     ];
 }
 
-pub(crate) const SLABS: usize = 11;
+pub(crate) const SLABS: usize = 13;
 
 /// A slab: mapped on the product route, plain on the degraded one, or
 /// unallocated for lazy slabs until first use.

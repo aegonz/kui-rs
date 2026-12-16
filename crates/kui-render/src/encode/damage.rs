@@ -553,6 +553,25 @@ impl Encoder {
                 }
             }
         }
+        // A range written or freed damages its plot row's box: as the row
+        // is now, or as the last drawn frame read it for a range gone. A
+        // window that never held a range pays the one test.
+        if store.has_ranges() {
+            let Some(plots) = store.range_damage() else {
+                return Err(Full::Overflow);
+            };
+            for &(row, before) in plots {
+                let row = if before {
+                    rows.before(row)
+                } else {
+                    rows.now(row)
+                };
+                // Many ranges under one plot row damage one box once.
+                if !damage.viewed(&row.clip_box) {
+                    damage.view(&row.clip_box)?;
+                }
+            }
+        }
         if rows.moved().is_empty() {
             return Ok(());
         }

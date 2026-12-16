@@ -72,7 +72,7 @@ pub use raster_worker::{
     CHUNK as RASTER_CHUNK, CHUNK_BUDGET as RASTER_CHUNK_BUDGET, Raster, RasterOut, RasterSource,
     RasterStop, RasterWorker,
 };
-pub use store::StoreStats;
+pub use store::{RangeStoreStats, StoreStats};
 pub use upload::{TextureWrite, UploadRoute, UploadStats};
 pub use window::{
     ApplyReport, Counters, FrameReport, FullReason, Outcome, Readback, RetainedTarget,

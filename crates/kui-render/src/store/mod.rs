@@ -40,6 +40,7 @@
 mod alloc;
 mod blocks;
 mod budget;
+mod ranges;
 mod resync;
 mod rows;
 mod segments;
@@ -51,6 +52,10 @@ use kui_records::{
 
 use alloc::{KindAlloc, capacity_for};
 use budget::{Budget, Transient};
+pub use ranges::RangeStoreStats;
+pub(crate) use ranges::{
+    FIRST_HEADERS, FIRST_POINTS, HEADER_BYTES, MAX_POINTS, POINT_BYTES, RangeStore,
+};
 pub(crate) use resync::Resync;
 pub(crate) use rows::{Rows, compose, map_box, viewport};
 pub(crate) use segments::{NO_CONTAINER, RunInfo};
@@ -498,6 +503,8 @@ pub struct StoreStats {
     pub recoveries: u64,
     /// The largest FULL delta's arena, in bytes.
     pub largest_full_bytes: u64,
+    /// The series ranges' counters.
+    pub ranges: RangeStoreStats,
     /// Run-table compactions.
     pub compactions: u64,
     /// Transient-region packs.
@@ -823,6 +830,8 @@ pub(crate) struct Store {
     /// Initial `(emitters, max_emitters, pending)` capacities for lazy
     /// [`BandStore`] creation.
     emitter_cfg: (u32, u32, usize),
+    /// Series ranges, made on the first range write or free.
+    ranges: Option<Box<RangeStore>>,
 }
 
 impl Store {
@@ -883,6 +892,53 @@ impl Store {
             band_live: 0,
             band: None,
             emitter_cfg: (emitters, max_emitters, config.pending),
+            ranges: None,
+        }
+    }
+
+    /// Apply a delta's range frees and writes. A range of a node in the
+    /// overlay band marks the band changed.
+    #[inline(never)]
+    pub(crate) fn apply_ranges(&mut self, delta: &FrameDelta, frame: Frame) {
+        let pending = self.emitter_cfg.2;
+        let noting = self.notes.on;
+        let ranges = self
+            .ranges
+            .get_or_insert_with(|| Box::new(RangeStore::new(MAX_POINTS, pending)));
+        ranges.set_noting(noting);
+        ranges.apply(delta, frame);
+        if ranges.band_changed()
+            && let Some(band) = self.band.as_deref_mut()
+        {
+            band.changed = true;
+        }
+    }
+
+    /// Whether a range was ever written or freed.
+    pub(crate) const fn has_ranges(&self) -> bool {
+        self.ranges.is_some()
+    }
+
+    /// The series ranges, once a range was written or freed.
+    pub(crate) fn ranges_mut(&mut self) -> Option<&mut RangeStore> {
+        self.ranges.as_deref_mut()
+    }
+
+    /// The plot rows whose boxes ranges changed since the last drawn
+    /// frame (`true`: a range gone from under the row); `None` when more
+    /// changed than the notes hold.
+    pub(crate) fn range_damage(&self) -> Option<&[(u32, bool)]> {
+        match self.ranges.as_deref() {
+            Some(ranges) => ranges.damaged(),
+            None => Some(&[]),
+        }
+    }
+
+    /// The most range header bytes the next apply of `delta` writes.
+    pub(crate) fn range_header_bound(&self, delta: &FrameDelta) -> u64 {
+        match self.ranges.as_deref() {
+            Some(ranges) => ranges.header_bound(delta),
+            None => (delta.ranges().len() + delta.freed_ranges().len()) as u64 * HEADER_BYTES,
         }
     }
 
@@ -917,6 +973,9 @@ impl Store {
             stats.transient_bytes += u64::from(self.transient[slot].live()) * size;
             stats.packs += self.transient[slot].packs;
         }
+        if let Some(ranges) = self.ranges.as_deref() {
+            stats.ranges = ranges.stats();
+        }
         if let Some(band) = self.band.as_deref() {
             let em_size = EMITTER_RECORD_SIZE as u64;
             stats.allocs += band.emitter_alloc.stats.allocs;
@@ -950,6 +1009,9 @@ impl Store {
         if self.band.is_some() {
             self.retire_band(fence.done);
         }
+        if let Some(ranges) = self.ranges.as_deref_mut() {
+            ranges.retire(fence.done);
+        }
     }
 
     #[cold]
@@ -969,6 +1031,9 @@ impl Store {
         if let Some(band) = self.band.as_deref_mut() {
             band.emitter_alloc.unsubmitted(last);
         }
+        if let Some(ranges) = self.ranges.as_deref_mut() {
+            ranges.unsubmitted(last);
+        }
     }
 
     /// The fewest frees any kind can still queue.
@@ -979,8 +1044,12 @@ impl Store {
             .map(KindAlloc::pending_room)
             .min()
             .unwrap_or(usize::MAX);
-        match self.band.as_deref() {
+        let room = match self.band.as_deref() {
             Some(band) => room.min(band.emitter_alloc.pending_room()),
+            None => room,
+        };
+        match self.ranges.as_deref() {
+            Some(ranges) => room.min(ranges.pending_room()),
             None => room,
         }
     }
@@ -1002,6 +1071,10 @@ impl Store {
     pub(crate) fn reset(&mut self, frame: Frame) {
         for alloc in &mut self.allocs {
             alloc.reset(frame.reader());
+        }
+        if let Some(ranges) = self.ranges.as_deref_mut() {
+            ranges.set_noting(self.notes.on);
+            ranges.reset(frame);
         }
         for region in &mut self.transient {
             region.clear();
@@ -3133,6 +3206,9 @@ impl Store {
         self.notes.overflow = false;
         if let Some(band) = self.band.as_deref_mut() {
             band.changed = false;
+        }
+        if let Some(ranges) = self.ranges.as_deref_mut() {
+            ranges.drawn();
         }
     }
 
