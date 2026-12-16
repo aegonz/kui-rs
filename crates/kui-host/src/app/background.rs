@@ -25,8 +25,10 @@
 //!
 //! Off macOS, [`BackgroundWatch::install`] returns `None`.
 
-/// Why the app went to the background.
+/// Why the app went to the background. More causes may come: a match
+/// needs a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Background {
     /// Another app became active (`NSApplicationDidResignActiveNotification`).
     Deactivated,

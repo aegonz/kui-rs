@@ -73,7 +73,9 @@ macro_rules! probe {
 }
 
 /// Without the feature, a probe line's arguments are not evaluated: no
-/// clock read, no format, nothing.
+/// clock read, no format, nothing. The compiler guards it too: some probe
+/// lines' arguments name the probe module, or values that exist only with
+/// the feature, so a macro that evaluated its arguments would not build.
 #[cfg(all(test, not(feature = "probe-placement")))]
 mod probe_off {
     #[test]
