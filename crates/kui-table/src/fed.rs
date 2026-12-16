@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use kui_core::cells::{Local, NO_ROW, RowSlots};
+use kui_core::cells::{Local, NO_ROW, RowError, RowSlots};
 use kui_core::phase::Marks;
 use kui_data::PubMsg;
 
@@ -129,14 +129,18 @@ impl<S, R: Copy + PartialEq + Send + 'static> FedSource<S, R> {
         }
         // Every key here is in the order applied last, so none is released
         // (the worker frees only keys a publication released).
-        let hold = held_slot();
-        let assigned = slots.assign(&pairs, |slot, row| {
-            if slot != hold {
-                cells[slot as usize].set(marks, *row);
-            }
-        });
+        let (hold, refuse) = knobs();
+        let assigned = if refuse {
+            Err(RowError::Unknown)
+        } else {
+            slots.assign(&pairs, |slot, row| {
+                if slot != hold {
+                    cells[slot as usize].set(marks, *row);
+                }
+            })
+        };
         debug_assert!(
-            assigned.is_ok(),
+            assigned.is_ok() || refuse,
             "a fed table assigned a key the row table does not hold: {assigned:?}"
         );
         if assigned.is_err() {
@@ -173,24 +177,54 @@ impl<S, R: Copy + PartialEq + Send + 'static> FedSource<S, R> {
     }
 }
 
-/// The slot whose row `assign` hands a test holds on this thread
-/// ([`hold_row`]), `u32::MAX` for none: read once a settle.
+/// The test knobs on this thread, read once a settle: the slot whose row
+/// `assign` hands a test holds ([`hold_row`]), `u32::MAX` for none, and
+/// whether the row table refuses the settle ([`refuse_assign`]).
 #[inline]
-fn held_slot() -> u32 {
+fn knobs() -> (u32, bool) {
     #[cfg(any(test, feature = "testing"))]
     if HOLDING.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-        return HOLD.with(std::cell::Cell::get);
+        return (
+            HOLD.with(std::cell::Cell::get),
+            REFUSE.with(std::cell::Cell::get),
+        );
     }
-    u32::MAX
+    (u32::MAX, false)
 }
 
-/// The threads that hold a slot ([`hold_row`]).
+/// The threads that turned a knob on ([`hold_row`], [`refuse_assign`]).
 #[cfg(any(test, feature = "testing"))]
 static HOLDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
     static HOLD: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    static REFUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Count a knob turned on or off on this thread.
+#[cfg(any(test, feature = "testing"))]
+fn turn(was: bool, on: bool) {
+    match (was, on) {
+        (false, true) => {
+            HOLDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        (true, false) => {
+            HOLDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        _ => {}
+    }
+}
+
+/// Testing: on this thread, each settle is refused until `false`.
+///
+/// The row table refuses a key it does not hold that way. The settle's
+/// slots then show none, blank, and the next realize names their keys
+/// again (the book goes stale).
+#[cfg(any(test, feature = "testing"))]
+pub fn refuse_assign(on: bool) {
+    let was = REFUSE.with(|r| r.replace(on));
+    turn(was, on);
 }
 
 /// Testing: on this thread, a settle leaves slot `slot`'s cell as it blanked
@@ -200,15 +234,7 @@ thread_local! {
 pub fn hold_row(slot: Option<u32>) {
     let slot = slot.unwrap_or(u32::MAX);
     let was = HOLD.with(|h| h.replace(slot));
-    match (was == u32::MAX, slot == u32::MAX) {
-        (true, false) => {
-            HOLDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        (false, true) => {
-            HOLDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        _ => {}
-    }
+    turn(was != u32::MAX, slot != u32::MAX);
 }
 
 impl<S, R> Clone for FedSource<S, R> {

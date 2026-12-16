@@ -759,42 +759,102 @@ impl Book {
         let Order::Fed(publication) = &self.order else {
             return;
         };
-        let watched = cursor.key.filter(|&k| {
-            cursor.band == 0 && publication.pos_of(k).is_some_and(|p| !range.contains(&p))
-        });
-        let old = self.watch;
-        self.watch = match watched {
-            Some(k)
-                if old != u16::MAX
-                    && self.next[usize::from(old)] == FREE
-                    && self.shown[usize::from(old)] == k =>
-            {
-                old
-            }
-            // The highest free slot: entering rows take the lowest first.
-            Some(_) => self
-                .next
-                .iter()
-                .rposition(|&p| p == FREE)
-                .and_then(|s| u16::try_from(s).ok())
-                .unwrap_or(u16::MAX),
-            None => u16::MAX,
-        };
+        let watched = watched_key(publication, cursor, range);
+        self.watch = watch_slot(&self.next, &self.shown, self.watch, watched);
         let order = publication.order();
         for s in 0..self.shown.len() {
-            let p = self.next[s];
-            let want = if p != FREE {
-                order[p as usize]
-            } else if s == usize::from(self.watch) {
-                watched.unwrap_or(NO_KEY)
-            } else {
-                NO_KEY
-            };
+            let want = wants(&self.next, order, self.watch, s, watched);
             if self.shown[s] != want {
                 self.shown[s] = want;
                 rekey(&mut self.rekeyed, &mut self.rekey_at, s, want);
             }
         }
+    }
+
+    /// [`Self::follow_fed`] after a move of the cursor alone, the book not
+    /// stale: every slot shows what the last walk gave it, and only the
+    /// watch can move, so only the slot it leaves and the one it takes are
+    /// followed, in the walk's order (F-1027). One lookup when the cursor's
+    /// row is in the window and was before.
+    fn follow_watch(&mut self, cursor: Cursor, range: &Range<u32>) {
+        debug_assert!(!self.stale, "a stale book follows in full");
+        let Order::Fed(publication) = &self.order else {
+            return;
+        };
+        let watched = watched_key(publication, cursor, range);
+        let old = self.watch;
+        if old == u16::MAX && watched.is_none() {
+            return;
+        }
+        let watch = watch_slot(&self.next, &self.shown, old, watched);
+        self.watch = watch;
+        let order = publication.order();
+        let mut follow = |s: u16| {
+            let s = usize::from(s);
+            let want = wants(&self.next, order, watch, s, watched);
+            if self.shown[s] != want {
+                self.shown[s] = want;
+                rekey(&mut self.rekeyed, &mut self.rekey_at, s, want);
+            }
+        };
+        let (low, high) = (old.min(watch), old.max(watch));
+        if low != u16::MAX {
+            follow(low);
+        }
+        if high != u16::MAX && high != low {
+            follow(high);
+        }
+        #[cfg(debug_assertions)]
+        for s in 0..self.shown.len() {
+            debug_assert_eq!(
+                self.shown[s],
+                wants(&self.next, order, watch, s, watched),
+                "slot {s} is not where the walk would leave it"
+            );
+        }
+    }
+}
+
+/// A fed table's cursor key when its row is out of the window `range`
+/// (none when it is in it, or there is no cursor).
+fn watched_key(publication: &Publication, cursor: Cursor, range: &Range<u32>) -> Option<RowKey> {
+    cursor
+        .key
+        .filter(|&k| cursor.band == 0 && publication.pos_of(k).is_some_and(|p| !range.contains(&p)))
+}
+
+/// The slot that watches `watched`: `old`, the one that does now, if it is
+/// still spare, else the highest spare one; `u16::MAX` for none.
+fn watch_slot(next: &[u32], shown: &[RowKey], old: u16, watched: Option<RowKey>) -> u16 {
+    match watched {
+        Some(k)
+            if old != u16::MAX
+                && next[usize::from(old)] == FREE
+                && shown[usize::from(old)] == k =>
+        {
+            old
+        }
+        // The highest free slot: entering rows take the lowest first.
+        Some(_) => next
+            .iter()
+            .rposition(|&p| p == FREE)
+            .and_then(|s| u16::try_from(s).ok())
+            .unwrap_or(u16::MAX),
+        None => u16::MAX,
+    }
+}
+
+/// The key slot `s` shows once followed: a placed slot's row, the watched
+/// row in the `watch` slot, else none.
+#[inline]
+fn wants(next: &[u32], order: &[RowKey], watch: u16, s: usize, watched: Option<RowKey>) -> RowKey {
+    let p = next[s];
+    if p != FREE {
+        order[p as usize]
+    } else if s == usize::from(watch) {
+        watched.unwrap_or(NO_KEY)
+    } else {
+        NO_KEY
     }
 }
 
@@ -1748,10 +1808,17 @@ impl TableState {
         // A fed table's watched row follows the cursor, which may have left
         // the window or come into it. (The one other writer of the cursor,
         // a publication's apply, realizes in full, which follows.)
+        // Unless the book is stale, the slots show what the last walk gave
+        // them, and only the watch can move (F-1027).
         let book = self.book.get_mut();
         if matches!(book.order, Order::Fed(_)) {
             let range = book.realized.clone();
-            book.follow_fed(*self.cursor_cell.current(), &range);
+            let cursor = *self.cursor_cell.current();
+            if book.stale {
+                book.follow_fed(cursor, &range);
+            } else {
+                book.follow_watch(cursor, &range);
+            }
         }
         slot.map_or(Shown::No, Shown::Yes)
     }
