@@ -651,6 +651,27 @@ mod tests {
     use super::*;
     use crate::{DeadlineGrid, LinkTick, VsyncKind};
 
+    /// How long a test polls for what the link thread should deliver at
+    /// once or within milliseconds ([`Polled`]). Only a failing run waits it
+    /// out.
+    const SINK: Duration = Duration::from_mins(2);
+
+    /// The longest gap between two polls that a wait counts. A stop of the
+    /// whole test binary (the quiet fence) adds one gap, so however long it
+    /// lasts it cannot use up a wait (kui-host's `gpu_wait` counts the same
+    /// way).
+    const GAP: Duration = Duration::from_millis(100);
+
+    /// A deadline, mark or grid period that never comes due within a test,
+    /// however long the test is stopped: one the test replaces before it
+    /// could, or one whose wait the test would see.
+    const FAR: Duration = Duration::from_hours(1);
+
+    /// The attempts a timing case gets: an attempt that a stop or load
+    /// voided (its precondition checked after the fact, or an outcome only
+    /// a stop explains) is tried again, and a broken thread fails every one.
+    const TRIES: u32 = 20;
+
     #[derive(Default)]
     struct Log {
         ticks: Mutex<Vec<LinkTick>>,
@@ -692,15 +713,84 @@ mod tests {
             self.deadlines.lock().expect("deadlines").len()
         }
 
-        fn wait_deadlines(&self, count: usize, timeout: Duration) -> Vec<(Instant, Instant)> {
-            let end = Instant::now() + timeout;
-            loop {
-                let fired = self.deadlines();
-                if fired.len() >= count || Instant::now() >= end {
-                    return fired;
-                }
-                std::thread::sleep(Duration::from_micros(200));
+        /// The deadlines fired once `count` have, or once [`SINK`] of
+        /// polling has passed.
+        fn wait_deadlines(&self, count: usize) -> Vec<(Instant, Instant)> {
+            wait_until(|| self.deadline_count() >= count);
+            self.deadlines()
+        }
+    }
+
+    /// Time spent polling, each gap between two polls counted up to [`GAP`].
+    struct Polled {
+        last: Instant,
+        total: Duration,
+    }
+
+    impl Polled {
+        fn start() -> Self {
+            Self {
+                last: Instant::now(),
+                total: Duration::ZERO,
             }
+        }
+
+        fn read(&mut self) -> Duration {
+            let now = Instant::now();
+            self.total += now.saturating_duration_since(self.last).min(GAP);
+            self.last = now;
+            self.total
+        }
+    }
+
+    /// A registration of its own that shows how far the thread has got, so
+    /// a test reads what did not happen once a pass is done, not after a
+    /// sleep that a stop can swallow.
+    struct Marker {
+        log: Arc<Log>,
+        handle: LinkHandle,
+        armed: std::cell::Cell<usize>,
+    }
+
+    impl Marker {
+        fn register(thread: &LinkThread) -> Self {
+            let log = Arc::new(Log::default());
+            let handle = thread.register(idle_source(&log), log.clone());
+            Self {
+                log,
+                handle,
+                armed: std::cell::Cell::new(0),
+            }
+        }
+
+        /// Arm the marker at `at`, for [`Self::passed`].
+        fn arm(&self, at: Instant) {
+            self.armed.set(self.armed.get() + 1);
+            self.handle.arm_deadline(at);
+        }
+
+        /// Wait until the marker armed last has fired, then until one
+        /// armed after that fire has too, on a later pass: the pass that
+        /// fired the first is done, with every other entry's fire and the
+        /// hook it ran.
+        fn passed(&self) {
+            for again in [false, true] {
+                if again {
+                    self.arm(Instant::now());
+                }
+                let armed = self.armed.get();
+                assert_eq!(
+                    self.log.wait_deadlines(armed).len(),
+                    armed,
+                    "the marker fired"
+                );
+            }
+        }
+
+        /// [`Self::arm`] at `at`, then [`Self::passed`].
+        fn pass_beyond(&self, at: Instant) {
+            self.arm(at);
+            self.passed();
         }
     }
 
@@ -730,11 +820,11 @@ mod tests {
         }
     }
 
-    /// Whether `done` holds within 2 s.
+    /// Whether `done` holds within [`SINK`] of polling ([`Polled`]).
     fn wait_until(done: impl Fn() -> bool) -> bool {
-        let end = Instant::now() + Duration::from_secs(2);
+        let mut polled = Polled::start();
         while !done() {
-            if Instant::now() >= end {
+            if polled.read() >= SINK {
                 return false;
             }
             std::thread::sleep(Duration::from_micros(200));
@@ -755,7 +845,7 @@ mod tests {
         for n in 1..=3 {
             let at = Instant::now() + Duration::from_millis(5);
             handle.arm_deadline(at);
-            log.wait_deadlines(n, Duration::from_secs(2));
+            log.wait_deadlines(n);
             std::thread::sleep(Duration::from_millis(10));
             let fired = log.deadlines();
             assert_eq!(fired.len(), n, "a deadline fires once");
@@ -765,19 +855,30 @@ mod tests {
         }
     }
 
+    /// A deadline armed again replaces the pending one. The first lies
+    /// [`FAR`] out, so it cannot come due before the second replaces it,
+    /// even when the test is stopped between the two arms; the second
+    /// fires, and nothing is left armed after it (a kept first would still
+    /// be there).
     #[test]
     fn rearming_replaces_the_pending_deadline() {
         let thread = LinkThread::spawn("kui-link-test-rearm");
         let log = Arc::new(Log::default());
         let handle = thread.register(idle_source(&log), log.clone());
-        let late = Instant::now() + Duration::from_millis(40);
+        let late = Instant::now() + FAR;
         let early = Instant::now() + Duration::from_millis(5);
         handle.arm_deadline(late);
         handle.arm_deadline(early);
-        std::thread::sleep(Duration::from_millis(80));
-        let fired = log.wait_deadlines(1, Duration::ZERO);
+        let fired = log.wait_deadlines(1);
         assert_eq!(fired.len(), 1, "one deadline per handle");
         assert_eq!(fired[0].0, early);
+        assert!(
+            lock(&thread.shared.state)
+                .entries
+                .iter()
+                .all(|entry| entry.deadline.is_none()),
+            "the replaced deadline is gone"
+        );
     }
 
     /// A window that goes idle disarms the deadline it no longer waits for.
@@ -785,9 +886,12 @@ mod tests {
     /// its next pass, before the spin tail, whether the disarm arrived
     /// before its park or during it.
     ///
-    /// Each deadline lies `LEAD` ahead, so a test thread descheduled under
-    /// load for a while still disarms it before it comes due, and each
-    /// check waits until `PAST` after it.
+    /// Each deadline lies `LEAD` ahead. An attempt counts only if its
+    /// disarm returned before the deadline: one stopped past it (the quiet
+    /// fence, or load) is tried again. Whether the deadline fired is read
+    /// once the thread has passed `PAST` after it ([`Marker`]), not after a
+    /// sleep. The marker is armed first, so the disarm, which wakes nothing,
+    /// is followed by no wake until the thread's own.
     #[test]
     fn a_disarmed_deadline_never_fires() {
         const LEAD: Duration = Duration::from_millis(50);
@@ -795,31 +899,53 @@ mod tests {
         let thread = LinkThread::spawn("kui-link-test-disarm");
         let log = Arc::new(Log::default());
         let handle = thread.register(idle_source(&log), log.clone());
+        let marker = Marker::register(&thread);
 
-        let at = Instant::now() + LEAD;
-        handle.arm_deadline(at);
-        handle.disarm_deadline();
-        std::thread::sleep((at + PAST).saturating_duration_since(Instant::now()));
-        assert_eq!(log.deadline_count(), 0, "disarmed before the park");
+        for (case, in_park) in [("before the park", false), ("during the park", true)] {
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                assert!(
+                    tries <= TRIES,
+                    "{case}: no disarm returned before its deadline"
+                );
+                let fired = log.deadline_count();
+                let at = Instant::now() + LEAD;
+                marker.arm(at + PAST);
+                handle.arm_deadline(at);
+                if in_park {
+                    // The thread is parked toward `at` now.
+                    std::thread::sleep(LEAD / 5);
+                }
+                handle.disarm_deadline();
+                let in_time = Instant::now() < at;
+                marker.passed();
+                if in_time {
+                    assert_eq!(log.deadline_count(), fired, "disarmed {case}");
+                    break;
+                }
+            }
+        }
 
-        let at = Instant::now() + LEAD;
-        handle.arm_deadline(at);
-        // The thread is parked toward `at` now.
-        std::thread::sleep(LEAD / 5);
-        handle.disarm_deadline();
-        std::thread::sleep((at + PAST).saturating_duration_since(Instant::now()));
-        assert_eq!(log.deadline_count(), 0, "disarmed during the park");
-
+        let fired = log.deadline_count();
         let at = Instant::now() + Duration::from_millis(2);
         handle.arm_deadline(at);
-        let fired = log.wait_deadlines(1, Duration::from_secs(2));
-        assert_eq!(fired.len(), 1, "the registration takes a new deadline");
-        assert_eq!(fired[0].0, at);
+        let all = log.wait_deadlines(fired + 1);
+        assert_eq!(
+            all.len(),
+            fired + 1,
+            "the registration takes a new deadline"
+        );
+        assert_eq!(all[fired].0, at);
     }
 
     /// Every window registers on the one global thread, so registrations
     /// must stay apart: each handle drives its own entry, and one window's
     /// slower grid does not set the park for another window's deadline.
+    ///
+    /// B's grid runs with its first tick an hour out, so a thread that
+    /// parked on B's grid alone would hold A's deadline far past the polled
+    /// wait; a stop (the quiet fence) or load only delays A's.
     #[test]
     fn registrations_on_one_thread_stay_independent() {
         let thread = LinkThread::spawn("kui-link-test-two-windows");
@@ -828,11 +954,11 @@ mod tests {
             Box::new(DeadlineGrid::new(Duration::from_millis(3), log_a.clone())),
             log_a.clone(),
         );
-        let period_b = Duration::from_millis(50);
         let handle_b = thread.register(
-            Box::new(DeadlineGrid::new(period_b, log_b.clone())),
+            Box::new(DeadlineGrid::new(FAR, log_b.clone())),
             log_b.clone(),
         );
+        let marker = Marker::register(&thread);
 
         handle_b.arm_deadline(Instant::now() + Duration::from_millis(1));
         assert!(
@@ -845,28 +971,18 @@ mod tests {
         let at = Instant::now() + Duration::from_millis(3);
         handle_a.arm_deadline(at);
         assert!(
-            wait_until(|| log_a.deadline_count() >= 1 && log_b.tick_count() >= 1),
-            "A's deadline and B's first tick arrive"
+            wait_until(|| log_a.deadline_count() >= 1),
+            "A's deadline fires while B's grid is an hour from its first tick"
         );
         let (armed, woke) = log_a.deadlines()[0];
-        let first_b = log_b.ticks()[0];
         assert_eq!(armed, at);
         assert!(woke >= at, "never early");
-        // B's first tick is due about 47 ms after A's deadline, so A may fire
-        // up to 45 ms late (a loaded machine) and still pass. A thread that
-        // parked on B's grid alone would wake at most SPIN_TAIL before it and
-        // only then fire A's deadline.
-        let lead = first_b.timestamp.saturating_duration_since(woke);
-        assert!(
-            lead > Duration::from_millis(2),
-            "A's deadline fired {:?} late, {lead:?} before B's first tick",
-            woke - at
-        );
-        assert_eq!(first_b.period, period_b);
 
+        // Passes past A's grid points: a started A would have ticked.
+        marker.pass_beyond(Instant::now() + Duration::from_millis(10));
         handle_b.stop();
-        std::thread::sleep(Duration::from_millis(10));
         assert_eq!(log_a.tick_count(), 0, "starting B does not start A");
+        assert_eq!(log_b.tick_count(), 0, "B's first tick is an hour out");
         assert_eq!(log_a.deadline_count(), 1, "A's deadline fires once");
         assert_eq!(log_b.deadline_count(), 1, "B's deadline fires once");
     }
@@ -959,7 +1075,7 @@ mod tests {
         for n in 1..=samples {
             let at = Instant::now() + lead;
             handle.arm_deadline(at);
-            let fired = log.wait_deadlines(n, Duration::from_secs(2));
+            let fired = log.wait_deadlines(n);
             let (armed, woke) = fired[n - 1];
             assert_eq!(armed, at);
             lateness.push(woke - at);
@@ -1011,7 +1127,9 @@ mod tests {
     /// spin's end. A third window's later deadline, armed after it, does
     /// not move the end back. No link thread runs here; the test parks on a
     /// thread of its own with a spin tail longer than the wait, so it spins
-    /// toward an end far off, and arms once the spin has begun.
+    /// toward an end far off ([`FAR`]), and arms once the spin has begun. A
+    /// spin left running toward that end fails the test after [`SINK`] of
+    /// polling, which a stop of the binary does not use up.
     #[test]
     fn a_deadline_armed_mid_spin_ends_the_spin_at_it() {
         let shared = Arc::new(Shared::new());
@@ -1021,19 +1139,13 @@ mod tests {
         let log = Arc::new(Log::default());
         let other = thread.register(idle_source(&log), log.clone());
         let third = thread.register(idle_source(&log), log.clone());
-        let end = Instant::now() + Duration::from_secs(2);
+        let end = Instant::now() + FAR;
         let spinner = {
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || {
                 let mut stretch = INITIAL_STRETCH;
                 let state = lock(&shared.state);
-                let state = park_within(
-                    &shared,
-                    state,
-                    Some(end),
-                    &mut stretch,
-                    Duration::from_secs(3),
-                );
+                let state = park_within(&shared, state, Some(end), &mut stretch, FAR * 2);
                 let ended = Instant::now();
                 assert_eq!(state.spin_end, None, "a park leaves no spin end behind");
                 ended
@@ -1047,16 +1159,15 @@ mod tests {
         let armed = Instant::now() + Duration::from_millis(5);
         other.arm_deadline(armed);
         third.arm_deadline(end - Duration::from_millis(100));
+        assert!(
+            wait_until(|| spinner.is_finished()),
+            "the spin ran on past the deadline armed during it, toward a later one"
+        );
         let ended = spinner.join().expect("the spin");
         assert!(
             ended >= armed,
             "the spin ended {:?} before the deadline armed during it",
             armed - ended
-        );
-        assert!(
-            ended + Duration::from_secs(1) < end,
-            "the spin ran {:?} past the deadline armed during it, toward a later one",
-            ended - armed
         );
     }
 
@@ -1360,7 +1471,8 @@ mod tests {
 
     /// An unmarked deadline (one armed plain over a mark too), or a mark on
     /// an entry with no hook, runs no hook; marking it on the thread arms
-    /// the deadline all the same.
+    /// the deadline all the same. The mark replaced lies [`FAR`] out, so its
+    /// hook cannot come due before the plain arm replaces it.
     #[test]
     fn only_a_marked_start_on_a_hooked_entry_runs_a_hook() {
         let thread = LinkThread::spawn("kui-link-test-unmarked");
@@ -1368,11 +1480,12 @@ mod tests {
         let hooks = Arc::new(Hooks::default());
         let hooked = thread.register_with_hook(idle_source(&log), log.clone(), hooks.clone());
         let plain = thread.register(idle_source(&log), log.clone());
-        hooked.arm_frame_start(Instant::now() + Duration::from_millis(60), 8);
+        let marker = Marker::register(&thread);
+        hooked.arm_frame_start(Instant::now() + FAR, 8);
         hooked.arm_deadline(Instant::now() + Duration::from_millis(2));
         plain.arm_frame_start(Instant::now() + Duration::from_millis(2), 9);
-        log.wait_deadlines(2, Duration::from_secs(2));
-        std::thread::sleep(Duration::from_millis(5));
+        log.wait_deadlines(2);
+        marker.pass_beyond(Instant::now());
         assert_eq!(log.deadline_count(), 2);
         assert_eq!(hooks.calls(), []);
         assert!(
@@ -1385,19 +1498,21 @@ mod tests {
     }
 
     /// On the thread: each mark runs the hook once, a mark replaced before
-    /// its hook ran runs none, and a start marked again runs it again.
+    /// its hook ran runs none (it lies [`FAR`] out, so it is replaced before
+    /// its hook could come due), and a start marked again runs it again.
     #[test]
     fn each_mark_runs_the_hook_once_on_the_thread() {
         let thread = LinkThread::spawn("kui-link-test-hook");
         let log = Arc::new(Log::default());
         let hooks = Arc::new(Hooks::default());
         let handle = thread.register_with_hook(idle_source(&log), log.clone(), hooks.clone());
-        handle.arm_frame_start(Instant::now() + Duration::from_millis(60), 4);
+        let marker = Marker::register(&thread);
+        handle.arm_frame_start(Instant::now() + FAR, 4);
         handle.arm_frame_start(Instant::now() + Duration::from_millis(10), 5);
-        log.wait_deadlines(1, Duration::from_secs(2));
+        log.wait_deadlines(1);
         handle.arm_frame_start(Instant::now() + Duration::from_millis(10), 5);
-        log.wait_deadlines(2, Duration::from_secs(2));
-        std::thread::sleep(Duration::from_millis(5));
+        log.wait_deadlines(2);
+        marker.pass_beyond(Instant::now());
         let frames: Vec<u64> = hooks.calls().iter().map(|&(frame, _)| frame).collect();
         assert_eq!(frames, [5, 5], "{:?}", hooks.calls());
         assert!(
@@ -1452,7 +1567,7 @@ mod tests {
         hook.leave.store(true, Ordering::SeqCst);
         assert!(entered, "the hook ran");
         assert_eq!(during, before, "held back by the hook");
-        let fired = log.wait_deadlines(before + 1, Duration::from_secs(2));
+        let fired = log.wait_deadlines(before + 1);
         let last = fired.last().map(|&(at, _)| at);
         assert_eq!(last, Some(due), "and fired after it");
     }
@@ -1471,10 +1586,7 @@ mod tests {
         for frame in 1..=marks {
             let ahead = Duration::from_micros(3_000 + (frame * 7_919) % 6_000);
             handle.arm_frame_start(Instant::now() + ahead, frame);
-            log.wait_deadlines(
-                usize::try_from(frame).expect("small"),
-                Duration::from_secs(2),
-            );
+            log.wait_deadlines(usize::try_from(frame).expect("small"));
         }
         let mut leads: Vec<i64> = hooks.calls().iter().map(|&(_, lead)| lead).collect();
         leads.sort_unstable();
@@ -1525,8 +1637,8 @@ mod qos_tests {
         let handle = thread.register(Box::new(grid), probe);
         handle.start();
         let interactive = rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("a grid tick within 2 s");
+            .recv_timeout(Duration::from_mins(2))
+            .expect("a grid tick: only a failing run waits the 2 min out");
         handle.stop();
         assert!(interactive, "the link thread runs at user-interactive QoS");
     }
