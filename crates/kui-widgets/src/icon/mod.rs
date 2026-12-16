@@ -1,0 +1,458 @@
+//! [`Icon`]: one icon in the line of text, and the icons a feel gives the
+//! controls' own marks ([`Glyph`], [`GlyphRoles`]).
+//!
+//! An icon is one glyph of an icon font ([`kui_types::icon::IconSet`]),
+//! placed with no shaping ([`PaintCx::icon`]). This crate names no icon
+//! set: a feel brings the set its marks are in, an app's catalog the app's.
+
+use std::marker::PhantomData;
+
+use kui_core::layout::Size;
+use kui_core::node::{MountSpec, RecordReserve, SegmentSpec};
+use kui_core::phase::{Body, Lens, LensAt, MeasureCx, PaintCx, Rd, State, lane};
+use kui_records::Paint;
+use kui_text::{FontLibrary, icon_em_px};
+use kui_types::icon::{IconId, IconSet, IconWeight, IconWeights};
+
+use crate::kinds;
+use crate::look::WidgetProps;
+use crate::segmented::CopyCell;
+use crate::theme::{TextRole, Token};
+use crate::widget::Widget;
+
+/// The five sizes icons are drawn at, by the em in points.
+///
+/// Five and no others, so that strokes fall on the grid icon fonts are
+/// drawn on and a window keeps few rasters of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum IconSize {
+    /// 12 points: beside a caption.
+    S12,
+    /// 16 points: beside body text.
+    #[default]
+    S16,
+    /// 20 points: beside a heading.
+    S20,
+    /// 24 points.
+    S24,
+    /// 32 points.
+    S32,
+}
+
+impl IconSize {
+    /// Every size, the smallest first.
+    pub const ALL: [Self; 5] = [Self::S12, Self::S16, Self::S20, Self::S24, Self::S32];
+
+    /// Its em, in points.
+    #[must_use]
+    pub const fn points(self) -> f32 {
+        match self {
+            Self::S12 => 12.0,
+            Self::S16 => 16.0,
+            Self::S20 => 20.0,
+            Self::S24 => 24.0,
+            Self::S32 => 32.0,
+        }
+    }
+
+    /// The size that stands beside text in `role`.
+    #[must_use]
+    pub const fn for_text(role: TextRole) -> Self {
+        match role {
+            TextRole::Caption => Self::S12,
+            TextRole::Body | TextRole::Mono | TextRole::Numeric => Self::S16,
+            TextRole::Heading => Self::S20,
+        }
+    }
+
+    /// The largest size up to this one that fits in `room` points at
+    /// `scale`, counted in whole device pixels, as the icon's box is
+    /// measured: at 1.1x a 12 point box is 13 pixels, 11.8 points.
+    fn within(self, room: f32, scale: f32) -> Option<Self> {
+        let room = room * scale + 0.01;
+        let fits = |size: &Self| *size <= self && (size.points() * scale).round() <= room;
+        Self::ALL.into_iter().rev().find(fits)
+    }
+}
+
+/// A mark the controls draw, by what it says: a feel picks the icon
+/// ([`GlyphRoles`]), so a theme's marks are all of one hand.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Glyph {
+    /// A closed section, or a menu's way in.
+    Disclosure,
+    /// An open section, or a choice that opens a list.
+    DisclosureOpen,
+    /// Back, or the page before.
+    Back,
+    /// Forward, or the page after.
+    Forward,
+    /// Close, dismiss.
+    Close,
+    /// Chosen.
+    Check,
+    /// Chosen in part.
+    Mixed,
+    /// Search.
+    Search,
+    /// Empty a field.
+    Clear,
+    /// Add, or one more.
+    Add,
+    /// Remove, or one less.
+    Remove,
+    /// More actions.
+    More,
+    /// A note.
+    Info,
+    /// A caution.
+    Warning,
+    /// A failure.
+    Error,
+    /// Done.
+    Success,
+    /// Sorted, the least first.
+    SortUp,
+    /// Sorted, the greatest first.
+    SortDown,
+    /// The menu.
+    Menu,
+    /// A handle to drag by.
+    Drag,
+}
+
+impl Glyph {
+    /// Every glyph, in order.
+    pub const ALL: [Self; GLYPHS] = [
+        Self::Disclosure,
+        Self::DisclosureOpen,
+        Self::Back,
+        Self::Forward,
+        Self::Close,
+        Self::Check,
+        Self::Mixed,
+        Self::Search,
+        Self::Clear,
+        Self::Add,
+        Self::Remove,
+        Self::More,
+        Self::Info,
+        Self::Warning,
+        Self::Error,
+        Self::Success,
+        Self::SortUp,
+        Self::SortDown,
+        Self::Menu,
+        Self::Drag,
+    ];
+}
+
+/// How many [`Glyph`]s there are.
+pub const GLYPHS: usize = Glyph::Drag as usize + 1;
+
+/// A feel's icons: which icon each [`Glyph`] is, and the weights all its
+/// icons are drawn in ([`crate::Feel::with_glyphs`]).
+///
+/// Declare one as a `static`: a feel switch compares them by address.
+#[derive(Debug)]
+pub struct GlyphRoles {
+    sets: &'static [&'static IconSet],
+    weights: IconWeights,
+    icons: [IconId; GLYPHS],
+}
+
+impl GlyphRoles {
+    /// `icons`, each [`Glyph`] once and in its order, from `sets`, drawn in
+    /// `weights`.
+    ///
+    /// # Panics
+    ///
+    /// At compile time in a `static`, when a glyph is missing or out of
+    /// order, or its icon is in none of `sets`.
+    #[must_use]
+    pub const fn new(
+        sets: &'static [&'static IconSet],
+        weights: IconWeights,
+        icons: [(Glyph, IconId); GLYPHS],
+    ) -> Self {
+        let mut ids = [icons[0].1; GLYPHS];
+        let mut at = 0;
+        while at < GLYPHS {
+            let (glyph, id) = icons[at];
+            assert!(
+                glyph as usize == at,
+                "a feel's glyph roles name each Glyph once, in its order"
+            );
+            assert!(
+                held(sets, id),
+                "a feel's glyph role names an icon that none of its sets holds"
+            );
+            ids[at] = id;
+            at += 1;
+        }
+        Self {
+            sets,
+            weights,
+            icons: ids,
+        }
+    }
+
+    /// The icon of `glyph`.
+    #[inline]
+    #[must_use]
+    pub const fn icon(&self, glyph: Glyph) -> IconId {
+        self.icons[glyph as usize]
+    }
+
+    /// The weights its feel draws icons in.
+    #[inline]
+    #[must_use]
+    pub const fn weights(&self) -> IconWeights {
+        self.weights
+    }
+
+    /// The sets its icons are in, which a window's fonts must hold.
+    #[must_use]
+    pub const fn sets(&self) -> &'static [&'static IconSet] {
+        self.sets
+    }
+
+    /// The first role, and the weight, whose icon `fonts` cannot draw in
+    /// that weight nor in Regular, as [`paint_icon`] falls back.
+    ///
+    /// That is a set with neither the weight nor a Regular face, which
+    /// would draw the icon as nothing (the library refuses a code point its
+    /// faces lack, and [`Self::new`] an index past a set's codes). An app
+    /// checks once, as its window opens.
+    #[must_use]
+    pub fn missing_in(&self, fonts: &FontLibrary) -> Option<(Glyph, IconWeight)> {
+        let em = IconWeights::SMALL_EM;
+        let drawn = |id, weight| {
+            fonts.icon(id, weight, em).is_some()
+                || fonts.icon(id, IconWeight::Regular, em).is_some()
+        };
+        Glyph::ALL.into_iter().find_map(|glyph| {
+            let id = self.icon(glyph);
+            [self.weights.regular, self.weights.small]
+                .into_iter()
+                .find(|&weight| !drawn(id, weight))
+                .map(|weight| (glyph, weight))
+        })
+    }
+}
+
+/// Whether one of `sets` holds `id`.
+const fn held(sets: &[&IconSet], id: IconId) -> bool {
+    let mut at = 0;
+    while at < sets.len() {
+        let set = sets[at];
+        if set.id.get() == id.set.get() && (id.index as usize) < set.codes.len() {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Which icon an [`Icon`] is: an [`IconId`], a [`Glyph`] of the feel's, or
+/// a lens on an `IconId` cell. Sealed.
+pub trait IconSource: sealed::Sealed + Copy + PartialEq + Send + 'static {
+    /// Whether the icon is the feel's: then a feel switch can change it.
+    #[doc(hidden)]
+    const ROLE: bool = false;
+
+    /// The icon now; `None` for a [`Glyph`] under a feel with no icons.
+    #[doc(hidden)]
+    fn icon(self, rd: &Rd<'_, lane::Paint>, roles: Option<&'static GlyphRoles>) -> Option<IconId>;
+}
+
+impl sealed::Sealed for IconId {}
+impl IconSource for IconId {
+    #[inline]
+    fn icon(self, _: &Rd<'_, lane::Paint>, _: Option<&'static GlyphRoles>) -> Option<IconId> {
+        Some(self)
+    }
+}
+
+impl sealed::Sealed for Glyph {}
+impl IconSource for Glyph {
+    const ROLE: bool = true;
+
+    #[inline]
+    fn icon(self, _: &Rd<'_, lane::Paint>, roles: Option<&'static GlyphRoles>) -> Option<IconId> {
+        roles.map(|roles| roles.icon(self))
+    }
+}
+
+impl<S: State, C: CopyCell<IconId>> sealed::Sealed for Lens<S, C> {}
+impl<S: State, C: CopyCell<IconId>> IconSource for Lens<S, C> {
+    #[inline]
+    fn icon(self, rd: &Rd<'_, lane::Paint>, _: Option<&'static GlyphRoles>) -> Option<IconId> {
+        Some(rd.field(self).read(rd))
+    }
+}
+
+impl<S: State, C: CopyCell<IconId>> sealed::Sealed for LensAt<S, C> {}
+impl<S: State, C: CopyCell<IconId>> IconSource for LensAt<S, C> {
+    #[inline]
+    fn icon(self, rd: &Rd<'_, lane::Paint>, _: Option<&'static GlyphRoles>) -> Option<IconId> {
+        Some(rd.field_at(self).read(rd))
+    }
+}
+
+/// One icon, as large as the text it stands beside.
+///
+/// Its ink is a theme [`Token`], so a change of scheme recolours it and
+/// draws nothing again; its weight is the feel's ([`GlyphRoles::weights`])
+/// unless given. Bound to a cell, a change of the cell draws this icon
+/// again and nothing else. A [`Glyph`] under a feel that names no icons
+/// draws nothing.
+///
+/// It takes the square of its size in layout, and draws the largest
+/// [`IconSize`] up to its own that fits the box it is given, centred, on
+/// whole device pixels; in a box under 12 points it draws nothing.
+///
+/// ```
+/// use kui_core::cells::Local;
+/// use kui_core::phase::StateId;
+/// use kui_types::icon::IconId;
+/// use kui_widgets::{Glyph, Icon, IconSize, Token, Ui};
+///
+/// kui_core::state! {
+///     struct Row {
+///         status: Local<IconId>,
+///     }
+/// }
+///
+/// fn view(ui: &mut Ui<'_>, row: StateId<Row>) {
+///     // One of the feel's marks.
+///     ui.add(Icon::new(Glyph::Search).ink(Token::Muted));
+///     // The cell's icon, whichever it is now. `kui-icons` has constants
+///     // for a fixed one.
+///     ui.add(Icon::new(Row::status(row)).size(IconSize::S20));
+/// }
+/// # let _ = view;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Icon<S> {
+    source: S,
+    size: IconSize,
+    ink: Token,
+    weight: Option<IconWeight>,
+}
+
+impl<S: IconSource> Icon<S> {
+    /// `source`'s icon at 16 points, in [`Token::Text`].
+    #[must_use]
+    pub const fn new(source: S) -> Self {
+        Self {
+            source,
+            size: IconSize::S16,
+            ink: Token::Text,
+            weight: None,
+        }
+    }
+
+    /// At `size`, or the largest below it that fits.
+    #[must_use]
+    pub const fn size(mut self, size: IconSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// In `ink`.
+    #[must_use]
+    pub const fn ink(mut self, ink: Token) -> Self {
+        self.ink = ink;
+        self
+    }
+
+    /// In `weight` at every size, not the feel's.
+    #[must_use]
+    pub const fn weight(mut self, weight: IconWeight) -> Self {
+        self.weight = Some(weight);
+        self
+    }
+}
+
+impl<S: IconSource> Widget for Icon<S> {
+    type Body = IconBody<S>;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            reserve: RecordReserve::NONE.glyph_run(1),
+            ..MountSpec::new(kinds::ICON).segment(SegmentSpec::default())
+        }
+    }
+
+    fn make() -> Self::Body {
+        IconBody(PhantomData)
+    }
+}
+
+/// [`Icon`]'s body.
+pub struct IconBody<S>(PhantomData<fn() -> S>);
+
+impl<S: IconSource> Body for IconBody<S> {
+    fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        let scale = cx.scale();
+        let side = (rd.widget::<Icon<S>>().size.points() * scale).round() / scale;
+        cx.constraints().constrain(Size::new(side, side))
+    }
+
+    fn paint(&mut self, rd: &Rd<'_, lane::Paint>, cx: &mut PaintCx<'_>) {
+        let props = rd.widget::<Icon<S>>();
+        let look = props.look;
+        // Only an icon the feel picks, or whose weight it picks, reads the
+        // feel's roles, so a feel switch draws those again and no other.
+        let roles = if S::ROLE || props.weight.is_none() {
+            look.glyphs(rd)
+        } else {
+            None
+        };
+        let Some(id) = props.source.icon(rd, roles) else {
+            return;
+        };
+        let weights = match (props.weight, roles) {
+            (Some(weight), _) => weight.into(),
+            (None, Some(roles)) => roles.weights(),
+            (None, None) => IconWeight::Regular.into(),
+        };
+        let Size { width, height } = cx.size();
+        let rect = [0.0, 0.0, width, height];
+        let _drawn = paint_icon(cx, rect, id, weights, props.size, look.paint(props.ink));
+    }
+}
+
+/// Draw icon `id` centred in `rect` (`[x0, y0, x1, y1]`), at the largest
+/// [`IconSize`] up to `size` that fits it, in `ink`.
+///
+/// This is how a control draws an icon on itself, in the ink its
+/// [`paint_part`](crate::paint_part) returned.
+///
+/// The weight is `weights`' for the size in device pixels, or Regular where
+/// the icon's set lacks that weight. Returns whether it was drawn: `false`
+/// in a box smaller than the smallest size, and when the set lacks the
+/// icon.
+pub fn paint_icon(
+    cx: &mut PaintCx<'_>,
+    rect: [f32; 4],
+    id: IconId,
+    weights: IconWeights,
+    size: IconSize,
+    ink: Paint,
+) -> bool {
+    let room = (rect[2] - rect[0]).min(rect[3] - rect[1]);
+    let Some(size) = size.within(room, cx.scale()) else {
+        return false;
+    };
+    let px = size.points();
+    let weight = weights.at(icon_em_px(px, cx.scale()));
+    cx.icon(rect, id, weight, px, ink)
+        || (weight != IconWeight::Regular && cx.icon(rect, id, IconWeight::Regular, px, ink))
+}

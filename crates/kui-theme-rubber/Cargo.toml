@@ -15,8 +15,9 @@ workspace = true
 
 [dependencies]
 kui-core.workspace = true
+kui-icons.workspace = true
+kui-types.workspace = true
 kui-widgets.workspace = true
 
 [dev-dependencies]
 kui-records.workspace = true
-kui-types.workspace = true

@@ -15,6 +15,8 @@ workspace = true
 
 [dependencies]
 kui-core.workspace = true
+kui-icons.workspace = true
+kui-types.workspace = true
 kui-widgets.workspace = true
 
 [dev-dependencies]
@@ -23,5 +25,4 @@ kui-oracle.workspace = true
 kui-records.workspace = true
 kui-text = { workspace = true, features = ["testing"] }
 kui-theme-rubber.workspace = true
-kui-types.workspace = true
 kui-widgets = { workspace = true, features = ["testing"] }

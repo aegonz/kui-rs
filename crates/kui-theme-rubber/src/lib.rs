@@ -8,11 +8,13 @@
 
 #![forbid(unsafe_code)]
 
+mod glyphs;
 mod kernel;
 mod panels;
 mod scheme;
 mod widgets;
 
+pub use glyphs::RUBBER_GLYPHS;
 pub use panels::PANELS;
 pub use scheme::{DARK_TITANIUM, PERSIMMON, accent_row};
 
@@ -92,6 +94,7 @@ pub static RUBBER: Feel = Feel::new(
     RUBBER_SCROLL_METRICS,
 )
 .popup(RUBBER_POPUP_METRICS)
+.with_glyphs(&RUBBER_GLYPHS)
 .part(Part::ROW, &RUBBER_ROW)
 .row(
     Part::ROW_MARK,
