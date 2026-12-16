@@ -60,6 +60,8 @@ mod activity;
 mod budget;
 mod clock;
 mod cost_join;
+#[cfg(feature = "testing")]
+pub mod counted;
 mod demand;
 mod gpu_time;
 mod handoff;

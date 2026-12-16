@@ -2750,6 +2750,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use kui_frame::counted;
     use kui_frame::link_thread::LinkControl;
     use kui_frame::{
         COVERED_INGEST_PERIOD, Clock, LinkSink, LinkTick, ManualClock, RefreshKind, SlotOutcome,
@@ -3751,9 +3752,16 @@ mod tests {
             .prewarm
             .as_mut()
             .expect("a pre-warm")
-            .set_wait_max(Duration::from_secs(10));
+            .set_wait_max(COMMIT_WAIT);
         (rig, fills)
     }
+
+    /// How long a test's frame waits for a commit another thread ends, and
+    /// how long that thread waits, counted ([`counted`]), for the frame to
+    /// start: only a failing run spends it. The frame's wait runs on its
+    /// own clock, so a minute, which a stop of the test process rarely
+    /// outlasts.
+    const COMMIT_WAIT: Duration = Duration::from_mins(1);
 
     /// The hook's release of `ticket`'s commit, from another thread, 5 ms
     /// after its frame started: it sets `ended` first, and returns whether
@@ -3765,10 +3773,7 @@ mod tests {
     ) -> std::thread::JoinHandle<bool> {
         let (shared, ended) = (Arc::clone(shared), Arc::clone(ended));
         std::thread::spawn(move || {
-            let since = Instant::now();
-            while !shared.started(ticket) && since.elapsed() < Duration::from_secs(10) {
-                std::thread::yield_now();
-            }
+            counted::until(COMMIT_WAIT, || shared.started(ticket));
             std::thread::sleep(Duration::from_millis(5));
             let on_it = shared.started(ticket);
             ended.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4037,16 +4042,13 @@ mod tests {
             .prewarm
             .as_mut()
             .expect("a pre-warm")
-            .set_wait_max(Duration::from_secs(10));
+            .set_wait_max(COMMIT_WAIT);
         assert!(shared.claim(ticket));
         // Released once the frame has started on it, so the frame waits.
         let releaser = {
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || {
-                let give_up = Instant::now() + Duration::from_secs(10);
-                while !shared.started(ticket) && Instant::now() < give_up {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                counted::until(COMMIT_WAIT, || shared.started(ticket));
                 shared.release(ticket, true);
             })
         };

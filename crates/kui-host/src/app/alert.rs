@@ -215,17 +215,12 @@ impl<S: AlertSound> Alert<S> {
     }
 
     /// Wait until `count` plays have returned in all, for at most `limit`
-    /// (tests). Returns the plays that have returned.
+    /// of counted time (`kui_frame::counted`; tests). Returns the plays
+    /// that have returned.
     #[cfg(test)]
     fn wait_played(&self, count: u32, limit: std::time::Duration) -> u32 {
-        let deadline = Instant::now() + limit;
-        loop {
-            let played = self.played.load(Ordering::Acquire);
-            if played >= count || Instant::now() >= deadline {
-                return played;
-            }
-            thread::sleep(std::time::Duration::from_millis(1));
-        }
+        kui_frame::counted::until(limit, || self.played.load(Ordering::Acquire) >= count);
+        self.played.load(Ordering::Acquire)
     }
 }
 
@@ -240,14 +235,18 @@ pub(crate) fn system() -> &'static Alert<UserAlert> {
 mod tests {
     use std::cell::Cell;
     use std::sync::Mutex;
-    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
     use std::thread::ThreadId;
     use std::time::Duration;
 
+    use kui_frame::counted;
+
     use super::*;
 
-    /// How long a test waits for a play at most.
-    const LIMIT: Duration = Duration::from_secs(5);
+    /// How long a test waits for a play at most, and a gated play holds at
+    /// most, in counted time ([`counted`]): a stop of the test process
+    /// does not spend it, and only a failing run waits it out.
+    const LIMIT: Duration = Duration::from_mins(1);
 
     thread_local! {
         /// The wakes this thread's asks made, and the plays owed at the
@@ -307,8 +306,8 @@ mod tests {
         (Box::leak(Box::new(alert)), rx)
     }
 
-    /// Holds its play until the test opens the gate, or for `LIMIT` at most,
-    /// then reports the thread it ran on.
+    /// Holds its play until the test opens the gate (or drops it), or for
+    /// `LIMIT` at most, then reports the thread it ran on.
     struct Gated {
         gate: Mutex<Receiver<()>>,
         ran_on: Sender<ThreadId>,
@@ -316,7 +315,11 @@ mod tests {
 
     impl AlertSound for Gated {
         fn play(&self) {
-            let _ = self.gate.lock().unwrap().recv_timeout(LIMIT);
+            let gate = self.gate.lock().unwrap();
+            counted::until(LIMIT, || {
+                !matches!(gate.try_recv(), Err(TryRecvError::Empty))
+            });
+            drop(gate);
             let _ = self.ran_on.send(thread::current().id());
         }
     }
@@ -336,7 +339,9 @@ mod tests {
     }
 
     /// The ask returns while the sound is still playing: the caller's part is
-    /// the count and the wake alone, bounded far below the held play.
+    /// the count and the wake alone. The play is held until the gate opens
+    /// (or `LIMIT` of counted time), so an ask that waited for it would
+    /// return with it played.
     #[test]
     fn an_ask_does_not_wait_for_the_sound() {
         let (open, gate) = mpsc::channel();
@@ -350,12 +355,11 @@ mod tests {
         open.send(()).unwrap();
         assert!(alert.ask());
         assert_eq!(alert.wait_played(1, LIMIT), 1, "the first play returned");
-        let start = Instant::now();
         assert!(alert.ask(), "the play left the caller");
-        let asked = start.elapsed();
-        assert!(
-            asked < Duration::from_millis(250),
-            "the ask returned after {asked:?}, so it waited for the play (held up to {LIMIT:?})"
+        assert_eq!(
+            alert.played.load(Ordering::Acquire),
+            1,
+            "the ask returned with its play still held"
         );
         open.send(()).unwrap();
         assert_eq!(
@@ -422,11 +426,10 @@ mod tests {
         // The first ask makes the thread, which takes the count and holds
         // in the play until the gate opens.
         assert!(alert.ask());
-        let deadline = Instant::now() + LIMIT;
-        while alert.owed.load(Ordering::Acquire) != 0 {
-            assert!(Instant::now() < deadline, "the thread took the first ask");
-            thread::sleep(Duration::from_millis(1));
-        }
+        assert!(
+            counted::until(LIMIT, || alert.owed.load(Ordering::Acquire) == 0),
+            "the thread took the first ask"
+        );
         let (wakes, _) = WAKES.get();
         assert!(alert.ask());
         assert_eq!(
@@ -461,11 +464,12 @@ mod tests {
         let (tx, classes) = mpsc::channel();
         let alert: &'static Alert<Classed> = Box::leak(Box::new(Alert::new(Classed(tx))));
         assert!(alert.ask());
-        assert_eq!(
-            classes.recv_timeout(LIMIT),
-            Ok(true),
-            "the play ran at user-initiated QoS"
-        );
+        let mut class = None;
+        counted::until(LIMIT, || {
+            class = classes.try_recv().ok();
+            class.is_some()
+        });
+        assert_eq!(class, Some(true), "the play ran at user-initiated QoS");
     }
 
     /// `system_beep`, the host's one production caller, asks the process's

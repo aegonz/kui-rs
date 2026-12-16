@@ -1768,10 +1768,17 @@ mod seam_tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::task::Wake;
 
+    use kui_frame::counted;
     use kui_types::host::{Activate, DragWindow, OpenUrl, TitleBarAction};
 
     use super::*;
     use crate::app::host_calls::{HostCallSink, HostCalls};
+
+    /// The bound of a stop or an answer that must come: wall time where
+    /// the stop and the channel wait on their own clocks, so a minute,
+    /// which a stop of the test process rarely outlasts; counted time
+    /// ([`counted`]) where a test polls. Only a failing run waits it out.
+    const STOP: Duration = Duration::from_mins(1);
 
     /// Counts the process executor's wakes.
     #[derive(Default)]
@@ -2090,12 +2097,9 @@ mod seam_tests {
         );
         assert_eq!(wakes.count(), 0);
         assert!(!cell.jobs_queued());
-        assert!(
-            executor.stop(Duration::from_secs(1)),
-            "no thread to wait for"
-        );
+        assert!(executor.stop(STOP), "no thread to wait for");
         assert_eq!(
-            rx.recv_timeout(Duration::from_secs(1)),
+            rx.recv_timeout(STOP),
             Ok(Err(HostError::Lost)),
             "the stop's close answered it"
         );
@@ -2729,7 +2733,7 @@ mod seam_tests {
         let (executor, wakes) = executor(&log);
         let cell = window(&executor, &log);
         let handle = executor.handle();
-        assert!(executor.stop(Duration::from_secs(1)));
+        assert!(executor.stop(STOP));
         let mut main = handle.request(OpenUrl::web("https://a.example"));
         assert_eq!(
             poll(&mut main, Waker::noop()),
@@ -2807,7 +2811,7 @@ mod seam_tests {
         let handle = executor.handle();
         let mut queued = handle.request(Activate);
         cell.hand_off(&mut vec![open("https://a.example")]);
-        assert!(executor.stop(Duration::from_secs(1)));
+        assert!(executor.stop(STOP));
         assert_eq!(
             poll(&mut queued, Waker::noop()),
             Poll::Ready(Err(HostError::Lost))
@@ -3066,10 +3070,10 @@ mod seam_tests {
         executor.drain();
         assert!(executor.seam().worker.has_thread(), "the pass made it");
         assert_eq!(
-            names.recv_timeout(Duration::from_secs(2)),
+            names.recv_timeout(STOP),
             Ok(Some("kui-host-worker".to_owned()))
         );
-        assert!(executor.stop(Duration::from_secs(1)));
+        assert!(executor.stop(STOP));
     }
 
     /// A frame-path worker request whose signal a nested loop took gets
@@ -3130,10 +3134,10 @@ mod seam_tests {
         );
         assert!(executor.seam().worker.has_thread());
         assert_eq!(
-            names.recv_timeout(Duration::from_secs(2)),
+            names.recv_timeout(STOP),
             Ok(Some("kui-host-worker".to_owned()))
         );
-        assert!(executor.stop(Duration::from_secs(1)));
+        assert!(executor.stop(STOP));
     }
 
     /// Once its request is answered, the worker stays parked: idle passes
@@ -3155,18 +3159,19 @@ mod seam_tests {
             pollster::block_on(handle.request(StoreSecret::new("user", "s3cret"))),
             Ok(())
         );
-        // The thread parks once the queue is empty (twice when the first
-        // wake came before its first park): wait until its count holds.
+        // The thread parks twice once the queue is empty: the making's
+        // wake leaves a token its first park takes at once (or ends that
+        // park, when it came after it), so the second park is the one with
+        // nothing to take. Counted ([`counted`]), as a stop of the test
+        // process must not fail it.
         let worker = &executor.seam().worker;
-        let since = std::time::Instant::now();
-        let parks = loop {
-            let seen = worker.parks();
-            std::thread::sleep(Duration::from_millis(10));
-            if seen >= 1 && worker.parks() == seen {
-                break seen;
-            }
-            assert!(since.elapsed() < Duration::from_secs(2), "it parks");
-        };
+        assert!(
+            counted::until(STOP, || worker.parks() >= 2),
+            "it parks: {}",
+            worker.parks()
+        );
+        let parks = worker.parks();
+        assert_eq!(parks, 2, "twice");
         let signals = wakes.count();
         for _ in 0..100 {
             executor.drain();
@@ -3174,7 +3179,7 @@ mod seam_tests {
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(worker.parks(), parks, "never woken");
         assert_eq!(wakes.count(), signals, "no signal");
-        assert!(executor.stop(Duration::from_secs(1)));
+        assert!(executor.stop(STOP));
     }
 
     /// Keychain requests through a handle, on the worker's own thread, in
@@ -3207,7 +3212,7 @@ mod seam_tests {
             Ok(None)
         );
         assert!(keychain.is_empty());
-        assert!(executor.stop(Duration::from_secs(1)));
+        assert!(executor.stop(STOP));
     }
 
     /// An executor with no services (off macOS) answers a handle's

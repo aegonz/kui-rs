@@ -2349,8 +2349,14 @@ mod mac {
     /// `log_micros` and less than 20 ms in the other two. 20 ms, not 2:
     /// the view's own part is 40-200 us headless, so a stall of about
     /// 2 ms no longer fails the check, only one near 20 ms (council c1
-    /// recheck, review-opus N5).
+    /// recheck, review-opus N5). A stop of the test process inside the
+    /// view's own part lands in it too, so a try with a part at or over
+    /// 20 ms is made again; a view that timed its lines into its part
+    /// fails every try.
     fn the_view_s_log_lines_are_left_out_of_its_part(t: &mut Fixture) {
+        /// Tries made before the last one's parts are judged.
+        const TRIES: u32 = 5;
+        const DISPATCH: &str = "a chord the view declined reached keyDown:";
         let Keys { j, k, left, .. } = t.keys;
         let cmd = CGEventFlags::MaskCommand;
         let slow = Duration::from_millis(20);
@@ -2359,21 +2365,39 @@ mod mac {
         assert!(t.offer(k), "walked");
         assert_eq!(sent().len(), 1);
         assert_eq!(took().len(), 1);
+        let slow_us = u64::try_from(slow.as_micros()).expect("20 ms in us");
+        let within = |lines: &[String]| {
+            lines
+                .iter()
+                .filter(|line| line.contains(DISPATCH))
+                .all(|line| {
+                    ["view_micros", "dispatch_micros"]
+                        .iter()
+                        .all(|part| field(line, part) < slow_us)
+                })
+        };
         SLOW_LINE.set(Some(slow));
-        let passed = captured(tracing::Level::DEBUG, || {
-            assert!(!t.dispatch(&typed(left, cmd)), "Cmd-Left passed by");
-        });
-        menu_chords::set_mode(Mode::Off);
-        let searched = captured(tracing::Level::DEBUG, || {
-            assert!(!t.dispatch(&typed(j, cmd)), "Cmd-J searched");
-        });
-        menu_chords::set_mode(Mode::Skip);
+        let mut tries = 0;
+        let (passed, searched) = loop {
+            tries += 1;
+            let passed = captured(tracing::Level::DEBUG, || {
+                assert!(!t.dispatch(&typed(left, cmd)), "Cmd-Left passed by");
+            });
+            menu_chords::set_mode(Mode::Off);
+            let searched = captured(tracing::Level::DEBUG, || {
+                assert!(!t.dispatch(&typed(j, cmd)), "Cmd-J searched");
+            });
+            menu_chords::set_mode(Mode::Skip);
+            if tries == TRIES || (within(&passed) && within(&searched)) {
+                break (passed, searched);
+            }
+        };
         SLOW_LINE.set(None);
-        let slow = u64::try_from(slow.as_micros()).expect("20 ms in us");
+        let slow = slow_us;
         for (what, lines) in [("passed", &passed), ("searched", &searched)] {
             let found: Vec<_> = lines
                 .iter()
-                .filter(|line| line.contains("a chord the view declined reached keyDown:"))
+                .filter(|line| line.contains(DISPATCH))
                 .collect();
             assert_eq!(found.len(), 1, "{what}: one dispatch line: {lines:?}");
             let line = found[0];

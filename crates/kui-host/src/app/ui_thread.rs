@@ -255,9 +255,15 @@ mod cpu_clock {
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc as std_mpsc;
-    use std::time::Instant;
+
+    use kui_frame::counted;
 
     use super::*;
+
+    /// The bound of a join that must end: wall time, as the join waits on
+    /// its own clock, so a minute, which a stop of the test process rarely
+    /// outlasts; only a failing run waits it out.
+    const JOIN: Duration = Duration::from_mins(1);
 
     fn ui_thread(name: &str) -> UiThread {
         UiThread {
@@ -277,10 +283,7 @@ mod tests {
                 tx.send(name).expect("receiver alive");
             })
             .expect("spawn");
-        assert_eq!(
-            handle.join_within(Duration::from_secs(2)),
-            UiThreadExit::Returned
-        );
+        assert_eq!(handle.join_within(JOIN), UiThreadExit::Returned);
         assert_eq!(rx.recv().expect("reported"), Some("kui-ui-test".to_owned()));
     }
 
@@ -296,10 +299,7 @@ mod tests {
                     .expect("receiver alive");
             })
             .expect("spawn");
-        assert_eq!(
-            handle.join_within(Duration::from_secs(2)),
-            UiThreadExit::Returned
-        );
+        assert_eq!(handle.join_within(JOIN), UiThreadExit::Returned);
         assert!(rx.recv().expect("reported"));
     }
 
@@ -314,10 +314,7 @@ mod tests {
                     .expect("receiver alive");
             })
             .expect("spawn");
-        assert_eq!(
-            handle.join_within(Duration::from_secs(2)),
-            UiThreadExit::Returned
-        );
+        assert_eq!(handle.join_within(JOIN), UiThreadExit::Returned);
         assert_eq!(rx.recv().expect("reported"), Some(kui_types::FramePath::Ui));
     }
 
@@ -328,32 +325,36 @@ mod tests {
                 panic!("intentional UI-thread panic for join coverage")
             })
             .expect("spawn");
-        assert_eq!(
-            handle.join_within(Duration::from_secs(2)),
-            UiThreadExit::Panicked
-        );
+        assert_eq!(handle.join_within(JOIN), UiThreadExit::Panicked);
     }
 
     /// D4: app exit never waits on a UI thread past its bound.
     #[test]
     fn join_within_detaches_a_thread_that_does_not_stop() {
-        let (release, released) = std_mpsc::channel::<()>();
-        let handle = ui_thread("kui-ui-stuck-test")
-            .spawn_with(WakeSlot::new(), move || {
-                let _ = released.recv();
-            })
-            .expect("spawn");
-        let started = Instant::now();
-        assert_eq!(
-            handle.join_within(Duration::from_millis(50)),
-            UiThreadExit::Detached
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "join_within waited past its bound: {:?}",
-            started.elapsed()
-        );
-        drop(release);
+        /// Far past the 50 ms bound, in counted time ([`counted`]): a stop
+        /// of the test process inside the call counts at most a poll gap's
+        /// cap, and a try a stop spoiled is made again.
+        const PAST: Duration = Duration::from_secs(10);
+        counted::unspoiled(|| {
+            let (release, released) = std_mpsc::channel::<()>();
+            let handle = ui_thread("kui-ui-stuck-test")
+                .spawn_with(WakeSlot::new(), move || {
+                    let _ = released.recv();
+                })
+                .expect("spawn");
+            let (exit, took) =
+                counted::while_running(|| handle.join_within(Duration::from_millis(50)));
+            drop(release);
+            if took.spoiled(PAST) {
+                return None;
+            }
+            assert_eq!(exit, UiThreadExit::Detached);
+            assert!(
+                took.counted < PAST,
+                "join_within waited past its bound: {took:?}"
+            );
+            Some(())
+        });
     }
 
     /// F-169: the thread has the named 8 MB stack that layout's nesting cap
@@ -375,10 +376,7 @@ mod tests {
                 tx.send(size).expect("receiver alive");
             })
             .expect("spawn");
-        assert_eq!(
-            handle.join_within(Duration::from_secs(2)),
-            UiThreadExit::Returned
-        );
+        assert_eq!(handle.join_within(JOIN), UiThreadExit::Returned);
         let size = rx.recv().expect("reported");
         assert!(size >= UI_THREAD_STACK, "a {size}-byte stack");
     }
@@ -431,11 +429,11 @@ mod tests {
         *stored.lock() = Some(handle);
         drop(start);
         let finished = seen
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(JOIN)
             .expect("the notice fired")
             .expect("the notice read the stored handle");
         let handle = stored.lock().take().expect("the stored handle");
-        let exit = handle.join_within(Duration::from_secs(2));
+        let exit = handle.join_within(JOIN);
         assert_eq!(
             seen.try_recv(),
             Err(std_mpsc::TryRecvError::Disconnected),
@@ -499,7 +497,7 @@ mod tests {
         let exit = thread
             .spawn_with(WakeSlot::new(), body)
             .expect("spawn")
-            .join_within(Duration::from_secs(2));
+            .join_within(JOIN);
         (
             exit,
             exits.load(Ordering::SeqCst),
@@ -555,10 +553,7 @@ mod tests {
                 panic!("intentional UI-thread panic for death-order coverage")
             })
             .expect("spawn");
-        assert_eq!(
-            handle.join_within(Duration::from_secs(2)),
-            UiThreadExit::Panicked
-        );
+        assert_eq!(handle.join_within(JOIN), UiThreadExit::Panicked);
         assert_eq!(*log.lock(), ["state", "notice"]);
     }
 
@@ -575,13 +570,14 @@ mod tests {
     #[test]
     fn the_cpu_times_grow_with_the_threads_work() {
         const SPIN: Duration = Duration::from_millis(5);
-        /// Spin until this thread's CPU time grew `SPIN`, or 10 s passed.
+        /// Spin until this thread's CPU time grew `SPIN`, or 10 s of
+        /// counted time ([`counted`]) passed.
         fn spin() -> Duration {
             let from = thread_cpu_time().expect("a CPU time");
-            let give_up = Instant::now() + Duration::from_secs(10);
+            let mut spun = counted::Counted::start();
             loop {
                 let grown = thread_cpu_time().expect("a CPU time") - from;
-                if grown >= SPIN || Instant::now() >= give_up {
+                if grown >= SPIN || spun.read() >= Duration::from_secs(10) {
                     return grown;
                 }
                 std::hint::spin_loop();
