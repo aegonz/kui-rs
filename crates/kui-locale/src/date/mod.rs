@@ -549,6 +549,21 @@ pub fn relative_day(day: CivilDate, today: CivilDate, loc: &Locale) -> Option<Da
     Some(out)
 }
 
+/// The fallbacks compiling `pattern` for `loc` reports and takes in place:
+/// a flexible day period written as AM or PM, a dropped field, a 12-hour
+/// clock with no period made 24-hour. A form written from it differs from
+/// the OS's by them, as designed, so the self-check
+/// ([`check`](crate::samples::check)) leaves it be. None when it does not
+/// compile.
+pub(crate) fn reported(pattern: &str, loc: &Locale) -> Fallbacks {
+    // Nothing is placed: only the fallbacks are read.
+    let mut push = |s: &str| Span {
+        start: 0,
+        len: u16::try_from(s.len()).unwrap_or(0),
+    };
+    pattern::compile(pattern, loc.dates().names, &mut push).map_or(Fallbacks::NONE, |(_, f)| f)
+}
+
 /// `pattern` compiled for `loc` and written for `at`: what the testing
 /// feature checks the templates no form reads against. `None` when it
 /// does not compile.
