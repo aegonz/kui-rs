@@ -9,7 +9,7 @@
 //! node that runs no lane on a steady frame.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use kui_app::{
@@ -492,21 +492,56 @@ impl DerefMut for Setup<'_, '_> {
     }
 }
 
+/// The fonts built for each list of icon sets asked for, with that list:
+/// most processes ask for one, a few for one per catalog mix.
+type Built = Mutex<Vec<(Vec<&'static IconSet>, Arc<FontLibrary>)>>;
+
+/// The most lists [`held`] keeps: past them, the list asked for longest
+/// ago gives way, so a process that asks for many keeps a bounded few.
+const LISTS: usize = 8;
+
 /// The curated system fonts with icon sets `sets`, built once per process
-/// for the first list asked for; another list builds its own.
+/// for each list asked for.
 fn system_fonts(sets: &[&'static IconSet]) -> Arc<FontLibrary> {
-    static FONTS: OnceLock<Arc<FontLibrary>> = OnceLock::new();
-    let build = || {
+    static BUILT: Built = Mutex::new(Vec::new());
+    held(&BUILT, sets, || {
         let builder = FontLibraryBuilder::default().system_fonts(SystemFonts::Curated);
         Arc::new(builder.icon_sets(sets).build())
+    })
+}
+
+/// The fonts `kept` holds for exactly `sets`, in its order, or those
+/// `make` builds, kept for the next ask (at most [`LISTS`] lists, the one
+/// asked for longest ago giving way). The lock is held while they are
+/// built, so two windows asking for one list at once build it once, and a
+/// window asking for another list waits for that build: a window's
+/// options are built once, off the frame path.
+fn held(
+    kept: &Built,
+    sets: &[&'static IconSet],
+    make: impl FnOnce() -> Arc<FontLibrary>,
+) -> Arc<FontLibrary> {
+    let mut built = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    let same = |held: &[&'static IconSet]| {
+        held.len() == sets.len()
+            && held
+                .iter()
+                .zip(sets)
+                .all(|(held, set)| std::ptr::eq(*held, *set))
     };
-    let first = FONTS.get_or_init(build);
-    let same = first.icon_sets().len() == sets.len()
-        && first
-            .icon_sets()
-            .zip(sets)
-            .all(|(held, set)| std::ptr::eq(held, *set));
-    if same { Arc::clone(first) } else { build() }
+    if let Some(at) = built.iter().position(|(held, _)| same(held)) {
+        // Asked for again: now the last to give way.
+        let hit = built.remove(at);
+        let fonts = Arc::clone(&hit.1);
+        built.push(hit);
+        return fonts;
+    }
+    let fonts = make();
+    if built.len() == LISTS {
+        built.remove(0);
+    }
+    built.push((sets.to_vec(), Arc::clone(&fonts)));
+    fonts
 }
 
 #[cfg(all(test, feature = "default-theme"))]
@@ -519,9 +554,22 @@ mod tests {
     use kui_types::{CheckedBar, CommandId, Item, Menu, Size, assert_bar};
     use kui_widgets::{ChromeBlock, Theme, Token};
 
-    use super::{App, DEFAULT_CLEAR_SLOT};
+    use super::{App, Built, DEFAULT_CLEAR_SLOT, held};
 
     const THEME: Theme = kui_theme_rubber::THEME;
+
+    /// A library of `sets` alone, with a face of the first set (the first
+    /// weight this build links) as its one text face: what the cache keeps
+    /// is its subject, so no test of it scans the host's fonts.
+    fn bare(sets: &[&'static kui_types::icon::IconSet]) -> Arc<kui_text::FontLibrary> {
+        let face = (kui_types::icon::IconWeight::NEAREST.iter())
+            .find_map(|&weight| sets[0].face(weight))
+            .expect("a linked face");
+        let builder = FontLibraryBuilder::default()
+            .system_fonts(kui_text::SystemFonts::None)
+            .font_data(face);
+        Arc::new(builder.icon_sets(sets).build())
+    }
 
     fn no_fonts() -> Arc<kui_text::FontLibrary> {
         let builder = FontLibraryBuilder::default();
@@ -743,5 +791,92 @@ mod tests {
         let options = App::new(THEME).fonts(no_fonts()).config(config).options();
         assert_eq!(options.config.nodes, 77);
         assert!(options.config.text.is_some());
+    }
+
+    /// Each list of icon sets is built once and given again on the next
+    /// ask, the first list as any later one, and a list in another order
+    /// is another list.
+    #[test]
+    fn each_list_of_icon_sets_has_its_fonts_built_once() {
+        let built: Built = std::sync::Mutex::new(Vec::new());
+        let theme = THEME.feel().glyphs().expect("the theme's icons").sets()[0];
+        // The same faces under another id: another set.
+        let copy: &'static kui_types::icon::IconSet =
+            Box::leak(Box::new(kui_types::icon::IconSet {
+                id: kui_types::catalog::CatalogId::app(9),
+                name: "a copy",
+                ..*theme
+            }));
+        let builds = std::cell::Cell::new(0);
+        let ask = |sets: &[&'static kui_types::icon::IconSet]| {
+            held(&built, sets, || {
+                builds.set(builds.get() + 1);
+                bare(sets)
+            })
+        };
+        let one = ask(&[theme]);
+        let both = ask(&[theme, copy]);
+        let turned = ask(&[copy, theme]);
+        assert_eq!(builds.get(), 3);
+        assert!(
+            Arc::ptr_eq(&ask(&[theme, copy]), &both),
+            "a later list again"
+        );
+        assert!(Arc::ptr_eq(&ask(&[copy, theme]), &turned));
+        assert!(Arc::ptr_eq(&ask(&[theme]), &one), "the first list again");
+        assert!(!Arc::ptr_eq(&both, &turned), "another order, other fonts");
+        assert_eq!(builds.get(), 3, "nothing built twice");
+        assert_eq!(both.icon_sets().count(), 2);
+    }
+
+    /// Past [`super::LISTS`] lists the one asked for longest ago gives way,
+    /// not the one built first: asked again, it is built again, and the
+    /// rest are kept.
+    #[test]
+    fn the_lists_kept_are_bounded_the_oldest_giving_way() {
+        let built: Built = std::sync::Mutex::new(Vec::new());
+        let theme = THEME.feel().glyphs().expect("the theme's icons").sets()[0];
+        let builds = std::cell::Cell::new(0);
+        let ask = |sets: &[&'static kui_types::icon::IconSet]| {
+            held(&built, sets, || {
+                builds.set(builds.get() + 1);
+                bare(sets)
+            })
+        };
+        // LISTS + 1 lists, each one copy of the theme's set under its own
+        // id.
+        let copies: Vec<&'static kui_types::icon::IconSet> = (20_u8..)
+            .take(super::LISTS + 1)
+            .map(|n| {
+                let copy: &'static kui_types::icon::IconSet =
+                    Box::leak(Box::new(kui_types::icon::IconSet {
+                        id: kui_types::catalog::CatalogId::app(n),
+                        name: "a copy",
+                        ..*theme
+                    }));
+                copy
+            })
+            .collect();
+        let lists: Vec<Vec<_>> = copies.iter().map(|copy| vec![*copy]).collect();
+        let (last, kept) = lists.split_last().expect("lists");
+        for list in kept {
+            let _ = ask(list);
+        }
+        // The first list built, asked for again: no longer the first to go.
+        let _ = ask(&lists[0]);
+        assert_eq!(builds.get(), super::LISTS, "asked again, not built");
+        let _ = ask(last);
+        assert_eq!(builds.get(), super::LISTS + 1);
+        assert_eq!(built.lock().expect("held").len(), super::LISTS);
+        for list in lists[2..].iter().chain([&lists[0]]) {
+            let _ = ask(list);
+        }
+        assert_eq!(builds.get(), super::LISTS + 1, "the rest kept");
+        let _ = ask(&lists[1]);
+        assert_eq!(
+            builds.get(),
+            super::LISTS + 2,
+            "the list asked for longest ago built again"
+        );
     }
 }
