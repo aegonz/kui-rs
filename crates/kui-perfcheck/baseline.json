@@ -5154,6 +5154,76 @@
         }
       }
     },
+    "session/capture_dirty_1": {
+      "wall_ns_median": 22,
+      "alloc": {
+        "measured": {
+          "iters": 65536,
+          "allocs": 0,
+          "deallocs": 0,
+          "alloc_bytes": 0,
+          "dealloc_bytes": 0
+        }
+      },
+      "alloc_gate": "exact",
+      "identity": {
+        "own": {
+          "git_sha": "f1bf6b5c1604d350790ed5536bab0b8e8e8ee43a",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.2.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "lane-e-s2-quiet-2026-12-16"
+          },
+          "captured_at_unix_s": 1797478814,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
+    },
+    "session/remember_write": {
+      "wall_ns_median": 2,
+      "alloc": {
+        "measured": {
+          "iters": 65536,
+          "allocs": 0,
+          "deallocs": 0,
+          "alloc_bytes": 0,
+          "dealloc_bytes": 0
+        }
+      },
+      "alloc_gate": "exact",
+      "identity": {
+        "own": {
+          "git_sha": "f1bf6b5c1604d350790ed5536bab0b8e8e8ee43a",
+          "git_dirty": false,
+          "rustc_release": "1.96.0",
+          "rustc_commit_hash": "ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96",
+          "target_triple": "aarch64-apple-darwin",
+          "os": "macos",
+          "arch": "aarch64",
+          "os_version": "27.2.0",
+          "cpu_brand": "Apple M4 Pro",
+          "logical_cores": 12,
+          "build_profile": "bench",
+          "calibration_id": {
+            "measured": "lane-e-s2-quiet-2026-12-16"
+          },
+          "captured_at_unix_s": 1797478814,
+          "gpu": {
+            "not_captured": "driver_lacks_measurement"
+          }
+        }
+      }
+    },
     "table/arrow": {
       "wall_ns_median": 215,
       "alloc": {
