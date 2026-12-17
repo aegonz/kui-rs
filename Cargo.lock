@@ -1381,6 +1381,7 @@ dependencies = [
  "kui-dashboard",
  "kui-data",
  "kui-icons",
+ "kui-persist",
  "kui-records",
  "kui-table",
  "kui-text",

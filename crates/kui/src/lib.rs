@@ -59,6 +59,17 @@
 //!   lock-free audio cues, 32-voice scalar + NEON mixer, offline WAV/sinc bank
 //!   loader and macOS CoreAudio AUHAL output. With `testing` too,
 //!   `kui::audio::testing` adds its fake output and devices for tests.
+//! - With the `persist` feature (on by default), what an app keeps across
+//!   launches. Its window's session ([`App::session`]) keeps the window's
+//!   frame, display, zoom and full screen, and the values its views
+//!   remember ([`Setup`]'s `remember_slot`, `restored` and `remember`,
+//!   whose [`RememberKey`](prelude::RememberKey),
+//!   [`Remembered`](prelude::Remembered) and [`Slot`](prelude::Slot) the
+//!   prelude holds), with no line of the app's. `kui::persist`
+//!   (kui-persist) keeps the app's own state, its settings say, in
+//!   versioned JSON files (`Store<T>` of a `Persisted` type), and every
+//!   store is saved at each end of a run. Off, the facade reaches no
+//!   kui-persist and no kui-session, and nothing of either links.
 //!
 //! Glob the modules, never `kui::*`: that would bring [`core`] into scope,
 //! and a path that starts `core::` would then mean kui-core rather than
@@ -110,6 +121,7 @@
 //!     _: (Popup<Counter, ()>, PopupState, Dismissed, PopupNode<'_, '_, Counter, ()>, popup::Reason),
 //!     _: (Popover, Alert<Counter, ()>, Sheet<Counter, ()>, DialogText, Tip, TipHost, Step),
 //!     _: (Toast<u32>, Toasts<u32>, ToastId, ToastHost<Counter, u32, Counter, ()>),
+//!     _: (SessionOptions, RememberKey, Remembered, Slot),
 //! ) {
 //! }
 //! # #[derive(PartialEq)] struct Bar;
@@ -309,6 +321,8 @@ pub use kui_dashboard as dashboard;
 pub use kui_data as data;
 #[cfg(feature = "default-theme")]
 pub use kui_icons as icons;
+#[cfg(feature = "persist")]
+pub use kui_persist as persist;
 pub use kui_records as records;
 #[cfg(feature = "table")]
 pub use kui_table as table;
@@ -381,6 +395,11 @@ pub mod prelude {
     // Whether the process stays out of App Nap, and whether the host wakes
     // the GPU before each planned frame (kui-host's, through kui-app).
     pub use kui_app::{GpuPrewarm, ProcessActivity};
+    // The window's session (`App::session`, kui-app's), and the values a
+    // view remembers in it: their keys, the values and the slot a view
+    // claims for each (kui-types').
+    pub use kui_app::SessionOptions;
+    pub use kui_types::{RememberKey, Remembered, Slot};
     // The cells an app's state is made of (kui-core).
     pub use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx, Words};
     // The window's state, its fields that are not cells, and its updates

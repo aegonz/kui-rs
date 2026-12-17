@@ -23,7 +23,9 @@
 //!   `tokio` feature, which `tonic` implies (`tonic` adds no direct
 //!   dependency: its gRPC crates come through kui-tokio's own `tonic`), and
 //!   `kui-time` behind its default `clock`, which also turns on `kui-app`'s
-//!   optional `kui-time` edge); `kui-reference`'s one KUI dependency,
+//!   optional `kui-time` edge, and `kui-persist` behind its default
+//!   `persist`, which also turns on `kui-app`'s `session`: off, its whole
+//!   tree reaches neither `kui-persist` nor `kui-session`); `kui-reference`'s one KUI dependency,
 //!   normal and dev alike, is `kui`, and no other crate depends on `kui`
 //!   (M1 exit 1). Neither the core nor the host reaches either. `kui-icons`
 //!   is behind the default `default-theme` alone, beside the theme, and the
@@ -372,6 +374,7 @@ const FACADE_DIRECT: &[&str] = &[
     "kui-dashboard",
     "kui-data",
     "kui-icons",
+    "kui-persist",
     "kui-records",
     "kui-table",
     "kui-text",
@@ -386,12 +389,16 @@ const FACADE_DIRECT: &[&str] = &[
 /// of [`FACADE_DIRECT`] but `kui-tokio`, `kui-audio`, `kui-table` and
 /// `kui-data`, which only the `tokio`, `audio`, `table` and `data` features
 /// bring (k-design R8, ruling 5). `kui-time` is here while `clock` is on
-/// by default (MT-8), and `kui-icons` while `default-theme` is (F-1070).
+/// by default (MT-8), `kui-icons` while `default-theme` is (F-1070), and
+/// `kui-persist` while `persist` is (design 1.12 §8: the app's own stores,
+/// as `kui::persist`; the facade names nothing of kui-session, which
+/// kui-app's `session` brings).
 const FACADE_DIRECT_DEFAULT: &[&str] = &[
     "kui-app",
     "kui-core",
     "kui-dashboard",
     "kui-icons",
+    "kui-persist",
     "kui-records",
     "kui-text",
     "kui-theme-rubber",
@@ -1302,6 +1309,29 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
         tree(true, &[]).contains("jiff"),
         "control: kui's default build (with `clock`) reaches jiff"
     );
+    // The defaults but `persist`: no store and no session anywhere in the
+    // tree, so an app that turns it off builds neither (the facade's
+    // `tests/persist_link.rs` checks that nothing of either links).
+    let stores = ["kui-persist", "kui-session"];
+    let defaults = tree(true, &[]);
+    assert!(
+        stores.iter().all(|name| defaults.contains(*name)),
+        "control: kui's default build (with `persist`) reaches kui-persist and kui-session"
+    );
+    for extra in [
+        &["--no-default-features", "--features", "default-theme,clock"][..],
+        &["--no-default-features"][..],
+    ] {
+        let off = tree(true, extra);
+        let reached: Vec<&str> = (stores.iter().copied())
+            .filter(|name| off.contains(*name))
+            .collect();
+        assert!(
+            reached.is_empty() && off.contains("kui-app"),
+            "kui {extra:?} reaches {reached:?}: every edge to kui-persist and kui-session \
+             must stay optional, behind the facade's `persist` (kui-app's `session` is)"
+        );
+    }
 }
 
 /// `kui-audio` direct normal dependencies stay strictly `kui-types` and

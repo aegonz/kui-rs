@@ -3,6 +3,8 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+#[cfg(feature = "session")]
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -24,7 +26,7 @@ use kui_host::app::host_calls::{HostCallCell, HostCalls, JobRoute};
 use kui_host::app::host_seam::FakeHost;
 use kui_host::app::menu::CommandWords;
 use kui_host::app::wake::{WakeReason, WakeSlot};
-use kui_host::app::window_loop::{Iteration, Present, WindowLoop, WindowLoopParts};
+use kui_host::app::window_loop::{Iteration, Present, UiCore, WindowLoop, WindowLoopParts};
 use kui_host::event::{
     PointerMomentumEvent, PointerMomentumPhase, QueueWaker, WheelSequenceEvent, WheelSequenceId,
     WheelSequenceKind, WindowEvent, WindowEventTx, WindowGeometry, create_window_channel,
@@ -45,6 +47,8 @@ use kui_types::{Color, Command, RememberKey, Remembered, Size};
 
 use crate::drawing::clear_colour;
 use crate::glyphs::{self, GlyphWorker};
+#[cfg(feature = "session")]
+use crate::session::SessionRun;
 use crate::window::{RememberShare, Restored, Tap};
 use crate::{CoreWindow, Drawing, SetupCx, Viewport, WindowOptions};
 
@@ -511,6 +515,10 @@ pub struct Harness {
     remember_marks: Arc<AtomicU32>,
     /// The values a session would hold, by key and sub-index.
     session: BTreeMap<(String, u16), Remembered>,
+    /// The session on disk ([`Self::with_session`]), saved at
+    /// [`Self::end_run`].
+    #[cfg(feature = "session")]
+    disk: Option<SessionRun>,
 }
 
 impl Harness {
@@ -549,7 +557,7 @@ impl Harness {
         root: impl Body,
         attach: impl FnOnce(CoreWindow) -> CoreWindow,
     ) -> Self {
-        Self::make_attached(env, config, move |_| root, None, attach, Vec::new())
+        Self::make_attached(env, config, move |_| root, None, attach, Vec::new(), None)
     }
 
     /// [`Self::with_config`], building the root body through `root` with a
@@ -598,6 +606,7 @@ impl Harness {
             None,
             |core| core,
             events.into_iter().collect(),
+            None,
         )
     }
 
@@ -685,6 +694,84 @@ impl Harness {
         harness
     }
 
+    /// [`Self::with_options`], with the window's session kept on disk in
+    /// `data_dir`'s `kui` folder, as a runner keeps it, when `options` ask
+    /// for one ([`WindowOptions::session`]): the values the last run there
+    /// remembered are restored before the app's setup claims any (none
+    /// saved under another epoch), the window hands what it remembers to
+    /// that session, and [`Self::end_run`] saves it, so the next harness
+    /// on `data_dir` is the app's next launch. The placement is not kept
+    /// (the harness shows no window), and `KUI_SESSION` is not read: the
+    /// test names the folder. With no session asked for, this is
+    /// [`Self::with_options`].
+    ///
+    /// The values go to the file, so [`Self::session_snapshot`] stays
+    /// empty; [`Self::session_marks`] counts as it does there.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`], or when the session cannot be read.
+    #[cfg(feature = "session")]
+    pub fn with_session<B: Body>(
+        env: Env,
+        options: WindowOptions,
+        data_dir: &Path,
+        root: impl FnOnce(&mut SetupCx<'_>) -> B,
+    ) -> Self {
+        let disk = options.session.as_ref().map(|session| {
+            let dir = data_dir.join("kui");
+            let (run, _) = SessionRun::open_in(&dir, session, options.resizable);
+            let run = run.unwrap_or_else(|| panic!("the session in {} is read", dir.display()));
+            run.drop_another_epoch();
+            run
+        });
+        let restored = (disk.as_ref())
+            .map(SessionRun::restored_values)
+            .unwrap_or_default();
+        let share = disk.as_ref().and_then(SessionRun::remember_share);
+        let mut harness = Self::make_attached(
+            env.for_options(&options),
+            options.config,
+            move |setup| {
+                restored.restore(setup);
+                root(setup)
+            },
+            None,
+            |core| core,
+            Vec::new(),
+            share,
+        );
+        harness.disk = disk;
+        harness
+    }
+
+    /// End the run as a runner does at exit: the window's loop ends, so its
+    /// close handlers run and it hands its last remembered values over
+    /// ([`SetupCx::on_close`]); then a session on disk
+    /// ([`Self::with_session`]) finishes its launch and is saved, within
+    /// two minutes rather than a run's 500 ms, so a test the machine
+    /// freezes part way still saves.
+    ///
+    /// # Panics
+    ///
+    /// When the session on disk is not saved.
+    pub fn end_run(mut self) {
+        <CoreWindow as UiCore<()>>::finish(self.core_mut());
+        #[cfg(feature = "session")]
+        if let Some(disk) = self.disk.take() {
+            disk.at_exit(true);
+            let flushed = disk.flush_within(Duration::from_mins(2));
+            disk.after_exit_flush();
+            assert!(
+                matches!(
+                    flushed,
+                    kui_persist::Flushed::Saved | kui_persist::Flushed::Clean
+                ),
+                "the session on disk was not saved: {flushed:?}"
+            );
+        }
+    }
+
     /// [`Self::with_options`], with `tap` called with every frame's delta
     /// from the first ([`CoreWindow::tap`]).
     ///
@@ -711,11 +798,13 @@ impl Harness {
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
         tap: Option<Box<Tap>>,
     ) -> Self {
-        Self::make_attached(env, config, root, tap, |core| core, Vec::new())
+        Self::make_attached(env, config, root, tap, |core| core, Vec::new(), None)
     }
 
     /// The window, its `launch` events sent after its setup and before its
-    /// first frame ([`Self::with_launch_events`]).
+    /// first frame ([`Self::with_launch_events`]), handing its remembered
+    /// values to `disk`, a session on disk, when given
+    /// ([`Self::with_session`]).
     fn make_attached<B: Body>(
         env: Env,
         config: Config,
@@ -723,6 +812,7 @@ impl Harness {
         tap: Option<Box<Tap>>,
         attach: impl FnOnce(CoreWindow) -> CoreWindow,
         launch: Vec<AppEvent>,
+        disk: Option<RememberShare>,
     ) -> Self {
         let drawing = env.pixels.then(|| {
             let mut renderer = crate::renderer_config(&config, super::window_config());
@@ -743,12 +833,20 @@ impl Harness {
         let host = Arc::new(FakeHost::new());
         let remembered = Arc::new(Mutex::new(RememberHandOff::default()));
         let remember_marks = Arc::new(AtomicU32::new(0));
+        // A session on disk takes the values; the marks count either way.
+        let (hand_off, saves) = match disk {
+            Some(disk) => (disk.hand_off, Some(disk.changed)),
+            None => (Arc::clone(&remembered), None),
+        };
         let share = RememberShare {
-            hand_off: Arc::clone(&remembered),
+            hand_off,
             changed: Box::new({
                 let marks = Arc::clone(&remember_marks);
                 move || {
                     marks.fetch_add(1, Ordering::Relaxed);
+                    if let Some(saves) = &saves {
+                        saves();
+                    }
                 }
             }),
         };
@@ -842,6 +940,8 @@ impl Harness {
             remembered,
             remember_marks,
             session: BTreeMap::new(),
+            #[cfg(feature = "session")]
+            disk: None,
         };
         harness.settle();
         harness

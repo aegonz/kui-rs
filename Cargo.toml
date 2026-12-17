@@ -29,6 +29,7 @@ kui-host = { path = "crates/kui-host" }
 kui-icons = { path = "crates/kui-icons", default-features = false }
 kui-locale = { path = "crates/kui-locale" }
 kui-oracle = { path = "crates/kui-oracle" }
+kui-persist = { path = "crates/kui-persist" }
 kui-records = { path = "crates/kui-records" }
 kui-render = { path = "crates/kui-render" }
 kui-sync = { path = "crates/kui-sync" }
