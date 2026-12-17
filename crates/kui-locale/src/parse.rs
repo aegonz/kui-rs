@@ -383,7 +383,7 @@ const fn is_space(c: char) -> bool {
 }
 
 /// A digit's value: ASCII, fullwidth, or the locale's (`zero` on).
-const fn digit(c: char, zero: char) -> Option<u8> {
+pub(crate) const fn digit(c: char, zero: char) -> Option<u8> {
     let c = c as u32;
     let ascii = c.wrapping_sub('0' as u32);
     if ascii < 10 {
@@ -399,7 +399,7 @@ const fn digit(c: char, zero: char) -> Option<u8> {
 
 /// The character at byte `at` (a boundary) and its length: ASCII read as
 /// its byte.
-fn char_at(input: &str, at: usize) -> Option<(char, usize)> {
+pub(crate) fn char_at(input: &str, at: usize) -> Option<(char, usize)> {
     let &byte = input.as_bytes().get(at)?;
     if byte.is_ascii() {
         return Some((char::from(byte), 1));
@@ -713,7 +713,7 @@ impl Fail {
     }
 }
 
-fn offset(at: usize) -> u16 {
+pub(crate) fn offset(at: usize) -> u16 {
     u16::try_from(at).unwrap_or(u16::MAX)
 }
 
