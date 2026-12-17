@@ -8,6 +8,18 @@
 //!   finds the same bytes in the file and writes nothing. The thread may
 //!   still be ending that flush's pass when the next set wakes it, so a
 //!   wake is an unpark of a running or a parked thread. Bar: 5 µs.
+//! - `persist/touch_steady`: a `touch` (no lock) on a store already
+//!   unsaved: the change count, no wake. The capture of a window's
+//!   remembered values and placement pays it at each step end that
+//!   changed one.
+//! - `persist/touch_first`: the `touch` that makes a saved store unsaved,
+//!   which wakes the save thread once (an untimed flush between two, as
+//!   `set_first`'s).
+//! - `persist/touch_under_save`: touches while the save thread saves the
+//!   same store over and over (a 64 KB value, saved with no quiet period,
+//!   whose bytes never change, so each save serializes and writes
+//!   nothing): most find the burst open, and the first after each save's
+//!   first step opens the next and wakes the running thread.
 //! - `persist/lock_hold_64k`: the longest hold of a store's lock: one
 //!   serialization of a 64 KB value into a kept buffer, the work the save
 //!   thread does with the value locked. Bar: 150 µs, recorded.
@@ -131,6 +143,7 @@ layout_store!(FullLayout, "layout_full");
 layout_store!(BarrierLayout, "layout_barrier");
 layout_store!(LoadLayout, "layout_load");
 layout_store!(HeldLayout, "layout_held");
+layout_store!(UnderLayout, "layout_under");
 
 /// A row's own folder, removed when the row's state drops (each row's
 /// store is saved by then, so no save runs into the removal).
@@ -288,6 +301,145 @@ impl First {
             counts.dealloc_bytes += one.dealloc_bytes;
         }
         totals(SAMPLE, counts)
+    }
+}
+
+/// `persist/touch_steady`'s store, unsaved and staying so while the row
+/// runs.
+struct TouchSteady {
+    store: Store<Small>,
+    _folder: Folder,
+}
+
+impl TouchSteady {
+    fn new() -> Self {
+        let folder = Folder::new("touch-steady");
+        let (store, _) = Store::<Small>::open(folder.path(), manual()).expect("open");
+        // Unsaved from here on: no quiet period passes and nothing flushes.
+        store.touch();
+        Self {
+            store,
+            _folder: folder,
+        }
+    }
+
+    #[inline]
+    fn touch(&self) {
+        black_box(&self.store).touch();
+    }
+
+    fn sample(&self) -> AllocTotals {
+        for _ in 0..WARMUP {
+            self.touch();
+        }
+        let start = Snapshot::now();
+        for _ in 0..SAMPLE {
+            self.touch();
+        }
+        totals(SAMPLE, Snapshot::now().since(start).region(0))
+    }
+}
+
+impl Drop for TouchSteady {
+    fn drop(&mut self) {
+        flush(&self.store);
+    }
+}
+
+/// `persist/touch_first`'s store: saved before each timed touch.
+struct TouchFirst {
+    store: Store<Small>,
+    _folder: Folder,
+}
+
+impl TouchFirst {
+    fn new() -> Self {
+        let folder = Folder::new("touch-first");
+        let (store, _) = Store::<Small>::open(folder.path(), manual()).expect("open");
+        store.set(Small::new(7));
+        flush(&store);
+        Self {
+            store,
+            _folder: folder,
+        }
+    }
+
+    /// One timed touch from saved to unsaved; the flush after it finds the
+    /// same bytes and writes nothing.
+    #[inline]
+    fn touch(&self) -> Duration {
+        let start = Instant::now();
+        black_box(&self.store).touch();
+        let took = start.elapsed();
+        flush(&self.store);
+        took
+    }
+
+    /// The touches' counts only, not the flushes'.
+    fn sample(&self) -> AllocTotals {
+        for _ in 0..WARMUP {
+            self.touch();
+        }
+        let mut counts = kui_counters::alloc::Counts::default();
+        for _ in 0..SAMPLE {
+            let start = Snapshot::now();
+            black_box(&self.store).touch();
+            let one = Snapshot::now().since(start).region(0);
+            flush(&self.store);
+            counts.allocs += one.allocs;
+            counts.deallocs += one.deallocs;
+            counts.alloc_bytes += one.alloc_bytes;
+            counts.dealloc_bytes += one.dealloc_bytes;
+        }
+        totals(SAMPLE, counts)
+    }
+}
+
+/// `persist/touch_under_save`'s store: a 64 KB value saved with no quiet
+/// period or ceiling, so the save thread saves it again as soon as a touch
+/// follows a save's first step.
+struct UnderSave {
+    store: Store<UnderLayout>,
+    _folder: Folder,
+}
+
+impl UnderSave {
+    fn new() -> Self {
+        let folder = Folder::new("touch-under-save");
+        let options = StoreOptions {
+            quiet: Duration::ZERO,
+            ceiling: Duration::ZERO,
+            ..StoreOptions::default()
+        };
+        let (store, _) = Store::<UnderLayout>::open(folder.path(), options).expect("open");
+        store.set(UnderLayout(Layout::new(1)));
+        flush(&store);
+        Self {
+            store,
+            _folder: folder,
+        }
+    }
+
+    #[inline]
+    fn touch(&self) {
+        black_box(&self.store).touch();
+    }
+
+    fn sample(&self) -> AllocTotals {
+        for _ in 0..WARMUP {
+            self.touch();
+        }
+        let start = Snapshot::now();
+        for _ in 0..SAMPLE {
+            self.touch();
+        }
+        totals(SAMPLE, Snapshot::now().since(start).region(0))
+    }
+}
+
+impl Drop for UnderSave {
+    fn drop(&mut self) {
+        flush(&self.store);
     }
 }
 
@@ -497,6 +649,24 @@ fn fast(c: &mut Criterion) {
         });
         b.iter(|| burst.set());
     });
+    let mut steady: Option<TouchSteady> = None;
+    group.bench_function("touch_steady", move |b| {
+        let steady = steady.get_or_insert_with(|| {
+            let steady = TouchSteady::new();
+            print("persist/touch_steady", &steady.sample());
+            steady
+        });
+        b.iter(|| steady.touch());
+    });
+    let mut under: Option<UnderSave> = None;
+    group.bench_function("touch_under_save", move |b| {
+        let under = under.get_or_insert_with(|| {
+            let under = UnderSave::new();
+            print("persist/touch_under_save", &under.sample());
+            under
+        });
+        b.iter(|| under.touch());
+    });
     let mut held: Option<Held> = None;
     group.bench_function("lock_hold_64k", move |b| {
         let held = held.get_or_insert_with(|| {
@@ -532,6 +702,15 @@ fn fast(c: &mut Criterion) {
             first
         });
         b.iter_custom(|iters| (0..iters).map(|_| first.set()).sum());
+    });
+    let mut touch_first: Option<TouchFirst> = None;
+    group.bench_function("touch_first", move |b| {
+        let first = touch_first.get_or_insert_with(|| {
+            let first = TouchFirst::new();
+            print("persist/touch_first", &first.sample());
+            first
+        });
+        b.iter_custom(|iters| (0..iters).map(|_| first.touch()).sum());
     });
     group.finish();
 }
