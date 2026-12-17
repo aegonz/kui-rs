@@ -1,0 +1,935 @@
+//! Toasts: a life that ends with no input, the pointer stopping every
+//! clock, a covered window, the fixed places, a sheet over them, the
+//! action, a press between them (design 1.4 §8, tests E6-1 to E6-7), and
+//! a page of 10,000 leaves none of it runs (M1).
+
+use std::cell::Cell;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use kui_core::cells::{ByPtr, Local};
+use kui_core::input::{Button as Pointer, Event, Handled, Input, Modifiers, Pending, Point, Stamp};
+use kui_core::layout::Size;
+use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind};
+use kui_core::overlay::Edge;
+use kui_core::phase::{
+    Action, ActionCx, Body, Config, EventCx, MeasureCx, PaintCx, Phases, PlaceCx, Rd, StateId,
+    TextConfig, lane,
+};
+use kui_records::{DeltaCapacity, FrameDelta};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
+use kui_widgets::{
+    AppRoot, Component, Popup, PopupState, Spacer, TOAST_AFTER_HOVER, TOAST_LIFE,
+    TOAST_LIFE_WITH_ACTION, TOAST_PLACES, TOAST_WAITING, Text, Themed, Toast, ToastHost, ToastId,
+    Toasts, Ui, Widget,
+};
+
+const DELTA: DeltaCapacity = DeltaCapacity {
+    arena_bytes: 64 << 10,
+    segments: 64,
+    runs: 256,
+    edits: 64,
+    ids: 64,
+};
+
+const STYLE: StyleId = StyleId::at(0);
+
+/// The widgets catalog's kinds this test finds nodes by.
+const BUTTON: NodeKind = NodeKind::new(1);
+const GLYPH_KEY: NodeKind = NodeKind::new(39);
+const TOAST: NodeKind = NodeKind::new(48);
+
+fn library() -> Arc<FontLibrary> {
+    static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
+    Arc::clone(LIB.get_or_init(|| Arc::new(kui_text::testing::plex_sans())))
+}
+
+/// A toast's action: which one was pressed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Msg(u32);
+
+kui_core::state! {
+    struct Page {
+        toasts: Local<Toasts<Msg>>,
+        /// A sheet over the page and its toasts.
+        sheet: Local<PopupState>,
+        /// Presses that reached the page.
+        presses: Local<u32>,
+        /// The actions heard, in order.
+        heard: Local<Vec<u32>>,
+    }
+}
+
+fn on_msg(cx: &mut ActionCx<'_>, st: StateId<Page>, (): (), msg: Msg) {
+    let _ = cx.update(st, |page, marks| {
+        page.heard.edit(marks, |heard| heard.push(msg.0));
+    });
+}
+
+/// The page under the toasts: the whole window, counting the presses that
+/// reach it.
+#[derive(PartialEq)]
+struct Floor(StateId<Page>);
+
+struct FloorBody;
+
+impl Body for FloorBody {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        cx.constraints().constrain(Size::new(600.0, 400.0))
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if !matches!(event, Event::Down { .. }) {
+            return Handled::No;
+        }
+        let Some(&Themed {
+            widget: Floor(st), ..
+        }) = cx.props::<Themed<Floor>>()
+        else {
+            return Handled::No;
+        };
+        let _ = cx.update(st, |page, marks| page.presses.edit(marks, |n| *n += 1));
+        Handled::Yes
+    }
+}
+
+impl Widget for Floor {
+    type Body = FloorBody;
+
+    fn spec(&self) -> MountSpec {
+        MountSpec {
+            flags: NodeFlags::POINTER,
+            ..MountSpec::new(NodeKind::new(2))
+        }
+    }
+
+    fn make() -> FloorBody {
+        FloorBody
+    }
+}
+
+thread_local! {
+    /// The page's leaves' Measures and Places on this test's thread.
+    static DOT_RUNS: Cell<u32> = const { Cell::new(0) };
+    /// Their Paints.
+    static DOT_PAINTS: Cell<u32> = const { Cell::new(0) };
+    /// The page's view's Builds.
+    static VIEW_BUILDS: Cell<u32> = const { Cell::new(0) };
+}
+
+fn count(counter: &'static std::thread::LocalKey<Cell<u32>>) {
+    counter.with(|n| n.set(n.get() + 1));
+}
+
+fn counted(counter: &'static std::thread::LocalKey<Cell<u32>>) -> u32 {
+    counter.with(Cell::get)
+}
+
+/// A 4x4 leaf of the page, counting its lanes.
+#[derive(PartialEq)]
+struct Dot;
+
+struct DotBody;
+
+impl Body for DotBody {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
+        count(&DOT_RUNS);
+        cx.constraints().constrain(Size::new(4.0, 4.0))
+    }
+
+    fn place(&mut self, _rd: &Rd<'_, lane::Place>, _cx: &mut PlaceCx<'_>) {
+        count(&DOT_RUNS);
+    }
+
+    fn paint(&mut self, _rd: &Rd<'_, lane::Paint>, _cx: &mut PaintCx<'_>) {
+        count(&DOT_PAINTS);
+    }
+}
+
+impl Widget for Dot {
+    type Body = DotBody;
+
+    fn make() -> DotBody {
+        DotBody
+    }
+}
+
+#[derive(PartialEq)]
+struct View {
+    st: StateId<Page>,
+    /// The page's leaves.
+    dots: u32,
+    /// The toasts' corner.
+    corner: Edge,
+}
+
+impl Component for View {
+    fn view(&self, ui: &mut Ui<'_>) {
+        count(&VIEW_BUILDS);
+        let st = self.st;
+        let sheet = *ui.read(&ui.state(st).sheet);
+        ui.stack().show(|ui| {
+            ui.column().show(|ui| {
+                for dot in 0..self.dots {
+                    ui.keyed(u64::from(dot), |ui| {
+                        ui.add(Dot);
+                    });
+                }
+            });
+            ui.add(Floor(st));
+            let on_msg = Action::new(st, (), on_msg);
+            ui.add(ToastHost::new(Page::toasts(st), on_msg, STYLE).corner(self.corner));
+        });
+        let closed = PopupState::closer(Page::sheet(st));
+        ui.popup(&sheet, Popup::sheet(closed)).show(|ui| {
+            ui.add(Spacer::fixed(Size::new(100.0, 100.0)));
+        });
+    }
+}
+
+struct Window {
+    phases: Phases,
+    delta: FrameDelta,
+    pending: Pending,
+    st: StateId<Page>,
+    t0: Instant,
+    /// The last dispatch's time.
+    now: Instant,
+    /// Frames run since the last [`Self::take`].
+    frames: u32,
+    /// The host's wakes with no input since the last [`Self::take`]: a
+    /// dispatch the window asked for, now or at its next deadline.
+    wakes: u32,
+    /// The window is covered: its host asks for no wake.
+    covered: bool,
+    /// The pointer, once it moved.
+    at: Point,
+    /// The toasts' corner.
+    corner: Edge,
+}
+
+impl Window {
+    fn new() -> Self {
+        Self::with(0, Edge::BottomRight)
+    }
+
+    /// Over a page of `dots` leaves, the toasts in `corner`.
+    fn with(dots: u32, corner: Edge) -> Self {
+        let mut styles = DeclaredStyles::new();
+        let style = styles.declare(&TextStyle::default().font_size(12.0).max_lines(1));
+        assert_eq!(style, STYLE);
+        let config = Config {
+            text: Some(TextConfig::new(library(), styles)),
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(600, 400, 1.0);
+        let (themes, st) = {
+            let mut lease = unrooted.lease();
+            let themes = kui_widgets::probe::THEME.install(&mut lease);
+            let st = lease.insert_state(|cx| Page {
+                toasts: cx.local(Toasts::new()),
+                sheet: cx.local(PopupState::new()),
+                presses: cx.local(0),
+                heard: cx.local(Vec::new()),
+            });
+            (themes, st)
+        };
+        let t0 = Instant::now();
+        let mut window = Self {
+            phases: unrooted.root(AppRoot::new(themes, View { st, dots, corner })),
+            delta: FrameDelta::with_capacity(DELTA),
+            pending: Pending::new(),
+            st,
+            t0,
+            now: t0,
+            frames: 0,
+            wakes: 0,
+            covered: false,
+            at: Point::new(10.0, 10.0),
+            corner,
+        };
+        window.run(0);
+        assert!(!window.phases.wants_frame(), "the window opens settled");
+        window.take();
+        window
+    }
+
+    fn at(&self, ms: u64) -> Instant {
+        self.t0 + Duration::from_millis(ms)
+    }
+
+    /// A dispatch at `now` (what waits, and the deadlines due), then the
+    /// frames it asked for, each with its re-test, as a window runs them.
+    fn run_at(&mut self, now: Instant) {
+        assert!(now >= self.now, "time runs forward");
+        self.now = now;
+        self.phases.dispatch(&mut self.pending, now);
+        for _ in 0..8 {
+            if !self.phases.wants_frame() {
+                break;
+            }
+            self.phases.frame(false, &mut self.delta);
+            self.delta.reset();
+            self.frames += 1;
+            self.phases.rehover(now);
+            self.phases.dispatch(&mut self.pending, now);
+        }
+    }
+
+    fn run(&mut self, ms: u64) {
+        self.run_at(self.at(ms));
+    }
+
+    /// The host's wakes up to `ms`, with no input: at once while the
+    /// window asks for work, else at its next deadline; none while
+    /// covered.
+    fn idle(&mut self, ms: u64) {
+        let until = self.at(ms);
+        let mut same = 0;
+        while !self.covered {
+            let next = if self.phases.wants_frame() {
+                self.now
+            } else {
+                match self.phases.next_deadline() {
+                    Some(at) => at.max(self.now),
+                    None => break,
+                }
+            };
+            if next > until {
+                break;
+            }
+            same = if next == self.now { same + 1 } else { 0 };
+            assert!(same < 16, "the window keeps asking at one time");
+            self.wakes += 1;
+            self.run_at(next);
+        }
+        if until > self.now {
+            self.now = until;
+        }
+    }
+
+    /// The frames and wakes since the last call.
+    fn take(&mut self) -> (u32, u32) {
+        (
+            std::mem::take(&mut self.wakes),
+            std::mem::take(&mut self.frames),
+        )
+    }
+
+    /// A write to the page at `ms`, as a reducer's: no input.
+    fn write(&mut self, ms: u64, write: impl FnOnce(&mut Page, &mut kui_core::phase::Marks)) {
+        let st = self.st;
+        self.phases.lease().update(st, write);
+        self.run(ms);
+    }
+
+    /// `toast` pushed at `ms`, as a background result's reducer pushes it.
+    fn push(&mut self, toast: Toast<Msg>, ms: u64) -> ToastId {
+        let mut id = None;
+        self.write(ms, |page, marks| {
+            id = Some(page.toasts.edit(marks, |toasts| toasts.push(toast)));
+        });
+        id.expect("pushed")
+    }
+
+    fn page<R>(&mut self, read: impl FnOnce(&Page, &kui_core::phase::Lease<'_>) -> R) -> R {
+        let lease = self.phases.lease();
+        read(lease.state(self.st).expect("the page"), &lease)
+    }
+
+    fn toasts(&mut self) -> Toasts<Msg> {
+        self.page(|page, lease| page.toasts.get(lease).clone())
+    }
+
+    /// The toasts shown: each place's id.
+    fn shown(&mut self) -> Vec<(usize, ToastId)> {
+        let toasts = self.toasts();
+        toasts.shown().map(|(place, id, _)| (place, id)).collect()
+    }
+
+    fn presses(&mut self) -> u32 {
+        self.page(|page, lease| *page.presses.get(lease))
+    }
+
+    fn heard(&mut self) -> Vec<u32> {
+        self.page(|page, lease| page.heard.get(lease).clone())
+    }
+
+    /// The table root above `node`.
+    fn root_of(&self, mut node: NodeId) -> NodeId {
+        let nodes = self.phases.nodes();
+        while let Some(parent) = nodes.node(node).and_then(|n| n.parent()) {
+            node = parent;
+        }
+        node
+    }
+
+    /// The cards of the open stack, by place: the nearest the corner first
+    /// (the lowest, or the highest at a top corner). Empty when no stack is
+    /// open.
+    fn cards(&self) -> Vec<NodeId> {
+        let nodes = self.phases.nodes();
+        let mut cards: Vec<(f32, NodeId)> = (0..NODES)
+            .filter_map(|index| nodes.id_at(index))
+            .filter(|&node| nodes.node(node).is_some_and(|n| n.kind() == TOAST))
+            .filter(|&node| {
+                let root = self.root_of(node);
+                nodes
+                    .node(root)
+                    .is_some_and(|n| !n.flags().contains(NodeFlags::INERT))
+            })
+            .map(|node| (self.rect(node)[1], node))
+            .collect();
+        cards.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if matches!(self.corner, Edge::Top | Edge::TopLeft | Edge::TopRight) {
+            cards.reverse();
+        }
+        let cards: Vec<NodeId> = cards.into_iter().map(|(_, node)| node).collect();
+        assert!(
+            cards.is_empty() || cards.len() == TOAST_PLACES,
+            "every place has a card"
+        );
+        cards
+    }
+
+    /// The card in `place`.
+    fn card(&self, place: usize) -> NodeId {
+        self.cards()[place]
+    }
+
+    /// `node`'s rectangle in the window: in a pop-up, from where it was
+    /// placed.
+    fn rect(&self, node: NodeId) -> [f32; 4] {
+        let [x, y, w, h] = self.phases.abs_rect(node).expect("laid out");
+        let at = self.phases.popup_placed(self.root_of(node));
+        let (dx, dy) = at.map_or((0.0, 0.0), |placed| (placed.at.x, placed.at.y));
+        [x + dx, y + dy, w, h]
+    }
+
+    /// The first node of `kind` in the card in `place`.
+    fn in_card(&self, place: usize, kind: NodeKind) -> NodeId {
+        let nodes = self.phases.nodes();
+        let mut tree = nodes.preorder(self.card(place)).expect("mounted");
+        tree.find(|&node| nodes.node(node).is_some_and(|n| n.kind() == kind))
+            .expect("in the card")
+    }
+
+    fn middle(&self, node: NodeId) -> Point {
+        let [x, y, w, h] = self.rect(node);
+        Point::new(x + w / 2.0, y + h / 2.0)
+    }
+
+    /// The pointer moves to `point` at `ms`.
+    fn move_at(&mut self, point: Point, ms: u64) {
+        self.at = point;
+        let stamp = Stamp::at(self.at(ms));
+        self.pending.push(Input::Move { at: point, stamp });
+        self.run(ms);
+    }
+
+    /// The pointer moves off the toasts, to the window's top left.
+    fn move_off(&mut self, ms: u64) {
+        self.move_at(Point::new(10.0, 10.0), ms);
+    }
+
+    fn queue_click(&mut self, at: Point, ms: u64) {
+        let stamp = Stamp::at(self.at(ms));
+        let (button, modifiers) = (Pointer::Primary, Modifiers::NONE);
+        self.pending.push(Input::Move { at, stamp });
+        self.pending.push(Input::Down {
+            button,
+            at,
+            modifiers,
+            stamp,
+        });
+        self.pending.push(Input::Up {
+            button,
+            at,
+            modifiers,
+            stamp,
+        });
+        self.at = at;
+    }
+
+    /// A click at `at` at `ms`.
+    fn click(&mut self, at: Point, ms: u64) {
+        self.queue_click(at, ms);
+        self.run(ms);
+    }
+}
+
+/// splitmix64: the random run's draws.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// A text made at run time.
+fn owned(text: String) -> Text {
+    Text::from(ByPtr::new(Arc::<str>::from(text)))
+}
+
+/// The node table's indices a search scans: past a page of 10,000 leaves.
+const NODES: u32 = 1 << 15;
+
+const fn ms(life: Duration) -> u64 {
+    life.as_millis() as u64
+}
+
+/// E6-1 (M8): a toast pushed by a background result, with no input after
+/// it, shows in the bottom right corner, the place nearest it, and ends at
+/// its life's end, on one wake; then the window idles.
+#[test]
+fn a_background_push_ends_on_time_with_no_input() {
+    let mut w = Window::new();
+    let id = w.push(Toast::new("Saved"), 1_000);
+    assert_eq!(w.shown(), [(0, id)]);
+    let [x, y, width, height] = w.rect(w.card(0));
+    let (right, bottom) = (600.0 - (x + width), 400.0 - (y + height));
+    assert!(
+        (right - bottom).abs() < 0.01 && right > 0.0 && right <= 16.0,
+        "the bottom right corner, the feel's margin in: {:?}",
+        [x, y, width, height]
+    );
+    w.take();
+    w.idle(1_000 + ms(TOAST_LIFE) - 1);
+    assert_eq!(w.shown(), [(0, id)], "shown for its whole life");
+    assert_eq!(w.take(), (0, 0), "nothing runs while it shows");
+    w.idle(1_000 + ms(TOAST_LIFE));
+    assert!(w.shown().is_empty(), "gone at its life's end");
+    let (wakes, frames) = w.take();
+    assert_eq!(wakes, 1, "one wake for its end");
+    assert!(frames > 0, "the stack's exit");
+    w.idle(600_000);
+    assert_eq!(w.take(), (0, 0), "then the window idles");
+    assert!(w.cards().is_empty());
+}
+
+/// E6-2: the pointer over any toast stops every clock; after it leaves,
+/// each has what it had left, at least two seconds.
+#[test]
+fn the_pointer_over_a_toast_stops_every_clock() {
+    let mut w = Window::new();
+    let a = w.push(Toast::new("a"), 0);
+    let b = w.push(Toast::new("b"), 2_500);
+    assert_eq!(w.shown(), [(0, a), (1, b)]);
+    // a has 500 ms left, b 3 s: the pointer rests on b.
+    let on_b = w.middle(w.card(1));
+    w.move_at(on_b, 4_500);
+    w.take();
+    w.idle(60_000);
+    assert_eq!(
+        w.shown(),
+        [(0, a), (1, b)],
+        "no clock runs under the pointer"
+    );
+    assert_eq!(w.take(), (0, 0), "and nothing wakes");
+    w.move_off(60_000);
+    let end_a = 60_000 + ms(TOAST_AFTER_HOVER);
+    w.idle(end_a - 1);
+    assert_eq!(w.shown(), [(0, a), (1, b)]);
+    w.idle(end_a);
+    assert_eq!(w.shown(), [(1, b)], "at least two seconds after the leave");
+    w.idle(63_000 - 1);
+    assert_eq!(w.shown(), [(1, b)]);
+    w.idle(63_000);
+    assert!(w.shown().is_empty(), "what it had left");
+}
+
+/// E6-3 (M10): a covered window wakes for none of its toasts; a toast
+/// whose life ended while the window was covered at any moment of it
+/// lives a whole life again from the show.
+#[test]
+fn a_covered_window_wakes_for_none_and_shows_each_toast_a_whole_life() {
+    let mut w = Window::new();
+    let a = w.push(Toast::new("a"), 0);
+    let b = w.push(Toast::new("b").action("Undo", Msg(1)), 0);
+    let c = w.push(Toast::new("c"), 0);
+    w.phases.set_occluded(true);
+    w.covered = true;
+    w.run(1_000);
+    w.take();
+    // 600 refreshes at 60 Hz: the window has nothing to do.
+    for refresh in 1..=600 {
+        let at = 1_000 + refresh * 1_000 / 60;
+        w.idle(at);
+        assert!(!w.phases.wants_frame(), "no work at refresh {refresh}");
+    }
+    // A dispatch while covered (an input's) ends no toast either.
+    w.run(19_000);
+    assert_eq!(w.take(), (0, 0), "no wake, no frame");
+    assert_eq!(w.shown().len(), 3, "no life ends while covered");
+    w.phases.set_occluded(false);
+    w.covered = false;
+    w.run(20_000);
+    assert_eq!(w.shown(), [(0, a), (1, b), (2, c)], "seen after the show");
+    w.idle(20_000 + ms(TOAST_LIFE) - 1);
+    assert_eq!(w.shown().len(), 3, "each for a whole life");
+    w.idle(20_000 + ms(TOAST_LIFE));
+    assert_eq!(w.shown(), [(1, b)]);
+    w.idle(20_000 + ms(TOAST_LIFE_WITH_ACTION));
+    assert!(w.shown().is_empty());
+
+    // Covered for a moment of its life only: a whole life again at its end.
+    let brief = w.push(Toast::new("brief"), 40_000);
+    w.phases.set_occluded(true);
+    w.run(41_000);
+    w.phases.set_occluded(false);
+    w.run(42_000);
+    w.idle(40_000 + ms(TOAST_LIFE));
+    assert_eq!(w.shown(), [(0, brief)], "covered at one moment of its life");
+    w.idle(40_000 + 2 * ms(TOAST_LIFE) - 1);
+    assert_eq!(w.shown(), [(0, brief)]);
+    w.idle(40_000 + 2 * ms(TOAST_LIFE));
+    assert!(w.shown().is_empty(), "then it goes");
+}
+
+/// E6-4: a fourth toast waits and takes the first free place; no shown
+/// toast moves by a pixel, nor is its card mounted again, over 1,000
+/// random pushes, keyed pushes, ends and closes.
+#[test]
+fn no_shown_toast_moves_and_a_fourth_waits() {
+    let mut w = Window::new();
+    let ids: Vec<ToastId> = (0..4)
+        .map(|n| w.push(Toast::new(owned(format!("t{n}"))).stay(), 0))
+        .collect();
+    assert_eq!(w.shown(), [(0, ids[0]), (1, ids[1]), (2, ids[2])]);
+    assert_eq!(w.toasts().waiting(), 1, "a fourth waits");
+    let places: Vec<[f32; 4]> = w.cards().into_iter().map(|card| w.rect(card)).collect();
+    assert!(
+        places.windows(2).all(|p| p[1][1] + p[1][3] < p[0][1]),
+        "the places stand one above the other: {places:?}"
+    );
+    let kept = [w.card(0), w.card(2)];
+    w.write(10, |page, marks| {
+        page.toasts.edit(marks, |toasts| toasts.remove(ids[1]));
+    });
+    assert_eq!(
+        w.shown(),
+        [(0, ids[0]), (1, ids[3]), (2, ids[2])],
+        "the fourth takes the freed place"
+    );
+    assert_eq!([w.card(0), w.card(2)], kept, "the others stay mounted");
+
+    let mut rng = Rng(0x0e64);
+    let mut now = 100;
+    let mut pushed = 0_u32;
+    let mut was: Vec<(usize, ToastId, NodeId)> = Vec::new();
+    for step in 0..1_000 {
+        match rng.below(10) {
+            0..=4 => {
+                pushed += 1;
+                let mut toast = Toast::new(owned(format!("p{pushed}")));
+                if rng.below(3) == 0 {
+                    toast = toast.key(rng.below(4));
+                }
+                if rng.below(3) == 0 {
+                    toast = toast.action("Undo", Msg(pushed));
+                }
+                let full = w.shown().len() == TOAST_PLACES;
+                let waiting = w.toasts().waiting();
+                let keyed = toast.key_of().is_some();
+                let id = w.push(toast, now);
+                if full && !keyed {
+                    assert_eq!(
+                        w.toasts().waiting(),
+                        (waiting + 1).min(TOAST_WAITING),
+                        "a toast past the places waits"
+                    );
+                }
+                // Past a full queue the oldest waiting toast without an
+                // action goes, which may be this one.
+                if !full || waiting < TOAST_WAITING {
+                    assert!(w.toasts().get(id).is_some(), "pushed");
+                }
+            }
+            5 | 6 => {
+                let shown = w.shown();
+                if !shown.is_empty() {
+                    let (_, id) = shown[rng.below(shown.len() as u64) as usize];
+                    w.write(now, |page, marks| {
+                        page.toasts.edit(marks, |toasts| toasts.remove(id));
+                    });
+                }
+            }
+            _ => {
+                now += rng.below(6_000);
+                w.idle(now);
+            }
+        }
+        now += 1;
+        let cards = w.cards();
+        let shown = w.shown();
+        assert!(w.toasts().waiting() <= TOAST_WAITING);
+        let is: Vec<(usize, ToastId, NodeId)> = shown
+            .iter()
+            .map(|&(place, id)| (place, id, cards[place]))
+            .collect();
+        for &(place, id, card) in &was {
+            if let Some(&(now_place, _, now_card)) = is.iter().find(|e| e.1 == id) {
+                assert_eq!(now_place, place, "step {step}: toast {id:?} moved");
+                assert_eq!(now_card, card, "step {step}: toast {id:?} mounted again");
+            }
+        }
+        for (place, &card) in cards.iter().enumerate() {
+            assert_eq!(
+                w.rect(card),
+                places[place],
+                "step {step}: place {place} moved"
+            );
+            let pointer = w.phases.nodes().node(card).map(|n| n.flags());
+            let full = shown.iter().any(|&(at, _)| at == place);
+            assert_eq!(
+                pointer.is_some_and(|f| f.contains(NodeFlags::POINTER)),
+                full,
+                "step {step}: only a toast's card takes the pointer"
+            );
+        }
+        was = is;
+    }
+    assert!(w.toasts().dropped() > 0, "the run filled the queue");
+}
+
+/// E6-5 (M8): three toasts under a sheet for ten minutes cost one wake
+/// (the first end, which waits for the sheet) and no frame; once the sheet
+/// is gone each lives a whole life again, and they go on one wake.
+#[test]
+fn under_a_sheet_the_toasts_wait_with_one_wake_and_no_frame() {
+    let mut w = Window::new();
+    let a = w.push(Toast::new("a"), 0);
+    let b = w.push(Toast::new("b"), 1_000);
+    let c = w.push(Toast::new("c"), 2_000);
+    w.write(3_000, |page, marks| {
+        page.sheet.edit(marks, PopupState::open)
+    });
+    w.idle(3_100);
+    w.take();
+    w.idle(3_000 + 600_000);
+    assert_eq!(w.take(), (1, 0), "one wake, no frame, in ten minutes");
+    assert_eq!(w.shown(), [(0, a), (1, b), (2, c)], "none ends under it");
+    w.write(603_000, |page, marks| {
+        page.sheet.edit(marks, PopupState::close)
+    });
+    w.idle(603_000);
+    assert_eq!(w.shown().len(), 3, "seen after the sheet");
+    w.take();
+    w.idle(603_000 + ms(TOAST_LIFE) - 1);
+    assert_eq!(w.shown().len(), 3, "a whole life after the sheet");
+    assert_eq!(w.take(), (0, 0));
+    w.idle(603_000 + ms(TOAST_LIFE));
+    assert!(w.shown().is_empty());
+    assert_eq!(w.take().0, 1, "all three on one wake");
+}
+
+/// E6-6: the action sends its message once and removes its own toast,
+/// found by id: a second click in the same dispatch, which reaches its
+/// card before the frame takes it, does nothing, though the list changed
+/// and another toast now holds that place. A toast closed by its own key
+/// goes from under the pointer with no `Leave`: the others' clocks run on.
+#[test]
+fn the_action_fires_once_and_removes_its_own_toast() {
+    let mut w = Window::new();
+    let a = w.push(Toast::new("a").action("Undo", Msg(1)), 0);
+    let b = w.push(Toast::new("b").action("Undo", Msg(2)), 0);
+    let c = w.push(Toast::new("c"), 0);
+    let fourth = w.push(Toast::new("fourth").action("Undo", Msg(4)), 0);
+    assert_eq!(w.shown(), [(0, a), (1, b), (2, c)]);
+    let undo = w.middle(w.in_card(1, BUTTON));
+    w.queue_click(undo, 1_000);
+    w.queue_click(undo, 1_000);
+    w.run(1_000);
+    assert_eq!(w.heard(), [2], "once");
+    assert_eq!(
+        w.shown(),
+        [(0, a), (1, fourth), (2, c)],
+        "its own toast only"
+    );
+    // The pointer rests on fourth, which took b's place: every clock stops.
+    let close = w.middle(w.in_card(2, GLYPH_KEY));
+    w.click(close, 2_000);
+    assert_eq!(w.shown(), [(0, a), (1, fourth)], "the close key");
+    assert_eq!(w.heard(), [2], "sends nothing");
+    // a ran 1 s, fourth none: each has the rest from the close.
+    w.idle(2_000 + ms(TOAST_LIFE_WITH_ACTION) - 1_001);
+    assert_eq!(w.shown(), [(0, a), (1, fourth)]);
+    w.idle(2_000 + ms(TOAST_LIFE_WITH_ACTION) - 1_000);
+    assert_eq!(w.shown(), [(1, fourth)], "the clocks run once it is gone");
+    w.idle(2_000 + ms(TOAST_LIFE_WITH_ACTION));
+    assert!(w.shown().is_empty());
+}
+
+/// E6-7: the stack's panel takes no press: a press between two toasts, or
+/// on a free place, reaches the page; one on a toast's card stays there.
+#[test]
+fn a_press_between_toasts_reaches_the_page() {
+    let mut w = Window::new();
+    w.push(Toast::new("a").stay(), 0);
+    w.push(Toast::new("b").stay(), 0);
+    let ([x, y0, width, _], [_, y1, _, height1]) = (w.rect(w.card(0)), w.rect(w.card(1)));
+    let gap = Point::new(x + width / 2.0, (y1 + height1 + y0) / 2.0);
+    assert!(y1 + height1 < gap.y && gap.y < y0, "a gap between them");
+    w.click(gap, 1_000);
+    assert_eq!(w.presses(), 1, "between two toasts");
+    let free = w.middle(w.card(2));
+    w.click(free, 1_100);
+    assert_eq!(w.presses(), 2, "on a free place");
+    let edge = Point::new(x + 2.0, y0 + 2.0);
+    w.click(edge, 1_200);
+    assert_eq!(w.presses(), 2, "a toast's card keeps its press");
+    assert_eq!(w.shown().len(), 2);
+}
+
+/// M1: a toast over a page of 10,000 leaves, pushed, hovered, left and
+/// gone, runs none of the leaves (no Measure, Place or Paint) and not the
+/// page's view.
+#[test]
+fn a_toast_over_a_page_of_10000_leaves_runs_none_of_them() {
+    let mut w = Window::with(10_000, Edge::BottomRight);
+    let (runs, paints, builds) = (
+        counted(&DOT_RUNS),
+        counted(&DOT_PAINTS),
+        counted(&VIEW_BUILDS),
+    );
+    assert!(runs >= 10_000, "control: the leaves laid out at the open");
+    let id = w.push(Toast::new("Saved").action("Undo", Msg(1)), 0);
+    assert_eq!(w.shown(), [(0, id)]);
+    let on = w.middle(w.card(0));
+    w.move_at(on, 1_000);
+    w.move_off(2_000);
+    w.idle(60_000);
+    assert!(w.shown().is_empty(), "gone");
+    assert_eq!(counted(&DOT_RUNS), runs, "no leaf measured or placed");
+    assert_eq!(counted(&DOT_PAINTS), paints, "no leaf painted");
+    assert_eq!(counted(&VIEW_BUILDS), builds, "the page's view never built");
+}
+
+/// At a top corner the place nearest the corner is the highest: the
+/// toasts stack downwards from it.
+#[test]
+fn a_top_corner_stacks_its_places_downwards() {
+    let mut w = Window::with(0, Edge::TopLeft);
+    let a = w.push(Toast::new("a"), 0);
+    let b = w.push(Toast::new("b"), 0);
+    assert_eq!(w.shown(), [(0, a), (1, b)]);
+    let ([x0, y0, _, h0], [x1, y1, ..]) = (w.rect(w.card(0)), w.rect(w.card(1)));
+    assert!(
+        (x0 - y0).abs() < 0.01 && x0 > 0.0 && x0 <= 16.0,
+        "the top left corner, the feel's margin in: {x0} {y0}"
+    );
+    assert!((x1 - x0).abs() < 0.01 && y1 > y0 + h0, "b below a");
+}
+
+/// A keyed toast replaced in every frame for 300 frames ("12 of 300
+/// copied"), past a life's length, never asks for a call in more frames
+/// in a row than a debug build allows: past three calls in a row a
+/// replacement keeps the running clock and lives a whole life from the
+/// host's next dispatch. It shows while the replacements come and for a
+/// whole life at least after the last, two at most.
+#[test]
+fn a_keyed_toast_replaced_in_every_frame_keeps_showing() {
+    let mut w = Window::new();
+    let mut last = None;
+    for frame in 0..300_u64 {
+        let text = owned(format!("{frame} of 300 copied"));
+        last = Some(w.push(Toast::new(text).key(7), frame * 20));
+        assert_eq!(w.shown().len(), 1, "one toast, replaced in its place");
+    }
+    let (last, at) = (last.expect("pushed"), 299 * 20);
+    assert_eq!(w.shown(), [(0, last)]);
+    w.idle(at + ms(TOAST_LIFE));
+    assert_eq!(w.shown(), [(0, last)], "a whole life after the last");
+    w.idle(at + 2 * ms(TOAST_LIFE));
+    assert!(w.shown().is_empty(), "two at most");
+}
+
+/// A sticky keyed toast replaced in every frame asks for nothing: it has
+/// no clock to start.
+#[test]
+fn a_sticky_keyed_toast_replaced_in_every_frame_stays() {
+    let mut w = Window::new();
+    for frame in 0..30_u64 {
+        let text = owned(format!("{frame} of 30 copied"));
+        w.push(Toast::new(text).key(7).stay(), frame * 10);
+    }
+    w.idle(600_000);
+    assert_eq!(w.shown().len(), 1, "it stays");
+    assert_eq!(w.take().0, 0, "and wakes for nothing");
+}
+
+/// A keyed toast replaced in every frame under the resting pointer keeps
+/// the pointer, and asks in no more frames in a row than a debug build
+/// allows; after the `Leave` it lives a whole life.
+#[test]
+fn a_keyed_toast_replaced_in_every_frame_under_the_pointer_keeps_showing() {
+    let mut w = Window::new();
+    let mut last = w.push(Toast::new("0 of 30 copied").key(7), 0);
+    let on = w.middle(w.card(0));
+    w.move_at(on, 5);
+    for frame in 1..30_u64 {
+        let text = owned(format!("{frame} of 30 copied"));
+        last = w.push(Toast::new(text).key(7), frame * 10);
+    }
+    w.idle(60_000);
+    assert_eq!(w.shown(), [(0, last)], "no clock runs under the pointer");
+    w.move_off(60_000);
+    w.idle(60_000 + ms(TOAST_LIFE) - 1);
+    assert_eq!(w.shown(), [(0, last)], "a whole life after the leave");
+    w.idle(60_000 + ms(TOAST_LIFE));
+    assert!(w.shown().is_empty());
+}
+
+/// Past eight waiting, the oldest waiting toast without an action goes,
+/// and is counted; with an action on every one, the oldest. A toast keyed
+/// like a waiting one takes its place in the queue.
+#[test]
+fn past_eight_waiting_the_oldest_without_an_action_goes() {
+    let mut toasts = Toasts::<Msg>::new();
+    for _ in 0..TOAST_PLACES {
+        toasts.push(Toast::new("shown").stay());
+    }
+    let waiting: Vec<ToastId> = (0..TOAST_WAITING as u32)
+        .map(|n| {
+            let toast = Toast::new("waits");
+            let toast = if n == 1 || n == 4 {
+                toast
+            } else {
+                toast.action("Undo", Msg(n))
+            };
+            toasts.push(toast)
+        })
+        .collect();
+    assert_eq!((toasts.waiting(), toasts.dropped()), (TOAST_WAITING, 0));
+    let late = toasts.push(Toast::new("late").action("Undo", Msg(99)));
+    assert_eq!((toasts.waiting(), toasts.dropped()), (TOAST_WAITING, 1));
+    assert!(
+        toasts.get(waiting[1]).is_none(),
+        "the oldest plain one goes"
+    );
+    assert!(toasts.get(waiting[0]).is_some() && toasts.get(waiting[4]).is_some());
+    assert!(toasts.get(late).is_some());
+    let keyed = toasts.push(Toast::new("keyed").key(3).action("Undo", Msg(100)));
+    assert_eq!(toasts.dropped(), 2, "the next plain one");
+    assert!(toasts.get(waiting[4]).is_none());
+    let again = toasts.push(Toast::new("keyed again").key(3).action("Undo", Msg(101)));
+    assert_eq!(
+        (toasts.waiting(), toasts.dropped()),
+        (TOAST_WAITING, 2),
+        "in its place"
+    );
+    assert!(toasts.get(keyed).is_none() && toasts.get(again).is_some());
+    let last = toasts.push(Toast::new("last").action("Undo", Msg(102)));
+    assert_eq!(toasts.dropped(), 3, "all with an action: the oldest");
+    assert!(toasts.get(waiting[0]).is_none() && toasts.get(last).is_some());
+}

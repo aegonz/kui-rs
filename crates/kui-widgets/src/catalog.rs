@@ -530,13 +530,13 @@ declare_parts! {
     /// A row in a menu or pop-up list: a hover highlight, and `Selected`
     /// for the current choice.
     MENU_ITEM = PartSpec::new(5, &room::COMPACT).falls_back_to(local::ROW);
-    /// The body of a popover, menu, pop-up list, sheet or alert. Its
+    /// The body of a popover, menu, pop-up list, sheet, alert or toast. Its
     /// motion, edge margin and dim are the feel's
     /// [`PopupMetrics`](crate::feel::PopupMetrics), not the recipe's.
     POPOVER = PartSpec::new(4, &room::PANEL).falls_back_to(local::FLOAT);
     /// A tooltip's body.
     TOOLTIP = PartSpec::new(4, &room::COMPACT).falls_back_to(local::FLOAT);
-    /// A toast's or banner's body.
+    /// A banner's body.
     NOTICE = PartSpec::new(5, &room::PANEL)
         .toned(GENERIC_STATUS_TONES)
         .falls_back_to(local::CHIP);

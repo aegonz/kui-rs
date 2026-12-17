@@ -97,7 +97,9 @@ fn the_presets_carry_their_kinds_rules() {
     let tooltip = Popup::tooltip(anchor, on);
     assert!(!tooltip.pressed());
     assert_eq!(tooltip.spec(&METRICS).focus, Focus::Keep);
-    let toasts = Popup::toasts(super::Edge::BottomRight, on).spec(&METRICS);
+    let toasts = Popup::toasts(super::Edge::BottomRight, on);
+    assert!(!toasts.pressed());
+    let toasts = toasts.spec(&METRICS);
     assert_eq!((toasts.tier, toasts.dismiss), (Tier::Notice, Dismiss::NONE));
     assert!(Popup::menu(anchor, on).tab_steps() && !Popup::popover(anchor, on).tab_steps());
 }
