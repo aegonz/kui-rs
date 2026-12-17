@@ -43,6 +43,9 @@ kui-oracle.workspace = true
 # The busy-pass tests take turns with other processes' GPU tests (one GPU
 # section at a time on the machine).
 kui-test-support.workspace = true
+# Counted time for the raster worker tests' waits (`counted`, behind its
+# `testing` feature): a stop of the test run counts at most one poll gap.
+kui-frame = { workspace = true, features = ["testing"] }
 # tiny-skia, the flat-quad test's own oracle.
 resvg.workspace = true
 # The noop backend runs the degraded-route test with no GPU.

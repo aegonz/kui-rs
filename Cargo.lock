@@ -1648,6 +1648,7 @@ version = "1.0.0-alpha.2"
 dependencies = [
  "bytemuck",
  "image",
+ "kui-frame",
  "kui-oracle",
  "kui-records",
  "kui-render",
