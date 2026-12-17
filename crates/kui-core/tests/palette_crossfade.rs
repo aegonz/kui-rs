@@ -610,7 +610,9 @@ fn action_cx_and_many_blocks_with_middle_split_allocate_nothing() {
 /// release one, and three allocations net, as the root's first marks no
 /// longer grow them. The three pools of boxes used again are an allocation
 /// each, 88 bytes while they are empty. The constraints kept for sleeping
-/// nodes are a list in the layout's boxed scratch: 24 bytes.
+/// nodes are a list in the layout's boxed scratch: 24 bytes. The last
+/// dispatch's clock sample, which a Build reads, sits in the painter's
+/// boxed time: 16 bytes.
 #[test]
 fn a_default_window_is_made_with_a_pinned_room() {
     drop(Phases::new(Config::default(), || {}, ()));
@@ -623,13 +625,13 @@ fn a_default_window_is_made_with_a_pinned_room() {
     #[cfg(all(debug_assertions, not(any(feature = "mutants", feature = "counters"))))]
     assert_eq!(
         room,
-        (92, 3_073_296, 0),
+        (92, 3_073_312, 0),
         "Phases::new(Config::default()): allocations, bytes allocated, bytes freed"
     );
     #[cfg(all(debug_assertions, feature = "mutants", not(feature = "counters")))]
     assert_eq!(
         room,
-        (92, 3_187_992, 0),
+        (92, 3_188_008, 0),
         "Phases::new(Config::default()) under mutants: allocations, bytes allocated, bytes freed"
     );
     let _ = room;

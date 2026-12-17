@@ -787,10 +787,12 @@ impl BuildCx<'_> {
 
     /// Ask for one [`Event::Deadline`](crate::input::Event::Deadline) to
     /// this node at the next dispatch, stamped with that dispatch's clock
-    /// sample, with no input needed: for a Build that shows something
-    /// whose clock must start now (a toast's life). A Build has no clock
-    /// and arms no deadline; its handler has both
-    /// ([`super::EventCx::now`], [`super::EventCx::arm_deadline`]). The
+    /// sample ([`super::EventCx::now`]), with no input needed: for a Build
+    /// whose handler must act at the next dispatch, with no input to bring
+    /// it (a menu's close handing the focus on, or a toast whose new end
+    /// comes sooner than the deadline its handler armed: the clock itself
+    /// starts in the Build, from [`Self::dispatched_at`]). A Build arms no
+    /// deadline; its handler does ([`super::EventCx::arm_deadline`]). The
     /// window asks for that dispatch as for a pop-up's owed dismissal, in
     /// a window with no pop-up too.
     ///
@@ -804,6 +806,43 @@ impl BuildCx<'_> {
         // This node builds now: its stamp is the frame's.
         let frame = self.tree.dry[self.node.index() as usize].built.frame();
         self.tree.hear(self.node, false, frame)
+    }
+
+    /// The clock sample of the last dispatch before this frame
+    /// ([`super::EventCx::now`]'s at that dispatch; kui-app dispatches
+    /// before every frame it builds). Before any dispatch, the real clock
+    /// read when the window's painter was made: a headless run is
+    /// deterministic only when it dispatches before the first frame whose
+    /// Build reads it. [`super::Phases::rehover`] does not renew it.
+    ///
+    /// A snapshot: reading it marks nothing, and time passing builds
+    /// nothing. Every Build of a frame reads one value: only a dispatch
+    /// writes it, and a dispatch takes the `Phases` a frame holds, which a
+    /// Build cannot reach. A Build run again in a later frame reads that
+    /// frame's dispatch.
+    ///
+    /// For a stamp of something new a Build shows (a toast's clock starts
+    /// at its first Build), and for that node's own
+    /// [`Self::hear_next`] decision, never for what the Build names: no
+    /// child, props, pop-up or state may depend on it, so a fresh window
+    /// built from the same state names the same tree. What changes with
+    /// time is Paint's ([`super::PaintCx::sample_time`],
+    /// [`super::PaintCx::repaint_at`]) or a handler's
+    /// ([`super::EventCx::arm_deadline`]).
+    #[must_use]
+    pub fn dispatched_at(&self) -> Instant {
+        self.tree.paint.scratch.time.dispatched
+    }
+
+    /// The window's covers and shows, counted
+    /// ([`super::Phases::covered_epoch`]), as it stands at this frame:
+    /// the epoch a clock this Build starts was first shown under, for its
+    /// handler to compare (for equality only) when its deadline fires. The
+    /// same snapshot rule as [`Self::dispatched_at`]: a cover changes only
+    /// between frames.
+    #[must_use]
+    pub fn covered_epoch(&self) -> u32 {
+        self.tree.anim.table.covered_epoch()
     }
 
     /// The window's one value of type `T`

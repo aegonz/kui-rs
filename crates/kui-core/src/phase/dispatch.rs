@@ -1586,6 +1586,15 @@ impl<'a> EventCx<'a> {
     pub fn covered_epoch(&self) -> u32 {
         self.lease.phases.covered_epoch()
     }
+
+    /// Whether the window is covered now ([`Phases::is_occluded`]): a
+    /// clock whose end comes while nothing shows waits for the show (a
+    /// toast ends no life unseen). [`Self::covered_epoch`] tells whether a
+    /// cover came since a moment; this tells whether one holds now.
+    #[must_use]
+    pub const fn covered(&self) -> bool {
+        self.lease.phases.is_occluded()
+    }
 }
 
 /// What the cursor query reads ([`super::Body::cursor`]): the node's size,
@@ -1827,8 +1836,12 @@ impl Phases {
     /// Deliver `pending`'s input in order at `now` (the frame's clock
     /// sample), on the last frame's layout, and empty it. Call it before
     /// [`Self::frame`]: a handler's writes show in that frame. Nothing
-    /// waiting costs nothing. See `dispatch`'s module doc.
+    /// waiting costs one store, the sample the next frame's Builds read.
+    /// See `dispatch`'s module doc.
     pub fn dispatch(&mut self, pending: &mut Pending, now: Instant) {
+        // The sample the next frame's Builds read (`BuildCx::dispatched_at`):
+        // first, so a dispatch with nothing pending renews it too.
+        self.tree.paint.scratch.time.dispatched = now;
         if self.input.asked.waits() {
             // A lease's ask from outside any handler: the next input sees
             // it, after a hovered node unmounted there hears its `Leave`.
