@@ -20,10 +20,10 @@
 //!   exact `0` heap allocations after warm-up (the set is allocated at
 //!   setup). Its wall time is advisory.
 //!
-//! The ticks are `kui_table::ab::TickLoad`'s arms, the arrow is
-//! `kui_table::ab::ArrowLoad` and the Shift-click
-//! `kui_table::ab::FedSelectLoad`, the timing check's `table/` frames,
-//! under Soft Rubber.
+//! The ticks are `kui_table::ab::TickLoad`'s arms and the arrow is
+//! `kui_table::ab::ArrowLoad`, the timing check's `table/` frames; the
+//! Shift-click is `kui_table::ab::FedSelectLoad`, a perfcheck row only.
+//! All run under Soft Rubber.
 
 use std::hint::black_box;
 use std::sync::Arc;

@@ -375,6 +375,11 @@ pub const TOOL: Tool = Tool {
              each cut, which allocates (a name that fits keeps its shape); \
              table/resize_drag_100k gates the table's share",
         ),
+        (
+            "table/sorted_ticks_300_cursor",
+            "table/sorted_ticks_300 on a source that keeps the cursor's row in a \
+             cell of its own; the difference between the two is that cell's cost",
+        ),
     ],
     run,
 };
@@ -907,6 +912,7 @@ mod tests {
         "table/thumb_drag_text_100k",
         "table/fling_100k_8col",
         "table/sorted_ticks_300",
+        "table/sorted_ticks_300_cursor",
         "table/resort_apply_100k",
         "table/scroll_in_window_1m",
         "table/arrow_fed_100k",
@@ -988,8 +994,9 @@ mod tests {
         assert_eq!(names(), REPORT_ORDER);
     }
 
-    /// The shaping resizes, the busy band tick (F-867) and the table's
-    /// text drags alone are advisory, and they are workloads.
+    /// The shaping resizes, the busy band tick (F-867), the table's text
+    /// drags and the cursor's cell ticks alone are advisory, and they are
+    /// workloads.
     #[test]
     fn the_shaping_resizes_and_the_busy_band_tick_alone_are_advisory() {
         let advisory = [
@@ -1002,6 +1009,7 @@ mod tests {
             "render/band_tick_busy",
             "table/thumb_drag_text_100k",
             "table/resize_drag_text_100k",
+            "table/sorted_ticks_300_cursor",
         ];
         assert_eq!(
             TOOL.advisory

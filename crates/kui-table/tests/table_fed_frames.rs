@@ -89,6 +89,24 @@ fn fed_frames_hold_their_gates() {
         paints.iter().all(|&p| p >= 2),
         "a tick frame paints the rows it brings in: {paints:?}"
     );
+    // The same ticks on a source that keeps the cursor's row in a cell of
+    // its own paint the same, and copy nothing: no drained row is the
+    // cursor's.
+    let mut cell = TicksLoad::with_cursor_cell(theme, fonts());
+    let copies = kui_table::testing::cursor_copies();
+    let cell_paints: Vec<u64> = (0..12)
+        .map(|_| {
+            let paints = cell.step();
+            cell.assert_shown();
+            paints
+        })
+        .collect();
+    assert_eq!(cell_paints, paints, "the cursor's cell paints nothing");
+    assert_eq!(
+        kui_table::testing::cursor_copies(),
+        copies,
+        "a tick of another row copies nothing"
+    );
     let mut resort = ResortLoad::new(theme, fonts());
     let paints: Vec<u64> = (0..6)
         .map(|_| {

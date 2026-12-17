@@ -17,7 +17,9 @@
 //! - [`TicksLoad`]: `table/sorted_ticks_300`, 5 rows a frame (300 a second at
 //!   60 Hz) change the sorted value, 2 of them in view, and the worker's
 //!   publication for them applies: the position and the cursor's key never
-//!   change.
+//!   change. `table/sorted_ticks_300_cursor` is the same on a source that
+//!   keeps the cursor's row in a cell of its own: the difference is that
+//!   cell's cost.
 //! - [`ResortLoad`]: `table/resort_apply_100k`, the apply of a full re-sort of
 //!   100,000 rows, the direction flipping each frame: the position and the
 //!   cursor's key never change.
@@ -117,12 +119,41 @@ static FED: FedSource<Shelf, Row> = FedSource::new(
     || WAITING,
 );
 
+/// [`FED`], the cursor's row kept in a cell of its own past the pool
+/// ([`FedSource::with_cursor_cell`]): a scene of [`SCENE_POOL`] slots.
+static FED_CURSOR: FedSource<Shelf, Row> = FedSource::<Shelf, Row>::new(
+    |s| &s.cells[..],
+    |s| FedParts {
+        table: &mut s.table,
+        cells: &mut s.cells,
+        slots: s.rows.get_mut(),
+    },
+    || WAITING,
+)
+.with_cursor_cell(cursor_cell, SCENE_POOL as u32);
+
+fn cursor_cell(s: &Shelf, at: u32) -> &Local<Row> {
+    &s.cells[at as usize]
+}
+
 fn drained(s: &mut Shelf, marks: &mut Marks, slot: u32, row: &Row) {
     FED.drained(s, marks, slot, row);
 }
 
+fn drained_cursor(s: &mut Shelf, marks: &mut Marks, slot: u32, row: &Row) {
+    FED_CURSOR.drained(s, marks, slot, row);
+}
+
 fn applied(s: &mut Shelf, marks: &mut Marks, msg: &mut PubMsg) {
-    FED.apply(s, marks, msg);
+    applied_by(&FED, s, marks, msg);
+}
+
+fn applied_cursor(s: &mut Shelf, marks: &mut Marks, msg: &mut PubMsg) {
+    applied_by(&FED_CURSOR, s, marks, msg);
+}
+
+fn applied_by(fed: &FedSource<Shelf, Row>, s: &mut Shelf, marks: &mut Marks, msg: &mut PubMsg) {
+    fed.apply(s, marks, msg);
     if *s.keep.get_mut() {
         *s.kept.get_mut() = Some(std::mem::take(msg));
         *s.keep.get_mut() = false;
@@ -286,6 +317,9 @@ enum Mode {
     Resizable,
     /// It selects many rows ([`TableState::multi_select`]).
     Multi,
+    /// Its source keeps the cursor's row in a cell of its own
+    /// ([`FED_CURSOR`]).
+    Cursor,
 }
 
 /// A mounted fed table and its worker's loop body.
@@ -293,6 +327,7 @@ struct Rig {
     phases: Phases,
     delta: FrameDelta,
     state: StateId<Shelf>,
+    fed: &'static FedSource<Shelf, Row>,
     source: Source<Shelf, Row>,
     tx: RowTableTx<Row>,
     pump: Pump<Columns>,
@@ -347,6 +382,12 @@ impl Rig {
         (width, height): (u32, u32),
         mode: Mode,
     ) -> Self {
+        let cursor = mode == Mode::Cursor;
+        assert!(
+            !cursor || pool == SCENE_POOL,
+            "the cursor's cell is past a scene's pool"
+        );
+        let fed = if cursor { &FED_CURSOR } else { &FED };
         let base = TextStyle::default().font_size(12.0).line_height(1.25);
         let mut declared = DeclaredStyles::new();
         let figures = declared.declare(&base.numeric().single_line());
@@ -378,17 +419,24 @@ impl Rig {
                         table
                     }
                 },
-                cells: (0..pool).map(|_| cx.local(WAITING)).collect(),
+                cells: (0..pool + u16::from(cursor))
+                    .map(|_| cx.local(WAITING))
+                    .collect(),
                 rows: Untracked::new(slots),
                 kept: Untracked::new(None),
                 keep: Untracked::new(false),
             });
-            lease.own_row_table(table.feed, state, drained);
-            lease.own_inbox(inbox, state, applied);
+            if cursor {
+                lease.own_row_table(table.feed, state, drained_cursor);
+                lease.own_inbox(inbox, state, applied_cursor);
+            } else {
+                lease.own_row_table(table.feed, state, drained);
+                lease.own_inbox(inbox, state, applied);
+            }
             let (pump, control) = Pump::new(table.worker, table.tx.clone(), Columns, out);
             (themes, state, table.tx, pump, control)
         };
-        let source = Source::fed(Shelf::table(state), &FED);
+        let source = Source::fed(Shelf::table(state), fed);
         let phases = unrooted.root(themes.root(Screen {
             source,
             cols,
@@ -400,6 +448,7 @@ impl Rig {
             phases,
             delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
             state,
+            fed,
             source,
             tx,
             pump,
@@ -492,9 +541,10 @@ impl Rig {
 
     /// Apply the kept publication (the shown one is kept in its place).
     fn apply_kept(&mut self) {
+        let fed = self.fed;
         self.phases.lease().update(self.state, |s, marks| {
             let mut msg = s.kept.get_mut().take().expect("a kept publication");
-            FED.apply(s, marks, &mut msg);
+            fed.apply(s, marks, &mut msg);
             *s.kept.get_mut() = Some(msg);
         });
     }
@@ -833,6 +883,8 @@ impl FlingLoad {
 /// that value, scrolled to the middle with the cursor in view.
 pub struct TicksLoad {
     rig: Rig,
+    /// Whether the source keeps the cursor's row in a cell of its own.
+    cell: bool,
     /// The ticking keys and their two rows, written by turns.
     ticks: Vec<(u32, [Row; 2])>,
     top: u32,
@@ -850,13 +902,32 @@ impl TicksLoad {
     /// not land where it goes.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
-        let mut rig = Rig::new(
+        Self::mount(theme, fonts, Mode::Plain)
+    }
+
+    /// [`Self::new`] on a source that keeps the cursor's row in a cell of
+    /// its own ([`FedSource::with_cursor_cell`]): the same ticks and the
+    /// same cursor, so its difference from [`Self::new`]'s is that cell's
+    /// cost. Each row a step drains is compared with the cursor's slot;
+    /// none is the cursor's, so nothing is copied.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    #[must_use]
+    pub fn with_cursor_cell(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        Self::mount(theme, fonts, Mode::Cursor)
+    }
+
+    fn mount(theme: &Theme, fonts: Arc<FontLibrary>, mode: Mode) -> Self {
+        let mut rig = Rig::mount(
             theme,
             fonts,
             100_000,
             SCENE_POOL,
             Cols::Eight,
             (960, SCENE_H),
+            mode,
         );
         rig.control.sort_by(SortSpec::asc(VALUE));
         rig.publish();
@@ -882,6 +953,7 @@ impl TicksLoad {
         let top = rig.top();
         Self {
             rig,
+            cell: mode == Mode::Cursor,
             ticks,
             top,
             cursor,
@@ -921,6 +993,20 @@ impl TicksLoad {
     /// If one shows the blank or another key's row.
     pub fn assert_shown(&mut self) {
         self.rig.assert_shown(SCENE_ROWS, "a tick frame");
+        if self.cell {
+            assert!(
+                self.rig.fed.cursor_cell().is_some(),
+                "the source keeps the cursor's cell"
+            );
+            let want = self.rig.row_of(self.cursor);
+            let lease = self.rig.phases.lease();
+            let cells = &lease.state(self.rig.state).expect("shelf").cells;
+            assert_eq!(
+                *cells[usize::from(SCENE_POOL)].get(&lease),
+                want,
+                "the cursor's cell holds the cursor's row"
+            );
+        }
     }
 }
 

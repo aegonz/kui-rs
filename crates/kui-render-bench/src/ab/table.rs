@@ -25,7 +25,10 @@
 //! - The fed table's (design 1.5 §6.1): `table/thumb_drag_100k_30x20`,
 //!   `table/thumb_drag_cold_100k` and `_1m`, `table/thumb_drag_text_100k`,
 //!   `table/fling_100k_8col`, `table/sorted_ticks_300`,
-//!   `table/resort_apply_100k` and `table/scroll_in_window_1m`, each a frame
+//!   `table/sorted_ticks_300_cursor` (advisory: the ticks on a source that
+//!   keeps the cursor's row in a cell of its own, which costs the
+//!   difference), `table/resort_apply_100k` and `table/scroll_in_window_1m`,
+//!   each a frame
 //!   of a table whose rows a data worker orders (`kui_table::ab`'s module
 //!   doc says what each does).
 //! - `table/arrow_fed_100k`: per frame an arrow key (`Source::nav`) on a fed
@@ -88,6 +91,8 @@ const DRAGS: &[(&str, u32, Drag)] = &[
 const FLING: &str = "table/fling_100k_8col";
 /// Ticks on a fed table's sorted column.
 const TICKS: &str = "table/sorted_ticks_300";
+/// The ticks on a source that keeps the cursor's row in a cell.
+const TICKS_CURSOR: &str = "table/sorted_ticks_300_cursor";
 /// A fed table's re-sort apply.
 const RESORT: &str = "table/resort_apply_100k";
 /// A scroll inside a fed table's window.
@@ -117,6 +122,7 @@ pub const NAMES: &[&str] = &[
     DRAGS[3].0,
     FLING,
     TICKS,
+    TICKS_CURSOR,
     RESORT,
     FED_SCROLL,
     FED_ARROW,
@@ -227,6 +233,10 @@ fn run_fed(name: &str, advisory: bool) -> Option<WorkloadRun> {
         }
         TICKS => {
             let mut load = TicksLoad::new(theme, fonts());
+            Box::new(move || load.step())
+        }
+        TICKS_CURSOR => {
+            let mut load = TicksLoad::with_cursor_cell(theme, fonts());
             Box::new(move || load.step())
         }
         RESORT => {
