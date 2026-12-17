@@ -92,8 +92,10 @@ pub(crate) const fn marker_at_exit(armed: bool, restored: bool, clean: bool) -> 
     }
 }
 
+#[cfg(all(feature = "session", any(test, feature = "testing")))]
+pub(crate) use run::SessionRun;
 #[cfg(all(feature = "session", test))]
-pub(crate) use run::{PlacementHost, SessionRun, WindowPlacement, placement_attributes};
+pub(crate) use run::{PlacementHost, WindowPlacement, placement_attributes};
 
 #[cfg(feature = "session")]
 #[cfg_attr(

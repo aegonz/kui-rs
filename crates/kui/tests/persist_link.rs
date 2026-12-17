@@ -44,6 +44,13 @@ fn an_app_links_the_stores_only_with_persist() {
     let table = String::from_utf8_lossy(&output.stdout);
     // Mangled names hold each path's crate name, legacy or v0.
     let count = |needle: &str| table.lines().filter(|line| line.contains(needle)).count();
+    // Either arm: the table holds the run itself, so a count of zero below
+    // is not a stripped or empty table's.
+    assert!(
+        count("kui_app") > 0 && count("run_scoped") > 0,
+        "nm listed no symbol of kui-app's run in {}",
+        binary.display()
+    );
     let persist = count("kui_persist");
     let session = count("kui_session");
     let run = count("SessionRun");

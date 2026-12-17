@@ -269,7 +269,8 @@ impl App {
     /// their own place).
     ///
     /// Without `persist` it is `None` unless set, and a session set is not
-    /// kept: kui-app warns as the window opens.
+    /// kept unless something else turns on kui-app's `session`: kui-app
+    /// warns as the window opens.
     pub fn session(mut self, session: Option<SessionOptions>) -> Self {
         self.session = session;
         self
@@ -424,7 +425,7 @@ impl App {
 /// # #[cfg(feature = "default-theme")]
 /// fn main() -> Result<(), RunError> {
 ///     App::new(kui::theme_rubber::THEME).run(|setup| {
-///         let slot: Slot = setup.remember_slot(SPLIT, 0);
+///         let slot = setup.remember_slot(SPLIT, 0);
 ///         // A value read back from the file is untrusted: clamp it.
 ///         let split = (setup.restored(slot))
 ///             .and_then(Remembered::as_f64)

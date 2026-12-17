@@ -63,9 +63,9 @@
 //!   launches. Its window's session ([`App::session`]) keeps the window's
 //!   frame, display, zoom and full screen, and the values its views
 //!   remember ([`Setup`]'s `remember_slot`, `restored` and `remember`,
-//!   whose [`RememberKey`](prelude::RememberKey),
-//!   [`Remembered`](prelude::Remembered) and [`Slot`](prelude::Slot) the
-//!   prelude holds), with no line of the app's. `kui::persist`
+//!   whose [`RememberKey`](prelude::RememberKey) and
+//!   [`Remembered`](prelude::Remembered) the prelude holds; the slot is
+//!   [`types::Slot`]), with no line of the app's. `kui::persist`
 //!   (kui-persist) keeps the app's own state, its settings say, in
 //!   versioned JSON files (`Store<T>` of a `Persisted` type), and every
 //!   store is saved at each end of a run. Off, the facade reaches no
@@ -121,7 +121,7 @@
 //!     _: (Popup<Counter, ()>, PopupState, Dismissed, PopupNode<'_, '_, Counter, ()>, popup::Reason),
 //!     _: (Popover, Alert<Counter, ()>, Sheet<Counter, ()>, DialogText, Tip, TipHost, Step),
 //!     _: (Toast<u32>, Toasts<u32>, ToastId, ToastHost<Counter, u32, Counter, ()>),
-//!     _: (SessionOptions, RememberKey, Remembered, Slot),
+//!     _: (SessionOptions, RememberKey, Remembered),
 //! ) {
 //! }
 //! # #[derive(PartialEq)] struct Bar;
@@ -298,6 +298,11 @@
 //!     (spec, At::End, None, None, None);
 //! let _: TextSize = TextSize::NONE;
 //!
+//! // The app's own stores, with `persist`.
+//! # #[cfg(feature = "persist")]
+//! let _: (kui::persist::StoreOptions, kui::persist::Durability) =
+//!     (Default::default(), kui::persist::Durability::Full);
+//!
 //! // The macro at the crate's root, and the crates whole.
 //! kui::state! { struct Unit { n: kui::core::cells::Local<u8> } }
 //! let _ = (kui::types::Color::rgb(0, 0, 0), kui::records::AA_PAD_PX, kui::text::MAX_EXACT_PX);
@@ -396,10 +401,11 @@ pub mod prelude {
     // the GPU before each planned frame (kui-host's, through kui-app).
     pub use kui_app::{GpuPrewarm, ProcessActivity};
     // The window's session (`App::session`, kui-app's), and the values a
-    // view remembers in it: their keys, the values and the slot a view
-    // claims for each (kui-types').
+    // view remembers in it: their keys and the values (kui-types'). The
+    // slot a view claims for each stays `kui::types::Slot`, as kui-table
+    // has a `Slot` of its own.
     pub use kui_app::SessionOptions;
-    pub use kui_types::{RememberKey, Remembered, Slot};
+    pub use kui_types::{RememberKey, Remembered};
     // The cells an app's state is made of (kui-core).
     pub use kui_core::cells::{ByPtr, Latest, LatestTx, Local, Shared, SharedTx, Words};
     // The window's state, its fields that are not cells, and its updates
