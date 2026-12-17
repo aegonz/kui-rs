@@ -10,6 +10,15 @@
 //! board: it appends the table under the board's lock, then raises the
 //! board's count of published tables.
 //!
+//! Once that count moves, an engine may be measuring a frame that must not
+//! allocate, and the worker, at utility QoS, may be held off the CPU for
+//! as long as the machine is busy. So the worker allocates nothing for a
+//! table after it shows: it makes room for the engines' wake callbacks
+//! before it raises the count, and between faces it parks, woken by the
+//! next request or by the store's drop. A blocking `recv` on its queue
+//! would allocate at its first wait (std's wait context and the channel's
+//! list of waiters), after the first table already showed.
+//!
 //! An engine checks that count at frame start ([`NumericTables::pending`]):
 //! one atomic load and a compare when nothing landed. Only when the count
 //! moved does it try the lock, never waiting on it, and copy the new
@@ -24,6 +33,7 @@ use std::sync::Arc;
 #[cfg(any(test, feature = "counters"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
 use cosmic_text::{CacheKeyFlags, FontSystem as CosmicFontSystem};
@@ -112,6 +122,18 @@ struct Board {
     /// tests fail immediately if the worker exited unexpectedly).
     #[cfg(any(test, feature = "counters"))]
     worker_alive: AtomicBool,
+    /// One more than the worker's own allocations (the lib test binary
+    /// counts them by thread) when its last table showed, or when it last
+    /// counted since; 0 before its first table.
+    #[cfg(test)]
+    shown_at: AtomicU64,
+    /// The allocations the worker made after a table showed, counted when
+    /// it takes the next face, goes to wait, or stops.
+    #[cfg(test)]
+    after_shown: AtomicU64,
+    /// How many tables had shown when the worker last went to wait.
+    #[cfg(test)]
+    waited_after: AtomicUsize,
 }
 
 impl std::fmt::Debug for Board {
@@ -123,7 +145,13 @@ impl std::fmt::Debug for Board {
 }
 
 impl Board {
-    fn publish(&self, face: FaceKey, table: Arc<NumericFace>) {
+    /// Publish `face`'s table, then wake every engine through `wakers`, the
+    /// worker's own list (empty on entry and on return).
+    ///
+    /// The list's room is made before the count moves, so nothing here
+    /// allocates once the table shows; only an engine that registers its
+    /// waker between the two locks can make it grow.
+    fn publish(&self, face: FaceKey, table: Arc<NumericFace>, wakers: &mut Vec<WakeCallback>) {
         #[cfg(any(test, feature = "testing"))]
         {
             let hold = self.hold.lock().clone();
@@ -131,19 +159,35 @@ impl Board {
                 barrier.wait();
             }
         }
+        let registered = self.wakers.lock().len();
+        wakers.reserve(registered);
         {
             let mut tables = self.tables.lock();
             tables.push((face, table));
             self.published.store(tables.len(), Ordering::Release);
         }
+        #[cfg(test)]
+        self.shown_at.store(
+            crate::glyph_bounds::tests::allocations() + 1,
+            Ordering::Release,
+        );
         // Snapshot wakers under lock and invoke outside so a waker can never
         // deadlock against the board.
-        let wakers: Vec<WakeCallback> = {
-            let guard = self.wakers.lock();
-            guard.iter().map(|(_, wake)| Arc::clone(wake)).collect()
-        };
-        for wake in wakers {
+        wakers.extend(self.wakers.lock().iter().map(|(_, wake)| Arc::clone(wake)));
+        for wake in wakers.drain(..) {
             wake();
+        }
+    }
+
+    /// Add the worker's allocations since its last table showed (or since
+    /// the last call) to `after_shown`.
+    #[cfg(test)]
+    fn count_after_shown(&self) {
+        let now = crate::glyph_bounds::tests::allocations() + 1;
+        let shown = self.shown_at.load(Ordering::Acquire);
+        if shown != 0 {
+            self.after_shown.fetch_add(now - shown, Ordering::AcqRel);
+            self.shown_at.store(now, Ordering::Release);
         }
     }
 
@@ -168,10 +212,28 @@ impl Board {
 /// A library's numeric tables and the worker that proves them.
 pub(crate) struct NumericStore {
     board: Arc<Board>,
-    /// The worker's queue, made on the first declaration (`None` if spawning
-    /// the worker thread failed). The worker stops once the store (the library
-    /// and every engine built from it) is gone.
-    worker: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Job>>>,
+    /// The worker's queue and thread, made on the first declaration (`None`
+    /// if spawning the worker thread failed). The worker stops once the
+    /// store (the library and every engine built from it) is gone.
+    worker: std::sync::OnceLock<Option<Worker>>,
+}
+
+/// The worker's queue, and its thread, which a request unparks.
+struct Worker {
+    send: std::sync::mpsc::Sender<Job>,
+    thread: std::thread::Thread,
+}
+
+impl Drop for NumericStore {
+    /// Close the worker's queue, then unpark it: it waits parked, so a
+    /// closed queue alone would not wake it, and it stops once it finds the
+    /// queue closed and empty.
+    fn drop(&mut self) {
+        if let Some(Some(worker)) = self.worker.take() {
+            drop(worker.send);
+            worker.thread.unpark();
+        }
+    }
 }
 
 impl std::fmt::Debug for NumericStore {
@@ -210,8 +272,11 @@ impl NumericStore {
                 false
             }
         };
-        if !already_requested && worker.send(Job { face, spec }).is_err() {
-            return false;
+        if !already_requested {
+            if worker.send.send(Job { face, spec }).is_err() {
+                return false;
+            }
+            worker.thread.unpark();
         }
         true
     }
@@ -292,11 +357,7 @@ impl Drop for WorkerAliveGuard {
 }
 
 /// Start the worker on its own font system over `db`.
-fn spawn_worker(
-    board: &Arc<Board>,
-    db: fontdb::Database,
-    locale: &str,
-) -> Option<std::sync::mpsc::Sender<Job>> {
+fn spawn_worker(board: &Arc<Board>, db: fontdb::Database, locale: &str) -> Option<Worker> {
     let (send, receive) = std::sync::mpsc::channel::<Job>();
     let worker_board = Arc::clone(board);
     let locale = locale.to_owned();
@@ -309,15 +370,43 @@ fn spawn_worker(
             let _alive = WorkerAliveGuard(Arc::clone(&worker_board));
             let utility_qos = qos::set_current_thread_utility();
             let mut fonts = CosmicFontSystem::new_with_locale_and_db(locale, db);
-            while let Ok(job) = receive.recv() {
-                #[cfg(any(test, feature = "counters"))]
-                worker_board.prove_started.store(true, Ordering::Release);
-                let table = prove(&mut fonts, job, utility_qos);
-                worker_board.publish(job.face, Arc::new(table));
+            // The wake list each publication fills and empties, kept from one
+            // to the next.
+            let mut wakers = Vec::new();
+            loop {
+                match receive.try_recv() {
+                    Ok(job) => {
+                        #[cfg(test)]
+                        worker_board.count_after_shown();
+                        #[cfg(any(test, feature = "counters"))]
+                        worker_board.prove_started.store(true, Ordering::Release);
+                        let table = prove(&mut fonts, job, utility_qos);
+                        worker_board.publish(job.face, Arc::new(table), &mut wakers);
+                    }
+                    // Nothing queued: park until a request or the store's drop
+                    // unparks it (a wake that comes first makes the park
+                    // return at once). Parking allocates nothing; a blocking
+                    // `recv` allocates at its first wait.
+                    Err(TryRecvError::Empty) => {
+                        #[cfg(test)]
+                        {
+                            worker_board.count_after_shown();
+                            let shown = worker_board.published.load(Ordering::Acquire);
+                            worker_board.waited_after.store(shown, Ordering::Release);
+                        }
+                        std::thread::park();
+                    }
+                    Err(TryRecvError::Disconnected) => break,
+                }
             }
+            #[cfg(test)]
+            worker_board.count_after_shown();
         });
     match spawned {
-        Ok(_) => Some(send),
+        Ok(handle) => Some(Worker {
+            send,
+            thread: handle.thread().clone(),
+        }),
         Err(error) => {
             #[cfg(any(test, feature = "counters"))]
             board.worker_alive.store(false, Ordering::Release);
@@ -575,5 +664,108 @@ impl NumericTables {
                 *scaled = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::wait_for_worker;
+    use crate::library::tests::bundled;
+    use crate::numeric::tests::otf::Face;
+    use crate::prewarm::FontSpec;
+    use crate::{TextEngine, TextStyle};
+
+    /// A single-line numeric style in `face`, the kind a table serves.
+    fn numeric_in(face: Face) -> TextStyle {
+        TextStyle::default()
+            .font_family(face.family())
+            .font_size(13.0)
+            .numeric()
+            .max_lines(1)
+    }
+
+    /// Once a table shows, the worker that proved it allocates nothing more
+    /// for it: not for the engines' wake list, not while it waits for the
+    /// next face, not when it takes that face, and not when it stops. Right
+    /// after the count moves an engine may be measuring a frame that must
+    /// not allocate, while a busy machine holds the utility-QoS worker off
+    /// the CPU. The worker waits parked: a face asked while it waits still
+    /// reaches it, and the store's drop still stops it.
+    #[test]
+    fn a_shown_table_is_the_workers_last_allocation() {
+        let library = bundled()
+            .font_data(Face::A.data())
+            .font_data(Face::B.data())
+            .default_family(Face::A.family())
+            .build();
+        let board = Arc::clone(&library.numeric_store().board);
+        let mut engine = TextEngine::new(&library);
+        // A window's engine registers a waker, which each publication calls.
+        let woken = Arc::new(AtomicUsize::new(0));
+        {
+            let woken = Arc::clone(&woken);
+            engine.set_numeric_waker(move || {
+                woken.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+        let waited_after =
+            |tables: usize| (board.waited_after.load(Ordering::Acquire) >= tables).then_some(());
+
+        let _ = engine.style(&numeric_in(Face::A));
+        let _ = engine.prewarm(&[FontSpec::of(&numeric_in(Face::A))]);
+        wait_for_worker(
+            &library,
+            || waited_after(1),
+            "no wait after the first table",
+        );
+        assert_eq!(
+            woken.load(Ordering::Acquire),
+            1,
+            "the publication woke the engine"
+        );
+        // Control: the worker's proof allocated on its own thread before
+        // the table showed, so the count sees that thread.
+        assert!(
+            board.shown_at.load(Ordering::Acquire) > 1,
+            "the worker's proof allocated"
+        );
+
+        // A second face, asked while the worker waits parked.
+        let _ = engine.style(&numeric_in(Face::B));
+        let _ = engine.prewarm(&[FontSpec::of(&numeric_in(Face::B))]);
+        wait_for_worker(
+            &library,
+            || waited_after(2),
+            "the waiting worker never took the second face",
+        );
+        assert_eq!(board.published.load(Ordering::Acquire), 2, "two tables");
+        assert_eq!(
+            woken.load(Ordering::Acquire),
+            2,
+            "each publication woke the engine once"
+        );
+
+        // The store's drop stops the parked worker. Counted in 2 ms sleeps,
+        // which a stopped process does not spend.
+        drop(engine);
+        drop(library);
+        let mut ticks = 0_u32;
+        while board.worker_alive.load(Ordering::Acquire) {
+            ticks += 1;
+            assert!(
+                ticks < 30_000,
+                "the worker did not stop when its store dropped"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            board.after_shown.load(Ordering::Acquire),
+            0,
+            "allocations on the worker after a table showed"
+        );
     }
 }
