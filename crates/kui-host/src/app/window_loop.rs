@@ -1737,7 +1737,8 @@ where
             WindowEvent::ThemeChanged { .. }
             | WindowEvent::App(_)
             | WindowEvent::InputPreferencesChanged(_)
-            | WindowEvent::LocaleChanged(_) => {
+            | WindowEvent::LocaleChanged(_)
+            | WindowEvent::AppActiveChanged { .. } => {
                 if changed {
                     self.demand(Lane::Rebuild);
                 }
@@ -7160,6 +7161,8 @@ mod tests {
         pending_bg: Option<kui_types::Color>,
         themes: Vec<crate::window::SystemColorScheme>,
         preferences: Vec<(bool, bool)>,
+        actives: Vec<bool>,
+        builds: u32,
     }
 
     impl UiCore<()> for AppearanceCore {
@@ -7182,11 +7185,17 @@ mod tests {
                     self.preferences.push((*reduce_motion, *low_power));
                     true
                 }
+                // Work left on a resign only.
+                WindowEvent::AppActiveChanged { active } => {
+                    self.actives.push(*active);
+                    !active
+                }
                 _ => false,
             }
         }
 
         fn build(&mut self, _frame: &FrameContext) -> BuildOutcome {
+            self.builds += 1;
             BuildOutcome::PRESENT
         }
 
@@ -7260,6 +7269,8 @@ mod tests {
                     pending_bg: None,
                     themes: Vec::new(),
                     preferences: Vec::new(),
+                    actives: Vec::new(),
+                    builds: 0,
                 },
                 presenter: BgPresenter {
                     inner: empty_fake_presenter(&clock),
@@ -7310,6 +7321,64 @@ mod tests {
         assert_eq!(
             window_loop.presenter().backgrounds,
             [kui_types::Color::rgb(244, 240, 232)]
+        );
+    }
+
+    /// F-1085: the app's state reaches the core in order, and a frame runs
+    /// only when the core's handlers left work (its `event` returned true).
+    #[test]
+    fn the_app_s_active_state_reaches_the_core_and_runs_a_frame_only_for_work_left() {
+        kui_frame::timings::timing_epoch();
+        let clock = Arc::new(ManualClock::new(Instant::now()));
+        let link = Arc::new(Mutex::new(LinkLog::default()));
+        let wake = WakeSlot::new();
+        let (events, events_rx) =
+            create_window_channel(Arc::clone(&wake) as Arc<dyn crate::event::QueueWaker>);
+        let mut window_loop = WindowLoop::with_clock(
+            WindowLoopParts {
+                core: AppearanceCore {
+                    pending_bg: None,
+                    themes: Vec::new(),
+                    preferences: Vec::new(),
+                    actives: Vec::new(),
+                    builds: 0,
+                },
+                presenter: BgPresenter {
+                    inner: empty_fake_presenter(&clock),
+                    backgrounds: Vec::new(),
+                },
+                wake: Arc::clone(&wake),
+                events: events_rx,
+                link: Box::new(FakeLink(Arc::clone(&link))),
+                period: PERIOD,
+                occluded: false,
+                display: None,
+                max_drawable_px: None,
+                gpu_prewarm: kui_frame::GpuPrewarm::default(),
+            },
+            Box::new(SharedClock(Arc::clone(&clock))),
+        );
+        while window_loop.iterate() == Iteration::Again {}
+        let settled = window_loop.core().builds;
+
+        events
+            .send(WindowEvent::AppActiveChanged { active: true })
+            .expect("queued");
+        clock.advance(PERIOD);
+        while window_loop.iterate() == Iteration::Again {}
+        assert_eq!(window_loop.core().actives, [true]);
+        assert_eq!(window_loop.core().builds, settled, "no work left, no frame");
+
+        events
+            .send(WindowEvent::AppActiveChanged { active: false })
+            .expect("queued");
+        clock.advance(PERIOD);
+        while window_loop.iterate() == Iteration::Again {}
+        assert_eq!(window_loop.core().actives, [true, false]);
+        assert_eq!(
+            window_loop.core().builds,
+            settled + 1,
+            "the work the resign left, one frame"
         );
     }
 }

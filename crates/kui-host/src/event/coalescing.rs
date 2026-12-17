@@ -114,7 +114,8 @@ fn coalesce_key(event: &WindowEvent) -> Option<CoalesceKey> {
         | WindowEvent::App(_)
         | WindowEvent::SystemPreferencesChanged { .. }
         | WindowEvent::InputPreferencesChanged(_)
-        | WindowEvent::LocaleChanged(_) => None,
+        | WindowEvent::LocaleChanged(_)
+        | WindowEvent::AppActiveChanged { .. } => None,
     }
 }
 

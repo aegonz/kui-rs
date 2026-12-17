@@ -1,5 +1,7 @@
 //! The background watch (`kui_host::app::background`) sees the app resign
-//! active and hide, and nothing else, until it drops.
+//! active and hide, and nothing else, until it drops; the active watch
+//! sees it about to resign and having become active, and nothing else,
+//! until it drops.
 //!
 //! AppKit's notifications are posted on the process's default center from
 //! the test's thread, with no object and with one (AppKit posts them with
@@ -12,11 +14,12 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use kui_host::app::background::{Background, BackgroundWatch};
+use kui_host::app::background::{ActiveWatch, Background, BackgroundWatch};
 use objc2_06::runtime::NSObject;
 use objc2_app_kit_03::{
     NSApplicationDidBecomeActiveNotification, NSApplicationDidHideNotification,
     NSApplicationDidResignActiveNotification, NSApplicationDidUnhideNotification,
+    NSApplicationWillBecomeActiveNotification, NSApplicationWillResignActiveNotification,
     NSWindowDidResignKeyNotification,
 };
 use objc2_foundation_03::{NSNotificationCenter, NSNotificationName};
@@ -153,4 +156,64 @@ fn a_panic_in_the_function_stays_inside_the_post() {
         "the watch stopped after its function panicked"
     );
     drop(watch);
+}
+
+/// The active watch: `false` as the app is about to resign active (before
+/// its key window resigns key), `true` once it became active, with or
+/// without a sender; nothing for the resign done, a hide, an unhide, the
+/// activation to come or a window resigning key; nothing once dropped.
+#[test]
+fn the_active_watch_sees_the_app_resign_and_become_active_until_it_drops() {
+    let _turn = turn();
+    let (did_resign, hide) = background_names();
+    // SAFETY: AppKit's notification names are immutable statics.
+    let (resign, become_active, not_activity): (_, _, [&NSNotificationName; 5]) = unsafe {
+        (
+            NSApplicationWillResignActiveNotification,
+            NSApplicationDidBecomeActiveNotification,
+            [
+                did_resign,
+                hide,
+                NSApplicationDidUnhideNotification,
+                NSApplicationWillBecomeActiveNotification,
+                NSWindowDidResignKeyNotification,
+            ],
+        )
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let into = Arc::clone(&seen);
+    let watch = ActiveWatch::install(move |active| {
+        into.lock().expect("the list").push(active);
+    })
+    .expect("a watch on macOS");
+    let seen_now = || seen.lock().expect("the list").clone();
+
+    post(resign);
+    post(become_active);
+    post_from_sender(resign);
+    post_from_sender(become_active);
+    let four = [false, true, false, true];
+    assert_eq!(
+        seen_now(),
+        four,
+        "each resign and activation seen once, in order"
+    );
+    for name in not_activity {
+        post(name);
+        post_from_sender(name);
+    }
+    assert_eq!(
+        seen_now(),
+        four,
+        "the resign done, a hide, an unhide, the activation to come or a window resigning key \
+         went to the active watch"
+    );
+    drop(watch);
+    post(resign);
+    post(become_active);
+    assert_eq!(
+        seen_now(),
+        four,
+        "a dropped watch still saw the app's state"
+    );
 }

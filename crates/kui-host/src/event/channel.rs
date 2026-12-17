@@ -565,6 +565,16 @@ pub enum WindowEvent {
     /// and the newest one is applied last.
     LocaleChanged(kui_locale::LocaleFacts),
 
+    /// The app resigned active (`false`) or became active (`true`)
+    /// ([`crate::app::background::ActiveWatch`]): the window's tooltips
+    /// open only while it is active. In order with the window's input: what
+    /// came before it is dispatched first. Not coalesced: rare, and the
+    /// newest one is applied last.
+    AppActiveChanged {
+        /// Whether the app is active now.
+        active: bool,
+    },
+
     /// Component-level input event.
     ///
     /// This wraps all input types (mouse, keyboard, etc.) in a unified
@@ -698,7 +708,8 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         | WindowEvent::App(_)
         | WindowEvent::SystemPreferencesChanged { .. }
         | WindowEvent::InputPreferencesChanged(_)
-        | WindowEvent::LocaleChanged(_) => None,
+        | WindowEvent::LocaleChanged(_)
+        | WindowEvent::AppActiveChanged { .. } => None,
     }
 }
 
