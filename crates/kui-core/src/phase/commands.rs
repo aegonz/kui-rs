@@ -33,7 +33,7 @@ mod undo;
 use kui_types::{CheckedBar, CommandId, MenuText};
 
 use self::remember::RememberTable;
-pub use self::remember::{RememberChange, RememberHandOff};
+pub use self::remember::{RememberBatch, RememberChange, RememberHandOff};
 use self::titles::TitleSet;
 use self::undo::AppUndo;
 use super::cx::{Marks, PropsCx};

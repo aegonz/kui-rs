@@ -28,9 +28,9 @@ fn value(harness: &mut Harness, key: RememberKey, sub: u16) -> Option<Remembered
 
 /// Test 36 (`remember_restores_before_first_frame`), the window's half:
 /// the app's setup reads the value the last run saved, before the window's
-/// first frame, so a view can build that frame from it; the claim marks the
-/// value as this run's, and the session takes it with the setup's
-/// hand-over.
+/// first frame, so a view can build that frame from it. The claim alone
+/// hands nothing over: the session already holds the value, and a launch
+/// that changes nothing does not save.
 #[test]
 fn remember_restores_before_first_frame() {
     let read = Arc::new(Mutex::new(None));
@@ -53,6 +53,7 @@ fn remember_restores_before_first_frame() {
         "the setup did not read the restored value"
     );
     assert_eq!(value(&mut harness, SPLIT, 0), Some(Remembered::Num(0.28)));
+    assert_eq!(harness.session_marks(), 0, "a claim alone was handed over");
 }
 
 /// Test 39 (`idle_costs_nothing`), the remembered values' half: the

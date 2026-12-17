@@ -665,16 +665,24 @@ impl Harness {
         values: impl IntoIterator<Item = (RememberKey, u16, Remembered)>,
         root: impl FnOnce(&mut SetupCx<'_>) -> B,
     ) -> Self {
+        let values: Vec<_> = values.into_iter().collect();
         let restored = Restored {
             values: values
-                .into_iter()
-                .map(|(key, sub, value)| (Cow::Borrowed(key.name()), sub, value, 1))
+                .iter()
+                .map(|&(key, sub, value)| (Cow::Borrowed(key.name()), sub, value, 1))
                 .collect(),
         };
-        Self::with_options(env, options, move |setup| {
+        let mut harness = Self::with_options(env, options, move |setup| {
             restored.restore(setup);
             root(setup)
-        })
+        });
+        // The session holds every value the last run saved, claimed or not.
+        harness.session.extend(
+            values
+                .into_iter()
+                .map(|(key, sub, value)| ((key.name().to_owned(), sub), value)),
+        );
+        harness
     }
 
     /// [`Self::with_options`], with `tap` called with every frame's delta
@@ -1433,10 +1441,10 @@ impl Harness {
     }
 
     /// The remembered values a runner's session would hold now, by key and
-    /// sub-index: the restored ones ([`Self::with_restored`]) the window
-    /// claimed or wrote, and each value it handed over since, as the
-    /// session's pull takes them (a dropped key is gone). The window hands
-    /// a step's changes over at the step's end.
+    /// sub-index: the restored ones ([`Self::with_restored`]), and each
+    /// value the window handed over since, as the session's pull takes them
+    /// (a dropped key is gone). The window hands a step's changes over at
+    /// the step's end; a claim alone hands nothing.
     pub fn session_snapshot(&mut self) -> &BTreeMap<(String, u16), Remembered> {
         let session = &mut self.session;
         self.remembered

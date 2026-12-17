@@ -31,6 +31,9 @@ pub(super) enum Step {
     Pull,
     /// A pull took the marker from the slot: it is about to remove it.
     Removing,
+    /// A pull copied the window's remembered changes out of its hand-off:
+    /// it is about to write them to the file.
+    Apply,
     /// A pull's removal of the marker failed: it is about to put it back.
     PutBack,
     /// `at_exit` has read the slot.
@@ -1092,7 +1095,7 @@ fn a_marker_put_back_after_the_exit_read_is_removed_at_the_exit() {
             .expect("at_exit read the slot");
         }
         Step::ExitRead => read.send(()).expect("the pull waits"),
-        Step::Pull | Step::Removing => {}
+        Step::Pull | Step::Removing | Step::Apply => {}
     });
     let options = SessionOptions {
         role: ROLE.to_owned(),
@@ -1779,7 +1782,7 @@ pub(crate) fn a_run_whose_flush_misses_a_put_back(
                 NO_HURRY,
             );
         }
-        Step::Pull | Step::Removing => {}
+        Step::Pull | Step::Removing | Step::Apply => {}
     });
     let options = SessionOptions {
         role: role.to_owned(),
@@ -2051,6 +2054,173 @@ fn remembered_values_round_trip_and_unclaimed_ones_stay() {
         ]
     );
     assert_eq!(runs, 4);
+}
+
+/// An app at a non-zero epoch whose first save holds remembered values
+/// alone (no placement recorded yet) stamps its epoch with them: the next
+/// launch, at the same epoch, restores them instead of dropping them as
+/// another epoch's.
+#[test]
+fn a_value_only_first_save_keeps_the_apps_epoch() {
+    const SPLIT: RememberKey = RememberKey::new("ledger.split");
+    let dir = TempDir::new("epoch-values");
+    let host = FakeHost::on_a(F1);
+    let options = SessionOptions {
+        epoch: 3,
+        ..SessionOptions::default()
+    };
+    {
+        let (run, _) = SessionRun::open_in(dir.path(), &options, true);
+        let mut run = run.expect("the session opens");
+        let _ = run.resolve(&host, None, None);
+        let mut phases = Phases::new(Config::default(), || {}, ());
+        let split = phases.lease().remember_slot(SPLIT, 0);
+        phases.lease().remember(split, Remembered::Num(0.28));
+        let share = run.remember_share().expect("a saving session");
+        assert!(
+            phases.take_remembered(
+                &mut share
+                    .hand_off
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            )
+        );
+        (share.changed)();
+        run.flush_within(Duration::from_mins(2));
+        let saved = run.read(|file| {
+            file.window("main")
+                .map(|window| (window.epoch, window.placements.last.is_none()))
+        });
+        assert_eq!(saved, Some((3, true)), "values alone, at the app's epoch");
+        run.at_exit(true);
+        run.flush_within(Duration::from_mins(2));
+    }
+    let (run, _) = SessionRun::open_in(dir.path(), &options, true);
+    let mut run = run.expect("the session opens");
+    let _ = run.resolve(&host, None, None);
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    run.restored_values().restore(&mut phases.lease());
+    let split = phases.lease().remember_slot(SPLIT, 0);
+    assert_eq!(
+        phases.lease().restored(split),
+        Some(Remembered::Num(0.28)),
+        "the next launch dropped the values as another epoch's"
+    );
+}
+
+/// The pull holds the window's hand-off only to copy the changes out: it
+/// writes them to the file with the lock let go, so a step end on the UI
+/// thread never waits on the file's maps and strings.
+#[cfg(unix)]
+#[test]
+fn the_pull_writes_the_remembered_values_with_the_hand_off_let_go() {
+    const ROLE: &str = "remember-apply";
+    const SPLIT: RememberKey = RememberKey::new("ledger.split");
+    let dir = TempDir::new("remember-apply");
+    let host = FakeHost::on_a(F1);
+    let options = SessionOptions {
+        role: ROLE.to_owned(),
+        ..SessionOptions::default()
+    };
+    let (run, _) = SessionRun::open_in(dir.path(), &options, true);
+    let mut run = run.expect("the session opens");
+    let _ = run.resolve(&host, None, None);
+    let share = run.remember_share().expect("a saving session");
+    let hand_off = Arc::clone(&share.hand_off);
+    // Each apply: whether the hand-off's lock was free.
+    let applies = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&applies);
+    hold(ROLE, move |step| {
+        if step == Step::Apply {
+            let free = hand_off.try_lock().is_ok();
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(free);
+        }
+    });
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let split = phases.lease().remember_slot(SPLIT, 0);
+    for value in [0.28, 0.3] {
+        phases.lease().remember(split, Remembered::Num(value));
+        assert!(
+            phases.take_remembered(
+                &mut share
+                    .hand_off
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            )
+        );
+        (share.changed)();
+        run.flush_within(Duration::from_mins(2));
+    }
+    unhold(ROLE);
+    let applies = applies
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(applies, [true, true], "an apply held the hand-off's lock");
+    let saved = run.read(|file| {
+        file.window(ROLE)
+            .and_then(|window| window.remembered().next().map(|(_, _, value, _)| value))
+    });
+    assert_eq!(saved, Some(Remembered::Num(0.3)));
+}
+
+/// A launch that claims its remembered values and changes none hands
+/// nothing over: the session's file is not written again (its time and
+/// its bytes stay), and the run does not count.
+#[test]
+fn a_launch_that_changes_no_value_leaves_the_file_alone() {
+    const SPLIT: RememberKey = RememberKey::new("ledger.split");
+    let dir = TempDir::new("remember-unchanged");
+    let host = FakeHost::on_a(F1);
+    let file = dir.path().join("session.json");
+    {
+        let (mut run, _) = open(dir.path());
+        let _ = run.resolve(&host, None, None);
+        run.edit(|file| {
+            let window = file.window_mut("main");
+            window.set_remembered("ledger.split", 0, Some(Remembered::Num(0.28)), 3);
+            window.runs = 3;
+        });
+        run.at_exit(true);
+        run.flush_within(Duration::from_mins(2));
+    }
+    let before = (
+        fs::metadata(&file)
+            .and_then(|meta| meta.modified())
+            .expect("saved"),
+        fs::read(&file).expect("saved"),
+    );
+    let (mut run, _) = open(dir.path());
+    let _ = run.resolve(&host, None, None);
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    run.restored_values().restore(&mut phases.lease());
+    let split = phases.lease().remember_slot(SPLIT, 0);
+    assert_eq!(phases.lease().restored(split), Some(Remembered::Num(0.28)));
+    // The view writes back the value it read: no change.
+    phases.lease().remember(split, Remembered::Num(0.28));
+    let share = run.remember_share().expect("a saving session");
+    // As the window's step end does it.
+    if phases.remembered_changed()
+        && phases.take_remembered(
+            &mut share
+                .hand_off
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    {
+        (share.changed)();
+    }
+    run.at_exit(true);
+    run.flush_within(Duration::from_mins(2));
+    let after = (
+        fs::metadata(&file)
+            .and_then(|meta| meta.modified())
+            .expect("kept"),
+        fs::read(&file).expect("kept"),
+    );
+    assert!(after == before, "the launch wrote the session's file again");
 }
 
 /// Test 69 (`eviction_and_epoch`), the session's half: a value the
