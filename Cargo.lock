@@ -1446,6 +1446,7 @@ dependencies = [
 name = "kui-bundle"
 version = "1.0.0-alpha.2"
 dependencies = [
+ "kui-frame",
  "serde_json",
 ]
 
