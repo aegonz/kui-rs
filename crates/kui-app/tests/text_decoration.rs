@@ -289,7 +289,7 @@ fn shoot_with<R>(
     });
     assert!(harness.start_glyphs(&fonts), "the device's raster worker");
     assert!(
-        harness.wait_for_glyphs(Duration::from_secs(10)),
+        harness.wait_for_glyphs(Duration::from_mins(1)),
         "every glyph landed"
     );
     let shot = Shot {

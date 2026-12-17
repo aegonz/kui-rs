@@ -3744,8 +3744,11 @@ mod tests {
     /// start one close: the window marked closing before it hides (it takes
     /// no new sheet), hidden, the UI thread asked to end (and it ends), and
     /// the instant the main thread gives up set. Asked again while the run
-    /// ends (a second ⌘Q, a quit after the close button), nothing changes. The join then finds the thread ended and
-    /// the window drops on the main thread, as after any close.
+    /// ends (a second ⌘Q, a quit after the close button), nothing changes.
+    /// The join then finds the thread ended and the window drops on the main
+    /// thread, as after any close. The join comes after the thread's exit
+    /// notice, so it returns at once: the exit bound is passed to it but
+    /// does not bind here (another test's slow handler shows it binding).
     #[test]
     fn a_close_or_a_quit_starts_one_close_that_ends_the_ui_thread() {
         use kui_host::app::wake::WakeReason;
@@ -3813,8 +3816,8 @@ mod tests {
         crate::test_time::recv(&ended, crate::test_time::NO_HURRY)
             .expect("the UI thread ended at the shutdown");
         // Its completion signal went before the exit notice, so the join
-        // finds it at once, within the real exit bound, however long a stop
-        // came between the two.
+        // finds the thread ended and returns at once, however long a stop
+        // came between the two: the exit bound passed to it never binds.
         let exit = end(handle, window, UI_THREAD_EXIT_TIMEOUT, |_| {
             unreachable!("an ended thread's window is not hidden again")
         });
@@ -4234,9 +4237,18 @@ mod tests {
         let first = (access.submit)(encode()).expect("a live device submits");
         let second = (access.submit)(encode()).expect("a live device submits");
         assert_ne!(format!("{first:?}"), format!("{second:?}"));
-        shared
-            .wait(&second, Duration::from_secs(5))
-            .expect("the submitted index completes");
+        // Up to a minute of the test's own running ([`crate::test_time::Running`]):
+        // a stop of the test run while the GPU works counts little of it.
+        let mut running = crate::test_time::Running::new();
+        loop {
+            match shared.wait(&second, Duration::ZERO) {
+                Ok(()) => break,
+                Err(wgpu::PollError::Timeout) if running.poll() < crate::test_time::NO_HURRY => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("the submitted index completes: {error}"),
+            }
+        }
     }
 
     /// F-841: a window left at its default gets a plain link, with no
@@ -4439,11 +4451,13 @@ mod tests {
         let executor = exit_executor();
         let hook: ExitHook = Box::new(|_: &mut ExitCx<'_>| panic!("a planted hook panic"));
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // The worker-stop budget, a minute (no stop of the test run
+            // shorter than that runs it out; the stop is due at once).
             end_run(
                 &executor,
                 Some(hook),
                 Ending::default(),
-                Duration::from_secs(2),
+                crate::test_time::NO_HURRY,
                 false,
             );
         }));
@@ -4492,8 +4506,9 @@ mod tests {
                 "a main request queued before the stop answers Lost"
             );
             let late = cx.host().request(OpenUrl::web("https://a.example"));
+            // A minute's bound that the answer, given at once, never uses.
             assert_eq!(
-                cx.wait(late, Duration::from_secs(2)),
+                cx.wait(late, crate::test_time::NO_HURRY),
                 Some(Err(HostError::Closed)),
                 "a main request in the hook answers Closed at once"
             );
@@ -4508,7 +4523,13 @@ mod tests {
             reason: Some(ExitReason::Signal),
             clean: false,
         };
-        end_run(&executor, Some(hook), ending, Duration::from_secs(2), false);
+        end_run(
+            &executor,
+            Some(hook),
+            ending,
+            crate::test_time::NO_HURRY,
+            false,
+        );
         assert_eq!(ran.load(std::sync::atomic::Ordering::Relaxed), 1);
         let (after, after_rx) = mpsc::channel();
         JobRoute::worker(&**executor.seam(), worker_job(&after));
@@ -4703,8 +4724,9 @@ mod tests {
     /// Orderings, not times: the slow handler is held until the hook has
     /// read (or the test unwinds), so no stop of the test run lets it
     /// finish first, and the control's join comes after the thread's exit
-    /// notice, so it finds the thread ended within the real exit bound
-    /// however long a stop before it.
+    /// notice, so it finds the thread ended and returns at once, however
+    /// long a stop before it: in the control the exit bound never binds;
+    /// the slow case is the one whose join runs it out.
     #[test]
     fn a_slow_close_handler_leaves_the_hook_an_unclean_close() {
         use std::sync::atomic::{AtomicBool, Ordering};

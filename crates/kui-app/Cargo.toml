@@ -17,7 +17,9 @@ workspace = true
 # The headless harness (`kui_app::testing`): a window stepped one refresh at
 # a time through kui-host's window loop on a scripted clock, its floors, the
 # incremental oracle, the bundled font and a drawing window's glyph counts.
-testing = ["kui-host/testing", "dep:kui-counters", "kui-text/testing", "kui-render/testing", "dep:bytemuck"]
+# Its waits read counted time (kui-frame's `counted`), which a stop of the
+# test run (a timing check's freeze) barely moves.
+testing = ["kui-host/testing", "kui-frame/testing", "dep:kui-counters", "kui-text/testing", "kui-render/testing", "dep:bytemuck"]
 # Frame-timing records in the harness's own timings hub (kui-host's
 # `metrics`), a window's counts for other threads (`WindowCounts`: its
 # loop's wakes, builds, frames, ingests and replans), and on-screen

@@ -22,6 +22,7 @@ use super::{
     AtExit, LastLaunch, PlacementHost, SessionOptions, SessionRun, WindowPlacement, marker_at_exit,
     placement_attributes,
 };
+use crate::test_time::{NO_HURRY, recv};
 
 /// A step of a run's marker that a test holds ([`hold`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1084,11 +1085,11 @@ fn a_marker_put_back_after_the_exit_read_is_removed_at_the_exit() {
     hold(ROLE, move |step| match step {
         Step::PutBack => {
             held.send(()).expect("the test waits");
-            reading
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .recv_timeout(Duration::from_mins(2))
-                .expect("at_exit read the slot");
+            recv(
+                &reading.lock().unwrap_or_else(PoisonError::into_inner),
+                NO_HURRY,
+            )
+            .expect("at_exit read the slot");
         }
         Step::ExitRead => read.send(()).expect("the pull waits"),
         Step::Pull | Step::Removing => {}
@@ -1108,7 +1109,7 @@ fn a_marker_put_back_after_the_exit_read_is_removed_at_the_exit() {
     // Nothing can be removed from the folder.
     allow(0o500);
     run.first_frame(&host, Some(&mut part));
-    let failed = holding.recv_timeout(Duration::from_mins(2));
+    let failed = recv(&holding, NO_HURRY);
     allow(0o700);
     failed.expect("a pull took the marker and failed to remove it");
     run.at_exit(true);
@@ -1764,19 +1765,19 @@ pub(crate) fn a_run_whose_flush_misses_a_put_back(
         Step::PutBack => {
             put_back.store(true, Ordering::Release);
             held.send(()).expect("the test waits");
-            reading
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .recv_timeout(Duration::from_mins(2))
-                .expect("at_exit read the slot");
+            recv(
+                &reading.lock().unwrap_or_else(PoisonError::into_inner),
+                NO_HURRY,
+            )
+            .expect("at_exit read the slot");
         }
         Step::ExitRead => read.send(()).expect("the pull waits"),
         Step::Pull if put_back.load(Ordering::Acquire) => {
             let _ = next.send(());
-            let _ = letting_go
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .recv_timeout(Duration::from_mins(2));
+            let _ = recv(
+                &letting_go.lock().unwrap_or_else(PoisonError::into_inner),
+                NO_HURRY,
+            );
         }
         Step::Pull | Step::Removing => {}
     });
@@ -1794,7 +1795,7 @@ pub(crate) fn a_run_whose_flush_misses_a_put_back(
     // Nothing can be removed from the folder.
     allow(0o500);
     run.first_frame(&host, Some(&mut part));
-    let failed = holding.recv_timeout(Duration::from_mins(2));
+    let failed = recv(&holding, NO_HURRY);
     allow(0o700);
     failed.expect("a pull took the marker and failed to remove it");
     run.at_exit(true);
@@ -1805,9 +1806,7 @@ pub(crate) fn a_run_whose_flush_misses_a_put_back(
         kui_persist::Flushed::TimedOut,
         "the flush reached the pull"
     );
-    next_started
-        .recv_timeout(Duration::from_mins(2))
-        .expect("no pull came after the put-back");
+    recv(&next_started, NO_HURRY).expect("no pull came after the put-back");
     (run, marker, let_go)
 }
 
@@ -1945,10 +1944,10 @@ fn a_marker_a_pull_still_removes_at_the_exit_is_removed_after_the_flush() {
     hold(ROLE, move |step| {
         if step == Step::Removing {
             let _ = removing.send(());
-            let _ = letting_go
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .recv_timeout(Duration::from_mins(2));
+            let _ = recv(
+                &letting_go.lock().unwrap_or_else(PoisonError::into_inner),
+                NO_HURRY,
+            );
         }
     });
     let options = SessionOptions {
@@ -1964,7 +1963,7 @@ fn a_marker_a_pull_still_removes_at_the_exit_is_removed_after_the_flush() {
     // Saved, so the first frame's change is the one the held pull saves.
     run.flush_within(Duration::from_mins(2));
     run.first_frame(&host, Some(&mut part));
-    let took = taken.recv_timeout(Duration::from_mins(2));
+    let took = recv(&taken, NO_HURRY);
     run.at_exit(true);
     let flushed = run.flush_within(Duration::from_millis(300));
     run.after_exit_flush();

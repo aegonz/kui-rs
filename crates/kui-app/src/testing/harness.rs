@@ -15,6 +15,7 @@ use kui_core::phase::{Body, Config, Lease, RememberChange, RememberHandOff};
 use kui_core::time::{FrameInstant, WallAnchor, WallSource};
 use kui_core::visits::Visits;
 use kui_counters::alloc::Snapshot;
+use kui_frame::counted::Counted;
 use kui_frame::link_thread::LinkControl;
 use kui_frame::{Clock, LinkSink, LinkTick, ManualClock, PaceDisplay, RefreshKind, SlotOutcome};
 use kui_host::app::app_events::AppEvent;
@@ -1483,8 +1484,10 @@ impl Harness {
     }
 
     /// Step until every pending glyph raster on this drawing window has landed
-    /// and the window has settled, waiting up to `timeout`. Returns `true` when
-    /// no glyph slots remain pending (or when the window does not draw).
+    /// and the window has settled, waiting up to `timeout` of counted time
+    /// (kui-frame's [`Counted`]: a stop of the test run counts at most one
+    /// poll gap). Returns `true` when no glyph slots remain pending (or when
+    /// the window does not draw).
     pub fn wait_for_glyphs(&mut self, timeout: Duration) -> bool {
         let is_settled = |h: &Self| {
             let pending = h
@@ -1497,7 +1500,7 @@ impl Harness {
                 .is_some_and(|d| d.renderer().wants_glyph_landing());
             pending == 0 && !wants && !h.link_running() && h.armed().is_none()
         };
-        let deadline = Instant::now() + timeout;
+        let mut waited = Counted::start();
         loop {
             if is_settled(self) {
                 return true;
@@ -1506,7 +1509,7 @@ impl Harness {
             if is_settled(self) {
                 return true;
             }
-            if Instant::now() >= deadline {
+            if waited.read() >= timeout {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -1849,6 +1852,10 @@ fn offscreen_drawable(shared: &DeviceShared, width: u32, height: u32) -> wgpu::T
 /// and more, so a paced window up to depth 6 drops none.
 const OFFSCREEN_READINGS: usize = 8;
 
+/// How long an offscreen composite's readback waits, in counted time
+/// (kui-frame's `Counted`).
+const READBACK_MOST: Duration = Duration::from_mins(1);
+
 /// [`CompositeHarness`]'s surface: each frame is composited onto an
 /// offscreen texture through the window's own encode (`Drawable for
 /// SurfaceFrame`), submitted through [`DeviceShared::submit`], and its
@@ -1960,9 +1967,19 @@ impl OffscreenSurface {
             .expect("the readback copy is submitted (wgpu submits nothing on a lost device)");
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.shared
-            .wait(&index, Duration::from_secs(10))
-            .expect("the composite's readback completes");
+        // Up to a minute of counted time (kui-frame's `Counted`): a stop of
+        // the test run while the copy is in flight counts at most one poll
+        // gap, and a copy that never completes still runs it out.
+        let mut waited = Counted::start();
+        loop {
+            match self.shared.wait(&index, Duration::ZERO) {
+                Ok(()) => break,
+                Err(wgpu::PollError::Timeout) if waited.read() < READBACK_MOST => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("the composite's readback completes: {error}"),
+            }
+        }
         slice
             .get_mapped_range()
             .expect("the readback is mapped")
