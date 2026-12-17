@@ -77,7 +77,11 @@ impl Mark {
     /// change from saved adds one to `unsaved` first (and takes it back if
     /// another change got there before it).
     pub(crate) fn change(&self, now: u64, unsaved: &AtomicUsize) -> Change {
-        let mut before = self.bits.load(Ordering::Acquire);
+        // Only a guess for the exchange: the exchange that succeeds reads
+        // the mark it replaces with Acquire, and every decision below is
+        // made on that value. A failed one (or a spurious failure of the
+        // weak exchange) hands the next guess, relaxed too.
+        let mut before = self.bits.load(Ordering::Relaxed);
         loop {
             let from_saved = !dirty(before);
             if from_saved {
@@ -86,7 +90,7 @@ impl Mark {
             let next = before.wrapping_add(1 << SHIFT) | BURST | DIRTY;
             match self
                 .bits
-                .compare_exchange(before, next, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange_weak(before, next, Ordering::AcqRel, Ordering::Relaxed)
             {
                 Ok(_) => break,
                 Err(bits) => {
