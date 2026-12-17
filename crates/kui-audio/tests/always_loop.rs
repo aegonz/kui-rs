@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use kui_frame::counted::{Counted, unspoiled, until, while_running};
+
 use kui_audio::testing::{
     FakeDeviceSpec, FakeOutput, FakeOutputConfig, FakePropertySource, HalCall,
 };
@@ -106,7 +108,7 @@ fn always_loop_keeps_playing_hidden_with_zero_stops_and_bounded_control_wakes() 
     let _id = tx
         .start_loop(ALARM_A, Scope::Always)
         .expect("start Always loop");
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     // Drain initial command and establish steady-state callbacks across > 3 idle_tails.
     let mut t_ns = 100_000_000_u64;
@@ -116,19 +118,22 @@ fn always_loop_keeps_playing_hidden_with_zero_stops_and_bounded_control_wakes() 
     assert!((l[16] - 0.4).abs() < 0.01, "expected 0.4, got {}", l[16]);
 
     let wakes_start = audio.control_wakes();
-    // Run 3.5 idle_tails (280 ms wall time) driving callbacks every 10 ms.
-    for _ in 0..28 {
-        std::thread::sleep(Duration::from_millis(10));
-        t_ns += 10_000_000;
-        clock.store(t_ns, Ordering::Release);
-        let (l, _, r) = fake.drive_callback(t_ns, t_ns, true);
-        assert!(!r.is_silence, "Always loop must mix in every callback");
-        assert!(
-            (l[16] - 0.4).abs() < 0.01,
-            "Always loop sample expected 0.4, got {}",
-            l[16]
-        );
-    }
+    // Run 3.5 idle_tails (280 ms wall time) driving callbacks every 10 ms,
+    // the window's time counted (kui-frame's `while_running`).
+    let ((), took) = while_running(|| {
+        for _ in 0..28 {
+            std::thread::sleep(Duration::from_millis(10));
+            t_ns += 10_000_000;
+            clock.store(t_ns, Ordering::Release);
+            let (l, _, r) = fake.drive_callback(t_ns, t_ns, true);
+            assert!(!r.is_silence, "Always loop must mix in every callback");
+            assert!(
+                (l[16] - 0.4).abs() < 0.01,
+                "Always loop sample expected 0.4, got {}",
+                l[16]
+            );
+        }
+    });
 
     assert_eq!(audio.stats().stops, 0, "Always loop must never idle-stop");
     assert_eq!(audio.run_state(), RunState::Running);
@@ -136,10 +141,16 @@ fn always_loop_keeps_playing_hidden_with_zero_stops_and_bounded_control_wakes() 
     // 280 ms / 80 ms = 3.5 idle_tails -> at most 4 wakes (<= 1 per idle_tail + 1 boundary).
     // While running, the control thread's park is also capped by the 500 ms
     // stall check, so this bound is checked with an `idle_tail` below that cap;
-    // at the 2 s default the thread wakes about every 500 ms.
+    // at the 2 s default the thread wakes about every 500 ms. The bound is a
+    // rate over the window's counted time, at least the 280 ms the window
+    // takes unloaded: a stop of the test run stops the control thread too
+    // (one wake at the resume, in the slack), and a starved test thread
+    // that stretches the window gives the parked thread more idle_tails.
+    let tails = took.counted.max(Duration::from_millis(280)).as_nanos() / idle_tail.as_nanos();
+    let most = u64::try_from(tails).expect("a few tails") + 2;
     assert!(
-        wakes_delta <= 5,
-        "expected at most ~1 control wake per idle_tail over 3.5 idle_tails, got {wakes_delta}"
+        wakes_delta <= most,
+        "expected at most ~1 control wake per idle_tail over {took:?}, at most {most}, got {wakes_delta}"
     );
 }
 
@@ -407,7 +418,7 @@ fn a_failed_start_leaves_sleeping_is_allowed_unwritten() {
         .start_loop(ALARM_A, Scope::Always)
         .expect("Always start answers Ok; the unit's start fails later");
     assert!(
-        src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)),
+        reaches(|now| src.wait_until_state(RunState::NoOutput, now)),
         "a failed start leaves the output in NoOutput"
     );
     assert_eq!(
@@ -418,16 +429,9 @@ fn a_failed_start_leaves_sleeping_is_allowed_unwritten() {
     assert_eq!(src.sleeping_allowed_writes(), 0);
 }
 
-/// Polls `cond` every 2 ms until it holds or `timeout` passes.
-fn wait_for(timeout: Duration, cond: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if cond() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    cond()
+/// Polls `cond` until it holds, for up to [`MUST_COME`] of counted time.
+fn wait_for(cond: impl Fn() -> bool) -> bool {
+    until(MUST_COME, cond)
 }
 
 /// The fake's HAL calls as `('s', landed)` for a start and `('w', value)`
@@ -470,7 +474,7 @@ fn wait_for_landed_start(src: &FakePropertySource, starts: usize) -> Vec<HalCall
         })
     };
     assert!(
-        wait_for(Duration::from_secs(5), landed),
+        wait_for(landed),
         "start {starts} did not land: {:?}",
         call_kinds(&src.hal_calls())
     );
@@ -515,7 +519,7 @@ fn a_failed_start_on_a_present_device_is_retried_until_the_alarm_runs() {
 /// or wakes.
 fn assert_retries_spent(audio: &Audio, src: &FakePropertySource, calls: usize) {
     assert!(
-        wait_for(Duration::from_secs(5), || src.start_calls() >= calls),
+        wait_for(|| src.start_calls() >= calls),
         "{} of {calls} start calls",
         src.start_calls()
     );
@@ -540,7 +544,7 @@ fn failed_start_retries_end_after_the_loop_stops_and_a_new_start_wakes_them() {
     let tx = audio.tx();
     let id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
     assert!(
-        wait_for(Duration::from_secs(2), || src.start_calls() >= 2),
+        wait_for(|| src.start_calls() >= 2),
         "the failed start is retried: {} starts",
         src.start_calls()
     );
@@ -552,7 +556,7 @@ fn failed_start_retries_end_after_the_loop_stops_and_a_new_start_wakes_them() {
     src.set_start_fails(false);
     let _id = tx.start_loop(ALARM_B, Scope::Always).expect("start Always");
     assert!(
-        src.wait_until_state(RunState::Running, Duration::from_secs(1)),
+        reaches(|now| src.wait_until_state(RunState::Running, now)),
         "a new Always start wakes the parked thread, which retries"
     );
 }
@@ -567,13 +571,13 @@ fn failed_start_retries_follow_hold_warm() {
     src.set_start_fails(true);
     audio.hold_warm(true);
     assert!(
-        wait_for(Duration::from_secs(2), || src.start_calls() >= 3),
+        wait_for(|| src.start_calls() >= 3),
         "the failed start is retried: {} starts",
         src.start_calls()
     );
     audio.hold_warm(false);
     assert!(
-        src.wait_until_state(RunState::Stopped, Duration::from_secs(2)),
+        reaches(|now| src.wait_until_state(RunState::Stopped, now)),
         "the next retry binds the device and, with nothing wanted, stops there"
     );
     let calls = src.start_calls();
@@ -586,7 +590,7 @@ fn failed_start_retries_follow_hold_warm() {
         Sent::Queued,
         "Stopped accepts sends"
     );
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
 }
 
 /// A one-shot alert whose start fails earns the idle retries; once they are
@@ -604,7 +608,7 @@ fn hold_warm_wakes_a_no_output_whose_retries_are_spent() {
     src.set_start_fails(false);
     audio.hold_warm(true);
     assert!(
-        src.wait_until_state(RunState::Running, Duration::from_secs(1)),
+        reaches(|now| src.wait_until_state(RunState::Running, now)),
         "hold_warm(true) wakes the parked thread, which retries"
     );
 }
@@ -628,7 +632,7 @@ fn a_window_shown_wakes_a_no_output_for_its_app_loop() {
     src.set_start_fails(false);
     slot.visible(0);
     assert!(
-        src.wait_until_state(RunState::Running, Duration::from_secs(1)),
+        reaches(|now| src.wait_until_state(RunState::Running, now)),
         "a window shown with a live app loop wakes the parked thread"
     );
 }
@@ -638,6 +642,19 @@ fn a_window_shown_wakes_a_no_output_for_its_app_loop() {
 /// backoff starts again at 100 ms, since the output ran in between (F-768).
 #[test]
 fn a_failed_stall_restart_is_retried_and_the_alarm_runs_again() {
+    unspoiled(a_failed_stall_restart_once);
+}
+
+/// The most of a stop [`a_failed_stall_restart_once`] lets pass: its gap's
+/// bound (800 ms) less its floor (100 ms), so a gap stretched by a longer
+/// stop is not judged.
+const GAP_STOP_MOST: Duration = Duration::from_millis(700);
+
+/// One try of [`a_failed_stall_restart_is_retried_and_the_alarm_runs_again`]:
+/// `None` when a stop of the test run (its wall time past its counted time,
+/// kui-frame's `while_running`) could have stretched the backoff gap it
+/// judges on the fake's wall-clock call times.
+fn a_failed_stall_restart_once() -> Option<()> {
     let (audio, src) = open_property_source(Duration::from_millis(80));
     load_always_bank(&audio);
     // The first start fails three times, so its backoff reached 800 ms. No
@@ -646,7 +663,10 @@ fn a_failed_stall_restart_is_retried_and_the_alarm_runs_again() {
     src.fail_start_calls(&[1, 2, 3, 5]);
     let tx = audio.tx();
     let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
-    let calls = wait_for_landed_start(&src, 6);
+    let (calls, took) = while_running(|| wait_for_landed_start(&src, 6));
+    if took.wall.saturating_sub(took.counted) >= GAP_STOP_MOST {
+        return None;
+    }
     // Read the count first: later stall restarts only add to the calls.
     let stall_restarts = audio.stats().stall_restarts;
     let calls_now = src.hal_calls();
@@ -677,6 +697,7 @@ fn a_failed_stall_restart_is_retried_and_the_alarm_runs_again() {
         usize::try_from(stall_restarts).expect("small") <= later_starts,
         "a failed restart counts none: {stall_restarts} counted, {later_starts} landed restarts since"
     );
+    Some(())
 }
 
 /// A start retry binds the device again and so queues its rate each time;
@@ -715,19 +736,18 @@ fn start_retries_do_not_respawn_a_failed_resample() {
     })));
     let tx = audio.tx();
     let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
 
     src.set_device_rate(10, 96_000);
     assert!(
-        wait_for(Duration::from_secs(2), || spawns.load(Ordering::Acquire)
-            == 1),
+        wait_for(|| spawns.load(Ordering::Acquire) == 1),
         "the 96 kHz resample runs once"
     );
     // The stall restart (no callbacks) fails; each retry binds the 96 kHz
     // device again.
     src.set_start_fails(true);
     assert!(
-        wait_for(Duration::from_secs(4), || src.start_calls() >= 5),
+        wait_for(|| src.start_calls() >= 5),
         "the failed restart is retried: {} starts",
         src.start_calls()
     );
@@ -747,9 +767,9 @@ fn a_lost_device_parks_no_output_without_retries() {
     load_always_bank(&audio);
     let tx = audio.tx();
     let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     src.set_device_alive(10, false);
-    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::NoOutput, now)));
     std::thread::sleep(Duration::from_millis(50));
     let (calls, wakes) = (src.start_calls(), audio.control_wakes());
     std::thread::sleep(Duration::from_millis(1100));
@@ -788,7 +808,7 @@ fn app_loop_still_parks_beside_always_loop_and_output_idles_after_always_stops()
     let _always_id = tx
         .start_loop(ALARM_A, Scope::Always)
         .expect("start Always loop");
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     // Both play while visible: 0.2 + 0.4 = 0.6.
     let now = kui_frame::timings::stamp_ns(Instant::now());
@@ -832,8 +852,8 @@ fn app_loop_still_parks_beside_always_loop_and_output_idles_after_always_stops()
     assert!(res4.is_silence);
 
     // Drive callbacks until control initiates Stopping and IO acknowledges Quiesced.
-    let stop_deadline = Instant::now() + Duration::from_secs(2);
-    while audio.run_state() != RunState::Stopped && Instant::now() < stop_deadline {
+    let mut stop_counted = Counted::start();
+    while audio.run_state() != RunState::Stopped && stop_counted.read() < MUST_COME {
         let t = kui_frame::timings::stamp_ns(Instant::now());
         let _ = fake.drive_callback(t, t, true);
         std::thread::sleep(Duration::from_millis(5));
@@ -886,7 +906,7 @@ fn always_stop_paths_fade_tail_stale_id_and_pre_drain_generation_rules() {
     // 1. Start -> stop before first callback: places nothing (`stale` +1) and stops after idle_tail.
     let id_pre = tx1.start_loop(ALARM_A, Scope::Always).expect("start pre");
     tx1.stop_loop(id_pre);
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
     let now = kui_frame::timings::stamp_ns(Instant::now());
     let (_, _, r_pre) = fake.drive_callback(now, now, true);
     assert_eq!(r_pre.drained, 1);
@@ -896,8 +916,8 @@ fn always_stop_paths_fade_tail_stale_id_and_pre_drain_generation_rules() {
     );
     assert_eq!(audio.stats().stale, 1);
 
-    let stop_deadline = Instant::now() + Duration::from_secs(2);
-    while audio.run_state() != RunState::Stopped && Instant::now() < stop_deadline {
+    let mut stop_counted = Counted::start();
+    while audio.run_state() != RunState::Stopped && stop_counted.read() < MUST_COME {
         let t = kui_frame::timings::stamp_ns(Instant::now());
         let _ = fake.drive_callback(t, t, true);
         std::thread::sleep(Duration::from_millis(5));
@@ -908,7 +928,7 @@ fn always_stop_paths_fade_tail_stale_id_and_pre_drain_generation_rules() {
     let id_a = tx1.start_loop(ALARM_A, Scope::Always).expect("start A");
     tx_clone.stop_loops(Scope::Always);
     let _id_b = tx1.start_loop(ALARM_B, Scope::Always).expect("start B");
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     let now = kui_frame::timings::stamp_ns(Instant::now());
     let (l_b, _, r_b) = fake.drive_callback(now, now, true);
@@ -958,8 +978,8 @@ fn always_stop_paths_fade_tail_stale_id_and_pre_drain_generation_rules() {
     assert!(l_end[0] > 0.1 && l_end[0] < 0.41);
     assert!(l_end[64].abs() < 1e-6);
 
-    let stop_deadline = Instant::now() + Duration::from_secs(2);
-    while audio.run_state() != RunState::Stopped && Instant::now() < stop_deadline {
+    let mut stop_counted = Counted::start();
+    while audio.run_state() != RunState::Stopped && stop_counted.read() < MUST_COME {
         let t = kui_frame::timings::stamp_ns(Instant::now());
         let _ = fake.drive_callback(t, t, true);
         std::thread::sleep(Duration::from_millis(5));
@@ -1011,7 +1031,7 @@ fn always_cap_of_one_and_reserved_voice_outside_shared_32_pool() {
         app_ids.push(tx.start_loop(APP_LOOP, Scope::App).expect("app loop"));
     }
     assert_eq!(tx.start_loop(APP_LOOP, Scope::App), Err(Sent::Busy));
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (_, _, r) = fake.drive_callback(t, t, true);
     assert_eq!(r.drained, 4);
@@ -1146,7 +1166,7 @@ fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
 
     // 1. Start Always loop hidden -> output starts and writes `SleepingIsAllowed = false (0)`.
     let id1 = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     assert_eq!(
         src.last_sleeping_allowed(),
         Some(false),
@@ -1160,16 +1180,16 @@ fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
     // 2. Device dies -> NoOutput; kept Always voice survives; device returns ->
     // output auto-starts (because `always_live`) and resumes mixing!
     src.set_device_alive(10, false);
-    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::NoOutput, now)));
     assert!(
-        wait_sleeping_allowed(&src, true, Duration::from_secs(1)),
+        wait_sleeping_allowed(&src, true),
         "the unit's stop at the loss hands SleepingIsAllowed back to 1, got {:?}",
         src.last_sleeping_allowed()
     );
 
     src.set_device_alive(10, true);
     assert!(
-        src.wait_until_state(RunState::Running, Duration::from_secs(1)),
+        reaches(|now| src.wait_until_state(RunState::Running, now)),
         "returning device with always_live must auto-start output"
     );
     assert_eq!(src.last_sleeping_allowed(), Some(false));
@@ -1185,10 +1205,7 @@ fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
     tx.stop_loop(id1);
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let _ = src.drive_callback(t, t, true); // fade tail
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while src.last_sleeping_allowed() != Some(true) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let _ = wait_sleeping_allowed(&src, true);
     assert_eq!(
         src.last_sleeping_allowed(),
         Some(true),
@@ -1199,7 +1216,7 @@ fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
     // control thread once (F-768: with no device it parks again, no retry)
     // and mixes in the first callback after device returns!
     src.set_device_alive(10, false);
-    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::NoOutput, now)));
     let wakes_before = audio.control_wakes();
     let _id2 = tx
         .start_loop(ALARM_B, Scope::Always)
@@ -1208,8 +1225,7 @@ fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
     // `NoOutput` too.
     assert_eq!(tx.start_loop(ALARM_A, Scope::Always), Err(Sent::Busy));
     assert!(
-        wait_for(Duration::from_secs(1), || audio.control_wakes()
-            > wakes_before),
+        wait_for(|| audio.control_wakes() > wakes_before),
         "an Always start during NoOutput wakes control"
     );
     std::thread::sleep(Duration::from_millis(25));
@@ -1220,7 +1236,7 @@ fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
     );
 
     src.set_device_alive(10, true);
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     assert_eq!(src.last_sleeping_allowed(), Some(false));
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (l3, _, r3) = src.drive_callback(t, t, true);
@@ -1235,10 +1251,10 @@ fn always_lost_device_return_start_during_no_output_and_sleeping_is_allowed() {
     // resamples banks, swaps table, scales `always_voice` position, and keeps mixing!
     src.set_device_rate(10, 96_000);
     assert!(
-        src.wait_until_sample_rate(96_000, Duration::from_secs(2)),
+        reaches(|now| src.wait_until_sample_rate(96_000, now)),
         "rate change while Always plays hidden must commit 96 kHz"
     );
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (l4, _, r4) = src.drive_callback(t, t, true);
     assert!(
@@ -1274,7 +1290,7 @@ fn stall_restart_always_loop_arm_with_every_window_hidden() {
     // No `hold_warm`, every window hidden (`visible_mask == 0`), only `Always` loop live.
     let tx = audio.tx();
     let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     let (l0, _, r0) = fake.drive_callback(1_000_000_000, 1_000_000_000, true);
     assert_eq!(r0.drained, 1);
@@ -1299,12 +1315,9 @@ fn stall_restart_always_loop_arm_with_every_window_hidden() {
     // -> restarts through `Starting`, `stall_restarts == 1`, and loop mixes when callbacks return!
     clock.store(1_900_000_000, Ordering::Release);
     fake.wake_control();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while audio.stats().stall_restarts == 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    let _ = until(MUST_COME, || audio.stats().stall_restarts != 0);
     assert_eq!(audio.stats().stall_restarts, 1);
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
     assert_eq!(audio.stats().starts, starts_before + 1);
 
     let (l1, _, r1) = fake.drive_callback(1_900_000_000, 1_900_000_000, true);
@@ -1321,6 +1334,16 @@ fn stall_restart_always_loop_arm_with_every_window_hidden() {
 
 #[test]
 fn audio_drop_with_live_always_loop_returns_promptly_and_closes_tx() {
+    unspoiled(audio_drop_once);
+}
+
+/// The drop's 500 ms bound, judged on the drop thread's counted time.
+const DROP_WITHIN: Duration = Duration::from_millis(500);
+
+/// One try of [`audio_drop_with_live_always_loop_returns_promptly_and_closes_tx`]:
+/// `None` when a stop of the test run spoiled the drop's bound (its wall
+/// time reached [`DROP_WITHIN`] while its counted time did not).
+fn audio_drop_once() -> Option<()> {
     let (audio, mut fake) = FakeOutput::open(
         AudioConfig {
             frames: 128,
@@ -1339,26 +1362,36 @@ fn audio_drop_with_live_always_loop_returns_promptly_and_closes_tx() {
 
     let tx = audio.tx();
     let _id = tx.start_loop(ALARM_A, Scope::Always).expect("start Always");
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (_, _, r) = fake.drive_callback(t, t, true);
     assert!(!r.is_silence);
 
-    // Drop Audio on a helper thread with a hard 1 s timeout so a buggy drop
-    // that waits for `wanted` to fall fails cleanly rather than hanging forever.
+    // Drop Audio on a helper thread, its time counted (kui-frame's
+    // `while_running`), and wait for it for a counted minute, so a buggy
+    // drop that waits for `wanted` to fall fails cleanly rather than hanging
+    // forever, and a stop of the test run counts at most one poll gap.
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let drop_thread = std::thread::spawn(move || {
-        let t0 = Instant::now();
-        drop(audio);
-        let _ = done_tx.send(t0.elapsed());
+        let ((), took) = while_running(|| drop(audio));
+        let _ = done_tx.send(took);
     });
-    let elapsed = done_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("Audio::drop with live Always loop must join within 1 s");
-    drop_thread.join().expect("drop thread");
+    let mut took = None;
     assert!(
-        elapsed < Duration::from_millis(500),
-        "drop join took unexpectedly long: {elapsed:?}"
+        until(MUST_COME, || {
+            took = took.or_else(|| done_rx.try_recv().ok());
+            took.is_some()
+        }),
+        "Audio::drop with live Always loop must join within a counted minute"
+    );
+    drop_thread.join().expect("drop thread");
+    let took = took.expect("the drop's time");
+    if took.spoiled(DROP_WITHIN) {
+        return None;
+    }
+    assert!(
+        took.counted < DROP_WITHIN,
+        "drop join took unexpectedly long: {took:?}"
     );
     assert!(
         fake.is_disposed(),
@@ -1369,6 +1402,7 @@ fn audio_drop_with_live_always_loop_returns_promptly_and_closes_tx() {
     assert_eq!(tx.play(ALERT), Sent::NoOutput);
     assert_eq!(tx.start_loop(ALARM_B, Scope::Always), Err(Sent::NoOutput));
     tx.stop_loops(Scope::Always);
+    Some(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1402,7 +1436,7 @@ fn always_bank_unload_between_start_and_drain_frees_slot_and_counts() {
         .start_loop(ALT_ALARM, Scope::Always)
         .expect("start ALT_ALARM");
     audio.unload(&SECONDARY_BANK);
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
 
     // Drain callback drops the Always command (`unknown_at_io` +1, `always_dropped` +1)
     // and frees slot 4!
@@ -1415,8 +1449,8 @@ fn always_bank_unload_between_start_and_drain_frees_slot_and_counts() {
     assert_eq!(st.always_dropped, 1);
 
     // With nothing else live, output must stop after `idle_tail` (slot was freed!).
-    let stop_deadline = Instant::now() + Duration::from_secs(2);
-    while audio.run_state() != RunState::Stopped && Instant::now() < stop_deadline {
+    let mut stop_counted = Counted::start();
+    while audio.run_state() != RunState::Stopped && stop_counted.read() < MUST_COME {
         let t = kui_frame::timings::stamp_ns(Instant::now());
         let _ = fake.drive_callback(t, t, true);
         std::thread::sleep(Duration::from_millis(5));
@@ -1431,7 +1465,7 @@ fn always_bank_unload_between_start_and_drain_frees_slot_and_counts() {
     let next_id = tx
         .start_loop(ALARM_A, Scope::Always)
         .expect("slot must be free after always_dropped");
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (l, _, r2) = fake.drive_callback(t, t, true);
     assert_eq!(r2.drained, 1);
@@ -1485,7 +1519,7 @@ fn open_fake_with_four_app_loops_and_always(gain: f32) -> (Audio, FakeOutput, Wi
         tx.start_loop(APP_LOOP, Scope::App).expect("app loop");
     }
     tx.start_loop(ALARM_A, Scope::Always).expect("Always loop");
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
     (audio, fake, slot)
 }
 
@@ -1550,6 +1584,17 @@ fn always_loop_with_no_free_tail_is_cut_and_counted() {
 // A loop stopped while the unit was not running leaves no fade at the next
 // start (the fade would replay a sound the app already ended)
 // ---------------------------------------------------------------------------
+
+/// How long a wait for something that must come may run, in counted time
+/// (kui-frame's `counted`): a stop of the test run, as a timing check's
+/// freeze stops it whole, counts at most one poll gap.
+const MUST_COME: Duration = Duration::from_mins(1);
+
+/// Waits up to [`MUST_COME`] of counted time for a fake's `wait_until_*`
+/// check to hold, asking it with a zero timeout (one look) each poll.
+fn reaches(look: impl Fn(Duration) -> bool) -> bool {
+    until(MUST_COME, || look(Duration::ZERO))
+}
 
 /// The step a test moves [`Clock`] by, beside each sleep of the same length.
 const TICK: Duration = Duration::from_millis(10);
@@ -1633,18 +1678,12 @@ fn open_property_source_with(
     .expect("open FakePropertySource")
 }
 
-/// Polls until the last `SleepingIsAllowed` write is `want`. The run state
-/// changes before the control thread's `stop` writes the property, so a read
-/// right after a state wait can still see the previous value.
-fn wait_sleeping_allowed(src: &FakePropertySource, want: bool, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if src.last_sleeping_allowed() == Some(want) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    src.last_sleeping_allowed() == Some(want)
+/// Polls until the last `SleepingIsAllowed` write is `want`, for up to
+/// [`MUST_COME`] of counted time. The run state changes before the control
+/// thread's `stop` writes the property, so a read right after a state wait
+/// can still see the previous value.
+fn wait_sleeping_allowed(src: &FakePropertySource, want: bool) -> bool {
+    until(MUST_COME, || src.last_sleeping_allowed() == Some(want))
 }
 
 /// Plays `sound` under `scope`, loses the device, stops the loop during
@@ -1659,23 +1698,23 @@ fn first_callback_after_loop_stopped_during_no_output(sound: Sound, scope: Scope
         slot.visible(0);
     }
     let id = tx.start_loop(sound, scope).expect("start loop");
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (l, _, r) = src.drive_callback(t, t, true);
     assert_eq!(r.drained, 1);
     assert!(l[16] > 0.1, "the loop plays before the loss, got {}", l[16]);
 
     src.set_device_alive(10, false);
-    assert!(src.wait_until_state(RunState::NoOutput, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::NoOutput, now)));
     tx.stop_loop(id);
     src.set_device_alive(10, true);
     assert!(
-        src.wait_until_state(RunState::Stopped, Duration::from_secs(1)),
+        reaches(|now| src.wait_until_state(RunState::Stopped, now)),
         "nothing is wanted once the loop is stopped"
     );
 
     assert_eq!(tx.play(ALERT), Sent::Queued);
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (l, _, _) = src.drive_callback(t, t, true);
     assert_eq!(audio.stats().hard_cuts, 0);
@@ -1727,7 +1766,7 @@ fn always_start_on_unloaded_bank_or_full_ring_claims_nothing() {
     let id = tx
         .start_loop(ALARM_A, Scope::Always)
         .expect("an Unknown start must leave the slot free");
-    assert!(fake.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| fake.wait_until_state(RunState::Running, now)));
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (l, _, r) = fake.drive_callback(t, t, true);
     assert_eq!(r.drained, 1);
@@ -1777,7 +1816,7 @@ fn always_rate_swap_scales_position_and_drops_a_loop_whose_bank_is_gone() {
     let tx = audio.tx();
 
     tx.start_loop(RAMP, Scope::Always).expect("start ramp");
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (l, _, r) = src.drive_callback(t, t, true);
     assert_eq!(r.drained, 1);
@@ -1790,8 +1829,8 @@ fn always_rate_swap_scales_position_and_drops_a_loop_whose_bank_is_gone() {
     // 48 kHz -> 96 kHz after 128 frames: position 128 of 512 becomes 256 of
     // 1024, so the next callback starts at 0.25 (0.125 if left unscaled).
     src.set_device_rate(10, 96_000);
-    assert!(src.wait_until_sample_rate(96_000, Duration::from_secs(2)));
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_sample_rate(96_000, now)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (l, _, r) = src.drive_callback(t, t, true);
     assert!(!r.is_silence);
@@ -1805,8 +1844,8 @@ fn always_rate_swap_scales_position_and_drops_a_loop_whose_bank_is_gone() {
     // playing loop is dropped, cut and counted, and its slot is freed.
     audio.unload(&RAMP_BANK);
     src.set_device_rate(10, 48_000);
-    assert!(src.wait_until_sample_rate(48_000, Duration::from_secs(2)));
-    assert!(src.wait_until_state(RunState::Running, Duration::from_secs(1)));
+    assert!(reaches(|now| src.wait_until_sample_rate(48_000, now)));
+    assert!(reaches(|now| src.wait_until_state(RunState::Running, now)));
     let cuts_before = audio.stats().hard_cuts;
     let t = kui_frame::timings::stamp_ns(Instant::now());
     let (_, _, r) = src.drive_callback(t, t, true);
