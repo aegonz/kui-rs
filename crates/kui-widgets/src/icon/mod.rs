@@ -339,8 +339,8 @@ impl<S: State, C: CopyCell<IconId>> IconSource for LensAt<S, C> {
 /// fn view(ui: &mut Ui<'_>, row: StateId<Row>) {
 ///     // One of the feel's marks.
 ///     ui.add(Icon::new(Glyph::Search).ink(Token::Muted));
-///     // The cell's icon, whichever it is now. `kui-icons` has constants
-///     // for a fixed one.
+///     // The cell's icon, whichever it is now. `kui::icons` (kui-icons)
+///     // has constants for a fixed one.
 ///     ui.add(Icon::new(Row::status(row)).size(IconSize::S20));
 /// }
 /// # let _ = view;
@@ -379,7 +379,9 @@ impl<S: IconSource> Icon<S> {
         self
     }
 
-    /// In `weight` at every size, not the feel's.
+    /// In `weight` at every size, not the feel's. The weight is drawn if
+    /// the fonts link it (an app's icon set links its themes' weights, and
+    /// those its own kui-icons line names); otherwise the nearest they do.
     #[must_use]
     pub const fn weight(mut self, weight: IconWeight) -> Self {
         self.weight = Some(weight);

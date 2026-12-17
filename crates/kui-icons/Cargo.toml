@@ -21,12 +21,21 @@ workspace = true
 [dependencies]
 kui-types.workspace = true
 
+# Its own tests link every weight: the subsets are tested in each. A build of
+# its library alone (`cargo clippy --lib`, `cargo doc --no-deps`) takes no
+# dev-dependency, so links no weight: those pass by the guard's lint and doc
+# exemption (src/lib.rs).
+[dev-dependencies]
+kui-icons = { path = ".", features = ["regular", "bold", "fill"] }
+
 # One feature a weight, each linking that face: a crate names the weights it
-# draws (the workspace dependency turns the defaults off), so an app that
-# links one theme carries no face the theme never draws. With none on, the
-# crate does not build: a set with no face draws nothing.
+# draws, so an app that links one theme carries no face the theme never
+# draws. None by default: an app names its icons through the facade
+# (`kui::icons`) and links the weights its themes name, or adds its own line
+# with the weights it draws beyond them. With none on, the crate does not
+# build: a set with no face draws nothing.
 [features]
-default = ["regular", "bold", "fill"]
+default = []
 # Phosphor Regular, 68,208 bytes.
 regular = []
 # Phosphor Bold, 67,372 bytes.

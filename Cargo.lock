@@ -1380,6 +1380,7 @@ dependencies = [
  "kui-core",
  "kui-dashboard",
  "kui-data",
+ "kui-icons",
  "kui-records",
  "kui-table",
  "kui-text",
@@ -1543,6 +1544,7 @@ dependencies = [
 name = "kui-icons"
 version = "1.0.0-alpha.2"
 dependencies = [
+ "kui-icons",
  "kui-types",
 ]
 

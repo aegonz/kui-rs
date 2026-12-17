@@ -55,7 +55,9 @@ fn phosphor_checksums() {
 }
 
 /// Each weight's face is linked exactly when its feature is on, and one at
-/// least is (the crate does not build with none).
+/// least is (the crate does not build with none). The tests run with every
+/// weight on (the crate's dev-dependency on itself), so this reads that
+/// case; an app's build with fewer is read by F-1070's linked-size check.
 #[test]
 fn a_face_is_linked_by_its_weights_feature() {
     let linked = [
@@ -69,9 +71,21 @@ fn a_face_is_linked_by_its_weights_feature() {
     assert!(linked.iter().any(|&(_, on)| on));
 }
 
-/// The workspace's dependency on this crate turns its default weights off,
-/// so each crate's own features decide the faces an app links: with the
-/// defaults on, every crate that names one weight would link all three.
+/// The crate links no weight by default, and the workspace's dependency on
+/// it turns any default off, so each crate's own features decide the faces
+/// an app links: with all three on by default, every crate that names one
+/// weight, and an app's own plain line, would link all three.
+#[test]
+fn no_weight_is_on_by_default() {
+    let own = include_str!("../Cargo.toml");
+    let defaults: Vec<&str> = own
+        .lines()
+        .filter(|line| line.starts_with("default"))
+        .collect();
+    assert_eq!(defaults, ["default = []"]);
+}
+
+/// See [`no_weight_is_on_by_default`].
 #[test]
 fn the_workspace_turns_the_default_weights_off() {
     let manifest = include_str!("../../../Cargo.toml");

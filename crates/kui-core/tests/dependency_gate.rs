@@ -25,7 +25,11 @@
 //!   `kui-time` behind its default `clock`, which also turns on `kui-app`'s
 //!   optional `kui-time` edge); `kui-reference`'s one KUI dependency,
 //!   normal and dev alike, is `kui`, and no other crate depends on `kui`
-//!   (M1 exit 1). Neither the core nor the host reaches either.
+//!   (M1 exit 1). Neither the core nor the host reaches either. `kui-icons`
+//!   is behind the default `default-theme` alone, beside the theme, and the
+//!   facade names no weight of its own: a facade with no theme links no
+//!   icon set, and one on the default theme links that theme's weights
+//!   (F-1070).
 //! - **The widgets** (w-design §2): `kui-widgets`' closure reaches no
 //!   crate the core must not, and among KUI crates only the core, what the
 //!   core may reach and the clock's crate, `kui-time` (the clock widget's
@@ -71,9 +75,12 @@
 //!   `kui-sync -> kui-types` edge proves its rows live.
 //!   `kui-icons` (the icon set: its fonts and a constant per icon) reaches
 //!   `kui-types` alone, and the widgets never reach it: theme crates and
-//!   apps name its icons. Planted `kui-icons -> kui-text` and
-//!   `kui-widgets -> kui-icons` edges prove its rows and the widgets' line
-//!   live.
+//!   apps name its icons (an app through the facade's `kui::icons`).
+//!   Planted `kui-icons -> kui-text` and `kui-widgets -> kui-icons` edges
+//!   prove its rows and the widgets' line live. Every member's normal line
+//!   on it names a weight but the facade's, which rides on its theme: with
+//!   no weight it does not build, and a lint of the member would not say
+//!   so (the crate's guard lets `clippy` through).
 //!   The ban names crates, so
 //!   each leaf's direct dependencies are also held to an exact list
 //!   ([`LEAF_DIRECT`]): a new one fails until it is reviewed against this
@@ -364,6 +371,7 @@ const FACADE_DIRECT: &[&str] = &[
     "kui-core",
     "kui-dashboard",
     "kui-data",
+    "kui-icons",
     "kui-records",
     "kui-table",
     "kui-text",
@@ -378,11 +386,12 @@ const FACADE_DIRECT: &[&str] = &[
 /// of [`FACADE_DIRECT`] but `kui-tokio`, `kui-audio`, `kui-table` and
 /// `kui-data`, which only the `tokio`, `audio`, `table` and `data` features
 /// bring (k-design R8, ruling 5). `kui-time` is here while `clock` is on
-/// by default (MT-8).
+/// by default (MT-8), and `kui-icons` while `default-theme` is (F-1070).
 const FACADE_DIRECT_DEFAULT: &[&str] = &[
     "kui-app",
     "kui-core",
     "kui-dashboard",
+    "kui-icons",
     "kui-records",
     "kui-text",
     "kui-theme-rubber",
@@ -392,7 +401,7 @@ const FACADE_DIRECT_DEFAULT: &[&str] = &[
 ];
 
 /// The facade's direct normal dependencies when `default-theme` and `clock`
-/// are turned off (`--no-default-features`).
+/// are turned off (`--no-default-features`): no theme, so no `kui-icons`.
 const FACADE_DIRECT_NO_DEFAULT: &[&str] = &[
     "kui-app",
     "kui-core",
@@ -1206,8 +1215,8 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
     let with_default = tree_for(&[]);
     assert_eq!(
         with_default, default_listed,
-        "control: kui default features must include kui-theme-rubber, and no kui-tokio, \
-         kui-audio, kui-table or kui-data"
+        "control: kui default features must include kui-theme-rubber and kui-icons, and no \
+         kui-tokio, kui-audio, kui-table or kui-data"
     );
     let mut default_plus_tokio = default_listed.clone();
     default_plus_tokio.insert("kui-tokio".to_owned());
@@ -1267,6 +1276,10 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
         "kui --no-default-features must not reach kui-theme-rubber"
     );
     assert!(
+        !no_default.contains("kui-icons"),
+        "kui --no-default-features must not reach kui-icons: with no theme it names no weight"
+    );
+    assert!(
         !no_default.contains("kui-audio"),
         "kui --no-default-features must not reach kui-audio"
     );
@@ -1274,6 +1287,10 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
     assert!(
         no_clock.contains("kui-app") && no_clock.contains("winit"),
         "control: the whole tree reaches kui-app and winit: {no_clock:?}"
+    );
+    assert!(
+        !no_clock.contains("kui-icons"),
+        "kui --no-default-features must not reach kui-icons by any path"
     );
     let clock: Vec<&String> = (no_clock.iter()).filter(|n| is_clock(n)).collect();
     assert!(
@@ -1875,6 +1892,118 @@ fn kui_icons_is_a_leaf_over_the_plain_data() {
     assert_eq!(widgets_offences(graph), Vec::<String>::new());
     let widgets = with_edge(graph, "kui-widgets", "kui-icons");
     assert_eq!(widgets_offences(&widgets), ["kui-icons"]);
+}
+
+/// The facade names no icon weight of its own (F-1070): in its default
+/// build kui-icons is on with exactly the weights its default theme names
+/// (Soft Rubber's `bold`), as under every feature, and with no default
+/// feature it is not in the tree. A workspace test run turns every weight on, so only the resolved
+/// tree of the facade alone can see this. The control: the default tree
+/// names kui-icons' `bold`, so a reading that found no feature fails.
+#[test]
+fn the_facade_links_only_its_themes_icon_weights() {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    // The lines of the facade's feature tree under `extra`.
+    let tree = |extra: &[&str]| -> Vec<String> {
+        let output = Command::new(&cargo)
+            .args([
+                "tree",
+                "--offline",
+                "--manifest-path",
+                manifest.to_str().expect("utf-8 manifest path"),
+                "-p",
+                "kui",
+                "-e",
+                "normal,features",
+                "--prefix",
+                "none",
+            ])
+            .args(extra)
+            .output()
+            .expect("run cargo tree on kui");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let weights = |lines: &[String]| -> BTreeSet<String> {
+        lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("kui-icons feature \""))
+            .filter_map(|rest| rest.split('"').next())
+            .map(str::to_owned)
+            .collect()
+    };
+    let default = tree(&[]);
+    assert_eq!(
+        weights(&default),
+        BTreeSet::from(["bold".to_owned()]),
+        "kui's default build must link kui-icons with its theme's weights alone"
+    );
+    assert_eq!(
+        weights(&tree(&["--all-features"])),
+        BTreeSet::from(["bold".to_owned()]),
+        "no other facade feature may turn on an icon weight"
+    );
+    let no_default = tree(&["--no-default-features"]);
+    assert!(
+        !no_default.iter().any(|line| line.starts_with("kui-icons ")),
+        "kui --no-default-features must not reach kui-icons"
+    );
+}
+
+/// Every workspace member's normal dependency on kui-icons names a weight,
+/// but the facade's, which is optional and rides on its theme feature:
+/// with no weight kui-icons does not build, and the crate's guard lets a
+/// lint through (`clippy`), so the per-package lint step would not see a
+/// member that named none. The controls: the facade's line is found, and
+/// a planted member with a weightless line is caught.
+#[test]
+fn every_member_line_on_kui_icons_names_a_weight() {
+    let weightless = |metadata: &Value| -> Vec<String> {
+        let mut found = Vec::new();
+        for package in metadata["packages"].as_array().expect("packages") {
+            let name = package["name"].as_str().expect("name");
+            for dep in package["dependencies"].as_array().expect("dependencies") {
+                let normal = dep["kind"].is_null();
+                let named = dep["features"]
+                    .as_array()
+                    .is_some_and(|features| !features.is_empty());
+                if dep["name"].as_str() == Some("kui-icons") && normal && !named {
+                    let optional = dep["optional"].as_bool() == Some(true);
+                    found.push(format!(
+                        "{name}{}",
+                        if optional { " (optional)" } else { "" }
+                    ));
+                }
+            }
+        }
+        found.sort();
+        found
+    };
+    let metadata = metadata();
+    assert_eq!(
+        weightless(metadata),
+        ["kui (optional)"],
+        "a member depends on kui-icons with no weight; only the facade may, beside its theme"
+    );
+    let mut planted = metadata.clone();
+    planted["packages"]
+        .as_array_mut()
+        .expect("packages")
+        .iter_mut()
+        .find(|p| p["name"] == "kui-widgets")
+        .expect("kui-widgets")["dependencies"]
+        .as_array_mut()
+        .expect("dependencies")
+        .push(serde_json::json!({ "name": "kui-icons", "kind": null, "features": [] }));
+    assert_eq!(weightless(&planted), ["kui (optional)", "kui-widgets"]);
 }
 
 #[test]
