@@ -1,7 +1,10 @@
 //! Toasts: a life that ends with no input, the pointer stopping every
 //! clock, a covered window, the fixed places, a sheet over them, the
 //! action, a press between them (design 1.4 §8, tests E6-1 to E6-7), and
-//! a page of 10,000 leaves none of it runs (M1).
+//! a page of 10,000 leaves none of it runs (M1). A toast's clock starts
+//! in the Build that shows it: a keyed toast replaced in every frame shows
+//! one life from the last, in four states, and toasts queued behind sticky
+//! ones each show one (design F-1098).
 
 use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
@@ -37,6 +40,7 @@ const STYLE: StyleId = StyleId::at(0);
 /// The widgets catalog's kinds this test finds nodes by.
 const BUTTON: NodeKind = NodeKind::new(1);
 const GLYPH_KEY: NodeKind = NodeKind::new(39);
+const TOAST_HOST: NodeKind = NodeKind::new(48);
 const TOAST: NodeKind = NodeKind::new(49);
 
 fn library() -> Arc<FontLibrary> {
@@ -457,6 +461,26 @@ impl Window {
         self.queue_click(at, ms);
         self.run(ms);
     }
+
+    /// Every one of the window's eight deadlines held by a node of the
+    /// page other than the host, due an hour on: the host's arms are
+    /// refused. The nodes.
+    fn hold_every_deadline(&mut self) -> Vec<NodeId> {
+        let nodes = self.phases.nodes();
+        let page: Vec<NodeId> = (0..NODES)
+            .filter_map(|index| nodes.id_at(index))
+            .filter(|&node| nodes.node(node).is_some_and(|n| n.kind() != TOAST_HOST))
+            .filter(|&node| self.phases.popup_placed(self.root_of(node)).is_none())
+            .take(8)
+            .collect();
+        assert_eq!(page.len(), 8, "eight nodes in the page");
+        let due = self.at(3_600_000);
+        let mut lease = self.phases.lease();
+        for &node in &page {
+            assert!(lease.arm_deadline(node, Some(due)), "a free deadline");
+        }
+        page
+    }
 }
 
 /// splitmix64: the random run's draws.
@@ -831,27 +855,117 @@ fn a_top_corner_stacks_its_places_downwards() {
     assert!((x1 - x0).abs() < 0.01 && y1 > y0 + h0, "b below a");
 }
 
-/// A keyed toast replaced in every frame for 300 frames ("12 of 300
-/// copied"), past a life's length, never asks for a call in more frames
-/// in a row than a debug build allows: past three calls in a row a
-/// replacement keeps the running clock and lives a whole life from the
-/// host's next dispatch. It shows while the replacements come and for a
-/// whole life at least after the last, two at most.
-#[test]
-fn a_keyed_toast_replaced_in_every_frame_keeps_showing() {
-    let mut w = Window::new();
+/// A keyed toast replaced in each of 300 frames 20 ms apart from `from`
+/// ("12 of 300 copied"), past a life's length: the last one's id and the
+/// time it was pushed. Each push past the first runs one frame (asserted),
+/// so an ask in each would be asks in frames in a row, which a debug build
+/// stops past 8: the debug run catches an ask per push. A release build
+/// (the floor runs this suite in both) has no such stop and checks the rest.
+fn burst(w: &mut Window, from: u64) -> (ToastId, u64) {
     let mut last = None;
     for frame in 0..300_u64 {
         let text = owned(format!("{frame} of 300 copied"));
-        last = Some(w.push(Toast::new(text).key(7), frame * 20));
+        w.take();
+        last = Some(w.push(Toast::new(text).key(7), from + frame * 20));
+        let (_, frames) = w.take();
+        assert!(
+            frame == 0 || frames == 1,
+            "push {frame} ran {frames} frames"
+        );
         assert_eq!(w.shown().len(), 1, "one toast, replaced in its place");
     }
-    let (last, at) = (last.expect("pushed"), 299 * 20);
+    (last.expect("pushed"), from + 299 * 20)
+}
+
+/// The 300-frame burst shows the last toast exactly one life from its
+/// frame: no replacement asks for a call (each ends later than the end
+/// armed), and the window wakes once for each armed end the burst passed
+/// (about 9.98 s; the one at 5 s fell on a push) and once for the end.
+#[test]
+fn a_keyed_toast_replaced_in_every_frame_shows_one_life_from_the_last() {
+    let mut w = Window::new();
+    let (last, at) = burst(&mut w, 0);
     assert_eq!(w.shown(), [(0, last)]);
+    w.take();
+    w.idle(at + ms(TOAST_LIFE) - 1);
+    assert_eq!(w.shown(), [(0, last)], "a whole life from its frame");
     w.idle(at + ms(TOAST_LIFE));
-    assert_eq!(w.shown(), [(0, last)], "a whole life after the last");
-    w.idle(at + 2 * ms(TOAST_LIFE));
-    assert!(w.shown().is_empty(), "two at most");
+    assert!(w.shown().is_empty(), "and no more");
+    assert_eq!(w.take().0, 2, "one empty wake, then the end");
+}
+
+/// The burst with the pointer resting on the toast: a stopped clock asks
+/// for nothing. After the `Leave` it lives a whole life.
+#[test]
+fn a_keyed_toast_replaced_in_every_frame_under_the_pointer_keeps_showing() {
+    let mut w = Window::new();
+    w.push(Toast::new("0 copied").key(7), 0);
+    let on = w.middle(w.card(0));
+    w.move_at(on, 5);
+    let (last, _) = burst(&mut w, 20);
+    w.idle(60_000);
+    assert_eq!(w.shown(), [(0, last)], "no clock runs under the pointer");
+    w.move_off(60_000);
+    w.idle(60_000 + ms(TOAST_LIFE) - 1);
+    assert_eq!(w.shown(), [(0, last)], "a whole life after the leave");
+    w.idle(60_000 + ms(TOAST_LIFE));
+    assert!(w.shown().is_empty());
+}
+
+/// The burst under a sheet, the host waiting for it to go (an end passed
+/// under it): a Build asks for nothing while the host waits. Once the
+/// sheet is gone the last toast shows one life from its frame.
+#[test]
+fn a_keyed_toast_replaced_in_every_frame_under_a_sheet_shows_one_life() {
+    let mut w = Window::new();
+    w.write(0, |page, marks| page.sheet.edit(marks, PopupState::open));
+    w.push(Toast::new("0 copied").key(7), 100);
+    w.idle(100 + ms(TOAST_LIFE));
+    assert_eq!(w.shown().len(), 1, "no life ends under the sheet");
+    let (last, at) = burst(&mut w, 6_000);
+    w.write(at + 20, |page, marks| {
+        page.sheet.edit(marks, PopupState::close)
+    });
+    w.idle(at + 20);
+    assert_eq!(w.shown(), [(0, last)], "seen after the sheet");
+    w.idle(at + ms(TOAST_LIFE) - 1);
+    assert_eq!(w.shown(), [(0, last)], "a whole life from its frame");
+    w.idle(at + ms(TOAST_LIFE));
+    assert!(w.shown().is_empty(), "and no more");
+}
+
+/// The burst with every deadline held by the page: the host's arm is
+/// refused and the instant tried stays recorded, so a replacement asks
+/// only once that instant has passed. The toast waits for the host's next
+/// dispatch; a deadline freed, the pointer's visit arms it again.
+#[test]
+fn a_keyed_toast_replaced_in_every_frame_with_every_deadline_held_waits() {
+    let mut w = Window::with(8, Edge::BottomRight);
+    let held = w.hold_every_deadline();
+    let full = w.phases.deadlines_full();
+    let (last, _) = burst(&mut w, 0);
+    assert!(
+        w.phases.deadlines_full() > full,
+        "the host's arm was refused"
+    );
+    w.idle(60_000);
+    assert_eq!(
+        w.shown(),
+        [(0, last)],
+        "it waits for the host's next dispatch"
+    );
+    assert!(w.phases.lease().arm_deadline(held[0], None), "a cancel");
+    let on = w.middle(w.card(0));
+    w.move_at(on, 60_000);
+    w.move_off(61_000);
+    w.idle(61_000 + ms(TOAST_AFTER_HOVER) - 1);
+    assert_eq!(
+        w.shown(),
+        [(0, last)],
+        "what it had left, two seconds at least"
+    );
+    w.idle(61_000 + ms(TOAST_AFTER_HOVER));
+    assert!(w.shown().is_empty(), "then it goes");
 }
 
 /// A sticky keyed toast replaced in every frame asks for nothing: it has
@@ -868,26 +982,128 @@ fn a_sticky_keyed_toast_replaced_in_every_frame_stays() {
     assert_eq!(w.take().0, 0, "and wakes for nothing");
 }
 
-/// A keyed toast replaced in every frame under the resting pointer keeps
-/// the pointer, and asks in no more frames in a row than a debug build
-/// allows; after the `Leave` it lives a whole life.
+/// Two sticky toasts and thirteen timed ones queued behind them (eight in
+/// one write, then one more at each of the first five ends, in the end's
+/// own dispatch), under a driver that builds frames only on demand: each
+/// timed toast takes the third place as the one before it ends, its end
+/// armed at that handler, and shows exactly one life. Its Build asks for
+/// nothing, so no node asks in nine frames in a row (a debug build stops
+/// there; the release run checks the lives alone): each end runs one frame.
 #[test]
-fn a_keyed_toast_replaced_in_every_frame_under_the_pointer_keeps_showing() {
+fn timed_toasts_queued_behind_two_sticky_ones_each_show_one_life() {
     let mut w = Window::new();
-    let mut last = w.push(Toast::new("0 of 30 copied").key(7), 0);
-    let on = w.middle(w.card(0));
-    w.move_at(on, 5);
-    for frame in 1..30_u64 {
-        let text = owned(format!("{frame} of 30 copied"));
-        last = w.push(Toast::new(text).key(7), frame * 10);
+    w.push(Toast::new("sticky 0").stay(), 0);
+    w.push(Toast::new("sticky 1").stay(), 0);
+    let timed = |n: usize| Toast::new(owned(format!("t{n}")));
+    let mut ids = Vec::new();
+    w.write(100, |page, marks| {
+        page.toasts.edit(marks, |toasts| {
+            ids.extend((0..8).map(|n| toasts.push(timed(n))));
+        });
+    });
+    assert_eq!(w.toasts().waiting(), 7, "one shows, seven wait");
+    let mut n = 0;
+    while n < ids.len() {
+        let (id, end) = (ids[n], 100 + (n as u64 + 1) * ms(TOAST_LIFE));
+        assert_eq!(w.shown()[2], (2, id), "t{n} in the third place");
+        w.idle(end - 1);
+        assert_eq!(w.shown()[2], (2, id), "t{n} for its whole life");
+        w.take();
+        if n < 5 {
+            let more = ids.len();
+            w.write(end, |page, marks| {
+                ids.push(page.toasts.edit(marks, |toasts| toasts.push(timed(more))));
+            });
+        } else {
+            w.idle(end);
+        }
+        let (_, frames) = w.take();
+        assert_eq!(frames, 1, "t{n}'s end runs one frame");
+        assert!(!w.shown().contains(&(2, id)), "t{n} gone at its end");
+        n += 1;
     }
+    assert_eq!(ids.len(), 13);
+    assert_eq!(w.shown().len(), 2, "the sticky ones stay");
+}
+
+/// Every deadline held when a toast comes: its end is refused and kept as
+/// asked for. Past that instant the next toast's Build asks again, and once
+/// a deadline is free the late end goes and the next end is armed.
+#[test]
+fn a_refused_end_is_asked_again_once_it_has_passed() {
+    let mut w = Window::with(8, Edge::BottomRight);
+    let held = w.hold_every_deadline();
+    let a = w.push(Toast::new("a"), 0);
     w.idle(60_000);
-    assert_eq!(w.shown(), [(0, last)], "no clock runs under the pointer");
-    w.move_off(60_000);
+    assert_eq!(w.shown(), [(0, a)], "no deadline: it waits");
+    assert!(w.phases.lease().arm_deadline(held[0], None), "a cancel");
+    let b = w.push(Toast::new("b"), 60_000);
+    assert_eq!(
+        w.shown(),
+        [(1, b)],
+        "past its refused end: gone at the call"
+    );
     w.idle(60_000 + ms(TOAST_LIFE) - 1);
-    assert_eq!(w.shown(), [(0, last)], "a whole life after the leave");
+    assert_eq!(w.shown(), [(1, b)]);
     w.idle(60_000 + ms(TOAST_LIFE));
-    assert!(w.shown().is_empty());
+    assert!(w.shown().is_empty(), "the next end armed");
+}
+
+/// A driver that builds while the window is covered: a toast whose clock
+/// started under the cover and whose end has passed at a call under that
+/// same cover lives on (no life ends while covered), and shows a whole
+/// life after the show at least.
+#[test]
+fn a_call_under_the_cover_its_clock_started_in_ends_no_toast() {
+    let mut w = Window::new();
+    w.phases.set_occluded(true);
+    w.covered = true;
+    w.run(0);
+    let st = w.st;
+    let mut id = None;
+    w.phases.lease().update(st, |page, marks| {
+        id = Some(
+            page.toasts
+                .edit(marks, |toasts| toasts.push(Toast::new("a"))),
+        );
+    });
+    let id = id.expect("pushed");
+    w.phases.dispatch(&mut w.pending, w.now);
+    w.phases.frame(false, &mut w.delta);
+    w.delta.reset();
+    assert_eq!(w.shown(), [(0, id)], "built under the cover");
+    // Its Build asked for a call: it comes under the same cover, past
+    // the toast's end.
+    let call = ms(TOAST_LIFE) + 1_000;
+    w.run(call);
+    assert_eq!(w.shown(), [(0, id)], "no life ends while covered");
+    w.phases.set_occluded(false);
+    w.covered = false;
+    let show = call + 1_000;
+    w.run(show);
+    w.idle(show + ms(TOAST_LIFE) - 1);
+    assert_eq!(w.shown(), [(0, id)], "a whole life after the show");
+    w.idle(show + 2 * ms(TOAST_LIFE));
+    assert!(w.shown().is_empty(), "then it goes");
+}
+
+/// A toast pushed after the window was covered and shown again starts its
+/// clock in the window's covers and shows as they stand at its frame: it
+/// shows exactly one life, not a second one for a cover it never saw.
+#[test]
+fn a_toast_pushed_after_a_cover_and_a_show_lives_one_life() {
+    let mut w = Window::new();
+    w.phases.set_occluded(true);
+    w.covered = true;
+    w.run(1_000);
+    w.phases.set_occluded(false);
+    w.covered = false;
+    w.run(2_000);
+    let a = w.push(Toast::new("a"), 3_000);
+    w.idle(3_000 + ms(TOAST_LIFE) - 1);
+    assert_eq!(w.shown(), [(0, a)], "a whole life from its frame");
+    w.idle(3_000 + ms(TOAST_LIFE));
+    assert!(w.shown().is_empty(), "and no second one");
 }
 
 /// Past eight waiting, the oldest waiting toast without an action goes,
