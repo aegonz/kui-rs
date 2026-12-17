@@ -353,7 +353,7 @@ impl Body for Verbs {
             kui_records::Run::SLIM,
         );
         cx.fill_rect([0.0, 80.0, 64.0, 81.0], Paint::slot(1));
-        let series = SeriesDrawRec::new(3, 0, [1, 2, 3, 4], row, row);
+        let series = SeriesDrawRec::line(3, 0, Paint::slot(1), 1.0, row);
         cx.push_given(&series, [0.0, 82.0, 64.0, 90.0], 0.0);
         // Groups: quads of three rows in one quad run.
         cx.fill_rect([0.0, 92.0, 8.0, 100.0], Paint::slot(2));
@@ -455,7 +455,7 @@ fn the_desk_records_its_pinned_bytes_without_reserves() {
 
 #[test]
 fn every_verb_records_its_pinned_bytes() {
-    pinned("verbs", &verbs(), 0x4230_bdfa_2d34_3ca8, 91, false);
+    pinned("verbs", &verbs(), 0xdb0e_b985_d451_11d6, 91, false);
 }
 
 /// The positive control: the pin sees a change of one bit in one record.

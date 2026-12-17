@@ -15,9 +15,11 @@ pub const GROUP: u32 = 0;
 /// The slotted resources' bind group.
 ///
 /// It holds what a kind drawn through the slot table reads ([`GLYPHS`],
-/// [`SLOTS`], [`GLYPH_HEAP`]); sprites join it ([`SPRITES`]). Only such a
-/// kind's pipelines have it, and a pass sets it only when it draws one, so
-/// a frame with none of them binds none of its buffers.
+/// [`SLOTS`], [`GLYPH_HEAP`]); sprites join it ([`SPRITES`]). Series draws
+/// read their ranges here too ([`SERIES_DRAWS`], [`SERIES_POINTS`],
+/// [`SERIES_HEADERS`]). Only such a kind's pipelines have it, and a pass
+/// sets it only when it draws one, so a frame with none of them binds none
+/// of its buffers.
 pub const SLOTTED_GROUP: u32 = 1;
 /// Frame globals (a uniform of at most 256 bytes).
 pub const GLOBALS: u32 = 0;
@@ -39,14 +41,22 @@ pub const SPRITES: u32 = 7;
 /// glyph slots `0..GLYPH_SLOTS` ([`crate::GLYPH_SLOTS`]), sprite and image
 /// slots above.
 pub const SLOTS: u32 = 8;
-/// Series-draw descriptors ([`crate::SeriesDrawRec`]).
+/// The series-draw slab ([`crate::SeriesDrawRec`]), in [`SLOTTED_GROUP`].
 pub const SERIES_DRAWS: u32 = 9;
-/// Series bars.
+/// Reserved for series bars. Nothing declares it yet.
 pub const SERIES_BARS: u32 = 10;
-/// Series points.
+/// The series ranges' points (`vec2<f32>`: x and y, less the plot's base),
+/// in [`SLOTTED_GROUP`]. A range's points lie back to back in one block.
 pub const SERIES_POINTS: u32 = 11;
-/// Series level-of-detail data.
-pub const SERIES_LOD: u32 = 12;
+/// The series ranges' headers (`vec4<u32>`, one per range index), in
+/// [`SLOTTED_GROUP`].
+///
+/// A header holds where the range's block starts in [`SERIES_POINTS`], its
+/// first point's place in the block, its count with the block size's power
+/// of two above bit 27, and the bits of its base's y (`f32`). Point `i` is
+/// at `start + ((first + i) & (block - 1))`. A range that is not live
+/// reads all zeros.
+pub const SERIES_HEADERS: u32 = 12;
 /// Effect parameters ([`crate::EffectRec::params`] indexes it).
 pub const EFFECT_PARAMS: u32 = 13;
 /// The clip table (rect and rounded-rect clips), indexed by the resolved

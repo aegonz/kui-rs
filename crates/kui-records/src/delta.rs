@@ -178,7 +178,8 @@ pub struct Run {
     /// Their kind.
     pub kind: KindId,
     /// What every record of the run has in common ([`Run::SNAPPED_PLAIN`],
-    /// [`Run::WIDE`], [`Run::SLIM`]), set by the recorder from the records it copies, so
+    /// [`Run::WIDE`], [`Run::SLIM`], [`Run::SERIES_LINE`],
+    /// [`Run::SERIES_AREA`]), set by the recorder from the records it copies, so
     /// the drawing thread never reads them. A run that extends another
     /// keeps the bits both have. The renderer trusts them: a run built by
     /// hand leaves them 0 unless every one of its records has the bit.
@@ -221,6 +222,22 @@ impl Run {
     /// glyphs, the colour pipeline), which draws every record, so a
     /// hand-built run that leaves it 0 is drawn right.
     pub const SLIM: u8 = 1 << 2;
+    /// A series-draw run: every record is a line
+    /// ([`SeriesDrawRec::run_class`](crate::SeriesDrawRec::run_class)),
+    /// which the renderer draws with its line pipeline.
+    pub const SERIES_LINE: u8 = 1 << 3;
+    /// A series-draw run: every record is an area with no line on top,
+    /// which the renderer draws with its area pipeline.
+    ///
+    /// A series run with neither bit (or both) is drawn by the pipeline of
+    /// an area with a line on top, which draws every record by its own
+    /// flags, so a hand-built run that leaves them 0 is drawn right.
+    pub const SERIES_AREA: u8 = 1 << 4;
+    /// The bits that choose a series run's pipeline.
+    pub const SERIES_MODE: u8 = Self::SERIES_LINE | Self::SERIES_AREA;
+    /// The bits a run of given bounds carries from its caller
+    /// ([`SegmentRecorder::push_with_bounds_flagged`]).
+    pub const GIVEN: u8 = Self::SLIM | Self::SERIES_MODE;
 
     /// The run's length in bytes.
     pub const fn byte_len(&self) -> usize {
@@ -1753,12 +1770,13 @@ impl SegmentRecorder<'_> {
         self.push_with_bounds_flagged(records, bounds, pad, 0)
     }
 
-    /// [`Self::push_with_bounds`], the run carrying `flags`' [`Run::SLIM`]
-    /// (a glyph run none of whose glyphs comes from a colour face); its
-    /// other bits are dropped, since the encoder reads
-    /// [`Run::SNAPPED_PLAIN`] and [`Run::WIDE`] as an exact footprint,
-    /// which a run of given bounds never has. A run that joins the one
-    /// before it keeps the flags both have.
+    /// [`Self::push_with_bounds`], the run carrying `flags`' [`Run::GIVEN`]
+    /// bits: [`Run::SLIM`] (a glyph run none of whose glyphs comes from a
+    /// colour face) and a series run's [`Run::SERIES_LINE`] or
+    /// [`Run::SERIES_AREA`]. Its other bits are dropped, since the encoder
+    /// reads [`Run::SNAPPED_PLAIN`] and [`Run::WIDE`] as an exact
+    /// footprint, which a run of given bounds never has. A run that joins
+    /// the one before it keeps the flags both have.
     ///
     /// ```
     /// # use kui_records::*;
@@ -1810,7 +1828,7 @@ impl SegmentRecorder<'_> {
             row,
             pad: pad.max(AA_PAD_PX),
             kind: R::KIND,
-            flags: flags & Run::SLIM,
+            flags: flags & Run::GIVEN,
         });
         Ok(())
     }
@@ -2212,6 +2230,29 @@ mod tests {
                 "{order:?}"
             );
         }
+        // A series run keeps the mode its records allow; a line joined by
+        // an area keeps neither bit, and the pipeline of an area with a
+        // line, which draws every record, draws the run.
+        let line = crate::SeriesDrawRec::line(0, 0, Paint::slot(1), 1.0, RowIndex::ZERO);
+        let area = crate::SeriesDrawRec::area(0, 1, Paint::slot(1), 0.0, RowIndex::ZERO);
+        let topped = area.with_line(Paint::slot(2), 1.0);
+        assert_eq!(
+            [line, area, topped].map(|draw| draw.run_class()),
+            [Run::SERIES_LINE, Run::SERIES_AREA, 0]
+        );
+        let series = |s: &mut SegmentRecorder<'_>, draw: crate::SeriesDrawRec| {
+            s.push_with_bounds_flagged(&[draw], [0.0, 0.0, 8.0, 8.0], 1.0, draw.run_class())
+                .expect("one row");
+        };
+        assert_eq!(flags_of(&|s| series(s, line)), [Run::SERIES_LINE]);
+        assert_eq!(flags_of(&|s| series(s, area)), [Run::SERIES_AREA]);
+        assert_eq!(
+            flags_of(&|s| {
+                series(s, line);
+                series(s, area);
+            }),
+            [0]
+        );
     }
 
     #[test]

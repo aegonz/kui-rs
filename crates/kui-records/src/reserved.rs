@@ -244,59 +244,213 @@ impl EffectRec {
     }
 }
 
-/// One draw of a series range, 32 bytes, alignment 16.
+/// One series draw: 16 device columns of a series range, 48 bytes,
+/// alignment 16.
 ///
-/// `range` @0, `mode` @4, `pal` @8, `params_row` @16, 4 reserved bytes
-/// @20, `row` @24 (the range's affine), `flags` @28. Its instance count does
-/// not come from a record count: it is the bars in view, or one per device
-/// column. Its footprint comes from the range, so paint gives a series
-/// run's bounds itself.
+/// `range` @0, `chunk` @4, `paint` @8, `paint2` @12, `width` @16,
+/// `baseline` @20, `lower` @24, `grad_from` @28, `grad_to` @32, `stroke`
+/// @36, `row` @40, `flags` @44.
+///
+/// A series is drawn one device column at a time, sixteen columns to a
+/// record: a plot `w` device pixels wide takes `ceil((w + 1) / 16)`
+/// records, whose chunks count from the column at the floor of the plot
+/// row's clip box's left edge. The record names its range by index only:
+/// a range write and the draws that read it arrive in the same delta, and
+/// the drawing thread checks the range's generation on its own table. Its
+/// footprint is not in the record, so paint gives a series run's bounds
+/// itself.
+///
+/// The flags word holds the mode, bits 8-9 ([`Self::MODE_LINE`],
+/// [`Self::MODE_AREA`], [`Self::MODE_BAND`]), [`Self::GRADIENT`],
+/// [`Self::AREA_LINE`], [`Self::STROKE_LITERAL`] and the dash id, bits
+/// 16-23. `LIT0` follows `paint` and `LIT1` `paint2`, as in the quad.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 pub struct SeriesDrawRec {
-    /// The series range's index. It carries no generation: a range write
-    /// and the draws that read it arrive in the same delta, and the drawing
-    /// thread checks the range's generation on its own table.
+    /// The series range's index.
     pub range: u32,
-    /// How the range is drawn; the values are assigned with the series
-    /// kinds.
-    pub mode: u32,
-    /// Four palette slots. WGSL reads them as `vec2<u32>`: `pal[0]` is the
-    /// low half of `.x`, `pal[1]` its high half, `pal[2]` and `pal[3]` the
-    /// halves of `.y`.
-    pub pal: [u16; 4],
-    /// The row holding the draw's parameters.
-    pub(crate) params_row: u32,
-    /// Reserved, 0: the room for a band's second (lower) range.
-    pub(crate) reserved: u32,
-    /// The resolved-row index of the range's affine.
+    /// Which sixteen columns of the plot: columns `16 * chunk` to
+    /// `16 * chunk + 15`, counted from the plot's first column.
+    pub chunk: u32,
+    /// The line's colour (a line), or the fill's (an area).
+    pub(crate) paint: Paint32,
+    /// A gradient's end colour ([`Self::GRADIENT`]).
+    pub(crate) paint2: Paint32,
+    /// The stroke's width in points, times the window's scale on the
+    /// device; the row does not stretch it.
+    pub width: f32,
+    /// An area's baseline, in data units.
+    pub baseline: f32,
+    /// A band fill's second (lower) range, or [`Self::NO_RANGE`].
+    pub(crate) lower: u32,
+    /// A gradient's first y position, in data units.
+    pub(crate) grad_from: f32,
+    /// A gradient's second y position, in data units.
+    pub(crate) grad_to: f32,
+    /// The colour of an area's line ([`Self::AREA_LINE`]).
+    pub(crate) stroke: Paint32,
+    /// The resolved-row index of the plot row.
     pub(crate) row: u32,
     pub(crate) flags: u32,
 }
 
 impl SeriesDrawRec {
-    /// A draw of `range` in `mode` with palette slots `pal`.
-    pub const fn new(
-        range: u32,
-        mode: u32,
-        pal: [u16; 4],
-        params_row: RowIndex,
-        row: RowIndex,
-    ) -> Self {
+    /// A stroked line.
+    pub const MODE_LINE: u32 = 0;
+    /// A filled area down to its baseline.
+    pub const MODE_AREA: u32 = 1;
+    /// A band fill between two ranges (drawn by a later pipeline).
+    pub const MODE_BAND: u32 = 2;
+    /// The mode's first bit in the flags word.
+    pub const MODE_SHIFT: u32 = 8;
+    /// The mode's bits in the flags word.
+    pub const MODE_MASK: u32 = 0b11 << Self::MODE_SHIFT;
+    /// The fill mixes from `paint` to `paint2` between `grad_from` and
+    /// `grad_to`.
+    pub const GRADIENT: u32 = 1 << 10;
+    /// An area with a line on top, in `stroke`, `width` wide: one record
+    /// and one blend.
+    pub const AREA_LINE: u32 = 1 << 11;
+    /// `stroke` is a literal sRGB8 colour, not a palette reference.
+    pub const STROKE_LITERAL: u32 = 1 << 12;
+    /// The dash id's first bit in the flags word; 0 is a solid line.
+    pub const DASH_SHIFT: u32 = 16;
+    /// The dash id's bits in the flags word.
+    pub const DASH_MASK: u32 = 0xFF << Self::DASH_SHIFT;
+    /// `lower` when the draw reads one range only.
+    pub const NO_RANGE: u32 = u32::MAX;
+    /// The series pipeline that draws every record by its own flags: a
+    /// run whose records differ, a dashed line, a gradient fill. Its
+    /// shader's `SERIES_PIPELINE` override has this value.
+    pub const PIPELINE_GENERAL: u32 = 0;
+    /// The series pipeline for a run of plain lines
+    /// ([`crate::Run::SERIES_LINE`]).
+    pub const PIPELINE_LINE: u32 = 1;
+    /// The series pipeline for a run of flat areas with no line on top
+    /// ([`crate::Run::SERIES_AREA`]).
+    pub const PIPELINE_AREA: u32 = 2;
+
+    const fn with_mode(range: u32, chunk: u32, paint: Paint, mode: u32, row: RowIndex) -> Self {
         Self {
             range,
-            mode,
-            pal,
-            params_row: params_row.get(),
-            reserved: 0,
+            chunk,
+            paint: paint.word(),
+            paint2: Paint32::from_bits(0),
+            width: 0.0,
+            baseline: 0.0,
+            lower: Self::NO_RANGE,
+            grad_from: 0.0,
+            grad_to: 0.0,
+            stroke: Paint32::from_bits(0),
             row: row.get(),
-            flags: 0,
+            flags: paint.apply_flag(mode << Self::MODE_SHIFT, 0),
         }
     }
 
-    /// The row holding the draw's parameters.
-    pub const fn params_row(&self) -> u32 {
-        self.params_row
+    /// Chunk `chunk` of `range` as a line `width` points wide in `color`,
+    /// under plot row `row`.
+    pub const fn line(range: u32, chunk: u32, color: Paint, width: f32, row: RowIndex) -> Self {
+        let mut draw = Self::with_mode(range, chunk, color, Self::MODE_LINE, row);
+        draw.width = width;
+        draw
+    }
+
+    /// Chunk `chunk` of `range` as an area filled with `fill` down to
+    /// `baseline` (data units), under plot row `row`.
+    pub const fn area(range: u32, chunk: u32, fill: Paint, baseline: f32, row: RowIndex) -> Self {
+        let mut draw = Self::with_mode(range, chunk, fill, Self::MODE_AREA, row);
+        draw.baseline = baseline;
+        draw
+    }
+
+    /// The same area with a line on top, `width` points wide in `color`.
+    /// A line is left as it is.
+    pub const fn with_line(mut self, color: Paint, width: f32) -> Self {
+        if self.mode() != Self::MODE_AREA {
+            return self;
+        }
+        self.stroke = color.word();
+        self.width = width;
+        self.flags |= Self::AREA_LINE;
+        self.flags = if color.is_literal() {
+            self.flags | Self::STROKE_LITERAL
+        } else {
+            self.flags & !Self::STROKE_LITERAL
+        };
+        self
+    }
+
+    /// The same draw with its fill mixed from its colour at `from` to
+    /// `end` at `to` (y in data units).
+    pub const fn with_gradient(mut self, end: Paint, from: f32, to: f32) -> Self {
+        self.paint2 = end.word();
+        self.grad_from = from;
+        self.grad_to = to;
+        self.flags = end.apply_flag(self.flags | Self::GRADIENT, 1);
+        self
+    }
+
+    /// The same draw dashed with dash `id` (0: solid).
+    pub const fn with_dash(mut self, id: u8) -> Self {
+        self.flags = (self.flags & !Self::DASH_MASK) | ((id as u32) << Self::DASH_SHIFT);
+        self
+    }
+
+    /// The same draw with the common `bits` added; only
+    /// [`flags::SETTABLE`] bits are taken.
+    pub const fn with_common_flags(mut self, bits: u32) -> Self {
+        self.flags |= bits & flags::SETTABLE;
+        self
+    }
+
+    /// The mode: [`Self::MODE_LINE`], [`Self::MODE_AREA`] or
+    /// [`Self::MODE_BAND`] (3 is reserved).
+    pub const fn mode(&self) -> u32 {
+        (self.flags & Self::MODE_MASK) >> Self::MODE_SHIFT
+    }
+
+    /// The bit of a run's flags that this record allows its run to carry:
+    /// [`crate::Run::SERIES_LINE`] for a plain line,
+    /// [`crate::Run::SERIES_AREA`] for a flat area with no line on top,
+    /// none otherwise (a dashed line, a gradient, a band, an area with a
+    /// line). A run whose every record has the same bit may carry it, and
+    /// the renderer then draws it with that pipeline
+    /// ([`Self::PIPELINE_LINE`], [`Self::PIPELINE_AREA`]); a run with
+    /// neither draws with [`Self::PIPELINE_GENERAL`].
+    pub const fn run_class(&self) -> u8 {
+        if self.flags & (Self::GRADIENT | Self::DASH_MASK) != 0 {
+            return 0;
+        }
+        match self.mode() {
+            Self::MODE_LINE => crate::Run::SERIES_LINE,
+            Self::MODE_AREA if self.flags & Self::AREA_LINE == 0 => crate::Run::SERIES_AREA,
+            _ => 0,
+        }
+    }
+
+    /// The colour word: the line's, or the fill's.
+    pub const fn paint(&self) -> Paint32 {
+        self.paint
+    }
+
+    /// A gradient's end colour word.
+    pub const fn paint2(&self) -> Paint32 {
+        self.paint2
+    }
+
+    /// The colour word of an area's line.
+    pub const fn stroke(&self) -> Paint32 {
+        self.stroke
+    }
+
+    /// A band fill's second range, or [`Self::NO_RANGE`].
+    pub const fn lower(&self) -> u32 {
+        self.lower
+    }
+
+    /// A gradient's two y positions, in data units.
+    pub const fn grad(&self) -> [f32; 2] {
+        [self.grad_from, self.grad_to]
     }
 
     /// The flags word.
@@ -330,12 +484,17 @@ const _: () = {
     assert!(offset_of!(EffectRec, row) == 24);
     assert!(offset_of!(EffectRec, flags) == 28);
     assert!(offset_of!(SeriesDrawRec, range) == 0);
-    assert!(offset_of!(SeriesDrawRec, mode) == 4);
-    assert!(offset_of!(SeriesDrawRec, pal) == 8);
-    assert!(offset_of!(SeriesDrawRec, params_row) == 16);
-    assert!(offset_of!(SeriesDrawRec, reserved) == 20);
-    assert!(offset_of!(SeriesDrawRec, row) == 24);
-    assert!(offset_of!(SeriesDrawRec, flags) == 28);
+    assert!(offset_of!(SeriesDrawRec, chunk) == 4);
+    assert!(offset_of!(SeriesDrawRec, paint) == 8);
+    assert!(offset_of!(SeriesDrawRec, paint2) == 12);
+    assert!(offset_of!(SeriesDrawRec, width) == 16);
+    assert!(offset_of!(SeriesDrawRec, baseline) == 20);
+    assert!(offset_of!(SeriesDrawRec, lower) == 24);
+    assert!(offset_of!(SeriesDrawRec, grad_from) == 28);
+    assert!(offset_of!(SeriesDrawRec, grad_to) == 32);
+    assert!(offset_of!(SeriesDrawRec, stroke) == 36);
+    assert!(offset_of!(SeriesDrawRec, row) == 40);
+    assert!(offset_of!(SeriesDrawRec, flags) == 44);
 };
 
 #[cfg(test)]
@@ -375,6 +534,63 @@ mod tests {
         );
         let effect = EffectRec::new([0.0; 4], 1, 0, RowIndex::ZERO).with_common_flags(u32::MAX);
         assert_eq!(effect.flags(), flags::SETTABLE);
+    }
+
+    #[test]
+    fn series_builders_set_their_flags_and_class() {
+        let lit = Paint::Literal(Color::RED);
+        let row = RowIndex::test(2);
+        let line = SeriesDrawRec::line(3, 1, Paint::slot(4), 1.5, row);
+        assert_eq!(
+            (line.mode(), line.flags(), line.lower()),
+            (SeriesDrawRec::MODE_LINE, 0, SeriesDrawRec::NO_RANGE)
+        );
+        assert_eq!(line.run_class(), crate::Run::SERIES_LINE);
+        assert_eq!(
+            line.with_line(lit, 2.0),
+            line,
+            "a line takes no line on top"
+        );
+        let area = SeriesDrawRec::area(3, 1, lit, 0.5, row);
+        assert_eq!(
+            area.flags(),
+            (SeriesDrawRec::MODE_AREA << SeriesDrawRec::MODE_SHIFT) | flags::LIT0
+        );
+        assert_eq!(area.run_class(), crate::Run::SERIES_AREA);
+        // A literal stroke sets its own bit; a palette one clears it.
+        let stroked = area.with_line(lit, 2.0);
+        let want = area.flags() | SeriesDrawRec::AREA_LINE | SeriesDrawRec::STROKE_LITERAL;
+        assert_eq!((stroked.flags(), stroked.width), (want, 2.0));
+        assert_eq!(stroked.stroke().decode(true), Some(lit));
+        let restroked = stroked.with_line(Paint::slot(6), 1.0);
+        assert_eq!(restroked.flags(), want & !SeriesDrawRec::STROKE_LITERAL);
+        assert_eq!(restroked.stroke().decode(false), Some(Paint::slot(6)));
+        assert_eq!(
+            stroked.run_class(),
+            0,
+            "an area with a line draws in general"
+        );
+        // A gradient's end colour takes LIT1.
+        let graded = area.with_gradient(lit, 1.0, 9.0);
+        assert_eq!(
+            graded.flags(),
+            area.flags() | SeriesDrawRec::GRADIENT | flags::LIT1
+        );
+        assert_eq!(
+            (graded.paint2().decode(true), graded.grad()),
+            (Some(lit), [1.0, 9.0])
+        );
+        assert_eq!(
+            area.with_gradient(Paint::slot(2), 0.0, 1.0).flags() & flags::LIT1,
+            0
+        );
+        assert_eq!(graded.run_class(), 0, "a gradient draws in general");
+        // A dash id holds 8 bits; 0 is solid again.
+        let dashed = line.with_dash(0xAB);
+        assert_eq!(dashed.flags() >> SeriesDrawRec::DASH_SHIFT, 0xAB);
+        assert_eq!(dashed.with_dash(7).flags() >> SeriesDrawRec::DASH_SHIFT, 7);
+        assert_eq!(dashed.run_class(), 0, "a dashed line draws in general");
+        assert_eq!(dashed.with_dash(0), line);
     }
 
     #[test]

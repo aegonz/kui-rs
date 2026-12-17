@@ -20,7 +20,7 @@ pub enum KindId {
     Image = 4,
     /// [`crate::EffectRec`]: blur and backdrop markers.
     Effect = 5,
-    /// [`crate::SeriesDrawRec`]: one draw of a series range.
+    /// [`crate::SeriesDrawRec`]: sixteen device columns of a series range.
     SeriesDraw = 6,
     /// [`crate::EmitterRec`]: closed-form overlay-band burst or ring emitter.
     Emitter = 7,
@@ -47,9 +47,9 @@ impl KindId {
     #[inline]
     pub const fn record_size(self) -> usize {
         match self {
-            Self::Quad | Self::Image => 48,
+            Self::Quad | Self::Image | Self::SeriesDraw => 48,
             Self::Emitter => 64,
-            Self::Line | Self::Glyph | Self::Sprite | Self::Effect | Self::SeriesDraw => 32,
+            Self::Line | Self::Glyph | Self::Sprite | Self::Effect => 32,
         }
     }
 }

@@ -139,12 +139,31 @@ macro_rules! effect_wgsl {
 
 macro_rules! series_draw_wgsl {
     () => {
-        "struct SeriesDrawRec {
+        "const SERIES_MODE_SHIFT: u32 = 8u;
+const SERIES_MODE_MASK: u32 = 0x300u;
+const SERIES_MODE_LINE: u32 = 0u;
+const SERIES_MODE_AREA: u32 = 1u;
+const SERIES_MODE_BAND: u32 = 2u;
+const SERIES_GRADIENT: u32 = 0x400u;
+const SERIES_AREA_LINE: u32 = 0x800u;
+const SERIES_STROKE_LITERAL: u32 = 0x1000u;
+const SERIES_DASH_SHIFT: u32 = 16u;
+const SERIES_DASH_MASK: u32 = 0xff0000u;
+const SERIES_NO_RANGE: u32 = 0xffffffffu;
+const SERIES_PIPELINE_GENERAL: u32 = 0u;
+const SERIES_PIPELINE_LINE: u32 = 1u;
+const SERIES_PIPELINE_AREA: u32 = 2u;
+struct SeriesDrawRec {
     @align(16) range: u32,
-    mode: u32,
-    pal: vec2<u32>,
-    params_row: u32,
-    reserved: u32,
+    chunk: u32,
+    paint: u32,
+    paint2: u32,
+    width: f32,
+    baseline: f32,
+    lower: u32,
+    grad_from: f32,
+    grad_to: f32,
+    stroke: u32,
     row: u32,
     flags: u32,
 }
@@ -257,7 +276,7 @@ const BINDING_SLOTS: u32 = 8u;
 const BINDING_SERIES_DRAWS: u32 = 9u;
 const BINDING_SERIES_BARS: u32 = 10u;
 const BINDING_SERIES_POINTS: u32 = 11u;
-const BINDING_SERIES_LOD: u32 = 12u;
+const BINDING_SERIES_HEADERS: u32 = 12u;
 const BINDING_EFFECT_PARAMS: u32 = 13u;
 const BINDING_CLIPS: u32 = 14u;
 const BINDING_ORDER: u32 = 15u;
@@ -274,7 +293,9 @@ const BINDING_FIRST_TEXTURE: u32 = 19u;
 @group(KUI_SLOTTED_GROUP) @binding(BINDING_GLYPHS) var<storage, read> kui_glyphs: array<GlyphRec>;
 @group(KUI_SLOTTED_GROUP) @binding(BINDING_SPRITES) var<storage, read> kui_sprites: array<SpriteRec>;
 @group(KUI_SLOTTED_GROUP) @binding(BINDING_SLOTS) var<storage, read> kui_slots: array<SlotEntry>;
-@group(KUI_GROUP) @binding(BINDING_SERIES_DRAWS) var<storage, read> kui_series_draws: array<SeriesDrawRec>;
+@group(KUI_SLOTTED_GROUP) @binding(BINDING_SERIES_DRAWS) var<storage, read> kui_series_draws: array<SeriesDrawRec>;
+@group(KUI_SLOTTED_GROUP) @binding(BINDING_SERIES_POINTS) var<storage, read> kui_series_points: array<vec2<f32>>;
+@group(KUI_SLOTTED_GROUP) @binding(BINDING_SERIES_HEADERS) var<storage, read> kui_series_headers: array<vec4<u32>>;
 @group(KUI_GROUP) @binding(BINDING_ORDER) var<storage, read> kui_order: array<u32>;
 @group(KUI_GROUP) @binding(BINDING_IMAGES) var<storage, read> kui_images: array<ImageRec>;
 @group(KUI_SLOTTED_GROUP) @binding(BINDING_GLYPH_HEAP) var<storage, read> kui_glyph_heap: array<u32>;
@@ -322,7 +343,7 @@ pub const SPRITE_REC_WGSL: &str = sprite_wgsl!();
 pub const IMAGE_REC_WGSL: &str = image_wgsl!();
 /// `struct EffectRec`.
 pub const EFFECT_REC_WGSL: &str = effect_wgsl!();
-/// `struct SeriesDrawRec`.
+/// `struct SeriesDrawRec` and the constants of its flags word.
 pub const SERIES_DRAW_REC_WGSL: &str = series_draw_wgsl!();
 /// `struct EmitterRec`.
 pub const EMITTER_REC_WGSL: &str = emitter_wgsl!();
@@ -345,9 +366,10 @@ pub const FRAME_GLOBALS_WGSL: &str = frame_globals_wgsl!();
 /// The frame globals are declared as a `var<uniform>`, and a
 /// `var<storage, read>` for every binding whose element type exists: rows,
 /// palette, quads, lines, the dash table, glyphs, sprites, the slot table,
-/// series draws, the order ring, images and the glyph heap. Series data,
-/// effect parameters, the clip table and the reserved shadow slab are
-/// declared by the PRs that define their element types.
+/// series draws, series points and range headers, the order ring, images
+/// and the glyph heap. Series bars, effect parameters, the clip table and
+/// the reserved shadow slab are declared by the PRs that define their
+/// element types.
 /// Needs [`RECORDS_WGSL`] before it.
 pub const BINDINGS_WGSL: &str = bindings_wgsl!();
 

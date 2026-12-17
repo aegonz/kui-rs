@@ -114,7 +114,7 @@ impl Body for Given {
                         .push_glyph_run(cx.row, bounds, 0.0, 1, once, flags);
                 }
                 Item::Series { range, bounds, pad } => {
-                    let draw = SeriesDrawRec::new(range, 0, [1, 2, 3, 4], cx.row, cx.row);
+                    let draw = SeriesDrawRec::line(range, 0, Paint::slot(1), 1.0, cx.row);
                     cx.push_given(&draw, bounds, pad);
                 }
                 Item::Quad(rect) => cx.fill_rect(rect, Paint::slot(2)),
