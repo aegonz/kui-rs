@@ -18,7 +18,6 @@ use std::time::{Duration, SystemTime};
 use common::{AppSnapshot, snapshot};
 use kui::app::LastLaunch;
 use kui::persist::{Flushed, flush_all};
-use kui::prelude::*;
 use kui::testing::{Env, Harness, fonts_for};
 use kui::widgets::AppRoot;
 use kui_reference::{FIELD_CAPACITY, INITIAL_SUBMITTED, Keep, Kept, Reference, app, format_count};
@@ -68,7 +67,8 @@ fn listing(dir: &Path) -> Option<Vec<(String, u64, SystemTime)>> {
 fn launch(dir: &Path, last: LastLaunch, edit: Option<(u32, &str, &str)>) -> AppSnapshot {
     let keep = Arc::new(Keep::open_in(last, Some(dir)));
     let app = app();
-    let app = app.fonts(fonts_for(&app));
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts);
     let mut harness = Harness::with_options(Env::PANEL, app.options(), |cx| {
         app.setup(cx, |setup| Reference::keeping(setup, &keep))
     });
@@ -146,7 +146,8 @@ fn the_restored_count_shows_in_its_readout() {
     let _ = launch(&folder.0, LastLaunch::Restored, Some((12, "", "")));
     let keep = Arc::new(Keep::open_in(LastLaunch::Restored, Some(&folder.0)));
     let app = app();
-    let app = app.fonts(fonts_for(&app));
+    let fonts = fonts_for(&app);
+    let app = app.fonts(fonts);
     let mut harness = Harness::with_options(Env::PANEL, app.options(), |cx| {
         app.setup(cx, |setup| Reference::keeping(setup, &keep))
     });
