@@ -42,6 +42,22 @@ fn the_theme_brings_its_icon_set_and_licence() {
     let _ = app.fonts(fonts).options();
 }
 
+/// An app names its icons through the facade, with no dependency line of
+/// its own: `kui::icons` is the set the default theme draws from (the one
+/// static, not a copy), and the fonts the app gets hold an icon it names
+/// there in the theme's weight.
+#[test]
+fn an_app_names_its_icons_through_the_facade() {
+    assert!(std::ptr::eq(&raw const kui::icons::PHOSPHOR, theme_set()));
+    let fonts = fonts_for(&App::new(kui::theme_rubber::THEME));
+    assert!(
+        fonts
+            .icon(kui::icons::MAGNIFYING_GLASS, IconWeight::Bold, 16)
+            .is_some(),
+        "the theme's weight"
+    );
+}
+
 /// Fonts the app gives that lack its theme's icon set stop it at
 /// `options`, before a window opens.
 #[test]

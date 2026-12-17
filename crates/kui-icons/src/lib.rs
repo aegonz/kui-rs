@@ -10,17 +10,20 @@
 //! # Weights
 //!
 //! Each weight's face is linked only under its feature: `regular` (68,208
-//! bytes), `bold` (67,372) and `fill` (59,568), all three by default. A
-//! crate names the weights it draws, and a set lacking one draws the
-//! nearest it has (kui-widgets' `paint_icon`). Cargo unifies features over
-//! a build, so a crate's choice is a floor: a build that also links a
-//! crate naming more weights links those too. With no weight on, the crate
-//! does not build.
+//! bytes), `bold` (67,372) and `fill` (59,568), none by default. A crate
+//! names the weights it draws, and a set lacking one draws the nearest it
+//! has (kui-widgets' `paint_icon`). Cargo unifies features over a build,
+//! so a crate's choice is a floor: a build that also links a crate naming
+//! more weights links those too. With no weight on, the crate does not
+//! build.
 //!
-//! The defaults are for this crate built alone. An app that names icons
-//! itself depends on it with `default-features = false` and the weights it
-//! draws (none, if its theme's are enough: they reach it the same way);
-//! with the defaults it links all three faces, whatever its theme draws.
+//! An app on the facade's default theme names its icons as `kui::icons`
+//! and links the weights its themes draw (Soft Rubber's Bold alone): no
+//! line of its own. An app on another theme adds a `kui-icons` line to
+//! name its icons, of the same version and source as its `kui` (a second
+//! copy of the crate is another set): a plain one, as its themes' weights
+//! reach it by unification. One that draws a weight its themes do not
+//! names that weight there; a line with no feature adds no face.
 //!
 //! # Licence
 //!
@@ -44,10 +47,18 @@ use kui_types::icon::IconSet;
 
 pub use names::*;
 
-#[cfg(not(any(feature = "regular", feature = "bold", feature = "fill")))]
+// No weight, no face: a build stops here. A lint or doc run builds no
+// binary, so clippy and rustdoc (which set `clippy` and `doc` on the crates
+// they check) pass with no face. The limit: under `cargo clippy` (without
+// `--no-deps`), a workspace member that depends on this crate with no weight
+// lints clean too, as clippy sets `clippy` on every member it checks; its
+// `cargo build` still stops here, and kui-core's dependency gate holds every
+// member's line to a weight.
+#[cfg(not(any(feature = "regular", feature = "bold", feature = "fill", clippy, doc)))]
 compile_error!(
     "kui-icons links no face: turn on the features of the weights drawn \
-     (`regular`, `bold`, `fill`); a set with no face draws nothing"
+     (`regular`, `bold`, `fill`), or, in an app on kui's default theme, name \
+     icons through `kui::icons`; a set with no face draws nothing"
 );
 
 /// The Regular face, when the `regular` feature links it.
@@ -72,8 +83,8 @@ const FILL: Option<&[u8]> = None;
 /// ships too.
 pub const LICENSE: &str = include_str!("../LICENSE-phosphor.txt");
 
-/// The Phosphor subset, in the weights this build links: Regular, Bold and
-/// Fill by default ([Weights](crate#weights)).
+/// The Phosphor subset, in the weights this build links
+/// ([Weights](crate#weights)).
 pub static PHOSPHOR: IconSet = IconSet {
     id: CatalogId::ICONS,
     name: "Phosphor",

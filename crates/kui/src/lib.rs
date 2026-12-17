@@ -20,6 +20,15 @@
 //!   shaping), [`widgets`] (kui-widgets: the view builder, components
 //!   and the containers) and [`dashboard`] (kui-dashboard: a snap grid of
 //!   tiles in a scrolling page).
+//! - With the `default-theme` feature (on by default), `kui::theme_rubber`
+//!   (kui-theme-rubber: Soft Rubber, the default theme) and
+//!   `kui::icons` (kui-icons: the Phosphor icon set, a constant per icon,
+//!   such as `kui::icons::MAGNIFYING_GLASS` for an
+//!   [`Icon`](prelude::Icon)). The set links the weights the app's themes
+//!   draw, Soft Rubber's Bold alone, so an app names icons with no
+//!   dependency line of its own; one that draws another weight adds a
+//!   `kui-icons` line naming it, of the same version and source as its
+//!   `kui`.
 //! - With the `testing` feature, `kui::testing`: kui-app's headless
 //!   harness, a window stepped one refresh at a time on a scripted clock.
 //! - With the `metrics` feature, `kui::widgets::metrics`: the count of the
@@ -297,6 +306,8 @@ pub use kui_core as core;
 pub use kui_dashboard as dashboard;
 #[cfg(feature = "data")]
 pub use kui_data as data;
+#[cfg(feature = "default-theme")]
+pub use kui_icons as icons;
 pub use kui_records as records;
 #[cfg(feature = "table")]
 pub use kui_table as table;
@@ -414,8 +425,9 @@ pub mod prelude {
     // and its status line (kui-widgets; its `Loading` choice is named from
     // there, too general a name for every app's scope).
     pub use kui_widgets::{Request, RequestView, StatusAt};
-    // An icon: one of a set's ([`IconId`](kui_types::icon::IconId)) or
-    // the feel's glyph for a role, at a step size (kui-widgets, kui-types).
+    // An icon: one of a set's ([`IconId`](kui_types::icon::IconId); the
+    // default theme's set is `kui::icons`, a constant per icon) or the
+    // feel's glyph for a role, at a step size (kui-widgets, kui-types).
     pub use kui_types::icon::{IconId, IconWeight};
     pub use kui_widgets::{Glyph, GlyphKey, Icon, IconSize};
     // The containers a view lays its nodes out in, how they align and fit

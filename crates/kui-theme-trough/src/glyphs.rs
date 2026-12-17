@@ -6,8 +6,7 @@
 //! unifies features over a build, so the saving shows only in an app that
 //! links this theme alone: a build that also links another theme, or a
 //! workspace build, links every weight any of its crates names, and so
-//! does an app that depends on kui-icons itself with its default features
-//! (it should turn them off: kui-icons' Weights).
+//! does an app whose own kui-icons line names more (kui-icons' Weights).
 
 use kui_icons as icons;
 use kui_icons::PHOSPHOR;
