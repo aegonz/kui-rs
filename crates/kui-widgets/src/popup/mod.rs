@@ -328,6 +328,15 @@ impl<S, M, E> Popup<S, M, E> {
         spec
     }
 
+    /// [`Self::spec`] for kui-app's incremental oracle, whose pop-up arms
+    /// are this crate's presets: its test holds the two equal. Not API.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn spec_under(&self, metrics: &PopupMetrics) -> PopupSpec {
+        self.spec(metrics)
+    }
+
     /// The action its dismissal fires.
     pub(crate) const fn on_dismiss(&self) -> &Action<S, M, Dismissed> {
         &self.on_dismiss

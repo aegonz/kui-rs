@@ -96,9 +96,10 @@ kui-oracle.workspace = true
 kui-render = { workspace = true, features = ["testing"] }
 # End-to-end M1 widget tests (W2a scroll container pixel-exact proof, RA0
 # oracle, and F-397 headless theme-switch tests): dev-only, gated in
-# kui-core's `tests/dependency_gate.rs`.
+# kui-core's `tests/dependency_gate.rs`. Its `testing` feature gives the
+# presets' specs, which the incremental oracle's pop-up arms are pinned to.
 kui-theme-rubber.workspace = true
-kui-widgets.workspace = true
+kui-widgets = { workspace = true, features = ["testing"] }
 image.workspace = true
 # The CoreText reference's conditions and readings
 # (`tests/text_reference.rs`, `tests/data/coretext/reference.json`).
