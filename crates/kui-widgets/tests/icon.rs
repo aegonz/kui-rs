@@ -389,23 +389,19 @@ fn a_weight_the_set_lacks_is_drawn_in_the_nearest_it_has() {
 ///
 /// The other tests draw fallbacks on their own threads meanwhile, with no
 /// subscriber, and tracing keeps one interest for each callsite in the
-/// process. With one dispatcher alive, tracing-core 0.1 (its
-/// `has_just_one`) takes a callsite's interest from the default of the
-/// first thread that reaches it: another test's thread would set the
-/// fallback's level check to never for this test's thread too. So a quiet
-/// dispatcher, which raises no level, is alive before the counter is, and
-/// each callsite then asks every live dispatcher. The counter's
-/// `register_callsite` must say `sometimes`, so that another thread asks
-/// its own default, which has no subscriber, and stays out of the
-/// once-only list.
+/// process: the test holds every line's interest first ([`hold_interest`]),
+/// so another test's thread cannot set the fallback's level check to never
+/// for this one. Another thread then asks its own default, which has no
+/// subscriber, and stays out of the once-only list: under the hold every
+/// line's interest is `sometimes`, whatever the counter's
+/// `register_callsite` says.
 #[cfg(debug_assertions)]
 #[test]
 fn a_fallback_is_logged_once_for_each_icon_and_weight() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tracing::level_filters::LevelFilter;
     use tracing::span::{Attributes, Id, Record};
     use tracing::subscriber::Interest;
-    use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
+    use tracing::{Event, Level, Metadata, Subscriber};
 
     static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
     /// Counts the icon module's debug lines, on this thread alone: every
@@ -432,9 +428,47 @@ fn a_fallback_is_logged_once_for_each_icon_and_weight() {
         fn enter(&self, _: &Id) {}
         fn exit(&self, _: &Id) {}
     }
-    /// Enables nothing and raises no level: the second live dispatcher.
-    struct Quiet;
-    impl Subscriber for Quiet {
+    hold_interest();
+    tracing::subscriber::with_default(Count, || {
+        let draw = |weight| {
+            let _ = Window::with_fonts(&WITH_ONE, Show::Weight(weight), 2.0, bold_only());
+        };
+        draw(IconWeight::Bold);
+        assert_eq!(
+            FALLBACKS.load(Ordering::Relaxed),
+            0,
+            "Bold is the set's own"
+        );
+        draw(IconWeight::Regular);
+        draw(IconWeight::Regular);
+        assert_eq!(FALLBACKS.load(Ordering::Relaxed), 1, "Regular, once");
+        draw(IconWeight::Fill);
+        draw(IconWeight::Regular);
+        assert_eq!(FALLBACKS.load(Ordering::Relaxed), 2, "Fill, once more");
+    });
+}
+
+/// kui-host's `testing::hold_interest`, copied, as kui-widgets may not
+/// depend on kui-host (kui-core's dependency gate).
+///
+/// Two subscribers that take nothing and raise no level, registered for
+/// good, so that tracing never has just one dispatcher. With one,
+/// tracing-core 0.1.36 (its `has_just_one`, `Rebuilder::JustOne`) takes a
+/// line's interest from the default of the first thread that reaches it,
+/// for every thread: another test's thread, with no subscriber, would set
+/// a line a capture here wants to never. kui-host's copy carries the whole
+/// reason.
+#[cfg(debug_assertions)]
+fn hold_interest() {
+    use std::sync::OnceLock;
+    use tracing::level_filters::LevelFilter;
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::Interest;
+    use tracing::{Dispatch, Event, Metadata, Subscriber};
+
+    /// Takes nothing and raises no level.
+    struct Deaf;
+    impl Subscriber for Deaf {
         fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
             Interest::never()
         }
@@ -453,24 +487,8 @@ fn a_fallback_is_logged_once_for_each_icon_and_weight() {
         fn enter(&self, _: &Id) {}
         fn exit(&self, _: &Id) {}
     }
-    let _quiet = Dispatch::new(Quiet);
-    tracing::subscriber::with_default(Count, || {
-        let draw = |weight| {
-            let _ = Window::with_fonts(&WITH_ONE, Show::Weight(weight), 2.0, bold_only());
-        };
-        draw(IconWeight::Bold);
-        assert_eq!(
-            FALLBACKS.load(Ordering::Relaxed),
-            0,
-            "Bold is the set's own"
-        );
-        draw(IconWeight::Regular);
-        draw(IconWeight::Regular);
-        assert_eq!(FALLBACKS.load(Ordering::Relaxed), 1, "Regular, once");
-        draw(IconWeight::Fill);
-        draw(IconWeight::Regular);
-        assert_eq!(FALLBACKS.load(Ordering::Relaxed), 2, "Fill, once more");
-    });
+    static HELD: OnceLock<[Dispatch; 2]> = OnceLock::new();
+    HELD.get_or_init(|| [Dispatch::new(Deaf), Dispatch::new(Deaf)]);
 }
 
 /// A change of its cell draws the one icon again.

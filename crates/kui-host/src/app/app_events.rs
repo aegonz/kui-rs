@@ -832,11 +832,11 @@ mod tests {
     type Seen = std::rc::Rc<RefCell<Vec<AppEvent>>>;
 
     /// A route. On macOS it first holds every log line's interest
-    /// ([`crate::ns_string::testing::hold_interest`]), so a line this test
+    /// ([`crate::testing::hold_interest`]), so a line this test
     /// reaches first is not missed by a sibling's capture (F-866).
     fn route() -> (AppEvents, Arc<Wakes>) {
         #[cfg(target_os = "macos")]
-        crate::ns_string::testing::hold_interest();
+        crate::testing::hold_interest();
         let wakes = Arc::new(Wakes::default());
         (
             AppEvents::new(Arc::clone(&wakes) as Arc<dyn ImeWake>),
@@ -1147,7 +1147,7 @@ mod tests {
         /// then its lines at every level, and what the sink received then.
         /// Every line is caught though the sibling tests reach the same
         /// lines at the same time ([`route`],
-        /// [`crate::ns_string::testing::hold_interest`]; F-866).
+        /// [`crate::testing::hold_interest`]; F-866).
         fn logged_twice(run: fn(&Seen)) -> (Vec<String>, Vec<String>, Vec<AppEvent>) {
             use crate::ns_string::testing::logged;
             let warned = logged(tracing::Level::WARN, || run(&Seen::default()));

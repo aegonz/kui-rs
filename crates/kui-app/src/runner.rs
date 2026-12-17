@@ -3398,7 +3398,8 @@ mod tests {
     }
 
     /// The `lost` field of each warning `run` logs on this thread (0 for a
-    /// warning with none).
+    /// warning with none). No warning is missed for another thread having
+    /// reached its line first ([`kui_host::testing::hold_interest`]).
     fn lost_warnings(run: impl FnOnce()) -> Vec<u64> {
         use std::sync::Mutex;
 
@@ -3440,6 +3441,7 @@ mod tests {
             fn exit(&self, _: &tracing::span::Id) {}
         }
 
+        kui_host::testing::hold_interest();
         let warnings = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lost(Arc::clone(&warnings)), run);
         std::mem::take(&mut *warnings.lock().expect("no panic held it"))

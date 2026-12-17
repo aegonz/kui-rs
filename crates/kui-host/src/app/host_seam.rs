@@ -1838,10 +1838,10 @@ mod seam_tests {
     /// answered `Done`; its worker answers `Unsupported`. On macOS it first
     /// holds every log line's interest, as its app event route reaches
     /// lines the app event tests capture
-    /// ([`crate::ns_string::testing::hold_interest`], F-866).
+    /// ([`crate::testing::hold_interest`], F-866).
     fn executor(log: &Log) -> (Rc<ProcessExecutor>, Arc<Wakes>) {
         #[cfg(target_os = "macos")]
-        crate::ns_string::testing::hold_interest();
+        crate::testing::hold_interest();
         let wakes = Arc::new(Wakes::default());
         let log = Rc::clone(log);
         let executor = ProcessExecutor::with_wake(
@@ -1928,7 +1928,7 @@ mod seam_tests {
     fn a_main_job_s_run_is_kept_in_the_job_table() {
         use crate::app::job_times::main_job_times;
         #[cfg(target_os = "macos")]
-        crate::ns_string::testing::hold_interest();
+        crate::testing::hold_interest();
         let executor = ProcessExecutor::with_wake(
             Arc::new(Wakes::default()) as Arc<dyn ImeWake>,
             Box::new(|job: HostJob| {
