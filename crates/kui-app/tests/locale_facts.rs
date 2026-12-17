@@ -94,7 +94,7 @@ impl Body for Pinner {
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        if let Event::Enter = event
+        if matches!(event, Event::Enter)
             && let Some(pin) = self.pin.take()
         {
             self.log.lock().expect("log").push("enter".to_owned());
