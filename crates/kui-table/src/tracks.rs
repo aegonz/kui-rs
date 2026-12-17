@@ -10,8 +10,10 @@ use kui_widgets::feel::ScrollMetrics;
 
 use crate::state::{Col, RowAction};
 
-/// Maximum columns supported inline with zero heap allocation per row.
-pub(crate) const MAX_COLS: usize = 32;
+/// The most columns a table has: rows lay them out inline, with no heap
+/// allocation, and [`crate::TableState::column_widths`] holds one width per
+/// place up to it.
+pub const MAX_COLS: usize = 32;
 
 /// Maximum [`Col::chars`]: a track is sized from that many figure zeros,
 /// and a formatted figure holds at most [`MAX_NUM_BYTES`] bytes.
@@ -26,6 +28,29 @@ pub(crate) const MAX_ACTIONS: usize = 8;
 
 /// Horizontal padding on each side of a column cell, in logical points.
 pub(crate) const CELL_PAD_X: f32 = 6.0;
+
+/// The least width, in points, a column is laid out at when it has one of
+/// its own ([`crate::TableState::set_column_widths`], or the head's resize
+/// drag): its pads and a figure or a sort mark between them.
+pub(crate) const MIN_COL_W: f32 = 2.0 * CELL_PAD_X + 12.0;
+
+/// A column's room inside its pads: its own width's, when it has one
+/// (`width`, in points, `0` for none), else its `chars` figure zeros' or
+/// its overflow mark's, the wider. Also returns that natural room.
+fn col_room(cx: &mut MeasureCx<'_>, col: &Col, width: u16, figures: StyleId) -> (f32, f32) {
+    let natural = if col.chars == 0 {
+        0.0
+    } else {
+        let tpl = cx.numeric(slot_zeros(col.chars), figures).size.width;
+        let mark = cx.numeric(mark_num(col.chars), figures).size.width;
+        tpl.max(mark)
+    };
+    if width == 0 {
+        (natural, natural)
+    } else {
+        (f32::from(width).max(MIN_COL_W) - 2.0 * CELL_PAD_X, natural)
+    }
+}
 
 /// Horizontal padding on each side of an auto-sized action key label.
 const ACT_PAD_X: f32 = 6.0;
@@ -182,6 +207,9 @@ pub(crate) struct TrackCache {
     actions: [ActionTrack; MAX_ACTIONS],
     actions_len: u8,
     pub(crate) total_width: f32,
+    /// Where the action rail begins: the room the columns may take in a
+    /// row `row_width` wide (infinite for an unbounded row).
+    pub(crate) room: f32,
 }
 
 impl TrackCache {
@@ -191,6 +219,7 @@ impl TrackCache {
         actions: [ActionTrack::EMPTY; MAX_ACTIONS],
         actions_len: 0,
         total_width: 0.0,
+        room: f32::INFINITY,
     };
 
     #[inline]
@@ -391,9 +420,14 @@ fn measure_action_widths(
 /// `Col::priority`, rightmost on ties) first.
 ///
 /// Always retains at least one column when `cols` is non-empty.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "measure helper over the columns, their widths and the action rail"
+)]
 pub(crate) fn select_col_mask(
     cx: &mut MeasureCx<'_>,
     cols: &[Col],
+    widths: &[u16; MAX_COLS],
     actions: &[RowAction],
     figures: StyleId,
     text: StyleId,
@@ -414,13 +448,7 @@ pub(crate) fn select_col_mask(
     let mut col_w = [0.0_f32; MAX_COLS];
     let mut total = rail_w;
     for (idx, col) in cols.iter().enumerate() {
-        let inner = if col.chars == 0 {
-            0.0
-        } else {
-            let tpl = cx.numeric(slot_zeros(col.chars), figures).size.width;
-            let mark = cx.numeric(mark_num(col.chars), figures).size.width;
-            tpl.max(mark)
-        };
+        let (inner, _) = col_room(cx, col, widths[idx], figures);
         let outer = inner + 2.0 * CELL_PAD_X;
         col_w[idx] = outer;
         total += outer;
@@ -455,7 +483,10 @@ pub(crate) fn select_col_mask(
 }
 
 /// Compute fixed column tracks for active columns in `col_mask` and trailing
-/// `actions` in `Measure`, pre-shaping each track's overflow mark.
+/// `actions` in `Measure`, pre-shaping each track's overflow mark. A column
+/// with a width of its own in `widths` (by its place in `cols`) takes it,
+/// at least [`MIN_COL_W`]; one narrower than its own figures draws an
+/// overflow mark cut to fit.
 ///
 /// When `row_width` is finite, the trailing action rail ends the gutter's
 /// pad inside the row's right edge, and a last column that would run into
@@ -479,6 +510,7 @@ pub(crate) fn compute_tracks_masked(
     cx: &mut MeasureCx<'_>,
     cols: &[Col],
     col_mask: u32,
+    widths: &[u16; MAX_COLS],
     actions: &[RowAction],
     figures: StyleId,
     text: StyleId,
@@ -500,12 +532,11 @@ pub(crate) fn compute_tracks_masked(
         if (col_mask & (1_u32 << idx)) == 0 {
             continue;
         }
-        let inner_w = if col.chars == 0 {
-            0.0
+        let (inner_w, natural) = col_room(cx, col, widths[idx], figures);
+        let mark_chars = if inner_w < natural {
+            fit_mark(cx, col.chars, inner_w, figures)
         } else {
-            let tpl = cx.numeric(slot_zeros(col.chars), figures).size.width;
-            let mark = cx.numeric(mark_num(col.chars), figures).size.width;
-            tpl.max(mark)
+            col.chars
         };
         let x0 = x;
         let x1 = x + inner_w + 2.0 * CELL_PAD_X;
@@ -520,7 +551,7 @@ pub(crate) fn compute_tracks_masked(
             anchor_x,
             inner_w,
             chars: col.chars,
-            mark_chars: col.chars,
+            mark_chars,
             align: col.align,
         };
         out_len += 1;
@@ -536,6 +567,7 @@ pub(crate) fn compute_tracks_masked(
     if row_width.is_finite() {
         // Half a point of slack: the tier sum and this one round apart.
         let room = (row_width - rail_w).max(0.0);
+        cache.room = room;
         if out_len > 0 && cache.tracks[out_len - 1].x1 > room + 0.5 {
             cut_track(cx, &mut cache.tracks[out_len - 1], room, figures);
         }
@@ -584,11 +616,16 @@ fn cut_track(cx: &mut MeasureCx<'_>, track: &mut ColTrack, x1: f32, figures: Sty
     let inner_w = (track.x1 - track.x0 - 2.0 * CELL_PAD_X).max(0.0);
     track.inner_w = inner_w;
     track.anchor_x = track.x0 + CELL_PAD_X + track.align.to_factor() * inner_w;
-    let mut mark = track.chars.min(4);
+    track.mark_chars = fit_mark(cx, track.chars.min(track.mark_chars), inner_w, figures);
+}
+
+/// The characters of a `chars` column's overflow mark that fit `inner_w`.
+fn fit_mark(cx: &mut MeasureCx<'_>, chars: u8, inner_w: f32, figures: StyleId) -> u8 {
+    let mut mark = chars.min(4);
     while mark > 0 && cx.numeric(mark_num(mark), figures).size.width > inner_w {
         mark -= 1;
     }
-    track.mark_chars = mark;
+    mark
 }
 
 /// Pre-shape [`DASH`] and every static word in `words` at each distinct column

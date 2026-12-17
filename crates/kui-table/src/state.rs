@@ -17,9 +17,10 @@ use kui_core::layout::Axis;
 use kui_widgets::list::{ListPos, ListState, MIN_PITCH, Window};
 use kui_widgets::{Finish, InlineText, Placed, ScrollAt, ScrollAxes, ScrollModel, Tone};
 
-use kui_data::{PubMsg, Publication};
+use kui_data::{PubMsg, Publication, SortSpec};
 
 use crate::fed::FedSource;
+use crate::tracks::MAX_COLS;
 
 /// The app's id for a row: a record, a list entry, an inventory item.
 ///
@@ -359,12 +360,20 @@ mod sealed {
 /// Sealed action slot carried by [`crate::Table`]: either `()` (no callback) or
 /// a [`kui_core::phase::Action`] taking `Arg`.
 pub trait TableAction<Arg>: sealed::Sealed + Copy + PartialEq + Send + 'static {
+    /// Whether it is an action, not `()`: the table only takes the input
+    /// that fires one when it is (the head takes no click without
+    /// [`crate::Table::on_sort`]).
+    #[doc(hidden)]
+    const SET: bool;
+
     /// Fire this action through `lease` with `arg` (no-op for `()`).
     fn fire(self, lease: &mut Lease<'_>, arg: Arg);
 }
 
 impl sealed::Sealed for () {}
 impl<Arg> TableAction<Arg> for () {
+    const SET: bool = false;
+
     #[inline]
     fn fire(self, _lease: &mut Lease<'_>, _arg: Arg) {}
 }
@@ -376,6 +385,8 @@ impl<S: State, M: Copy + PartialEq + Send + 'static, Arg: 'static> sealed::Seale
 impl<S: State, M: Copy + PartialEq + Send + 'static, Arg: 'static> TableAction<Arg>
     for Action<S, M, Arg>
 {
+    const SET: bool = true;
+
     #[inline]
     fn fire(self, lease: &mut Lease<'_>, arg: Arg) {
         lease.fire(&self, arg);
@@ -1008,6 +1019,14 @@ kui_core::state! {
         // A reveal of a row in view bumps it too, so it asks one frame that
         // runs nothing: the mark is what bounds the reveal to its frame.
         revealed_at: Local<u32>,
+        // The order the rows on glass are in: a fed table's newest
+        // publication's, or what the app wrote. The head draws its mark
+        // from it.
+        sort_cell: Local<SortSpec>,
+        // Each column's width in points by its place in the table's
+        // columns, `0` for its own (`Col::chars`): the head's resize drag
+        // writes it, and every Measure that lays out the columns reads it.
+        widths: Local<[u16; MAX_COLS]>,
         book: Untracked<Book>,
     }
 }
@@ -1054,6 +1073,8 @@ impl TableState {
             row_h_cell: cx.local(row_h),
             owed: cx.local(0),
             revealed_at: cx.local(0),
+            sort_cell: cx.local(SortSpec::KEYS),
+            widths: cx.local([0; MAX_COLS]),
             book: Untracked::new(Book {
                 selected_slot: None,
                 pivot: Pivot::None,
@@ -1259,10 +1280,10 @@ impl TableState {
     }
 
     /// A fed table's apply of the worker's publication in `msg` (design 1.5
-    /// §3.6.3, steps 1 to 7): swap it in and hand the retired one back,
-    /// then the count, the anchor, the cursor and pivot, a reveal made for
-    /// the same frame, and the realize. The caller settles the slots it
-    /// re-keyed.
+    /// §3.6.3, steps 1 to 8): swap it in and hand the retired one back,
+    /// then the cursor and pivot, the order the head marks (only when it
+    /// changed), the count, the anchor, a reveal made for the same frame,
+    /// and the realize. The caller settles the slots it re-keyed.
     ///
     /// # Panics
     ///
@@ -1293,6 +1314,9 @@ impl TableState {
         msg.take_into(shown);
         let count = shown.count();
         let reordered = shown.reordered();
+        // Step 8: the head's mark names the order now on glass, so it
+        // changes in the frame that shows it.
+        let sort = shown.sort();
         // A released key is gone for good (a later insert may reuse it):
         // the cursor on one is lost. A key the query only filtered out
         // keeps the cursor, which shows it again when it comes back.
@@ -1308,6 +1332,7 @@ impl TableState {
                 },
             );
         }
+        self.sort_cell.set(marks, sort);
         self.list.set_count(marks, count);
         self.past_pool.set(marks, count > pool);
         if let Some(anchor) = anchor
@@ -2056,6 +2081,44 @@ impl TableState {
         self.book.get(lease).pivot_at
     }
 
+    /// The order the head marks, outside the phases: a fed table's newest
+    /// publication's, else the last [`Self::set_sort`] (by key, lowest
+    /// first, before any).
+    #[must_use]
+    pub fn sort(&self, lease: &Lease<'_>) -> SortSpec {
+        *self.sort_cell.get(lease)
+    }
+
+    /// The order an app-ordered table's rows are in, for the head's mark:
+    /// [`crate::Table::on_sort`] names the order a click asks for, and the
+    /// app writes the order it put the rows in here, in the same update as
+    /// [`Self::set_rows`]. Only the head repaints, and only when it
+    /// changed; returns whether it did. On a fed table each publication
+    /// writes its own order, which replaces this.
+    pub fn set_sort(&mut self, marks: &mut Marks, sort: SortSpec) -> bool {
+        self.sort_cell.set(marks, sort)
+    }
+
+    /// Each column's width in points, by its place in the table's columns
+    /// (not by [`Col::id`]: widths saved for one set of columns land by
+    /// place on another), outside the phases: `0` for a column the user has
+    /// not resized, which takes its own width ([`Col::chars`]). Keep it with
+    /// the app's settings to give it back with [`Self::set_column_widths`];
+    /// nothing tells the app when a resize drag ends, so read it when the
+    /// app saves its settings.
+    #[must_use]
+    pub fn column_widths(&self, lease: &Lease<'_>) -> [u16; MAX_COLS] {
+        *self.widths.get(lease)
+    }
+
+    /// Set each column's width in points, by its place, as
+    /// [`Self::column_widths`] gives them: the head and every realized slot
+    /// lay out their columns again, once. A width under the head's least
+    /// is laid out at that least. Returns whether any changed.
+    pub fn set_column_widths(&mut self, marks: &mut Marks, widths: [u16; MAX_COLS]) -> bool {
+        self.widths.set(marks, widths)
+    }
+
     /// The slot pool's size, chosen at [`TableState::new`].
     #[must_use]
     pub const fn slots_len(&self) -> u16 {
@@ -2069,6 +2132,26 @@ impl TableState {
     #[must_use]
     pub(crate) const fn row_h_local(&self) -> &Local<f32> {
         &self.row_h_cell
+    }
+
+    /// The order the rows on glass are in, which the head marks.
+    pub(crate) const fn sort_local(&self) -> &Local<SortSpec> {
+        &self.sort_cell
+    }
+
+    /// The columns' widths by place, `0` for a column's own.
+    pub(crate) const fn widths_local(&self) -> &Local<[u16; MAX_COLS]> {
+        &self.widths
+    }
+
+    /// Set the width of the column at `place` (the head's resize drag);
+    /// marks the layouts only when it changed.
+    pub(crate) fn set_column_width(&mut self, marks: &mut Marks, place: usize, width: u16) {
+        self.widths.edit_if(marks, |widths| {
+            let changed = widths[place] != width;
+            widths[place] = width;
+            ((), changed)
+        });
     }
 
     pub(crate) fn slots_slice(&self) -> &[Local<Slot>] {
