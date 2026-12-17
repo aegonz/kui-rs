@@ -18,6 +18,7 @@ use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
 
+use super::locale::Facts;
 use super::memo::{Memo, MemoKey, Memos};
 use super::pool::{self, Beside, Pool};
 use super::{Lease, Rd, lane};
@@ -1084,26 +1085,44 @@ pub(crate) enum Freed {
     Source(u32),
 }
 
-/// A window's states, by [`StateId`].
+/// A window's states, by [`StateId`], and its locale facts.
 pub(crate) struct States {
     slab: Slab<StateBox>,
     sources: Sources,
+    /// The window's locale facts ([`super::locale`]): boxed, outside the
+    /// slab, so no state count or id moves; their locals hold the first
+    /// source ids.
+    facts: Box<Facts>,
     /// The boxes and lists of the states removed, for the next ones.
     spare: Box<Pool<Lists>>,
 }
 
 impl States {
-    /// No state; local ids start at `first`, past the cells' ids.
+    /// No state; local ids start at `first`, past the cells' ids, and the
+    /// locale facts' three locals take the first three.
     pub(crate) fn new(first: u32) -> Self {
+        let mut sources = Sources {
+            first,
+            next: first,
+            free: Vec::new(),
+        };
+        let facts = Box::new(Facts::new([sources.take(), sources.take(), sources.take()]));
         Self {
             slab: Slab::new(),
-            sources: Sources {
-                first,
-                next: first,
-                free: Vec::new(),
-            },
+            sources,
+            facts,
             spare: Box::default(),
         }
+    }
+
+    /// The window's locale facts.
+    pub(crate) fn facts(&self) -> &Facts {
+        &self.facts
+    }
+
+    /// The window's locale facts, to set.
+    pub(crate) fn facts_mut(&mut self) -> &mut Facts {
+        &mut self.facts
     }
 
     /// A new state, made by `make`; its memos join `memos`, bound to it.

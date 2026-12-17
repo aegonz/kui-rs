@@ -122,7 +122,7 @@ pub use window::{
     AfterBuildFn, AfterPresentFn, BeforeBuildFn, FrameProbe, FrameRecordFn, PacedFn, WindowCounts,
 };
 pub use window::{
-    AppEventCx, AppearanceCx, CoreWindow, RESYNC_ASKS, SetupCx, Viewport, delta_capacity,
+    AppEventCx, AppearanceCx, CoreWindow, LocaleCx, RESYNC_ASKS, SetupCx, Viewport, delta_capacity,
     renderer_config,
 };
 

@@ -54,6 +54,11 @@
 //! into a [`fold::Needle`] and found in a text in one pass, two texts
 //! compared folded ([`fold::eq`], [`fold::cmp`]).
 //!
+//! [`LocaleFacts`] is what a window formats with, as one value: the locale,
+//! today and the time zone's change count, numbered so that a window
+//! applies only the newest. The host reads it; the core's window applies
+//! it, so it lives here, below both.
+//!
 //! **Which locale an app gets.** The platform picks the current locale,
 //! and on macOS it depends on how the program runs. The OS gives an app
 //! the user's region with a language the app has: a KUI app's bundle
@@ -75,6 +80,7 @@ mod figure;
 mod fixed;
 mod fmt;
 pub mod fold;
+mod live;
 mod parse;
 mod raw;
 pub mod samples;
@@ -90,6 +96,7 @@ pub use facts::{Currency, CurrencyInfo, Fallbacks, Locale, LocaleBuilder};
 pub use figure::{AFFIX_MAX, BODY_MAX, DigitSystem, Figure, UTF8_MAX, codes};
 pub use fixed::{Fixed, MAX_SCALE};
 pub use fmt::{CurrencyDisplay, Fmt, Round, Sign};
+pub use live::{LocaleChange, LocaleFacts};
 pub use parse::{
     FieldKind, Marks, NumberParse, Parse, ParseError, Parsed, Partial, check_partial, detect_marks,
     is_number_key, parse_number,

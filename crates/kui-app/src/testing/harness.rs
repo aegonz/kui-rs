@@ -35,6 +35,7 @@ use kui_host::input::{
     MouseButton, PhysicalKey, PointerGestureEvent, PointerSignalEvent, ScrollDelta,
 };
 use kui_host::window::{InputPreferences, SystemAppearance, SystemColorScheme};
+use kui_locale::LocaleFacts;
 use kui_records::FrameDelta;
 use kui_render::regions::AllocRegion;
 use kui_render::{DeviceShared, RetainedTarget};
@@ -1616,6 +1617,14 @@ impl Harness {
             reduce_motion,
             low_power,
         });
+    }
+
+    /// The host read the user's locale facts again and found them changed
+    /// (a region, a midnight, a time zone): the next step delivers them, in
+    /// order with the input sent before and after. The window applies
+    /// `facts` only when its `seq` is past the newest it applied.
+    pub fn locale(&self, facts: LocaleFacts) {
+        self.send(WindowEvent::LocaleChanged(facts));
     }
 
     /// The OS input settings change, as the main thread reports them when

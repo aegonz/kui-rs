@@ -120,6 +120,7 @@ mod focus_read;
 mod hit;
 mod host;
 mod list;
+mod locale;
 mod measure;
 mod memo;
 mod overlay;
@@ -2423,7 +2424,7 @@ pub struct Phases {
 // tag, so a growth that only a release build has stops here. The crate's
 // own tests are left out: their build carries the overflow counters too.
 #[cfg(not(any(test, debug_assertions, feature = "mutants", feature = "counters")))]
-const _: () = assert!(size_of::<Phases>() == 3624);
+const _: () = assert!(size_of::<Phases>() == 3632);
 
 /// Zero-sized placeholder mounted at the root node by [`Phases::unrooted`]
 /// until [`Unrooted::root`] installs the real body.
@@ -2577,11 +2578,15 @@ impl Phases {
             .text
             .as_ref()
             .map(|text| Box::new(text::WindowText::new(text, config.nodes, &changes)));
+        // The states first: the locale facts' locals take the first source
+        // ids past the cells', and the read edges' columns are sized past
+        // them, so the first frame that reads one grows none.
+        let states = States::new(cells);
         Unrooted(Self {
             rows: Rows::new(&changes),
             tree,
-            edges: Edges::new(config.nodes, capacity),
-            states: States::new(cells),
+            edges: Edges::new(config.nodes, states.sources_end() as usize),
+            states,
             memos: Memos::new(config.recheck_memos),
             inboxes: Box::new(Inboxes {
                 by_id: vec![u32::MAX; capacity],
