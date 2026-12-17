@@ -638,6 +638,9 @@ impl TextEngine {
     /// proof thread whenever the library publishes a newly proved table, so an
     /// idle window wakes to drain it. Unregistered automatically when this
     /// engine drops.
+    ///
+    /// It runs right after the table shows, while a frame may be measuring,
+    /// so it must not allocate or block: wake the window and return.
     pub fn set_numeric_waker(&mut self, wake: impl Fn() + Send + Sync + 'static) {
         self.owner.check();
         self.numeric.set_waker(Arc::new(wake));

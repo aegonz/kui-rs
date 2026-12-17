@@ -12,12 +12,14 @@
 //!
 //! Once that count moves, an engine may be measuring a frame that must not
 //! allocate, and the worker, at utility QoS, may be held off the CPU for
-//! as long as the machine is busy. So the worker allocates nothing for a
-//! table after it shows: it makes room for the engines' wake callbacks
-//! before it raises the count, and between faces it parks, woken by the
-//! next request or by the store's drop. A blocking `recv` on its queue
-//! would allocate at its first wait (std's wait context and the channel's
-//! list of waiters), after the first table already showed.
+//! as long as the machine is busy. So once a table shows, the worker
+//! allocates nothing of its own: it copies the engines' wake callbacks
+//! before it raises the count (the callbacks it then calls are the
+//! engines' own code: a window's only wakes the window), and between faces
+//! it parks, woken by the next request or by the store's drop. A blocking
+//! `recv` on its queue would allocate at its first wait (std's wait context
+//! and the channel's list of waiters), after the first table already
+//! showed.
 //!
 //! An engine checks that count at frame start ([`NumericTables::pending`]):
 //! one atomic load and a compare when nothing landed. Only when the count
@@ -148,9 +150,12 @@ impl Board {
     /// Publish `face`'s table, then wake every engine through `wakers`, the
     /// worker's own list (empty on entry and on return).
     ///
-    /// The list's room is made before the count moves, so nothing here
-    /// allocates once the table shows; only an engine that registers its
-    /// waker between the two locks can make it grow.
+    /// The wakers are copied, and the list grown if it must be, under their
+    /// lock, which is held until the count moved: once the table shows,
+    /// nothing here allocates or acquires a lock (the two locks are only
+    /// released). An engine registers either before
+    /// (it is in the list) or after the count moved (its own check at frame
+    /// start finds the table).
     fn publish(&self, face: FaceKey, table: Arc<NumericFace>, wakers: &mut Vec<WakeCallback>) {
         #[cfg(any(test, feature = "testing"))]
         {
@@ -159,9 +164,10 @@ impl Board {
                 barrier.wait();
             }
         }
-        let registered = self.wakers.lock().len();
-        wakers.reserve(registered);
         {
+            // Wakers, then tables: nothing takes the two the other way.
+            let registered = self.wakers.lock();
+            wakers.extend(registered.iter().map(|(_, wake)| Arc::clone(wake)));
             let mut tables = self.tables.lock();
             tables.push((face, table));
             self.published.store(tables.len(), Ordering::Release);
@@ -171,9 +177,8 @@ impl Board {
             crate::glyph_bounds::tests::allocations() + 1,
             Ordering::Release,
         );
-        // Snapshot wakers under lock and invoke outside so a waker can never
-        // deadlock against the board.
-        wakers.extend(self.wakers.lock().iter().map(|(_, wake)| Arc::clone(wake)));
+        // Called outside the lock, so a waker can never deadlock against the
+        // board.
         for wake in wakers.drain(..) {
             wake();
         }
@@ -345,13 +350,18 @@ pub(crate) fn wait_for_worker<T>(
     }
 }
 
-/// Clears [`Board::worker_alive`] if the test worker exits or panics.
+/// Clears [`Board::worker_alive`] if the test worker exits or panics. The
+/// worker's first local, it drops after the rest (its queue is dropped by
+/// hand before them), so the lib tests count the worker's allocations up to
+/// here first, its teardown included.
 #[cfg(any(test, feature = "counters"))]
 struct WorkerAliveGuard(Arc<Board>);
 
 #[cfg(any(test, feature = "counters"))]
 impl Drop for WorkerAliveGuard {
     fn drop(&mut self) {
+        #[cfg(test)]
+        self.0.count_after_shown();
         self.0.worker_alive.store(false, Ordering::Release);
     }
 }
@@ -399,8 +409,9 @@ fn spawn_worker(board: &Arc<Board>, db: fontdb::Database, locale: &str) -> Optio
                     Err(TryRecvError::Disconnected) => break,
                 }
             }
-            #[cfg(test)]
-            worker_board.count_after_shown();
+            // Before the guard, which counts the worker's teardown in the
+            // lib tests: a captured queue would drop after it.
+            drop(receive);
         });
     match spawned {
         Ok(handle) => Some(Worker {
@@ -690,10 +701,10 @@ mod tests {
 
     /// Once a table shows, the worker that proved it allocates nothing more
     /// for it: not for the engines' wake list, not while it waits for the
-    /// next face, not when it takes that face, and not when it stops. Right
-    /// after the count moves an engine may be measuring a frame that must
-    /// not allocate, while a busy machine holds the utility-QoS worker off
-    /// the CPU. The worker waits parked: a face asked while it waits still
+    /// next face, not when it takes that face, and not as it stops, its
+    /// teardown included. Right after the count moves an engine may be
+    /// measuring a frame that must not allocate, while a busy machine holds
+    /// the utility-QoS worker off the CPU. The worker waits parked: a face asked while it waits still
     /// reaches it, and the store's drop still stops it.
     #[test]
     fn a_shown_table_is_the_workers_last_allocation() {
@@ -734,7 +745,10 @@ mod tests {
             "the worker's proof allocated"
         );
 
-        // A second face, asked while the worker waits parked.
+        // A second face, asked while the worker waits parked. Its wait counts
+        // as queued (the long budget) until the worker starts the proof, as
+        // the first face's did: a utility-QoS thread may wait long to run.
+        board.prove_started.store(false, Ordering::Release);
         let _ = engine.style(&numeric_in(Face::B));
         let _ = engine.prewarm(&[FontSpec::of(&numeric_in(Face::B))]);
         wait_for_worker(
@@ -750,14 +764,15 @@ mod tests {
         );
 
         // The store's drop stops the parked worker. Counted in 2 ms sleeps,
-        // which a stopped process does not spend.
+        // which a stopped process does not spend; as long as the queued
+        // budget, since the worker runs at utility QoS.
         drop(engine);
         drop(library);
         let mut ticks = 0_u32;
         while board.worker_alive.load(Ordering::Acquire) {
             ticks += 1;
             assert!(
-                ticks < 30_000,
+                ticks < 300_000,
                 "the worker did not stop when its store dropped"
             );
             std::thread::sleep(Duration::from_millis(2));
