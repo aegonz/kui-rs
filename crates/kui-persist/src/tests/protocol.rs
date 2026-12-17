@@ -701,11 +701,57 @@ fn a_panicking_save_backs_off() {
     assert!(wrote(&store));
 }
 
-/// A save that dies part way, after it began the next burst (here at a
-/// crash point), leaves the store timed from its last change: its ceiling
-/// counts from that change, never from the clock's start.
+/// A save that panics closes its burst's sighting too: a change after it
+/// opens a new burst, whose ceiling runs from its own first sighting, not
+/// from that of the burst the panicking save took.
 #[test]
-fn a_save_that_dies_part_way_is_timed_from_the_last_change() {
+fn a_change_after_a_panicking_save_is_timed_afresh() {
+    let hour = std::time::Duration::from_hours(1);
+    let ceiling = saver::ticks(hour);
+    let options = StoreOptions {
+        quiet: 2 * hour,
+        ceiling: hour,
+        ..manual()
+    };
+    let dir = TempDir::new("panic-afresh");
+    let (store, _) = Store::<Prefs>::open(dir.path(), options).expect("open");
+    let faults = Faults::new(dir.path());
+    faults.always(Op::WriteNew, Fault::Crash);
+    store.set(prefs("dim", 15));
+    let job = store.job();
+    // The burst, seen by this look or the thread's wake: its ceiling.
+    let first = match job.due(saver::now(), Mode::default()) {
+        Due::At(when) => when,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(job.save(), Outcome::Failed(SaveError::Interrupted));
+    faults.clear();
+    // A clock read strictly after the first burst's sighting.
+    let seen = first - ceiling;
+    let before = loop {
+        let now = saver::now();
+        if now > seen {
+            break now;
+        }
+        std::hint::spin_loop();
+    };
+    store.set(prefs("dim", 16));
+    match job.due(saver::now(), Mode::default()) {
+        Due::At(when) => assert!(
+            when >= before + ceiling,
+            "the burst the panicking save took still times the ceiling"
+        ),
+        other => panic!("{other:?}"),
+    }
+    store.abandon();
+}
+
+/// A save that dies part way, after its first step closed the burst (here
+/// at a crash point, which notes no failure), leaves the store timed from
+/// the next look: its ceiling counts from that sighting, never from the
+/// clock's start.
+#[test]
+fn a_save_that_dies_part_way_is_timed_from_the_next_look() {
     let hour = std::time::Duration::from_hours(1);
     let options = StoreOptions {
         quiet: 2 * hour,
@@ -848,8 +894,9 @@ fn sightings_time_what_they_see() {
     assert_eq!(seen.due(5, 2000, quiet, ceiling, || 2001), Due::At(2101));
     assert_eq!(seen.due(6, 2090, quiet, ceiling, || 2100), Due::At(2200));
     assert_eq!(seen.due(7, 2990, quiet, ceiling, || 2995), Due::At(3001));
-    // A burst closed with its count unsaved (its save failed): the next
-    // look stamps the burst alone; the count keeps its quiet period.
+    // A burst closed with its count unsaved (a save that died part way,
+    // before it noted a failure; a failed one is timed by its retry): the
+    // next look stamps the burst alone; the count keeps its quiet period.
     seen.close_burst();
     assert_eq!(seen.due(7, 3000, quiet, 10, || 3005), Due::At(3015));
     assert_eq!(seen.due(7, 3020, quiet, ceiling, no_clock), Due::At(3095));

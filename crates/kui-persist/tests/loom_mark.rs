@@ -259,28 +259,36 @@ fn a_retired_store_leaves_the_count_at_zero() {
 /// after, with no read of the mark between: what kui-app's capture does
 /// (`touch`, then `save_all_soon`, which reads only the count). Only the
 /// Acquire half of the change's exchange orders that read after the other
-/// change's increment; the models above all read the mark first. Loom
-/// (0.7) never yields the stale read an exchange without it would allow:
-/// with the exchange made Release or Relaxed this model still passes, in
-/// all 112 of its runs. It keeps the property; the comment in
-/// `Mark::change` keeps the reason.
+/// change's increment; the models above all read the mark first.
+///
+/// Both changes run on threads of their own, the model's thread only
+/// joining them: loom (0.7) never runs a thread it has just spawned ahead
+/// of the spawner's next atomic step, so a change made on the spawning
+/// thread always takes its guess before the other change, and never sees
+/// its mark without the increment's synchronization (its own increment
+/// and exchange read the latest values). With both spawned, either change
+/// can run whole first, and the other's relaxed guess can read its mark.
 #[test]
 fn a_change_on_an_unsaved_store_reads_the_count() {
     loom::model(|| {
         let mark = Arc::new(Mark::new());
         let unsaved = Arc::new(AtomicUsize::new(0));
-        let other = {
+        let change = |reads: bool| {
             let mark = Arc::clone(&mark);
             let unsaved = Arc::clone(&unsaved);
             thread::spawn(move || {
                 mark.change(&unsaved);
+                if reads {
+                    assert!(
+                        unsaved.load(Ordering::Acquire) >= 1,
+                        "a change read the count of unsaved stores as 0"
+                    );
+                }
             })
         };
-        mark.change(&unsaved);
-        assert!(
-            unsaved.load(Ordering::Acquire) >= 1,
-            "a change read the count of unsaved stores as 0"
-        );
-        other.join().expect("the other change");
+        let first = change(false);
+        let second = change(true);
+        first.join().expect("the first change");
+        second.join().expect("the second change");
     });
 }
