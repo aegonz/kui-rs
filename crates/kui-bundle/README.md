@@ -1,7 +1,7 @@
 # kui-bundle: the dev bundle tool
 
 Builds a KUI program through cargo and packages it as an ad hoc signed macOS
-`.app`, for development and tests (roadmap 1.11b; it extends F-559). URL
+`.app`, for development and tests. URL
 schemes, notifications and the Keychain need a bundle id to be tested at all;
 this tool gives a program one.
 
@@ -10,7 +10,7 @@ cargo kui-bundle -p kui-reference                 # the package's binary
 cargo kui-bundle -p kui-reference --example dashboard --release
 cargo kui-bundle --bin my-app --open --stderr err.txt -- --flag  # bundle, then launch as a user would
 cargo kui-bundle --bin my-app --run -- --flag     # bundle, then run it in this terminal
-cargo kui-bundle --bin my-app --launch            # bundle, then F-559's proof launch
+cargo kui-bundle --bin my-app --launch            # bundle, then the proof launch
 cargo kui-bundle --bin my-app --check             # print the Info.plist, build nothing
 ```
 
@@ -29,7 +29,7 @@ sign to the same hash, so equal hashes say two runs made the same code.
 one built below the floor; set `MACOSX_DEPLOYMENT_TARGET`), so a manifest's
 table is checked in milliseconds. `--help` lists the flags.
 
-**Not in a temporary folder** (F-680): macOS binds no URL scheme to an app in
+**Not in a temporary folder**: macOS binds no URL scheme to an app in
 `/tmp`, `/var/folders` or `$TMPDIR`, even registered (`lsregister -dump` lists
 the scheme, and every link still fails with -10814). Build an app whose links
 you test elsewhere (`CARGO_TARGET_DIR`); the tool warns when the bundle is in
@@ -42,8 +42,8 @@ registering, the tool asks LaunchServices which app a link with each of the
 bundle's schemes opens and says so on stderr: `kui-bundle: <scheme>: links
 open this bundle`, or a warning that names the other copy, or that no app
 opens them (a bundle in a temporary folder). It waits up to 5 s for that
-answer, counted by its own polls: a stopped run (such as Ctrl-Z or a
-test fence) counts as one poll. To test links against one build,
+answer, counted by its own polls: a stopped run (such as Ctrl-Z, or a
+test run paused by a timing check) counts as one poll. To test links against one build,
 name it (`open -a <bundle> '<scheme>://...'`), and take the others out with
 `lsregister -u <other .app>` (`lsregister` is in
 `/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/`);
@@ -209,7 +209,7 @@ it.
   in view, and fails if it exits with an error. It has the bundle's id, but
   the terminal is the process macOS asks about for privacy grants, so a LAN
   request uses the terminal's grant.
-- **The proof launch** (F-559): `--open --wait --record-assertions`, or
+- **The proof launch**: `--open --wait --record-assertions`, or
   `--launch` for the three.
   - `open -n -W`, with no role pin (no `taskpolicy`, no priority wrapper):
     the app runs at the role LaunchServices gives it, and each reading
