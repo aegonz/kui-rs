@@ -331,10 +331,11 @@ mod tests {
     /// D4: app exit never waits on a UI thread past its bound.
     #[test]
     fn join_within_detaches_a_thread_that_does_not_stop() {
-        /// Far past the 50 ms bound, in counted time ([`counted`]): a stop
-        /// of the test process inside the call counts at most a poll gap's
-        /// cap, and a try a stop spoiled is made again.
-        const PAST: Duration = Duration::from_secs(10);
+        /// Far past the 50 ms bound, in counted time ([`counted`]): the
+        /// 2 s the test held on the wall before it counted. A stop of the
+        /// test process inside the call counts at most a poll gap's cap,
+        /// and a try a stop spoiled is made again.
+        const PAST: Duration = Duration::from_secs(2);
         counted::unspoiled(|| {
             let (release, released) = std_mpsc::channel::<()>();
             let handle = ui_thread("kui-ui-stuck-test")

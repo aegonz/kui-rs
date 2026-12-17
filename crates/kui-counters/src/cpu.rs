@@ -237,9 +237,12 @@ mod tests {
     /// seven readings matches its lowest count alone, and the process scope
     /// does count the other thread's work. Noise only adds, so the lowest of
     /// several readings is compared, never a single reading. A reading
-    /// counts as beside the worker only if one of the worker's rounds ended
-    /// inside it: on a starved run the worker may not run at all through a
-    /// reading, and such a reading would compare alone with alone.
+    /// counts as beside the worker only if two of the worker's rounds ended
+    /// inside it, so a whole round of its work ran inside it: on a starved
+    /// run the worker may not run at all through a reading, and one round's
+    /// end alone can come with none of its work (switched out after its
+    /// spin, back only to count the round), so such a reading would compare
+    /// alone with alone and hide a leaking scope.
     ///
     /// The worker sleeps briefly between short spins and counts its rounds.
     /// The process scope adds a thread's counts only when it is switched out
@@ -255,11 +258,11 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
         /// The readings each scope takes at least: beside the worker, ones
-        /// that hold at least one of its rounds.
+        /// that hold at least two of its round ends, so a whole round.
         const READINGS: usize = 7;
         /// The readings a run takes at most beside the worker, waiting for
-        /// seven that hold one of its rounds and one that holds three: a
-        /// count, not a time.
+        /// seven that hold two of its round ends and one that holds three:
+        /// a count, not a time.
         const MOST_READINGS: usize = 2_000;
 
         /// [`instructions_for`], and how many rounds `rounds` counted inside
@@ -290,7 +293,7 @@ mod tests {
         while beside.len() < READINGS || with_worker.is_none() {
             assert!(
                 taken < MOST_READINGS,
-                "of {MOST_READINGS} readings, {} held one of the worker's rounds and \
+                "of {MOST_READINGS} readings, {} held two of the worker's round ends and \
                  {} three ({} rounds in all)",
                 beside.len(),
                 usize::from(with_worker.is_some()),
@@ -301,7 +304,7 @@ mod tests {
             if worker_rounds >= 3 && with_worker.is_none() {
                 with_worker = Some(reading);
             }
-            if worker_rounds >= 1 {
+            if worker_rounds >= 2 {
                 beside.push(reading);
             }
         }

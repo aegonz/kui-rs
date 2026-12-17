@@ -983,8 +983,12 @@ mod tests {
     /// parked on B's grid alone would hold A's deadline far past the polled
     /// wait; a stop (the quiet fence) or load only delays A's. A's deadline
     /// is armed `A_LEAD` ahead, so the thread takes the arm and parks
-    /// before it: armed a few ms ahead, a late wake could find it already
-    /// due and fire it on the arm's wake alone, whatever the park.
+    /// before it: a thread that takes the arm only once it is due (a late
+    /// wake, or a stop of the whole binary between the arm and the take)
+    /// fires it on the arm's wake alone, whatever the park. So a try counts
+    /// only when the pass after the take ran before A's deadline, read from
+    /// a marker armed after A's; any other try is void and made again, at
+    /// most [`TRIES`] times.
     #[test]
     fn registrations_on_one_thread_stay_independent() {
         /// How far ahead A's deadline is armed.
@@ -1009,22 +1013,48 @@ mod tests {
         assert_eq!(log_a.deadline_count(), 0, "A's sink gets none of B's");
 
         handle_b.start();
-        let at = Instant::now() + A_LEAD;
-        handle_a.arm_deadline(at);
-        assert!(
-            wait_until(|| log_a.deadline_count() >= 1),
-            "A's deadline fires while B's grid is an hour from its first tick"
-        );
-        let (armed, woke) = log_a.deadlines()[0];
-        assert_eq!(armed, at);
-        assert!(woke >= at, "never early");
+        let mut tries = 0;
+        loop {
+            assert!(
+                tries < TRIES,
+                "in {TRIES} tries the link thread never took A's deadline before it was due"
+            );
+            tries += 1;
+            let fired = log_a.deadline_count();
+            let at = Instant::now() + A_LEAD;
+            handle_a.arm_deadline(at);
+            // The marker fires on a pass that took A's arm, and again on
+            // the next, the last before the park: before `at`, the thread
+            // parked with A's deadline still ahead.
+            marker.arm(Instant::now());
+            marker.passed();
+            let parked_before = marker
+                .log
+                .deadlines()
+                .last()
+                .is_some_and(|&(_, woke)| woke < at);
+            assert!(
+                wait_until(|| log_a.deadline_count() > fired),
+                "A's deadline fires while B's grid is an hour from its first tick"
+            );
+            let (armed, woke) = log_a.deadlines()[fired];
+            assert_eq!(armed, at);
+            assert!(woke >= at, "never early");
+            if parked_before {
+                break;
+            }
+        }
 
         // Passes past A's grid points: a started A would have ticked.
         marker.pass_beyond(Instant::now() + Duration::from_millis(10));
         handle_b.stop();
         assert_eq!(log_a.tick_count(), 0, "starting B does not start A");
         assert_eq!(log_b.tick_count(), 0, "B's first tick is an hour out");
-        assert_eq!(log_a.deadline_count(), 1, "A's deadline fires once");
+        assert_eq!(
+            log_a.deadline_count(),
+            tries as usize,
+            "A's deadline fires once a try"
+        );
         assert_eq!(log_b.deadline_count(), 1, "B's deadline fires once");
     }
 
