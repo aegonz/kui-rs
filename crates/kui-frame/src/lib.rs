@@ -52,7 +52,9 @@
 //! schedules nothing: it tells a step's optional work whether it still
 //! fits. The crate has no feature that changes scheduling. The `testing`
 //! feature adds `ManualClock`, `ScriptedLink` and `LinkScript` for the T0
-//! suite (`cargo test -p kui-frame`).
+//! suite (`cargo test -p kui-frame`). The `metrics` feature adds, among its
+//! records, `pace_counters`: the link thread's and the pace wait's timing
+//! counts, taken from clock reads the code already makes.
 
 #![deny(unsafe_code)]
 
@@ -70,6 +72,8 @@ mod latch;
 mod lateness;
 pub mod link_thread;
 mod outcome;
+#[cfg(feature = "metrics")]
+pub mod pace_counters;
 mod pacing;
 mod presented;
 mod presented_join;

@@ -733,9 +733,13 @@ impl WindowSurface {
             Some(at) => {
                 self.gpu_completion
                     .commit_after_submit(frame_id, submitted_ns);
-                let ready = self.pace_wait.until(at).from;
+                let waited = self.pace_wait.until(at);
                 self.queue.present(frame);
-                (ready, Instant::now())
+                let called = Instant::now();
+                // Recorded after the present call, which it would delay.
+                #[cfg(feature = "metrics")]
+                self.pace_wait.count(&waited);
+                (waited.from, called)
             }
             None => {
                 self.queue.present(frame);

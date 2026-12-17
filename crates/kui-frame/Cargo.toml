@@ -18,9 +18,13 @@ workspace = true
 # crate's own tests enable it through the self dev-dependency below.
 testing = []
 # What each of the pacer's readings was read with (`PaceReading::context`)
-# and the rise checks it dropped, for a recorded run read offline. With it
-# off neither has a field or code. Asked for only by kui-host's `metrics`
-# (kui-core's dependency gate). Its tests need it:
+# and the rise checks it dropped, for a recorded run read offline; and the
+# pace counts (`pace_counters`): the link thread's spins, a paced frame
+# start's fire lateness and whether a spin led to it, and its timed waits'
+# overshoot, beside the present call wait's lateness and spin, which
+# kui-host's `PaceWait` records there. With it off none of these has a
+# field or code. Asked for only by kui-host's `metrics` (kui-core's
+# dependency gate). Its tests need it:
 # `cargo test -p kui-frame --features metrics`.
 metrics = []
 
