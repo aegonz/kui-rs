@@ -862,7 +862,11 @@ impl BuildCx<'_> {
     /// the epoch a clock this Build starts was first shown under, for its
     /// handler to compare (for equality only) when its deadline fires. The
     /// same snapshot rule as [`Self::dispatched_at`]: a cover changes only
-    /// between frames.
+    /// between frames, and reading it marks nothing.
+    ///
+    /// The same output rule too: never for what the Build names. No child,
+    /// props, pop-up or state may depend on it, because a cover or a show
+    /// builds nothing, so what a Build named from it would stay stale.
     #[must_use]
     pub fn covered_epoch(&self) -> u32 {
         self.tree.anim.table.covered_epoch()
