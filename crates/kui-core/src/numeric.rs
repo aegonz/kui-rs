@@ -178,9 +178,42 @@ impl fmt::Display for NumBuf {
 enum Kind {
     Float { value: f64, decimals: u8 },
     Scaled(Fixed),
+    Wide { value: Halves, scale: u8 },
     Int(i64),
     Uint(u64),
     Preformatted(NumBuf),
+}
+
+/// An `i128` kept as two 64-bit halves: an `i128` field would raise
+/// [`Num`]'s alignment to 16 and its size with it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Halves {
+    lo: u64,
+    hi: u64,
+}
+
+impl Halves {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "each half keeps its own 64 bits"
+    )]
+    const fn new(value: i128) -> Self {
+        let bits = value.cast_unsigned();
+        Self {
+            lo: bits as u64,
+            hi: (bits >> 64) as u64,
+        }
+    }
+
+    const fn get(self) -> i128 {
+        (((self.hi as u128) << 64) | self.lo as u128).cast_signed()
+    }
+}
+
+impl fmt::Debug for Halves {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.get(), f)
+    }
 }
 
 /// A formatted numeric value for
@@ -276,6 +309,28 @@ impl Num {
         }
     }
 
+    /// An exact decimal over the whole `i128` range: `raw`'s digits with
+    /// exactly `scale` decimals (`Num::wide(-12_345, 2)` is `"-123.45"`),
+    /// for a sum that may pass the `i64` range, such as a column's total.
+    /// It formats through the path [`Self::scaled`] takes, and writes the
+    /// same bytes for a value an `i64` holds; it composes with the same
+    /// options. A scale past [`MAX_SCALE`] formats as `"--"`, and so does
+    /// a figure longer than [`MAX_NUM_BYTES`]: every value fits without
+    /// [`Self::grouped`], and with it every value under `10^34` does.
+    #[inline]
+    #[must_use]
+    pub const fn wide(raw: i128, scale: u8) -> Self {
+        Self {
+            kind: Kind::Wide {
+                value: Halves::new(raw),
+                scale,
+            },
+            plus: false,
+            grouped: false,
+            percent: false,
+        }
+    }
+
     /// Exact signed integer.
     #[inline]
     #[must_use]
@@ -364,6 +419,26 @@ impl Num {
                     Sign::None
                 };
                 format_scaled_u64(raw.unsigned_abs(), scale, sign, self.grouped, self.percent)
+            }
+            Kind::Wide { value, scale } => {
+                if scale > MAX_SCALE {
+                    return placeholder();
+                }
+                let raw = value.get();
+                let sign = if raw < 0 {
+                    Sign::Minus
+                } else if self.plus && raw != 0 {
+                    Sign::Plus
+                } else {
+                    Sign::None
+                };
+                // A value a `u64` holds takes the fast path, byte for byte
+                // what `scaled` writes for it.
+                let abs = raw.unsigned_abs();
+                match u64::try_from(abs) {
+                    Ok(abs) => format_scaled_u64(abs, scale, sign, self.grouped, self.percent),
+                    Err(_) => format_scaled_u128(abs, scale, sign, self.grouped, self.percent),
+                }
             }
             Kind::Uint(v) => {
                 let sign = if self.plus && v != 0 {
@@ -948,8 +1023,17 @@ fn format_scaled_u64(
     }
 }
 
+/// The scratch [`format_scaled_u128`] builds in: room for any `u128` (at
+/// most 39 digits, a value under `10^MAX_SCALE` included with its zeros)
+/// grouped (12 separators), with a sign, a point and a `%`. What passes
+/// [`MAX_NUM_BYTES`] is written as the placeholder.
+const WIDE_SCRATCH: usize = 64;
+const _: () = assert!(39 + 12 + 3 <= WIDE_SCRATCH && MAX_SCALE < 39);
+
 /// Cold `u128` fallback of [`format_scaled_u64`] for `scaled > u64::MAX`,
-/// one digit per step (the tests' reference too).
+/// one digit per step (the tests' reference too). A figure longer than
+/// [`MAX_NUM_BYTES`] (only a grouped one of `10^34` or more can be) is the
+/// placeholder.
 #[cold]
 #[inline(never)]
 fn format_scaled_u128(
@@ -964,8 +1048,8 @@ fn format_scaled_u128(
     let mut frac_part = scaled % scale;
 
     // Build right-to-left in a scratch array, then copy forward into `NumBuf`.
-    let mut rev = [0_u8; MAX_NUM_BYTES];
-    let mut pos = MAX_NUM_BYTES;
+    let mut rev = [0_u8; WIDE_SCRATCH];
+    let mut pos = WIDE_SCRATCH;
     let mut push = |b: u8| {
         pos -= 1;
         rev[pos] = b;
@@ -1000,7 +1084,10 @@ fn format_scaled_u128(
         Sign::Plus => push(b'+'),
     }
 
-    let len = MAX_NUM_BYTES - pos;
+    let len = WIDE_SCRATCH - pos;
+    if len > MAX_NUM_BYTES {
+        return placeholder();
+    }
     let mut bytes = [0_u8; MAX_NUM_BYTES];
     bytes[..len].copy_from_slice(&rev[pos..]);
     NumBuf {
@@ -1644,6 +1731,196 @@ mod tests {
         assert_eq!(s.next(fx(99, 2), 131), fx(1_000, 2));
         assert_eq!(s.next(fx(1_000, 2), -131), fx(99, 2));
         agrees_with_single_steps(&s, -20..=1_120, 60);
+    }
+
+    /// `Num`'s size and alignment did not change with the wide decimal: an
+    /// `i128` field would raise the alignment to 16 (and every `Cell` that
+    /// holds a `Num` with it).
+    #[test]
+    fn num_size_unchanged() {
+        assert_eq!((size_of::<Num>(), align_of::<Num>()), (64, 8));
+        assert_eq!(size_of::<NumBuf>(), MAX_NUM_BYTES + 1);
+    }
+
+    /// The reference for a wide decimal: std's digits of `|raw|`, the point
+    /// put in by hand and the integer part grouped by hand.
+    fn wide_reference(raw: i128, scale: u8, grouped: bool) -> String {
+        let digits = raw.unsigned_abs().to_string();
+        let scale = usize::from(scale);
+        let digits = format!("{digits:0>width$}", width = scale + 1);
+        let (int, frac) = digits.split_at(digits.len() - scale);
+        let mut int_out = String::new();
+        for (i, c) in int.chars().enumerate() {
+            if grouped && i > 0 && (int.len() - i).is_multiple_of(3) {
+                int_out.push(',');
+            }
+            int_out.push(c);
+        }
+        let sign = if raw < 0 { "-" } else { "" };
+        if frac.is_empty() {
+            format!("{sign}{int_out}")
+        } else {
+            format!("{sign}{int_out}.{frac}")
+        }
+    }
+
+    /// Past the `i64` range: the `i128` bounds grouped and not, at scale 0
+    /// and at the largest scale, negatives, and a value just past `i64`.
+    /// A grouped figure longer than `MAX_NUM_BYTES` is the placeholder,
+    /// never a panic or a cut figure.
+    #[test]
+    fn wide_formats_past_i64() {
+        let past = i128::from(i64::MAX) + 1;
+        let cases: &[(Num, &str)] = &[
+            (Num::wide(past, 0), "9223372036854775808"),
+            (Num::wide(past, 0).grouped(), "9,223,372,036,854,775,808"),
+            (Num::wide(-past - 1, 2), "-92233720368547758.09"),
+            (
+                Num::wide(-past - 1, 2).grouped(),
+                "-92,233,720,368,547,758.09",
+            ),
+            (Num::wide(past, 2).with_sign(), "+92233720368547758.08"),
+            (
+                Num::wide(i128::MAX, 0),
+                "170141183460469231731687303715884105727",
+            ),
+            (
+                Num::wide(i128::MIN, 0),
+                "-170141183460469231731687303715884105728",
+            ),
+            (
+                Num::wide(i128::MAX, MAX_SCALE),
+                "170141183460469231731.687303715884105727",
+            ),
+            (
+                Num::wide(i128::MIN, MAX_SCALE),
+                "-170141183460469231731.687303715884105728",
+            ),
+            (
+                Num::wide(i128::MAX, MAX_SCALE).grouped(),
+                "170,141,183,460,469,231,731.687303715884105727",
+            ),
+            (
+                Num::wide(i128::MIN, MAX_SCALE).grouped(),
+                "-170,141,183,460,469,231,731.687303715884105728",
+            ),
+            (
+                Num::wide(i128::MIN, MAX_SCALE).grouped().with_percent(),
+                "-170,141,183,460,469,231,731.687303715884105728%",
+            ),
+            // 39 digits, 12 separators and a sign: 52 bytes, past the 48
+            // a `NumBuf` holds.
+            (Num::wide(i128::MAX, 0).grouped(), "--"),
+            (Num::wide(i128::MIN, 0).grouped(), "--"),
+            (Num::wide(i128::MIN, 1).grouped().with_percent(), "--"),
+            // Every value under 10^34 fits grouped, with a sign, a point
+            // and a percent.
+            (
+                Num::wide(-(10_i128.pow(34) - 1), 1)
+                    .grouped()
+                    .with_percent(),
+                "-999,999,999,999,999,999,999,999,999,999,999.9%",
+            ),
+            (Num::wide(-1, 2), "-0.01"),
+            (Num::wide(-1, MAX_SCALE), "-0.000000000000000001"),
+            (Num::wide(0, 2).with_sign(), "0.00"),
+            (Num::wide(-123_456_789, 2).grouped(), "-1,234,567.89"),
+            (Num::wide(1, MAX_SCALE + 1), "--"),
+            (Num::wide(i128::MAX, u8::MAX), "--"),
+        ];
+        for &(num, want) in cases {
+            assert_eq!(num.format().as_str(), want, "{num:?}");
+        }
+        // Every byte is in the numeric alphabet.
+        for &(num, _) in cases {
+            for &b in num.format().as_bytes() {
+                assert!(kui_text::ALPHABET.contains(&b), "{num:?}");
+            }
+        }
+    }
+
+    /// A value an `i64` holds formats as `Num::scaled` does, byte for byte,
+    /// at every scale and with every option; values past it match the
+    /// reference over a seeded sweep of the whole `i128` range.
+    #[test]
+    fn wide_matches_scaled_and_the_reference() {
+        let mut values = vec![0, 1, -1, i64::MAX, i64::MIN, i64::MIN + 1, 999, -1_000];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..500 {
+            let v = next();
+            values.push((v >> (v % 64)).cast_signed());
+        }
+        for &raw in &values {
+            for scale in (0..=MAX_SCALE + 1).chain([u8::MAX]) {
+                let wide = Num::wide(i128::from(raw), scale);
+                let scaled = Num::scaled(fx(raw, scale));
+                for (a, b) in [
+                    (wide, scaled),
+                    (wide.grouped(), scaled.grouped()),
+                    (
+                        wide.with_sign().with_percent(),
+                        scaled.with_sign().with_percent(),
+                    ),
+                ] {
+                    assert_eq!(a.format(), b.format(), "{raw} at {scale}");
+                }
+            }
+        }
+        let mut wide_values = vec![i128::MAX, i128::MIN, i128::MIN + 1, 10_i128.pow(33)];
+        for _ in 0..2_000 {
+            let bits = (u128::from(next()) << 64) | u128::from(next());
+            let v = (bits >> (next() % 128)).cast_signed();
+            wide_values.push(if next() & 1 == 0 { v } else { v.wrapping_neg() });
+        }
+        for &raw in &wide_values {
+            for scale in [0, 1, 2, 3, 9, MAX_SCALE] {
+                for grouped in [false, true] {
+                    let num = Num::wide(raw, scale);
+                    let num = if grouped { num.grouped() } else { num };
+                    let want = wide_reference(raw, scale, grouped);
+                    let want = if want.len() > MAX_NUM_BYTES {
+                        "--".to_owned()
+                    } else {
+                        want
+                    };
+                    assert_eq!(num.format().as_str(), want, "{raw} at {scale}");
+                }
+            }
+        }
+    }
+
+    /// The `u128` path writes the placeholder for a figure its `NumBuf`
+    /// cannot hold, whatever the options, and never panics.
+    #[test]
+    fn the_u128_path_writes_the_placeholder_past_its_room() {
+        for decimals in 0..=MAX_SCALE {
+            for sign in [Sign::None, Sign::Minus, Sign::Plus] {
+                for grouped in [false, true] {
+                    for percent in [false, true] {
+                        let out = format_scaled_u128(u128::MAX, decimals, sign, grouped, percent);
+                        assert!(
+                            out.as_str() == "--" || !out.is_empty(),
+                            "{decimals} {grouped} {percent}"
+                        );
+                        assert!(out.len() <= MAX_NUM_BYTES);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            format_scaled_u128(u128::MAX, 0, Sign::Minus, true, true).as_str(),
+            "--"
+        );
+        assert_eq!(
+            format_scaled_u128(u128::MAX, 0, Sign::None, false, false).as_str(),
+            "340282366920938463463374607431768211455"
+        );
     }
 
     /// A result carries the schedule's fewest decimals, as `Steps`' doc
