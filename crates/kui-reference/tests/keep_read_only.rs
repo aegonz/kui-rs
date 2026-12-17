@@ -64,12 +64,13 @@ fn a_read_only_store_keeps_nothing_and_its_flush_refuses_nothing() {
         .body::<kui::widgets::AppRoot<Reference>>(harness.root())
         .expect("window root is AppRoot<Reference>")
         .component();
-    let mut lease = harness.core_mut().lease();
-    let _ = lease.update(screen.app(), |st, marks| {
-        let _ = st.count.set(marks, 9);
-        let _ = st.count_text.set(marks, format_count(9));
-    });
-    drop(lease);
+    let _ = harness
+        .core_mut()
+        .lease()
+        .update(screen.app(), |st, marks| {
+            let _ = st.count.set(marks, 9);
+            let _ = st.count_text.set(marks, format_count(9));
+        });
     let _ = harness.step();
     harness.end_run();
 
