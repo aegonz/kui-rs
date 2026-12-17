@@ -245,8 +245,8 @@ fn a_holder_in_another_locale_and_zone_is_waited_for() {
     let mut command = worker_command("hold", &lock, None, Some(&ready));
     command
         .env("TZ", "UTC-14")
-        .env("LC_ALL", "fr_FR.UTF-8")
-        .env("LC_TIME", "fr_FR.UTF-8");
+        .env("LANG", "fr_FR.UTF-8")
+        .env("LC_ALL", "fr_FR.UTF-8");
     let worker = held(Reaped(command.spawn().expect("a worker process")), &ready);
     let waited = hold_at(
         &lock,
@@ -258,6 +258,39 @@ fn a_holder_in_another_locale_and_zone_is_waited_for() {
     assert!(
         !waited.locked() && matches!(waited.went_on(), Some(WentOn::Waited(_))),
         "the waiter went past a live holder in another locale and zone: {:?}",
+        waited.went_on()
+    );
+}
+
+/// A live holder of an older build, which wrote its start in its own
+/// locale and zone, is waited for by a waiter in the same locale and zone:
+/// the record is rewritten as such a holder writes it.
+#[test]
+fn an_older_build_s_holder_is_waited_for() {
+    let dir = scratch("older");
+    let (lock, ready) = (dir.join("gpu.lock"), dir.join("ready"));
+    let worker = holding(&lock, &ready);
+    let pid = worker.0.id();
+    let own = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps runs");
+    let start = String::from_utf8_lossy(&own.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(!start.is_empty(), "ps read the worker's start");
+    std::fs::write(&lock, format!("{pid} {start}\n")).expect("rewrite the record");
+    let waited = hold_at(
+        &lock,
+        "a waiter beside an older holder",
+        Duration::from_millis(300),
+    );
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !waited.locked() && matches!(waited.went_on(), Some(WentOn::Waited(_))),
+        "the waiter went past a live holder of an older build: {:?}",
         waited.went_on()
     );
 }

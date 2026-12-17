@@ -111,7 +111,7 @@ pub struct Holder {
     /// When it started, as `ps -o lstart=` reads it in the C locale and
     /// UTC (`?` when it could not be read): a pid used again names another
     /// process. Every process writes and reads it alike, whatever its own
-    /// `LC_ALL`, `LC_TIME` or `TZ`.
+    /// locale variables (`LANG`, `LC_ALL`, `LC_TIME`) and `TZ`.
     pub start: String,
 }
 
@@ -456,12 +456,27 @@ fn own_start() -> &'static str {
 /// is the same text the holder wrote, so a live holder never reads as
 /// gone.
 fn ps(pid: u32, columns: &str) -> Option<String> {
-    let output = std::process::Command::new("ps")
-        .args(["-o", columns, "-p", &pid.to_string()])
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC0")
-        .output()
-        .ok()?;
+    ps_in(pid, columns, Clock::Fixed)
+}
+
+/// The locale and zone a `ps` call reads a start time in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clock {
+    /// The C locale and UTC: what every holder writes now.
+    Fixed,
+    /// This process's own: what a holder of an older build wrote (see
+    /// [`state_of`]).
+    Own,
+}
+
+/// [`ps`] in `clock`'s locale and zone.
+fn ps_in(pid: u32, columns: &str, clock: Clock) -> Option<String> {
+    let mut command = std::process::Command::new("ps");
+    command.args(["-o", columns, "-p", &pid.to_string()]);
+    if clock == Clock::Fixed {
+        command.env("LC_ALL", "C").env("TZ", "UTC0");
+    }
+    let output = command.output().ok()?;
     // `ps` exits 1 for a pid it does not find, with no output.
     Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
@@ -474,9 +489,23 @@ enum State {
     Gone,
 }
 
+/// `holder`'s state. A start that differs from the C-locale, UTC one is
+/// read once more in this process's own locale and zone before the holder
+/// counts as gone: a holder of an older build wrote it so, and a waiter
+/// in the same locale and zone as that holder still waits for it. (A
+/// waiter of an older build reads a holder of this one as gone whenever
+/// its own zone is not UTC: rebuild every test binary that takes the
+/// lock.)
 fn state_of(holder: &Holder) -> State {
     // Without `ps` nothing can be told: the holder may run.
-    ps(holder.pid, "stat=,lstart=").map_or(State::Runs, |line| state_in(holder, &line))
+    let Some(line) = ps(holder.pid, "stat=,lstart=") else {
+        return State::Runs;
+    };
+    match state_in(holder, &line) {
+        State::Gone if !line.is_empty() => ps_in(holder.pid, "stat=,lstart=", Clock::Own)
+            .map_or(State::Gone, |line| state_in(holder, &line)),
+        state => state,
+    }
 }
 
 /// The state `ps -o stat=,lstart=`'s `line` gives `holder`.
@@ -594,6 +623,25 @@ mod tests {
             pid: 7,
             start: start.to_owned(),
         }
+    }
+
+    /// This process's start reads in the C locale and UTC whatever its own
+    /// locale and zone: an English weekday and month, ASCII only.
+    #[test]
+    fn a_start_reads_in_the_c_locale() {
+        let start = own_start();
+        let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        let months = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let parts: Vec<&str> = start.split(' ').collect();
+        assert!(
+            start.is_ascii()
+                && parts.len() == 5
+                && days.contains(&parts[0])
+                && months.contains(&parts[1]),
+            "not a C-locale start: {start:?}"
+        );
     }
 
     #[test]
