@@ -9,7 +9,8 @@ use kui_test_support::gpu_lock::{
     self, GpuSection, Holder, LOCK_ENV, SECTIONS_ENV, WentOn, hold_at, overlaps, sections,
 };
 
-/// What a [`worker`] copy does: `sections`, `hold`, `pass` or `chain`.
+/// What a [`worker`] copy does: `sections`, `hold`, `pass`, `wait` or
+/// `chain`.
 const ROLE_ENV: &str = "KUI_TEST_SUPPORT_WORKER";
 /// The file a `hold` worker writes once it holds the lock.
 const READY_ENV: &str = "KUI_TEST_SUPPORT_READY";
@@ -111,6 +112,18 @@ fn worker() {
             assert!(
                 matches!(section.went_on(), Some(WentOn::Stopped(_))),
                 "{:?}",
+                section.went_on()
+            );
+        }
+        "wait" => {
+            let section = hold_at(
+                &gpu_lock::lock_path(),
+                "a worker waiting",
+                Duration::from_millis(300),
+            );
+            assert!(
+                !section.locked() && matches!(section.went_on(), Some(WentOn::Waited(_))),
+                "the waiter went past a live holder: {:?}",
                 section.went_on()
             );
         }
@@ -234,20 +247,45 @@ fn held(mut worker: Reaped, ready: &Path) -> Reaped {
     panic!("the worker never held the lock");
 }
 
+/// A locale and zone unlike any machine's own: a zone 14 hours ahead of
+/// UTC, and French.
+const ELSEWHERE: [(&str, &str); 3] = [
+    ("TZ", "UTC-14"),
+    ("LANG", "fr_FR.UTF-8"),
+    ("LC_ALL", "fr_FR.UTF-8"),
+];
+
+/// A `hold` worker on `lock` in [`ELSEWHERE`]'s locale and zone, once it
+/// holds the lock.
+fn holding_elsewhere(lock: &Path, ready: &Path) -> Reaped {
+    let mut command = worker_command("hold", lock, None, Some(ready));
+    command.envs(ELSEWHERE);
+    held(Reaped(command.spawn().expect("a worker process")), ready)
+}
+
+/// `pid`'s start as `ps -o lstart=` reads it in [`ELSEWHERE`]'s locale
+/// and zone, its words one space apart.
+fn start_elsewhere(pid: u32) -> String {
+    let read = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .envs(ELSEWHERE)
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&read.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// A holder that runs in another locale and zone is waited for, as any
-/// holder that runs: the start it wrote and the one its waiter reads are
-/// the same text (a zone 14 hours ahead and a French locale on its side,
+/// holder that runs: the start it wrote on its record's second line and
+/// the one its waiter reads are the same text ([`ELSEWHERE`] on its side,
 /// this test's own on the waiter's).
 #[test]
 fn a_holder_in_another_locale_and_zone_is_waited_for() {
     let dir = scratch("locale");
     let (lock, ready) = (dir.join("gpu.lock"), dir.join("ready"));
-    let mut command = worker_command("hold", &lock, None, Some(&ready));
-    command
-        .env("TZ", "UTC-14")
-        .env("LANG", "fr_FR.UTF-8")
-        .env("LC_ALL", "fr_FR.UTF-8");
-    let worker = held(Reaped(command.spawn().expect("a worker process")), &ready);
+    let worker = holding_elsewhere(&lock, &ready);
     let waited = hold_at(
         &lock,
         "a waiter in its own zone",
@@ -262,36 +300,68 @@ fn a_holder_in_another_locale_and_zone_is_waited_for() {
     );
 }
 
-/// A live holder of an older build, which wrote its start in its own
-/// locale and zone, is waited for by a waiter in the same locale and zone:
-/// the record is rewritten as such a holder writes it.
+/// A live holder of an older build, which wrote one line, its start in its
+/// own locale and zone, is waited for by a waiter in the same locale and
+/// zone (both in [`ELSEWHERE`], so the line cannot read as the C-locale,
+/// UTC start by chance): the record is rewritten as such a holder writes
+/// it.
 #[test]
 fn an_older_build_s_holder_is_waited_for() {
     let dir = scratch("older");
     let (lock, ready) = (dir.join("gpu.lock"), dir.join("ready"));
-    let worker = holding(&lock, &ready);
+    let worker = holding_elsewhere(&lock, &ready);
     let pid = worker.0.id();
-    let own = Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()
-        .expect("ps runs");
-    let start = String::from_utf8_lossy(&own.stdout)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let start = start_elsewhere(pid);
     assert!(!start.is_empty(), "ps read the worker's start");
     std::fs::write(&lock, format!("{pid} {start}\n")).expect("rewrite the record");
-    let waited = hold_at(
-        &lock,
-        "a waiter beside an older holder",
-        Duration::from_millis(300),
-    );
+    let waiter = worker_command("wait", &lock, None, None)
+        .envs(ELSEWHERE)
+        .output()
+        .expect("a waiting worker");
     drop(worker);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
-        !waited.locked() && matches!(waited.went_on(), Some(WentOn::Waited(_))),
-        "the waiter went past a live holder of an older build: {:?}",
-        waited.went_on()
+        waiter.status.success(),
+        "the waiter went past a live holder of an older build: {}{}",
+        String::from_utf8_lossy(&waiter.stdout),
+        String::from_utf8_lossy(&waiter.stderr)
+    );
+}
+
+/// A waiter of an older build (a72a26061's: it reads the record's first
+/// line only, and `ps` in its own locale and zone) still reads a live
+/// holder of this build as running when the two share a locale and zone:
+/// here [`ELSEWHERE`], so a first line written in the C locale and UTC
+/// cannot match by chance.
+#[test]
+fn an_older_build_s_waiter_waits_for_a_holder_of_this_one() {
+    let dir = scratch("older-waiter");
+    let (lock, ready) = (dir.join("gpu.lock"), dir.join("ready"));
+    let worker = holding_elsewhere(&lock, &ready);
+    let record = std::fs::read_to_string(&lock).expect("the record");
+    let read = Command::new("ps")
+        .args(["-o", "stat=,lstart=", "-p", &worker.0.id().to_string()])
+        .envs(ELSEWHERE)
+        .output()
+        .expect("ps runs");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&dir);
+    // The older build's parse_holder and state_in, as they were.
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (pid, start) = record
+        .lines()
+        .next()
+        .and_then(|line| line.split_once(' '))
+        .expect("a first line, `<pid> <start>`");
+    let line = String::from_utf8_lossy(&read.stdout);
+    let (flags, read_start) = line
+        .trim()
+        .split_once(char::is_whitespace)
+        .expect("ps read the live worker");
+    assert!(
+        words(read_start) == words(start) && !flags.contains('T'),
+        "an older waiter reads the live holder pid {pid} as gone or stopped: it wrote {start:?}, \
+         ps reads {line:?}"
     );
 }
 

@@ -21,16 +21,27 @@
 //! # A stopped or gone holder
 //!
 //! The holder writes its pid and start time into the file once it has the
-//! lock, and empties it before it lets go. A waiter polls every [`POLL`];
-//! while the lock is taken it reads who holds it, and goes on at once,
-//! without the lock, when that process is stopped or gone. A quiet fence
-//! stops every KUI test process for a window: a stopped process submits
-//! nothing more, and what it submitted is one short pass. A gone one (its
-//! pid ended, or names another process now) left a record the kernel's
-//! lock no longer backs; that is read twice, a poll apart, since a holder
-//! that took the lock that instant has not written itself yet. The waiter
-//! then remembers that holder and never waits for it again. A wait that
-//! counts [`WAIT`] awake goes on too: the backstop.
+//! lock, and empties it before it lets go: `<pid> <start>` on the first
+//! line, the start as `ps -o lstart=` reads it in the holder's own locale
+//! and zone, and the same start read in the C locale and UTC on the second.
+//! A waiter reads a holder that wrote a second line in the C locale and
+//! UTC, whatever its own locale and zone. A holder of an older build wrote
+//! the first line only, and a waiter reads it in its own locale and zone,
+//! as that build's waiters read every holder (they read the first line
+//! only). So a waiter of either build reads a live holder of either build
+//! as running when the two share a locale and zone, and a waiter of this
+//! build reads a holder of this build so whatever either's.
+//!
+//! A waiter polls every [`POLL`]; while the lock is taken it reads who
+//! holds it, and goes on at once, without the lock, when that process is
+//! stopped or gone. A quiet fence stops every KUI test process for a
+//! window: a stopped process submits nothing more, and what it submitted is
+//! one short pass. A gone one (its pid ended, or names another process now)
+//! left a record the kernel's lock no longer backs; that is read twice, a
+//! poll apart, since a holder that took the lock that instant has not
+//! written itself yet. The waiter then remembers that holder and never
+//! waits for it again. A wait that counts [`WAIT`] awake goes on too: the
+//! backstop.
 //!
 //! # Turns
 //!
@@ -108,11 +119,16 @@ pub const YIELD: Duration = Duration::from_millis(150);
 pub struct Holder {
     /// Its pid.
     pub pid: u32,
-    /// When it started, as `ps -o lstart=` reads it in the C locale and
-    /// UTC (`?` when it could not be read): a pid used again names another
-    /// process. Every process writes and reads it alike, whatever its own
-    /// locale variables (`LANG`, `LC_ALL`, `LC_TIME`) and `TZ`.
+    /// When it started, as `ps -o lstart=` reads it in the holder's own
+    /// locale and zone (`?` when it could not be read): a pid used again
+    /// names another process. The record's first line, which every build
+    /// writes and reads.
     pub start: String,
+    /// The same start read in the C locale and UTC, whatever the holder's
+    /// own locale variables (`LANG`, `LC_ALL`, `LC_TIME`) and `TZ`: the
+    /// record's second line. `None` for a holder of an older build, which
+    /// writes the first line only.
+    pub fixed: Option<String>,
 }
 
 /// Why a section runs without the lock.
@@ -232,7 +248,7 @@ pub fn hold(what: &str) -> GpuSection {
 pub fn hold_at(path: &Path, what: &str, wait: Duration) -> GpuSection {
     // Read before any lock: the holder's record is written the moment it
     // holds, never after a `ps` call.
-    let _ = own_start();
+    let _ = (own_start(Clock::Own), own_start(Clock::Fixed));
     if let Some(shared) = share(path, what) {
         return shared;
     }
@@ -409,9 +425,16 @@ fn named(holder: &Holder) -> String {
     format!("pid {} (started {})", holder.pid, holder.start)
 }
 
-/// Write this process into the locked `file`.
+/// Write this process into the locked `file`: its pid and start in its
+/// own locale and zone on the first line (all an older build's waiter
+/// reads), its start in the C locale and UTC on the second.
 fn write_holder(file: &File) {
-    let line = format!("{} {}\n", std::process::id(), own_start());
+    let line = format!(
+        "{} {}\n{}\n",
+        std::process::id(),
+        own_start(Clock::Own),
+        own_start(Clock::Fixed)
+    );
     let mut file = file;
     let _ = file.set_len(0);
     let _ = file.seek(SeekFrom::Start(0));
@@ -426,11 +449,12 @@ fn read_holder(path: &Path) -> Option<Holder> {
 }
 
 fn parse_holder(text: &str) -> Option<Holder> {
-    let line = text.lines().next()?;
-    let (pid, start) = line.split_once(' ')?;
+    let mut lines = text.lines();
+    let (pid, start) = lines.next()?.split_once(' ')?;
     Some(Holder {
         pid: pid.parse().ok()?,
         start: words(start),
+        fixed: lines.next().map(words).filter(|fixed| !fixed.is_empty()),
     })
 }
 
@@ -439,37 +463,36 @@ fn words(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// This process's start, as `ps -o lstart=` reads it; `?` without one.
-fn own_start() -> &'static str {
-    static START: OnceLock<String> = OnceLock::new();
-    START.get_or_init(|| {
-        ps(std::process::id(), "lstart=")
+/// This process's start, as `ps -o lstart=` reads it in `clock`'s locale
+/// and zone; `?` without one.
+fn own_start(clock: Clock) -> &'static str {
+    static OWN: OnceLock<String> = OnceLock::new();
+    static FIXED: OnceLock<String> = OnceLock::new();
+    let start = match clock {
+        Clock::Own => &OWN,
+        Clock::Fixed => &FIXED,
+    };
+    start.get_or_init(|| {
+        ps_in(std::process::id(), "lstart=", clock)
             .map(|start| words(&start))
             .filter(|start| !start.is_empty())
             .unwrap_or_else(|| "?".to_owned())
     })
 }
 
-/// `ps -o <columns> -p <pid>`'s output; `None` when `ps` did not run. It
-/// runs in the C locale and UTC (as lane-run.sh's `pstart` does): a start
-/// time read by a waiter whose locale or zone differs from its holder's
-/// is the same text the holder wrote, so a live holder never reads as
-/// gone.
-fn ps(pid: u32, columns: &str) -> Option<String> {
-    ps_in(pid, columns, Clock::Fixed)
-}
-
 /// The locale and zone a `ps` call reads a start time in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Clock {
-    /// The C locale and UTC: what every holder writes now.
+    /// The C locale and UTC: the same text in every process, whatever its
+    /// own locale and zone. The record's second line.
     Fixed,
-    /// This process's own: what a holder of an older build wrote (see
-    /// [`state_of`]).
+    /// This process's own: the record's first line, all a holder of an
+    /// older build writes.
     Own,
 }
 
-/// [`ps`] in `clock`'s locale and zone.
+/// `ps -o <columns> -p <pid>`'s output in `clock`'s locale and zone;
+/// `None` when `ps` did not run.
 fn ps_in(pid: u32, columns: &str, clock: Clock) -> Option<String> {
     let mut command = std::process::Command::new("ps");
     command.args(["-o", columns, "-p", &pid.to_string()]);
@@ -489,27 +512,24 @@ enum State {
     Gone,
 }
 
-/// `holder`'s state. A start that differs from the C-locale, UTC one is
-/// read once more in this process's own locale and zone before the holder
-/// counts as gone: a holder of an older build wrote it so, and a waiter
-/// in the same locale and zone as that holder still waits for it. (A
-/// waiter of an older build reads a holder of this one as gone whenever
-/// its own zone is not UTC: rebuild every test binary that takes the
-/// lock.)
+/// `holder`'s state, from one `ps` call: in the C locale and UTC against
+/// the start a holder of this build wrote so, else (a holder of an older
+/// build, which wrote no second line) in this process's own locale and
+/// zone against the start it wrote in its own.
 fn state_of(holder: &Holder) -> State {
+    let (clock, start) = holder
+        .fixed
+        .as_deref()
+        .map_or((Clock::Own, holder.start.as_str()), |fixed| {
+            (Clock::Fixed, fixed)
+        });
     // Without `ps` nothing can be told: the holder may run.
-    let Some(line) = ps(holder.pid, "stat=,lstart=") else {
-        return State::Runs;
-    };
-    match state_in(holder, &line) {
-        State::Gone if !line.is_empty() => ps_in(holder.pid, "stat=,lstart=", Clock::Own)
-            .map_or(State::Gone, |line| state_in(holder, &line)),
-        state => state,
-    }
+    ps_in(holder.pid, "stat=,lstart=", clock).map_or(State::Runs, |line| state_in(start, &line))
 }
 
-/// The state `ps -o stat=,lstart=`'s `line` gives `holder`.
-fn state_in(holder: &Holder, line: &str) -> State {
+/// The state `ps -o stat=,lstart=`'s `line` gives a holder that wrote its
+/// start as `start`.
+fn state_in(start_written: &str, line: &str) -> State {
     let Some((flags, start)) = line.trim().split_once(char::is_whitespace) else {
         return if line.trim().is_empty() {
             State::Gone
@@ -517,7 +537,7 @@ fn state_in(holder: &Holder, line: &str) -> State {
             State::Runs
         };
     };
-    if holder.start != "?" && words(start) != holder.start {
+    if start_written != "?" && words(start) != start_written {
         State::Gone
     } else if flags.contains('T') {
         State::Stopped
@@ -618,51 +638,107 @@ pub fn overlaps(sections: &[Section]) -> usize {
 mod tests {
     use super::*;
 
-    fn holder(start: &str) -> Holder {
-        Holder {
-            pid: 7,
-            start: start.to_owned(),
-        }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    /// A C-locale `ps -o lstart=` start (`Thu Dec 17 13:49:00 2026`) as
+    /// seconds from 1970-01-01 00:00:00 in the zone it was read in.
+    fn seconds(start: &str) -> Option<i64> {
+        let parts: Vec<&str> = start.split(' ').collect();
+        let [_, month, day, time, year] = parts.as_slice() else {
+            return None;
+        };
+        let month = i64::try_from(MONTHS.iter().position(|name| name == month)?).ok()? + 1;
+        let (day, year): (i64, i64) = (day.parse().ok()?, year.parse().ok()?);
+        let clock: Vec<i64> = time
+            .split(':')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        let [hours, minutes, secs] = clock.as_slice() else {
+            return None;
+        };
+        // Days from the civil date (H. Hinnant's days_from_civil).
+        let year = if month <= 2 { year - 1 } else { year };
+        let era = year.div_euclid(400);
+        let of_era = year - era * 400;
+        let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+        let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+        Some(days * 86_400 + hours * 3_600 + minutes * 60 + secs)
     }
 
-    /// This process's start reads in the C locale and UTC whatever its own
-    /// locale and zone: an English weekday and month, ASCII only.
+    /// This process's start read in the C locale and UTC reads so whatever
+    /// its own locale and zone: an English weekday and month, ASCII only,
+    /// and 14 hours before the same start read in a zone 14 hours ahead.
+    /// Its own start is what `ps` reads in its own locale and zone.
     #[test]
-    fn a_start_reads_in_the_c_locale() {
-        let start = own_start();
+    fn a_fixed_start_reads_in_the_c_locale_and_utc() {
+        let start = own_start(Clock::Fixed);
         let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-        let months = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
         let parts: Vec<&str> = start.split(' ').collect();
         assert!(
             start.is_ascii()
                 && parts.len() == 5
                 && days.contains(&parts[0])
-                && months.contains(&parts[1]),
+                && MONTHS.contains(&parts[1]),
             "not a C-locale start: {start:?}"
         );
+        let read = |tz: Option<&str>| {
+            let mut command = std::process::Command::new("ps");
+            command.args(["-o", "lstart=", "-p", &std::process::id().to_string()]);
+            if let Some(tz) = tz {
+                command.env("LC_ALL", "C").env("TZ", tz);
+            }
+            let output = command.output().expect("ps runs");
+            words(&String::from_utf8_lossy(&output.stdout))
+        };
+        let ahead = read(Some("UTC-14"));
+        assert_eq!(
+            seconds(&ahead)
+                .zip(seconds(start))
+                .map(|(ahead, utc)| ahead - utc),
+            Some(14 * 3_600),
+            "not a UTC start: {start:?}, and {ahead:?} 14 hours ahead"
+        );
+        assert_eq!(own_start(Clock::Own), read(None), "its own start");
+    }
+
+    #[test]
+    fn a_start_reads_as_seconds() {
+        assert_eq!(seconds("Thu Jan 1 00:00:00 1970"), Some(0));
+        assert_eq!(
+            seconds("Fri Dec 18 02:58:37 2026").zip(seconds("Thu Dec 17 12:58:37 2026")),
+            Some((1_797_562_717, 1_797_512_317)),
+            "across a day"
+        );
+        assert_eq!(
+            seconds("Fri Jan 1 13:00:00 2027"),
+            seconds("Thu Dec 31 23:00:00 2026").map(|utc| utc + 14 * 3_600),
+            "across a year"
+        );
+        assert_eq!(seconds("Thu Dec 17 12:58 2026"), None);
     }
 
     #[test]
     fn a_holder_s_state_reads_from_ps() {
         let start = "Wed Dec 16 09:30:12 2026";
         assert_eq!(
-            state_in(&holder(start), "S    Wed Dec 16 09:30:12 2026"),
+            state_in(start, "S    Wed Dec 16 09:30:12 2026"),
             State::Runs
         );
         assert_eq!(
-            state_in(&holder(start), "T   Wed Dec 16  09:30:12 2026"),
+            state_in(start, "T   Wed Dec 16  09:30:12 2026"),
             State::Stopped
         );
-        assert_eq!(state_in(&holder(start), ""), State::Gone, "no such pid");
+        assert_eq!(state_in(start, ""), State::Gone, "no such pid");
         assert_eq!(
-            state_in(&holder(start), "S Wed Dec 16 10:00:00 2026"),
+            state_in(start, "S Wed Dec 16 10:00:00 2026"),
             State::Gone,
             "the pid names another process now"
         );
         assert_eq!(
-            state_in(&holder("?"), "T Wed Dec 16 10:00:00 2026"),
+            state_in("?", "T Wed Dec 16 10:00:00 2026"),
             State::Stopped,
             "an unknown start trusts the pid"
         );
@@ -671,11 +747,27 @@ mod tests {
     #[test]
     fn a_holder_s_record_reads_back() {
         assert_eq!(
+            parse_holder("42 Wed Dec 16  09:30:12 2026\nWed Dec 16 14:30:12 2026\n"),
+            Some(Holder {
+                pid: 42,
+                start: "Wed Dec 16 09:30:12 2026".to_owned(),
+                fixed: Some("Wed Dec 16 14:30:12 2026".to_owned()),
+            }),
+            "this build's record: its own start, then the C-locale, UTC one"
+        );
+        assert_eq!(
             parse_holder("42 Wed Dec 16  09:30:12 2026\n"),
             Some(Holder {
                 pid: 42,
-                start: "Wed Dec 16 09:30:12 2026".to_owned()
-            })
+                start: "Wed Dec 16 09:30:12 2026".to_owned(),
+                fixed: None,
+            }),
+            "an older build's record: the first line alone"
+        );
+        assert_eq!(
+            parse_holder("42 ?\n\n").and_then(|holder| holder.fixed),
+            None,
+            "an empty second line"
         );
         assert_eq!(parse_holder(""), None, "an emptied file names no holder");
         assert_eq!(parse_holder("x ?"), None);
