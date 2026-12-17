@@ -268,8 +268,9 @@ where
                 // A key the rows leave, with a Command or a Control held
                 // from before they took the keys (a Command-click, then
                 // K), is a chord to the person holding it: as any chord,
-                // it closes the menu before it goes on.
-                if chord && handled == Handled::No {
+                // it closes the menu before it goes on. A chord pressed
+                // fresh was closed by `key_down` already.
+                if chord && !is_chord(modifiers) && handled == Handled::No {
                     let _ = cx.dismiss(Reason::Key);
                 }
                 handled
