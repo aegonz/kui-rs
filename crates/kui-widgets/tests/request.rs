@@ -213,6 +213,16 @@ fn reload_or_fail(page: &mut Page, marks: &mut Marks) {
     });
 }
 
+/// The app's reload through `Call::try_start`: counted, and refused with
+/// nothing started while a request is pending.
+fn reload_unless_busy(page: &mut Page, marks: &mut Marks) {
+    if page.items.current().is_pending() {
+        page.reloads.edit(marks, |n| *n += 1);
+        return;
+    }
+    reload(page, marks);
+}
+
 /// The app's reload, run from `node`: it notes the node.
 fn reload_from(cx: &mut ActionCx<'_>, page: StateId<Page>, node: NodeId, (): ()) {
     let _ = cx.update(page, |page, marks| {
@@ -304,6 +314,9 @@ enum Show {
     Lone,
     /// As `Spinner`, its reach read from the page's `latest_link`.
     Latest,
+    /// As `Spinner`, Retry refused while a request is pending, as a
+    /// `Call::try_start` is.
+    Busy,
 }
 
 /// A plain view: one skeleton row per item.
@@ -343,6 +356,7 @@ impl Component for View {
         let switched = *ui.read(&ui.state(st).switched);
         let retry = match self.show {
             Show::Stopped => Action::on(st, reload_or_fail),
+            Show::Busy => Action::on(st, reload_unless_busy),
             _ => Action::on(st, reload),
         };
         let loading = match self.show {
@@ -380,7 +394,7 @@ impl Component for View {
                                 .updated(Page::updated_at(st)),
                         );
                     }
-                    Show::Spinner | Show::Rows | Show::Stopped => {
+                    Show::Spinner | Show::Rows | Show::Stopped | Show::Busy => {
                         let (items, link) = if switched {
                             (Page::others(st), Page::other_link(st))
                         } else {
@@ -1532,6 +1546,84 @@ fn a_replaced_states_request_is_not_the_press() {
     assert_ne!(window.look(retry), blocked, "not the press's request");
     let _ = window.click(retry);
     assert_eq!(window.reloads(), 2, "a press runs the app's action");
+}
+
+/// A request begun again under the number a press's request had, as an
+/// app's new `Call` on the same cell numbers from 1 again, is not the
+/// press's: its spinner waits as an automatic retry's does, the key does
+/// not look blocked, and a press runs the app's action.
+#[test]
+fn a_request_begun_again_under_the_number_of_the_press_is_not_the_press() {
+    let mut window = Window::new(Show::Lone);
+    let lone = window.lone(None);
+    window.write_lone(lone, |items| {
+        items.begin(ReqId::new(1));
+        let _ = items.finish(ReqId::new(1), Err(Failure::TimedOut));
+    });
+    let _ = window.next();
+    let [retry] = window.of_kind(BUTTON)[..] else {
+        panic!("Retry");
+    };
+    let _ = window.click(retry);
+    assert_eq!(window.reloads(), 1);
+    let _ = window.frame(window.now + 500 * MS);
+    let blocked = window.look(retry);
+    window.write_lone(lone, |items| {
+        let _ = items.finish(ReqId::new(1), Err(Failure::TimedOut));
+    });
+    let _ = window.next();
+    assert_ne!(window.look(retry), blocked, "answered");
+
+    window.write_lone(lone, |items| items.begin(ReqId::new(1)));
+    let _ = window.next();
+    let started = window.now;
+    let spinner = window.of_kind(SPINNER)[0];
+    assert!(!window.spins(spinner), "an automatic retry waits");
+    let _ = window.frame(started + 500 * MS);
+    assert!(window.spins(spinner), "500 ms into it");
+    assert_ne!(window.look(retry), blocked, "not the press's request");
+    let _ = window.click(retry);
+    assert_eq!(window.reloads(), 2, "a press runs the app's action");
+    let _ = window.click(retry);
+    assert_eq!(
+        window.reloads(),
+        2,
+        "and the request it started over the automatic one is its own"
+    );
+}
+
+/// A press whose action starts no request (the app's `try_start` refused
+/// as busy while an automatic retry is pending) takes none for its own:
+/// the automatic retry's spinner waits its 300 ms. A press once that has
+/// settled starts a request, and its spinner shows at once.
+#[test]
+fn a_press_that_starts_no_request_takes_none_for_its_own() {
+    let mut window = Window::new(Show::Busy);
+    window.fail(Failure::TimedOut);
+    let [retry] = window.of_kind(BUTTON)[..] else {
+        panic!("Retry");
+    };
+    let spinner = window.of_kind(SPINNER)[0];
+    let _ = window.begin();
+    let started = window.now;
+    let _ = window.click(retry);
+    assert_eq!(window.reloads(), 1, "the press ran the app's action");
+    assert_eq!(
+        window.remote().pending(),
+        Some(ReqId::new(2)),
+        "which started nothing"
+    );
+    assert!(
+        !window.spins(spinner),
+        "the automatic retry's spinner waits"
+    );
+    let _ = window.frame(started + 500 * MS);
+    assert!(window.spins(spinner), "500 ms into it");
+    let _ = window.settle(Err(Failure::TimedOut));
+    assert!(!window.spins(spinner), "settled");
+    let _ = window.click(retry);
+    assert_eq!(window.remote().pending(), Some(ReqId::new(3)));
+    assert!(window.spins(spinner), "the press's own: at once");
 }
 
 /// A reach read through a lens on a `Latest` cell, as a link's state is:

@@ -229,20 +229,25 @@ kui_core::state! {
     /// not a flag, so it never needs clearing; with its state and cell, so
     /// a presenter given another remote, or a state put in the place of a
     /// removed one (whose cell may take the removed cell's source id),
-    /// never takes that one's request for the press. An app that starts
-    /// its numbers again on the same cell (a new `Call`) may see one
-    /// automatic request taken for a press until it settles.
+    /// never takes that one's request for the press; with the cell's edit
+    /// count after its start, so a request begun again under the same
+    /// number (an app's new `Call` on the cell numbers from 1 again) is not
+    /// it. An edit of the cell by the app while the request is pending ends
+    /// the press's hold on it.
     struct Pressed {
         req: Local<Option<Started>>,
     }
 }
 
-/// A request, by the state and the remote cell it was started on, and its
-/// number.
-type Started = (ErasedStateId, u32, ReqId);
+/// A request, by the state and the remote cell it was started on, its
+/// number, and the cell's edit count after its start: a `Call` makes no
+/// edit that leaves its request pending (a busy check reads without one; a
+/// superseding start and a cancel end it), so the count holds until the
+/// request ends, and a later start is a later edit.
+type Started = (ErasedStateId, u32, ReqId, u32);
 
-/// A press on Retry: the app's action, then the number of the request it
-/// started. A press while that request is pending does nothing.
+/// A press on Retry: the app's action, then the request it started,
+/// remembered. A press while that request is pending does nothing.
 struct Retry<S, T, E, A> {
     app: A,
     remote: Lens<S, Local<Remote<T, E>>>,
@@ -274,19 +279,24 @@ where
         let state = lease.state(self.remote.state())?;
         let cell = self.remote.get(state);
         let req = cell.get(lease).pending()?;
-        Some((self.remote.state().erased(), cell.src(), req))
+        let begun = cell.revision(lease);
+        Some((self.remote.state().erased(), cell.src(), req, begun))
     }
 
     /// A press: nothing while the request it started is still pending,
     /// else the app's action through `run`, and the request it started
-    /// remembered.
+    /// remembered. Only a request it started: an action that starts none
+    /// (a `try_start` refused as busy) leaves the pending request as it
+    /// was, and that one is not the press's. An action's own edit of the
+    /// cell that leaves the request pending counts as a start.
     fn press(&self, lease: &mut Lease<'_>, run: impl FnOnce(&A, &mut Lease<'_>)) {
         let pressed = lease.state(self.pressed).and_then(|p| *p.req.get(lease));
-        if self.pending(lease).is_some_and(|now| Some(now) == pressed) {
+        let before = self.pending(lease);
+        if before.is_some_and(|now| Some(now) == pressed) {
             return;
         }
         run(&self.app, lease);
-        if let Some(now) = self.pending(lease) {
+        if let Some(now) = self.pending(lease).filter(|&now| Some(now) != before) {
             let _ = lease.update(self.pressed, |p, marks| p.req.set(marks, Some(now)));
         }
     }
@@ -593,6 +603,7 @@ where
         let cell = ui.field(self.remote);
         let (state, src) = (self.remote.state().erased(), cell.src());
         let remote = ui.read(cell);
+        let begun = ui.revision(cell);
         let pressed = ui.own::<Pressed>();
         let by_press = *ui.read(&ui.state(pressed).req);
         let retry = Retry {
@@ -603,7 +614,7 @@ where
         // The request a press on Retry started: its spinner at once.
         let answering = remote
             .pending()
-            .is_some_and(|req| by_press == Some((state, src, req)));
+            .is_some_and(|req| by_press == Some((state, src, req, begun)));
         let after = if answering {
             Duration::ZERO
         } else {

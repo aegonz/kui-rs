@@ -226,6 +226,48 @@ fn try_start_refuses_while_a_request_is_pending() {
     assert_eq!(settled(&mut harness, st), ready(1, "a!"));
 }
 
+/// A press on a Retry key keeps its request by the remote's edit count
+/// (kui-widgets' Request), so only a start or the end of a request moves
+/// it: a cancel with nothing pending, a busy check and a frame while the
+/// request is pending make no edit.
+#[test]
+fn only_a_start_or_an_end_moves_the_remotes_edit_count() {
+    let runtime = workers(2);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let open = Arc::clone(&gate);
+    let (mut harness, st) = window(&runtime, Serve::default(), move |body| {
+        let gate = Arc::clone(&gate);
+        async move {
+            let _permit = gate.acquire().await.expect("an open gate");
+            Ok(format!("{body}!"))
+        }
+    });
+    let count = |harness: &mut Harness| {
+        let lease = harness.core_mut().lease();
+        lease.state(st).expect("the state").found.revision(&lease)
+    };
+    let cancel = |harness: &mut Harness| {
+        harness
+            .edit(|lease| lease.update(st, |s, marks| s.call.get_mut().cancel(&mut s.found, marks)))
+    };
+    let idle = count(&mut harness);
+    assert_eq!(cancel(&mut harness), Some(Ok(None)));
+    assert_eq!(count(&mut harness), idle, "nothing to cancel: no edit");
+    assert_eq!(try_start(&mut harness, st, "a"), Ok(ReqId::new(1)));
+    let begun = count(&mut harness);
+    assert_eq!(begun, idle.wrapping_add(1), "a start is one edit");
+    assert_eq!(try_start(&mut harness, st, "b"), Err(Refused::Busy));
+    harness.step();
+    assert_eq!(count(&mut harness), begun, "a busy check and a frame: none");
+    assert_eq!(cancel(&mut harness), Some(Ok(Some(ReqId::new(1)))));
+    assert_eq!(
+        count(&mut harness),
+        begun.wrapping_add(1),
+        "a cancel ends it in one"
+    );
+    open.add_permits(1);
+}
+
 /// A run's guard: counts the runs alive at once, and the most there were.
 struct Live(Arc<(AtomicUsize, AtomicUsize)>);
 
