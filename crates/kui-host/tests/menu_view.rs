@@ -579,8 +579,10 @@ mod mac {
     }
 
     /// The events at `level` and above while `run` runs, each as its
-    /// fields, ` name=value` apiece.
+    /// fields, ` name=value` apiece. No line is missed for another thread
+    /// having reached it first ([`kui_host::testing::hold_interest`]).
     fn captured(level: tracing::Level, run: impl FnOnce()) -> Vec<String> {
+        kui_host::testing::hold_interest();
         let lines = Arc::new(Mutex::new(Vec::new()));
         let capture = Capture {
             level,
