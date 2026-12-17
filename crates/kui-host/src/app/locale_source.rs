@@ -1293,7 +1293,8 @@ mod tests {
     /// Every key the self-check asks for is in a checked read: the check
     /// compares no key with no golden, so a key the read leaves out or
     /// spells otherwise would turn a check off unseen. In each fixture
-    /// locale and the current one.
+    /// locale and the current one: a failure with `None` names the
+    /// machine's own locale and settings.
     #[test]
     fn a_checked_read_holds_every_key_the_check_asks_for() {
         use kui_locale::testing::FIXTURE_IDS;

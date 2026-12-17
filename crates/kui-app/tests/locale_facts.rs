@@ -5,8 +5,8 @@
 //!
 //! - A change no node reads builds nothing and presents nothing, a locale's
 //!   and a day's alike; its handlers still run.
-//! - The first frame that reads a fact allocates nothing: the read edges'
-//!   columns were sized for the facts as the window was made.
+//! - The first frame that reads a fact allocates nothing, as the first that
+//!   reads an app's local: the read edges' columns hold both ids.
 //! - A node that sizes local times reads the zone's count, and follows a
 //!   zone change in Measure with no wall-clock flag.
 //! - A pin holds through the OS's changes, which today still follows, and
@@ -18,6 +18,10 @@
 //!   it uncovers.
 //! - The facts keep their order with input: a click that came before them
 //!   is dispatched under the old facts, before the handlers run.
+//! - A pin made by app code runs the handlers before the frame that shows
+//!   it, wherever the code ran: a click handler (the frame shows the
+//!   readers and the handlers' text together), an app event's handler and
+//!   an appearance handler (on a covered window too, with no frame).
 //!
 //! Two of the design's harness rows (§6.1) are here, gated exactly:
 //! `core/locale_change_1k` (a locale change visits the 1,000 nodes that
@@ -30,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kui_app::testing::{Env, Harness};
-use kui_app::{LocaleCx, SetupCx};
+use kui_app::{AppEvent, LocaleCx, SetupCx, SystemColorScheme};
 use kui_core::cells::Local;
 use kui_core::input::{Event, Handled};
 use kui_core::layout::Size;
@@ -57,19 +61,42 @@ kui_core::state! {
     }
 }
 
-/// A root that logs each press.
+/// A root that logs each press, and pins `pin` in its handler of the
+/// first.
 struct Root {
     log: Log,
+    pin: Option<Arc<Locale>>,
 }
 
 impl Body for Root {
-    fn event(&mut self, _cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
         if let Event::Down { .. } = event {
             self.log.lock().expect("log").push("down".to_owned());
+            if let Some(pin) = self.pin.take() {
+                assert!(cx.lease().pin_locale(Some(pin)));
+            }
             return Handled::Yes;
         }
         Handled::No
     }
+}
+
+/// Where a window's app code pins a locale: the routes a pin takes in an
+/// app, each settled by the window on its own.
+#[derive(Default)]
+struct Pins {
+    /// In setup.
+    setup: Option<Arc<Locale>>,
+    /// In the root's handler of its first press.
+    click: Option<Arc<Locale>>,
+    /// In an app event's handler.
+    app_event: Option<Arc<Locale>>,
+    /// In an appearance handler: this locale at its first run, the ASCII
+    /// one at its second.
+    appearance: Option<Arc<Locale>>,
+    /// In a second locale handler: when the first locale shows, pin the
+    /// second.
+    redirect: Option<(Arc<Locale>, Arc<Locale>)>,
 }
 
 /// What a [`Reader`] reads.
@@ -208,6 +235,21 @@ fn label(locale: &Locale) -> String {
 /// A window whose root logs presses, with a locale handler that logs each
 /// change and redoes the labels; `pin` is pinned in setup.
 fn window(pin: Option<Arc<Locale>>) -> (Harness, Log, StateId<Labels>) {
+    window_with(Pins {
+        setup: pin,
+        ..Pins::default()
+    })
+}
+
+/// [`window`], pinning in the routes `pins` names.
+fn window_with(pins: Pins) -> (Harness, Log, StateId<Labels>) {
+    let Pins {
+        setup: pin,
+        click,
+        app_event,
+        appearance,
+        redirect,
+    } = pins;
     let log = Log::default();
     let ids = Arc::new(Mutex::new(None));
     let (in_setup, id_out) = (Arc::clone(&log), Arc::clone(&ids));
@@ -224,13 +266,44 @@ fn window(pin: Option<Arc<Locale>>) -> (Harness, Log, StateId<Labels>) {
         cx.set_flags(root, NodeFlags::POINTER)
             .expect("the root takes the pointer");
         *id_out.lock().expect("ids") = Some(labels);
+        if let Some(pin) = app_event {
+            let log = Arc::clone(&in_setup);
+            cx.on_app_event(move |cx, _| {
+                log.lock().expect("log").push("app".to_owned());
+                assert!(cx.pin_locale(Some(Arc::clone(&pin))));
+            });
+        }
+        if let Some(pin) = appearance {
+            let log = Arc::clone(&in_setup);
+            let mut runs = 0;
+            cx.on_appearance(move |cx| {
+                log.lock().expect("log").push("appearance".to_owned());
+                runs += 1;
+                let to = if runs == 1 {
+                    Arc::clone(&pin)
+                } else {
+                    Locale::ascii()
+                };
+                assert!(cx.pin_locale(Some(to)));
+            });
+        }
         let handled = Arc::clone(&in_setup);
         cx.on_locale(move |cx: &mut LocaleCx<'_>| {
             handled.lock().expect("log").push(line(cx.change()));
             let text = label(cx.locale());
             cx.update(labels, |s, marks| s.label.set(marks, text));
         });
-        Root { log: in_setup }
+        if let Some((from, to)) = redirect {
+            cx.on_locale(move |cx: &mut LocaleCx<'_>| {
+                if cx.locale().id() == from.id() {
+                    assert!(cx.pin_locale(Some(Arc::clone(&to))));
+                }
+            });
+        }
+        Root {
+            log: in_setup,
+            pin: click,
+        }
     };
     let harness = Harness::with_root(Env::PANEL, Config::default(), setup);
     let labels = ids.lock().expect("ids").expect("setup ran");
@@ -242,6 +315,7 @@ fn window(pin: Option<Arc<Locale>>) -> (Harness, Log, StateId<Labels>) {
 fn bare() -> Harness {
     Harness::with_root(Env::PANEL, Config::default(), |_: &mut SetupCx<'_>| Root {
         log: Log::default(),
+        pin: None,
     })
 }
 
@@ -262,6 +336,20 @@ fn mount(harness: &mut Harness, reads: Reads) -> NodeId {
 
 fn reader(harness: &Harness, node: NodeId) -> &Reader {
     harness.body::<Reader>(node).expect("a reader")
+}
+
+/// The labels' text now, read untracked through a lease (before the
+/// harness's edit settles anything).
+fn label_now(harness: &mut Harness, labels: StateId<Labels>) -> String {
+    harness.edit(|lease| {
+        let lease = &*lease;
+        lease
+            .state(labels)
+            .expect("labels")
+            .label
+            .get(lease)
+            .clone()
+    })
 }
 
 fn taken(log: &Log) -> Vec<String> {
@@ -465,6 +553,98 @@ fn a_covered_window_shows_the_change_when_it_uncovers() {
     assert_eq!(reader(&harness, node).locale, "de_DE");
 }
 
+/// Council B1: a pin in a click handler (any input handler, an undo
+/// command) runs the app's locale handlers before the frame that shows
+/// it, so that one frame shows the readers and the handlers' text in the
+/// pinned locale together.
+#[test]
+fn a_pin_in_a_click_handler_runs_the_handlers_before_its_frame() {
+    let (mut harness, log, labels) = window_with(Pins {
+        click: Some(german()),
+        ..Pins::default()
+    });
+    let label = mount(&mut harness, Reads::Label(labels));
+    let locale = mount(&mut harness, Reads::Locale);
+    let _ = harness.steps(4);
+    assert_eq!(reader(&harness, label).label, "1.5");
+
+    harness.pointer_click(100.0, 100.0);
+    let _ = harness.step();
+    assert_eq!(taken(&log), ["down", "locale locale"]);
+    assert_eq!(reader(&harness, locale).locale, "de_DE");
+    assert_eq!(reader(&harness, label).label, "1,5", "in the same frame");
+}
+
+/// A pin a locale handler makes runs the handlers again in the same
+/// settle, before the frame: a handler that sends one locale on to
+/// another (a redirect) shows the second, with the handlers' text in it.
+#[test]
+fn a_handlers_own_pin_runs_them_again_before_the_frame() {
+    let (mut harness, log, labels) = window_with(Pins {
+        click: Some(german()),
+        redirect: Some((german(), french())),
+        ..Pins::default()
+    });
+    let label = mount(&mut harness, Reads::Label(labels));
+    let locale = mount(&mut harness, Reads::Locale);
+    let _ = harness.steps(4);
+
+    harness.pointer_click(100.0, 100.0);
+    let _ = harness.step();
+    assert_eq!(taken(&log), ["down", "locale locale", "locale locale"]);
+    assert_eq!(reader(&harness, locale).locale, "fr_FR");
+    assert_eq!(reader(&harness, label).label, "1,5", "in the same frame");
+}
+
+/// Council I2: a pin in an app event's handler runs the locale handlers in
+/// that event, as the window handles it: a covered window runs them with no
+/// frame, so text it hands the host is not held until it uncovers.
+#[test]
+fn a_pin_in_an_app_events_handler_runs_the_handlers_in_it() {
+    let (mut harness, log, labels) = window_with(Pins {
+        app_event: Some(german()),
+        ..Pins::default()
+    });
+    let _ = harness.steps(4);
+    harness.send(WindowEvent::Occluded { occluded: true });
+    let now = harness.now();
+    harness.run_until(now);
+    let builds = harness.core().builds();
+
+    harness.app_event(AppEvent::OpenUrl("kui-test://pin".to_owned()));
+    let _ = harness.steps(2);
+    assert_eq!(taken(&log), ["app", "locale locale"]);
+    assert_eq!(harness.core().builds(), builds, "with no frame");
+    assert_eq!(label_now(&mut harness, labels), "1,5");
+}
+
+/// Council I2: a pin in an appearance handler runs the locale handlers
+/// with it, for a colour scheme change and for a change of the OS's
+/// motion and power settings, on a covered window too.
+#[test]
+fn a_pin_in_an_appearance_handler_runs_the_handlers_with_it() {
+    let (mut harness, log, labels) = window_with(Pins {
+        appearance: Some(german()),
+        ..Pins::default()
+    });
+    let _ = harness.steps(4);
+    harness.send(WindowEvent::Occluded { occluded: true });
+    let now = harness.now();
+    harness.run_until(now);
+    let builds = harness.core().builds();
+
+    harness.color_scheme(SystemColorScheme::Dark);
+    let _ = harness.steps(2);
+    assert_eq!(taken(&log), ["appearance", "locale locale"]);
+    assert_eq!(label_now(&mut harness, labels), "1,5");
+
+    harness.system_preferences(true, false);
+    let _ = harness.steps(2);
+    assert_eq!(taken(&log), ["appearance", "locale locale"]);
+    assert_eq!(label_now(&mut harness, labels), "1.5");
+    assert_eq!(harness.core().builds(), builds, "with no frame");
+}
+
 /// Council P17: a click that came before the facts is dispatched before
 /// the handlers run, though input otherwise waits for the frame's produce
 /// point; one that came after them, after.
@@ -538,7 +718,9 @@ fn core_locale_change_1k() {
 
 /// The design's `core/day_change` row (§6.1): 1,000 figures that read the
 /// locale and 10 relative-day labels that read today. A day change runs
-/// Paint for the 10 and no other node, and runs no Measure.
+/// Paint for the 10 and no other node, and runs no Measure. (The host's
+/// window loop asks for the frame as for an app event, a rebuild; the row
+/// counts what the frame runs.)
 #[test]
 fn core_day_change() {
     let mut harness = bare();

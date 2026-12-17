@@ -175,7 +175,8 @@ fn facts(locale: &Arc<Locale>, today: CivilDate, zone: u32, seq: u64) -> LocaleF
 }
 
 /// A window is born with the ASCII locale, today unread and no pin; its
-/// three locals hold the first source ids past the cells'.
+/// three locals hold the first source ids past the cells', which the read
+/// edges' columns hold from the start.
 #[test]
 fn a_window_is_born_with_the_ascii_facts() {
     let mut w = W::new();
@@ -190,6 +191,9 @@ fn a_window_is_born_with_the_ascii_facts() {
         [first + 1, first + 2]
     );
     assert_eq!(w.phases.states.sources_end(), first + 3);
+    // The read edges' columns hold them from the window's birth, with no
+    // state inserted to reserve them: a first read grows no column.
+    assert!(w.phases.edges.source_room() >= (first + 3) as usize);
 }
 
 /// Test 15's core half: a locale change re-runs the locale's readers in
@@ -411,4 +415,39 @@ fn a_handlers_write_joins_the_facts_marking() {
     assert_eq!(change, LocaleChange::LOCALE, "the pin's");
     assert_eq!(ran, [LocaleChange::LOCALE, LocaleChange::LOCALE]);
     assert_eq!(w.phases.take_locale_change(), LocaleChange::NONE);
+}
+
+/// Council I1: facts that arrive while other marks wait leave those marks
+/// to the frame: a write made for it still reads as marked
+/// (`Local::marked`, which an inbox apply reads), and the frame takes the
+/// facts' marks with it.
+#[test]
+fn facts_with_marks_waiting_leave_them_for_the_frame() {
+    let mut w = W::new();
+    let text = w
+        .phases
+        .lease()
+        .insert_state(|cx| Text { label: cx.local(0) });
+    let reader = w.mount(Reads::Locale);
+    w.settle();
+
+    let _ = w
+        .phases
+        .lease()
+        .update(text, |s, marks| s.label.set(marks, 1));
+    let de = german();
+    let change = w.phases.set_facts(&facts(&de, TODAY_UNREAD, 0, 1));
+    assert_eq!(change, LocaleChange::LOCALE);
+    let label = &w.phases.states.get(text).expect("the state").label;
+    assert!(
+        label.marked(&w.phases.marks),
+        "the write waits for the frame"
+    );
+    assert!(w.phases.wants_frame());
+    w.settle();
+    assert_eq!(
+        w.seen(reader).0,
+        de.epoch(),
+        "the frame took the facts' marks"
+    );
 }

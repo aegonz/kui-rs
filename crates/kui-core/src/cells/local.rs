@@ -58,7 +58,9 @@ impl<T> Local<T> {
 
     /// Whether the local's last edit still waits among the window's marks:
     /// it was edited since the window last propagated them (each frame's
-    /// propagate, a lane boundary's, or a covered window's ingest). An inbox
+    /// propagate, a lane boundary's, a covered window's ingest, or a change
+    /// of the window's locale facts when no other mark waited, which takes
+    /// the writes of the app's locale handlers with it). An inbox
     /// apply reads it to tell a write made for the frame it joins from an
     /// older one; a `set` to an equal value marks nothing, so a local kept
     /// for the purpose is bumped with [`Self::edit`]. One pass over the
