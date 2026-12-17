@@ -210,6 +210,13 @@ where
 /// What a control does when it is activated: an [`Action`] (with no
 /// argument), or nothing (`()`). Data, so the props still compare.
 pub trait Click: Copy + PartialEq + Send + 'static {
+    /// Whether a press does anything. `()`, the no-op, says no, so a
+    /// control can leave out what only an action needs: a `Request` with
+    /// `()` shows no Retry key and owns no state for its press. Every
+    /// other type says yes, an app's own type that does nothing included,
+    /// and so does a wrapper that runs another action.
+    const HAS_ACTION: bool = true;
+
     /// Run it, through the window's lease, in the input's frame.
     fn click(&self, lease: &mut Lease<'_>);
 
@@ -223,6 +230,8 @@ pub trait Click: Copy + PartialEq + Send + 'static {
 }
 
 impl Click for () {
+    const HAS_ACTION: bool = false;
+
     fn click(&self, _lease: &mut Lease<'_>) {}
 }
 
