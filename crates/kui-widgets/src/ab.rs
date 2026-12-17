@@ -2745,8 +2745,9 @@ enum InputStep {
 /// whole input path of an app window with no tip, hover, press, click and
 /// an unhandled wheel with their frames: a change to those branches moves
 /// it. Each frame asserts its input's mark: the pointer on the button, the
-/// press's time written, the click counted, and the wheel's time written
-/// with nothing run.
+/// press's time written, the click counted, and the wheel hit-tested (a
+/// wheel the core drops tests nothing) with its time written and nothing
+/// run.
 pub struct AppRootInputLoad {
     phases: Phases,
     delta: FrameDelta,
@@ -2759,6 +2760,9 @@ pub struct AppRootInputLoad {
     /// The frames sent: the step is the count's rest by four, the button
     /// its quotient's by the count of buttons.
     sent: usize,
+    /// The hit tests the last frame's dispatch ran: a wheel the core
+    /// dropped runs none.
+    dispatch_hits: u64,
 }
 
 impl AppRootInputLoad {
@@ -2799,6 +2803,7 @@ impl AppRootInputLoad {
             buttons: Vec::new(),
             middles: Vec::new(),
             sent: 0,
+            dispatch_hits: 0,
         };
         load.settle();
         let root = load.phases.root();
@@ -2824,7 +2829,9 @@ impl AppRootInputLoad {
     /// the frame's visits.
     fn run(&mut self) -> Visits {
         self.now += INPUT_FRAME;
+        let hits = self.phases.visits().hit_tests();
         self.phases.dispatch(&mut self.pending, self.now);
+        self.dispatch_hits = self.phases.visits().hit_tests() - hits;
         self.delta.reset();
         let before = self.phases.visits();
         self.phases.frame_sampled(false, self.now, &mut self.delta);
@@ -2901,6 +2908,10 @@ impl AppRootInputLoad {
             InputStep::Down => assert_eq!(input.press, Some(self.now), "the press's time written"),
             InputStep::Up => assert_eq!(self.clicks(), clicks + 1, "one click"),
             InputStep::Wheel => {
+                assert!(
+                    self.dispatch_hits > 0,
+                    "the wheel hit-tested, so delivered: a wheel the core drops tests nothing"
+                );
                 assert_eq!(input.wheel, Some(self.now), "the wheel's time written");
                 assert_eq!(v.nodes_visited(), 0, "a wheel nothing takes runs nothing");
             }

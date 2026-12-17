@@ -599,6 +599,16 @@ fn the_widgets_workloads_allocate_nothing_once_warm() {
             "{menu}: {per_frame} frame-thread instructions a frame, over the bar of 10,000"
         );
     }
+    // An app window's input, one a frame, its tooltip host's cold side
+    // included (design 1.4 §7, E5), costs at most 15,000 frame-thread
+    // instructions a frame, in this build profile too: about 10,960 here,
+    // with every feature too, and 7,190 in release (2026-12-16).
+    let per_frame = instructions("widgets/app_root_input") / 2_400;
+    assert!(
+        per_frame <= 15_000,
+        "widgets/app_root_input: {per_frame} frame-thread instructions a frame, over the bar of \
+         15,000"
+    );
 }
 
 /// The host's workloads, measured as the gate measures them (a child of the
