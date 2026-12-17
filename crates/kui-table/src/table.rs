@@ -1,21 +1,26 @@
 //! [`Table`] and its six-node painted tree: `Table` -> `Head` + `Scroll` ->
 //! `Rows` -> `Selection` + `Hover` + `SlotRow × n`.
 
-use std::cell::Cell as StdCell;
+use std::cell::{Cell as StdCell, RefCell};
 use std::fmt;
 use std::marker::PhantomData;
 
-use kui_core::input::{Button as PointerButton, Event, Handled, Key, Modifiers, NamedKey, Stamp};
+use kui_core::input::{
+    Button as PointerButton, CursorIcon, Event, Handled, Key, Modifiers, NamedKey, Stamp,
+};
 use kui_core::layout::{Align, Align2, Axis, Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, RecordReserve, SegmentSpec};
-use kui_core::phase::{Body, BuildCx, EventCx, Lens, MeasureCx, PaintCx, PlaceCx, Rd, State, lane};
+use kui_core::phase::{
+    Body, BuildCx, CursorCx, EventCx, Lens, MeasureCx, PaintCx, PlaceCx, Rd, State, lane,
+};
+use kui_data::{Dir, SortSpec};
 use kui_records::KindId;
 use kui_text::StyleId;
 use kui_widgets::feel::Position;
 use kui_widgets::list::{BODY_ROWS, snap_pitch};
 use kui_widgets::{
-    Finish, Lay, Part, PartDraw, ScrollAt, ScrollAxes, State as WidgetState, Ui, Widget,
-    WidgetInput, WidgetProps, paint_part,
+    Finish, Glyph, IconSize, Lay, Part, PartDraw, ScrollAt, ScrollAxes, State as WidgetState, Ui,
+    Widget, WidgetInput, WidgetProps, paint_icon, paint_part,
 };
 
 use crate::fed::FedSource;
@@ -27,16 +32,17 @@ use crate::state::{
 };
 use crate::tokens::{Role, role_token};
 use crate::tracks::{
-    CELL_PAD_X, DASH, Gutter, LineFit, MAX_ACTIONS, MAX_CHARS, MAX_COLS, TrackCache, all_cols_mask,
-    compute_tracks_masked, mark_text, preshape_words, select_col_mask,
+    CELL_PAD_X, ColTrack, DASH, Gutter, LineFit, MAX_ACTIONS, MAX_CHARS, MAX_COLS, MIN_COL_W,
+    TrackCache, all_cols_mask, compute_tracks_masked, mark_text, preshape_words, select_col_mask,
 };
 
 type TableMarker<S, R, P, A, RA> = PhantomData<fn(&S, &R, P, A, RA)>;
+type TableBodyMarker<S, R, P, A, RA, SO> = PhantomData<fn(&S, &R, P, A, RA, SO)>;
 
 /// A reactive painted table with fixed columns, priority tiers, a sticky
 /// header, a nested scroll state, a table-owned hover/action node, and pooled
 /// per-slot nodes.
-pub struct Table<S, R, OnPick = (), OnAct = (), OnRowAct = ()> {
+pub struct Table<S, R, OnPick = (), OnAct = (), OnRowAct = (), OnSort = ()> {
     cols: &'static [Col],
     source: Source<S, R>,
     cell: CellFn<R>,
@@ -55,17 +61,21 @@ pub struct Table<S, R, OnPick = (), OnAct = (), OnRowAct = ()> {
     on_pick: OnPick,
     on_activate: OnAct,
     on_action: OnRowAct,
+    on_sort: OnSort,
+    resizable: bool,
 }
 
-impl<S, R, P: Copy, A: Copy, RA: Copy> Clone for Table<S, R, P, A, RA> {
+impl<S, R, P: Copy, A: Copy, RA: Copy, SO: Copy> Clone for Table<S, R, P, A, RA, SO> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S, R, P: Copy, A: Copy, RA: Copy> Copy for Table<S, R, P, A, RA> {}
+impl<S, R, P: Copy, A: Copy, RA: Copy, SO: Copy> Copy for Table<S, R, P, A, RA, SO> {}
 
-impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for Table<S, R, P, A, RA> {
+impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SO: PartialEq> PartialEq
+    for Table<S, R, P, A, RA, SO>
+{
     fn eq(&self, other: &Self) -> bool {
         (std::ptr::eq(self.cols, other.cols) || self.cols == other.cols)
             && self.source == other.source
@@ -85,10 +95,12 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for Table<S, R, 
             && self.on_pick == other.on_pick
             && self.on_activate == other.on_activate
             && self.on_action == other.on_action
+            && self.on_sort == other.on_sort
+            && self.resizable == other.resizable
     }
 }
 
-impl<S, R, P, A, RA> fmt::Debug for Table<S, R, P, A, RA> {
+impl<S, R, P, A, RA, SO> fmt::Debug for Table<S, R, P, A, RA, SO> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Table")
             .field("cols", &self.cols.len())
@@ -103,6 +115,7 @@ impl<S, R, P, A, RA> fmt::Debug for Table<S, R, P, A, RA> {
             .field("keys", &self.keys)
             .field("enter", &self.enter)
             .field("head_height", &self.head_height)
+            .field("resizable", &self.resizable)
             .finish_non_exhaustive()
     }
 }
@@ -157,6 +170,8 @@ impl<S, R> Table<S, R> {
             on_pick: (),
             on_activate: (),
             on_action: (),
+            on_sort: (),
+            resizable: false,
         }
     }
 }
@@ -182,7 +197,7 @@ impl<S, R> Table<S, R> {
     }
 }
 
-impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
+impl<S, R, P, A, RA, SO> Table<S, R, P, A, RA, SO> {
     /// Static word table indexed by [`Cell::Word`], pre-shaped at mount.
     #[must_use]
     pub const fn words(mut self, words: &'static [&'static str]) -> Self {
@@ -314,7 +329,7 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
     /// or a scroll since the last frame moved it (design 1.5 §3.5); a press
     /// on a row since removed selects nothing.
     #[must_use]
-    pub fn on_pick<P2: TableAction<Picked>>(self, on_pick: P2) -> Table<S, R, P2, A, RA> {
+    pub fn on_pick<P2: TableAction<Picked>>(self, on_pick: P2) -> Table<S, R, P2, A, RA, SO> {
         Table {
             cols: self.cols,
             source: self.source,
@@ -334,6 +349,8 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
             on_pick,
             on_activate: self.on_activate,
             on_action: self.on_action,
+            on_sort: self.on_sort,
+            resizable: self.resizable,
         }
     }
 
@@ -344,7 +361,10 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
     /// (the insert anchor keeps it under the pointer) and that press fires
     /// nothing, here or in [`Self::on_action`].
     #[must_use]
-    pub fn on_activate<A2: TableAction<RowHit>>(self, on_activate: A2) -> Table<S, R, P, A2, RA> {
+    pub fn on_activate<A2: TableAction<RowHit>>(
+        self,
+        on_activate: A2,
+    ) -> Table<S, R, P, A2, RA, SO> {
         Table {
             cols: self.cols,
             source: self.source,
@@ -364,13 +384,15 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
             on_pick: self.on_pick,
             on_activate,
             on_action: self.on_action,
+            on_sort: self.on_sort,
+            resizable: self.resizable,
         }
     }
 
     /// Action fired when an in-row action key is clicked (`RowAct` carries the
     /// down's stamp).
     #[must_use]
-    pub fn on_action<RA2: TableAction<RowAct>>(self, on_action: RA2) -> Table<S, R, P, A, RA2> {
+    pub fn on_action<RA2: TableAction<RowAct>>(self, on_action: RA2) -> Table<S, R, P, A, RA2, SO> {
         Table {
             cols: self.cols,
             source: self.source,
@@ -390,7 +412,66 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
             on_pick: self.on_pick,
             on_activate: self.on_activate,
             on_action,
+            on_sort: self.on_sort,
+            resizable: self.resizable,
         }
+    }
+
+    /// Action fired when a click on a column's head asks to sort by it: by
+    /// that column, the least first, or, on the column the head marks,
+    /// the other way. The table orders nothing itself. A fed table's
+    /// action asks the worker ([`kui_data::Worker::sort_by`]), and the
+    /// head marks the order once the publication that shows it applies;
+    /// an app-ordered table's re-orders its rows ([`TableState::set_rows`])
+    /// and names the order with [`TableState::set_sort`]. With it, each
+    /// title keeps room beside it for the mark
+    /// ([`kui_widgets::Glyph::SortUp`] or [`kui_widgets::Glyph::SortDown`],
+    /// in the feel's icons): before a right-aligned title, after the
+    /// others. A look with no icon roles, or a font library with no icon
+    /// set, keeps the room and draws no mark. Without it, the head marks
+    /// nothing. Each click fires it, so a double click turns the order
+    /// twice, as list heads do on macOS.
+    #[must_use]
+    pub fn on_sort<SO2: TableAction<SortSpec>>(self, on_sort: SO2) -> Table<S, R, P, A, RA, SO2> {
+        Table {
+            cols: self.cols,
+            source: self.source,
+            cell: self.cell,
+            ink: self.ink,
+            words: self.words,
+            texts: self.texts,
+            actions: self.actions,
+            empty_text: self.empty_text,
+            figures: self.figures,
+            text: self.text,
+            scrollbar: self.scrollbar,
+            alerts: self.alerts,
+            keys: self.keys,
+            enter: self.enter,
+            head_height: self.head_height,
+            on_pick: self.on_pick,
+            on_activate: self.on_activate,
+            on_action: self.on_action,
+            on_sort,
+            resizable: self.resizable,
+        }
+    }
+
+    /// Whether a drag on a column head's right edge resizes the column
+    /// (default `false`). The pointer shows the system's column-resize
+    /// cursor within 3 points of the edge; the drag writes the column's
+    /// width ([`TableState::column_widths`]) in whole points, at least the
+    /// head's least and at most what still fits before the action keys, so
+    /// a drag never hides a column; one that ends where it began leaves the
+    /// width as it was. Each frame of it builds nothing and lays out the
+    /// table, its head, its rows and the realized slots only. A text that
+    /// fits keeps its one shape at any width; one a new width cuts (a
+    /// title, a word, a text cell too long for its column) is shaped again,
+    /// so a drag frame that cuts texts at widths not seen before allocates.
+    #[must_use]
+    pub const fn resizable(mut self, on: bool) -> Self {
+        self.resizable = on;
+        self
     }
 
     #[must_use]
@@ -402,15 +483,16 @@ impl<S, R, P, A, RA> Table<S, R, P, A, RA> {
     }
 }
 
-impl<S, R, P, A, RA> Widget for Table<S, R, P, A, RA>
+impl<S, R, P, A, RA, SO> Widget for Table<S, R, P, A, RA, SO>
 where
     S: State,
     R: Send + 'static,
     P: TableAction<Picked>,
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
+    SO: TableAction<SortSpec>,
 {
-    type Body = TableBody<S, R, P, A, RA>;
+    type Body = TableBody<S, R, P, A, RA, SO>;
 
     fn spec(&self) -> MountSpec {
         let mut flags = NodeFlags::POINTER | NodeFlags::SCROLLS_Y;
@@ -424,7 +506,7 @@ where
         }
     }
 
-    fn make() -> TableBody<S, R, P, A, RA> {
+    fn make() -> TableBody<S, R, P, A, RA, SO> {
         TableBody {
             built_mask: StdCell::new(0),
             desired_mask: StdCell::new(0),
@@ -499,17 +581,17 @@ const fn match_table_key(keys: NavKeys, enter: bool, key: Key) -> Option<(u16, T
 /// `head_h + slots * row_h`, and when the available width crosses a column
 /// priority tier it calls [`MeasureCx::request_build`] once to update the
 /// active column bitmask without rebuilding on resizes inside the same tier.
-pub struct TableBody<S, R, P = (), A = (), RA = ()> {
+pub struct TableBody<S, R, P = (), A = (), RA = (), SO = ()> {
     built_mask: StdCell<u32>,
     desired_mask: StdCell<u32>,
     cols_len: StdCell<usize>,
     held_keys: u16,
     /// The `Rows` node, as the last Build mounted it.
     rows_node: Option<NodeId>,
-    _marker: TableMarker<S, R, P, A, RA>,
+    _marker: TableBodyMarker<S, R, P, A, RA, SO>,
 }
 
-impl<S, R, P, A, RA> TableBody<S, R, P, A, RA> {
+impl<S, R, P, A, RA, SO> TableBody<S, R, P, A, RA, SO> {
     /// Active column bitmask built for the table's current width tier (for
     /// tests).
     #[cfg(any(test, feature = "testing"))]
@@ -520,13 +602,14 @@ impl<S, R, P, A, RA> TableBody<S, R, P, A, RA> {
     }
 }
 
-impl<S, R, P, A, RA> TableBody<S, R, P, A, RA>
+impl<S, R, P, A, RA, SO> TableBody<S, R, P, A, RA, SO>
 where
     S: State,
     R: Send + 'static,
     P: TableAction<Picked>,
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
+    SO: TableAction<SortSpec>,
 {
     /// Whether `Enter` may activate `key` in slot `slot`: the slot's last
     /// Paint drew `key`'s row, and not as [`Level::Blank`]. Read from the
@@ -545,7 +628,7 @@ where
     fn handle_key(
         &mut self,
         cx: &mut EventCx<'_>,
-        table: Table<S, R, P, A, RA>,
+        table: Table<S, R, P, A, RA, SO>,
         key: Key,
         pressed: bool,
         repeat: bool,
@@ -614,16 +697,17 @@ where
     }
 }
 
-impl<S, R, P, A, RA> Body for TableBody<S, R, P, A, RA>
+impl<S, R, P, A, RA, SO> Body for TableBody<S, R, P, A, RA, SO>
 where
     S: State,
     R: Send + 'static,
     P: TableAction<Picked>,
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
+    SO: TableAction<SortSpec>,
 {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        let table = rd.widget::<Table<S, R, P, A, RA>>();
+        let table = rd.widget::<Table<S, R, P, A, RA, SO>>();
         let st = rd.field(table.source.table);
         let slots = st.slots_len();
         let row_h = *rd.local(st.row_h_local());
@@ -649,6 +733,8 @@ where
             text: table.text,
             head_h,
             scrollbar: table.scrollbar,
+            on_sort: table.on_sort,
+            resizable: table.resizable,
         });
         let mut rows_node = None;
         // Its keys are the table's own: the cursor's, from a focused
@@ -683,7 +769,7 @@ where
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let table = rd.widget::<Table<S, R, P, A, RA>>();
+        let table = rd.widget::<Table<S, R, P, A, RA, SO>>();
         let st = rd.field(table.source.table);
         let slots = st.slots_len();
         let row_h = *rd.local(st.row_h_local());
@@ -693,9 +779,11 @@ where
         // Column priority tiers (MT-D3 §3.4): check whether the set of columns
         // fitting `c.max.width` differs from what `Build` last named.
         let gutter = Gutter::new(table.scrollbar, || table.look.scroll_metrics(rd));
+        let widths = rd.local(st.widths_local());
         let desired = select_col_mask(
             cx,
             table.cols,
+            widths,
             table.actions,
             table.figures,
             table.text,
@@ -762,7 +850,7 @@ where
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        let Some(table) = cx.widget::<Table<S, R, P, A, RA>>() else {
+        let Some(table) = cx.widget::<Table<S, R, P, A, RA, SO>>() else {
             return Handled::No;
         };
         let table = *table;
@@ -805,7 +893,7 @@ where
 // Sticky header node (`Head`)
 // ---------------------------------------------------------------------------
 
-struct TableHeadNode<S> {
+struct TableHeadNode<S, SO> {
     cols: &'static [Col],
     col_mask: u32,
     actions: &'static [RowAction],
@@ -814,17 +902,19 @@ struct TableHeadNode<S> {
     text: StyleId,
     head_h: f32,
     scrollbar: bool,
+    on_sort: SO,
+    resizable: bool,
 }
 
-impl<S> Clone for TableHeadNode<S> {
+impl<S, SO: Copy> Clone for TableHeadNode<S, SO> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S> Copy for TableHeadNode<S> {}
+impl<S, SO: Copy> Copy for TableHeadNode<S, SO> {}
 
-impl<S> PartialEq for TableHeadNode<S> {
+impl<S, SO: PartialEq> PartialEq for TableHeadNode<S, SO> {
     fn eq(&self, other: &Self) -> bool {
         (std::ptr::eq(self.cols, other.cols) || self.cols == other.cols)
             && self.col_mask == other.col_mask
@@ -834,11 +924,49 @@ impl<S> PartialEq for TableHeadNode<S> {
             && self.text == other.text
             && self.head_h.to_bits() == other.head_h.to_bits()
             && self.scrollbar == other.scrollbar
+            && self.on_sort == other.on_sort
+            && self.resizable == other.resizable
     }
 }
 
-impl<S: State> Widget for TableHeadNode<S> {
-    type Body = TableHeadBody<S>;
+/// The sort mark's box, and the gap between it and its title.
+const SORT_MARK: f32 = 12.0;
+const MARK_GAP: f32 = 4.0;
+/// The room a sortable head keeps beside each title for the mark.
+const SORT_ROOM: f32 = SORT_MARK + MARK_GAP;
+
+/// The width the title of `track` may take: its column's room, less the
+/// sort mark's in a sortable head (`marks`), twice it for a centred title
+/// so the mark fits beside it either way. Measure and Paint bound it alike,
+/// so Paint draws the shape Measure made.
+fn title_bound(track: &ColTrack, marks: bool) -> f32 {
+    if !marks {
+        return track.inner_w;
+    }
+    let room = if track.align == Align::Center {
+        2.0 * SORT_ROOM
+    } else {
+        SORT_ROOM
+    };
+    (track.inner_w - room).max(0.0)
+}
+
+/// `v` in whole points, within `u16`'s range.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to 0..=u16::MAX first"
+)]
+fn whole_points(v: f32) -> u16 {
+    v.clamp(0.0, f32::from(u16::MAX)) as u16
+}
+
+/// How far from a column's right edge, either side, a press resizes it:
+/// a strip 6 points wide.
+const RESIZE_REACH: f32 = 3.0;
+
+impl<S: State, SO: TableAction<SortSpec>> Widget for TableHeadNode<S, SO> {
+    type Body = TableHeadBody<S, SO>;
 
     fn spec(&self) -> MountSpec {
         let title_bytes: u32 = self
@@ -861,11 +989,25 @@ impl<S: State> Widget for TableHeadNode<S> {
             reason = "cols.len() <= MAX_COLS (32)"
         )]
         let ellipsis_glyphs = 2 * self.cols.len() as u32;
+        let mut reserve = RecordReserve::NONE
+            .records(KindId::Quad, 1 + Part::TABLE_HEAD.cap())
+            .glyph_run(title_bytes + ellipsis_glyphs);
+        // The sort mark: one icon, one glyph.
+        if SO::SET {
+            reserve = reserve.glyph_run(1);
+        }
+        // A head that sorts or resizes takes the pointer; one that resizes
+        // answers the cursor near a column's edge.
+        let mut flags = NodeFlags::NONE;
+        if SO::SET || self.resizable {
+            flags |= NodeFlags::POINTER;
+        }
+        if self.resizable {
+            flags |= NodeFlags::CURSOR;
+        }
         MountSpec {
-            flags: NodeFlags::NONE,
-            reserve: RecordReserve::NONE
-                .records(KindId::Quad, 1 + Part::TABLE_HEAD.cap())
-                .glyph_run(title_bytes + ellipsis_glyphs),
+            flags,
+            reserve,
             ..MountSpec::new(kinds::HEAD).segment(SegmentSpec {
                 overlay: false,
                 root: false,
@@ -873,12 +1015,33 @@ impl<S: State> Widget for TableHeadNode<S> {
         }
     }
 
-    fn make() -> TableHeadBody<S> {
+    fn make() -> TableHeadBody<S, SO> {
         TableHeadBody {
-            tracks: StdCell::new(TrackCache::EMPTY),
+            tracks: RefCell::new(TrackCache::EMPTY),
+            titles: StdCell::new([0.0; MAX_COLS]),
+            press: HeadPress::None,
             _marker: PhantomData,
         }
     }
+}
+
+/// What a primary press on the head holds until its up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HeadPress {
+    None,
+    /// A press on the title of the column at this place in the table's
+    /// columns: a click there sorts by it.
+    Sort(u8),
+    /// A drag of the right edge of the column at `place`, begun at `x`,
+    /// which had the width `was` of its own (`0` for none): it moves the
+    /// width from `start`, at most to `most` ([`TableHeadBody::drag_from`]).
+    Resize {
+        place: u8,
+        x: f32,
+        start: u16,
+        most: u16,
+        was: u16,
+    },
 }
 
 /// Sticky table header body.
@@ -888,20 +1051,156 @@ impl<S: State> Widget for TableHeadNode<S> {
 /// while vertically scrolled (`!ListState::at_start()`). Never reads any
 /// row or `count`, so data ticks and reorders skip it completely. A hidden
 /// (zero-height) header draws nothing and reads no scroll state.
-pub struct TableHeadBody<S> {
-    tracks: StdCell<TrackCache>,
-    _marker: PhantomData<fn(&S)>,
+///
+/// With [`Table::on_sort`] it marks the sorted column beside its title,
+/// from the table's sort ([`TableState::sort`]), so a sort change repaints
+/// the head alone; a click on a title fires the action. With
+/// [`Table::resizable`] a drag on a column's right edge writes its width.
+pub struct TableHeadBody<S, SO = ()> {
+    tracks: RefCell<TrackCache>,
+    /// Each title's shaped width, by its column's place, as Measure shaped
+    /// it: where Paint puts the sort mark.
+    titles: StdCell<[f32; MAX_COLS]>,
+    press: HeadPress,
+    _marker: PhantomData<fn(&S, SO)>,
 }
 
-impl<S: State> Body for TableHeadBody<S> {
+impl<S, SO> TableHeadBody<S, SO> {
+    /// The box `[x0, x1]` of the column at `place` in the table's columns,
+    /// as the last Measure laid it out; `None` for a column not shown (for
+    /// tests).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn col_box(&self, place: u8) -> Option<[f32; 2]> {
+        let tracks = self.tracks.borrow();
+        tracks
+            .as_slice()
+            .iter()
+            .find(|track| track.col_idx == place)
+            .map(|track| [track.x0, track.x1])
+    }
+
+    /// Where the row's keys (or its right pad) begin, as the last Measure
+    /// laid the head out: the columns' room (for tests).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn keys_x(&self) -> f32 {
+        self.tracks.borrow().room
+    }
+
+    /// The track whose right edge is within [`RESIZE_REACH`] of `x`, the
+    /// nearest, as its place in the table's columns.
+    fn edge_at(&self, x: f32) -> Option<u8> {
+        let tracks = self.tracks.borrow();
+        let mut best: Option<(u8, f32)> = None;
+        for track in tracks.as_slice() {
+            let off = (x - track.x1).abs();
+            if off <= RESIZE_REACH && best.is_none_or(|(_, b)| off < b) {
+                best = Some((track.col_idx, off));
+            }
+        }
+        best.map(|(place, _)| place)
+    }
+
+    /// Where a resize drag of the column at `place`, whose width of its
+    /// own is `was` (`0` for none), moves its width from, and the most it
+    /// may write. It starts from `was` as laid out (at least
+    /// [`MIN_COL_W`]), else from the column's width rounded up to a whole
+    /// point, so a drag never narrows a column below its figures by a
+    /// fraction. The most is the column's width with all the room the shown
+    /// columns leave before the action keys: wider, the table would show
+    /// fewer columns, maybe the dragged one, so a drag never changes which
+    /// columns show.
+    fn drag_from(&self, place: u8, was: u16) -> Option<(u16, u16)> {
+        let tracks = self.tracks.borrow();
+        let shown = tracks.as_slice();
+        let track = shown.iter().find(|track| track.col_idx == place)?;
+        let laid = track.x1 - track.x0;
+        let start = if was == 0 {
+            laid.ceil()
+        } else {
+            f32::from(was).max(MIN_COL_W)
+        };
+        let free = shown
+            .last()
+            .map_or(0.0, |last| (tracks.room - last.x1).max(0.0));
+        // A sliver under the room: the tiers add the same widths in
+        // another order.
+        let most = (laid + free - 1.0 / 64.0).floor();
+        // A width under the least is laid out at the least: with no room
+        // for the least, no width past the start fits (the Move caps at the
+        // start).
+        let most = if most < MIN_COL_W { 0.0 } else { most };
+        Some((whole_points(start), whole_points(most)))
+    }
+
+    /// The place of the column whose title box holds `x`, if any (none in
+    /// the action rail or the filler past the last column).
+    fn title_at(&self, x: f32) -> Option<u8> {
+        let tracks = self.tracks.borrow();
+        tracks
+            .as_slice()
+            .iter()
+            .find(|track| x >= track.x0 && x < track.x1)
+            .map(|track| track.col_idx)
+    }
+}
+
+impl<S: State, SO: TableAction<SortSpec>> TableHeadBody<S, SO> {
+    /// Write `width` (points, `0` for the column's own) as the width of the
+    /// column at `place`.
+    fn set_width(cx: &mut EventCx<'_>, head: &TableHeadNode<S, SO>, place: u8, width: u16) {
+        let lens = head.table;
+        cx.update(lens.state(), |s, marks| {
+            lens.get_mut(s)
+                .set_column_width(marks, usize::from(place), width);
+        });
+    }
+
+    /// The width of its own the column at `place` has now (`0` for none).
+    fn width_of(cx: &mut EventCx<'_>, head: &TableHeadNode<S, SO>, place: u8) -> u16 {
+        let lease = cx.lease();
+        lease.state(head.table.state()).map_or(0, |s| {
+            head.table.get(s).column_widths(lease)[usize::from(place)]
+        })
+    }
+
+    /// A click on the title of the column at `place`: by it, the least
+    /// first, or, when the head marks it, the other way.
+    fn sort_by(cx: &mut EventCx<'_>, head: &TableHeadNode<S, SO>, place: u8) {
+        let Some(col) = head.cols.get(usize::from(place)) else {
+            return;
+        };
+        let lease = cx.lease();
+        let now = lease
+            .state(head.table.state())
+            .map_or(SortSpec::KEYS, |s| head.table.get(s).sort(lease));
+        let dir = if now.col == Some(col.id) && now.dir == Dir::Asc {
+            Dir::Desc
+        } else {
+            Dir::Asc
+        };
+        let sort = match dir {
+            Dir::Asc => SortSpec::asc(col.id),
+            Dir::Desc => SortSpec::desc(col.id),
+        };
+        head.on_sort.fire(lease, sort);
+    }
+}
+
+impl<S: State, SO: TableAction<SortSpec>> Body for TableHeadBody<S, SO> {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let head = rd.widget::<TableHeadNode<S>>();
+        let head = rd.widget::<TableHeadNode<S, SO>>();
         let c = cx.constraints();
+        let widths = rd.local(rd.field(head.table).widths_local());
         // The header draws its titles in its own height, not a row's (F-644).
         let tracks = compute_tracks_masked(
             cx,
             head.cols,
             head.col_mask,
+            widths,
             head.actions,
             head.figures,
             head.text,
@@ -910,15 +1209,21 @@ impl<S: State> Body for TableHeadBody<S> {
             c.max.width,
         );
         // A hidden (zero-height) header paints nothing, so shapes no title.
+        // A sortable head keeps the mark's room beside every title, so a
+        // sort change shapes and lays out nothing.
+        let mut titles = [0.0_f32; MAX_COLS];
         if head.head_h != 0.0 {
             for track in tracks.as_slice() {
                 let title = head.cols[usize::from(track.col_idx)].title;
                 if !title.is_empty() {
-                    let _ = cx.text_within(title, head.text, track.inner_w);
+                    let bound = title_bound(track, SO::SET);
+                    titles[usize::from(track.col_idx)] =
+                        cx.text_within(title, head.text, bound).size.width;
                 }
             }
         }
-        self.tracks.set(tracks);
+        self.titles.set(titles);
+        *self.tracks.borrow_mut() = tracks;
         c.constrain(Size::new(tracks.total_width, head.head_h))
     }
 
@@ -927,8 +1232,11 @@ impl<S: State> Body for TableHeadBody<S> {
         if size.width <= 0.0 || size.height <= 0.0 {
             return;
         }
-        let head = rd.widget::<TableHeadNode<S>>();
+        let head = rd.widget::<TableHeadNode<S, SO>>();
         let look = head.look;
+        // The titles sit where Measure laid the columns out: a width a
+        // resize wrote paints them again, though the head's size stays.
+        let _ = rd.local(rd.field(head.table).widths_local());
 
         // Flat head background token (no recipe read at offset 0).
         cx.fill_rect(
@@ -955,6 +1263,9 @@ impl<S: State> Body for TableHeadBody<S> {
         let ink = look.paint(role_token(Role::HeadInk));
         let anchor_y = 0.5 * size.height;
         let tracks = self.tracks.get_mut();
+        let titles = self.titles.get_mut();
+        // Each title where its column's alignment puts it, bounded as
+        // Measure shaped it.
         for track in tracks.as_slice() {
             let title = head.cols[usize::from(track.col_idx)].title;
             if !title.is_empty() {
@@ -962,11 +1273,166 @@ impl<S: State> Body for TableHeadBody<S> {
                     [track.anchor_x, anchor_y],
                     title,
                     head.text,
-                    track.inner_w,
+                    title_bound(track, SO::SET),
                     Align2::new(track.align, Align::Center),
                     ink,
                 );
             }
+        }
+        if !SO::SET {
+            return;
+        }
+        // The sort mark, read here only: a sort change repaints the head.
+        let sort = *rd.local(rd.field(head.table).sort_local());
+        let Some(col) = sort.col else {
+            return;
+        };
+        let Some(track) = tracks
+            .as_slice()
+            .iter()
+            .find(|track| head.cols[usize::from(track.col_idx)].id == col)
+        else {
+            return;
+        };
+        let Some(roles) = look.glyphs(rd) else {
+            return;
+        };
+        let glyph = match sort.dir {
+            Dir::Asc => Glyph::SortUp,
+            Dir::Desc => Glyph::SortDown,
+        };
+        // Before a right-aligned title, after the others.
+        let title_w = titles[usize::from(track.col_idx)];
+        let x0 = match track.align {
+            Align::Max => track.anchor_x - title_w - MARK_GAP - SORT_MARK,
+            Align::Center => track.anchor_x + 0.5 * title_w + MARK_GAP,
+            Align::Min => track.anchor_x + title_w + MARK_GAP,
+        };
+        // A last column cut narrower than the mark (the action keys take
+        // the rest) draws none, rather than over its neighbour.
+        if x0 < track.x0 || x0 + SORT_MARK > track.x1 {
+            return;
+        }
+        let half = 0.5 * SORT_MARK;
+        let _drawn = paint_icon(
+            cx,
+            [x0, anchor_y - half, x0 + SORT_MARK, anchor_y + half],
+            roles.icon(glyph),
+            roles.weights(),
+            IconSize::S12,
+            ink,
+        );
+    }
+
+    fn cursor(&self, cx: &CursorCx<'_>) -> Option<CursorIcon> {
+        let head = cx.widget::<TableHeadNode<S, SO>>()?;
+        let near =
+            matches!(self.press, HeadPress::Resize { .. }) || self.edge_at(cx.local().x).is_some();
+        (head.resizable && near).then_some(CursorIcon::ColResize)
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        let Some(head) = cx.widget::<TableHeadNode<S, SO>>() else {
+            return Handled::No;
+        };
+        let head = *head;
+        match *event {
+            Event::Down {
+                button: PointerButton::Primary,
+                at,
+                ..
+            } => {
+                if head.resizable
+                    && let Some(place) = self.edge_at(at.x)
+                {
+                    let was = Self::width_of(cx, &head, place);
+                    if let Some((start, most)) = self.drag_from(place, was) {
+                        self.press = HeadPress::Resize {
+                            place,
+                            x: at.x,
+                            start,
+                            most,
+                            was,
+                        };
+                        cx.capture();
+                        return Handled::Yes;
+                    }
+                }
+                match self.title_at(at.x) {
+                    Some(place) if SO::SET => {
+                        self.press = HeadPress::Sort(place);
+                        Handled::Yes
+                    }
+                    _ => {
+                        self.press = HeadPress::None;
+                        Handled::No
+                    }
+                }
+            }
+            // The width follows the pointer in whole points, from where the
+            // drag starts, at least `MIN_COL_W` and at most what still fits.
+            // A move that leaves it where it started (none, or none the
+            // least or the room allows) gives the column back its own width.
+            Event::Move { at } => match self.press {
+                HeadPress::Resize {
+                    place,
+                    x,
+                    start,
+                    most,
+                    was,
+                } => {
+                    let d = (at.x - x).round();
+                    // The least first, then the room: a column laid out under
+                    // the least on a full row does not grow past the room.
+                    let cap = f32::from(most.max(start));
+                    let to = whole_points((f32::from(start) + d).max(MIN_COL_W).min(cap));
+                    let moved = (d > 0.0 && to > start) || (d < 0.0 && to < start);
+                    Self::set_width(cx, &head, place, if moved { to } else { was });
+                    Handled::Yes
+                }
+                _ => Handled::No,
+            },
+            Event::Up {
+                button: PointerButton::Primary,
+                ..
+            } => match self.press {
+                HeadPress::Resize { .. } => {
+                    self.press = HeadPress::None;
+                    Handled::Yes
+                }
+                HeadPress::Sort(_) => Handled::Yes,
+                HeadPress::None => Handled::No,
+            },
+            Event::Click {
+                button: PointerButton::Primary,
+                at,
+                ..
+            } => {
+                let press = std::mem::replace(&mut self.press, HeadPress::None);
+                match press {
+                    HeadPress::Sort(place) if self.title_at(at.x) == Some(place) => {
+                        Self::sort_by(cx, &head, place);
+                        Handled::Yes
+                    }
+                    _ => Handled::No,
+                }
+            }
+            // A resize is the head's own: an ancestor that took the pointer
+            // on its drag or long press would cancel it.
+            Event::DragStart { .. } | Event::LongPress { .. }
+                if matches!(self.press, HeadPress::Resize { .. }) =>
+            {
+                Handled::Yes
+            }
+            // A drag the system took back leaves the column as it began.
+            Event::Cancel => {
+                if let HeadPress::Resize { place, was, .. } = self.press {
+                    Self::set_width(cx, &head, place, was);
+                }
+                self.press = HeadPress::None;
+                Handled::No
+            }
+            _ => Handled::No,
         }
     }
 }
@@ -1197,10 +1663,12 @@ where
         let base = *rd.local(st.list_ref().base_local());
         let live = rd.local(st.live_local());
         let c = cx.constraints();
+        let widths = rd.local(st.widths_local());
         let tracks = compute_tracks_masked(
             cx,
             rows.cols,
             rows.col_mask,
+            widths,
             rows.actions,
             rows.figures,
             rows.text,
@@ -1582,10 +2050,13 @@ impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
         let props = rd.widget::<HoverNode<S, R>>();
         let c = cx.constraints();
         let size = c.constrain(c.max);
+        // Only the action keys are drawn here, right-anchored in the row
+        // Rows sizes, so the columns' widths move nothing: none is read.
         let tracks = compute_tracks_masked(
             cx,
             props.cols,
             props.col_mask,
+            &[0; MAX_COLS],
             props.actions,
             props.figures,
             props.text,
@@ -1917,6 +2388,21 @@ impl<S, R, P, A, RA> SlotRowBody<S, R, P, A, RA> {
     pub const fn last_key(&self) -> RowKey {
         self.last_key
     }
+
+    /// The box `[x0, x1]` of the column at `place` in the table's columns,
+    /// as this slot's last Measure laid it out; `None` for a column not
+    /// shown (for tests).
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn col_box(&self, place: u8) -> Option<[f32; 2]> {
+        let tracks = self.tracks.get();
+        tracks
+            .as_slice()
+            .iter()
+            .find(|track| track.col_idx == place)
+            .map(|track| [track.x0, track.x1])
+    }
 }
 
 impl<S, R, P, A, RA> SlotRowBody<S, R, P, A, RA>
@@ -2143,10 +2629,12 @@ where
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
         let props = rd.widget::<SlotRow<S, R, P, A, RA>>();
         let c = cx.constraints();
+        let widths = rd.local(rd.field(props.source.table).widths_local());
         let tracks = compute_tracks_masked(
             cx,
             props.cols,
             props.col_mask,
+            widths,
             props.actions,
             props.figures,
             props.text,
@@ -2169,6 +2657,10 @@ where
         let look = props.look;
         let state = rd.state(props.source.table.state());
         let table = props.source.table.get(state);
+        // The cells sit where Measure laid the columns out: a width a resize
+        // wrote measures the slot again and, though its size stays, paints
+        // it again.
+        let _ = rd.local(table.widths_local());
         let slot_idx = usize::from(props.slot);
         let slot = *rd.local(&table.slots_slice()[slot_idx]);
 

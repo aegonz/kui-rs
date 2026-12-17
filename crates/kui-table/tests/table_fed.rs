@@ -16,7 +16,9 @@ use kui_core::input::{
 };
 use kui_core::layout::Align;
 use kui_core::numeric::Num;
-use kui_core::phase::{Config, Marks, Phases, Rd, StateId, TextConfig, Untracked, lane};
+use kui_core::phase::{
+    Action, ActionCx, Config, Marks, PAINT, Phases, Rd, StateId, TextConfig, Untracked, lane,
+};
 use kui_data::ab::{BLANK, Below, Columns, Row, VALUE};
 use kui_data::testing::{Control, Pump, Turn};
 use kui_data::{PubMsg, SortSpec};
@@ -97,21 +99,29 @@ static COLS: [Col; 2] = [
     },
 ];
 
+/// A sortable head's action: the tests drive the worker's order
+/// themselves.
+fn asked(_cx: &mut ActionCx<'_>, _st: StateId<Shelf>, (): (), _sort: SortSpec) {}
+
 #[derive(PartialEq)]
 struct Screen {
     table: kui_core::phase::Lens<Shelf, TableState>,
     figures: StyleId,
     text: StyleId,
     keys: NavKeys,
+    sortable: bool,
 }
 
 impl Component for Screen {
     fn view(&self, ui: &mut Ui<'_>) {
-        ui.add(
-            Table::fed(&COLS, self.table, &FED, row_cell, row_ink)
-                .styles(self.figures, self.text)
-                .keys(self.keys),
-        );
+        let table = Table::fed(&COLS, self.table, &FED, row_cell, row_ink)
+            .styles(self.figures, self.text)
+            .keys(self.keys);
+        if self.sortable {
+            ui.add(table.on_sort(Action::new(self.table.state(), (), asked)));
+        } else {
+            ui.add(table);
+        }
     }
 }
 
@@ -143,15 +153,15 @@ struct Fed {
 
 impl Fed {
     fn new(n: u32, pool: u16) -> Self {
-        Self::mount(n, pool, NavKeys::NONE)
+        Self::mount(n, pool, NavKeys::NONE, false)
     }
 
     /// As [`Self::new`], the table taking `Home` and `End` while focused.
     fn with_keys(n: u32, pool: u16) -> Self {
-        Self::mount(n, pool, NavKeys::HOME_END)
+        Self::mount(n, pool, NavKeys::HOME_END, false)
     }
 
-    fn mount(n: u32, pool: u16, keys: NavKeys) -> Self {
+    fn mount(n: u32, pool: u16, keys: NavKeys, sortable: bool) -> Self {
         let fonts = Arc::new(kui_text::testing::plex_sans());
         let base = TextStyle::default().font_size(12.0).line_height(1.25);
         let mut declared = DeclaredStyles::new();
@@ -198,6 +208,7 @@ impl Fed {
             figures,
             text,
             keys,
+            sortable,
         }));
         let mut fed = Self {
             phases,
@@ -1199,4 +1210,75 @@ fn the_table_calls_only_assign_and_key_on_the_row_tables_slots() {
             );
         }
     }
+}
+
+/// Step 8 (design 1.5 §3.6.3): the order a fed table's head marks is the
+/// one on glass. A sort the worker has published and the window has not
+/// applied is not marked yet; the frame that applies it marks it.
+#[test]
+fn a_fed_tables_sort_is_its_applied_publications() {
+    let mut fed = Fed::new(200, 24);
+    let sort = |fed: &mut Fed| {
+        let lease = fed.phases.lease();
+        lease.state(fed.st).expect("shelf").table.sort(&lease)
+    };
+    assert_eq!(sort(&mut fed), SortSpec::KEYS, "control: by key");
+    fed.control.sort_by(SortSpec::desc(VALUE));
+    fed.turn();
+    assert_eq!(sort(&mut fed), SortSpec::KEYS, "published, not applied");
+    fed.frame();
+    assert_eq!(sort(&mut fed), SortSpec::desc(VALUE));
+    fed.control.sort_by(SortSpec::asc(VALUE));
+    fed.publish();
+    assert_eq!(sort(&mut fed), SortSpec::asc(VALUE));
+}
+
+/// Step 8 marks only on a change: the frame that applies a publication in
+/// a new order paints one node more than the same table with a head that
+/// reads no order (no `on_sort`): the head. A publication in the same order
+/// paints what that table paints. Counted against it, not read off the
+/// delta: a head painted the same writes no segment.
+#[test]
+fn the_head_paints_the_order_in_the_frame_that_applies_it() {
+    let paints = |sortable: bool| {
+        let mut fed = Fed::mount(200, 24, NavKeys::NONE, sortable);
+        fed.frame();
+        fed.control.sort_by(SortSpec::desc(VALUE));
+        fed.turn();
+        let before = fed.phases.visits();
+        fed.frame();
+        let order = fed.phases.visits().since(before).lane(PAINT);
+        // The top row's new amount: the worker publishes again, in the
+        // same order.
+        let pushes = fed.pump.pushes();
+        fed.tx
+            .upsert(
+                fed.keys[199],
+                Row {
+                    amount: 5,
+                    ..row_of_key(199)
+                },
+            )
+            .unwrap();
+        let before = fed.phases.visits();
+        fed.publish();
+        let same = fed.phases.visits().since(before).lane(PAINT);
+        assert!(
+            fed.pump.pushes() > pushes,
+            "control: the worker published again"
+        );
+        (order, same)
+    };
+    let (plain_order, plain_same) = paints(false);
+    let (order, same) = paints(true);
+    assert!(plain_same > 0, "control: the new amount paints its row");
+    assert_eq!(
+        order,
+        plain_order + 1,
+        "the frame that applies the order paints the head"
+    );
+    assert_eq!(
+        same, plain_same,
+        "a publication in the same order paints no head"
+    );
 }

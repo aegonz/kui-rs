@@ -70,6 +70,11 @@ pub(crate) mod kinds {
 }
 
 pub use fed::{FedParts, FedSource};
+/// The data worker's names a table's API takes: [`FedSource::apply`]'s
+/// publication message, and the order [`Table::on_sort`] asks for and
+/// [`TableState::set_sort`] names, so a table needs no direct dependency
+/// on kui-data (or the facade's `data` feature) to use them.
+pub use kui_data::{Dir, PubMsg, SortSpec};
 pub use kui_widgets::Tone;
 pub use kui_widgets::list::{ListPos, Window};
 pub use state::{
@@ -80,6 +85,7 @@ pub use state::{
 #[cfg(any(test, feature = "testing"))]
 pub use table::{HoverBody, SelectionBody};
 pub use table::{RowsBody, SlotRowBody, Table, TableBody, TableHeadBody};
+pub use tracks::MAX_COLS;
 
 /// Test-only knobs. Not API.
 #[cfg(any(test, feature = "testing"))]

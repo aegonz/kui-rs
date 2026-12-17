@@ -157,8 +157,9 @@ impl<S, R: Copy + PartialEq + Send + 'static> FedSource<S, R> {
 
     /// The app's publication apply, for `Lease::own_inbox` on the worker's
     /// publications: swap the publication in (the retired one goes back to
-    /// the worker), then the count, the anchor, the cursor, a reveal made
-    /// for the same frame, the window and its slots (design 1.5 §3.6.3).
+    /// the worker), then the cursor, the order the head marks, the count,
+    /// the anchor, a reveal made for the same frame, the window and its
+    /// slots (design 1.5 §3.6.3).
     ///
     /// # Panics
     ///
