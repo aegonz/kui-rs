@@ -27,3 +27,11 @@ serde_json.workspace = true
 [[bin]]
 name = "cargo-kui-bundle"
 path = "src/main.rs"
+
+# Counted time for the launch tests' waits (kui-frame's `counted`, behind its
+# `testing` feature): a test run that a timing check pauses for minutes still
+# judges each wait by the time it ran. A dev-dependency only, so the tool
+# itself still reaches no KUI crate (kui-core's dependency gate reads normal
+# edges).
+[dev-dependencies]
+kui-frame = { workspace = true, features = ["testing"] }

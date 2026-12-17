@@ -956,6 +956,9 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
+    #[cfg(target_os = "macos")]
+    use kui_frame::counted::{unspoiled, while_running};
+
     use super::{
         CONTROL_KIND, Header, OpenEnd, PMSET, Priority, Reading, Run, Verdict, judge, open_command,
         parse_assertions, pids_in, priority_in, provisional, record_text, verdict,
@@ -1396,6 +1399,15 @@ Kernel Assertions: 0x100=MAGICWAKE
         }
     }
 
+    /// How long a watch around a 3 s stand-in may take, counted
+    /// ([`kui_frame::counted::while_running`]): a stop of the test run (a
+    /// timing check pauses it for minutes) counts at most one poll gap, and
+    /// a try whose wall time reached this while its counted time did not
+    /// is made again ([`kui_frame::counted::unspoiled`]), so a wait that
+    /// ran its whole length cannot hide in a stop.
+    #[cfg(target_os = "macos")]
+    const WAIT_ENDS_WITHIN: Duration = Duration::from_secs(10);
+
     /// `open` returning while the readings wait for the next one ends the
     /// wait at once, not at the next reading: a stand-in `open` that is
     /// itself the "app" (a copy of this test binary in a folder of its
@@ -1403,26 +1415,33 @@ Kernel Assertions: 0x100=MAGICWAKE
     /// read once, and its exit ends a 30 s
     /// wait about three seconds later. (Three, not one: the first
     /// reading's `ps` and `pmset` runs and the two codesign runs on the
-    /// pid must end while it still runs.)
+    /// pid must end while it still runs.) The wait is judged by counted
+    /// time ([`WAIT_ENDS_WITHIN`]).
     #[cfg(target_os = "macos")]
     #[test]
     fn open_returning_ends_the_wait_between_readings() {
         let stand_in = StandIn::new("open-returning");
         let me = &stand_in.exe;
-        let before = super::pids_of(me).expect("ps runs");
-        let command = crate::test_process::sleeper(me, 3000);
-        let started = std::time::Instant::now();
-        let mut calls = 0;
-        let run = super::watch(
-            command,
-            me,
-            &before,
-            Some(Duration::from_secs(30)),
-            &mut |_: &Run| calls += 1,
-        )
-        .expect("starts");
-        let took = started.elapsed();
-        assert!(took < Duration::from_secs(10), "the wait took {took:?}");
+        let (run, calls) = unspoiled(|| {
+            let before = super::pids_of(me).expect("ps runs");
+            let command = crate::test_process::sleeper(me, 3000);
+            let mut calls = 0;
+            let (run, took) = while_running(|| {
+                super::watch(
+                    command,
+                    me,
+                    &before,
+                    Some(Duration::from_secs(30)),
+                    &mut |_: &Run| calls += 1,
+                )
+                .expect("starts")
+            });
+            if took.spoiled(WAIT_ENDS_WITHIN) {
+                return None;
+            }
+            assert!(took.counted < WAIT_ENDS_WITHIN, "the wait took {took:?}");
+            Some((run, calls))
+        });
         assert!(run.app_pid.is_some() && run.failure.is_none(), "{run:?}");
         assert_eq!(run.readings.len(), 1, "{run:?}");
         assert_eq!(calls, 1);
@@ -1467,26 +1486,32 @@ Kernel Assertions: 0x100=MAGICWAKE
     /// (a copy of this test binary in a folder of its own) that lives 3 s,
     /// read every 250 ms, is read more than once (at least twice, as the
     /// first reading's codesign runs take some of the time), and the run
-    /// still ends with its `open`.
+    /// still ends with its `open`, within [`WAIT_ENDS_WITHIN`] counted.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_due_reading_ends_the_wait() {
         let stand_in = StandIn::new("due-reading");
         let me = &stand_in.exe;
-        let before = super::pids_of(me).expect("ps runs");
-        let command = crate::test_process::sleeper(me, 3000);
-        let started = std::time::Instant::now();
-        let mut calls = 0;
-        let run = super::watch(
-            command,
-            me,
-            &before,
-            Some(Duration::from_millis(250)),
-            &mut |_: &Run| calls += 1,
-        )
-        .expect("starts");
-        let took = started.elapsed();
-        assert!(took < Duration::from_secs(10), "the wait took {took:?}");
+        let (run, calls) = unspoiled(|| {
+            let before = super::pids_of(me).expect("ps runs");
+            let command = crate::test_process::sleeper(me, 3000);
+            let mut calls = 0;
+            let (run, took) = while_running(|| {
+                super::watch(
+                    command,
+                    me,
+                    &before,
+                    Some(Duration::from_millis(250)),
+                    &mut |_: &Run| calls += 1,
+                )
+                .expect("starts")
+            });
+            if took.spoiled(WAIT_ENDS_WITHIN) {
+                return None;
+            }
+            assert!(took.counted < WAIT_ENDS_WITHIN, "the wait took {took:?}");
+            Some((run, calls))
+        });
         assert!(run.app_pid.is_some() && run.failure.is_none(), "{run:?}");
         assert!(run.readings.len() >= 2, "{run:?}");
         assert_eq!(calls, run.readings.len());
