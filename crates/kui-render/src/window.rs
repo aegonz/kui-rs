@@ -1278,7 +1278,8 @@ fn palette_bytes(delta: &FrameDelta) -> u64 {
 /// that write no range. Points go to their blocks (a fresh block in place,
 /// a block a submission may read through the frame's route), headers
 /// through the frame's route. A points or headers slab made or grown is
-/// bound again in the slotted group.
+/// bound again in the slotted group; one made by this frame is made at the
+/// size the frame's ranges need, with no growth after it.
 #[inline(never)]
 fn apply_ranges(
     shared: &DeviceShared,
@@ -1300,24 +1301,37 @@ fn apply_ranges(
         return;
     }
     let device = shared.device();
-    let made_points = uploader.ensure_slab(device, SlabId::Points);
-    let made_headers = uploader.ensure_slab(device, SlabId::RangeHeaders);
+    let points_bytes = |grow: Grow| u64::from(grow.records) * crate::store::POINT_BYTES;
+    let headers_bytes = |grow: Grow| u64::from(grow.records) * crate::store::HEADER_BYTES;
+    // A slab made now holds what the frame's growth asks: it has nothing to
+    // keep, so no growth (a wait and a copy) follows.
+    let made_points =
+        uploader.ensure_slab_of(device, SlabId::Points, points_grow.map_or(0, points_bytes));
+    let made_headers = uploader.ensure_slab_of(
+        device,
+        SlabId::RangeHeaders,
+        headers_grow.map_or(0, headers_bytes),
+    );
     let mut rebind = made_points || made_headers;
-    if let Some(grow) = points_grow {
+    if let Some(grow) = points_grow
+        && !made_points
+    {
         uploader.grow(
             shared,
             SlabId::Points,
-            u64::from(grow.records) * crate::store::POINT_BYTES,
+            points_bytes(grow),
             u64::from(grow.keep) * crate::store::POINT_BYTES,
         );
         report.in_place = true;
         rebind = true;
     }
-    if let Some(grow) = headers_grow {
+    if let Some(grow) = headers_grow
+        && !made_headers
+    {
         uploader.grow(
             shared,
             SlabId::RangeHeaders,
-            u64::from(grow.records) * crate::store::HEADER_BYTES,
+            headers_bytes(grow),
             u64::from(grow.keep) * crate::store::HEADER_BYTES,
         );
         report.in_place = true;

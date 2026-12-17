@@ -5,11 +5,13 @@
 //! makes it, and binds it again when it grows; before, the slot table
 //! until the window draws series, then a zeroed stand-in for a range slab
 //! not made yet. A window with no chart makes no slab, and a device with no
-//! chart no stand-in. The series-draw slab is made at the size its first
-//! frame needs with room to spare, with no growth after it, and that frame
-//! waits for no GPU.
+//! chart no stand-in. A slab a frame makes is made at the
+//! size the frame needs (the series-draw slab with room to spare), with no
+//! growth after it, and waits for no GPU.
 
 mod common;
+
+use std::time::Duration;
 
 use kui_records::{
     DeltaFlags, FrameDelta, Layer, Paint, PaletteEntry, PropId, QuadRec, RangeId, RowIndex,
@@ -484,5 +486,123 @@ fn the_slotted_group_binds_each_series_slab_once_made_and_again_when_it_grows() 
         window.slotted_series_buffers(),
         [bigger, grown, more],
         "grown series draws: bound"
+    );
+}
+
+fn readback(shared: &DeviceShared, len: u64) -> wgpu::Buffer {
+    shared.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("range readback"),
+        size: len,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// The points slab's first `len` bytes, through a frame of the window's
+/// own.
+fn points_now(
+    window: &mut WindowRenderer,
+    target: &RetainedTarget,
+    shared: &DeviceShared,
+    len: u64,
+) -> Vec<u8> {
+    let into = readback(shared, len);
+    let slab = window.range_points_buffer().expect("a range was written");
+    window.render_full_after(target, |encoder| {
+        encoder.copy_buffer_to_buffer(&slab, 0, &into, 0, len);
+    });
+    let encoder = shared
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    let index = shared
+        .submit(encoder.finish())
+        .expect("a live device submits");
+    let slice = into.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    shared
+        .wait(&index, Duration::from_secs(10))
+        .expect("the readback completes");
+    let data = slice.get_mapped_range().expect("mapped").to_vec();
+    into.unmap();
+    data
+}
+
+/// A window's first range, past the points slab's first size, makes the
+/// slab at the size the range needs: no growth follows, so the apply
+/// waits for no GPU and copies nothing, and the points land. With no chart
+/// yet the slotted group binds the slot table for all three series
+/// bindings; the window's first series draw binds the slab made before it.
+#[test]
+fn a_first_range_past_the_first_slab_makes_the_slab_at_its_size() {
+    let shared = common::shared();
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    window.apply(&scene(&[], None));
+    window.render_full(&target);
+    let count = 10_000u32;
+    let waits = window.counters().upload.upload_waits;
+    window.apply(&range_write(DeltaFlags::EMPTY, 0, count));
+    assert_eq!(
+        window.counters().upload.upload_waits,
+        waits,
+        "no growth: the apply waited for no GPU"
+    );
+    let slab = window.range_points_buffer().expect("made");
+    let len = u64::from(count) * 8;
+    assert!(slab.size() >= len, "made at the range's size");
+    let slots = window.slot_table_buffer();
+    assert_eq!(
+        window.slotted_series_buffers(),
+        [slots.clone(), slots.clone(), slots],
+        "no chart yet: the series bindings take the slot table"
+    );
+    window.apply(&rewrite(0, &lines(1)));
+    assert_eq!(
+        window.slotted_series_buffers()[1],
+        slab,
+        "the first series draw binds the slab made before it"
+    );
+    // The range's block of 16,384 points lies at a multiple of its size.
+    let want: Vec<[f32; 2]> = (0..count).map(|i| [i as f32, 1.0]).collect();
+    let want: &[u8] = bytemuck::cast_slice(&want);
+    let data = points_now(&mut window, &target, &shared, slab.size());
+    let block = 16_384 * 8;
+    assert!(
+        (0..data.len())
+            .step_by(block)
+            .any(|at| data.get(at..at + want.len()) == Some(want)),
+        "the points landed in the new slab"
+    );
+}
+
+/// A window's first range at an index past the headers slab's first size
+/// makes that slab at the size the index needs: the apply waits for no
+/// GPU, and the slotted group binds it from the window's first series
+/// draw (until then, the slot table).
+#[test]
+fn a_first_range_past_the_first_headers_makes_their_slab_at_its_size() {
+    let shared = common::shared();
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    window.apply(&scene(&[], None));
+    window.render_full(&target);
+    let waits = window.counters().upload.upload_waits;
+    window.apply(&range_write(DeltaFlags::EMPTY, 100, 16));
+    assert_eq!(
+        window.counters().upload.upload_waits,
+        waits,
+        "no growth: the apply waited for no GPU"
+    );
+    let headers = window.range_headers_buffer().expect("made");
+    assert!(headers.size() >= 101 * 16, "made at the index's size");
+    let slots = window.slot_table_buffer();
+    assert_eq!(
+        window.slotted_series_buffers(),
+        [slots.clone(), slots.clone(), slots],
+        "no chart yet: the series bindings take the slot table"
+    );
+    window.apply(&rewrite(0, &lines(1)));
+    assert_eq!(
+        window.slotted_series_buffers()[2],
+        headers,
+        "the first series draw binds the slab made before it"
     );
 }
