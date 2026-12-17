@@ -9,12 +9,13 @@
 //!
 //! **Hooks for the controls a window shows once** (a tooltip host, a toast
 //! host): the room a pop-up may use ([`Lease::popup_room`]), the user's
-//! last press and wheel ([`Lease::last_input`]), a window's one value of a
-//! type ([`Lease::window_state`]), and a call at a dispatch with no input,
-//! at the next one ([`super::BuildCx::hear_next`]) or once no modal pop-up
-//! is open ([`Lease::hear_after_modal`]). Their data lives in the cold box
+//! last press and wheel and the window's last blur
+//! ([`Lease::last_input`]), a window's one value of a type
+//! ([`Lease::window_state`]), and a call at a dispatch with no input, at
+//! the next one ([`super::BuildCx::hear_next`]) or once no modal pop-up is
+//! open ([`Lease::hear_after_modal`]). Their data lives in the cold box
 //! below, so a window that never uses them pays nothing but the input
-//! fold's two bits.
+//! fold's one bit and a pointer test on a wheel and on a blur.
 //!
 //! **Owned state** (the "remember" hook): a node mounted with
 //! [`MountSpec::init`](crate::node::MountSpec::init) runs its body's
@@ -311,8 +312,11 @@ pub(crate) struct Overlay {
     /// key's, a menu's command) ([`Lease::last_input`]): kept here, not
     /// inline, so the window's hot state keeps its size.
     pub(super) pressed: Option<Instant>,
-    /// The same for a wheel.
+    /// The same for a wheel, written as the wheel is handled.
     pub(super) wheeled: Option<Instant>,
+    /// The same for the window losing key ([`crate::Input::Blur`]), written
+    /// as the blur is handled.
+    pub(super) blurred: Option<Instant>,
     /// The window's values, one a type ([`Lease::window_state`]).
     pub(super) values: Vec<(TypeId, Box<dyn Any + Send>)>,
     /// The window's key homes: the nodes a key goes to first while nothing

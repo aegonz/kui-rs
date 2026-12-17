@@ -959,14 +959,14 @@ pub(super) const INPUT_FLAGS: [u8; 8] = [
 /// active ([`Input::is_user_activity`]).
 const ACTIVE: u8 = 1;
 /// A press, a key's press, a menu's command or a press the menu took, or
-/// the text system's input: [`LastInput::press`].
+/// the text system's input: [`LastInput::press`]. (A wheel's time and a
+/// blur's are written as they are handled: [`Phases::wheel_noted`],
+/// [`Phases::blur_input`].)
 const PRESSED: u8 = 1 << 1;
-/// A wheel: [`LastInput::wheel`].
-const WHEELED: u8 = 1 << 2;
 
-/// What `input` tells of the user, as [`ACTIVE`], [`PRESSED`] and
-/// [`WHEELED`]: a dispatch folds it over its inputs, one `or` each, and
-/// acts once after them.
+/// What `input` tells of the user, as [`ACTIVE`] and [`PRESSED`]: a
+/// dispatch folds it over its inputs, one `or` each, and acts once after
+/// them.
 const fn activity(input: &Input) -> u8 {
     match *input {
         Input::Down { .. }
@@ -980,8 +980,8 @@ const fn activity(input: &Input) -> u8 {
                 ACTIVE | PRESSED
             }
         }
-        Input::Wheel { .. } => ACTIVE | WHEELED,
         Input::Move { .. }
+        | Input::Wheel { .. }
         | Input::Up { .. }
         | Input::Key { pressed: false, .. }
         | Input::Modifiers { .. } => ACTIVE,
@@ -1193,33 +1193,42 @@ impl Lease<'_> {
 
     /// The user's last input of the kinds a tooltip waits out: when a
     /// press, a key or a menu's command last came, when a wheel last came,
-    /// and whether a pointer button is held now. A move, a release and a
-    /// modifier alone are none of them.
+    /// when the window last lost key, and whether a pointer button is held
+    /// now. A move, a release and a modifier alone are none of them.
     ///
     /// Each time is the clock sample ([`EventCx::now`]) of the dispatch
-    /// that delivered the input, written after its inputs and before the
-    /// deadlines due at its end: those read the new time, the inputs'
-    /// handlers the time before. So does a deadline that fires before a
-    /// later input of the same dispatch: a tip whose delay ends between a
-    /// key and a move delivered together shows though the key came first
-    /// (both within one dispatch). An `Enter` and a press of one dispatch
-    /// carry the same sample: compare with `>=` to see a press since an
-    /// `Enter`. The times are kept in the window's cold side, so a window
+    /// that delivered the input. A wheel's and a blur's are written as the
+    /// input is handled, before its handlers run: the handlers of a later
+    /// input of the same dispatch see them, and so does a deadline the
+    /// dispatch fires before that later input. (The queue hands a span's
+    /// move on before its wheel sum, so for a wheel a later input is one
+    /// past a barrier: a key, a button, a modifier.) A press's is written
+    /// after the dispatch's inputs and before the deadlines due at its end:
+    /// those read the new time, the inputs' handlers the time before. So
+    /// does a deadline that fires before a later input of the same
+    /// dispatch: a tip whose delay ends between a key and a move delivered
+    /// together shows though the key came first (both within one
+    /// dispatch). An `Enter` and a press or a blur of one dispatch carry
+    /// the same sample: compare with `>=` to see one since an `Enter`.
+    /// The times are kept in the window's cold side, so a window
     /// records them only once it has it (a window value set, a pop-up
     /// declared, a state owned or a call asked); a tooltip host sets its
     /// value from its first Build, so it sees every press after that.
     /// `None` before the first.
     #[must_use]
     pub fn last_input(&self) -> LastInput {
-        let (press, wheel) = self
+        let (press, wheel, blur) = self
             .phases
             .tree
             .overlay
             .as_deref()
-            .map_or((None, None), |overlay| (overlay.pressed, overlay.wheeled));
+            .map_or((None, None, None), |overlay| {
+                (overlay.pressed, overlay.wheeled, overlay.blurred)
+            });
         LastInput {
             press,
             wheel,
+            blur,
             // A button held through a cancel still is.
             button_down: (self.phases.input.buttons | self.phases.input.swallow) != 0,
         }
@@ -1236,6 +1245,10 @@ pub struct LastInput {
     pub press: Option<Instant>,
     /// When a wheel or a trackpad's scroll last came, momentum included.
     pub wheel: Option<Instant>,
+    /// When the window last lost key ([`Input::Blur`], whatever took it).
+    /// A blur is no user activity: an ambient animation's idle clock does
+    /// not restart at it.
+    pub blur: Option<Instant>,
     /// Whether a pointer button is held now.
     pub button_down: bool,
 }
@@ -1877,10 +1890,10 @@ impl Phases {
             self.input.last_user_activity = Some(now);
             #[cfg(debug_assertions)]
             self.tree.forget_asks();
-            // A press, a key or a wheel: its time, for a tooltip. Move
-            // alone pays this one test.
-            if active & (PRESSED | WHEELED) != 0 {
-                self.note_input(active, now);
+            // A press or a key: its time, for a tooltip. Move alone pays
+            // this one test.
+            if active & PRESSED != 0 {
+                self.note_input(now);
             }
             if self.tree.has_ambient() {
                 self.wake_ambient_on_input(now);
@@ -2089,21 +2102,14 @@ impl Phases {
         }
     }
 
-    /// A dispatch delivered a press, a key or a wheel (`active`'s
-    /// [`PRESSED`] and [`WHEELED`]): its time for [`Lease::last_input`],
-    /// in the cold side when the window has one. Out of line, so a
-    /// dispatch of moves pays one test.
+    /// A dispatch delivered a press or a key ([`PRESSED`]): its time for
+    /// [`Lease::last_input`], in the cold side when the window has one.
+    /// Out of line, so a dispatch of moves pays one test.
     #[cold]
     #[inline(never)]
-    fn note_input(&mut self, active: u8, now: Instant) {
-        let Some(overlay) = self.tree.overlay.as_deref_mut() else {
-            return;
-        };
-        if active & PRESSED != 0 {
+    fn note_input(&mut self, now: Instant) {
+        if let Some(overlay) = self.tree.overlay.as_deref_mut() {
             overlay.pressed = Some(now);
-        }
-        if active & WHEELED != 0 {
-            overlay.wheeled = Some(now);
         }
     }
 
@@ -2709,6 +2715,12 @@ impl Phases {
     /// the text's arms, so the pointer's arms keep a small frame.
     #[inline(never)]
     fn blur_input(&mut self, cause: BlurCause, stamp: Stamp, now: Instant) {
+        // Its time, for a tooltip's wait (`LastInput::blur`), before its
+        // handlers run. A blur is no user activity: `last_user_activity`
+        // keeps its time.
+        if let Some(overlay) = self.tree.overlay.as_deref_mut() {
+            overlay.blurred = Some(now);
+        }
         let reached = if self.input.buttons != 0 || self.input.captor.is_some() {
             self.cancel(stamp, now)
         } else {
@@ -3745,10 +3757,11 @@ impl Phases {
     /// until then by a hit test at its start, from its begun node after,
     /// or to the captor (see the module doc).
     fn wheel(&mut self, delta: Point, phase: WheelPhase, stamp: Stamp, now: Instant) {
-        // A blocking pop-up opened since the last wheel ends the sequence
-        // in progress, as a capture that begins does: a fling under a menu
-        // or a sheet stops. One pointer test in a window without pop-ups.
-        if self.blocking_opened() {
+        // The wheel's time, for a tooltip; and a blocking pop-up opened
+        // since the last wheel ends the sequence in progress, as a capture
+        // that begins does: a fling under a menu or a sheet stops. One
+        // pointer test in a window without a cold side.
+        if self.wheel_noted(now) {
             self.end_latch(stamp, now);
         }
         // A sequence in progress goes on after the pointer leaves, at the

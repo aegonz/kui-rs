@@ -1,14 +1,13 @@
 //! The core's hooks for the controls a window shows once (a tooltip host,
-//! a toast host): the user's last press and wheel ([`Lease::last_input`]),
-//! whether an `Enter` came from the pointer's own input
-//! ([`EventCx::hover_by_move`]), a window's one value of a type
-//! ([`Lease::window_state`]), a Build's call at the next dispatch
-//! ([`BuildCx::hear_next`]), the clock a Build reads
+//! a toast host): the user's last press and wheel and the window's last
+//! blur ([`Lease::last_input`]), whether an `Enter` came from the
+//! pointer's own input ([`EventCx::hover_by_move`]), a window's one value
+//! of a type ([`Lease::window_state`]), a Build's call at the next
+//! dispatch ([`BuildCx::hear_next`]), the clock a Build reads
 //! ([`BuildCx::dispatched_at`], [`BuildCx::covered_epoch`]) and whether a
 //! handler's window is covered ([`EventCx::covered`]). The room a pop-up
-//! may use and the call that
-//! waits for the modal pop-ups to close are tested with the pop-ups
-//! (`popup_tests`).
+//! may use and the call that waits for the modal pop-ups to close are
+//! tested with the pop-ups (`popup_tests`).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -227,11 +226,13 @@ fn last(w: &mut Win) -> LastInput {
     w.phases.lease().last_input()
 }
 
-/// The user's last press and wheel, as a tooltip host reads them: a press
-/// on a control under the pointer, a key's press and a menu's command
-/// each move the press's time; a wheel moves only the wheel's; a plain
-/// move, a release and a key's release move neither. A button held reads
-/// as held until its release.
+/// The user's last press and wheel and the window's last blur, as a
+/// tooltip host reads them: a press on a control under the pointer, a
+/// key's press and a menu's command each move the press's time; a wheel
+/// moves only the wheel's; a plain move, a release and a key's release
+/// move neither; the window losing key, whatever took it, moves only the
+/// blur's and is no user activity. A button held reads as held until its
+/// release.
 #[test]
 fn last_input_tells_a_press_from_a_wheel() {
     let mut w = Win::new();
@@ -256,6 +257,7 @@ fn last_input_tells_a_press_from_a_wheel() {
     let pressed = LastInput {
         press: Some(at(2)),
         wheel: None,
+        blur: None,
         button_down: true,
     };
     assert_eq!(last(&mut w), pressed, "a press on the button");
@@ -290,6 +292,123 @@ fn last_input_tells_a_press_from_a_wheel() {
         ..wheeled
     };
     assert_eq!(last(&mut w), commanded, "a menu's command");
+
+    // F-1065: the window losing key, to one of its own panels, its own
+    // sheet or anything else, moves its own time only, and is no user
+    // activity.
+    for (ms, cause) in [
+        (8, BlurCause::OwnPanel),
+        (9, BlurCause::OwnSheet),
+        (10, BlurCause::Elsewhere),
+    ] {
+        w.now = at(ms);
+        w.send(&[Input::Blur {
+            stamp: stamp(),
+            cause,
+        }]);
+        let blurred = LastInput {
+            blur: Some(at(ms)),
+            ..commanded
+        };
+        assert_eq!(last(&mut w), blurred, "{cause:?}: a blur");
+        assert_eq!(
+            w.phases.input.last_user_activity,
+            Some(at(7)),
+            "{cause:?}: no activity"
+        );
+    }
+}
+
+/// A sized node that takes the pointer and logs, at its `Enter`, whether
+/// a wheel or a blur of its own dispatch came before it.
+struct Reader {
+    log: Lines,
+}
+
+impl Body for Reader {
+    fn measure(&self, _rd: &Rd<'_, lane::Measure>, _cx: &mut MeasureCx<'_>) -> Size {
+        Size::new(50.0, 50.0)
+    }
+
+    fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
+        if !matches!(event, Event::Enter) {
+            return Handled::No;
+        }
+        let now = cx.now();
+        let input = cx.lease().last_input();
+        self.log.lock().unwrap().push(format!(
+            "enter: wheel {}, blur {}",
+            input.wheel == Some(now),
+            input.blur == Some(now)
+        ));
+        Handled::No
+    }
+}
+
+/// F-1066 and F-1065: a wheel's time and a blur's are written as each is
+/// handled, so the handlers of a later input of the same dispatch see
+/// them (a tooltip's enter after a wheel waits, not warm). A later input
+/// is one after a barrier: the queue hands a span's move on before its
+/// wheel sum, so a move in the wheel's own span sees no wheel; a blur is
+/// a barrier itself. Control: a move alone, in a dispatch of its own,
+/// sees neither.
+#[test]
+fn a_wheel_and_a_blur_reach_the_handlers_after_them() {
+    let mut w = Win::new();
+    let body = Reader {
+        log: Arc::clone(&w.log),
+    };
+    mount_at(&mut w, [100.0, 100.0], NodeFlags::POINTER, body);
+    w.frame();
+    assert!(matches!(
+        w.phases.lease().set_window_state(Host(1)),
+        Ok(None)
+    ));
+    let t0 = w.now;
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let out = mv(10.0, 10.0);
+
+    w.now = at(1);
+    assert_eq!(
+        w.send(&[mv(110.0, 110.0)]),
+        ["enter: wheel false, blur false"],
+        "control"
+    );
+    w.send(&[out]);
+
+    // A move in the wheel's own span: the queue hands the span's move on
+    // before its wheel sum.
+    w.now = at(2);
+    assert_eq!(
+        w.send(&[wheel(1.0), mv(110.0, 110.0)]),
+        ["enter: wheel false, blur false"],
+        "the span's move first"
+    );
+    w.send(&[out]);
+
+    // A barrier between them (a modifier) keeps their order.
+    w.now = at(3);
+    let modifier = Input::Modifiers {
+        modifiers: Modifiers::NONE,
+        stamp: stamp(),
+    };
+    assert_eq!(
+        w.send(&[wheel(1.0), modifier, mv(110.0, 110.0)]),
+        ["enter: wheel true, blur false"],
+        "after a wheel"
+    );
+    w.send(&[out]);
+
+    w.now = at(4);
+    let blur = Input::Blur {
+        stamp: stamp(),
+        cause: BlurCause::Elsewhere,
+    };
+    assert_eq!(
+        w.send(&[blur, mv(110.0, 110.0)]),
+        ["enter: wheel false, blur true"],
+        "after a blur"
+    );
 }
 
 /// The hover re-test after a frame tells its `Enter` and `Leave` from the

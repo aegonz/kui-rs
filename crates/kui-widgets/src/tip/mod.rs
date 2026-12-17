@@ -55,11 +55,12 @@ const TIP_GAP: f32 = 6.0;
 ///   Layout hints (`.flex(1)`) go on the tip, which is the row's child.
 /// - **It takes the pointer inside its rectangle**, so it is never larger
 ///   than its control: something lying under it gets no hits there.
-/// - **A press, a key or a held button** while it waits means no tip until
-///   the pointer leaves and comes back. **A wheel** starts the wait again,
-///   so a list scrolling under a resting pointer shows nothing until it
-///   rests. An enter that a scroll or a layout caused waits the full delay,
-///   at least [`TIP_DELAY`] for a tip whose own delay is shorter.
+/// - **A press, a key, a held button or the window losing key** while it
+///   waits means no tip until the pointer leaves and comes back. **A
+///   wheel** starts the wait again, so a list scrolling under a resting
+///   pointer shows nothing until it rests. An enter that a scroll or a
+///   layout caused waits the full delay, at least [`TIP_DELAY`] for a tip
+///   whose own delay is shorter.
 /// - **Warm:** moving onto another tip within [`TIP_WARM`] after one closed
 ///   as the pointer left it shows the new one at once.
 /// - **Closed** by the pointer leaving, any key, a press, the control
@@ -413,9 +414,12 @@ impl Body for TipHostBody {
             return Handled::Yes;
         };
         let input = cx.lease().last_input();
-        // A press, a key or a held button since the enter: none until the
-        // pointer leaves and comes back.
-        if input.button_down || input.press.is_some_and(|press| press >= pending.since) {
+        // A press, a key, a held button or the window losing key since the
+        // enter: none until the pointer leaves and comes back.
+        if input.button_down
+            || input.press.is_some_and(|press| press >= pending.since)
+            || input.blur.is_some_and(|blur| blur >= pending.since)
+        {
             return Handled::Yes;
         }
         // A wheel since: the wait starts again from it.

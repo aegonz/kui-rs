@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use kui_core::cells::ByPtr;
 use kui_core::input::{
-    Button as Pointer, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp,
-    Text, WheelPhase,
+    BlurCause, Button as Pointer, Event, Handled, Input, Key, Modifiers, NamedKey, Pending, Point,
+    Stamp, Text, WheelPhase,
 };
 use kui_core::layout::{Cross, Size, SizedBox};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, NodeKind};
@@ -535,6 +535,13 @@ impl Window {
         self.run(ms);
     }
 
+    /// The window loses key at `ms`, to `cause`.
+    fn blur(&mut self, cause: BlurCause, ms: u64) {
+        let stamp = Stamp::at(self.at(ms));
+        self.pending.push(Input::Blur { stamp, cause });
+        self.run(ms);
+    }
+
     fn key(&mut self, ms: u64) {
         for pressed in [true, false] {
             self.pending.push(Input::Key {
@@ -838,6 +845,110 @@ fn a_wheel_in_between_ends_the_warmth() {
     assert_eq!(w.shown(), None, "not warm after a wheel");
     w.run(1_200);
     assert_eq!(w.shown(), Some("b"), "the full delay");
+}
+
+/// F-1066: a wheel delivered before the move onto the next tip, in one
+/// dispatch, ends the warmth too: the enter's handler sees the wheel's
+/// time. A modifier between them keeps their order (the queue hands a
+/// span's move on before its wheel sum).
+#[test]
+fn a_wheel_before_the_move_in_one_dispatch_ends_the_warmth() {
+    let mut w = Window::new(Scene::Rows);
+    w.move_to("a", 0);
+    w.run(500);
+    assert_eq!(w.shown(), Some("a"));
+    let [x, y, width, _] = w.rect("a");
+    w.move_at(Point::new(x + width + 5.0, y + 5.0), 600);
+    w.pending.push(Input::Wheel {
+        delta: Point::new(0.0, -3.0),
+        phase: WheelPhase::None,
+        stamp: Stamp::at(w.at(700)),
+    });
+    w.pending.push(Input::Modifiers {
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(w.at(700)),
+    });
+    w.move_to("b", 700);
+    assert_eq!(w.shown(), None, "not warm after a wheel");
+    w.run(1_200);
+    assert_eq!(w.shown(), Some("b"), "the full delay");
+}
+
+/// F-1065: the window losing key while a tip waits, to one of its own
+/// panels, its own sheet or another app, means no tip until the pointer
+/// leaves and comes back.
+#[test]
+fn the_window_losing_key_while_a_tip_waits_means_no_tip() {
+    for cause in [
+        BlurCause::OwnPanel,
+        BlurCause::OwnSheet,
+        BlurCause::Elsewhere,
+    ] {
+        let mut w = Window::new(Scene::Rows);
+        w.move_to("a", 0);
+        w.blur(cause, 200);
+        w.run(500);
+        assert_eq!(w.shown(), None, "{cause:?}: its wait ended");
+        w.run(2_000);
+        assert_eq!(w.shown(), None, "{cause:?}: while the pointer rests");
+        w.move_off(2_100);
+        w.move_to("a", 2_200);
+        w.run(2_699);
+        assert_eq!(w.shown(), None, "{cause:?}");
+        w.run(2_700);
+        assert_eq!(w.shown(), Some("a"), "{cause:?}: back, the full delay");
+    }
+}
+
+/// F-1065: a blur in the enter's own dispatch, after it, ends the wait (a
+/// blur of the enter's clock sample counts); and a wheel after a blur
+/// does not start the ended wait again (the blur is read first), though
+/// macOS scrolls a background window under the pointer.
+#[test]
+fn a_blur_with_the_enter_or_before_a_wheel_ends_the_wait() {
+    let mut w = Window::new(Scene::Rows);
+    let [x, y, width, height] = w.rect("a");
+    w.at = Point::new(x + width / 2.0, y + height / 2.0);
+    w.pending.push(Input::Move {
+        at: w.at,
+        stamp: Stamp::at(w.at(0)),
+    });
+    w.blur(BlurCause::Elsewhere, 0);
+    w.run(600);
+    assert_eq!(w.shown(), None, "the enter, then the blur, one dispatch");
+    w.run(2_000);
+    assert_eq!(w.shown(), None);
+
+    let mut w = Window::new(Scene::Rows);
+    w.move_to("a", 0);
+    w.blur(BlurCause::Elsewhere, 200);
+    w.wheel(-3.0, WheelPhase::None, 300);
+    w.run(1_000);
+    assert_eq!(w.shown(), None, "a wheel after the blur");
+}
+
+/// F-1066: a deadline the dispatch fires before a later input sees a
+/// wheel handled earlier in it: the wheel's stamp before the tip's
+/// deadline, a modifier's after it, one dispatch. The wait starts again
+/// from the wheel's dispatch, and the tip shows a full delay later.
+#[test]
+fn a_deadline_between_a_wheel_and_a_later_input_of_one_dispatch_sees_the_wheel() {
+    let mut w = Window::new(Scene::Rows);
+    w.move_to("a", 0);
+    w.pending.push(Input::Wheel {
+        delta: Point::new(0.0, -3.0),
+        phase: WheelPhase::None,
+        stamp: Stamp::at(w.at(400)),
+    });
+    w.pending.push(Input::Modifiers {
+        modifiers: Modifiers::NONE,
+        stamp: Stamp::at(w.at(600)),
+    });
+    w.run(600);
+    assert_eq!(w.shown(), None, "the wait started again");
+    assert_eq!(w.phases.next_deadline(), Some(w.at(1_100)));
+    w.run(1_100);
+    assert_eq!(w.shown(), Some("a"), "a full delay after the wheel");
 }
 
 /// A long tip's card is at most 280 points wide, and its text, wrapped,

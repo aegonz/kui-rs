@@ -362,7 +362,7 @@ pub(super) struct Popups {
     /// The input rules of the open entries, together: the input gates.
     rules: Dismiss,
     /// A blocking pop-up opened since the last wheel, which ends the
-    /// wheel sequence in progress ([`Phases::blocking_opened`]).
+    /// wheel sequence in progress ([`Phases::wheel_noted`]).
     fling: bool,
     /// [`ORPHANED`] and [`ANCHOR_GONE`], set by an unmount's walk and
     /// settled as it ends.
@@ -2204,12 +2204,16 @@ impl Phases {
             .map_or(Dismiss::NONE, |popups| popups.rules)
     }
 
-    /// Whether a blocking pop-up opened since the last wheel, taking the
-    /// fact: one pointer test in a window without a pop-up table, one load
-    /// in one with (it writes only when set).
+    /// A wheel came at `now`: its time for [`super::Lease::last_input`],
+    /// written as it is handled so a later handler of its dispatch sees it,
+    /// and whether a blocking pop-up opened since the last wheel, taking
+    /// the fact. One pointer test in a window without a cold side; a store
+    /// and a load in one with (the fact is written only when set).
     #[inline]
-    pub(super) fn blocking_opened(&mut self) -> bool {
-        self.tree.popups_mut().is_some_and(|popups| {
+    pub(super) fn wheel_noted(&mut self, now: Instant) -> bool {
+        self.tree.overlay.as_deref_mut().is_some_and(|overlay| {
+            overlay.wheeled = Some(now);
+            let popups = &mut overlay.popups;
             let fling = popups.fling;
             if fling {
                 popups.fling = false;
