@@ -14,7 +14,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-default = ["default-theme", "clock"]
+default = ["default-theme", "clock", "persist"]
 # Soft Rubber default theme bundle, as `kui::theme_rubber`, and the icon set
 # its glyphs draw from, as `kui::icons` (kui-icons, linking the weights the
 # app's themes name: Soft Rubber's Bold). Only a theme feature turns
@@ -55,6 +55,14 @@ audio = ["dep:kui-audio"]
 # its transitions and a time of day written as ASCII), with its zone data
 # prewarmed at start (kui-app's `clock`). On by default.
 clock = ["dep:kui-time", "kui-app/clock"]
+# What the app keeps across launches (design 1.12 §3.5-3.8): its window's
+# session (the window's frame, display, zoom and full screen, and the
+# values its views remember: `App::session`) and the app's own stores, as
+# `kui::persist` (kui-persist). It turns on kui-app's `session`, which also
+# saves every store at each end of a run. On by default. Off, the facade
+# reaches no kui-persist and no kui-session, and a window keeps nothing
+# across launches.
+persist = ["dep:kui-persist", "kui-app/session"]
 
 # Exactly these KUI crates (kui-core's `tests/dependency_gate.rs`).
 [dependencies]
@@ -64,6 +72,7 @@ kui-core.workspace = true
 kui-dashboard.workspace = true
 kui-data = { workspace = true, optional = true }
 kui-icons = { workspace = true, optional = true }
+kui-persist = { workspace = true, optional = true }
 kui-records.workspace = true
 kui-table = { workspace = true, optional = true }
 kui-text.workspace = true

@@ -617,8 +617,9 @@ mod run {
             self.session.store.flush(Duration::from_secs(5))
         }
 
-        /// [`flush`](Self::flush), within `within`.
-        #[cfg(test)]
+        /// [`flush`](Self::flush), within `within` (also the harness's
+        /// end of a run, `Harness::end_run`).
+        #[cfg(any(test, feature = "testing"))]
         pub(crate) fn flush_within(&self, within: Duration) -> kui_persist::Flushed {
             self.session.store.flush(within)
         }
@@ -800,8 +801,9 @@ mod run {
 
         /// Values the app remembered under another epoch have another
         /// meaning: dropped, before this run's are written. The placement
-        /// stays.
-        fn drop_another_epoch(&self) {
+        /// stays. In [`Self::resolve`], and in the harness's session on
+        /// disk, which resolves no placement (`Harness::with_session`).
+        pub(crate) fn drop_another_epoch(&self) {
             let another = self.session.store.read(|file| {
                 (file.window(&self.role)).is_some_and(|window| window.epoch != self.epoch)
             });

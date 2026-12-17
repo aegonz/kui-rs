@@ -13,8 +13,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use kui_app::{
-    GpuPrewarm, ProcessActivity, RendererCapacity, RunError, SetupCx, SystemColorScheme,
-    WindowOptions,
+    GpuPrewarm, ProcessActivity, RendererCapacity, RunError, SessionOptions, SetupCx,
+    SystemColorScheme, WindowOptions,
 };
 use kui_core::phase::Config;
 use kui_text::{FontLibrary, FontLibraryBuilder, StyleId, SystemFonts, TextStyle};
@@ -80,13 +80,16 @@ pub struct App {
     gpu_prewarm: GpuPrewarm,
     /// The catalogs [`Self::catalog`] registered, in order.
     catalogs: Vec<&'static Catalog>,
+    /// The window's session ([`Self::session`]).
+    session: Option<SessionOptions>,
 }
 
 impl App {
     /// A window on `theme`: its background, clear colour, palette and
     /// text. Its title, size, size limits, resizability, menu bar,
     /// process activity and GPU pre-warm start as
-    /// [`WindowOptions::default`]'s.
+    /// [`WindowOptions::default`]'s; its session as [`Self::session`]
+    /// says.
     pub fn new(theme: Theme) -> Self {
         let WindowOptions {
             title,
@@ -114,6 +117,7 @@ impl App {
             config,
             clear_slot: Some(DEFAULT_CLEAR_SLOT),
             catalogs: Vec::new(),
+            session: cfg!(feature = "persist").then(SessionOptions::default),
         }
     }
 
@@ -248,6 +252,29 @@ impl App {
         self
     }
 
+    /// The window's session ([`WindowOptions::session`], design 1.12
+    /// §3.7-3.8): where the window was (its frame, display, zoom and full
+    /// screen) and the values its views remember
+    /// ([`Lease::remember_slot`](kui_core::phase::Lease::remember_slot)),
+    /// kept in the app's data folder under the session's role, and put
+    /// back at the next launch before the window's first frame.
+    ///
+    /// With the `persist` feature (on by default) the window keeps the
+    /// app's one session, [`SessionOptions::default`] (role `"main"`,
+    /// epoch 0), unless set: an app keeps its window's place and its
+    /// views' values without a line of its own. Give a new epoch when what
+    /// the remembered values mean changes (the last run's are then
+    /// dropped); `None` keeps nothing. `KUI_SESSION=off` in the environment
+    /// turns it off for one run (measuring runs and window tests open at
+    /// their own place).
+    ///
+    /// Without `persist` it is `None` unless set, and a session set is not
+    /// kept: kui-app warns as the window opens.
+    pub fn session(mut self, session: Option<SessionOptions>) -> Self {
+        self.session = session;
+        self
+    }
+
     /// The id of the app's style `i` ([`Self::styles`]).
     #[must_use]
     pub const fn style_id(i: u16) -> StyleId {
@@ -305,7 +332,7 @@ impl App {
             clear_slot: self.clear_slot,
             process_activity: self.process_activity,
             gpu_prewarm: self.gpu_prewarm,
-            session: None,
+            session: self.session.clone(),
         }
     }
 
@@ -369,6 +396,46 @@ impl App {
 /// What an [`App`]'s root closure works with before the first frame: the
 /// window's [`SetupCx`] (and through it the window's lease) by deref, and
 /// the handle of the theme it installed.
+///
+/// Through the lease it claims the values its views remember, reads the
+/// ones the last launch saved and writes them
+/// ([`remember_slot`](kui_core::phase::Lease::remember_slot),
+/// [`restored`](kui_core::phase::Lease::restored),
+/// [`remember`](kui_core::phase::Lease::remember)); the window's session
+/// keeps them across launches ([`App::session`]):
+///
+/// ```no_run
+/// use kui::prelude::*;
+///
+/// /// The ledger's split, a fraction of the window's width.
+/// const SPLIT: RememberKey = RememberKey::new("ledger.split");
+///
+/// #[derive(PartialEq)]
+/// struct Ledger {
+///     split: f64,
+/// }
+///
+/// impl Component for Ledger {
+///     fn view(&self, ui: &mut Ui<'_>) {
+///         ui.add(Divider::vertical());
+///     }
+/// }
+///
+/// # #[cfg(feature = "default-theme")]
+/// fn main() -> Result<(), RunError> {
+///     App::new(kui::theme_rubber::THEME).run(|setup| {
+///         let slot: Slot = setup.remember_slot(SPLIT, 0);
+///         // A value read back from the file is untrusted: clamp it.
+///         let split = (setup.restored(slot))
+///             .and_then(Remembered::as_f64)
+///             .map_or(0.3, |at| at.clamp(0.1, 0.9));
+///         setup.remember(slot, Remembered::Num(split));
+///         Ledger { split }
+///     })
+/// }
+/// # #[cfg(not(feature = "default-theme"))]
+/// # fn main() {}
+/// ```
 pub struct Setup<'a, 'w> {
     cx: &'a mut SetupCx<'w>,
     themes: Themes,
@@ -445,7 +512,7 @@ fn system_fonts(sets: &[&'static IconSet]) -> Arc<FontLibrary> {
 mod tests {
     use std::sync::Arc;
 
-    use kui_app::{GpuPrewarm, ProcessActivity, RendererCapacity, WindowOptions};
+    use kui_app::{GpuPrewarm, ProcessActivity, RendererCapacity, SessionOptions, WindowOptions};
     use kui_core::phase::Config;
     use kui_text::{FontLibraryBuilder, TextStyle};
     use kui_types::{CheckedBar, CommandId, Item, Menu, Size, assert_bar};
@@ -555,6 +622,41 @@ mod tests {
         assert_eq!(*defaults.config.menu_bar, CheckedBar::STANDARD);
         assert_eq!(defaults.process_activity, ProcessActivity::Off);
         assert_eq!(defaults.gpu_prewarm, GpuPrewarm::Off);
+    }
+
+    /// With `persist` (on by default) the window keeps the app's one
+    /// session with no line of the app's; `session` sets another, or none.
+    /// Without it, none unless set.
+    #[test]
+    fn the_window_keeps_the_app_s_session_with_persist_unless_set() {
+        let defaults = App::new(THEME).fonts(no_fonts()).options();
+        assert_eq!(
+            defaults.session,
+            cfg!(feature = "persist").then(SessionOptions::default)
+        );
+        assert_eq!(
+            SessionOptions::default(),
+            SessionOptions {
+                role: "main".to_owned(),
+                epoch: 0
+            }
+        );
+        assert_eq!(
+            WindowOptions::default().session,
+            None,
+            "control: a window's own default keeps none"
+        );
+        let inspector = SessionOptions {
+            role: "inspector".to_owned(),
+            epoch: 2,
+        };
+        let set = App::new(THEME)
+            .fonts(no_fonts())
+            .session(Some(inspector.clone()))
+            .options();
+        assert_eq!(set.session, Some(inspector));
+        let none = App::new(THEME).fonts(no_fonts()).session(None).options();
+        assert_eq!(none.session, None);
     }
 
     /// A1: the app's size limits reach the window's options as given (the
