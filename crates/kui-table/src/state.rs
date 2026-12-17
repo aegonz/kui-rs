@@ -786,12 +786,13 @@ pub(crate) struct Book {
     /// window, `u16::MAX` for none: unplaced and unpainted, its cell stays
     /// current (design 1.5 §3.6.1, watched rows).
     watch: u16,
-    /// Whether the fed source keeps the cursor's row in a cell of its own
-    /// ([`crate::FedSource::with_cursor_cell`]), whether the cursor or its
-    /// slot may have moved since the last settle, and the slot and key the
-    /// last settle saw the cursor's row in (`u32::MAX` and `NO_KEY` for
-    /// none): a drain into that slot is the cursor's row.
-    mirror_on: bool,
+    /// The cell the fed source keeps the cursor's row in
+    /// ([`crate::FedSource::with_cursor_cell`]), `u32::MAX` for none;
+    /// whether the cursor or its slot may have moved since the last
+    /// settle; and the slot and key the last settle saw the cursor's row in
+    /// (`u32::MAX` and `NO_KEY` for none): a drain into that slot is the
+    /// cursor's row.
+    mirror_at: u32,
     mirror_owed: bool,
     mirror: (u32, RowKey),
     /// The key a fed table's last reveal showed, until a scroll, a
@@ -829,7 +830,7 @@ impl Book {
         };
         let watched = watched_key(publication, cursor, range);
         self.watch = watch_slot(&self.next, &self.shown, self.watch, watched);
-        self.mirror_owed |= self.mirror_on;
+        self.mirror_owed |= self.mirror_at != u32::MAX;
         let order = publication.order();
         for s in 0..self.shown.len() {
             let want = wants(&self.next, order, self.watch, s, watched);
@@ -851,7 +852,7 @@ impl Book {
             return;
         };
         let watched = watched_key(publication, cursor, range);
-        self.mirror_owed |= self.mirror_on;
+        self.mirror_owed |= self.mirror_at != u32::MAX;
         let old = self.watch;
         if old == u16::MAX && watched.is_none() {
             return;
@@ -1151,7 +1152,7 @@ impl TableState {
                 rekey_at: Box::default(),
                 shown: Box::default(),
                 watch: u16::MAX,
-                mirror_on: false,
+                mirror_at: u32::MAX,
                 mirror_owed: false,
                 mirror: (u32::MAX, NO_KEY),
                 revealed: None,
@@ -1490,20 +1491,23 @@ impl TableState {
         for &(slot, _) in pairs {
             book.shown[slot as usize] = NO_KEY;
         }
+        // The cursor's cell needs no word: the settle's own `remirror`
+        // follows, and the next full follow asks one again.
         book.stale = true;
-        book.mirror_owed |= book.mirror_on;
     }
 
-    /// Whether the fed source keeps the cursor's row in a cell of its own:
-    /// from then on a cursor or watch move asks a settle.
-    pub(crate) fn set_mirror(&mut self, on: bool) {
+    /// The cell the fed source keeps the cursor's row in, if any: from
+    /// then on a cursor or watch move asks a settle. A new cell (none
+    /// before, or another) is filled at this settle.
+    pub(crate) fn set_mirror(&mut self, at: Option<u32>) {
+        let at = at.unwrap_or(u32::MAX);
         let book = self.book.get_mut();
-        // Turned on, it follows the cursor from the next settle.
-        book.mirror_owed |= on && !book.mirror_on;
-        book.mirror_on = on;
-        if !on {
-            book.mirror_owed = false;
-            book.mirror = (u32::MAX, NO_KEY);
+        if at != book.mirror_at {
+            book.mirror_at = at;
+            book.mirror_owed = at != u32::MAX;
+            // Nothing recorded: the next `remirror` copies a row (or the
+            // blank) into the new cell.
+            book.mirror = (u32::MAX - 1, NO_KEY);
         }
     }
 
@@ -1889,9 +1893,49 @@ impl TableState {
     /// On a fed table, call [`Source::select`] instead: this writer holds the
     /// table only, so the slots it re-keys wait for Rows' Build, which
     /// declares every slot row again to settle them.
+    ///
+    /// On a multi-select table ([`Self::multi_select`]) the set follows as
+    /// it does a plain click: it becomes `key` alone, `key` the anchor
+    /// (none for `None`); a key in a ladder's band 1 leaves it as it is.
+    /// Fires no [`crate::Table::on_select`]: the app made the write.
     pub fn select(&mut self, marks: &mut Marks, key: Option<RowKey>, band: u8) -> Shown {
-        let shown = self.select_at(marks, key, band, true);
+        let shown = self.select_picking(marks, key, band);
         self.owe(marks);
+        shown
+    }
+
+    /// A writer's cursor move on a multi-select table does what the same
+    /// move does with no modifiers: the set becomes the cursor's row alone,
+    /// that row the anchor (nothing, and no anchor, for no cursor). A
+    /// cursor in a ladder's band 1 leaves the set as it is; a single-select
+    /// table has none.
+    fn pick_cursor(&mut self, marks: &mut Marks) {
+        if self.picks.current().mode() == Selection::Single {
+            return;
+        }
+        let cursor = *self.cursor_cell.current();
+        if cursor.band != 0 {
+            return;
+        }
+        match cursor.key {
+            Some(key) => {
+                let _ = self.pick(marks, key, Gesture::Only, cursor);
+            }
+            None => {
+                let _ = self.clear_selected(marks);
+            }
+        }
+    }
+
+    /// [`Self::select`], its caller settling a fed table's slots.
+    pub(crate) fn select_picking(
+        &mut self,
+        marks: &mut Marks,
+        key: Option<RowKey>,
+        band: u8,
+    ) -> Shown {
+        let shown = self.select_at(marks, key, band, true);
+        self.pick_cursor(marks);
         shown
     }
 
@@ -2048,9 +2092,23 @@ impl TableState {
     /// On a fed table, call [`Source::nav`] instead: this writer holds the
     /// table only, so the slots it re-keys wait for Rows' Build, which
     /// declares every slot row again to settle them.
+    ///
+    /// On a multi-select table a move, or a verb at the edge, makes the set
+    /// the cursor's row alone, as an arrow key does ([`Self::select`]).
+    /// Fires no
+    /// [`crate::Table::on_select`].
     pub fn nav(&mut self, marks: &mut Marks, verb: Nav) -> NavOutcome {
-        let outcome = self.nav_at(marks, verb);
+        let outcome = self.nav_picking(marks, verb);
         self.owe(marks);
+        outcome
+    }
+
+    /// [`Self::nav`], its caller settling a fed table's slots.
+    pub(crate) fn nav_picking(&mut self, marks: &mut Marks, verb: Nav) -> NavOutcome {
+        let outcome = self.nav_at(marks, verb);
+        if matches!(outcome, NavOutcome::Moved(_) | NavOutcome::Edge) {
+            self.pick_cursor(marks);
+        }
         outcome
     }
 
@@ -2249,6 +2307,11 @@ impl TableState {
     /// `keys` is never selected: a debug build stops where a gesture or a
     /// writer would take one. A two-band table selects band 0's keys.
     ///
+    /// A fed table drops a key from the set when its worker releases it
+    /// (its rows are gone for good). An app-ordered table keeps a key the
+    /// app took out of its rows: it is the app's to drop
+    /// ([`Self::set_selected`]) before it gives the key to another row.
+    ///
     /// # Panics
     ///
     /// If `keys` is `0`.
@@ -2308,8 +2371,11 @@ impl TableState {
 
     /// Select exactly `keys` on a multi-select table (none on a
     /// single-select one, whose selection is the cursor: [`Self::select`]).
-    /// The anchor is dropped and the cursor stays. Fires no
-    /// [`crate::Table::on_select`]. Returns whether the set changed.
+    /// The anchor is dropped (the next Shift gesture runs from the
+    /// cursor's row) and the cursor stays. Fires no
+    /// [`crate::Table::on_select`]. Returns whether the set changed (keys
+    /// given twice may report a change that is none, which repaints the
+    /// rows once).
     pub fn set_selected(
         &mut self,
         marks: &mut Marks,
@@ -2322,9 +2388,14 @@ impl TableState {
         })
     }
 
-    /// Select every row the table shows (a filter's hidden rows are
-    /// dropped), as Command-A does, on a multi-select table. Fires no
-    /// [`crate::Table::on_select`]. Returns whether the set changed.
+    /// Select every row the table shows, as Command-A does, on a
+    /// multi-select table: the set becomes the rows shown, so a row a
+    /// filter hides leaves it. Unlike a key the app took out of a keyed
+    /// table's rows, which stays ([`Self::multi_select`]): a later "delete
+    /// selected" must never reach a row the user cannot see. The anchor is
+    /// dropped (the next Shift gesture runs from the cursor's row) and the
+    /// cursor stays. Fires no [`crate::Table::on_select`]. Returns whether
+    /// the set changed.
     pub fn select_all(&mut self, marks: &mut Marks) -> bool {
         let order = &self.book.get_mut().order;
         self.picks.edit_if(marks, |set| {
@@ -2350,11 +2421,18 @@ impl TableState {
         &self.cursor_cell
     }
 
-    /// A click's change to the set of a multi-select table at `key`: one
-    /// row, a Command-click's toggle, a Shift-click's range from the
-    /// anchor (added to the set with Command too). Whether the set changed;
-    /// a single-select table's never does.
-    pub(crate) fn pick(&mut self, marks: &mut Marks, key: RowKey, gesture: Gesture) -> bool {
+    /// A click's or a key's change to the set of a multi-select table at
+    /// `key`: one row, a Command-click's toggle, a Shift gesture's range
+    /// from the anchor, or with none from `before` (the cursor before the
+    /// gesture), added to the set with Command too. Whether the set
+    /// changed; a single-select table's never does.
+    pub(crate) fn pick(
+        &mut self,
+        marks: &mut Marks,
+        key: RowKey,
+        gesture: Gesture,
+        before: Cursor,
+    ) -> bool {
         if self.picks.current().mode() == Selection::Single {
             return false;
         }
@@ -2363,12 +2441,25 @@ impl TableState {
             let changed = match gesture {
                 Gesture::Only => set.only(key),
                 Gesture::Toggle => set.toggle(key),
-                Gesture::Range { add } => match range_of(order, set.anchor(), key) {
-                    Some(range) => set.range(range, add),
-                    // The anchor left the order: a plain click.
-                    None if add => set.toggle(key),
-                    None => set.only(key),
-                },
+                Gesture::Range { add } => {
+                    // No anchor (a fresh set, or one Command-A or a writer
+                    // of the set left): the range runs from the cursor's
+                    // row before the gesture, which becomes the anchor, as
+                    // NSTableView extends from the focused row.
+                    if set.anchor() == NO_KEY
+                        && before.band == 0
+                        && let Some(from) = before.key
+                    {
+                        set.anchor_on(from);
+                    }
+                    match range_of(order, set.anchor(), key) {
+                        Some(range) => set.range(range, add),
+                        // The anchor left the order, or there is none and
+                        // no cursor: a plain click.
+                        None if add => set.toggle(key),
+                        None => set.only(key),
+                    }
+                }
                 Gesture::All => set.every(order_keys(order)),
             };
             (changed, changed)
@@ -2875,7 +2966,7 @@ impl<S: State, R> Source<S, R> {
         let mut shown = Shown::No;
         let table = self.table;
         lease.update(table.state(), |s, marks| {
-            shown = table.get_mut(s).select_at(marks, key, band, true);
+            shown = table.get_mut(s).select_picking(marks, key, band);
             self.settle(s, marks);
         });
         shown
@@ -2886,7 +2977,7 @@ impl<S: State, R> Source<S, R> {
         let mut outcome = NavOutcome::Empty;
         let table = self.table;
         lease.update(table.state(), |s, marks| {
-            outcome = table.get_mut(s).nav_at(marks, verb);
+            outcome = table.get_mut(s).nav_picking(marks, verb);
             self.settle(s, marks);
         });
         outcome

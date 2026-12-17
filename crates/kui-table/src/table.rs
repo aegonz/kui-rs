@@ -475,11 +475,12 @@ impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
     /// Fired after a change the table makes to a multi-select table's
     /// selected rows ([`TableState::multi_select`]): a click, a
     /// Command-click, a Shift-click, and on a table that takes keys
-    /// ([`Self::keys`]) Shift and an arrow, or Command-A (or the Edit
-    /// menu's Select All). Read
+    /// ([`Self::keys`]) an arrow (its row alone), Shift and an arrow, or
+    /// Command-A (or the Edit menu's Select All). Read
     /// the rows with [`TableState::selected`]. Writers
-    /// ([`TableState::set_selected`] and the like) do not fire it, as
-    /// [`TableState::select`] fires no [`Self::on_pick`]. A single-select
+    /// ([`TableState::set_selected`], [`TableState::select`] and the like)
+    /// do not fire it, as [`TableState::select`] fires no [`Self::on_pick`]:
+    /// the app made the write. A single-select
     /// table never fires it.
     #[must_use]
     pub fn on_select<SE2: TableAction<Selected>>(
@@ -723,7 +724,7 @@ where
         match action {
             TableKeyAction::Nav(verb) => {
                 let mut outcome = NavOutcome::Empty;
-                let mut selected = false;
+                let mut selected: Option<Cursor> = None;
                 // Shift and a move select the rows from the anchor to the
                 // cursor; a plain move the cursor's row alone.
                 let gesture = if shift {
@@ -733,9 +734,25 @@ where
                 };
                 cx.update(lens.state(), |s, marks| {
                     let st = lens.get_mut(s);
+                    let before = st.cursor_current();
                     outcome = st.nav_at(marks, verb);
-                    if let NavOutcome::Moved(Cursor { key: Some(key), .. }) = outcome {
-                        selected = st.pick(marks, key, gesture);
+                    // The set holds band 0's keys: a move in a ladder's
+                    // other band leaves it as it is. A plain arrow at the
+                    // edge keeps the cursor and makes its row the set.
+                    let at = match outcome {
+                        NavOutcome::Moved(cursor) => Some(cursor),
+                        NavOutcome::Edge if !shift => Some(before),
+                        _ => None,
+                    };
+                    if let Some(
+                        cursor @ Cursor {
+                            key: Some(key),
+                            band: 0,
+                        },
+                    ) = at
+                        && st.pick(marks, key, gesture, before)
+                    {
+                        selected = Some(cursor);
                     }
                     table.source.settle(s, marks);
                 });
@@ -747,15 +764,15 @@ where
                             by: By::Key,
                         },
                     );
-                    if selected {
-                        table.on_select.fire(
-                            cx.lease(),
-                            Selected {
-                                cursor,
-                                by: By::Key,
-                            },
-                        );
-                    }
+                }
+                if let Some(cursor) = selected {
+                    table.on_select.fire(
+                        cx.lease(),
+                        Selected {
+                            cursor,
+                            by: By::Key,
+                        },
+                    );
                 }
             }
             TableKeyAction::Enter => {
@@ -1911,7 +1928,12 @@ where
         // slot.
         let picks = rd.local(st.picks_local());
         let any = picks.count() != 0;
-        let picked_fill = look.paint(role_token(Role::RowSelected));
+        // Its fill is read only while some row is selected.
+        let picked_fill = if any {
+            look.paint(role_token(Role::RowSelected))
+        } else {
+            base_fill
+        };
         let pitch = snap_pitch(rows.row_h, cx.scale());
         for (slot, &pos) in layout.iter().enumerate().filter(|&(_, &p)| p != FREE) {
             let y0 = pos_y(pos, base, pitch);
@@ -2012,8 +2034,9 @@ impl<S: State> Widget for SelectionNode<S> {
 /// table: the one selected slot's record is reserved at mount, so a selection
 /// never grows the delta (the contract's MT-14 test 11 holds by
 /// construction). Reads only `sel_rect` (which holds its slot's position)
-/// and the window's base in `Paint`, so moving the selection repaints this
-/// node alone (a slot reads no look).
+/// and the window's base in `Paint`, and on a multi-select table the set
+/// and the cursor (its row shows selected only while in the set), so moving
+/// the selection repaints this node alone (a slot reads no look).
 pub struct SelectionBody<S> {
     /// The row height and scale the snapped pitch was last made for, and
     /// the pitch.
@@ -2039,13 +2062,14 @@ impl<S: State> Body for SelectionBody<S> {
             return;
         }
         // On a multi-select table the cursor's row shows selected only
-        // while it is in the set (a Command-click takes it out).
+        // while it is in the set (a Command-click takes it out). The set
+        // holds band 0's keys: a cursor in a ladder's other band shows as
+        // on a single-select table.
         let picks = rd.local(table.picks_local());
+        let cursor = *rd.local(table.cursor_local());
         if picks.mode() == Selection::Multi
-            && !rd
-                .local(table.cursor_local())
-                .key
-                .is_some_and(|key| picks.contains(key))
+            && cursor.band == 0
+            && !cursor.key.is_some_and(|key| picks.contains(key))
         {
             return;
         }
@@ -2643,7 +2667,7 @@ where
             }
             // A multi-select table's set follows the click and its
             // modifiers (a single-select one's is the cursor).
-            if st.pick(marks, key, gesture) {
+            if st.pick(marks, key, gesture, prev_cur) {
                 selected = Some(next_cur);
             }
             // The pressed look goes on the slot while it still shows the
@@ -3017,9 +3041,6 @@ where
     }
 }
 
-/// A stale row's leading-edge mark, `height` tall: `ROW_MARK(Warning)` is
-/// read only while a row is stale, so live and plain rows read no recipe.
-#[inline]
 /// Whether the table is a multi-select one that takes keys.
 fn is_multi<S: State, R, P, A, RA, SO, SE>(
     cx: &mut EventCx<'_>,
@@ -3034,8 +3055,8 @@ fn is_multi<S: State, R, P, A, RA, SO, SE>(
 }
 
 /// Command-A, or the Edit menu's Select All, on a focused table: a
-/// multi-select one that takes keys selects every row it shows (none
-/// allocates) and fires `on_select` on a change; any other leaves it to
+/// multi-select one that takes keys selects every row it shows, with no
+/// allocation, and fires `on_select` on a change; any other leaves it to
 /// the nodes past it.
 fn select_all<S: State, R, P, A, RA, SO, SE: TableAction<Selected>>(
     cx: &mut EventCx<'_>,
@@ -3048,7 +3069,7 @@ fn select_all<S: State, R, P, A, RA, SO, SE: TableAction<Selected>>(
     let mut selected = None;
     cx.update(lens.state(), |s, marks| {
         let st = lens.get_mut(s);
-        if st.pick(marks, NO_KEY, Gesture::All) {
+        if st.pick(marks, NO_KEY, Gesture::All, Cursor::default()) {
             selected = Some(st.cursor_current());
         }
     });
@@ -3071,9 +3092,9 @@ const COMMAND: Modifiers = if cfg!(target_os = "macos") {
     Modifiers::CONTROL
 };
 
-/// What a click or an arrow does to a multi-select table's set, by the
-/// modifiers held: Shift a range from the anchor (joining the set with the
-/// command key too), the command key alone a toggle, none the row alone.
+/// What a click does to a multi-select table's set, by the modifiers
+/// held: Shift a range from the anchor (joining the set with the command
+/// key too), the command key alone a toggle, none the row alone.
 const fn gesture_of(modifiers: Modifiers) -> Gesture {
     let shift = modifiers.contains(Modifiers::SHIFT);
     let command = modifiers.contains(COMMAND);
@@ -3084,6 +3105,9 @@ const fn gesture_of(modifiers: Modifiers) -> Gesture {
     }
 }
 
+/// A stale row's leading-edge mark, `height` tall: `ROW_MARK(Warning)` is
+/// read only while a row is stale, so live and plain rows read no recipe.
+#[inline]
 fn paint_row_mark(
     rd: &Rd<'_, lane::Paint>,
     cx: &mut PaintCx<'_>,

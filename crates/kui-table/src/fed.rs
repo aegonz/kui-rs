@@ -142,7 +142,13 @@ impl<S, R: Copy + PartialEq + Send + 'static> FedSource<S, R> {
             slots,
         } = (self.parts)(state);
         let mirror = self.cursor.map(|(at, _)| at);
-        table.set_mirror(mirror.is_some());
+        if let Some(at) = mirror {
+            assert!(
+                (at as usize) < cells.len() && at >= table.slots_len().into(),
+                "FedSource::with_cursor_cell: cell {at} is not past the pool and among the cells"
+            );
+        }
+        table.set_mirror(mirror);
         if !table.owes() {
             return;
         }
@@ -152,10 +158,6 @@ impl<S, R: Copy + PartialEq + Send + 'static> FedSource<S, R> {
         if let Some(at) = mirror
             && let Some(from) = table.remirror(|slot| slots.key(slot))
         {
-            assert!(
-                (at as usize) < cells.len() && at >= table.slots_len().into(),
-                "FedSource::with_cursor_cell: cell {at} is not past the pool and among the cells"
-            );
             let row = match cells.get_mut(from as usize) {
                 Some(cell) => *cell.current(),
                 None => (self.blank)(),

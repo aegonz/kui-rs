@@ -27,7 +27,8 @@ pub enum Selection {
 pub struct Selected {
     /// The cursor after the change.
     pub cursor: Cursor,
-    /// What made it.
+    /// What made it: [`By::Key`] for Command-A and for the Edit menu's
+    /// Select All, however the menu was chosen.
     pub by: By,
 }
 
@@ -148,6 +149,11 @@ impl KeySet {
         }
         let cleared = self.clear();
         self.insert(key) || cleared
+    }
+
+    /// Make `key` the anchor (the set is unchanged).
+    pub(crate) const fn anchor_on(&mut self, key: RowKey) {
+        self.anchor = key;
     }
 
     /// Add `key` or drop it, and make it the anchor; whether the set

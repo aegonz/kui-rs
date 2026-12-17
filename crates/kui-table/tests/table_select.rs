@@ -28,8 +28,8 @@ use kui_data::testing::{Control, Pump, Turn};
 use kui_data::{PubMsg, SortSpec};
 use kui_records::{DeltaCapacity, FrameDelta, QuadRec};
 use kui_table::{
-    By, Cell, Col, FedParts, FedSource, Level, NavKeys, Picked, RowInk, RowKey, RowsBody, Selected,
-    Selection, SelectionBody, Slot, Source, Table, TableState, Tone,
+    By, Cell, Col, FedParts, FedSource, Level, Nav, NavKeys, Picked, RowHit, RowInk, RowKey,
+    RowsBody, Selected, Selection, SelectionBody, Slot, Source, Table, TableState, Tone,
 };
 use kui_text::testing::{PLEX_SANS, PLEX_SANS_FAMILY};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, SystemFonts, TextStyle};
@@ -154,6 +154,7 @@ kui_core::state! {
         rows: Box<[Local<Product>]>,
         picks: Local<Vec<Picked>>,
         selects: Local<Vec<Selected>>,
+        hits: Local<Vec<RowHit>>,
     }
 }
 
@@ -177,6 +178,10 @@ fn on_select(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), selected: Select
     cx.update(st, |s, marks| s.selects.edit(marks, |v| v.push(selected)));
 }
 
+fn on_hit(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), hit: RowHit) {
+    cx.update(st, |s, marks| s.hits.edit(marks, |v| v.push(hit)));
+}
+
 static COLS: [Col; 1] = [Col {
     id: 0,
     title: "LOW",
@@ -198,8 +203,14 @@ impl Component for Screen {
         ui.add(
             Table::new(&COLS, self.source, shelf_cell, shelf_ink)
                 .styles(self.figures, self.text)
-                .keys(NavKeys::ARROWS.union(NavKeys::HOME_END))
+                .keys(
+                    NavKeys::ARROWS
+                        .union(NavKeys::HOME_END)
+                        .union(NavKeys::SIDE),
+                )
+                .enter(true)
                 .on_pick(Action::new(self.shelf, (), on_pick))
+                .on_activate(Action::new(self.shelf, (), on_hit))
                 .on_select(Action::new(self.shelf, (), on_select)),
         );
     }
@@ -207,7 +218,7 @@ impl Component for Screen {
 
 type Act<T> = Action<Shelf, (), T>;
 /// The rows' body of the table here.
-type Rows = RowsBody<Shelf, Product, Act<Picked>, (), (), Act<Selected>>;
+type Rows = RowsBody<Shelf, Product, Act<Picked>, Act<RowHit>, (), Act<Selected>>;
 
 /// 40 rows, keys 0 to 39 in their order, in a 16-slot pool, 14 in view.
 const ROWS: u32 = 40;
@@ -246,8 +257,11 @@ impl Win {
                     rows: (0..ROWS)
                         .map(|i| cx.local(Product { low: i64::from(i) }))
                         .collect(),
-                    picks: cx.local(Vec::new()),
-                    selects: cx.local(Vec::new()),
+                    // Room for every action a test fires: the counted
+                    // gestures' actions push without growing them.
+                    picks: cx.local(Vec::with_capacity(64)),
+                    selects: cx.local(Vec::with_capacity(64)),
+                    hits: cx.local(Vec::with_capacity(64)),
                 }
             });
             lease.update(st, |s, marks| {
@@ -326,6 +340,11 @@ impl Win {
     /// What `on_select` was handed so far.
     fn selects(&mut self) -> Vec<Selected> {
         self.with(|lease, s| s.selects.get(lease).clone())
+    }
+
+    /// The keys `on_activate` was handed so far.
+    fn hits(&mut self) -> Vec<RowKey> {
+        self.with(|lease, s| s.hits.get(lease).iter().map(|hit| hit.key).collect())
     }
 
     /// The flat fill Rows painted under each position in view, top first,
@@ -613,6 +632,118 @@ fn writers_fire_nothing_and_a_change_visits_no_slot() {
     assert_eq!(win.selects().len(), 1, "only the click fired");
 }
 
+/// With no anchor, a Shift gesture runs from the cursor's row, which
+/// becomes the anchor: after Command-A, after a writer of the set, and
+/// with Shift and an arrow. On a fresh table, with no cursor, it is a
+/// plain click.
+#[test]
+fn with_no_anchor_shift_runs_from_the_cursor() {
+    // Fresh: no cursor, no anchor.
+    let mut win = Win::mount(Some(ROWS));
+    assert_eq!(win.cursor(), None, "control: a fresh table has no cursor");
+    win.click(5, SHIFT);
+    assert_eq!(
+        win.selected(),
+        [5],
+        "a fresh table's Shift-click is a click"
+    );
+    // Shift and an arrow from no cursor (the table focused by a click,
+    // then a writer's `None`) lands on a row alone.
+    let mut win = Win::mount(Some(ROWS));
+    win.click(3, NONE);
+    let _ = win.update(|table, marks| table.select(marks, None, 0));
+    win.frame();
+    assert_eq!(win.cursor(), None, "control: no cursor");
+    win.press(Key::Named(NamedKey::ArrowDown), SHIFT);
+    assert_eq!(win.selected(), [win.cursor().expect("a cursor")]);
+
+    // After Command-A: the cursor (row 2) is the anchor.
+    let mut win = Win::mount(Some(ROWS));
+    win.click(2, NONE);
+    win.press(Key::Character('a'), COMMAND);
+    assert_eq!(win.selected().len(), ROWS as usize);
+    win.click(5, SHIFT);
+    assert_eq!(win.selected(), [2, 3, 4, 5]);
+    win.click(0, SHIFT);
+    assert_eq!(win.selected(), [0, 1, 2], "row 2 stays the anchor");
+
+    // After a writer of the set: the cursor (row 6) is the anchor.
+    win.click(6, NONE);
+    assert!(win.update(|table, marks| table.set_selected(marks, [1, 9])));
+    win.press(Key::Named(NamedKey::ArrowDown), SHIFT);
+    assert_eq!(win.selected(), [6, 7], "Shift and an arrow");
+    win.update(|table, marks| table.clear_selected(marks));
+    win.click(4, COMMAND | SHIFT);
+    assert_eq!(win.selected(), [4, 5, 6, 7], "Shift-Command-click adds");
+}
+
+/// A writer's cursor move on a multi-select table does what the gesture
+/// does with no modifiers: `select(key)` makes the set the key alone, the
+/// anchor too, and `nav` the cursor's row alone. Neither fires anything;
+/// the cursor's row then draws selected, and Enter activates that row.
+#[test]
+fn a_writers_cursor_move_selects_the_cursors_row() {
+    let mut win = Win::mount(Some(ROWS));
+    win.click(1, NONE);
+    win.click(3, COMMAND);
+    assert_eq!(win.selected(), [1, 3]);
+    let _ = win.update(|table, marks| table.select(marks, Some(6), 0));
+    win.frame();
+    assert_eq!(win.selected(), [6]);
+    assert_eq!(win.cursor(), Some(6));
+    assert!(win.cursor_drawn(), "the cursor's row draws selected");
+    win.press(Key::Named(NamedKey::Enter), NONE);
+    assert_eq!(win.hits(), [6], "Enter activates the row drawn");
+    // The key is the anchor.
+    win.click(8, SHIFT);
+    assert_eq!(win.selected(), [6, 7, 8]);
+    // `nav`: the cursor's row alone.
+    let _ = win.update(|table, marks| table.nav(marks, Nav::Down));
+    win.frame();
+    assert_eq!(win.selected(), [9]);
+    assert!(win.cursor_drawn());
+    // `select(None)`: nothing.
+    let _ = win.update(|table, marks| table.select(marks, None, 0));
+    win.frame();
+    assert!(win.selected().is_empty());
+    assert_eq!(win.selects().len(), 3, "only the clicks fired");
+    // Shift and Enter is not the table's: it activates nothing.
+    let _ = win.update(|table, marks| table.select(marks, Some(4), 0));
+    win.frame();
+    win.press(Key::Named(NamedKey::Enter), SHIFT);
+    assert_eq!(win.hits(), [6], "Shift and Enter activates nothing");
+    win.press(Key::Named(NamedKey::Enter), NONE);
+    assert_eq!(win.hits(), [6, 4], "control: Enter does");
+}
+
+/// A plain arrow at the edge keeps the cursor and makes its row the set,
+/// as NSTableView's does; Shift and an arrow at the edge keep the range.
+#[test]
+fn a_plain_arrow_at_the_edge_selects_the_cursors_row_alone() {
+    let mut win = Win::mount(Some(ROWS));
+    win.click(3, NONE);
+    win.click(0, SHIFT);
+    assert_eq!(win.selected(), [0, 1, 2, 3]);
+    win.press(Key::Named(NamedKey::ArrowUp), SHIFT);
+    assert_eq!(win.selected(), [0, 1, 2, 3], "Shift at the edge keeps it");
+    win.press(Key::Named(NamedKey::ArrowUp), NONE);
+    assert_eq!(win.selected(), [0]);
+    assert_eq!(win.cursor(), Some(0));
+    let fired = win.selects();
+    assert_eq!(fired.len(), 3, "the edge's change fires");
+    assert_eq!(fired[2].by, By::Key);
+    assert_eq!(fired[2].cursor.key, Some(0));
+}
+
+/// `cursor_row` on an app-ordered table's source panics: its rows have a
+/// cell a key.
+#[test]
+#[should_panic(expected = "on an app-ordered table")]
+fn cursor_row_on_an_app_ordered_source_panics() {
+    let win = Win::mount(Some(ROWS));
+    let _ = Source::keyed(Shelf::table(win.st), shelf_row).cursor_row();
+}
+
 /// A single-select table is unchanged: its selection is the cursor, a
 /// modified click moves the cursor as a click does, Shift and an arrow and
 /// Command-A are not its, and `on_select` never fires.
@@ -640,6 +771,39 @@ fn a_single_select_table_is_unchanged() {
     // The writers change nothing on it.
     assert!(!win.update(|table, marks| table.set_selected(marks, [1])));
     assert!(!win.update(|table, marks| table.select_all(marks)));
+}
+
+/// On a two-band table the set holds band 0's keys: a move into the other
+/// band, or in it, leaves the set as it is, and the cursor there shows as
+/// on a single-select table.
+#[test]
+fn a_ladders_other_band_leaves_the_set() {
+    let mut win = Win::mount(Some(ROWS));
+    win.update(|table, marks| {
+        table.set_rows(
+            marks,
+            (0..ROWS / 2).map(|k| Slot::rung(k, k + ROWS / 2, Cell::Empty)),
+        );
+    });
+    win.frame();
+    win.click(2, NONE);
+    assert_eq!(win.selected(), [2]);
+    win.press(Key::Named(NamedKey::ArrowRight), NONE);
+    assert_eq!(
+        win.with(|lease, s| s.table.cursor(lease)).band,
+        1,
+        "control: the cursor is in band 1"
+    );
+    win.press(Key::Named(NamedKey::ArrowDown), NONE);
+    win.press(Key::Named(NamedKey::ArrowDown), SHIFT);
+    assert_eq!(win.with(|lease, s| s.table.cursor(lease).key), Some(24));
+    assert_eq!(win.selected(), [2], "band 1's moves leave the set");
+    let _ = win.update(|table, marks| table.select(marks, Some(30), 1));
+    win.frame();
+    assert_eq!(win.selected(), [2], "and a writer's in band 1");
+    assert_eq!(win.with(|lease, s| s.table.selected_count(lease)), 1);
+    assert!(win.cursor_drawn(), "the band 1 cursor shows");
+    assert_eq!(win.selects().len(), 1);
 }
 
 /// A key at or past the bound `multi_select` named is never selected: a
@@ -687,6 +851,29 @@ static FED: FedSource<Feed, Row> = FedSource::<Feed, Row>::new(
     || WAITING,
 )
 .with_cursor_cell(feed_cell, POOL as u32);
+
+/// [`FED`] with no cursor cell.
+static FED_PLAIN: FedSource<Feed, Row> = FedSource::<Feed, Row>::new(
+    |s| &s.cells[..],
+    |s| FedParts {
+        table: &mut s.table,
+        cells: &mut s.cells,
+        slots: s.rows.get_mut(),
+    },
+    || WAITING,
+);
+
+/// [`FED`] with its cursor cell in the pool, a slot's.
+static FED_IN_POOL: FedSource<Feed, Row> = FedSource::<Feed, Row>::new(
+    |s| &s.cells[..],
+    |s| FedParts {
+        table: &mut s.table,
+        cells: &mut s.cells,
+        slots: s.rows.get_mut(),
+    },
+    || WAITING,
+)
+.with_cursor_cell(feed_cell, 3);
 
 #[inline(never)]
 fn feed_cell(s: &Feed, at: u32) -> &Local<Row> {
@@ -1048,6 +1235,13 @@ fn the_cursor_row_follows_the_cursor() {
     assert_eq!(fed.cursor_row(), later);
     fed.wheel(100_000.0);
     assert_eq!(fed.cursor_row(), later, "back in view");
+    let again = Row {
+        amount: 8,
+        ..row_of_key(6)
+    };
+    fed.tx.upsert(fed.keys[6], again).unwrap();
+    fed.frame();
+    assert_eq!(fed.cursor_row(), again, "in view, its slot's writes");
     // Gone with its publication.
     fed.tx.remove(fed.keys[6]).unwrap();
     fed.publish();
@@ -1075,15 +1269,173 @@ fn the_cursor_row_is_copied_once_a_change_never_at_rest() {
     fed.tx.upsert(fed.keys[5], row_of_key(500)).unwrap();
     fed.frame();
     assert_eq!(copies() - start, 1, "another row's write copies nothing");
-    fed.tx.upsert(fed.keys[4], row_of_key(400)).unwrap();
+    // A write that keeps the key's place in the order.
+    let newest = Row {
+        amount: 9,
+        ..row_of_key(4)
+    };
+    fed.tx.upsert(fed.keys[4], newest).unwrap();
     fed.frame();
     assert_eq!(copies() - start, 2, "its row's write copies once");
-    assert_eq!(fed.cursor_row(), row_of_key(400));
-    fed.wheel(-40.0);
+    assert_eq!(fed.cursor_row(), newest);
+    // A publication in the same order (by value, as the keys are): its
+    // apply settles, and the cursor's row keeps its slot.
+    let key = fed.keys[4];
+    let slot = fed.with(|lease, s| s.table.slot_of(lease, key));
+    let pushes = fed.pump.pushes();
+    fed.control.sort_by(SortSpec::asc(VALUE));
+    fed.publish();
+    assert!(fed.pump.pushes() > pushes, "control: the worker published");
+    assert_eq!(fed.with(|lease, s| s.table.slot_of(lease, key)), slot);
+    assert_eq!(
+        copies() - start,
+        2,
+        "an apply that keeps its slot copies nothing"
+    );
+    // A scroll that keeps it in view.
+    fed.wheel(-60.0);
+    assert_eq!(fed.top_row(), 3, "control: the rows moved");
+    assert_eq!(fed.with(|lease, s| s.table.slot_of(lease, key)), slot);
     assert_eq!(
         copies() - start,
         2,
         "a scroll that keeps its slot copies nothing"
     );
-    assert_eq!(fed.cursor_row(), row_of_key(400));
+    assert_eq!(fed.cursor_row(), newest);
+}
+
+/// A writer that holds the table only (`TableState::select`) moves the
+/// cursor's cell at Rows' Build, as it does the slots, also when no slot
+/// is re-keyed (the cursor's new row is in view).
+#[test]
+fn the_cursor_row_follows_a_bare_writer_at_rows_build() {
+    let mut fed = Fed::new(1_000);
+    fed.select(Some(fed.keys[4]));
+    assert_eq!(fed.cursor_row(), row_of_key(4));
+    let (st, key) = (fed.st, fed.keys[6]);
+    fed.phases.lease().update(st, |s, marks| {
+        let _ = s.table.select(marks, Some(key), 0);
+    });
+    fed.frame();
+    assert_eq!(fed.cursor_row(), row_of_key(6), "in view: no slot re-keyed");
+    let key = fed.keys[600];
+    fed.phases.lease().update(st, |s, marks| {
+        let _ = s.table.select(marks, Some(key), 0);
+    });
+    fed.frame();
+    assert_eq!(fed.cursor_row(), row_of_key(600), "out of view: watched");
+}
+
+/// A fed table's writers (`Source::select`, `Source::nav`) make the set
+/// the cursor's row alone, as on an app-ordered table.
+#[test]
+fn a_fed_writers_cursor_move_selects_the_cursors_row() {
+    let mut fed = Fed::new(1_000);
+    fed.click(1, NONE);
+    fed.click(3, COMMAND);
+    assert_eq!(fed.selected(), [fed.keys[1], fed.keys[3]]);
+    fed.select(Some(fed.keys[6]));
+    assert_eq!(fed.selected(), [fed.keys[6]]);
+    let source = Source::fed(Feed::table(fed.st), &FED);
+    let _ = source.nav(&mut fed.phases.lease(), Nav::Down);
+    assert_eq!(fed.selected(), [fed.keys[7]]);
+}
+
+/// `cursor_row` on a fed source that keeps no cursor cell panics.
+#[test]
+#[should_panic(expected = "no cursor cell")]
+fn cursor_row_on_a_fed_source_with_no_cell_panics() {
+    let fed = Fed::new(100);
+    let _ = Source::fed(Feed::table(fed.st), &FED_PLAIN).cursor_row();
+}
+
+/// A cursor cell among the pool's (a slot's cell) stops the first settle.
+#[test]
+#[should_panic(expected = "is not past the pool")]
+fn a_cursor_cell_in_the_pool_stops_the_first_settle() {
+    let mut fed = Fed::new(100);
+    let key = fed.keys[2];
+    let source = Source::fed(Feed::table(fed.st), &FED_IN_POOL);
+    let _ = source.select(&mut fed.phases.lease(), Some(key), 0);
+}
+
+/// A held row (a settle whose read gave up) leaves the cursor's cell
+/// blank, never another key's row; the key's next write fills it.
+#[test]
+fn a_held_row_leaves_the_cursor_row_blank_until_its_write() {
+    let mut fed = Fed::new(1_000);
+    let far = fed.keys[700];
+    fed.select(Some(far));
+    assert_eq!(fed.cursor_row(), row_of_key(700));
+    let watch = fed
+        .with(|lease, s| s.table.slot_of(lease, far))
+        .expect("watched");
+    fed.select(Some(fed.keys[4]));
+    let key = fed.keys[800];
+    kui_table::testing::hold_row(Some(u32::from(watch)));
+    fed.select(Some(key));
+    kui_table::testing::hold_row(None);
+    assert_eq!(
+        fed.with(|lease, s| s.table.slot_of(lease, key)),
+        Some(watch),
+        "control: the held slot watches the key"
+    );
+    assert_eq!(fed.cursor_row(), WAITING, "blank, never another key's row");
+    let newest = Row {
+        amount: 9,
+        ..row_of_key(800)
+    };
+    fed.tx.upsert(key, newest).unwrap();
+    fed.frame();
+    assert_eq!(fed.cursor_row(), newest);
+}
+
+/// A click and an arrow move the cursor's cell in their handlers.
+#[test]
+fn the_cursor_row_follows_a_click_and_an_arrow() {
+    let mut fed = Fed::new(1_000);
+    fed.click(3, NONE);
+    assert_eq!(fed.cursor_row(), row_of_key(3));
+    fed.press(Key::Named(NamedKey::ArrowDown), NONE);
+    assert_eq!(fed.cursor_row(), row_of_key(4));
+}
+
+/// A settle the row table refuses leaves the cursor's cell blank, never
+/// another key's row; the next settle shows the row.
+#[test]
+fn a_refused_settle_leaves_the_cursor_row_blank() {
+    let mut fed = Fed::new(1_000);
+    fed.select(Some(fed.keys[4]));
+    assert_eq!(fed.cursor_row(), row_of_key(4));
+    kui_table::testing::refuse_assign(true);
+    // Out of the window: the watch takes a slot, which the refused
+    // settle shows nothing in.
+    fed.select(Some(fed.keys[700]));
+    kui_table::testing::refuse_assign(false);
+    assert_eq!(fed.cursor_row(), WAITING);
+    fed.select(Some(fed.keys[700]));
+    assert_eq!(fed.cursor_row(), row_of_key(700));
+}
+
+/// A released key's anchor goes with it: once a new row takes the key, a
+/// Shift-click selects its own row alone, not a range from the new row.
+#[test]
+fn a_released_anchor_is_not_the_reused_keys() {
+    let mut fed = Fed::new(100);
+    fed.click(2, NONE);
+    fed.click(5, COMMAND);
+    fed.click(3, COMMAND);
+    let (two, three, five) = (fed.keys[2], fed.keys[3], fed.keys[5]);
+    assert_eq!(fed.selected(), [two, three, five], "key 3 is the anchor");
+    fed.tx.remove(three).unwrap();
+    fed.publish();
+    // The worker frees the key; a new row takes it, in its place.
+    fed.turn();
+    fed.frame();
+    let reused = fed.tx.insert(row_of_key(3)).unwrap();
+    assert_eq!(reused, three, "control: the key is reused");
+    fed.publish();
+    assert_eq!(fed.selected(), [two, five]);
+    fed.click(7, SHIFT);
+    assert_eq!(fed.selected(), [fed.keys[7]], "a plain click");
 }
