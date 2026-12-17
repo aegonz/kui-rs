@@ -7,7 +7,6 @@ mod status;
 #[cfg(test)]
 mod tests;
 
-use std::any::TypeId;
 use std::fmt;
 use std::time::Duration;
 
@@ -593,7 +592,9 @@ where
     R: ReachSource,
     U: UpdatedSource,
 {
-    const OWNS: bool = true;
+    /// A Request owns its press's state only when it has the app's
+    /// action: with `()` it shows no Retry key, so nothing is pressed.
+    const OWNS: bool = A::HAS_ACTION;
 
     fn own(&self, cx: &mut OwnCx<'_>) {
         let _ = cx.state(|s| Pressed { req: s.local(None) });
@@ -604,14 +605,14 @@ where
         let (state, src) = (self.remote.state().erased(), cell.src());
         let remote = ui.read(cell);
         let begun = ui.revision(cell);
-        let pressed = ui.own::<Pressed>();
-        let by_press = *ui.read(&ui.state(pressed).req);
-        let retry = Retry {
+        // No Retry key without the app's action: `()` is the default.
+        let retry = A::HAS_ACTION.then(|| Retry {
             app: self.retry,
             remote: self.remote,
-            pressed,
-        };
+            pressed: ui.own::<Pressed>(),
+        });
         // The request a press on Retry started: its spinner at once.
+        let by_press = retry.and_then(|retry| *ui.read(&ui.state(retry.pressed).req));
         let answering = remote
             .pending()
             .is_some_and(|req| by_press == Some((state, src, req, begun)));
@@ -622,8 +623,6 @@ where
         };
         // Turned on by the remote itself, per place: see `Pending`.
         let spinner = Spinner::new().after(after);
-        // No Retry key without the app's action: `()` is the default.
-        let retry = (TypeId::of::<A>() != TypeId::of::<()>()).then_some(retry);
         ui.column().stretch().show(|ui| {
             if self.status == StatusAt::Above {
                 self.status_line(ui, remote, retry, answering, spinner);

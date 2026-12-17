@@ -317,6 +317,8 @@ enum Show {
     /// As `Spinner`, Retry refused while a request is pending, as a
     /// `Call::try_start` is.
     Busy,
+    /// As `Spinner`, with no Retry.
+    NoRetry,
 }
 
 /// A plain view: one skeleton row per item.
@@ -406,6 +408,13 @@ impl Component for View {
                                 .reach(link)
                                 .updated(Page::updated_at(st))
                                 .loading(loading),
+                        );
+                    }
+                    Show::NoRetry => {
+                        ui.add(
+                            Request::of(Page::items(st), listing, self.style)
+                                .reach(Page::link(st))
+                                .updated(Page::updated_at(st)),
                         );
                     }
                     Show::Latest => {
@@ -1624,6 +1633,23 @@ fn a_press_that_starts_no_request_takes_none_for_its_own() {
     let _ = window.click(retry);
     assert_eq!(window.remote().pending(), Some(ReqId::new(3)));
     assert!(window.spins(spinner), "the press's own: at once");
+}
+
+/// A Request without the app's action shows no Retry key and owns no
+/// state for its press; one with it owns that one state.
+#[test]
+fn a_request_without_retry_owns_no_state() {
+    let [mut with, mut without] = [Show::Spinner, Show::NoRetry].map(Window::new);
+    assert_eq!(
+        with.phases.state_count(),
+        without.phases.state_count() + 1,
+        "the press's state alone"
+    );
+    for window in [&mut with, &mut without] {
+        window.fail(Failure::TimedOut);
+    }
+    assert_eq!(with.of_kind(BUTTON).len(), 1, "Retry");
+    assert!(without.of_kind(BUTTON).is_empty(), "no Retry");
 }
 
 /// A reach read through a lens on a `Latest` cell, as a link's state is:
