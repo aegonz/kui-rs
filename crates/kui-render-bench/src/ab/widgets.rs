@@ -37,6 +37,10 @@
 //!   rows (shown whole) and of 256 (cut by the window) open over a small
 //!   page, the pointer moving to the next row shown each frame: the
 //!   highlight's Props, one row write and no segment (design 1.4 §10, M2).
+//! - `widgets/app_root_input`: an `AppRoot` window of 40 buttons and no
+//!   tip, one input a frame in turn (a move onto the next button, a press,
+//!   its release, a wheel notch nothing takes): an app window's input path,
+//!   which its tooltip host's cold side is part of (design 1.4 §7, E5).
 //!
 //! The frames are `kui_widgets::ab`'s, as the `core/` workloads' are
 //! kui-core's (base's copy of this file is built against head's crates),
@@ -48,9 +52,9 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use kui_widgets::ab::{
-    BuilderLoad, BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad, FeelSwitchPartsLoad,
-    IconPaintLoad, ReleaseEaseLoad, RoomPaintLoad, SchemeFadeLoad, SchemeFadeStep, SpinnerLoad,
-    ThemeLoad, ThemeStep,
+    AppRootInputLoad, BuilderLoad, BusyBarLoad, DeclaredArm, DeclaredPartPaintLoad,
+    FeelSwitchPartsLoad, IconPaintLoad, ReleaseEaseLoad, RoomPaintLoad, SchemeFadeLoad,
+    SchemeFadeStep, SpinnerLoad, ThemeLoad, ThemeStep,
 };
 use kui_widgets::list::ab::{ListLoad, ListStep};
 use kui_widgets::menu::ab::MenuHoverLoad;
@@ -106,6 +110,9 @@ const MENUS: &[(&str, u32)] = &[
     ("widgets/menu_hover_256", 256),
 ];
 
+/// An `AppRoot` window's input, one a frame ([`AppRootInputLoad`]).
+const APP_ROOT_INPUT: &str = "widgets/app_root_input";
+
 /// A thousand icon widgets drawing another icon ([`IconPaintLoad`]).
 const ICON_PAINT: &str = "widgets/icon_paint_1k";
 
@@ -145,6 +152,7 @@ pub const NAMES: &[&str] = &[
     ICON_PAINT,
     MENUS[0].0,
     MENUS[1].0,
+    APP_ROOT_INPUT,
     LISTS[0].0,
     LISTS[1].0,
     LISTS[2].0,
@@ -228,6 +236,12 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if let Some(&(_, count)) = MENUS.iter().find(|workload| workload.0 == name) {
         let mut load = MenuHoverLoad::new(count, Arc::new(kui_text::testing::plex_sans()));
+        return measure(name, advisory, |_| {
+            black_box(load.frame());
+        });
+    }
+    if name == APP_ROOT_INPUT {
+        let mut load = AppRootInputLoad::new(Arc::new(kui_text::testing::plex_sans()));
         return measure(name, advisory, |_| {
             black_box(load.frame());
         });

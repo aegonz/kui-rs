@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::feel::Corners;
 use kui_core::anim::{Activity, Curve as FxCurve};
 use kui_core::cells::Local;
-use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp};
+use kui_core::input::{Button as Pointer, Input, Modifiers, Pending, Point, Stamp, WheelPhase};
 use kui_core::layout::{Axis, Size, SizedBox};
 use kui_core::node::{CatalogId, MountSpec, NodeId, NodeKind, SegmentSpec};
 use kui_core::phase::{
@@ -2672,5 +2672,239 @@ impl IconPaintLoad {
         );
         self.delta.reset();
         fold(visits)
+    }
+}
+
+/// The buttons on an [`AppRootInputLoad`]'s page, in rows of [`INPUT_ROW`].
+pub const INPUT_BUTTONS: usize = 40;
+/// The buttons in a row of an [`AppRootInputLoad`]'s page.
+const INPUT_ROW: usize = 8;
+/// The time between an [`AppRootInputLoad`]'s frames.
+const INPUT_FRAME: Duration = Duration::from_micros(8_333);
+
+kui_core::state! {
+    /// [`AppRootInputLoad`]'s state.
+    struct InputPage {
+        /// What the buttons' action counts: one a press and release.
+        clicks: Local<u64>,
+    }
+}
+
+/// [`AppRootInputLoad`]'s buttons' action.
+fn input_click(page: &mut InputPage, marks: &mut Marks) {
+    page.clicks.edit(marks, |n| *n = n.wrapping_add(1));
+}
+
+/// [`AppRootInputLoad`]'s view: labelled buttons in rows, and no tip.
+#[derive(PartialEq)]
+struct InputButtons {
+    st: StateId<InputPage>,
+    style: StyleId,
+}
+
+impl Component for InputButtons {
+    fn view(&self, ui: &mut Ui<'_>) {
+        let on_click = Action::on(self.st, input_click);
+        ui.column().gap(4.0).show(|ui| {
+            for row in 0..INPUT_BUTTONS / INPUT_ROW {
+                ui.row().gap(4.0).key(row as u64).show(|ui| {
+                    for i in row * INPUT_ROW..(row + 1) * INPUT_ROW {
+                        let button = Button::labeled(REBIND_LABEL, self.style, on_click);
+                        ui.add(button.key(i as u64));
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// What an [`AppRootInputLoad`] frame sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputStep {
+    /// The pointer moves onto the next button.
+    Move,
+    /// A primary press on it.
+    Down,
+    /// Its release: a click.
+    Up,
+    /// A mouse wheel's notch over it (no phase: each one is hit-tested
+    /// and delivered), which nothing on the page takes.
+    Wheel,
+}
+
+/// `widgets/app_root_input`: an app window's input, one a frame.
+///
+/// An [`crate::AppRoot`] window, as every `kui::App` window is, with
+/// [`INPUT_BUTTONS`] buttons and no tip. Each frame sends one input and
+/// runs the frame it asks for, in turn: the pointer moves onto the next
+/// button, presses it, releases it, scrolls over it.
+///
+/// The window's tooltip host keeps the window's cold side, so its presses
+/// and wheels also write their times there (`Lease::last_input`) and its
+/// dispatch takes the branches of a window with pop-ups. The row times the
+/// whole input path of an app window with no tip, hover, press, click and
+/// an unhandled wheel with their frames: a change to those branches moves
+/// it. Each frame asserts its input's mark: the pointer on the button, the
+/// press's time written, the click counted, and the wheel's time written
+/// with nothing run.
+pub struct AppRootInputLoad {
+    phases: Phases,
+    delta: FrameDelta,
+    pending: Pending,
+    now: Instant,
+    st: StateId<InputPage>,
+    /// The buttons, and the middle of each in the window.
+    buttons: Vec<NodeId>,
+    middles: Vec<Point>,
+    /// The frames sent: the step is the count's rest by four, the button
+    /// its quotient's by the count of buttons.
+    sent: usize,
+}
+
+impl AppRootInputLoad {
+    /// The page on the neutral `probe` theme, its labels shaped from
+    /// `fonts`, come to rest.
+    ///
+    /// # Panics
+    ///
+    /// When the page does not come to rest or shows other than
+    /// [`INPUT_BUTTONS`] buttons.
+    #[must_use]
+    pub fn new(fonts: Arc<FontLibrary>) -> Self {
+        let mut declared = DeclaredStyles::new();
+        let style = declared.declare(&TextStyle::default().font_size(13.0).max_lines(1));
+        let config = Config {
+            nodes: 256,
+            rows: 512,
+            ..Config::default()
+        }
+        .with_text(TextConfig::new(fonts, declared));
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(800, 600, 1.0);
+        let (themes, st) = {
+            let mut lease = unrooted.lease();
+            let themes = probe::THEME.install(&mut lease);
+            let st = lease.insert_state(|cx| InputPage {
+                clicks: cx.local(0),
+            });
+            (themes, st)
+        };
+        let phases = unrooted.root(crate::AppRoot::new(themes, InputButtons { st, style }));
+        let mut load = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
+            pending: Pending::new(),
+            now: Instant::now(),
+            st,
+            buttons: Vec::new(),
+            middles: Vec::new(),
+            sent: 0,
+        };
+        load.settle();
+        let root = load.phases.root();
+        let buttons: Vec<NodeId> = (load.phases.nodes().preorder(root))
+            .expect("mounted")
+            .filter(|&node| {
+                (load.phases.nodes().node(node)).is_some_and(|n| n.kind() == crate::kinds::BUTTON)
+            })
+            .collect();
+        assert_eq!(buttons.len(), INPUT_BUTTONS, "the page's buttons");
+        load.middles = buttons
+            .iter()
+            .map(|&node| {
+                let [x, y, w, h] = load.phases.abs_rect(node).expect("laid out");
+                Point::new(x + w / 2.0, y + h / 2.0)
+            })
+            .collect();
+        load.buttons = buttons;
+        load
+    }
+
+    /// One dispatch at the next sample, then the frame and its re-test;
+    /// the frame's visits.
+    fn run(&mut self) -> Visits {
+        self.now += INPUT_FRAME;
+        self.phases.dispatch(&mut self.pending, self.now);
+        self.delta.reset();
+        let before = self.phases.visits();
+        self.phases.frame_sampled(false, self.now, &mut self.delta);
+        let visits = self.phases.visits().since(before);
+        self.phases.rehover(self.now);
+        visits
+    }
+
+    /// Frames until one does nothing.
+    fn settle(&mut self) {
+        for _ in 0..64 {
+            let v = self.run();
+            if v.nodes_visited() == 0 && self.delta.rows().is_empty() {
+                return;
+            }
+        }
+        panic!("the page did not come to rest");
+    }
+
+    fn clicks(&mut self) -> u64 {
+        let lease = self.phases.lease();
+        *lease.state(self.st).expect("its state").clicks.get(&lease)
+    }
+
+    /// One timed frame: the next input and the frame it asks for; checked.
+    ///
+    /// # Panics
+    ///
+    /// When the frame did not do its input's work.
+    pub fn frame(&mut self) -> Visits {
+        let step = [
+            InputStep::Move,
+            InputStep::Down,
+            InputStep::Up,
+            InputStep::Wheel,
+        ][self.sent % 4];
+        let index = (self.sent / 4) % INPUT_BUTTONS;
+        let (at, target) = (self.middles[index], self.buttons[index]);
+        self.sent += 1;
+        let stamp = Stamp::at(self.now + INPUT_FRAME);
+        let (button, modifiers) = (Pointer::Primary, Modifiers::NONE);
+        let clicks = if step == InputStep::Up {
+            self.clicks()
+        } else {
+            0
+        };
+        self.pending.push(match step {
+            InputStep::Move => Input::Move { at, stamp },
+            InputStep::Down => Input::Down {
+                button,
+                at,
+                modifiers,
+                stamp,
+            },
+            InputStep::Up => Input::Up {
+                button,
+                at,
+                modifiers,
+                stamp,
+            },
+            InputStep::Wheel => Input::Wheel {
+                delta: Point::new(0.0, -4.0),
+                phase: WheelPhase::None,
+                stamp,
+            },
+        });
+        let v = self.run();
+        let input = self.phases.lease().last_input();
+        match step {
+            InputStep::Move => assert!(
+                self.phases.hovered().any(|node| node == target),
+                "the pointer is on the button"
+            ),
+            InputStep::Down => assert_eq!(input.press, Some(self.now), "the press's time written"),
+            InputStep::Up => assert_eq!(self.clicks(), clicks + 1, "one click"),
+            InputStep::Wheel => {
+                assert_eq!(input.wheel, Some(self.now), "the wheel's time written");
+                assert_eq!(v.nodes_visited(), 0, "a wheel nothing takes runs nothing");
+            }
+        }
+        v
     }
 }

@@ -879,6 +879,7 @@ mod tests {
         "widgets/icon_paint_1k",
         "widgets/menu_hover_40",
         "widgets/menu_hover_256",
+        "widgets/app_root_input",
         "list/scroll_in_window_1k",
         "list/scroll_in_window_100k",
         "list/scroll_in_window_10m",
