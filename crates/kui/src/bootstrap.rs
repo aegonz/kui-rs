@@ -21,7 +21,7 @@ use kui_text::{FontLibrary, FontLibraryBuilder, StyleId, SystemFonts, TextStyle}
 use kui_types::icon::IconSet;
 use kui_types::{CheckedBar, Size};
 use kui_widgets::{
-    AppRoot, Catalog, ChromeBlock, Component, GlyphRoles, SchemeId, Theme, Themes, Token,
+    AppRoot, Catalog, ChromeBlock, Component, GlyphRoles, SchemeId, Theme, Themes, TipHost, Token,
 };
 
 /// The palette slot an [`App`]'s background follows by default (`F-350`).
@@ -379,7 +379,8 @@ impl App {
 
     /// The window's root, which [`Self::run`] builds as its window opens:
     /// the theme installed, `root` run with a [`Setup`], and its component
-    /// on the deck ([`AppRoot`]). For the headless harness, with
+    /// on the deck ([`AppRoot`]), whose tooltips follow the app's active
+    /// state ([`TipHost::set_app_active`]). For the headless harness, with
     /// [`Self::options`].
     pub fn setup<C: Component>(
         &self,
@@ -387,6 +388,7 @@ impl App {
         root: impl FnOnce(&mut Setup<'_, '_>) -> C,
     ) -> AppRoot<C> {
         let themes = self.theme.install_with(cx, &self.catalogs);
+        cx.on_app_active(TipHost::set_app_active);
         let component = root(&mut Setup { cx, themes });
         AppRoot::new(themes, component)
     }

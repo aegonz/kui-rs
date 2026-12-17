@@ -29,7 +29,7 @@
 //!   holding a caption, a toggle and a Done key, and beside it three keys
 //!   with tooltips (the delay, the warm-up from one to the next, a long
 //!   tip at once). The window is on a plain [`Root`], so its view adds the
-//!   [`TipHost`] itself.
+//!   [`TipHost`] itself, and its setup hands the app's active state to it.
 //! - **Lone ticks** (`--lone`, [`opened`]): a lane under the ambients whose
 //!   dot steps once for each tick its inbox takes ([`LoneTick`]), so each
 //!   tick is one small frame.
@@ -865,6 +865,7 @@ pub fn options(fonts: Arc<FontLibrary>) -> WindowOptions {
 /// [`opened`].
 pub fn root(cx: &mut SetupCx<'_>, ambients: bool, lone: Option<Lone>) -> Root<Gallery> {
     let catalog = Catalog::install(cx.lease());
+    cx.on_app_active(TipHost::set_app_active);
     follow_system(cx, catalog.themes, catalog.dark, catalog.light);
     opened(cx.lease(), catalog, ambients, lone)
 }

@@ -1,6 +1,7 @@
 //! Tooltips: a tip's delay and what cancels it, its warm-up, a list
-//! scrolling under a resting pointer, a covered window, and a tip's place
-//! in layout (design 1.4 §7, tests E5-1 to E5-7).
+//! scrolling under a resting pointer, a covered window, the app's active
+//! state, and a tip's place in layout (design 1.4 §7, tests E5-1 to E5-7,
+//! F-1085).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -387,6 +388,12 @@ struct Window {
 
 impl Window {
     fn new(scene: Scene) -> Self {
+        Self::opened(scene, |_| {})
+    }
+
+    /// A window whose setup runs `setup` on its lease before the root is
+    /// made, so before the tip host's first Build.
+    fn opened(scene: Scene, setup: impl FnOnce(&mut kui_core::phase::Lease<'_>)) -> Self {
         let mut styles = DeclaredStyles::new();
         let style = styles.declare(&TextStyle::default().font_size(12.0).max_lines(4));
         assert_eq!(style, STYLE);
@@ -405,6 +412,7 @@ impl Window {
                 hide: cx.local(false),
                 sheet: cx.local(PopupState::new()),
             });
+            setup(&mut lease);
             (themes, scroll, shift)
         };
         let names = Names::default();
@@ -558,6 +566,24 @@ impl Window {
     fn blur(&mut self, cause: BlurCause, ms: u64) {
         let stamp = Stamp::at(self.at(ms));
         self.pending.push(Input::Blur { stamp, cause });
+        self.run(ms);
+    }
+
+    /// The app resigns active (`false`) or becomes active again at `ms`, as
+    /// `kui::App`'s handler tells the window's tips, between dispatches;
+    /// then the dispatch at `ms` and its frames.
+    fn app_active(&mut self, active: bool, ms: u64) {
+        TipHost::set_app_active(&mut self.phases.lease(), active);
+        self.run(ms);
+    }
+
+    /// What waits is dispatched at `ms`, then the app resigns, then the
+    /// frames run: kui-app's order for a resign that came after the input
+    /// of one step, before any frame.
+    fn dispatch_then_resign(&mut self, ms: u64) {
+        let now = self.at(ms);
+        self.phases.dispatch(&mut self.pending, now);
+        TipHost::set_app_active(&mut self.phases.lease(), false);
         self.run(ms);
     }
 
@@ -968,6 +994,153 @@ fn a_deadline_between_a_wheel_and_a_later_input_of_one_dispatch_sees_the_wheel()
     assert_eq!(w.phases.next_deadline(), Some(w.at(1_100)));
     w.run(1_100);
     assert_eq!(w.shown(), Some("a"), "a full delay after the wheel");
+}
+
+/// F-1085: a tip waiting as the app resigns active never opens, its
+/// deadline disarmed; back active, the resting pointer shows nothing until
+/// it leaves and comes back, and then the full delay.
+#[test]
+fn a_tip_waiting_as_the_app_resigns_never_opens() {
+    let mut w = Window::new(Scene::Rows);
+    w.move_to("a", 0);
+    assert_eq!(w.phases.next_deadline(), Some(w.at(500)), "it waits");
+    w.app_active(false, 200);
+    assert_eq!(
+        w.phases.next_deadline(),
+        None,
+        "the wait's deadline is gone"
+    );
+    w.run(500);
+    assert_eq!(w.shown(), None, "not at its time");
+    w.app_active(true, 1_000);
+    w.run(2_000);
+    assert_eq!(w.shown(), None, "back active, the pointer resting");
+    w.move_off(2_100);
+    w.move_to("a", 2_200);
+    w.run(2_699);
+    assert_eq!(w.shown(), None);
+    w.run(2_700);
+    assert_eq!(w.shown(), Some("a"), "a new hover, the full delay");
+}
+
+/// F-1085: an open tip closes as the app resigns, and the warm-up ends
+/// with it: a tip the pointer just left, then the resign, then another
+/// tip entered within the warm-up waits the full delay.
+#[test]
+fn an_open_tip_closes_as_the_app_resigns_and_its_warmth_ends() {
+    let mut w = Window::new(Scene::Rows);
+    w.move_to("a", 0);
+    w.run(500);
+    assert_eq!(w.shown(), Some("a"));
+    w.app_active(false, 600);
+    assert_eq!(w.shown(), None, "the resign closes it");
+    w.app_active(true, 700);
+    w.run(1_500);
+    assert_eq!(w.shown(), None, "and it stays closed back active");
+
+    let mut w = Window::new(Scene::Rows);
+    w.move_to("a", 0);
+    w.run(500);
+    let [x, y, width, _] = w.rect("a");
+    w.move_at(Point::new(x + width + 5.0, y + 5.0), 600);
+    assert_eq!(w.shown(), None, "left: warm until 900 ms");
+    w.app_active(false, 650);
+    w.app_active(true, 700);
+    w.move_to("b", 750);
+    assert_eq!(w.shown(), None, "not warm after a resign");
+    w.run(1_250);
+    assert_eq!(w.shown(), Some("b"), "the full delay");
+}
+
+/// F-1085: while the app is inactive no tip opens and no wait starts,
+/// not even a tip with no delay; back active, a new hover shows it.
+#[test]
+fn while_the_app_is_inactive_no_tip_opens_and_no_wait_starts() {
+    let mut w = Window::new(Scene::Rows);
+    w.app_active(false, 0);
+    w.move_to("a", 100);
+    assert_eq!(w.phases.next_deadline(), None, "no wait");
+    w.run(2_000);
+    assert_eq!(w.shown(), None);
+
+    let mut w = Window::new(Scene::Nested(Duration::ZERO));
+    w.app_active(false, 0);
+    w.move_to("inner", 100);
+    assert_eq!(w.shown(), None, "no tip with no delay");
+    assert_eq!(w.take_frames(), 0, "and nothing ran");
+    w.app_active(true, 200);
+    assert_eq!(w.shown(), None, "back active, the pointer resting");
+    w.move_off(300);
+    w.move_to("inner", 400);
+    assert_eq!(w.shown(), Some("inner"), "a new hover: at once");
+}
+
+/// F-1085: a resign the window hears before its tip host first builds
+/// holds once the host keeps its value.
+#[test]
+fn a_resign_before_the_tip_host_builds_holds_for_it() {
+    let mut w = Window::opened(Scene::Rows, |lease| TipHost::set_app_active(lease, false));
+    w.move_to("a", 100);
+    assert_eq!(w.phases.next_deadline(), None, "no wait");
+    w.run(2_000);
+    assert_eq!(w.shown(), None);
+    w.app_active(true, 2_100);
+    w.move_off(2_200);
+    w.move_to("a", 2_300);
+    w.run(4_000);
+    assert_eq!(w.shown(), Some("a"), "back active, a new hover's tip");
+}
+
+/// F-1085 (the council's same-dispatch case): a tip shown in the dispatch
+/// just before the resign, which no frame has declared yet, is never
+/// declared: shown by its deadline, fired before the blur that came with
+/// the resign, or at once.
+#[test]
+fn a_tip_shown_in_the_dispatch_before_the_resign_is_never_declared() {
+    let mut w = Window::new(Scene::Rows);
+    w.move_to("a", 0);
+    w.pending.push(Input::Blur {
+        stamp: Stamp::at(w.at(500)),
+        cause: BlurCause::Elsewhere,
+    });
+    w.dispatch_then_resign(500);
+    assert_eq!(
+        w.phases.popups().open,
+        0,
+        "the deadline's tip, before the blur"
+    );
+    w.run(1_000);
+    assert_eq!(w.phases.popups().open, 0);
+
+    let mut w = Window::new(Scene::Nested(Duration::ZERO));
+    let [x, y, width, height] = w.rect("inner");
+    w.at = Point::new(x + width / 2.0, y + height / 2.0);
+    w.pending.push(Input::Move {
+        at: w.at,
+        stamp: Stamp::at(w.at(100)),
+    });
+    w.dispatch_then_resign(100);
+    assert_eq!(w.phases.popups().open, 0, "a tip shown at once");
+    w.run(1_000);
+    assert_eq!(w.phases.popups().open, 0);
+}
+
+/// F-1085: within an active app a window that is not key shows a new
+/// hover's tip, as AppKit's do: the full delay, or at once with none.
+#[test]
+fn a_window_that_is_not_key_in_an_active_app_shows_a_new_hover_s_tip() {
+    let mut w = Window::new(Scene::Rows);
+    w.blur(BlurCause::Elsewhere, 0);
+    w.move_to("a", 100);
+    w.run(599);
+    assert_eq!(w.shown(), None);
+    w.run(600);
+    assert_eq!(w.shown(), Some("a"), "the full delay after the enter");
+
+    let mut w = Window::new(Scene::Nested(Duration::ZERO));
+    w.blur(BlurCause::OwnPanel, 0);
+    w.move_to("inner", 100);
+    assert_eq!(w.shown(), Some("inner"), "at once");
 }
 
 /// A long tip's card is at most 280 points wide, and its text, wrapped,

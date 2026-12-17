@@ -65,6 +65,10 @@ const TIP_GAP: f32 = 6.0;
 ///   as the pointer left it shows the new one at once.
 /// - **Closed** by the pointer leaving, any key, a press, the control
 ///   moving, a resize and the window going to the background.
+/// - **Only while the app is active**, as AppKit's tooltips: none opens
+///   while it is not, and one open or waiting as it resigns closes
+///   ([`TipHost::set_app_active`], which `kui::App` calls). Within an
+///   active app a window that is not key shows them too.
 /// - Nested tips: the innermost wins.
 /// - Its text is in `style`; declare that style with
 ///   `max_lines(4)` to keep a long tip to four lines. The card is at most
@@ -163,9 +167,19 @@ impl Body for TipBody {
     }
 }
 
-/// The window's tooltip host, found by type ([`Lease::window_state`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The window's tooltips, found by type ([`Lease::window_state`]): their
+/// host, once its first Build kept it, and whether the app is inactive
+/// ([`TipHost::set_app_active`]), which a call before that Build keeps for
+/// it. One of the window's [`kui_core::phase::MAX_WINDOW_STATES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Tips {
+    host: Option<Host>,
+    inactive: bool,
+}
+
+/// The window's tooltip host and its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Host {
     host: NodeId,
     st: StateId<TipState>,
 }
@@ -177,20 +191,27 @@ kui_core::state! {
     }
 }
 
-/// The host's [`Tips`]; `None` in a window without one, where a debug
+/// Whether the window was told the app is inactive.
+fn inactive(lease: &Lease<'_>) -> bool {
+    lease
+        .window_state::<Tips>()
+        .is_some_and(|tips| tips.inactive)
+}
+
+/// The window's [`Host`]; `None` in a window without one, where a debug
 /// build stops, as it does once the host has unmounted.
-fn tips(lease: &Lease<'_>) -> Option<Tips> {
-    let tips = lease.window_state::<Tips>().copied();
+fn tips(lease: &Lease<'_>) -> Option<Host> {
+    let host = lease.window_state::<Tips>().and_then(|tips| tips.host);
     debug_assert!(
-        tips.is_some(),
+        host.is_some(),
         "a Tip needs its window's TipHost: show the window on an AppRoot (or add a TipHost to its \
          root view)"
     );
     debug_assert!(
-        tips.is_none_or(|tips| lease.body::<TipHostBody>(tips.host).is_some()),
+        host.is_none_or(|host| lease.body::<TipHostBody>(host.host).is_some()),
         "the window's TipHost unmounted: keep it mounted while the window shows tips"
     );
-    tips
+    host
 }
 
 /// A tip heard the pointer enter: it waits, or shows at once (warm, or no
@@ -201,7 +222,11 @@ fn entered(cx: &mut EventCx<'_>) {
     };
     let (node, now, by_move) = (cx.node(), cx.now(), cx.hover_by_move());
     let lease = cx.lease();
-    let Some(Tips { host, st }) = tips(lease) else {
+    // An inactive app opens no tip and starts no wait.
+    if inactive(lease) {
+        return;
+    }
+    let Some(Host { host, st }) = tips(lease) else {
         return;
     };
     let input = lease.last_input();
@@ -259,7 +284,7 @@ fn entered(cx: &mut EventCx<'_>) {
 fn left(cx: &mut EventCx<'_>) {
     let (node, now, by_move) = (cx.node(), cx.now(), cx.hover_by_move());
     let lease = cx.lease();
-    let Some(Tips { host, st }) = lease.window_state::<Tips>().copied() else {
+    let Some(Host { host, st }) = lease.window_state::<Tips>().and_then(|tips| tips.host) else {
         return;
     };
     let open = {
@@ -340,9 +365,73 @@ impl Shown {
 /// [`crate::AppRoot`] mounts it after its view; a window on a plain
 /// [`crate::Root`] that shows tips adds it to its root view itself, once,
 /// where it stays mounted: tips find the host through the window value its
-/// first Build sets, and a host mounted again sets it again.
+/// first Build sets, and a host mounted again sets it again. Such a window
+/// also registers [`Self::set_app_active`] with its host's reports
+/// (kui-app's `SetupCx::on_app_active`), as `kui::App` does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TipHost;
+
+impl TipHost {
+    /// Tell the window's tooltips whether the app is active. While it is not,
+    /// no tip opens and no wait starts, and as it resigns the tip open or
+    /// waiting closes and the warm-up ends, as AppKit's tooltips do
+    /// (`NSWindow.allowsToolTipsWhenApplicationIsInactive` is NO): once it is
+    /// active again, a tip shows only for a new hover. Within an active app, a
+    /// window that is not key shows tips as a key one does.
+    ///
+    /// `kui::App` calls it with the host's reports (kui-app's
+    /// `SetupCx::on_app_active`); a window on kui-app alone registers it
+    /// itself. The state lives in the window value the host keeps (one of
+    /// the window's [`kui_core::phase::MAX_WINDOW_STATES`]), so a call
+    /// before the host's first Build holds for it, and a state equal to the
+    /// last changes nothing. Only a window that keeps every other value and
+    /// no tips yet, so no host to close, can refuse it: a debug build stops
+    /// there.
+    ///
+    /// The resign closes the tip whether a frame has declared it yet or not
+    /// (one shown in the dispatch just before, by its deadline or at once):
+    /// the host's Build, which declares it, reads the open flag this closes.
+    /// It also disarms the deadline of the wait it ends.
+    ///
+    /// **Cost.** Nothing on a frame or at rest: a tip's enter reads the
+    /// state, one look-up among the window's values.
+    pub fn set_app_active(lease: &mut Lease<'_>, active: bool) {
+        let tips = lease.window_state::<Tips>().copied().unwrap_or_default();
+        if tips.inactive != active {
+            return;
+        }
+        // Replacing the host's value never fails: a refusal means no host.
+        let kept = lease
+            .set_window_state(Tips {
+                inactive: !active,
+                ..tips
+            })
+            .is_ok();
+        debug_assert!(kept, "the window keeps too many values for its tips");
+        let Some(Host { host, st }) = tips.host.filter(|_| !active) else {
+            return;
+        };
+        let Some(body) = lease.body_mut::<TipHostBody>(host) else {
+            return;
+        };
+        let waited = body.pending.take().is_some();
+        // The tip shown goes with the open flag, closed below.
+        body.shown = None;
+        body.left = None;
+        if waited {
+            let _ = lease.arm_deadline(host, None);
+        }
+        let open = {
+            let lease: &Lease<'_> = lease;
+            lease
+                .state(st)
+                .is_some_and(|state| state.open.get(lease).is_open())
+        };
+        if open {
+            lease.update(st, |state, marks| state.open.edit(marks, PopupState::close));
+        }
+    }
+}
 
 impl Widget for TipHost {
     type Body = TipHostBody;
@@ -380,8 +469,13 @@ impl Body for TipHostBody {
             return;
         };
         if !self.kept {
-            let host = cx.node();
-            self.kept = cx.set_window_state(Tips { host, st }).is_ok();
+            let host = Some(Host {
+                host: cx.node(),
+                st,
+            });
+            // The app's state a call before this Build kept.
+            let inactive = cx.window_state::<Tips>().is_some_and(|tips| tips.inactive);
+            self.kept = cx.set_window_state(Tips { host, inactive }).is_ok();
             debug_assert!(
                 self.kept,
                 "the window keeps too many values for its TipHost"
