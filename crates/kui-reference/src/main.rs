@@ -1,8 +1,8 @@
-//! Opens the M1 reference app's window and returns when it closes.
+//! Opens the M1 reference app's window, with what it kept from its last
+//! launch, and returns when it closes ([`kui_reference::run`]).
 
 use kui::prelude::*;
-use kui_reference::{Reference, app};
 
 fn main() -> Result<(), RunError> {
-    app().run(Reference::new)
+    kui_reference::run()
 }
