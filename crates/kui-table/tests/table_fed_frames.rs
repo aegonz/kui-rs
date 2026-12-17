@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use kui_table::ab::{
-    Drag, DragLoad, FedArrowLoad, FedScrollLoad, FlingLoad, ResortLoad, TicksLoad,
+    Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad, FlingLoad, ResortLoad, TicksLoad,
 };
 
 /// The rows the 30-row scenes show.
@@ -112,4 +112,68 @@ fn fed_frames_hold_their_gates() {
         assert_eq!(arrow.step(), 1, "an arrow repaints the selection node");
         arrow.assert_shown();
     }
+}
+
+/// Test 33 (design 1.5 §9): each frame of a column resize drag on a fed
+/// table over 100,000 rows builds nothing, and lays out and paints the
+/// head, the realized slots and the few nodes between them, never the
+/// rows; the rows in view show their keys' rows and the column follows
+/// the drag. Each step asserts it.
+#[test]
+fn resize_is_window_bounded() {
+    let theme = &kui_theme_rubber::THEME;
+    let mut load = FedResizeLoad::new(theme, rubber_fonts());
+    let paints: Vec<u64> = (0..40)
+        .map(|_| {
+            let paints = load.step();
+            load.assert_shown();
+            paints
+        })
+        .collect();
+    eprintln!("resize drag paints {paints:?}");
+}
+
+/// Test 33's cost (design 1.5 §9): a resize drag frame's instructions on
+/// the frame's thread are the same at 1,000 and 100,000 rows, within 10 %,
+/// so nothing in the frame walks the order (a walk of 100,000 keys costs
+/// several times the band). The visits above cannot see a walk; the
+/// thread's instruction counter can.
+#[cfg(target_os = "macos")]
+#[test]
+fn resize_cost_does_not_grow_with_the_rows() {
+    use kui_counters::cpu::CpuReading;
+    let theme = &kui_theme_rubber::THEME;
+    let per_frame = |count: u32| {
+        let mut load = FedResizeLoad::rows(theme, rubber_fonts(), count);
+        // A full turn of the drag's widths, so every shape is cached.
+        for _ in 0..30 {
+            let _ = load.step();
+        }
+        let start = CpuReading::start();
+        for _ in 0..90 {
+            std::hint::black_box(load.step());
+        }
+        CpuReading::end().since(start).thread_instructions / 90
+    };
+    let small = per_frame(1_000);
+    let large = per_frame(100_000);
+    eprintln!("resize drag: {small} instructions a frame at 1,000 rows, {large} at 100,000");
+    assert!(small > 0, "control: the counter reads");
+    assert!(
+        large * 10 <= small * 11,
+        "a frame at 100,000 rows costs {large}, at 1,000 rows {small}: more than 10 % more"
+    );
+}
+
+/// Plex Sans with the rubber theme's icon sets, the fonts the theme's
+/// icons draw from.
+fn rubber_fonts() -> Arc<kui_text::FontLibrary> {
+    Arc::new(
+        kui_text::FontLibrary::builder()
+            .system_fonts(kui_text::SystemFonts::None)
+            .font_data(kui_text::testing::PLEX_SANS)
+            .default_family(kui_text::testing::PLEX_SANS_FAMILY)
+            .icon_sets(kui_theme_rubber::RUBBER_GLYPHS.sets())
+            .build(),
+    )
 }

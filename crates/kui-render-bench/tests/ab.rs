@@ -230,7 +230,10 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          frames, which allocates until kui-text's shape cache follows (design 1.5 §10); \
          table/thumb_drag_100k_30x20 gates the table's share)\n\
          table/fling_100k_8col\ntable/sorted_ticks_300\ntable/resort_apply_100k\n\
-         table/scroll_in_window_1m\ntable/arrow_fed_100k\n\
+         table/scroll_in_window_1m\ntable/arrow_fed_100k\ntable/resize_drag_100k\n\
+         table/resize_drag_text_100k (advisory: each frame cuts the names in view at a width \
+         never seen and shapes each cut, which allocates (a name that fits keeps its shape); \
+         table/resize_drag_100k gates the table's share)\n\
          data/resort_100k\ndata/merge_ticks_300_100k\ndata/burst_3000_1m\ndata/totals_only_1m\n\
          render/rrect_tick\nrender/lines_tick\nrender/quads_145k_churn\n\
          render/quads_145k_churn_held\nrender/quads_145k_class_flip\nrender/list_2k_scroll\n\
@@ -408,8 +411,9 @@ fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_wa
 /// slots, a selection move and a frame that repaints the selection node, a
 /// point of scroll that writes the port's and the bar's rows, or a shifting
 /// publication that repaints at most 2 slots, allocate nothing; so do the
-/// fed table's drags, fling, ticks, re-sort and scroll, but for the text
-/// drag, whose shapes allocate (advisory). Each frame asserts its own visits
+/// fed table's drags, fling, ticks, re-sort, scroll, arrow and resize drag,
+/// but for the text drag and the resize over names, whose shapes allocate
+/// (advisory; the resize over names is 60 frames). Each frame asserts its own visits
 /// and segments, so a run that completes did each frame's work.
 #[test]
 fn the_table_workload_allocates_nothing_once_warm() {
@@ -445,13 +449,19 @@ fn the_table_workload_allocates_nothing_once_warm() {
             "table/sorted_ticks_300",
             "table/resort_apply_100k",
             "table/scroll_in_window_1m",
-            "table/arrow_fed_100k"
+            "table/arrow_fed_100k",
+            "table/resize_drag_100k",
+            "table/resize_drag_text_100k"
         ]
     );
     for run in &runs {
-        assert_eq!((run.frames, run.published), (2_400, 2_400), "{run:?}");
+        // The drag in over names shapes every frame, to the least: 60
+        // frames after 4.
+        let fresh = run.workload == "table/resize_drag_text_100k";
+        let frames = if fresh { 60 } else { 2_400 };
+        assert_eq!((run.frames, run.published), (frames, frames), "{run:?}");
         assert!(run.thread_instructions > 0, "{run:?}");
-        let text = run.workload == "table/thumb_drag_text_100k";
+        let text = run.workload == "table/thumb_drag_text_100k" || fresh;
         assert_eq!(run.advisory, text, "{run:?}");
         if !text {
             assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");

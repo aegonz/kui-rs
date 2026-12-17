@@ -369,6 +369,12 @@ pub const TOOL: Tool = Tool {
              allocates until kui-text's shape cache follows (design 1.5 \
              §10); table/thumb_drag_100k_30x20 gates the table's share",
         ),
+        (
+            "table/resize_drag_text_100k",
+            "each frame cuts the names in view at a width never seen and shapes \
+             each cut, which allocates (a name that fits keeps its shape); \
+             table/resize_drag_100k gates the table's share",
+        ),
     ],
     run,
 };
@@ -901,6 +907,8 @@ mod tests {
         "table/resort_apply_100k",
         "table/scroll_in_window_1m",
         "table/arrow_fed_100k",
+        "table/resize_drag_100k",
+        "table/resize_drag_text_100k",
         "data/resort_100k",
         "data/merge_ticks_300_100k",
         "data/burst_3000_1m",
@@ -977,8 +985,8 @@ mod tests {
         assert_eq!(names(), REPORT_ORDER);
     }
 
-    /// The shaping resizes and the busy band tick (F-867) alone are
-    /// advisory, and they are workloads.
+    /// The shaping resizes, the busy band tick (F-867) and the table's
+    /// text drags alone are advisory, and they are workloads.
     #[test]
     fn the_shaping_resizes_and_the_busy_band_tick_alone_are_advisory() {
         let advisory = [
@@ -990,6 +998,7 @@ mod tests {
             "core/layout_text_tofu_basic_resize_1k",
             "render/band_tick_busy",
             "table/thumb_drag_text_100k",
+            "table/resize_drag_text_100k",
         ];
         assert_eq!(
             TOOL.advisory

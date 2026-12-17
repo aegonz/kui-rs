@@ -28,6 +28,14 @@
 //!   on a fed table over 100,000 rows, the cursor walking inside the
 //!   reveal's margin, so nothing scrolls: it repaints only the selection
 //!   node.
+//! - [`FedResizeLoad`]: `table/resize_drag_100k`, a column resize drag on
+//!   a fed table over 100,000 rows (design 1.5 §9, test 33): each frame
+//!   lays out and paints the head and the realized slots, never the rows.
+//!   Its 16 widths repeat, so after the warm-up every shape is the cache's:
+//!   it times the layout, not the shaping. `table/resize_drag_text_100k`
+//!   drags a column of names in a point a frame, a width never seen
+//!   before each frame, so each frame cuts the names in view anew and
+//!   shapes each cut, and allocates (a name that fits keeps its shape).
 
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
@@ -35,6 +43,7 @@ use std::time::{Duration, Instant};
 
 use kui_core::cells::{Capacity, Local, RowSlots, RowTable, RowTableTx};
 use kui_core::inbox::{Inbox, Never};
+use kui_core::input::{Button, Input, Modifiers, Pending, Point, Stamp};
 use kui_core::layout::{Align, Axis};
 use kui_core::node::NodeId;
 use kui_core::numeric::Num;
@@ -53,7 +62,8 @@ use kui_widgets::{Component, ScrollAt, ScrollAxes, Theme, Ui};
 
 use crate::fed::{FedParts, FedSource};
 use crate::state::TableScroll;
-use crate::{Cell, Col, Level, Nav, RowInk, Source, Table, TableState, Tone};
+use crate::tracks::MIN_COL_W;
+use crate::{Cell, Col, Level, Nav, RowInk, Source, Table, TableHeadBody, TableState, Tone};
 
 /// A row's height in logical points.
 const ROW_H: f32 = 20.0;
@@ -246,6 +256,7 @@ struct Screen {
     cols: Cols,
     figures: kui_text::StyleId,
     text: kui_text::StyleId,
+    resizable: bool,
 }
 
 impl Component for Screen {
@@ -255,7 +266,11 @@ impl Component for Screen {
             Cols::Twenty => Table::new(&COLS_20, self.source, figure_cell, ink),
             Cols::Text => Table::new(&COLS_TEXT, self.source, text_cell, ink).texts(texts),
         };
-        ui.add(table.styles(self.figures, self.text));
+        ui.add(
+            table
+                .styles(self.figures, self.text)
+                .resizable(self.resizable),
+        );
     }
 }
 
@@ -288,6 +303,9 @@ struct Rig {
     respan: bool,
     /// The frames that changed Rows' height and not the box.
     height_only: u32,
+    /// The input queue [`Self::send`] hands the window, kept so a sent
+    /// input allocates nothing once warm.
+    pending: Pending,
 }
 
 impl Rig {
@@ -300,7 +318,21 @@ impl Rig {
         count: u32,
         pool: u16,
         cols: Cols,
+        size: (u32, u32),
+    ) -> Self {
+        Self::mount(theme, fonts, count, pool, cols, size, false)
+    }
+
+    /// [`Self::new`], with the table's head resizing its columns when
+    /// `resizable`.
+    fn mount(
+        theme: &Theme,
+        fonts: Arc<FontLibrary>,
+        count: u32,
+        pool: u16,
+        cols: Cols,
         (width, height): (u32, u32),
+        resizable: bool,
     ) -> Self {
         let base = TextStyle::default().font_size(12.0).line_height(1.25);
         let mut declared = DeclaredStyles::new();
@@ -342,6 +374,7 @@ impl Rig {
             cols,
             figures,
             text,
+            resizable,
         }));
         let mut rig = Self {
             phases,
@@ -361,6 +394,7 @@ impl Rig {
             span: 0,
             respan: false,
             height_only: 0,
+            pending: Pending::new(),
         };
         let mut rng = Rng::new(0x0074_6162_6c65);
         rig.rows = (0..count).map(|_| rng.row()).collect();
@@ -452,6 +486,22 @@ impl Rig {
             FED.apply(s, marks, &mut msg);
             *s.kept.get_mut() = Some(msg);
         });
+    }
+
+    /// The box `[x0, x1]` of the column at `place`, as the head last laid
+    /// it out.
+    fn head_box(&self, place: u8) -> [f32; 2] {
+        let head = super::find_body::<TableHeadBody<Shelf>>(&self.phases).expect("a head");
+        self.phases
+            .body::<TableHeadBody<Shelf>>(head)
+            .and_then(|body| body.col_box(place))
+            .expect("the column is shown")
+    }
+
+    /// Dispatch `input`: the handlers only, no frame.
+    fn send(&mut self, input: Input) {
+        self.pending.push(input);
+        self.phases.dispatch(&mut self.pending, Instant::now());
     }
 
     /// Scroll by `dy` points through the table's scroll adapter.
@@ -1107,5 +1157,183 @@ impl FedArrowLoad {
         );
         assert_eq!(self.rig.top(), ARROW_TOP, "nothing scrolled");
         self.rig.assert_shown(SMALL_ROWS, "an arrow");
+    }
+}
+
+/// A column resize drag on a fed table, 30 rows in view in the middle of
+/// its rows.
+///
+/// The first column's right edge held, each frame moves it a point: out
+/// over 16 points and back ([`Self::new`], [`Self::rows`]), or in only,
+/// over a column of names ([`Self::text`]).
+pub struct FedResizeLoad {
+    rig: Rig,
+    /// The edge where the press began.
+    edge: f32,
+    /// The column's width the drag starts from: its own, rounded up to a
+    /// whole point.
+    start: f32,
+    frame: u32,
+    /// In only, a new width every frame, for at most this many frames (to
+    /// the head's least).
+    fresh: Option<u32>,
+}
+
+impl FedResizeLoad {
+    /// The drag over 100,000 rows in 8 columns of figures,
+    /// `table/resize_drag_100k`.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within 10 s, the head is not
+    /// mounted, or the press does not take the edge.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        Self::rows(theme, fonts, 100_000)
+    }
+
+    /// The drag over `count` rows in 8 columns of figures: the frame's
+    /// work does not grow with the rows (test 33's instructions).
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`], or if `count` is under 1,000.
+    #[must_use]
+    pub fn rows(theme: &Theme, fonts: Arc<FontLibrary>, count: u32) -> Self {
+        assert!(
+            count >= 1_000,
+            "the scene scrolls to the middle of its rows"
+        );
+        Self::mount(theme, fonts, count, Cols::Eight, 960, false)
+    }
+
+    /// The drag over 100,000 rows, the first of 20 columns a column of
+    /// names, in a point a frame until the head's least,
+    /// `table/resize_drag_text_100k`: every frame's width is new and
+    /// narrower, so the names in view are cut anew and each cut is shaped.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    #[must_use]
+    pub fn text(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        Self::mount(theme, fonts, 100_000, Cols::Text, 1_920, true)
+    }
+
+    fn mount(
+        theme: &Theme,
+        fonts: Arc<FontLibrary>,
+        count: u32,
+        cols: Cols,
+        width: u32,
+        fresh: bool,
+    ) -> Self {
+        let mut rig = Rig::mount(
+            theme,
+            fonts,
+            count,
+            SCENE_POOL,
+            cols,
+            (width, SCENE_H),
+            true,
+        );
+        rig.scroll_to(count / 2);
+        let [x0, edge] = rig.head_box(0);
+        let start = (edge - x0).ceil();
+        // In only: a frame a point, while the width stays over the least.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a whole width of a few hundred points"
+        )]
+        let fresh = fresh.then(|| (start - MIN_COL_W).max(1.0) as u32 - 1);
+        let at = Point::new(edge, 0.5 * ROW_H);
+        let stamp = Stamp::at(Instant::now());
+        rig.send(Input::Move { at, stamp });
+        rig.send(Input::Down {
+            button: Button::Primary,
+            at,
+            modifiers: Modifiers::NONE,
+            stamp,
+        });
+        let _ = rig.frame();
+        Self {
+            rig,
+            edge,
+            start,
+            frame: 0,
+            fresh,
+        }
+    }
+
+    /// How far the edge is from where the press began after `frame`
+    /// frames: 1, 2, .. 16, 15, .. 1, 2, .., or in by `frame` + 1.
+    #[expect(clippy::cast_precision_loss, reason = "a few hundred at most")]
+    fn dx(&self, frame: u32) -> f32 {
+        if self.fresh.is_some() {
+            return -((frame + 1) as f32);
+        }
+        let turn = frame % 30;
+        (if turn < 16 { turn + 1 } else { 31 - turn }) as f32
+    }
+
+    /// The edge moves a point, then the frame. Returns the frame's Paint
+    /// visits.
+    ///
+    /// # Panics
+    ///
+    /// If the frame built, or measured or painted past the head and every
+    /// slot and the nodes between them, or an out-only drag ran past its
+    /// frames.
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        // A width other than the last frame's every frame; one never seen
+        // before on an in-only drag.
+        if let Some(most) = self.fresh {
+            assert!(self.frame < most, "the drag ran past its room");
+        }
+        let dx = self.dx(self.frame);
+        self.frame = self.frame.wrapping_add(1);
+        let at = Point::new(self.edge + dx, 0.5 * ROW_H);
+        self.rig.send(Input::Move {
+            at,
+            stamp: Stamp::at(Instant::now()),
+        });
+        let v = self.rig.frame();
+        // The head, the table (its tiers), Rows, the selection and hover
+        // nodes, and the slots: the window, never the rows.
+        let window = u64::from(self.rig.pool) + 6;
+        assert_eq!(v.lane(BUILD), 0, "a resize frame builds nothing");
+        assert!(
+            v.lane(MEASURE) <= window && v.lane(PAINT) <= window,
+            "a resize frame lays out and paints the window: {} Measures, {} Paints",
+            v.lane(MEASURE),
+            v.lane(PAINT)
+        );
+        assert!(
+            v.lane(PAINT) >= u64::from(SCENE_ROWS),
+            "a resize frame paints every row in view: {} Paints",
+            v.lane(PAINT)
+        );
+        v.lane(PAINT)
+    }
+
+    /// Assert every row in view shows its key's newest row, and the head
+    /// laid the first column out where the edge is. Not timed.
+    ///
+    /// # Panics
+    ///
+    /// If one shows the blank or another key's row, or the column is not
+    /// as wide as the drag.
+    pub fn assert_shown(&mut self) {
+        self.rig.assert_shown(SCENE_ROWS, "a resize drag");
+        let dx = self.dx(self.frame.wrapping_sub(1));
+        let [x0, x1] = self.rig.head_box(0);
+        let want = self.start + dx;
+        assert!(
+            (x1 - x0 - want).abs() < 1e-3,
+            "the column follows the drag: {} wide, {want} wanted",
+            x1 - x0
+        );
     }
 }
