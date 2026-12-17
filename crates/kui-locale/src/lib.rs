@@ -34,6 +34,9 @@
 //! (a numeric date, a time) into a [`Figure`] for the numeric fast path;
 //! [`relative_day`] names a day from today (`Yesterday`, `In 3 days`).
 //! The patterns are the OS's, compiled once when the locale is made.
+//! [`parse_date`] reads a date back (`9.12.2026`, `Dec 9, 2026`, ISO
+//! 8601), in time linear in the text's length, and [`detect_order`] picks
+//! an imported column's order.
 //!
 //! **64 KB of text a locale.** A locale keeps its text (names, symbols,
 //! affixes, patterns, words) in one string that four-byte spans reach, so
@@ -79,8 +82,9 @@ pub mod samples;
 pub mod testing;
 
 pub use date::{
-    CivilDate, CivilDateTime, DATE_TEXT_MAX, DateForm, DateText, MAX_YEAR, Weekday, date,
-    date_figure, relative_day,
+    CivilDate, CivilDateTime, DATE_TEXT_MAX, DATE_TOKENS_MAX, DATE_WORD_MAX, DateError, DateForm,
+    DateOrder, DateParse, DateText, MAX_YEAR, ParsedDate, Weekday, date, date_figure, detect_order,
+    parse_date, relative_day,
 };
 pub use facts::{Currency, CurrencyInfo, Fallbacks, Locale, LocaleBuilder};
 pub use figure::{AFFIX_MAX, BODY_MAX, DigitSystem, Figure, UTF8_MAX, codes};
