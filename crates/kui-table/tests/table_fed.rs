@@ -232,16 +232,7 @@ impl Fed {
     }
 
     fn wait_for_numeric(&mut self, figures: StyleId) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let engine = self.phases.text_mut().expect("text engine");
-            engine.drain_numeric();
-            if engine.numeric(figures).is_some() {
-                return;
-            }
-            assert!(Instant::now() < deadline, "NumericFace table did not land");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        kui_table::ab::wait_for_numeric(&mut self.phases, figures);
     }
 
     /// Turn the worker until it would wait: at most one publication waits
