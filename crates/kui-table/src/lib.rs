@@ -34,6 +34,7 @@
 #[doc(hidden)]
 pub mod ab;
 mod fed;
+mod select;
 mod state;
 mod table;
 mod tokens;
@@ -77,6 +78,7 @@ pub use fed::{FedParts, FedSource};
 pub use kui_data::{Dir, PubMsg, SortSpec};
 pub use kui_widgets::Tone;
 pub use kui_widgets::list::{ListPos, Window};
+pub use select::{Selected, Selection};
 pub use state::{
     By, Cell, CellFn, Col, Cursor, InkFn, Level, MAX_SLOTS, NO_KEY, Nav, NavKeys, NavOutcome,
     Picked, Pivot, PivotSide, RowAct, RowAction, RowHit, RowInk, RowKey, RowsChange, Shown, Slot,
@@ -91,5 +93,5 @@ pub use tracks::MAX_COLS;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub mod testing {
-    pub use crate::fed::{hold_row, refuse_assign};
+    pub use crate::fed::{cursor_copies, hold_row, refuse_assign};
 }

@@ -1,0 +1,1089 @@
+//! A multi-select table (design 1.5 §3.7.4): a click selects its row
+//! alone, a Command-click adds or drops one, a Shift-click (or Shift and
+//! an arrow) selects the rows from the anchor, and Command-A (or the Edit
+//! menu's Select All) every row shown, allocating nothing; the writers fire
+//! nothing, and a change of the set repaints the rows' fills, never a slot.
+//! A single-select table is unchanged. A fed table drops a released key
+//! from its set, and keeps the cursor's row in a cell of its own
+//! (`Source::cursor_row`), copied once a change and never at rest.
+
+use std::hint::black_box;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kui_core::cells::{Capacity, Local, RowSlots, RowTable, RowTableTx};
+use kui_core::inbox::{Inbox, Never};
+use kui_core::input::{
+    Button, Command, Input, Key, Modifiers, NamedKey, Pending, Point, Stamp, Text, WheelPhase,
+};
+use kui_core::layout::Align;
+use kui_core::numeric::Num;
+use kui_core::phase::{
+    Action, ActionCx, BUILD, Body, Config, MEASURE, Marks, PAINT, PLACE, Phases, Rd, StateId,
+    TextConfig, Untracked, lane,
+};
+use kui_counters::alloc::{Counting, Snapshot};
+use kui_data::ab::{BLANK, Below, Columns, Row, VALUE};
+use kui_data::testing::{Control, Pump, Turn};
+use kui_data::{PubMsg, SortSpec};
+use kui_records::{DeltaCapacity, FrameDelta, QuadRec};
+use kui_table::{
+    By, Cell, Col, FedParts, FedSource, Level, NavKeys, Picked, RowInk, RowKey, RowsBody, Selected,
+    Selection, SelectionBody, Slot, Source, Table, TableState, Tone,
+};
+use kui_text::testing::{PLEX_SANS, PLEX_SANS_FAMILY};
+use kui_text::{DeclaredStyles, FontLibrary, StyleId, SystemFonts, TextStyle};
+use kui_widgets::{Component, Look, Token, Ui};
+
+#[global_allocator]
+static ALLOC: Counting = Counting::untagged();
+
+const ROW_H: f32 = 20.0;
+/// Where the rows start: under a head one row tall.
+const TOP: f32 = 20.0;
+
+/// The platform's command key, as the table reads it.
+const COMMAND: Modifiers = if cfg!(target_os = "macos") {
+    Modifiers::SUPER
+} else {
+    Modifiers::CONTROL
+};
+const NONE: Modifiers = Modifiers::NONE;
+const SHIFT: Modifiers = Modifiers::SHIFT;
+
+/// Plex Sans with the rubber theme's icon sets, the fonts the theme's icons
+/// draw from.
+fn rubber_fonts() -> Arc<FontLibrary> {
+    Arc::new(
+        FontLibrary::builder()
+            .system_fonts(SystemFonts::None)
+            .font_data(PLEX_SANS)
+            .default_family(PLEX_SANS_FAMILY)
+            .icon_sets(kui_theme_rubber::RUBBER_GLYPHS.sets())
+            .build(),
+    )
+}
+
+/// Wait for the figures' numeric table: counted, not timed, so a stopped
+/// run still lands it (60 s of waits).
+fn wait_for_numeric(phases: &mut Phases, figures: StyleId) {
+    let mut waits = 0_u32;
+    loop {
+        let engine = phases.text_mut().expect("text engine");
+        engine.drain_numeric();
+        if engine.numeric(figures).is_some() {
+            return;
+        }
+        waits += 1;
+        assert!(waits < 60_000, "the numeric table did not land");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The text styles: figures and words, 12 points.
+fn styles() -> (DeclaredStyles, StyleId, StyleId) {
+    let base = TextStyle::default().font_size(12.0).line_height(1.25);
+    let mut declared = DeclaredStyles::new();
+    let figures = declared.declare(&base.numeric().single_line());
+    let text = declared.declare(&base.single_line());
+    (declared, figures, text)
+}
+
+/// A primary click at `at` with `modifiers` held, the pointer then away:
+/// the handlers only.
+fn click_at(phases: &mut Phases, now: Instant, at: Point, modifiers: Modifiers) {
+    let stamp = Stamp::at(now);
+    let mut pending = Pending::new();
+    pending.push(Input::Move { at, stamp });
+    pending.push(Input::Down {
+        button: Button::Primary,
+        at,
+        modifiers,
+        stamp,
+    });
+    pending.push(Input::Up {
+        button: Button::Primary,
+        at,
+        modifiers,
+        stamp,
+    });
+    phases.dispatch(&mut pending, now);
+    pending.push(Input::Move {
+        at: Point::new(-10.0, -10.0),
+        stamp,
+    });
+    phases.dispatch(&mut pending, now);
+}
+
+/// A press and release of `key` with `modifiers` held on the focused
+/// table: the handlers only.
+fn press_at(phases: &mut Phases, now: Instant, key: Key, modifiers: Modifiers) {
+    let stamp = Stamp::at(now);
+    let mut pending = Pending::new();
+    for pressed in [true, false] {
+        pending.push(Input::Key {
+            key,
+            code: None,
+            pressed,
+            repeat: false,
+            modifiers,
+            text: Text::EMPTY,
+            command: None,
+            stamp,
+        });
+    }
+    phases.dispatch(&mut pending, now);
+}
+
+/// The middle of the row at position `p`.
+fn row_at(p: u32) -> Point {
+    Point::new(100.0, TOP + (p as f32 + 0.5) * ROW_H)
+}
+
+// ---------------------------------------------------------------------
+// An app-ordered table.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Product {
+    low: i64,
+}
+
+kui_core::state! {
+    struct Shelf {
+        table: TableState,
+        rows: Box<[Local<Product>]>,
+        picks: Local<Vec<Picked>>,
+        selects: Local<Vec<Selected>>,
+    }
+}
+
+fn shelf_row(state: &Shelf, key: RowKey) -> &Local<Product> {
+    &state.rows[(key as usize).min(state.rows.len() - 1)]
+}
+
+fn shelf_cell(row: &Product, _col: u8) -> Cell {
+    Cell::Num(Num::int(row.low), Tone::Plain)
+}
+
+fn shelf_ink(_rd: &Rd<'_, lane::Paint>, _state: &Shelf, _row: &Product) -> RowInk {
+    RowInk::default()
+}
+
+fn on_pick(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), picked: Picked) {
+    cx.update(st, |s, marks| s.picks.edit(marks, |v| v.push(picked)));
+}
+
+fn on_select(cx: &mut ActionCx<'_>, st: StateId<Shelf>, (): (), selected: Selected) {
+    cx.update(st, |s, marks| s.selects.edit(marks, |v| v.push(selected)));
+}
+
+static COLS: [Col; 1] = [Col {
+    id: 0,
+    title: "LOW",
+    chars: 8,
+    align: Align::Max,
+    priority: 0,
+}];
+
+#[derive(Clone, Copy, PartialEq)]
+struct Screen {
+    shelf: StateId<Shelf>,
+    source: Source<Shelf, Product>,
+    figures: StyleId,
+    text: StyleId,
+}
+
+impl Component for Screen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.add(
+            Table::new(&COLS, self.source, shelf_cell, shelf_ink)
+                .styles(self.figures, self.text)
+                .keys(NavKeys::ARROWS.union(NavKeys::HOME_END))
+                .on_pick(Action::new(self.shelf, (), on_pick))
+                .on_select(Action::new(self.shelf, (), on_select)),
+        );
+    }
+}
+
+type Act<T> = Action<Shelf, (), T>;
+/// The rows' body of the table here.
+type Rows = RowsBody<Shelf, Product, Act<Picked>, (), (), Act<Selected>>;
+
+/// 40 rows, keys 0 to 39 in their order, in a 16-slot pool, 14 in view.
+const ROWS: u32 = 40;
+
+struct Win {
+    phases: Phases,
+    delta: FrameDelta,
+    st: StateId<Shelf>,
+    look: Look,
+    now: Instant,
+}
+
+impl Win {
+    /// A multi-select table over keys below `bound`, or a single-select
+    /// one for `None`.
+    fn mount(bound: Option<u32>) -> Self {
+        let (declared, figures, text) = styles();
+        let config = Config {
+            nodes: 256,
+            rows: 128,
+            text: Some(TextConfig::new(rubber_fonts(), declared)),
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(400, 300, 1.0);
+        let (themes, st) = {
+            let mut lease = unrooted.lease();
+            let themes = kui_theme_rubber::THEME.install(&mut lease);
+            let st = lease.insert_state(|cx| {
+                let table = TableState::new(cx, 16, ROW_H);
+                Shelf {
+                    table: match bound {
+                        Some(keys) => table.multi_select(cx, keys),
+                        None => table,
+                    },
+                    rows: (0..ROWS)
+                        .map(|i| cx.local(Product { low: i64::from(i) }))
+                        .collect(),
+                    picks: cx.local(Vec::new()),
+                    selects: cx.local(Vec::new()),
+                }
+            });
+            lease.update(st, |s, marks| {
+                s.table.set_rows(marks, (0..ROWS).map(Slot::row));
+            });
+            (themes, st)
+        };
+        let look = themes.look();
+        let phases = unrooted.root(themes.root(Screen {
+            shelf: st,
+            source: Source::keyed(Shelf::table(st), shelf_row),
+            figures,
+            text,
+        }));
+        let mut win = Self {
+            phases,
+            delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
+            st,
+            look,
+            now: Instant::now(),
+        };
+        win.frame();
+        wait_for_numeric(&mut win.phases, figures);
+        win.frame();
+        win
+    }
+
+    fn frame(&mut self) {
+        self.delta.reset();
+        self.phases.frame(false, &mut self.delta);
+    }
+
+    /// A click on the row at position `p`, then a frame. Clicks are a
+    /// second apart: none is a double click.
+    fn click(&mut self, p: u32, modifiers: Modifiers) {
+        self.now += Duration::from_secs(1);
+        click_at(&mut self.phases, self.now, row_at(p), modifiers);
+        self.frame();
+    }
+
+    /// A press of `key`, then a frame.
+    fn press(&mut self, key: Key, modifiers: Modifiers) {
+        self.press_only(key, modifiers);
+        self.frame();
+    }
+
+    /// A press of `key`: the handlers only.
+    fn press_only(&mut self, key: Key, modifiers: Modifiers) {
+        self.now += Duration::from_millis(16);
+        press_at(&mut self.phases, self.now, key, modifiers);
+    }
+
+    fn with<T>(&mut self, read: impl FnOnce(&kui_core::phase::Lease<'_>, &Shelf) -> T) -> T {
+        let lease = self.phases.lease();
+        let s = lease.state(self.st).expect("shelf");
+        read(&lease, s)
+    }
+
+    fn update<T>(&mut self, write: impl FnOnce(&mut TableState, &mut Marks) -> T) -> T {
+        let mut out = None;
+        self.phases.lease().update(self.st, |s, marks| {
+            out = Some(write(&mut s.table, marks));
+        });
+        out.expect("shelf")
+    }
+
+    /// The selected keys, in the rows' order.
+    fn selected(&mut self) -> Vec<RowKey> {
+        self.with(|lease, s| s.table.selected(lease).collect())
+    }
+
+    fn cursor(&mut self) -> Option<RowKey> {
+        self.with(|lease, s| s.table.cursor(lease).key)
+    }
+
+    /// What `on_select` was handed so far.
+    fn selects(&mut self) -> Vec<Selected> {
+        self.with(|lease, s| s.selects.get(lease).clone())
+    }
+
+    /// The flat fill Rows painted under each position in view, top first,
+    /// from a full replay.
+    fn fills(&mut self) -> Vec<kui_records::Paint> {
+        self.delta.reset();
+        self.phases.replay(&mut self.delta);
+        let rows = nodes_of::<Rows>(&self.phases)[0];
+        let mut quads = segment_quads(&self.delta, rows);
+        quads.sort_by(|a, b| a.rect[1].total_cmp(&b.rect[1]));
+        quads
+            .iter()
+            .map(|q| q.fill_paint().expect("a flat fill"))
+            .collect()
+    }
+
+    /// Whether the selection node drew the cursor's row, from a full
+    /// replay.
+    fn cursor_drawn(&mut self) -> bool {
+        self.delta.reset();
+        self.phases.replay(&mut self.delta);
+        let node = nodes_of::<SelectionBody<Shelf>>(&self.phases)[0];
+        !segment_quads(&self.delta, node).is_empty()
+    }
+}
+
+fn nodes_of<B: Body>(phases: &Phases) -> Vec<kui_core::node::NodeId> {
+    let nodes = phases.nodes();
+    let mut found = Vec::new();
+    let mut stack = vec![phases.root()];
+    while let Some(node) = stack.pop() {
+        if phases.body::<B>(node).is_some() {
+            found.push(node);
+        }
+        if let Some(children) = nodes.children(node) {
+            let kids: Vec<_> = children.iter().collect();
+            stack.extend(kids.into_iter().rev());
+        }
+    }
+    found
+}
+
+fn segment_quads(delta: &FrameDelta, node: kui_core::node::NodeId) -> Vec<QuadRec> {
+    let Some(write) = delta
+        .segments()
+        .iter()
+        .find(|w| w.id.index() == node.index())
+    else {
+        return Vec::new();
+    };
+    delta
+        .runs_of(write)
+        .iter()
+        .filter_map(|run| delta.run_records::<QuadRec>(run))
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// A click selects its row alone, fires `on_select` once, by the pointer,
+/// and makes it the cursor; a click on the row selected alone changes
+/// nothing and fires nothing.
+#[test]
+fn a_click_selects_its_row_alone() {
+    let mut win = Win::mount(Some(ROWS));
+    assert_eq!(
+        win.with(|lease, s| s.table.selection(lease)),
+        Selection::Multi
+    );
+    win.click(3, NONE);
+    assert_eq!(win.selected(), [3]);
+    assert_eq!(win.cursor(), Some(3));
+    let fired = win.selects();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].by, By::Pointer);
+    assert_eq!(fired[0].cursor.key, Some(3));
+    win.click(5, NONE);
+    assert_eq!(win.selected(), [5]);
+    win.click(5, NONE);
+    assert_eq!(win.selects().len(), 2, "the same row again fires nothing");
+}
+
+/// A Command-click adds its row, or drops it when it was selected; the
+/// cursor moves to it either way, and the cursor's row shows selected only
+/// while it is in the set.
+#[test]
+fn command_click_adds_and_drops_a_row() {
+    let mut win = Win::mount(Some(ROWS));
+    win.click(2, NONE);
+    assert!(win.cursor_drawn(), "control: the cursor's row shows");
+    win.click(5, COMMAND);
+    assert_eq!(win.selected(), [2, 5]);
+    assert_eq!(win.cursor(), Some(5));
+    win.click(2, COMMAND);
+    assert_eq!(win.selected(), [5]);
+    assert_eq!(win.cursor(), Some(2));
+    assert!(!win.with(|lease, s| s.table.is_selected(lease, 2)));
+    assert!(
+        !win.cursor_drawn(),
+        "the cursor's row, dropped from the set, does not show selected"
+    );
+    assert_eq!(win.selects().len(), 3);
+}
+
+/// A Shift-click selects the rows from the anchor to its row (the anchor
+/// stays); Shift and Command add them to the set. The anchor is the row a
+/// plain or a Command click made last.
+#[test]
+fn shift_click_selects_the_rows_from_the_anchor() {
+    let mut win = Win::mount(Some(ROWS));
+    win.click(2, NONE);
+    win.click(6, SHIFT);
+    assert_eq!(win.selected(), [2, 3, 4, 5, 6]);
+    win.click(4, SHIFT);
+    assert_eq!(win.selected(), [2, 3, 4], "the anchor stays");
+    win.click(10, COMMAND);
+    assert_eq!(win.selected(), [2, 3, 4, 10]);
+    win.click(12, SHIFT | COMMAND);
+    assert_eq!(win.selected(), [2, 3, 4, 10, 11, 12]);
+    win.click(8, SHIFT);
+    assert_eq!(win.selected(), [8, 9, 10], "upward from the anchor");
+    assert_eq!(win.cursor(), Some(8));
+}
+
+/// Shift and an arrow (or Home and End) select the rows from the anchor to
+/// the cursor; an arrow alone selects the cursor's row alone. Each change
+/// fires `on_select` by the key.
+#[test]
+fn shift_and_an_arrow_select_from_the_anchor() {
+    let mut win = Win::mount(Some(ROWS));
+    // The click focuses the table.
+    win.click(3, NONE);
+    win.press(Key::Named(NamedKey::ArrowDown), SHIFT);
+    win.press(Key::Named(NamedKey::ArrowDown), SHIFT);
+    assert_eq!(win.selected(), [3, 4, 5]);
+    assert_eq!(win.cursor(), Some(5));
+    for _ in 0..3 {
+        win.press(Key::Named(NamedKey::ArrowUp), SHIFT);
+    }
+    assert_eq!(win.selected(), [2, 3]);
+    assert_eq!(win.cursor(), Some(2));
+    let fired = win.selects();
+    assert_eq!(fired.len(), 6);
+    assert!(fired[1..].iter().all(|s| s.by == By::Key));
+    assert_eq!(fired[5].cursor.key, Some(2));
+    win.press(Key::Named(NamedKey::End), SHIFT);
+    assert_eq!(win.selected(), (3..ROWS).collect::<Vec<_>>());
+    win.press(Key::Named(NamedKey::ArrowUp), NONE);
+    assert_eq!(win.selected(), [38], "an arrow alone selects one row");
+}
+
+/// The plain-click fallback: once the anchor left the order, a Shift-click
+/// (or Shift and an arrow) selects its row alone, as a click does, and
+/// makes it the anchor.
+#[test]
+fn a_shift_click_after_the_anchor_left_the_order_is_a_click() {
+    let mut win = Win::mount(Some(ROWS));
+    win.click(4, NONE);
+    // Key 4 leaves the order: keys 5 on move up a row.
+    win.update(|table, marks| {
+        table.set_rows(marks, (0..ROWS).filter(|&k| k != 4).map(Slot::row));
+    });
+    win.frame();
+    // Control: with the anchor in the order, a Shift-click is a range.
+    let mut control = Win::mount(Some(ROWS));
+    control.click(4, NONE);
+    control.click(7, SHIFT);
+    assert_eq!(control.selected(), [4, 5, 6, 7]);
+    // Position 7 shows key 8 now.
+    win.click(7, SHIFT);
+    assert_eq!(win.selected(), [8]);
+    win.click(9, SHIFT);
+    assert_eq!(win.selected(), [8, 9, 10], "key 8 is the anchor");
+    // Shift and an arrow fall back the same way.
+    win.update(|table, marks| {
+        table.set_rows(
+            marks,
+            (0..ROWS).filter(|&k| k != 4 && k != 8).map(Slot::row),
+        );
+    });
+    win.frame();
+    win.press(Key::Named(NamedKey::ArrowDown), SHIFT);
+    assert_eq!(win.cursor(), Some(11));
+    assert_eq!(win.selected(), [11]);
+}
+
+/// Command-A, or the Edit menu's Select All, selects every row in the
+/// order and fires `on_select` by the key; warm, the gesture allocates
+/// nothing, and neither does its frame.
+#[test]
+fn command_a_selects_every_row_and_allocates_nothing() {
+    let mut win = Win::mount(Some(ROWS));
+    win.click(0, NONE);
+    win.press(Key::Character('a'), COMMAND);
+    assert_eq!(win.selected(), (0..ROWS).collect::<Vec<_>>());
+    let fired = win.selects();
+    assert_eq!(fired.len(), 2);
+    assert_eq!(fired[1].by, By::Key);
+    // The menu's command.
+    win.click(1, NONE);
+    win.now += Duration::from_millis(16);
+    let mut pending = Pending::new();
+    pending.push(Input::Command {
+        command: Command::SelectAll,
+        text: Text::EMPTY,
+        seen: 0,
+        repeat: false,
+        stamp: Stamp::at(win.now),
+    });
+    win.phases.dispatch(&mut pending, win.now);
+    win.frame();
+    assert_eq!(win.selected(), (0..ROWS).collect::<Vec<_>>());
+    assert_eq!(win.selects().len(), 4);
+
+    // Positive control: the counting allocator observes a planted one.
+    let start = Snapshot::now();
+    let planted = black_box(Box::new(42_u64));
+    let control = Snapshot::now().since(start).region(0);
+    drop(planted);
+    assert_eq!(control.allocs, 1, "the control counts its allocation");
+
+    // Warm: the same gesture again, from one row. The input is queued
+    // before the count starts.
+    win.click(2, NONE);
+    win.now += Duration::from_millis(16);
+    let stamp = Stamp::at(win.now);
+    let mut pending = Pending::new();
+    for pressed in [true, false] {
+        pending.push(Input::Key {
+            key: Key::Character('a'),
+            code: None,
+            pressed,
+            repeat: false,
+            modifiers: COMMAND,
+            text: Text::EMPTY,
+            command: None,
+            stamp,
+        });
+    }
+    let start = Snapshot::now();
+    win.phases.dispatch(&mut pending, win.now);
+    let gesture = Snapshot::now().since(start).region(0);
+    win.frame();
+    let frame = Snapshot::now().since(start).region(0);
+    assert_eq!(win.selected().len(), ROWS as usize, "control: it selected");
+    assert_eq!(gesture.allocs, 0, "Command-A allocates nothing");
+    assert_eq!(frame.allocs, 0, "nor does its frame");
+}
+
+/// The writers (`set_selected`, `select_all`, `clear_selected`) fire
+/// nothing; a change of the set repaints Rows' fills and the cursor's
+/// selection, and visits no slot.
+#[test]
+fn writers_fire_nothing_and_a_change_visits_no_slot() {
+    let mut win = Win::mount(Some(ROWS));
+    win.click(0, NONE);
+    let base = win.look.paint(Token::RowBg);
+    let alt = win.look.paint(Token::RowAlt);
+    let picked = win.look.paint(Token::AccentSoft);
+    assert_ne!(picked, base, "control: the selected fill is its own");
+    let fills = win.fills();
+    assert_eq!(fills[0], picked);
+    assert_eq!(&fills[1..3], [alt, base]);
+
+    let before = win.phases.visits();
+    assert!(win.update(|table, marks| table.set_selected(marks, [1, 2, 3])));
+    win.frame();
+    let v = win.phases.visits().since(before);
+    assert_eq!(
+        (v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PAINT)),
+        (0, 0, 0, 2),
+        "Rows and the selection node repaint, no slot"
+    );
+    let fills = win.fills();
+    assert_eq!(fills[..5], [base, picked, picked, picked, base]);
+    assert!(!win.cursor_drawn(), "the cursor's row left the set");
+
+    assert!(!win.update(|table, marks| table.set_selected(marks, [3, 2, 1])));
+    assert!(win.update(|table, marks| table.select_all(marks)));
+    win.frame();
+    assert_eq!(win.selected().len(), ROWS as usize);
+    assert!(win.update(|table, marks| table.clear_selected(marks)));
+    win.frame();
+    assert!(win.selected().is_empty());
+    assert_eq!(win.selects().len(), 1, "only the click fired");
+}
+
+/// A single-select table is unchanged: its selection is the cursor, a
+/// modified click moves the cursor as a click does, Shift and an arrow and
+/// Command-A are not its, and `on_select` never fires.
+#[test]
+fn a_single_select_table_is_unchanged() {
+    let mut win = Win::mount(None);
+    assert_eq!(
+        win.with(|lease, s| s.table.selection(lease)),
+        Selection::Single
+    );
+    win.click(2, NONE);
+    win.click(5, COMMAND);
+    assert_eq!(win.cursor(), Some(5));
+    assert_eq!(win.selected(), [5]);
+    win.click(7, SHIFT);
+    assert_eq!(win.selected(), [7]);
+    win.press(Key::Named(NamedKey::ArrowDown), SHIFT);
+    assert_eq!(win.cursor(), Some(7), "Shift and an arrow are not its");
+    win.press(Key::Character('a'), COMMAND);
+    assert_eq!(win.selected(), [7]);
+    win.press(Key::Named(NamedKey::ArrowDown), NONE);
+    assert_eq!(win.cursor(), Some(8));
+    assert!(win.selects().is_empty());
+    assert_eq!(win.with(|lease, s| s.picks.get(lease).len()), 4);
+    // The writers change nothing on it.
+    assert!(!win.update(|table, marks| table.set_selected(marks, [1])));
+    assert!(!win.update(|table, marks| table.select_all(marks)));
+}
+
+/// A key at or past the bound `multi_select` named is never selected: a
+/// debug build stops where a gesture would take it.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "past its bound")]
+fn a_key_past_the_bound_stops_a_debug_build() {
+    let mut win = Win::mount(Some(8));
+    win.click(2, NONE);
+    win.click(9, NONE);
+}
+
+// ---------------------------------------------------------------------
+// A fed table.
+
+kui_core::state! {
+    struct Feed {
+        table: TableState,
+        cells: Box<[Local<Row>]>,
+        rows: Untracked<RowSlots<Row>>,
+    }
+}
+
+/// The pool, and the cursor's cell past it.
+const POOL: u16 = 24;
+/// The keys the row table hands out, and the set's bound.
+const KEYS: u32 = 4_096;
+
+/// What a slot shows while it waits for its key's row.
+const WAITING: Row = Row {
+    value: BLANK,
+    amount: 0,
+    group: 0,
+    name: [0; 16],
+};
+
+static FED: FedSource<Feed, Row> = FedSource::<Feed, Row>::new(
+    |s| &s.cells[..],
+    |s| FedParts {
+        table: &mut s.table,
+        cells: &mut s.cells,
+        slots: s.rows.get_mut(),
+    },
+    || WAITING,
+)
+.with_cursor_cell(feed_cell, POOL as u32);
+
+#[inline(never)]
+fn feed_cell(s: &Feed, at: u32) -> &Local<Row> {
+    &s.cells[at as usize]
+}
+
+fn drained(s: &mut Feed, marks: &mut Marks, slot: u32, row: &Row) {
+    FED.drained(s, marks, slot, row);
+}
+
+fn applied(s: &mut Feed, marks: &mut Marks, msg: &mut PubMsg) {
+    FED.apply(s, marks, msg);
+}
+
+fn row_cell(row: &Row, _col: u8) -> Cell {
+    Cell::Num(Num::int(row.value), Tone::Plain)
+}
+
+fn row_ink(_rd: &Rd<'_, lane::Paint>, _s: &Feed, row: &Row) -> RowInk {
+    RowInk {
+        level: if row.value == BLANK {
+            Level::Blank
+        } else {
+            Level::Live
+        },
+        alert_until: None,
+    }
+}
+
+static FED_COLS: [Col; 1] = [Col {
+    id: 0,
+    title: "VALUE",
+    chars: 8,
+    align: Align::Max,
+    priority: 0,
+}];
+
+#[derive(PartialEq)]
+struct FedScreen {
+    table: kui_core::phase::Lens<Feed, TableState>,
+    figures: StyleId,
+    text: StyleId,
+}
+
+impl Component for FedScreen {
+    fn view(&self, ui: &mut Ui<'_>) {
+        ui.add(
+            Table::fed(&FED_COLS, self.table, &FED, row_cell, row_ink)
+                .styles(self.figures, self.text)
+                .keys(NavKeys::ARROWS),
+        );
+    }
+}
+
+/// Key `k`'s first row: its value orders the keys as their numbers do,
+/// its group is `k % 4`.
+fn row_of_key(k: u32) -> Row {
+    Row {
+        value: i64::from(k) * 10,
+        amount: 1,
+        group: u16::try_from(k % 4).unwrap(),
+        name: [0; 16],
+    }
+}
+
+/// A fed multi-select table of `n` rows, 10 in view, and the worker's
+/// loop body to turn by hand.
+struct Fed {
+    phases: Phases,
+    st: StateId<Feed>,
+    tx: RowTableTx<Row>,
+    pump: Pump<Columns>,
+    control: Control<Columns>,
+    keys: Vec<RowKey>,
+    delta: FrameDelta,
+    now: Instant,
+}
+
+impl Fed {
+    fn new(n: u32) -> Self {
+        let (declared, figures, text) = styles();
+        let config = Config {
+            nodes: 2_500,
+            rows: 64,
+            text: Some(TextConfig::new(rubber_fonts(), declared)),
+            ..Config::default()
+        };
+        let mut unrooted = Phases::unrooted(config, || {}, |_| {});
+        unrooted.set_viewport(400, 220, 1.0);
+        let (themes, st, tx, pump, control) = {
+            let mut lease = unrooted.lease();
+            let themes = kui_theme_rubber::THEME.install(&mut lease);
+            let table = RowTable::new(lease.changes(), Capacity::new(KEYS, 1_024), u32::from(POOL));
+            let (inbox, out) = Inbox::new(lease.changes(), 3, Never);
+            let slots = table.slots;
+            let st = lease.insert_state(|cx| Feed {
+                table: TableState::fed(cx, POOL, ROW_H).multi_select(cx, KEYS),
+                cells: (0..=POOL).map(|_| cx.local(WAITING)).collect(),
+                rows: Untracked::new(slots),
+            });
+            lease.own_row_table(table.feed, st, drained);
+            lease.own_inbox(inbox, st, applied);
+            let (pump, control) = Pump::new(table.worker, table.tx.clone(), Columns, out);
+            (themes, st, table.tx, pump, control)
+        };
+        let phases = unrooted.root(themes.root(FedScreen {
+            table: Feed::table(st),
+            figures,
+            text,
+        }));
+        let mut fed = Self {
+            phases,
+            st,
+            tx,
+            pump,
+            control,
+            keys: Vec::new(),
+            delta: FrameDelta::with_capacity(DeltaCapacity::STARTING),
+            now: Instant::now(),
+        };
+        let rows: Vec<Row> = (0..n).map(row_of_key).collect();
+        fed.tx
+            .extend(&rows, &mut fed.keys)
+            .expect("room for the rows");
+        fed.frame();
+        wait_for_numeric(&mut fed.phases, figures);
+        fed.publish();
+        fed
+    }
+
+    fn frame(&mut self) {
+        self.delta.reset();
+        self.phases.frame(false, &mut self.delta);
+    }
+
+    /// Turn the worker until it would wait.
+    fn turn(&mut self) {
+        loop {
+            match self.pump.turn(&mut |_| {}) {
+                Turn::Again => {}
+                Turn::Wait => return,
+                Turn::Exit => panic!("the pump ended"),
+            }
+        }
+    }
+
+    /// The worker's turn, then a frame, until it has nothing more to
+    /// publish.
+    fn publish(&mut self) {
+        for _ in 0..8 {
+            let before = self.pump.pushes();
+            self.turn();
+            self.frame();
+            if self.pump.pushes() == before {
+                return;
+            }
+        }
+        panic!("the worker kept publishing");
+    }
+
+    /// Wheel by `dy` over the rows, the pointer then away, then a frame.
+    fn wheel(&mut self, dy: f32) {
+        self.now += Duration::from_millis(16);
+        let stamp = Stamp::at(self.now);
+        let mut pending = Pending::new();
+        pending.push(Input::Move {
+            at: Point::new(100.0, 100.0),
+            stamp,
+        });
+        pending.push(Input::Wheel {
+            delta: Point::new(0.0, dy),
+            phase: WheelPhase::None,
+            stamp,
+        });
+        self.phases.dispatch(&mut pending, self.now);
+        pending.push(Input::Move {
+            at: Point::new(-10.0, -10.0),
+            stamp,
+        });
+        self.phases.dispatch(&mut pending, self.now);
+        self.frame();
+    }
+
+    fn with<T>(&mut self, read: impl FnOnce(&kui_core::phase::Lease<'_>, &Feed) -> T) -> T {
+        let lease = self.phases.lease();
+        let s = lease.state(self.st).expect("feed");
+        read(&lease, s)
+    }
+
+    /// Select `key` through the source's writer (which settles).
+    fn select(&mut self, key: Option<RowKey>) {
+        let source = Source::fed(Feed::table(self.st), &FED);
+        let _ = source.select(&mut self.phases.lease(), key, 0);
+    }
+
+    /// The row in the cursor's cell, read as a pane would.
+    fn cursor_row(&mut self) -> Row {
+        let lens = Source::fed(Feed::table(self.st), &FED).cursor_row();
+        self.with(|lease, s| *lens.get(s).get(lease))
+    }
+
+    fn selected_all(&mut self) -> Vec<RowKey> {
+        self.with(|lease, s| s.table.selected_all(lease).collect())
+    }
+
+    /// The selected keys that pass the filter, in the rows' order.
+    fn selected(&mut self) -> Vec<RowKey> {
+        self.with(|lease, s| s.table.selected(lease).collect())
+    }
+
+    fn set_selected(&mut self, keys: &[RowKey]) {
+        let keys = keys.to_vec();
+        self.phases.lease().update(self.st, |s, marks| {
+            s.table.set_selected(marks, keys.iter().copied());
+        });
+    }
+
+    fn top_row(&mut self) -> u32 {
+        self.with(|lease, s| s.table.pos(lease).row)
+    }
+
+    /// A click on the row drawn at view position `v` (0 the top row in
+    /// view), then a frame.
+    fn click(&mut self, v: u32, modifiers: Modifiers) {
+        self.now += Duration::from_secs(1);
+        click_at(&mut self.phases, self.now, row_at(v), modifiers);
+        self.frame();
+    }
+
+    /// A press of `key`, then a frame.
+    fn press(&mut self, key: Key, modifiers: Modifiers) {
+        self.now += Duration::from_millis(16);
+        press_at(&mut self.phases, self.now, key, modifiers);
+        self.frame();
+    }
+}
+
+/// §9 test 19 (multi): a multi-select table's set follows its keys through
+/// a re-sort and a filter that hides some and brings them back; a removed
+/// key leaves the set, so the key reused for a new row is not selected.
+#[test]
+fn multi_selection_by_identity() {
+    let mut fed = Fed::new(200);
+    // Groups 1, 0 and 1.
+    let (a, b, c) = (fed.keys[5], fed.keys[8], fed.keys[13]);
+    fed.set_selected(&[a, b, c]);
+    fed.frame();
+    fed.control.sort_by(SortSpec::desc(VALUE));
+    fed.publish();
+    assert_eq!(fed.selected(), [c, b, a], "the re-sorted order");
+    fed.control.set_query(Some(Below(1))); // group 0 only
+    fed.publish();
+    assert_eq!(fed.selected(), [b]);
+    assert_eq!(fed.selected_all(), [a, b, c], "hidden, still selected");
+    fed.control.set_query(None);
+    fed.publish();
+    assert_eq!(fed.selected(), [c, b, a], "back");
+    fed.tx.remove(a).unwrap();
+    fed.publish();
+    assert_eq!(fed.selected_all(), [b, c]);
+    // The worker frees the key once the window took its publication; a
+    // new row takes it.
+    fed.turn();
+    fed.frame();
+    let reused = fed.tx.insert(row_of_key(5)).unwrap();
+    assert_eq!(reused, a, "control: the key is reused");
+    fed.publish();
+    assert!(
+        !fed.with(|lease, s| s.table.is_selected(lease, reused)),
+        "the reused key's row is not selected"
+    );
+    assert_eq!(fed.selected_all(), [b, c]);
+}
+
+/// §9 test 30: a Shift-click after a scroll selects exactly the order's
+/// positions from the anchor to its row, as keys, rows the slots never
+/// showed among them, in a re-sorted order.
+#[test]
+fn range_select_is_order_positions() {
+    let n = 1_000_u32;
+    let mut fed = Fed::new(n);
+    fed.control.sort_by(SortSpec::desc(VALUE));
+    fed.publish();
+    // Position p shows key n - 1 - p.
+    let key_at = |fed: &Fed, p: u32| fed.keys[(n - 1 - p) as usize];
+    fed.click(2, NONE);
+    assert_eq!(fed.selected(), [key_at(&fed, 2)]);
+    // Sixty rows down: far past the 24 slots.
+    fed.wheel(-1_200.0);
+    let top = fed.top_row();
+    assert!(top >= 50, "scrolled: top row {top}");
+    fed.click(3, SHIFT);
+    let want: Vec<RowKey> = (2..=top + 3).map(|p| key_at(&fed, p)).collect();
+    assert_eq!(fed.selected(), want);
+    assert_eq!(fed.selected_all().len(), want.len());
+}
+
+/// §9 test 31: after Command-A and a filter, `selected()` gives only the
+/// rows that pass the filter, `selected_all()` every selected one.
+#[test]
+fn hidden_selected_rows() {
+    let n = 200_u32;
+    let mut fed = Fed::new(n);
+    fed.click(0, NONE);
+    fed.press(Key::Character('a'), COMMAND);
+    assert_eq!(fed.selected().len(), n as usize);
+    fed.control.set_query(Some(Below(1))); // group 0 only
+    fed.publish();
+    let group_0: Vec<RowKey> = (0..n).step_by(4).map(|k| fed.keys[k as usize]).collect();
+    assert_eq!(fed.selected(), group_0);
+    assert_eq!(fed.selected_all().len(), n as usize);
+}
+
+/// A fed table drops a key the worker released from its set, the anchor
+/// too; the other keys stay selected.
+#[test]
+fn a_released_key_leaves_the_set() {
+    let mut fed = Fed::new(100);
+    let picked = [fed.keys[2], fed.keys[3], fed.keys[5]];
+    fed.phases.lease().update(fed.st, |s, marks| {
+        assert!(s.table.set_selected(marks, picked));
+    });
+    fed.frame();
+    assert_eq!(fed.selected_all(), picked);
+    fed.tx.remove(fed.keys[3]).unwrap();
+    fed.frame();
+    assert_eq!(fed.selected_all(), picked, "kept until the publication");
+    fed.publish();
+    assert_eq!(fed.selected_all(), [fed.keys[2], fed.keys[5]]);
+}
+
+/// The cursor's cell holds the cursor's row wherever its slot is: the row
+/// a selection moves it to, the row's newest write, in view or watched
+/// out of it, and the blank row with no cursor or once its key is gone.
+#[test]
+fn the_cursor_row_follows_the_cursor() {
+    let mut fed = Fed::new(1_000);
+    assert_eq!(fed.cursor_row(), WAITING, "no cursor: the blank row");
+    fed.select(Some(fed.keys[4]));
+    assert_eq!(fed.cursor_row(), row_of_key(4), "the writer settled");
+    let newest = Row {
+        amount: 42,
+        ..row_of_key(4)
+    };
+    fed.tx.upsert(fed.keys[4], newest).unwrap();
+    fed.frame();
+    assert_eq!(fed.cursor_row(), newest);
+    fed.select(Some(fed.keys[6]));
+    assert_eq!(fed.cursor_row(), row_of_key(6));
+    // Out of the window: the watched slot keeps it current.
+    fed.wheel(-8_000.0);
+    assert_eq!(fed.cursor_row(), row_of_key(6));
+    let later = Row {
+        amount: 7,
+        ..row_of_key(6)
+    };
+    fed.tx.upsert(fed.keys[6], later).unwrap();
+    fed.frame();
+    assert_eq!(fed.cursor_row(), later);
+    fed.wheel(100_000.0);
+    assert_eq!(fed.cursor_row(), later, "back in view");
+    // Gone with its publication.
+    fed.tx.remove(fed.keys[6]).unwrap();
+    fed.publish();
+    assert_eq!(fed.cursor_row(), WAITING);
+    fed.select(Some(fed.keys[1]));
+    assert_eq!(fed.cursor_row(), row_of_key(1));
+    fed.select(None);
+    assert_eq!(fed.cursor_row(), WAITING);
+}
+
+/// The cursor's row is copied once a change (a cursor move, a write of
+/// its row) and never at rest: frames, another row's writes and a scroll
+/// that keeps its slot copy nothing.
+#[test]
+fn the_cursor_row_is_copied_once_a_change_never_at_rest() {
+    let mut fed = Fed::new(1_000);
+    let copies = kui_table::testing::cursor_copies;
+    let start = copies();
+    fed.select(Some(fed.keys[4]));
+    assert_eq!(copies() - start, 1, "a move copies once");
+    for _ in 0..10 {
+        fed.frame();
+    }
+    assert_eq!(copies() - start, 1, "frames at rest copy nothing");
+    fed.tx.upsert(fed.keys[5], row_of_key(500)).unwrap();
+    fed.frame();
+    assert_eq!(copies() - start, 1, "another row's write copies nothing");
+    fed.tx.upsert(fed.keys[4], row_of_key(400)).unwrap();
+    fed.frame();
+    assert_eq!(copies() - start, 2, "its row's write copies once");
+    assert_eq!(fed.cursor_row(), row_of_key(400));
+    fed.wheel(-40.0);
+    assert_eq!(
+        copies() - start,
+        2,
+        "a scroll that keeps its slot copies nothing"
+    );
+    assert_eq!(fed.cursor_row(), row_of_key(400));
+}

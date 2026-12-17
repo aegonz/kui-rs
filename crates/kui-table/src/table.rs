@@ -6,14 +6,16 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use kui_core::input::{
-    Button as PointerButton, CursorIcon, Event, Handled, Key, Modifiers, NamedKey, Stamp,
+    Button as PointerButton, Command, CursorIcon, Event, Handled, Key, Modifiers, NamedKey, Stamp,
 };
 use kui_core::layout::{Align, Align2, Axis, Constraints, Size};
 use kui_core::node::{MountSpec, NodeFlags, NodeId, RecordReserve, SegmentSpec};
 use kui_core::phase::{
-    Body, BuildCx, CursorCx, EventCx, Lens, MeasureCx, PaintCx, PlaceCx, Rd, State, lane,
+    Body, BuildCx, CursorCx, EventCx, Lease, Lens, MeasureCx, PaintCx, PlaceCx, Rd, State, lane,
 };
 use kui_data::{Dir, SortSpec};
+
+use crate::select::{Selected, Selection};
 use kui_records::KindId;
 use kui_text::StyleId;
 use kui_widgets::feel::Position;
@@ -26,9 +28,9 @@ use kui_widgets::{
 use crate::fed::FedSource;
 use crate::kinds;
 use crate::state::{
-    By, Cell, CellFn, Col, Cursor, FREE, InkFn, Level, NO_KEY, Nav, NavKeys, NavOutcome, Picked,
-    RowAct, RowAction, RowHit, RowKey, SlotRect, Source, TableAction, TableScroll, TableState,
-    TextsFn, pos_y,
+    By, Cell, CellFn, Col, Cursor, FREE, Gesture, InkFn, Level, NO_KEY, Nav, NavKeys, NavOutcome,
+    Picked, RowAct, RowAction, RowHit, RowKey, SlotRect, Source, TableAction, TableScroll,
+    TableState, TextsFn, pos_y,
 };
 use crate::tokens::{Role, role_token};
 use crate::tracks::{
@@ -36,13 +38,13 @@ use crate::tracks::{
     TrackCache, all_cols_mask, compute_tracks_masked, mark_text, preshape_words, select_col_mask,
 };
 
-type TableMarker<S, R, P, A, RA> = PhantomData<fn(&S, &R, P, A, RA)>;
-type TableBodyMarker<S, R, P, A, RA, SO> = PhantomData<fn(&S, &R, P, A, RA, SO)>;
+type TableMarker<S, R, P, A, RA, SE> = PhantomData<fn(&S, &R, P, A, RA, SE)>;
+type TableBodyMarker<S, R, P, A, RA, SO, SE> = PhantomData<fn(&S, &R, P, A, RA, SO, SE)>;
 
 /// A reactive painted table with fixed columns, priority tiers, a sticky
 /// header, a nested scroll state, a table-owned hover/action node, and pooled
 /// per-slot nodes.
-pub struct Table<S, R, OnPick = (), OnAct = (), OnRowAct = (), OnSort = ()> {
+pub struct Table<S, R, OnPick = (), OnAct = (), OnRowAct = (), OnSort = (), OnSelect = ()> {
     cols: &'static [Col],
     source: Source<S, R>,
     cell: CellFn<R>,
@@ -62,19 +64,20 @@ pub struct Table<S, R, OnPick = (), OnAct = (), OnRowAct = (), OnSort = ()> {
     on_activate: OnAct,
     on_action: OnRowAct,
     on_sort: OnSort,
+    on_select: OnSelect,
     resizable: bool,
 }
 
-impl<S, R, P: Copy, A: Copy, RA: Copy, SO: Copy> Clone for Table<S, R, P, A, RA, SO> {
+impl<S, R, P: Copy, A: Copy, RA: Copy, SO: Copy, SE: Copy> Clone for Table<S, R, P, A, RA, SO, SE> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S, R, P: Copy, A: Copy, RA: Copy, SO: Copy> Copy for Table<S, R, P, A, RA, SO> {}
+impl<S, R, P: Copy, A: Copy, RA: Copy, SO: Copy, SE: Copy> Copy for Table<S, R, P, A, RA, SO, SE> {}
 
-impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SO: PartialEq> PartialEq
-    for Table<S, R, P, A, RA, SO>
+impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SO: PartialEq, SE: PartialEq> PartialEq
+    for Table<S, R, P, A, RA, SO, SE>
 {
     fn eq(&self, other: &Self) -> bool {
         (std::ptr::eq(self.cols, other.cols) || self.cols == other.cols)
@@ -93,6 +96,7 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SO: PartialEq> PartialEq
             && self.enter == other.enter
             && self.head_height.map(f32::to_bits) == other.head_height.map(f32::to_bits)
             && self.on_pick == other.on_pick
+            && self.on_select == other.on_select
             && self.on_activate == other.on_activate
             && self.on_action == other.on_action
             && self.on_sort == other.on_sort
@@ -100,7 +104,7 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SO: PartialEq> PartialEq
     }
 }
 
-impl<S, R, P, A, RA, SO> fmt::Debug for Table<S, R, P, A, RA, SO> {
+impl<S, R, P, A, RA, SO, SE> fmt::Debug for Table<S, R, P, A, RA, SO, SE> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Table")
             .field("cols", &self.cols.len())
@@ -171,6 +175,7 @@ impl<S, R> Table<S, R> {
             on_activate: (),
             on_action: (),
             on_sort: (),
+            on_select: (),
             resizable: false,
         }
     }
@@ -197,7 +202,7 @@ impl<S, R> Table<S, R> {
     }
 }
 
-impl<S, R, P, A, RA, SO> Table<S, R, P, A, RA, SO> {
+impl<S, R, P, A, RA, SO, SE> Table<S, R, P, A, RA, SO, SE> {
     /// Static word table indexed by [`Cell::Word`], pre-shaped at mount.
     #[must_use]
     pub const fn words(mut self, words: &'static [&'static str]) -> Self {
@@ -329,7 +334,7 @@ impl<S, R, P, A, RA, SO> Table<S, R, P, A, RA, SO> {
     /// or a scroll since the last frame moved it (design 1.5 §3.5); a press
     /// on a row since removed selects nothing.
     #[must_use]
-    pub fn on_pick<P2: TableAction<Picked>>(self, on_pick: P2) -> Table<S, R, P2, A, RA, SO> {
+    pub fn on_pick<P2: TableAction<Picked>>(self, on_pick: P2) -> Table<S, R, P2, A, RA, SO, SE> {
         Table {
             cols: self.cols,
             source: self.source,
@@ -350,6 +355,7 @@ impl<S, R, P, A, RA, SO> Table<S, R, P, A, RA, SO> {
             on_activate: self.on_activate,
             on_action: self.on_action,
             on_sort: self.on_sort,
+            on_select: self.on_select,
             resizable: self.resizable,
         }
     }
@@ -364,7 +370,7 @@ impl<S, R, P, A, RA, SO> Table<S, R, P, A, RA, SO> {
     pub fn on_activate<A2: TableAction<RowHit>>(
         self,
         on_activate: A2,
-    ) -> Table<S, R, P, A2, RA, SO> {
+    ) -> Table<S, R, P, A2, RA, SO, SE> {
         Table {
             cols: self.cols,
             source: self.source,
@@ -385,6 +391,7 @@ impl<S, R, P, A, RA, SO> Table<S, R, P, A, RA, SO> {
             on_activate,
             on_action: self.on_action,
             on_sort: self.on_sort,
+            on_select: self.on_select,
             resizable: self.resizable,
         }
     }
@@ -392,7 +399,10 @@ impl<S, R, P, A, RA, SO> Table<S, R, P, A, RA, SO> {
     /// Action fired when an in-row action key is clicked (`RowAct` carries the
     /// down's stamp).
     #[must_use]
-    pub fn on_action<RA2: TableAction<RowAct>>(self, on_action: RA2) -> Table<S, R, P, A, RA2, SO> {
+    pub fn on_action<RA2: TableAction<RowAct>>(
+        self,
+        on_action: RA2,
+    ) -> Table<S, R, P, A, RA2, SO, SE> {
         Table {
             cols: self.cols,
             source: self.source,
@@ -413,6 +423,7 @@ impl<S, R, P, A, RA, SO> Table<S, R, P, A, RA, SO> {
             on_activate: self.on_activate,
             on_action,
             on_sort: self.on_sort,
+            on_select: self.on_select,
             resizable: self.resizable,
         }
     }
@@ -432,7 +443,10 @@ impl<S, R, P, A, RA, SO> Table<S, R, P, A, RA, SO> {
     /// nothing. Each click fires it, so a double click turns the order
     /// twice, as list heads do on macOS.
     #[must_use]
-    pub fn on_sort<SO2: TableAction<SortSpec>>(self, on_sort: SO2) -> Table<S, R, P, A, RA, SO2> {
+    pub fn on_sort<SO2: TableAction<SortSpec>>(
+        self,
+        on_sort: SO2,
+    ) -> Table<S, R, P, A, RA, SO2, SE> {
         Table {
             cols: self.cols,
             source: self.source,
@@ -453,6 +467,46 @@ impl<S, R, P, A, RA, SO> Table<S, R, P, A, RA, SO> {
             on_activate: self.on_activate,
             on_action: self.on_action,
             on_sort,
+            on_select: self.on_select,
+            resizable: self.resizable,
+        }
+    }
+
+    /// Fired after a change the table makes to a multi-select table's
+    /// selected rows ([`TableState::multi_select`]): a click, a
+    /// Command-click, a Shift-click, and on a table that takes keys
+    /// ([`Self::keys`]) Shift and an arrow, or Command-A (or the Edit
+    /// menu's Select All). Read
+    /// the rows with [`TableState::selected`]. Writers
+    /// ([`TableState::set_selected`] and the like) do not fire it, as
+    /// [`TableState::select`] fires no [`Self::on_pick`]. A single-select
+    /// table never fires it.
+    #[must_use]
+    pub fn on_select<SE2: TableAction<Selected>>(
+        self,
+        on_select: SE2,
+    ) -> Table<S, R, P, A, RA, SO, SE2> {
+        Table {
+            cols: self.cols,
+            source: self.source,
+            cell: self.cell,
+            ink: self.ink,
+            words: self.words,
+            texts: self.texts,
+            actions: self.actions,
+            empty_text: self.empty_text,
+            figures: self.figures,
+            text: self.text,
+            scrollbar: self.scrollbar,
+            alerts: self.alerts,
+            keys: self.keys,
+            enter: self.enter,
+            head_height: self.head_height,
+            on_pick: self.on_pick,
+            on_activate: self.on_activate,
+            on_action: self.on_action,
+            on_sort: self.on_sort,
+            on_select,
             resizable: self.resizable,
         }
     }
@@ -483,16 +537,17 @@ impl<S, R, P, A, RA, SO> Table<S, R, P, A, RA, SO> {
     }
 }
 
-impl<S, R, P, A, RA, SO> Widget for Table<S, R, P, A, RA, SO>
+impl<S, R, P, A, RA, SO, SE> Widget for Table<S, R, P, A, RA, SO, SE>
 where
     S: State,
     R: Send + 'static,
     P: TableAction<Picked>,
+    SE: TableAction<Selected>,
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
     SO: TableAction<SortSpec>,
 {
-    type Body = TableBody<S, R, P, A, RA, SO>;
+    type Body = TableBody<S, R, P, A, RA, SO, SE>;
 
     fn spec(&self) -> MountSpec {
         let mut flags = NodeFlags::POINTER | NodeFlags::SCROLLS_Y;
@@ -506,7 +561,7 @@ where
         }
     }
 
-    fn make() -> TableBody<S, R, P, A, RA, SO> {
+    fn make() -> TableBody<S, R, P, A, RA, SO, SE> {
         TableBody {
             built_mask: StdCell::new(0),
             desired_mask: StdCell::new(0),
@@ -581,17 +636,17 @@ const fn match_table_key(keys: NavKeys, enter: bool, key: Key) -> Option<(u16, T
 /// `head_h + slots * row_h`, and when the available width crosses a column
 /// priority tier it calls [`MeasureCx::request_build`] once to update the
 /// active column bitmask without rebuilding on resizes inside the same tier.
-pub struct TableBody<S, R, P = (), A = (), RA = (), SO = ()> {
+pub struct TableBody<S, R, P = (), A = (), RA = (), SO = (), SE = ()> {
     built_mask: StdCell<u32>,
     desired_mask: StdCell<u32>,
     cols_len: StdCell<usize>,
     held_keys: u16,
     /// The `Rows` node, as the last Build mounted it.
     rows_node: Option<NodeId>,
-    _marker: TableBodyMarker<S, R, P, A, RA, SO>,
+    _marker: TableBodyMarker<S, R, P, A, RA, SO, SE>,
 }
 
-impl<S, R, P, A, RA, SO> TableBody<S, R, P, A, RA, SO> {
+impl<S, R, P, A, RA, SO, SE> TableBody<S, R, P, A, RA, SO, SE> {
     /// Active column bitmask built for the table's current width tier (for
     /// tests).
     #[cfg(any(test, feature = "testing"))]
@@ -602,11 +657,12 @@ impl<S, R, P, A, RA, SO> TableBody<S, R, P, A, RA, SO> {
     }
 }
 
-impl<S, R, P, A, RA, SO> TableBody<S, R, P, A, RA, SO>
+impl<S, R, P, A, RA, SO, SE> TableBody<S, R, P, A, RA, SO, SE>
 where
     S: State,
     R: Send + 'static,
     P: TableAction<Picked>,
+    SE: TableAction<Selected>,
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
     SO: TableAction<SortSpec>,
@@ -619,16 +675,16 @@ where
     fn painted_live(&self, cx: &mut EventCx<'_>, slot: u16, key: RowKey) -> bool {
         let lease = cx.lease();
         self.rows_node
-            .and_then(|rows| lease.body::<RowsBody<S, R, P, A, RA>>(rows))
+            .and_then(|rows| lease.body::<RowsBody<S, R, P, A, RA, SE>>(rows))
             .and_then(|rows| rows.slot_node(slot))
-            .and_then(|node| lease.body::<SlotRowBody<S, R, P, A, RA>>(node))
+            .and_then(|node| lease.body::<SlotRowBody<S, R, P, A, RA, SE>>(node))
             .is_some_and(|body| body.last_key == key && body.last_level != Level::Blank)
     }
 
     fn handle_key(
         &mut self,
         cx: &mut EventCx<'_>,
-        table: Table<S, R, P, A, RA, SO>,
+        table: Table<S, R, P, A, RA, SO, SE>,
         key: Key,
         pressed: bool,
         repeat: bool,
@@ -643,19 +699,44 @@ where
             }
             return Handled::No;
         }
-        if !modifiers.is_empty() {
+        // A multi-select table also takes Shift with a key that moves the
+        // cursor up or down, and the command key with A.
+        let shift = modifiers == Modifiers::SHIFT;
+        let all = modifiers == COMMAND && matches!(key, Key::Character('a' | 'A'));
+        if !modifiers.is_empty() && !shift && !all {
+            return Handled::No;
+        }
+        let lens = table.source.table;
+        if all {
+            return select_all(cx, table);
+        }
+        if shift && !is_multi(cx, &table) {
             return Handled::No;
         }
         let Some((bit, action)) = match_table_key(table.keys, table.enter, key) else {
             return Handled::No;
         };
+        if shift && !matches!(action, TableKeyAction::Nav(verb) if verb.is_vertical()) {
+            return Handled::No;
+        }
         self.held_keys |= bit;
-        let lens = table.source.table;
         match action {
             TableKeyAction::Nav(verb) => {
                 let mut outcome = NavOutcome::Empty;
+                let mut selected = false;
+                // Shift and a move select the rows from the anchor to the
+                // cursor; a plain move the cursor's row alone.
+                let gesture = if shift {
+                    Gesture::Range { add: false }
+                } else {
+                    Gesture::Only
+                };
                 cx.update(lens.state(), |s, marks| {
-                    outcome = lens.get_mut(s).nav_at(marks, verb);
+                    let st = lens.get_mut(s);
+                    outcome = st.nav_at(marks, verb);
+                    if let NavOutcome::Moved(Cursor { key: Some(key), .. }) = outcome {
+                        selected = st.pick(marks, key, gesture);
+                    }
                     table.source.settle(s, marks);
                 });
                 if let NavOutcome::Moved(cursor) = outcome {
@@ -666,6 +747,15 @@ where
                             by: By::Key,
                         },
                     );
+                    if selected {
+                        table.on_select.fire(
+                            cx.lease(),
+                            Selected {
+                                cursor,
+                                by: By::Key,
+                            },
+                        );
+                    }
                 }
             }
             TableKeyAction::Enter => {
@@ -697,17 +787,18 @@ where
     }
 }
 
-impl<S, R, P, A, RA, SO> Body for TableBody<S, R, P, A, RA, SO>
+impl<S, R, P, A, RA, SO, SE> Body for TableBody<S, R, P, A, RA, SO, SE>
 where
     S: State,
     R: Send + 'static,
     P: TableAction<Picked>,
+    SE: TableAction<Selected>,
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
     SO: TableAction<SortSpec>,
 {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        let table = rd.widget::<Table<S, R, P, A, RA, SO>>();
+        let table = rd.widget::<Table<S, R, P, A, RA, SO, SE>>();
         let st = rd.field(table.source.table);
         let slots = st.slots_len();
         let row_h = *rd.local(st.row_h_local());
@@ -761,6 +852,7 @@ where
                     alerts: table.alerts,
                     scrollbar: table.scrollbar,
                     on_pick: table.on_pick,
+                    on_select: table.on_select,
                     on_activate: table.on_activate,
                     on_action: table.on_action,
                 });
@@ -769,7 +861,7 @@ where
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let table = rd.widget::<Table<S, R, P, A, RA, SO>>();
+        let table = rd.widget::<Table<S, R, P, A, RA, SO, SE>>();
         let st = rd.field(table.source.table);
         let slots = st.slots_len();
         let row_h = *rd.local(st.row_h_local());
@@ -850,7 +942,7 @@ where
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        let Some(table) = cx.widget::<Table<S, R, P, A, RA, SO>>() else {
+        let Some(table) = cx.widget::<Table<S, R, P, A, RA, SO, SE>>() else {
             return Handled::No;
         };
         let table = *table;
@@ -880,6 +972,12 @@ where
                 modifiers,
                 ..
             } => self.handle_key(cx, *table, key, pressed, repeat, modifiers),
+            // The Edit menu's Select All (its Command-A, where the app's
+            // menu has one, comes as the command, not the key).
+            Event::Command {
+                command: Command::SelectAll,
+                ..
+            } => select_all(cx, *table),
             Event::Cancel | Event::FocusLost => {
                 self.held_keys = 0;
                 Handled::No
@@ -1441,7 +1539,7 @@ impl<S: State, SO: TableAction<SortSpec>> Body for TableHeadBody<S, SO> {
 // Rows container (`Rows`)
 // ---------------------------------------------------------------------------
 
-struct RowsNode<S, R, P, A, RA> {
+struct RowsNode<S, R, P, A, RA, SE> {
     cols: &'static [Col],
     col_mask: u32,
     actions: &'static [RowAction],
@@ -1458,19 +1556,22 @@ struct RowsNode<S, R, P, A, RA> {
     alerts: bool,
     scrollbar: bool,
     on_pick: P,
+    on_select: SE,
     on_activate: A,
     on_action: RA,
 }
 
-impl<S, R, P: Copy, A: Copy, RA: Copy> Clone for RowsNode<S, R, P, A, RA> {
+impl<S, R, P: Copy, A: Copy, RA: Copy, SE: Copy> Clone for RowsNode<S, R, P, A, RA, SE> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S, R, P: Copy, A: Copy, RA: Copy> Copy for RowsNode<S, R, P, A, RA> {}
+impl<S, R, P: Copy, A: Copy, RA: Copy, SE: Copy> Copy for RowsNode<S, R, P, A, RA, SE> {}
 
-impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for RowsNode<S, R, P, A, RA> {
+impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SE: PartialEq> PartialEq
+    for RowsNode<S, R, P, A, RA, SE>
+{
     fn eq(&self, other: &Self) -> bool {
         (std::ptr::eq(self.cols, other.cols) || self.cols == other.cols)
             && self.col_mask == other.col_mask
@@ -1488,20 +1589,22 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for RowsNode<S, 
             && self.row_h.to_bits() == other.row_h.to_bits()
             && self.alerts == other.alerts
             && self.on_pick == other.on_pick
+            && self.on_select == other.on_select
             && self.on_activate == other.on_activate
             && self.on_action == other.on_action
     }
 }
 
-impl<S, R, P, A, RA> Widget for RowsNode<S, R, P, A, RA>
+impl<S, R, P, A, RA, SE> Widget for RowsNode<S, R, P, A, RA, SE>
 where
     S: State,
     R: Send + 'static,
     P: TableAction<Picked>,
+    SE: TableAction<Selected>,
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
 {
-    type Body = RowsBody<S, R, P, A, RA>;
+    type Body = RowsBody<S, R, P, A, RA, SE>;
 
     fn spec(&self) -> MountSpec {
         #[expect(
@@ -1521,7 +1624,7 @@ where
         }
     }
 
-    fn make() -> RowsBody<S, R, P, A, RA> {
+    fn make() -> RowsBody<S, R, P, A, RA, SE> {
         RowsBody {
             placed_for: None,
             slot_nodes: Vec::new(),
@@ -1540,7 +1643,7 @@ where
 /// step moves rows between live slots and measures nothing. A slot that
 /// shows no row is left unmeasured, so it paints nothing and takes no
 /// pointer hits.
-pub struct RowsBody<S, R, P = (), A = (), RA = ()> {
+pub struct RowsBody<S, R, P = (), A = (), RA = (), SE = ()> {
     /// The table this mount last placed. The first Place, and the first
     /// after a source swap, drop the pointer slot and the hover the new
     /// table kept from when this mount did not show it; after a swap the
@@ -1549,25 +1652,26 @@ pub struct RowsBody<S, R, P = (), A = (), RA = ()> {
     placed_for: Option<kui_core::phase::Lens<S, TableState>>,
     /// Each slot's node, by slot index, as the last Build mounted them.
     slot_nodes: Vec<Option<NodeId>>,
-    _marker: TableMarker<S, R, P, A, RA>,
+    _marker: TableMarker<S, R, P, A, RA, SE>,
 }
 
-impl<S, R, P, A, RA> RowsBody<S, R, P, A, RA> {
+impl<S, R, P, A, RA, SE> RowsBody<S, R, P, A, RA, SE> {
     fn slot_node(&self, slot: u16) -> Option<NodeId> {
         self.slot_nodes.get(usize::from(slot)).copied().flatten()
     }
 }
 
-impl<S, R, P, A, RA> Body for RowsBody<S, R, P, A, RA>
+impl<S, R, P, A, RA, SE> Body for RowsBody<S, R, P, A, RA, SE>
 where
     S: State,
     R: Send + 'static,
     P: TableAction<Picked>,
+    SE: TableAction<Selected>,
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
 {
     fn build(&mut self, rd: &Rd<'_, lane::Build>, cx: &mut BuildCx<'_>) {
-        let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
+        let rows = rd.widget::<RowsNode<S, R, P, A, RA, SE>>();
         let mut ui = Ui::new(cx.kids(), rd, rows.look);
 
         // Table-owned Selection and Hover nodes mount FIRST so they paint above
@@ -1616,6 +1720,7 @@ where
                     alerts: rows.alerts,
                     scrollbar: rows.scrollbar,
                     on_pick: rows.on_pick,
+                    on_select: rows.on_select,
                     on_activate: rows.on_activate,
                     on_action: rows.on_action,
                 }
@@ -1657,7 +1762,7 @@ where
     }
 
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
+        let rows = rd.widget::<RowsNode<S, R, P, A, RA, SE>>();
         let st = rd.field(rows.source.table);
         let count = *rd.local(st.list_ref().count_local());
         let base = *rd.local(st.list_ref().base_local());
@@ -1737,7 +1842,7 @@ where
     }
 
     fn place(&mut self, rd: &Rd<'_, lane::Place>, cx: &mut PlaceCx<'_>) {
-        let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
+        let rows = rd.widget::<RowsNode<S, R, P, A, RA, SE>>();
         let lens = rows.source.table;
         if self.placed_for != Some(lens) {
             // A source swap: the old source's pointer slot and hover were
@@ -1789,7 +1894,7 @@ where
         if size.width <= 0.0 || size.height <= 0.0 {
             return;
         }
-        let rows = rd.widget::<RowsNode<S, R, P, A, RA>>();
+        let rows = rd.widget::<RowsNode<S, R, P, A, RA, SE>>();
         let look = rows.look;
         let st = rd.field(rows.source.table);
         let count = *rd.local(st.list_ref().count_local());
@@ -1799,11 +1904,25 @@ where
         let base_fill = look.paint(role_token(Role::RowBase));
         let alt_fill = look.paint(role_token(Role::RowAlt));
 
-        // Fills alternate by position, not slot.
+        // Fills alternate by position, not slot. A multi-select table's
+        // selected rows take the selected fill: Rows reads the set and the
+        // keys of the slots in view only while some row is selected, so a
+        // selection change repaints Rows (and the selection node), never a
+        // slot.
+        let picks = rd.local(st.picks_local());
+        let any = picks.count() != 0;
+        let picked_fill = look.paint(role_token(Role::RowSelected));
         let pitch = snap_pitch(rows.row_h, cx.scale());
-        for &pos in layout.iter().filter(|&&p| p != FREE) {
+        for (slot, &pos) in layout.iter().enumerate().filter(|&(_, &p)| p != FREE) {
             let y0 = pos_y(pos, base, pitch);
-            let fill = if pos % 2 == 0 { base_fill } else { alt_fill };
+            let picked = any && picks.contains(rd.local(&st.slots_slice()[slot]).keys[0]);
+            let fill = if picked {
+                picked_fill
+            } else if pos % 2 == 0 {
+                base_fill
+            } else {
+                alt_fill
+            };
             cx.fill_rect([0.0, y0, width, y0 + pitch], fill);
         }
 
@@ -1917,6 +2036,17 @@ impl<S: State> Body for SelectionBody<S> {
         let table = rd.field(props.table);
         let sel = *rd.local(table.sel_rect_local());
         if sel.slot == u16::MAX || sel.pos == FREE {
+            return;
+        }
+        // On a multi-select table the cursor's row shows selected only
+        // while it is in the set (a Command-click takes it out).
+        let picks = rd.local(table.picks_local());
+        if picks.mode() == Selection::Multi
+            && !rd
+                .local(table.cursor_local())
+                .key
+                .is_some_and(|key| picks.contains(key))
+        {
             return;
         }
         // The slot's box, as Rows places the slot (`slot_box`), from the
@@ -2203,7 +2333,7 @@ impl<S: State, R: Send + 'static> Body for HoverBody<S, R> {
 // Per-slot row node (`SlotRow`)
 // ---------------------------------------------------------------------------
 
-struct SlotRow<S, R, P, A, RA> {
+struct SlotRow<S, R, P, A, RA, SE> {
     slot: u16,
     cols: &'static [Col],
     col_mask: u32,
@@ -2219,19 +2349,22 @@ struct SlotRow<S, R, P, A, RA> {
     alerts: bool,
     scrollbar: bool,
     on_pick: P,
+    on_select: SE,
     on_activate: A,
     on_action: RA,
 }
 
-impl<S, R, P: Copy, A: Copy, RA: Copy> Clone for SlotRow<S, R, P, A, RA> {
+impl<S, R, P: Copy, A: Copy, RA: Copy, SE: Copy> Clone for SlotRow<S, R, P, A, RA, SE> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<S, R, P: Copy, A: Copy, RA: Copy> Copy for SlotRow<S, R, P, A, RA> {}
+impl<S, R, P: Copy, A: Copy, RA: Copy, SE: Copy> Copy for SlotRow<S, R, P, A, RA, SE> {}
 
-impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for SlotRow<S, R, P, A, RA> {
+impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq, SE: PartialEq> PartialEq
+    for SlotRow<S, R, P, A, RA, SE>
+{
     fn eq(&self, other: &Self) -> bool {
         self.slot == other.slot
             && (std::ptr::eq(self.cols, other.cols) || self.cols == other.cols)
@@ -2248,20 +2381,22 @@ impl<S, R, P: PartialEq, A: PartialEq, RA: PartialEq> PartialEq for SlotRow<S, R
             && self.alerts == other.alerts
             && self.scrollbar == other.scrollbar
             && self.on_pick == other.on_pick
+            && self.on_select == other.on_select
             && self.on_activate == other.on_activate
             && self.on_action == other.on_action
     }
 }
 
-impl<S, R, P, A, RA> Widget for SlotRow<S, R, P, A, RA>
+impl<S, R, P, A, RA, SE> Widget for SlotRow<S, R, P, A, RA, SE>
 where
     S: State,
     R: Send + 'static,
     P: TableAction<Picked>,
+    SE: TableAction<Selected>,
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
 {
-    type Body = SlotRowBody<S, R, P, A, RA>;
+    type Body = SlotRowBody<S, R, P, A, RA, SE>;
 
     fn spec(&self) -> MountSpec {
         // Reserve for 3 marks (tint, stale edge, pivot edge) plus optional
@@ -2319,7 +2454,7 @@ where
         }
     }
 
-    fn make() -> SlotRowBody<S, R, P, A, RA> {
+    fn make() -> SlotRowBody<S, R, P, A, RA, SE> {
         SlotRowBody {
             tracks: StdCell::new(TrackCache::EMPTY),
             last_level: Level::Live,
@@ -2361,17 +2496,17 @@ type LastClick<S> = (kui_core::phase::Lens<S, TableState>, u32, u8);
 /// with zero heap allocations on ticks. It does not read the slot's
 /// [`crate::SlotLook`]: no look bit is drawn on a row yet, so a selection
 /// repaints no slot.
-pub struct SlotRowBody<S, R, P = (), A = (), RA = ()> {
+pub struct SlotRowBody<S, R, P = (), A = (), RA = (), SE = ()> {
     tracks: StdCell<TrackCache>,
     last_level: Level,
     /// The key whose row the last Paint drew ([`NO_KEY`] for none).
     last_key: RowKey,
     pressed: Option<PendingPress<S>>,
     last_click: Option<LastClick<S>>,
-    _marker: TableMarker<S, R, P, A, RA>,
+    _marker: TableMarker<S, R, P, A, RA, SE>,
 }
 
-impl<S, R, P, A, RA> SlotRowBody<S, R, P, A, RA> {
+impl<S, R, P, A, RA, SE> SlotRowBody<S, R, P, A, RA, SE> {
     /// The [`Level`] painted on this slot's most recent `Paint` (for tests).
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
@@ -2405,11 +2540,12 @@ impl<S, R, P, A, RA> SlotRowBody<S, R, P, A, RA> {
     }
 }
 
-impl<S, R, P, A, RA> SlotRowBody<S, R, P, A, RA>
+impl<S, R, P, A, RA, SE> SlotRowBody<S, R, P, A, RA, SE>
 where
     S: State,
     R: Send + 'static,
     P: TableAction<Picked>,
+    SE: TableAction<Selected>,
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
 {
@@ -2465,9 +2601,9 @@ where
         &mut self,
         cx: &mut EventCx<'_>,
         source: Source<S, R>,
-        slot: u16,
-        at_x: f32,
-        on_pick: P,
+        (slot, at_x): (u16, f32),
+        modifiers: Modifiers,
+        (on_pick, on_select): (P, SE),
     ) -> Handled {
         let table_lens = source.table;
         // A down starts a new press: drop one a press that got no click left
@@ -2481,8 +2617,10 @@ where
         let col = tracks.col_at(at_x);
         let stamp = cx.stamp();
         let mut picked: Option<Cursor> = None;
+        let mut selected: Option<Cursor> = None;
         let mut hit_key = NO_KEY;
         let last_key = self.last_key;
+        let gesture = gesture_of(modifiers);
         cx.update(table_lens.state(), |s, marks| {
             let st = table_lens.get_mut(s);
             st.set_pointer_slot(slot);
@@ -2502,6 +2640,11 @@ where
             let next_cur = st.cursor_current();
             if next_cur != prev_cur {
                 picked = Some(next_cur);
+            }
+            // A multi-select table's set follows the click and its
+            // modifiers (a single-select one's is the cursor).
+            if st.pick(marks, key, gesture) {
+                selected = Some(next_cur);
             }
             // The pressed look goes on the slot while it still shows the
             // key; one that moved on shows it once the pointer moves.
@@ -2547,13 +2690,22 @@ where
                 },
             );
         }
+        if let Some(cursor) = selected {
+            on_select.fire(
+                cx.lease(),
+                Selected {
+                    cursor,
+                    by: By::Pointer,
+                },
+            );
+        }
         Handled::Yes
     }
 
     fn handle_primary_click(
         &mut self,
         cx: &mut EventCx<'_>,
-        props: SlotRow<S, R, P, A, RA>,
+        props: SlotRow<S, R, P, A, RA, SE>,
         at_x: f32,
         count: u32,
     ) -> Handled {
@@ -2618,16 +2770,17 @@ where
     }
 }
 
-impl<S, R, P, A, RA> Body for SlotRowBody<S, R, P, A, RA>
+impl<S, R, P, A, RA, SE> Body for SlotRowBody<S, R, P, A, RA, SE>
 where
     S: State,
     R: Send + 'static,
     P: TableAction<Picked>,
+    SE: TableAction<Selected>,
     A: TableAction<RowHit>,
     RA: TableAction<RowAct>,
 {
     fn measure(&self, rd: &Rd<'_, lane::Measure>, cx: &mut MeasureCx<'_>) -> Size {
-        let props = rd.widget::<SlotRow<S, R, P, A, RA>>();
+        let props = rd.widget::<SlotRow<S, R, P, A, RA, SE>>();
         let c = cx.constraints();
         let widths = rd.local(rd.field(props.source.table).widths_local());
         let tracks = compute_tracks_masked(
@@ -2653,7 +2806,7 @@ where
             self.last_key = NO_KEY;
             return;
         }
-        let props = rd.widget::<SlotRow<S, R, P, A, RA>>();
+        let props = rd.widget::<SlotRow<S, R, P, A, RA, SE>>();
         let look = props.look;
         let state = rd.state(props.source.table.state());
         let table = props.source.table.get(state);
@@ -2797,7 +2950,7 @@ where
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, event: &Event<'_>) -> Handled {
-        let Some(props) = cx.widget::<SlotRow<S, R, P, A, RA>>() else {
+        let Some(props) = cx.widget::<SlotRow<S, R, P, A, RA, SE>>() else {
             return Handled::No;
         };
         let props = *props;
@@ -2836,8 +2989,14 @@ where
             Event::Down {
                 button: PointerButton::Primary,
                 at,
-                ..
-            } => self.handle_primary_down(cx, props.source, slot, at.x, on_pick),
+                modifiers,
+            } => self.handle_primary_down(
+                cx,
+                props.source,
+                (slot, at.x),
+                modifiers,
+                (on_pick, props.on_select),
+            ),
             Event::Up {
                 button: PointerButton::Primary,
                 at,
@@ -2861,6 +3020,70 @@ where
 /// A stale row's leading-edge mark, `height` tall: `ROW_MARK(Warning)` is
 /// read only while a row is stale, so live and plain rows read no recipe.
 #[inline]
+/// Whether the table is a multi-select one that takes keys.
+fn is_multi<S: State, R, P, A, RA, SO, SE>(
+    cx: &mut EventCx<'_>,
+    table: &Table<S, R, P, A, RA, SO, SE>,
+) -> bool {
+    let lens = table.source.table;
+    let lease: &Lease<'_> = cx.lease();
+    !table.keys.is_empty()
+        && lease
+            .state(lens.state())
+            .is_some_and(|s| lens.get(s).selection(lease) == Selection::Multi)
+}
+
+/// Command-A, or the Edit menu's Select All, on a focused table: a
+/// multi-select one that takes keys selects every row it shows (none
+/// allocates) and fires `on_select` on a change; any other leaves it to
+/// the nodes past it.
+fn select_all<S: State, R, P, A, RA, SO, SE: TableAction<Selected>>(
+    cx: &mut EventCx<'_>,
+    table: Table<S, R, P, A, RA, SO, SE>,
+) -> Handled {
+    if !is_multi(cx, &table) {
+        return Handled::No;
+    }
+    let lens = table.source.table;
+    let mut selected = None;
+    cx.update(lens.state(), |s, marks| {
+        let st = lens.get_mut(s);
+        if st.pick(marks, NO_KEY, Gesture::All) {
+            selected = Some(st.cursor_current());
+        }
+    });
+    if let Some(cursor) = selected {
+        table.on_select.fire(
+            cx.lease(),
+            Selected {
+                cursor,
+                by: By::Key,
+            },
+        );
+    }
+    Handled::Yes
+}
+
+/// The platform's command key: Command on macOS, Control elsewhere.
+const COMMAND: Modifiers = if cfg!(target_os = "macos") {
+    Modifiers::SUPER
+} else {
+    Modifiers::CONTROL
+};
+
+/// What a click or an arrow does to a multi-select table's set, by the
+/// modifiers held: Shift a range from the anchor (joining the set with the
+/// command key too), the command key alone a toggle, none the row alone.
+const fn gesture_of(modifiers: Modifiers) -> Gesture {
+    let shift = modifiers.contains(Modifiers::SHIFT);
+    let command = modifiers.contains(COMMAND);
+    match (shift, command) {
+        (true, add) => Gesture::Range { add },
+        (false, true) => Gesture::Toggle,
+        (false, false) => Gesture::Only,
+    }
+}
+
 fn paint_row_mark(
     rd: &Rd<'_, lane::Paint>,
     cx: &mut PaintCx<'_>,

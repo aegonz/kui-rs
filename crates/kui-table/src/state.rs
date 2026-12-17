@@ -20,6 +20,7 @@ use kui_widgets::{Finish, InlineText, Placed, ScrollAt, ScrollAxes, ScrollModel,
 use kui_data::{PubMsg, Publication, SortSpec};
 
 use crate::fed::FedSource;
+use crate::select::{KeySet, Selection};
 use crate::tracks::MAX_COLS;
 
 /// The app's id for a row: a record, a list entry, an inventory item.
@@ -451,6 +452,18 @@ pub enum Nav {
     Right,
 }
 
+impl Nav {
+    /// Whether it moves the cursor up or down the rows (not across a
+    /// ladder's bands): the moves Shift extends a multi-select table's
+    /// range with.
+    pub(crate) const fn is_vertical(self) -> bool {
+        matches!(
+            self,
+            Self::Up | Self::Down | Self::PageUp | Self::PageDown | Self::Home | Self::End
+        )
+    }
+}
+
 /// Outcome of [`TableState::nav`] / [`Source::nav`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavOutcome {
@@ -621,6 +634,42 @@ pub(crate) enum Order {
     Fed(Box<Publication>),
 }
 
+/// The keys of an order's rows (band 0), in its order.
+fn order_keys(order: &Order) -> impl Iterator<Item = RowKey> + Clone + '_ {
+    #[expect(clippy::cast_possible_truncation, reason = "positions fit u32")]
+    let len = order.len() as u32;
+    (0..len).map(move |p| order.at(p).keys[0])
+}
+
+/// The keys (band 0) at the positions from `anchor`'s to `key`'s, both
+/// in: `None` when either is not in the order.
+fn range_of(
+    order: &Order,
+    anchor: RowKey,
+    key: RowKey,
+) -> Option<impl Iterator<Item = RowKey> + Clone + '_> {
+    if anchor == NO_KEY {
+        return None;
+    }
+    let a = order.find(anchor, Some(0))?;
+    let b = order.find(key, Some(0))?;
+    Some((a.min(b)..=a.max(b)).map(move |p| order.at(p).keys[0]))
+}
+
+/// A click's or a key's change to a multi-select table's set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gesture {
+    /// The row alone (a click, an arrow): it becomes the anchor.
+    Only,
+    /// The row in or out (Command-click): it becomes the anchor.
+    Toggle,
+    /// The rows from the anchor to the row (Shift-click, Shift and an
+    /// arrow), replacing the set or, with `add` (Command too), joining it.
+    Range { add: bool },
+    /// Every row the order holds (Command-A).
+    All,
+}
+
 impl fmt::Debug for Order {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -737,6 +786,14 @@ pub(crate) struct Book {
     /// window, `u16::MAX` for none: unplaced and unpainted, its cell stays
     /// current (design 1.5 §3.6.1, watched rows).
     watch: u16,
+    /// Whether the fed source keeps the cursor's row in a cell of its own
+    /// ([`crate::FedSource::with_cursor_cell`]), whether the cursor or its
+    /// slot may have moved since the last settle, and the slot and key the
+    /// last settle saw the cursor's row in (`u32::MAX` and `NO_KEY` for
+    /// none): a drain into that slot is the cursor's row.
+    mirror_on: bool,
+    mirror_owed: bool,
+    mirror: (u32, RowKey),
     /// The key a fed table's last reveal showed, until a scroll, a
     /// selection or an apply after its frame: a publication applied for the
     /// same frame reveals it at its new position.
@@ -772,6 +829,7 @@ impl Book {
         };
         let watched = watched_key(publication, cursor, range);
         self.watch = watch_slot(&self.next, &self.shown, self.watch, watched);
+        self.mirror_owed |= self.mirror_on;
         let order = publication.order();
         for s in 0..self.shown.len() {
             let want = wants(&self.next, order, self.watch, s, watched);
@@ -793,6 +851,7 @@ impl Book {
             return;
         };
         let watched = watched_key(publication, cursor, range);
+        self.mirror_owed |= self.mirror_on;
         let old = self.watch;
         if old == u16::MAX && watched.is_none() {
             return;
@@ -1003,6 +1062,11 @@ kui_core::state! {
         // boundary for a viewport that grew.
         past_pool: Local<bool>,
         cursor_cell: Local<Cursor>,
+        // A multi-select table's selected keys and its range anchor
+        // (`Self::multi_select`); none on a single-select one. Rows' Paint
+        // and the selection node read it, so a selection change repaints
+        // those two and never a slot.
+        picks: Local<KeySet>,
         // The cursor's band, written by `select`. Nothing reads it yet: the
         // contract keeps it for MT-17's single-band tier, which draws one
         // band of a ladder.
@@ -1066,6 +1130,7 @@ impl TableState {
             live: cx.local(vec![false; n].into_boxed_slice()),
             past_pool: cx.local(false),
             cursor_cell: cx.local(Cursor::default()),
+            picks: cx.local(KeySet::none()),
             band: cx.local(0),
             list: ListState::with_window(cx, 0, row_h, 0.0, ListPos::default(), TABLE_WINDOW),
             sel_rect: cx.local(SlotRect::NONE),
@@ -1086,6 +1151,9 @@ impl TableState {
                 rekey_at: Box::default(),
                 shown: Box::default(),
                 watch: u16::MAX,
+                mirror_on: false,
+                mirror_owed: false,
+                mirror: (u32::MAX, NO_KEY),
                 revealed: None,
                 map: vec![NO_ENTRY; (4 * n).max(4).next_power_of_two()].into_boxed_slice(),
                 next: vec![FREE; n].into_boxed_slice(),
@@ -1322,6 +1390,12 @@ impl TableState {
         // keeps the cursor, which shows it again when it comes back.
         let cursor = *self.cursor_cell.current();
         let lost = cursor.key.is_some_and(|k| shown.released().contains(&k));
+        // So are the selected ones (a filtered-out one stays selected).
+        let released = shown.released();
+        self.picks.edit_if(marks, |set| {
+            let changed = set.release(released);
+            (changed, changed)
+        });
         book.stale = true;
         if lost {
             self.cursor_cell.set(
@@ -1417,6 +1491,53 @@ impl TableState {
             book.shown[slot as usize] = NO_KEY;
         }
         book.stale = true;
+        book.mirror_owed |= book.mirror_on;
+    }
+
+    /// Whether the fed source keeps the cursor's row in a cell of its own:
+    /// from then on a cursor or watch move asks a settle.
+    pub(crate) fn set_mirror(&mut self, on: bool) {
+        let book = self.book.get_mut();
+        // Turned on, it follows the cursor from the next settle.
+        book.mirror_owed |= on && !book.mirror_on;
+        book.mirror_on = on;
+        if !on {
+            book.mirror_owed = false;
+            book.mirror = (u32::MAX, NO_KEY);
+        }
+    }
+
+    /// The slot the last settle saw the cursor's row in, `u32::MAX` for
+    /// none: a drain into it is the cursor's row.
+    pub(crate) fn mirror_slot(&mut self) -> u32 {
+        self.book.get_mut().mirror.0
+    }
+
+    /// After a settle: the slot that shows the cursor's row now (band 0,
+    /// settled, and `truth`, the row table, shows its key there), and so
+    /// what the cursor's cell copies: `Some(slot)`, or `Some(u32::MAX)` for
+    /// the blank row, when that changed since the last; `None` when it did
+    /// not.
+    pub(crate) fn remirror(&mut self, truth: impl Fn(u32) -> Option<u32>) -> Option<u32> {
+        let cursor = *self.cursor_cell.current();
+        let book = self.book.get_mut();
+        book.mirror_owed = false;
+        let key = cursor.key.filter(|_| cursor.band == 0).unwrap_or(NO_KEY);
+        let slot = if key == NO_KEY {
+            None
+        } else {
+            book.shown.iter().position(|&k| k == key)
+        };
+        #[expect(clippy::cast_possible_truncation, reason = "slots <= MAX_SLOTS")]
+        let slot = slot
+            .map(|s| s as u32)
+            .filter(|&s| book.rekey_at[s as usize] == FREE && truth(s) == Some(key));
+        let now = slot.map_or((u32::MAX, NO_KEY), |s| (s, key));
+        if now == book.mirror {
+            return None;
+        }
+        book.mirror = now;
+        Some(now.0)
     }
 
     /// Give the re-keyed list back, emptied (its capacity kept).
@@ -1779,14 +1900,16 @@ impl TableState {
     /// ([`crate::FedSource`]'s writers settle at once). Nothing for an
     /// app-ordered table.
     fn owe(&mut self, marks: &mut Marks) {
-        if !self.book.get_mut().rekeyed.is_empty() {
+        if self.owes() {
             self.owed.edit(marks, |n| *n = n.wrapping_add(1));
         }
     }
 
-    /// Whether a fed table's slots wait for a settle.
+    /// Whether a fed table's slots, or its cursor's cell, wait for a
+    /// settle.
     pub(crate) fn owes(&mut self) -> bool {
-        !self.book.get_mut().rekeyed.is_empty()
+        let book = self.book.get_mut();
+        !book.rekeyed.is_empty() || book.mirror_owed
     }
 
     /// Tracked: bumped when a fed table's slots wait for a settle; Rows'
@@ -2117,6 +2240,139 @@ impl TableState {
     /// is laid out at that least. Returns whether any changed.
     pub fn set_column_widths(&mut self, marks: &mut Marks, widths: [u16; MAX_COLS]) -> bool {
         self.widths.set(marks, widths)
+    }
+
+    /// Make this a multi-select table ([`Selection::Multi`]) that can select
+    /// the keys below `keys`: its set is allocated here, once (`keys / 8`
+    /// bytes, 12.5 KB at 100,000), and no gesture or writer allocates
+    /// after. A fed table passes its row table's capacity. A key at or past
+    /// `keys` is never selected: a debug build stops where a gesture or a
+    /// writer would take one. A two-band table selects band 0's keys.
+    ///
+    /// # Panics
+    ///
+    /// If `keys` is `0`.
+    #[must_use]
+    pub fn multi_select<S: Send + 'static>(mut self, cx: &mut StateCx<'_, S>, keys: u32) -> Self {
+        assert!(keys > 0, "TableState::multi_select: keys is 0");
+        self.picks = cx.local(KeySet::with_keys(keys));
+        self
+    }
+
+    /// Whether the table selects one row or many ([`Self::multi_select`]).
+    #[must_use]
+    pub fn selection(&self, lease: &Lease<'_>) -> Selection {
+        self.picks.get(lease).mode()
+    }
+
+    /// Whether `key` is selected: in the set of a multi-select table, the
+    /// cursor's key on a single-select one. A selected key the order does
+    /// not show (a filter hides it) is still selected.
+    #[must_use]
+    pub fn is_selected(&self, lease: &Lease<'_>, key: RowKey) -> bool {
+        let picks = self.picks.get(lease);
+        match picks.mode() {
+            Selection::Multi => picks.contains(key),
+            Selection::Single => key != NO_KEY && self.cursor_cell.get(lease).key == Some(key),
+        }
+    }
+
+    /// The selected rows the table shows, in its order: what the user sees
+    /// selected, and what an app's "delete selected" takes. A selected row
+    /// a filter hides is not among them ([`Self::selected_all`] gives it).
+    /// One pass over the order.
+    pub fn selected<'a>(&'a self, lease: &'a Lease<'_>) -> impl Iterator<Item = RowKey> + 'a {
+        order_keys(&self.book.get(lease).order).filter(move |&key| self.is_selected(lease, key))
+    }
+
+    /// Every selected row, those a filter hides included, in key order
+    /// (the cursor's key on a single-select table).
+    pub fn selected_all<'a>(&'a self, lease: &'a Lease<'_>) -> impl Iterator<Item = RowKey> + 'a {
+        let picks = self.picks.get(lease);
+        let single = match picks.mode() {
+            Selection::Single => self.cursor_cell.get(lease).key,
+            Selection::Multi => None,
+        };
+        picks.iter().chain(single)
+    }
+
+    /// How many rows are selected, those a filter hides included.
+    #[must_use]
+    pub fn selected_count(&self, lease: &Lease<'_>) -> u32 {
+        let picks = self.picks.get(lease);
+        match picks.mode() {
+            Selection::Multi => picks.count(),
+            Selection::Single => u32::from(self.cursor_cell.get(lease).key.is_some()),
+        }
+    }
+
+    /// Select exactly `keys` on a multi-select table (none on a
+    /// single-select one, whose selection is the cursor: [`Self::select`]).
+    /// The anchor is dropped and the cursor stays. Fires no
+    /// [`crate::Table::on_select`]. Returns whether the set changed.
+    pub fn set_selected(
+        &mut self,
+        marks: &mut Marks,
+        keys: impl IntoIterator<Item = RowKey, IntoIter: Clone>,
+    ) -> bool {
+        let keys = keys.into_iter();
+        self.picks.edit_if(marks, |set| {
+            let changed = set.mode() == Selection::Multi && set.every(keys);
+            (changed, changed)
+        })
+    }
+
+    /// Select every row the table shows (a filter's hidden rows are
+    /// dropped), as Command-A does, on a multi-select table. Fires no
+    /// [`crate::Table::on_select`]. Returns whether the set changed.
+    pub fn select_all(&mut self, marks: &mut Marks) -> bool {
+        let order = &self.book.get_mut().order;
+        self.picks.edit_if(marks, |set| {
+            let changed = set.mode() == Selection::Multi && set.every(order_keys(order));
+            (changed, changed)
+        })
+    }
+
+    /// Select nothing on a multi-select table; the cursor stays. Fires no
+    /// [`crate::Table::on_select`]. Returns whether the set changed.
+    pub fn clear_selected(&mut self, marks: &mut Marks) -> bool {
+        self.picks.edit_if(marks, |set| {
+            let changed = set.every(std::iter::empty());
+            (changed, changed)
+        })
+    }
+
+    pub(crate) const fn picks_local(&self) -> &Local<KeySet> {
+        &self.picks
+    }
+
+    pub(crate) const fn cursor_local(&self) -> &Local<Cursor> {
+        &self.cursor_cell
+    }
+
+    /// A click's change to the set of a multi-select table at `key`: one
+    /// row, a Command-click's toggle, a Shift-click's range from the
+    /// anchor (added to the set with Command too). Whether the set changed;
+    /// a single-select table's never does.
+    pub(crate) fn pick(&mut self, marks: &mut Marks, key: RowKey, gesture: Gesture) -> bool {
+        if self.picks.current().mode() == Selection::Single {
+            return false;
+        }
+        let order = &self.book.get_mut().order;
+        self.picks.edit_if(marks, |set| {
+            let changed = match gesture {
+                Gesture::Only => set.only(key),
+                Gesture::Toggle => set.toggle(key),
+                Gesture::Range { add } => match range_of(order, set.anchor(), key) {
+                    Some(range) => set.range(range, add),
+                    // The anchor left the order: a plain click.
+                    None if add => set.toggle(key),
+                    None => set.only(key),
+                },
+                Gesture::All => set.every(order_keys(order)),
+            };
+            (changed, changed)
+        })
     }
 
     /// The slot pool's size, chosen at [`TableState::new`].
@@ -2584,6 +2840,32 @@ impl<S: State, R> Source<S, R> {
             Rows::Keyed(row) => LensAt::new(self.table.state(), row, key),
             Rows::Fed(_) => {
                 panic!("Source::at on a fed table: read a shown row with Source::row_of")
+            }
+        }
+    }
+
+    /// The cursor's row on a fed table, as a [`LensAt`] any `of(..)` widget
+    /// takes (a detail pane's `Label::of`): the cell the source keeps it in
+    /// ([`FedSource::with_cursor_cell`]), the same cell wherever the row's
+    /// slot is, so a reader repaints when the row or the cursor changes and
+    /// never rebuilds for it. The blank row while no slot shows the
+    /// cursor's row (see [`FedSource::with_cursor_cell`]).
+    ///
+    /// # Panics
+    ///
+    /// On an app-ordered table's source (its rows have a cell a key:
+    /// [`Source::at`]), or a fed source that keeps no cursor cell.
+    #[must_use]
+    pub fn cursor_row(self) -> LensAt<S, Local<R>> {
+        match self.rows {
+            Rows::Fed(fed) => match fed.cursor_cell() {
+                Some((at, cell)) => LensAt::new(self.table.state(), cell, at),
+                None => panic!(
+                    "Source::cursor_row on a fed source with no cursor cell (FedSource::with_cursor_cell)"
+                ),
+            },
+            Rows::Keyed(_) => {
+                panic!("Source::cursor_row on an app-ordered table: read a row with Source::at")
             }
         }
     }

@@ -18,6 +18,9 @@ pub(crate) enum Role {
     RowBase,
     /// Odd-index alternating row flat fill.
     RowAlt,
+    /// A multi-select table's selected row's flat fill (under the cursor
+    /// row's recipe on the cursor's).
+    RowSelected,
     /// Band tint flat fill (used by ladder tinting).
     #[allow(
         dead_code,
@@ -46,6 +49,7 @@ pub(crate) const fn role_token(role: Role) -> Token {
     match role {
         Role::RowBase => Token::RowBg,
         Role::RowAlt => Token::RowAlt,
+        Role::RowSelected => Token::AccentSoft,
         Role::Tint => Token::RowTint,
         Role::HeadBg => Token::StickyBg,
         Role::HeadInk => Token::Muted,

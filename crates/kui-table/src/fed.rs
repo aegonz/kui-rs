@@ -22,6 +22,10 @@ pub struct FedParts<'s, R> {
     pub slots: &'s mut RowSlots<R>,
 }
 
+/// One cell of a fed table's cells by its index: the getter a cursor
+/// cell's `LensAt` reads it with.
+type CellAt<S, R> = fn(&S, u32) -> &Local<R>;
+
 /// Where a fed table's state, slot cells and row table slots live in the
 /// app's window state `S`.
 ///
@@ -59,6 +63,10 @@ pub struct FedSource<S, R> {
     /// [`Self::settle_now`], made where `R`'s bounds hold, so the table's
     /// nodes (which ask `R: Send` only) can settle.
     settle: fn(&Self, &mut S, &mut Marks),
+    /// The cursor's cell ([`Self::with_cursor_cell`]): its index among the
+    /// cells, past the pool, and the getter [`crate::Source::cursor_row`]'s
+    /// `LensAt` reads it with.
+    cursor: Option<(u32, CellAt<S, R>)>,
 }
 
 impl<S, R> FedSource<S, R> {
@@ -66,6 +74,11 @@ impl<S, R> FedSource<S, R> {
     #[inline]
     pub(crate) fn cell<'s>(&self, state: &'s S, slot: u16) -> &'s Local<R> {
         &(self.cells)(state)[usize::from(slot)]
+    }
+
+    /// The cursor's cell: its index and getter, if the source keeps one.
+    pub(crate) const fn cursor_cell(&self) -> Option<(u32, CellAt<S, R>)> {
+        self.cursor
     }
 
     /// Settle the slots the writers re-keyed since the last settle: blank
@@ -97,7 +110,29 @@ impl<S, R: Copy + PartialEq + Send + 'static> FedSource<S, R> {
             parts,
             blank,
             settle: Self::settle_now,
+            cursor: None,
         }
+    }
+
+    /// Keep the cursor's row in one more cell, `cells[at]` (`at` at least
+    /// the pool: the cells hold `at + 1` or more), which
+    /// [`crate::Source::cursor_row`] names for good: a detail pane reads the
+    /// cursor's row there wherever its slot is, and repaints when the row
+    /// or the cursor changes. `cell` is the getter of one cell by index
+    /// (`|s, i| &s.cells[i as usize]`).
+    ///
+    /// The row is copied once a change: when the cursor moves or its row
+    /// comes into another slot (at a settle), and with each drain of its
+    /// row; never at rest. It is the blank row while no slot shows the
+    /// cursor's row: no cursor, a filter that hides it, no spare slot to
+    /// watch it in, or a slot still waiting for it. A writer that holds the
+    /// table only ([`TableState::select`] and the like) moves it at the
+    /// table's next Build, as it does the slots; [`crate::Source`]'s
+    /// writers at once.
+    #[must_use]
+    pub const fn with_cursor_cell(mut self, cell: fn(&S, u32) -> &Local<R>, at: u32) -> Self {
+        self.cursor = Some((at, cell));
+        self
     }
 
     fn settle_now(&self, state: &mut S, marks: &mut Marks) {
@@ -106,9 +141,37 @@ impl<S, R: Copy + PartialEq + Send + 'static> FedSource<S, R> {
             cells,
             slots,
         } = (self.parts)(state);
+        let mirror = self.cursor.map(|(at, _)| at);
+        table.set_mirror(mirror.is_some());
         if !table.owes() {
             return;
         }
+        self.settle_slots(table, cells, slots, marks);
+        // The cursor's cell follows the slot that now shows the cursor's
+        // row, by the row table's word for it.
+        if let Some(at) = mirror
+            && let Some(from) = table.remirror(|slot| slots.key(slot))
+        {
+            assert!(
+                (at as usize) < cells.len() && at >= table.slots_len().into(),
+                "FedSource::with_cursor_cell: cell {at} is not past the pool and among the cells"
+            );
+            let row = match cells.get_mut(from as usize) {
+                Some(cell) => *cell.current(),
+                None => (self.blank)(),
+            };
+            cells[at as usize].set(marks, row);
+            copied();
+        }
+    }
+
+    fn settle_slots(
+        &self,
+        table: &mut TableState,
+        cells: &mut [Local<R>],
+        slots: &mut RowSlots<R>,
+        marks: &mut Marks,
+    ) {
         let mut pairs = table.take_rekeyed();
         // A slot re-keyed away and back between two settles shows its key in
         // the row table still, and its cell that key's newest row: `assign`
@@ -172,8 +235,18 @@ impl<S, R: Copy + PartialEq + Send + 'static> FedSource<S, R> {
     /// The app's row table drain, for `Lease::own_row_table`: slot `slot`'s
     /// newest row into its cell (marks only on a change).
     pub fn drained(&self, state: &mut S, marks: &mut Marks, slot: u32, row: &R) {
-        if let Some(cell) = (self.parts)(state).cells.get_mut(slot as usize) {
+        let FedParts { table, cells, .. } = (self.parts)(state);
+        if let Some(cell) = cells.get_mut(slot as usize) {
             cell.set(marks, *row);
+        }
+        // The cursor's row into its cell too: the slot the last settle saw
+        // it in (one compare a row).
+        if let Some((at, _)) = self.cursor
+            && table.mirror_slot() == slot
+            && let Some(cell) = cells.get_mut(at as usize)
+        {
+            cell.set(marks, *row);
+            copied();
         }
     }
 }
@@ -193,6 +266,21 @@ fn knobs() -> (u32, bool) {
     (u32::MAX, false)
 }
 
+/// Count a copy into the cursor's cell ([`cursor_copies`]).
+#[inline]
+fn copied() {
+    #[cfg(any(test, feature = "testing"))]
+    COPIES.with(|n| n.set(n.get() + 1));
+}
+
+/// Testing: the rows copied into a cursor cell
+/// ([`FedSource::with_cursor_cell`]) on this thread so far.
+#[cfg(any(test, feature = "testing"))]
+#[must_use]
+pub fn cursor_copies() -> u64 {
+    COPIES.with(std::cell::Cell::get)
+}
+
 /// The threads that turned a knob on ([`hold_row`], [`refuse_assign`]).
 #[cfg(any(test, feature = "testing"))]
 static HOLDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -201,6 +289,7 @@ static HOLDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 thread_local! {
     static HOLD: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
     static REFUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Count a knob turned on or off on this thread.
@@ -251,6 +340,11 @@ impl<S, R> PartialEq for FedSource<S, R> {
         std::ptr::fn_addr_eq(self.cells, other.cells)
             && std::ptr::fn_addr_eq(self.parts, other.parts)
             && std::ptr::fn_addr_eq(self.blank, other.blank)
+            && match (self.cursor, other.cursor) {
+                (None, None) => true,
+                (Some((a, f)), Some((b, g))) => a == b && std::ptr::fn_addr_eq(f, g),
+                _ => false,
+            }
     }
 }
 
