@@ -215,7 +215,11 @@ fn holding(lock: &Path, ready: &Path) -> Reaped {
 /// Starts a `role` worker on `lock`, its sections recorded in `sections`
 /// when given, and waits until it holds the lock.
 fn holding_as(role: &str, lock: &Path, ready: &Path, sections: Option<&Path>) -> Reaped {
-    let mut worker = Reaped(spawn(role, lock, sections, Some(ready)));
+    held(Reaped(spawn(role, lock, sections, Some(ready))), ready)
+}
+
+/// Waits until `worker` holds its lock, as its `ready` file says.
+fn held(mut worker: Reaped, ready: &Path) -> Reaped {
     // Counted in polls, not the wall clock: a quiet fence may stop this
     // test. 6,000 polls of 10 ms: a minute awake, at least.
     for _ in 0..6_000 {
@@ -228,6 +232,34 @@ fn holding_as(role: &str, lock: &Path, ready: &Path, sections: Option<&Path>) ->
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("the worker never held the lock");
+}
+
+/// A holder that runs in another locale and zone is waited for, as any
+/// holder that runs: the start it wrote and the one its waiter reads are
+/// the same text (a zone 14 hours ahead and a French locale on its side,
+/// this test's own on the waiter's).
+#[test]
+fn a_holder_in_another_locale_and_zone_is_waited_for() {
+    let dir = scratch("locale");
+    let (lock, ready) = (dir.join("gpu.lock"), dir.join("ready"));
+    let mut command = worker_command("hold", &lock, None, Some(&ready));
+    command
+        .env("TZ", "UTC-14")
+        .env("LC_ALL", "fr_FR.UTF-8")
+        .env("LC_TIME", "fr_FR.UTF-8");
+    let worker = held(Reaped(command.spawn().expect("a worker process")), &ready);
+    let waited = hold_at(
+        &lock,
+        "a waiter in its own zone",
+        Duration::from_millis(300),
+    );
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !waited.locked() && matches!(waited.went_on(), Some(WentOn::Waited(_))),
+        "the waiter went past a live holder in another locale and zone: {:?}",
+        waited.went_on()
+    );
 }
 
 /// A holder that runs is waited for; past the wait's bound, the section

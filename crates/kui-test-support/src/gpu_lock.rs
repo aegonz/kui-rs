@@ -108,8 +108,10 @@ pub const YIELD: Duration = Duration::from_millis(150);
 pub struct Holder {
     /// Its pid.
     pub pid: u32,
-    /// When it started, as `ps -o lstart=` reads it (`?` when it could
-    /// not be read): a pid used again names another process.
+    /// When it started, as `ps -o lstart=` reads it in the C locale and
+    /// UTC (`?` when it could not be read): a pid used again names another
+    /// process. Every process writes and reads it alike, whatever its own
+    /// `LC_ALL`, `LC_TIME` or `TZ`.
     pub start: String,
 }
 
@@ -448,10 +450,16 @@ fn own_start() -> &'static str {
     })
 }
 
-/// `ps -o <columns> -p <pid>`'s output; `None` when `ps` did not run.
+/// `ps -o <columns> -p <pid>`'s output; `None` when `ps` did not run. It
+/// runs in the C locale and UTC (as lane-run.sh's `pstart` does): a start
+/// time read by a waiter whose locale or zone differs from its holder's
+/// is the same text the holder wrote, so a live holder never reads as
+/// gone.
 fn ps(pid: u32, columns: &str) -> Option<String> {
     let output = std::process::Command::new("ps")
         .args(["-o", columns, "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC0")
         .output()
         .ok()?;
     // `ps` exits 1 for a pid it does not find, with no output.
