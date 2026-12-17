@@ -44,6 +44,15 @@
 //! - `locale/relative_day`: en_US's words for a day from today, the
 //!   offset going round −35 to +35 (named days, numbers, and none).
 //!
+//! - `locale/parse_date_iso`: ISO 8601 read back under de_DE, four texts
+//!   in turn (a date, a basic date, a date with a time and an offset, one
+//!   with a fraction of a second).
+//! - `locale/parse_date_de`: de_DE numeric dates (`9.12.2026`, a padded
+//!   one, a two-digit year and one with spaces).
+//! - `locale/parse_date_names`: de_DE dates with a month's name
+//!   (`9. Dezember 2026`, the short name with its dot, a weekday's name and
+//!   the standalone form).
+//!
 //! Each format row is one `Fmt::figure` from a locale derived from its
 //! fixture, the value changing each call. Each prints one `[alloc-totals]` record over a
 //! fixed sample after a warm-up, so its counts are exact; the gate holds
@@ -51,7 +60,7 @@
 //! note's bars (40 ns and 60 ns; 150 ns for a parse, 1 µs for the twelve
 //! prefixes; 80 ns and 200 ns for a search, 100 ns for a comparison; 60
 //! ns and 120 ns for the dates, 50 ns for the time, 30 ns for relative
-//! days).
+//! days; 200 ns for each date parse).
 
 use std::hint::black_box;
 use std::time::Duration;
@@ -61,8 +70,8 @@ use kui_counters::alloc::{Counting, Snapshot};
 use kui_locale::fold::{self, Needle};
 use kui_locale::testing::fixture;
 use kui_locale::{
-    CivilDate, CivilDateTime, Currency, DateForm, Figure, Fixed, Fmt, Locale, NumberParse, Partial,
-    check_partial, date, date_figure, parse_number, relative_day,
+    CivilDate, CivilDateTime, Currency, DateForm, DateParse, Figure, Fixed, Fmt, Locale,
+    NumberParse, Partial, check_partial, date, date_figure, parse_date, parse_number, relative_day,
 };
 use kui_perf_schema::AllocTotals;
 
@@ -374,12 +383,62 @@ fn dates(c: &mut Criterion) {
     group.finish();
 }
 
+/// The texts the date parse rows read, one per call in turn.
+const DATES_ISO: [&str; 4] = [
+    "2026-12-09",
+    "20261209",
+    "2026-12-09T14:30+01:00",
+    "2026-12-09T14:30:05.250Z",
+];
+const DATES_DE: [&str; 4] = ["9.12.2026", "09.12.2026", "9.12.26", "9. 12. 2026"];
+const DATES_NAMES: [&str; 4] = [
+    "9. Dezember 2026",
+    "9. Dez. 2026",
+    "Mittwoch, 9. Dezember 2026",
+    "9 dezember 2026",
+];
+
+fn date_parsing(c: &mut Criterion) {
+    let mut group = c.benchmark_group("locale");
+    let de = Locale::from_raw(&fixture("de_DE").raw).0;
+    let opts = DateParse::new(CivilDate::new(2026, 12, 17).unwrap_or(CivilDate::EPOCH));
+    let ninth = CivilDate::new(2026, 12, 9);
+    for texts in [DATES_ISO, DATES_DE, DATES_NAMES] {
+        for text in texts {
+            let read = parse_date(text, &de, opts).map(|p| p.at.date()).ok();
+            assert_eq!(read, ninth, "{text}");
+        }
+    }
+    let rows: [(&str, [&str; 4]); 3] = [
+        ("parse_date_iso", DATES_ISO),
+        ("parse_date_de", DATES_DE),
+        ("parse_date_names", DATES_NAMES),
+    ];
+    for (name, texts) in rows {
+        let row = |i: usize| {
+            black_box(parse_date(black_box(texts[i & 3]), &de, opts)).ok();
+        };
+        let mut warm = false;
+        group.bench_function(name, |b| {
+            if !std::mem::replace(&mut warm, true) {
+                sample(name, row);
+            }
+            let mut i = 0;
+            b.iter(|| {
+                i += 1;
+                row(i);
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(3))
         .sample_size(20);
-    targets = locale, parsing, folding, dates
+    targets = locale, parsing, folding, dates, date_parsing
 );
 criterion_main!(benches);
