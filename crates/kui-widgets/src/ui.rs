@@ -109,6 +109,14 @@ impl<'k> Ui<'k> {
         self.rd.local(cell)
     }
 
+    /// A tracked Build read of a [`Local`] cell's edit count: an edit
+    /// re-runs this view, as with [`Self::read`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn revision<T>(&self, cell: &Local<T>) -> u32 {
+        self.rd.revision(cell)
+    }
+
     /// A tracked Build read of a [`Latest`] cell as of this frame's drain: a
     /// store re-runs this view.
     #[inline]
