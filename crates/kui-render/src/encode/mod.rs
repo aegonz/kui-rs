@@ -364,8 +364,8 @@ pub(crate) struct Encoder {
     /// The last build was with spans: a ring growth builds the same way.
     spans: bool,
     /// The store held series draws at the last [`Self::prepare`]: a build
-    /// cuts each series bucket where the mode changes, so each mode draws
-    /// with its own pipeline. Without it every series draw takes the
+    /// cuts each series bucket where the pipeline changes, so each series
+    /// draw takes its own pipeline. Without it every series draw takes the
     /// pipeline that draws them all.
     pub(crate) series: bool,
     /// A frame not drawn whole left the lists stale (`metrics`: reports
@@ -1059,7 +1059,7 @@ impl Encoder {
 
 /// A pipeline's key: its kind's slot (or [`BARRIER`] for the fill),
 /// whether it reads the order list and is the kind's full one, and its
-/// mode (series draws': [`crate::kinds::series_pipe`]; 0 for the other
+/// pipeline index (series draws': [`crate::kinds::series_pipe`]; 0 for the other
 /// kinds). The band's emitter keys ([`EMITTER`]) use the second field for
 /// "under the modal" (`draw_band`): an emitter never reads the order list.
 type PipelineKey = (u8, bool, bool, u8);
@@ -1090,7 +1090,7 @@ pub(crate) struct Bound {
 
 /// Encode draws of a pass, `bound` what it has bound so far. A pipeline is
 /// bound when the kind, the list read or the pipeline (slim or full: for
-/// glyphs, plain or colour; for series draws, the mode) changes; the main
+/// glyphs, plain or colour; for series draws, the pipeline index) changes; the main
 /// group with the pass's first, and the slotted group once, before the
 /// pass's first draw of a slotted kind. From then on the
 /// pass draws every kind with pipelines over both groups, so no switch
@@ -1135,7 +1135,7 @@ fn draw_items_as<const DIMMED: bool>(
 ) {
     let mut open: Option<Range<u32>> = None;
     for item in items {
-        let key = (item.slot, item.ordered, item.full, item.mode);
+        let key = (item.slot, item.ordered, item.full, item.pipe);
         let first = if item.ordered {
             base + item.first
         } else {
@@ -1157,9 +1157,9 @@ fn draw_items_as<const DIMMED: bool>(
             let slot = item.slot as usize;
             let pipeline = if DIMMED {
                 debug_assert!(!item.ordered, "the band draws directly");
-                kinds.dimmed_pipeline(slot, item.mode, item.full, bound.slotted)
+                kinds.dimmed_pipeline(slot, item.pipe, item.full, bound.slotted)
             } else {
-                kinds.pipeline(slot, item.mode, item.ordered, item.full, bound.slotted)
+                kinds.pipeline(slot, item.pipe, item.ordered, item.full, bound.slotted)
             };
             #[cfg(any(test, feature = "testing"))]
             {
@@ -1180,7 +1180,7 @@ fn draw_items_as<const DIMMED: bool>(
                 recorded.slotted_sets += 1;
             }
             bound.pipeline = Some(key);
-            bound.vertices = vertices(item.slot, item.mode);
+            bound.vertices = vertices(item.slot, item.pipe);
         }
         open = Some(first..first + item.count);
         recorded.draws += 1;
@@ -1226,7 +1226,7 @@ impl Recorded {
 ///
 /// A quad item draws with the full pipeline when an entry of it holds a
 /// full record ([`PRun::slim`] false), else the slim one, and side-by-side
-/// entries merge within one class (and a series draw's mode) only. The lists' split knob does not
+/// entries merge within one class (and a series draw's pipeline) only. The lists' split knob does not
 /// reach the band: a record draws the same with either pipeline.
 ///
 /// `BARRIER` (`KindId::Effect`) runs are skipped: backdrop effects require an
@@ -1273,7 +1273,7 @@ pub(crate) fn build_band_items(
                     slot: EMITTER,
                     ordered: false,
                     full: false,
-                    mode: 0,
+                    pipe: 0,
                     first: rec_idx << 6,
                     count: instances,
                 });
@@ -1288,7 +1288,7 @@ pub(crate) fn build_band_items(
             && !at_split
             && last.slot == entry.slot
             && last.full == full
-            && last.mode == entry.mode
+            && last.pipe == entry.pipe
             && last.first + last.count == entry.first
         {
             last.count += entry.count;
@@ -1298,7 +1298,7 @@ pub(crate) fn build_band_items(
             slot: entry.slot,
             ordered: false,
             full,
-            mode: entry.mode,
+            pipe: entry.pipe,
             first: entry.first,
             count: entry.count,
         });
@@ -1406,17 +1406,17 @@ mod band_split_tests {
             seg,
             slot: 0,
             slim: true,
-            mode: 0,
+            pipe: 0,
         }
     }
 
-    /// Side-by-side series entries join only within one mode: each mode
-    /// draws with its own pipeline.
+    /// Side-by-side series entries join only within one pipeline: each
+    /// draws with its own.
     #[test]
-    fn band_series_entries_join_within_one_mode() {
-        let series = |first, count, mode| PRun {
+    fn band_series_entries_join_within_one_pipeline() {
+        let series = |first, count, pipe| PRun {
             slot: SERIES,
-            mode,
+            pipe,
             ..quad(1, first, count)
         };
         let painter = [
@@ -1429,7 +1429,7 @@ mod band_split_tests {
         build_band_items(&painter, &[], 0, 1.0, None, &mut out);
         let got: Vec<_> = out
             .iter()
-            .map(|item| (item.first, item.count, item.mode))
+            .map(|item| (item.first, item.count, item.pipe))
             .collect();
         assert_eq!(
             got,

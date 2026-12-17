@@ -1511,6 +1511,35 @@ mod tests {
         assert_eq!(rows.resolved[1].clip_box, [10.0, 20.0, 210.0, 120.0]);
     }
 
+    /// A plot row under a parent that scales and moves: its box is mapped
+    /// by the parent's affine (`[10, 20, 210, 120]` × 2 + `[5, 7]`), and
+    /// its affine is the parent's after its own map, by value; a child
+    /// reads both.
+    #[test]
+    fn a_clip_row_with_a_map_under_a_parent_takes_the_parent_s_affine_then_its_own() {
+        let mut rows = Rows::new(3);
+        let mut delta = FrameDelta::new();
+        let parent = [[2.0, 0.0], [0.0, 2.0], [5.0, 7.0]];
+        let map = [[2.0, 0.0], [0.0, -1.0], [10.0, 70.0]];
+        let mut plot = RowLocal::new(Some(at(0)), RowKind::Clip).with_affine(map);
+        plot.params = [10.0, 20.0, 210.0, 120.0];
+        delta.write_row(
+            id(0),
+            RowLocal::new(None, RowKind::Affine).with_affine(parent),
+        );
+        delta.write_row(id(1), plot);
+        delta.write_row(id(2), RowLocal::new(Some(at(1)), RowKind::Opacity));
+        rows.apply(&delta);
+        rows.resolve();
+        let boxed = [25.0, 47.0, 425.0, 247.0];
+        // (x, y) -> map -> (2x + 10, 70 - y) -> parent -> (4x + 25, 147 - 2y).
+        let composed = [[4.0, 0.0], [0.0, -2.0], [25.0, 147.0]];
+        assert_eq!(rows.resolved[1].clip_box, boxed);
+        assert_eq!(rows.resolved[1].affine, composed);
+        assert_eq!(rows.resolved[2].clip_box, boxed);
+        assert_eq!(rows.resolved[2].affine, composed);
+    }
+
     #[test]
     fn clip_row_clips_descendants_without_scroll_rounding() {
         let mut rows = Rows::new(4);

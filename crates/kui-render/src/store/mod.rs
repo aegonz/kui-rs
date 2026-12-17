@@ -283,9 +283,9 @@ pub(crate) struct PRun {
     pub(crate) seg: u32,
     /// Its kind's slot in [`DRAWN`], or [`BARRIER`].
     pub(crate) slot: u8,
-    /// A series run's mode, its pipeline ([`series_pipe`] of its flags);
-    /// 0 for every other kind.
-    pub(crate) mode: u8,
+    /// A series run's pipeline index ([`series_pipe`] of its flags); 0 for
+    /// every other kind.
+    pub(crate) pipe: u8,
     /// Every record of it draws with its kind's slim pipeline
     /// ([`Run::SLIM`]: the slim quad or the plain glyph pipeline); true for
     /// lines and series draws, which have one each.
@@ -609,11 +609,11 @@ pub(crate) struct Placed {
 }
 
 /// A kept run's painter entry: its slot (or [`BARRIER`]), first record,
-/// count, class ([`PRun::slim`]) and mode ([`PRun::mode`]), from its
+/// count, class ([`PRun::slim`]) and pipeline index ([`PRun::pipe`]), from its
 /// segment's per-kind `bases`; `offsets` carries each kind's records so far
 /// in the segment. `K`: the kinds the store walks, every one while it
 /// holds a series draw ([`Store::holds_series`]); with [`CHART_FREE`] no
-/// run is a series draw's, and no mode is read.
+/// run is a series draw's, and no pipeline index is read.
 fn entry_of<const K: usize>(
     run: &RunInfo,
     bases: &[Option<u32>; DRAWN.len()],
@@ -621,9 +621,9 @@ fn entry_of<const K: usize>(
 ) -> (u8, u32, u32, bool, u8) {
     // Quads and glyphs have a slim and a full pipeline each (a glyph run is
     // slim when none of its glyphs comes from a colour face); the other
-    // kinds have one, drawn as slim. Series draws have one per mode.
+    // kinds have one, drawn as slim. Series draws have one per index.
     let slim = !matches!(run.kind, KindId::Quad | KindId::Glyph) || run.flags & Run::SLIM != 0;
-    let mode = if K > CHART_FREE && run.kind == KindId::SeriesDraw {
+    let pipe = if K > CHART_FREE && run.kind == KindId::SeriesDraw {
         series_pipe(run.flags)
     } else {
         0
@@ -633,23 +633,23 @@ fn entry_of<const K: usize>(
             let offset = offsets[slot];
             offsets[slot] += run.count;
             match bases[slot] {
-                Some(base) => (slot as u8, base + offset, run.count, slim, mode),
-                None => (slot as u8, 0, 0, slim, mode),
+                Some(base) => (slot as u8, base + offset, run.count, slim, pipe),
+                None => (slot as u8, 0, 0, slim, pipe),
             }
         }
         None => (BARRIER, 0, 0, true, 0),
     }
 }
 
-/// Whether painter entry `entry` reads as `read` ([`entry_of`]). Its mode
-/// is compared only while the store walks series draws (`K`): with
-/// [`CHART_FREE`] no entry is a series draw's, and a run that stopped being
-/// one changed its slot too.
+/// Whether painter entry `entry` reads as `read` ([`entry_of`]). Its
+/// pipeline index is compared only while the store walks series draws
+/// (`K`): with [`CHART_FREE`] no entry is a series draw's, and a run that
+/// stopped being one changed its slot too.
 #[inline]
 fn reads_as<const K: usize>(entry: &PRun, read: (u8, u32, u32, bool, u8)) -> bool {
-    let (slot, first, count, slim, mode) = read;
+    let (slot, first, count, slim, pipe) = read;
     (entry.slot, entry.first, entry.count, entry.slim) == (slot, first, count, slim)
-        && (K == CHART_FREE || entry.mode == mode)
+        && (K == CHART_FREE || entry.pipe == pipe)
 }
 
 /// With debug assertions: a quad run flagged [`Run::SLIM`] holds only
@@ -2351,11 +2351,11 @@ impl Store {
                     // its group or joins one; and a new kind moves the run
                     // to another slot of its group's profile, which the
                     // layering then computes whole. A series run's new
-                    // mode moves it to another pipeline, which the lists
+                    // pipeline index moves it to another pipeline, which the lists
                     // cut it out for: they are built again, not patched.
                     regroup |= slot.row != new.row
                         || slot.kind != new.kind
-                        || (K > CHART_FREE && (slot.flags ^ new.flags) & Run::SERIES_MODE != 0);
+                        || (K > CHART_FREE && (slot.flags ^ new.flags) & Run::SERIES_PIPE != 0);
                     self.notes.gone_one(slot);
                     if slot.container != NO_CONTAINER {
                         if self.vacated.len() < self.vacated.capacity() {
@@ -3173,7 +3173,7 @@ impl Store {
                 .enumerate()
             {
                 let read = entry_of::<K>(run, &bases, &mut offsets);
-                let (slot, first, count, slim, mode) = read;
+                let (slot, first, count, slim, pipe) = read;
                 full += i64::from(!slim);
                 changed |= !reads_as::<K>(entry, read);
                 *entry = PRun {
@@ -3182,7 +3182,7 @@ impl Store {
                     run: start + i as u32,
                     seg: window.seg,
                     slot,
-                    mode,
+                    pipe,
                     slim,
                 };
             }
@@ -3236,7 +3236,7 @@ impl Store {
             let bases = self.bases::<ALL_KINDS>(index as usize);
             let mut offsets = [0u32; DRAWN.len()];
             for (i, run) in self.table.runs_of(index as usize).iter().enumerate() {
-                let (slot, first, count, slim, mode) =
+                let (slot, first, count, slim, pipe) =
                     entry_of::<ALL_KINDS>(run, &bases, &mut offsets);
                 full += u32::from(!slim);
                 let want = PRun {
@@ -3245,7 +3245,7 @@ impl Store {
                     run: segment.runs.start + i as u32,
                     seg: index,
                     slot,
-                    mode,
+                    pipe,
                     slim,
                 };
                 assert_eq!(
@@ -3497,7 +3497,7 @@ impl Store {
             let read = entry_of::<K>(run, &bases, &mut offsets);
             if !reads_as::<K>(entry, read) {
                 self.full_entries = self.full_entries + u32::from(entry.slim) - u32::from(read.3);
-                (entry.slot, entry.first, entry.count, entry.slim, entry.mode) = read;
+                (entry.slot, entry.first, entry.count, entry.slim, entry.pipe) = read;
                 changed = true;
                 if self.readdressed.len() < self.readdressed.capacity() {
                     self.readdressed.push((at + i) as u32);
@@ -3556,7 +3556,7 @@ impl Store {
             let start = segment.runs.start;
             let mut offsets = [0u32; DRAWN.len()];
             for (i, run) in self.table.runs_of(index).iter().enumerate() {
-                let (slot, first, count, slim, mode) = entry_of::<K>(run, &bases, &mut offsets);
+                let (slot, first, count, slim, pipe) = entry_of::<K>(run, &bases, &mut offsets);
                 full += u32::from(!slim);
                 let grows = self.painter.len() == self.painter.capacity();
                 self.stats.table_grows += u64::from(grows);
@@ -3566,7 +3566,7 @@ impl Store {
                     run: start + i as u32,
                     seg: index as u32,
                     slot,
-                    mode,
+                    pipe,
                     slim,
                 });
             }
@@ -3648,7 +3648,7 @@ impl Store {
             let mut offsets = [0u32; DRAWN.len()];
             let mut emitter_offset = 0u32;
             for (i, run) in self.table.runs_of(index).iter().enumerate() {
-                let (slot, first, count, slim, mode) = if run.kind == KindId::Emitter {
+                let (slot, first, count, slim, pipe) = if run.kind == KindId::Emitter {
                     let offset = emitter_offset;
                     emitter_offset += run.count;
                     match emitter_base {
@@ -3666,7 +3666,7 @@ impl Store {
                     run: start + i as u32,
                     seg: index as u32,
                     slot,
-                    mode,
+                    pipe,
                     slim,
                 });
             }

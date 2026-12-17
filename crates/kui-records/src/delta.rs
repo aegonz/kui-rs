@@ -233,11 +233,11 @@ impl Run {
     /// an area with a line on top, which draws every record by its own
     /// flags, so a hand-built run that leaves them 0 is drawn right.
     pub const SERIES_AREA: u8 = 1 << 4;
-    /// The bits that choose a series run's pipeline.
-    pub const SERIES_MODE: u8 = Self::SERIES_LINE | Self::SERIES_AREA;
+    /// The bits that choose a series run's pipeline index.
+    pub const SERIES_PIPE: u8 = Self::SERIES_LINE | Self::SERIES_AREA;
     /// The bits a run of given bounds carries from its caller
     /// ([`SegmentRecorder::push_with_bounds_flagged`]).
-    pub const GIVEN: u8 = Self::SLIM | Self::SERIES_MODE;
+    pub const GIVEN: u8 = Self::SLIM | Self::SERIES_PIPE;
 
     /// The run's length in bytes.
     pub const fn byte_len(&self) -> usize {

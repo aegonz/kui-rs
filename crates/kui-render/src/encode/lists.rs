@@ -57,15 +57,15 @@
 //! next build cuts slim blocks out again. Pieces and sub-lists of one class
 //! side by side draw as one (the record merges them).
 //!
-//! **Series modes.** Series draws have a pipeline per mode (a line, an
-//! area, an area with a line on top: [`PRun::mode`]). While the store holds
+//! **Series pipelines.** Series draws have three pipelines (a line, an
+//! area, an area with a line on top), by index: [`PRun::pipe`]. While the store holds
 //! series draws, a build puts a marker before each ordered series entry
-//! whose mode differs from the one before it in its bucket's stretch, and
-//! a direct unit holds one mode, so each sub-list and unit draws with its
-//! mode's pipeline in painter's order: each mode change in a bucket costs
-//! one more draw. A frame that changes a run's mode is structural (the
+//! whose pipe differs from the one before it in its bucket's stretch, and
+//! a direct unit holds one pipe, so each sub-list and unit draws with its
+//! pipeline in painter's order: each pipeline change in a bucket costs
+//! one more draw. A frame that changes a run's pipeline is structural (the
 //! lists are built again, never patched), and a build while the store
-//! holds none reads no mode: every series draw would take the pipeline
+//! holds none reads no pipeline index: every series draw would take the pipeline
 //! that draws them all.
 //!
 //! **Patching.** A build *with spans* gives each ordered entry a span of
@@ -140,8 +140,9 @@ pub(crate) struct Item {
     /// Drawn by the kind's full pipeline: some record may need it (for
     /// glyphs, the colour pipeline). Lines have only one.
     pub(crate) full: bool,
-    /// The series mode it draws in ([`PRun::mode`]); 0 for the other kinds.
-    pub(crate) mode: u8,
+    /// The series pipeline index it draws with ([`PRun::pipe`]); 0 for the
+    /// other kinds.
+    pub(crate) pipe: u8,
     pub(crate) first: u32,
     pub(crate) count: u32,
 }
@@ -151,7 +152,7 @@ impl Item {
         slot: BARRIER,
         ordered: false,
         full: false,
-        mode: 0,
+        pipe: 0,
         first: 0,
         count: 0,
     };
@@ -173,8 +174,9 @@ struct Unit {
     rank: u32,
     /// Every entry of it is slim.
     slim: bool,
-    /// Its entries' series mode (they share one); 0 for the other kinds.
-    mode: u8,
+    /// Its entries' series pipeline index (they share one); 0 for the
+    /// other kinds.
+    pipe: u8,
 }
 
 impl Unit {
@@ -188,14 +190,14 @@ impl Unit {
             count: 0,
             rank: 0,
             slim: true,
-            mode: 0,
+            pipe: 0,
         }
     }
 }
 
-/// [`Lists::last_mode`] of a bucket whose stretch holds no ordered series
+/// [`Lists::last_pipe`] of a bucket whose stretch holds no ordered series
 /// entry yet.
-const NO_MODE: u8 = u8::MAX;
+const NO_PIPE: u8 = u8::MAX;
 
 /// How the lists split a bucket between a kind's slim and full pipelines
 /// (quads', and glyphs' plain and colour ones).
@@ -371,19 +373,21 @@ pub(crate) struct Lists {
     /// its span). A build draws it slim with none, else full; a patch
     /// counts its entries again once its loop is done ([`Self::reclass`]).
     sub_full: Vec<u32>,
-    /// Built with [`Self::modes`], per sub-list: its entries' series mode.
-    sub_mode: Vec<u8>,
-    /// The last build read series modes: the store held series draws.
-    modes: bool,
-    /// With modes, the ordered series entries with records the first pass
-    /// met: the mode markers room is held for. A later build over the same
+    /// Built with [`Self::pipes`], per sub-list: its entries' series
+    /// pipeline index.
+    sub_pipe: Vec<u8>,
+    /// The last build read series pipeline indexes: the store held series
+    /// draws.
+    pipes: bool,
+    /// With pipes, the ordered series entries with records the first pass
+    /// met: the pipe markers room is held for. A later build over the same
     /// entries stays within the units and markers held together: each
     /// direct series unit it breaks frees a unit and adds at most one
     /// ordered series entry.
     series_ordered: usize,
-    /// Per bucket, in the first pass with modes: the mode of the last
-    /// ordered series entry of its stretch, or [`NO_MODE`].
-    last_mode: Vec<u8>,
+    /// Per bucket, in the first pass with pipes: the pipeline index of the
+    /// last ordered series entry of its stretch, or [`NO_PIPE`].
+    last_pipe: Vec<u8>,
     /// Per sub-list: its first draw's index in [`Self::items`], or
     /// [`NO_ITEM`] when it holds no slot. A build draws each in one piece.
     sub_item: Vec<u32>,
@@ -436,10 +440,10 @@ const fn bucket(base: u32, layer: u32, slot: u8, kinds: u32) -> u32 {
     base + layer * kinds + slot as u32
 }
 
-/// The kinds a build walks: every drawn kind with series modes, else the
-/// chart-free ones, which come first ([`CHART_FREE`]).
-pub(super) const fn kinds_of(modes: bool) -> u32 {
-    if modes {
+/// The kinds a build walks: every drawn kind with series pipeline
+/// indexes, else the chart-free ones, which come first ([`CHART_FREE`]).
+pub(super) const fn kinds_of(pipes: bool) -> u32 {
+    if pipes {
         ALL_KINDS as u32
     } else {
         CHART_FREE as u32
@@ -448,11 +452,11 @@ pub(super) const fn kinds_of(modes: bool) -> u32 {
 
 impl Lists {
     /// The kinds the last build walked, each layer's buckets: every drawn
-    /// kind when it read series modes (the store held series draws), else
-    /// the chart-free ones. A chart-free window's builds, draws and walks
-    /// pay nothing for the series kind.
+    /// kind when it read series pipeline indexes (the store held series
+    /// draws), else the chart-free ones. A chart-free window's builds,
+    /// draws and walks pay nothing for the series kind.
     pub(crate) const fn kinds(&self) -> u32 {
-        kinds_of(self.modes)
+        kinds_of(self.pipes)
     }
 
     /// Slots the order list holds: instances, spare ones included.
@@ -485,8 +489,9 @@ impl Lists {
     /// may hold a full entry (the store's count, [`PRun::slim`]); without
     /// one the build does no class work and every sub-list is slim.
     /// `series`: it may hold a series entry ([`crate::store::Store::holds_series`]);
-    /// without one the build reads no mode, every draw is in mode 0, and
-    /// each layer's buckets are the chart-free kinds' ([`Self::kinds`]).
+    /// without one the build reads no pipeline index, every draw is in
+    /// pipeline 0, and each layer's buckets are the chart-free kinds'
+    /// ([`Self::kinds`]).
     /// When the lists would pass `capacity` instances nothing is built, and
     /// the error holds the instances they need.
     #[allow(clippy::too_many_arguments)]
@@ -529,7 +534,7 @@ impl Lists {
         // With the slim pipeline off every draw is full, and no block is
         // cut out.
         let split = any_full && self.split.slim;
-        self.modes = series;
+        self.pipes = series;
         let ordered = match (split, series) {
             (true, true) => {
                 self.units_and_counts::<true, true>(painter, layer, direct_min, buckets)
@@ -550,7 +555,7 @@ impl Lists {
         self.sub_lists(painter, layer, buckets);
         self.make_room(painter.len(), capacity);
         if series {
-            self.sub_modes(painter, layer);
+            self.sub_pipes(painter, layer);
         }
         let total = if spans {
             // The slack, as a share of a slot per record in 2^-32 (at most
@@ -584,11 +589,12 @@ impl Lists {
     /// The first pass: the direct units and the markers, in painter's
     /// order, and each bucket's ordered instances; the instances the order
     /// lists need. Without `SPLIT` (no full entry, or every draw full) no
-    /// entry's class is read and no class marker is made. With `MODES` (the
-    /// store holds series draws) a direct unit holds one series mode, and a
-    /// marker goes before each ordered series entry whose mode differs from
-    /// the last one of its bucket's stretch; without it no mode is read.
-    fn units_and_counts<const SPLIT: bool, const MODES: bool>(
+    /// entry's class is read and no class marker is made. With `PIPES` (the
+    /// store holds series draws) a direct unit holds one series pipeline,
+    /// and a marker goes before each ordered series entry whose pipeline
+    /// differs from the last one of its bucket's stretch; without it no
+    /// pipeline index is read.
+    fn units_and_counts<const SPLIT: bool, const PIPES: bool>(
         &mut self,
         painter: &[PRun],
         layer: &[u32],
@@ -602,17 +608,17 @@ impl Lists {
         if SPLIT {
             self.blocks.resize(buckets, Block::EMPTY);
         }
-        self.last_mode.clear();
-        if MODES {
-            self.last_mode.resize(buckets, NO_MODE);
+        self.last_pipe.clear();
+        if PIPES {
+            self.last_pipe.resize(buckets, NO_PIPE);
         }
         let slim_min = self.split.slim_min;
-        let (epoch_base, units, counts, blocks, last_mode) = (
+        let (epoch_base, units, counts, blocks, last_pipe) = (
             &self.epoch_base,
             &mut self.units,
             &mut self.counts,
             &mut self.blocks,
-            &mut self.last_mode,
+            &mut self.last_pipe,
         );
         // The bucket being counted, its tally and its open block, kept in
         // hand while the painter list stays in it.
@@ -638,7 +644,7 @@ impl Lists {
                 while let Some(next) = painter.get(end) {
                     if next.seg != entry.seg
                         || next.slot != entry.slot
-                        || (MODES && next.mode != entry.mode)
+                        || (PIPES && next.pipe != entry.pipe)
                         || next.count == 0
                         || layer[end] != layer[at]
                         || next.first != entry.first + count
@@ -652,7 +658,7 @@ impl Lists {
                     end += 1;
                 }
             }
-            let home = bucket(epoch_base[epoch], layer[at], entry.slot, kinds_of(MODES));
+            let home = bucket(epoch_base[epoch], layer[at], entry.slot, kinds_of(PIPES));
             if home as usize != current {
                 if let Some(counted) = counts.get_mut(current) {
                     *counted += tally;
@@ -665,15 +671,15 @@ impl Lists {
                     block = blocks[current];
                 }
             }
-            // Its series mode: only a series entry has one.
-            let mode = if MODES { entry.mode } else { 0 };
+            // Its series pipeline index: only a series entry has one.
+            let pipe = if PIPES { entry.pipe } else { 0 };
             if count >= direct_min && count > 0 {
                 // A direct unit ends its bucket's stretch.
                 if SPLIT {
                     marked |= block.close(units, home, slim_min);
                 }
-                if MODES && entry.slot == SERIES {
-                    last_mode[home as usize] = NO_MODE;
+                if PIPES && entry.slot == SERIES {
+                    last_pipe[home as usize] = NO_PIPE;
                 }
                 direct += 1;
                 units.push(Unit {
@@ -684,7 +690,7 @@ impl Lists {
                     count,
                     rank: 0,
                     slim,
-                    mode,
+                    pipe,
                 });
             } else {
                 tally += count;
@@ -692,17 +698,17 @@ impl Lists {
                 if SPLIT && count > 0 {
                     marked |= block.step(units, home, (at as u32, count, slim), slim_min);
                 }
-                if MODES && entry.slot == SERIES && count > 0 {
-                    // A series entry in another mode than the one before it
+                if PIPES && entry.slot == SERIES && count > 0 {
+                    // A series entry in another pipeline than the one before it
                     // in the stretch starts a sub-list of its own. Series
                     // entries are all slim: no class marker sits here.
                     series_ordered += 1;
-                    let last = &mut last_mode[home as usize];
-                    if *last != NO_MODE && *last != mode {
+                    let last = &mut last_pipe[home as usize];
+                    if *last != NO_PIPE && *last != pipe {
                         units.push(Unit::marker(home, at as u32));
                         marked = true;
                     }
-                    *last = mode;
+                    *last = pipe;
                 }
             }
             at = end;
@@ -778,8 +784,8 @@ impl Lists {
     /// of `slim_min` records or more, so they are at most two per
     /// `slim_min` of the `capacity` instances; and the units are at most
     /// the `entries`. The bound holds whatever markers this build cut, so
-    /// the room stays the same from build to build. A build with modes
-    /// also cuts a mode marker at an ordered series entry whose pipeline
+    /// the room stays the same from build to build. A build with pipes
+    /// also cuts a pipe marker at an ordered series entry whose pipeline
     /// differs from the one before it in its bucket's stretch: at most one
     /// per ordered series entry its first pass met, so it holds room for
     /// those too. A later build over the same entries stays within the
@@ -791,9 +797,9 @@ impl Lists {
             0 => entries,
             slim_min => 2 * (capacity / slim_min) as usize + 2,
         };
-        // Mode markers sit at ordered series entries only: room for them
+        // Pipe markers sit at ordered series entries only: room for them
         // is taken when a build meets such entries, never per entry.
-        let markers = if self.modes && !self.no_spans {
+        let markers = if self.pipes && !self.no_spans {
             class + self.series_ordered
         } else {
             class
@@ -818,9 +824,9 @@ impl Lists {
             room(scratch, subs);
         }
         room(&mut self.sub_slot, subs);
-        if self.modes {
-            room(&mut self.sub_mode, subs);
-            room(&mut self.last_mode, self.unit_count.len());
+        if self.pipes {
+            room(&mut self.sub_pipe, subs);
+            room(&mut self.last_pipe, self.unit_count.len());
         }
         // A draw per sub-list and per direct unit, a barrier per epoch, and
         // the pieces a patch may cut: as many as the markers a build may
@@ -834,11 +840,12 @@ impl Lists {
         }
     }
 
-    /// Each sub-list's series mode, from its entries (which share one:
-    /// the first pass cut it where the mode changes); 0 for the others.
-    fn sub_modes(&mut self, painter: &[PRun], layer: &[u32]) {
-        self.sub_mode.clear();
-        self.sub_mode.resize(self.counts.len(), NO_MODE);
+    /// Each sub-list's series pipeline index, from its entries (which share
+    /// one: the first pass cut it where the pipeline changes); 0 for the
+    /// others.
+    fn sub_pipes(&mut self, painter: &[PRun], layer: &[u32]) {
+        self.sub_pipe.clear();
+        self.sub_pipe.resize(self.counts.len(), NO_PIPE);
         let walk = Walk {
             kinds: self.kinds(),
             units: &self.units,
@@ -846,18 +853,18 @@ impl Lists {
             sub_base: &self.sub_base,
             passed: &mut self.passed,
         };
-        let sub_mode = &mut self.sub_mode;
+        let sub_pipe = &mut self.sub_pipe;
         Self::scan(walk, painter, layer, |sub, _, entry| {
             debug_assert!(
-                sub_mode[sub] == NO_MODE || sub_mode[sub] == entry.mode,
-                "a sub-list holds one series mode"
+                sub_pipe[sub] == NO_PIPE || sub_pipe[sub] == entry.pipe,
+                "a sub-list holds one series pipe"
             );
-            sub_mode[sub] = entry.mode;
+            sub_pipe[sub] = entry.pipe;
         });
         // A sub-list of no entry draws nothing.
-        for mode in &mut self.sub_mode {
-            if *mode == NO_MODE {
-                *mode = 0;
+        for pipe in &mut self.sub_pipe {
+            if *pipe == NO_PIPE {
+                *pipe = 0;
             }
         }
     }
@@ -1075,7 +1082,7 @@ impl Lists {
         self.sub_item.clear();
         self.sub_item.resize(self.counts.len(), NO_ITEM);
         let slim_on = self.split.slim;
-        let modes = self.modes;
+        let pipes = self.pipes;
         let kinds = self.kinds();
         let mut position = 0u32;
         let mut unit_at = 0usize;
@@ -1098,7 +1105,7 @@ impl Lists {
                                 slot,
                                 ordered: true,
                                 full: !(slim_on && self.sub_full[base + rank] == 0),
-                                mode: if modes { self.sub_mode[base + rank] } else { 0 },
+                                pipe: if pipes { self.sub_pipe[base + rank] } else { 0 },
                                 first: position,
                                 count,
                             });
@@ -1115,7 +1122,7 @@ impl Lists {
                                     slot,
                                     ordered: false,
                                     full: !(slim_on && unit.slim),
-                                    mode: unit.mode,
+                                    pipe: unit.pipe,
                                     first: unit.first,
                                     count: unit.count,
                                 });
@@ -1836,7 +1843,7 @@ impl Lists {
 
     /// One direct draw per run in painter's order, a barrier for each
     /// barrier; with `merge`, a run whose records follow the last draw's
-    /// of the same kind and pipeline (and series mode) joins it. Nothing
+    /// of the same kind and pipeline (and series pipeline index) joins it. Nothing
     /// goes in the order list.
     pub(crate) fn per_run(&mut self, painter: &[PRun], merge: bool) {
         self.patchable = false;
@@ -1862,7 +1869,7 @@ impl Lists {
                 && last.slot == entry.slot
                 && !last.ordered
                 && last.full == full
-                && last.mode == entry.mode
+                && last.pipe == entry.pipe
                 && last.first + last.count == entry.first
             {
                 last.count += entry.count;
@@ -1872,7 +1879,7 @@ impl Lists {
                 slot: entry.slot,
                 ordered: false,
                 full,
-                mode: entry.mode,
+                pipe: entry.pipe,
                 first: entry.first,
                 count: entry.count,
             });
@@ -1920,8 +1927,8 @@ impl Lists {
         }
         lists.sub_slot.reserve(subs);
         lists.sub_full.reserve(subs);
-        lists.sub_mode.reserve(subs);
-        lists.last_mode.reserve(buckets);
+        lists.sub_pipe.reserve(subs);
+        lists.last_pipe.reserve(buckets);
         lists.sub_item.reserve(subs);
         // A draw per sub-list and per unit, and a barrier per epoch.
         lists.items.reserve(subs + entries + epochs);
@@ -1970,8 +1977,8 @@ impl Lists {
             + bytes(&self.filled)
             + bytes(&self.dirty)
             + bytes(&self.chain)
-            + bytes(&self.sub_mode)
-            + bytes(&self.last_mode)
+            + bytes(&self.sub_pipe)
+            + bytes(&self.last_pipe)
     }
 }
 
@@ -2067,7 +2074,7 @@ mod tests {
             run: 0,
             seg,
             slot,
-            mode: 0,
+            pipe: 0,
             slim: true,
         }
     }
@@ -2842,17 +2849,18 @@ mod tests {
         assert!(draws[0] > draws[5], "{draws:?}");
     }
 
-    /// A series entry of segment `seg`: one record at `first`, in `mode`.
-    fn series(seg: u32, first: u32, mode: u8) -> PRun {
+    /// A series entry of segment `seg`: one record at `first`, drawn with
+    /// pipeline `pipe`.
+    fn series(seg: u32, first: u32, pipe: u8) -> PRun {
         PRun {
-            mode,
+            pipe,
             ..run(seg, SERIES, first, 1)
         }
     }
 
-    /// Each draw's kind, mode and the records it reads, spare slots left
+    /// Each draw's kind, pipeline index and the records it reads, spare slots left
     /// out.
-    fn by_mode(lists: &Lists) -> Vec<(u8, bool, u8, Vec<u32>)> {
+    fn by_pipe(lists: &Lists) -> Vec<(u8, bool, u8, Vec<u32>)> {
         lists
             .items
             .iter()
@@ -2867,18 +2875,18 @@ mod tests {
                 } else {
                     (item.first..item.first + item.count).collect()
                 };
-                (item.slot, item.ordered, item.mode, records)
+                (item.slot, item.ordered, item.pipe, records)
             })
             .collect()
     }
 
     /// While the store holds series draws, a series bucket is cut where the
-    /// mode changes, in painter's order: each sub-list draws in one mode,
-    /// and each change costs one draw. A build told there are none walks
-    /// the three kinds before series draws, a bucket each a layer, as a
-    /// window with no chart does.
+    /// pipeline changes, in painter's order: each sub-list draws with one
+    /// pipeline, and each change costs one draw. A build told there are
+    /// none walks the three kinds before series draws, a bucket each a
+    /// layer, as a window with no chart does.
     #[test]
-    fn series_modes_cut_their_bucket_in_painter_order() {
+    fn series_pipelines_cut_their_bucket_in_painter_order() {
         use crate::kinds::{PIPE_AREA, PIPE_GENERAL, PIPE_LINE};
         let painter = [
             series(0, 10, PIPE_LINE),
@@ -2899,7 +2907,7 @@ mod tests {
                 "spans {spans}: every kind's bucket"
             );
             assert_eq!(
-                by_mode(&lists),
+                by_pipe(&lists),
                 [
                     (0, true, 0, vec![5]),
                     (SERIES, true, PIPE_LINE, vec![10, 20]),
@@ -2909,15 +2917,15 @@ mod tests {
                 ],
                 "spans {spans}"
             );
-            // One mode throughout: one draw.
+            // One pipeline throughout: one draw.
             let lines = painter.map(|entry| PRun {
-                mode: if entry.slot == SERIES { PIPE_LINE } else { 0 },
+                pipe: if entry.slot == SERIES { PIPE_LINE } else { 0 },
                 ..entry
             });
             let built = lists.build(&lines, &layer, &[0], 4096, 1 << 10, spans, false, true);
             assert_eq!(built, Ok(()));
             assert_eq!(
-                by_mode(&lists),
+                by_pipe(&lists),
                 [
                     (0, true, 0, vec![5]),
                     (SERIES, true, PIPE_LINE, vec![10, 20, 30, 40, 50]),
@@ -2933,18 +2941,18 @@ mod tests {
                 "spans {spans}: no series held, three kinds' buckets"
             );
             assert_eq!(
-                by_mode(&lists),
+                by_pipe(&lists),
                 [(0, true, 0, vec![5])],
                 "spans {spans}, no series held"
             );
         }
     }
 
-    /// A direct unit holds one series mode: a segment's series runs back
-    /// to back join only within one, and a unit splits the bucket's modes
-    /// as it splits its list.
+    /// A direct unit holds one series pipeline: a segment's series runs
+    /// back to back join only within one, and a unit splits the bucket's
+    /// pipelines as it splits its list.
     #[test]
-    fn a_direct_series_unit_holds_one_mode() {
+    fn a_direct_series_unit_holds_one_pipeline() {
         use crate::kinds::{PIPE_AREA, PIPE_GENERAL, PIPE_LINE};
         let painter = [
             series(7, 100, PIPE_LINE),
@@ -2961,7 +2969,7 @@ mod tests {
         let built = lists.build(&painter, &layer, &[0], 2, 1 << 10, false, false, true);
         assert_eq!(built, Ok(()));
         assert_eq!(
-            by_mode(&lists),
+            by_pipe(&lists),
             [
                 (SERIES, false, PIPE_LINE, vec![100, 101]),
                 (SERIES, false, PIPE_AREA, vec![102, 103]),
@@ -2971,9 +2979,9 @@ mod tests {
     }
 
     /// A patch moves series entries within their sub-lists: each draw
-    /// keeps its mode.
+    /// keeps its pipeline.
     #[test]
-    fn a_patch_keeps_each_series_draw_s_mode() {
+    fn a_patch_keeps_each_series_draw_s_pipeline() {
         use crate::kinds::{PIPE_AREA, PIPE_LINE};
         let mut painter: Vec<PRun> = (0..12)
             .map(|i| series(i, 10 * i, if i < 6 { PIPE_LINE } else { PIPE_AREA }))
@@ -2981,17 +2989,17 @@ mod tests {
         let mut lists = spanned();
         let built = lists.build(&painter, &[0; 12], &[0], 4096, 1 << 10, true, false, true);
         assert_eq!(built, Ok(()));
-        let modes = |lists: &Lists| -> Vec<u8> { lists.items.iter().map(|i| i.mode).collect() };
-        assert_eq!(modes(&lists), [PIPE_LINE, PIPE_AREA]);
+        let pipes = |lists: &Lists| -> Vec<u8> { lists.items.iter().map(|i| i.pipe).collect() };
+        assert_eq!(pipes(&lists), [PIPE_LINE, PIPE_AREA]);
         painter[2].first = 900;
         painter[8].first = 950;
         assert_eq!(lists.patch(&painter, &[2, 8], 4096), Patch::Done);
-        assert_eq!(modes(&lists), [PIPE_LINE, PIPE_AREA]);
+        assert_eq!(pipes(&lists), [PIPE_LINE, PIPE_AREA]);
         check_spans(&lists, &painter);
         let lines: Vec<u32> = (0..6).map(|i| painter[i].first).collect();
         let areas: Vec<u32> = (6..12).map(|i| painter[i].first).collect();
         assert_eq!(
-            by_mode(&lists),
+            by_pipe(&lists),
             [
                 (SERIES, true, PIPE_LINE, lines),
                 (SERIES, true, PIPE_AREA, areas),

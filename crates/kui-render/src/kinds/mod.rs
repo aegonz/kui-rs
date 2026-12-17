@@ -90,7 +90,7 @@ const PIPELINE_OVERRIDE: &str = "SERIES_PIPELINE";
 
 /// The pipeline a series run with `flags` draws with: its index.
 pub(crate) const fn series_pipe(flags: u8) -> u8 {
-    match flags & Run::SERIES_MODE {
+    match flags & Run::SERIES_PIPE {
         Run::SERIES_LINE => PIPE_LINE,
         Run::SERIES_AREA => PIPE_AREA,
         _ => PIPE_GENERAL,
@@ -105,11 +105,11 @@ pub(crate) const fn series_pipe(flags: u8) -> u8 {
 const SERIES_VERTICES: [u32; SERIES_PIPES] = [40, 34, 40];
 
 /// The vertices of one record's strip of the kind in `slot` drawn by
-/// pipeline `mode` (a series run's [`series_pipe`]): 4 for every kind but
+/// pipeline `pipe` (a series run's [`series_pipe`]): 4 for every kind but
 /// series draws.
-pub(crate) const fn vertices(slot: u8, mode: u8) -> u32 {
+pub(crate) const fn vertices(slot: u8, pipe: u8) -> u32 {
     if slot == SERIES {
-        SERIES_VERTICES[mode as usize]
+        SERIES_VERTICES[pipe as usize]
     } else {
         4
     }
@@ -194,6 +194,15 @@ const fn entry(
     }
 }
 
+/// `entry` seen by the vertex stage alone: a series binding, which the
+/// series shader reads only to hand its pixel stage what it draws.
+const fn vertex_only(entry: wgpu::BindGroupLayoutEntry) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        visibility: wgpu::ShaderStages::VERTEX,
+        ..entry
+    }
+}
+
 const STORAGE: wgpu::BufferBindingType = wgpu::BufferBindingType::Storage { read_only: true };
 
 /// The window's main bindings, in [`bindings::GROUP`]: globals, rows,
@@ -215,14 +224,27 @@ const ENTRIES: [wgpu::BindGroupLayoutEntry; 7] = [
 
 /// The slotted resources' bindings, in [`bindings::SLOTTED_GROUP`]: the
 /// glyph slab, the window's slot table and the device's glyph heap; the
-/// series-draw slab and the ranges' points and headers.
+/// series-draw slab and the ranges' points and headers, which the vertex
+/// stage alone sees (the series pixel stage reads no buffer).
 const SLOTTED_ENTRIES: [wgpu::BindGroupLayoutEntry; 6] = [
     entry(bindings::GLYPHS, STORAGE, size_of::<GlyphRec>()),
     entry(bindings::SLOTS, STORAGE, size_of::<SlotEntry>()),
     entry(bindings::GLYPH_HEAP, STORAGE, size_of::<u32>()),
-    entry(bindings::SERIES_DRAWS, STORAGE, size_of::<SeriesDrawRec>()),
-    entry(bindings::SERIES_POINTS, STORAGE, size_of::<[f32; 2]>()),
-    entry(bindings::SERIES_HEADERS, STORAGE, size_of::<[u32; 4]>()),
+    vertex_only(entry(
+        bindings::SERIES_DRAWS,
+        STORAGE,
+        size_of::<SeriesDrawRec>(),
+    )),
+    vertex_only(entry(
+        bindings::SERIES_POINTS,
+        STORAGE,
+        size_of::<[f32; 2]>(),
+    )),
+    vertex_only(entry(
+        bindings::SERIES_HEADERS,
+        STORAGE,
+        size_of::<[u32; 4]>(),
+    )),
 ];
 
 /// Whether `kind` reads the slotted group: drawn through the slot table,
@@ -274,11 +296,13 @@ const fn count_buffers(entries: &[wgpu::BindGroupLayoutEntry], storage_only: boo
 }
 
 /// The storage buffers both groups bind (a slotted kind's pipeline has
-/// them all), each visible to the vertex and the fragment stage.
+/// them all), each visible to the vertex stage: the floor counts them
+/// there. The series bindings are hidden from the fragment stage, which
+/// so binds fewer.
 const STORAGE_BINDINGS: u32 = count_buffers(&ENTRIES, true) + count_buffers(&SLOTTED_ENTRIES, true);
 
 /// Every buffer both groups bind, the uniform and the storage buffers,
-/// each visible to both stages.
+/// each visible to the vertex stage.
 const BUFFER_BINDINGS: u32 =
     count_buffers(&ENTRIES, false) + count_buffers(&SLOTTED_ENTRIES, false);
 
@@ -290,9 +314,9 @@ const BIND_GROUPS: u32 = bindings::SLOTTED_GROUP + 1;
 ///
 /// These are hard requirements, with no other path: every kind pulls its
 /// records from storage buffers in the vertex stage (no vertex buffers),
-/// and every binding is visible to both stages, so the adapter must allow
-/// storage buffers in vertex shaders, [`STORAGE_BINDINGS`] of them in one
-/// stage, [`BUFFER_BINDINGS`] buffers of any kind in one stage (a limit
+/// and every binding is visible to the vertex stage, so the adapter must
+/// allow storage buffers in vertex shaders, [`STORAGE_BINDINGS`] of them in
+/// one stage, [`BUFFER_BINDINGS`] buffers of any kind in one stage (a limit
 /// wgpu-core checks beside the storage one), and [`BIND_GROUPS`] bind
 /// groups. These are the floor for every app, with charts or without: an
 /// adapter below it is refused at startup, with a message that names the
@@ -761,8 +785,8 @@ impl Kinds {
     /// for such a write, or a texture write takes full damage.
     pub(crate) const SAMPLES_TEXTURES: bool = false;
 
-    /// The pipeline that draws the kind in `slot` of [`DRAWN`] in `mode`
-    /// (series draws: [`series_pipe`]; the other kinds have one), through
+    /// The pipeline that draws the kind in `slot` of [`DRAWN`] with index
+    /// `pipe` (series draws: [`series_pipe`]; the other kinds have one), through
     /// the order ring or directly, `full` or slim (quads: the full or slim
     /// quad pipeline; glyphs: the colour or plain glyph pipeline; lines and
     /// series draws have one), in a pass that has set the slotted group or
@@ -770,12 +794,12 @@ impl Kinds {
     pub(crate) fn pipeline(
         &self,
         slot: usize,
-        mode: u8,
+        pipe: u8,
         ordered: bool,
         full: bool,
         slotted: bool,
     ) -> &wgpu::RenderPipeline {
-        let kind = self.kind(slot, mode, full);
+        let kind = self.kind(slot, pipe, full);
         match &kind.beside_slotted {
             Some(both) if slotted => &both[usize::from(ordered)],
             _ if ordered => &kind.ordered,
@@ -788,27 +812,27 @@ impl Kinds {
     pub(crate) fn dimmed_pipeline(
         &self,
         slot: usize,
-        mode: u8,
+        pipe: u8,
         full: bool,
         slotted: bool,
     ) -> &wgpu::RenderPipeline {
-        let kind = self.kind(slot, mode, full);
+        let kind = self.kind(slot, pipe, full);
         match &kind.dimmed_beside_slotted {
             Some(both) if slotted => both,
             _ => &kind.dimmed,
         }
     }
 
-    /// The pipelines of the kind in `slot` of [`DRAWN`], in `mode`, `full`
-    /// or slim.
-    fn kind(&self, slot: usize, mode: u8, full: bool) -> &KindPipelines {
+    /// The pipelines of the kind in `slot` of [`DRAWN`], with index `pipe`,
+    /// `full` or slim.
+    fn kind(&self, slot: usize, pipe: u8, full: bool) -> &KindPipelines {
         match DRAWN[slot] {
             KindId::Quad if full => &self.quad,
             KindId::Quad => &self.quad_slim,
             KindId::Line => &self.line,
             KindId::Glyph if full => &self.glyph_color,
             KindId::Glyph => &self.glyph,
-            KindId::SeriesDraw => &self.series[mode as usize],
+            KindId::SeriesDraw => &self.series[pipe as usize],
             kind => unreachable!("{kind:?} is not drawn"),
         }
     }
@@ -868,6 +892,27 @@ mod tests {
     };
     use crate::{DeviceOptions, DeviceShared};
 
+    /// The series bindings are seen by the vertex stage alone (the series
+    /// pixel stage reads no buffer); every other binding by both stages.
+    /// The floor stays twelve storage buffers a stage: the vertex stage
+    /// binds them all.
+    #[test]
+    fn the_series_bindings_are_seen_by_the_vertex_stage_alone() {
+        let series = [
+            bindings::SERIES_DRAWS,
+            bindings::SERIES_POINTS,
+            bindings::SERIES_HEADERS,
+        ];
+        for entry in ENTRIES.iter().chain(&SLOTTED_ENTRIES) {
+            let wanted = if series.contains(&entry.binding) {
+                wgpu::ShaderStages::VERTEX
+            } else {
+                wgpu::ShaderStages::VERTEX_FRAGMENT
+            };
+            assert_eq!(entry.visibility, wanted, "binding {}", entry.binding);
+        }
+    }
+
     #[test]
     fn the_bind_groups_bind_twelve_storage_buffers_and_thirteen_in_all() {
         assert_eq!(
@@ -906,19 +951,19 @@ mod tests {
     }
 
     #[test]
-    fn each_series_mode_has_its_vertices() {
+    fn each_series_pipeline_has_its_vertices() {
         assert_eq!(slot(KindId::SeriesDraw), Some(SERIES as usize));
-        let modes = [
+        let pipes = [
             (Run::SERIES_LINE, PIPE_LINE, 34),
             (Run::SERIES_AREA, PIPE_AREA, 40),
             (0, PIPE_GENERAL, 40),
-            (Run::SERIES_MODE, PIPE_GENERAL, 40),
+            (Run::SERIES_PIPE, PIPE_GENERAL, 40),
         ];
-        for (flags, mode, strip) in modes {
-            assert_eq!(series_pipe(flags), mode, "flags {flags:#b}");
-            // The other bits of a run's flags choose no mode.
-            assert_eq!(series_pipe(flags | Run::SLIM | Run::WIDE), mode);
-            assert_eq!(vertices(SERIES, mode), strip, "mode {mode}");
+        for (flags, pipe, strip) in pipes {
+            assert_eq!(series_pipe(flags), pipe, "flags {flags:#b}");
+            // The other bits of a run's flags choose no pipeline.
+            assert_eq!(series_pipe(flags | Run::SLIM | Run::WIDE), pipe);
+            assert_eq!(vertices(SERIES, pipe), strip, "pipe {pipe}");
         }
         for slot in 0..DRAWN.len() as u8 {
             if slot != SERIES {
@@ -937,27 +982,27 @@ mod tests {
     }
 
     #[test]
-    fn each_series_mode_has_its_own_pipelines_and_needs_its_constant() {
+    fn each_series_pipeline_index_has_its_own_pipelines_and_needs_its_constant() {
         let shared = DeviceShared::new(&DeviceOptions::default()).expect("a GPU adapter");
         let series = &shared.kinds.series;
         for a in 0..series.len() {
             for b in a + 1..series.len() {
                 assert!(
                     series[a].direct != series[b].direct && series[a].ordered != series[b].ordered,
-                    "modes {a} and {b} share a pipeline"
+                    "indexes {a} and {b} share a pipeline"
                 );
             }
             for full in [false, true] {
                 let kinds = &shared.kinds;
-                let mode = a as u8;
+                let pipe = a as u8;
                 assert!(
-                    *kinds.pipeline(SERIES as usize, mode, false, full, true) == series[a].direct
+                    *kinds.pipeline(SERIES as usize, pipe, false, full, true) == series[a].direct
                 );
                 assert!(
-                    *kinds.pipeline(SERIES as usize, mode, true, full, true) == series[a].ordered
+                    *kinds.pipeline(SERIES as usize, pipe, true, full, true) == series[a].ordered
                 );
                 assert!(
-                    *kinds.dimmed_pipeline(SERIES as usize, mode, full, true) == series[a].dimmed
+                    *kinds.dimmed_pipeline(SERIES as usize, pipe, full, true) == series[a].dimmed
                 );
             }
         }
@@ -1089,14 +1134,14 @@ mod tests {
         // no switch drops the group (wgpu would bind it again itself, so
         // the pixels cannot tell; the count of groups can).
         for (index, &kind) in DRAWN.iter().enumerate() {
-            for (mode, full) in [0, 1, 2]
+            for (pipe, full) in [0, 1, 2]
                 .into_iter()
-                .flat_map(|mode| [(mode, false), (mode, true)])
+                .flat_map(|pipe| [(pipe, false), (pipe, true)])
             {
-                let beside = kinds.dimmed_pipeline(index, mode, full, true);
+                let beside = kinds.dimmed_pipeline(index, pipe, full, true);
                 assert_eq!(kinds.groups_of(beside), 2, "{kind:?} full {full}");
                 assert!(takes_slotted(beside), "{kind:?} full {full}");
-                let alone = kinds.dimmed_pipeline(index, mode, full, false);
+                let alone = kinds.dimmed_pipeline(index, pipe, full, false);
                 assert_eq!(kinds.groups_of(alone), groups(kind), "{kind:?} full {full}");
             }
         }

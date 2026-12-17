@@ -566,6 +566,15 @@ impl Encoder {
                 } else {
                     rows.now(row)
                 };
+                // A hidden plot row (opacity 0 up its tree, or an empty plot,
+                // which has no box of its own and so takes its parent's) draws
+                // nothing, and its ranges damage nothing: a chart in a
+                // collapsed panel that still gets data redraws no box. A row
+                // hidden since the last drawn frame is in `rows.moved()`,
+                // which damages what it drew.
+                if row.opacity <= 0.0 {
+                    continue;
+                }
                 // Many ranges under one plot row damage one box once.
                 if !damage.viewed(&row.clip_box) {
                     damage.view(&row.clip_box)?;

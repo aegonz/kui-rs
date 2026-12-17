@@ -8,8 +8,12 @@ mod common;
 use std::time::Duration;
 
 use common::busy_pass;
-use kui_records::{DeltaFlags, FrameDelta, PropId, RangeId, RowKind, RowLocal};
+use kui_records::{
+    DeltaFlags, FrameDelta, Layer, Paint, PropId, QuadRec, RangeId, RowIndex, RowKind, RowLocal,
+    SegmentHeader, SegmentId, flags,
+};
 use kui_render::{DeviceShared, Outcome, RetainedTarget, WindowRenderer};
+use kui_types::Color;
 
 const SIZE: u32 = 64;
 /// The busy frames' target, as store.rs's: a pass long enough that a pause
@@ -297,6 +301,136 @@ fn a_range_change_damages_its_plot_row_s_box_and_a_band_range_none() {
             !in_band,
             "a free (band {in_band}): {:?}",
             window.damage_rects()
+        );
+    }
+}
+
+/// A range of a node in the overlay band redraws the band: its write and
+/// its free each owe the band a composite, as a band segment's change
+/// does (the band is drawn over the retained picture, so a range drawn in
+/// it shows only through one). A range outside the band owes none.
+#[test]
+fn a_range_change_in_the_band_redraws_the_band() {
+    let shared = common::shared();
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    let plot = PropId::new(1, 0).expect("24-bit index");
+    let mut first = FrameDelta::new();
+    first.flags.insert(DeltaFlags::FULL);
+    first.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    let mut row = RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip);
+    row.params = [8.0, 16.0, 24.0, 40.0];
+    first.write_row(plot, row);
+    let mut band = first.begin_segment(SegmentHeader {
+        id: SegmentId::new(0, 0).expect("small segment id"),
+        layer: Layer::Overlay,
+        root_row: RowIndex::ZERO,
+        order_key: 0,
+        clip_group: 0,
+    });
+    let quad = QuadRec::new(
+        [8.0, 16.0, 24.0, 40.0],
+        Paint::Literal(Color::rgb(240, 200, 20)),
+        RowIndex::new(1).expect("row 1"),
+    )
+    .with_common_flags(flags::SNAP);
+    band.push(&[quad]);
+    band.finish();
+    window.apply(&first);
+    window.render(&target);
+    let _ = common::read_composited(&shared, &mut window, &target);
+    assert!(window.has_band() && !window.has_band_work());
+    let some = points(5, 1.0);
+    for (index, in_band) in [(0, false), (1, true)] {
+        let mut write = FrameDelta::new();
+        write
+            .write_range(id(index, 1), plot, 0.0, &some, in_band)
+            .expect("fits");
+        window.apply(&write);
+        window.render(&target);
+        assert_eq!(window.has_band_work(), in_band, "a write (band {in_band})");
+        let _ = common::read_composited(&shared, &mut window, &target);
+        let mut free = FrameDelta::new();
+        free.free_range(id(index, 1));
+        window.apply(&free);
+        window.render(&target);
+        assert_eq!(window.has_band_work(), in_band, "a free (band {in_band})");
+        let _ = common::read_composited(&shared, &mut window, &target);
+    }
+}
+
+/// A range's points and header count as range bytes, never as record
+/// bytes: a frame that writes only a range writes 0 record bytes, so a
+/// row watching record bytes (a pan, a hover) does not count a chart's
+/// points.
+#[test]
+fn a_range_write_counts_range_bytes_and_no_record_bytes() {
+    let shared = common::shared();
+    let (mut window, _target) = common::window(&shared, SIZE, SIZE);
+    let some = points(64, 1.0);
+    let report = window.apply(&writes(DeltaFlags::FULL, &[(0, 1, &some)]));
+    assert_eq!(report.record_bytes, 0);
+    assert!(
+        report.range_bytes >= std::mem::size_of_val(some.as_slice()) as u64,
+        "the points at least: {}",
+        report.range_bytes
+    );
+    let report = window.apply(&FrameDelta::new());
+    assert_eq!((report.record_bytes, report.range_bytes), (0, 0));
+}
+
+/// A range under a hidden plot row damages nothing: neither an empty plot
+/// (a clip row with no box and opacity 0, which would take its parent's
+/// box) nor a plot whose parent is hidden. Under a parent that clips the
+/// window to its middle, an empty plot would otherwise damage the
+/// parent's whole box.
+#[test]
+fn a_range_under_a_hidden_plot_row_damages_nothing() {
+    let shared = common::shared();
+    let (mut window, target) = common::window(&shared, SIZE, SIZE);
+    let panel = PropId::new(1, 0).expect("24-bit index");
+    let empty = PropId::new(2, 0).expect("24-bit index");
+    let hidden_panel = PropId::new(3, 0).expect("24-bit index");
+    let under_hidden = PropId::new(4, 0).expect("24-bit index");
+    let mut first = FrameDelta::new();
+    first.flags.insert(DeltaFlags::FULL);
+    first.write_row(common::root_prop(), common::root_row(1.0, 0.0, 0.0));
+    let mut row = RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip);
+    row.params = [4.0, 4.0, 60.0, 60.0];
+    first.write_row(panel, row);
+    // An empty plot, as a plot map with no area gives it.
+    let mut row = RowLocal::new(Some(RowIndex::new(1).expect("row 1")), RowKind::Clip);
+    row.opacity = 0.0;
+    first.write_row(empty, row);
+    let mut row = RowLocal::new(Some(RowIndex::ZERO), RowKind::Clip);
+    row.params = [4.0, 4.0, 60.0, 60.0];
+    row.opacity = 0.0;
+    first.write_row(hidden_panel, row);
+    let mut row = RowLocal::new(Some(RowIndex::new(3).expect("row 3")), RowKind::Clip);
+    row.params = [8.0, 16.0, 24.0, 40.0];
+    first.write_row(under_hidden, row);
+    window.apply(&first);
+    assert_eq!(window.render(&target).outcome, Outcome::Full);
+    let some = points(5, 1.0);
+    for (index, plot) in [(0, empty), (1, under_hidden)] {
+        let mut write = FrameDelta::new();
+        write
+            .write_range(id(index, 1), plot, 0.0, &some, false)
+            .expect("fits");
+        window.apply(&write);
+        let report = window.render(&target);
+        assert_eq!(
+            (report.outcome, window.damage_rects()),
+            (Outcome::IdenticalComposite, &[][..]),
+            "a write under plot {index}"
+        );
+        let mut free = FrameDelta::new();
+        free.free_range(id(index, 1));
+        window.apply(&free);
+        let report = window.render(&target);
+        assert_eq!(
+            (report.outcome, window.damage_rects()),
+            (Outcome::IdenticalComposite, &[][..]),
+            "a free under plot {index}"
         );
     }
 }

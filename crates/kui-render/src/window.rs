@@ -670,8 +670,12 @@ pub struct ApplyReport {
     /// The frame writes in place (its completion check passed, or the
     /// route has none); otherwise its writes are staged.
     pub in_place: bool,
-    /// Record bytes written: the sum of the drawn runs' bytes.
+    /// Record bytes written: the sum of the drawn runs' bytes. Series
+    /// ranges' bytes are counted apart ([`Self::range_bytes`]), so a pan or
+    /// a hover over a chart writes 0 record bytes.
     pub record_bytes: u64,
+    /// Series range bytes written: points and headers.
+    pub range_bytes: u64,
     /// Resolved-row bytes written.
     pub row_bytes: u64,
     /// Palette bytes written.
@@ -1274,12 +1278,13 @@ fn palette_bytes(delta: &FrameDelta) -> u64 {
         .sum()
 }
 
-/// Cold apply and upload path for series ranges: never called on windows
-/// that write no range. Points go to their blocks (a fresh block in place,
-/// a block a submission may read through the frame's route), headers
-/// through the frame's route. A points or headers slab made or grown is
-/// bound again in the slotted group; one made by this frame is made at the
-/// size the frame's ranges need, with no growth after it.
+/// The apply and upload path for series ranges, out of line: never called
+/// on windows that write no range. Points go to their blocks (a fresh
+/// block in place, a block a submission may read through the frame's
+/// route), headers through the frame's route. A points or headers slab
+/// made or grown is bound again in the slotted group; one made by this
+/// frame is made at the size the frame's ranges need, with no growth after
+/// it. Their bytes count in [`ApplyReport::range_bytes`].
 #[inline(never)]
 fn apply_ranges(
     shared: &DeviceShared,
@@ -1355,7 +1360,7 @@ fn apply_ranges(
             uploader.batch(shared, SlabId::Points, pass)
         }
     };
-    report.record_bytes += if report.in_place {
+    report.range_bytes += if report.in_place {
         points(Filter::All, false)
     } else {
         let mut bytes = points(Filter::Fresh, true);
@@ -1364,7 +1369,7 @@ fn apply_ranges(
         }
         bytes
     };
-    report.record_bytes += uploader.batch(shared, SlabId::RangeHeaders, |sink| {
+    report.range_bytes += uploader.batch(shared, SlabId::RangeHeaders, |sink| {
         ranges.write_headers(sink)
     });
     ranges.written();
