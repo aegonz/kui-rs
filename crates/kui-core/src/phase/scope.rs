@@ -15,6 +15,7 @@
 //! scope first, as Tab does from a search field in a macOS toolbar
 //! ([`Phases::tab_in_scope`]); at that scope's end, to the outer scope's
 //! next or previous member; at the outermost scope's end they leave it.
+//! These steps follow the tree's order, not a container's own Tab order.
 //!
 //! **Full Keyboard Access** is the macOS setting that lets Tab reach every
 //! control. Off, Tab passes the [`NodeFlags::TAB_CONTROL`] nodes, and a
@@ -546,7 +547,9 @@ impl Phases {
     /// controls, with Full Keyboard Access off); at that scope's end, the
     /// next member of the scope around it; `None` at the outermost scope's
     /// end, where Tab leaves it. Its arrows are the text's, so without this
-    /// the other members would be out of the keys' reach.
+    /// the other members would be out of the keys' reach. The members are
+    /// taken in tree order: a container's own Tab order
+    /// ([`super::Kids::tab_order`]) does not change it.
     #[cold]
     #[inline(never)]
     pub(super) fn tab_in_scope(&self, focus: NodeId, back: bool) -> Option<NodeId> {

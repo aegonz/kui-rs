@@ -329,6 +329,27 @@ fn tab_from_text_in_a_scope_steps_among_its_members() {
     assert_eq!(back(&mut w), Some(first), "no member before it takes Tab");
 }
 
+/// From a member that takes text, Tab and Shift-Tab step through its
+/// scope in tree order: a container's own Tab order around the members
+/// does not change it.
+#[test]
+fn tab_from_text_in_a_scope_keeps_tree_order_under_a_tab_order() {
+    use NamedKey::Tab;
+    let (mut w, root) = window();
+    let bar = scope(&mut w, root, "bar", false);
+    let form = w.add(bar, "form", BOX, PLAIN);
+    let a = w.add(form, "a", BOX, how(FOCUSABLE | TEXT));
+    let b = w.add(form, "b", BOX, how(FOCUSABLE | TEXT));
+    let c = w.add(form, "c", BOX, how(FOCUSABLE | TEXT));
+    w.frame();
+    w.phases.lease().set_tab_order(form, &[c, b, a]);
+    ask(&mut w, Some(a));
+    assert_eq!(after(&mut w, Tab), Some(b), "tree order, not the form's");
+    assert_eq!(after(&mut w, Tab), Some(c));
+    assert_eq!(back(&mut w), Some(b));
+    assert_eq!(back(&mut w), Some(a));
+}
+
 /// A field marked as a control, which Tab passes without Full Keyboard
 /// Access, focused by a program: Tab and Shift-Tab count from its place.
 #[test]

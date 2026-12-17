@@ -36,8 +36,9 @@ impl KeyRules {
         Self::Linux
     };
 
-    /// The text of `modifier` (one of [`Modifiers`]' four), and whether a
-    /// `+` follows it.
+    /// The text of `modifier` (one of [`Modifiers`]' four; empty for any
+    /// other value). The `+` that joins the names on Windows and Linux is
+    /// the writer's, not part of it.
     const fn modifier(self, modifier: Modifiers) -> &'static str {
         const META: u8 = Modifiers::META.bits();
         const ALT: u8 = Modifiers::ALT.bits();
