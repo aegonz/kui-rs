@@ -186,6 +186,32 @@ mod run {
         slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Writes the window's remembered changes in `batch` to its session in
+    /// `file`, stamped with this run (`run`, read at the first write: the
+    /// last run's plus one) and the app's `epoch`. Each value handed over
+    /// was claimed this run; one handed with no value (claimed, never
+    /// written) leaves the file holding none.
+    fn save_remembered(
+        file: &mut SessionFile,
+        role: &str,
+        epoch: u32,
+        run: &OnceLock<u32>,
+        batch: &mut RememberBatch,
+    ) {
+        let window = file.window_mut(role);
+        let run = *run.get_or_init(|| window.runs.saturating_add(1));
+        window.epoch = epoch;
+        window.runs = window.runs.max(run);
+        batch.apply(|change| match change {
+            RememberChange::Drop { key, sub } => {
+                window.set_remembered(key, sub, None, 0);
+            }
+            RememberChange::Set { key, sub, value } => {
+                window.set_remembered(key, sub, value, run);
+            }
+        });
+    }
+
     /// The window's remembered values the UI thread handed over, under
     /// their own lock (the UI thread never holds the store's).
     fn handed(remembered: &Mutex<RememberHandOff>) -> MutexGuard<'_, RememberHandOff> {
@@ -214,34 +240,24 @@ mod run {
         Box::new(move |file: &mut SessionFile| {
             #[cfg(test)]
             super::tests::step(&role, super::tests::Step::Pull);
-            let mut batch = batch.lock().unwrap_or_else(PoisonError::into_inner);
-            // Changes a pull that panicked part way left: lost with that
-            // pull, as a drain cut short was before the batch.
-            if !batch.is_empty() {
-                batch.apply(|_| {});
-            }
             {
-                let mut handed = handed(&remembered);
-                if !handed.is_empty() {
-                    handed.drain_into(&mut batch);
+                let mut batch = batch.lock().unwrap_or_else(PoisonError::into_inner);
+                // Changes a pull that panicked part way (kui-persist catches
+                // it) left: written first.
+                if !batch.is_empty() {
+                    save_remembered(file, &role, epoch, &run, &mut batch);
                 }
-            }
-            if !batch.is_empty() {
-                #[cfg(test)]
-                super::tests::step(&role, super::tests::Step::Apply);
-                let window = file.window_mut(&role);
-                let run = *run.get_or_init(|| window.runs.saturating_add(1));
-                window.epoch = epoch;
-                window.runs = window.runs.max(run);
-                // Each value handed over was claimed this run.
-                batch.apply(|change| match change {
-                    RememberChange::Drop { key, sub } => {
-                        window.set_remembered(key, sub, None, 0);
+                {
+                    let mut handed = handed(&remembered);
+                    if !handed.is_empty() {
+                        handed.drain_into(&mut batch);
                     }
-                    RememberChange::Set { key, sub, value } => {
-                        window.set_remembered(key, sub, value, run);
-                    }
-                });
+                }
+                if !batch.is_empty() {
+                    #[cfg(test)]
+                    super::tests::step(&role, super::tests::Step::Apply);
+                    save_remembered(file, &role, epoch, &run, &mut batch);
+                }
             }
             #[cfg(feature = "probe-placement")]
             let started = Instant::now();

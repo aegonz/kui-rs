@@ -4,7 +4,8 @@
 //! it go: the copy allocates nothing, whether every value changed or one
 //! did, and the batch then gives the same changes the hand-off's own drain
 //! gives. A key the window's table evicts at its cap reaches the hand-off
-//! with no allocation under the lock either.
+//! with no allocation under the lock either, and so does a value restored
+//! from the file, whose key the view's claim replaces with its own.
 
 use std::borrow::Cow;
 
@@ -162,6 +163,59 @@ fn an_evicted_key_reaches_the_hand_off_with_no_allocation() {
         [
             ("view.0".to_owned(), 0, None, true),
             ("ledger.tab".to_owned(), 0, Some(Remembered::Int(3)), false),
+        ]
+    );
+}
+
+/// A value read from the file comes with a key of its own (a `String`);
+/// the view's claim gives it the view's static key, so neither the take
+/// under the lock on the UI thread nor the session's copy allocates for it.
+#[test]
+fn a_restored_keys_hand_over_allocates_nothing() {
+    let mut phases = Phases::new(Config::default(), || {}, ());
+    let mut hand_off = RememberHandOff::default();
+    let mut batch = RememberBatch::default();
+    phases.lease().restore_remembered([
+        (
+            Cow::Owned("ledger.cols".to_owned()),
+            2,
+            Remembered::Int(88),
+            4,
+        ),
+        (
+            Cow::Owned("ledger.split".to_owned()),
+            0,
+            Remembered::Num(0.28),
+            3,
+        ),
+    ]);
+    let cols = phases.lease().remember_slot(COLS, 2);
+    let split = phases
+        .lease()
+        .remember_slot(RememberKey::new("ledger.split"), 0);
+    assert_eq!(phases.lease().restored(cols), Some(Remembered::Int(88)));
+    phases.lease().remember(split, Remembered::Num(0.5));
+    let start = Snapshot::now();
+    let taken = phases.take_remembered(&mut hand_off);
+    let allocs = Snapshot::now().since(start).allocs();
+    assert!(taken);
+    assert_eq!(allocs, 0, "the take of restored keys allocated");
+    assert_eq!(copy(&mut hand_off, &mut batch), 0, "the copy allocated");
+    assert_eq!(
+        applied(&mut batch),
+        [
+            (
+                "ledger.cols".to_owned(),
+                2,
+                Some(Remembered::Int(88)),
+                false
+            ),
+            (
+                "ledger.split".to_owned(),
+                0,
+                Some(Remembered::Num(0.5)),
+                false
+            ),
         ]
     );
 }
