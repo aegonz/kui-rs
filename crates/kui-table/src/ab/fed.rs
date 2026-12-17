@@ -39,7 +39,7 @@
 
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use kui_core::cells::{Capacity, Local, RowSlots, RowTable, RowTableTx};
 use kui_core::inbox::{Inbox, Never};
@@ -402,16 +402,7 @@ impl Rig {
             .extend(&rig.rows, &mut rig.keys)
             .expect("room for the rows");
         rig.phases.frame(true, &mut rig.delta);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let engine = rig.phases.text_mut().expect("text engine installed");
-            engine.drain_numeric();
-            if engine.numeric(figures).is_some() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the numeric table did not land");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        super::wait_for_numeric(&mut rig.phases, figures);
         rig.publish();
         rig
     }
