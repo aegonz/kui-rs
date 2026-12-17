@@ -179,10 +179,11 @@ pub struct Run {
     pub kind: KindId,
     /// What every record of the run has in common ([`Run::SNAPPED_PLAIN`],
     /// [`Run::WIDE`], [`Run::SLIM`], [`Run::SERIES_LINE`],
-    /// [`Run::SERIES_AREA`]), set by the recorder from the records it copies, so
-    /// the drawing thread never reads them. A run that extends another
-    /// keeps the bits both have. The renderer trusts them: a run built by
-    /// hand leaves them 0 unless every one of its records has the bit.
+    /// [`Run::SERIES_AREA`], [`Run::NO_INSET`]), set by the recorder from the
+    /// records it copies, so the drawing thread never reads them. A run that
+    /// extends another keeps the bits both have. The renderer trusts them: a
+    /// run built by hand leaves them 0 unless every one of its records has
+    /// the bit.
     pub flags: u8,
 }
 
@@ -233,6 +234,16 @@ impl Run {
     /// an area with a line on top, which draws every record by its own
     /// flags, so a hand-built run that leaves them 0 is drawn right.
     pub const SERIES_AREA: u8 = 1 << 4;
+    /// A quad run: no record is an inset shadow (nor the reserved variant
+    /// 3, which draws nothing). The recorder sets it from the records.
+    ///
+    /// The renderer draws a full quad draw that holds an inset shadow with
+    /// a 10-vertex strip per record, so an inset's untouched interior gets
+    /// no fragments; a draw of runs that all have the bit keeps the
+    /// 4-vertex strip and pays none of that strip's vertex work. Either
+    /// strip gives the same pixels, so a hand-built run that leaves it 0
+    /// is drawn right.
+    pub const NO_INSET: u8 = 1 << 5;
     /// The bits that choose a series run's pipeline index.
     pub const SERIES_PIPE: u8 = Self::SERIES_LINE | Self::SERIES_AREA;
     /// The bits a run of given bounds carries from its caller
@@ -2271,8 +2282,8 @@ mod tests {
         };
         let wide = snapped([0.0, 0.0, 10.0, 4.0]);
         let thin = snapped([0.0, 0.0, 10.0, 1.5]);
-        let both = Run::SNAPPED_PLAIN | Run::WIDE | Run::SLIM;
-        let plain = Run::SNAPPED_PLAIN | Run::SLIM;
+        let both = Run::SNAPPED_PLAIN | Run::WIDE | Run::SLIM | Run::NO_INSET;
+        let plain = Run::SNAPPED_PLAIN | Run::SLIM | Run::NO_INSET;
         let flags_of = |push: &dyn Fn(&mut SegmentRecorder<'_>)| {
             let mut delta = FrameDelta::new();
             let mut segment = delta.begin_segment(header(0, 0, 0));
@@ -2291,10 +2302,30 @@ mod tests {
             [plain]
         );
         let rounded = wide.with_radii([1.0; 4]);
-        assert_eq!(flags_of(&|s| s.push(&[wide, rounded])), [Run::SLIM]);
-        // One gradient makes the whole run full.
+        assert_eq!(
+            flags_of(&|s| s.push(&[wide, rounded])),
+            [Run::SLIM | Run::NO_INSET]
+        );
+        // One gradient makes the whole run full, with no inset.
         let gradient = rounded.with_gradient(Paint::slot(2), 90.0);
-        assert_eq!(flags_of(&|s| s.push(&[rounded, gradient])), [0]);
+        assert_eq!(flags_of(&|s| s.push(&[rounded, gradient])), [Run::NO_INSET]);
+        // One inset shadow makes it a run that may hold an inset.
+        let inset = QuadRec::inset_shadow(
+            [0.0, 0.0, 10.0, 10.0],
+            Paint::slot(1),
+            [0.0, 1.0],
+            0.0,
+            0.0,
+            RowIndex::ZERO,
+        );
+        assert_eq!(flags_of(&|s| s.push(&[gradient, inset])), [0]);
+        assert_eq!(
+            flags_of(&|s| {
+                s.push_one(&gradient);
+                s.push_one(&inset);
+            }),
+            [0]
+        );
         // A line between them: three runs, the quads' own.
         let line = LineRec::new([0.0; 2], [1.0; 2], 1.0, Paint::slot(2), RowIndex::ZERO);
         assert_eq!(

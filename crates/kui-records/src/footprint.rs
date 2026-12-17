@@ -324,7 +324,8 @@ impl Footprint for QuadRec {
     }
 
     /// [`Run::SLIM`] for a quad drawn slim: a rect with no gradient, or an
-    /// outer shadow ([`flags::QUAD_FULL`] clear).
+    /// outer shadow ([`flags::QUAD_FULL`] clear). [`Run::NO_INSET`] for a
+    /// quad that is no inset shadow (the variant's high bit clear).
     /// [`Run::SNAPPED_PLAIN`] for a snapped rect (variant 0) whose radii are
     /// all zero bits, with [`Run::WIDE`] when its rect spans
     /// [`Run::WIDE_SPAN`] on each axis: such a quad reaches nothing past
@@ -341,16 +342,33 @@ impl Footprint for QuadRec {
                 == (QuadVariant::InsetShadow as u32) << flags::QUAD_VARIANT_SHIFT,
             "the full variant bit is an inset shadow's"
         );
+        // Every full bit sits in the class table's reach: none below the
+        // variant field, where the shift below would drop it.
+        const _: () = assert!(
+            flags::QUAD_FULL & ((1 << flags::QUAD_VARIANT_SHIFT) - 1) == 0,
+            "no full bit below the variant field"
+        );
         // The full bits a rect can carry: its variant field is 0, so these
         // are all of `QUAD_FULL` it can have set (today the gradient bit).
         const RECT_FULL: u32 = flags::QUAD_FULL & !flags::QUAD_VARIANT_MASK;
+        // The class of a quad that is not a snapped plain rect, by the
+        // variant's high bit (bit 0 of the index) and the gradient bit
+        // (bit 2): a load in place of the slim bit's test, so the inset
+        // bit costs no instruction.
+        const CLASS_SHIFT: u32 = flags::QUAD_VARIANT_SHIFT + 1;
+        const _: () = assert!(
+            (flags::QUAD_FULL >> CLASS_SHIFT) == 0b101
+                && flags::QUAD_GRADIENT >> CLASS_SHIFT == 0b100,
+            "the class index is the variant's high bit and the gradient bit"
+        );
+        const CLASS: [u8; 6] = [Run::SLIM | Run::NO_INSET, 0, 0, 0, Run::NO_INSET, 0];
         let wide = || x1 - x0 >= Run::WIDE_SPAN && y1 - y0 >= Run::WIDE_SPAN;
         // Not a snapped plain rect (rounded, or a shadow): one test, then the
-        // slim bit, and no float work.
+        // class, and no float work.
         if self.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK) != flags::SNAP
             || self.radii != [0, 0]
         {
-            return u8::from(self.flags & flags::QUAD_FULL == 0) * Run::SLIM;
+            return CLASS[((self.flags >> CLASS_SHIFT) & 0b101) as usize];
         }
         // A snapped plain rect is slim unless it has a full bit. Tested as a
         // return of its own, the flat one (a chart's bar, a table's cell)
@@ -360,9 +378,9 @@ impl Footprint for QuadRec {
         // and ORed in (+1.5 %).
         if self.flags & RECT_FULL != 0 {
             // A square gradient strip: plain, and full.
-            return Run::SNAPPED_PLAIN | (u8::from(wide()) * Run::WIDE);
+            return Run::SNAPPED_PLAIN | Run::NO_INSET | (u8::from(wide()) * Run::WIDE);
         }
-        Run::SNAPPED_PLAIN | Run::SLIM | (u8::from(wide()) * Run::WIDE)
+        Run::SNAPPED_PLAIN | Run::SLIM | Run::NO_INSET | (u8::from(wide()) * Run::WIDE)
     }
 }
 
@@ -575,8 +593,9 @@ mod tests {
 
     #[test]
     fn only_snapped_plain_quads_allow_run_flags() {
-        let slim = Run::SLIM;
-        let both = Run::SNAPPED_PLAIN | Run::WIDE;
+        // Every quad but an inset shadow has no inset.
+        let slim = Run::SLIM | Run::NO_INSET;
+        let both = Run::SNAPPED_PLAIN | Run::WIDE | Run::NO_INSET;
         let quad = |rect| QuadRec::new(rect, Paint::slot(1), R0);
         let snapped = |rect| quad(rect).with_common_flags(flags::SNAP);
         // Corners in either order; a border is inset, so it is plain.
@@ -592,20 +611,16 @@ mod tests {
             both | slim
         );
         // Under two units on an axis: plain, not wide.
-        assert_eq!(
-            flags_of(&snapped([0.0, 0.0, 10.0, 1.9])),
-            Run::SNAPPED_PLAIN | slim
-        );
-        assert_eq!(
-            flags_of(&snapped([0.0, 0.0, 1.0, 10.0])),
-            Run::SNAPPED_PLAIN | slim
-        );
-        assert_eq!(
-            flags_of(&snapped([0.0, 0.0, f32::NAN, 10.0])),
-            Run::SNAPPED_PLAIN | slim
-        );
+        for rect in [
+            [0.0, 0.0, 10.0, 1.9],
+            [0.0, 0.0, 1.0, 10.0],
+            [0.0, 0.0, f32::NAN, 10.0],
+        ] {
+            assert_eq!(flags_of(&snapped(rect)), Run::SNAPPED_PLAIN | slim);
+        }
         // Not snapped, rounded, or a shadow (outer or inset): not plain.
-        // All but the inset shadow and a gradient are slim.
+        // All but the inset shadow and a gradient are slim; only the inset
+        // shadow has an inset.
         assert_eq!(flags_of(&quad([0.0, 0.0, 10.0, 10.0])), slim);
         assert_eq!(
             flags_of(&snapped([0.0, 0.0, 10.0, 10.0]).with_radii([0.0, 0.0, 0.5, 0.0])),
@@ -614,7 +629,7 @@ mod tests {
         let rounded_grad = quad([0.0, 0.0, 10.0, 10.0])
             .with_radii([2.0; 4])
             .with_gradient(Paint::slot(2), 90.0);
-        assert_eq!(flags_of(&rounded_grad), 0);
+        assert_eq!(flags_of(&rounded_grad), Run::NO_INSET);
         let shadow = QuadRec::shadow([0.0, 0.0, 10.0, 10.0], Paint::slot(1), 0.0, 0.0, R0)
             .with_common_flags(flags::SNAP);
         assert_eq!(flags_of(&shadow), slim);
@@ -628,13 +643,26 @@ mod tests {
         )
         .with_common_flags(flags::SNAP);
         assert_eq!(flags_of(&inset_shadow), 0);
+        // The reserved variant 3 (which draws nothing) is counted an inset:
+        // its run draws with the inset strip, which draws it as nothing too.
+        let mut reserved = quad([0.0, 0.0, 10.0, 10.0]);
+        reserved.flags |= flags::QUAD_VARIANT_MASK;
+        assert_eq!(flags_of(&reserved), 0);
+        let mut graded = inset_shadow;
+        graded.flags |= flags::QUAD_GRADIENT;
+        assert_eq!(
+            flags_of(&graded),
+            0,
+            "a gradient bit on an inset shadow keeps it an inset"
+        );
         let line = LineRec::new([0.0, 3.0], [8.0, 3.0], 4.0, Paint::slot(1), R0)
             .with_common_flags(flags::SNAP);
         assert_eq!(flags_of(&line), 0);
     }
 
     /// [`QuadRec::run_flags`], which tests the plain class before the slim
-    /// bit, classifies as the slim-first formula it replaced: every
+    /// bit and reads the class from a table, classifies as the slim-first
+    /// formula it replaced (with the inset bit by its own test): every
     /// combination of the flag bits a quad uses (all of `QUAD_FULL` among
     /// them), three gradient angles, zero and non-zero radii (-0 among
     /// them), on wide, thin, unordered, empty and NaN rects, with the bounds
@@ -642,8 +670,13 @@ mod tests {
     /// takes every snapped plain rect as slim (planted) is told apart.
     #[test]
     fn run_flags_match_the_slim_first_formula() {
+        fn class(quad: &QuadRec) -> u8 {
+            let inset = quad.flags & (2 << flags::QUAD_VARIANT_SHIFT) != 0;
+            (u8::from(quad.flags & flags::QUAD_FULL == 0) * Run::SLIM)
+                | (u8::from(!inset) * Run::NO_INSET)
+        }
         fn slim_first(quad: &QuadRec, [x0, y0, x1, y1]: [f32; 4]) -> u8 {
-            let slim = u8::from(quad.flags & flags::QUAD_FULL == 0) * Run::SLIM;
+            let slim = class(quad);
             if quad.flags & (flags::SNAP | flags::QUAD_VARIANT_MASK) != flags::SNAP
                 || quad.radii != [0, 0]
             {
@@ -657,9 +690,12 @@ mod tests {
                 && quad.radii == [0, 0]
             {
                 let wide = x1 - x0 >= Run::WIDE_SPAN && y1 - y0 >= Run::WIDE_SPAN;
-                return Run::SNAPPED_PLAIN | Run::SLIM | (u8::from(wide) * Run::WIDE);
+                return Run::SNAPPED_PLAIN
+                    | Run::SLIM
+                    | Run::NO_INSET
+                    | (u8::from(wide) * Run::WIDE);
             }
-            u8::from(quad.flags & flags::QUAD_FULL == 0) * Run::SLIM
+            class(quad)
         }
         let bits = [
             flags::SNAP,
