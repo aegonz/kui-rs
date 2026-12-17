@@ -847,7 +847,7 @@ pub(super) fn measure(name: &str, advisory: bool, frame: impl FnMut(u64)) -> Wor
 }
 
 /// Warm up for `warmup` frames, then count `frames` over one interval.
-fn measure_for(
+pub(super) fn measure_for(
     name: &str,
     advisory: bool,
     warmup: u64,

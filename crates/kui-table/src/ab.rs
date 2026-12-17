@@ -30,9 +30,10 @@
 //! and a scroll of one window step, which re-keys at most 2 slots.
 //!
 //! The fed table's frames (`fed`: [`DragLoad`], [`FlingLoad`],
-//! [`TicksLoad`], [`ResortLoad`], [`FedScrollLoad`] and [`FedArrowLoad`])
-//! mount a table whose rows a data worker orders, for design 1.5 §6.1's
-//! rows past W6a-1's, and the fed table's arrow.
+//! [`TicksLoad`], [`ResortLoad`], [`FedScrollLoad`], [`FedArrowLoad`] and
+//! [`FedResizeLoad`]) mount a table whose rows a data worker orders, for
+//! design 1.5 §6.1's fed-table rows, the fed table's arrow and its column
+//! resize (over figures, and over names at a new width every frame).
 //!
 //! The caller brings the theme and the fonts, so the table reaches no theme
 //! crate and no test font of its own (kui-core's dependency gate).
@@ -55,7 +56,9 @@ use kui_widgets::{Component, Theme, Ui};
 use crate::{Cell, Col, Level, RowAction, RowInk, RowKey, Slot, Source, Table, TableState, Tone};
 
 mod fed;
-pub use fed::{Drag, DragLoad, FedArrowLoad, FedScrollLoad, FlingLoad, ResortLoad, TicksLoad};
+pub use fed::{
+    Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad, FlingLoad, ResortLoad, TicksLoad,
+};
 
 /// The keys the table names.
 const TOTAL_KEYS: usize = 256;

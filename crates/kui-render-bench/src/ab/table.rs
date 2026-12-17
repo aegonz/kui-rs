@@ -32,6 +32,15 @@
 //!   24-slot table over 100,000 rows, 10 rows shown, inside the reveal's
 //!   margin, then the frame, which repaints only the selection node: the
 //!   fed table's `table/arrow`.
+//! - `table/resize_drag_100k`: per frame a column resize drag on a fed
+//!   table over 100,000 rows in 8 columns, 30 rows shown, moving the first
+//!   column's edge a point, then the frame, which lays out and paints the
+//!   head and the realized slots, never the rows. Its 16 widths repeat, so
+//!   every shape is the cache's once warm.
+//! - `table/resize_drag_text_100k`: the drag over a column of names, in a
+//!   point a frame, a width not seen before each frame, so each frame cuts
+//!   the names in view anew and shapes each cut (60 frames after 4, the
+//!   drag's room to the least; advisory).
 //!
 //! The frames are `kui_table::ab`'s, as the `widgets/` workloads' are
 //! kui-widgets' (base's copy of this file is built against head's crates),
@@ -42,11 +51,11 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use kui_table::ab::{
-    Arm, ArrowLoad, Drag, DragLoad, FedArrowLoad, FedScrollLoad, FlingLoad, ResortLoad, ScrollLoad,
-    ShiftLoad, StepLoad, TickLoad, TicksLoad,
+    Arm, ArrowLoad, Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad, FlingLoad,
+    ResortLoad, ScrollLoad, ShiftLoad, StepLoad, TickLoad, TicksLoad,
 };
 
-use super::cells::measure;
+use super::cells::{measure, measure_for};
 use super::compare::WorkloadRun;
 
 /// The table's live tick (MT-D3 §3.10).
@@ -85,6 +94,10 @@ const RESORT: &str = "table/resort_apply_100k";
 const FED_SCROLL: &str = "table/scroll_in_window_1m";
 /// An arrow key on a fed table.
 const FED_ARROW: &str = "table/arrow_fed_100k";
+/// A column resize drag on a fed table.
+const FED_RESIZE: &str = "table/resize_drag_100k";
+/// The drag over a column of names, at a new width every frame.
+const FED_RESIZE_TEXT: &str = "table/resize_drag_text_100k";
 
 /// The workloads, in report order: a slice, as [`super::cells::NAMES`]
 /// explains.
@@ -107,6 +120,8 @@ pub const NAMES: &[&str] = &[
     RESORT,
     FED_SCROLL,
     FED_ARROW,
+    FED_RESIZE,
+    FED_RESIZE_TEXT,
 ];
 
 /// Run the workload `name` (one of [`NAMES`]).
@@ -178,6 +193,13 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
 fn run_fed(name: &str, advisory: bool) -> Option<WorkloadRun> {
     let theme = &kui_theme_rubber::THEME;
     let fonts = || Arc::new(kui_text::testing::plex_sans());
+    if name == FED_RESIZE_TEXT {
+        // In a point a frame: the column's room to the least holds 64.
+        let mut load = FedResizeLoad::text(theme, fonts());
+        return Some(measure_for(name, advisory, 4, 60, |_| {
+            black_box(load.step());
+        }));
+    }
     if let Some(&(_, count, drag)) = DRAGS.iter().find(|(n, _, _)| *n == name) {
         let mut load = DragLoad::new(theme, fonts(), count, drag);
         return Some(measure(name, advisory, |_| {
@@ -203,6 +225,10 @@ fn run_fed(name: &str, advisory: bool) -> Option<WorkloadRun> {
         }
         FED_ARROW => {
             let mut load = FedArrowLoad::new(theme, fonts());
+            Box::new(move || load.step())
+        }
+        FED_RESIZE => {
+            let mut load = FedResizeLoad::new(theme, fonts());
             Box::new(move || load.step())
         }
         _ => return None,
