@@ -290,6 +290,19 @@ pub struct WindowCounts {
 
 #[cfg(feature = "metrics")]
 impl WindowCounts {
+    /// A window's counts, all zero, beside its loop's `wake` slot.
+    fn shared(wake: &Arc<WakeSlot>) -> Arc<Self> {
+        Arc::new(Self {
+            wake: Arc::clone(wake),
+            builds: std::sync::atomic::AtomicU64::new(0),
+            frames: std::sync::atomic::AtomicU64::new(0),
+            ingests: std::sync::atomic::AtomicU64::new(0),
+            replans: std::sync::atomic::AtomicU64::new(0),
+            staged: std::sync::atomic::AtomicU64::new(0),
+            upload_waits: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
     /// The window loop's wakes so far ([`WakeSlot::wakes`]).
     pub fn wakes(&self) -> u64 {
         self.wake.wakes()
@@ -910,8 +923,9 @@ impl<'w> AppearanceCx<'w> {
     }
 }
 
-/// What an app's locale handler works with ([`SetupCx::on_locale`]): the
-/// window's [`Lease`] (by [`Deref`] / [`DerefMut`]), whose
+/// What an app's locale handler works with ([`SetupCx::on_locale`]).
+///
+/// The window's [`Lease`] (by [`Deref`] / [`DerefMut`]), whose
 /// [`Lease::locale`] and [`Lease::today`] are the new facts, and which of
 /// them moved.
 ///
@@ -1239,28 +1253,12 @@ impl CoreWindow {
         let delta = FrameDelta::with_capacity(delta_capacity(&config));
         let cover = Arc::new(Cover::default());
         #[cfg(feature = "metrics")]
-        let counts = Arc::new(WindowCounts {
-            wake: Arc::clone(wake),
-            builds: std::sync::atomic::AtomicU64::new(0),
-            frames: std::sync::atomic::AtomicU64::new(0),
-            ingests: std::sync::atomic::AtomicU64::new(0),
-            replans: std::sync::atomic::AtomicU64::new(0),
-            staged: std::sync::atomic::AtomicU64::new(0),
-            upload_waits: std::sync::atomic::AtomicU64::new(0),
-        });
+        let counts = WindowCounts::shared(wake);
         let mut unrooted = unrooted_for_window(config, wake, &cover);
         unrooted.set_viewport(viewport.width, viewport.height, viewport.scale);
         unrooted.set_motion_cap(os_motion_cap(appearance));
         #[cfg(feature = "metrics")]
-        let (
-            body,
-            (on_appearance, on_locale),
-            on_close,
-            on_app_event,
-            setup_background,
-            timings,
-            probe,
-        ) = {
+        let (body, on_appearance, on_locale, on_close, on_app, setup_bg, timings, probe) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
@@ -1277,7 +1275,8 @@ impl CoreWindow {
             let body = root(&mut cx);
             (
                 body,
-                (cx.on_appearance, cx.on_locale),
+                cx.on_appearance,
+                cx.on_locale,
                 cx.on_close,
                 cx.on_app_event,
                 cx.background,
@@ -1286,7 +1285,7 @@ impl CoreWindow {
             )
         };
         #[cfg(not(feature = "metrics"))]
-        let (body, (on_appearance, on_locale), on_close, on_app_event, setup_background) = {
+        let (body, on_appearance, on_locale, on_close, on_app, setup_bg) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
@@ -1300,7 +1299,8 @@ impl CoreWindow {
             let body = root(&mut cx);
             (
                 body,
-                (cx.on_appearance, cx.on_locale),
+                cx.on_appearance,
+                cx.on_locale,
                 cx.on_close,
                 cx.on_app_event,
                 cx.background,
@@ -1341,11 +1341,11 @@ impl CoreWindow {
             on_appearance,
             on_locale,
             on_close,
-            on_app_event,
+            on_app_event: on_app,
             background: None,
             pending_surface_background: None,
             clear_background: None,
-            setup_background,
+            setup_background: setup_bg,
             text_dropped: 0,
             ime: None,
             ime_unmeasured: false,
