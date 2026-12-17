@@ -3191,7 +3191,14 @@ pub enum UnfocusedHomes {
 }
 
 /// A tab view's deck for [`KeyRouteUnfocusedLoad`]: shows its first page
-/// and puts the others to sleep, as a tab view puts its hidden pages.
+/// and puts the others to sleep, as a tab view puts its hidden pages. Its
+/// Measure leaves the sleeping pages out, as it must (a sleeping child is
+/// never measured), so they are hidden by the layout too; a key home's
+/// check tests the sleep before the layout, so a press passes over a
+/// sleeping home without the layout walk. The load's test asks the core
+/// that the three pages sleep, so a deck that stopped putting them to
+/// sleep fails it rather than turn the row into homes hidden by the layout
+/// alone.
 struct KeyHomeDeck {
     pages: [Option<NodeId>; KeyRouteUnfocusedLoad::HOMES],
 }
@@ -6625,7 +6632,12 @@ mod tests {
     /// goes to the root alone with no key home named or with four stale
     /// ones, through the one home named first, and through the oldest of
     /// four when the three newest sleep; each frame's own debug check holds
-    /// the route, and the homes' and root's counts say the same here.
+    /// the route, and the homes' and root's counts say the same here. What
+    /// each row passes over is pinned too: the homes on the three hidden
+    /// pages sleep (not only hidden by the layout), and the four stale
+    /// homes stay named through every frame (no naming freed their places).
+    /// Not pinned: that the sleeping homes keep `KEYS` (no test reads a
+    /// node's flags here); the load mounts all four with it.
     #[test]
     fn the_unfocused_key_route_loads_take_their_routes() {
         for which in [
@@ -6641,6 +6653,30 @@ mod tests {
                 UnfocusedHomes::None | UnfocusedHomes::FourStale => None,
             };
             assert_eq!(load.key_home(), hears, "{which:?}");
+            let named: Vec<NodeId> = match which {
+                UnfocusedHomes::None => Vec::new(),
+                UnfocusedHomes::One => vec![load.homes[0]],
+                UnfocusedHomes::FourOldestHears | UnfocusedHomes::FourStale => {
+                    load.homes.iter().rev().copied().collect()
+                }
+            };
+            assert_eq!(
+                load.phases.key_homes_named(),
+                named,
+                "{which:?}: the homes named, the newest first"
+            );
+            let sleeps = |load: &KeyRouteUnfocusedLoad, when: &str| {
+                if which != UnfocusedHomes::FourStale {
+                    for (i, &home) in load.homes.iter().enumerate() {
+                        assert_eq!(
+                            load.phases.asleep(home),
+                            i != 0,
+                            "{which:?} {when}: home {i} sleeps on a hidden page, the first page's does not"
+                        );
+                    }
+                }
+            };
+            sleeps(&load, "before the frames");
             for k in 0..64 {
                 assert_eq!(
                     load.frame(k),
@@ -6648,6 +6684,12 @@ mod tests {
                     "{which:?}: the press reaches the root"
                 );
             }
+            assert_eq!(
+                load.phases.key_homes_named(),
+                named,
+                "{which:?}: the frames name and free no home"
+            );
+            sleeps(&load, "after the frames");
             for (i, &home) in load.homes.iter().enumerate() {
                 let want = match which {
                     UnfocusedHomes::FourStale => None,
