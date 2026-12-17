@@ -117,13 +117,15 @@ fn a_render_run_reports_what_the_names_list() {
     );
     // An open menu's hover step in the band (design 1.4 §10, M2's
     // renderer half) costs at most 200,000 frame-thread instructions a
-    // frame in release, the window's own step included: about 170,000
-    // there (2026-12-16). The timing check holds that bar (its ceiling
-    // rule, `render::CEILINGS`), in the release build it measures. This
-    // test is a smoke check in the profile it is built in, each with its
-    // own bar: the floor's bench profile (thin LTO, 16 codegen units)
-    // counts about 200,000, held under 240,000; the dev profile (opt-level
-    // 1, debug assertions) about 502,000, held under 600,000.
+    // frame in release, the window's own step included: 166,222 there
+    // (2026-12-16), 16.9 % under. The timing check holds that bar (its
+    // ceiling rule, `render::CEILINGS`), in the release build it measures.
+    // This test is a smoke check in the profile it is built in, each with
+    // its own bar: the floor's bench profile (thin LTO, 16 codegen units)
+    // counts about 170,570, held under 240,000; the dev profile (opt-level
+    // 1, debug assertions) 494,504 to 506,540 over three runs, and with
+    // every feature on (`--all-features`, as clippy and the floor build
+    // it) 500,733 to 510,502, held under 600,000 (2026-12-16).
     let menu = runs
         .iter()
         .find(|run| run.workload == "render/band_menu_40")
@@ -136,7 +138,14 @@ fn a_render_run_reports_what_the_names_list() {
     };
     assert!(
         per_frame <= bar,
-        "render/band_menu_40: {per_frame} frame-thread instructions a frame, over the bar of {bar}"
+        "render/band_menu_40: {per_frame} frame-thread instructions a frame, over this \
+         profile's smoke bar of {bar}. The real bar is the timing check's ceiling \
+         (render::CEILINGS, 200,000 in release). If the release count is still under it, \
+         raise this smoke bar. If it is past it, cut the cost this change adds, or raise \
+         CEILINGS in the same PR (in a PR of its own when a toolchain, wgpu or macOS update \
+         moved it), with a `ceiling-change:` line and the release reading; that PR's check \
+         fails, and it merges only by hand, with the owner's yes (the A/B check notes, \
+         \"Crossing a ceiling\")"
     );
 }
 

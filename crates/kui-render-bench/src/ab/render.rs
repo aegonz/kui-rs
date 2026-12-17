@@ -311,9 +311,9 @@ const FX_BURST_64: &str = "fx/burst_64";
 ///
 /// Frame-thread instructions per frame in the release build the check
 /// measures. `render/band_menu_40` holds design 1.4 M2: at most 200,000
-/// (`render/band_tick`'s 140,614 and room for about ten draws); it read about
-/// 170,000 (2026-12-16). A change that must cross a budget raises it here in
-/// the same PR (the A/B check notes, "The rules").
+/// (`render/band_tick`'s 140,614 and room for about ten draws); it read
+/// 166,222 (2026-12-16), 16.9 % under. A change that must cross a budget
+/// raises it here in the same PR (the A/B check notes, "The rules").
 pub const CEILINGS: &[Ceiling] = &[Ceiling {
     workload: BAND_MENU_40,
     bar: 200_000.0,
