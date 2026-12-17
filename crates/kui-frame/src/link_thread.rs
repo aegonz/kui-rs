@@ -61,11 +61,22 @@
 //! so a source's or sink's `Drop` may use a [`LinkHandle`]. A panic on the
 //! thread aborts the process, as release builds (`panic = "abort"`) do
 //! anyway: every window depends on this thread, so it must not die silently.
+//!
+//! With `metrics` the thread counts, in kui-frame's `pace_counters` (which
+//! says where each is taken), each spin's length, each paced frame start's
+//! fire lateness and whether a spin led to it, and how far past its end
+//! each timed wait woke: from the clock reads above, none added. A fire, a
+//! spin and an overshoot each keep their instants, and all are recorded
+//! before the next park, after the pass's fires and hook, or before an
+//! entry's removal or the thread's shutdown. Without it the pass counts
+//! nothing.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "metrics")]
+use crate::pace_counters::{LinkCells, link_cells};
 use crate::{LinkSink, VsyncSource};
 
 #[cfg(target_os = "macos")]
@@ -258,6 +269,70 @@ struct State {
     /// While the thread spins, the spin's end (`Shared::spin_end`); `None`
     /// otherwise, so an arm between spins touches no atomic.
     spin_end: Option<u64>,
+    /// What the thread counts (`metrics`).
+    #[cfg(feature = "metrics")]
+    counting: Counting,
+}
+
+/// What the link thread counts in [`crate::pace_counters`] (`metrics`),
+/// kept in its registry.
+#[cfg(feature = "metrics")]
+struct Counting {
+    /// Where it counts: the process-wide cells, or a test's own.
+    cells: &'static LinkCells,
+    /// The thread's last park ended in a spin.
+    spun: bool,
+    /// The instant the last park's timed wait was asked to end, when that
+    /// wait timed out and no pass has counted its overshoot yet.
+    parked_until: Option<Instant>,
+    /// A timed-out wait's end and the next pass's clock read, recorded
+    /// before the next park ([`Counting::flush`]).
+    woke: Option<(Instant, Instant)>,
+    /// The last spin's first and last clock reads, recorded before the
+    /// next park.
+    spin: Option<(Instant, Instant)>,
+}
+
+/// Record what the passes since the last park kept (`metrics`): each
+/// paced frame start's fire, the last park's spin and its timed wait's
+/// overshoot. Called before a park, after the passes' fires and hooks,
+/// which recording would delay, and before an entry's removal or the
+/// thread's shutdown, which would drop what is kept.
+#[cfg(feature = "metrics")]
+fn flush_counts(state: &mut State) {
+    let counting = &mut state.counting;
+    for entry in &mut state.entries {
+        if let Some((at, fired, spun)) = entry.fired.take() {
+            counting
+                .cells
+                .fire_marked(fired.saturating_duration_since(at), spun);
+        }
+    }
+    if let Some((until, woke)) = counting.woke.take() {
+        counting
+            .cells
+            .park_over
+            .record(woke.saturating_duration_since(until));
+    }
+    if let Some((from, to)) = counting.spin.take() {
+        counting
+            .cells
+            .spin
+            .record(to.saturating_duration_since(from));
+    }
+}
+
+#[cfg(feature = "metrics")]
+impl Default for Counting {
+    fn default() -> Self {
+        Self {
+            cells: link_cells(),
+            spun: false,
+            parked_until: None,
+            woke: None,
+            spin: None,
+        }
+    }
 }
 
 struct Entry {
@@ -273,6 +348,16 @@ struct Entry {
     /// entry's hook ran still runs its own on the next (late: counted past
     /// its start).
     mark: Option<(u64, Instant)>,
+    /// `deadline` was armed as a paced frame's start
+    /// ([`LinkControl::arm_frame_start`]), with a hook or without
+    /// (`metrics`: its fire is counted).
+    #[cfg(feature = "metrics")]
+    frame_start: bool,
+    /// Its last frame start's fire, kept for [`flush_counts`]: the armed
+    /// instant, the firing pass's clock read and whether that pass
+    /// followed a spin (`metrics`).
+    #[cfg(feature = "metrics")]
+    fired: Option<(Instant, Instant, bool)>,
     hook: Option<Arc<dyn FrameStartHook>>,
     period: Option<Duration>,
     removed: bool,
@@ -344,6 +429,10 @@ impl LinkThread {
             want_running: false,
             deadline: None,
             mark: None,
+            #[cfg(feature = "metrics")]
+            frame_start: false,
+            #[cfg(feature = "metrics")]
+            fired: None,
             hook,
             period: None,
             removed: false,
@@ -441,6 +530,10 @@ impl LinkHandle {
             let state = &mut *guard;
             if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == self.id) {
                 entry.deadline = Some(at);
+                #[cfg(feature = "metrics")]
+                {
+                    entry.frame_start = mark.is_some();
+                }
                 entry.mark = mark
                     .filter(|_| entry.hook.is_some())
                     .map(|start| (start, at));
@@ -491,6 +584,8 @@ fn run(shared: &Shared) {
     let mut stretch = INITIAL_STRETCH;
     loop {
         if state.shutdown {
+            #[cfg(feature = "metrics")]
+            flush_counts(&mut state);
             for entry in &mut state.entries {
                 if entry.source.is_running() {
                     entry.source.stop();
@@ -498,11 +593,20 @@ fn run(shared: &Shared) {
             }
             return;
         }
+        #[cfg(feature = "metrics")]
+        if state.entries.iter().any(|entry| entry.removed) {
+            flush_counts(&mut state);
+        }
         let removed: Vec<Entry> = state
             .entries
             .extract_if(.., |entry| entry.removed)
             .collect();
         if !removed.is_empty() {
+            // The stops would count as the last park's overshoot.
+            #[cfg(feature = "metrics")]
+            {
+                state.counting.parked_until = None;
+            }
             // Unlocked, so a source's or sink's `Drop` may use a LinkHandle.
             drop(state);
             for mut entry in removed {
@@ -522,6 +626,8 @@ fn run(shared: &Shared) {
             state = lock(&shared.state);
             continue;
         }
+        #[cfg(feature = "metrics")]
+        flush_counts(&mut state);
         state = park(shared, state, earliest, &mut stretch);
     }
 }
@@ -544,7 +650,12 @@ impl HookDue {
 /// the earliest marked start [`PREWARM_MAX_LEAD`] or less ahead (or one
 /// fired on this pass), its mark taken. `run` has already taken out the
 /// removed entries.
+///
+/// With `metrics`, `now` also ends the overshoot of the last park's timed
+/// wait, when it timed out, and times each paced frame start it fires.
 fn service(state: &mut State, now: Instant) -> (Option<Instant>, Option<HookDue>) {
+    #[cfg(feature = "metrics")]
+    let (cells, spun) = (state.counting.cells, state.counting.spun);
     let mut earliest = None;
     // The entry whose marked start comes first among those due a hook.
     let mut marked: Option<(Instant, usize)> = None;
@@ -571,9 +682,23 @@ fn service(state: &mut State, now: Instant) -> (Option<Instant>, Option<HookDue>
             Some(at) if at <= now => {
                 entry.deadline = None;
                 entry.sink.deadline(at);
+                #[cfg(feature = "metrics")]
+                if entry.frame_start
+                    && let Some((at, fired, spun)) = entry.fired.replace((at, now, spun))
+                {
+                    // A second fire before a park: the first is recorded
+                    // now rather than lost.
+                    cells.fire_marked(fired.saturating_duration_since(at), spun);
+                }
             }
             pending => earliest = earlier(earliest, pending),
         }
+    }
+    // After the fires: a timed-out wait's overshoot ends at this pass's
+    // clock read, recorded before the next park.
+    #[cfg(feature = "metrics")]
+    if let Some(until) = state.counting.parked_until.take() {
+        state.counting.woke = Some((until, now));
     }
     // Another entry's deadline due within HOOK_DEFER, and before the
     // hook's start, comes first: the hook waits for a pass after it
@@ -609,6 +734,10 @@ fn service(state: &mut State, now: Instant) -> (Option<Instant>, Option<HookDue>
 /// [`MIN_MEASURED_WAIT`] that times out updates `stretch` from its
 /// overshoot. Inside the spin tail, spin to `earliest` with the registry
 /// unlocked, or to an earlier deadline armed during the spin ([`spin`]).
+///
+/// With `metrics` it notes whether it spun, the spin's length (from `now`
+/// to the spin's last clock read), and the end a timed-out wait was asked
+/// for, which the next pass's clock read closes ([`service`]).
 fn park<'a>(
     shared: &'a Shared,
     state: MutexGuard<'a, State>,
@@ -627,6 +756,10 @@ fn park_within<'a>(
     stretch: &mut f64,
     tail: Duration,
 ) -> MutexGuard<'a, State> {
+    #[cfg(feature = "metrics")]
+    {
+        state.counting.spun = false;
+    }
     let Some(due) = earliest else {
         return shared
             .changed
@@ -646,6 +779,14 @@ fn park_within<'a>(
                 .max(overshoot.as_secs_f64() / wait.as_secs_f64())
                 .min(MAX_STRETCH);
         }
+        #[cfg(feature = "metrics")]
+        let state = {
+            let mut state = state;
+            if result.timed_out() {
+                state.counting.parked_until = Some(now + wait);
+            }
+            state
+        };
         return state;
     }
     // Under the lock: every deadline armed before this reached `service`,
@@ -655,18 +796,31 @@ fn park_within<'a>(
     state.spin_end = Some(end);
     shared.spin_end.store(end, Ordering::Relaxed);
     drop(state);
-    spin(shared);
+    #[cfg_attr(
+        not(feature = "metrics"),
+        expect(unused_variables, reason = "counted with metrics only")
+    )]
+    let spun_to = spin(shared);
     let mut state = lock(&shared.state);
     state.spin_end = None;
+    #[cfg(feature = "metrics")]
+    {
+        state.counting.spun = true;
+        state.counting.spin = Some((now, spun_to));
+    }
     state
 }
 
 /// Spin until the spin's end (`Shared::spin_end`), which a deadline armed
-/// during the spin moves sooner. A deadline disarmed after it moved the end
-/// only ends the spin early: the next pass finds nothing to fire and parks
-/// again.
-fn spin(shared: &Shared) {
-    while shared.nanos(Instant::now()) < shared.spin_end.load(Ordering::Relaxed) {
+/// during the spin moves sooner, and return the clock read that ended it.
+/// A deadline disarmed after it moved the end only ends the spin early:
+/// the next pass finds nothing to fire and parks again.
+fn spin(shared: &Shared) -> Instant {
+    loop {
+        let now = Instant::now();
+        if shared.nanos(now) >= shared.spin_end.load(Ordering::Relaxed) {
+            return now;
+        }
         std::hint::spin_loop();
     }
 }
@@ -1393,6 +1547,10 @@ mod tests {
                 want_running: false,
                 deadline: None,
                 mark: None,
+                #[cfg(feature = "metrics")]
+                frame_start: false,
+                #[cfg(feature = "metrics")]
+                fired: None,
                 hook: Some(Arc::clone(*hook) as Arc<dyn FrameStartHook>),
                 period: None,
                 removed: false,
@@ -1731,6 +1889,280 @@ mod tests {
 
     fn ns(duration: Duration) -> i64 {
         i64::try_from(duration.as_nanos()).expect("a short duration")
+    }
+
+    /// The thread's counts (`metrics`, [`crate::pace_counters`]), each test
+    /// on cells of its own: other tests' threads count into the
+    /// process-wide ones.
+    #[cfg(feature = "metrics")]
+    mod counts {
+        use super::*;
+        use crate::pace_counters::{LinkCells, PaceCounters, PaceWaitCells};
+
+        const US: Duration = Duration::from_micros(1);
+
+        fn read(cells: &LinkCells) -> PaceCounters {
+            PaceCounters::read(&PaceWaitCells::new(), cells)
+        }
+
+        /// A registry with one entry with no hook, counting into `cells`.
+        fn counted_state(log: &Arc<Log>, cells: &'static LinkCells) -> State {
+            let mut state = State::default();
+            state.counting.cells = cells;
+            state.entries.push(Entry {
+                id: 0,
+                source: idle_source(log),
+                sink: log.clone(),
+                want_running: false,
+                deadline: None,
+                mark: None,
+                frame_start: false,
+                fired: None,
+                hook: None,
+                period: None,
+                removed: false,
+            });
+            state
+        }
+
+        /// A pass counts a frame start's fire, how late its clock read is,
+        /// and whether the pass followed a spin; another deadline's fire,
+        /// and a start not yet due, count nothing.
+        #[test]
+        fn a_pass_counts_a_frame_starts_fire_and_no_other_deadlines() {
+            static CELLS: LinkCells = LinkCells::new();
+            let log = Arc::new(Log::default());
+            let mut state = counted_state(&log, &CELLS);
+            let at = Instant::now();
+            let arm = |state: &mut State, frame_start: bool| {
+                state.entries[0].deadline = Some(at);
+                state.entries[0].frame_start = frame_start;
+            };
+            // A start fired 5 µs late, by a pass that followed no spin.
+            arm(&mut state, true);
+            service(&mut state, at + 5 * US);
+            // Two fired 2 µs and 1 µs late, each by a pass after a spin.
+            for late in [2 * US, US] {
+                state.counting.spun = true;
+                arm(&mut state, true);
+                service(&mut state, at + late);
+            }
+            // Another deadline, fired 40 µs late.
+            arm(&mut state, false);
+            service(&mut state, at + 40 * US);
+            // A start not yet due.
+            arm(&mut state, true);
+            service(
+                &mut state,
+                at.checked_sub(US).expect("a clock past its first µs"),
+            );
+            assert_eq!(log.deadline_count(), 4);
+            flush_counts(&mut state);
+            let counts = read(&CELLS);
+            let late = counts.link_late_marked;
+            assert_eq!((late.count, late.total_ns, late.max_ns), (3, 8_000, 5_000));
+            assert_eq!(counts.link_nospin_marked, 1, "one of three unspun");
+            assert_eq!(
+                (counts.link_spin.count, counts.link_park_over.count),
+                (0, 0)
+            );
+        }
+
+        /// The pass after a timed wait that timed out counts how far its
+        /// clock read is past the wait's end, once.
+        #[test]
+        fn the_pass_after_a_timed_out_wait_counts_its_overshoot_once() {
+            static CELLS: LinkCells = LinkCells::new();
+            let log = Arc::new(Log::default());
+            let mut state = counted_state(&log, &CELLS);
+            let until = Instant::now();
+            state.counting.parked_until = Some(until);
+            service(&mut state, until + 7 * US);
+            service(&mut state, until + 9 * US);
+            assert_eq!(
+                read(&CELLS).link_park_over.count,
+                0,
+                "kept, not yet recorded"
+            );
+            flush_counts(&mut state);
+            let over = read(&CELLS).link_park_over;
+            assert_eq!((over.count, over.total_ns), (1, 7_000));
+            assert_eq!(state.counting.parked_until, None);
+        }
+
+        /// A park inside the tail spins once, counted from its clock read
+        /// to the spin's last, and notes that it spun; a park past the tail
+        /// waits instead, notes no spin, and, timed out, leaves the wait's
+        /// end for the next pass. No link thread runs here: the test parks
+        /// on its own thread.
+        #[test]
+        fn a_park_counts_its_spin_or_leaves_its_timed_waits_end() {
+            static CELLS: LinkCells = LinkCells::new();
+            let shared = Shared::new();
+            lock(&shared.state).counting.cells = &CELLS;
+            let mut stretch = INITIAL_STRETCH;
+            let before = Instant::now();
+            let state = park_within(
+                &shared,
+                lock(&shared.state),
+                Some(before + Duration::from_millis(1)),
+                &mut stretch,
+                Duration::from_millis(2),
+            );
+            let after = Instant::now();
+            assert!(state.counting.spun, "the park spun");
+            assert_eq!(state.counting.parked_until, None);
+            let mut state = state;
+            assert_eq!(read(&CELLS).link_spin.count, 0, "kept, not yet recorded");
+            flush_counts(&mut state);
+            drop(state);
+            let spin = read(&CELLS).link_spin;
+            assert_eq!(spin.count, 1);
+            assert!(
+                i64::try_from(spin.max_ns).expect("short") <= ns(after - before),
+                "the spin is counted within the park"
+            );
+            // A spurious wake (not timed out) leaves no end, and a stop of
+            // the test past the due instant makes the park spin: either is
+            // tried again.
+            let (mut tries, mut spins) = (0, 1);
+            loop {
+                assert!(tries < TRIES, "no timed wait of {TRIES} timed out");
+                tries += 1;
+                let due = Instant::now() + Duration::from_millis(3);
+                let state = park_within(
+                    &shared,
+                    lock(&shared.state),
+                    Some(due),
+                    &mut stretch,
+                    Duration::ZERO,
+                );
+                if state.counting.spun {
+                    spins += 1;
+                    let mut state = state;
+                    flush_counts(&mut state);
+                    continue;
+                }
+                if let Some(until) = state.counting.parked_until {
+                    assert!(until <= due, "the wait's end is short of the due instant");
+                    break;
+                }
+            }
+            assert_eq!(read(&CELLS).link_spin.count, spins, "a wait counts no spin");
+        }
+
+        /// A deadline armed with `arm_deadline` through a handle fires on
+        /// a running thread and counts as no frame start's fire.
+        #[test]
+        fn a_running_threads_plain_deadline_is_not_a_frame_start() {
+            static CELLS: LinkCells = LinkCells::new();
+            let shared = Arc::new(Shared::new());
+            lock(&shared.state).counting.cells = &CELLS;
+            let thread_shared = Arc::clone(&shared);
+            let join = std::thread::Builder::new()
+                .name("kui-link-test-plain".to_owned())
+                .spawn(move || {
+                    let _abort = AbortOnPanic;
+                    run(&thread_shared);
+                })
+                .expect("spawn the link thread");
+            let thread = LinkThread { shared };
+            let log = Arc::new(Log::default());
+            let handle = thread.register(idle_source(&log), log.clone());
+            handle.arm_deadline(Instant::now() + Duration::from_millis(2));
+            log.wait_deadlines(1);
+            drop(handle);
+            drop(thread);
+            join.join().expect("the link thread ends");
+            let counts = read(&CELLS);
+            assert_eq!(
+                (counts.link_late_marked.count, counts.link_nospin_marked),
+                (0, 0),
+                "{counts:?}"
+            );
+        }
+
+        /// A fire kept for the next park is recorded when its entry is
+        /// removed first, or when the thread shuts down first: neither
+        /// drops it.
+        #[test]
+        fn a_kept_fire_is_recorded_at_a_removal_or_a_shutdown() {
+            static REMOVED: LinkCells = LinkCells::new();
+            static SHUT_DOWN: LinkCells = LinkCells::new();
+            let log = Arc::new(Log::default());
+            let at = Instant::now();
+            for (cells, removed) in [(&REMOVED, true), (&SHUT_DOWN, false)] {
+                let shared = Arc::new(Shared::new());
+                {
+                    let mut state = lock(&shared.state);
+                    *state = counted_state(&log, cells);
+                    state.entries[0].fired = Some((at, at + 3 * US, false));
+                    state.entries[0].removed = removed;
+                    state.shutdown = !removed;
+                }
+                let thread_shared = Arc::clone(&shared);
+                let join = std::thread::Builder::new()
+                    .name("kui-link-test-kept".to_owned())
+                    .spawn(move || {
+                        let _abort = AbortOnPanic;
+                        run(&thread_shared);
+                    })
+                    .expect("spawn the link thread");
+                // Removed first: the thread takes the entry out before it
+                // is told to stop.
+                while removed && !lock(&shared.state).entries.is_empty() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                drop(LinkThread { shared });
+                join.join().expect("the link thread ends");
+                let late = read(cells).link_late_marked;
+                assert_eq!(
+                    (late.count, late.total_ns),
+                    (1, 3_000),
+                    "removed first: {removed}"
+                );
+            }
+        }
+
+        /// On a running thread whose only deadlines are frame starts, each
+        /// fire is counted, and each either came after a spin, which was
+        /// counted, or is counted as unspun (a start the thread reached
+        /// from a timed wake, past the tail, when the machine is loaded).
+        #[test]
+        fn a_running_threads_frame_starts_are_spun_to_or_counted_unspun() {
+            const STARTS: u64 = 5;
+            static CELLS: LinkCells = LinkCells::new();
+            let shared = Arc::new(Shared::new());
+            lock(&shared.state).counting.cells = &CELLS;
+            let thread_shared = Arc::clone(&shared);
+            let join = std::thread::Builder::new()
+                .name("kui-link-test-counts".to_owned())
+                .spawn(move || {
+                    let _abort = AbortOnPanic;
+                    run(&thread_shared);
+                })
+                .expect("spawn the link thread");
+            let thread = LinkThread { shared };
+            let log = Arc::new(Log::default());
+            let handle = thread.register(idle_source(&log), log.clone());
+            for start in 0..STARTS {
+                handle.arm_frame_start(Instant::now() + Duration::from_millis(2), start);
+                log.wait_deadlines(usize::try_from(start).expect("few") + 1);
+            }
+            assert_eq!(u64::try_from(log.deadline_count()).expect("few"), STARTS);
+            // What the thread keeps is recorded before its next park, its
+            // entry's removal or its shutdown: end it, then read.
+            drop(handle);
+            drop(thread);
+            join.join().expect("the link thread ends");
+            let counts = read(&CELLS);
+            assert_eq!(counts.link_late_marked.count, STARTS, "{counts:?}");
+            assert_eq!(
+                counts.link_spin.count + counts.link_nospin_marked,
+                STARTS,
+                "each start spun to or counted unspun: {counts:?}"
+            );
+        }
     }
 }
 

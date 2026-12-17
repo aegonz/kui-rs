@@ -31,9 +31,18 @@
 //! them first ([`flush_room`]), after its first clock read: the frame's
 //! readiness (`Waited::from`, the work estimate's end) leaves them out, and
 //! the time they take comes out of the sleep, before the present call.
+//!
+//! **Counts (`metrics`).** The caller records each return's lateness and
+//! spin (`Waited::late`, `Waited::spun`) with `PaceWait::count` once its
+//! present call has returned, so nothing is added between the wait and the
+//! present call. They go to kui-frame's `pace_counters` (`pace_late`,
+//! `pace_spun`; that module says where each is taken), read through
+//! `crate::metrics::pace_counters`. Without `metrics` nothing is recorded.
 
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "metrics")]
+use kui_frame::pace_counters::{PaceWaitCells, pace_wait_cells};
 use kui_types::wake_defer;
 
 pub use kui_frame::PACE_MAX_SPIN;
@@ -80,10 +89,12 @@ pub fn flush_room(left: Duration, held: usize) -> bool {
 pub struct Waited {
     /// When it started: its first clock read, before it woke any held wake.
     pub from: Instant,
-    /// How long after the deadline it returned.
-    pub late: Duration,
-    /// How long it spun, from the spin's start to its return.
-    pub spun: Duration,
+    /// The deadline it waited for.
+    pub deadline: Instant,
+    /// The clock read it returned on: its first at or past the deadline.
+    pub end: Instant,
+    /// Its last clock read before its spin, when it spun.
+    pub spin_from: Option<Instant>,
     /// The sleeps it took.
     pub sleeps: u32,
     /// Whether it woke held wakes before its sleep ([`flush_room`]).
@@ -97,6 +108,28 @@ pub struct PaceWait {
     stretch: f64,
     #[cfg(target_os = "macos")]
     timebase: mach::Timebase,
+    /// Where its returns are counted (`metrics`): the process-wide cells,
+    /// or a test's own.
+    #[cfg(feature = "metrics")]
+    cells: &'static PaceWaitCells,
+}
+
+impl Waited {
+    /// How long after the deadline it returned. Worked out when asked,
+    /// not by the wait, which returns straight to its present call.
+    #[must_use]
+    pub fn late(&self) -> Duration {
+        self.end.saturating_duration_since(self.deadline)
+    }
+
+    /// How long it spun, from the spin's start to its return; zero when
+    /// it did not spin.
+    #[must_use]
+    pub fn spun(&self) -> Duration {
+        self.spin_from.map_or(Duration::ZERO, |from| {
+            self.end.saturating_duration_since(from)
+        })
+    }
 }
 
 impl Default for PaceWait {
@@ -113,6 +146,8 @@ impl PaceWait {
             stretch: INITIAL_STRETCH,
             #[cfg(target_os = "macos")]
             timebase: mach::Timebase::read(),
+            #[cfg(feature = "metrics")]
+            cells: pace_wait_cells(),
         }
     }
 
@@ -124,8 +159,9 @@ impl PaceWait {
         let from = Instant::now();
         let mut waited = Waited {
             from,
-            late: Duration::ZERO,
-            spun: Duration::ZERO,
+            deadline,
+            end: from,
+            spin_from: None,
             sleeps: 0,
             flushed: false,
         };
@@ -145,16 +181,15 @@ impl PaceWait {
                 .checked_duration_since(now)
                 .filter(|left| !left.is_zero())
             else {
-                waited.late = now.saturating_duration_since(deadline);
+                waited.end = now;
                 return waited;
             };
             if left <= PACE_MAX_SPIN {
                 while Instant::now() < deadline {
                     std::hint::spin_loop();
                 }
-                let end = Instant::now();
-                waited.spun = end - now;
-                waited.late = end - deadline;
+                waited.end = Instant::now();
+                waited.spin_from = Some(now);
                 return waited;
             }
             let sleep = (left - PACE_MAX_SPIN).div_f64(1.0 + self.stretch);
@@ -169,6 +204,14 @@ impl PaceWait {
             }
             now = woke;
         }
+    }
+
+    /// Record a return's lateness and spin (`metrics`). Called after the
+    /// present call the wait was for, so the record costs that call nothing.
+    #[cfg(feature = "metrics")]
+    #[inline]
+    pub fn count(&self, waited: &Waited) {
+        self.cells.record(waited.late(), waited.spun());
     }
 
     #[cfg(target_os = "macos")]
@@ -251,9 +294,9 @@ mod tests {
             assert!(Instant::now() >= deadline);
             assert!(waited.from >= before);
             assert!(
-                waited.spun <= PACE_MAX_SPIN + waited.late,
+                waited.spun() <= PACE_MAX_SPIN + waited.late(),
                 "spun {:?} on a {lead:?} wait ({waited:?})",
-                waited.spun
+                waited.spun()
             );
             let left = deadline.saturating_duration_since(waited.from);
             assert_eq!(
@@ -261,7 +304,7 @@ mod tests {
                 left > PACE_MAX_SPIN,
                 "{left:?} left at the start of a {lead:?} wait: {waited:?}"
             );
-            late.push(waited.late);
+            late.push(waited.late());
         }
         late.sort_unstable();
         late
@@ -302,11 +345,60 @@ mod tests {
         let mut wait = PaceWait::new();
         let past = Instant::now();
         let waited = wait.until(past);
-        assert_eq!((waited.sleeps, waited.spun), (0, Duration::ZERO));
+        assert_eq!((waited.sleeps, waited.spun()), (0, Duration::ZERO));
         let near = Instant::now() + Duration::from_micros(100);
         let waited = wait.until(near);
         assert_eq!(waited.sleeps, 0);
         assert!(Instant::now() >= near);
+        // Its first read came before the deadline (unless the test thread
+        // was descheduled past it): it spun from that read, and is late
+        // only from the deadline, after the spin's start.
+        if waited.from < near && !waited.flushed {
+            assert_eq!(waited.spin_from, Some(waited.from), "{waited:?}");
+            assert!(waited.spun() >= near - waited.from, "{waited:?}");
+            assert!(waited.late() < waited.spun(), "{waited:?}");
+        }
+    }
+
+    /// Each counted return records its lateness and its spin as it returned
+    /// them (`metrics`), on cells of the test's own: other tests' waits count
+    /// into the process-wide ones. A late frame's wait (spun 0), a wait
+    /// that only spins and one that sleeps first. A return not yet counted
+    /// records nothing.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn each_return_counts_its_lateness_and_spin() {
+        static CELLS: PaceWaitCells = PaceWaitCells::new();
+        let mut wait = PaceWait {
+            cells: &CELLS,
+            ..PaceWait::new()
+        };
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("a clock past its first ms");
+        let waits = [
+            wait.until(past),
+            wait.until(Instant::now() + Duration::from_micros(100)),
+            wait.until(Instant::now() + Duration::from_millis(2)),
+        ];
+        assert_eq!(CELLS.late.read().count, 0, "until itself records nothing");
+        for waited in &waits {
+            wait.count(waited);
+        }
+        let ns = |value: Duration| u64::try_from(value.as_nanos()).expect("a short wait");
+        for (read, field) in [
+            (CELLS.late.read(), waits.map(|waited| ns(waited.late()))),
+            (CELLS.spun.read(), waits.map(|waited| ns(waited.spun()))),
+        ] {
+            assert_eq!(read.count, 3);
+            assert_eq!(read.total_ns, field.iter().sum::<u64>());
+            assert_eq!(Some(read.max_ns), field.iter().copied().max());
+            for value in field {
+                let bucket = kui_frame::pace_counters::bucket_of(value);
+                assert!(read.buckets[bucket] >= 1, "{value} ns in its bucket");
+            }
+        }
+        assert_eq!(waits[0].spun(), Duration::ZERO, "the late frame's wait");
     }
 
     /// The room grows by [`FLUSH_ROOM_PER_WAKE`] a held wake, past the spin

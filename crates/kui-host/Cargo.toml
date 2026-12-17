@@ -48,7 +48,9 @@ wgpu-frame-end = []
 # the loop builds ends once; and what each of the pacer's readings was read
 # with (`kui_frame::PaceReading::context`, F-807); and the main thread's
 # job times, a panel's show and every main host job's run
-# (`app::job_times`, F-760).
+# (`app::job_times`, F-760); and the present call wait's lateness and spin
+# beside the link thread's spins, fire lateness and timed waits' overshoot
+# (`metrics::pace_counters`, kui-frame's `pace_counters`, F-1058).
 metrics = ["kui-types/metrics", "kui-frame/metrics"]
 # The host's live devtools switch: the vsync-source override
 # (`KUI_FORCE_VSYNC`).
