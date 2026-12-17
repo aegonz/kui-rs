@@ -78,6 +78,8 @@ pub(crate) enum SlabId {
     Points = 11,
     /// Series range headers, 16 bytes a range index.
     RangeHeaders = 12,
+    /// Series-draw records (`KindId::SeriesDraw`).
+    SeriesDraws = 13,
 }
 
 impl SlabId {
@@ -97,10 +99,11 @@ impl SlabId {
         Self::EmitterGlobals,
         Self::Points,
         Self::RangeHeaders,
+        Self::SeriesDraws,
     ];
 }
 
-pub(crate) const SLABS: usize = 13;
+pub(crate) const SLABS: usize = 14;
 
 /// A slab: mapped on the product route, plain on the degraded one, or
 /// unallocated for lazy slabs until first use.
@@ -493,7 +496,6 @@ impl Uploader {
     }
 
     /// Whether `slab` has been allocated on the GPU.
-    #[cfg(feature = "testing")]
     pub(crate) fn has_slab(&self, slab: SlabId) -> bool {
         !matches!(self.slabs[slab as usize], Slab::Unallocated)
     }
@@ -502,10 +504,27 @@ impl Uploader {
     #[cold]
     #[inline(never)]
     pub(crate) fn ensure_slab(&mut self, device: &wgpu::Device, slab: SlabId) -> bool {
+        self.ensure_slab_of(device, slab, 0)
+    }
+
+    /// [`Self::ensure_slab`] of at least `size` bytes: a lazy slab whose
+    /// first use already needs more than its first size is made at that
+    /// size, with no growth (no wait, no copy) after it. A slab already
+    /// made is left as it is.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ensure_slab_of(
+        &mut self,
+        device: &wgpu::Device,
+        slab: SlabId,
+        size: u64,
+    ) -> bool {
         if !matches!(self.slabs[slab as usize], Slab::Unallocated) {
             return false;
         }
-        let spec = self.specs[slab as usize];
+        let spec = &mut self.specs[slab as usize];
+        spec.size = spec.size.max(size);
+        let spec = *spec;
         let usage = spec.usage | wgpu::BufferUsages::COPY_DST;
         let created = if self.route == UploadRoute::Mapped {
             MappedSlab::new(device, spec.label, spec.size, usage).map(Slab::Mapped)

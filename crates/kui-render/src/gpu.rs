@@ -187,10 +187,10 @@ impl<'e> Pass<'e> {
         self.pass().set_pipeline(pipeline);
     }
 
-    /// Draw `instances` of a 4-vertex strip.
-    pub(crate) fn draw_strips(&mut self, instances: Range<u32>) {
+    /// Draw `instances` of a strip of `vertices` vertices (4: a quad).
+    pub(crate) fn draw_strips(&mut self, vertices: u32, instances: Range<u32>) {
         let _wgpu = AllocRegion::Wgpu.enter();
-        self.pass().draw(0..4, instances);
+        self.pass().draw(0..vertices, instances);
     }
 
     /// Restrict clip-space mapping to the target's drawn extent

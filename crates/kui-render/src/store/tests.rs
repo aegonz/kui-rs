@@ -2,7 +2,7 @@
 
 use kui_records::{
     DeltaFlags, EffectRec, FrameDelta, GlyphRec, Layer, LineRec, Paint, QuadRec, RowIndex,
-    SegmentHeader, SegmentId, SlotRef, SpriteRec,
+    SegmentHeader, SegmentId, SeriesDrawRec, SlotRef, SpriteRec,
 };
 use kui_types::Color;
 
@@ -470,40 +470,40 @@ fn each_kind_is_placed_and_counted() {
     let glyphs = |n| move |d: &mut FrameDelta| write_lines_glyphs(d, 0, 0, n);
     assert_eq!(
         step(&mut store, &quads(2)),
-        ([2, 0, 0], none, [2, 0, 0]),
+        ([2, 0, 0, 0], none, [2, 0, 0, 0]),
         "fresh quads"
     );
     assert_eq!(
         step(&mut store, &quads(2)),
-        ([2, 0, 0], [2, 0, 0], [2, 0, 0]),
+        ([2, 0, 0, 0], [2, 0, 0, 0], [2, 0, 0, 0]),
         "in place"
     );
     assert_eq!(
         step(&mut store, &lines(3)),
-        ([0, 3, 0], none, [0, 3, 0]),
+        ([0, 3, 0, 0], none, [0, 3, 0, 0]),
         "to lines"
     );
     assert_eq!(
         step(&mut store, &lines(3)),
-        ([0, 3, 0], [0, 3, 0], [0, 3, 0]),
+        ([0, 3, 0, 0], [0, 3, 0, 0], [0, 3, 0, 0]),
         "in place"
     );
-    assert_eq!(step(&mut store, &lines(9)).2, [0, 9, 0], "more lines");
+    assert_eq!(step(&mut store, &lines(9)).2, [0, 9, 0, 0], "more lines");
     assert_eq!(
         step(&mut store, &glyphs(2)),
-        ([0, 0, 2], none, [0, 0, 2]),
+        ([0, 0, 2, 0], none, [0, 0, 2, 0]),
         "to glyphs"
     );
-    assert_eq!(step(&mut store, &glyphs(9)).2, [0, 0, 9], "more glyphs");
+    assert_eq!(step(&mut store, &glyphs(9)).2, [0, 0, 9, 0], "more glyphs");
     let both = |d: &mut FrameDelta| write_lines_glyphs(d, 0, 3, 2);
     assert_eq!(
         step(&mut store, &both),
-        ([0, 3, 2], none, [0, 3, 2]),
+        ([0, 3, 2, 0], none, [0, 3, 2, 0]),
         "lines and glyphs"
     );
     assert_eq!(
         step(&mut store, &both),
-        ([0, 3, 2], [0, 3, 2], [0, 3, 2]),
+        ([0, 3, 2, 0], [0, 3, 2, 0], [0, 3, 2, 0]),
         "in place"
     );
 }
@@ -528,6 +528,168 @@ fn a_part_not_drawn_holds_no_kind() {
     let segment = store.table.rows()[0];
     assert_eq!(segment.kinds, 0b001);
     assert!(matches!(segment.parts[0].place, Place::Transient { .. }));
+}
+
+/// Segment `index`'s header, generation 0.
+fn header(index: u32) -> SegmentHeader {
+    SegmentHeader {
+        id: SegmentId::new(index, 0).expect("small id"),
+        layer: Layer::Base,
+        root_row: RowIndex::ZERO,
+        order_key: u64::from(index),
+        clip_group: 0,
+    }
+}
+
+/// `records` series line records, chunk by chunk.
+fn series_lines(records: u32) -> Vec<SeriesDrawRec> {
+    (0..records)
+        .map(|chunk| SeriesDrawRec::line(0, chunk, Paint::slot(1), 1.0, RowIndex::ZERO))
+        .collect()
+}
+
+/// Push `draws` as one series run with the flags they allow.
+fn push_series(segment: &mut kui_records::SegmentRecorder<'_>, draws: &[SeriesDrawRec]) {
+    let flags = draws
+        .iter()
+        .fold(u8::MAX, |flags, draw| flags & draw.run_class());
+    segment
+        .push_with_bounds_flagged(draws, [0.0, 0.0, 8.0, 8.0], 1.0, flags)
+        .expect("one row");
+}
+
+/// A store with no series draw places a delta's writes over the three
+/// kinds before series draws, until a write brings a series run: that
+/// write, one of several runs whose first ones were already counted, starts
+/// over with every kind, counted once, and so do the writes after it. Its
+/// series run is placed, and the store walks every kind while it holds it
+/// and three again once it is gone.
+#[test]
+fn a_write_that_brings_the_first_series_run_starts_over_with_every_kind() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let mut delta = FrameDelta::new();
+    write(&mut delta, 0, 0, 2);
+    apply(&mut store, &delta, idle(0));
+    assert_eq!(store.kinds_placed, CHART_FREE as u8, "no chart");
+    delta.reset();
+    write(&mut delta, 0, 0, 3);
+    let rect = [0.0, 0.0, 8.0, 8.0];
+    let sprite = SpriteRec::new(
+        rect,
+        SlotRef::new(0, 1).expect("small"),
+        Paint::slot(1),
+        RowIndex::ZERO,
+    );
+    let mut segment = delta.begin_segment(header(1));
+    segment.push(&[QuadRec::new(rect, Paint::slot(1), RowIndex::ZERO)]);
+    segment.push(&[sprite; 4]);
+    push_series(&mut segment, &series_lines(2));
+    segment.finish();
+    write(&mut delta, 2, 0, 1);
+    apply(&mut store, &delta, idle(1));
+    assert_eq!(store.kinds_placed, ALL_KINDS as u8, "the first chart");
+    assert_eq!(
+        store.stats().unsupported_records,
+        4,
+        "the sprites, counted once"
+    );
+    let kinds = |store: &Store| {
+        store.table.rows()[..3]
+            .iter()
+            .map(|row| row.kinds)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        kinds(&store),
+        [0b0001, 0b1001, 0b0001],
+        "every write placed"
+    );
+    assert!(store.holds_series());
+    delta.reset();
+    delta.remove_segment(header(1).id);
+    apply(&mut store, &delta, idle(2));
+    assert!(!store.holds_series(), "the chart gone");
+    delta.reset();
+    write(&mut delta, 0, 0, 1);
+    apply(&mut store, &delta, idle(3));
+    assert_eq!(store.kinds_placed, CHART_FREE as u8, "no chart again");
+}
+
+/// A segment removed is noted gone for damage run by run, its series run
+/// with its quads, so the chart's box is drawn again; an effect barrier
+/// draws nothing and is not noted.
+#[test]
+fn a_removed_series_run_is_noted_gone_for_damage() {
+    let mut store = Store::new(config(1024, u64::MAX));
+    let mut delta = FrameDelta::new();
+    let rect = [0.0, 0.0, 2.0, 2.0];
+    let mut segment = delta.begin_segment(header(0));
+    segment.push(&[QuadRec::new(rect, Paint::slot(1), RowIndex::ZERO)]);
+    segment.push(&[EffectRec::new(rect, 0, 0, RowIndex::ZERO)]);
+    push_series(&mut segment, &series_lines(2));
+    segment.finish();
+    apply(&mut store, &delta, idle(0));
+    assert_eq!(
+        store.live_runs(0).len(),
+        3,
+        "the quad, the barrier, the series run"
+    );
+    store.set_noting(true);
+    delta.reset();
+    delta.remove_segment(header(0).id);
+    apply(&mut store, &delta, idle(1));
+    let (gone, _) = store.damage_notes().expect("noted");
+    let boxes: Vec<_> = gone.iter().map(|gone| (gone.bounds, gone.pad)).collect();
+    assert_eq!(boxes.len(), 2, "the quad and the series run: {boxes:?}");
+    assert!(
+        boxes.contains(&([0.0, 0.0, 8.0, 8.0], 1.0)),
+        "the series run's box, padded: {boxes:?}"
+    );
+}
+
+/// A series run kept with no place (past its slab's limit) still makes a
+/// painter entry of the series kind, a draw of no records and not a
+/// barrier: the store walks every kind until the next FULL delta.
+#[test]
+fn a_series_run_kept_with_no_place_keeps_the_series_kind_walked() {
+    let mut store = Store::new(StoreConfig {
+        max_records: [200; DRAWN.len()],
+        ..config(64, 0)
+    });
+    let mut delta = FrameDelta::new();
+    let mut segment = delta.begin_segment(header(0));
+    push_series(&mut segment, &series_lines(300));
+    segment.finish();
+    apply(&mut store, &delta, idle(0));
+    assert_eq!(store.stats().not_drawn, 1);
+    assert!(store.holds_series(), "a series run kept with no place");
+    store.refresh();
+    let entries = |store: &Store| -> Vec<(u8, u32)> {
+        store
+            .painter()
+            .iter()
+            .map(|entry| (entry.slot, entry.count))
+            .collect()
+    };
+    assert_eq!(
+        entries(&store),
+        [(SERIES, 0)],
+        "a series draw of no records"
+    );
+    delta.reset();
+    write(&mut delta, 1, 0, 1);
+    apply(&mut store, &delta, idle(1));
+    store.refresh();
+    assert_eq!(
+        entries(&store),
+        [(SERIES, 0), (0, 1)],
+        "and still, beside a quad"
+    );
+    delta.reset();
+    delta.flags.insert(DeltaFlags::FULL);
+    write(&mut delta, 1, 0, 1);
+    apply(&mut store, &delta, idle(2));
+    assert!(!store.holds_series(), "a FULL delta with no chart");
 }
 
 /// The runs [`write_runs`] pushes, by number: (kind, records, row, kept,

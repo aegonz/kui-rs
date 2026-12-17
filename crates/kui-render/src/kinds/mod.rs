@@ -2,10 +2,10 @@
 //! pipeline. Every kind reads its records by vertex pulling from its
 //! storage slab: no vertex buffers, no per-draw uniforms, no dynamic
 //! offsets. Every pipeline has the main group; a kind drawn through the
-//! slot table ([`SLOTTED`]) also has the slotted group, which a pass sets
-//! only when it draws such a kind. The other kinds have a second pair of
-//! pipelines over both groups, which a pass draws them with once it has
-//! set the slotted group.
+//! slot table or the series ranges ([`SLOTTED`]) also has the slotted
+//! group, which a pass sets only when it draws such a kind. The other kinds
+//! have a second pair of pipelines over both groups, which a pass draws
+//! them with once it has set the slotted group.
 
 pub(crate) mod emitter;
 pub(crate) mod glyph;
@@ -13,10 +13,11 @@ pub(crate) mod line;
 pub(crate) mod quad;
 
 use std::num::NonZeroU64;
+use std::sync::OnceLock;
 
 use kui_records::{
-    DashEntry, FrameGlobals, GlyphRec, KindId, LineRec, PaletteEntry, QuadRec, RowResolved,
-    SlotEntry, bindings, wgsl,
+    DashEntry, FrameGlobals, GlyphRec, KindId, LineRec, PaletteEntry, QuadRec, RowResolved, Run,
+    SeriesDrawRec, SlotEntry, bindings, wgsl,
 };
 
 /// The format of the retained target: sRGB storage, linear blending, in
@@ -26,18 +27,92 @@ pub(crate) const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8
 
 /// The kinds the store keeps and the window draws, each with its own slab;
 /// a kind's position here is its slot in the store's per-kind tables.
-pub(crate) const DRAWN: [KindId; 3] = [KindId::Quad, KindId::Line, KindId::Glyph];
+pub(crate) const DRAWN: [KindId; 4] = [
+    KindId::Quad,
+    KindId::Line,
+    KindId::Glyph,
+    KindId::SeriesDraw,
+];
 
 /// `kind`'s slot in [`DRAWN`], or `None` when it is not drawn yet.
 pub(crate) const fn slot(kind: KindId) -> Option<usize> {
+    slot_in::<ALL_KINDS>(kind)
+}
+
+/// `kind`'s slot among the first `K` kinds of [`DRAWN`], or `None`.
+pub(crate) const fn slot_in<const K: usize>(kind: KindId) -> Option<usize> {
     let mut slot = 0;
-    while slot < DRAWN.len() {
+    while slot < K {
         if DRAWN[slot] as u8 == kind as u8 {
             return Some(slot);
         }
         slot += 1;
     }
     None
+}
+
+/// Every drawn kind: the kinds a window that holds series draws walks.
+pub(crate) const ALL_KINDS: usize = DRAWN.len();
+
+/// The kinds a window with no series draw walks: every drawn kind before
+/// the series draws, which come last in [`DRAWN`]. Its per-kind loops,
+/// strides and bucket counts stop there, so a window with no chart pays
+/// nothing for the series kind.
+pub(crate) const CHART_FREE: usize = SERIES as usize;
+
+const _: () = assert!(
+    CHART_FREE + 1 == ALL_KINDS,
+    "series draws are the last drawn kind"
+);
+
+/// The series draws' slot in [`DRAWN`].
+pub(crate) const SERIES: u8 = match slot(KindId::SeriesDraw) {
+    Some(slot) => slot as u8,
+    None => panic!("series draws are drawn"),
+};
+
+/// A series run's pipeline, by index: the general one, which draws every
+/// record by its own flags (a run whose records differ, a dashed line, a
+/// gradient, an area with a line on top, a run built by hand). These
+/// indexes are not the record's modes ([`SeriesDrawRec::MODE_LINE`] and
+/// so on); a pipeline's shader reads its own as `SERIES_PIPELINE`.
+pub(crate) const PIPE_GENERAL: u8 = SeriesDrawRec::PIPELINE_GENERAL as u8;
+/// A series run's pipeline: plain lines only ([`Run::SERIES_LINE`]).
+pub(crate) const PIPE_LINE: u8 = SeriesDrawRec::PIPELINE_LINE as u8;
+/// A series run's pipeline: flat areas with no line on top
+/// ([`Run::SERIES_AREA`]).
+pub(crate) const PIPE_AREA: u8 = SeriesDrawRec::PIPELINE_AREA as u8;
+/// The series pipelines, one per index.
+const SERIES_PIPES: usize = 3;
+
+/// The override constant that gives each series pipeline its index.
+const PIPELINE_OVERRIDE: &str = "SERIES_PIPELINE";
+
+/// The pipeline a series run with `flags` draws with: its index.
+pub(crate) const fn series_pipe(flags: u8) -> u8 {
+    match flags & Run::SERIES_MODE {
+        Run::SERIES_LINE => PIPE_LINE,
+        Run::SERIES_AREA => PIPE_AREA,
+        _ => PIPE_GENERAL,
+    }
+}
+
+/// The vertices of a series record's strip, by pipeline: a line's 16
+/// columns take 17 pairs, 34 vertices; an area's take the same 34 and 6
+/// more for the solid quad inside it (a chunk whose line crosses its
+/// baseline draws its columns alone). A line run never pays an area's
+/// vertices.
+const SERIES_VERTICES: [u32; SERIES_PIPES] = [40, 34, 40];
+
+/// The vertices of one record's strip of the kind in `slot` drawn by
+/// pipeline `mode` (a series run's [`series_pipe`]): 4 for every kind but
+/// series draws.
+pub(crate) const fn vertices(slot: u8, mode: u8) -> u32 {
+    if slot == SERIES {
+        SERIES_VERTICES[mode as usize]
+    } else {
+        4
+    }
 }
 
 /// Some of the drawn kinds, by slot in [`DRAWN`]: the slotted ones
@@ -139,17 +214,21 @@ const ENTRIES: [wgpu::BindGroupLayoutEntry; 7] = [
 ];
 
 /// The slotted resources' bindings, in [`bindings::SLOTTED_GROUP`]: the
-/// glyph slab, the window's slot table and the device's glyph heap.
-const SLOTTED_ENTRIES: [wgpu::BindGroupLayoutEntry; 3] = [
+/// glyph slab, the window's slot table and the device's glyph heap; the
+/// series-draw slab and the ranges' points and headers.
+const SLOTTED_ENTRIES: [wgpu::BindGroupLayoutEntry; 6] = [
     entry(bindings::GLYPHS, STORAGE, size_of::<GlyphRec>()),
     entry(bindings::SLOTS, STORAGE, size_of::<SlotEntry>()),
     entry(bindings::GLYPH_HEAP, STORAGE, size_of::<u32>()),
+    entry(bindings::SERIES_DRAWS, STORAGE, size_of::<SeriesDrawRec>()),
+    entry(bindings::SERIES_POINTS, STORAGE, size_of::<[f32; 2]>()),
+    entry(bindings::SERIES_HEADERS, STORAGE, size_of::<[u32; 4]>()),
 ];
 
-/// Whether `kind` is drawn through the slot table: its pipelines read the
-/// slotted group.
+/// Whether `kind` reads the slotted group: drawn through the slot table,
+/// or from the series ranges.
 const fn slotted(kind: KindId) -> bool {
-    matches!(kind, KindId::Glyph | KindId::Sprite)
+    matches!(kind, KindId::Glyph | KindId::Sprite | KindId::SeriesDraw)
 }
 
 /// The drawn kinds whose pipelines have the slotted group: a pass sets
@@ -215,10 +294,13 @@ const BIND_GROUPS: u32 = bindings::SLOTTED_GROUP + 1;
 /// storage buffers in vertex shaders, [`STORAGE_BINDINGS`] of them in one
 /// stage, [`BUFFER_BINDINGS`] buffers of any kind in one stage (a limit
 /// wgpu-core checks beside the storage one), and [`BIND_GROUPS`] bind
-/// groups. GLES and WebGL2
-/// adapters, and some downlevel Vulkan ones, fail this. Without the check
-/// wgpu would refuse the layout or a pipeline at creation, a panic in its
-/// default error handler.
+/// groups. These are the floor for every app, with charts or without: an
+/// adapter below it is refused at startup, with a message that names the
+/// limit and what the adapter offers, never a silent fallback. GLES and
+/// WebGL2 adapters, strict WebGPU ones (8 storage buffers a stage), and
+/// some downlevel Vulkan ones fail this. Without the check wgpu would
+/// refuse the layout or a pipeline at creation, a panic in its default
+/// error handler.
 pub(crate) fn unmet_requirement(
     downlevel: wgpu::DownlevelFlags,
     limits: &wgpu::Limits,
@@ -232,20 +314,23 @@ pub(crate) fn unmet_requirement(
     let offered = limits.max_storage_buffers_per_shader_stage;
     if offered < STORAGE_BINDINGS {
         return Some(format!(
-            "it allows {offered} storage buffers in one shader stage, and the window's bind \
-             groups bind {STORAGE_BINDINGS}"
+            "it allows {offered} storage buffers in one shader stage, and the renderer needs \
+             {STORAGE_BINDINGS} storage buffers a stage (every app, with charts or without)"
         ));
     }
     let offered = limits.max_buffers_and_acceleration_structures_per_shader_stage;
     if offered < BUFFER_BINDINGS {
         return Some(format!(
-            "it allows {offered} buffers in one shader stage, and the window's bind groups \
-             bind {BUFFER_BINDINGS}"
+            "it allows {offered} buffers in one shader stage, and the renderer needs \
+             {BUFFER_BINDINGS} buffers a stage (every app, with charts or without)"
         ));
     }
     let offered = limits.max_bind_groups;
     (offered < BIND_GROUPS).then(|| {
-        format!("it allows {offered} bind groups, and the glyph pipelines have {BIND_GROUPS}")
+        format!(
+            "it allows {offered} bind groups, and the glyph and series pipelines have \
+             {BIND_GROUPS}"
+        )
     })
 }
 
@@ -292,7 +377,7 @@ pub(crate) const DIMMED_BLEND: wgpu::BlendState = wgpu::BlendState {
 
 /// A kind's pipelines over `layout`, and over `beside_slotted` too when
 /// the kind lacks the slotted group: its shader's `vs_direct` or
-/// `vs_ordered` and `fragment`, a 4-vertex strip per record,
+/// `vs_ordered` and `fragment`, a strip per record (of [`vertices`]),
 /// premultiplied blending into the sRGB target.
 pub(crate) fn pipelines(
     device: &wgpu::Device,
@@ -326,25 +411,34 @@ pub(crate) fn module(device: &wgpu::Device, label: &str, kind_source: &str) -> w
 pub(crate) fn pipelines_in(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
+    layouts: (&wgpu::PipelineLayout, Option<&wgpu::PipelineLayout>),
+    label: &str,
+    entries: [&str; 3],
+) -> KindPipelines {
+    pipelines_with(device, module, layouts, label, entries, &[])
+}
+
+/// [`pipelines_in`] with the module's override `constants`.
+fn pipelines_with(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
     (layout, beside_slotted): (&wgpu::PipelineLayout, Option<&wgpu::PipelineLayout>),
     label: &str,
     [direct, ordered, fragment]: [&str; 3],
+    constants: &[(&str, f64)],
 ) -> KindPipelines {
     let blend = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+    let stages = |vertex| Stages {
+        module,
+        vertex,
+        fragment,
+        constants,
+    };
     let over = |layout: &wgpu::PipelineLayout| {
-        [direct, ordered]
-            .map(|entry| pipeline(device, module, layout, label, entry, fragment, blend))
+        [direct, ordered].map(|entry| pipeline(device, &stages(entry), layout, label, blend))
     };
     let dimmed = |layout: &wgpu::PipelineLayout| {
-        pipeline(
-            device,
-            module,
-            layout,
-            label,
-            direct,
-            fragment,
-            DIMMED_BLEND,
-        )
+        pipeline(device, &stages(direct), layout, label, DIMMED_BLEND)
     };
     let [direct_pipeline, ordered_pipeline] = over(layout);
     KindPipelines {
@@ -356,33 +450,44 @@ pub(crate) fn pipelines_in(
     }
 }
 
+/// A pipeline's shader stages: its module, entry points and override
+/// constants.
+struct Stages<'a> {
+    module: &'a wgpu::ShaderModule,
+    vertex: &'a str,
+    fragment: &'a str,
+    constants: &'a [(&'a str, f64)],
+}
+
 fn pipeline(
     device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
+    stages: &Stages<'_>,
     layout: &wgpu::PipelineLayout,
     label: &str,
-    vertex: &str,
-    fragment: &str,
     blend: wgpu::BlendState,
 ) -> wgpu::RenderPipeline {
+    let options = wgpu::PipelineCompilationOptions {
+        constants: stages.constants,
+        ..wgpu::PipelineCompilationOptions::default()
+    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module,
-            entry_point: Some(vertex),
+            module: stages.module,
+            entry_point: Some(stages.vertex),
             buffers: &[],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: options.clone(),
         },
         fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(fragment),
+            module: stages.module,
+            entry_point: Some(stages.fragment),
             targets: &[Some(wgpu::ColorTargetState {
                 format: TARGET_FORMAT,
                 blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: options,
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleStrip,
@@ -392,6 +497,97 @@ fn pipeline(
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
+    })
+}
+
+/// The series draws' shader, empty for now: it reads each record and puts
+/// every vertex of its strip past the clip box's right edge, so a series
+/// draw changes no pixel; a spare slot of the order ring reads no record.
+/// The override constant `SERIES_PIPELINE` gives each pipeline its index
+/// (one of [`PIPE_GENERAL`], [`PIPE_LINE`], [`PIPE_AREA`], which the
+/// prelude names `SERIES_PIPELINE_GENERAL` and so on); with no default, a
+/// pipeline made without it fails.
+pub(crate) const SERIES_WGSL: &str = "
+override SERIES_PIPELINE: u32;
+
+struct SeriesOut {
+    @builtin(position) position: vec4<f32>,
+}
+
+fn series_off_clip() -> SeriesOut {
+    var out: SeriesOut;
+    out.position = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+    return out;
+}
+
+fn series_vertex(record: u32) -> SeriesOut {
+    let draw = kui_series_draws[record];
+    var out: SeriesOut;
+    out.position = vec4<f32>(2.0 + f32(SERIES_PIPELINE), 2.0 + f32(min(draw.chunk, 1u)), 0.0, 1.0);
+    return out;
+}
+
+@vertex
+fn vs_direct(@builtin(instance_index) instance: u32) -> SeriesOut {
+    return series_vertex(instance);
+}
+
+@vertex
+fn vs_ordered(@builtin(instance_index) instance: u32) -> SeriesOut {
+    let record = fetch_index(instance);
+    if kui_skipped(record) {
+        return series_off_clip();
+    }
+    return series_vertex(record);
+}
+
+@fragment
+fn fs_series(input: SeriesOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+";
+
+/// The series pipelines from one module, by index ([`PIPE_GENERAL`],
+/// [`PIPE_LINE`], [`PIPE_AREA`]), each with the override value it was made
+/// with. All are slim: the full one comes with gradients.
+fn series_pipelines(
+    device: &wgpu::Device,
+    over: (&wgpu::PipelineLayout, Option<&wgpu::PipelineLayout>),
+) -> ([KindPipelines; SERIES_PIPES], [f64; SERIES_PIPES]) {
+    let module = module(device, "kui series", SERIES_WGSL);
+    let mut values = [0.0; SERIES_PIPES];
+    let pipelines = std::array::from_fn(|pipe| {
+        let constants = [(PIPELINE_OVERRIDE, pipe as f64)];
+        values[pipe] = constants[0].1;
+        pipelines_with(
+            device,
+            &module,
+            over,
+            "kui series",
+            [bindings::VS_DIRECT, bindings::VS_ORDERED, "fs_series"],
+            &constants,
+        )
+    });
+    (pipelines, values)
+}
+
+/// The series bindings' stand-in: the bytes of one series record, the
+/// largest element the three bindings read.
+const STAND_IN_BYTES: u64 = size_of::<SeriesDrawRec>() as u64;
+
+/// A zeroed buffer the slotted group binds, once a window draws series,
+/// for each range binding whose slab it has not made yet (wgpu zeroes a
+/// buffer at creation, and nothing writes this one): every index reads
+/// zeros, so a range that is not live reads as no points. It is made with
+/// the device's first chart ([`Kinds::stand_in`]): a device with no chart
+/// holds no buffer for series, and each frame's buffer tracking stays the
+/// size it was without them.
+fn stand_in(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("kui series stand-in"),
+        size: STAND_IN_BYTES,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
     })
 }
 
@@ -448,6 +644,10 @@ pub(crate) struct Groups {
     /// window's first emitter write so non-emitter windows create no extra
     /// GPU buffers or bind groups.
     pub(crate) emitter: Option<wgpu::BindGroup>,
+    /// The buffers `slotted` binds for series draws: their records, the
+    /// ranges' points and headers (test builds).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) series_bound: [wgpu::Buffer; 3],
 }
 
 /// The pipelines every window draws with, built once per device.
@@ -470,6 +670,14 @@ pub(crate) struct Kinds {
     pub(crate) glyph: KindPipelines,
     /// The colour glyph pipelines: RGBA rasters as well as coverage ones.
     pub(crate) glyph_color: KindPipelines,
+    /// The series pipelines, by index ([`series_pipe`]).
+    pub(crate) series: [KindPipelines; SERIES_PIPES],
+    /// The override value each series pipeline was made with (unit
+    /// tests).
+    #[cfg(test)]
+    pub(crate) series_constants: [f64; SERIES_PIPES],
+    /// The series bindings' zeroed stand-in ([`stand_in`]), once made.
+    stand_in: OnceLock<wgpu::Buffer>,
     /// Closed-form overlay-band emitter pipeline (`Burst` & `Ring`, `Over` & `Add`).
     pub(crate) emitter: wgpu::RenderPipeline,
     /// The same with [`DIMMED_BLEND`]: an emitter under a modal.
@@ -508,6 +716,7 @@ impl Kinds {
         let [quad_slim, quad] = quad::pipelines(device, over(KindId::Quad));
         let line = line::pipelines(device, over(KindId::Line));
         let [glyph, glyph_color] = glyph::pipelines(device, over(KindId::Glyph));
+        let (series, _series_constants) = series_pipelines(device, over(KindId::SeriesDraw));
         let fill = fill_pipeline(device, &main_only);
         Self {
             layout,
@@ -518,10 +727,27 @@ impl Kinds {
             line,
             glyph,
             glyph_color,
+            series,
+            #[cfg(test)]
+            series_constants: _series_constants,
+            stand_in: OnceLock::new(),
             emitter,
             emitter_dimmed,
             fill,
         }
+    }
+
+    /// The series bindings' zeroed stand-in ([`stand_in`]), made on its
+    /// first use: the device's first window that draws series.
+    #[cold]
+    pub(crate) fn stand_in(&self, device: &wgpu::Device) -> &wgpu::Buffer {
+        self.stand_in.get_or_init(|| stand_in(device))
+    }
+
+    /// Whether the series stand-in is made (tests).
+    #[cfg(feature = "testing")]
+    pub(crate) fn stand_in_made(&self) -> bool {
+        self.stand_in.get().is_some()
     }
 
     /// Whether any drawn kind samples a texture or the dash table, so a
@@ -535,18 +761,21 @@ impl Kinds {
     /// for such a write, or a texture write takes full damage.
     pub(crate) const SAMPLES_TEXTURES: bool = false;
 
-    /// The pipeline that draws the kind in `slot` of [`DRAWN`], through the
-    /// order ring or directly, `full` or slim (quads: the full or slim quad
-    /// pipeline; glyphs: the colour or plain glyph pipeline; lines have
-    /// one), in a pass that has set the slotted group or not (`slotted`).
+    /// The pipeline that draws the kind in `slot` of [`DRAWN`] in `mode`
+    /// (series draws: [`series_pipe`]; the other kinds have one), through
+    /// the order ring or directly, `full` or slim (quads: the full or slim
+    /// quad pipeline; glyphs: the colour or plain glyph pipeline; lines and
+    /// series draws have one), in a pass that has set the slotted group or
+    /// not (`slotted`).
     pub(crate) fn pipeline(
         &self,
         slot: usize,
+        mode: u8,
         ordered: bool,
         full: bool,
         slotted: bool,
     ) -> &wgpu::RenderPipeline {
-        let kind = self.kind(slot, full);
+        let kind = self.kind(slot, mode, full);
         match &kind.beside_slotted {
             Some(both) if slotted => &both[usize::from(ordered)],
             _ if ordered => &kind.ordered,
@@ -559,24 +788,27 @@ impl Kinds {
     pub(crate) fn dimmed_pipeline(
         &self,
         slot: usize,
+        mode: u8,
         full: bool,
         slotted: bool,
     ) -> &wgpu::RenderPipeline {
-        let kind = self.kind(slot, full);
+        let kind = self.kind(slot, mode, full);
         match &kind.dimmed_beside_slotted {
             Some(both) if slotted => both,
             _ => &kind.dimmed,
         }
     }
 
-    /// The pipelines of the kind in `slot` of [`DRAWN`], `full` or slim.
-    fn kind(&self, slot: usize, full: bool) -> &KindPipelines {
+    /// The pipelines of the kind in `slot` of [`DRAWN`], in `mode`, `full`
+    /// or slim.
+    fn kind(&self, slot: usize, mode: u8, full: bool) -> &KindPipelines {
         match DRAWN[slot] {
             KindId::Quad if full => &self.quad,
             KindId::Quad => &self.quad_slim,
             KindId::Line => &self.line,
             KindId::Glyph if full => &self.glyph_color,
             KindId::Glyph => &self.glyph,
+            KindId::SeriesDraw => &self.series[mode as usize],
             kind => unreachable!("{kind:?} is not drawn"),
         }
     }
@@ -593,7 +825,13 @@ impl Kinds {
             (KindId::Line, &self.line),
             (KindId::Glyph, &self.glyph),
             (KindId::Glyph, &self.glyph_color),
-        ];
+        ]
+        .into_iter()
+        .chain(
+            self.series
+                .iter()
+                .map(|series| (KindId::SeriesDraw, series)),
+        );
         for (kind, pipelines) in kinds {
             if [&pipelines.direct, &pipelines.ordered, &pipelines.dimmed]
                 .into_iter()
@@ -621,24 +859,26 @@ impl Kinds {
 
 #[cfg(test)]
 mod tests {
-    use kui_records::{GlyphRec, KindId, SlotEntry, bindings};
+    use kui_records::{GlyphRec, KindId, Run, SeriesDrawRec, SlotEntry, bindings};
 
     use super::{
-        BIND_GROUPS, BUFFER_BINDINGS, DRAWN, ENTRIES, KindSet, SLOTTED, SLOTTED_ENTRIES,
-        STORAGE_BINDINGS, groups, slot, unmet_requirement,
+        BIND_GROUPS, BUFFER_BINDINGS, DRAWN, ENTRIES, KindSet, PIPE_AREA, PIPE_GENERAL, PIPE_LINE,
+        SERIES, SLOTTED, SLOTTED_ENTRIES, STORAGE_BINDINGS, groups, series_pipe, slot,
+        unmet_requirement, vertices,
     };
     use crate::{DeviceOptions, DeviceShared};
 
     #[test]
-    fn the_bind_groups_bind_nine_storage_buffers_and_ten_in_all() {
+    fn the_bind_groups_bind_twelve_storage_buffers_and_thirteen_in_all() {
         assert_eq!(
-            STORAGE_BINDINGS, 9,
-            "rows, palette, quads, lines, dashes, the order ring; glyphs, the slot table and \
-             the glyph heap; the globals are a uniform"
+            STORAGE_BINDINGS, 12,
+            "rows, palette, quads, lines, dashes, the order ring; glyphs, the slot table, \
+             the glyph heap, series draws, their points and their headers; the globals are \
+             a uniform"
         );
         assert_eq!(
-            BUFFER_BINDINGS, 10,
-            "the nine storage buffers and the globals"
+            BUFFER_BINDINGS, 13,
+            "the twelve storage buffers and the globals"
         );
         assert_eq!(BIND_GROUPS, 2);
         let numbers = |entries: &[wgpu::BindGroupLayoutEntry]| -> Vec<u32> {
@@ -646,8 +886,16 @@ mod tests {
         };
         assert_eq!(
             numbers(&SLOTTED_ENTRIES),
-            [bindings::GLYPHS, bindings::SLOTS, bindings::GLYPH_HEAP],
-            "the slotted group holds what the glyph kind reads through the slot table"
+            [
+                bindings::GLYPHS,
+                bindings::SLOTS,
+                bindings::GLYPH_HEAP,
+                bindings::SERIES_DRAWS,
+                bindings::SERIES_POINTS,
+                bindings::SERIES_HEADERS,
+            ],
+            "the slotted group holds what glyphs read through the slot table and series \
+             draws read from their ranges"
         );
         assert!(
             numbers(&ENTRIES)
@@ -658,11 +906,116 @@ mod tests {
     }
 
     #[test]
+    fn each_series_mode_has_its_vertices() {
+        assert_eq!(slot(KindId::SeriesDraw), Some(SERIES as usize));
+        let modes = [
+            (Run::SERIES_LINE, PIPE_LINE, 34),
+            (Run::SERIES_AREA, PIPE_AREA, 40),
+            (0, PIPE_GENERAL, 40),
+            (Run::SERIES_MODE, PIPE_GENERAL, 40),
+        ];
+        for (flags, mode, strip) in modes {
+            assert_eq!(series_pipe(flags), mode, "flags {flags:#b}");
+            // The other bits of a run's flags choose no mode.
+            assert_eq!(series_pipe(flags | Run::SLIM | Run::WIDE), mode);
+            assert_eq!(vertices(SERIES, mode), strip, "mode {mode}");
+        }
+        for slot in 0..DRAWN.len() as u8 {
+            if slot != SERIES {
+                assert_eq!(vertices(slot, 0), 4, "{:?}", DRAWN[slot as usize]);
+            }
+        }
+        // A record line-only or area-only by its flags gives its run the bit.
+        let row = kui_records::RowIndex::ZERO;
+        let paint = kui_records::Paint::slot(1);
+        let line = SeriesDrawRec::line(0, 0, paint, 1.0, row);
+        let area = SeriesDrawRec::area(0, 0, paint, 0.0, row);
+        assert_eq!(series_pipe(line.run_class()), PIPE_LINE);
+        assert_eq!(series_pipe(area.run_class()), PIPE_AREA);
+        let topped = area.with_line(paint, 1.0);
+        assert_eq!(series_pipe(topped.run_class()), PIPE_GENERAL);
+    }
+
+    #[test]
+    fn each_series_mode_has_its_own_pipelines_and_needs_its_constant() {
+        let shared = DeviceShared::new(&DeviceOptions::default()).expect("a GPU adapter");
+        let series = &shared.kinds.series;
+        for a in 0..series.len() {
+            for b in a + 1..series.len() {
+                assert!(
+                    series[a].direct != series[b].direct && series[a].ordered != series[b].ordered,
+                    "modes {a} and {b} share a pipeline"
+                );
+            }
+            for full in [false, true] {
+                let kinds = &shared.kinds;
+                let mode = a as u8;
+                assert!(
+                    *kinds.pipeline(SERIES as usize, mode, false, full, true) == series[a].direct
+                );
+                assert!(
+                    *kinds.pipeline(SERIES as usize, mode, true, full, true) == series[a].ordered
+                );
+                assert!(
+                    *kinds.dimmed_pipeline(SERIES as usize, mode, full, true) == series[a].dimmed
+                );
+            }
+        }
+        // Each pipeline is made with its own index, as the prelude names
+        // them.
+        assert_eq!(
+            shared.kinds.series_constants,
+            [PIPE_GENERAL, PIPE_LINE, PIPE_AREA].map(f64::from)
+        );
+        assert_eq!(
+            [PIPE_GENERAL, PIPE_LINE, PIPE_AREA].map(u32::from),
+            [
+                SeriesDrawRec::PIPELINE_GENERAL,
+                SeriesDrawRec::PIPELINE_LINE,
+                SeriesDrawRec::PIPELINE_AREA
+            ]
+        );
+        // The module's override constant has no default: a pipeline made
+        // without it is refused, so no pipeline draws as another.
+        let device = shared.device();
+        let module = super::module(device, "kui series", super::SERIES_WGSL);
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&shared.kinds.layout), Some(&shared.kinds.slotted)],
+            immediate_size: 0,
+        });
+        let stages = super::Stages {
+            module: &module,
+            vertex: bindings::VS_DIRECT,
+            fragment: "fs_series",
+            constants: &[],
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        drop(super::pipeline(
+            device,
+            &stages,
+            &layout,
+            "kui series",
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        ));
+        assert!(
+            pollster::block_on(scope.pop()).is_some(),
+            "a series pipeline made without its index"
+        );
+    }
+
+    #[test]
     fn only_slotted_kinds_have_the_slotted_group() {
         let glyph = slot(KindId::Glyph).expect("glyphs are drawn");
-        assert_eq!(SLOTTED, KindSet::one(glyph));
+        let mut slotted = KindSet::one(glyph);
+        slotted.insert(SERIES as usize);
+        assert_eq!(SLOTTED, slotted);
         for &kind in &DRAWN {
-            let wanted = if kind == KindId::Glyph { 2 } else { 1 };
+            let wanted = if matches!(kind, KindId::Glyph | KindId::SeriesDraw) {
+                2
+            } else {
+                1
+            };
             assert_eq!(groups(kind), wanted, "{kind:?}");
         }
         // The pipelines as built. A pipeline's group past its layout reads
@@ -682,6 +1035,9 @@ mod tests {
             (bindings::GLYPHS, buffer(size_of::<GlyphRec>())),
             (bindings::SLOTS, buffer(size_of::<SlotEntry>())),
             (bindings::GLYPH_HEAP, buffer(size_of::<u32>())),
+            (bindings::SERIES_DRAWS, buffer(size_of::<SeriesDrawRec>())),
+            (bindings::SERIES_POINTS, buffer(size_of::<[f32; 2]>())),
+            (bindings::SERIES_HEADERS, buffer(size_of::<[u32; 4]>())),
         ];
         let takes_slotted = |pipeline: &wgpu::RenderPipeline| {
             let layout = pipeline.get_bind_group_layout(bindings::SLOTTED_GROUP);
@@ -707,6 +1063,9 @@ mod tests {
             ("line", &kinds.line, false),
             ("glyph", &kinds.glyph, true),
             ("glyph colour", &kinds.glyph_color, true),
+            ("series area and line", &kinds.series[0], true),
+            ("series line", &kinds.series[1], true),
+            ("series area", &kinds.series[2], true),
         ] {
             for pipeline in [&pipelines.direct, &pipelines.ordered] {
                 assert_eq!(takes_slotted(pipeline), slotted, "{name}");
@@ -730,11 +1089,14 @@ mod tests {
         // no switch drops the group (wgpu would bind it again itself, so
         // the pixels cannot tell; the count of groups can).
         for (index, &kind) in DRAWN.iter().enumerate() {
-            for full in [false, true] {
-                let beside = kinds.dimmed_pipeline(index, full, true);
+            for (mode, full) in [0, 1, 2]
+                .into_iter()
+                .flat_map(|mode| [(mode, false), (mode, true)])
+            {
+                let beside = kinds.dimmed_pipeline(index, mode, full, true);
                 assert_eq!(kinds.groups_of(beside), 2, "{kind:?} full {full}");
                 assert!(takes_slotted(beside), "{kind:?} full {full}");
-                let alone = kinds.dimmed_pipeline(index, full, false);
+                let alone = kinds.dimmed_pipeline(index, mode, full, false);
                 assert_eq!(kinds.groups_of(alone), groups(kind), "{kind:?} full {full}");
             }
         }
@@ -745,7 +1107,7 @@ mod tests {
     fn an_adapter_is_refused_without_vertex_storage_or_enough_storage_bindings() {
         let all = wgpu::DownlevelFlags::all();
         // The device asks for the adapter's own limits, not wgpu's
-        // defaults: the defaults' 8 storage buffers a stage are one short.
+        // defaults: the defaults' 8 storage buffers a stage are too few.
         let limits = |offered| wgpu::Limits {
             max_storage_buffers_per_shader_stage: offered,
             ..wgpu::Limits::default()
@@ -755,7 +1117,8 @@ mod tests {
         let short = unmet_requirement(all, &limits(STORAGE_BINDINGS - 1))
             .expect("one storage binding short is refused");
         assert!(
-            short.contains("allows 8 storage buffers") && short.contains("bind 9"),
+            short.contains("allows 11 storage buffers in one shader stage")
+                && short.contains("needs 12 storage buffers a stage"),
             "{short}"
         );
         let flat = unmet_requirement(
@@ -772,7 +1135,8 @@ mod tests {
         let few = unmet_requirement(all, &buffers(BUFFER_BINDINGS - 1))
             .expect("one buffer short in all is refused");
         assert!(
-            few.contains("allows 9 buffers") && few.contains("bind 10"),
+            few.contains("allows 12 buffers in one shader stage")
+                && few.contains("needs 13 buffers a stage"),
             "{few}"
         );
         let groups = |offered| wgpu::Limits {

@@ -61,10 +61,10 @@ use layers::{LayerInput, LayerReport, Layering};
 pub(crate) use lists::Item;
 #[cfg(feature = "testing")]
 pub(crate) use lists::Split;
-use lists::{Lists, Patch};
+use lists::{Lists, Patch, kinds_of};
 
 use crate::gpu::Pass;
-use crate::kinds::{DRAWN, Groups, Kinds, SLOTTED};
+use crate::kinds::{CHART_FREE, DRAWN, Groups, Kinds, SLOTTED, vertices};
 use crate::store::{BARRIER, EMITTER, PRun, Rows, Store, changes_capacity};
 use crate::upload::{Fence, Sink};
 
@@ -209,9 +209,19 @@ pub struct EncodeStats {
     /// the next.
     pub effect_barriers: u64,
     /// Passes that set the slotted bind group: each drew a kind read
-    /// through the slot table (glyphs), and set the group once, before its
-    /// first such draw. A pass with none sets nothing.
+    /// through the slot table or the series ranges (glyphs, series draws),
+    /// and set the group once, before its first such draw. A pass with
+    /// none sets nothing.
     pub slotted_sets: u64,
+    /// Flips of the kinds the draw lists walk: up to every kind when the
+    /// store brings its first series draw, which builds the lists again,
+    /// and back to the chart-free kinds at the first build after its last
+    /// series draw goes.
+    pub kind_flips: u64,
+    /// Test builds only (`testing`): the vertices the draws asked for, each
+    /// draw's strip times its instances.
+    #[cfg(any(test, feature = "testing"))]
+    pub vertices: u64,
     /// Test builds only (`testing`): pipeline switches inside a pass from
     /// a pipeline over one bind-group set to one over another, each of
     /// which makes wgpu bind a group again. A pass makes at most one, at
@@ -327,6 +337,9 @@ pub(crate) struct Recorded {
     /// Switches between pipelines over different group sets (test builds).
     #[cfg(any(test, feature = "testing"))]
     pub(crate) group_switches: u32,
+    /// The vertices the draws asked for (test builds).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) vertices: u64,
 }
 
 /// A window's encode state: its layers, lists and order ring.
@@ -350,6 +363,11 @@ pub(crate) struct Encoder {
     stale_spans: bool,
     /// The last build was with spans: a ring growth builds the same way.
     spans: bool,
+    /// The store held series draws at the last [`Self::prepare`]: a build
+    /// cuts each series bucket where the mode changes, so each mode draws
+    /// with its own pipeline. Without it every series draw takes the
+    /// pipeline that draws them all.
+    pub(crate) series: bool,
     /// A frame not drawn whole left the lists stale (`metrics`: reports
     /// `lists_built_deferred`).
     #[cfg(feature = "metrics")]
@@ -395,6 +413,7 @@ impl Encoder {
             stale: true,
             stale_spans: false,
             spans: false,
+            series: false,
             #[cfg(feature = "metrics")]
             deferred: false,
             #[cfg(feature = "metrics")]
@@ -482,6 +501,8 @@ impl Encoder {
         // Each epoch's highest layer exact, as the buckets are sized from it
         // (F-771 step 3).
         self.layering.exact_max();
+        // The kinds this build walks: a flip either way is counted.
+        self.stats.kind_flips += u64::from(self.lists.kinds() != kinds_of(self.series));
         let built = self.lists.build(
             painter,
             &self.layering.layer,
@@ -490,6 +511,7 @@ impl Encoder {
             self.ring.region_instances,
             spans,
             any_full,
+            self.series,
         );
         if let Err(needed) = built {
             let most = u64::from(self.ring.most);
@@ -527,6 +549,7 @@ impl Encoder {
     /// its lists here.
     pub(crate) fn prepare(&mut self, store: &mut Store, rows: &Rows) -> Prepared {
         let changes = store.refresh();
+        self.series = store.holds_series();
         let mut prepared = Prepared::default();
         #[cfg(feature = "metrics")]
         {
@@ -577,6 +600,25 @@ impl Encoder {
         if let Some(why) = prepared.layers.fallback {
             self.stats.cut_fallbacks.note(why);
         }
+        // The lists walk the kinds of their last build: a chart-free
+        // window's, those before the series draws. The store's first series
+        // draw flips them to every kind, and needs no build of its own: it
+        // comes with a structural change, which builds them again. The flip
+        // back waits for the next build, which the last series draw's going
+        // makes anyway. Each build counts the flip it makes
+        // ([`Self::build`]).
+        debug_assert!(
+            !self.series
+                || self.lists.kinds() != CHART_FREE as u32
+                || changes.structure
+                || prepared.layers.changed
+                || self.stale,
+            "the store's first series draw came with no structural change: a new run or \
+             segment is spliced into the painter list, and a run whose kind changes in place \
+             is readdressed and grouped again (`Store::place_runs`; the store test \
+             `a_kind_swap_with_equal_counts_reads_its_addresses_again` pins it), each of which \
+             builds the lists"
+        );
         if changes.structure || prepared.layers.changed {
             // Built again exactly, as after any structural or layer change.
             self.stale_again(false);
@@ -756,6 +798,13 @@ impl Encoder {
     #[cfg(feature = "testing")]
     pub(crate) fn buckets_built(&self) -> usize {
         self.lists.buckets_built()
+    }
+
+    /// The kinds the lists' last build walked ([`Lists::kinds`]). For
+    /// tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn kinds_built(&self) -> u32 {
+        self.lists.kinds()
     }
 
     /// Whether the lists wait for a build. For tests.
@@ -1008,17 +1057,18 @@ impl Encoder {
     }
 }
 
-/// A pipeline's key: its kind's slot (or [`BARRIER`] for the fill), and
-/// whether it reads the order list and is the kind's full one. The band's
-/// emitter keys ([`EMITTER`]) use the middle field for "under the modal"
-/// (`draw_band`): an emitter never reads the order list.
-type PipelineKey = (u8, bool, bool);
+/// A pipeline's key: its kind's slot (or [`BARRIER`] for the fill),
+/// whether it reads the order list and is the kind's full one, and its
+/// mode (series draws': [`crate::kinds::series_pipe`]; 0 for the other
+/// kinds). The band's emitter keys ([`EMITTER`]) use the second field for
+/// "under the modal" (`draw_band`): an emitter never reads the order list.
+type PipelineKey = (u8, bool, bool, u8);
 
 /// The pipeline key of the fill: no kind's, and it binds the main group.
-const FILL_KEY: PipelineKey = (BARRIER, true, false);
+const FILL_KEY: PipelineKey = (BARRIER, true, false, 0);
 /// The key a band pass holds once it leaves its dimmed items: no item's, so
 /// the next one switches pipelines and keeps the groups bound.
-const LEFT_DIMMED: PipelineKey = (BARRIER, false, true);
+const LEFT_DIMMED: PipelineKey = (BARRIER, false, true, 0);
 
 /// What a pass has bound so far.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1030,6 +1080,9 @@ pub(crate) struct Bound {
     /// The per-run reference ([`EncodeMode::PerRun`]) draws: one draw per
     /// item, so no item joins the open draw.
     pub(crate) per_run: bool,
+    /// The vertices of one record's strip in the bound pipeline
+    /// ([`crate::kinds::vertices`]).
+    pub(crate) vertices: u32,
     /// The bound pipeline's group count; 0: none bound (test builds).
     #[cfg(any(test, feature = "testing"))]
     pub(crate) groups: usize,
@@ -1037,8 +1090,9 @@ pub(crate) struct Bound {
 
 /// Encode draws of a pass, `bound` what it has bound so far. A pipeline is
 /// bound when the kind, the list read or the pipeline (slim or full: for
-/// glyphs, plain or colour) changes; the main group with the pass's first, and the slotted group
-/// once, before the pass's first draw of a slotted kind. From then on the
+/// glyphs, plain or colour; for series draws, the mode) changes; the main
+/// group with the pass's first, and the slotted group once, before the
+/// pass's first draw of a slotted kind. From then on the
 /// pass draws every kind with pipelines over both groups, so no switch
 /// makes wgpu bind one again.
 ///
@@ -1081,7 +1135,7 @@ fn draw_items_as<const DIMMED: bool>(
 ) {
     let mut open: Option<Range<u32>> = None;
     for item in items {
-        let key = (item.slot, item.ordered, item.full);
+        let key = (item.slot, item.ordered, item.full, item.mode);
         let first = if item.ordered {
             base + item.first
         } else {
@@ -1097,14 +1151,15 @@ fn draw_items_as<const DIMMED: bool>(
             continue;
         }
         if let Some(draw) = open.take() {
-            pass.draw_strips(draw);
+            draw_open(pass, bound.vertices, draw, recorded);
         }
         if bound.pipeline != Some(key) {
+            let slot = item.slot as usize;
             let pipeline = if DIMMED {
                 debug_assert!(!item.ordered, "the band draws directly");
-                kinds.dimmed_pipeline(item.slot as usize, item.full, bound.slotted)
+                kinds.dimmed_pipeline(slot, item.mode, item.full, bound.slotted)
             } else {
-                kinds.pipeline(item.slot as usize, item.ordered, item.full, bound.slotted)
+                kinds.pipeline(slot, item.mode, item.ordered, item.full, bound.slotted)
             };
             #[cfg(any(test, feature = "testing"))]
             {
@@ -1125,6 +1180,7 @@ fn draw_items_as<const DIMMED: bool>(
                 recorded.slotted_sets += 1;
             }
             bound.pipeline = Some(key);
+            bound.vertices = vertices(item.slot, item.mode);
         }
         open = Some(first..first + item.count);
         recorded.draws += 1;
@@ -1133,8 +1189,20 @@ fn draw_items_as<const DIMMED: bool>(
         recorded.color_draws += u32::from(item.full && kind == Some(&KindId::Glyph));
     }
     if let Some(draw) = open {
-        pass.draw_strips(draw);
+        draw_open(pass, bound.vertices, draw, recorded);
     }
+}
+
+/// Encode the open draw `draw`, of strips of `vertices`.
+#[inline]
+fn draw_open(pass: &mut Pass<'_>, vertices: u32, draw: Range<u32>, recorded: &mut Recorded) {
+    #[cfg(any(test, feature = "testing"))]
+    {
+        recorded.vertices += u64::from(vertices) * u64::from(draw.end - draw.start);
+    }
+    #[cfg(not(any(test, feature = "testing")))]
+    let _ = recorded;
+    pass.draw_strips(vertices, draw);
 }
 
 impl Recorded {
@@ -1145,6 +1213,7 @@ impl Recorded {
         #[cfg(any(test, feature = "testing"))]
         {
             stats.group_switches += u64::from(self.group_switches);
+            stats.vertices += self.vertices;
         }
     }
 }
@@ -1157,7 +1226,7 @@ impl Recorded {
 ///
 /// A quad item draws with the full pipeline when an entry of it holds a
 /// full record ([`PRun::slim`] false), else the slim one, and side-by-side
-/// entries merge within one class only. The lists' split knob does not
+/// entries merge within one class (and a series draw's mode) only. The lists' split knob does not
 /// reach the band: a record draws the same with either pipeline.
 ///
 /// `BARRIER` (`KindId::Effect`) runs are skipped: backdrop effects require an
@@ -1204,6 +1273,7 @@ pub(crate) fn build_band_items(
                     slot: EMITTER,
                     ordered: false,
                     full: false,
+                    mode: 0,
                     first: rec_idx << 6,
                     count: instances,
                 });
@@ -1218,6 +1288,7 @@ pub(crate) fn build_band_items(
             && !at_split
             && last.slot == entry.slot
             && last.full == full
+            && last.mode == entry.mode
             && last.first + last.count == entry.first
         {
             last.count += entry.count;
@@ -1227,6 +1298,7 @@ pub(crate) fn build_band_items(
             slot: entry.slot,
             ordered: false,
             full,
+            mode: entry.mode,
             first: entry.first,
             count: entry.count,
         });
@@ -1277,7 +1349,7 @@ pub(crate) fn draw_band(
         }
         if item.slot == EMITTER {
             if let Some(emitter_group) = groups.emitter.as_ref() {
-                let emitter_key = (EMITTER, under, false);
+                let emitter_key = (EMITTER, under, false, 0);
                 if bound.pipeline != Some(emitter_key) {
                     let pipeline = if under {
                         &kinds.emitter_dimmed
@@ -1296,7 +1368,7 @@ pub(crate) fn draw_band(
                         bound.groups = 1;
                     }
                 }
-                pass.draw_strips(item.first..item.first + item.count);
+                draw_open(pass, 4, item.first..item.first + item.count, &mut recorded);
                 recorded.draws += 1;
                 recorded.instances += item.count;
             }
@@ -1322,6 +1394,7 @@ pub(crate) fn draw_band(
 #[cfg(test)]
 mod band_split_tests {
     use super::{BandItems, Item, build_band_items};
+    use crate::kinds::{PIPE_AREA, PIPE_LINE, SERIES};
     use crate::store::{BARRIER, PRun};
 
     /// One quad entry of segment `seg`, its records `first..first + count`.
@@ -1333,7 +1406,35 @@ mod band_split_tests {
             seg,
             slot: 0,
             slim: true,
+            mode: 0,
         }
+    }
+
+    /// Side-by-side series entries join only within one mode: each mode
+    /// draws with its own pipeline.
+    #[test]
+    fn band_series_entries_join_within_one_mode() {
+        let series = |first, count, mode| PRun {
+            slot: SERIES,
+            mode,
+            ..quad(1, first, count)
+        };
+        let painter = [
+            series(0, 2, PIPE_LINE),
+            series(2, 1, PIPE_LINE),
+            series(3, 2, PIPE_AREA),
+            series(5, 1, PIPE_LINE),
+        ];
+        let mut out = Vec::new();
+        build_band_items(&painter, &[], 0, 1.0, None, &mut out);
+        let got: Vec<_> = out
+            .iter()
+            .map(|item| (item.first, item.count, item.mode))
+            .collect();
+        assert_eq!(
+            got,
+            [(0, 3, PIPE_LINE), (3, 2, PIPE_AREA), (5, 1, PIPE_LINE)]
+        );
     }
 
     fn build(painter: &[PRun], modal: Option<u32>) -> (Vec<(u32, u32)>, BandItems) {

@@ -3749,6 +3749,7 @@ mod tests {
                     slot: 0,
                     first: p,
                     count: 1,
+                    mode: 0,
                     slim: true,
                 })
                 .collect();
@@ -3796,6 +3797,7 @@ mod tests {
             slot,
             first,
             count: 1,
+            mode: 0,
             slim: true,
         };
         let mut rows = Rows::new(N as u32);
@@ -3922,6 +3924,7 @@ mod tests {
             slot,
             first: 0,
             count: 1,
+            mode: 0,
             slim: true,
         };
         let structural = |reset| LayerInput {
@@ -4031,6 +4034,7 @@ mod tests {
                 slot: 0,
                 first: p,
                 count: 1,
+                mode: 0,
                 slim: true,
             })
             .collect();

@@ -61,7 +61,7 @@ pub(crate) use rows::{Rows, compose, map_box, viewport};
 pub(crate) use segments::{NO_CONTAINER, RunInfo};
 use segments::{Part, Place, SegmentTable, UNSORTED};
 
-use crate::kinds::{DRAWN, slot};
+use crate::kinds::{ALL_KINDS, CHART_FREE, DRAWN, SERIES, series_pipe, slot, slot_in};
 use crate::upload::{Fence, Sink};
 
 /// The most records a kind's slab addresses. Record indices stay below
@@ -74,13 +74,18 @@ pub(crate) const MAX_RECORDS: u32 = 1 << 24;
 // `Segment::kinds` holds a bit per drawn kind, and `Store::place` has a
 // single-kind arm for each: a new kind adds its arm there.
 const _: () = assert!(
-    DRAWN.len() == 3,
+    DRAWN.len() == 4,
     "give the new kind its arm in Store::place"
 );
 const _: () = assert!(
     DRAWN.len() <= u8::BITS as usize,
     "Segment::kinds holds a bit per kind"
 );
+
+/// The fewest records a kind's retained space is first made with, when it
+/// starts with none (series draws: 12 KiB, only in a window that draws a
+/// chart).
+const FIRST_RECORDS: u32 = 256;
 
 /// Each drawn kind's record size in bytes.
 const SIZES: [usize; DRAWN.len()] = {
@@ -278,9 +283,12 @@ pub(crate) struct PRun {
     pub(crate) seg: u32,
     /// Its kind's slot in [`DRAWN`], or [`BARRIER`].
     pub(crate) slot: u8,
+    /// A series run's mode, its pipeline ([`series_pipe`] of its flags);
+    /// 0 for every other kind.
+    pub(crate) mode: u8,
     /// Every record of it draws with its kind's slim pipeline
     /// ([`Run::SLIM`]: the slim quad or the plain glyph pipeline); true for
-    /// lines, which have one.
+    /// lines and series draws, which have one each.
     pub(crate) slim: bool,
 }
 
@@ -310,10 +318,13 @@ pub(crate) struct Grow {
 }
 
 /// What the store keeps of a run: a draw of a kind's slot, or a barrier.
+/// Or, to a store walking the chart-free kinds ([`CHART_FREE`]), a series
+/// run, which it does not tally: the write starts over with every kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kept {
     Draw(usize),
     Barrier,
+    Series,
 }
 
 /// The kinds of a write of several runs that keeps any: it is not read
@@ -540,7 +551,8 @@ pub struct StoreStats {
 pub(crate) struct StoreConfig {
     /// Records each drawn kind's retained space holds, by slot.
     pub(crate) records: [u32; DRAWN.len()],
-    /// Records each kind's transient region holds, above the retained ones.
+    /// Records each kind's transient region holds, above the retained ones
+    /// (series draws: none at first, grown on first use).
     pub(crate) transient: u32,
     pub(crate) segments: u32,
     pub(crate) runs: u32,
@@ -597,28 +609,47 @@ pub(crate) struct Placed {
 }
 
 /// A kept run's painter entry: its slot (or [`BARRIER`]), first record,
-/// count and class ([`PRun::slim`]), from its segment's per-kind `bases`;
-/// `offsets` carries each kind's records so far in the segment.
-fn entry_of(
+/// count, class ([`PRun::slim`]) and mode ([`PRun::mode`]), from its
+/// segment's per-kind `bases`; `offsets` carries each kind's records so far
+/// in the segment. `K`: the kinds the store walks, every one while it
+/// holds a series draw ([`Store::holds_series`]); with [`CHART_FREE`] no
+/// run is a series draw's, and no mode is read.
+fn entry_of<const K: usize>(
     run: &RunInfo,
     bases: &[Option<u32>; DRAWN.len()],
     offsets: &mut [u32; DRAWN.len()],
-) -> (u8, u32, u32, bool) {
+) -> (u8, u32, u32, bool, u8) {
     // Quads and glyphs have a slim and a full pipeline each (a glyph run is
     // slim when none of its glyphs comes from a colour face); the other
-    // kinds have one, drawn as slim.
+    // kinds have one, drawn as slim. Series draws have one per mode.
     let slim = !matches!(run.kind, KindId::Quad | KindId::Glyph) || run.flags & Run::SLIM != 0;
-    match slot(run.kind) {
+    let mode = if K > CHART_FREE && run.kind == KindId::SeriesDraw {
+        series_pipe(run.flags)
+    } else {
+        0
+    };
+    match slot_in::<K>(run.kind) {
         Some(slot) => {
             let offset = offsets[slot];
             offsets[slot] += run.count;
             match bases[slot] {
-                Some(base) => (slot as u8, base + offset, run.count, slim),
-                None => (slot as u8, 0, 0, slim),
+                Some(base) => (slot as u8, base + offset, run.count, slim, mode),
+                None => (slot as u8, 0, 0, slim, mode),
             }
         }
-        None => (BARRIER, 0, 0, true),
+        None => (BARRIER, 0, 0, true, 0),
     }
+}
+
+/// Whether painter entry `entry` reads as `read` ([`entry_of`]). Its mode
+/// is compared only while the store walks series draws (`K`): with
+/// [`CHART_FREE`] no entry is a series draw's, and a run that stopped being
+/// one changed its slot too.
+#[inline]
+fn reads_as<const K: usize>(entry: &PRun, read: (u8, u32, u32, bool, u8)) -> bool {
+    let (slot, first, count, slim, mode) = read;
+    (entry.slot, entry.first, entry.count, entry.slim) == (slot, first, count, slim)
+        && (K == CHART_FREE || entry.mode == mode)
 }
 
 /// With debug assertions: a quad run flagged [`Run::SLIM`] holds only
@@ -832,6 +863,14 @@ pub(crate) struct Store {
     emitter_cfg: (u32, u32, usize),
     /// Series ranges, made on the first range write or free.
     ranges: Option<Box<RangeStore>>,
+    /// The drawn kinds the last delta's segment writes were placed over:
+    /// every kind while the store holds a series draw or the delta brings
+    /// one, else the chart-free ones ([`CHART_FREE`]). For tests.
+    #[cfg(any(test, feature = "testing"))]
+    kinds_placed: u8,
+    /// A series run was kept with no place (its slab past its limit) since
+    /// the last FULL delta.
+    series_unplaced: bool,
 }
 
 impl Store {
@@ -850,8 +889,16 @@ impl Store {
         Self {
             table: SegmentTable::new(segments, runs),
             allocs: std::array::from_fn(|slot| KindAlloc::new(records[slot], config.pending)),
+            // Series draws start with no transient region either: a window
+            // with no chart reserves nothing for them, and the region grows
+            // on first use as any region does.
             transient: std::array::from_fn(|slot| {
-                Transient::new(records[slot], transient, SIZES[slot])
+                let region = if slot == SERIES as usize {
+                    0
+                } else {
+                    transient
+                };
+                Transient::new(records[slot], region, SIZES[slot])
             }),
             scratch: Vec::with_capacity(transient as usize * largest),
             budget: Budget::new(config.budget_bytes),
@@ -893,6 +940,9 @@ impl Store {
             band: None,
             emitter_cfg: (emitters, max_emitters, config.pending),
             ranges: None,
+            #[cfg(any(test, feature = "testing"))]
+            kinds_placed: CHART_FREE as u8,
+            series_unplaced: false,
         }
     }
 
@@ -1104,6 +1154,7 @@ impl Store {
         }
         self.reset_since = true;
         self.geometry_dirty = true;
+        self.series_unplaced = false;
         self.vacated.clear();
         self.vacated_overflow = false;
         self.reshaped.clear();
@@ -1153,6 +1204,13 @@ impl Store {
     /// Apply a delta's structure in its apply order: the rekeys that keep
     /// the order, the removals, the segment writes (placed), the order
     /// edits, and then the check of the rekeys once those moves are in.
+    ///
+    /// Out of line, one call a frame: its loops then reach the store's
+    /// fields from the store itself, wherever the window's layout puts the
+    /// store. Inlined into the window's apply, a store placed past a load's
+    /// immediate offset range (4 KiB for a byte on arm64) costs the place
+    /// loop a second base register, and the registers it spills.
+    #[inline(never)]
     pub(crate) fn apply_structure(&mut self, delta: &FrameDelta, frame: Frame) -> Placed {
         if let Some(band) = self.band.as_deref_mut() {
             band.placed_emitters = 0;
@@ -1163,7 +1221,11 @@ impl Store {
         } else {
             self.write_rekeys_with_band(delta)
         };
-        self.apply_removals(delta, frame);
+        if self.holds_series() {
+            self.apply_removals::<ALL_KINDS>(delta, frame);
+        } else {
+            self.apply_removals::<CHART_FREE>(delta, frame);
+        }
         let placed = self.place(delta, frame);
         self.apply_order(delta);
         if self.band_live == 0 && self.band.as_deref().is_none_or(|b| b.rekeyed == 0) {
@@ -1175,8 +1237,9 @@ impl Store {
     }
 
     /// Apply a delta's removals: each removes what is live at its index
-    /// with a generation not newer than its own.
-    fn apply_removals(&mut self, delta: &FrameDelta, frame: Frame) {
+    /// with a generation not newer than its own. Each segment's parts of
+    /// the first `K` kinds are released: past them none holds a place.
+    fn apply_removals<const K: usize>(&mut self, delta: &FrameDelta, frame: Frame) {
         if self.band_live != 0 {
             self.apply_removals_with_band(delta, frame);
             return;
@@ -1189,9 +1252,15 @@ impl Store {
             if !segment.live || segment.generation > id.generation() {
                 continue;
             }
-            let parts = std::mem::take(&mut segment.parts);
+            debug_assert!(
+                segment.parts[K..]
+                    .iter()
+                    .all(|part| part.place == Place::None),
+                "a part past the kinds walked"
+            );
             segment.kinds = 0;
-            for (slot, part) in parts.into_iter().enumerate() {
+            for (slot, part) in segment.parts[..K].iter_mut().enumerate() {
+                let part = std::mem::take(part);
                 Self::release(&mut self.allocs, &mut self.transient, slot, part, frame);
             }
             Self::vacate(
@@ -1254,21 +1323,91 @@ impl Store {
     /// transient span) per kind. Transient records are copied here; retained
     /// ones by [`Self::write_records`]. Returns the records the writes
     /// placed in retained blocks.
+    ///
+    /// A store that holds no series draw walks the chart-free kinds
+    /// ([`CHART_FREE`]) until a write brings a series run: that write and
+    /// the ones after it walk every kind, in [`Self::place_every_kind`]. The
+    /// chart-free loop is inlined here, so a window with no chart pays no
+    /// call for the series kind. It pays for it in the test of each run's
+    /// kind, which also looks for a series run: a few instructions a run,
+    /// fewer than the same test split into a range compare and a cold call
+    /// (measured). The segment row's fourth part and the four-wide totals
+    /// cost it no instruction a write, only the row's size. A window with a
+    /// chart pays one call a frame. Its first chart costs one look for the
+    /// write it starts at.
     fn place(&mut self, delta: &FrameDelta, frame: Frame) -> Placed {
         let mut placed = Placed::default();
         // `FrameDelta` holds at most one write per segment index, so an
         // `Overlay -> Base` transition can only occur if an overlay segment
         // was already live when `place` started. Hoisting this flag into a
-        // register avoids reloading `band_live` per segment, while keeping
-        // `place_runs` and `place_one::<S>` single-call-site for inlining.
+        // register avoids reloading `band_live` per segment.
         let had_band = self.band_live != 0;
-        for write in delta.segments() {
-            if write.layer == Layer::Overlay {
-                self.place_overlay_segment(delta, write, frame, &mut placed);
-                continue;
+        let writes = delta.segments();
+        let rest = if self.holds_series() {
+            writes
+        } else {
+            match self.place_writes::<CHART_FREE>(delta, writes, frame, had_band, &mut placed) {
+                None => {
+                    #[cfg(any(test, feature = "testing"))]
+                    {
+                        self.kinds_placed = CHART_FREE as u8;
+                    }
+                    return placed;
+                }
+                Some(at) => &writes[at..],
             }
-            if had_band {
-                self.drop_if_was_overlay(write.id.index() as usize, frame);
+        };
+        self.place_every_kind(delta, rest, frame, had_band, &mut placed);
+        placed
+    }
+
+    /// [`Self::place`] over `writes` and every kind: a store that holds a
+    /// series draw, or the writes from the first one that brings one. Kept
+    /// out of `place`, so the chart-free loop is the one `place` inlines,
+    /// and the per-write steps each loop inlines stay inlined in both
+    /// (`place_runs`, `place_one`: `#[inline(always)]`). Not cold: a window
+    /// with a chart runs it every frame.
+    #[inline(never)]
+    fn place_every_kind(
+        &mut self,
+        delta: &FrameDelta,
+        writes: &[SegmentWrite],
+        frame: Frame,
+        had_band: bool,
+        placed: &mut Placed,
+    ) {
+        let left = self.place_writes::<ALL_KINDS>(delta, writes, frame, had_band, placed);
+        debug_assert!(left.is_none(), "every kind walked: every write placed");
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.kinds_placed = ALL_KINDS as u8;
+        }
+    }
+
+    /// [`Self::place`] over `writes` and the first `K` kinds. Over
+    /// [`CHART_FREE`] it stops at the first write with a series run before
+    /// changing anything for it, and returns its place in `writes`. Its two
+    /// copies sit in `place` (chart-free) and in
+    /// [`Self::place_every_kind`]; the per-write steps it calls are
+    /// `#[inline(always)]`, since two call sites stop the compiler from
+    /// inlining them on its own.
+    #[expect(
+        clippy::inline_always,
+        reason = "the write loop of `place`, one call site a kind count: outlined, every frame pays a call"
+    )]
+    #[inline(always)]
+    fn place_writes<const K: usize>(
+        &mut self,
+        delta: &FrameDelta,
+        writes: &[SegmentWrite],
+        frame: Frame,
+        had_band: bool,
+        placed: &mut Placed,
+    ) -> Option<usize> {
+        for write in writes {
+            if write.layer == Layer::Overlay {
+                self.place_overlay_segment(delta, write, frame, placed);
+                continue;
             }
             let runs = delta.runs_of(write);
             let mut totals = [0u32; DRAWN.len()];
@@ -1278,12 +1417,13 @@ impl Store {
             // over every kind they take anyway.
             let (kinds, kept_runs) = if let [run] = runs {
                 // One run, the most common write: its kind is the write's.
-                match self.tally(run) {
+                match self.tally::<K>(run) {
                     Some(Kept::Draw(slot)) => {
                         totals[slot] = run.count;
                         (1u8 << slot, 1)
                     }
                     Some(Kept::Barrier) => (0, 1),
+                    Some(Kept::Series) => return Some(Self::write_at(writes, write)),
                     None => (0, 0),
                 }
             } else {
@@ -1291,8 +1431,14 @@ impl Store {
                 // Each run classified once, as [`Self::tally`] does, and
                 // inline: a call per run costs more on writes of many runs.
                 for run in runs {
-                    let drawn = slot(run.kind);
+                    let drawn = slot_in::<K>(run.kind);
                     if drawn.is_none() {
+                        if K == CHART_FREE && run.kind == KindId::SeriesDraw {
+                            // Nothing of the write is placed yet: it starts
+                            // over with every kind, its tally with it.
+                            self.untally(runs, run);
+                            return Some(Self::write_at(writes, write));
+                        }
                         self.stats.unsupported_records += u64::from(run.count);
                     } else if run.row >= self.max_rows {
                         self.stats.row_out_of_range += 1;
@@ -1311,6 +1457,9 @@ impl Store {
                 (kinds, kept_runs)
             };
             let index = write.id.index() as usize;
+            if had_band {
+                self.drop_if_was_overlay(index, frame);
+            }
             self.notes.written(index as u32);
             let segment = self.table.row(index);
             let was_live = segment.live;
@@ -1327,7 +1476,7 @@ impl Store {
             self.table.set_live(index, true);
             // A rewrite in place with the same kinds and counts keeps its
             // entries' addresses: the encode reads nothing again for it.
-            let mut readdress = self.place_runs(index, runs, kept_runs, moved && was_live);
+            let mut readdress = self.place_runs::<K>(index, runs, kept_runs, moved && was_live);
             // The kinds the segment holds before or after the write. A
             // segment of one kind (quads, or glyphs) written by one run or
             // none is placed with a constant slot, so the write's cost does
@@ -1338,10 +1487,13 @@ impl Store {
             let kinds = self.table.rows()[index].kinds | kinds;
             readdress |= match kinds {
                 0 => false,
-                0b001 => self.place_one::<0>(delta, runs, index, totals[0], frame, &mut placed),
-                0b010 => self.place_one::<1>(delta, runs, index, totals[1], frame, &mut placed),
-                0b100 => self.place_one::<2>(delta, runs, index, totals[2], frame, &mut placed),
-                _ => self.place_all(delta, runs, index, &totals, frame, &mut placed),
+                0b001 => self.place_one::<0>(delta, runs, index, totals[0], frame, placed),
+                0b010 => self.place_one::<1>(delta, runs, index, totals[1], frame, placed),
+                0b100 => self.place_one::<2>(delta, runs, index, totals[2], frame, placed),
+                0b1000 if K > CHART_FREE => {
+                    self.place_one::<3>(delta, runs, index, totals[3], frame, placed)
+                }
+                _ => self.place_all::<K>(delta, runs, index, &totals, frame, placed),
             };
             debug_assert_eq!(
                 self.table.rows()[index].kinds,
@@ -1359,7 +1511,33 @@ impl Store {
                 }
             }
         }
-        placed
+        None
+    }
+
+    /// `write`'s place in `writes`, which holds it. Cold: looked up once,
+    /// for the write that brings a store's first series run.
+    #[cold]
+    #[inline(never)]
+    fn write_at(writes: &[SegmentWrite], write: &SegmentWrite) -> usize {
+        writes
+            .iter()
+            .position(|other| std::ptr::eq(other, write))
+            .expect("the write is one of the writes")
+    }
+
+    /// Take back what [`Self::place`]'s loop over a write's runs counted
+    /// before `series`, the run it stopped at: the write is tallied again
+    /// over every kind.
+    #[cold]
+    #[inline(never)]
+    fn untally(&mut self, runs: &[Run], series: &Run) {
+        for run in runs.iter().take_while(|run| !std::ptr::eq(*run, series)) {
+            if slot_in::<CHART_FREE>(run.kind).is_none() {
+                self.stats.unsupported_records -= u64::from(run.count);
+            } else if run.row >= self.max_rows {
+                self.stats.row_out_of_range -= 1;
+            }
+        }
     }
 
     /// Cold handler for `Overlay -> Base` transitions when an overlay segment
@@ -1503,7 +1681,7 @@ impl Store {
                 emitters_need += run.count;
                 continue;
             }
-            if let Some(kept) = self.tally(run) {
+            if let Some(kept) = self.tally::<ALL_KINDS>(run) {
                 kept_runs += 1;
                 if let Kept::Draw(slot) = kept {
                     totals[slot] += run.count;
@@ -1999,8 +2177,11 @@ impl Store {
     /// records of a kind it does not draw, or a row past the table,
     /// counted. Each run is classified once.
     #[inline]
-    fn tally(&mut self, run: &Run) -> Option<Kept> {
-        let drawn = slot(run.kind);
+    fn tally<const K: usize>(&mut self, run: &Run) -> Option<Kept> {
+        let drawn = slot_in::<K>(run.kind);
+        if K == CHART_FREE && drawn.is_none() && run.kind == KindId::SeriesDraw {
+            return Some(Kept::Series);
+        }
         if drawn.is_none() {
             self.stats.unsupported_records += u64::from(run.count);
         } else if run.row >= self.max_rows {
@@ -2019,7 +2200,11 @@ impl Store {
     /// written by one run of that kind or keeping no drawn run: its part
     /// placed, counted and, when transient, filled.
     /// Whether the part's place changed.
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "two call sites a slot (place_writes' two copies): left to the compiler it is outlined, a call a write"
+    )]
+    #[inline(always)]
     fn place_one<const S: usize>(
         &mut self,
         delta: &FrameDelta,
@@ -2054,7 +2239,7 @@ impl Store {
     /// placed, then counted, then the transient ones filled. Whether any
     /// part's place changed.
     #[inline]
-    fn place_all(
+    fn place_all<const K: usize>(
         &mut self,
         delta: &FrameDelta,
         runs: &[Run],
@@ -2068,13 +2253,13 @@ impl Store {
             self.paths.1 += 1;
         }
         let mut readdress = false;
-        for (slot, &need) in totals.iter().enumerate() {
+        for (slot, &need) in totals[..K].iter().enumerate() {
             readdress |= self.place_part(index, slot, need, frame);
         }
         // The parts as placed, read once: copying transient records
         // moves no part.
         let parts = self.table.rows()[index].parts;
-        for (slot, part) in parts.iter().enumerate() {
+        for (slot, part) in parts[..K].iter().enumerate() {
             if let Place::Retained(_) = part.place {
                 placed.records[slot] += totals[slot];
                 if part.fresh_for != frame.fence.open() {
@@ -2082,7 +2267,7 @@ impl Store {
                 }
             }
         }
-        for (slot, part) in parts.iter().enumerate() {
+        for (slot, part) in parts[..K].iter().enumerate() {
             if let Place::Transient { first } = part.place {
                 self.copy_transient(delta, runs, slot, first, totals[slot]);
             }
@@ -2095,9 +2280,21 @@ impl Store {
     /// other is stale, and the footprints it had are vacated. `moved`: the
     /// live segment changed its place in painter's order, so all its runs
     /// are. Whether the runs' kinds, counts or classes ([`Run::SLIM`])
-    /// changed, which the painter entries read again.
-    #[inline]
-    fn place_runs(&mut self, index: usize, runs: &[Run], kept_runs: usize, moved: bool) -> bool {
+    /// changed, which the painter entries read again. `K`: the kinds the
+    /// caller walks; over [`CHART_FREE`] no kept run is a series draw, so
+    /// the series mode is not compared.
+    #[expect(
+        clippy::inline_always,
+        reason = "two call sites (place_writes' two copies): left to the compiler it is outlined, a call a write"
+    )]
+    #[inline(always)]
+    fn place_runs<const K: usize>(
+        &mut self,
+        index: usize,
+        runs: &[Run],
+        kept_runs: usize,
+        moved: bool,
+    ) -> bool {
         let max_rows = self.max_rows;
         let same_len = self.table.runs_of(index).len() == kept_runs;
         if !same_len || moved {
@@ -2153,8 +2350,12 @@ impl Store {
                     // becomes an effect barrier, or stops being one, leaves
                     // its group or joins one; and a new kind moves the run
                     // to another slot of its group's profile, which the
-                    // layering then computes whole.
-                    regroup |= slot.row != new.row || slot.kind != new.kind;
+                    // layering then computes whole. A series run's new
+                    // mode moves it to another pipeline, which the lists
+                    // cut it out for: they are built again, not patched.
+                    regroup |= slot.row != new.row
+                        || slot.kind != new.kind
+                        || (K > CHART_FREE && (slot.flags ^ new.flags) & Run::SERIES_MODE != 0);
                     self.notes.gone_one(slot);
                     if slot.container != NO_CONTAINER {
                         if self.vacated.len() < self.vacated.capacity() {
@@ -2276,7 +2477,18 @@ impl Store {
         let retained = self.allocs[slot].capacity();
         let region = self.transient[slot].capacity();
         let room = self.max_records[slot].saturating_sub(region);
-        let wanted = (2 * retained).max(retained + capacity_for(need)).min(room);
+        // A kind that starts with no retained space (series draws, in a
+        // window with no chart yet) is made with room to spare: its next
+        // chart then fits without a growth, which waits for the GPU.
+        let first = if retained == 0 {
+            (2 * capacity_for(need)).max(FIRST_RECORDS)
+        } else {
+            0
+        };
+        let wanted = (2 * retained)
+            .max(retained + capacity_for(need))
+            .max(first)
+            .min(room);
         if wanted <= retained {
             return None;
         }
@@ -2325,6 +2537,10 @@ impl Store {
         let region = &self.transient[slot];
         if !region.fits(need) {
             self.stats.not_drawn += 1;
+            // A series run kept with no place still makes a painter entry
+            // of the series kind: the store walks every kind until the next
+            // FULL delta ([`Self::holds_series`]).
+            self.series_unplaced |= slot == SERIES as usize;
             return Part::default();
         }
         if !region.fits_now(need) {
@@ -2791,6 +3007,16 @@ impl Store {
     /// [`Self::readdressed`]). What changed in the retained painter list since
     /// the last call.
     pub(crate) fn refresh(&mut self) -> PainterChanges {
+        if self.holds_series() {
+            self.refresh_over::<ALL_KINDS>()
+        } else {
+            self.refresh_over::<CHART_FREE>()
+        }
+    }
+
+    /// [`Self::refresh`] over the first `K` kinds: every kind while the
+    /// store holds a series draw ([`Self::holds_series`]).
+    fn refresh_over<const K: usize>(&mut self) -> PainterChanges {
         let mut changes = PainterChanges {
             reset: std::mem::take(&mut self.reset_since),
             structure: std::mem::take(&mut self.regroup_since),
@@ -2809,7 +3035,7 @@ impl Store {
         self.painter_dirty |=
             self.noted_overflow || self.table.compactions != self.compactions_seen;
         if self.painter_dirty {
-            self.rebuild();
+            self.rebuild::<K>();
             self.walked = true;
             changes.structure = true;
             changes.addresses = true;
@@ -2817,19 +3043,19 @@ impl Store {
             if !self.noted.is_empty() {
                 // Spliced before the address pass, which reads each
                 // segment's entries at its rebased place.
-                changes.addresses |= self.splice();
+                changes.addresses |= self.splice::<K>();
                 changes.structure = true;
             }
             if self.addresses_all {
                 for at in 0..self.order.len() {
                     let index = self.order[at].2 as usize;
-                    changes.addresses |= self.read_addresses(index);
+                    changes.addresses |= self.read_addresses::<K>(index);
                 }
             } else {
                 for at in 0..self.touched.len() {
                     let index = self.touched[at] as usize;
                     if self.table.rows()[index].live {
-                        changes.addresses |= self.read_addresses(index);
+                        changes.addresses |= self.read_addresses::<K>(index);
                     }
                 }
             }
@@ -2860,7 +3086,7 @@ impl Store {
     /// Whether an entry's first record or count changed: any count did,
     /// or, with every count kept (each window in its place), a window's
     /// entry read differently.
-    fn splice(&mut self) -> bool {
+    fn splice<const K: usize>(&mut self) -> bool {
         let rows = self.table.rows();
         self.noted
             .sort_unstable_by_key(|&index| rows[index as usize].order_at);
@@ -2936,7 +3162,7 @@ impl Store {
         for at in 0..self.windows.len() {
             let window = self.windows[at];
             let index = window.seg as usize;
-            let bases = self.bases(index);
+            let bases = self.bases::<K>(index);
             let start = self.table.rows()[index].runs.start;
             let mut offsets = [0u32; DRAWN.len()];
             let entries = &mut self.painter
@@ -2946,16 +3172,17 @@ impl Store {
                 .zip(self.table.runs_of(index))
                 .enumerate()
             {
-                let (slot, first, count, slim) = entry_of(run, &bases, &mut offsets);
+                let read = entry_of::<K>(run, &bases, &mut offsets);
+                let (slot, first, count, slim, mode) = read;
                 full += i64::from(!slim);
-                changed |= (entry.slot, entry.first, entry.count, entry.slim)
-                    != (slot, first, count, slim);
+                changed |= !reads_as::<K>(entry, read);
                 *entry = PRun {
                     first,
                     count,
                     run: start + i as u32,
                     seg: window.seg,
                     slot,
+                    mode,
                     slim,
                 };
             }
@@ -3006,10 +3233,11 @@ impl Store {
                 (at, len),
                 "store oracle: segment {index}'s first entry and count after a splice"
             );
-            let bases = self.bases(index as usize);
+            let bases = self.bases::<ALL_KINDS>(index as usize);
             let mut offsets = [0u32; DRAWN.len()];
             for (i, run) in self.table.runs_of(index as usize).iter().enumerate() {
-                let (slot, first, count, slim) = entry_of(run, &bases, &mut offsets);
+                let (slot, first, count, slim, mode) =
+                    entry_of::<ALL_KINDS>(run, &bases, &mut offsets);
                 full += u32::from(!slim);
                 let want = PRun {
                     first,
@@ -3017,6 +3245,7 @@ impl Store {
                     run: segment.runs.start + i as u32,
                     seg: index,
                     slot,
+                    mode,
                     slim,
                 };
                 assert_eq!(
@@ -3123,6 +3352,31 @@ impl Store {
         self.full_entries
     }
 
+    /// Whether the store may hold a series draw: its slab has records live,
+    /// retained or transient, or a series run was kept with no place since
+    /// the last FULL delta. Without one, no painter entry is a series
+    /// draw's: the store walks the chart-free kinds ([`CHART_FREE`]), and
+    /// the lists do no work for the series kind.
+    ///
+    /// It stays true past the last series draw in two cases, each walking
+    /// every kind (correct, only dearer) until it ends: a series run kept
+    /// with no place holds it until the next FULL delta; and a series block
+    /// kept out of use when the free queue overflows (a bug guard,
+    /// `alloc.rs`'s `free`) counts as live until a reset.
+    pub(crate) fn holds_series(&self) -> bool {
+        let slot = SERIES as usize;
+        self.allocs[slot].live_records() > 0
+            || self.transient[slot].live() > 0
+            || self.series_unplaced
+    }
+
+    /// The drawn kinds the last delta's writes were placed over
+    /// ([`Self::place`]). For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn kinds_placed(&self) -> u8 {
+        self.kinds_placed
+    }
+
     /// The painter entries whose first record or count the last
     /// [`Self::refresh`] changed, when it walked no list again and noted
     /// them all.
@@ -3213,9 +3467,12 @@ impl Store {
     }
 
     /// Where the segment at `index`'s runs start in each kind's slab.
-    fn bases(&self, index: usize) -> [Option<u32>; DRAWN.len()] {
-        let parts = self.table.rows()[index].parts;
+    fn bases<const K: usize>(&self, index: usize) -> [Option<u32>; DRAWN.len()] {
+        let parts = &self.table.rows()[index].parts;
+        // Past the first `K` kinds no part holds a place (the store walks
+        // every kind while any segment holds a series draw).
         std::array::from_fn(|slot| match parts[slot].place {
+            _ if slot >= K => None,
             Place::Retained(block) => Some(block.first),
             Place::Transient { first } => Some(self.transient[slot].base + first),
             Place::None => None,
@@ -3225,8 +3482,8 @@ impl Store {
     /// Read the segment at `index`'s entries' kinds, first records, counts
     /// and classes again (a rewrite that keeps its run count may change a
     /// run's kind), noting those that changed; whether any did.
-    fn read_addresses(&mut self, index: usize) -> bool {
-        let bases = self.bases(index);
+    fn read_addresses<const K: usize>(&mut self, index: usize) -> bool {
+        let bases = self.bases::<K>(index);
         let segment = &self.table.rows()[index];
         let (start, len) = (segment.runs.start as usize, segment.runs.len as usize);
         let at = segment.painter as usize;
@@ -3237,10 +3494,10 @@ impl Store {
         let mut offsets = [0u32; DRAWN.len()];
         let mut changed = false;
         for (i, (entry, run)) in entries.iter_mut().zip(runs).enumerate() {
-            let read = entry_of(run, &bases, &mut offsets);
-            if (entry.slot, entry.first, entry.count, entry.slim) != read {
+            let read = entry_of::<K>(run, &bases, &mut offsets);
+            if !reads_as::<K>(entry, read) {
                 self.full_entries = self.full_entries + u32::from(entry.slim) - u32::from(read.3);
-                (entry.slot, entry.first, entry.count, entry.slim) = read;
+                (entry.slot, entry.first, entry.count, entry.slim, entry.mode) = read;
                 changed = true;
                 if self.readdressed.len() < self.readdressed.capacity() {
                     self.readdressed.push((at + i) as u32);
@@ -3280,8 +3537,9 @@ impl Store {
         }
     }
 
-    /// Walk every live retained segment's runs in painter's order into the list.
-    fn rebuild(&mut self) {
+    /// Walk every live retained segment's runs in painter's order into the
+    /// list, over the first `K` kinds.
+    fn rebuild<const K: usize>(&mut self) {
         self.painter_dirty = false;
         self.compactions_seen = self.table.compactions;
         self.note_limit = splice_limit(self.order.len(), self.noted.capacity());
@@ -3290,7 +3548,7 @@ impl Store {
         let mut full = 0u32;
         for at in 0..self.order.len() {
             let index = self.order[at].2 as usize;
-            let bases = self.bases(index);
+            let bases = self.bases::<K>(index);
             let first_entry = self.painter.len() as u32;
             let segment = &mut self.table.rows_mut()[index];
             segment.painter = first_entry;
@@ -3298,7 +3556,7 @@ impl Store {
             let start = segment.runs.start;
             let mut offsets = [0u32; DRAWN.len()];
             for (i, run) in self.table.runs_of(index).iter().enumerate() {
-                let (slot, first, count, slim) = entry_of(run, &bases, &mut offsets);
+                let (slot, first, count, slim, mode) = entry_of::<K>(run, &bases, &mut offsets);
                 full += u32::from(!slim);
                 let grows = self.painter.len() == self.painter.capacity();
                 self.stats.table_grows += u64::from(grows);
@@ -3308,6 +3566,7 @@ impl Store {
                     run: start + i as u32,
                     seg: index as u32,
                     slot,
+                    mode,
                     slim,
                 });
             }
@@ -3374,7 +3633,8 @@ impl Store {
         band.painter.clear();
         for at in 0..band.order.len() {
             let index = band.order[at].1 as usize;
-            let bases = self.bases(index);
+            // The band is cold: it walks every kind.
+            let bases = self.bases::<ALL_KINDS>(index);
             let emitter_base =
                 band.emitter_part(index as u32)
                     .and_then(|(_, part)| match part.place {
@@ -3388,15 +3648,15 @@ impl Store {
             let mut offsets = [0u32; DRAWN.len()];
             let mut emitter_offset = 0u32;
             for (i, run) in self.table.runs_of(index).iter().enumerate() {
-                let (slot, first, count, slim) = if run.kind == KindId::Emitter {
+                let (slot, first, count, slim, mode) = if run.kind == KindId::Emitter {
                     let offset = emitter_offset;
                     emitter_offset += run.count;
                     match emitter_base {
-                        Some(base) => (EMITTER, base + offset, run.count, true),
-                        None => (EMITTER, 0, 0, true),
+                        Some(base) => (EMITTER, base + offset, run.count, true, 0),
+                        None => (EMITTER, 0, 0, true, 0),
                     }
                 } else {
-                    entry_of(run, &bases, &mut offsets)
+                    entry_of::<ALL_KINDS>(run, &bases, &mut offsets)
                 };
                 let grows = band.painter.len() == band.painter.capacity();
                 self.stats.table_grows += u64::from(grows);
@@ -3406,6 +3666,7 @@ impl Store {
                     run: start + i as u32,
                     seg: index as u32,
                     slot,
+                    mode,
                     slim,
                 });
             }

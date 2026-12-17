@@ -798,6 +798,7 @@ impl Encoder {
                     room,
                     false,
                     any_full,
+                    self.series,
                 )
                 .map_err(|_| Full::Overflow)?;
             if damage.items.len() + damage.lists.items.len() > damage.items.capacity() {

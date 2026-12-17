@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use kui_records::{
     BaseDim, DashEntry, DeltaFlags, EmitterGlobals, EmitterRec, FrameDelta, FrameGlobals, GlyphRec,
-    LineRec, PaletteEntry, PresentTime, QuadRec, RowResolved,
+    LineRec, PaletteEntry, PresentTime, QuadRec, RowResolved, SeriesDrawRec,
 };
 
 use crate::atlas::{GlyphStats, SlotTable};
@@ -54,13 +54,19 @@ use crate::upload::{
 };
 
 /// Each drawn kind's slab.
-const KIND_SLABS: [SlabId; DRAWN.len()] = [SlabId::Quads, SlabId::Lines, SlabId::Glyphs];
+const KIND_SLABS: [SlabId; DRAWN.len()] = [
+    SlabId::Quads,
+    SlabId::Lines,
+    SlabId::Glyphs,
+    SlabId::SeriesDraws,
+];
 
 /// Each drawn kind's record size in bytes.
 const RECORD_SIZES: [u64; DRAWN.len()] = [
     size_of::<QuadRec>() as u64,
     size_of::<LineRec>() as u64,
     size_of::<GlyphRec>() as u64,
+    size_of::<SeriesDrawRec>() as u64,
 ];
 
 /// The longest a measurement readback waits for the GPU.
@@ -928,6 +934,56 @@ fn groups_for(shared: &DeviceShared, uploader: &Uploader) -> Groups {
         main: main_group(shared, uploader),
         slotted: slotted_group(shared, uploader),
         emitter: None,
+        #[cfg(any(test, feature = "testing"))]
+        series_bound: series_buffers(shared, uploader),
+    }
+}
+
+/// The slabs the slotted group binds for series draws: their records, and
+/// the ranges' points and headers, each once the window has made it (all
+/// three are lazy; `None` until then). The group is made again when a slab
+/// is made or grows.
+fn series_slabs(uploader: &Uploader) -> [Option<SlabId>; 3] {
+    [SlabId::SeriesDraws, SlabId::Points, SlabId::RangeHeaders]
+        .map(|slab| uploader.has_slab(slab).then_some(slab))
+}
+
+/// The buffers the slotted group binds for series draws, from
+/// [`series_slabs`]: each slab once made. Until the series-draw slab is
+/// made no series draw runs, so no shader reads the three bindings: each
+/// takes the slot table, which the group binds already, and a window with
+/// no chart makes no buffer for them (one more buffer on the device would
+/// grow every frame's buffer tracking). Once it is made, a range slab not
+/// made yet is bound as the device's zeroed stand-in
+/// ([`crate::kinds::Kinds::stand_in`]), so every index of it reads zeros:
+/// a range that is not live reads as no points.
+fn series_buffers_of<'a>(
+    shared: &'a DeviceShared,
+    uploader: &'a Uploader,
+    [draws, points, headers]: [Option<SlabId>; 3],
+) -> [&'a wgpu::Buffer; 3] {
+    let Some(draws) = draws else {
+        return [uploader.buffer(SlabId::Slots); 3];
+    };
+    let range = |slab: Option<SlabId>| match slab {
+        Some(slab) => uploader.buffer(slab),
+        None => shared.kinds.stand_in(shared.device()),
+    };
+    [uploader.buffer(draws), range(points), range(headers)]
+}
+
+/// The buffers the slotted group binds for series draws (test builds).
+#[cfg(any(test, feature = "testing"))]
+fn series_buffers(shared: &DeviceShared, uploader: &Uploader) -> [wgpu::Buffer; 3] {
+    series_buffers_of(shared, uploader, series_slabs(uploader)).map(Clone::clone)
+}
+
+/// Make the slotted group again over the slabs as they are now.
+fn rebind_slotted(shared: &DeviceShared, uploader: &Uploader, groups: &mut Groups) {
+    groups.slotted = slotted_group(shared, uploader);
+    #[cfg(any(test, feature = "testing"))]
+    {
+        groups.series_bound = series_buffers(shared, uploader);
     }
 }
 
@@ -962,10 +1018,18 @@ fn main_group(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup {
 }
 
 /// The slotted group ([`kui_records::bindings::SLOTTED_GROUP`]) over the
-/// glyph and slot slabs as they are now, and the device's glyph heap.
+/// glyph, slot and series slabs as they are now ([`series_slabs`]), and the
+/// device's glyph heap.
 fn slotted_group(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup {
     let _wgpu = AllocRegion::Wgpu.enter();
     let entry = |binding, slab| slab_entry(uploader, binding, slab);
+    let [draws, points, headers] = series_buffers_of(shared, uploader, series_slabs(uploader));
+    // The buffer's type comes from the path call: annotated, the closure
+    // would take a reference of any lifetime, too short for its entry.
+    let series = |binding, buffer| wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::Buffer::as_entire_binding(buffer),
+    };
     shared
         .device()
         .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -978,6 +1042,9 @@ fn slotted_group(shared: &DeviceShared, uploader: &Uploader) -> wgpu::BindGroup 
                     binding: kui_records::bindings::GLYPH_HEAP,
                     resource: shared.atlas.heap().as_entire_binding(),
                 },
+                series(kui_records::bindings::SERIES_DRAWS, draws),
+                series(kui_records::bindings::SERIES_POINTS, points),
+                series(kui_records::bindings::SERIES_HEADERS, headers),
             ],
         })
 }
@@ -1128,6 +1195,12 @@ fn window_slab_specs(
             usage: kind_storage,
             lazy: true,
         },
+        SlabSpec {
+            label: "kui series draws",
+            size: u64::from(initial_kinds[3]) * RECORD_SIZES[3],
+            usage: kind_storage,
+            lazy: true,
+        },
     ]
 }
 
@@ -1204,12 +1277,14 @@ fn palette_bytes(delta: &FrameDelta) -> u64 {
 /// Cold apply and upload path for series ranges: never called on windows
 /// that write no range. Points go to their blocks (a fresh block in place,
 /// a block a submission may read through the frame's route), headers
-/// through the frame's route. Nothing binds the slabs yet.
+/// through the frame's route. A points or headers slab made or grown is
+/// bound again in the slotted group.
 #[inline(never)]
 fn apply_ranges(
     shared: &DeviceShared,
     uploader: &mut Uploader,
     store: &mut Store,
+    groups: &mut Groups,
     delta: &FrameDelta,
     frame: Frame,
     report: &mut ApplyReport,
@@ -1225,8 +1300,9 @@ fn apply_ranges(
         return;
     }
     let device = shared.device();
-    uploader.ensure_slab(device, SlabId::Points);
-    uploader.ensure_slab(device, SlabId::RangeHeaders);
+    let made_points = uploader.ensure_slab(device, SlabId::Points);
+    let made_headers = uploader.ensure_slab(device, SlabId::RangeHeaders);
+    let mut rebind = made_points || made_headers;
     if let Some(grow) = points_grow {
         uploader.grow(
             shared,
@@ -1235,6 +1311,7 @@ fn apply_ranges(
             u64::from(grow.keep) * crate::store::POINT_BYTES,
         );
         report.in_place = true;
+        rebind = true;
     }
     if let Some(grow) = headers_grow {
         uploader.grow(
@@ -1244,6 +1321,16 @@ fn apply_ranges(
             u64::from(grow.keep) * crate::store::HEADER_BYTES,
         );
         report.in_place = true;
+        rebind = true;
+    }
+    // Until the series-draw slab is made the group binds the slot table in
+    // the three places ([`series_buffers_of`]): a range slab made or grown
+    // changes nothing in it, and the series-draw slab's making binds the
+    // range slabs made before it.
+    if rebind && uploader.has_slab(SlabId::SeriesDraws) {
+        // The group names the slabs it was made over: series draws read
+        // the new ones only through a group made again.
+        rebind_slotted(shared, uploader, groups);
     }
     let stale = ranges.has_stale(frame);
     let mut points = |filter, fresh_route: bool| {
@@ -1348,8 +1435,10 @@ fn emitter_frame_plan(
 
 /// Grow the kinds' slabs the frame's placement asked for, before any
 /// record is written: each larger slab takes the old one's retained
-/// records, and the group that holds it is made again to name it. Whether
-/// any grew.
+/// records, and the group that holds it is made again to name it. A lazy
+/// slab not made yet (series draws, before a window's first) is made at
+/// the size the store asks (the frame's, with room to spare): it has
+/// nothing to keep, so no wait and no copy. Whether any was made or grew.
 fn grow_kind_slabs(
     shared: &DeviceShared,
     uploader: &mut Uploader,
@@ -1359,12 +1448,17 @@ fn grow_kind_slabs(
     let mut kinds = KindSet::EMPTY;
     for (slot, grow) in grows.iter().enumerate() {
         if let Some(grow) = grow {
-            uploader.grow(
-                shared,
-                KIND_SLABS[slot],
-                u64::from(grow.records) * RECORD_SIZES[slot],
-                u64::from(grow.keep) * RECORD_SIZES[slot],
-            );
+            let size = u64::from(grow.records) * RECORD_SIZES[slot];
+            if uploader.ensure_slab_of(shared.device(), KIND_SLABS[slot], size) {
+                debug_assert_eq!(grow.keep, 0, "a slab made now keeps no record");
+            } else {
+                uploader.grow(
+                    shared,
+                    KIND_SLABS[slot],
+                    size,
+                    u64::from(grow.keep) * RECORD_SIZES[slot],
+                );
+            }
             kinds.insert(slot);
         }
     }
@@ -1375,7 +1469,7 @@ fn grow_kind_slabs(
         groups.main = main_group(shared, uploader);
     }
     if !kinds.intersection(SLOTTED).is_empty() {
-        groups.slotted = slotted_group(shared, uploader);
+        rebind_slotted(shared, uploader, groups);
     }
     true
 }
@@ -1612,6 +1706,8 @@ impl WindowRenderer {
             initial(config.max_quads, 0),
             initial(config.max_lines, 1),
             initial(config.max_glyphs, 2),
+            // Series draws: lazy, made at the first frame's size.
+            1,
         ];
         let max_emitters =
             ((binding / EMITTER_RECORD_SIZE).min(u64::from(MAX_RECORDS)) as u32).max(1);
@@ -1639,6 +1735,7 @@ impl WindowRenderer {
                     config.max_quads.max(1),
                     config.max_lines.max(1),
                     config.max_glyphs.max(1),
+                    0,
                 ],
                 transient,
                 segments: config.max_segments,
@@ -2014,7 +2111,10 @@ impl WindowRenderer {
             report.structure_ns = start.elapsed().as_nanos() as u64;
         }
         if grow_kind_slabs(shared, uploader, groups, &store.take_grows()) {
-            report.in_place = true;
+            // A growth waited for the GPU and writes in place from here; a
+            // slab only made waited for nothing, so a staged frame stays
+            // staged.
+            report.in_place = uploader.in_place();
         }
         report.record_bytes +=
             Self::upload_retained_records(shared, uploader, store, delta, &placed, frame);
@@ -2033,7 +2133,7 @@ impl WindowRenderer {
             }
         }
         if ranged {
-            apply_ranges(shared, uploader, store, delta, frame, &mut report);
+            apply_ranges(shared, uploader, store, groups, delta, frame, &mut report);
         }
         for (slot, &slab) in KIND_SLABS.iter().enumerate() {
             if let Some((offset, bytes)) = store.take_transient(slot) {
@@ -2144,6 +2244,52 @@ impl WindowRenderer {
         self.uploader
             .has_slab(SlabId::Points)
             .then(|| self.uploader.buffer(SlabId::Points).clone())
+    }
+
+    /// The series range headers slab, once a range was written.
+    #[cfg(feature = "testing")]
+    pub fn range_headers_buffer(&self) -> Option<wgpu::Buffer> {
+        self.uploader
+            .has_slab(SlabId::RangeHeaders)
+            .then(|| self.uploader.buffer(SlabId::RangeHeaders).clone())
+    }
+
+    /// The series-draw slab, once a series record was placed: a window
+    /// with no chart has none.
+    #[cfg(feature = "testing")]
+    pub fn series_draws_buffer(&self) -> Option<wgpu::Buffer> {
+        self.uploader
+            .has_slab(SlabId::SeriesDraws)
+            .then(|| self.uploader.buffer(SlabId::SeriesDraws).clone())
+    }
+
+    /// The device's zeroed buffer the slotted group binds, once the window
+    /// draws series, for a range slab it has not made yet: `None` until the
+    /// device's first window that draws series makes it.
+    #[cfg(feature = "testing")]
+    pub fn series_stand_in(&self) -> Option<wgpu::Buffer> {
+        self.shared
+            .kinds
+            .stand_in_made()
+            .then(|| self.shared.kinds.stand_in(self.shared.device()).clone())
+    }
+
+    /// The slot table's buffer, which the slotted group binds for the three
+    /// series bindings until the window makes its series-draw slab.
+    #[cfg(feature = "testing")]
+    pub fn slot_table_buffer(&self) -> wgpu::Buffer {
+        self.uploader.buffer(SlabId::Slots).clone()
+    }
+
+    /// The buffers the slotted bind group, as the window holds it now,
+    /// binds for series draws: their records, the ranges' points and the
+    /// ranges' headers. Each is the slot table
+    /// ([`Self::slot_table_buffer`]) until the window makes its series-draw
+    /// slab; then each range slab not made yet is the stand-in
+    /// ([`Self::series_stand_in`]).
+    #[cfg(feature = "testing")]
+    pub fn slotted_series_buffers(&self) -> [wgpu::Buffer; 3] {
+        self.groups.series_bound.clone()
     }
 
     /// Overwrite every slab with garbage and forget it was ever written, as
@@ -2308,6 +2454,20 @@ impl WindowRenderer {
     #[cfg(feature = "testing")]
     pub fn buckets_built(&self) -> usize {
         self.encoder.buckets_built()
+    }
+
+    /// The drawn kinds the window walks: the store's last placement of a
+    /// delta's segment writes, and the main draw lists' last build. Each is
+    /// every kind (4) while the window holds a series draw, and the three
+    /// before series draws in a window with no chart; the lists drop back
+    /// at their first build after the last series draw goes. The first
+    /// reads the place pass only: an overlay segment that brings the first
+    /// series run is placed over every kind while it reads 3, and the
+    /// refresh and the removals read the store's series state themselves.
+    /// For tests.
+    #[cfg(feature = "testing")]
+    pub fn kinds_walked(&self) -> (u8, u32) {
+        (self.store.kinds_placed(), self.encoder.kinds_built())
     }
 
     /// Whether the main draw lists wait for a build: a frame drawn in
