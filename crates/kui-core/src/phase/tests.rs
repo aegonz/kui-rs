@@ -22,6 +22,8 @@ crate::state! {
 enum Src {
     L(usize),
     C(usize),
+    /// A local's edit count.
+    R(usize),
 }
 
 /// A node that reads `reads[lane]` in each lane, counts its runs, keeps
@@ -64,6 +66,7 @@ impl Probe {
             let value = match src {
                 Src::L(k) => *rd.local(&cells.locals[k]),
                 Src::C(k) => rd.latest(&cells.latest[k]),
+                Src::R(k) => u64::from(rd.revision(&cells.locals[k])),
             };
             seen.push(value);
         }
@@ -810,6 +813,44 @@ fn a_removed_states_erased_id_does_not_name_its_successor() {
         "hashed as the same id"
     );
     assert!(ids.insert(new.erased()), "and the successor's as another");
+}
+
+/// A reader of a local's edit count subscribes as a reader of its value
+/// does: the same edge (one, when a reader reads both), so the same edits
+/// re-run both, and none else. It
+/// sees the count rise on an edit that leaves the value as it was; a `set`
+/// to an equal value is no edit.
+#[test]
+fn a_reader_of_an_edit_count_subscribes_as_a_reader_of_its_value_does() {
+    let mut w = Window::new(config(), 2, 0);
+    let st = w.st;
+    let count = w.probe(Probe::reading(st, BUILD, &[Src::R(0)]));
+    let value = w.probe(Probe::reading(st, BUILD, &[Src::L(0)]));
+    let both = w.probe(Probe::reading(st, BUILD, &[Src::L(0), Src::R(0)]));
+    let edges = |w: &Window, node| w.phases.reads(node, BUILD).collect::<Vec<_>>();
+    assert_eq!(edges(&w, count), edges(&w, value), "one edge");
+    assert_eq!(edges(&w, both), edges(&w, value), "both reads, one edge");
+    assert_eq!(edges(&w, count).len(), 1);
+    let runs = |w: &mut Window| [count, value, both].map(|node| w.runs(node)[BUILD as usize]);
+    let before = runs(&mut w);
+    let [at] = w.body(count).saw(BUILD)[..] else {
+        panic!("one read");
+    };
+    w.set(0, 0);
+    w.set(1, 5);
+    w.frame();
+    assert_eq!(runs(&mut w), before, "an equal set, and another local");
+    w.phases
+        .lease()
+        .update(st, |cells, marks| cells.locals[0].edit(marks, |_| ()));
+    w.frame();
+    assert_eq!(
+        runs(&mut w),
+        before.map(|n| n + 1),
+        "an edit runs all three"
+    );
+    assert_eq!(w.body(count).saw(BUILD), [at + 1], "one more");
+    w.phases.check_edges().unwrap();
 }
 
 /// Reads a removed state's locals around a kept state's local, in Paint:

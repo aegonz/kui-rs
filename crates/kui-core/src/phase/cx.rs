@@ -401,6 +401,19 @@ impl<'f, L: Lane> Rd<'f, L> {
         cell.value()
     }
 
+    /// `cell`'s edits so far, wrapping ([`Local::revision`], tracked): its
+    /// edits re-run this reader in `L`, as [`Self::local`]'s do. Two reads
+    /// that see one count saw no edit between them, so a reader can tell a
+    /// value written again, equal to the one it read, from that one. A
+    /// `set` to an equal value is no edit, nor is an `edit_if` that reports
+    /// no change. The count wraps at `u32::MAX`: compare two counts for
+    /// equality, never for order.
+    #[must_use]
+    pub fn revision<T>(&self, cell: &Local<T>) -> u32 {
+        self.record(cell.src());
+        cell.edits()
+    }
+
     /// `cell`'s value as of this frame's drain; its stores re-run this
     /// reader in `L`.
     ///
