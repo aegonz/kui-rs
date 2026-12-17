@@ -7,6 +7,7 @@ use kui_core::node::{LaneBits, MountSpec, NodeId, NodeKind};
 use kui_core::phase::{
     BUILD, Body, BuildCx, InitCx, Lease, MeasureCx, Rd, State, StateCx, StateId, lane,
 };
+use kui_types::{RememberKey, Remembered, Slot};
 
 use crate::look::{Look, Mute, Themed, WidgetProps};
 use crate::{Elevation, Themes, TipHost, Ui};
@@ -178,6 +179,32 @@ impl OwnCx<'_> {
             std::any::type_name::<S>()
         );
         self.cx.state(make)
+    }
+
+    /// The slot of `key`'s value `sub`, claimed for this run, so the
+    /// component's first frame can be built from the value its last run
+    /// left ([`InitCx::remember_slot`]).
+    ///
+    /// # Panics
+    ///
+    /// As [`InitCx::remember_slot`].
+    pub fn remember_slot(&mut self, key: RememberKey, sub: u16) -> Slot {
+        self.cx.remember_slot(key, sub)
+    }
+
+    /// The value in `slot` ([`InitCx::restored`]).
+    #[must_use]
+    pub fn restored(&self, slot: Slot) -> Option<Remembered> {
+        self.cx.restored(slot)
+    }
+
+    /// `slot`'s value to `value` ([`InitCx::remember`]).
+    ///
+    /// # Panics
+    ///
+    /// As [`InitCx::remember`].
+    pub fn remember(&mut self, slot: Slot, value: Remembered) {
+        self.cx.remember(slot, value);
     }
 }
 
