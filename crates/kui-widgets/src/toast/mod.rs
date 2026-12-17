@@ -54,15 +54,6 @@ pub const TOAST_WIDTH: f32 = 360.0;
 /// The space between two places, in points.
 const TOAST_GAP: f32 = 8.0;
 
-/// The host's calls in a row, each asked by a Build for a new clock, past
-/// which a toast that replaces a running one keeps its clock instead
-/// ([`ToastHostBody`]): a debug build stops a node that asks in more than
-/// 8 frames in a row ([`BuildCx::hear_next`]).
-const ASKS_IN_A_ROW: u8 = 3;
-
-/// Two calls further apart than this are not in a row: frames are closer.
-const ASKS_APART: Duration = Duration::from_millis(250);
-
 /// A toast: a tone, one line of text, at most one action, and how long it
 /// shows.
 ///
@@ -112,8 +103,7 @@ impl<M> Toast<M> {
 
     /// Keyed by `key`: a later toast with the same key takes its place, in
     /// its place, and shows for a whole life again ("3 moved" becomes
-    /// "4 moved"): a whole life at least, two at most after a burst of
-    /// toasts ([`ToastHostBody`]).
+    /// "4 moved"), from the frame that shows it.
     #[must_use]
     pub const fn key(mut self, key: u64) -> Self {
         self.key = Some(key);
@@ -371,14 +361,14 @@ impl<M> Toasts<M> {
 ///   action or close key is pressed, or when the app removes it.
 /// - **The pointer over any toast** stops every clock; after it leaves,
 ///   each has what it had left, at least [`TOAST_AFTER_HOVER`].
-/// - **A covered window** wakes for none: a toast whose life ended while
-///   the window was covered at any moment of it lives a whole life again,
-///   so it is seen for one at least.
+/// - **A covered window** wakes for none, and while covered no life ends:
+///   a toast whose life ended while the window was covered at any moment
+///   of it lives a whole life again, so it is seen for one at least.
 /// - **Under a sheet or an alert** a toast's end waits: the host is called
 ///   once the last one is gone (one wake, no frame, for a sheet of any
 ///   length), and each toast whose time was up lives a whole life again.
-/// - **A keyed toast** replaced in a burst of toasts, or soon after one,
-///   shows for one life at least and two at most ([`ToastHostBody`]).
+/// - **Each toast** shows one whole life from the frame that shows it, a
+///   keyed one replaced in every frame too ([`ToastHostBody`]).
 /// - **Presses** reach only the toasts: a press between two places, or
 ///   where no toast is, goes to the page.
 /// - Its text is in `style`; a [`Notice`] is one line, so every toast
@@ -476,34 +466,32 @@ struct Clock {
     life: Option<Duration>,
     /// Its life left when it last stopped, or when it started.
     left: Duration,
-    /// Running since; `None` before its start, while it stops for the
-    /// pointer, and once its time was up under a modal pop-up.
+    /// Running since; `None` while it stops for the pointer, and once its
+    /// time was up under a modal pop-up. It may be later than a handler's
+    /// `now`: a Build before any dispatch reads the window's making.
     since: Option<Instant>,
-    /// The host has started it, at a dispatch.
-    started: bool,
     /// Its time was up under a modal pop-up: it lives a whole life again
     /// once the last one is gone.
     owed: bool,
-    /// A toast keyed like the one it replaced took its clock: a whole life
-    /// from the host's next dispatch.
-    restart: bool,
     /// The window's covers and shows when it started
     /// ([`EventCx::covered_epoch`]).
     epoch: u32,
 }
 
 impl Clock {
-    const fn new(id: ToastId, life: Option<Duration>) -> Self {
-        Self {
+    /// Toast `id`'s clock: a whole life from `now`, in the window's
+    /// `epoch`, running unless `paused`.
+    fn new(id: ToastId, life: Option<Duration>, now: Instant, epoch: u32, paused: bool) -> Self {
+        let mut clock = Self {
             id,
             life,
             left: Duration::ZERO,
             since: None,
-            started: false,
             owed: false,
-            restart: false,
-            epoch: 0,
-        }
+            epoch,
+        };
+        clock.live(now, epoch, paused);
+        clock
     }
 
     /// When it ends, if it runs.
@@ -514,9 +502,7 @@ impl Clock {
     /// A whole life from `now`, in the window's `epoch`: running unless
     /// `paused`.
     fn live(&mut self, now: Instant, epoch: u32, paused: bool) {
-        self.started = true;
         self.owed = false;
-        self.restart = false;
         self.epoch = epoch;
         self.left = self.life.unwrap_or(Duration::ZERO);
         self.since = (!paused && self.life.is_some()).then_some(now);
@@ -526,17 +512,47 @@ impl Clock {
 /// [`ToastHost`]'s body: each place's clock, and which places the pointer
 /// is on. `H` is its host's widget type.
 ///
-/// A Build that shows a new toast asks for a call at the next dispatch
-/// ([`BuildCx::hear_next`]), which starts its clock: a Build has none. An
-/// app that replaces a keyed toast in every frame ("12 of 300 copied")
-/// would ask in every frame, which a debug build stops. So past
-/// three calls in a row, a toast that replaces a timed one
-/// keeps that clock and asks for nothing: it lives a whole life from the
-/// host's next dispatch (the old clock's end, the pointer's `Leave` or the
-/// call after a modal pop-up, at the latest). The count goes back to zero
-/// at the host's next dispatch no Build asked for. A toast replaced in such
-/// a burst, or soon after one, shows for a whole life at least and two at
-/// most; a toast with no life asks for nothing.
+/// A new toast's clock starts in the Build that shows it, from the last
+/// dispatch's clock sample ([`BuildCx::dispatched_at`]) and in the window's
+/// covers and shows then ([`BuildCx::covered_epoch`]): one whole life from
+/// that frame. The host's deadline is its handler's ([`EventCx::arm_deadline`]),
+/// so the Build asks for a call at the next dispatch ([`BuildCx::hear_next`])
+/// only when all four hold:
+///
+/// 1. the new clock runs: it has a life, and the pointer stops none;
+/// 2. the host does not wait for a modal pop-up to go;
+/// 3. no call it asked for is still to come;
+/// 4. it ends strictly sooner than the deadline the host last asked for,
+///    none counting as later than any end, or that deadline has passed
+///    with no call: it was refused (every deadline held), and was kept as
+///    asked for. The toasts then wait for the host's next dispatch; a
+///    Build before that instant asks only for a sooner end, and the first
+///    one past it asks again, once a life at most.
+///
+/// A keyed toast replaced in every frame ("12 of 300 copied") ends later
+/// with each replacement and asks for nothing: the armed end comes, the
+/// host finds nothing up and arms the new end, one empty wake for each
+/// armed end the burst passes. A toast in a place with no clock yet when
+/// the host's handler runs (it waited for the place an end freed there, or
+/// was pushed before) gets its end armed there, `now` plus its life, and
+/// its Build, at or after that, asks for nothing. So a toast arriving
+/// alone with nothing armed asks once; replacements, toasts arriving while
+/// a sooner end is armed and toasts that waited ask for nothing.
+///
+/// A debug build stops a node that asks in more than 8 frames in a row,
+/// counted by frame, not time. The asks stay below it: lives are exactly
+/// 5 s, 10 s or none ([`TOAST_LIFE`], [`TOAST_LIFE_WITH_ACTION`]) and the
+/// dispatch's sample never goes back, so a chain of strictly sooner ends
+/// has two links at most; nothing armed after the handler, with no pause
+/// and no wait for a modal pop-up, means no timed toast was in a place,
+/// and the call's handler arms the clock just built. Two cases could still
+/// reach it, each under a driver that builds frames only on demand: a
+/// handler that pushes after the host's in the very dispatch where the
+/// last timed toast ended, nine ends in a row; and the pointer resting on
+/// a place while the app pushes a toast there and removes it in turn,
+/// nine frames in a row (a toast gone from under the pointer asks, so its
+/// clocks run again). A window builds a frame at each wake, which ends the
+/// first; the second needs the app's own frame-by-frame churn.
 pub struct ToastHostBody<H> {
     clocks: [Option<Clock>; TOAST_PLACES],
     hovered: [bool; TOAST_PLACES],
@@ -547,10 +563,10 @@ pub struct ToastHostBody<H> {
     waiting: bool,
     /// A Build asked for a call that has not come yet.
     asked: bool,
-    /// The calls in a row that Builds asked for ([`ASKS_IN_A_ROW`]).
-    asks: u8,
-    /// When the last of them came.
-    answered: Option<Instant>,
+    /// The deadline the host last asked for, kept when refused (the
+    /// instant tried); `None` after a cancel, a pause for the pointer or a
+    /// wait for a modal pop-up.
+    armed: Option<Instant>,
     host: PhantomData<fn() -> H>,
 }
 
@@ -562,8 +578,7 @@ impl<H> ToastHostBody<H> {
             paused: false,
             waiting: false,
             asked: false,
-            asks: 0,
-            answered: None,
+            armed: None,
             host: PhantomData,
         }
     }
@@ -589,21 +604,24 @@ impl<H> ToastHostBody<H> {
         }
     }
 
-    /// Run every started clock from `now` again, with at least
-    /// [`TOAST_AFTER_HOVER`] left; one a replacement left to restart, a
-    /// whole life in the window's `epoch`.
-    fn resume(&mut self, now: Instant, epoch: u32) {
+    /// Run every stopped clock from `now` again, with at least
+    /// [`TOAST_AFTER_HOVER`] left; one whose time was up under a modal
+    /// pop-up waits for its call.
+    fn resume(&mut self, now: Instant) {
         self.paused = false;
         for clock in self.clocks.iter_mut().flatten() {
-            if clock.started && !clock.owed && clock.life.is_some() && clock.since.is_none() {
-                if clock.restart {
-                    clock.live(now, epoch, false);
-                } else {
-                    clock.left = clock.left.max(TOAST_AFTER_HOVER);
-                    clock.since = Some(now);
-                }
+            if !clock.owed && clock.life.is_some() && clock.since.is_none() {
+                clock.left = clock.left.max(TOAST_AFTER_HOVER);
+                clock.since = Some(now);
             }
         }
+    }
+
+    /// Whether a Build that made `clock` at `now` asks for a call: the
+    /// four rules in the body's doc.
+    fn calls_for(&self, clock: &Clock, now: Instant) -> bool {
+        let sooner = |end: Instant| self.armed.is_none_or(|armed| end < armed || armed <= now);
+        !self.waiting && !self.asked && clock.end().is_some_and(sooner)
     }
 
     /// The pointer came onto (`on`) or left the toast in `place`, as a
@@ -613,7 +631,7 @@ impl<H> ToastHostBody<H> {
     where
         Self: Body,
     {
-        let (now, epoch) = (cx.now(), cx.covered_epoch());
+        let now = cx.now();
         let lease = cx.lease();
         let Some(body) = lease.body_mut::<Self>(host) else {
             return;
@@ -630,13 +648,15 @@ impl<H> ToastHostBody<H> {
             body.pause(now);
             None
         } else {
-            body.resume(now, epoch);
+            body.resume(now);
             body.next_end()
         };
         // Waiting for a modal pop-up to go, the host arms nothing.
         if !body.waiting {
             // Refused only with every deadline held: the toasts stay until
-            // the host's next dispatch arms again.
+            // the host's next dispatch arms again, and the instant tried
+            // stays recorded (see the body's doc).
+            body.armed = at;
             let _ = lease.arm_deadline(host, at);
         }
     }
@@ -649,35 +669,20 @@ where
     A: Send + 'static,
     Mo: Copy + PartialEq + Send + 'static,
 {
-    /// A dispatch the host asked for, or its deadline: start the new
-    /// clocks, end the lives that are over, and arm the next end.
+    /// A dispatch the host asked for, or its deadline: end the lives that
+    /// are over, and arm the next end.
     fn tick(&mut self, cx: &mut EventCx<'_>) {
         let Some(&Themed { widget: host, .. }) = cx.props::<Themed<ToastHost<S, M, A, Mo>>>()
         else {
             return;
         };
         let (node, now, epoch) = (cx.node(), cx.now(), cx.covered_epoch());
-        // The calls Builds asked for, in a row.
-        if std::mem::take(&mut self.asked) {
-            let close =
-                (self.answered).is_some_and(|at| now.saturating_duration_since(at) < ASKS_APART);
-            self.asks = if close {
-                self.asks.saturating_add(1)
-            } else {
-                1
-            };
-            self.answered = Some(now);
-        } else {
-            self.asks = 0;
-        }
+        self.asked = false;
         let hovering = self.hovering();
         // A toast closed by its own key went from under the pointer with no
         // `Leave` behind it.
         if self.paused && !hovering {
-            self.resume(now, epoch);
-        }
-        for clock in (self.clocks.iter_mut().flatten()).filter(|c| !c.started || c.restart) {
-            clock.live(now, epoch, hovering);
+            self.resume(now);
         }
         let up = |clock: &Clock| clock.owed || clock.end().is_some_and(|end| end <= now);
         if self.waiting || self.clocks.iter().flatten().any(up) {
@@ -690,6 +695,7 @@ where
                     clock.owed = true;
                     clock.since = None;
                 }
+                self.armed = None;
                 let _ = cx.arm_deadline(None);
                 return;
             }
@@ -701,6 +707,9 @@ where
                 }
             }
         }
+        // While covered no life ends (a driver may build then, and a call
+        // come under the same cover as the Build that started a clock).
+        let shown = !cx.covered();
         let mut ended = [None; TOAST_PLACES];
         for (slot, end) in self.clocks.iter_mut().zip(&mut ended) {
             let Some(clock) = slot else {
@@ -709,12 +718,12 @@ where
             if clock.end().is_none_or(|at| at > now) {
                 continue;
             }
-            if clock.epoch == epoch {
+            if clock.epoch == epoch && shown {
                 *end = Some(clock.id);
                 *slot = None;
             } else {
-                // The window was covered at some moment of its life: a
-                // whole life again, so it is seen for one.
+                // The window was covered at some moment of its life, or is
+                // now: a whole life again, so it is seen for one.
                 clock.live(now, epoch, hovering);
             }
         }
@@ -728,8 +737,28 @@ where
                 });
             });
         }
+        let mut at = self.next_end();
+        // A timed toast in a place with no clock yet (it waited for one
+        // freed here, or was pushed before this call): its end is armed
+        // now, so its Build, at this dispatch's sample or later, asks for
+        // nothing.
+        if !self.paused {
+            let lease: &Lease<'_> = cx.lease();
+            let list = lease
+                .state(host.toasts.state())
+                .map(|state| host.toasts.get(state));
+            for (place, id, toast) in list.into_iter().flat_map(|list| list.get(lease).shown()) {
+                if self.clocks[place].is_some_and(|clock| clock.id == id) {
+                    continue;
+                }
+                if let Some(end) = toast.life().and_then(|life| now.checked_add(life)) {
+                    at = Some(at.map_or(end, |at| at.min(end)));
+                }
+            }
+        }
         // Refused only with every deadline held: see `hover`.
-        let _ = cx.arm_deadline(self.next_end());
+        self.armed = at;
+        let _ = cx.arm_deadline(at);
     }
 }
 
@@ -744,12 +773,11 @@ where
         let props = rd.widget::<ToastHost<S, M, A, Mo>>();
         let (host, look) = (props.widget, props.look);
         let toasts = rd.local(rd.field(host.toasts));
-        // A place whose toast changed gets a new clock, which the host
-        // starts at the dispatch it asks for: a Build has no clock. A toast
-        // gone from under the pointer (its own key closed it) leaves no
-        // `Leave`: that dispatch runs the clocks again.
+        // A place whose toast changed gets a new clock, started here (see
+        // the body's doc). A toast gone from under the pointer (its own key
+        // closed it) leaves no `Leave`: the call runs the clocks again.
+        let (now, epoch) = (cx.dispatched_at(), cx.covered_epoch());
         let mut ask = false;
-        let keep = self.asks >= ASKS_IN_A_ROW;
         for (place, entry) in toasts.places.iter().enumerate() {
             let old = self.clocks[place];
             if old.map(|clock| clock.id) == entry.as_ref().map(|e| e.id) {
@@ -761,33 +789,14 @@ where
                 ask |= std::mem::take(&mut self.hovered[place]);
             }
             self.clocks[place] = entry.as_ref().map(|e| {
-                let life = e.toast.life();
-                match old {
-                    // A toast with no life has no clock to start.
-                    _ if life.is_none() => Clock {
-                        started: true,
-                        ..Clock::new(e.id, life)
-                    },
-                    // Too many calls in a row: see the body's doc. A timed
-                    // clock the host started is running (its deadline comes),
-                    // stopped by the pointer (its `Leave` comes) or owed under
-                    // a modal pop-up (the call after it comes).
-                    Some(old) if keep && old.started && old.life.is_some() => Clock {
-                        id: e.id,
-                        life,
-                        restart: true,
-                        ..old
-                    },
-                    _ => {
-                        ask = true;
-                        Clock::new(e.id, life)
-                    }
-                }
+                let clock = Clock::new(e.id, e.toast.life(), now, epoch, self.paused);
+                ask |= self.calls_for(&clock, now);
+                clock
             });
         }
         // Refused only with too many nodes waiting (a debug build stops
-        // there): the clocks start at the host's next dispatch.
-        if ask && cx.hear_next() {
+        // there): the new end then comes at the next one the host arms.
+        if ask && !self.asked && cx.hear_next() {
             self.asked = true;
         }
         let node = cx.node();
