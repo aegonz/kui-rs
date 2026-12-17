@@ -145,7 +145,8 @@
 //!    path can come back shallower later; either leaves every frame a
 //!    refresh deep, and a miss's skip drains only the miss's own refresh.
 //!    So a lowest floor the ladder set is rechecked (and once, a lowest
-//!    brought back over a lowering: F-805, below), until two rechecks
+//!    brought back over a lowering: F-805, below; in full screen, any
+//!    lowest above 0, F-1078, below), until two rechecks
 //!    read it unchanged with no re-arm between: one probe
 //!    [`RECHECK_FIRST_GAP`] after the first steady reading at it once the
 //!    confirmation has run, its drain guarded as below. The wait runs on
@@ -184,13 +185,16 @@
 //!    inconclusive recheck between the two is no verdict: it keeps the
 //!    first.
 //!    Read lower (the guard lowers the floor), or lowered by any later
-//!    reading, the new lowest is rechecked in its turn: a recheck drains
-//!    one target, and the level under it can be one more; so is a lowest
-//!    the ladder sets again. A display, mode or rate change
-//!    ([`Pacer::follow`]) starts the grid and every lowest again, as a new
-//!    pacer does. A path change re-arms nothing: a path keeps where its
-//!    lowest's recheck stood, done or not (below), bar a lowest it keeps
-//!    over a lowering not yet confirmed (F-829, below). Once the recheck is
+//!    reading, a lowest that held a recheck has the new lowest rechecked in
+//!    its turn: a recheck drains one target, and the level under it can be
+//!    one more; so is a lowest the ladder sets again. A startup lowest
+//!    holds none, and on the desktop neither does a lowest a reading lowers
+//!    from it (in full screen both do, below). A display, mode or rate
+//!    change ([`Pacer::follow`]) starts the grid and every lowest again, as
+//!    a new pacer does. On the desktop a path change re-arms nothing: a
+//!    path keeps where its lowest's recheck stood, done or not (below), bar
+//!    a lowest it keeps over a lowering not yet confirmed (F-829, below).
+//!    Once the recheck is
 //!    done, a path that comes back shallower, or came back behind such
 //!    misses, is read only by frames after idle (nothing queued in front of
 //!    them; their readings are not guarded and lower the lowest, which
@@ -202,6 +206,45 @@
 //!    path's need (below), the drain's frames land at the old depth, and a
 //!    miss's skip drains only its own refresh. Until then every frame lands
 //!    a refresh deep.
+//!
+//!    In full screen (F-1078) a lowest above 0 that no led frame has tested
+//!    is rechecked too, and soon: the startup's, one a reading lowered, and
+//!    one the path takes back on its return, whatever its recheck stood at.
+//!    The first waits [`FULL_SCREEN_RECHECK_FIRST_GAP`], the next ones
+//!    twice the wait before, up to [`RECHECK_MAX_GAP`]; two read unchanged
+//!    end them, as any. A full-screen path on the panel is decided per
+//!    entry, direct about half the time: a direct one whose first frames
+//!    land a refresh deep (a GPU-time spike as they start, or E under the
+//!    latch edge) queues every frame there, E descends under the slack, and
+//!    in the 2026-12-11 runs the frames stayed a refresh deep for 17 s, at
+//!    about twice the call-to-glass time, until a disturbance moved the
+//!    floor. A lowest the ladder sets, or one brought back over a lowering,
+//!    waits [`RECHECK_FIRST_GAP`] as on the desktop: on a display that lands
+//!    a refresh shallow after an empty target, each recheck is a chance of a
+//!    false lowering. On every path, a recheck due while G-hat with
+//!    [`crate::PACED_RESERVE_MIN`] comes over the reserve's ceiling waits
+//!    until it does not: its led frames would land where their GPU ends
+//!    (at a lowest of 1 exactly; at a deeper one the wait is the safe
+//!    side, as a path that lands frames when they are ready reads as a
+//!    direct one, and a direct path under such a load waits it out a
+//!    refresh deeper than it needs), and two such verdicts would end the
+//!    rechecks blind. While it waits, every steady reading at the lowest
+//!    asks again, out of line: for the session under a GPU load that never
+//!    lifts. Under it, with G-hat from about 3.5 ms to 5.75 ms on the
+//!    panel, a recheck runs but its frames cannot hold depth 0 (E under the
+//!    ceiling less G-hat is under the path's need), and may read it
+//!    unchanged. A recheck whose frame's GPU end comes later than
+//!    [`crate::PACED_RESERVE_MIN`] before its target (its submit and its
+//!    G-time), or whose G-time is not known when it is read (at its lowest
+//!    the G-time is known unless the GPU ended after the next submit;
+//!    below it, the guard holds the reading, so no verdict reads a frame
+//!    at depth 0), or which its plan could not lead by G-hat and that much
+//!    (its call and G-hat), is inconclusive however it lands. A build that
+//!    always leaves its frame less room than that reads every recheck so:
+//!    it never ends them, and costs one skipped target each
+//!    [`RECHECK_MAX_GAP`]. A lowest of 0 holds no recheck, on any path:
+//!    nothing lands shallower than a Fifo present on its target, and a
+//!    queue at 0 shows as a floor above the lowest, which the ladder reads.
 //!
 //!    A recheck's frames are led deep (F-780, option (d)). At a lowest
 //!    read too deep (a false rise the ladder kept), every frame lands with
@@ -844,7 +887,9 @@ pub const LADDER_PROBES: u32 = 2;
 ///
 /// The lowest is one the ladder set, one a lower reading set after it (a
 /// re-arm), or one brought back over a lowering not confirmed (armed for
-/// one recheck, rule 4). Each recheck, read unchanged or inconclusive,
+/// one recheck, rule 4); in full screen, a lowest above 0 no led frame has
+/// tested waits [`FULL_SCREEN_RECHECK_FIRST_GAP`] instead (F-1078). Each
+/// recheck, read unchanged or inconclusive,
 /// doubles the wait for the next, up to [`RECHECK_MAX_GAP`]: 4, 8, 16, 32
 /// and 64 s, then 64 s.
 ///
@@ -881,6 +926,23 @@ pub const RECHECK_FIRST_GAP: Duration = Duration::from_secs(4);
 /// lowering with its recheck done or none, a new grid or pacer) starts the
 /// wait from [`RECHECK_FIRST_GAP`] again.
 pub const RECHECK_MAX_GAP: Duration = Duration::from_secs(64);
+
+/// The wait before the first recheck of an untested full-screen lowest
+/// above 0 (rule 4 in the module docs, F-1078).
+///
+/// Such a lowest is one the startup probes left, or one a reading lowered,
+/// or one a full-screen path takes back on its return. A full-screen path on the panel is direct about half the time and
+/// composited the rest, decided per entry: a direct path whose first
+/// frames land a refresh deep (a GPU-time spike as they start, or E below
+/// the latch edge) keeps that refresh, and the 2026-12-11 runs kept it for
+/// 17 s, at about twice the call-to-glass time, until a disturbance moved
+/// the floor. Each recheck after the first doubles the wait, from this up
+/// to [`RECHECK_MAX_GAP`]: 1, 2, 4 ... 64 s. A lowest the ladder sets, or
+/// one brought back over a lowering not confirmed, waits
+/// [`RECHECK_FIRST_GAP`] on every path, as before: on a display that lands
+/// a refresh shallow after an empty target (the DELL), each recheck is a
+/// chance of a false lowering.
+pub const FULL_SCREEN_RECHECK_FIRST_GAP: Duration = Duration::from_secs(1);
 
 /// Presented gaps the grid learns its period from (the newest ones).
 pub const GRID_SAMPLES: usize = 64;
@@ -1011,6 +1073,25 @@ const RECHECK_DOUBLINGS: u8 =
     (RECHECK_MAX_GAP.as_nanos() as u64 / RECHECK_FIRST_GAP_NS).ilog2() as u8;
 const _: () =
     assert!(RECHECK_FIRST_GAP_NS << RECHECK_DOUBLINGS == RECHECK_MAX_GAP.as_nanos() as u64);
+const FULL_SCREEN_RECHECK_FIRST_GAP_NS: u64 = FULL_SCREEN_RECHECK_FIRST_GAP.as_nanos() as u64;
+/// The doublings that take [`FULL_SCREEN_RECHECK_FIRST_GAP`] to
+/// [`RECHECK_MAX_GAP`].
+const FULL_SCREEN_RECHECK_DOUBLINGS: u8 =
+    (RECHECK_MAX_GAP.as_nanos() as u64 / FULL_SCREEN_RECHECK_FIRST_GAP_NS).ilog2() as u8;
+const _: () = assert!(
+    FULL_SCREEN_RECHECK_FIRST_GAP_NS << FULL_SCREEN_RECHECK_DOUBLINGS
+        == RECHECK_MAX_GAP.as_nanos() as u64
+);
+/// The doublings from [`FULL_SCREEN_RECHECK_FIRST_GAP`] to
+/// [`RECHECK_FIRST_GAP`]: a full-screen recheck brought back as one the
+/// ladder set keeps its wait with that many fewer.
+const FAST_TO_SLOW_DOUBLINGS: u8 = FULL_SCREEN_RECHECK_DOUBLINGS - RECHECK_DOUBLINGS;
+const _: () =
+    assert!(FULL_SCREEN_RECHECK_FIRST_GAP_NS << FAST_TO_SLOW_DOUBLINGS == RECHECK_FIRST_GAP_NS);
+/// The least a recheck's frame's GPU end may come before its target for
+/// its landing to read the path ([`crate::PACED_RESERVE_MIN`], the least
+/// m): later, the GPU decides where it lands (F-1078).
+const RECHECK_GPU_ROOM_NS: u64 = crate::PACED_RESERVE_MIN.as_nanos() as u64;
 const PACE_MAX_SPIN_NS: u64 = PACE_MAX_SPIN.as_nanos() as u64;
 const UNWARMED_GPU_PRIOR_NS: u64 = UNWARMED_GPU_PRIOR.as_nanos() as u64;
 const PACED_CALL_SLACK_NS: u64 = crate::PACED_CALL_SLACK.as_nanos() as u64;
@@ -1473,6 +1554,16 @@ pub struct PaceCounts {
     /// Probes of a lowest floor the ladder set (rule 4); counted in
     /// `probes` too.
     pub rechecks: u64,
+    /// Of `rechecks`, those armed on a full-screen path for a lowest no led
+    /// frame had tested, at [`FULL_SCREEN_RECHECK_FIRST_GAP`] (F-1078).
+    pub full_screen_rechecks: u64,
+    /// Steady readings at the lowest on which a recheck due waited: G-hat
+    /// left its frames no room to read the path (F-1078).
+    pub recheck_gpu_waits: u64,
+    /// Rechecks whose frame landed at the lowest with its GPU end too late
+    /// to read the path: inconclusive, where it would have read the path
+    /// unchanged (F-1078).
+    pub recheck_gpu_blind: u64,
     /// Lowests a reading lowered that a reading against them refuted before
     /// [`LOWEST_CONFIRM_READINGS`] confirmed them: the lowest before came
     /// back (F-805, rule 4).
@@ -1781,12 +1872,15 @@ enum Recheck {
     /// at the lowest once the confirmation has run ([`Pacer::recheck_at`]);
     /// `tries`: the rechecks before it since it was armed afresh (at most
     /// [`RECHECK_DOUBLINGS`]), each doubling the wait; `once`: one of them
-    /// read the path unchanged, so this one, read so too, ends them.
-    Armed { tries: u8, once: bool },
+    /// read the path unchanged, so this one, read so too, ends them;
+    /// `fast`: armed on a full-screen path for a lowest no led frame has
+    /// tested ([`Recheck::FULL_SCREEN`]), its first wait
+    /// [`FULL_SCREEN_RECHECK_FIRST_GAP`].
+    Armed { tries: u8, once: bool, fast: bool },
     /// Its skip is applied: the first frame judged after it gives the
     /// verdict, or its run below the lowest, held by the guard, does.
-    /// `tries` and `once` as it was armed with.
-    Running { tries: u8, once: bool },
+    /// `tries`, `once` and `fast` as it was armed with.
+    Running { tries: u8, once: bool, fast: bool },
     /// Two rechecks read the path unchanged with no re-arm between (an
     /// inconclusive one between keeps the first): no more until something
     /// re-arms it (a reading lower than the lowest, a lowest the ladder
@@ -1801,6 +1895,7 @@ impl Recheck {
     const ARMED: Self = Self::Armed {
         tries: 0,
         once: false,
+        fast: false,
     };
 
     /// Armed for one recheck, its wait [`RECHECK_FIRST_GAP`]: read
@@ -1808,6 +1903,18 @@ impl Recheck {
     const ONCE: Self = Self::Armed {
         tries: 0,
         once: true,
+        fast: false,
+    };
+
+    /// Armed afresh on a full-screen path for a lowest above 0 that no led
+    /// frame has tested (F-1078): one the startup probes left, one a
+    /// reading lowered, or one the path takes back on its return. Its wait
+    /// is [`FULL_SCREEN_RECHECK_FIRST_GAP`], doubled by each recheck up to
+    /// [`RECHECK_MAX_GAP`].
+    const FULL_SCREEN: Self = Self::Armed {
+        tries: 0,
+        once: false,
+        fast: true,
     };
 
     /// The rechecks before this one since it was armed afresh.
@@ -1818,12 +1925,20 @@ impl Recheck {
         }
     }
 
+    /// Whether it was armed with [`FULL_SCREEN_RECHECK_FIRST_GAP`].
+    const fn fast(self) -> bool {
+        match self {
+            Self::Armed { fast, .. } | Self::Running { fast, .. } => fast,
+            Self::Done => false,
+        }
+    }
+
     /// Where it stands once the frames it was reading are gone (a path
     /// change, a lowest brought back): one running is armed again, as it
     /// was; one armed or done stays.
     const fn paused(self) -> Self {
         match self {
-            Self::Running { tries, once } => Self::Armed { tries, once },
+            Self::Running { tries, once, fast } => Self::Armed { tries, once, fast },
             stood => stood,
         }
     }
@@ -1837,10 +1952,26 @@ impl Recheck {
     /// ([`Recheck::ONCE`]). The lowering was a reading lower than that
     /// lowest, which re-arms a recheck done; and a path that did come back
     /// shallower keeps its frames queued a refresh deep at the floor
-    /// brought back, which only a recheck drains.
+    /// brought back, which only a recheck drains. Brought back, it waits
+    /// as one the ladder set ([`RECHECK_FIRST_GAP`] doubled, F-1078): a
+    /// lowering refuted is the shallow landing's cue, where every recheck
+    /// is a chance of another. A full-screen one keeps its wait, at least
+    /// [`RECHECK_FIRST_GAP`]: its count of doublings from
+    /// [`FULL_SCREEN_RECHECK_FIRST_GAP`] is taken back by the doublings
+    /// between the two first waits.
     const fn brought_back(stood: Option<Self>) -> Self {
         match stood {
-            Some(stood @ (Self::Armed { .. } | Self::Running { .. })) => stood.paused(),
+            Some(Self::Armed { tries, once, fast } | Self::Running { tries, once, fast }) => {
+                Self::Armed {
+                    tries: if fast {
+                        tries.saturating_sub(FAST_TO_SLOW_DOUBLINGS)
+                    } else {
+                        tries
+                    },
+                    once,
+                    fast: false,
+                }
+            }
             Some(Self::Done) | None => Self::ONCE,
         }
     }
@@ -1854,11 +1985,25 @@ impl Recheck {
     }
 
     /// The wait before an armed recheck with `tries` rechecks before it
-    /// since it was armed afresh: [`RECHECK_FIRST_GAP`] doubled that often,
-    /// at most [`RECHECK_MAX_GAP`] (the shift capped here as well as where
+    /// since it was armed afresh: [`RECHECK_FIRST_GAP`], or
+    /// [`FULL_SCREEN_RECHECK_FIRST_GAP`] if `fast`, doubled that often, at
+    /// most [`RECHECK_MAX_GAP`] (the shift capped here as well as where
     /// `tries` is counted).
-    fn gap_ns(tries: u8) -> u64 {
-        RECHECK_FIRST_GAP_NS << tries.min(RECHECK_DOUBLINGS)
+    fn gap_ns(tries: u8, fast: bool) -> u64 {
+        if fast {
+            FULL_SCREEN_RECHECK_FIRST_GAP_NS << tries.min(FULL_SCREEN_RECHECK_DOUBLINGS)
+        } else {
+            RECHECK_FIRST_GAP_NS << tries.min(RECHECK_DOUBLINGS)
+        }
+    }
+
+    /// The most doublings of the first wait: its `tries` stop there.
+    const fn doublings(fast: bool) -> u8 {
+        if fast {
+            FULL_SCREEN_RECHECK_DOUBLINGS
+        } else {
+            RECHECK_DOUBLINGS
+        }
     }
 }
 
@@ -2637,7 +2782,11 @@ impl Pacer {
         // A startup lowest brought back over a refuted lowering, or over
         // one a path change cut off, holds one too (F-805, F-829): its
         // probes and their confirmation have run, so it is kept as
-        // settled, as a ladder-set one is.
+        // settled, as a ladder-set one is. A full-screen startup lowest
+        // above 0 holds one from its settle (F-1078), so it is kept from
+        // there, the confirming probe's frames still draining or unjudged:
+        // probes only lower, so it is a refresh too deep at worst, and the
+        // path's return rechecks it within a second.
         let settled = self.confirm_at.is_none()
             && (recheck.is_some()
                 || (self.judge_from.is_none()
@@ -2708,6 +2857,14 @@ impl Pacer {
         self.base = kept.map(|(_, base, _)| i64::from(base));
         self.lone_below = None;
         self.recheck = kept.and_then(|(.., recheck)| recheck);
+        // A full-screen path decides per entry whether it is direct (the
+        // panel's 2026-12-11 runs, 43 % of entries composited): a lowest
+        // above 0 it takes back is rechecked soon, its rechecks before
+        // done, armed at a doubled wait, or none (F-1078). A kept recheck
+        // is never running (`Recheck::paused`).
+        if path.full_screen && self.base.is_some_and(|base| base > 0) {
+            self.recheck = Some(Recheck::FULL_SCREEN);
+        }
         self.startup = None;
     }
 
@@ -2715,6 +2872,8 @@ impl Pacer {
     /// with where its `recheck` stood (`None`: the ladder did not set it,
     /// and no lowering refuted or cut off by a path change armed one).
     fn keep_path_base(&mut self, path: PacePath, base: i8, recheck: Option<Recheck>) {
+        // A lowest of 0 holds no recheck (F-1078).
+        let recheck = recheck.filter(|_| base > 0);
         let slot = self
             .path_bases
             .iter()
@@ -3922,6 +4081,7 @@ impl Pacer {
                     self.recheck = self.recheck.map(|recheck| Recheck::Running {
                         tries: recheck.tries(),
                         once: recheck.once(),
+                        fast: recheck.fast(),
                     });
                     self.recheck_frames = 2;
                 }
@@ -4996,7 +5156,13 @@ impl Pacer {
             // idle, it may hide the drain. One the guard holds below the
             // lowest leaves it to the guard's run.
             if matches!(self.recheck, Some(Recheck::Running { .. })) && !held {
-                self.recheck_read(!frame.after_idle && self.base.is_some_and(|base| late <= base));
+                // A frame whose GPU ended too late to read the path lands
+                // at the lowest or later whatever the path (F-1078): no
+                // verdict.
+                let at_lowest = !frame.after_idle && self.base.is_some_and(|base| late <= base);
+                let blind = at_lowest && Self::gpu_end_late(frame);
+                self.counts.recheck_gpu_blind += u64::from(blind);
+                self.recheck_read(at_lowest && !blind);
             }
         }
         if self.moved.is_some() {
@@ -5183,7 +5349,8 @@ impl Pacer {
             return;
         };
         self.base = Some(old);
-        self.recheck = Some(Recheck::brought_back(recheck));
+        // A lowest of 0 holds no recheck (F-1078): nothing lands shallower.
+        self.recheck = (old > 0).then(|| Recheck::brought_back(recheck));
         self.recheck_at = None;
         self.lone_below = None;
         self.restart_ladder();
@@ -5262,10 +5429,11 @@ impl Pacer {
     }
 
     /// A judged reading at the floor read the path lower than its lowest,
-    /// `kept` (rule 4). Out of line: the steady reading reads it no lower.
+    /// `kept`, at `base` (rule 4). Out of line: the steady reading reads it
+    /// no lower.
     #[cold]
     #[inline(never)]
-    fn read_lower(&mut self, kept: i64) {
+    fn read_lower(&mut self, kept: i64, base: i64) {
         // Read lower, and not yet confirmed (F-805): the lowest before comes
         // back on a reading against this one until LOWEST_CONFIRM_READINGS
         // confirm it. A second lowering before then keeps the first's
@@ -5279,9 +5447,19 @@ impl Pacer {
         // not, its wait from the first again. Lone frames counted below the
         // old lowest are not below this one (F-781): their count starts
         // again. (A re-base raises the lowest: frames below the old one are
-        // below it too.)
+        // below it too.) On a full-screen path the new lowest is rechecked
+        // whether or not the old one was (a startup lowest holds none), and
+        // soon (F-1078): the frames led there tested no deeper. A lowest of
+        // 0 holds no recheck: nothing lands shallower than a Fifo present
+        // on its target.
         self.recheck_at = None;
-        self.recheck = self.recheck.map(|_| Recheck::ARMED);
+        self.recheck = if base <= 0 {
+            None
+        } else if self.path.full_screen {
+            Some(Recheck::FULL_SCREEN)
+        } else {
+            self.recheck.map(|_| Recheck::ARMED)
+        };
         self.lone_below = None;
     }
 
@@ -5308,14 +5486,21 @@ impl Pacer {
                 return self.startup_probe();
             }
             // Two in a row changed nothing: the queue is gone, unless a
-            // hold landed on each. One more probe confirms it later.
+            // hold landed on each. One more probe confirms it later. On a
+            // full-screen path a lowest above 0 is rechecked too, soon
+            // (F-1078): no led frame tested it, and a direct path whose
+            // first frames landed a refresh deep keeps that refresh until
+            // one does.
             (None, Some((_, true))) => {
                 self.confirm_at = Some(at.saturating_add(PROBE_FIRST_GAP_NS));
+                if self.path.full_screen && floor > 0 && self.recheck.is_none() {
+                    self.recheck = Some(Recheck::FULL_SCREEN);
+                }
                 floor
             }
         };
         if let Some(kept) = self.base.filter(|&kept| base < kept) {
-            self.read_lower(kept);
+            self.read_lower(kept, base);
         }
         self.base = Some(base);
         if floor <= base {
@@ -5332,18 +5517,15 @@ impl Pacer {
             // A lowest floor the ladder set is rechecked on steady frames
             // once the confirmation has run; its drain is guarded, and the
             // readings after its skip give its verdict.
-            if let Some(Recheck::Armed { tries, .. }) = self.recheck
+            if let Some(Recheck::Armed { tries, fast, .. }) = self.recheck
                 && steady
                 && self.confirm_at.is_none()
             {
                 match self.recheck_at {
-                    None => self.recheck_at = Some(at.saturating_add(Recheck::gap_ns(tries))),
-                    Some(due) if at >= due => {
-                        self.recheck_at = None;
-                        self.counts.rechecks += 1;
-                        self.probe();
-                        self.probe_due = Some(ProbeKind::Recheck);
+                    None => {
+                        self.recheck_at = Some(at.saturating_add(Recheck::gap_ns(tries, fast)));
                     }
+                    Some(due) if at >= due => self.recheck_due(fast),
                     Some(_) => {}
                 }
             }
@@ -5359,7 +5541,7 @@ impl Pacer {
                 self.base = Some(floor);
                 self.probe_gap_ns = PROBE_FIRST_GAP_NS;
                 self.recheck_at = None;
-                self.recheck = Some(Recheck::ARMED);
+                self.recheck = (floor > 0).then_some(Recheck::ARMED);
                 self.counts.rebases += 1;
             }
             None => self.probe_at = Some(at.saturating_add(self.probe_gap_ns)),
@@ -5368,6 +5550,66 @@ impl Pacer {
                 self.probe_due = Some(ProbeKind::Ladder);
             }
             Some(_) => {}
+        }
+    }
+
+    /// A recheck due on a steady reading at the lowest (rule 4), `fast` if
+    /// armed on a full-screen path: it runs, unless the GPU alone leaves
+    /// its frames no room to read the path (F-1078): G-hat with
+    /// [`RECHECK_GPU_ROOM_NS`] over the reserve's ceiling, the most lead a
+    /// recheck's frame takes. Its frames would land where their GPU ends,
+    /// at the lowest or later whatever the path, and two such verdicts end
+    /// the rechecks blind. It stays due, and runs on the first steady
+    /// reading at the lowest once G-hat is under that. Out of line: once a
+    /// recheck's wait.
+    #[cold]
+    #[inline(never)]
+    fn recheck_due(&mut self, fast: bool) {
+        if self.gpu_bound() {
+            self.counts.recheck_gpu_waits += 1;
+            return;
+        }
+        self.recheck_at = None;
+        self.counts.rechecks += 1;
+        self.counts.full_screen_rechecks += u64::from(fast);
+        self.probe();
+        self.probe_due = Some(ProbeKind::Recheck);
+    }
+
+    /// Whether G-hat with [`RECHECK_GPU_ROOM_NS`] comes over the reserve's
+    /// ceiling: a frame led there still ends its GPU work too late for its
+    /// landing to read the path.
+    fn gpu_bound(&self) -> bool {
+        let Some(ceiling) = self.reserve.ceiling_ns() else {
+            return false;
+        };
+        self.gpu_prediction().is_some_and(|predicted| {
+            i64::try_from(predicted.saturating_add(RECHECK_GPU_ROOM_NS)).unwrap_or(i64::MAX)
+                > ceiling
+        })
+    }
+
+    /// Whether `frame`, a recheck's frame giving its verdict at its lowest,
+    /// ended its GPU work too late for its landing to read the path
+    /// (F-1078): later than [`RECHECK_GPU_ROOM_NS`] before its target, from
+    /// its submit and its G-time; or its G-time is not known yet, on a path
+    /// that reports G-times. Read at the lowest, a frame's G-time is known
+    /// unless its GPU ended after the next frame's submit, past its target
+    /// (an unknown G-time is the GPU's miss, as for the landing check and
+    /// the reserve); the G-hat it was planned with is the G-time before
+    /// such a load, and would read the frame in time. A path with no
+    /// G-times is read as it lands.
+    fn gpu_end_late(frame: &Unread) -> bool {
+        match (frame.gpu_ns, frame.lead.gpu_predicted_ns) {
+            (Some(gpu), _) => {
+                frame
+                    .submitted_ns
+                    .saturating_add(gpu)
+                    .saturating_add(RECHECK_GPU_ROOM_NS)
+                    > frame.target_ns
+            }
+            (None, Some(_)) => true,
+            (None, None) => false,
         }
     }
 
@@ -5382,20 +5624,21 @@ impl Pacer {
     #[cold]
     #[inline(never)]
     const fn recheck_read(&mut self, unchanged: bool) {
-        let (tries, once) = match self.recheck {
-            Some(recheck) => (recheck.tries(), recheck.once()),
-            None => (0, false),
+        let (tries, once, fast) = match self.recheck {
+            Some(recheck) => (recheck.tries(), recheck.once(), recheck.fast()),
+            None => (0, false, false),
         };
         self.recheck = Some(if unchanged && once {
             Recheck::Done
         } else {
             Recheck::Armed {
-                tries: if tries < RECHECK_DOUBLINGS {
+                tries: if tries < Recheck::doublings(fast) {
                     tries + 1
                 } else {
                     tries
                 },
                 once: once || unchanged,
+                fast,
             }
         });
         self.recheck_at = None;
@@ -8432,6 +8675,7 @@ mod tests {
         let running = Some(Recheck::Running {
             tries: 0,
             once: false,
+            fast: false,
         });
         sim.pacer.recheck = running;
         assert!(!read(&mut sim, &lone, rest, 1));
@@ -8452,7 +8696,8 @@ mod tests {
                 counts.shallow_dropped + 1,
                 Some(Recheck::Armed {
                     tries: 1,
-                    once: false
+                    once: false,
+                    fast: false
                 })
             ),
             "held one: dropped"
@@ -8677,6 +8922,7 @@ mod tests {
         let running = Recheck::Running {
             tries: 2,
             once: true,
+            fast: false,
         };
         for fixed in [false, true] {
             let mut sim = dell(600 * US);
@@ -8714,7 +8960,8 @@ mod tests {
                 sim.pacer.recheck,
                 Some(Recheck::Armed {
                     tries: 2,
-                    once: true
+                    once: true,
+                    fast: false
                 }),
                 "fixed {fixed}"
             );
@@ -8730,10 +8977,12 @@ mod tests {
         let armed = Recheck::Armed {
             tries: 1,
             once: true,
+            fast: false,
         };
         let running = Recheck::Running {
             tries: 1,
             once: false,
+            fast: false,
         };
         for (stood, back) in [
             (None, Recheck::ONCE),
@@ -8745,6 +8994,34 @@ mod tests {
                 Recheck::Armed {
                     tries: 1,
                     once: false,
+                    fast: false,
+                },
+            ),
+            // A full-screen one (F-1078) comes back as one the ladder set,
+            // at the wait it stood at, never under RECHECK_FIRST_GAP: 8 s
+            // stays 8 s, 2 s becomes 4 s.
+            (
+                Some(Recheck::Armed {
+                    tries: 3,
+                    once: true,
+                    fast: true,
+                }),
+                Recheck::Armed {
+                    tries: 1,
+                    once: true,
+                    fast: false,
+                },
+            ),
+            (
+                Some(Recheck::Running {
+                    tries: 1,
+                    once: false,
+                    fast: true,
+                }),
+                Recheck::Armed {
+                    tries: 0,
+                    once: false,
+                    fast: false,
                 },
             ),
         ] {
@@ -9007,10 +9284,12 @@ mod tests {
         let armed = Recheck::Armed {
             tries: 1,
             once: true,
+            fast: false,
         };
         let running = Recheck::Running {
             tries: 1,
             once: false,
+            fast: false,
         };
         for (stood, back) in [
             (None, Recheck::ONCE),
@@ -9022,6 +9301,34 @@ mod tests {
                 Recheck::Armed {
                     tries: 1,
                     once: false,
+                    fast: false,
+                },
+            ),
+            // A full-screen one (F-1078) comes back as one the ladder set,
+            // at the wait it stood at, never under RECHECK_FIRST_GAP: 8 s
+            // stays 8 s, 2 s becomes 4 s.
+            (
+                Some(Recheck::Armed {
+                    tries: 3,
+                    once: true,
+                    fast: true,
+                }),
+                Recheck::Armed {
+                    tries: 1,
+                    once: true,
+                    fast: false,
+                },
+            ),
+            (
+                Some(Recheck::Running {
+                    tries: 1,
+                    once: false,
+                    fast: true,
+                }),
+                Recheck::Armed {
+                    tries: 0,
+                    once: false,
+                    fast: false,
                 },
             ),
         ] {
@@ -10218,7 +10525,8 @@ mod tests {
             sim.pacer.recheck,
             Some(Recheck::Armed {
                 tries: 1,
-                once: true
+                once: true,
+                fast: false
             })
         );
         while sim.now < found + 3 * RECHECK_FIRST_GAP_NS + 600 * MS {
@@ -10266,7 +10574,9 @@ mod tests {
     }
 
     /// A lowest floor the ladder set keeps where its recheck stood across a
-    /// path change (F-708): a path change re-arms nothing. Left before its
+    /// path change (F-708): a return to a windowed path re-arms nothing
+    /// (the full-screen leg between rechecks its own lowest, F-1078 C4a,
+    /// which the counts here leave out). Left before its
     /// recheck ran, it is kept armed, and back on its path it is rechecked
     /// [`RECHECK_FIRST_GAP`] after the first steady reading there, so a
     /// path that comes back shallower is found. Left after one recheck read
@@ -10286,6 +10596,7 @@ mod tests {
         let once = Recheck::Armed {
             tries: 1,
             once: true,
+            fast: false,
         };
         for (frames, kept, run) in [
             (300, Recheck::ARMED, 0),
@@ -10314,6 +10625,9 @@ mod tests {
                 (Some(2), Some(kept)),
                 "{kept:?}"
             );
+            // The full-screen leg's own rechecks (F-1078 C4a) are its
+            // path's.
+            let rechecks = sim.pacer.counts().rechecks;
             sim.run(200);
             sim.deadline -= t;
             let back = sim.now;
@@ -10331,6 +10645,864 @@ mod tests {
                 assert_eq!(sim.pacer.counts().rechecks, rechecks);
             }
         }
+    }
+
+    // F-1078 C4a and C4c: the full-screen re-test, and no recheck at 0.
+
+    const FULL: PacePath = PacePath {
+        full_screen: true,
+        ..PacePath::WINDOWED
+    };
+
+    /// The most a direct frame needs ([`direct_need`]).
+    const DIRECT_NEED_MAX: i64 = signed_ms(2) + 750 * US as i64;
+    /// A direct frame's G-time: the 2026-12-11 direct runs' G-hat after
+    /// their entry, 1.4-1.8 ms.
+    const DIRECT_GPU: u64 = 1_400 * US;
+    /// The G-time of a heavy load: run-1 off-2's, 1.75 s to 8.5 s.
+    const LOADED_GPU: u64 = 7_600 * US;
+    /// The seeds T1 and T1g run in the floor; `--ignored` runs 200.
+    const DIRECT_SEEDS: u64 = 12;
+    /// The frames before the window's move into full screen, 0.525 s,
+    /// composited two refreshes deep: the 2026-12-11 direct runs' frames
+    /// landed two deep from 0.1 s until the move's GPU spike at 0.52-0.54 s.
+    const ENTRY_FRAMES: u64 = 63;
+    /// The move into full screen on the GPU, frames 63-91 (0.525-0.76 s):
+    /// the runs' G-times were 3-14 ms over 0.52-0.76 s.
+    const ENTRY_SPIKE: (usize, usize, u64) = (63, 92, 6 * MS);
+    /// The first frames' G-time, frames 0-19: the runs' first G-times were
+    /// 1.1-2.6 ms and G-hat 2.4-2.6 ms, so E anchored at -0.19 to 0.35 ms.
+    const START_GPU: (usize, u64) = (20, 2_500 * US);
+
+    std::thread_local! {
+        /// The seed of [`direct_need`]'s draws.
+        static DIRECT_SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The panel's direct full-screen path as the 2026-12-11 runs read it
+    /// (F-1078): a frame lands on its target when its GPU ends its need
+    /// before it, else a refresh later (or behind the frame before it). The
+    /// need is the frame's own: half the frames need 0.4 to 0.75 ms, the
+    /// other half 0.75 ms plus two draws of 0 to 1 ms, so a frame needs over
+    /// 1 ms about half the time, over 2 ms 14 %, over 2.25 ms 6 %, over
+    /// 2.5 ms 1.6 %, and [`DIRECT_NEED_MAX`] at most. The runs' frames at
+    /// floor 0 landed late 40-90 % of the time at E 0.75-1.0 ms, 14-33 %
+    /// at 2.0, 6-10 % at 2.25 and about 3 % at 2.5 (a refresh's queue
+    /// behind a late frame included), and the stuck runs' E of 0.35 ms and
+    /// under found no frame that could land at 0. Before the move into full
+    /// screen ([`ENTRY_FRAMES`]) the frames are composited, two refreshes
+    /// deeper.
+    fn direct_need(id: u64) -> i64 {
+        let composited = if id < ENTRY_FRAMES {
+            2 * PANEL.period_ns as i64
+        } else {
+            0
+        };
+        composited + direct_need_drawn(id)
+    }
+
+    /// [`direct_need`]'s draw, with no entry.
+    fn direct_need_drawn(id: u64) -> i64 {
+        let seed = DIRECT_SEED.with(std::cell::Cell::get);
+        let coin = shallow_coin(seed, id, false);
+        let need = if coin < 500 {
+            400 * US + coin * 350 * US / 500
+        } else {
+            let draws = shallow_coin(seed, id, true) + shallow_coin(!seed, id, true);
+            750 * US + draws * US
+        };
+        need as i64
+    }
+
+    /// A full-screen window on the panel's direct path ([`direct_need`]),
+    /// entered as the 2026-12-11 runs entered it: composited two refreshes
+    /// deep until 0.525 s ([`ENTRY_FRAMES`]), so the startup reads 2; the
+    /// move into full screen a GPU spike ([`ENTRY_SPIKE`]); then the floor
+    /// comes down to 1, where the frames land clean and nothing probes 0
+    /// (the lowest of 1 on a path that can do 0); the first frames heavier
+    /// ([`START_GPU`]), so E anchors at about -0.1 ms and descends at the
+    /// floor with a refresh of slack. Then [`DIRECT_GPU`]. The floor comes
+    /// down a refresh the way the runs' did, by one skipped target draining
+    /// a refresh of the queue, but later: the runs' by an acquire move
+    /// during the spike, at 0.70 s; the model's, which has no acquire
+    /// moves, by the ladder's probe once the spike has ended, its skip at
+    /// 0.98 s and the floor at 1.01 s ([`direct_model_lowering_trace`]).
+    fn direct(seed: u64, path: PacePath) -> Sim {
+        DIRECT_SEED.with(|cell| cell.set(seed));
+        let mut sim = Sim::gpu_end(PANEL, 0, 0, MS, DIRECT_GPU);
+        sim.need_of = Some(direct_need);
+        sim.gpu = vec![
+            (0, START_GPU.1),
+            (START_GPU.0, DIRECT_GPU),
+            (ENTRY_SPIKE.0, ENTRY_SPIKE.2),
+            (ENTRY_SPIKE.1, DIRECT_GPU),
+        ];
+        sim.pacer.set_path(path);
+        sim
+    }
+
+    /// Frame by frame to `until` from the first target: each frame's E
+    /// after it started.
+    fn run_to(sim: &mut Sim, until: u64, e: &mut Vec<Option<i64>>) {
+        let first = sim.starts.first().map_or(sim.now, |start| start.target_ns);
+        while sim
+            .starts
+            .last()
+            .is_none_or(|start| start.target_ns < first + until)
+        {
+            sim.run(1);
+            e.push(sim.pacer.reserve().reserve_ns());
+        }
+    }
+
+    /// The first frame started with the floor at 0, and its target from the
+    /// first frame's, in ns.
+    fn first_low(sim: &Sim) -> Option<(usize, u64)> {
+        let first = sim.starts[0].target_ns;
+        sim.floors
+            .iter()
+            .position(|&floor| floor == Some(0))
+            .map(|id| (id, sim.starts[id].target_ns - first))
+    }
+
+    /// The first frame whose target is `at` or more after the first frame's.
+    fn frame_at(sim: &Sim, at: u64) -> usize {
+        let first = sim.starts[0].target_ns;
+        sim.starts
+            .partition_point(|start| start.target_ns < first + at)
+    }
+
+    /// Whether every fall of E frame to frame, once the key's first warm
+    /// plan anchored it (by frame 32), is one
+    /// [`RESERVE_STEP_DOWN`](crate::RESERVE_STEP_DOWN), at least
+    /// [`FAST_CLEAN_FRAMES_PER_STEP_DOWN`](crate::FAST_CLEAN_FRAMES_PER_STEP_DOWN)
+    /// frames after the fall before: PACE-3's own step at its own pace,
+    /// nothing C4 adds lowers E (the owner's 2026-11-20 ruling).
+    fn e_falls_by_steps(e: &[Option<i64>]) -> Result<(), String> {
+        let step = crate::RESERVE_STEP_DOWN.as_nanos() as i64;
+        let pace = crate::FAST_CLEAN_FRAMES_PER_STEP_DOWN as usize;
+        let mut fell: Option<usize> = None;
+        for (id, pair) in e.windows(2).enumerate().skip(32) {
+            if let [Some(before), Some(after)] = *pair
+                && after < before
+            {
+                if before - after != step {
+                    return Err(format!("frame {}: E {before} to {after}", id + 1));
+                }
+                if let Some(last) = fell
+                    && id - last < pace
+                {
+                    return Err(format!(
+                        "frame {}: E fell {} frames after the fall before",
+                        id + 1,
+                        id - last
+                    ));
+                }
+                fell = Some(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// One direct run to 15 s: (t_low, the repeats in [t_low − 0.1 s,
+    /// t_low + 3 s), the share of frames at depth 0 from t_low + 3 s on, E
+    /// at the end).
+    fn direct_run(seed: u64) -> (u64, u64, f64, i64, Sim) {
+        let mut sim = direct(seed, FULL);
+        let mut e = Vec::new();
+        run_to(&mut sim, 15_000 * MS, &mut e);
+        let counts = sim.pacer.counts();
+        let case = format!("seed {seed}: {counts:?}");
+        let (low, t_low) = first_low(&sim).unwrap_or_else(|| panic!("never at 0: {case}"));
+        let from = frame_at(&sim, (t_low + 3_000 * MS).min(14_000 * MS));
+        let depths = sim.depths(from);
+        let at_zero =
+            depths.iter().filter(|&&depth| depth == 0).count() as f64 / depths.len() as f64;
+        let burst_from = frame_at(&sim, t_low.saturating_sub(100 * MS)).min(low);
+        let burst_to = frame_at(&sim, t_low + 3_000 * MS);
+        let repeats = sim.frame_glass[burst_from..burst_to]
+            .windows(2)
+            .map(|pair| {
+                let gap = pair[1].expect("a glass") - pair[0].expect("a glass");
+                (gap + sim.period / 2) / sim.period - 1
+            })
+            .sum();
+        if let Err(fall) = e_falls_by_steps(&e) {
+            panic!("E fell by more than a step: {fall}: {case}");
+        }
+        let last_e = sim.pacer.reserve().reserve_ns().expect("E");
+        (t_low, repeats, at_zero, last_e, sim)
+    }
+
+    /// F-1078 C4a (T1). A full-screen path its entry left a refresh deeper
+    /// than it can go ([`direct`]: composited at the startup, then a
+    /// refresh lower after the move into full screen) is rechecked a
+    /// second after that lowering: its led frames land on
+    /// their targets, the guard lowers the floor to 0, and E climbs
+    /// to the path's need by today's rule. Before, the lowest held no
+    /// recheck, and the frames stayed a refresh deep for the run (17 s in
+    /// the 2026-12-11 runs, until a disturbance moved the floor). At 0 the
+    /// lowest holds no recheck (C4c). Printed with `--nocapture`: each
+    /// seed's t_low, the repeats around it, and E at 15 s.
+    #[test]
+    fn a_full_screen_lowest_a_refresh_deep_is_rechecked_within_a_second() {
+        direct_seeds(0..DIRECT_SEEDS);
+    }
+
+    /// T1 over 200 seeds (r3's read).
+    #[test]
+    #[ignore = "200 seeded 15 s runs; T1 runs 12 in the floor"]
+    fn a_full_screen_lowest_a_refresh_deep_is_rechecked_within_a_second_200_seeds() {
+        direct_seeds(0..200);
+    }
+
+    fn direct_seeds(seeds: std::ops::Range<u64>) {
+        let step = PACED_MARGIN_STEP_UP.as_nanos() as i64;
+        let (mut runs, mut trapped) = (0, 0);
+        for seed in seeds {
+            let (t_low, repeats, at_zero, e, sim) = direct_run(seed);
+            let counts = sim.pacer.counts();
+            let trap = trapped_by_the_startup(&sim);
+            println!(
+                "seed {seed}: trapped {}, t_low {:.2} s, repeats {repeats}, depth 0 {:.3}, \
+                 E {:.2} ms, full-screen rechecks {}",
+                trap,
+                t_low as f64 / 1e9,
+                at_zero,
+                e as f64 / 1e6,
+                counts.full_screen_rechecks
+            );
+            runs += 1;
+            trapped += u64::from(trap);
+            let case = format!("seed {seed}: t_low {t_low}, E {e}, {counts:?}");
+            assert!(t_low <= 3_000 * MS, "floor 0 by 3 s: {case}");
+            if trap {
+                assert!(counts.full_screen_rechecks >= 1, "{case}");
+            }
+            // The window's stop rule: a lowering that comes back.
+            assert_eq!(counts.lowest_restores, 0, "no lowering refuted: {case}");
+            assert!(
+                at_zero >= 0.95,
+                "depth 0 from t_low + 3 s: {at_zero}: {case}"
+            );
+            assert!(
+                e <= DIRECT_NEED_MAX + step,
+                "E a step past the need at most: {case}"
+            );
+            assert_eq!(
+                (sim.pacer.base, sim.pacer.recheck),
+                (Some(0), None),
+                "a lowest of 0 holds no recheck: {case}"
+            );
+        }
+        assert_trapped(trapped, runs);
+    }
+
+    /// Whether the entry left the direct path a refresh deep: floor 1 at
+    /// 1.5 s, after the move into full screen (the trap C4a takes apart;
+    /// the model's floor reaches 1 at 1.01 s, the runs' at 0.75 s).
+    fn trapped_by_the_startup(sim: &Sim) -> bool {
+        sim.floors[frame_at(sim, 1_500 * MS)] == Some(1)
+    }
+
+    /// The direct model traps most seeds, as the 2026-12-11 runs with the
+    /// pre-warm off were (3 of 3 direct runs; the model's share is in
+    /// [`direct_model_fidelity`]'s table): a test of the trap's way out
+    /// that ran on few trapped seeds would test little.
+    fn assert_trapped(trapped: u64, runs: u64) {
+        assert!(
+            trapped * 4 >= runs * 3,
+            "the startup trapped {trapped} of {runs} seeds"
+        );
+    }
+
+    /// F-1078 C4a (T1g). A load that takes the GPU past the reserve's
+    /// ceiling from 1.3 s to 8.7 s (run-1 off-2's, G-hat tracking it): a
+    /// recheck due meanwhile waits, as its led frames would land where
+    /// their GPU ends, and two such verdicts would end the rechecks blind.
+    /// It runs once G-hat is back, and finds the path within 3 s of the
+    /// load's end.
+    #[test]
+    fn a_full_screen_recheck_waits_out_a_gpu_load() {
+        let mut trapped = 0;
+        for seed in 0..DIRECT_SEEDS {
+            let mut sim = direct(seed, FULL);
+            sim.gpu.extend([(156, LOADED_GPU), (1_044, DIRECT_GPU)]);
+            let mut e = Vec::new();
+            run_to(&mut sim, 1_500 * MS, &mut e);
+            if !trapped_by_the_startup(&sim) {
+                continue;
+            }
+            trapped += 1;
+            let before = sim.pacer.counts();
+            run_to(&mut sim, 8_700 * MS, &mut e);
+            let during = sim.pacer.counts();
+            run_to(&mut sim, 15_000 * MS, &mut e);
+            let counts = sim.pacer.counts();
+            let case = format!("seed {seed}: {counts:?}");
+            assert_eq!(during.rechecks, before.rechecks, "none in the load: {case}");
+            assert!(
+                during.recheck_gpu_waits > before.recheck_gpu_waits,
+                "{case}"
+            );
+            let (_, t_low) = first_low(&sim).unwrap_or_else(|| panic!("never at 0: {case}"));
+            assert!(
+                (8_700 * MS..11_700 * MS).contains(&t_low),
+                "floor 0 within 3 s of the load's end: {t_low}: {case}"
+            );
+            if let Err(fall) = e_falls_by_steps(&e) {
+                panic!("E fell by more than a step: {fall}: {case}");
+            }
+        }
+        assert_trapped(trapped, DIRECT_SEEDS);
+    }
+
+    /// F-1078 C4a. A recheck whose frame's GPU ends too late to read the
+    /// path (a load that comes on as it runs) is inconclusive where its
+    /// landing at the lowest would have read the path unchanged: armed
+    /// again, its wait doubled, no unchanged verdict kept.
+    #[test]
+    fn a_recheck_whose_gpu_ended_late_reads_nothing() {
+        let mut sim = direct(1, FULL);
+        sim.stop = Some(|pacer| pacer.probe_due == Some(ProbeKind::Recheck));
+        sim.run(1_000);
+        assert!(sim.stopped, "a recheck came due");
+        sim.stopped = false;
+        sim.stop = None;
+        let from = sim.frames as usize;
+        sim.gpu.push((from, LOADED_GPU));
+        let counts = sim.pacer.counts();
+        assert!(sim.run_until(20, |sim| {
+            sim.pacer.counts().recheck_gpu_blind > counts.recheck_gpu_blind
+        }));
+        assert_eq!(
+            sim.pacer.recheck,
+            Some(Recheck::Armed {
+                tries: 1,
+                once: false,
+                fast: true
+            })
+        );
+        assert_eq!(sim.pacer.base, Some(1));
+    }
+
+    /// A G-time over a refresh: the GPU ends after the next frame's submit.
+    const OVER_REFRESH_GPU: u64 = 9_500 * US;
+
+    /// F-1078 C4a (Opus's council MAJOR 2). A recheck whose frame's G-time
+    /// is not known yet when it is read (a load over a refresh that comes
+    /// on as it runs: its GPU ends after the next frame's submit) is
+    /// inconclusive, though the G-hat it was planned with, the light one
+    /// before the load, would put its GPU end in time: armed again, its
+    /// wait doubled, no unchanged verdict kept.
+    #[test]
+    fn a_recheck_whose_gpu_time_is_not_known_reads_nothing() {
+        let mut sim = direct(1, FULL);
+        sim.stop = Some(|pacer| pacer.probe_due == Some(ProbeKind::Recheck));
+        sim.run(1_000);
+        assert!(sim.stopped, "a recheck came due");
+        sim.stopped = false;
+        sim.stop = None;
+        let from = sim.frames as usize;
+        sim.gpu.push((from, OVER_REFRESH_GPU));
+        let counts = sim.pacer.counts();
+        assert!(
+            sim.run_until(20, |sim| {
+                sim.pacer.counts().recheck_gpu_blind > counts.recheck_gpu_blind
+            }),
+            "{:?}",
+            sim.pacer.recheck
+        );
+        assert_eq!(
+            sim.pacer.recheck,
+            Some(Recheck::Armed {
+                tries: 1,
+                once: false,
+                fast: true
+            })
+        );
+        assert_eq!(sim.pacer.base, Some(1));
+    }
+
+    /// F-1078 C4a (the councils' Fable M1(c), Opus MINOR 3). A lowest a
+    /// reading lowers is rechecked from the first wait, its doublings
+    /// counted afresh and its unchanged verdict dropped, in full screen at
+    /// [`FULL_SCREEN_RECHECK_FIRST_GAP`] whatever its recheck stood at; and
+    /// each inconclusive verdict doubles the wait to [`RECHECK_MAX_GAP`],
+    /// where it stays: 1 s to 64 s in full screen, 4 s to 64 s elsewhere.
+    #[test]
+    fn a_lowered_lowest_waits_from_the_first_gap_doubling_to_the_most() {
+        for (path, waits) in [
+            (FULL, [1, 2, 4, 8, 16, 32, 64, 64]),
+            (PacePath::WINDOWED, [4, 8, 16, 32, 64, 64, 64, 64]),
+        ] {
+            let fast = path.full_screen;
+            let mut sim = dell_path_at_its_lowest();
+            sim.pacer.path = path;
+            sim.pacer.base = Some(2);
+            sim.pacer.recheck = Some(Recheck::Armed {
+                tries: 4,
+                once: true,
+                fast,
+            });
+            sim.pacer.read_lower(2, 1);
+            assert_eq!(
+                sim.pacer.recheck,
+                Some(Recheck::Armed {
+                    tries: 0,
+                    once: false,
+                    fast
+                }),
+                "{path:?}"
+            );
+            let mut read = [0; 8];
+            for wait in &mut read {
+                let Some(Recheck::Armed { tries, fast, .. }) = sim.pacer.recheck else {
+                    panic!("{path:?}: {:?}", sim.pacer.recheck);
+                };
+                *wait = Recheck::gap_ns(tries, fast) / 1_000_000_000;
+                sim.pacer.recheck_read(false);
+            }
+            assert_eq!(read, waits, "{path:?}");
+        }
+    }
+
+    /// F-1078 C4a (the councils' Fable M1(d), Opus MINOR 4). A direct path
+    /// from the first frame (no composited entry: model 1 of
+    /// [`direct_model_fidelity`]) whose startup settles a refresh deep is
+    /// rechecked from that settle, and reaches 0 by 3 s. Without the
+    /// startup's arming such a seed held 1 to 15 s. Some seeds are trapped
+    /// so, or this tests nothing.
+    #[test]
+    fn a_full_screen_startup_lowest_is_rechecked_from_its_settle() {
+        let mut trapped = 0;
+        for seed in 0..32 {
+            let mut sim = direct(seed, FULL);
+            sim.need_of = Some(direct_need_drawn);
+            let mut e = Vec::new();
+            run_to(&mut sim, 3_000 * MS, &mut e);
+            let settled_at_1 = sim.floors.contains(&Some(1));
+            if !settled_at_1 {
+                continue;
+            }
+            trapped += 1;
+            let counts = sim.pacer.counts();
+            let case = format!("seed {seed}: {counts:?}");
+            assert!(first_low(&sim).is_some(), "never at 0: {case}");
+            assert_eq!(sim.floors.last(), Some(&Some(0)), "at 0 by 3 s: {case}");
+            assert!(counts.full_screen_rechecks >= 1, "{case}");
+        }
+        assert!(trapped >= 1, "no seed settled at 1");
+    }
+
+    /// F-1078 C4a (r3's T5 row, the councils' Fable M1(e), Opus MINOR 5).
+    /// A full-screen startup lowest above 0 holds its recheck from its
+    /// settle, so a path change right after the confirming probe's skip,
+    /// its frames still draining, keeps it: back in full screen the path
+    /// takes it back and rechecks it within a second, with no startup
+    /// probes again. Before, it was not settled there, and the return
+    /// probed from the start.
+    #[test]
+    fn a_full_screen_startup_lowest_left_mid_drain_is_kept() {
+        let mut sim = Sim::gpu_end(PANEL, 2, 0, MS, DIRECT_GPU);
+        sim.pacer.set_path(FULL);
+        sim.stop = Some(|pacer| {
+            pacer.base.is_some_and(|base| base > 0)
+                && pacer.confirm_at.is_none()
+                && pacer.judge_from.is_some()
+        });
+        sim.run(1_000);
+        assert!(sim.stopped, "the confirming probe's skip spent");
+        sim.stopped = false;
+        sim.stop = None;
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.recheck),
+            (Some(2), Some(Recheck::FULL_SCREEN))
+        );
+        sim.pacer.set_path(PacePath::WINDOWED);
+        sim.run(300);
+        let counts = sim.pacer.counts();
+        sim.pacer.set_path(FULL);
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.recheck),
+            (Some(2), Some(Recheck::FULL_SCREEN)),
+            "kept: {counts:?}"
+        );
+        sim.run(300);
+        let now = sim.pacer.counts();
+        assert_eq!(now.startup_probes, counts.startup_probes, "{now:?}");
+        assert!(
+            now.full_screen_rechecks > counts.full_screen_rechecks,
+            "{now:?}"
+        );
+    }
+
+    /// F-1078 C4a (T2). A full-screen path composited two refreshes deep
+    /// keeps its floor: its two rechecks, a second and two more after the
+    /// startup's confirmation, read it unchanged and end, and against the
+    /// same path on the desktop (no full-screen recheck) they cost a skipped
+    /// target and a repeat each.
+    #[test]
+    fn a_composited_full_screen_path_costs_two_rechecks() {
+        let mut read = Vec::new();
+        for path in [PacePath::WINDOWED, FULL] {
+            let mut sim = Sim::gpu_end(PANEL, 2, 0, MS, DIRECT_GPU);
+            sim.pacer.set_path(path);
+            let mut e = Vec::new();
+            run_to(&mut sim, 15_000 * MS, &mut e);
+            let counts = sim.pacer.counts();
+            let from = frame_at(&sim, 1_000 * MS);
+            let case = format!("{path:?}: {counts:?}");
+            assert!(
+                sim.floors[from..].iter().all(|&floor| floor == Some(2)),
+                "{case}"
+            );
+            read.push((
+                counts.full_screen_rechecks,
+                counts.probes,
+                counts.skipped_targets,
+                sim.glass_repeats(0),
+                sim.pacer.recheck,
+            ));
+        }
+        let (windowed, full) = (read[0], read[1]);
+        assert_eq!(
+            (windowed.0, windowed.4, full.0, full.4),
+            (0, None, 2, Some(Recheck::Done)),
+            "{read:?}"
+        );
+        assert_eq!(
+            (full.1 - windowed.1, full.2, full.3 - windowed.3),
+            (2, windowed.2, 2),
+            "two probes, two repeats more: {read:?}"
+        );
+    }
+
+    /// F-1078 (T3). On the desktop nothing changes: a startup lowest holds
+    /// no recheck, and a direct-capable path stays where the startup left
+    /// it.
+    #[test]
+    fn a_windowed_startup_lowest_holds_no_recheck() {
+        let mut sim = direct(1, PacePath::WINDOWED);
+        let mut e = Vec::new();
+        run_to(&mut sim, 15_000 * MS, &mut e);
+        let counts = sim.pacer.counts();
+        assert_eq!(
+            (
+                counts.rechecks,
+                counts.full_screen_rechecks,
+                sim.pacer.recheck
+            ),
+            (0, 0, None),
+            "{counts:?}"
+        );
+        assert_eq!(sim.pacer.base, Some(1), "{counts:?}");
+    }
+
+    /// The direct model ([`direct`]) against the 2026-12-11 runs, for the
+    /// council (F-1078, the manager's condition on the Sim): per seed, the
+    /// floor at 0.5, 1, 1.5, 2 and 3 s and when it first reaches 0; how many
+    /// seeds have no floor of 0 by 3 s; each seed's first floor changes;
+    /// and, pooled, the share of frames at floor 0 that land late, by E in
+    /// 0.25 ms bins (a late frame's queue included, as in the runs). Read
+    /// with `--ignored --nocapture`, on this build and on one with C4's
+    /// armings off.
+    ///
+    /// Model 1 is [`direct`]'s GPU with no composited entry (direct from
+    /// the first frame): the control that shows which part of the entry
+    /// leaves the lowest at 1.
+    #[test]
+    #[ignore = "prints the direct model's fidelity table"]
+    fn direct_model_fidelity() {
+        for model in 0..2 {
+            println!(
+                "== model {model}: {}",
+                [
+                    "direct() (composited to 0.525 s, GPU spike, heavy start)",
+                    "direct()'s GPU, direct from the first frame",
+                ][model]
+            );
+            direct_model_table(model);
+        }
+    }
+
+    fn direct_model_table(model: usize) {
+        const SEEDS: u64 = 32;
+        let mut bins = std::collections::BTreeMap::<i64, (u64, u64)>::new();
+        let mut stuck = 0;
+        for seed in 0..SEEDS {
+            let mut sim = direct(seed, FULL);
+            let mut e = Vec::new();
+            if model == 1 {
+                sim.need_of = Some(direct_need_drawn);
+            }
+            run_to(&mut sim, 15_000 * MS, &mut e);
+            let floor_at = |at: u64| sim.floors[frame_at(&sim, at).min(sim.floors.len() - 1)];
+            let low = first_low(&sim).map(|(_, t)| t as f64 / 1e9);
+            stuck += u64::from(low.is_none_or(|t| t > 3.0));
+            let first = sim.starts[0].target_ns;
+            let changes: Vec<_> = sim
+                .floors
+                .iter()
+                .enumerate()
+                .filter(|&(id, floor)| id == 0 || sim.floors[id - 1] != *floor)
+                .take(6)
+                .map(|(id, floor)| {
+                    let at = (sim.starts[id].target_ns - first) as f64 / 1e9;
+                    format!("{at:.3}s:{floor:?}")
+                })
+                .collect();
+            println!("seed {seed}: floor changes {}", changes.join(" "));
+            println!(
+                "seed {seed}: floor 0.5s:{:?} 1s:{:?} 1.5s:{:?} 2s:{:?} 3s:{:?} | first 0 at {:?} s",
+                floor_at(500 * MS),
+                floor_at(1_000 * MS),
+                floor_at(1_500 * MS),
+                floor_at(2_000 * MS),
+                floor_at(3_000 * MS),
+                low
+            );
+            for (id, depth) in sim.depths(0).into_iter().enumerate() {
+                if sim.floors.get(id) != Some(&Some(0)) {
+                    continue;
+                }
+                let Some(&Some(margin)) = e.get(id) else {
+                    continue;
+                };
+                let bin = bins.entry(margin.div_euclid(250 * US as i64)).or_default();
+                bin.0 += 1;
+                bin.1 += u64::from(depth > 0);
+            }
+        }
+        println!("no floor 0 by 3 s: {stuck} of {SEEDS} seeds");
+        // The composited model (T2's): on the desktop and in full screen.
+        for path in [PacePath::WINDOWED, FULL]
+            .into_iter()
+            .filter(|_| model == 0)
+        {
+            let mut sim = Sim::gpu_end(PANEL, 2, 0, MS, DIRECT_GPU);
+            sim.pacer.set_path(path);
+            let mut e = Vec::new();
+            run_to(&mut sim, 15_000 * MS, &mut e);
+            let floor_at = |at: u64| sim.floors[frame_at(&sim, at).min(sim.floors.len() - 1)];
+            println!(
+                "composited, full screen {}: floor 0.5s:{:?} 1s:{:?} 3s:{:?} 15s:{:?} | first 0 at {:?}",
+                path.full_screen,
+                floor_at(500 * MS),
+                floor_at(1_000 * MS),
+                floor_at(3_000 * MS),
+                sim.floors.last().copied().flatten(),
+                first_low(&sim).map(|(_, t)| t as f64 / 1e9)
+            );
+        }
+        for (bin, (n, late)) in bins {
+            if n >= 20 {
+                println!(
+                    "E [{:.2}, {:.2}) ms at floor 0: late {:.3} (n {n})",
+                    bin as f64 / 4.0,
+                    (bin + 1) as f64 / 4.0,
+                    late as f64 / n as f64
+                );
+            }
+        }
+    }
+
+    /// The direct model's first lowering to 1, frame by frame, for the
+    /// council (Fable's M2: what lowers the model's floor, against the
+    /// runs' acquire move at 0.70 s): model 0's seeds 0 and 1, and model
+    /// 1's seeds 5 and 22. Per frame: the target's time, the floor, the
+    /// depth, the G-time, E, and the counts that moved in its step. Read
+    /// with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "prints the direct model's lowering, frame by frame"]
+    fn direct_model_lowering_trace() {
+        for (model, seed) in [(0, 0), (0, 1), (1, 5), (1, 22)] {
+            let mut sim = direct(seed, FULL);
+            if model == 1 {
+                sim.need_of = Some(direct_need_drawn);
+            }
+            let first = sim.now;
+            let mut steps = Vec::new();
+            while sim
+                .starts
+                .last()
+                .is_none_or(|start| start.target_ns < first + 3_000 * MS)
+            {
+                sim.run(1);
+                steps.push((sim.pacer.counts(), sim.pacer.reserve().reserve_ns()));
+            }
+            let Some(at) = (1..sim.floors.len())
+                .find(|&id| sim.floors[id] == Some(1) && sim.floors[id - 1] != Some(1))
+            else {
+                println!("model {model} seed {seed}: no lowering to 1 by 3 s");
+                continue;
+            };
+            println!("== model {model} seed {seed}: floor 1 from frame {at}");
+            let depths = sim.depths(0);
+            let origin = sim.starts[0].target_ns;
+            for id in at.saturating_sub(14)..(at + 4).min(steps.len()) {
+                let gpu = sim
+                    .gpu
+                    .iter()
+                    .filter(|&&(from, _)| from <= id)
+                    .map(|&(_, gpu)| gpu)
+                    .next_back();
+                let (now, e) = steps[id];
+                let moved = id.checked_sub(1).map(|before| {
+                    let was = steps[before].0;
+                    format!(
+                        "skips {} skipped {} probes {} startup {} acquire {} held {} \
+                         dropped {} confirms {} restores {} rechecks {}",
+                        now.skips - was.skips,
+                        now.skipped_targets - was.skipped_targets,
+                        now.probes - was.probes,
+                        now.startup_probes - was.startup_probes,
+                        now.acquire_moves - was.acquire_moves,
+                        now.shallow_held - was.shallow_held,
+                        now.shallow_dropped - was.shallow_dropped,
+                        now.lowest_confirms - was.lowest_confirms,
+                        now.lowest_restores - was.lowest_restores,
+                        now.rechecks - was.rechecks
+                    )
+                });
+                println!(
+                    "frame {id} t {:.4} s floor {:?} depth {:?} G {:?} E {:?} | {}",
+                    sim.starts
+                        .get(id)
+                        .map_or(0.0, |start| (start.target_ns - origin) as f64 / 1e9),
+                    sim.floors.get(id).copied().flatten(),
+                    depths.get(id),
+                    gpu,
+                    e,
+                    moved.unwrap_or_default()
+                );
+            }
+        }
+    }
+
+    /// F-1078 C4c (T4). A lowest of 0 holds no recheck, on either path: a
+    /// full-screen startup that finds 0 arms none in 120 s, and a windowed
+    /// lowest of 1 rechecked down to 0 holds none there.
+    #[test]
+    fn a_lowest_of_zero_holds_no_recheck() {
+        let mut sim = Sim::gpu_end(PANEL, 0, 0, MS, DIRECT_GPU);
+        sim.pacer.set_path(FULL);
+        let mut e = Vec::new();
+        run_to(&mut sim, 120_000 * MS, &mut e);
+        let counts = sim.pacer.counts();
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.recheck, counts.rechecks),
+            (Some(0), None, 0),
+            "full screen: {counts:?}"
+        );
+        let mut sim = direct(1, PacePath::WINDOWED);
+        let mut e = Vec::new();
+        run_to(&mut sim, 1_500 * MS, &mut e);
+        assert_eq!(sim.pacer.base, Some(1));
+        sim.pacer.recheck = Some(Recheck::ARMED);
+        run_to(&mut sim, 60_000 * MS, &mut e);
+        let counts = sim.pacer.counts();
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.recheck),
+            (Some(0), None),
+            "windowed: {counts:?}"
+        );
+        assert!(counts.rechecks >= 1, "windowed: {counts:?}");
+    }
+
+    /// F-1078 C4a (T5). Back in full screen, a path takes back its lowest
+    /// above 0 with a recheck armed afresh at the full-screen wait,
+    /// whatever its recheck was: done (two rechecks read the composited
+    /// path unchanged; this entry is direct, its frames queued two deep
+    /// behind the desktop's, and two rechecks drain it to 0 within 3 s), or
+    /// armed at a doubled wait. A kept 0 takes none.
+    #[test]
+    fn a_full_screen_return_rechecks_its_lowest() {
+        let mut sim = Sim::gpu_end(PANEL, 2, 0, MS, DIRECT_GPU);
+        sim.pacer.set_path(FULL);
+        let mut e = Vec::new();
+        run_to(&mut sim, 6_000 * MS, &mut e);
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.recheck),
+            (Some(2), Some(Recheck::Done))
+        );
+        sim.pacer.set_path(PacePath::WINDOWED);
+        run_to(&mut sim, 9_000 * MS, &mut e);
+        DIRECT_SEED.with(|cell| cell.set(1));
+        sim.depth = 0;
+        sim.need_of = Some(direct_need);
+        sim.pacer.set_path(FULL);
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.recheck),
+            (Some(2), Some(Recheck::FULL_SCREEN))
+        );
+        let rechecks = sim.pacer.counts().full_screen_rechecks;
+        run_to(&mut sim, 12_000 * MS, &mut e);
+        let counts = sim.pacer.counts();
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.recheck),
+            (Some(0), None),
+            "{counts:?}"
+        );
+        assert!(counts.full_screen_rechecks >= rechecks + 2, "{counts:?}");
+        let mut sim = direct(1, PacePath::WINDOWED);
+        sim.run(10);
+        let doubled = Recheck::Armed {
+            tries: RECHECK_DOUBLINGS,
+            once: false,
+            fast: false,
+        };
+        sim.pacer.keep_path_base(FULL, 2, Some(doubled));
+        sim.pacer.set_path(FULL);
+        assert_eq!(
+            (sim.pacer.base, sim.pacer.recheck),
+            (Some(2), Some(Recheck::FULL_SCREEN))
+        );
+        sim.pacer.set_path(PacePath::WINDOWED);
+        sim.pacer.keep_path_base(FULL, 0, Some(Recheck::ARMED));
+        sim.pacer.set_path(FULL);
+        assert_eq!((sim.pacer.base, sim.pacer.recheck), (Some(0), None));
+    }
+
+    /// F-1078 C4a (T6). The DELL's shallow landings in full screen (a
+    /// quarter of the frames after an empty target, half of those right
+    /// after a shallow one), against the same path windowed, 32 seeds of
+    /// 60 s: the rechecks' false lowerings are refuted as on the desktop,
+    /// the floor ends where the path is, and the repeats the full-screen
+    /// rechecks add are counted: 105 over the 32 seeds when last measured
+    /// (2026-12-17), with 10 lowests restored; the bound is that and a
+    /// quarter. Printed with `--nocapture`.
+    #[test]
+    fn the_dells_shallow_landings_cost_a_few_repeats_in_full_screen() {
+        let mut extra = 0_i64;
+        let mut restores = 0;
+        for seed in 1..=32 {
+            let mut repeats = [0; 2];
+            for (arm, path) in [PacePath::WINDOWED, FULL].into_iter().enumerate() {
+                let mut sim = dell_path();
+                sim.seed = seed;
+                sim.shallow = Some((250, 500));
+                sim.pacer.set_path(path);
+                let mut e = Vec::new();
+                run_to(&mut sim, 60_000 * MS, &mut e);
+                let counts = sim.pacer.counts();
+                let case = format!("seed {seed}, {path:?}: {counts:?}");
+                assert_eq!(
+                    (sim.pacer.floor(), sim.pacer.base),
+                    (Some(2), Some(2)),
+                    "{case}"
+                );
+                repeats[arm] = sim.glass_repeats(0) as i64;
+                if path.full_screen {
+                    restores += counts.lowest_restores;
+                }
+            }
+            extra += repeats[1] - repeats[0];
+        }
+        println!(
+            "full screen against windowed, 32 seeds: {extra} repeats more, {restores} restores"
+        );
+        assert!(extra <= 132, "{extra} repeats more over 32 seeds");
     }
 
     /// A frame after idle starts a recheck's wait again: nothing was queued
@@ -10507,7 +11679,8 @@ mod tests {
                 Some(1),
                 Some(Recheck::Armed {
                     tries: 1,
-                    once: true
+                    once: true,
+                    fast: false
                 })
             )
         );
@@ -10547,7 +11720,8 @@ mod tests {
             sim.pacer.recheck,
             Some(Recheck::Running {
                 tries: 0,
-                once: false
+                once: false,
+                fast: false
             })
         );
         sim.stop = Some(|pacer| !matches!(pacer.recheck, Some(Recheck::Running { .. })));
@@ -10574,7 +11748,8 @@ mod tests {
             sim.pacer.recheck,
             Some(Recheck::Armed {
                 tries: 1,
-                once: false
+                once: false,
+                fast: false
             })
         );
         assert!(
@@ -10638,7 +11813,8 @@ mod tests {
             sim.pacer.recheck,
             Some(Recheck::Armed {
                 tries: 1,
-                once: true
+                once: true,
+                fast: false
             })
         );
         let first = sim.probed_at.len();
@@ -10669,7 +11845,8 @@ mod tests {
             sim.pacer.recheck,
             Some(Recheck::Armed {
                 tries: 2,
-                once: true
+                once: true,
+                fast: false
             })
         );
         to_the_next_verdict(&mut sim, 0);
@@ -10707,7 +11884,8 @@ mod tests {
             (
                 Some(Recheck::Armed {
                     tries: 1,
-                    once: false
+                    once: false,
+                    fast: false
                 }),
                 Some(2)
             )
@@ -10891,7 +12069,8 @@ mod tests {
             sim.pacer.recheck,
             Some(Recheck::Armed {
                 tries: 1,
-                once: false
+                once: false,
+                fast: false
             }),
             "inconclusive"
         );
@@ -10927,7 +12106,8 @@ mod tests {
             (
                 Some(Recheck::Armed {
                     tries: 1,
-                    once: true
+                    once: true,
+                    fast: false
                 }),
                 Some(3)
             )
@@ -10998,7 +12178,8 @@ mod tests {
                 Some(3),
                 Some(Recheck::Armed {
                     tries: RECHECK_DOUBLINGS,
-                    once: false
+                    once: false,
+                    fast: false
                 })
             )
         );
@@ -11087,7 +12268,8 @@ mod tests {
             sim.pacer.recheck,
             Some(Recheck::Armed {
                 tries: 1,
-                once: true
+                once: true,
+                fast: false
             })
         );
         assert_eq!(dell_entry(&sim), entry, "the reserve read none of them");
@@ -11153,7 +12335,8 @@ mod tests {
                 sim.pacer.recheck,
                 Some(Recheck::Armed {
                     tries: 1,
-                    once: false
+                    once: false,
+                    fast: false
                 }),
                 "{name}"
             );
@@ -11204,7 +12387,8 @@ mod tests {
             sim.pacer.recheck,
             Some(Recheck::Armed {
                 tries: 1,
-                once: false
+                once: false,
+                fast: false
             })
         );
         // The floor moved, so the reserve forgot its phase and leads; it
@@ -11233,7 +12417,8 @@ mod tests {
             sim.pacer.recheck,
             Some(Recheck::Armed {
                 tries: 1,
-                once: true
+                once: true,
+                fast: false
             })
         );
         assert_eq!(
@@ -12142,7 +13327,8 @@ mod tests {
                 pacer.recheck,
                 Some(Recheck::Armed {
                     tries: u8::from(kind == "recheck"),
-                    once: false
+                    once: false,
+                    fast: false
                 }),
                 "{kind}"
             );
@@ -13106,6 +14292,9 @@ mod tests {
     /// 1 (its first frames, queued a refresh behind the desktop's last,
     /// read 2, and one probe drains that queue, as on any path); back on
     /// the desktop it takes back its 2 and is not probed for a minute.
+    /// A full-screen leg whose lowest is above 0 also holds its two
+    /// full-screen rechecks (F-1078 C4a, a second and two more after its
+    /// start or return), which read it unchanged and end.
     /// Opening on the desktop, a first trip into full screen too short for
     /// its startup probes' confirmation keeps nothing: the next trip
     /// starts with startup probes again. Into full screen they are three
@@ -13137,7 +14326,7 @@ mod tests {
                 dell(600 * US)
             };
             let read = path_tour(&mut sim, &legs, true);
-            assert_eq!(read, [(2, 1), (0, 1), (0, 0)], "GPU-end plan: {gpu_end}");
+            assert_eq!(read, [(2, 1), (0, 3), (0, 0)], "GPU-end plan: {gpu_end}");
             assert_eq!(sim.pacer.path_bases.iter().flatten().count(), 2);
             sim.pacer.follow(LG);
             assert_eq!(sim.pacer.path_bases, [None; PATH_BASES]);
@@ -13154,7 +14343,7 @@ mod tests {
             ],
             true,
         );
-        assert_eq!(read, [(3, 0), (0, 0), (3, 1), (0, 0)], "{read:?}");
+        assert_eq!(read, [(3, 0), (0, 0), (3, 3), (0, 0)], "{read:?}");
         let mut control = dell(600 * US);
         let read = path_tour(&mut control, &legs, false);
         assert_eq!(read, [(0, 4), (0, 0), (0, 0)], "one path: {read:?}");
@@ -15215,6 +16404,7 @@ mod tests {
         let running = Some(Recheck::Running {
             tries: 0,
             once: false,
+            fast: false,
         });
         sim.pacer.recheck = running;
         assert!(read(&mut sim, &repeat, 1), "the repeat's: held");
@@ -15236,7 +16426,8 @@ mod tests {
             sim.pacer.recheck,
             Some(Recheck::Armed {
                 tries: 1,
-                once: false
+                once: false,
+                fast: false
             })
         );
         sim.pacer.judge_from = Some(steady.target_ns);
