@@ -14,7 +14,8 @@
 //! for 300 frames over a page cut in many sub-lists and over a page built
 //! with none, whose one draw the patches cut around it, and a gradient held
 //! while the cells around it grow, whose pieces' bounds follow the moved
-//! entries), spare slots drawing
+//! entries, and a slim block turned full whose draw joins the full ones
+//! beside it, an inset's among them), spare slots drawing
 //! nothing through each kind's shader, a direct unit whose count ticks (its
 //! frames build exactly, with no spare slot), and a frame with more changes
 //! than the store notes. The reference draws every quad with the full
@@ -499,6 +500,201 @@ fn turns_full_or_slim(slim_min: u32) {
             );
         }
     }
+}
+
+/// A cell's record in [`a_stale_inset_flag_changes_no_pixel`] and
+/// [`full_draws_joined_as_recorded_take_the_strip_if_one_holds_an_inset`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cell {
+    Flat,
+    Gradient,
+    Inset,
+}
+
+/// Cell `index`'s segment: its one record, `cell`.
+fn write_cell(delta: &mut FrameDelta, index: usize, cell: Cell) {
+    let rect = self::cell(index);
+    let quad = match cell {
+        Cell::Flat => QuadRec::new(rect, Paint::slot(1), RowIndex::ZERO),
+        Cell::Gradient => {
+            QuadRec::new(rect, Paint::slot(1), RowIndex::ZERO).with_gradient(Paint::slot(2), 90.0)
+        }
+        Cell::Inset => {
+            QuadRec::inset_shadow(rect, Paint::slot(2), [0.0, 1.0], 0.0, 0.0, RowIndex::ZERO)
+        }
+    }
+    .with_radii([3.0; 4]);
+    let mut segment = delta.begin_segment(header(index));
+    segment.push_one(&quad);
+    segment.finish();
+}
+
+/// A full quad that turns from a gradient to an inset shadow, or back,
+/// keeps its box, run, count and slim class: its entry is read again, and no
+/// patch counts its draw's inset flag again. A draw left taking the inset
+/// strip with no inset in it (a stale set: the 4-vertex strip and six
+/// vertices of no area a record) and insets left in a draw without it (a
+/// stale clear: their 4-vertex strip) change no pixel. At the default
+/// threshold and at 8, every frame draws what the reference (every full
+/// draw taking the strip) and a window built fresh draw, the frames patch,
+/// and the patched window's draws keep the flag its build counted: once
+/// the last inset is gone it still takes the strip, and after a build with
+/// none it takes it for none of the insets that come back.
+#[test]
+fn a_stale_inset_flag_changes_no_pixel() {
+    for slim_min in [SLIM_MIN, 8] {
+        stale_insets(slim_min);
+    }
+}
+
+fn stale_insets(slim_min: u32) {
+    let shared = common::shared();
+    let write = write_cell;
+    let mut cells: Vec<Cell> = (0..CELLS)
+        .map(|index| match index % 16 {
+            5 => Cell::Inset,
+            11 => Cell::Gradient,
+            _ => Cell::Flat,
+        })
+        .collect();
+    let first = full_by(CELLS, |delta, index| write(delta, index, cells[index]));
+    let mut pair = Pair::split(&shared, config(), &first, slim_min);
+    let target = RetainedTarget::new(&shared, WIDTH, HEIGHT);
+    // A frame on both windows, then one built fresh from every cell: the
+    // same pixels. The patched window's report, and whether its frame and
+    // the fresh one took the strip.
+    let frame = |pair: &mut Pair, cells: &[Cell], delta: &FrameDelta, what: &str| {
+        let before = pair.layered.counters().encode.hollow_draws;
+        let report = pair.frame(&shared, delta, what);
+        let taken = pair.layered.counters().encode.hollow_draws > before;
+        let mut fresh = WindowRenderer::new(&shared, config());
+        fresh.set_quad_split(slim_min, true);
+        fresh.apply(&full_by(CELLS, |delta, index| {
+            write(delta, index, cells[index])
+        }));
+        fresh.render_full(&target);
+        let fresh_taken = fresh.counters().encode.hollow_draws > 0;
+        let differ = differing(
+            &pair.targets[0].read_pixels(&shared),
+            &target.read_pixels(&shared),
+        );
+        assert_eq!(differ, 0, "{what}: the patched and the fresh frame differ");
+        (report, taken, fresh_taken)
+    };
+    let mut delta = FrameDelta::new();
+    // Built with spans, the insets counted: cell 0 turns full, a class flip
+    // the exact lists have no room to patch (a record written again as it
+    // was moves no address, and builds nothing).
+    delta.reset();
+    cells[0] = Cell::Gradient;
+    write(&mut delta, 0, cells[0]);
+    let what = format!("threshold {slim_min}, spans");
+    let (report, taken, _) = frame(&mut pair, &cells, &delta, &what);
+    assert!(report.lists_built, "{what}: builds; {report:?}");
+    assert!(taken, "{what}: takes the strip; {report:?}");
+    // Each inset turns to a gradient: a stale set once the last is gone.
+    for index in (5..CELLS).step_by(16) {
+        delta.reset();
+        cells[index] = Cell::Gradient;
+        write(&mut delta, index, cells[index]);
+        let what = format!("threshold {slim_min}, cell {index} loses its inset");
+        let (report, taken, fresh_taken) = frame(&mut pair, &cells, &delta, &what);
+        assert!(
+            report.lists_patched && !report.lists_built,
+            "{what}: patches; {report:?}"
+        );
+        assert!(taken, "{what}: the build's flag kept");
+        if index + 16 >= CELLS {
+            assert!(!fresh_taken, "{what}: no inset left");
+        }
+    }
+    // A FULL delta builds again, then a frame builds with spans: no inset
+    // counted. Each gradient turns to an inset: a stale clear.
+    let what = format!("threshold {slim_min}, built again");
+    let rebuilt = full_by(CELLS, |delta, index| write(delta, index, cells[index]));
+    let (_, taken, _) = frame(&mut pair, &cells, &rebuilt, &what);
+    assert!(!taken, "{what}");
+    // Cell 0 turns slim again: built with spans.
+    delta.reset();
+    cells[0] = Cell::Flat;
+    write(&mut delta, 0, cells[0]);
+    let what = format!("threshold {slim_min}, spans again");
+    let (report, taken, _) = frame(&mut pair, &cells, &delta, &what);
+    assert!(report.lists_built, "{what}: builds; {report:?}");
+    assert!(!taken, "{what}: takes no strip; {report:?}");
+    let gradients: Vec<usize> = (0..CELLS)
+        .filter(|&index| cells[index] == Cell::Gradient)
+        .collect();
+    for index in gradients {
+        delta.reset();
+        cells[index] = Cell::Inset;
+        write(&mut delta, index, cells[index]);
+        let what = format!("threshold {slim_min}, cell {index} gains an inset");
+        let (report, taken, fresh_taken) = frame(&mut pair, &cells, &delta, &what);
+        assert!(
+            report.lists_patched && !report.lists_built,
+            "{what}: patches; {report:?}"
+        );
+        assert!(!taken && fresh_taken, "{what}: the build's flag kept");
+    }
+}
+
+/// Draws of one class side by side join as they are recorded, and the
+/// joined draw takes the inset strip when any of its parts holds an inset
+/// its build counted. Ten cells at a threshold of 8: a flat block, then an
+/// inset. Cell 0 turns to a gradient, a flip the exact lists cannot patch:
+/// built with spans, three sub-lists (the gradient full, eight flat cells
+/// cut out slim by markers, the inset full and counted). Cell 4 turns to a
+/// gradient: the patch draws the block full in one piece (each slim
+/// remainder is under the threshold), so three full draws lie side by side
+/// and join in one, which holds the inset's sub-list and takes the strip,
+/// as a window built fresh from the same cells does.
+#[test]
+fn full_draws_joined_as_recorded_take_the_strip_if_one_holds_an_inset() {
+    const TEN: usize = 10;
+    let shared = common::shared();
+    let mut cells = [Cell::Flat; TEN];
+    cells[TEN - 1] = Cell::Inset;
+    let first = full_by(TEN, |delta, index| write_cell(delta, index, cells[index]));
+    let mut pair = Pair::split(&shared, config(), &first, 8);
+    let mut delta = FrameDelta::new();
+    let mut flip = |pair: &mut Pair, cells: &mut [Cell; TEN], index: usize, what: &str| {
+        delta.reset();
+        cells[index] = Cell::Gradient;
+        write_cell(&mut delta, index, cells[index]);
+        let before = pair.layered.counters().encode.hollow_draws;
+        let report = pair.frame(&shared, &delta, what);
+        (report, pair.layered.counters().encode.hollow_draws - before)
+    };
+    let (report, taken) = flip(&mut pair, &mut cells, 0, "cell 0 turns full");
+    assert!(report.lists_built, "builds with spans: {report:?}");
+    assert_eq!(
+        (report.draws, report.full_draws, taken),
+        (3, 2, 1),
+        "the gradient's and the inset's sub-lists full, the block slim between: {report:?}"
+    );
+    let (report, taken) = flip(&mut pair, &mut cells, 4, "cell 4 turns full");
+    assert!(
+        report.lists_patched && !report.lists_built,
+        "patches: {report:?}"
+    );
+    assert_eq!(
+        (report.draws, report.full_draws, taken),
+        (1, 1, 1),
+        "three full draws join in one, which takes the strip: {report:?}"
+    );
+    let mut fresh = WindowRenderer::new(&shared, config());
+    fresh.set_quad_split(8, true);
+    fresh.apply(&full_by(TEN, |delta, index| {
+        write_cell(delta, index, cells[index])
+    }));
+    let target = RetainedTarget::new(&shared, WIDTH, HEIGHT);
+    let report = fresh.render_full(&target);
+    assert_eq!(
+        (report.draws, fresh.counters().encode.hollow_draws),
+        (1, 1),
+        "built fresh: one draw, with the strip: {report:?}"
+    );
 }
 
 /// A gradient roams over a page of one-quad cells, built at a threshold

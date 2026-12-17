@@ -1011,22 +1011,38 @@ impl OracleScene {
     /// full pipeline by `slim_min` and `slim`
     /// ([`WindowRenderer::set_quad_split`]), and the frame's report.
     pub fn render_split(&self, slim_min: u32, slim: bool) -> (RgbaImage, FrameReport) {
+        let (image, report, _) = self.render_with(slim_min, slim, true);
+        (image, report)
+    }
+
+    /// [`Self::render_split`], with full quad draws that hold an inset
+    /// shadow taking the inset strip or not (`hollow`,
+    /// [`WindowRenderer::set_quad_hollow`]), and the draws that took it.
+    pub fn render_with(
+        &self,
+        slim_min: u32,
+        slim: bool,
+        hollow: bool,
+    ) -> (RgbaImage, FrameReport, u64) {
         let shared = shared();
         let (mut window, target) = window(&shared, self.width, self.height);
         window.set_scale(self.scale);
         window.set_quad_split(slim_min, slim);
+        window.set_quad_hollow(hollow);
         window.apply(&self.full());
         let report = window.render_full(&target);
-        (read_image(&shared, &target), report)
+        let hollow_draws = window.counters().encode.hollow_draws;
+        (read_image(&shared, &target), report, hollow_draws)
     }
 
     /// The renderer's frame against the oracle's under `tolerance`. Prints
     /// the report (the calibration evidence with `--nocapture`), and checks
     /// that the oracle's frame is not blank, so a scene that draws nothing
-    /// cannot pass. The scene is drawn twice more, every quad by the full
-    /// pipeline and every slim quad by the slim one: a record gives the
-    /// same pixels whichever pipeline draws it, so the oracle's check holds
-    /// for both.
+    /// cannot pass. The scene is drawn three times more: every quad by the
+    /// full pipeline (each full draw with the inset strip), every slim
+    /// quad by the slim one, and every quad with the 4-vertex strip. A
+    /// record gives the same pixels whichever pipeline and strip draw it,
+    /// so the oracle's check holds for all.
     pub fn compare(&self, name: &str, tolerance: OracleTolerance) -> OracleReport {
         let oracle = self.oracle();
         assert!(
@@ -1034,8 +1050,12 @@ impl OracleScene {
             "{name}: the oracle's frame is blank"
         );
         let drawn = self.render();
-        for (what, slim_min, slim) in [("all full", SLIM_MIN, false), ("slim cut out", 0, true)] {
-            let (other, _) = self.render_split(slim_min, slim);
+        for (what, slim_min, slim, hollow) in [
+            ("all full", SLIM_MIN, false, true),
+            ("slim cut out", 0, true, true),
+            ("4-vertex strips", SLIM_MIN, true, false),
+        ] {
+            let (other, _, _) = self.render_with(slim_min, slim, hollow);
             let differ = differing(drawn.as_raw(), other.as_raw());
             assert_eq!(differ, 0, "{name}: {differ} pixels differ drawn {what}");
         }
