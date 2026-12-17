@@ -28,6 +28,7 @@ use kui_host::input::{
     PointerSignalEvent, ScrollDelta, TextInputEvent,
 };
 use kui_host::window::{SystemAppearance, SystemColorScheme};
+use kui_locale::LocaleChange;
 use kui_records::{DeltaCapacity, FrameDelta, PresentTime};
 use kui_render::WindowConfig;
 use kui_types::{Color, Remembered};
@@ -200,6 +201,9 @@ pub struct CoreWindow {
     /// The app's handlers for a change of [`Self::appearance`], composed in
     /// registration order ([`SetupCx::on_appearance`]).
     on_appearance: Option<AppearanceHandler>,
+    /// The app's handlers for a change of the window's locale facts,
+    /// composed in registration order ([`SetupCx::on_locale`]).
+    on_locale: Option<LocaleHandler>,
     /// The app's close handlers, in registration order, run once as the
     /// loop ends ([`SetupCx::on_close`]).
     on_close: Vec<CloseHandler>,
@@ -778,6 +782,10 @@ const fn os_motion_cap(appearance: SystemAppearance) -> MotionMode {
 /// An app's handler for a change of the window's OS appearance (`F-219`).
 type AppearanceHandler = Box<dyn FnMut(&mut AppearanceCx<'_>) + Send>;
 
+/// An app's handler for a change of the window's locale facts
+/// ([`SetupCx::on_locale`]).
+type LocaleHandler = Box<dyn FnMut(&mut LocaleCx<'_>) + Send>;
+
 /// An app's handler for the window's close ([`SetupCx::on_close`]).
 type CloseHandler = Box<dyn FnOnce(&mut Lease<'_>) + Send>;
 
@@ -804,6 +812,21 @@ fn compose_app_event(
 fn compose_appearance(
     slot: &mut Option<AppearanceHandler>,
     mut handler: impl FnMut(&mut AppearanceCx<'_>) + Send + 'static,
+) {
+    *slot = Some(match slot.take() {
+        Some(mut first) => Box::new(move |cx| {
+            first(cx);
+            handler(cx);
+        }),
+        None => Box::new(handler),
+    });
+}
+
+/// Add `handler` after those `slot` holds, as [`compose_appearance`]
+/// does.
+fn compose_locale(
+    slot: &mut Option<LocaleHandler>,
+    mut handler: impl FnMut(&mut LocaleCx<'_>) + Send + 'static,
 ) {
     *slot = Some(match slot.take() {
         Some(mut first) => Box::new(move |cx| {
@@ -883,6 +906,50 @@ impl<'w> AppearanceCx<'w> {
     }
 }
 
+/// What an app's locale handler works with ([`SetupCx::on_locale`]): the
+/// window's [`Lease`] (by [`Deref`] / [`DerefMut`]), whose
+/// [`Lease::locale`] and [`Lease::today`] are the new facts, and which of
+/// them moved.
+///
+/// It runs on the UI thread when the window's facts changed: the OS's
+/// (`WindowEvent::LocaleChanged`), after the input that came before it, or
+/// a pin's ([`Lease::pin_locale`]), after the app code that pinned. It
+/// redoes what the facts fed outside a phase: text formatted in setup, in a
+/// handler, in a state or on another thread, a size kept for a row that is
+/// not mounted, a column fitted to its text. A node that formats in a
+/// phase follows the facts with no handler. A covered window runs it too,
+/// with no frame until it shows.
+pub struct LocaleCx<'w> {
+    lease: Lease<'w>,
+    change: LocaleChange,
+}
+
+impl<'w> Deref for LocaleCx<'w> {
+    type Target = Lease<'w>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lease
+    }
+}
+
+impl DerefMut for LocaleCx<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.lease
+    }
+}
+
+impl<'w> LocaleCx<'w> {
+    /// The window's lease, for a helper that takes one.
+    pub const fn lease(&mut self) -> &mut Lease<'w> {
+        &mut self.lease
+    }
+
+    /// Which facts moved: the locale, today, the time zone.
+    pub const fn change(&self) -> LocaleChange {
+        self.change
+    }
+}
+
 /// What an app's handler for an app event works with
 /// ([`SetupCx::on_app_event`]): the owner window's [`Lease`] (by
 /// [`Deref`] / [`DerefMut`]).
@@ -934,6 +1001,7 @@ pub struct SetupCx<'w> {
     viewport: Viewport,
     appearance: SystemAppearance,
     on_appearance: Option<AppearanceHandler>,
+    on_locale: Option<LocaleHandler>,
     on_close: Vec<CloseHandler>,
     on_app_event: Option<AppEventHandler>,
     background: Option<Color>,
@@ -1012,6 +1080,20 @@ impl<'w> SetupCx<'w> {
                 handler(cx);
             }
         });
+    }
+
+    /// Run `handler` on the UI thread each time the window's locale facts
+    /// change: the OS's locale, today, or the time zone
+    /// ([`LocaleCx::change`] says which), or the locale a pin shows
+    /// ([`Lease::pin_locale`]; a pin in setup runs none). Handlers compose:
+    /// each one registered runs, in registration order. None runs on a
+    /// steady frame, and none for facts that moved nothing.
+    ///
+    /// Only what the facts fed outside a phase needs one: a node that
+    /// formats in a phase (reading [`kui_core::phase::Rd::locale`]) follows
+    /// them with no handler.
+    pub fn on_locale(&mut self, handler: impl FnMut(&mut LocaleCx<'_>) + Send + 'static) {
+        compose_locale(&mut self.on_locale, handler);
     }
 
     /// Run `handler` once on the UI thread as the window's loop ends (its
@@ -1163,12 +1245,21 @@ impl CoreWindow {
         unrooted.set_viewport(viewport.width, viewport.height, viewport.scale);
         unrooted.set_motion_cap(os_motion_cap(appearance));
         #[cfg(feature = "metrics")]
-        let (body, on_appearance, on_close, on_app_event, setup_background, timings, probe) = {
+        let (
+            body,
+            (on_appearance, on_locale),
+            on_close,
+            on_app_event,
+            setup_background,
+            timings,
+            probe,
+        ) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
                 appearance,
                 on_appearance: None,
+                on_locale: None,
                 on_close: Vec::new(),
                 on_app_event: None,
                 background: None,
@@ -1179,7 +1270,7 @@ impl CoreWindow {
             let body = root(&mut cx);
             (
                 body,
-                cx.on_appearance,
+                (cx.on_appearance, cx.on_locale),
                 cx.on_close,
                 cx.on_app_event,
                 cx.background,
@@ -1188,12 +1279,13 @@ impl CoreWindow {
             )
         };
         #[cfg(not(feature = "metrics"))]
-        let (body, on_appearance, on_close, on_app_event, setup_background) = {
+        let (body, (on_appearance, on_locale), on_close, on_app_event, setup_background) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
                 appearance,
                 on_appearance: None,
+                on_locale: None,
                 on_close: Vec::new(),
                 on_app_event: None,
                 background: None,
@@ -1201,13 +1293,15 @@ impl CoreWindow {
             let body = root(&mut cx);
             (
                 body,
-                cx.on_appearance,
+                (cx.on_appearance, cx.on_locale),
                 cx.on_close,
                 cx.on_app_event,
                 cx.background,
             )
         };
         let mut phases = unrooted.root(body);
+        // A pin in setup runs no locale handler: the setup formatted with it.
+        let _ = phases.take_locale_change();
         phases.set_wall_source(Box::new(SystemWall::new(Arc::new(SystemClock))));
         let epoch = timing_epoch();
         Self {
@@ -1238,6 +1332,7 @@ impl CoreWindow {
             host_jobs: Vec::new(),
             appearance,
             on_appearance,
+            on_locale,
             on_close,
             on_app_event,
             background: None,
@@ -1508,6 +1603,12 @@ impl CoreWindow {
         });
     }
 
+    /// Run `handler` on each change of the window's locale facts, after
+    /// those registered before ([`SetupCx::on_locale`]).
+    pub fn on_locale(&mut self, handler: impl FnMut(&mut LocaleCx<'_>) + Send + 'static) {
+        compose_locale(&mut self.on_locale, handler);
+    }
+
     /// Whether the window's setup registered a handler for app events
     /// ([`SetupCx::on_app_event`]): the runner reads it once setup has run,
     /// before the window shows, to tell the app event route whether the
@@ -1530,6 +1631,47 @@ impl CoreWindow {
             event,
         );
         self.on_app_event = Some(handler);
+    }
+
+    /// Run the app's locale handlers once for `change` and what a pin
+    /// moved since they last ran ([`Phases::take_locale_change`]), if
+    /// anything did. A pin one of them makes waits for the next app code
+    /// the window runs: it does not run them again here.
+    fn settle_locale(&mut self, change: LocaleChange) {
+        let change = change.union(self.phases.take_locale_change());
+        if !change.is_empty() {
+            self.notify_locale(change);
+        }
+    }
+
+    /// Set the host's facts, with the app's locale handlers run before
+    /// their readers are marked ([`Phases::set_facts_then`]), so a write of
+    /// theirs that no node reads asks for no frame either.
+    #[cold]
+    #[inline(never)]
+    fn apply_locale(&mut self, facts: &kui_locale::LocaleFacts) {
+        let Some(mut handler) = self.on_locale.take() else {
+            let _ = self.phases.set_facts(facts);
+            let _ = self.phases.take_locale_change();
+            return;
+        };
+        let _ = self.phases.set_facts_then(facts, |lease, change| {
+            handler(&mut LocaleCx { lease, change });
+        });
+        self.on_locale = Some(handler);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_locale(&mut self, change: LocaleChange) {
+        let Some(mut handler) = self.on_locale.take() else {
+            return;
+        };
+        handler(&mut LocaleCx {
+            lease: self.phases.lease(),
+            change,
+        });
+        self.on_locale = Some(handler);
     }
 
     /// Run the app's appearance handlers on the new appearance, then
@@ -1890,6 +2032,7 @@ impl CoreWindow {
     /// app code between steps).
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn hand_off_host(&mut self) {
+        self.settle_locale(LocaleChange::NONE);
         self.phases.compose_edit_menu();
         self.send_host_calls();
     }
@@ -2198,6 +2341,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
             WindowEvent::ThemeChanged { scheme } if self.appearance.color_scheme != *scheme => {
                 self.appearance.color_scheme = *scheme;
                 self.notify_appearance(true);
+                self.settle_locale(LocaleChange::NONE);
                 return self.appearance_frame();
             }
             WindowEvent::SystemPreferencesChanged {
@@ -2210,6 +2354,7 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                 self.appearance.low_power = *low_power;
                 self.phases.set_motion_cap(os_motion_cap(self.appearance));
                 self.notify_appearance(false);
+                self.settle_locale(LocaleChange::NONE);
                 return self.appearance_frame();
             }
             // In order with input: the input that came before it is
@@ -2223,6 +2368,20 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                     self.dispatch(now);
                 }
                 self.notify_app_event(event);
+                self.settle_locale(LocaleChange::NONE);
+                return self.phases.wants_frame();
+            }
+            // In order with input, as an app event: the input that came
+            // before it is dispatched under the old facts. The facts that
+            // differ are set, the app's locale handlers run, and the
+            // readers of both are marked at once, so a change no node
+            // reads asks for no frame; a frame follows only for the
+            // readers reached (covered, none until it shows).
+            WindowEvent::LocaleChanged(facts) => {
+                if !self.pending.is_empty() {
+                    self.dispatch(now);
+                }
+                self.apply_locale(facts);
                 return self.phases.wants_frame();
             }
             // In order with input, as an app event: the input that came

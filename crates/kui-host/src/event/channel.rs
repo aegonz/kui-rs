@@ -557,6 +557,14 @@ pub enum WindowEvent {
     /// rare, and the newest one is applied last.
     InputPreferencesChanged(crate::window::InputPreferences),
 
+    /// The user's locale facts changed: the host read them again after the
+    /// OS said they may have, and found them different from what it last
+    /// sent. Each value is whole and numbered ([`kui_locale::LocaleFacts`]),
+    /// and the window applies only the newest. In order with the window's
+    /// input: what came before it reads the old facts. Not coalesced: rare,
+    /// and the newest one is applied last.
+    LocaleChanged(kui_locale::LocaleFacts),
+
     /// Component-level input event.
     ///
     /// This wraps all input types (mouse, keyboard, etc.) in a unified
@@ -689,7 +697,8 @@ fn window_event_coalesce_key(event: &WindowEvent) -> Option<QueueCoalesceKey> {
         | WindowEvent::ThemeChanged { .. }
         | WindowEvent::App(_)
         | WindowEvent::SystemPreferencesChanged { .. }
-        | WindowEvent::InputPreferencesChanged(_) => None,
+        | WindowEvent::InputPreferencesChanged(_)
+        | WindowEvent::LocaleChanged(_) => None,
     }
 }
 

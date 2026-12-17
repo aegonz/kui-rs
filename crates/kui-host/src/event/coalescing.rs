@@ -113,7 +113,8 @@ fn coalesce_key(event: &WindowEvent) -> Option<CoalesceKey> {
         | WindowEvent::ThemeChanged { .. }
         | WindowEvent::App(_)
         | WindowEvent::SystemPreferencesChanged { .. }
-        | WindowEvent::InputPreferencesChanged(_) => None,
+        | WindowEvent::InputPreferencesChanged(_)
+        | WindowEvent::LocaleChanged(_) => None,
     }
 }
 

@@ -1403,6 +1403,7 @@ dependencies = [
  "kui-counters",
  "kui-frame",
  "kui-host",
+ "kui-locale",
  "kui-oracle",
  "kui-perf-schema",
  "kui-persist",

@@ -51,6 +51,8 @@ kui-core.workspace = true
 # The loop's control flow and slot outcomes, which the UI core answers.
 kui-frame.workspace = true
 kui-host.workspace = true
+# The window's locale facts (`on_locale`, the `LocaleChanged` event).
+kui-locale.workspace = true
 kui-records.workspace = true
 kui-render.workspace = true
 # The window's size and the layer's background (the runner).
