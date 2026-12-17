@@ -1290,6 +1290,37 @@ mod tests {
         assert_eq!(saudi.forced, Fallbacks::NONE);
     }
 
+    /// Every key the self-check asks for is in a checked read: the check
+    /// compares no key with no golden, so a key the read leaves out or
+    /// spells otherwise would turn a check off unseen. In each fixture
+    /// locale and the current one.
+    #[test]
+    fn a_checked_read_holds_every_key_the_check_asks_for() {
+        use kui_locale::testing::FIXTURE_IDS;
+        use std::cell::RefCell;
+        use std::collections::BTreeSet;
+        let ids = FIXTURE_IDS.iter().map(|id| Some(*id)).chain([None]);
+        for id in ids {
+            autoreleasepool(|_| {
+                let reader = Reader::new(id);
+                let raw = reader.raw();
+                let goldens: HashMap<String, String> =
+                    reader.goldens(Goldens::Checked).into_iter().collect();
+                let asked = RefCell::new(BTreeSet::new());
+                let _ = samples::derive_checked(&raw, &|key| {
+                    asked.borrow_mut().insert(key.to_owned());
+                    goldens.get(key).map(String::as_str)
+                });
+                let asked = asked.into_inner();
+                assert!(!asked.is_empty(), "{id:?}: the check asked for nothing");
+                let missing: Vec<&String> = (asked.iter())
+                    .filter(|key| !goldens.contains_key(*key))
+                    .collect();
+                assert!(missing.is_empty(), "{id:?}: {missing:?}");
+            });
+        }
+    }
+
     /// A style the OS writes otherwise is derived again as its fallback:
     /// the fixture's decimal golden edited, the read writes the decimal
     /// style's fallback (ASCII digits, primary grouping) and says so.
