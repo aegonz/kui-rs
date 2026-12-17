@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::time::{self, NO_HURRY, WALL};
 use super::{Prefs, TempDir, envelope_of, eventually, manual, open, prefs, save, saved_size};
 use crate::fs::Op;
 use crate::saver::{Closed, Due, Job, Mode, Outcome, Tick, enlist};
@@ -22,23 +23,26 @@ fn replaced(calls: &[Call]) -> Vec<Instant> {
         .collect()
 }
 
-/// Waits up to `limit` for the store's file to be replaced; the times seen.
-fn wait_for_save(recorder: &Recorder, limit: Duration) -> Vec<Instant> {
-    let end = Instant::now() + limit;
+/// Waits for the store's file to be replaced, at most [`NO_HURRY`] of
+/// running time; the times seen (each the recorder's own, so the poll's
+/// pace does not move them).
+fn wait_for_save(recorder: &Recorder) -> Vec<Instant> {
     let mut seen = Vec::new();
-    while Instant::now() < end {
+    time::until(NO_HURRY, || {
         seen.extend(replaced(&recorder.take()));
-        if !seen.is_empty() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
+        !seen.is_empty()
+    });
     seen
 }
 
 /// With the default options: a lone change saves about 200 ms after it; a
 /// change every 16 ms for 5 s saves about once a second; and the last
 /// change is saved at most 1 s plus one write after it.
+///
+/// On the timing check's strict list: the upper bounds and the burst's
+/// count are asserted only there ([`time::strict`]); every run asserts the
+/// lone save's lower bound (a stop only lengthens it) and that the last
+/// change reaches the file.
 #[test]
 fn quiet_and_ceiling() {
     let dir = TempDir::new("quiet");
@@ -47,16 +51,20 @@ fn quiet_and_ceiling() {
 
     let start = Instant::now();
     store.set(prefs("dark", 1));
-    let saves = wait_for_save(&recorder, Duration::from_secs(3));
+    let saves = wait_for_save(&recorder);
     let after = saves
         .first()
         .expect("the lone change was never saved")
         .duration_since(start);
-    // The upper bounds here only prove "soon, not never" (a loaded machine
-    // runs late); the lower bound and the burst's count prove the timing.
     assert!(
-        after >= Duration::from_millis(195) && after < Duration::from_millis(1500),
-        "a lone change saved after {after:?}"
+        after >= Duration::from_millis(195),
+        "a lone change saved after {after:?}, before its quiet period"
+    );
+    // quiet-only: a lone change saves soon after its quiet period.
+    time::quiet_only(
+        "a lone change saved after (bound 1.5 s)",
+        after < Duration::from_millis(1500),
+        after,
     );
 
     let mut saves = Vec::new();
@@ -69,17 +77,19 @@ fn quiet_and_ceiling() {
         saves.extend(replaced(&recorder.take()));
     }
     let last_change = Instant::now();
-    assert!(
+    // quiet-only: the ceiling saves about once a second through a burst.
+    time::quiet_only(
+        "saves in a 5 s burst (bound 3 to 7)",
         (3..=7).contains(&saves.len()),
-        "{} saves in a 5 s burst",
-        saves.len()
+        saves.len(),
     );
-    let end = wait_for_save(&recorder, Duration::from_secs(3));
+    let end = wait_for_save(&recorder);
     let last = *end.first().expect("the last change was never saved");
-    assert!(
+    // quiet-only: the last change saves within its quiet period and a write.
+    time::quiet_only(
+        "the last change saved after it (bound 2 s)",
         last.duration_since(last_change) < Duration::from_secs(2),
-        "the last change saved {:?} after it",
-        last.duration_since(last_change)
+        last.duration_since(last_change),
     );
     // That save may be a ceiling save that began before the last change;
     // the quiet one after it brings the last value.
@@ -114,10 +124,10 @@ fn a_stuck_writer_holds_up_no_other_store() {
     entered_rx.recv().expect("the writer started");
     // The held store's own flush makes the thread meet its held lock.
     let flusher = stuck.clone();
-    let flushing = thread::spawn(move || flusher.flush(Duration::from_secs(30)));
+    let flushing = thread::spawn(move || flusher.flush(WALL));
     thread::sleep(Duration::from_millis(50));
     other.set(prefs("dusk", 17));
-    let answered = other.flush(Duration::from_secs(5));
+    let answered = other.flush(WALL);
     release.send(()).expect("release the writer");
     held.join().expect("the writer");
     assert_eq!(
@@ -229,36 +239,39 @@ fn any_ended_attempt_clears_the_busy_mark() {
     }));
     assert!(torn.is_err());
     assert!(store.save_now().is_err(), "a torn value was saved");
-    let start = Instant::now();
-    let answer = store.flush(Duration::from_secs(5));
-    let waited = start.elapsed();
+    // Timed in running time: a flush that asked again until its bound
+    // would run [`WALL`] of it; a stopped run counts little.
+    let (answer, waited) = time::counted(|| store.flush(WALL));
     assert_eq!(answer, Flushed::Failed(SaveError::Interrupted));
     assert!(
-        waited < Duration::from_secs(3),
-        "the flush asked again until its bound ({waited:?})"
+        waited < time::AT_ONCE,
+        "the flush asked again until its bound ({waited:?} of running time)"
     );
 }
 
 /// A flush saves the change now and says so; a flush with nothing to save
-/// says `Clean` at once, with no file-system call (in at most 10 µs).
+/// says `Clean` at once, with no file-system call (in at most 10 µs: on the
+/// timing check's strict list, asserted only there, [`time::strict`]).
 #[test]
 fn flush_saves_now_and_a_clean_flush_is_free() {
     let dir = TempDir::new("flush");
     let (store, _) = open::<Prefs>(&dir);
     store.set(prefs("dark", 13));
-    assert_eq!(store.flush(Duration::from_secs(10)), Flushed::Saved);
+    assert_eq!(store.flush(WALL), Flushed::Saved);
     assert_eq!(envelope_of(&dir, "prefs.json")["data"]["font_size"], 13);
     let recorder = Recorder::new(dir.path());
     let mut fastest = Duration::MAX;
     for _ in 0..200 {
         let start = Instant::now();
-        assert_eq!(store.flush(Duration::from_secs(1)), Flushed::Clean);
+        assert_eq!(store.flush(WALL), Flushed::Clean);
         fastest = fastest.min(start.elapsed());
     }
     assert!(recorder.take().is_empty());
-    assert!(
+    // quiet-only: a clean flush reads two atomics and returns.
+    time::quiet_only(
+        "the fastest of 200 clean flushes (bound 10 us)",
         fastest <= Duration::from_micros(10),
-        "a clean flush took {fastest:?}"
+        fastest,
     );
     save(&store, prefs("dark", 14));
 }

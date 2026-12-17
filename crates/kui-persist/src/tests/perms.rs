@@ -87,14 +87,8 @@ fn a_folder_sync_failure_after_the_rename_is_still_a_save() {
     assert_eq!(bytes(&dir, "prefs.json.bak"), first);
     assert_eq!(store.last_error(), None, "a made save reported as failed");
     // The folder's sync is owed to the next flush, which makes it.
-    assert_eq!(
-        store.flush(std::time::Duration::from_secs(10)),
-        crate::Flushed::Saved
-    );
-    assert_eq!(
-        store.flush(std::time::Duration::from_secs(1)),
-        crate::Flushed::Clean
-    );
+    assert_eq!(store.flush(super::time::WALL), crate::Flushed::Saved);
+    assert_eq!(store.flush(super::time::WALL), crate::Flushed::Clean);
     drop(store);
     assert_eq!(open::<Prefs>(&dir).0.read(Clone::clone), b);
 }

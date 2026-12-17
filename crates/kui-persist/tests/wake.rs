@@ -4,11 +4,13 @@
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kui_persist::{Persisted, Pull, SaveError, Store, StoreOptions};
 use serde::{Deserialize, Serialize};
+
+#[path = "../src/tests/time.rs"]
+mod time;
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Prefs {
@@ -51,15 +53,10 @@ fn saved(dir: &Path) -> Option<u64> {
     serde_json::from_slice::<serde_json::Value>(&bytes).ok()?["data"]["size"].as_u64()
 }
 
-fn eventually(mut done: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < end {
-        if done() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    done()
+/// Whether `done` comes true within [`time::NO_HURRY`] of running time:
+/// only a hang runs it out.
+fn eventually(done: impl FnMut() -> bool) -> bool {
+    time::until(time::NO_HURRY, done)
 }
 
 static FAIL: AtomicBool = AtomicBool::new(false);

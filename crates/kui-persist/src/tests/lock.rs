@@ -8,6 +8,7 @@ use std::sync::{Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use super::time::{self, NO_HURRY, WALL};
 use super::{Layout, Prefs, TempDir, bytes, open, plant, prefs, save, wrote};
 use crate::fs::Op;
 use crate::registry::{Lock, lock_outcome};
@@ -69,22 +70,22 @@ fn second_instance_read_only() {
     assert_eq!(opened, Opened::Defaulted(Why::Missing));
     assert_eq!(store.access(), Access::ReadOnly(ReadOnly::OtherInstance));
     assert!(store.is_read_only());
-    let second = std::time::Duration::from_secs(1);
-    assert_eq!(store.flush(second), Flushed::Clean);
+    let bound = WALL;
+    assert_eq!(store.flush(bound), Flushed::Clean);
     save_refused(&store);
     assert!(!dir.file("prefs.json").exists());
     let unsaved = Flushed::Failed(SaveError::ReadOnly(ReadOnly::OtherInstance));
     assert_eq!(
-        store.flush(second),
+        store.flush(bound),
         unsaved,
         "a read-only store's change was called saved"
     );
-    assert_eq!(store.flush(second), unsaved);
+    assert_eq!(store.flush(bound), unsaved);
     let (layout, opened) = open::<Layout>(&dir);
     assert_eq!(opened, Opened::Defaulted(Why::Corrupt));
     assert!(layout.is_read_only());
     assert_eq!(
-        layout.flush(second),
+        layout.flush(bound),
         Flushed::Clean,
         "another read-only store, unchanged"
     );
@@ -224,10 +225,7 @@ fn a_replaced_lock_file_is_locked_again() {
     );
     assert_eq!(store.last_error(), Some(SaveError::LockLost));
     // The flush needs a pass of the save thread every lib test shares.
-    assert_eq!(
-        store.flush(std::time::Duration::from_secs(10)),
-        Flushed::Failed(SaveError::LockLost)
-    );
+    assert_eq!(store.flush(WALL), Flushed::Failed(SaveError::LockLost));
     assert_eq!(bytes(&dir, "prefs.json"), before);
 }
 
@@ -451,10 +449,7 @@ fn an_open_under_way_is_left_out_of_a_relock() {
     let opening = thread::spawn(move || {
         Store::<Layout>::open(&path, super::manual()).expect("open the store")
     });
-    assert!(
-        OPEN_GATE.arrived(std::time::Duration::from_secs(10)),
-        "the open never read its file"
-    );
+    assert!(OPEN_GATE.arrived(NO_HURRY), "the open never read its file");
     fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
     save(&store, prefs("dusk", 17));
     drop(opens);
@@ -518,10 +513,7 @@ fn a_file_written_while_an_open_loads_it_is_loaded_again() {
     let opening = thread::spawn(move || {
         Store::<Layout>::open(&path, super::manual()).expect("open the store")
     });
-    assert!(
-        LOAD_GATE.arrived(Duration::from_secs(10)),
-        "the open never ended its load"
-    );
+    assert!(LOAD_GATE.arrived(NO_HURRY), "the open never ended its load");
     fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
     let held = hold_lock(&dir);
     write_as_another_instance(&dir, "layout.json", &theirs);
@@ -578,10 +570,7 @@ fn a_file_that_keeps_changing_while_an_open_loads_it_opens_read_only() {
         Store::<Layout>::open(&path, super::manual()).expect("open the store")
     });
     for ((gate, file), open) in CHANGING_GATES.iter().zip(&files).zip(opens) {
-        assert!(
-            gate.arrived(Duration::from_secs(10)),
-            "the open did not load again"
-        );
+        assert!(gate.arrived(NO_HURRY), "the open did not load again");
         write_as_another_instance(&dir, "layout.json", file);
         drop(open);
     }
@@ -675,7 +664,7 @@ fn a_file_set_aside_unread_opens_read_only() {
         Store::<Layout>::open(&path, super::manual()).expect("open the store")
     });
     assert!(
-        ASIDE_GATE.arrived(Duration::from_secs(10)),
+        ASIDE_GATE.arrived(NO_HURRY),
         "the open never set its bad file aside"
     );
     write_as_another_instance(&dir, "layout.json", &theirs);
@@ -705,7 +694,7 @@ fn a_save_under_way_is_left_out_of_a_relock() {
     let saving = store.clone();
     let first = thread::spawn(move || saving.save_now().map_err(|e| e.kind()));
     assert!(
-        SAVE_GATE.arrived(std::time::Duration::from_secs(10)),
+        SAVE_GATE.arrived(NO_HURRY),
         "the save never reached its folder sync"
     );
     fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
@@ -744,7 +733,7 @@ fn a_relock_reads_the_stores_files_with_the_registry_unlocked() {
     let saving = store.clone();
     let relocking = thread::spawn(move || saving.save_now().map_err(|e| e.kind()));
     assert!(
-        READ_GATE.arrived(Duration::from_secs(10)),
+        READ_GATE.arrived(NO_HURRY),
         "the relock never read the store's file"
     );
     let other = TempDir::new("relock-unlocked-other");
@@ -755,7 +744,7 @@ fn a_relock_reads_the_stores_files_with_the_registry_unlocked() {
         let _ = sent.send(opened);
     });
     assert_eq!(
-        got.recv_timeout(Duration::from_secs(5)),
+        time::recv(&got, NO_HURRY),
         Ok(true),
         "an open in another folder waited for the relock's read"
     );
@@ -783,7 +772,7 @@ fn a_save_waits_for_a_relock_under_way() {
     let saving = store.clone();
     let relocking = thread::spawn(move || saving.save_now().map_err(|e| e.kind()));
     assert!(
-        WAIT_GATE.arrived(Duration::from_secs(10)),
+        WAIT_GATE.arrived(NO_HURRY),
         "the relock never read the store's file"
     );
     layout.set(Layout {
@@ -827,7 +816,7 @@ fn an_open_waits_for_a_relock_under_way() {
     let saving = store.clone();
     let relocking = thread::spawn(move || saving.save_now().map_err(|e| e.kind()));
     assert!(
-        OPEN_WAIT_GATE.arrived(Duration::from_secs(10)),
+        OPEN_WAIT_GATE.arrived(NO_HURRY),
         "the relock never read the store's file"
     );
     faults.once(Op::LockId, 0, Fault::Error(5));
@@ -883,7 +872,7 @@ fn a_record_made_while_a_relock_reads_is_left_out() {
     let saving = store.clone();
     let first = thread::spawn(move || saving.save_now().map_err(|e| e.kind()));
     assert!(
-        RENAME_GATE.arrived(Duration::from_secs(10)),
+        RENAME_GATE.arrived(NO_HURRY),
         "the save never reached its rename"
     );
     fs::remove_file(dir.file(".kui-persist.lock")).expect("remove the lock file");
@@ -897,7 +886,7 @@ fn a_record_made_while_a_relock_reads_is_left_out() {
     let relocking = layout.clone();
     let second = thread::spawn(move || relocking.save_now().map_err(|e| e.kind()));
     assert!(
-        SECOND_READ_GATE.arrived(Duration::from_secs(10)),
+        SECOND_READ_GATE.arrived(NO_HURRY),
         "the relock never read the second file"
     );
     drop(renames);
@@ -941,7 +930,7 @@ fn a_relock_that_panics_wakes_its_waiters() {
             .map(|crash| crash.is::<CrashPoint>())
     });
     assert!(
-        CRASH_GATE.arrived(Duration::from_secs(10)),
+        CRASH_GATE.arrived(NO_HURRY),
         "the relock never read the store's file"
     );
     let path = dir.path().to_path_buf();
@@ -958,7 +947,7 @@ fn a_relock_that_panics_wakes_its_waiters() {
     assert_eq!(relocking.join().expect("the relock's thread"), Some(true));
     store.abandon();
     assert_eq!(
-        got.recv_timeout(Duration::from_secs(5)),
+        time::recv(&got, NO_HURRY),
         Ok(true),
         "an open waited for a relock that died"
     );

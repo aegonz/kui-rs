@@ -20,6 +20,9 @@ use kui_persist::{
 };
 use serde::{Deserialize, Serialize};
 
+#[path = "../src/tests/time.rs"]
+mod time;
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct Settings {
     size: u32,
@@ -111,13 +114,13 @@ impl Drop for ReadOnlyMode<'_> {
 
 /// Opens `T`'s store, trying again while the name's closing store still
 /// holds it: on a loaded machine the pass that closes it can run later
-/// than an open waits.
+/// than an open waits. At most [`time::NO_HURRY`] of running time.
 fn open_again<T: Persisted>(dir: &Path, options: StoreOptions) -> Store<T> {
-    let end = Instant::now() + Duration::from_secs(10);
+    let mut running = time::Running::new();
     loop {
         match Store::<T>::open(dir, options) {
             Ok((store, _)) => return store,
-            Err(e) if Instant::now() < end => {
+            Err(e) if running.poll() < time::NO_HURRY => {
                 assert!(matches!(e, kui_persist::OpenError::AlreadyOpen), "{e:?}");
             }
             Err(e) => panic!("open {}: {e:?}", T::NAME),
@@ -136,37 +139,15 @@ fn modes_enforced(dir: &Path) -> bool {
     refused
 }
 
-/// The save thread's pass count once it stops moving: unchanged for
-/// 100 ms, polled every 10 ms, at most 10 s. A loaded machine runs a pass
-/// late; a fixed sleep would read it in the next step's count.
+/// The save thread's pass count once it stops moving ([`time::settled`]).
 fn settled_passes() -> u64 {
-    let end = Instant::now() + Duration::from_secs(10);
-    let mut last = save_thread_passes();
-    let mut since = Instant::now();
-    loop {
-        thread::sleep(Duration::from_millis(10));
-        let now = save_thread_passes();
-        if now != last {
-            (last, since) = (now, Instant::now());
-        } else if since.elapsed() >= Duration::from_millis(100) {
-            return now;
-        }
-        assert!(
-            Instant::now() < end,
-            "the save thread's passes never settled"
-        );
-    }
+    time::settled(save_thread_passes)
 }
 
-fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + limit;
-    while Instant::now() < end {
-        if done() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    done()
+/// Whether `done` comes true within [`time::NO_HURRY`] of running time:
+/// only a hang runs it out.
+fn wait_until(done: impl FnMut() -> bool) -> bool {
+    time::until(time::NO_HURRY, done)
 }
 
 #[test]
@@ -182,7 +163,7 @@ fn flush_all_save_all_soon_and_the_thread_hook() {
     };
 
     // Before any store: nothing to flush, and the hook can still be set.
-    assert_eq!(flush_all(Duration::from_secs(1)), Flushed::Clean);
+    assert_eq!(flush_all(time::WALL), Flushed::Clean);
     assert!(set_thread_hook(hook));
     let (settings, _) = Store::<Settings>::open(dir, manual).expect("open settings");
     let (view, _) = Store::<View>::open(
@@ -198,14 +179,14 @@ fn flush_all_save_all_soon_and_the_thread_hook() {
         "a hook was taken after the thread was made"
     );
     assert!(
-        wait_until(Duration::from_secs(2), || HOOKED.load(Ordering::Acquire)),
+        wait_until(|| HOOKED.load(Ordering::Acquire)),
         "the hook did not run on the save thread"
     );
 
     // flush_all writes every store, now, whatever its quiet period.
     settings.set(Settings { size: 12 });
     view.set(View { scroll: 40 });
-    assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Saved);
+    assert_eq!(flush_all(time::WALL), Flushed::Saved);
     assert_eq!(data(dir, "settings")["size"], 12);
     assert_eq!(data(dir, "view")["scroll"], 40);
 
@@ -213,45 +194,54 @@ fn flush_all_save_all_soon_and_the_thread_hook() {
     let mut fastest = Duration::MAX;
     for _ in 0..200 {
         let start = Instant::now();
-        assert_eq!(flush_all(Duration::from_secs(1)), Flushed::Clean);
+        assert_eq!(flush_all(time::WALL), Flushed::Clean);
         fastest = fastest.min(start.elapsed());
     }
-    assert!(
+    // quiet-only: a clean flush_all reads an atomic, a list and a lock.
+    time::quiet_only(
+        "the fastest of 200 clean flush_all calls (bound 10 us)",
         fastest <= Duration::from_micros(10),
-        "a clean flush took {fastest:?}"
+        fastest,
     );
 
     // save_all_soon skips the quiet period.
     settings.set(Settings { size: 13 });
     save_all_soon();
     assert!(
-        wait_until(Duration::from_secs(3), || data(dir, "settings")["size"]
-            == 13),
+        wait_until(|| data(dir, "settings")["size"] == 13),
         "save_all_soon did not save"
     );
 
     // A write that holds a store's lock cannot hold the flush past its
     // bound; the file keeps its last good save, and the other stores are
-    // saved first.
+    // saved first. The writer holds the value until the test lets it go,
+    // after both flushes answered: no clock decides the outcome. A flush
+    // that waited for the writer would wait for good; the writer lets go
+    // by itself after a minute of running time, and that flush then
+    // answers Saved, and fails, rather than hang the test.
     settings.set(Settings { size: 14 });
     let writer = settings.clone();
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
     let held = thread::spawn(move || {
         writer.update(|s| {
             s.size = 15;
-            thread::sleep(Duration::from_millis(700));
+            entered_tx.send(()).expect("say the value is held");
+            let _ = time::recv(&release_rx, time::NO_HURRY);
         });
     });
-    thread::sleep(Duration::from_millis(50));
+    time::recv(&entered, time::NO_HURRY).expect("the writer holds the value");
     view.set(View { scroll: 41 });
     let start = Instant::now();
     assert_eq!(flush_all(Duration::from_millis(200)), Flushed::TimedOut);
     let waited = start.elapsed();
-    // Bounded, not precise: a loaded machine wakes the waiter late.
-    assert!(
+    // quiet-only: the flush gives up near its bound, not much past it.
+    time::quiet_only(
+        "flush_all(200 ms) beside a held store waited (bound 600 ms)",
         waited < Duration::from_millis(600),
-        "flush_all waited {waited:?}"
+        waited,
     );
-    // Saved within the bound, not after the writer lets go (at 700 ms).
+    // Saved within the bound, while the writer still holds its store.
     assert_eq!(
         data(dir, "view")["scroll"],
         41,
@@ -261,11 +251,12 @@ fn flush_all_save_all_soon_and_the_thread_hook() {
         settings.flush(Duration::from_millis(100)),
         Flushed::TimedOut
     );
+    let _ = release.send(());
     held.join().expect("the writer");
     // The thread tries the store again once the lock is free (and the
     // timed-out flush's later passes may have saved it), so this flush may
     // find it all saved already.
-    let flushed = flush_all(Duration::from_secs(10));
+    let flushed = flush_all(time::WALL);
     assert!(
         matches!(flushed, Flushed::Saved | Flushed::Clean),
         "{flushed:?}"
@@ -303,7 +294,7 @@ fn soon_reaches_only_the_held_store(dir: &Path, settings: &Store<Settings>, view
     view.set(View { scroll: 50 });
     save_all_soon();
     assert!(
-        wait_until(Duration::from_secs(3), || data(dir, "view")["scroll"] == 50),
+        wait_until(|| data(dir, "view")["scroll"] == 50),
         "save_all_soon did not save the free store"
     );
     view.set(View { scroll: 51 });
@@ -322,8 +313,7 @@ fn soon_reaches_only_the_held_store(dir: &Path, settings: &Store<Settings>, view
     release.send(()).expect("release the writer");
     held.join().expect("the writer");
     assert!(
-        wait_until(Duration::from_secs(5), || data(dir, "settings")["size"]
-            == 20),
+        wait_until(|| data(dir, "settings")["size"] == 20),
         "save_all_soon never reached the store that was held"
     );
 }
@@ -337,16 +327,16 @@ fn a_flush_on_the_save_thread_returns_at_once(
     // the thread cannot wait for its own pass.
     view.set(View { scroll: 52 });
     let other = view.clone();
+    // Timed in running time: a flush that waited for its own pass would
+    // run [`time::WALL`] of it; a stopped run counts little.
     let pull: Pull<Pulled> = Box::new(move |p| {
-        let start = Instant::now();
-        let all = flush_all(Duration::from_secs(3));
-        let one = other.flush(Duration::from_secs(3));
-        *NESTED.lock().expect("the record") = Some((all, one, start.elapsed()));
+        let ((all, one), took) = time::counted(|| (flush_all(time::WALL), other.flush(time::WALL)));
+        *NESTED.lock().expect("the record") = Some((all, one, took));
         p.pulls += 1;
     });
     let (pulled, _) = Store::<Pulled>::open_with_pull(dir, manual, pull).expect("open pulled");
     pulled.touch();
-    assert_eq!(flush_all(Duration::from_secs(20)), Flushed::Saved);
+    assert_eq!(flush_all(time::WALL), Flushed::Saved);
     let (all, one, took) = NESTED
         .lock()
         .expect("the record")
@@ -355,8 +345,8 @@ fn a_flush_on_the_save_thread_returns_at_once(
     assert_eq!(all, Flushed::TimedOut);
     assert_eq!(one, Flushed::TimedOut);
     assert!(
-        took < Duration::from_secs(1),
-        "a flush on the save thread waited {took:?}"
+        took < time::AT_ONCE,
+        "a flush on the save thread waited {took:?} of running time"
     );
     drop(pulled);
 }
@@ -370,32 +360,28 @@ fn flush_all_reports_failures(dir: &Path, settings: Store<Settings>, manual: Sto
     let (ratio, _) = Store::<Ratio>::open(dir, manual).expect("open ratio");
     ratio.set(Ratio { value: f64::NAN });
     let refused = Flushed::Failed(SaveError::WouldNotLoad);
-    assert_eq!(flush_all(Duration::from_secs(10)), refused);
-    assert_eq!(
-        flush_all(Duration::from_secs(10)),
-        refused,
-        "the refusal was forgotten"
-    );
+    assert_eq!(flush_all(time::WALL), refused);
+    assert_eq!(flush_all(time::WALL), refused, "the refusal was forgotten");
     ratio.set(Ratio { value: 0.5 });
-    assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Saved);
+    assert_eq!(flush_all(time::WALL), Flushed::Saved);
     drop(ratio);
     if modes_enforced(dir) {
         let read_only = ReadOnlyMode::set(dir);
         settings.set(Settings { size: 21 });
-        let refused = flush_all(Duration::from_secs(10));
+        let refused = flush_all(time::WALL);
         drop(read_only);
         assert_eq!(
             refused,
             Flushed::Failed(SaveError::Io(std::io::ErrorKind::PermissionDenied))
         );
-        assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Saved);
+        assert_eq!(flush_all(time::WALL), Flushed::Saved);
         assert_eq!(data(dir, "settings")["size"], 21);
 
         let read_only = ReadOnlyMode::set(dir);
         settings.set(Settings { size: 22 });
         drop(settings);
         let settings = open_again::<Settings>(dir, manual);
-        let lost = flush_all(Duration::from_secs(10));
+        let lost = flush_all(time::WALL);
         drop(read_only);
         assert_eq!(settings.read(Clone::clone), Settings { size: 21 });
         assert_eq!(
@@ -403,7 +389,7 @@ fn flush_all_reports_failures(dir: &Path, settings: Store<Settings>, manual: Sto
             Flushed::Failed(SaveError::Io(std::io::ErrorKind::PermissionDenied)),
             "the change given up was not reported"
         );
-        assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Clean);
+        assert_eq!(flush_all(time::WALL), Flushed::Clean);
         assert_eq!(data(dir, "settings")["size"], 21);
     } else {
         eprintln!("skipped flush_all's failures: folder modes are not enforced here (root?)");
@@ -413,7 +399,7 @@ fn flush_all_reports_failures(dir: &Path, settings: Store<Settings>, manual: Sto
 fn idle_costs_nothing() {
     // Idle costs nothing: with every store saved, the thread is parked with
     // no timeout.
-    let flushed = flush_all(Duration::from_secs(10));
+    let flushed = flush_all(time::WALL);
     assert!(
         matches!(flushed, Flushed::Saved | Flushed::Clean),
         "{flushed:?}"
@@ -432,7 +418,7 @@ fn a_nudge_wakes_the_thread_only_for_a_change(dir: &Path, view: &Store<View>) {
     // no pass for it. Each nudge comes with the thread parked (as an app's
     // does: a window covered or the app sent to the background), and its
     // time on the calling thread is printed.
-    let flushed = flush_all(Duration::from_secs(10));
+    let flushed = flush_all(time::WALL);
     assert!(
         matches!(flushed, Flushed::Saved | Flushed::Clean),
         "{flushed:?}"
@@ -467,13 +453,13 @@ fn a_nudge_wakes_the_thread_only_for_a_change(dir: &Path, view: &Store<View>) {
     let unset = settled_passes();
     view.set(View { scroll: 60 });
     assert!(
-        wait_until(Duration::from_secs(10), || save_thread_passes() > unset),
+        wait_until(|| save_thread_passes() > unset),
         "the set did not wake the save thread"
     );
     let before = settled_passes();
     save_all_soon();
     assert!(
-        wait_until(Duration::from_secs(3), || data(dir, "view")["scroll"] == 60),
+        wait_until(|| data(dir, "view")["scroll"] == 60),
         "save_all_soon did not save the pending change"
     );
     assert_eq!(
@@ -507,13 +493,13 @@ fn flush_all_reports_a_lost_lock(dir: &Path, manual: StoreOptions) -> Store<Rati
     std::fs::create_dir_all(&third.0).expect("make the folder");
     let (lost, _) = Store::<Settings>::open(&third.0, manual).expect("open in the folder");
     lost.set(Settings { size: 40 });
-    assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Saved);
+    assert_eq!(flush_all(time::WALL), Flushed::Saved);
     std::fs::remove_file(third.0.join(".kui-persist.lock")).expect("remove the lock file");
     let other_instance = lock_as_another_instance(&third.0);
     lost.set(Settings { size: 41 });
     let lock_lost = Flushed::Failed(SaveError::LockLost);
-    assert_eq!(flush_all(Duration::from_secs(10)), lock_lost);
-    assert_eq!(flush_all(Duration::from_secs(10)), lock_lost, "forgotten");
+    assert_eq!(flush_all(time::WALL), lock_lost);
+    assert_eq!(flush_all(time::WALL), lock_lost, "forgotten");
     assert_eq!(data(&third.0, "settings")["size"], 40);
 
     // The dropped store's change is given up in the next flushing pass,
@@ -521,19 +507,19 @@ fn flush_all_reports_a_lost_lock(dir: &Path, manual: StoreOptions) -> Store<Rati
     let (ratio, _) = Store::<Ratio>::open(dir, manual).expect("open ratio");
     drop(lost);
     ratio.set(Ratio { value: 0.75 });
-    assert_eq!(ratio.flush(Duration::from_secs(10)), Flushed::Saved);
+    assert_eq!(ratio.flush(time::WALL), Flushed::Saved);
     ratio.set(Ratio { value: f64::NAN });
     assert_eq!(
-        flush_all(Duration::from_secs(10)),
+        flush_all(time::WALL),
         Flushed::Failed(SaveError::WouldNotLoad)
     );
     ratio.set(Ratio { value: 0.25 });
     assert_eq!(
-        flush_all(Duration::from_secs(10)),
+        flush_all(time::WALL),
         lock_lost,
         "the change given up was dropped while another failure was the answer"
     );
-    assert_eq!(flush_all(Duration::from_secs(10)), Flushed::Clean);
+    assert_eq!(flush_all(time::WALL), Flushed::Clean);
     drop(other_instance);
     ratio
 }
@@ -554,20 +540,20 @@ fn a_changed_read_only_store_is_never_clean(
         read_only.access(),
         Access::ReadOnly(ReadOnly::OtherInstance)
     );
-    assert_eq!(flush_all(Duration::from_secs(1)), Flushed::Clean);
+    assert_eq!(flush_all(time::WALL), Flushed::Clean);
     read_only.set(Settings { size: 30 });
     let unsaved = Flushed::Failed(SaveError::ReadOnly(ReadOnly::OtherInstance));
-    assert_eq!(read_only.flush(Duration::from_secs(1)), unsaved);
-    assert_eq!(flush_all(Duration::from_secs(1)), unsaved);
+    assert_eq!(read_only.flush(time::WALL), unsaved);
+    assert_eq!(flush_all(time::WALL), unsaved);
     // A failure to save comes first.
     ratio.set(Ratio { value: f64::NAN });
     assert_eq!(
-        flush_all(Duration::from_secs(10)),
+        flush_all(time::WALL),
         Flushed::Failed(SaveError::WouldNotLoad)
     );
     ratio.set(Ratio { value: 0.5 });
-    assert_eq!(flush_all(Duration::from_secs(10)), unsaved);
+    assert_eq!(flush_all(time::WALL), unsaved);
     drop(read_only);
-    assert_eq!(flush_all(Duration::from_secs(1)), unsaved, "forgotten");
+    assert_eq!(flush_all(time::WALL), unsaved, "forgotten");
     drop(other_instance);
 }

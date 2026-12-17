@@ -81,14 +81,19 @@ impl Gate {
         }
     }
 
-    /// Whether a call arrived within `limit`.
+    /// Whether a call arrived within `limit` of running time
+    /// ([`crate::tests::time::Running`]): the wait is made in short slices,
+    /// so a run stopped while it waits counts little of the stop, and a
+    /// call that never comes still runs it out.
     pub(crate) fn arrived(&self, limit: Duration) -> bool {
-        let state = self.state();
-        let (state, _) = self
-            .changed
-            .wait_timeout_while(state, limit, |state| !state.0)
-            .unwrap_or_else(PoisonError::into_inner);
-        state.0
+        crate::tests::time::until(limit, || {
+            let state = self.state();
+            let (state, _) = self
+                .changed
+                .wait_timeout_while(state, Duration::from_millis(5), |state| !state.0)
+                .unwrap_or_else(PoisonError::into_inner);
+            state.0
+        })
     }
 
     /// Lets the held call go, and any later one.

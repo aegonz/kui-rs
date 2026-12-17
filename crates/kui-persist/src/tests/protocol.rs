@@ -7,6 +7,7 @@ use std::panic::{self, AssertUnwindSafe};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::time::{NO_HURRY, WALL};
 use super::{
     Layout, Prefs, TempDir, bytes, envelope_bytes, eventually, manual, open, plant, prefs, save,
     wrote,
@@ -94,7 +95,7 @@ fn sync_order() {
             "Rename prefs.json.tmp -> prefs.json",
         ]
     );
-    let flushed = store.flush(std::time::Duration::from_secs(10));
+    let flushed = store.flush(WALL);
     // Another test's flush may have made it durable first.
     assert!(
         matches!(flushed, crate::Flushed::Saved | crate::Flushed::Clean),
@@ -233,7 +234,6 @@ fn retries_after_5_and_30_seconds() {
     let faults = Faults::new(dir.path());
     faults.always(Op::WriteNew, Fault::Error(ENOSPC));
     store.set(prefs("dim", 15));
-    let second = saver::ticks(std::time::Duration::from_secs(1));
     let job = store.job();
     let flush = Mode {
         flushing: true,
@@ -245,9 +245,19 @@ fn retries_after_5_and_30_seconds() {
         let before = saver::now();
         assert!(store.save_now().is_err());
         let after = saver::now();
-        match job.due(after, Mode::default()) {
+        // Read at `before`: the wait counts from the failure, inside the
+        // save, so the retry is after `before` however long a stop between
+        // the reads; and the wait lies between `when - after` and
+        // `when - before`.
+        match job.due(before, Mode::default()) {
             Due::At(when) => {
-                waits.push((when - before + second / 2) / second);
+                let wait = [5, 30].into_iter().find(|&secs| {
+                    let wait = saver::ticks(std::time::Duration::from_secs(secs));
+                    when - after <= wait && wait <= when - before
+                });
+                waits.push(wait.unwrap_or_else(|| {
+                    panic!("a wait of {} to {} ticks", when - after, when - before)
+                }));
                 assert_eq!(job.due(when, Mode::default()), Due::Now);
             }
             Due::Idle => waits.push(0),
@@ -650,7 +660,7 @@ fn a_closing_store_keeps_its_entry_through_another_open() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     let (other, _) = open::<Prefs>(&other_dir);
     // A flush pass saves a closing store now, a failed save included.
-    let _ = saver::flush(std::time::Duration::from_secs(10), false);
+    let _ = saver::flush(WALL, false);
     assert!(
         eventually(|| super::saved_size(&dir) == Some(17)),
         "the closing store's change was never saved"
@@ -669,14 +679,21 @@ fn a_panicking_save_backs_off() {
     faults.always(Op::WriteNew, Fault::Crash);
     store.set(prefs("dim", 15));
     let job = store.job();
+    let before = saver::now();
     assert_eq!(job.save(), Outcome::Failed(SaveError::Interrupted));
+    let after = saver::now();
     assert_eq!(store.last_error(), Some(SaveError::Interrupted));
-    let now = saver::now();
-    match job.due(now, Mode::default()) {
+    // The failure is timed inside the save, so its retry is 5 s after a
+    // time between the two reads, however long a stop between them: read
+    // at `before`, it is still ahead.
+    let retry = saver::ticks(std::time::Duration::from_secs(5));
+    match job.due(before, Mode::default()) {
         // The 5 s retry, not the store's hour-long quiet period.
         Due::At(when) => assert!(
-            when - now < saver::ticks(std::time::Duration::from_secs(6)),
-            "not the retry's wait"
+            when - after <= retry && retry <= when - before,
+            "not the retry's wait: {} to {} ticks",
+            when - after,
+            when - before
         ),
         other => panic!("{other:?}"),
     }
@@ -729,10 +746,7 @@ fn a_refused_folder_sync_falls_back_and_owes_nothing() {
         .always(Op::SyncPlain, Fault::Error(EINVAL));
     store.set(prefs("dusk", 17));
     assert_eq!(store.save_now().expect("save"), Saved::Durable);
-    assert_eq!(
-        store.flush(std::time::Duration::from_secs(1)),
-        crate::Flushed::Clean
-    );
+    assert_eq!(store.flush(WALL), crate::Flushed::Clean);
 }
 
 /// A flush whose barrier-written file is gone still syncs the folder, and
@@ -750,15 +764,9 @@ fn a_gone_file_still_has_its_folder_synced() {
     let faults = Faults::new(dir.path());
     faults.once(Op::SyncFull, 0, Fault::Error(ENOENT));
     let recorder = Recorder::new(dir.path());
-    assert_eq!(
-        store.flush(std::time::Duration::from_secs(10)),
-        crate::Flushed::Saved
-    );
+    assert_eq!(store.flush(WALL), crate::Flushed::Saved);
     assert_eq!(briefs(&recorder), ["SyncFull prefs.json", "SyncFolder ."]);
-    assert_eq!(
-        store.flush(std::time::Duration::from_secs(1)),
-        crate::Flushed::Clean
-    );
+    assert_eq!(store.flush(WALL), crate::Flushed::Clean);
 }
 
 /// A migrated original that cannot be kept aside fails the save, and here
@@ -786,8 +794,6 @@ fn a_failed_aside_stays_owed() {
     assert_eq!(bytes(&dir, "layout.v1.json"), original);
 }
 
-const TEN: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// A barrier store with one ordered save made, owing its folder's syncs.
 fn owing(dir: &TempDir) -> Store<Prefs> {
     let options = StoreOptions {
@@ -812,16 +818,16 @@ fn a_failed_owed_sync_stays_owed() {
     // Every try: a pass that began before the flush's own may try it too.
     faults.always(Op::SyncFull, Fault::Error(EIO));
     let eio = io::Error::from_raw_os_error(EIO).kind();
-    assert_eq!(store.flush(TEN), Flushed::Failed(SaveError::Io(eio)));
+    assert_eq!(store.flush(WALL), Flushed::Failed(SaveError::Io(eio)));
     assert_eq!(
         saver::owed(&folder),
         Debt::Failed(eio),
         "the debt was dropped"
     );
     faults.clear();
-    assert_eq!(store.flush(TEN), Flushed::Saved);
+    assert_eq!(store.flush(WALL), Flushed::Saved);
     assert_eq!(saver::owed(&folder), Debt::None);
-    assert_eq!(store.flush(TEN), Flushed::Clean);
+    assert_eq!(store.flush(WALL), Flushed::Clean);
 }
 
 static SYNC_GATE: Gate = Gate::new();
@@ -837,13 +843,13 @@ fn a_flush_during_an_owed_sync_is_not_clean() {
     faults.once(Op::SyncFull, 0, Fault::Hold(&SYNC_GATE));
     let opens = SYNC_GATE.opened_on_drop();
     let first = store.clone();
-    let flushing = std::thread::spawn(move || first.flush(TEN));
-    assert!(SYNC_GATE.arrived(TEN), "the owed sync was never made");
+    let flushing = std::thread::spawn(move || first.flush(WALL));
+    assert!(SYNC_GATE.arrived(NO_HURRY), "the owed sync was never made");
     let during = store.flush(std::time::Duration::from_millis(50));
     drop(opens);
     assert_eq!(flushing.join().expect("the first flush"), Flushed::Saved);
     assert_eq!(during, Flushed::TimedOut, "answered while the sync ran");
-    assert_eq!(store.flush(TEN), Flushed::Clean);
+    assert_eq!(store.flush(WALL), Flushed::Clean);
 }
 
 /// A flush whose value was saved by a pass that settles nothing (a timed
@@ -923,7 +929,7 @@ fn each_store_backs_off_on_its_own() {
     // A save, by this thread or by the save thread once the ceiling
     // passes, gets the value and starts it over.
     short.set(prefs("dusk", 2));
-    let _ = short.flush(TEN);
+    let _ = short.flush(WALL);
     assert_eq!(backoffs(&short, 2), [ms(1), ms(2)], "not started over");
 
     let zero_dir = TempDir::new("backoff-zero");
@@ -951,26 +957,26 @@ fn an_open_that_stops_waiting_keeps_the_change() {
     store.set(prefs("dusk", 17));
     drop(store);
     // The drop's own pass has tried the save, and failed.
-    assert!(saver::flush(TEN, false).is_some());
+    assert!(saver::flush(WALL, false).is_some());
     faults.once(Op::LockId, 0, Fault::Hold(&CLOSE_GATE));
     let opens = CLOSE_GATE.opened_on_drop();
     let file = shim::canonical(dir.path()).join("prefs.json");
     let wanted = saver::ask_close(&file).expect("the store is not closing");
-    assert!(CLOSE_GATE.arrived(TEN), "no pass tried the final save");
+    assert!(CLOSE_GATE.arrived(NO_HURRY), "no pass tried the final save");
     // The open stops waiting while that pass saves.
     assert!(
         saver::withdraw(&file, wanted),
         "a pass took the file up before its save"
     );
     drop(opens);
-    assert!(saver::flush(TEN, false).is_some());
+    assert!(saver::flush(WALL, false).is_some());
     assert_eq!(
         saver::lost(&file),
         None,
         "the change was given up for an open that stopped waiting"
     );
     faults.clear();
-    assert!(saver::flush(TEN, false).is_some());
+    assert!(saver::flush(WALL, false).is_some());
     assert_eq!(
         super::saved_size(&dir),
         Some(17),
@@ -1010,9 +1016,9 @@ fn a_panicking_drop_on_the_save_thread_spares_it() {
         fuse: true,
     });
     drop(store);
-    assert!(saver::flush(TEN, false).is_some(), "the thread ended");
+    assert!(saver::flush(WALL, false).is_some(), "the thread ended");
     let other = TempDir::new("drop-panics-other");
     let (store, _) = open::<Prefs>(&other);
     store.set(prefs("dark", 12));
-    assert_eq!(store.flush(TEN), Flushed::Saved, "the thread ended");
+    assert_eq!(store.flush(WALL), Flushed::Saved, "the thread ended");
 }

@@ -5,12 +5,14 @@
 //! wakes the thread or allocates on this one.
 
 use std::path::PathBuf;
-use std::thread;
 use std::time::Duration;
 
 use kui_counters::alloc::{Counting, Counts, Snapshot};
 use kui_persist::{Flushed, Opened, Persisted, Store, StoreOptions, save_thread_passes};
 use serde::{Deserialize, Serialize};
+
+#[path = "../src/tests/time.rs"]
+mod time;
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -74,11 +76,11 @@ fn each_open_costs_the_same_and_frees_its_store() {
             size: 3,
             keys: (0..16).map(|i| format!("key-{i}")).collect(),
         });
-        assert_eq!(store.flush(Duration::from_secs(10)), Flushed::Saved);
+        assert_eq!(store.flush(time::WALL), Flushed::Saved);
     }
-    // The flush's pass ends and the thread parks; no open after it wakes
-    // the thread, so no pass runs in the runs below.
-    thread::sleep(Duration::from_millis(200));
+    // The flush's pass ends and the thread parks (its pass count settles);
+    // no open after it wakes the thread, so no pass runs in the runs below.
+    time::settled(save_thread_passes);
     for _ in 0..8 {
         reopen(&folder);
     }
