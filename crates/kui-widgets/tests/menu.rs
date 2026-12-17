@@ -2457,8 +2457,10 @@ fn a_menu_button_with_nothing_to_pick_does_not_open() {
 /// Design 1.4 §4.4: the app disabling the button while its menu is open
 /// (its one row that can be picked turned off, the keys on it) closes the
 /// menu with no pick, at the dispatch after that frame, with no input (the
-/// test's frame runs one, as a window does); enabled again, the button
-/// opens nothing by itself.
+/// test's frame runs one, as a window does), and the close asks for its
+/// frames; then the focus is nowhere (a disabled button takes none) and the
+/// window asks for no frame; enabled again, the button opens nothing by
+/// itself.
 #[test]
 fn a_menu_button_disabled_while_open_closes_with_no_pick() {
     let mut w = Window::new(Options {
@@ -2478,7 +2480,21 @@ fn a_menu_button_disabled_while_open_closes_with_no_pick() {
         .update(st, |page, marks| page.off.edit(marks, |off| *off = 1));
     w.frame();
     assert!(!w.popup_up(), "closing at the dispatch after the frame");
+    assert!(
+        w.phases.wants_frame(),
+        "the close asks for the frames that show it"
+    );
     w.settle();
+    assert!(!w.popup_mounted(), "gone");
+    assert_eq!(
+        w.phases.focused(),
+        None,
+        "a disabled button takes no focus back, and no other node gets it"
+    );
+    assert!(
+        !w.phases.wants_frame(),
+        "closed, the window asks for no frame"
+    );
     assert!(w.picked().is_empty(), "no pick");
     w.phases
         .lease()
