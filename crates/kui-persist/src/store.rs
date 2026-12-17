@@ -25,17 +25,21 @@ pub struct StoreOptions {
     /// the save thread times the quiet period from when it first sees the
     /// newest change, at its wake (a burst's first change wakes it) or at
     /// its next look, which is each time the period it timed ends. So a
-    /// lone change saves `quiet` after it (and the wake's latency), and the
-    /// last of several saves between `quiet` and twice `quiet` after it: at
-    /// most one more quiet period of changes at risk if the process dies.
+    /// lone change saves `quiet` after it, and the last of several saves
+    /// between `quiet` and twice `quiet` after it: at most one more quiet
+    /// period of changes at risk if the process dies. Both are also late by
+    /// the thread's own delays, as the ceiling is.
     pub quiet: Duration,
     /// The longest a change waits while changes keep coming: a continuous
     /// drag saves once per ceiling. 1 s by default.
     ///
-    /// Timed from when the save thread first sees the burst: its wake by
-    /// the burst's first change, so late by the wake's latency, or by the
-    /// rest of a pass the thread is in (at worst one save of another store,
-    /// or a flush's wait for a busy store, `BUSY_BOUND`).
+    /// Timed from when the save thread first sees the burst, at its wake
+    /// by the burst's first change: late by the wake's latency, or, when
+    /// the thread is busy, by the rest of what it is doing. That is the
+    /// saves of the other stores due in the same pass (and of this one,
+    /// when the burst opened during its save), a flush's short wait for a
+    /// store another thread holds (20 ms at most), and the folder syncs a
+    /// flush owes.
     pub ceiling: Duration,
     /// How far each save reaches. [`Durability::Full`] by default.
     pub durability: Durability,
@@ -306,7 +310,8 @@ impl std::error::Error for OpenError {
 ///
 /// A change is saved on the process's save thread (`kui-persist`) once the
 /// value has been quiet for [`StoreOptions::quiet`], or at the latest
-/// [`StoreOptions::ceiling`] after the first change of a burst. The thread
+/// [`StoreOptions::ceiling`] after the first change of a burst, both timed
+/// from when the thread first sees the change (see their docs). The thread
 /// serializes the value under the store's lock into a buffer it reuses,
 /// skips the write when the bytes equal the file's, parses them back
 /// before they replace the file, and writes outside the lock.
@@ -428,13 +433,60 @@ struct Io {
     failures: u32,
     failed_seq: u64,
     failed_at: Tick,
-    /// The change count the save thread last saw unsaved, and when it first
-    /// saw it: the quiet period runs from there.
-    seen_seq: u64,
-    seen_at: Tick,
-    /// When the save thread first saw the open burst (0: not since the last
-    /// save began): the ceiling runs from there.
-    burst_seen: Tick,
+    /// When the save thread first saw the newest change and the open burst.
+    seen: Sightings,
+}
+
+/// When the save thread first saw a store's changes. A change reads no
+/// clock, so the quiet period runs from the first look that saw the newest
+/// change count, and the ceiling from the first look that saw the burst.
+#[derive(Debug, Default)]
+pub(crate) struct Sightings {
+    /// The change count last seen unsaved, and when it was first seen.
+    count: u64,
+    at: Tick,
+    /// When the open burst was first seen (0: not since the last save
+    /// began).
+    burst: Tick,
+}
+
+impl Sightings {
+    /// When a store whose newest unsaved change count is `count` is due.
+    /// `now` is the caller's time, read before the count; a new count or
+    /// burst is stamped with `clock()`, read after it (`now` could come
+    /// before the change), and that later time also decides whether the
+    /// store is due now. A look that sees nothing new reads no clock.
+    pub(crate) fn due(
+        &mut self,
+        count: u64,
+        now: Tick,
+        quiet: Tick,
+        ceiling: Tick,
+        clock: impl FnOnce() -> Tick,
+    ) -> Due {
+        let new_count = self.count != count || self.at == 0;
+        let mut now = now;
+        if new_count || self.burst == 0 {
+            let seen = clock();
+            if new_count {
+                self.count = count;
+                self.at = seen;
+            }
+            if self.burst == 0 {
+                self.burst = seen;
+            }
+            now = now.max(seen);
+        }
+        let quiet = self.at.saturating_add(quiet);
+        let ceiling = self.burst.saturating_add(ceiling);
+        Due::at(quiet.min(ceiling), now)
+    }
+
+    /// A save's first step closed the burst: the next change opens a new
+    /// one, timed from its own first sighting.
+    pub(crate) fn close_burst(&mut self) {
+        self.burst = 0;
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -573,9 +625,7 @@ impl<T: Persisted> Store<T> {
             failures: 0,
             failed_seq: 0,
             failed_at: 0,
-            seen_seq: 0,
-            seen_at: 0,
-            burst_seen: 0,
+            seen: Sightings::default(),
         };
         if saves && loaded.opened == Opened::Loaded {
             // The file holds this value: a save of an equal one writes
@@ -1013,7 +1063,7 @@ impl<T: Persisted> Shared<T> {
             let Some(seq) = self.mark.begin_save() else {
                 return Outcome::Clean;
             };
-            io.burst_seen = 0;
+            io.seen.close_burst();
             if held.torn == Some(Torn::Edit) {
                 return self.block(io, seq, SaveError::Interrupted);
             }
@@ -1169,6 +1219,13 @@ impl Drop for AttemptEnds<'_> {
 
 impl<T: Persisted> Job for Shared<T> {
     fn due(&self, now: Tick, mode: Mode) -> Due {
+        // A clean or closed store is idle without the lock.
+        if self.closed.load(Ordering::Acquire) || !mark::dirty(self.mark.load()) {
+            return Due::Idle;
+        }
+        let mut io = lock(&self.io);
+        // Again under the lock: a save may have ended while this look
+        // waited for it, and a look stamps what it sees.
         if self.closed.load(Ordering::Acquire) {
             return Due::Idle;
         }
@@ -1180,7 +1237,6 @@ impl<T: Persisted> Job for Shared<T> {
         // No handle is left to change a closing store: it saves at once.
         let closing = self.closing.load(Ordering::Acquire);
         let urgent = mode.flush_all || (mode.flushing && (closing || self.wants_flush()));
-        let mut io = lock(&self.io);
         if io.blocked == Some(seq) {
             return Due::Idle;
         }
@@ -1200,26 +1256,14 @@ impl<T: Persisted> Job for Shared<T> {
         if urgent || closing || mode.soon || self.soon.load(Ordering::Relaxed) {
             return Due::Now;
         }
-        // A change reads no clock: the quiet period runs from the first
-        // look that saw this count, the ceiling from the first look that
-        // saw the burst (see `StoreOptions`). The time is read here, after
-        // the mark: `now`, read before it, could come before the change.
-        let new_count = io.seen_seq != seq || io.seen_at == 0;
-        if new_count || io.burst_seen == 0 {
-            let seen = saver::now();
-            if new_count {
-                io.seen_seq = seq;
-                io.seen_at = seen;
-            }
-            if io.burst_seen == 0 {
-                io.burst_seen = seen;
-            }
-        }
-        let quiet = io.seen_at.saturating_add(saver::ticks(self.options.quiet));
-        let ceiling = io
-            .burst_seen
-            .saturating_add(saver::ticks(self.options.ceiling));
-        Due::at(quiet.min(ceiling), now)
+        // A change reads no clock: the look times what it sees.
+        io.seen.due(
+            seq,
+            now,
+            saver::ticks(self.options.quiet),
+            saver::ticks(self.options.ceiling),
+            saver::now,
+        )
     }
 
     fn save(&self) -> Outcome {
@@ -1236,7 +1280,7 @@ impl<T: Persisted> Job for Shared<T> {
                 let Some(seq) = self.mark.begin_save() else {
                     return Outcome::Clean;
                 };
-                io.burst_seen = 0;
+                io.seen.close_burst();
                 self.fail(&mut io, seq, SaveError::Interrupted)
             }
         }

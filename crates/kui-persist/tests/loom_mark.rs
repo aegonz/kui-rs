@@ -253,3 +253,30 @@ fn a_change_after_a_refused_save_wakes_the_thread() {
 fn a_retired_store_leaves_the_count_at_zero() {
     model(Arm::Retired);
 }
+
+/// A change on a store another thread's change just made unsaved adds
+/// nothing to the count of unsaved stores, yet reads it at least one right
+/// after, with no read of the mark between: what kui-app's capture does
+/// (`touch`, then `save_all_soon`, which reads only the count). Only the
+/// Acquire half of the change's exchange orders that read after the other
+/// change's increment; the models above all read the mark first.
+#[test]
+fn a_change_on_an_unsaved_store_reads_the_count() {
+    loom::model(|| {
+        let mark = Arc::new(Mark::new());
+        let unsaved = Arc::new(AtomicUsize::new(0));
+        let other = {
+            let mark = Arc::clone(&mark);
+            let unsaved = Arc::clone(&unsaved);
+            thread::spawn(move || {
+                mark.change(&unsaved);
+            })
+        };
+        mark.change(&unsaved);
+        assert!(
+            unsaved.load(Ordering::Acquire) >= 1,
+            "a change read the count of unsaved stores as 0"
+        );
+        other.join().expect("the other change");
+    });
+}

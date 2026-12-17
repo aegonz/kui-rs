@@ -67,7 +67,11 @@ impl Mark {
         // Only a guess for the exchange: the exchange that succeeds reads
         // the mark it replaces with Acquire, and every decision below is
         // made on that value. A failed one (or a spurious failure of the
-        // weak exchange) hands the next guess, relaxed too.
+        // weak exchange) hands the next guess, relaxed too. The Acquire is
+        // also what orders this thread's later reads of `unsaved` after the
+        // increment of the change that made the store unsaved, when this
+        // change adds none (`save_all_soon` and `flush_all` read only the
+        // count).
         let mut before = self.bits.load(Ordering::Relaxed);
         loop {
             let from_saved = !dirty(before);

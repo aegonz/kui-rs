@@ -15,7 +15,7 @@ use super::{
 use crate::fs::Op;
 use crate::saver::{self, Debt, Due, Mode, Outcome};
 use crate::shim::{self, CrashPoint, Fault, Faults, Gate, Recorder};
-use crate::store::Saved;
+use crate::store::{Saved, Sightings};
 use crate::{
     Access, Durability, Flushed, Opened, Persisted, ReadOnly, SaveError, Store, StoreOptions, Why,
 };
@@ -769,8 +769,10 @@ fn the_save_thread_times_the_changes_it_sees() {
         (before + quiet..=after + quiet).contains(&first),
         "the quiet period is not timed from the change's first sighting"
     );
+    // On a clock that has moved on: a look that restamped would differ.
+    let later = past(after);
     assert_eq!(
-        look(job, saver::now()).0,
+        look(job, later).0,
         first,
         "a look with no new change moved it"
     );
@@ -803,8 +805,9 @@ fn the_save_thread_times_the_changes_it_sees() {
         "the ceiling is not timed from the burst's first sighting"
     );
     store.set(prefs("dim", 16));
+    let later = past(after);
     assert_eq!(
-        look(job, saver::now()).0,
+        look(job, later).0,
         first,
         "a later change in the burst moved its ceiling"
     );
@@ -818,6 +821,45 @@ fn the_save_thread_times_the_changes_it_sees() {
         "the new burst's ceiling is not timed from its own first sighting"
     );
     store.abandon();
+}
+
+/// The save thread's timing, on a clock the test sets. A look stamps a new
+/// change count (the quiet period) and a new burst (the ceiling) with a
+/// clock read after the count, never the caller's earlier time, and decides
+/// on that later time too; a look that sees nothing new reads no clock; a
+/// save's first step starts the next burst's ceiling afresh. With a period
+/// of zero, a change is due at its first sighting, however early the
+/// caller's time.
+#[test]
+fn sightings_time_what_they_see() {
+    let (quiet, ceiling) = (100, 1000);
+    let no_clock = || -> u64 { panic!("a look with nothing new read the clock") };
+    let mut seen = Sightings::default();
+    // Count 1, first seen at 20, though the caller read 10.
+    assert_eq!(seen.due(1, 10, quiet, ceiling, || 20), Due::At(120));
+    assert_eq!(seen.due(1, 50, quiet, ceiling, no_clock), Due::At(120));
+    assert_eq!(seen.due(1, 120, quiet, ceiling, no_clock), Due::Now);
+    // Count 2: the quiet period starts again; the burst keeps its 20.
+    assert_eq!(seen.due(2, 60, quiet, ceiling, || 70), Due::At(170));
+    assert_eq!(seen.due(3, 1000, quiet, ceiling, || 1010), Due::At(1020));
+    assert_eq!(seen.due(4, 1015, quiet, ceiling, || 1020), Due::Now);
+    // A save began: count 5 opens a new burst, timed from its sighting.
+    seen.close_burst();
+    assert_eq!(seen.due(5, 2000, quiet, ceiling, || 2001), Due::At(2101));
+    assert_eq!(seen.due(6, 2090, quiet, ceiling, || 2100), Due::At(2200));
+    assert_eq!(seen.due(7, 2990, quiet, ceiling, || 2995), Due::At(3001));
+    // A burst closed with its count unsaved (its save failed): the next
+    // look stamps the burst alone; the count keeps its quiet period.
+    seen.close_burst();
+    assert_eq!(seen.due(7, 3000, quiet, 10, || 3005), Due::At(3015));
+    assert_eq!(seen.due(7, 3020, quiet, ceiling, no_clock), Due::At(3095));
+    // Zero periods: due at the first sighting, though the caller's time
+    // came before it.
+    let mut seen = Sightings::default();
+    assert_eq!(seen.due(1, 10, 0, ceiling, || 20), Due::Now);
+    let mut seen = Sightings::default();
+    assert_eq!(seen.due(1, 10, quiet, 0, || 20), Due::Now);
+    assert_eq!(seen.due(2, 30, quiet, 0, || 40), Due::Now);
 }
 
 /// A folder sync the volume refuses falls back to a plain `fsync`, and one
