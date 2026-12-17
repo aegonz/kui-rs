@@ -32,7 +32,7 @@ pub(crate) struct RunInfo {
     pub(crate) pad: f32,
     pub(crate) kind: KindId,
     /// The recorder's run flags (`kui_records::Run::SNAPPED_PLAIN`, `WIDE`,
-    /// `SLIM`).
+    /// `SLIM`, `NO_INSET`).
     pub(crate) flags: u8,
     /// The footprint the layering last computed, in its container's units.
     pub(crate) foot: [f32; 4],
@@ -72,7 +72,8 @@ impl Default for RunInfo {
 
 impl RunInfo {
     /// Whether `other` draws over the same box, row and kind, with the same
-    /// run flags but [`Run::SLIM`] (which pipeline draws it, not where),
+    /// run flags but the class ([`super::CLASS`]: which pipeline and strip
+    /// draw it, not where),
     /// and (for a plain run that is not wide, whose exactness reads it) is
     /// one record exactly when this is: its cached footprint, exactness and
     /// layer still hold. (A plain quad that becomes a shadow of no reach
@@ -84,7 +85,7 @@ impl RunInfo {
             && self.row == other.row
             && self.pad == other.pad
             && self.kind == other.kind
-            && (self.flags ^ other.flags) & !Run::SLIM == 0
+            && (self.flags ^ other.flags) & !super::CLASS == 0
             && (self.flags & (Run::SNAPPED_PLAIN | Run::WIDE) != Run::SNAPPED_PLAIN
                 || (self.count == 1) == (other.count == 1))
     }

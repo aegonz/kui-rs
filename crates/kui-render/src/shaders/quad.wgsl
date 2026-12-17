@@ -66,6 +66,12 @@
 //   `-offset` with the same sigma and spread, in the colour of the
 //   record's `border` word (`fill_end` here), composed over the first
 //   before the one blend (QUAD_MODE_MIRROR).
+//   A full quad draw that holds an inset shadow draws ten vertices a
+//   record (vertices 4 to 13, `draw_hollow`). An inset on the device's
+//   axes whose early-out takes a box of whole pixels draws the ring around
+//   that box (quad_hole_box), so those pixels run no fragment: they drew
+//   exact zero, which both blends leave as it was. Every other record
+//   draws its 4-vertex strip and six vertices of no area.
 // - Gradient (QUAD_MODE_GRADIENT on variant 0): interpolation of the two
 //   linear premultiplied stops, so in linear light (CSS and most design
 //   tools interpolate sRGB-encoded values: mid-gradient colours differ
@@ -244,12 +250,74 @@ fn vs_ordered_slim(
     return quad_slim(quad_vertex(vertex, record, true));
 }
 
+// The device box of pixels an inset shadow's fragment skips whole (the
+// untouched interior's early-out in quad_shade), snapped inward to whole
+// pixels: its low corner in xy, its high one in zw, holding no pixel unless
+// both are below. Its frame is the one fs_quad gets: `half`, `radii`,
+// `sigma`, `offset` and `spread` in pixels across the sides, the sides'
+// unit normals `nx` and `ny` (the unit columns: the row is on the device's
+// axes, with no shear), and `centre`.
+//
+// Within the cutout's frame, a pixel more than `margin` (the early-out's)
+// inside one pair of sides and more than `max(margin, r)` inside the
+// other, r the cutout's largest corner radius, is more than `margin`
+// inside the cutout: its distance's corner term is off (one side distance
+// is past its corner's radius), so the distance is the larger side
+// distance. That box gives up the radius on the short sides,
+// or on the long ones when that keeps more. A mirrored pair takes both
+// cutouts' boxes, a box at the centre smaller by the offset. Each pixel
+// kept has its centre `slack` inside the box: 1/16 of a pixel for the
+// fragment's rounding, plus, for a row off the axes by its rounding, how
+// far its normals turn a pixel at the box's far edge.
+fn quad_hole_box(
+    centre: vec2<f32>,
+    half: vec2<f32>,
+    radii: vec4<f32>,
+    sigma: f32,
+    offset: vec2<f32>,
+    spread: f32,
+    mirror: bool,
+    nx: vec2<f32>,
+    ny: vec2<f32>,
+) -> vec4<f32> {
+    let margin = select(1.0, 4.0 * sqrt(sigma * sigma + 1.0 / 12.0) + 1.0, sigma >= 0.25);
+    let hole_half = max(half - vec2(spread), vec2(0.0));
+    let hole_radii = select(vec4(0.0), max(radii - vec4(spread), vec4(0.0)), radii > vec4(0.0));
+    let largest = max(max(hole_radii.x, hole_radii.y), max(hole_radii.z, hole_radii.w));
+    let keep = max(margin, clamp(largest, 0.0, min(hole_half.x, hole_half.y)));
+    let tall = max(hole_half - vec2(margin, keep), vec2(0.0));
+    let wide = max(hole_half - vec2(keep, margin), vec2(0.0));
+    var box = select(wide, tall, tall.x * tall.y >= wide.x * wide.y);
+    var at = offset;
+    if mirror {
+        box -= abs(offset);
+        at = vec2(0.0);
+    }
+    if !(box.x > 0.0 && box.y > 0.0) {
+        return vec4(0.0);
+    }
+    // To the device: a quarter turn swaps the axes.
+    let dh = select(box, box.yx, abs(nx.x) < abs(nx.y));
+    let dc = centre + nx * at.x + ny * at.y;
+    let off_axes = min(abs(nx.x), abs(nx.y)) + min(abs(ny.x), abs(ny.y));
+    let slack = vec2(1.0 / 16.0) + off_axes * (abs(dc - centre) + dh).yx;
+    let lo = ceil(dc - dh + slack - vec2(0.5));
+    let hi = floor(dc + dh - slack + vec2(0.5));
+    return vec4(lo, hi);
+}
+
 // Corner `vertex` of quad `record`'s strip, clipped to its row's box. Each
 // entry point passes `slim` as a constant, so the slim pipelines' vertex
-// shader has no inset or gradient path; it draws such a record as nothing.
+// shader has no inset, gradient or inset-strip path; it draws such a
+// record as nothing. Vertices 4 to 13 are the inset strip's (`draw_hollow`,
+// full pipelines only): a record that is no inset shadow draws its corners
+// and corner 3 again, then nothing past them, with no work.
 fn quad_vertex(vertex: u32, record: u32, slim: bool) -> QuadOut {
     let quad = kui_quads[record];
     let variant = (quad.flags & QUAD_VARIANT_MASK) >> QUAD_VARIANT_SHIFT;
+    if !slim && vertex >= 9u && variant != 2u {
+        return quad_nothing();
+    }
     let row = kui_rows[quad.row];
     let ex = row.affine[0];
     let ey = row.affine[1];
@@ -397,7 +465,56 @@ fn quad_vertex(vertex: u32, record: u32, slim: bool) -> QuadOut {
     if sine < 1.0 {
         boxed = (cut.x + 1.0) * (cut.y + 1.0) * sine < strip.x * strip.y;
     }
-    let corner = vec2(f32(vertex & 1u), f32(vertex >> 1u)) * 2.0 - 1.0;
+    // The inset strip (vertices 4 to 13). An inset shadow on the device's
+    // axes whose hole box holds a pixel draws the ring around it, its
+    // outer and inner corners in turn around the box: O0 I0 O1 I1 O2 I2 O3
+    // I3 O0 I0, eight triangles. Any other record draws its four corners,
+    // then corner 3 again (no area).
+    // Each pair of sides' unit normal, pointing as its coordinate grows:
+    // x's sides run along uy, y's along ux.
+    let flip = select(1.0, -1.0, cross < 0.0);
+    let nx = vec2(uy.y, -uy.x) * flip;
+    let ny = vec2(-ux.y, ux.x) * flip;
+    var z = vertex;
+    var hole = vec4(0.0);
+    var inner = false;
+    // The hole is made on the device's axes only, and this guards pixels,
+    // not only work: there the inner corners' clamp below keeps each
+    // trapezoid of the ring convex. Under a turn the strip's edges slope;
+    // a hole edge between the heights of two outer corners folds the
+    // ring's triangles over each other, and band pixels beside the hole
+    // box run three times (a translucent shade blends three times). A row
+    // tilted inside QUAD_AXIS_EPSILON can fold by at most
+    // 2 * epsilon * half-width pixels, which reaches a shaded pixel only
+    // past a band about 5,000 px long.
+    let on_axes = sine == 1.0 && quad_on_axes(ux) && quad_on_axes(uy);
+    if !slim && vertex >= 4u {
+        let k = vertex - 4u;
+        z = min(k, 3u);
+        // Whole pixels in float, with fractions to spare for the slack.
+        let small = all(abs(centre) + vec2(max(strip.x, strip.y)) < vec2(32768.0));
+        if mode == QUAD_INSET && on_axes && small {
+            hole = quad_hole_box(
+                centre,
+                half,
+                radii,
+                width,
+                inset_offset,
+                inset_spread,
+                (quad.flags & QUAD_INSET_MIRROR) != 0u,
+                nx,
+                ny,
+            );
+            if all(hole.xy < hole.zw) {
+                // Around the box from corner (-, -); the 4-vertex strip's
+                // order is (-, -) (+, -) (-, +) (+, +).
+                let around = (k >> 1u) & 3u;
+                z = around ^ (around >> 1u);
+                inner = (k & 1u) == 1u;
+            }
+        }
+    }
+    let corner = vec2(f32(z & 1u), f32(z >> 1u)) * 2.0 - 1.0;
     var ext: vec2<f32>;
     var p: vec2<f32>;
     if boxed {
@@ -413,8 +530,19 @@ fn quad_vertex(vertex: u32, record: u32, slim: bool) -> QuadOut {
     if kui_clip_misses(centre, ext, row.clip_box) {
         return quad_nothing();
     }
-    if boxed || (sine == 1.0 && quad_on_axes(ux) && quad_on_axes(uy)) {
+    // Which side of the centre the outer corner lies on, along each device
+    // axis.
+    let side = p - centre;
+    if boxed || on_axes {
         p = kui_clip_clamp(p, row.clip_box);
+    }
+    if !slim && inner {
+        // The hole box's corner on its outer corner's side, kept inside
+        // the outer corners' box as the clip cut it: each trapezoid of the
+        // ring is convex, and the ring and the box tile the strip.
+        let a = kui_clip_clamp(centre - ux * strip.x - uy * strip.y, row.clip_box);
+        let b = kui_clip_clamp(centre + ux * strip.x + uy * strip.y, row.clip_box);
+        p = clamp(select(hole.xy, hole.zw, side > vec2(0.0)), min(a, b), max(a, b));
     }
     var out: QuadOut;
     out.position = kui_to_clip(p);
@@ -447,11 +575,8 @@ fn quad_vertex(vertex: u32, record: u32, slim: bool) -> QuadOut {
             out.params = vec4(width, 0.0, 0.0, 0.0);
         }
     }
-    // Each pair of sides' unit normal, pointing as its coordinate grows:
-    // x's sides run along uy, y's along ux.
-    let flip = select(1.0, -1.0, cross < 0.0);
-    out.frame = vec4(centre, vec2(uy.y, -uy.x) * flip);
-    out.extent = vec4(vec2(-ux.y, ux.x) * flip, half);
+    out.frame = vec4(centre, nx);
+    out.extent = vec4(ny, half);
     out.radii = radii;
     out.mode_clip = vec2(mode, clip_row);
     return out;

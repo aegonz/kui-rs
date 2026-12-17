@@ -95,7 +95,7 @@
 use std::ops::Range;
 
 use super::SLIM_MIN;
-use crate::kinds::{ALL_KINDS, CHART_FREE, DRAWN, SERIES};
+use crate::kinds::{ALL_KINDS, CHART_FREE, DRAWN, QUAD_SLOT, SERIES};
 use crate::store::{BARRIER, MAX_RECORDS, PRun};
 
 /// The size of the per-kind arrays: every drawn kind. The buckets walk
@@ -143,6 +143,12 @@ pub(crate) struct Item {
     /// The series pipeline index it draws with ([`PRun::pipe`]); 0 for the
     /// other kinds.
     pub(crate) pipe: u8,
+    /// A full quad draw that holds an inset shadow (an entry's
+    /// [`PRun::inset`]): drawn with the inset strip, ten vertices a record
+    /// ([`crate::gpu::Pass::draw_hollow`]), which leaves an inset's
+    /// untouched interior out. Either strip gives the same pixels, so a
+    /// patch never counts it again: a stale flag costs time, never a pixel.
+    pub(crate) inset: bool,
     pub(crate) first: u32,
     pub(crate) count: u32,
 }
@@ -153,6 +159,7 @@ impl Item {
         ordered: false,
         full: false,
         pipe: 0,
+        inset: false,
         first: 0,
         count: 0,
     };
@@ -177,6 +184,8 @@ struct Unit {
     /// Its entries' series pipeline index (they share one); 0 for the
     /// other kinds.
     pipe: u8,
+    /// An entry of it may hold an inset shadow ([`PRun::inset`]).
+    inset: bool,
 }
 
 impl Unit {
@@ -191,6 +200,7 @@ impl Unit {
             rank: 0,
             slim: true,
             pipe: 0,
+            inset: false,
         }
     }
 }
@@ -207,7 +217,13 @@ pub(crate) struct Split {
     /// drawn slim on its own ([`SLIM_MIN`]).
     pub(crate) slim_min: u32,
     /// Off, every draw is full: tests compare the two pipelines' pixels.
+    /// Every full quad draw then takes the inset strip, as no entry's
+    /// inset is counted.
     pub(crate) slim: bool,
+    /// A full quad draw that holds an inset shadow takes the inset strip
+    /// ([`Item::inset`]). Off, every quad draw takes the 4-vertex strip:
+    /// tests compare the two strips' pixels.
+    pub(crate) hollow: bool,
 }
 
 impl Default for Split {
@@ -215,6 +231,7 @@ impl Default for Split {
         Self {
             slim_min: SLIM_MIN,
             slim: true,
+            hollow: true,
         }
     }
 }
@@ -388,6 +405,10 @@ pub(crate) struct Lists {
     /// Per bucket, in the first pass with pipes: the pipeline index of the
     /// last ordered series entry of its stretch, or [`NO_PIPE`].
     last_pipe: Vec<u8>,
+    /// Per sub-list: its entries that may hold an inset shadow, counted
+    /// with [`Self::sub_full`] by a build (a patch never counts them
+    /// again, [`Item::inset`]).
+    sub_inset: Vec<u32>,
     /// Per sub-list: its first draw's index in [`Self::items`], or
     /// [`NO_ITEM`] when it holds no slot. A build draws each in one piece.
     sub_item: Vec<u32>,
@@ -481,6 +502,13 @@ impl Lists {
     #[cfg(feature = "testing")]
     pub(crate) fn set_split(&mut self, split: Split) {
         self.split = split;
+    }
+
+    /// How buckets split between the slim and full pipelines, and whether
+    /// full quad draws holding an inset take the inset strip. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn split(&self) -> Split {
+        self.split
     }
 
     /// Build the order lists and draws from the painter list, its runs'
@@ -628,13 +656,9 @@ impl Lists {
         // The bucket being counted, its tally and its open block, kept in
         // hand while the painter list stays in it.
         let (mut current, mut tally, mut block) = (usize::MAX, 0u32, Block::EMPTY);
-        let mut epoch = 0usize;
-        let mut at = 0usize;
-        let mut ordered = 0u64;
+        let (mut epoch, mut at, mut ordered) = (0usize, 0usize, 0u64);
         // A marker was pushed: the units go back into painter's order.
-        let mut marked = false;
-        let mut direct = 0usize;
-        let mut series_ordered = 0usize;
+        let (mut marked, mut direct, mut series_ordered) = (false, 0usize, 0usize);
         while at < painter.len() {
             let entry = painter[at];
             if entry.slot == BARRIER {
@@ -643,8 +667,8 @@ impl Lists {
                 continue;
             }
             let mut end = at + 1;
-            let mut count = entry.count;
-            let mut slim = !SPLIT || entry.slim;
+            let (mut count, mut slim, mut inset) =
+                (entry.count, !SPLIT || entry.slim, SPLIT && entry.inset);
             if entry.count > 0 {
                 while let Some(next) = painter.get(end) {
                     if next.seg != entry.seg
@@ -659,6 +683,7 @@ impl Lists {
                     count += next.count;
                     if SPLIT {
                         slim &= next.slim;
+                        inset |= next.inset;
                     }
                     end += 1;
                 }
@@ -696,6 +721,7 @@ impl Lists {
                     rank: 0,
                     slim,
                     pipe,
+                    inset,
                 });
             } else {
                 tally += count;
@@ -825,6 +851,7 @@ impl Lists {
             &mut self.filled,
             &mut self.sub_item,
             &mut self.sub_full,
+            &mut self.sub_inset,
         ] {
             room(scratch, subs);
         }
@@ -890,6 +917,8 @@ impl Lists {
         self.order.resize(total as usize, 0);
         self.sub_full.clear();
         self.sub_full.resize(self.counts.len(), 0);
+        self.sub_inset.clear();
+        self.sub_inset.resize(self.counts.len(), 0);
         let walk = Walk {
             kinds: self.kinds(),
             units: &self.units,
@@ -897,30 +926,36 @@ impl Lists {
             sub_base: &self.sub_base,
             passed: &mut self.passed,
         };
-        let (order, offsets, ends, sub_full) = (
+        let (order, offsets, ends, sub_full, sub_inset) = (
             &mut self.order,
             &mut self.offsets,
             &self.ends,
             &mut self.sub_full,
+            &mut self.sub_inset,
         );
         // The sub-list being written, its next place, its end and its full
-        // entries so far, kept in hand while the painter list stays in it.
+        // and inset entries so far, kept in hand while the painter list
+        // stays in it.
         let (mut current, mut at, mut end, mut full) = (usize::MAX, 0usize, 0usize, 0u32);
+        let mut inset = 0u32;
         Self::scan(walk, painter, layer, |sub, _, entry| {
             if sub != current {
                 if let Some(next) = offsets.get_mut(current) {
                     *next = at as u32;
                     if SPLIT {
                         sub_full[current] = full;
+                        sub_inset[current] = inset;
                     }
                 }
                 (current, at, end) = (sub, offsets[sub] as usize, ends[sub] as usize);
                 if SPLIT {
                     full = sub_full[sub];
+                    inset = sub_inset[sub];
                 }
             }
             if SPLIT {
                 full += u32::from(!entry.slim);
+                inset += u32::from(entry.inset);
             }
             let count = entry.count as usize;
             if count <= 4 && at + 4 <= end {
@@ -943,6 +978,7 @@ impl Lists {
         });
         if SPLIT && let Some(last) = sub_full.get_mut(current) {
             *last = full;
+            sub_inset[current] = inset;
         }
         total
     }
@@ -987,6 +1023,8 @@ impl Lists {
         self.sub_slot.resize(subs, 0);
         self.sub_full.clear();
         self.sub_full.resize(subs, 0);
+        self.sub_inset.clear();
+        self.sub_inset.resize(subs, 0);
         self.order.clear();
         self.order.resize(total as usize, SKIP);
         self.owner.clear();
@@ -1003,18 +1041,19 @@ impl Lists {
         };
         let (order, owner, spans) = (&mut self.order, &mut self.owner, &mut self.spans);
         let (counts, live) = (&self.counts, &self.live);
-        let (offsets, ends, filled, sub_slot, sub_full) = (
+        let (offsets, ends, filled, sub_slot, sub_full, sub_inset) = (
             &mut self.offsets,
             &self.ends,
             &mut self.filled,
             &mut self.sub_slot,
             &mut self.sub_full,
+            &mut self.sub_inset,
         );
         // The sub-list being written, its next place, its end, the records
-        // placed in it and its full entries so far, kept in hand while the
-        // painter list stays in it.
+        // placed in it and its full and inset entries so far, kept in hand
+        // while the painter list stays in it.
         let (mut current, mut at, mut end, mut placed) = (usize::MAX, 0usize, 0usize, 0u64);
-        let mut full = 0u32;
+        let (mut full, mut inset) = (0u32, 0u32);
         Self::scan(walk, painter, layer, |sub, index, entry| {
             if sub != current {
                 if let Some(next) = offsets.get_mut(current) {
@@ -1022,6 +1061,7 @@ impl Lists {
                     filled[current] = placed as u32;
                     if SPLIT {
                         sub_full[current] = full;
+                        sub_inset[current] = inset;
                     }
                 }
                 (current, at, end) = (sub, offsets[sub] as usize, ends[sub] as usize);
@@ -1029,11 +1069,15 @@ impl Lists {
                 sub_slot[sub] = entry.slot;
                 if SPLIT {
                     full = sub_full[sub];
+                    inset = sub_inset[sub];
                 }
             }
-            // Without `SPLIT` no entry is counted full.
+            // Without `SPLIT` no entry is counted full, nor inset.
             let counted = SPLIT && !entry.slim;
             full += u32::from(counted);
+            if SPLIT {
+                inset += u32::from(entry.inset);
+            }
             let count = u64::from(entry.count);
             let mut extra = (((placed + count) * share) >> 32) - ((placed * share) >> 32);
             // The sub-list's floor slot goes to its first entry of records.
@@ -1072,6 +1116,7 @@ impl Lists {
         });
         if SPLIT && let Some(last) = sub_full.get_mut(current) {
             *last = full;
+            sub_inset[current] = inset;
         }
         total
     }
@@ -1092,6 +1137,7 @@ impl Lists {
         self.sub_item.resize(self.counts.len(), NO_ITEM);
         let slim_on = self.split.slim;
         let kinds = kinds_of(PIPES);
+        let hollow = self.split.hollow;
         let mut position = 0u32;
         let mut unit_at = 0usize;
         for (epoch, &top) in max_layer.iter().enumerate() {
@@ -1105,15 +1151,23 @@ impl Lists {
                 for slot in 0..kinds as u8 {
                     let bucket = bucket(self.epoch_base[epoch], layer, slot, kinds) as usize;
                     let base = self.sub_base[bucket] as usize;
+                    // A full quad draw holding an inset takes the inset
+                    // strip; with the slim split off every full quad draw
+                    // does, as no entry's inset is counted.
+                    let strip = hollow && slot == QUAD_SLOT;
                     for rank in 0..=self.unit_count[bucket] as usize {
                         let count = self.counts[base + rank];
                         if count > 0 {
                             self.sub_item[base + rank] = self.items.len() as u32;
+                            let full = !(slim_on && self.sub_full[base + rank] == 0);
                             self.items.push(Item {
                                 slot,
                                 ordered: true,
-                                full: !(slim_on && self.sub_full[base + rank] == 0),
+                                full,
                                 pipe: if PIPES { self.sub_pipe[base + rank] } else { 0 },
+                                inset: full
+                                    && strip
+                                    && !(slim_on && self.sub_inset[base + rank] == 0),
                                 first: position,
                                 count,
                             });
@@ -1126,11 +1180,13 @@ impl Lists {
                             let unit = self.units[self.by_bucket[unit_at] as usize];
                             unit_at += 1;
                             if unit.count > 0 {
+                                let full = !(slim_on && unit.slim);
                                 self.items.push(Item {
                                     slot,
                                     ordered: false,
-                                    full: !(slim_on && unit.slim),
+                                    full,
                                     pipe: unit.pipe,
+                                    inset: full && strip && (!slim_on || unit.inset),
                                     first: unit.first,
                                     count: unit.count,
                                 });
@@ -1466,9 +1522,14 @@ impl Lists {
             );
             made += 1;
         }
+        // The full piece takes its sub-list's inset flag as the build
+        // counted it (a patch never counts it again).
         new[made] = (
             Item {
                 full: true,
+                inset: self.split.hollow
+                    && piece.slot == QUAD_SLOT
+                    && self.sub_inset[span.sub()] > 0,
                 first: from,
                 count: to - from,
                 ..piece
@@ -1514,6 +1575,7 @@ impl Lists {
             let first = self.items[pieces.start].first;
             let whole = Item {
                 full: false,
+                inset: false,
                 first,
                 count: self.ends[sub] - first,
                 ..piece
@@ -1551,6 +1613,7 @@ impl Lists {
         };
         let slim = |first: u32, past: u32| Item {
             full: false,
+            inset: false,
             first,
             count: past - first,
             ..piece
@@ -1862,7 +1925,7 @@ impl Lists {
         self.starts.clear();
         self.extra = 0;
         self.cut = 0..0;
-        let slim_on = self.split.slim;
+        let (slim_on, hollow) = (self.split.slim, self.split.hollow);
         for entry in painter {
             if entry.slot == BARRIER {
                 self.items.push(Item::BARRIER);
@@ -1872,6 +1935,7 @@ impl Lists {
                 continue;
             }
             let full = !(slim_on && entry.slim);
+            let inset = full && hollow && entry.slot == QUAD_SLOT && (!slim_on || entry.inset);
             if merge
                 && let Some(last) = self.items.last_mut()
                 && last.slot == entry.slot
@@ -1881,6 +1945,7 @@ impl Lists {
                 && last.first + last.count == entry.first
             {
                 last.count += entry.count;
+                last.inset |= inset;
                 continue;
             }
             self.items.push(Item {
@@ -1888,6 +1953,7 @@ impl Lists {
                 ordered: false,
                 full,
                 pipe: entry.pipe,
+                inset,
                 first: entry.first,
                 count: entry.count,
             });
@@ -1937,6 +2003,7 @@ impl Lists {
         lists.sub_full.reserve(subs);
         lists.sub_pipe.reserve(subs);
         lists.last_pipe.reserve(buckets);
+        lists.sub_inset.reserve(subs);
         lists.sub_item.reserve(subs);
         // A draw per sub-list and per unit, and a barrier per epoch.
         lists.items.reserve(subs + entries + epochs);
@@ -1980,6 +2047,7 @@ impl Lists {
             + bytes(&self.live)
             + bytes(&self.sub_slot)
             + bytes(&self.sub_full)
+            + bytes(&self.sub_inset)
             + bytes(&self.sub_item)
             + bytes(&self.starts)
             + bytes(&self.filled)
@@ -2084,6 +2152,7 @@ mod tests {
             slot,
             pipe: 0,
             slim: true,
+            inset: false,
         }
     }
 
@@ -2351,6 +2420,7 @@ mod tests {
         let split = Split {
             slim_min: 4,
             slim: true,
+            hollow: true,
         };
         let mut lists = spanned();
         lists.set_split(split);
@@ -2638,6 +2708,7 @@ mod tests {
     const AT_256: Split = Split {
         slim_min: 256,
         slim: true,
+        hollow: true,
     };
 
     #[test]
@@ -2696,10 +2767,12 @@ mod tests {
             Split {
                 slim_min: 301,
                 slim: true,
+                hollow: true,
             },
             Split {
                 slim_min: 0,
                 slim: false,
+                hollow: true,
             },
         ] {
             lists.set_split(split);
@@ -2825,6 +2898,7 @@ mod tests {
             lists.set_split(Split {
                 slim_min,
                 slim: true,
+                hollow: true,
             });
             for spans in [false, true] {
                 assert_eq!(
@@ -3091,6 +3165,7 @@ mod tests {
         let split = Split {
             slim_min: 4,
             slim: true,
+            hollow: true,
         };
         let mut lists = spanned();
         lists.set_split(split);
@@ -3205,6 +3280,7 @@ mod tests {
         lists.set_split(Split {
             slim_min: 4,
             slim: true,
+            hollow: true,
         });
         let layer = vec![0; N as usize];
         assert_eq!(
@@ -3278,6 +3354,7 @@ mod tests {
         lists.set_split(Split {
             slim_min: 4,
             slim: true,
+            hollow: true,
         });
         assert_eq!(
             lists.build_any(&painter, &[0; 6], &[0], 4096, 1 << 10, true),
@@ -3335,6 +3412,7 @@ mod tests {
             lists.set_split(Split {
                 slim_min,
                 slim: true,
+                hollow: true,
             });
             // A slim piece holds this many slots: `slim_min` records' with a
             // build's slack, one at least (0 cuts as 1 does).
@@ -3448,6 +3526,7 @@ mod tests {
         lists.set_split(Split {
             slim_min: 4,
             slim: true,
+            hollow: true,
         });
         assert_eq!(
             lists.build_any(&painter, &[0; 20], &[0], 4096, 1 << 10, true),
@@ -3502,6 +3581,7 @@ mod tests {
         let split = Split {
             slim_min: 4,
             slim: true,
+            hollow: true,
         };
         let mut lists = spanned();
         lists.set_split(split);
@@ -3555,6 +3635,7 @@ mod tests {
         lists.set_split(Split {
             slim_min: 4,
             slim: true,
+            hollow: true,
         });
         assert_eq!(
             lists.build_any(&painter, &[0; 20], &[0], 4096, 1 << 10, true),
@@ -3605,6 +3686,7 @@ mod tests {
             lists.set_split(Split {
                 slim_min: 4,
                 slim: true,
+                hollow: true,
             });
             let built = lists.build_any(&painter, &[0; 40], &[0], 4096, capacity, true);
             assert_eq!(built, Ok(()));
@@ -3623,6 +3705,214 @@ mod tests {
                 assert_eq!(drawn(&lists), drawn(&exact), "painter's order");
             }
         }
+    }
+
+    /// The draws' inset flags, quads' and lines' alike.
+    fn insets(lists: &Lists) -> Vec<bool> {
+        lists.items.iter().map(|item| item.inset).collect()
+    }
+
+    /// A quad run that holds an inset shadow (so it is full).
+    fn inset_run(seg: u32, first: u32, count: u32) -> PRun {
+        PRun {
+            inset: true,
+            ..quad_run(seg, first, count, false)
+        }
+    }
+
+    /// A full quad draw takes the inset strip exactly when the build
+    /// counted an inset entry in it: an ordered piece by its sub-list's
+    /// count, a direct unit by its own runs, a run by run draw by its
+    /// runs (merged ones joined). With the slim split off every full quad
+    /// draw takes it, with the strip off none does, and lines never do.
+    /// A patch counts no inset again: a piece a cut makes takes its
+    /// sub-list's count as the build left it, an entry that gains or loses
+    /// its inset in place leaves its draw's flag as it was (stale, which
+    /// costs time and no pixel), and the next build counts it again.
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one walk over every draw shape the strip flag reaches"
+    )]
+    fn full_quad_draws_holding_an_inset_take_the_inset_strip() {
+        let painter = [
+            quad_run(0, 0, 1, false),
+            quad_run(1, 10, 300, true),
+            inset_run(2, 400, 1),
+            // 10 slim records: they join the inset's draw.
+            quad_run(3, 500, 10, true),
+            quad_run(4, 600, 300, true),
+            quad_run(5, 1000, 1, false),
+            run(6, 1, 2000, 4),
+        ];
+        let mut lists = spanned();
+        for spans in [false, true] {
+            lists.set_split(AT_256);
+            assert_eq!(
+                lists.build_any(&painter, &[0; 7], &[0], 4096, 1 << 12, spans),
+                Ok(())
+            );
+            let held: Vec<_> = classes(&lists)
+                .into_iter()
+                .map(|(ordered, full, _)| (ordered, full))
+                .collect();
+            assert_eq!(
+                held,
+                [
+                    (true, true),
+                    (true, false),
+                    (true, true),
+                    (true, false),
+                    (true, true),
+                    (true, false),
+                ],
+                "with spans {spans}"
+            );
+            assert_eq!(
+                insets(&lists),
+                [false, false, true, false, false, false],
+                "with spans {spans}"
+            );
+            for (split, wanted) in [
+                (
+                    Split {
+                        slim_min: 0,
+                        slim: false,
+                        hollow: true,
+                    },
+                    [true, false],
+                ),
+                (
+                    Split {
+                        slim_min: 0,
+                        slim: false,
+                        hollow: false,
+                    },
+                    [false, false],
+                ),
+            ] {
+                lists.set_split(split);
+                assert_eq!(
+                    lists.build_any(&painter, &[0; 7], &[0], 4096, 1 << 12, spans),
+                    Ok(())
+                );
+                assert_eq!(insets(&lists), wanted, "{split:?}, with spans {spans}");
+            }
+            lists.set_split(Split {
+                hollow: false,
+                ..AT_256
+            });
+            assert_eq!(
+                lists.build_any(&painter, &[0; 7], &[0], 4096, 1 << 12, spans),
+                Ok(())
+            );
+            assert!(insets(&lists).iter().all(|&inset| !inset), "strip off");
+        }
+
+        // Direct units (4 records or more): one with an inset run takes the
+        // strip, a full one without and a slim one do not.
+        let units = [
+            quad_run(0, 0, 3, true),
+            inset_run(0, 3, 2),
+            quad_run(1, 10, 6, false),
+            quad_run(2, 20, 6, true),
+        ];
+        let mut lists = Lists::default();
+        lists.set_split(AT_256);
+        assert_eq!(
+            lists.build_any(&units, &[0; 4], &[0], 4, 1 << 12, false),
+            Ok(())
+        );
+        let held: Vec<_> = lists
+            .items
+            .iter()
+            .filter(|item| !item.ordered)
+            .map(|item| (item.full, item.inset, item.count))
+            .collect();
+        assert_eq!(held, [(true, true, 5), (true, false, 6), (false, false, 6)]);
+
+        // Run by run: merged runs join their flags.
+        let runs = [
+            quad_run(0, 0, 1, false),
+            inset_run(1, 1, 1),
+            quad_run(2, 2, 1, true),
+            quad_run(3, 3, 1, false),
+        ];
+        lists.per_run(&runs, true);
+        assert_eq!(
+            classes(&lists),
+            [(false, true, 2), (false, false, 1), (false, true, 1)]
+        );
+        assert_eq!(insets(&lists), [true, false, false]);
+        lists.set_split(Split {
+            slim_min: 0,
+            slim: false,
+            hollow: true,
+        });
+        lists.per_run(&runs, true);
+        assert_eq!(insets(&lists), [true], "slim off: one full draw");
+
+        // Patches. Forty one-record quads at a threshold of four, the
+        // tenth an inset: built with spans, it is a sub-list of its own.
+        let split = Split {
+            slim_min: 4,
+            slim: true,
+            hollow: true,
+        };
+        let mut painter: Vec<PRun> = (0..40).map(|i| quad_run(i, i, 1, true)).collect();
+        painter[10] = inset_run(10, 10, 1);
+        let mut lists = spanned();
+        lists.set_split(split);
+        assert_eq!(
+            lists.build_any(&painter, &[0; 40], &[0], 4096, 1 << 10, true),
+            Ok(())
+        );
+        let piece_of = |lists: &Lists, index: u32| {
+            let span = lists.span_of(index).expect("a span");
+            lists.items[lists.piece_at(lists.pieces(span.sub()), span.pos)]
+        };
+        assert!(piece_of(&lists, 10).inset, "the inset's piece");
+        assert_eq!(insets(&lists).iter().filter(|&&inset| inset).count(), 1);
+        // Entry 30 turns full, no inset: the cut's full piece takes its
+        // sub-list's count, none.
+        painter[30] = quad_run(30, 30, 1, false);
+        assert_eq!(lists.patch(&painter, &[30], 4096), Patch::Done);
+        check_classes(&lists, &painter);
+        assert!(piece_of(&lists, 30).full && !piece_of(&lists, 30).inset);
+        // Entry 31 turns full with an inset: its piece is not counted again
+        // (a stale clear: drawn with the 4-vertex strip).
+        painter[31] = inset_run(31, 31, 1);
+        assert_eq!(lists.patch(&painter, &[31], 4096), Patch::Done);
+        check_classes(&lists, &painter);
+        assert!(
+            piece_of(&lists, 31).full && !piece_of(&lists, 31).inset,
+            "stale clear"
+        );
+        // Entry 10 loses its inset in place, its class kept: its piece keeps
+        // the strip (a stale set).
+        painter[10] = quad_run(10, 10, 1, false);
+        assert_eq!(lists.patch(&painter, &[10], 4096), Patch::Done);
+        check_classes(&lists, &painter);
+        assert!(piece_of(&lists, 10).inset, "stale set");
+        // A build counts both again.
+        assert_eq!(
+            lists.build_any(&painter, &[0; 40], &[0], 4096, 1 << 10, true),
+            Ok(())
+        );
+        assert!(
+            piece_of(&lists, 31).inset && !piece_of(&lists, 10).inset,
+            "built again"
+        );
+        // Entry 31 turns slim, its sub-list left with no full entry: the
+        // join's one slim draw takes no strip.
+        painter[30] = quad_run(30, 30, 1, true);
+        painter[31] = quad_run(31, 31, 1, true);
+        assert_eq!(lists.patch(&painter, &[30, 31], 4096), Patch::Done);
+        check_classes(&lists, &painter);
+        assert!(
+            !piece_of(&lists, 31).full && !piece_of(&lists, 31).inset,
+            "joined"
+        );
     }
 
     #[test]
@@ -3650,6 +3940,7 @@ mod tests {
                     lists.set_split(Split {
                         slim_min,
                         slim: true,
+                        hollow: true,
                     });
                 }
                 assert_eq!(
@@ -3678,6 +3969,7 @@ mod tests {
         lists.set_split(Split {
             slim_min: 8,
             slim: true,
+            hollow: true,
         });
         lists.reserve(1 << 12);
         assert_eq!(

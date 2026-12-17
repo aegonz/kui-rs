@@ -35,6 +35,12 @@ pub(crate) const DRAWN: [KindId; 4] = [
     KindId::SeriesDraw,
 ];
 
+/// Quads' slot in [`DRAWN`].
+pub(crate) const QUAD_SLOT: u8 = match slot(KindId::Quad) {
+    Some(slot) => slot as u8,
+    None => panic!("quads are drawn"),
+};
+
 /// `kind`'s slot in [`DRAWN`], or `None` when it is not drawn yet.
 pub(crate) const fn slot(kind: KindId) -> Option<usize> {
     slot_in::<ALL_KINDS>(kind)
@@ -438,7 +444,8 @@ pub(crate) const DIMMED_BLEND: wgpu::BlendState = wgpu::BlendState {
 
 /// A kind's pipelines over `layout`, and over `beside_slotted` too when
 /// the kind lacks the slotted group: its shader's `vs_direct` or
-/// `vs_ordered` and `fragment`, a strip per record (of [`vertices`]),
+/// `vs_ordered` and `fragment`, a triangle strip per record (of [`vertices`];
+/// a full quad draw holding an inset shadow takes 10, the inset strip),
 /// premultiplied blending into the sRGB target.
 pub(crate) fn pipelines(
     device: &wgpu::Device,
@@ -725,7 +732,9 @@ pub(crate) struct Kinds {
 }
 
 impl Kinds {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    /// The pipelines on `device`; with `quad_cover` (tests only) the full
+    /// quad pipelines count fragments ([`quad::pipelines`]).
+    pub(crate) fn new(device: &wgpu::Device, quad_cover: bool) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kui window"),
             entries: &ENTRIES,
@@ -760,7 +769,7 @@ impl Kinds {
             2 => (&with_slotted, None),
             _ => (&with_series, None),
         };
-        let [quad_slim, quad] = quad::pipelines(device, over(KindId::Quad));
+        let [quad_slim, quad] = quad::pipelines(device, over(KindId::Quad), quad_cover);
         let line = line::pipelines(device, over(KindId::Line));
         let [glyph, glyph_color] = glyph::pipelines(device, over(KindId::Glyph));
         let (series, _series_constants) = series_pipelines(device, over(KindId::SeriesDraw));

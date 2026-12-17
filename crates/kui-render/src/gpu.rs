@@ -193,6 +193,21 @@ impl<'e> Pass<'e> {
         self.pass().draw(0..vertices, instances);
     }
 
+    /// Draw `instances` of the quads' inset strip: vertices 4 to 13, which
+    /// the quad vertex shader reads as a 10-vertex strip (`quad.wgsl`). An
+    /// inset shadow it can hollow draws the ring around its untouched
+    /// interior; any other record draws its 4-vertex strip and six
+    /// vertices of no area. The strip REQUIRES the vertex index to count
+    /// from the draw's first vertex, which it does on every backend wgpu
+    /// targets (on DX12 through wgpu's first-vertex emulation). Counted
+    /// from 0, a record with no ring would draw its quad again over itself
+    /// (corners 0 1 2 3 0 1 2 3 3 3), so a translucent one would blend
+    /// twice: never use it where the index counts from 0.
+    pub(crate) fn draw_hollow(&mut self, instances: Range<u32>) {
+        let _wgpu = AllocRegion::Wgpu.enter();
+        self.pass().draw(4..14, instances);
+    }
+
     /// Restrict clip-space mapping to the target's drawn extent
     /// `(0, 0, width, height)` inside a larger backing texture.
     pub(crate) fn viewport(&mut self, (width, height): (u32, u32)) {

@@ -64,7 +64,7 @@ pub(crate) use lists::Split;
 use lists::{Lists, Patch, kinds_of};
 
 use crate::gpu::Pass;
-use crate::kinds::{CHART_FREE, DRAWN, Groups, Kinds, SLOTTED, vertices};
+use crate::kinds::{CHART_FREE, DRAWN, Groups, Kinds, QUAD_SLOT, SLOTTED, vertices};
 use crate::store::{BARRIER, EMITTER, PRun, Rows, Store, changes_capacity};
 use crate::upload::{Fence, Sink};
 
@@ -229,6 +229,13 @@ pub struct EncodeStats {
     /// every kind with pipelines over both groups.
     #[cfg(any(test, feature = "testing"))]
     pub group_switches: u64,
+    /// Test builds only (`testing`): full quad draws encoded with the inset
+    /// strip (ten vertices a record), each holding an inset shadow when
+    /// its lists were built (a patch keeps the flag); in the overlay band
+    /// it counts the items flagged for it as the band is built, not the
+    /// draws a frame makes of them.
+    #[cfg(any(test, feature = "testing"))]
+    pub hollow_draws: u64,
     /// Test builds only (`testing`): of `order_relayouts`, the frames whose
     /// patch cut or joined a draw and found no room for its pieces.
     #[cfg(any(test, feature = "testing"))]
@@ -340,6 +347,9 @@ pub(crate) struct Recorded {
     /// The vertices the draws asked for (test builds).
     #[cfg(any(test, feature = "testing"))]
     pub(crate) vertices: u64,
+    /// Draws with the inset strip (test builds).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) hollow_draws: u32,
 }
 
 /// A window's encode state: its layers, lists and order ring.
@@ -450,6 +460,25 @@ impl Encoder {
         self.lists.set_split(split);
         self.damage.set_split(split);
         self.stale_again(false);
+    }
+
+    /// The split [`Self::set_split`] set last. For tests.
+    #[cfg(feature = "testing")]
+    pub(crate) const fn split(&self) -> Split {
+        self.lists.split()
+    }
+
+    /// The overlay band's `items` as just built: with the inset strip off
+    /// ([`Split::hollow`]) none takes it, else those that do are counted
+    /// ([`EncodeStats::hollow_draws`]). For tests: the band draws outside
+    /// the lists.
+    #[cfg(feature = "testing")]
+    pub(crate) fn hollow_band(&mut self, items: &mut [Item]) {
+        let hollow = self.lists.split().hollow;
+        for item in items {
+            item.inset &= hollow;
+            self.stats.hollow_draws += u64::from(item.inset);
+        }
     }
 
     /// The most instances a ring region may grow to (at least its size
@@ -1135,9 +1164,16 @@ fn draw_items_as<const DIMMED: bool>(
     bound: &mut Bound,
     recorded: &mut Recorded,
 ) {
-    let mut open: Option<Range<u32>> = None;
+    // The open draw, and whether it holds an inset shadow: a full quad
+    // draw that does takes the inset strip, so a draw joined from items
+    // takes it when any of them holds one.
+    let mut open: Option<(Range<u32>, bool)> = None;
     for item in items {
         let key = (item.slot, item.ordered, item.full, item.pipe);
+        debug_assert!(
+            !item.inset || (item.slot == QUAD_SLOT && item.full),
+            "only a full quad draw takes the inset strip"
+        );
         let first = if item.ordered {
             base + item.first
         } else {
@@ -1145,15 +1181,16 @@ fn draw_items_as<const DIMMED: bool>(
         };
         recorded.instances += item.count;
         if !bound.per_run
-            && let Some(draw) = &mut open
+            && let Some((draw, inset)) = &mut open
             && bound.pipeline == Some(key)
             && draw.end == first
         {
             draw.end += item.count;
+            *inset |= item.inset;
             continue;
         }
-        if let Some(draw) = open.take() {
-            draw_open(pass, bound.vertices, draw, recorded);
+        if let Some((draw, inset)) = open.take() {
+            draw_open(pass, bound.vertices, draw, inset, recorded);
         }
         if bound.pipeline != Some(key) {
             let slot = item.slot as usize;
@@ -1192,27 +1229,40 @@ fn draw_items_as<const DIMMED: bool>(
             bound.pipeline = Some(key);
             bound.vertices = vertices(item.slot, item.pipe);
         }
-        open = Some(first..first + item.count);
+        open = Some((first..first + item.count, item.inset));
         recorded.draws += 1;
         let kind = DRAWN.get(item.slot as usize);
         recorded.full_draws += u32::from(item.full && kind == Some(&KindId::Quad));
         recorded.color_draws += u32::from(item.full && kind == Some(&KindId::Glyph));
     }
-    if let Some(draw) = open {
-        draw_open(pass, bound.vertices, draw, recorded);
+    if let Some((draw, inset)) = open {
+        draw_open(pass, bound.vertices, draw, inset, recorded);
     }
 }
 
-/// Encode the open draw `draw`, of strips of `vertices`.
+/// Encode the open draw `draw`: with the inset strip when it holds an inset
+/// shadow ([`Item::inset`], 10 vertices a record), else strips of `vertices`.
 #[inline]
-fn draw_open(pass: &mut Pass<'_>, vertices: u32, draw: Range<u32>, recorded: &mut Recorded) {
+fn draw_open(
+    pass: &mut Pass<'_>,
+    vertices: u32,
+    draw: Range<u32>,
+    inset: bool,
+    recorded: &mut Recorded,
+) {
+    let drawn = if inset { 10 } else { vertices };
     #[cfg(any(test, feature = "testing"))]
     {
-        recorded.vertices += u64::from(vertices) * u64::from(draw.end - draw.start);
+        recorded.vertices += u64::from(drawn) * u64::from(draw.end - draw.start);
+        recorded.hollow_draws += u32::from(inset);
     }
     #[cfg(not(any(test, feature = "testing")))]
-    let _ = recorded;
-    pass.draw_strips(vertices, draw);
+    let _ = (drawn, recorded);
+    if inset {
+        pass.draw_hollow(draw);
+    } else {
+        pass.draw_strips(vertices, draw);
+    }
 }
 
 impl Recorded {
@@ -1224,6 +1274,7 @@ impl Recorded {
         {
             stats.group_switches += u64::from(self.group_switches);
             stats.vertices += self.vertices;
+            stats.hollow_draws += u64::from(self.hollow_draws);
         }
     }
 }
@@ -1284,6 +1335,7 @@ pub(crate) fn build_band_items(
                     ordered: false,
                     full: false,
                     pipe: 0,
+                    inset: false,
                     first: rec_idx << 6,
                     count: instances,
                 });
@@ -1302,6 +1354,7 @@ pub(crate) fn build_band_items(
             && last.first + last.count == entry.first
         {
             last.count += entry.count;
+            last.inset |= entry.inset;
             continue;
         }
         out.push(Item {
@@ -1309,6 +1362,7 @@ pub(crate) fn build_band_items(
             ordered: false,
             full,
             pipe: entry.pipe,
+            inset: entry.inset,
             first: entry.first,
             count: entry.count,
         });
@@ -1379,7 +1433,13 @@ pub(crate) fn draw_band(
                         bound.groups = 1;
                     }
                 }
-                draw_open(pass, 4, item.first..item.first + item.count, &mut recorded);
+                draw_open(
+                    pass,
+                    4,
+                    item.first..item.first + item.count,
+                    false,
+                    &mut recorded,
+                );
                 recorded.draws += 1;
                 recorded.instances += item.count;
             }
@@ -1418,6 +1478,7 @@ mod band_split_tests {
             slot: 0,
             slim: true,
             pipe: 0,
+            inset: false,
         }
     }
 
@@ -1456,6 +1517,31 @@ mod band_split_tests {
             .map(|&Item { first, count, .. }| (first, count))
             .collect();
         (spans, found)
+    }
+
+    /// A band item takes the inset strip when an entry it holds has an
+    /// inset (merged entries join their flags); a slim entry never joins a
+    /// full one.
+    #[test]
+    fn a_band_item_holding_an_inset_takes_the_inset_strip() {
+        let full = |seg, first, inset| PRun {
+            slim: false,
+            inset,
+            ..quad(seg, first, 1)
+        };
+        let painter = [
+            full(1, 0, false),
+            full(2, 1, true),
+            quad(3, 2, 1),
+            full(4, 3, false),
+        ];
+        let mut out = Vec::new();
+        build_band_items(&painter, &[], 0, 1.0, None, &mut out);
+        let held: Vec<_> = out
+            .iter()
+            .map(|item| (item.full, item.inset, item.count))
+            .collect();
+        assert_eq!(held, [(true, true, 2), (false, false, 1), (true, false, 1)]);
     }
 
     /// Four side-by-side quad entries join into one item with no modal;

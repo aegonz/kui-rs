@@ -165,6 +165,12 @@ pub struct DeviceOptions {
     /// quarter of the heap. It orders evictions only: an RGBA raster takes
     /// free heap space whatever the budget says.
     pub rgba_budget_bytes: Option<u64>,
+    /// Test builds only (`testing`): the full quad pipelines add a fixed
+    /// 0.25 of red at each pixel they run a fragment for, in place of the
+    /// quad's colour, so a frame counts each pixel's fragments: tests read
+    /// which pixels a quad's strip reaches (the inset strip's hole).
+    #[cfg(feature = "testing")]
+    pub quad_cover: bool,
 }
 
 impl Default for DeviceOptions {
@@ -175,6 +181,8 @@ impl Default for DeviceOptions {
             force_no_adapter: false,
             glyph_heap_bytes: atlas::DEFAULT_HEAP_BYTES,
             rgba_budget_bytes: None,
+            #[cfg(feature = "testing")]
+            quad_cover: false,
         }
     }
 }
@@ -515,7 +523,10 @@ impl DeviceShared {
         let max_texture_dimension_2d = device.limits().max_texture_dimension_2d.max(1);
         // Every render pipeline is made here, at device setup (the crate
         // docs' rule): wgpu-hal 31 compiles each Metal one twice.
-        let kinds = Kinds::new(&device);
+        #[cfg(feature = "testing")]
+        let kinds = Kinds::new(&device, options.quad_cover);
+        #[cfg(not(feature = "testing"))]
+        let kinds = Kinds::new(&device, false);
         let composite = composite::Pipelines::new(&device);
         let epochs = Arc::new(SubmissionEpochs::default());
         let atlas = GlyphAtlas::new(

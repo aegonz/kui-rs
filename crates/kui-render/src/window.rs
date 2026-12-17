@@ -2506,8 +2506,25 @@ impl WindowRenderer {
     /// tests and benches: a record gives the same pixels either way.
     #[cfg(feature = "testing")]
     pub fn set_quad_split(&mut self, slim_min: u32, slim: bool) {
+        let hollow = self.encoder.split().hollow;
+        self.encoder.set_split(crate::encode::Split {
+            slim_min,
+            slim,
+            hollow,
+        });
+    }
+
+    /// Whether a full quad draw that holds an inset shadow takes the inset
+    /// strip (on by default): ten vertices a record, which leave each
+    /// inset's untouched interior with no fragments. Off, every quad draws
+    /// its 4-vertex strip. The next frame drawn whole builds its lists
+    /// again, and the overlay band's next build takes it. For tests and
+    /// benches: a record gives the same pixels either way.
+    #[cfg(feature = "testing")]
+    pub fn set_quad_hollow(&mut self, hollow: bool) {
+        let split = self.encoder.split();
         self.encoder
-            .set_split(crate::encode::Split { slim_min, slim });
+            .set_split(crate::encode::Split { hollow, ..split });
     }
 
     /// Every structural frame cuts the painter list again, none patches
@@ -2954,6 +2971,8 @@ impl WindowRenderer {
                 modal,
                 &mut band.items,
             );
+            #[cfg(feature = "testing")]
+            self.encoder.hollow_band(&mut band.items);
             band.has_emitter_items = built.has_emitters;
             if built.dimmed != band.dimmed {
                 // A new split owes a composite even when a present
@@ -3242,6 +3261,8 @@ impl WindowRenderer {
                 modal,
                 &mut band.items,
             );
+            #[cfg(feature = "testing")]
+            self.encoder.hollow_band(&mut band.items);
             band.has_emitter_items = built.has_emitters;
             if built.dimmed != band.dimmed {
                 // As in `update_band`: a new split owes a composite.
