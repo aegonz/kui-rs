@@ -701,9 +701,11 @@ fn a_panicking_save_backs_off() {
     assert!(wrote(&store));
 }
 
-/// A save that panics closes its burst's sighting too: a change after it
-/// opens a new burst, whose ceiling runs from its own first sighting, not
-/// from that of the burst the panicking save took.
+/// A change after a save that panicked part way opens a new burst, whose
+/// ceiling runs from its own first sighting, not from that of the burst
+/// the save took: the save's first step closed it before the write that
+/// panicked. (The panic arm closes it again, for a burst another thread
+/// saw between the unwind and the arm; no test can place that look.)
 #[test]
 fn a_change_after_a_panicking_save_is_timed_afresh() {
     let hour = std::time::Duration::from_hours(1);
