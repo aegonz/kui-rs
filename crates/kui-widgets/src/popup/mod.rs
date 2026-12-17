@@ -204,13 +204,17 @@ impl<S, M> Popup<S, M> {
         popup
     }
 
-    /// Toasts in the window's `corner`: [`Tier::Notice`], passing presses
-    /// outside them, the focus kept, closed by nothing but their owner.
+    /// Toasts in the window's `corner`: [`Tier::Notice`], the focus kept,
+    /// closed by nothing but their owner. Its panel takes no press, so a
+    /// press between two toasts, or where none shows, reaches the page:
+    /// each toast's card takes its own ([`crate::ToastHost`]).
     #[must_use]
     pub const fn toasts(corner: Edge, on_dismiss: Action<S, M, Dismissed>) -> Self {
         let mut spec = PopupSpec::new(Anchor::Window(corner), Place::new(Side::Below));
         spec.tier = Tier::Notice;
-        Self::of(spec, on_dismiss)
+        let mut popup = Self::of(spec, on_dismiss);
+        popup.pressed = false;
+        popup
     }
 }
 

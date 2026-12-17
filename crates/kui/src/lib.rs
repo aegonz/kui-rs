@@ -109,6 +109,7 @@
 //!     _: (Remote<u64, String>, Failure<String>, ProcessActivity, GpuPrewarm),
 //!     _: (Popup<Counter, ()>, PopupState, Dismissed, PopupNode<'_, '_, Counter, ()>, popup::Reason),
 //!     _: (Popover, Alert<Counter, ()>, Sheet<Counter, ()>, DialogText, Tip, TipHost),
+//!     _: (Toast<u32>, Toasts<u32>, ToastId, ToastHost<Counter, u32, Counter, ()>),
 //! ) {
 //! }
 //! # #[derive(PartialEq)] struct Bar;
@@ -412,6 +413,9 @@ pub mod prelude {
     // Tooltips: a tip around a control (`Ui::tip`), and the host a window
     // on a plain `Root` adds to its view once (kui-widgets).
     pub use kui_widgets::{Tip, TipHost};
+    // Toasts: plain data in the app's state, shown in a corner of the
+    // window by the host the root view adds once (kui-widgets).
+    pub use kui_widgets::{Toast, ToastHost, ToastId, Toasts};
     // The theme a window opens on, its colour roles, and the M1 widgets
     // (kui-widgets). The theme's other nouns are `kui::theme`'s; `State`
     // stays in `kui::body` alone so the two globs never clash.

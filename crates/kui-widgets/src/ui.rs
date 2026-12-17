@@ -29,6 +29,7 @@ use crate::scroll::{
 use crate::surface::{ClippedSurface, Elevation, Surface};
 use crate::text::Text;
 use crate::tip::{Tip, TipCard};
+use crate::toast::{ToastCard, ToastCardBody};
 use crate::widget::Widget;
 
 /// The builder a view names its nodes with.
@@ -565,6 +566,12 @@ impl<'k> Ui<'k> {
         Node::new(self, card)
     }
 
+    /// A toast's card, its notice named with [`Node::show`].
+    #[inline(always)]
+    pub(crate) const fn toast_card<H>(&mut self, card: ToastCard<H>) -> Node<'_, 'k, ToastCard<H>> {
+        Node::new(self, card)
+    }
+
     /// Declare `sheet` while `state` is open ([`Sheet`]): its title, the
     /// content [`SheetNode::show`] names, and its buttons, on a card at the
     /// window's centre. Keyed as [`Self::popup`] keys a pop-up, by this
@@ -1096,6 +1103,7 @@ impl ParentNode for FocusScope {}
 impl ParentNode for Popover {}
 impl ParentNode for Tip {}
 impl ParentNode for TipCard {}
+impl<H: 'static> ParentNode for ToastCard<H> where ToastCardBody<H>: Body {}
 
 #[expect(
     clippy::inline_always,
@@ -1107,6 +1115,7 @@ mod sealed {
 
     use kui_core::layout::ParentData;
     use kui_core::node::{MountSpec, NodeId};
+    use kui_core::phase::Body;
 
     use super::{Hinted, Site, Ui};
     use crate::clip::{Clip, ClipBody};
@@ -1118,6 +1127,7 @@ mod sealed {
     use crate::scroll::{Scroll, ScrollAt};
     use crate::surface::{ClippedSurface, Surface, SurfaceProps};
     use crate::tip::{Tip, TipBody, TipCard, TipCardBody};
+    use crate::toast::{ToastCard, ToastCardBody};
     use crate::widget::Widget;
 
     pub trait IntoNode {
@@ -1304,6 +1314,29 @@ mod sealed {
             };
             let site = Site { key, at, data };
             ui.show_nested(site, Self::spec(), props, || TipCardBody, children)
+        }
+    }
+
+    impl<H: 'static> ParentNode for ToastCard<H>
+    where
+        ToastCardBody<H>: Body,
+    {
+        #[inline(always)]
+        fn show_at(
+            self,
+            ui: &mut Ui<'_>,
+            key: u64,
+            at: &'static Location<'static>,
+            data: ParentData,
+            children: impl FnOnce(&mut Ui<'_>),
+        ) -> Option<NodeId> {
+            let spec = self.spec();
+            let props = Themed {
+                widget: self,
+                look: ui.look,
+            };
+            let site = Site { key, at, data };
+            ui.show_nested(site, spec, props, ToastCardBody::new, children)
         }
     }
 
