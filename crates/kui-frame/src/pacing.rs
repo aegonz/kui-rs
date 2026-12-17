@@ -256,10 +256,18 @@
 //!    [`FLOOR_SPAN`] old, the frame planned for a skip is led as a
 //!    recheck's is, at that lead; at 0 its reading renews the window, and
 //!    deeper it renews and refutes nothing, and the next skip's frame
-//!    tries again. Only while E climbs: a keep-alive is led only once E
+//!    tries again; a deeper one drains what lies past the floor, as any
+//!    late frame. Only while E climbs: a keep-alive is led only once E
 //!    stands a step above where it stood at the lowering or the last
-//!    keep-alive, and while the frame's own lead is under the
-//!    keep-alive's; with E standing still the window ages out as before.
+//!    keep-alive, while the frame's own lead is under the keep-alive's,
+//!    only with room for that lead, and never under a fixed lead; with E
+//!    standing still the window ages out as before. So a lowering takes at
+//!    most (T/3 - E at the lowering) / step keep-alives, each renewing the
+//!    window for up to [`FLOOR_SPAN`] (about 38 on the 120 Hz panel from E
+//!    at -1.0 ms), and its hold ends when E reaches the path's need or
+//!    stops stepping. No count cap: one was tried and dropped (F-1078
+//!    round 2), since E climbs only at floor 0, and a cap split the climb
+//!    and repeated more refreshes in all.
 //!
 //!    A recheck's frames are led deep (F-780, option (d)). At a lowest
 //!    read too deep (a false rise the ladder kept), every frame lands with
@@ -1596,8 +1604,8 @@ pub struct PaceCounts {
     /// Frames led as a full-screen lowering to 0's keep-alive while it
     /// waits for its confirmation (rule 4, F-1078).
     pub keep_alives: u64,
-    /// Of `keep_alives`, those that landed deeper than 0: they renew
-    /// nothing and refute nothing.
+    /// Of `keep_alives`, those that landed deeper than 0, whatever the
+    /// floor their own reading left: they renew nothing and refute nothing.
     pub keep_alive_deep: u64,
 }
 
@@ -1781,7 +1789,8 @@ impl Lead {
     }
 }
 
-/// What a frame was called at the ceiling for ([`Lead::measure`]): the
+/// What a frame was led deep for ([`Lead::measure`]), at the ceiling or
+/// short of it (a recheck at a full-screen lowest of 1, a keep-alive): the
 /// pacer's measurement, which the reserve does not read, and whose landing
 /// the pacer judges ([`Pacer::check_landing`]). One field, so a steady
 /// frame's plan and reading test one byte for both.
@@ -2543,8 +2552,9 @@ pub struct Pacer {
     lowered_from: Option<(i64, Option<Recheck>, u32)>,
     /// While a full-screen lowering to 0 waits for its confirmation, armed
     /// by the lowering: E at the lowering, then at the last keep-alive
-    /// ([`Self::keep_alive_due`], F-1078). Disarmed by a path, plan or
-    /// display change.
+    /// ([`Self::keep_alive_due`], F-1078). Disarmed when the lowering is
+    /// confirmed, restored or settled, and by a path, plan or display
+    /// change.
     keep_alive_e: Option<i64>,
     /// The lowest floor of each path the window left on this grid, kept
     /// once that path's startup probes and their confirmation had run: the
@@ -4195,7 +4205,9 @@ impl Pacer {
     /// lowest of 1 the lead goes no deeper than a direct path needs
     /// ([`Self::direct_lead_ns`], F-1078): deeper, a composited path one
     /// refresh deep lands its frames at 0 too, and the lowering its frames
-    /// read undoes itself at the frames' own lead.
+    /// read undoes itself at the frames' own lead. With no G-hat yet that
+    /// lead is unknown, and the recheck is led to the ceiling as before
+    /// F-1078.
     fn recheck_led(&self, plan: Plan, now_ns: u64, work_ns: u64) -> Plan {
         let cap = if self.path.full_screen && self.base == Some(1) {
             self.direct_lead_ns()
@@ -4267,10 +4279,25 @@ impl Pacer {
     /// skip's frame tries again. Only while E climbs: a keep-alive is led
     /// only once E stands [`crate::PACED_MARGIN_STEP_UP`] or more above
     /// where it stood at the lowering or the last keep-alive, and only
-    /// while the frame's own lead is under the keep-alive's. Frames late at
-    /// their own lead with E standing still are not a climb (the window's
-    /// A-full-03 and A-full-42 held floor 0 for 7 s that way, a refresh
-    /// missed every third): the window ages out and the floor rises.
+    /// while the frame's own lead (its plan's, before a keep-alive led it)
+    /// is under the keep-alive's. Frames late at their own lead with E
+    /// standing still are not a climb (the window's A-full-03 and A-full-42
+    /// held floor 0 for 7 s that way, a refresh missed every third): the
+    /// window ages out and the floor rises. The bound: a keep-alive needs a
+    /// step of E, and none is led once the frame's own lead reaches the
+    /// keep-alive's, E at a third of the refresh. So a lowering takes at
+    /// most (T/3 - E at the lowering) / step keep-alives, each renewing the
+    /// window for up to [`FLOOR_SPAN`]; while E creeps with most misses not
+    /// its own, about one refresh in three is repeated meanwhile (about 38
+    /// keep-alives on the 120 Hz panel from E at -1.0 ms). The hold ends
+    /// when E reaches the path's need, which is under the keep-alive's lead
+    /// whenever the keep-alive lands at 0, or stops stepping. No count cap
+    /// (tried and dropped, F-1078 round 2: E climbs only at floor 0, so a
+    /// cap split the climb, and the Sim's creeps repeated 15-20 % more
+    /// refreshes and confirmed about twice as late). The cheap tests
+    /// first, the window's ring scan last. Out of line: a present
+    /// deadline's solve reaches it only while a lowering is armed.
+    #[inline(never)]
     fn keep_alive_due(&self, plan: &Plan, now_ns: u64) -> bool {
         let Some(e_last) = self.keep_alive_e else {
             return false;
@@ -4286,23 +4313,24 @@ impl Pacer {
         {
             return false;
         }
-        let Some(newest) = self.window.newest_at_most(0) else {
-            return false;
-        };
-        if now_ns.saturating_sub(newest) < KEEP_ALIVE_AGE_NS {
-            return false;
-        }
-        let (Some(e), Some(predicted), Some(direct), Some(ceiling)) = (
+        let (Some(e), Some(direct), Some(ceiling)) = (
             self.reserve.reserve_ns(),
-            self.gpu_prediction(),
             self.direct_lead_ns(),
             self.reserve.ceiling_ns(),
         ) else {
             return false;
         };
-        let own = e.saturating_add(i64::try_from(predicted).unwrap_or(i64::MAX));
         let step = crate::PACED_MARGIN_STEP_UP.as_nanos() as i64;
-        e >= e_last.saturating_add(step) && own < direct.min(ceiling)
+        // A keep-alive's plan, held across decides, was led from its own
+        // lead, which was under the keep-alive's then.
+        if e < e_last.saturating_add(step)
+            || (!plan.lead.is_keep_alive() && plan.reserve_ns >= direct.min(ceiling))
+        {
+            return false;
+        }
+        self.window
+            .newest_at_most(0)
+            .is_some_and(|newest| now_ns.saturating_sub(newest) >= KEEP_ALIVE_AGE_NS)
     }
 
     /// `plan` as a lowering's keep-alive ([`Self::keep_alive_due`]): led deep
@@ -4312,13 +4340,19 @@ impl Pacer {
     /// reached then): led only as deep as its room, it would land as a
     /// plain frame does, yet be read as a keep-alive, by no reserve, and
     /// take the step the next one waits for. The frame stays as planned,
-    /// and the next skip's frame tries again.
-    fn keep_alive_led(&self, plan: Plan, now_ns: u64, work_ns: u64) -> Option<Plan> {
+    /// and the next skip's frame tries again. `slack_ns` is a wake's
+    /// tolerance ([`Self::present_plan_of`]): a frame woken that late for
+    /// its keep-alive's start is still one, led as deep as its room, while
+    /// its own lead stays more than the slack under the keep-alive's.
+    fn keep_alive_led(&self, plan: Plan, now_ns: u64, work_ns: u64, slack_ns: u64) -> Option<Plan> {
         let lead = self.direct_lead_ns()?.min(self.reserve.ceiling_ns()?);
         let room = plan
             .target_ns
-            .saturating_sub(now_ns.saturating_add(work_ns));
-        (i64::try_from(room).unwrap_or(i64::MAX) >= lead)
+            .saturating_sub(now_ns.saturating_add(work_ns))
+            .saturating_add(slack_ns);
+        let slack = i64::try_from(slack_ns).unwrap_or(i64::MAX);
+        (i64::try_from(room).unwrap_or(i64::MAX) >= lead
+            && plan.reserve_ns.saturating_add(slack) < lead)
             .then(|| self.led_deep(plan, now_ns, work_ns, Some(lead), Measure::KeepAlive))
     }
 
@@ -4333,9 +4367,9 @@ impl Pacer {
             self.keep_alive_due(&plan, now_ns),
             plan.lead.is_keep_alive(),
         ) {
-            (true, false) if plan.lead.measure.is_none() => {
-                self.keep_alive_led(plan, now_ns, work_ns).unwrap_or(plan)
-            }
+            (true, false) if plan.lead.measure.is_none() => self
+                .keep_alive_led(plan, now_ns, work_ns, 0)
+                .unwrap_or(plan),
             (false, true) => self.off_ceiling(plan, work_ns),
             _ => plan,
         }
@@ -4351,24 +4385,30 @@ impl Pacer {
         self.keep_alive_e = self.reserve.reserve_ns();
     }
 
-    /// A keep-alive's reading, `excess` refreshes past the floor (F-1078):
-    /// at 0 it renewed the floor window, and judges nothing more; deeper,
-    /// it drains as any late frame, and starts no rise, proves or drops no
-    /// suspect and counts against no lowering's confirmation. Out of line:
-    /// a steady frame is none.
+    /// A keep-alive's reading, `late` refreshes past its target, against
+    /// the `floor` its own reading left (F-1078): at 0 it renewed the floor
+    /// window, and judges nothing more; deeper, it is counted deep whatever
+    /// that floor (its own reading may have aged the window out, the floor
+    /// rising to meet it), drains what lies past the floor as any late
+    /// frame, so the frames queued behind it are not blamed, and starts no
+    /// rise, proves or drops no suspect and counts against no lowering's
+    /// confirmation. Out of line: a steady frame is none.
     #[cold]
     #[inline(never)]
-    fn keep_alive_read(&mut self, excess: i64) {
-        if excess > 0 {
+    fn keep_alive_read(&mut self, late: i64, floor: i64) {
+        if late > 0 {
             self.counts.keep_alive_deep += 1;
-            self.drain(excess);
+        }
+        if late > floor {
+            self.drain(late - floor);
         }
     }
 
     /// `plan`, made at the ceiling for a check that was dropped before it
     /// started, or led deep for a recheck whose verdict came or that was
-    /// dropped before it started (F-780 (d)), led again as
-    /// [`Self::plan_at`] leads a frame, on its target.
+    /// dropped before it started (F-780 (d)), or for a keep-alive no longer
+    /// due (F-1078), led again as [`Self::plan_at`] leads a frame, on its
+    /// target.
     fn off_ceiling(&mut self, mut plan: Plan, work_ns: u64) -> Plan {
         let (m, lead) = self.lead(plan.after_idle && self.plan_kind != PacePlan::Call);
         plan.call_ns = add_signed(plan.target_ns, -m);
@@ -4628,8 +4668,11 @@ impl Pacer {
         if self.rechecking(&plan) && !plan.lead.is_check() {
             plan = self.recheck_led(plan, now_ns, work_ns);
         } else if self.keep_alive_e.is_some() && self.keep_alive_due(&plan, now_ns) {
-            // A lowering's keep-alive too ([`Self::kept_alive`]).
-            plan = self.keep_alive_led(plan, now_ns, work_ns).unwrap_or(plan);
+            // A lowering's keep-alive too ([`Self::kept_alive`]), a wake up
+            // to the tolerance late still one.
+            plan = self
+                .keep_alive_led(plan, now_ns, work_ns, tolerance)
+                .unwrap_or(plan);
         }
         (plan, waited)
     }
@@ -5404,7 +5447,7 @@ impl Pacer {
             self.recheck_at = None;
         }
         if frame.lead.is_keep_alive() {
-            self.keep_alive_read(late - floor);
+            self.keep_alive_read(late, floor);
             return;
         }
         // A reserve, cost or GPU miss is ours: it drains, and says nothing
@@ -5582,6 +5625,7 @@ impl Pacer {
         let Some((old, recheck, _)) = self.lowered_from.take() else {
             return;
         };
+        self.keep_alive_e = None;
         self.base = Some(old);
         // A lowest of 0 holds no recheck (F-1078): nothing lands shallower.
         self.recheck = (old > 0).then(|| Recheck::brought_back(recheck));
@@ -5626,6 +5670,7 @@ impl Pacer {
             Some((old, recheck, 0))
         } else if readings + 1 >= LOWEST_CONFIRM_READINGS {
             self.counts.lowest_confirms += 1;
+            self.keep_alive_e = None;
             None
         } else {
             Some((old, recheck, readings + 1))
@@ -5701,6 +5746,7 @@ impl Pacer {
         } else {
             None
         };
+
         self.lone_below = None;
     }
 
@@ -5779,6 +5825,7 @@ impl Pacer {
             // (F-805): its floor aged out above it.
             None if self.probe_gap_ns >= LADDER_DONE_GAP_NS => {
                 self.lowered_from = None;
+                self.keep_alive_e = None;
                 self.base = Some(floor);
                 self.probe_gap_ns = PROBE_FIRST_GAP_NS;
                 self.recheck_at = None;
@@ -6098,6 +6145,8 @@ mod tests {
         present_before: Option<Pacer>,
         /// The waits decided for a present deadline.
         present_waits: u64,
+        /// How late the host wakes from every wait.
+        wake_late: u64,
         /// Frame by frame, whether frame `id`'s GPU work waits for the GPU
         /// to wake (F-841): its G-time is `late_start` longer, and the
         /// pacer is told so ([`Warmth::Unwarmed`]) unless `blind`.
@@ -6175,6 +6224,7 @@ mod tests {
                 present: None,
                 present_before: None,
                 present_waits: 0,
+                wake_late: 0,
                 unwarmed_of: None,
                 late_start: 0,
                 blind: false,
@@ -6449,7 +6499,7 @@ mod tests {
                             );
                             self.present_waits += 1;
                         }
-                        self.deliver(at);
+                        self.deliver(at + self.wake_late);
                     }
                     other => panic!("{other:?} at {}", self.now),
                 }
@@ -11015,7 +11065,10 @@ mod tests {
 
     /// Whether every fall of E frame to frame, once the key's first warm
     /// plan anchored it (by frame 32), is one
-    /// [`RESERVE_STEP_DOWN`](crate::RESERVE_STEP_DOWN), at least
+    /// [`RESERVE_STEP_DOWN`](crate::RESERVE_STEP_DOWN), or less where the
+    /// reserve's floor cut the step short ([`PACED_RESERVE_MIN`](crate::PACED_RESERVE_MIN)
+    /// less the median of the newest G-times: -0.9 ms on [`DIRECT_GPU`], other
+    /// values while the start's or the entry's G-times are in it), at least
     /// [`FAST_CLEAN_FRAMES_PER_STEP_DOWN`](crate::FAST_CLEAN_FRAMES_PER_STEP_DOWN)
     /// frames after the fall before: PACE-3's own step at its own pace,
     /// nothing C4 adds lowers E (the owner's 2026-11-20 ruling).
@@ -11027,7 +11080,9 @@ mod tests {
             if let [Some(before), Some(after)] = *pair
                 && after < before
             {
-                if before - after != step {
+                // (was: `before - after != step`; T1 drawn's 200 seeds put
+                // E within a step of the floor: seed 63, -874.6 to -900 us.)
+                if before - after > step {
                     return Err(format!("frame {}: E {before} to {after}", id + 1));
                 }
                 if let Some(last) = fell
@@ -11096,11 +11151,15 @@ mod tests {
 
     /// T1 with E's anchor at the move into full screen drawn per seed from
     /// -1.2 to +1.5 ms ([`drawn_anchor`], [`direct_entered`]; F-1078 F-A):
-    /// an anchor at -0.6 ms or below is the window's relapse (B-08 at
-    /// -0.65, B-28 at -0.84 ms),
-    /// which the lowering's keep-alives hold through E's climb. An anchor
-    /// high enough lands the frames at 0 before C4's recheck: not trapped,
-    /// and printed so.
+    /// T1's bars hold with the lowering's keep-alives on, wherever E stands
+    /// at the move. It does not pin the keep-alive (was: "an anchor at -0.6
+    /// ms or below is the window's relapse ..., which the lowering's
+    /// keep-alives hold through E's climb"): the drawn need lands some
+    /// frames at 0 early in E's climb, which renews the window with no
+    /// keep-alive, and the build with none passes it (round 2, both council
+    /// reviews). [`a_full_screen_lowering_to_0_holds_through_es_climb`]
+    /// pins it. An anchor high enough lands the frames at 0 before C4's
+    /// recheck: not trapped, and printed so.
     #[test]
     fn a_full_screen_lowest_a_refresh_deep_is_rechecked_within_a_second_anchor_drawn() {
         direct_seeds(0..DIRECT_SEEDS, true);
@@ -11869,8 +11928,9 @@ mod tests {
         sim
     }
 
-    /// [`direct_anchored`] on the path `need`, with E standing within half a
-    /// step of `at_move` as the frames move into full screen
+    /// [`direct_anchored`] on the path `need`, with E standing at most half a
+    /// step above `at_move`, and less than a step and a half under it, as
+    /// the frames move into full screen
     /// ([`ENTRY_FRAMES`]): the window's E at 0.5 s (B-full-08 -0.60 ms,
     /// B-full-28 -0.79 ms, each within 0.05 ms of its E at the lowering).
     /// The composited entry's frames land a refresh past the startup's
@@ -12023,6 +12083,7 @@ mod tests {
         assert!(repeats <= 65, "{repeats} refreshes repeated: {case}");
         assert_eq!(sim.pacer.base, Some(0), "{case}");
         assert_eq!(sim.pacer.lowered_from, None, "confirmed: {case}");
+        assert_eq!(sim.pacer.keep_alive_e, None, "disarmed: {case}");
         if let Err(fall) = e_falls_by_steps(&e) {
             panic!("E fell by more than a step: {fall}: {case}");
         }
@@ -12104,42 +12165,398 @@ mod tests {
     /// keep-alive, led as a direct path needs, lands a refresh deep; it
     /// renews nothing and refutes nothing, and the floor window ages the
     /// newest depth-0 reading out [`FLOOR_SPAN`] after it, raising the
-    /// floor then.
+    /// floor then. Each keep-alive is counted deep, the last too, whose own
+    /// reading can age the window out and raise the floor to meet it (round
+    /// 2, the independent Opus review: the count read the keep-alive's
+    /// lateness past the floor its reading left, and missed that one). So
+    /// the turn runs at four offsets, 0.29 to 0.32 s (was: 0.3 s only), for
+    /// that edge.
     #[test]
     fn a_keep_alive_landing_deep_renews_and_refutes_nothing() {
-        // E at -1.0 ms at the move (was: E's first warm plan, see T7).
+        for turn in [290, 300, 310, 320] {
+            // E at -1.0 ms at the move (was: E's first warm plan, see T7).
+            let mut sim = direct_entered(0, FULL, need_1700, -1_000 * US as i64);
+            let mut e = Vec::new();
+            let (low, t_low) = run_to_low(&mut sim, &mut e);
+            run_to(&mut sim, t_low + turn * MS, &mut e);
+            sim.need_of = Some(need_3300);
+            let turned = sim.readings.len();
+            run_to(&mut sim, t_low + 3_000 * MS, &mut e);
+            // The frames in flight at the end are read, none started: a
+            // keep-alive started last is judged too.
+            if let Some(due) = sim.queue.iter().map(|&(due, _, _)| due).max() {
+                sim.deliver(due);
+            }
+            let counts = sim.pacer.counts();
+            let case = format!("turn {turn} ms, t_low {t_low}: {counts:?}");
+            assert!(counts.keep_alives >= 1, "{case}");
+            assert_eq!(counts.keep_alive_deep, counts.keep_alives, "{case}");
+            let newest_0 = (0..turned)
+                .rev()
+                .find(|&id| sim.readings[id].late <= 0)
+                .map(|id| sim.glasses[id])
+                .unwrap_or_else(|| panic!("no depth-0 reading: {case}"));
+            let rose = (turned..sim.readings.len())
+                .find(|&id| sim.readings[id].floor > 0)
+                .map(|id| sim.glasses[id])
+                .unwrap_or_else(|| panic!("never rose: {case}"));
+            let span = FLOOR_SPAN.as_nanos() as u64;
+            assert!(
+                (span..span + 4 * sim.period).contains(&(rose - newest_0)),
+                "the floor rose {} after the newest depth-0 reading: {case}",
+                rose - newest_0
+            );
+            assert!(back_above_0(&sim, low).is_some(), "{case}");
+        }
+    }
+
+    /// T13's paths past T7's: at 0 with E at 2.0 to 2.7 ms, under the
+    /// keep-alive's 2.78 ms on the panel.
+    fn need_2000(id: u64) -> i64 {
+        entry_need(id, 2_000 * US as i64)
+    }
+
+    fn need_2300(id: u64) -> i64 {
+        entry_need(id, 2_300 * US as i64)
+    }
+
+    fn need_2600(id: u64) -> i64 {
+        entry_need(id, 2_600 * US as i64)
+    }
+
+    fn need_2700(id: u64) -> i64 {
+        entry_need(id, 2_700 * US as i64)
+    }
+
+    /// The refreshes repeated on the glass from frame `from` to `to`.
+    fn repeated(sim: &Sim, from: usize, to: usize) -> u64 {
+        sim.frame_glass[from..to.min(sim.frame_glass.len())]
+            .windows(2)
+            .map(|pair| {
+                let gap = pair[1].expect("a glass") - pair[0].expect("a glass");
+                (gap + sim.period / 2) / sim.period - 1
+            })
+            .sum()
+    }
+
+    /// The most keep-alives a lowering with E at `e_low` can take on `sim`'s
+    /// display: one a step of E, until E reaches a third of the refresh
+    /// ([`Pacer::keep_alive_due`]).
+    fn keep_alive_bound(sim: &Sim, e_low: i64) -> u64 {
+        let step = PACED_MARGIN_STEP_UP.as_nanos() as i64;
+        u64::try_from((sim.period as i64 / 3 - e_low).div_euclid(step)).unwrap_or(0)
+    }
+
+    /// F-1078 round 2 (T13, the manager's case (2) of 2026-12-17, and the
+    /// cap council's record). A lowering made with E low on a path that
+    /// holds 0 once E reaches its need, from 1.2 to 2.6 ms, E at the move
+    /// from -1.0 to -0.65 ms: E climbs at its own pace, and the lowering is
+    /// kept and confirmed with at most three keep-alives (2.3 and 2.6 ms
+    /// take three). A need of 2.7 ms, 0.08 ms under the keep-alive's lead,
+    /// takes no more than the bound ([`keep_alive_bound`]); its count is
+    /// printed. (The council's climb on a 75 or 60 Hz grid needs a direct
+    /// entry on another display, a harness change: F-1135's fixtures.)
+    #[test]
+    fn a_stable_lowering_to_0_takes_at_most_three_keep_alives() {
+        let needs: [(&str, Need); 6] = [
+            ("1.2", need_1200),
+            ("1.7", need_1700),
+            ("2.0", need_2000),
+            ("2.3", need_2300),
+            ("2.6", need_2600),
+            ("2.7", need_2700),
+        ];
+        for (name, need) in needs {
+            for at_move in [-1_000, -800, -650] {
+                let mut sim = direct_entered(0, FULL, need, at_move * US as i64);
+                let mut e = Vec::new();
+                let (low, t_low) = run_to_low(&mut sim, &mut e);
+                // (was: lowest_confirms == 1, which counted the startup's.)
+                let confirms = sim.pacer.counts().lowest_confirms;
+                run_to(&mut sim, 15_000 * MS, &mut e);
+                let counts = sim.pacer.counts();
+                let e_low = e[low].expect("E at the lowering");
+                let bound = keep_alive_bound(&sim, e_low);
+                let case = format!(
+                    "need {name} ms, E {at_move} us at the move, E {e_low} at the lowering, \
+                     t_low {t_low}: {counts:?}"
+                );
+                if name == "2.7" {
+                    assert!(counts.keep_alives <= bound, "at most {bound}: {case}");
+                } else {
+                    assert!(counts.keep_alives <= 3, "{case}");
+                }
+                assert_eq!(counts.keep_alive_deep, 0, "{case}");
+                assert_eq!(back_above_0(&sim, low), None, "never above 0: {case}");
+                assert_eq!(counts.lowest_confirms, confirms + 1, "confirmed: {case}");
+                assert_eq!(sim.pacer.lowered_from, None, "{case}");
+                println!(
+                    "need {name} ms, E {at_move} us at the move: t_low {:.2} s, keep-alives {} \
+                     (bound {bound}), repeated from the lowering {}",
+                    t_low as f64 / 1e9,
+                    counts.keep_alives,
+                    repeated(&sim, low, sim.frame_glass.len())
+                );
+            }
+        }
+    }
+
+    /// A creep's present calls (T12): most late past the call slack, cost
+    /// misses E does not answer ([`crate::PACED_CALL_SLACK`]), the first
+    /// eight of every 120 on time, whose reserve misses step E up a few at
+    /// a time, about two steps a second at floor 0.
+    fn creep_8_in_120(id: u64) -> u64 {
+        if id % 120 < 8 { 0 } else { 400 * US }
+    }
+
+    /// [`creep_8_in_120`] with twelve on time: about 2.5 steps a second.
+    fn creep_12_in_120(id: u64) -> u64 {
+        if id % 120 < 12 { 0 } else { 400 * US }
+    }
+
+    /// F-1078 round 2 (T12, the manager's case (1) of 2026-12-17, and the
+    /// cap council's pin). T7's lowering, after which most present calls
+    /// come late ([`creep_8_in_120`], [`creep_12_in_120`]): the frames at
+    /// their own lead land a refresh late, most as cost misses, and E
+    /// creeps. Each step lets a keep-alive renew the window, so floor 0
+    /// holds, about one refresh in three repeated, until E reaches the
+    /// path's need (1.7 ms) and the lowering is confirmed: from the
+    /// lowering, 13.6 s and 539 refreshes repeated over 30 s at 8 of 120,
+    /// 10.6 s and 419 at 12 of 120, at most a keep-alive a step of E. A
+    /// cap of four keep-alives a lowering was tried and dropped (it split
+    /// the climb: 618 and 502 repeated, confirmed at about 31.9 and 22.3 s).
+    #[test]
+    fn a_creeping_e_holds_a_lowering_to_0_until_e_reaches_the_need() {
+        let need = 1_700 * US as i64;
+        let cases: [(&str, Late, u64, u64); 2] = [
+            ("8 of 120", creep_8_in_120, 560, 14_500 * MS),
+            ("12 of 120", creep_12_in_120, 440, 11_500 * MS),
+        ];
+        for (name, creep, most_repeated, last_step_by) in cases {
+            let mut sim = direct_entered(0, FULL, need_1700, -1_000 * US as i64);
+            let mut e = Vec::new();
+            let (low, t_low) = run_to_low(&mut sim, &mut e);
+            let confirms = sim.pacer.counts().lowest_confirms;
+            sim.call_late_of = Some(creep);
+            let first = sim.starts[0].target_ns;
+            let mut at_need_keep_alives = 0;
+            while sim.starts.last().expect("a frame").target_ns < first + t_low + 30_000 * MS {
+                let before = sim.pacer.counts().keep_alives;
+                let e_before = sim.pacer.reserve().reserve_ns();
+                sim.run(1);
+                e.push(sim.pacer.reserve().reserve_ns());
+                if sim.pacer.counts().keep_alives > before && e_before.is_some_and(|e| e >= need) {
+                    at_need_keep_alives += 1;
+                }
+            }
+            let counts = sim.pacer.counts();
+            let ups: Vec<usize> = (low + 1..e.len()).filter(|&id| e[id] > e[id - 1]).collect();
+            let at = |id: usize| sim.starts[id].target_ns - first - t_low;
+            let last_step = ups.last().map_or(0, |&id| at(id));
+            let reached = (low..e.len())
+                .find(|&id| e[id].is_some_and(|e| e >= need))
+                .unwrap_or(e.len());
+            let repeats = repeated(&sim, low, sim.frame_glass.len());
+            let after_need = repeated(&sim, reached, sim.frame_glass.len());
+            let case = format!(
+                "{name}: E {} steps, the last {last_step} after the lowering, {repeats} repeated \
+                 ({after_need} after E reached the need): {counts:?}",
+                ups.len()
+            );
+            println!("{case}");
+            assert!(ups.len() >= 25, "E crept: {case}");
+            assert_eq!(back_above_0(&sim, low), None, "never above 0: {case}");
+            assert_eq!(counts.lowest_confirms, confirms + 1, "confirmed: {case}");
+            assert!(counts.keep_alives <= ups.len() as u64, "{case}");
+            assert_eq!(counts.keep_alive_deep, 0, "{case}");
+            assert_eq!(at_need_keep_alives, 0, "none with E at the need: {case}");
+            assert!(repeats <= most_repeated, "{case}");
+            assert!(last_step <= last_step_by, "{case}");
+            assert!(after_need <= 2, "{case}");
+        }
+    }
+
+    /// F-1103's runs (the cap council, 2026-12-17), each from T7's lowering
+    /// with most present calls late, on so few on time that E never steps:
+    /// 3 or 6 of 120 on time, floor 0 for 1.02 s (40 refreshes repeated)
+    /// or 1.72 s (68) each lowering, lowered again every 5.88 s or 6.59 s
+    /// (the plain recheck the settle arms, not C4's full-screen one, by the
+    /// code); 6 of 60, floor 0 for the whole 30 s, 1187 refreshes repeated,
+    /// with no keep-alive and E frozen. Printed: each run's floor-0
+    /// stretches, how the reserve read its frames, and the counters that
+    /// say which mechanism holds the floor (rise checks, rebases,
+    /// rechecks). A probe: F-1103 turns it into a pin.
+    #[test]
+    #[ignore = "a probe for F-1103: prints the stuck-late and re-lowering runs"]
+    fn stuck_late_and_relowering_probe() {
+        fn three_in_120(id: u64) -> u64 {
+            if id % 120 < 3 { 0 } else { 400 * US }
+        }
+        fn six_in_120(id: u64) -> u64 {
+            if id % 120 < 6 { 0 } else { 400 * US }
+        }
+        fn six_in_60(id: u64) -> u64 {
+            if id % 60 < 6 { 0 } else { 400 * US }
+        }
+        let runs: [(&str, Late); 3] = [
+            ("3 of 120", three_in_120),
+            ("6 of 120", six_in_120),
+            ("6 of 60", six_in_60),
+        ];
+        for (name, creep) in runs {
+            let mut sim = direct_entered(0, FULL, need_1700, -1_000 * US as i64);
+            let mut e = Vec::new();
+            let (low, t_low) = run_to_low(&mut sim, &mut e);
+            let read_from = sim.readings.len();
+            let at_low = sim.pacer.counts();
+            sim.call_late_of = Some(creep);
+            run_to(&mut sim, t_low + 30_000 * MS, &mut e);
+            let first = sim.starts[0].target_ns;
+            let counts = sim.pacer.counts();
+            let mut stretches = Vec::new();
+            let mut from: Option<usize> = None;
+            for id in low..=sim.floors.len() {
+                let at_0 = sim.floors.get(id) == Some(&Some(0));
+                match (at_0, from) {
+                    (true, None) => from = Some(id),
+                    (false, Some(start)) => {
+                        let to = id.min(sim.starts.len() - 1);
+                        stretches.push(format!(
+                            "{:.2}+{:.2}s rep {}",
+                            (sim.starts[start].target_ns - first) as f64 / 1e9,
+                            (sim.starts[to].target_ns - sim.starts[start].target_ns) as f64 / 1e9,
+                            repeated(&sim, start, to)
+                        ));
+                        from = None;
+                    }
+                    _ => {}
+                }
+            }
+            let mut landings = std::collections::BTreeMap::new();
+            for reading in &sim.readings[read_from..] {
+                *landings
+                    .entry(format!("{:?}@{}", reading.landing, reading.late))
+                    .or_insert(0_u32) += 1;
+            }
+            println!(
+                "{name}: t_low {:.2} s, E {:?} to {:?}, {} repeated from the lowering",
+                t_low as f64 / 1e9,
+                e[low],
+                e.last().copied().flatten(),
+                repeated(&sim, low, sim.frame_glass.len())
+            );
+            println!(
+                "  floor-0 stretches (from the first frame): {}",
+                stretches.join(", ")
+            );
+            println!("  landings: {landings:?}");
+            println!(
+                "  since the lowering: rise checks {} (kept {}, proven {}, deep {}), rebases {}, \
+                 rechecks {}, full-screen rechecks {}, lowest restores {}, confirms {}, \
+                 keep-alives {}, floor rises {}, skips {}",
+                counts.rise_checks - at_low.rise_checks,
+                counts.rise_checks_kept - at_low.rise_checks_kept,
+                counts.rise_checks_proven - at_low.rise_checks_proven,
+                counts.rise_checks_deep - at_low.rise_checks_deep,
+                counts.rebases - at_low.rebases,
+                counts.rechecks - at_low.rechecks,
+                counts.full_screen_rechecks - at_low.full_screen_rechecks,
+                counts.lowest_restores - at_low.lowest_restores,
+                counts.lowest_confirms - at_low.lowest_confirms,
+                counts.keep_alives - at_low.keep_alives,
+                counts.floor_rises - at_low.floor_rises,
+                counts.skips - at_low.skips
+            );
+        }
+    }
+
+    /// F-1078 round 2 (T14, both council reviews). A present deadline's
+    /// frame is solved again at each decide ([`Pacer::present_plan_of`]):
+    /// woken for its keep-alive's start up to the start's tolerance late,
+    /// it is still the keep-alive, led as deep as its room, and T7's
+    /// lowering holds as on the plain path. Before, a wake 1 ns late left
+    /// the keep-alive less room than its lead, and the frame waited again
+    /// for its own start. Every frame after the lowering is asked for a
+    /// deadline already past (the first target it can make, as plain
+    /// demand) and woken 50 us late.
+    #[test]
+    fn a_present_deadlines_keep_alive_holds_through_a_late_wake() {
         let mut sim = direct_entered(0, FULL, need_1700, -1_000 * US as i64);
         let mut e = Vec::new();
         let (low, t_low) = run_to_low(&mut sim, &mut e);
-        run_to(&mut sim, t_low + 300 * MS, &mut e);
-        sim.need_of = Some(need_3300);
-        let turned = sim.readings.len();
-        run_to(&mut sim, t_low + 3_000 * MS, &mut e);
-        // The frames in flight at the end are read, none started: a
-        // keep-alive started last is judged too.
-        if let Some(due) = sim.queue.iter().map(|&(due, _, _)| due).max() {
-            sim.deliver(due);
-        }
+        sim.present = Some(1);
+        sim.wake_late = 50 * US;
+        run_to(&mut sim, 15_000 * MS, &mut e);
         let counts = sim.pacer.counts();
-        let case = format!("t_low {t_low}: {counts:?}");
-        assert!(counts.keep_alives >= 1, "{case}");
-        assert_eq!(counts.keep_alive_deep, counts.keep_alives, "{case}");
-        let newest_0 = (0..turned)
-            .rev()
-            .find(|&id| sim.readings[id].late <= 0)
-            .map(|id| sim.glasses[id])
-            .unwrap_or_else(|| panic!("no depth-0 reading: {case}"));
-        let rose = (turned..sim.readings.len())
-            .find(|&id| sim.readings[id].floor > 0)
-            .map(|id| sim.glasses[id])
-            .unwrap_or_else(|| panic!("never rose: {case}"));
-        let span = FLOOR_SPAN.as_nanos() as u64;
-        assert!(
-            (span..span + 4 * sim.period).contains(&(rose - newest_0)),
-            "the floor rose {} after the newest depth-0 reading: {case}",
-            rose - newest_0
+        let case = format!(
+            "t_low {t_low}, present waits {}: {counts:?}",
+            sim.present_waits
         );
-        assert!(back_above_0(&sim, low).is_some(), "{case}");
+        assert!(sim.present_waits > 0, "{case}");
+        assert!(
+            (1..=3).contains(&counts.keep_alives),
+            "1 to 3 keep-alives: {case}"
+        );
+        assert_eq!(counts.keep_alive_deep, 0, "{case}");
+        assert_eq!(back_above_0(&sim, low), None, "never above 0: {case}");
+        assert_eq!(sim.pacer.base, Some(0), "{case}");
+        assert_eq!(sim.pacer.lowered_from, None, "confirmed: {case}");
+    }
+
+    /// F-1078 round 2 (T15, both council reviews). A lowering's keep-alive
+    /// is armed only while it waits: confirmed (T7), or at a plan, path or
+    /// display change, it is disarmed, and no later frame tests for one.
+    #[test]
+    fn a_lowerings_keep_alive_is_disarmed_with_it() {
+        type Change = fn(&mut Pacer);
+        let changes: [(&str, Change); 3] = [
+            ("plan", |pacer| pacer.set_plan(PacePlan::Call)),
+            ("path", |pacer| pacer.set_path(PacePath::WINDOWED)),
+            ("display", |pacer| {
+                pacer.follow(DELL);
+            }),
+        ];
+        for (name, change) in changes {
+            let mut sim = direct_entered(0, FULL, need_1700, -1_000 * US as i64);
+            let mut e = Vec::new();
+            run_to_low(&mut sim, &mut e);
+            assert!(sim.pacer.keep_alive_e.is_some(), "{name}: armed");
+            change(&mut sim.pacer);
+            assert_eq!(sim.pacer.keep_alive_e, None, "{name}");
+        }
+    }
+
+    /// F-1078 round 2 (T16, the independent Opus review's finding 1). A
+    /// keep-alive's reading is counted deep whenever it landed past its
+    /// target, whatever the floor its own reading left: one whose reading
+    /// aged the window out raised the floor to meet it, and the count,
+    /// read against that floor, missed it (round 1's first T10 run: 11
+    /// keep-alives, 10 counted deep). It drains only what lies past that
+    /// floor. T10's four turns do not land a keep-alive's reading on the
+    /// window's edge since the room fix moved the keep-alives, so the rule
+    /// is pinned on the reading itself.
+    #[test]
+    fn a_keep_alive_landing_deep_is_counted_whatever_the_floor_its_reading_left() {
+        let mut sim = direct_entered(0, FULL, need_1700, -1_000 * US as i64);
+        let mut e = Vec::new();
+        run_to_low(&mut sim, &mut e);
+        // (late, the floor its reading left, counted deep, the skip it asks for)
+        for (late, floor, deep, skip) in [(0, 0, 0, 0), (1, 1, 1, 0), (1, 0, 1, 1), (2, 1, 1, 1)] {
+            let mut pacer = sim.pacer.clone();
+            pacer.skip_due = 0;
+            pacer.moved = None;
+            let before = pacer.counts();
+            pacer.keep_alive_read(late, floor);
+            let counts = pacer.counts();
+            let case = format!("late {late}, floor {floor}");
+            assert_eq!(
+                counts.keep_alive_deep - before.keep_alive_deep,
+                deep,
+                "{case}"
+            );
+            assert_eq!(counts.skips - before.skips, skip.min(1), "{case}");
+            assert_eq!(pacer.skip_due, skip, "{case}");
+        }
     }
 
     /// F-1078 C4 under the fixed-lead call plan (T11, the manager's C4
@@ -12179,9 +12596,8 @@ mod tests {
             );
             assert!(t_low <= 3_000 * MS, "floor 0 by 3 s: {t_low}: {case}");
             assert_eq!(back_above_0(&sim, low), None, "never above 0: {case}");
-            if trap {
-                assert!(counts.full_screen_rechecks >= 1, "{case}");
-            }
+            // (was: on the seeds the startup trapped at 1 only.)
+            assert!(counts.full_screen_rechecks >= 1, "{case}");
             assert_eq!(counts.keep_alives, 0, "{case}");
             let depths = sim.depths(frame_at(&sim, t_low + 3_000 * MS));
             let at_zero =
