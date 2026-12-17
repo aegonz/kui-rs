@@ -395,18 +395,19 @@ mod tests {
     use super::{REGISTERED, WakeBits};
     use crate::counted;
 
-    /// The longest park the tests ask for: only a failing run (a park a
-    /// signal did not end, or a lost unpark) spends it.
-    const PARK: Duration = Duration::from_mins(2);
+    /// The longest park the tests ask for, twice [`LATE`]: only a failing
+    /// run (a park a signal did not end, or a lost unpark) spends it.
+    const PARK: Duration = Duration::from_secs(10);
 
     /// The bound a park's return is judged by, in time counted over the
-    /// call ([`counted`]): a stop of the test process counts at most a
-    /// poll gap's cap, so only a park nothing ended reaches it. A try a
-    /// stop spoiled (a minute on the wall, less counted, where a park that
-    /// ran out could hide) is made again. The tests judge each park before
-    /// they read the word again, as a lost unpark leaves the signal's bit
-    /// set by the time the park runs out.
-    const LATE: Duration = Duration::from_mins(1);
+    /// call ([`counted`]): the 5 s the test held on the wall before it
+    /// counted. A stop of the test process counts at most a poll gap's
+    /// cap, so only a park nothing ended in time reaches it. A try a stop
+    /// spoiled (5 s on the wall, less counted, where a park that ran out
+    /// could hide) is made again. The tests judge each park before they
+    /// read the word again, as a lost unpark leaves the signal's bit set
+    /// by the time the park runs out.
+    const LATE: Duration = Duration::from_secs(5);
 
     /// The registration bit never reaches a caller. Once a wait has
     /// registered the thread, `pending` and the word `clear` returns leave

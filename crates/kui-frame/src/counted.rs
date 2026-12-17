@@ -9,8 +9,10 @@
 //! A call judged by its own time ([`while_running`]) reports its wall time
 //! too: a try a long stop spoiled is made again ([`unspoiled`]).
 //!
-//! Test-only: behind the `testing` feature, which no release build turns
-//! on.
+//! For tests only: behind the `testing` feature. No product build turns it
+//! on, but kui-render-bench takes kui-host with `testing` as a normal
+//! dependency, so the bench's own binaries (its benches and the timing
+//! check) compile this module; nothing in them calls it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
