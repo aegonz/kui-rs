@@ -521,6 +521,31 @@ pub struct Harness {
     disk: Option<SessionRun>,
 }
 
+/// Where a harness window hands its remembered values: to `disk`, a
+/// session on disk (`Harness::with_session`), when given, else to the
+/// harness's own hand-off, `remembered` ([`Harness::session_snapshot`]).
+/// `marks` counts the window's change marks either way.
+fn remember_share(
+    remembered: &Arc<Mutex<RememberHandOff>>,
+    marks: &Arc<AtomicU32>,
+    disk: Option<RememberShare>,
+) -> RememberShare {
+    let (hand_off, saves) = match disk {
+        Some(disk) => (disk.hand_off, Some(disk.changed)),
+        None => (Arc::clone(remembered), None),
+    };
+    let marks = Arc::clone(marks);
+    RememberShare {
+        hand_off,
+        changed: Box::new(move || {
+            marks.fetch_add(1, Ordering::Relaxed);
+            if let Some(saves) = &saves {
+                saves();
+            }
+        }),
+    }
+}
+
 impl Harness {
     /// A window of `env` with the default [`Config`] whose root node shows
     /// `root`, settled: its first frame built and presented (it is FULL),
@@ -694,19 +719,23 @@ impl Harness {
         harness
     }
 
-    /// [`Self::with_options`], with the window's session kept on disk in
-    /// `data_dir`'s `kui` folder, as a runner keeps it, when `options` ask
-    /// for one ([`WindowOptions::session`]): the values the last run there
-    /// remembered are restored before the app's setup claims any (none
-    /// saved under another epoch), the window hands what it remembers to
-    /// that session, and [`Self::end_run`] saves it, so the next harness
-    /// on `data_dir` is the app's next launch. The placement is not kept
-    /// (the harness shows no window), and `KUI_SESSION` is not read: the
-    /// test names the folder. With no session asked for, this is
-    /// [`Self::with_options`].
+    /// [`Self::with_options`], with the window's remembered values kept on
+    /// disk in `data_dir`'s `kui` folder, as a runner's session keeps them,
+    /// when `options` ask for a session ([`WindowOptions::session`]): the
+    /// values the last run there remembered are restored before the app's
+    /// setup claims any (none saved under another epoch), the window hands
+    /// what it remembers to that session, and [`Self::end_run`] saves it,
+    /// so the next harness on `data_dir` is the app's next launch. Call
+    /// [`Self::end_run`] before that next one: a harness dropped without it
+    /// leaves the session's store closing on the save thread. With no
+    /// session asked for, this is [`Self::with_options`].
     ///
-    /// The values go to the file, so [`Self::session_snapshot`] stays
-    /// empty; [`Self::session_marks`] counts as it does there.
+    /// Not a runner's whole session: the placement is not kept (the harness
+    /// shows no window), no launch marker is made (so a launch that dies
+    /// while restoring is not modelled), and `KUI_SESSION` is not read (the
+    /// test names the folder). The values go to the file, so
+    /// [`Self::session_snapshot`] stays empty; [`Self::session_marks`]
+    /// counts as it does there.
     ///
     /// # Panics
     ///
@@ -722,7 +751,11 @@ impl Harness {
             let dir = data_dir.join("kui");
             let (run, _) = SessionRun::open_in(&dir, session, options.resizable);
             let run = run.unwrap_or_else(|| panic!("the session in {} is read", dir.display()));
-            run.drop_another_epoch();
+            // As the runner's resolve: another instance's session (read
+            // only) is left as it is.
+            if run.saves() {
+                run.drop_another_epoch();
+            }
             run
         });
         let restored = (disk.as_ref())
@@ -745,12 +778,13 @@ impl Harness {
         harness
     }
 
-    /// End the run as a runner does at exit: the window's loop ends, so its
-    /// close handlers run and it hands its last remembered values over
-    /// ([`SetupCx::on_close`]); then a session on disk
-    /// ([`Self::with_session`]) finishes its launch and is saved, within
-    /// two minutes rather than a run's 500 ms, so a test the machine
-    /// freezes part way still saves.
+    /// End the run as a runner does at exit: the window's core finishes, so
+    /// its close handlers run and it hands its last remembered values over
+    /// ([`SetupCx::on_close`]); then a session on disk (`with_session`, with
+    /// kui-app's `session` feature) finishes its launch and is saved, within
+    /// two minutes rather than a run's 500 ms, so a test the machine freezes
+    /// part way still saves. Only that session's store is saved, not every
+    /// store in the process as a run's end does.
     ///
     /// # Panics
     ///
@@ -833,23 +867,7 @@ impl Harness {
         let host = Arc::new(FakeHost::new());
         let remembered = Arc::new(Mutex::new(RememberHandOff::default()));
         let remember_marks = Arc::new(AtomicU32::new(0));
-        // A session on disk takes the values; the marks count either way.
-        let (hand_off, saves) = match disk {
-            Some(disk) => (disk.hand_off, Some(disk.changed)),
-            None => (Arc::clone(&remembered), None),
-        };
-        let share = RememberShare {
-            hand_off,
-            changed: Box::new({
-                let marks = Arc::clone(&remember_marks);
-                move || {
-                    marks.fetch_add(1, Ordering::Relaxed);
-                    if let Some(saves) = &saves {
-                        saves();
-                    }
-                }
-            }),
-        };
+        let share = remember_share(&remembered, &remember_marks, disk);
         let (host_calls, _wakes) = HostCallCell::counting_routed(
             kui_host::window::WindowId::next(),
             Arc::clone(&host) as Arc<dyn JobRoute>,

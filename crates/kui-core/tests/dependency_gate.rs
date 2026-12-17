@@ -24,14 +24,14 @@
 //!   dependency: its gRPC crates come through kui-tokio's own `tonic`), and
 //!   `kui-time` behind its default `clock`, which also turns on `kui-app`'s
 //!   optional `kui-time` edge, and `kui-persist` behind its default
-//!   `persist`, which also turns on `kui-app`'s `session`: off, its whole
-//!   tree reaches neither `kui-persist` nor `kui-session`); `kui-reference`'s one KUI dependency,
-//!   normal and dev alike, is `kui`, and no other crate depends on `kui`
-//!   (M1 exit 1). Neither the core nor the host reaches either. `kui-icons`
-//!   is behind the default `default-theme` alone, beside the theme, and the
-//!   facade names no weight of its own: a facade with no theme links no
-//!   icon set, and one on the default theme links that theme's weights
-//!   (F-1070).
+//!   `persist`, which also turns on `kui-app`'s `session`; without
+//!   `persist`, its whole tree reaches neither `kui-persist` nor
+//!   `kui-session`). `kui-reference`'s one KUI dependency, normal and dev
+//!   alike, is `kui`, and no other crate depends on `kui` (M1 exit 1).
+//!   Neither the core nor the host reaches either. `kui-icons` is behind the
+//!   default `default-theme` alone, beside the theme, and the facade names no
+//!   weight of its own: a facade with no theme links no icon set, and one on
+//!   the default theme links that theme's weights (F-1070).
 //! - **The widgets** (w-design §2): `kui-widgets`' closure reaches no
 //!   crate the core must not, and among KUI crates only the core, what the
 //!   core may reach and the clock's crate, `kui-time` (the clock widget's
@@ -1311,15 +1311,25 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
     );
     // The defaults but `persist`: no store and no session anywhere in the
     // tree, so an app that turns it off builds neither (the facade's
-    // `tests/persist_link.rs` checks that nothing of either links).
+    // `tests/persist_link.rs` checks that nothing of either links, in the
+    // floor's `persist-off-link` step, which names the same features).
     let stores = ["kui-persist", "kui-session"];
     let defaults = tree(true, &[]);
     assert!(
         stores.iter().all(|name| defaults.contains(*name)),
         "control: kui's default build (with `persist`) reaches kui-persist and kui-session"
     );
+    let but_persist = facade_defaults_but_persist();
+    let step = format!("--features {but_persist} --test persist_link");
+    let floor_script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/v2-floor-check.sh");
+    let floor = std::fs::read_to_string(floor_script).expect("read the floor script");
+    assert!(
+        floor.contains(&step),
+        "the floor's persist-off-link step must run the facade's defaults but persist: `{step}`"
+    );
     for extra in [
-        &["--no-default-features", "--features", "default-theme,clock"][..],
+        &["--no-default-features", "--features", but_persist.as_str()][..],
         &["--no-default-features"][..],
     ] {
         let off = tree(true, extra);
@@ -1332,6 +1342,25 @@ fn the_facade_depends_on_exactly_the_crates_it_joins() {
              must stay optional, behind the facade's `persist` (kui-app's `session` is)"
         );
     }
+}
+
+/// The facade's default features but `persist`, as `cargo --features` takes
+/// them, from its manifest's `default` list, in its order.
+fn facade_defaults_but_persist() -> String {
+    let package = (metadata()["packages"].as_array().expect("packages").iter())
+        .find(|package| package["name"] == "kui")
+        .expect("kui in metadata");
+    let defaults = package["features"]["default"]
+        .as_array()
+        .expect("kui's default features");
+    let names: Vec<&str> = (defaults.iter())
+        .map(|name| name.as_str().expect("a feature name"))
+        .collect();
+    assert!(names.contains(&"persist"), "control: persist is a default");
+    (names.into_iter())
+        .filter(|&name| name != "persist")
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// `kui-audio` direct normal dependencies stay strictly `kui-types` and
