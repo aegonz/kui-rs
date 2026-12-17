@@ -210,6 +210,12 @@ pub struct CoreWindow {
     /// The app's handlers for an app event, composed in registration order
     /// ([`SetupCx::on_app_event`]).
     on_app_event: Option<AppEventHandler>,
+    /// Whether the app is active, as the host last reported it; active
+    /// until it reports otherwise.
+    app_active: bool,
+    /// The app's handlers for a change of [`Self::app_active`], composed in
+    /// registration order ([`SetupCx::on_app_active`]).
+    on_app_active: Option<AppActiveHandler>,
     /// The window's background colour as the host shows it (`F-219`), kept
     /// so an unchanged one makes no call.
     background: Option<Color>,
@@ -809,6 +815,35 @@ type CloseHandler = Box<dyn FnOnce(&mut Lease<'_>) + Send>;
 /// An app's handler for an app event ([`SetupCx::on_app_event`]).
 type AppEventHandler = Box<dyn FnMut(&mut AppEventCx<'_>, &AppEvent) + Send>;
 
+/// An app's handler for the app's active state ([`SetupCx::on_app_active`]).
+type AppActiveHandler = Box<dyn FnMut(&mut Lease<'_>, bool) + Send>;
+
+/// The handlers a window's setup registered ([`SetupCx`]), which the
+/// window then keeps.
+#[derive(Default)]
+struct Handlers {
+    on_appearance: Option<AppearanceHandler>,
+    on_locale: Option<LocaleHandler>,
+    on_close: Vec<CloseHandler>,
+    on_app_event: Option<AppEventHandler>,
+    on_app_active: Option<AppActiveHandler>,
+}
+
+/// Add `handler` after those `slot` holds, as [`compose_appearance`]
+/// does.
+fn compose_app_active(
+    slot: &mut Option<AppActiveHandler>,
+    mut handler: impl FnMut(&mut Lease<'_>, bool) + Send + 'static,
+) {
+    *slot = Some(match slot.take() {
+        Some(mut first) => Box::new(move |lease, active| {
+            first(lease, active);
+            handler(lease, active);
+        }),
+        None => Box::new(handler),
+    });
+}
+
 /// Add `handler` after those `slot` holds, as [`compose_appearance`]
 /// does.
 fn compose_app_event(
@@ -1020,10 +1055,7 @@ pub struct SetupCx<'w> {
     lease: Lease<'w>,
     viewport: Viewport,
     appearance: SystemAppearance,
-    on_appearance: Option<AppearanceHandler>,
-    on_locale: Option<LocaleHandler>,
-    on_close: Vec<CloseHandler>,
-    on_app_event: Option<AppEventHandler>,
+    handlers: Handlers,
     background: Option<Color>,
     #[cfg(feature = "metrics")]
     counts: Arc<WindowCounts>,
@@ -1084,7 +1116,7 @@ impl<'w> SetupCx<'w> {
     /// one registered runs, in registration order. None runs on a steady
     /// frame.
     pub fn on_appearance(&mut self, handler: impl FnMut(&mut AppearanceCx<'_>) + Send + 'static) {
-        compose_appearance(&mut self.on_appearance, handler);
+        compose_appearance(&mut self.handlers.on_appearance, handler);
     }
 
     /// Run `handler` on the UI thread each time the OS light or dark colour
@@ -1114,7 +1146,7 @@ impl<'w> SetupCx<'w> {
     /// formats in a phase (reading [`kui_core::phase::Rd::locale`]) follows
     /// them with no handler.
     pub fn on_locale(&mut self, handler: impl FnMut(&mut LocaleCx<'_>) + Send + 'static) {
-        compose_locale(&mut self.on_locale, handler);
+        compose_locale(&mut self.handlers.on_locale, handler);
     }
 
     /// Run `handler` once on the UI thread as the window's loop ends (its
@@ -1135,7 +1167,7 @@ impl<'w> SetupCx<'w> {
     /// answers `Lost`. Work that must finish belongs in the exit hook,
     /// which can wait for it ([`crate::ExitCx::wait`]).
     pub fn on_close(&mut self, handler: impl FnOnce(&mut Lease<'_>) + Send + 'static) {
-        self.on_close.push(Box::new(handler));
+        self.handlers.on_close.push(Box::new(handler));
     }
 
     /// Run `handler` on the UI thread for each app event the OS sends: a
@@ -1168,7 +1200,23 @@ impl<'w> SetupCx<'w> {
         &mut self,
         handler: impl FnMut(&mut AppEventCx<'_>, &AppEvent) + Send + 'static,
     ) {
-        compose_app_event(&mut self.on_app_event, handler);
+        compose_app_event(&mut self.handlers.on_app_event, handler);
+    }
+
+    /// Run `handler` on the UI thread, with the window's lease and the new
+    /// state, each time the app resigns active (`false`) or becomes active
+    /// again (`true`), in order with the window's input: the input that
+    /// came before it is dispatched first. The window opens taking the app
+    /// as active; when the app is not active yet as the window opens (an
+    /// app launched in the background, or a launch whose activation lands
+    /// just after the window shows) the handlers run with `false` before
+    /// any input, and with `true` once it is active. Handlers
+    /// compose: each one registered runs, in registration order. None runs
+    /// on a steady frame. `kui::App` closes the window's tooltips on a
+    /// resign, and opens none while the app is inactive, as AppKit's
+    /// windows do.
+    pub fn on_app_active(&mut self, handler: impl FnMut(&mut Lease<'_>, bool) + Send + 'static) {
+        compose_app_active(&mut self.handlers.on_app_active, handler);
     }
 
     /// The window's counts, to read from another thread (`metrics`).
@@ -1254,53 +1302,31 @@ impl CoreWindow {
         unrooted.set_viewport(viewport.width, viewport.height, viewport.scale);
         unrooted.set_motion_cap(os_motion_cap(appearance));
         #[cfg(feature = "metrics")]
-        let (body, on_appearance, on_locale, on_close, on_app, setup_bg, timings, probe) = {
+        let (body, handlers, setup_bg, timings, probe) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
                 appearance,
-                on_appearance: None,
-                on_locale: None,
-                on_close: Vec::new(),
-                on_app_event: None,
+                handlers: Handlers::default(),
                 background: None,
                 counts: Arc::clone(&counts),
                 timings: None,
                 probe: None,
             };
             let body = root(&mut cx);
-            (
-                body,
-                cx.on_appearance,
-                cx.on_locale,
-                cx.on_close,
-                cx.on_app_event,
-                cx.background,
-                cx.timings,
-                cx.probe,
-            )
+            (body, cx.handlers, cx.background, cx.timings, cx.probe)
         };
         #[cfg(not(feature = "metrics"))]
-        let (body, on_appearance, on_locale, on_close, on_app, setup_bg) = {
+        let (body, handlers, setup_bg) = {
             let mut cx = SetupCx {
                 lease: unrooted.lease(),
                 viewport,
                 appearance,
-                on_appearance: None,
-                on_locale: None,
-                on_close: Vec::new(),
-                on_app_event: None,
+                handlers: Handlers::default(),
                 background: None,
             };
             let body = root(&mut cx);
-            (
-                body,
-                cx.on_appearance,
-                cx.on_locale,
-                cx.on_close,
-                cx.on_app_event,
-                cx.background,
-            )
+            (body, cx.handlers, cx.background)
         };
         let mut phases = unrooted.root(body);
         // A pin in setup runs no locale handler: the setup formatted with it.
@@ -1334,10 +1360,12 @@ impl CoreWindow {
             remembered: None,
             host_jobs: Vec::new(),
             appearance,
-            on_appearance,
-            on_locale,
-            on_close,
-            on_app_event: on_app,
+            on_appearance: handlers.on_appearance,
+            on_locale: handlers.on_locale,
+            on_close: handlers.on_close,
+            on_app_event: handlers.on_app_event,
+            app_active: true,
+            on_app_active: handlers.on_app_active,
             background: None,
             pending_surface_background: None,
             clear_background: None,
@@ -1618,6 +1646,30 @@ impl CoreWindow {
     /// app takes them.
     pub const fn takes_app_events(&self) -> bool {
         self.on_app_event.is_some()
+    }
+
+    /// Whether the app is active, as the host last reported it
+    /// ([`SetupCx::on_app_active`]).
+    pub const fn app_active(&self) -> bool {
+        self.app_active
+    }
+
+    /// Run `handler` on each change of the app's active state, after those
+    /// registered before ([`SetupCx::on_app_active`]).
+    pub fn on_app_active(&mut self, handler: impl FnMut(&mut Lease<'_>, bool) + Send + 'static) {
+        compose_app_active(&mut self.on_app_active, handler);
+    }
+
+    /// Run the app's handlers for the app's active state, in registration
+    /// order.
+    #[cold]
+    #[inline(never)]
+    fn notify_app_active(&mut self) {
+        let Some(mut handler) = self.on_app_active.take() else {
+            return;
+        };
+        handler(&mut self.phases.lease(), self.app_active);
+        self.on_app_active = Some(handler);
     }
 
     /// Run the app's handlers for an app event, in registration order.
@@ -2400,6 +2452,17 @@ impl<T: Drawable> UiCore<T> for CoreWindow {
                     self.dispatch(now);
                 }
                 self.apply_locale(facts);
+                return self.phases.wants_frame();
+            }
+            // In order with input, as an app event: a tip the input before
+            // it showed is closed by the handlers before a frame declares it.
+            WindowEvent::AppActiveChanged { active } if self.app_active != *active => {
+                if !self.pending.is_empty() {
+                    self.dispatch(now);
+                }
+                self.app_active = *active;
+                self.notify_app_active();
+                self.settle_locale(LocaleChange::NONE);
                 return self.phases.wants_frame();
             }
             // In order with input, as an app event: the input that came

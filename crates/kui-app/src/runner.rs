@@ -119,6 +119,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -126,7 +127,7 @@ use kui_core::phase::{Body, Config};
 use kui_frame::GpuPrewarm;
 use kui_frame::link_thread::{LinkHandle, LinkThread};
 use kui_host::app::app_events::AppEventSink;
-use kui_host::app::background::BackgroundWatch;
+use kui_host::app::background::{ActiveWatch, BackgroundWatch, app_active};
 use kui_host::app::clipboard::{ClipboardService, SystemClipboardService};
 use kui_host::app::event_clock::{EventClock, OsInputKind};
 use kui_host::app::host_calls::{
@@ -733,6 +734,9 @@ enum Notice {
     SystemPreferences,
     /// The scroll bar's track-click choice changed to this (F-978).
     ScrollTrackJumps(bool),
+    /// The app's active state changed: its watch kept the new one
+    /// (`Open::app_active_seen`), which the notice reads, as the newest.
+    AppActive,
     /// The menu bar's Quit, the OS's quit request ([`QuitRequests`]) or a
     /// quit signal ([`SignalQuit`]), and why.
     Quit(ExitReason),
@@ -1176,6 +1180,16 @@ struct Open {
     /// and dropped with it, so it never outlives the window (`None` off
     /// macOS).
     _scroll_observer: Option<ScrollTrackJumpsObserver>,
+    /// Whether the app is active, as the loop was last given it; active
+    /// (the core's own) until the first is taken.
+    app_active: bool,
+    /// The app's state as its watch last saw it, on the main thread: read
+    /// before each window event is handed on ([`hand_on`]) and at the
+    /// watch's notice.
+    app_active_seen: Arc<AtomicBool>,
+    /// The app's will-resign and did-become-active notifications, observed
+    /// while the window is open (`None` off macOS).
+    _active_watch: Option<ActiveWatch>,
     /// The window's scale, as winit last reported it.
     scale: f64,
     /// A stale scale change was just dropped ([`scale_step`]).
@@ -1941,6 +1955,17 @@ impl App {
         let scroll_observer = ScrollTrackJumpsObserver::new(move |jumps| {
             let _ = proxy.send_event(Notice::ScrollTrackJumps(jumps));
         });
+        // Before the read below, as the observers above. The state is kept
+        // as well as posted: winit hands the notice on at the end of its
+        // batch, after the key window's loss of key, and each window event
+        // reads the state first (`hand_on`).
+        let proxy = self.proxy.clone();
+        let app_active_seen = Arc::new(AtomicBool::new(true));
+        let seen = Arc::clone(&app_active_seen);
+        let active_watch = ActiveWatch::install(move |active| {
+            seen.store(active, Ordering::Relaxed);
+            let _ = proxy.send_event(Notice::AppActive);
+        });
         window.set_visible(true);
         window.focus_window();
         probe!("shown");
@@ -1959,6 +1984,9 @@ impl App {
             _preferences: preferences,
             input_preferences: InputPreferences::default(),
             _scroll_observer: scroll_observer,
+            app_active: true,
+            app_active_seen,
+            _active_watch: active_watch,
             scale,
             scale_dropped: false,
             closing: None,
@@ -1978,6 +2006,13 @@ impl App {
         // track-click choice: sent before any input, and only when the OS's
         // differ from the core's own. The observer brings its changes.
         open.follow_input_preferences(InputPreferences::read());
+        // An app not active as its window opens (launched in the
+        // background, or a launch whose activation lands just after the
+        // window shows) tells the window before any input; its watch brings
+        // the activation. Off macOS the app is taken as active.
+        let active = app_active().unwrap_or(true);
+        open.app_active_seen.store(active, Ordering::Relaxed);
+        open.follow_app_active(active);
         Ok(open)
     }
 
@@ -2368,6 +2403,16 @@ impl Open {
         }
     }
 
+    /// Give the loop `AppActiveChanged` when `active` differs from what it
+    /// last took: on the main thread, as the window opens and at each of
+    /// the app's resign and become-active notifications.
+    fn follow_app_active(&mut self, active: bool) {
+        let mut last = self.app_active;
+        if sync_app_active(&mut last, active, |event| self.send(event)) {
+            self.app_active = last;
+        }
+    }
+
     /// Send `event` to the loop ([`Outbox::send`]); whether it reaches the
     /// loop, sent or waiting. A full channel (the loop drains 64 per
     /// iteration, so one a UI thread stopped draining) refuses an event that
@@ -2451,6 +2496,42 @@ fn sync_input_preferences(
     taken
 }
 
+/// Hand `inputs`, one window event's, on through `send`, after the app's
+/// state as its watch last saw it (`seen`) when it differs from `last`,
+/// the state the loop last took (F-1085). As another app activates,
+/// AppKit sends the key window's loss of key after its will-resign, which
+/// the watch sees at once, and before the notice the watch posts, which
+/// winit hands on at the end of its batch: so the window takes the resign
+/// before the blur, and the notice then changes nothing. Any other event
+/// of the batch after a change also finds the new state (kui-host's
+/// `app::background` has the order). Per window event, one load and one
+/// compare on the main thread.
+fn hand_on(
+    seen: &AtomicBool,
+    last: &mut bool,
+    inputs: impl IntoIterator<Item = HostEvent>,
+    mut send: impl FnMut(HostEvent) -> bool,
+) {
+    sync_app_active(last, seen.load(Ordering::Relaxed), &mut send);
+    for input in inputs {
+        send(input);
+    }
+}
+
+/// Send `AppActiveChanged` through `send` when `now` differs from `last`,
+/// the state last taken, and keep `now` only when `send` took it. Whether
+/// it sent one that was taken.
+fn sync_app_active(last: &mut bool, now: bool, send: impl FnOnce(HostEvent) -> bool) -> bool {
+    if now == *last {
+        return false;
+    }
+    let taken = send(HostEvent::AppActiveChanged { active: now });
+    if taken {
+        *last = now;
+    }
+    taken
+}
+
 impl ApplicationHandler<Notice> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.open.is_some() {
@@ -2521,12 +2602,19 @@ impl ApplicationHandler<Notice> for App {
         // The translator first, while the OS event is current: it stamps
         // the input and keeps the modifiers, the cursor and the scale.
         let translated = open.translator.translate(&event, &mut clock.borrow_mut());
-        for mut input in translated {
+        let window = open.calls.host_id();
+        let inputs = translated.into_iter().map(|mut input| {
             // A loss of key to the window's own sheet: the host's table
             // knows it, the translator does not.
-            host.tag_focus_loss(open.calls.host_id(), &mut input);
-            open.send(input);
-        }
+            host.tag_focus_loss(window, &mut input);
+            input
+        });
+        // The app's state first, as its watch saw it (F-1085).
+        let mut last = open.app_active;
+        hand_on(&open.app_active_seen, &mut last, inputs, |event| {
+            open.send(event)
+        });
+        open.app_active = last;
         if keyboard_access {
             let now = open.input_preferences.reread_full_keyboard_access();
             open.follow_input_preferences(now);
@@ -2607,6 +2695,13 @@ impl ApplicationHandler<Notice> for App {
             Notice::SystemPreferences => {
                 if let Some(open) = &mut self.open {
                     open.follow_system_preferences();
+                }
+            }
+            // Ignored once the close has begun, as the window is going.
+            Notice::AppActive => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.closing.is_none()) {
+                    let active = open.app_active_seen.load(Ordering::Relaxed);
+                    open.follow_app_active(active);
                 }
             }
             // Ignored once the close has begun, as the window is going.
@@ -4053,6 +4148,81 @@ mod tests {
             }
         ));
         assert_eq!(sent.len(), 1, "an unchanged reading sends nothing");
+    }
+
+    /// The app's active state goes to the loop only when it changed since
+    /// the last one taken (active, the core's own, at first), and a refused
+    /// one is sent again at the next notification.
+    #[test]
+    fn the_app_s_active_state_is_sent_on_a_change_and_again_after_a_refusal() {
+        let mut last = true;
+        let mut sent = Vec::new();
+        let mut sync = |last: &mut bool, now, taken| {
+            sync_app_active(last, now, |event| {
+                sent.push(event);
+                taken
+            })
+        };
+        assert!(
+            !sync(&mut last, true, true),
+            "the core's own state is not sent"
+        );
+        assert!(!sync(&mut last, false, false));
+        assert!(last, "a refusal keeps the last taken");
+        assert!(sync(&mut last, false, true));
+        assert!(!last);
+        assert!(
+            !sync(&mut last, false, true),
+            "an unchanged state sends nothing"
+        );
+        assert!(sync(&mut last, true, true));
+        assert!(last);
+        let changes: Vec<bool> = sent
+            .iter()
+            .map(|event| match event {
+                HostEvent::AppActiveChanged { active } => *active,
+                other => panic!("not the app's state: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [false, false, true],
+            "the refused one, then each change"
+        );
+    }
+
+    /// A window event's inputs go after the app's state when the watch saw
+    /// it change (the blur after the resign), and alone when it did not;
+    /// the watch's later notice then changes nothing.
+    #[test]
+    fn the_app_s_state_goes_before_an_event_s_inputs_and_its_notice_then_sends_nothing() {
+        let (seen, mut last, mut sent) = (AtomicBool::new(true), true, Vec::new());
+        let mut take = |last: &mut bool| {
+            hand_on(&seen, last, [HostEvent::RedrawRequested], |event| {
+                sent.push(match event {
+                    HostEvent::AppActiveChanged { active } => format!("app {active}"),
+                    HostEvent::RedrawRequested => "input".to_owned(),
+                    other => panic!("not sent here: {other:?}"),
+                });
+                true
+            });
+        };
+        take(&mut last);
+        seen.store(false, Ordering::Relaxed);
+        take(&mut last);
+        assert!(!last, "the resign taken");
+        take(&mut last);
+        let notice = sync_app_active(&mut last, seen.load(Ordering::Relaxed), |_| {
+            panic!("the notice sent the resign again")
+        });
+        assert!(!notice);
+        seen.store(true, Ordering::Relaxed);
+        take(&mut last);
+        assert_eq!(
+            sent,
+            ["input", "app false", "input", "input", "app true", "input"],
+            "the state before the inputs of the event that found it changed"
+        );
     }
 
     /// An input setting (F-928) goes to the loop only when it changed since

@@ -1838,6 +1838,15 @@ impl Harness {
         self.send(WindowEvent::LocaleChanged(facts));
     }
 
+    /// The app resigns active (`false`) or becomes active (`true`), as the
+    /// main thread reports it; the next step runs the window's
+    /// `on_app_active` handlers ([`SetupCx::on_app_active`]) with it, in
+    /// order with the input sent before and after. The window starts
+    /// taking the app as active, and a state equal to the last runs none.
+    pub fn app_active(&self, active: bool) {
+        self.send(WindowEvent::AppActiveChanged { active });
+    }
+
     /// The OS input settings change, as the main thread reports them when
     /// the track-click choice's observer reports a change (F-978) or, for
     /// Full Keyboard Access, after a Tab is sent (B-pop2); the next step
