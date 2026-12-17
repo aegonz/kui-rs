@@ -20,9 +20,22 @@ use crate::{MigrateError, Persisted, caught, fs, load};
 pub struct StoreOptions {
     /// How long the value must stay unchanged before it is saved: a lone
     /// change saves this long after it. 200 ms by default.
+    ///
+    /// A change reads no clock (it is one atomic step on the UI thread):
+    /// the save thread times the quiet period from when it first sees the
+    /// newest change, at its wake (a burst's first change wakes it) or at
+    /// its next look, which is each time the period it timed ends. So a
+    /// lone change saves `quiet` after it (and the wake's latency), and the
+    /// last of several saves between `quiet` and twice `quiet` after it: at
+    /// most one more quiet period of changes at risk if the process dies.
     pub quiet: Duration,
     /// The longest a change waits while changes keep coming: a continuous
     /// drag saves once per ceiling. 1 s by default.
+    ///
+    /// Timed from when the save thread first sees the burst: its wake by
+    /// the burst's first change, so late by the wake's latency, or by the
+    /// rest of a pass the thread is in (at worst one save of another store,
+    /// or a flush's wait for a busy store, `BUSY_BOUND`).
     pub ceiling: Duration,
     /// How far each save reaches. [`Durability::Full`] by default.
     pub durability: Durability,
@@ -345,13 +358,11 @@ struct Shared<T> {
     io: Mutex<Io>,
     pull: Option<Pull<T>>,
     /// The change count, whether a change is unsaved, and whether the
-    /// burst since the last save began woke the save thread, with the
-    /// burst's first change's time. A change is one atomic step on it, so a
-    /// `touch` takes no lock; a save clears the unsaved bit with a
-    /// compare-and-swap, which fails if a change came meanwhile.
+    /// burst since the last save began woke the save thread. A change is
+    /// one atomic step on it and reads no clock, so a `touch` takes no
+    /// lock; a save clears the unsaved bit with a compare-and-swap, which
+    /// fails if a change came meanwhile.
     mark: Mark,
-    /// The last change (0: none yet).
-    last_change: AtomicU64,
     /// The newest change count whose value the file holds.
     saved: AtomicU64,
     /// Flushes of this store waiting.
@@ -417,6 +428,13 @@ struct Io {
     failures: u32,
     failed_seq: u64,
     failed_at: Tick,
+    /// The change count the save thread last saw unsaved, and when it first
+    /// saw it: the quiet period runs from there.
+    seen_seq: u64,
+    seen_at: Tick,
+    /// When the save thread first saw the open burst (0: not since the last
+    /// save began): the ceiling runs from there.
+    burst_seen: Tick,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -555,6 +573,9 @@ impl<T: Persisted> Store<T> {
             failures: 0,
             failed_seq: 0,
             failed_at: 0,
+            seen_seq: 0,
+            seen_at: 0,
+            burst_seen: 0,
         };
         if saves && loaded.opened == Opened::Loaded {
             // The file holds this value: a save of an equal one writes
@@ -583,7 +604,6 @@ impl<T: Persisted> Store<T> {
             io: Mutex::new(io),
             pull,
             mark: Mark::new(),
-            last_change: AtomicU64::new(0),
             saved: AtomicU64::new(0),
             flush_wanted: AtomicUsize::new(0),
             busy: AtomicBool::new(false),
@@ -642,8 +662,9 @@ impl<T: Persisted> Store<T> {
     }
 
     /// Marks the value changed without writing it: what the pull reads
-    /// from changed, so the next save runs it. Takes no lock: one atomic
-    /// step, and an unpark of the save thread for a burst's first change.
+    /// from changed, so the next save runs it. Takes no lock and reads no
+    /// clock: one atomic step, and an unpark of the save thread for a
+    /// burst's first change.
     /// A save that began before it saves again after.
     pub fn touch(&self) {
         let wake = self.shared.changed();
@@ -853,11 +874,8 @@ impl<T: Persisted> Shared<T> {
             }
             return false;
         }
-        let now = saver::now();
-        // Before the mark, so a save thread that sees the change sees its
-        // time too.
-        self.last_change.store(now, Ordering::Relaxed);
-        let change = self.mark.change(now, &DIRTY_STORES);
+        // No clock read: the save thread times the change when it sees it.
+        let change = self.mark.change(&DIRTY_STORES);
         // A saved store has no open burst: its first change always wakes.
         debug_assert!(!change.was_clean || change.opened);
         change.opened
@@ -995,6 +1013,7 @@ impl<T: Persisted> Shared<T> {
             let Some(seq) = self.mark.begin_save() else {
                 return Outcome::Clean;
             };
+            io.burst_seen = 0;
             if held.torn == Some(Torn::Edit) {
                 return self.block(io, seq, SaveError::Interrupted);
             }
@@ -1161,7 +1180,7 @@ impl<T: Persisted> Job for Shared<T> {
         // No handle is left to change a closing store: it saves at once.
         let closing = self.closing.load(Ordering::Acquire);
         let urgent = mode.flush_all || (mode.flushing && (closing || self.wants_flush()));
-        let io = lock(&self.io);
+        let mut io = lock(&self.io);
         if io.blocked == Some(seq) {
             return Due::Idle;
         }
@@ -1178,19 +1197,28 @@ impl<T: Persisted> Job for Shared<T> {
             };
             return Due::at(io.failed_at.saturating_add(saver::ticks(wait)), now);
         }
-        drop(io);
         if urgent || closing || mode.soon || self.soon.load(Ordering::Relaxed) {
             return Due::Now;
         }
-        let last = self.last_change.load(Ordering::Relaxed);
-        // No first change since a save began (one is running, or ended
-        // without settling): time it from the last change.
-        let first = match self.mark.first() {
-            0 => last,
-            first => first,
-        };
-        let quiet = last.saturating_add(saver::ticks(self.options.quiet));
-        let ceiling = first.saturating_add(saver::ticks(self.options.ceiling));
+        // A change reads no clock: the quiet period runs from the first
+        // look that saw this count, the ceiling from the first look that
+        // saw the burst (see `StoreOptions`). The time is read here, after
+        // the mark: `now`, read before it, could come before the change.
+        let new_count = io.seen_seq != seq || io.seen_at == 0;
+        if new_count || io.burst_seen == 0 {
+            let seen = saver::now();
+            if new_count {
+                io.seen_seq = seq;
+                io.seen_at = seen;
+            }
+            if io.burst_seen == 0 {
+                io.burst_seen = seen;
+            }
+        }
+        let quiet = io.seen_at.saturating_add(saver::ticks(self.options.quiet));
+        let ceiling = io
+            .burst_seen
+            .saturating_add(saver::ticks(self.options.ceiling));
         Due::at(quiet.min(ceiling), now)
     }
 
@@ -1208,6 +1236,7 @@ impl<T: Persisted> Job for Shared<T> {
                 let Some(seq) = self.mark.begin_save() else {
                     return Outcome::Clean;
                 };
+                io.burst_seen = 0;
                 self.fail(&mut io, seq, SaveError::Interrupted)
             }
         }

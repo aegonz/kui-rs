@@ -3,10 +3,8 @@
 //! the save thread. Every change and the save's first step are one atomic
 //! read-modify-write each on the same word, so a change is either in the
 //! count a save writes, or opens the next burst and wakes the thread. A
-//! change needs no lock for it: `Store::touch` takes none.
-//!
-//! The first change of a burst also keeps its time, for the store's
-//! ceiling; that time decides no wake.
+//! change needs no lock for it: `Store::touch` takes none, and reads no
+//! clock (the save thread times the changes it sees).
 //!
 //! The process's count of unsaved stores (`saver::DIRTY_STORES`, which a
 //! flush of every store and `save_all_soon` read as "nothing to do" at 0)
@@ -48,16 +46,12 @@ pub(crate) struct Change {
 
 pub(crate) struct Mark {
     bits: AtomicU64,
-    /// When the open burst's first change came (0: none since the last
-    /// save began), for the ceiling.
-    first: AtomicU64,
 }
 
 impl Mark {
     pub(crate) fn new() -> Self {
         Self {
             bits: AtomicU64::new(0),
-            first: AtomicU64::new(0),
         }
     }
 
@@ -66,17 +60,10 @@ impl Mark {
         self.bits.load(Ordering::Acquire)
     }
 
-    /// When the open burst's first change came; 0 when none has since the
-    /// last save began, or its time is not stored yet.
-    pub(crate) fn first(&self) -> u64 {
-        self.first.load(Ordering::Relaxed)
-    }
-
-    /// One change, at `now`: the count goes up, the store is unsaved, and
-    /// the burst is open. The change that opens it stores its time. A
-    /// change from saved adds one to `unsaved` first (and takes it back if
-    /// another change got there before it).
-    pub(crate) fn change(&self, now: u64, unsaved: &AtomicUsize) -> Change {
+    /// One change: the count goes up, the store is unsaved, and the burst
+    /// is open. A change from saved adds one to `unsaved` first (and takes
+    /// it back if another change got there before it).
+    pub(crate) fn change(&self, unsaved: &AtomicUsize) -> Change {
         // Only a guess for the exchange: the exchange that succeeds reads
         // the mark it replaces with Acquire, and every decision below is
         // made on that value. A failed one (or a spurious failure of the
@@ -101,18 +88,8 @@ impl Mark {
                 }
             }
         }
-        let opened = before & BURST == 0;
-        if opened {
-            // After the save's `first = 0` whenever this change came after
-            // the save's step (that step closed the burst, and this change
-            // read its write), so an open burst never keeps a 0 here. An
-            // opener the save already counted may store its time after the
-            // save's 0: the store reads as clean or as a newer burst, and
-            // the ceiling times from a moment a little early.
-            self.first.store(now, Ordering::Relaxed);
-        }
         Change {
-            opened,
+            opened: before & BURST == 0,
             was_clean: before & DIRTY == 0,
         }
     }
@@ -126,8 +103,6 @@ impl Mark {
         if !dirty(self.load()) {
             return None;
         }
-        // Before the burst closes: see `change`.
-        self.first.store(0, Ordering::Relaxed);
         let bits = self.bits.fetch_and(!BURST, Ordering::AcqRel);
         Some(count(bits))
     }

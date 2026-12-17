@@ -56,7 +56,9 @@
 //! saves, parked while every store is clean) writes it:
 //! - once the value has been quiet for [`StoreOptions::quiet`] (200 ms), or
 //!   at the latest [`StoreOptions::ceiling`] (1 s) into a burst of changes,
-//!   so a continuous drag saves once a second;
+//!   so a continuous drag saves once a second (a change reads no clock: the
+//!   thread times the changes it sees, so the last of several saves up to
+//!   one more quiet period after it);
 //! - serialized under the store's lock into a buffer it reuses, then, outside
 //!   the lock: skipped when the bytes equal the file's; parsed back, and
 //!   refused if they would not load ([`SaveError::WouldNotLoad`]); written;

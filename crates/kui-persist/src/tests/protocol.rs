@@ -727,6 +727,99 @@ fn a_save_that_dies_part_way_is_timed_from_the_last_change() {
     store.abandon();
 }
 
+/// A change reads no clock: the save thread times the quiet period from
+/// the first look that saw the newest change count, and the ceiling from
+/// the first look that saw the burst. A look that finds no new change keeps
+/// both; one that finds a new count starts the quiet period again; a
+/// save's first step closes the burst, so the next one is timed afresh.
+/// A look reads its own time after the mark, never the caller's (read
+/// before it). The save thread may look too, at any pass: each sighting
+/// lies between a clock read before the change and one after the look.
+#[test]
+fn the_save_thread_times_the_changes_it_sees() {
+    let hour = std::time::Duration::from_hours(1);
+    // A look at the caller's time `now`: when the store is due, and a
+    // clock read after the look.
+    let look = |job: &dyn crate::saver::Job, now| match job.due(now, Mode::default()) {
+        Due::At(when) => (when, saver::now()),
+        other => panic!("{other:?} at {now}"),
+    };
+    // A clock read strictly after `t`.
+    let past = |t| loop {
+        let now = saver::now();
+        if now > t {
+            break now;
+        }
+        std::hint::spin_loop();
+    };
+    // The quiet period, under a ceiling that never comes first.
+    let quiet = saver::ticks(hour);
+    let options = StoreOptions {
+        quiet: hour,
+        ceiling: 3 * hour,
+        ..manual()
+    };
+    let dir = TempDir::new("sightings-quiet");
+    let (store, _) = Store::<Prefs>::open(dir.path(), options).expect("open");
+    let job = store.job();
+    let before = saver::now();
+    store.set(prefs("dim", 15));
+    let (first, after) = look(job, saver::now());
+    assert!(
+        (before + quiet..=after + quiet).contains(&first),
+        "the quiet period is not timed from the change's first sighting"
+    );
+    assert_eq!(
+        look(job, saver::now()).0,
+        first,
+        "a look with no new change moved it"
+    );
+    // The burst is open: this change wakes nothing. The look is given a
+    // time read before the change: its own, read after the mark, counts.
+    let stale = saver::now();
+    let before = past(stale);
+    store.set(prefs("dim", 16));
+    let (second, after) = look(job, stale);
+    assert!(
+        (before + quiet..=after + quiet).contains(&second),
+        "a new change did not restart the quiet period at its sighting"
+    );
+    store.abandon();
+    // The ceiling, under a quiet period that never comes first.
+    let ceiling = saver::ticks(hour);
+    let options = StoreOptions {
+        quiet: 2 * hour,
+        ceiling: hour,
+        ..manual()
+    };
+    let dir = TempDir::new("sightings-ceiling");
+    let (store, _) = Store::<Prefs>::open(dir.path(), options).expect("open");
+    let job = store.job();
+    let before = saver::now();
+    store.set(prefs("dim", 15));
+    let (first, after) = look(job, saver::now());
+    assert!(
+        (before + ceiling..=after + ceiling).contains(&first),
+        "the ceiling is not timed from the burst's first sighting"
+    );
+    store.set(prefs("dim", 16));
+    assert_eq!(
+        look(job, saver::now()).0,
+        first,
+        "a later change in the burst moved its ceiling"
+    );
+    // A save closes the burst; the next change opens a new one.
+    assert!(store.save_now().is_ok());
+    let before = saver::now();
+    store.set(prefs("dim", 17));
+    let (next, after) = look(job, saver::now());
+    assert!(
+        (before + ceiling..=after + ceiling).contains(&next),
+        "the new burst's ceiling is not timed from its own first sighting"
+    );
+    store.abandon();
+}
+
 /// A folder sync the volume refuses falls back to a plain `fsync`, and one
 /// refused even so counts as made: no debt is left for every flush to fail
 /// on.

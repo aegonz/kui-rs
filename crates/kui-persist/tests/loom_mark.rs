@@ -98,8 +98,8 @@ enum Arm {
 }
 
 /// One change; `true` when it opened a burst (the caller wakes the thread).
-fn change(store: &Store, now: u64) -> bool {
-    let change = store.mark.change(now, &store.unsaved);
+fn change(store: &Store) -> bool {
+    let change = store.mark.change(&store.unsaved);
     assert!(
         !change.was_clean || change.opened,
         "a change from saved woke nothing"
@@ -192,11 +192,11 @@ fn model(arm: Arm) {
         let toucher = {
             let store = Arc::clone(&store);
             thread::spawn(move || {
-                for now in 1..=2 {
-                    if change(&store, now) {
+                for touch in 1..=2 {
+                    if change(&store) {
                         store.park.unpark();
                     }
-                    if now == 1 && matches!(arm, Arm::Plain) {
+                    if touch == 1 && matches!(arm, Arm::Plain) {
                         observe(&store);
                     }
                 }
@@ -205,7 +205,7 @@ fn model(arm: Arm) {
         // The set, on this thread, under the value lock.
         let opened = {
             let _held = store.value.lock().expect("not poisoned");
-            change(&store, 3)
+            change(&store)
         };
         if opened {
             store.park.unpark();
@@ -252,27 +252,4 @@ fn a_change_after_a_refused_save_wakes_the_thread() {
 #[test]
 fn a_retired_store_leaves_the_count_at_zero() {
     model(Arm::Retired);
-}
-
-/// A burst opened after a save's first step keeps its first change's time:
-/// the save zeroes the time before it closes the burst, so an opener that
-/// read the closed burst stores its time after the zero. With the two steps
-/// the other way round, the zero could land after the opener's time, and
-/// the store's ceiling would never start for that burst.
-#[test]
-fn a_burst_opened_after_a_save_began_keeps_its_time() {
-    loom::model(|| {
-        let mark = Arc::new(Mark::new());
-        let unsaved = Arc::new(AtomicUsize::new(0));
-        mark.change(1, &unsaved);
-        let saver = {
-            let mark = Arc::clone(&mark);
-            thread::spawn(move || mark.begin_save())
-        };
-        let change = mark.change(2, &unsaved);
-        saver.join().expect("the save").expect("unsaved");
-        if change.opened {
-            assert_eq!(mark.first(), 2, "an open burst lost its time");
-        }
-    });
 }
