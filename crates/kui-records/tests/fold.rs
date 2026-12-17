@@ -232,8 +232,11 @@ fn parent_of(local: &RowLocal) -> u32 {
     local.parent().map_or(u32::MAX, RowIndex::get)
 }
 
+/// A delta of a window with live ranges, which takes its shell's range
+/// room on every delta it builds.
 fn build(flags: DeltaFlags, ops: &[Op]) -> FrameDelta {
     let mut delta = FrameDelta::with_capacity(TEST_CAPACITY);
+    delta.take_range_room();
     build_into(&mut delta, flags, ops);
     delta
 }
@@ -1325,7 +1328,8 @@ fn passing_the_budget_overflows_until_a_full_delta() {
 }
 
 /// A fold whose range writes or frees would pass the older delta's room
-/// overflows instead of growing a list.
+/// overflows instead of growing a list, and so does one into a shell that
+/// never took its range room.
 #[test]
 fn range_lists_past_their_room_overflow_the_fold() {
     let room = DeltaCapacity {
@@ -1343,7 +1347,17 @@ fn range_lists_past_their_room_overflow_the_fold() {
         }
         delta
     };
+    // A shell that never took its range room (a window with no chart
+    // built it) folds no range change.
     let mut older = FrameDelta::with_capacity(room);
+    assert!(
+        older.absorb_newer(&ranges(&[0])).overflowed,
+        "no range room taken"
+    );
+    assert!(older.absorb_newer(&ranges(&[0])).overflowed, "until a FULL");
+
+    let mut older = FrameDelta::with_capacity(room);
+    older.take_range_room();
     assert!(!older.absorb_newer(&ranges(&[0, 1])).overflowed);
     assert_eq!(older.ranges().len(), 2);
     assert!(
@@ -1357,11 +1371,71 @@ fn range_lists_past_their_room_overflow_the_fold() {
     );
 
     let mut older = FrameDelta::with_capacity(room);
+    older.take_range_room();
     let mut frees = FrameDelta::new();
     for index in 0..3 {
         frees.free_range(range_id(index, 1));
     }
     assert!(older.absorb_newer(&frees).overflowed, "three frees");
+}
+
+/// A range written again within its room reuses its space in the
+/// accumulated delta, so the fold's room check counts none of its bytes:
+/// rewriting a large range frame after frame folds within a budget that
+/// holds it once. A write past its room still counts whole, and overflows.
+#[test]
+fn a_range_rewritten_within_its_room_folds_within_the_budget() {
+    let plot = PropId::new(1, 1).expect("24-bit index");
+    let points = |count: usize, value: f32| vec![[0.5_f32, value]; count];
+    let range = |count: usize, value: f32| {
+        let mut delta = FrameDelta::with_capacity(TEST_CAPACITY);
+        delta
+            .write_range(range_id(3, 1), plot, 0.0, &points(count, value), false)
+            .expect("fits");
+        delta
+    };
+    let mut accumulated = range(4096, 0.0);
+    // Room for the range once, and half again.
+    let budget = 3 * accumulated.arena().len() as usize / 2;
+    for frame in 1..=8 {
+        let newer = range(4096, frame as f32);
+        let report = accumulated.absorb_newer_within(&newer, budget);
+        assert!(!report.overflowed, "frame {frame}");
+        let held = accumulated.ranges()[0];
+        assert_eq!(
+            accumulated.range_points(&held),
+            &points(4096, frame as f32)[..]
+        );
+    }
+    assert_eq!(accumulated.ranges().len(), 1);
+    assert!(
+        accumulated
+            .absorb_newer_within(&range(4098, 9.0), budget)
+            .overflowed,
+        "past its room: pushed whole, past the budget"
+    );
+}
+
+/// The fold counts the bytes of a range write it keeps, and none for one
+/// it drops as stale.
+#[test]
+fn the_fold_copies_no_bytes_for_a_stale_range_write() {
+    let plot = PropId::new(1, 1).expect("24-bit index");
+    let points = [[0.0_f32, 1.0]; 8];
+    let range = |generation: u32| {
+        let mut delta = FrameDelta::with_capacity(TEST_CAPACITY);
+        delta
+            .write_range(range_id(3, generation), plot, 0.0, &points, false)
+            .expect("fits");
+        delta
+    };
+    let mut accumulated = range(2);
+    let report = accumulated.absorb_newer(&range(1));
+    assert!(!report.overflowed);
+    assert_eq!(report.bytes_copied, 0, "an older generation: dropped");
+    assert_eq!(accumulated.ranges()[0].id, range_id(3, 2));
+    let report = accumulated.absorb_newer(&range(3));
+    assert_eq!(report.bytes_copied, size_of_val(&points), "kept");
 }
 
 #[test]

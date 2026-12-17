@@ -198,9 +198,14 @@ impl FrameDelta {
         }
         for write in &newer.ranges {
             let points = newer.range_points(write);
-            // The newer write was built within `u32::MAX` points.
-            let _ = self.write_range(write.id, write.plot, write.base_y, points, write.in_band);
-            report.bytes_copied += size_of_val(points);
+            // The newer write was built within `RANGE_MAX_POINTS` points. A
+            // stale write is dropped, and copies nothing.
+            if self
+                .put_range(write.id, write.plot, write.base_y, points, write.in_band)
+                .unwrap_or(false)
+            {
+                report.bytes_copied += size_of_val(points);
+            }
         }
         report.entries += newer.rekeys.len()
             + newer.removed.len()
@@ -218,11 +223,16 @@ impl FrameDelta {
     /// Whether replaying `newer` here stays within `budget_bytes` and every
     /// capacity, so it allocates nothing. Each of `newer`'s entries adds at
     /// most one entry here, and its index bounds say how far this delta's
-    /// index would have to reach.
+    /// index would have to reach. Its arena bounds the bytes the replay
+    /// pushes, less those of range writes that reuse their room here
+    /// ([`FrameDelta::range_bytes_reused`]).
     fn holds_room_for(&self, newer: &Self, budget_bytes: usize) -> bool {
         let fits = |len: usize, more: usize, capacity: usize| len + more <= capacity;
         let bytes = self.bytes.len() as usize;
-        let more_bytes = newer.bytes.len() as usize;
+        // A range written again within its room here pushes nothing.
+        let reused = self.range_bytes_reused(newer);
+        debug_assert!(reused <= newer.bytes.len() as usize);
+        let more_bytes = (newer.bytes.len() as usize).saturating_sub(reused);
         fits(bytes, more_bytes, budget_bytes.min(self.bytes.capacity()))
             && fits(self.runs.len(), newer.runs.len(), self.runs.capacity())
             && fits(

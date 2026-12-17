@@ -417,11 +417,12 @@ pub struct DeltaCapacity {
     /// this bounds how many it holds before the vector grows.
     pub runs: usize,
     /// Removals, order edits, row writes, palette writes, range writes and
-    /// range frees, each.
+    /// range frees, each. The range lists take theirs on the shell's first
+    /// range write or free, so a window with no chart reserves none.
     pub edits: usize,
-    /// The largest segment or row index expected, plus one: the private
-    /// index's length, and the rekey list's, since an index has at most
-    /// one rekey.
+    /// The largest segment, row or range index expected, plus one: the
+    /// private index's length (its range part taken with the range lists),
+    /// and the rekey list's, since an index has at most one rekey.
     pub ids: usize,
 }
 
@@ -498,7 +499,8 @@ impl Index {
             epoch: 1,
             segments: Vec::with_capacity(ids),
             props: Vec::with_capacity(ids),
-            ranges: Vec::with_capacity(ids),
+            // Taken with the range lists, on the first range write or free.
+            ranges: Vec::new(),
             segment_bound: 0,
             prop_bound: 0,
             range_bound: 0,
@@ -731,6 +733,17 @@ pub struct FrameDelta {
     pub(crate) slots: Vec<SlotAssign>,
     index: Index,
     slot_index: SlotIndex,
+    /// The range lists' room (range writes and frees, and range indexes)
+    /// the shell takes on its first range write or free.
+    range_room: RangeRoom,
+}
+
+/// The room a shell's range lists take when it first writes or frees a
+/// range ([`DeltaCapacity::edits`] and [`DeltaCapacity::ids`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct RangeRoom {
+    edits: usize,
+    ids: usize,
 }
 
 impl Default for FrameDelta {
@@ -803,11 +816,14 @@ impl FrameDelta {
             slots: Vec::new(),
             index: Index::new(0),
             slot_index: SlotIndex::new(false),
+            range_room: RangeRoom::default(),
         }
     }
 
     /// An empty delta with room for `capacity`, and for an assignment of
-    /// every glyph slot ([`GLYPH_SLOTS`]).
+    /// every glyph slot ([`GLYPH_SLOTS`]). The range lists take their room
+    /// on the first range write or free: a window with no chart reserves
+    /// none.
     pub fn with_capacity(capacity: DeltaCapacity) -> Self {
         Self {
             bytes: AlignedArena::with_capacity(capacity.arena_bytes),
@@ -819,11 +835,13 @@ impl FrameDelta {
             rows: Vec::with_capacity(capacity.edits),
             removed_rows: Vec::with_capacity(capacity.edits),
             palette: Vec::with_capacity(capacity.edits),
-            ranges: Vec::with_capacity(capacity.edits),
-            freed_ranges: Vec::with_capacity(capacity.edits),
             slots: Vec::with_capacity(GLYPH_SLOTS as usize),
             index: Index::new(capacity.ids),
             slot_index: SlotIndex::new(true),
+            range_room: RangeRoom {
+                edits: capacity.edits,
+                ids: capacity.ids,
+            },
             ..Self::new()
         }
     }
@@ -856,6 +874,29 @@ impl FrameDelta {
         }
         self.index.reset();
         self.clear_slots();
+    }
+
+    /// Take the range lists' room ([`DeltaCapacity::edits`] and
+    /// [`DeltaCapacity::ids`]) if this shell has not yet; after that, a
+    /// no-op. The first range write or free takes it. A window with live
+    /// ranges also takes it on every delta it builds, so a shell it built
+    /// on a frame that wrote no range still has room to fold a newer
+    /// delta's: a fold never grows a list, and a shell with no range room
+    /// overflows a fold that carries range changes.
+    #[inline]
+    pub fn take_range_room(&mut self) {
+        // The first call reserves both lists: one compare covers both.
+        if self.ranges.capacity() == 0 {
+            self.reserve_range_room();
+        }
+    }
+
+    #[cold]
+    fn reserve_range_room(&mut self) {
+        let RangeRoom { edits, ids } = self.range_room;
+        self.ranges.reserve_exact(edits);
+        self.freed_ranges.reserve_exact(edits);
+        self.index.ranges.reserve_exact(ids);
     }
 
     /// Drop every slot assignment.
@@ -1086,20 +1127,35 @@ impl FrameDelta {
         points: &[[f32; 2]],
         in_band: bool,
     ) -> Result<(), RangeTooLong> {
+        self.put_range(id, plot, base_y, points, in_band)
+            .map(|_| ())
+    }
+
+    /// [`Self::write_range`], saying whether it kept the write (`false`:
+    /// stale, ignored).
+    pub(crate) fn put_range(
+        &mut self,
+        id: RangeId,
+        plot: PropId,
+        base_y: f32,
+        points: &[[f32; 2]],
+        in_band: bool,
+    ) -> Result<bool, RangeTooLong> {
         let count = u32::try_from(points.len())
             .ok()
             .filter(|&count| count <= RANGE_MAX_POINTS)
             .ok_or(RangeTooLong {
                 count: points.len(),
             })?;
+        self.take_range_room();
         let slot = self.index.range(id.index());
         if slot.write != NONE && self.ranges[slot.write as usize].id.generation() > id.generation()
         {
-            return Ok(());
+            return Ok(false);
         }
         if slot.remove != NONE {
             if self.freed_ranges[slot.remove as usize].generation() >= id.generation() {
-                return Ok(());
+                return Ok(false);
             }
             self.drop_range_free(slot.remove);
         }
@@ -1128,7 +1184,7 @@ impl FrameDelta {
             self.ranges.push(write);
             self.index.range_mut(id.index()).write = at;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Free whatever range is live at `id`'s index with a generation not
@@ -1137,6 +1193,7 @@ impl FrameDelta {
     /// the newest generation asked for, and never carries both a write and
     /// a free.
     pub fn free_range(&mut self, id: RangeId) {
+        self.take_range_room();
         let slot = self.index.range(id.index());
         if slot.remove != NONE
             && self.freed_ranges[slot.remove as usize].generation() >= id.generation()
@@ -1377,6 +1434,35 @@ impl FrameDelta {
     /// without growing.
     pub(crate) fn index_holds(&self, newer: &Self) -> bool {
         self.index.holds(&newer.index)
+    }
+
+    /// The bytes of `newer`'s arena that its range writes hold and that
+    /// folding them here pushes nothing for: a write of a range this delta
+    /// writes too, either stale against it or within its room, so the
+    /// replay writes over the room here or drops it. Each write holds its
+    /// room in `newer`'s arena (a push pads to 16 bytes), and nothing else
+    /// does, so `newer`'s arena less these still bounds what the replay
+    /// pushes. One index lookup per write of `newer`'s.
+    pub(crate) fn range_bytes_reused(&self, newer: &Self) -> usize {
+        if self.ranges.is_empty() {
+            return 0;
+        }
+        newer
+            .ranges
+            .iter()
+            .filter(|write| {
+                let slot = self.index.range(write.id.index());
+                slot.write != NONE && {
+                    let held = &self.ranges[slot.write as usize];
+                    // Stale: the replay drops it. Within the held write's
+                    // room: the replay writes over that room.
+                    let stale = held.id.generation() > write.id.generation();
+                    let within = write.count <= held.room;
+                    stale || within
+                }
+            })
+            .map(|write| write.room as usize * size_of::<[f32; 2]>())
+            .sum()
     }
 
     /// Whether folding `newer`'s rekeys here fits the rekey list without
@@ -1776,7 +1862,8 @@ impl SegmentRecorder<'_> {
     /// [`Run::SERIES_AREA`]. Its other bits are dropped, since the encoder
     /// reads [`Run::SNAPPED_PLAIN`] and [`Run::WIDE`] as an exact
     /// footprint, which a run of given bounds never has. A run that joins
-    /// the one before it keeps the flags both have.
+    /// the one before it keeps the flags both have; a series run never
+    /// joins one.
     ///
     /// ```
     /// # use kui_records::*;
@@ -1840,6 +1927,11 @@ impl SegmentRecorder<'_> {
             && let Some(last) = delta.runs.last_mut()
             && last.kind == run.kind
             && last.row == run.row
+            // Each series draw is a run of its own: a damaged frame can trim
+            // one series to the chunks a rect meets, and a line run never
+            // takes an area run's class (which would draw both through the
+            // general pipeline).
+            && run.kind != KindId::SeriesDraw
         {
             debug_assert_eq!(last.offset as usize + last.byte_len(), run.offset as usize);
             last.count += run.count;
@@ -2230,9 +2322,9 @@ mod tests {
                 "{order:?}"
             );
         }
-        // A series run keeps the mode its records allow; a line joined by
-        // an area keeps neither bit, and the pipeline of an area with a
-        // line, which draws every record, draws the run.
+        // A series run keeps the class its records allow. Series never
+        // join: each draw is a run of its own, so a line next to an area
+        // (or a line) keeps its own class, never the general one.
         let line = crate::SeriesDrawRec::line(0, 0, Paint::slot(1), 1.0, RowIndex::ZERO);
         let area = crate::SeriesDrawRec::area(0, 1, Paint::slot(1), 0.0, RowIndex::ZERO);
         let topped = area.with_line(Paint::slot(2), 1.0);
@@ -2249,9 +2341,10 @@ mod tests {
         assert_eq!(
             flags_of(&|s| {
                 series(s, line);
+                series(s, line);
                 series(s, area);
             }),
-            [0]
+            [Run::SERIES_LINE, Run::SERIES_LINE, Run::SERIES_AREA]
         );
     }
 
@@ -2520,6 +2613,48 @@ mod tests {
 
     fn points(n: u32, value: f32) -> Vec<[f32; 2]> {
         (0..n).map(|i| [i as f32, value]).collect()
+    }
+
+    /// A shell reserves no range room until it first writes or frees a
+    /// range: a window with no chart holds none. That first call takes the
+    /// room its capacity names, and a reset keeps it.
+    #[test]
+    fn a_shell_takes_its_range_room_on_its_first_range() {
+        let capacity = DeltaCapacity::STARTING;
+        let room = |delta: &FrameDelta| {
+            [
+                delta.ranges.capacity(),
+                delta.freed_ranges.capacity(),
+                delta.index.ranges.capacity(),
+            ]
+        };
+        let mut delta = FrameDelta::with_capacity(capacity);
+        assert_eq!(room(&delta), [0; 3], "a new shell");
+        let mut segment = delta.begin_segment(header(0, 0, 1));
+        segment.push(&[quad(1)]);
+        segment.finish();
+        delta.write_row(
+            PropId::new(1, 0).expect("24-bit index"),
+            RowLocal::new(None, RowKind::Scroll),
+        );
+        delta.remove_segment(seg(3, 0));
+        assert_eq!(room(&delta), [0; 3], "a chart-free frame");
+
+        let plot = PropId::new(2, 1).expect("24-bit index");
+        delta
+            .write_range(range(5, 1), plot, 0.0, &points(4, 1.0), false)
+            .expect("fits");
+        let [writes, frees, indexes] = room(&delta);
+        assert!(writes >= capacity.edits && frees >= capacity.edits && indexes >= capacity.ids);
+        delta.reset();
+        assert_eq!(room(&delta), [writes, frees, indexes], "a reset keeps it");
+
+        let mut first_free = FrameDelta::with_capacity(capacity);
+        first_free.free_range(range(5, 1));
+        assert!(
+            first_free.freed_ranges.capacity() >= capacity.edits,
+            "a free takes it too"
+        );
     }
 
     #[test]
