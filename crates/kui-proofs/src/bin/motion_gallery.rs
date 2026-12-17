@@ -466,6 +466,7 @@ impl Context {
             LeadCause::Unwarmed => 2,
             LeadCause::Recheck => 3,
             LeadCause::Check => 4,
+            LeadCause::KeepAlive => 5,
         }
     }
 
@@ -475,6 +476,7 @@ impl Context {
             2 => LeadCause::Unwarmed,
             3 => LeadCause::Recheck,
             4 => LeadCause::Check,
+            5 => LeadCause::KeepAlive,
             _ => LeadCause::Warm,
         }
     }
@@ -1432,6 +1434,7 @@ const fn lead_name(lead: LeadCause) -> &'static str {
         LeadCause::Unwarmed => "unwarmed",
         LeadCause::Recheck => "recheck",
         LeadCause::Check => "check",
+        LeadCause::KeepAlive => "keep-alive",
     }
 }
 
