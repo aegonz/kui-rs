@@ -234,12 +234,17 @@ fn entered(cx: &mut EventCx<'_>) {
         shown: Shown::of(node, tip, now),
     });
     // All eight deadlines held, or a delay past the clock's end: no tip this
-    // time (shown at once, it would flicker over a moving pointer).
-    if !now
-        .checked_add(delay)
-        .is_some_and(|at| lease.arm_deadline(host, Some(at)))
-        && let Some(body) = lease.body_mut::<TipHostBody>(host)
-    {
+    // time (shown at once, it would flicker over a moving pointer). A wait
+    // this enter replaced (an outer tip's) leaves no deadline armed: its wake
+    // would find nothing to do.
+    let armed = match now.checked_add(delay) {
+        Some(at) => lease.arm_deadline(host, Some(at)),
+        None => {
+            let _ = lease.arm_deadline(host, None);
+            false
+        }
+    };
+    if !armed && let Some(body) = lease.body_mut::<TipHostBody>(host) {
         body.pending = None;
     }
 }

@@ -19,8 +19,8 @@ use kui_counters::alloc::{Counting, Snapshot};
 use kui_records::{DeltaCapacity, FrameDelta};
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextStyle};
 use kui_widgets::{
-    AppRoot, Button, Component, LabelBody, Lay, ScrollState, Spacer, TIP_DELAY, Ui, Widget,
-    WidgetProps,
+    AppRoot, Button, Component, LabelBody, Lay, Popup, PopupState, ScrollState, Spacer, TIP_DELAY,
+    Ui, Widget, WidgetProps,
 };
 
 #[global_allocator]
@@ -172,6 +172,8 @@ kui_core::state! {
         shift: kui_core::cells::Local<f32>,
         /// Tip `e` is left out of the view.
         hide: kui_core::cells::Local<bool>,
+        /// A sheet over [`Scene::Rows`], which takes the hover.
+        sheet: kui_core::cells::Local<PopupState>,
     }
 }
 
@@ -189,6 +191,9 @@ enum Scene {
     /// A 300-point row of three [`Lined`] controls, the middle one flexed,
     /// each in a tip or not; tight across when `tight`.
     Layout { tips: bool, tight: bool },
+    /// An outer tip (`outer`, the default delay) around a 40x20 box and an
+    /// inner tip (`inner`) of this delay.
+    Nested(Duration),
 }
 
 #[derive(PartialEq)]
@@ -266,6 +271,24 @@ impl Page {
                 self.named("outer", outer);
             });
         });
+        let sheet = *ui.read(&page.sheet);
+        let closed = PopupState::closer(Shift::sheet(self.shift));
+        ui.popup(&sheet, Popup::sheet(closed)).show(|ui| {
+            ui.add(Spacer::fixed(Size::new(200.0, 100.0)));
+        });
+    }
+
+    fn nested(&self, ui: &mut Ui<'_>, delay: Duration) {
+        let outer = ui.tip("outer", STYLE).show(|ui| {
+            ui.row().gap(20.0).hug().show(|ui| {
+                ui.add(Spacer::fixed(Size::new(40.0, 20.0)));
+                let inner = ui.tip("inner", STYLE).delay(delay).show(|ui| {
+                    ui.add(Spacer::fixed(Size::new(40.0, 20.0)));
+                });
+                self.named("inner", inner);
+            });
+        });
+        self.named("outer", outer);
     }
 
     fn list(&self, ui: &mut Ui<'_>, delay: Duration) {
@@ -327,6 +350,7 @@ impl Component for Page {
             Scene::Rows => self.rows(ui),
             Scene::List(delay) => self.list(ui, delay),
             Scene::Layout { tips, tight } => self.layout(ui, tips, tight),
+            Scene::Nested(delay) => self.nested(ui, delay),
         }
     }
 }
@@ -363,6 +387,7 @@ impl Window {
             let shift = lease.insert_state(|cx| Shift {
                 shift: cx.local(0.0),
                 hide: cx.local(false),
+                sheet: cx.local(PopupState::new()),
             });
             (themes, scroll, shift)
         };
@@ -428,6 +453,21 @@ impl Window {
         self.phases
             .lease()
             .update(st, |page, marks| page.hide.set(marks, hide));
+        self.run(ms);
+    }
+
+    /// The sheet over [`Scene::Rows`] opens (or closes) at `ms`.
+    fn sheet(&mut self, open: bool, ms: u64) {
+        let st = self.shift;
+        self.phases.lease().update(st, |page, marks| {
+            page.sheet.edit(marks, |sheet| {
+                if open {
+                    sheet.open();
+                } else {
+                    sheet.close();
+                }
+            });
+        });
         self.run(ms);
     }
 
@@ -841,6 +881,73 @@ fn an_enter_a_layout_caused_is_never_warm() {
     assert_eq!(w.shown(), None);
     w.run(1_150);
     assert_eq!(w.shown(), Some("inner"), "the full delay");
+}
+
+/// A delay past the clock's end shows nothing and leaves nothing armed,
+/// also when it replaces an outer tip's wait: no wake with nothing to do.
+#[test]
+fn a_delay_past_the_clocks_end_shows_nothing_and_arms_nothing() {
+    let mut w = Window::new(Scene::Nested(Duration::MAX));
+    w.move_to("inner", 0);
+    assert_eq!(w.phases.next_deadline(), None, "nothing armed");
+    w.move_off(100);
+    let [x, y, _, h] = w.rect("outer");
+    w.move_at(Point::new(x + 5.0, y + h / 2.0), 1_000);
+    assert_eq!(
+        w.phases.next_deadline(),
+        Some(w.at(1_500)),
+        "the outer tip waits"
+    );
+    w.move_to("inner", 1_100);
+    assert_eq!(
+        w.phases.next_deadline(),
+        None,
+        "the inner tip's enter replaced that wait, and left it unarmed"
+    );
+    w.run(1_500);
+    w.run(100_000);
+    assert_eq!(w.shown(), None, "never shown");
+    assert_eq!(w.take_frames(), 0, "and nothing ran");
+}
+
+/// A sheet takes the hover from a resting pointer whose tooltip a press
+/// closed; when it closes, the tip enters again by the re-test, not by a
+/// move, and its tooltip comes back after a fresh full wait, the pointer
+/// still (ruled 2026-12-16: never at once, never kept closed).
+#[test]
+fn a_pop_up_closing_over_a_resting_pointer_starts_a_fresh_wait() {
+    let mut w = Window::new(Scene::Rows);
+    w.move_to("a", 0);
+    w.run(500);
+    assert_eq!(w.shown(), Some("a"));
+    w.button(true, 600);
+    w.button(false, 650);
+    assert_eq!(w.shown(), None, "the press closes it");
+    let a = w.node("a");
+    assert!(w.phases.hovered().any(|node| node == a), "on the tip");
+    w.sheet(true, 700);
+    assert_eq!(w.phases.popups().open, 1, "the sheet alone");
+    assert!(
+        !w.phases.hovered().any(|node| node == a),
+        "the sheet took the hover"
+    );
+    w.run(1_500);
+    assert_eq!(w.phases.popups().open, 1, "no tooltip under the sheet");
+    w.sheet(false, 2_000);
+    assert_eq!(w.phases.popups().open, 0, "not at once");
+    assert_eq!(
+        w.phases.next_deadline(),
+        Some(w.at(2_500)),
+        "a fresh wait from the close"
+    );
+    w.run(2_499);
+    assert_eq!(w.shown(), None);
+    w.run(2_500);
+    assert_eq!(
+        w.shown(),
+        Some("a"),
+        "back after the full wait, the pointer still"
+    );
 }
 
 /// M9a and E5-5: a list scrolling under a resting pointer mounts no
