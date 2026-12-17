@@ -13,10 +13,17 @@
 //!   `P == 0`, Props exactly when the reveal scrolls, `Paint == 1` and one
 //!   segment (the selection node's), and exact `0` heap allocations after
 //!   warm-up.
+//! - `table/select_range_100k`: a Shift-click on a multi-select fed table
+//!   over 100,000 rows that selects every row from the first to it, then
+//!   the frame. Asserts no Build, Measure, Place or Props, no node painted
+//!   but Rows and the selection and hover nodes (never a slot), and
+//!   exact `0` heap allocations after warm-up (the set is allocated at
+//!   setup). Its wall time is advisory.
 //!
-//! The ticks are `kui_table::ab::TickLoad`'s arms and the arrow is
-//! `kui_table::ab::ArrowLoad`, the timing check's `table/` frames, under
-//! Soft Rubber.
+//! The ticks are `kui_table::ab::TickLoad`'s arms, the arrow is
+//! `kui_table::ab::ArrowLoad` and the Shift-click
+//! `kui_table::ab::FedSelectLoad`, the timing check's `table/` frames,
+//! under Soft Rubber.
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -25,7 +32,7 @@ use std::time::Duration;
 use criterion::{Criterion, criterion_group, criterion_main};
 use kui_counters::alloc::{Counting, Snapshot};
 use kui_perf_schema::AllocTotals;
-use kui_table::ab::{Arm, ArrowLoad, TickLoad};
+use kui_table::ab::{Arm, ArrowLoad, FedSelectLoad, TickLoad};
 
 #[global_allocator]
 static ALLOC: Counting = Counting::untagged();
@@ -94,6 +101,31 @@ fn table_benches(c: &mut Criterion) {
             eprintln!(
                 "{}",
                 kui_perf_schema::format_alloc_totals_line("table/arrow", &totals)
+            );
+            load
+        });
+        b.iter(|| black_box(load.step()));
+    });
+    let mut range: Option<FedSelectLoad> = None;
+    group.bench_function("select_range_100k", move |b| {
+        let load = range.get_or_insert_with(|| {
+            // The theme's icons draw from its sets: the library has them.
+            let fonts = kui_text::FontLibrary::builder()
+                .system_fonts(kui_text::SystemFonts::None)
+                .font_data(kui_text::testing::PLEX_SANS)
+                .default_family(kui_text::testing::PLEX_SANS_FAMILY)
+                .icon_sets(kui_theme_rubber::RUBBER_GLYPHS.sets())
+                .build();
+            let mut load = FedSelectLoad::new(&kui_theme_rubber::THEME, Arc::new(fonts));
+            let totals = sample_allocs(|| load.step());
+            load.assert_shown();
+            assert_eq!(
+                totals.allocs, 0,
+                "table/select_range_100k must allocate 0: {totals:?}"
+            );
+            eprintln!(
+                "{}",
+                kui_perf_schema::format_alloc_totals_line("table/select_range_100k", &totals)
             );
             load
         });

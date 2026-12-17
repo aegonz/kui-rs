@@ -36,6 +36,10 @@
 //!   drags a column of names in a point a frame, a width never seen
 //!   before each frame, so each frame cuts the names in view anew and
 //!   shapes each cut, and allocates (a name that fits keeps its shape).
+//! - [`FedSelectLoad`]: `table/select_range_100k`, a Shift-click on a
+//!   multi-select fed table over 100,000 rows that selects every row from
+//!   the first: the set is the order's positions, as keys, and the frame
+//!   repaints Rows' fills and the selection node, never a slot.
 
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
@@ -274,6 +278,16 @@ impl Component for Screen {
     }
 }
 
+/// What a [`Rig`]'s table does past showing its rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Plain,
+    /// Its head resizes its columns.
+    Resizable,
+    /// It selects many rows ([`TableState::multi_select`]).
+    Multi,
+}
+
 /// A mounted fed table and its worker's loop body.
 struct Rig {
     phases: Phases,
@@ -320,11 +334,10 @@ impl Rig {
         cols: Cols,
         size: (u32, u32),
     ) -> Self {
-        Self::mount(theme, fonts, count, pool, cols, size, false)
+        Self::mount(theme, fonts, count, pool, cols, size, Mode::Plain)
     }
 
-    /// [`Self::new`], with the table's head resizing its columns when
-    /// `resizable`.
+    /// [`Self::new`], the table resizable or multi-select by `mode`.
     fn mount(
         theme: &Theme,
         fonts: Arc<FontLibrary>,
@@ -332,7 +345,7 @@ impl Rig {
         pool: u16,
         cols: Cols,
         (width, height): (u32, u32),
-        resizable: bool,
+        mode: Mode,
     ) -> Self {
         let base = TextStyle::default().font_size(12.0).line_height(1.25);
         let mut declared = DeclaredStyles::new();
@@ -357,7 +370,14 @@ impl Rig {
             let (inbox, out) = Inbox::new(lease.changes(), 3, Never);
             let slots = table.slots;
             let state = lease.insert_state(|cx| Shelf {
-                table: TableState::fed(cx, pool, ROW_H),
+                table: {
+                    let table = TableState::fed(cx, pool, ROW_H);
+                    if mode == Mode::Multi {
+                        table.multi_select(cx, count + 1_024)
+                    } else {
+                        table
+                    }
+                },
                 cells: (0..pool).map(|_| cx.local(WAITING)).collect(),
                 rows: Untracked::new(slots),
                 kept: Untracked::new(None),
@@ -374,7 +394,7 @@ impl Rig {
             cols,
             figures,
             text,
-            resizable,
+            resizable: mode == Mode::Resizable,
         }));
         let mut rig = Self {
             phases,
@@ -1226,7 +1246,7 @@ impl FedResizeLoad {
             SCENE_POOL,
             cols,
             (width, SCENE_H),
-            true,
+            Mode::Resizable,
         );
         rig.scroll_to(count / 2);
         let [x0, edge] = rig.head_box(0);
@@ -1326,5 +1346,136 @@ impl FedResizeLoad {
             "the column follows the drag: {} wide, {want} wanted",
             x1 - x0
         );
+    }
+}
+
+/// The rows [`FedSelectLoad`] scrolls to: the last 10 in view.
+const SELECT_TOP: u32 = 100_000 - SMALL_ROWS;
+
+/// A Shift-click on a multi-select fed table over 100,000 rows, 24 slots,
+/// 10 rows in view at the end of its rows, the anchor on the first row.
+///
+/// Each step clicks one of the last two rows with Shift held, the other
+/// than the step before: the set becomes every row from the first to it,
+/// 99,999 or 100,000 keys.
+pub struct FedSelectLoad {
+    rig: Rig,
+    /// Whether the last step clicked the last row.
+    last: bool,
+    /// The nodes a step repaints: Rows (its fills), the selection node
+    /// (the cursor's row) and the hover node (the row pressed).
+    painted: [NodeId; 3],
+}
+
+impl FedSelectLoad {
+    /// Mount over 100,000 rows, click the first row (the anchor), and
+    /// scroll to the last 10.
+    ///
+    /// # Panics
+    ///
+    /// If the numeric table does not land within its waits, the click
+    /// does not select the first row, or the last rows are not reached.
+    #[must_use]
+    pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        let rig = Rig::mount(
+            theme,
+            fonts,
+            100_000,
+            SMALL_POOL,
+            Cols::Eight,
+            (960, SMALL_H),
+            Mode::Multi,
+        );
+        let painted = [
+            super::find_body::<crate::table::RowsBody<Shelf, Row>>(&rig.phases),
+            super::find_body::<crate::table::SelectionBody<Shelf>>(&rig.phases),
+            super::find_body::<crate::table::HoverBody<Shelf, Row>>(&rig.phases),
+        ]
+        .map(|node| node.expect("the table mounts Rows and its selection and hover nodes"));
+        let mut load = Self {
+            rig,
+            last: true,
+            painted,
+        };
+        load.click(0, Modifiers::NONE);
+        let first = load.rig.key_at(0);
+        assert_eq!(load.rig.cursor(), Some(first), "the click selects row 0");
+        load.rig.scroll_to(SELECT_TOP);
+        load
+    }
+
+    /// A click with `modifiers` held on the row `v` rows under the top
+    /// one, then the frame.
+    fn click(&mut self, v: u32, modifiers: Modifiers) -> Visits {
+        #[expect(clippy::cast_precision_loss, reason = "a row in view")]
+        let at = Point::new(100.0, ROW_H * (1.5 + v as f32));
+        let stamp = Stamp::at(Instant::now());
+        self.rig.send(Input::Move { at, stamp });
+        self.rig.send(Input::Down {
+            button: Button::Primary,
+            at,
+            modifiers,
+            stamp,
+        });
+        self.rig.send(Input::Up {
+            button: Button::Primary,
+            at,
+            modifiers,
+            stamp,
+        });
+        self.rig.frame()
+    }
+
+    /// One Shift-click on the last row or the one above it, the other than
+    /// the last step's, then the frame. Returns the frame's Paint visits.
+    ///
+    /// # Panics
+    ///
+    /// If the frame ran any Build, Measure, Place or Props visit, or
+    /// painted any node but Rows and the selection and hover nodes (a
+    /// slot's look).
+    #[inline]
+    pub fn step(&mut self) -> u64 {
+        self.last = !self.last;
+        let v = self.click(SMALL_ROWS - 2 + u32::from(self.last), Modifiers::SHIFT);
+        assert_eq!(
+            [v.lane(BUILD), v.lane(MEASURE), v.lane(PLACE), v.lane(PROPS)],
+            [0; 4],
+            "a Shift-click runs no Build, Measure, Place or Props"
+        );
+        assert!(
+            self.rig
+                .delta
+                .segments()
+                .iter()
+                .all(|w| self.painted.iter().any(|n| n.index() == w.id.index())),
+            "a Shift-click repaints Rows and the selection and hover nodes, \
+             never a slot"
+        );
+        v.lane(PAINT)
+    }
+
+    /// Assert the set is every row from the first to the cursor's, and the
+    /// cursor on the row the last step clicked. Not timed.
+    ///
+    /// # Panics
+    ///
+    /// If the cursor or the set is elsewhere.
+    pub fn assert_shown(&mut self) {
+        let p = SELECT_TOP + SMALL_ROWS - 2 + u32::from(self.last);
+        let key = self.rig.key_at(p);
+        assert_eq!(self.rig.cursor(), Some(key), "the cursor is on row {p}");
+        let lease = self.rig.phases.lease();
+        let table = &lease.state(self.rig.state).expect("shelf").table;
+        assert_eq!(
+            table.selected_count(&lease),
+            p + 1,
+            "rows 0 to {p} selected"
+        );
+        assert!(
+            table.is_selected(&lease, key),
+            "the cursor's row is selected"
+        );
+        self.rig.assert_shown(SMALL_ROWS, "a Shift-click");
     }
 }

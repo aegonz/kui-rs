@@ -57,7 +57,8 @@ use crate::{Cell, Col, Level, RowAction, RowInk, RowKey, Slot, Source, Table, Ta
 
 mod fed;
 pub use fed::{
-    Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad, FlingLoad, ResortLoad, TicksLoad,
+    Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad, FedSelectLoad, FlingLoad,
+    ResortLoad, TicksLoad,
 };
 
 /// The keys the table names.

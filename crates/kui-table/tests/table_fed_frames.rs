@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use kui_table::ab::{
-    Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad, FlingLoad, ResortLoad, TicksLoad,
+    Drag, DragLoad, FedArrowLoad, FedResizeLoad, FedScrollLoad, FedSelectLoad, FlingLoad,
+    ResortLoad, TicksLoad,
 };
 
 /// The rows the 30-row scenes show.
@@ -116,6 +117,28 @@ fn fed_frames_hold_their_gates() {
         assert_eq!(arrow.step(), 1, "an arrow repaints the selection node");
         arrow.assert_shown();
     }
+}
+
+/// A Shift-click across 100,000 rows of a multi-select fed table
+/// (`table/select_range_100k`) selects every row from the first to it and
+/// repaints Rows' fills and the selection and hover nodes, no slot's look:
+/// each step asserts no Build, Measure, Place or Props.
+#[test]
+fn a_shift_click_across_100k_rows_repaints_no_row() {
+    let theme = &kui_theme_rubber::THEME;
+    let mut load = FedSelectLoad::new(theme, rubber_fonts());
+    let paints: Vec<u64> = (0..8)
+        .map(|_| {
+            let paints = load.step();
+            load.assert_shown();
+            paints
+        })
+        .collect();
+    eprintln!("Shift-click paints {paints:?}");
+    assert!(
+        paints.iter().all(|&p| p == 3),
+        "Rows, the selection node and the hover node: {paints:?}"
+    );
 }
 
 /// Test 33 (design 1.5 §9): each frame of a column resize drag on a fed
