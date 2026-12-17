@@ -38,6 +38,11 @@ impl<T> Local<T> {
         &self.value
     }
 
+    /// The edit count, for a tracked read that recorded its edge.
+    pub(crate) const fn edits(&self) -> u32 {
+        self.revision
+    }
+
     /// The value, read untracked outside the phases.
     pub const fn get(&self, _lease: &Lease<'_>) -> &T {
         &self.value
