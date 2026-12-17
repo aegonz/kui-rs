@@ -8,21 +8,24 @@
 //! at most [`CAP`] entries. A claim searches it once per mount (in setup,
 //! or each time a node's init runs; a key's static string is found by its
 //! address before its text is compared); a read or a write goes by the
-//! slot, with no search and no allocation. A write that changes an entry marks it and the inline flag,
-//! so a step that changed nothing reads one byte and no box; the window
-//! copies the marked entries into its [`RememberHandOff`] at the end of the
-//! step that wrote them ([`Phases::take_remembered`]).
+//! slot, with no search and no allocation. A write that changes an entry
+//! marks it and the inline flag, so a step that changed nothing reads one
+//! byte and no box; the window copies the marked entries into its
+//! [`RememberHandOff`] at the end of the step that wrote them
+//! ([`Phases::take_remembered`]).
 //!
 //! Each restored entry keeps the last run that claimed it; the session
 //! stamps this run on each entry it is handed (every one was claimed this
-//! run). A claim alone hands nothing over: the entries claimed this run go
-//! with the run's first change (a write, or a key no longer remembered),
-//! so a launch that changes nothing leaves the saved file as it was, and
-//! its run does not count. Entries no view claimed this run (a tab never opened) are kept, so
-//! an unvisited view keeps its value; at the cap, a new claim takes the
-//! place of the entry whose last claim is oldest among those not claimed
-//! this run, so keys renamed across app versions age out instead of
-//! filling the table.
+//! run). Until the run's first change (a write, or a key no longer
+//! remembered) a claim hands nothing over: the entries claimed so far go
+//! with that change, so a launch that changes nothing leaves the saved file
+//! as it was, and its run does not count. Once the run has handed a change
+//! over, a first claim is a change of its own (a view mounted late), so
+//! every entry claimed in a run that counts is stamped with it. Entries no
+//! view claimed this run (a tab never opened) are kept, so an unvisited
+//! view keeps its value; at the cap, a new claim takes the place of the
+//! entry whose last claim is oldest among those not claimed this run, so
+//! keys renamed across app versions age out instead of filling the table.
 
 use std::borrow::Cow;
 
@@ -81,10 +84,13 @@ pub(super) struct RememberTable {
     dirty: Bits,
     /// Bit `i`: entry `i` was claimed this run.
     claimed: Bits,
-    /// Bit `i`: entry `i` was claimed this run and not yet handed over: it
-    /// goes with the next take that has a change, so the session stamps
-    /// this run on it. A claim alone hands nothing over.
+    /// Bit `i`: entry `i` was claimed this run, before its first change,
+    /// and not yet handed over: it goes with that change, so the session
+    /// stamps this run on it.
     unstamped: Bits,
+    /// Whether a take this run handed a change over: from then on a first
+    /// claim is a change.
+    counted: bool,
     /// The keys no longer remembered since the last take (a claim took
     /// their entry's place, or the restore left them out): the session
     /// forgets them.
@@ -135,8 +141,9 @@ impl RememberTable {
     /// The slot of `key`'s value `sub`, claimed for this run: its entry,
     /// or a new one (in the place of the stalest entry not claimed this
     /// run, at the cap). `None` when all [`CAP`] entries are claimed this
-    /// run. Whether the claim made a change to hand over (a key it evicted)
-    /// comes second.
+    /// run. Whether the claim made a change to hand over (a key it evicted,
+    /// or a first claim once the run has handed a change over) comes
+    /// second.
     fn claim(&mut self, key: RememberKey, sub: u16) -> (Option<usize>, bool) {
         let name = key.name();
         // A view's key is a static string: an entry it claimed before holds
@@ -185,13 +192,18 @@ impl RememberTable {
             }
         };
         // The first claim this run marks the entry for the session to stamp
-        // this run on it (its value is not stale), with the run's first
-        // change: alone, it is no change.
-        if !bit(&self.claimed, at) {
-            set(&mut self.claimed, at);
+        // this run on it (its value is not stale): with the run's first
+        // change, or now, once the run has handed one over.
+        if bit(&self.claimed, at) {
+            return (Some(at), false);
+        }
+        set(&mut self.claimed, at);
+        if self.counted {
+            set(&mut self.dirty, at);
+        } else {
             set(&mut self.unstamped, at);
         }
-        (Some(at), false)
+        (Some(at), self.counted)
     }
 
     /// Entry `at`'s value.
@@ -224,7 +236,8 @@ impl RememberTable {
 
     /// The changed entries and the evicted keys moved into `into`, with
     /// every entry claimed this run and not yet handed over, and the marks
-    /// cleared; whether there was a change. A claim alone is none.
+    /// cleared; whether there was a change. A claim before the run's first
+    /// change is none.
     fn take(&mut self, into: &mut RememberHandOff) -> bool {
         let mut dirty = std::mem::take(&mut self.dirty);
         if dirty == Bits::default() && self.evicted.is_empty() {
@@ -233,10 +246,13 @@ impl RememberTable {
         for (word, claimed) in dirty.iter_mut().zip(std::mem::take(&mut self.unstamped)) {
             *word |= claimed;
         }
-        // The hand-off's drops are empty unless the session has not taken
-        // the last ones yet: then the buffers swap, and nothing allocates
-        // here, under the hand-off's lock (the next eviction allocates at
-        // its claim, if the buffer it gets has no room).
+        self.counted = true;
+        // When the session has taken the last drops (the usual case), the
+        // hand-off's buffer is empty and the two swap: nothing allocates
+        // here, under the hand-off's lock, and the next eviction allocates
+        // at its claim if the buffer it gets has no room. When it has not
+        // (two evicting steps within one save's quiet period), the new
+        // drops are appended, which can allocate.
         if into.drops.is_empty() {
             std::mem::swap(&mut into.drops, &mut self.evicted);
         } else {
@@ -685,7 +701,8 @@ mod tests {
     /// slot and marks nothing. Claims alone hand nothing over (a launch
     /// that changes nothing leaves the file alone); the run's first change
     /// hands every entry claimed so far, for the session to stamp this run
-    /// on, and later changes hand only what changed.
+    /// on, and later changes hand only what changed, a later first claim
+    /// among them.
     #[test]
     fn a_claim_finds_its_restored_value_and_marks_its_run() {
         let mut phases = phases();
@@ -731,6 +748,16 @@ mod tests {
             )]),
             "a later change handed an entry again"
         );
+        // A view mounted late, in a run that counts: its first claim is a
+        // change of its own, stamped with this run.
+        let late = phases.lease().remember_slot(COLS, 3);
+        assert!(phases.remembered_changed(), "a late claim was not a change");
+        assert_eq!(
+            taken(&mut phases, &mut hand_off),
+            Some(vec![("ledger.cols".to_owned(), 3, Some(None))])
+        );
+        assert_eq!(phases.lease().remember_slot(COLS, 3), late);
+        assert!(!phases.remembered_changed(), "a second late claim");
     }
 
     /// Test 68 (`remember_by_slot_dirty_only`): a write touches its entry
