@@ -2886,6 +2886,22 @@ impl Phases {
         (self.tree.boxes.slots.len(), self.tree.boxes.free.len())
     }
 
+    /// The key homes named ([`Lease::set_key_home`]), the newest first,
+    /// stale ids of unmounted ones included, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn key_homes_named(&self) -> Vec<NodeId> {
+        self.tree
+            .key_homes()
+            .map_or_else(Vec::new, |homes| homes.newest_first().collect())
+    }
+
+    /// Whether `node` sleeps ([`BuildCx::set_child_awake`]), for tests
+    /// outside this module.
+    #[cfg(test)]
+    pub(crate) fn asleep(&self, node: NodeId) -> bool {
+        Tree::asleep(&self.tree.table, node)
+    }
+
     /// The nodes whose size changed in the last frame, each once: a new
     /// size, a first commit, an unmeasure, or any measure after a scale
     /// change or [`Self::relayout_all`].
