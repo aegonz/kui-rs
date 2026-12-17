@@ -79,14 +79,15 @@ fn launch(dir: &Path, last: LastLaunch, edit: Option<(u32, &str, &str)>) -> AppS
         .component();
     let opened = snapshot(harness.core_mut(), screen);
     if let Some((count, name, note)) = edit {
-        let mut lease = harness.core_mut().lease();
-        let _ = lease.update(screen.app(), |st, marks| {
-            let _ = st.count.set(marks, count);
-            let _ = st.count_text.set(marks, format_count(count));
-            let _ = st.name.set_text(marks, name);
-            let _ = st.note.set_text(marks, note);
-        });
-        drop(lease);
+        let _ = harness
+            .core_mut()
+            .lease()
+            .update(screen.app(), |st, marks| {
+                let _ = st.count.set(marks, count);
+                let _ = st.count_text.set(marks, format_count(count));
+                let _ = st.name.set_text(marks, name);
+                let _ = st.note.set_text(marks, note);
+            });
         let _ = harness.step();
     }
     harness.end_run();
