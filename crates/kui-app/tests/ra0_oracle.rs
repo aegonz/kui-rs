@@ -30,9 +30,9 @@ use kui_core::phase::{Config, Phases, StateId, TextConfig};
 use kui_oracle::OracleTolerance;
 use kui_records::{DeltaCapacity, FrameDelta, PaletteEntry};
 use kui_render::{DeviceOptions, DeviceShared, RetainedTarget, WindowConfig, WindowRenderer};
-use kui_text::testing::plex_sans;
+use kui_text::testing::plex_sans_with;
 use kui_text::{DeclaredStyles, FontLibrary, StyleId, TextOverflow, TextStyle};
-use kui_theme_rubber::{DARK_TITANIUM, THEME};
+use kui_theme_rubber::{DARK_TITANIUM, RUBBER_GLYPHS, THEME};
 use kui_types::Color;
 use kui_widgets::{
     AppRoot, Button, Component, Divider, Elevation, FieldState, Label, Lay, ScrollState, Spacer,
@@ -51,7 +51,7 @@ const CAP: DeltaCapacity = DeltaCapacity {
 
 fn fonts() -> Arc<FontLibrary> {
     static LIB: OnceLock<Arc<FontLibrary>> = OnceLock::new();
-    Arc::clone(LIB.get_or_init(|| Arc::new(plex_sans())))
+    Arc::clone(LIB.get_or_init(|| Arc::new(plex_sans_with(RUBBER_GLYPHS.sets()))))
 }
 
 fn shared_device() -> Arc<DeviceShared> {

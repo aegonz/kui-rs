@@ -200,7 +200,9 @@ struct Styles {
 }
 
 fn make_styles() -> Styles {
-    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let fonts = Arc::new(kui_text::testing::plex_sans_with(
+        kui_theme_rubber::RUBBER_GLYPHS.sets(),
+    ));
     let base = TextStyle::default().font_size(12.0).line_height(1.25);
     let mut declared = DeclaredStyles::new();
     let figures = declared.declare(&base.numeric().single_line());
@@ -2255,7 +2257,9 @@ fn the_timing_checks_tick_arms_hold_their_asserts() {
     ] {
         let mut load = kui_table::ab::TickLoad::with_arm(
             &kui_theme_rubber::THEME,
-            Arc::new(kui_text::testing::plex_sans()),
+            Arc::new(kui_text::testing::plex_sans_with(
+                kui_theme_rubber::RUBBER_GLYPHS.sets(),
+            )),
             arm,
         );
         for _ in 0..8 {

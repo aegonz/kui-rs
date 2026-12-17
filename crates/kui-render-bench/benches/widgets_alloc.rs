@@ -104,7 +104,9 @@ fn row<L, T>(group: &mut Group<'_>, name: &str, make: impl Fn() -> L, frame: fn(
 
 /// A rebind row's load, on the rubber theme.
 fn rebind(step: RebindStep) -> RebindLoad {
-    let fonts = Arc::new(kui_text::testing::plex_sans());
+    let fonts = Arc::new(kui_text::testing::plex_sans_with(
+        kui_theme_rubber::RUBBER_GLYPHS.sets(),
+    ));
     RebindLoad::with_theme(step, fonts, kui_theme_rubber::THEME)
 }
 

@@ -63,7 +63,9 @@ fn table_benches(c: &mut Criterion) {
             let load = bench.get_or_insert_with(|| {
                 let mut load = TickLoad::with_arm(
                     &kui_theme_rubber::THEME,
-                    Arc::new(kui_text::testing::plex_sans()),
+                    Arc::new(kui_text::testing::plex_sans_with(
+                        kui_theme_rubber::RUBBER_GLYPHS.sets(),
+                    )),
                     arm,
                 );
                 let name = format!("table/{id}");
@@ -83,7 +85,9 @@ fn table_benches(c: &mut Criterion) {
         let load = arrow.get_or_insert_with(|| {
             let mut load = ArrowLoad::new(
                 &kui_theme_rubber::THEME,
-                Arc::new(kui_text::testing::plex_sans()),
+                Arc::new(kui_text::testing::plex_sans_with(
+                    kui_theme_rubber::RUBBER_GLYPHS.sets(),
+                )),
             );
             let totals = sample_allocs(|| load.step());
             assert_eq!(totals.allocs, 0, "table/arrow must allocate 0: {totals:?}");

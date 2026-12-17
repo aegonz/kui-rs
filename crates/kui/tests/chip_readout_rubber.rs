@@ -49,6 +49,7 @@ fn library() -> Arc<FontLibrary> {
         Arc::new(
             FontLibraryBuilder::default()
                 .system_fonts(SystemFonts::Curated)
+                .icon_sets(kui::theme_rubber::RUBBER_GLYPHS.sets())
                 .build(),
         )
     }))

@@ -1861,7 +1861,9 @@ fn a_paste_past_the_fields_bound_is_refused_through_the_window() {
             .max_lines(1)
             .overflow(kui_text::TextOverflow::Visible),
     );
-    let fonts = kui_app::testing::shared_font_library();
+    let fonts = Arc::new(kui_text::testing::plex_sans_with(
+        kui_theme_rubber::RUBBER_GLYPHS.sets(),
+    ));
     let cfg = Config::default().with_text(kui_core::phase::TextConfig::new(fonts, declared));
     let mut made = None;
     let mut harness = Harness::with_root(Env::PANEL, cfg, |cx| {

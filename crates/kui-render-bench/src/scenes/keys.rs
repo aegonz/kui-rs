@@ -177,7 +177,9 @@ impl KeyBoard {
     /// are not where the pointer lands.
     #[must_use]
     pub fn new(step: KeyStep, count: usize) -> Self {
-        let fonts = Arc::new(kui_text::testing::plex_sans());
+        let fonts = Arc::new(kui_text::testing::plex_sans_with(
+            kui_theme_rubber::RUBBER_GLYPHS.sets(),
+        ));
         let mut declared = DeclaredStyles::new();
         let style = declared.declare(&TextStyle::default().font_size(13.0).max_lines(1));
         let config = Config {

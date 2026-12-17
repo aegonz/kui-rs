@@ -2225,7 +2225,9 @@ fn a_table_of_32_columns_builds() {
 fn the_timing_checks_tick_holds_its_asserts() {
     let mut load = kui_table::ab::TickLoad::new(
         &kui_theme_rubber::THEME,
-        Arc::new(kui_text::testing::plex_sans()),
+        Arc::new(kui_text::testing::plex_sans_with(
+            kui_theme_rubber::RUBBER_GLYPHS.sets(),
+        )),
     );
     for _ in 0..8 {
         assert_eq!(load.step(), 50);

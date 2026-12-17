@@ -32,7 +32,11 @@ fn allocates_nothing(what: &str, steps: u32, mut step: impl FnMut() -> u64) {
 #[test]
 fn fed_frames_allocate_nothing() {
     let theme = &kui_theme_rubber::THEME;
-    let fonts = || Arc::new(kui_text::testing::plex_sans());
+    let fonts = || {
+        Arc::new(kui_text::testing::plex_sans_with(
+            kui_theme_rubber::RUBBER_GLYPHS.sets(),
+        ))
+    };
     let mut cold = DragLoad::new(theme, fonts(), 100_000, Drag::Cold);
     allocates_nothing("a cold drag", 200, || cold.step());
     let mut fling = FlingLoad::new(theme, fonts());

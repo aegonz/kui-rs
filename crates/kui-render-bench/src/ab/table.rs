@@ -136,7 +136,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     if let Some(&(_, count)) = SCROLLS.iter().find(|(n, _)| *n == name) {
         let mut load = ScrollLoad::new(
             &kui_theme_rubber::THEME,
-            Arc::new(kui_text::testing::plex_sans()),
+            Arc::new(kui_text::testing::plex_sans_with(
+                kui_theme_rubber::RUBBER_GLYPHS.sets(),
+            )),
             count,
         );
         return measure(name, advisory, |_| {
@@ -145,7 +147,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     }
     if name == SHIFT || name == SHIFT_ANCHORED {
         let theme = &kui_theme_rubber::THEME;
-        let fonts = Arc::new(kui_text::testing::plex_sans());
+        let fonts = Arc::new(kui_text::testing::plex_sans_with(
+            kui_theme_rubber::RUBBER_GLYPHS.sets(),
+        ));
         let mut load = if name == SHIFT {
             ShiftLoad::new(theme, fonts)
         } else {
@@ -158,7 +162,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     if name == STEP {
         let mut load = StepLoad::new(
             &kui_theme_rubber::THEME,
-            Arc::new(kui_text::testing::plex_sans()),
+            Arc::new(kui_text::testing::plex_sans_with(
+                kui_theme_rubber::RUBBER_GLYPHS.sets(),
+            )),
         );
         return measure(name, advisory, |_| {
             black_box(load.step());
@@ -167,7 +173,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     if name == ARROW {
         let mut load = ArrowLoad::new(
             &kui_theme_rubber::THEME,
-            Arc::new(kui_text::testing::plex_sans()),
+            Arc::new(kui_text::testing::plex_sans_with(
+                kui_theme_rubber::RUBBER_GLYPHS.sets(),
+            )),
         );
         return measure(name, advisory, |_| {
             black_box(load.step());
@@ -181,7 +189,9 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
     };
     let mut load = TickLoad::with_arm(
         &kui_theme_rubber::THEME,
-        Arc::new(kui_text::testing::plex_sans()),
+        Arc::new(kui_text::testing::plex_sans_with(
+            kui_theme_rubber::RUBBER_GLYPHS.sets(),
+        )),
         arm,
     );
     measure(name, advisory, |_| {
@@ -192,7 +202,11 @@ pub fn run_one(name: &str, advisory: bool) -> WorkloadRun {
 /// Run the fed table's workload `name`, if it is one.
 fn run_fed(name: &str, advisory: bool) -> Option<WorkloadRun> {
     let theme = &kui_theme_rubber::THEME;
-    let fonts = || Arc::new(kui_text::testing::plex_sans());
+    let fonts = || {
+        Arc::new(kui_text::testing::plex_sans_with(
+            kui_theme_rubber::RUBBER_GLYPHS.sets(),
+        ))
+    };
     if name == FED_RESIZE_TEXT {
         // In a point a frame: the column's room to the least holds 64.
         let mut load = FedResizeLoad::text(theme, fonts());
