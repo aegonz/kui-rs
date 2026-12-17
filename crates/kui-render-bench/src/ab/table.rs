@@ -27,8 +27,10 @@
 //!   `table/fling_100k_8col`, `table/sorted_ticks_300`,
 //!   `table/sorted_ticks_300_cursor` (advisory: the ticks on a source that
 //!   keeps the cursor's row in a cell of its own, which costs the
-//!   difference), `table/resort_apply_100k` and `table/scroll_in_window_1m`,
-//!   each a frame
+//!   difference while no drained row is the cursor's),
+//!   `table/sorted_ticks_300_cursor_ticking` (advisory: the same with the
+//!   cursor on a ticking row, whose slot changes every frame),
+//!   `table/resort_apply_100k` and `table/scroll_in_window_1m`, each a frame
 //!   of a table whose rows a data worker orders (`kui_table::ab`'s module
 //!   doc says what each does).
 //! - `table/arrow_fed_100k`: per frame an arrow key (`Source::nav`) on a fed
@@ -93,6 +95,8 @@ const FLING: &str = "table/fling_100k_8col";
 const TICKS: &str = "table/sorted_ticks_300";
 /// The ticks on a source that keeps the cursor's row in a cell.
 const TICKS_CURSOR: &str = "table/sorted_ticks_300_cursor";
+/// The same, the cursor on a ticking row.
+const TICKS_CURSOR_TICKING: &str = "table/sorted_ticks_300_cursor_ticking";
 /// A fed table's re-sort apply.
 const RESORT: &str = "table/resort_apply_100k";
 /// A scroll inside a fed table's window.
@@ -123,6 +127,7 @@ pub const NAMES: &[&str] = &[
     FLING,
     TICKS,
     TICKS_CURSOR,
+    TICKS_CURSOR_TICKING,
     RESORT,
     FED_SCROLL,
     FED_ARROW,
@@ -237,6 +242,10 @@ fn run_fed(name: &str, advisory: bool) -> Option<WorkloadRun> {
         }
         TICKS_CURSOR => {
             let mut load = TicksLoad::with_cursor_cell(theme, fonts());
+            Box::new(move || load.step())
+        }
+        TICKS_CURSOR_TICKING => {
+            let mut load = TicksLoad::with_cursor_ticking(theme, fonts());
             Box::new(move || load.step())
         }
         RESORT => {

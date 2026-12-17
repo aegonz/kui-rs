@@ -485,7 +485,9 @@ pub enum NavOutcome {
 /// focus, as one on empty space does). When non-empty, a pointer press of
 /// any button on the table takes the focus, and the table takes only the
 /// keys enabled here,
-/// unmodified, repeats included; everything else returns `Handled::No`.
+/// unmodified, repeats included; everything else returns `Handled::No`. A
+/// multi-select table ([`TableState::multi_select`]) also takes Shift with
+/// an enabled up or down key, and Command-A.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct NavKeys(u8);
 
@@ -1215,6 +1217,10 @@ impl TableState {
     /// stay). A stored position past the end is pulled back to it. At the
     /// top with the pointer elsewhere, new rows above show.
     ///
+    /// A multi-select table keeps a key these rows leave out in its set
+    /// ([`Self::multi_select`]): drop it ([`Self::set_selected`]) before
+    /// another row takes it.
+    ///
     /// # Panics
     ///
     /// On a fed table ([`Self::fed`]): its order is the worker's.
@@ -1517,8 +1523,9 @@ impl TableState {
         self.book.get_mut().mirror.0
     }
 
-    /// After a settle: the slot that shows the cursor's row now (band 0,
-    /// settled, and `truth`, the row table, shows its key there), and so
+    /// After a settle: the slot that shows the cursor's row now (band 0;
+    /// settled, and `truth`, the row table, shows its key there, which a
+    /// debug build checks), and so
     /// what the cursor's cell copies: `Some(slot)`, or `Some(u32::MAX)` for
     /// the blank row, when that changed since the last; `None` when it did
     /// not.
@@ -1533,9 +1540,15 @@ impl TableState {
             book.shown.iter().position(|&k| k == key)
         };
         #[expect(clippy::cast_possible_truncation, reason = "slots <= MAX_SLOTS")]
-        let slot = slot
-            .map(|s| s as u32)
-            .filter(|&s| book.rekey_at[s as usize] == FREE && truth(s) == Some(key));
+        let slot = slot.map(|s| s as u32);
+        // After a settle the book and the row table agree on each slot the
+        // book shows: a refused one shows none (`unsettled`).
+        if let Some(s) = slot {
+            debug_assert!(
+                book.rekey_at[s as usize] == FREE && truth(s) == Some(key),
+                "the cursor's slot {s} is settled and holds its key"
+            );
+        }
         let now = slot.map_or((u32::MAX, NO_KEY), |s| (s, key));
         if now == book.mirror {
             return None;
@@ -1895,8 +1908,9 @@ impl TableState {
     /// declares every slot row again to settle them.
     ///
     /// On a multi-select table ([`Self::multi_select`]) the set follows as
-    /// it does a plain click: it becomes `key` alone, `key` the anchor
-    /// (none for `None`); a key in a ladder's band 1 leaves it as it is.
+    /// it does a plain click: it becomes `key` alone, `key` the anchor; for
+    /// `None` it empties and has no anchor. A key in a ladder's band 1
+    /// leaves it as it is.
     /// Fires no [`crate::Table::on_select`]: the app made the write.
     pub fn select(&mut self, marks: &mut Marks, key: Option<RowKey>, band: u8) -> Shown {
         let shown = self.select_picking(marks, key, band);
@@ -1914,15 +1928,13 @@ impl TableState {
             return;
         }
         let cursor = *self.cursor_cell.current();
-        if cursor.band != 0 {
-            return;
-        }
         match cursor.key {
-            Some(key) => {
-                let _ = self.pick(marks, key, Gesture::Only, cursor);
-            }
             None => {
                 let _ = self.clear_selected(marks);
+            }
+            Some(_) if cursor.band != 0 => {}
+            Some(key) => {
+                let _ = self.pick(marks, key, Gesture::Only, cursor);
             }
         }
     }
@@ -2093,9 +2105,10 @@ impl TableState {
     /// table only, so the slots it re-keys wait for Rows' Build, which
     /// declares every slot row again to settle them.
     ///
-    /// On a multi-select table a move, or a verb at the edge, makes the set
-    /// the cursor's row alone, as an arrow key does ([`Self::select`]).
-    /// Fires no
+    /// On a multi-select table a move, or an up or down verb at the edge,
+    /// makes the set the cursor's row alone, as an arrow key does
+    /// ([`Self::select`]); a cursor in a ladder's band 1 leaves the set as
+    /// it is. Fires no
     /// [`crate::Table::on_select`].
     pub fn nav(&mut self, marks: &mut Marks, verb: Nav) -> NavOutcome {
         let outcome = self.nav_picking(marks, verb);
@@ -2106,7 +2119,8 @@ impl TableState {
     /// [`Self::nav`], its caller settling a fed table's slots.
     pub(crate) fn nav_picking(&mut self, marks: &mut Marks, verb: Nav) -> NavOutcome {
         let outcome = self.nav_at(marks, verb);
-        if matches!(outcome, NavOutcome::Moved(_) | NavOutcome::Edge) {
+        let edge = matches!(outcome, NavOutcome::Edge) && verb.is_vertical();
+        if matches!(outcome, NavOutcome::Moved(_)) || edge {
             self.pick_cursor(marks);
         }
         outcome

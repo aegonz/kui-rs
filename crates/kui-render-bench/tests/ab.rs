@@ -234,7 +234,10 @@ fn the_binary_lists_and_measures_the_render_workloads() {
          table/fling_100k_8col\ntable/sorted_ticks_300\n\
          table/sorted_ticks_300_cursor (advisory: table/sorted_ticks_300 on a source that keeps \
          the cursor's row in a cell of its own; the difference between the two is that cell's \
-         cost)\ntable/resort_apply_100k\n\
+         standing cost, while no drained row is the cursor's)\n\
+         table/sorted_ticks_300_cursor_ticking (advisory: table/sorted_ticks_300_cursor with the \
+         cursor on a ticking row, whose slot changes and whose row is copied into its cell every \
+         frame)\ntable/resort_apply_100k\n\
          table/scroll_in_window_1m\ntable/arrow_fed_100k\ntable/resize_drag_100k\n\
          table/resize_drag_text_100k (advisory: each frame cuts the names in view at a width \
          never seen and shapes each cut, which allocates (a name that fits keeps its shape); \
@@ -416,7 +419,7 @@ fn the_formatter_palette_caret_chain_and_anim_workloads_allocate_nothing_once_wa
 /// slots, a selection move and a frame that repaints the selection node, a
 /// point of scroll that writes the port's and the bar's rows, or a shifting
 /// publication that repaints at most 2 slots, allocate nothing; so do the
-/// fed table's drags, fling, ticks (the cursor's cell's too, advisory),
+/// fed table's drags, fling, ticks (the cursor's cell's two, advisory),
 /// re-sort, scroll, arrow and resize drag, but for the text drag and the
 /// resize over names, whose shapes allocate (advisory; the resize over names
 /// is 60 frames). Each frame asserts its own visits
@@ -454,6 +457,7 @@ fn the_table_workload_allocates_nothing_once_warm() {
             "table/fling_100k_8col",
             "table/sorted_ticks_300",
             "table/sorted_ticks_300_cursor",
+            "table/sorted_ticks_300_cursor_ticking",
             "table/resort_apply_100k",
             "table/scroll_in_window_1m",
             "table/arrow_fed_100k",
@@ -469,7 +473,7 @@ fn the_table_workload_allocates_nothing_once_warm() {
         assert_eq!((run.frames, run.published), (frames, frames), "{run:?}");
         assert!(run.thread_instructions > 0, "{run:?}");
         let text = run.workload == "table/thumb_drag_text_100k" || fresh;
-        let cell = run.workload == "table/sorted_ticks_300_cursor";
+        let cell = run.workload.starts_with("table/sorted_ticks_300_cursor");
         assert_eq!(run.advisory, text || cell, "{run:?}");
         if !text {
             assert_eq!((run.allocs, run.alloc_bytes), (0, 0), "{run:?}");

@@ -19,7 +19,10 @@
 //!   publication for them applies: the position and the cursor's key never
 //!   change. `table/sorted_ticks_300_cursor` is the same on a source that
 //!   keeps the cursor's row in a cell of its own: the difference is that
-//!   cell's cost.
+//!   cell's standing cost, while no drained row is the cursor's.
+//!   `table/sorted_ticks_300_cursor_ticking` puts the cursor on a ticking
+//!   row in view: its row leaves the view and comes back by turns, so each
+//!   frame moves the cursor's slot and copies its row into the cell.
 //! - [`ResortLoad`]: `table/resort_apply_100k`, the apply of a full re-sort of
 //!   100,000 rows, the direction flipping each frame: the position and the
 //!   cursor's key never change.
@@ -902,24 +905,37 @@ impl TicksLoad {
     /// not land where it goes.
     #[must_use]
     pub fn new(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
-        Self::mount(theme, fonts, Mode::Plain)
+        Self::mount(theme, fonts, Mode::Plain, false)
     }
 
     /// [`Self::new`] on a source that keeps the cursor's row in a cell of
     /// its own ([`FedSource::with_cursor_cell`]): the same ticks and the
     /// same cursor, so its difference from [`Self::new`]'s is that cell's
-    /// cost. Each row a step drains is compared with the cursor's slot;
-    /// none is the cursor's, so nothing is copied.
+    /// standing cost. Each row a step drains is compared with the cursor's
+    /// slot; none is the cursor's, so nothing is copied.
     ///
     /// # Panics
     ///
     /// As [`Self::new`].
     #[must_use]
     pub fn with_cursor_cell(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
-        Self::mount(theme, fonts, Mode::Cursor)
+        Self::mount(theme, fonts, Mode::Cursor, false)
     }
 
-    fn mount(theme: &Theme, fonts: Arc<FontLibrary>, mode: Mode) -> Self {
+    /// [`Self::with_cursor_cell`] with the cursor on a ticking row in view
+    /// (row 50,002): each frame its row moves out of view or back, so the
+    /// cursor's slot changes, and its write and the move each copy it into
+    /// its cell. A selected row in a live, re-sorting table.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    #[must_use]
+    pub fn with_cursor_ticking(theme: &Theme, fonts: Arc<FontLibrary>) -> Self {
+        Self::mount(theme, fonts, Mode::Cursor, true)
+    }
+
+    fn mount(theme: &Theme, fonts: Arc<FontLibrary>, mode: Mode, ticking: bool) -> Self {
         let mut rig = Rig::mount(
             theme,
             fonts,
@@ -932,13 +948,16 @@ impl TicksLoad {
         rig.control.sort_by(SortSpec::asc(VALUE));
         rig.publish();
         rig.scroll_to(50_000);
-        let cursor = rig.key_at(50_005);
+        let cursor = rig.key_at(if ticking { 50_002 } else { 50_005 });
         rig.select(cursor);
         // 2 keys in view, 3 far from it; each moves by about 150 rows.
         let mut ticks = Vec::with_capacity(5);
         for p in [50_002, 50_020, 10, 30_000, 90_000] {
             let key = rig.key_at(p);
-            assert_ne!(key, cursor, "the cursor's row does not tick");
+            assert!(
+                ticking || key != cursor,
+                "the cursor's row ticks only when asked"
+            );
             let row = rig.row_of(key);
             let moved = Row {
                 value: row.value + 1_500,
@@ -998,7 +1017,20 @@ impl TicksLoad {
                 self.rig.fed.cursor_cell().is_some(),
                 "the source keeps the cursor's cell"
             );
-            let want = self.rig.row_of(self.cursor);
+            // The row the last step wrote for a ticking cursor: the moved
+            // one before the first step (the setup's), then by turns.
+            let want = match self.ticks.iter().find(|&&(key, _)| key == self.cursor) {
+                Some(&(_, rows)) => {
+                    let last = self.frame.wrapping_sub(1);
+                    let turn = if self.frame == 0 {
+                        1
+                    } else {
+                        usize::from(!last.is_multiple_of(2))
+                    };
+                    rows[turn]
+                }
+                None => self.rig.row_of(self.cursor),
+            };
             let lease = self.rig.phases.lease();
             let cells = &lease.state(self.rig.state).expect("shelf").cells;
             assert_eq!(

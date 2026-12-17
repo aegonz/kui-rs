@@ -107,6 +107,22 @@ fn fed_frames_hold_their_gates() {
         copies,
         "a tick of another row copies nothing"
     );
+    // The cursor on a ticking row: its row leaves the view and comes back
+    // by turns, so each frame copies it into its cell, and the cell holds
+    // the row each step wrote.
+    let mut ticking = TicksLoad::with_cursor_ticking(theme, fonts());
+    let mut per_step = Vec::with_capacity(12);
+    for _ in 0..12 {
+        let before = kui_table::testing::cursor_copies();
+        let _ = ticking.step();
+        ticking.assert_shown();
+        per_step.push(kui_table::testing::cursor_copies() - before);
+    }
+    eprintln!("ticking cursor copies a step {per_step:?}");
+    assert!(
+        per_step.iter().all(|&n| (1..=2).contains(&n)),
+        "a ticking cursor's row is copied once or twice a frame: {per_step:?}"
+    );
     let mut resort = ResortLoad::new(theme, fonts());
     let paints: Vec<u64> = (0..6)
         .map(|_| {

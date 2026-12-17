@@ -726,6 +726,11 @@ fn a_plain_arrow_at_the_edge_selects_the_cursors_row_alone() {
     assert_eq!(win.selected(), [0, 1, 2, 3]);
     win.press(Key::Named(NamedKey::ArrowUp), SHIFT);
     assert_eq!(win.selected(), [0, 1, 2, 3], "Shift at the edge keeps it");
+    win.press(Key::Named(NamedKey::ArrowLeft), NONE);
+    assert_eq!(win.selected(), [0, 1, 2, 3], "a side arrow keeps it");
+    let _ = win.update(|table, marks| table.nav(marks, Nav::Right));
+    win.frame();
+    assert_eq!(win.selected(), [0, 1, 2, 3], "a writer's side verb too");
     win.press(Key::Named(NamedKey::ArrowUp), NONE);
     assert_eq!(win.selected(), [0]);
     assert_eq!(win.cursor(), Some(0));
@@ -804,6 +809,31 @@ fn a_ladders_other_band_leaves_the_set() {
     assert_eq!(win.with(|lease, s| s.table.selected_count(lease)), 1);
     assert!(win.cursor_drawn(), "the band 1 cursor shows");
     assert_eq!(win.selects().len(), 1);
+    // Shift and a side arrow is not the table's.
+    win.press(Key::Named(NamedKey::ArrowLeft), SHIFT);
+    assert_eq!(
+        win.with(|lease, s| s.table.cursor(lease)).band,
+        1,
+        "Shift and Left moves nothing"
+    );
+    // A writer's key is the anchor, also once the cursor went to band 1:
+    // a Shift-click runs from it.
+    let _ = win.update(|table, marks| table.select(marks, Some(5), 0));
+    win.frame();
+    win.press(Key::Named(NamedKey::ArrowRight), NONE);
+    assert_eq!(win.with(|lease, s| s.table.cursor(lease).key), Some(25));
+    assert_eq!(win.selected(), [5]);
+    win.click(8, SHIFT);
+    assert_eq!(win.selected(), [5, 6, 7, 8], "from the writer's anchor");
+    // A side arrow at the edge leaves the set.
+    win.press(Key::Named(NamedKey::ArrowLeft), NONE);
+    assert_eq!(win.with(|lease, s| s.table.cursor(lease).band), 0);
+    assert_eq!(win.selected(), [5, 6, 7, 8], "a side arrow at the edge");
+    // A writer's `None` in band 1 empties the set.
+    let _ = win.update(|table, marks| table.select(marks, None, 1));
+    win.frame();
+    assert!(win.selected().is_empty(), "no cursor, no set");
+    assert_eq!(win.selects().len(), 2, "only the clicks fired");
 }
 
 /// A key at or past the bound `multi_select` named is never selected: a
@@ -1292,9 +1322,15 @@ fn the_cursor_row_is_copied_once_a_change_never_at_rest() {
         2,
         "an apply that keeps its slot copies nothing"
     );
-    // A scroll that keeps it in view.
-    fed.wheel(-60.0);
-    assert_eq!(fed.top_row(), 3, "control: the rows moved");
+    // A scroll that moves the window and keeps the row in view.
+    let first = fed.keys[0];
+    fed.wheel(-80.0);
+    assert_eq!(fed.top_row(), 4, "control: the rows moved");
+    assert_eq!(
+        fed.with(|lease, s| s.table.slot_of(lease, first)),
+        None,
+        "control: the window moved"
+    );
     assert_eq!(fed.with(|lease, s| s.table.slot_of(lease, key)), slot);
     assert_eq!(
         copies() - start,

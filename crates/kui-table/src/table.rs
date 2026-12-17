@@ -737,11 +737,12 @@ where
                     let before = st.cursor_current();
                     outcome = st.nav_at(marks, verb);
                     // The set holds band 0's keys: a move in a ladder's
-                    // other band leaves it as it is. A plain arrow at the
-                    // edge keeps the cursor and makes its row the set.
+                    // other band leaves it as it is. A plain up or down
+                    // arrow at the edge keeps the cursor and makes its row
+                    // the set; a side arrow there leaves it.
                     let at = match outcome {
                         NavOutcome::Moved(cursor) => Some(cursor),
-                        NavOutcome::Edge if !shift => Some(before),
+                        NavOutcome::Edge if !shift && verb.is_vertical() => Some(before),
                         _ => None,
                     };
                     if let Some(
@@ -2066,12 +2067,11 @@ impl<S: State> Body for SelectionBody<S> {
         // holds band 0's keys: a cursor in a ladder's other band shows as
         // on a single-select table.
         let picks = rd.local(table.picks_local());
-        let cursor = *rd.local(table.cursor_local());
-        if picks.mode() == Selection::Multi
-            && cursor.band == 0
-            && !cursor.key.is_some_and(|key| picks.contains(key))
-        {
-            return;
+        if picks.mode() == Selection::Multi {
+            let cursor = *rd.local(table.cursor_local());
+            if cursor.band == 0 && !cursor.key.is_some_and(|key| picks.contains(key)) {
+                return;
+            }
         }
         // The slot's box, as Rows places the slot (`slot_box`), from the
         // position the selection holds.

@@ -378,7 +378,13 @@ pub const TOOL: Tool = Tool {
         (
             "table/sorted_ticks_300_cursor",
             "table/sorted_ticks_300 on a source that keeps the cursor's row in a \
-             cell of its own; the difference between the two is that cell's cost",
+             cell of its own; the difference between the two is that cell's \
+             standing cost, while no drained row is the cursor's",
+        ),
+        (
+            "table/sorted_ticks_300_cursor_ticking",
+            "table/sorted_ticks_300_cursor with the cursor on a ticking row, whose \
+             slot changes and whose row is copied into its cell every frame",
         ),
     ],
     run,
@@ -913,6 +919,7 @@ mod tests {
         "table/fling_100k_8col",
         "table/sorted_ticks_300",
         "table/sorted_ticks_300_cursor",
+        "table/sorted_ticks_300_cursor_ticking",
         "table/resort_apply_100k",
         "table/scroll_in_window_1m",
         "table/arrow_fed_100k",
@@ -1010,6 +1017,7 @@ mod tests {
             "table/thumb_drag_text_100k",
             "table/resize_drag_text_100k",
             "table/sorted_ticks_300_cursor",
+            "table/sorted_ticks_300_cursor_ticking",
         ];
         assert_eq!(
             TOOL.advisory
