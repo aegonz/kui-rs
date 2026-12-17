@@ -2675,7 +2675,7 @@ impl IconPaintLoad {
     }
 }
 
-/// The buttons on an [`AppRootInputLoad`]'s page, in rows of [`INPUT_ROW`].
+/// The buttons on an [`AppRootInputLoad`]'s page, in rows of `INPUT_ROW`.
 pub const INPUT_BUTTONS: usize = 40;
 /// The buttons in a row of an [`AppRootInputLoad`]'s page.
 const INPUT_ROW: usize = 8;
