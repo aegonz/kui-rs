@@ -3,19 +3,24 @@
 //! - `session/remember_write`: one write by slot, its value changed each
 //!   time (an equal value marks nothing): no search, no allocation;
 //! - `session/capture_dirty_1`: the window's end-of-step hand-over with one
-//!   entry written, as a runner's window does it: the hand-off's lock
-//!   (uncontended here, as it is except while the session's pull drains
-//!   it), the take into the hand-off (its key already there), and the
-//!   session's change mark: no allocation. Each timed hand-over follows an
-//!   untimed write.
+//!   entry written: the hand-off's lock (uncontended here, as it is except
+//!   while the session's pull copies out of it), the take into the hand-off
+//!   (its key already there), and a counter standing in for the store's
+//!   touch: no allocation. It is not the step end's whole cost: the touch
+//!   (a clock read, an atomic exchange, the count of unsaved stores, and a
+//!   wake on a burst's first change) is gated by `persist/set_first` and
+//!   `persist/set_burst`. Each timed hand-over follows an untimed write.
 //!
 //! Each prints one `[alloc-totals]` record over a fixed sample after a
 //! warm-up, so its counts are exact; both rows' gate is none
 //! (`AllocGate::Exact`). Wall time is advisory (ADR-001), reviewed against
-//! an A/A band. The rows are not seeded here.
+//! an A/A band; both rows are seeded in the baseline from a quiet window.
+//! `capture_dirty_1` checks that each of its hand-overs copied (outside
+//! the timed part), so a change gate that never opens cannot pass as a
+//! fast row.
 
 use std::hint::black_box;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -36,12 +41,11 @@ const SAMPLE: u64 = 65_536;
 const COLS: RememberKey = RememberKey::new("ledger.cols");
 
 /// A window with 32 remembered values claimed, its hand-off holding
-/// their keys, and the session's change mark (a count, for the store's
-/// touch).
+/// their keys, and a counter standing in for the store's touch.
 struct Window {
     phases: Phases,
     hand_off: Mutex<RememberHandOff>,
-    marks: AtomicU32,
+    marks: AtomicU64,
     slot: Slot,
 }
 
@@ -60,7 +64,7 @@ impl Window {
         Self {
             phases,
             hand_off: Mutex::new(hand_off),
-            marks: AtomicU32::new(0),
+            marks: AtomicU64::new(0),
             slot: slots[17],
         }
     }
@@ -75,7 +79,7 @@ impl Window {
     }
 
     /// The end-of-step hand-over: the gate, the lock, the take, and the
-    /// change mark when it copied (as the runner's window does).
+    /// counter when it copied (where the runner's window touches the store).
     #[inline]
     fn hand_over(&mut self) {
         let phases = black_box(&mut self.phases);
@@ -93,6 +97,11 @@ impl Window {
     fn capture(&mut self, i: u64) {
         self.write(i);
         self.hand_over();
+    }
+
+    /// The hand-overs that copied so far.
+    fn copied(&self) -> u64 {
+        self.marks.load(Ordering::Relaxed)
     }
 }
 
@@ -128,22 +137,32 @@ fn session(c: &mut Criterion) {
     let mut group = c.benchmark_group("session");
     // Made on the first call: listing the rows builds nothing.
     let mut write: Option<Window> = None;
+    // Counted across criterion's calls, so each write changes the value
+    // (the sample's last was `SAMPLE - 1`).
+    let mut i = 0;
     group.bench_function("remember_write", move |b| {
         let window = write.get_or_insert_with(|| warmed("session/remember_write", Window::write));
-        let mut i = 0;
         b.iter(|| {
             i += 1;
             window.write(i);
         });
     });
     let mut capture: Option<Window> = None;
+    let mut i = 0;
     group.bench_function("capture_dirty_1", move |b| {
-        let window =
-            capture.get_or_insert_with(|| warmed("session/capture_dirty_1", Window::capture));
+        let window = capture.get_or_insert_with(|| {
+            let window = warmed("session/capture_dirty_1", Window::capture);
+            assert_eq!(
+                window.copied(),
+                WARMUP + SAMPLE,
+                "a warm-up or sampled hand-over copied nothing"
+            );
+            window
+        });
         // Each timed take carries one clock pair (tens of nanoseconds,
         // against the row's 200 ns bar); the write before it runs untimed.
-        let mut i = 0;
         b.iter_custom(|iters| {
+            let copied = window.copied();
             let mut spent = Duration::ZERO;
             for _ in 0..iters {
                 i += 1;
@@ -152,6 +171,11 @@ fn session(c: &mut Criterion) {
                 window.hand_over();
                 spent += start.elapsed();
             }
+            assert_eq!(
+                window.copied() - copied,
+                iters,
+                "a timed hand-over copied nothing"
+            );
             spent
         });
     });

@@ -108,7 +108,7 @@ mod run {
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
 
-    use kui_core::phase::{RememberChange, RememberHandOff};
+    use kui_core::phase::{RememberBatch, RememberChange, RememberHandOff};
     use kui_host::window::placement::{
         Frame, HostScreen, HostWindow, PlacementEvent, RestoreTracker,
     };
@@ -205,26 +205,43 @@ mod run {
         // This run's number, read at the first hand-over: the last run's,
         // plus one. The values the window was handed came from that file.
         let run = OnceLock::new();
+        // The changes copied out of the hand-off, applied once its lock is
+        // let go (the UI thread takes it at a step end): made once, with
+        // room for every entry, so the copy under the lock allocates
+        // nothing. Only the pull takes its lock (one pull at a time, under
+        // the store's), so it never waits.
+        let batch = Mutex::new(RememberBatch::default());
         Box::new(move |file: &mut SessionFile| {
             #[cfg(test)]
             super::tests::step(&role, super::tests::Step::Pull);
+            let mut batch = batch.lock().unwrap_or_else(PoisonError::into_inner);
+            // Changes a pull that panicked part way left: lost with that
+            // pull, as a drain cut short was before the batch.
+            if !batch.is_empty() {
+                batch.apply(|_| {});
+            }
             {
                 let mut handed = handed(&remembered);
                 if !handed.is_empty() {
-                    let window = file.window_mut(&role);
-                    let run = *run.get_or_init(|| window.runs.saturating_add(1));
-                    window.epoch = epoch;
-                    window.runs = window.runs.max(run);
-                    // Each value handed over was claimed this run.
-                    handed.drain(|change| match change {
-                        RememberChange::Drop { key, sub } => {
-                            window.set_remembered(key, sub, None, 0);
-                        }
-                        RememberChange::Set { key, sub, value } => {
-                            window.set_remembered(key, sub, value, run);
-                        }
-                    });
+                    handed.drain_into(&mut batch);
                 }
+            }
+            if !batch.is_empty() {
+                #[cfg(test)]
+                super::tests::step(&role, super::tests::Step::Apply);
+                let window = file.window_mut(&role);
+                let run = *run.get_or_init(|| window.runs.saturating_add(1));
+                window.epoch = epoch;
+                window.runs = window.runs.max(run);
+                // Each value handed over was claimed this run.
+                batch.apply(|change| match change {
+                    RememberChange::Drop { key, sub } => {
+                        window.set_remembered(key, sub, None, 0);
+                    }
+                    RememberChange::Set { key, sub, value } => {
+                        window.set_remembered(key, sub, value, run);
+                    }
+                });
             }
             #[cfg(feature = "probe-placement")]
             let started = Instant::now();

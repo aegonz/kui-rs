@@ -5,16 +5,20 @@
 //! The table lives in the window's app box ([`WindowApp`](super::WindowApp)),
 //! made at a restore of saved values or at the first claim, and kept for
 //! the window's life; a window that remembers nothing has none. It holds
-//! at most [`CAP`] entries. A claim searches it once (in setup, or a node's
-//! init); a read or a write goes by the slot, with no search and no
-//! allocation. A write that changes an entry marks it and the inline flag,
+//! at most [`CAP`] entries. A claim searches it once per mount (in setup,
+//! or each time a node's init runs; a key's static string is found by its
+//! address before its text is compared); a read or a write goes by the
+//! slot, with no search and no allocation. A write that changes an entry marks it and the inline flag,
 //! so a step that changed nothing reads one byte and no box; the window
 //! copies the marked entries into its [`RememberHandOff`] at the end of the
 //! step that wrote them ([`Phases::take_remembered`]).
 //!
 //! Each restored entry keeps the last run that claimed it; the session
 //! stamps this run on each entry it is handed (every one was claimed this
-//! run). Entries no view claimed this run (a tab never opened) are kept, so
+//! run). A claim alone hands nothing over: the entries claimed this run go
+//! with the run's first change (a write, or a key no longer remembered),
+//! so a launch that changes nothing leaves the saved file as it was, and
+//! its run does not count. Entries no view claimed this run (a tab never opened) are kept, so
 //! an unvisited view keeps its value; at the cap, a new claim takes the
 //! place of the entry whose last claim is oldest among those not claimed
 //! this run, so keys renamed across app versions age out instead of
@@ -70,13 +74,17 @@ struct Entry {
 #[derive(Debug, Default)]
 pub(super) struct RememberTable {
     entries: Vec<Entry>,
-    /// Bit `i`: entry `i` changed (its value, its first claim this run, or
-    /// its key) since the last take. Only an entry claimed this run is
-    /// marked, so an entry the hand-off mirrors keeps its place and its
-    /// key for the run: no claim takes its place.
+    /// Bit `i`: entry `i` changed (its value, or the key in its place)
+    /// since the last take. Only an entry claimed this run is marked, so an
+    /// entry the hand-off mirrors keeps its place and its key for the run:
+    /// no claim takes its place.
     dirty: Bits,
     /// Bit `i`: entry `i` was claimed this run.
     claimed: Bits,
+    /// Bit `i`: entry `i` was claimed this run and not yet handed over: it
+    /// goes with the next take that has a change, so the session stamps
+    /// this run on it. A claim alone hands nothing over.
+    unstamped: Bits,
     /// The keys no longer remembered since the last take (a claim took
     /// their entry's place, or the restore left them out): the session
     /// forgets them.
@@ -92,10 +100,11 @@ impl RememberTable {
         &mut self,
         entries: impl IntoIterator<Item = (Cow<'static, str>, u16, Remembered, u32)>,
     ) -> bool {
-        debug_assert!(
-            self.claimed == Bits::default(),
-            "restore_remembered after a claim: the slots it gave would name other values"
-        );
+        // A restore after a claim is refused (a debug build stops at
+        // `restore_remembered`), so a slot given out keeps naming its value.
+        if self.claimed != Bits::default() {
+            return false;
+        }
         self.entries.clear();
         self.evicted.clear();
         for (key, sub, value, seen) in entries {
@@ -126,12 +135,18 @@ impl RememberTable {
     /// The slot of `key`'s value `sub`, claimed for this run: its entry,
     /// or a new one (in the place of the stalest entry not claimed this
     /// run, at the cap). `None` when all [`CAP`] entries are claimed this
-    /// run. Whether the claim changed an entry comes second.
+    /// run. Whether the claim made a change to hand over (a key it evicted)
+    /// comes second.
     fn claim(&mut self, key: RememberKey, sub: u16) -> (Option<usize>, bool) {
-        let found = self
-            .entries
-            .iter()
-            .position(|entry| entry.sub == sub && entry.key == key.name());
+        let name = key.name();
+        // A view's key is a static string: an entry it claimed before holds
+        // that very string, found by its address with no text compare.
+        let found = self.entries.iter().position(|entry| {
+            entry.sub == sub
+                && (std::ptr::eq(entry.key.as_ptr(), name.as_ptr())
+                    && entry.key.len() == name.len()
+                    || entry.key == name)
+        });
         let fresh = Entry {
             key: Cow::Borrowed(key.name()),
             sub,
@@ -169,14 +184,14 @@ impl RememberTable {
                 return (Some(at), true);
             }
         };
-        // The first claim this run marks the entry, so the session stamps
-        // this run on it: its value is not stale.
-        let changed = !bit(&self.claimed, at);
-        if changed {
+        // The first claim this run marks the entry for the session to stamp
+        // this run on it (its value is not stale), with the run's first
+        // change: alone, it is no change.
+        if !bit(&self.claimed, at) {
             set(&mut self.claimed, at);
-            set(&mut self.dirty, at);
+            set(&mut self.unstamped, at);
         }
-        (Some(at), changed)
+        (Some(at), false)
     }
 
     /// Entry `at`'s value.
@@ -184,8 +199,18 @@ impl RememberTable {
         self.entries.get(at).and_then(|entry| entry.value)
     }
 
-    /// Entry `at`'s value to `value`; whether that changed it.
+    /// Whether entry `at` was claimed this run.
+    fn claimed(&self, at: usize) -> bool {
+        at < CAP && bit(&self.claimed, at)
+    }
+
+    /// Entry `at`'s value to `value`; whether that changed it. An entry not
+    /// claimed this run is left alone: its slot came from another table or
+    /// was made by hand, and would save the value under another key.
     fn write(&mut self, at: usize, value: Remembered) -> bool {
+        if !self.claimed(at) {
+            return false;
+        }
         let Some(entry) = self.entries.get_mut(at) else {
             return false;
         };
@@ -197,14 +222,26 @@ impl RememberTable {
         true
     }
 
-    /// The changed entries and the evicted keys moved into `into`, and the
-    /// marks cleared; whether there were any.
+    /// The changed entries and the evicted keys moved into `into`, with
+    /// every entry claimed this run and not yet handed over, and the marks
+    /// cleared; whether there was a change. A claim alone is none.
     fn take(&mut self, into: &mut RememberHandOff) -> bool {
-        let dirty = std::mem::take(&mut self.dirty);
+        let mut dirty = std::mem::take(&mut self.dirty);
         if dirty == Bits::default() && self.evicted.is_empty() {
             return false;
         }
-        into.drops.append(&mut self.evicted);
+        for (word, claimed) in dirty.iter_mut().zip(std::mem::take(&mut self.unstamped)) {
+            *word |= claimed;
+        }
+        // The hand-off's drops are empty unless the session has not taken
+        // the last ones yet: then the buffers swap, and nothing allocates
+        // here, under the hand-off's lock (the next eviction allocates at
+        // its claim, if the buffer it gets has no room).
+        if into.drops.is_empty() {
+            std::mem::swap(&mut into.drops, &mut self.evicted);
+        } else {
+            into.drops.append(&mut self.evicted);
+        }
         for at in places(dirty) {
             let entry = &self.entries[at];
             if into.entries.len() <= at {
@@ -236,8 +273,12 @@ impl RememberTable {
 /// by entry, so a copy moves values, not keys, and allocates nothing once
 /// the mirror holds the keys. The mirror's room for all 256 entries (about
 /// 12 KiB) is made with the hand-off, for every saving session, a window
-/// that remembers nothing included: so no copy allocates under the lock on
-/// the UI thread.
+/// that remembers nothing included, and the keys no longer remembered swap
+/// buffers with the table's (unless the session has not taken the last
+/// ones yet): so no copy allocates under the lock on the UI thread. The
+/// session takes the changes out under the same lock, into a
+/// [`RememberBatch`], and saves them after letting it go.
+#[doc(hidden)]
 #[derive(Debug)]
 pub struct RememberHandOff {
     /// The table's entries as last copied, by slot.
@@ -260,6 +301,7 @@ impl Default for RememberHandOff {
 }
 
 /// One change a [`RememberHandOff`] hands to the session.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RememberChange<'a> {
     /// `key`'s value `sub` is no longer remembered.
@@ -305,6 +347,74 @@ impl RememberHandOff {
             }
         }
     }
+
+    /// Moves every change since the last drain into `batch`, for the
+    /// session to apply once it has let the hand-off's lock go: the UI
+    /// thread takes that lock at the end of a step that changed a value,
+    /// so the session holds it only for this copy. It allocates nothing:
+    /// the dropped keys swap buffers with the batch's, the batch has room
+    /// for every entry, and a changed entry's key is the view's static one
+    /// (only an entry claimed this run is handed over, and a claim gives it
+    /// the view's key), so its copy is a pointer and a length.
+    pub fn drain_into(&mut self, batch: &mut RememberBatch) {
+        debug_assert!(batch.is_empty(), "a batch not yet applied");
+        std::mem::swap(&mut self.drops, &mut batch.drops);
+        for at in places(std::mem::take(&mut self.pending)) {
+            if let Some(Some(entry)) = self.entries.get(at) {
+                debug_assert!(
+                    matches!(entry.key, Cow::Borrowed(_)),
+                    "a changed entry keeps a restored key"
+                );
+                batch.sets.push((entry.key.clone(), entry.sub, entry.value));
+            }
+        }
+    }
+}
+
+/// The changes a session copied out of a [`RememberHandOff`]
+/// ([`RememberHandOff::drain_into`]), to apply after it lets the hand-off's
+/// lock go. Made once per session, with room for every entry, and reused:
+/// applying it keeps its buffers.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct RememberBatch {
+    /// Keys no longer remembered, swapped in from the hand-off.
+    drops: Vec<(Cow<'static, str>, u16)>,
+    /// The changed entries, in slot order.
+    sets: Vec<(Cow<'static, str>, u16, Option<Remembered>)>,
+}
+
+impl Default for RememberBatch {
+    fn default() -> Self {
+        Self {
+            drops: Vec::new(),
+            sets: Vec::with_capacity(CAP),
+        }
+    }
+}
+
+impl RememberBatch {
+    /// Whether it holds no change.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.drops.is_empty() && self.sets.is_empty()
+    }
+
+    /// Each change it holds, dropped keys first, then the changed entries
+    /// in slot order, as [`RememberHandOff::drain`] gives them; it is
+    /// empty after, with its buffers kept.
+    pub fn apply(&mut self, mut each: impl FnMut(RememberChange<'_>)) {
+        for (key, sub) in self.drops.drain(..) {
+            each(RememberChange::Drop { key: &key, sub });
+        }
+        for (key, sub, value) in self.sets.drain(..) {
+            each(RememberChange::Set {
+                key: &key,
+                sub,
+                value,
+            });
+        }
+    }
 }
 
 impl CommandBits {
@@ -339,8 +449,8 @@ impl CommandBits {
         debug_assert!(
             self.app
                 .as_ref()
-                .is_some_and(|app| slot.index() < app.remember.entries.len()),
-            "remember({slot:?}): not a slot this window's remember_slot gave"
+                .is_some_and(|app| app.remember.claimed(slot.index())),
+            "remember({slot:?}): not a slot this window's remember_slot gave this run"
         );
         if let Some(app) = &mut self.app
             && app.remember.write(slot.index(), value)
@@ -413,6 +523,10 @@ impl Lease<'_> {
             return;
         }
         let bits = &mut self.phases.marks.commands;
+        debug_assert!(
+            (bits.app.as_ref()).is_none_or(|app| app.remember.claimed == Bits::default()),
+            "restore_remembered after a claim: the slots it gave would name other values"
+        );
         if bits.remembered_mut().restore(entries) {
             bits.flags |= REMEMBER;
         }
@@ -479,6 +593,7 @@ impl Phases {
     /// Whether a remembered value changed since the last take: one compare
     /// of an inline byte, so a window locks its hand-off only when it has
     /// something to copy ([`Self::take_remembered`]).
+    #[doc(hidden)]
     #[inline]
     pub const fn remembered_changed(&self) -> bool {
         self.marks.commands.flags & REMEMBER != 0
@@ -488,6 +603,7 @@ impl Phases {
     /// `into`; whether any did. When none did, it costs one compare of an
     /// inline byte: the table's box is not read. The window calls it at
     /// the end of each step, and saves its session when it answers `true`.
+    #[doc(hidden)]
     #[inline]
     pub fn take_remembered(&mut self, into: &mut RememberHandOff) -> bool {
         if self.marks.commands.flags & REMEMBER == 0 {
@@ -513,7 +629,7 @@ mod tests {
 
     use kui_records::{DeltaCapacity, FrameDelta};
 
-    use super::{CAP, RememberChange, RememberHandOff};
+    use super::{Bits, CAP, RememberChange, RememberHandOff, RememberTable};
     use crate::node::{MountSpec, NodeKind};
     use crate::phase::{Body, Config, InitCx, Phases};
     use crate::slots::At;
@@ -566,7 +682,10 @@ mod tests {
 
     /// A claim finds the value the last run saved, by key and sub-index,
     /// and marks it claimed in this run; a second claim gives the same
-    /// slot and marks nothing.
+    /// slot and marks nothing. Claims alone hand nothing over (a launch
+    /// that changes nothing leaves the file alone); the run's first change
+    /// hands every entry claimed so far, for the session to stamp this run
+    /// on, and later changes hand only what changed.
     #[test]
     fn a_claim_finds_its_restored_value_and_marks_its_run() {
         let mut phases = phases();
@@ -582,6 +701,13 @@ mod tests {
         assert_eq!(phases.lease().restored(cols), Some(Remembered::Int(88)));
         let unseen = phases.lease().remember_slot(COLS, 2);
         assert_eq!(phases.lease().restored(unseen), None);
+        assert!(
+            !phases.remembered_changed(),
+            "a claim alone marked a change"
+        );
+        assert_eq!(taken(&mut phases, &mut hand_off), None);
+        assert_eq!(phases.lease().remember_slot(SPLIT, 0), slot);
+        phases.lease().remember(unseen, Remembered::Int(5));
         assert_eq!(
             taken(&mut phases, &mut hand_off),
             Some(vec![
@@ -591,13 +717,19 @@ mod tests {
                     0,
                     Some(Some(Remembered::Num(0.28)))
                 ),
-                ("ledger.cols".to_owned(), 2, Some(None)),
-            ])
+                ("ledger.cols".to_owned(), 2, Some(Some(Remembered::Int(5)))),
+            ]),
+            "the first change did not hand every claimed entry"
         );
-        assert_eq!(phases.lease().remember_slot(SPLIT, 0), slot);
-        assert!(
-            !phases.remembered_changed(),
-            "a second claim marked a change"
+        phases.lease().remember(slot, Remembered::Num(0.3));
+        assert_eq!(
+            taken(&mut phases, &mut hand_off),
+            Some(vec![(
+                "ledger.split".to_owned(),
+                0,
+                Some(Some(Remembered::Num(0.3)))
+            )]),
+            "a later change handed an entry again"
         );
     }
 
@@ -611,6 +743,7 @@ mod tests {
         let slots: Vec<Slot> = (0..3)
             .map(|sub| phases.lease().remember_slot(COLS, sub))
             .collect();
+        phases.lease().remember(slots[0], Remembered::Num(80.0));
         assert!(taken(&mut phases, &mut hand_off).is_some());
         phases.lease().remember(slots[1], Remembered::Num(120.0));
         assert_eq!(
@@ -657,7 +790,7 @@ mod tests {
         // This run claims view.9 (so it is kept), then a new key.
         let nine = phases.lease().remember_slot(RememberKey::new(names[9]), 0);
         assert_eq!(phases.lease().restored(nine), Some(Remembered::Int(9)));
-        let _ = taken(&mut phases, &mut hand_off);
+        assert_eq!(taken(&mut phases, &mut hand_off), None, "a claim alone");
         let new = phases
             .lease()
             .remember_slot(RememberKey::new("ledger.tab"), 0);
@@ -669,6 +802,8 @@ mod tests {
             Some(vec![
                 ("view.7".to_owned(), 0, None),
                 ("ledger.tab".to_owned(), 0, Some(Some(Remembered::Int(2)))),
+                // Claimed before the run's first change: handed with it.
+                ("view.9".to_owned(), 0, Some(Some(Remembered::Int(9)))),
             ])
         );
         assert_eq!(phases.lease().restored(nine), Some(Remembered::Int(9)));
@@ -782,8 +917,7 @@ mod tests {
     }
 
     /// A restore after a claim would move the values under the slots it
-    /// gave: a debug build panics. A release build does not check it (a
-    /// runner restores before the window's setup, and only there).
+    /// gave: a debug build panics (a release build refuses it, below).
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "restore_remembered after a claim")]
@@ -793,6 +927,69 @@ mod tests {
         phases
             .lease()
             .restore_remembered(restored(&[("ledger.cols", 0, Remembered::Int(1), 1)]));
+    }
+
+    /// The table refuses a restore after a claim (what a release build
+    /// sees): the slot it gave keeps naming its value, and the restored
+    /// values are not taken.
+    #[test]
+    fn the_table_refuses_a_restore_after_a_claim() {
+        let mut table = RememberTable::default();
+        let (at, _) = table.claim(SPLIT, 0);
+        let at = at.expect("room");
+        assert!(table.write(at, Remembered::Num(0.5)));
+        assert!(!table.restore(restored(&[
+            ("ledger.cols", 0, Remembered::Int(1), 1),
+            ("bad", 0, Remembered::Num(f64::NAN), 1),
+        ])));
+        assert_eq!(table.read(at), Some(Remembered::Num(0.5)));
+        assert_eq!(table.entries.len(), 1, "the restore took its values");
+        assert!(table.evicted.is_empty());
+    }
+
+    /// A write by a slot this run did not claim (another window's, or one
+    /// made by hand) is refused: a debug build panics.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "not a slot this window's remember_slot gave this run")]
+    fn a_write_to_a_slot_not_claimed_this_run_panics() {
+        let mut phases = phases();
+        phases
+            .lease()
+            .restore_remembered(restored(&[("ledger.cols", 0, Remembered::Int(1), 1)]));
+        phases.lease().remember(Slot::at(0), Remembered::Int(2));
+    }
+
+    /// The table leaves an entry not claimed this run alone (what a
+    /// release build sees): its value stays, and nothing is marked, so no
+    /// value is saved under another view's key.
+    #[test]
+    fn the_table_ignores_a_write_to_an_entry_not_claimed_this_run() {
+        let mut table = RememberTable::default();
+        let _ = table.restore(restored(&[("ledger.cols", 0, Remembered::Int(1), 1)]));
+        assert!(!table.write(0, Remembered::Int(2)), "the write changed it");
+        assert!(!table.write(CAP + 3, Remembered::Int(2)));
+        assert_eq!(table.read(0), Some(Remembered::Int(1)));
+        assert_eq!(table.dirty, Bits::default(), "the write marked it");
+        let (at, _) = table.claim(RememberKey::new("ledger.cols"), 0);
+        assert_eq!(at, Some(0));
+        assert!(table.write(0, Remembered::Int(2)), "a claimed entry");
+    }
+
+    /// A key found by its static string's address is still compared by
+    /// length: a key that is the first part of another, in the same
+    /// string, is its own entry.
+    #[test]
+    fn a_claim_tells_apart_a_key_that_starts_another() {
+        let text: &'static str = Box::leak("ledger.colsx".to_owned().into_boxed_str());
+        let long = RememberKey::new(text);
+        let short = RememberKey::new(&text[..11]);
+        let mut table = RememberTable::default();
+        let (first, _) = table.claim(long, 0);
+        let (second, _) = table.claim(short, 0);
+        assert_ne!(first, second, "the shorter key took the longer one's entry");
+        assert_eq!(table.claim(long, 0).0, first);
+        assert_eq!(table.claim(short, 0).0, second);
     }
 
     /// A node that remembers its split: it claims and reads it at its
