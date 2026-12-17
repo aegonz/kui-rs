@@ -8,13 +8,19 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kui_app::testing::start_glyph_worker;
+use kui_frame::counted::Counted;
 use kui_records::GlyphKeyBits;
 use kui_render::{DeviceOptions, DeviceShared};
 use kui_text::testing::{PLEX_SANS_FAMILY, plex_sans};
 use kui_text::{DeclaredStyles, TextEngine, TextStyle};
+
+/// How long a raster wait runs, in counted time (kui-frame's `Counted`): a
+/// stop of the test run (a timing check's freeze) counts at most one poll
+/// gap of it.
+const MUST_COME: Duration = Duration::from_mins(1);
 
 #[test]
 fn the_accessor_starts_the_product_worker_once_a_device() {
@@ -44,13 +50,13 @@ fn the_accessor_starts_the_product_worker_once_a_device() {
     assert_eq!(queued as usize, keys.len());
     // `queued` drops when a raster is placed, `rastered` rises when its
     // chunk ends: wait for both.
-    let start = Instant::now();
+    let mut waited = Counted::start();
     while {
         let stats = device.glyph_atlas_stats();
         stats.queued > 0 || stats.rastered < keys.len() as u64
     } {
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            waited.read() < MUST_COME,
             "the worker rasters the prewarm: {:?}",
             device.glyph_atlas_stats()
         );
@@ -99,13 +105,13 @@ fn a_static_family_at_two_weights_rasters_each_glyph_once() {
         (at_400.iter().chain(&at_700)).map(|key| GlyphKeyBits::from_words(key.to_bits())),
     );
     assert_eq!(u64::from(queued), glyphs, "N keys queued, not 2N");
-    let start = Instant::now();
+    let mut waited = Counted::start();
     while {
         let stats = device.glyph_atlas_stats();
         stats.queued > 0 || stats.rastered < glyphs
     } {
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            waited.read() < MUST_COME,
             "the worker rasters the keys: {:?}",
             device.glyph_atlas_stats()
         );

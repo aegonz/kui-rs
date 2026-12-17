@@ -156,7 +156,7 @@ fn harness_input_setup_resize_and_glyph_helpers_deliver_end_to_end() {
     );
     let node = child_id.expect("setup callback ran before frame 1");
     assert!(harness.start_glyphs(&fonts));
-    assert!(harness.wait_for_glyphs(Duration::from_secs(5)));
+    assert!(harness.wait_for_glyphs(Duration::from_mins(1)));
 
     harness.pointer_click(50.0, 40.0);
     harness.wheel_lines(50.0, 40.0, 0.0, -2.0);

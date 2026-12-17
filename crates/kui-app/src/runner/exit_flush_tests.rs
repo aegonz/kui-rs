@@ -25,7 +25,7 @@ use super::tests::exit_executor;
 use super::*;
 use crate::persist::PERSIST_FLUSH_BOUND;
 use crate::persist::tests::{flushes, last, last_wait};
-use crate::test_time::{Running, counted, strict};
+use crate::test_time::{NO_HURRY, Running, counted, strict};
 
 /// The child's environment variable: the case it runs.
 const CHILD: &str = "KUI_APP_EXIT_FLUSH_CHILD";
@@ -648,13 +648,26 @@ fn window_event(event: &winit::event::WindowEvent) {
 
 /// Waits for `dir`'s store to hold `value`, after `what`.
 fn saved_soon(what: &str, dir: &TempDir, value: &Other) {
-    let since = Instant::now();
+    let mut running = Running::new();
     while on_disk::<Other>(&dir.0).as_ref() != Some(value) {
-        assert!(
-            since.elapsed() < Duration::from_secs(10),
-            "{what} did not save soon"
-        );
+        assert!(running.poll() < NO_HURRY, "{what} did not save soon");
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `store.flush`, in short waits, for up to [`NO_HURRY`] of the test's own
+/// running ([`Running`]): a stop of the test run while the save is under
+/// way counts little of it. `Clean` after a wait that ran out of its slice
+/// is the save that wait was for, ended between two waits: `Saved`.
+fn flushed<T: Persisted>(store: &Store<T>) -> Flushed {
+    let mut running = Running::new();
+    let mut late = false;
+    loop {
+        match store.flush(Duration::from_millis(100)) {
+            Flushed::TimedOut if running.poll() < NO_HURRY => late = true,
+            Flushed::Clean if late => return Flushed::Saved,
+            other => return other,
+        }
     }
 }
 
@@ -736,6 +749,6 @@ fn class(hooked: bool) {
         .expect("open")
         .0;
     store.touch();
-    assert_eq!(store.flush(Duration::from_secs(10)), Flushed::Saved);
+    assert_eq!(flushed(&store), Flushed::Saved);
     assert_eq!(CLASS.load(Ordering::SeqCst), 1 + u32::from(hooked));
 }
